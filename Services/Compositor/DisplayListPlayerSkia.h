@@ -118,7 +118,11 @@ private:
     void end_vector_image();
     void draw_surface(Compositing::RustFFI::SurfaceDraw const&);
 
-    void clip_path(SkPath, Gfx::WindingRule, bool anti_aliased);
+    struct CanvasState;
+    CanvasState& canvas_state();
+
+    void open_layers_waiting_for_draw();
+    void restore();
 
     SkPaint paint_style_to_skia_paint(Compositing::DisplayListPaintStyle const&, Gfx::FloatRect const& bounding_rect);
     sk_sp<SkImageFilter> layer_image_filter(Compositing::ReplayLayer const&);
