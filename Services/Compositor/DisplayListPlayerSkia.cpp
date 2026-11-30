@@ -6,6 +6,7 @@
  */
 
 #include <AK/NeverDestroyed.h>
+#include <AK/NumericLimits.h>
 #include <AK/StringHash.h>
 #include <AK/TemporaryChange.h>
 #include <AK/Time.h>
@@ -51,6 +52,27 @@ namespace Compositor {
 
 using namespace Compositing;
 
+static bool rect_is_pixel_aligned(SkRect const& rect)
+{
+    return rect.left() == roundf(rect.left()) && rect.top() == roundf(rect.top()) && rect.right() == roundf(rect.right()) && rect.bottom() == roundf(rect.bottom());
+}
+
+static bool covers_whole_device_pixels(SkCanvas const& canvas, SkRect const& rect)
+{
+    auto const& matrix = canvas.getTotalMatrix();
+    return matrix.isScaleTranslate() && rect_is_pixel_aligned(matrix.mapRect(rect));
+}
+
+// Each pixel drawn then shows one pixel of the image as it is, whatever the sampling.
+static bool draws_image_pixels_one_to_one(SkCanvas const& canvas, SkRect const& drawn_rect_of_image, SkRect const& destination_rect)
+{
+    auto const& matrix = canvas.getTotalMatrix();
+    if (!matrix.isScaleTranslate() || matrix.getScaleX() <= 0 || matrix.getScaleY() <= 0 || !rect_is_pixel_aligned(drawn_rect_of_image))
+        return false;
+    auto device_rect = matrix.mapRect(destination_rect);
+    return rect_is_pixel_aligned(device_rect) && device_rect.width() == drawn_rect_of_image.width() && device_rect.height() == drawn_rect_of_image.height();
+}
+
 static SkRRect to_skia_rrect(auto const& rect, Gfx::CornerRadii const& corner_radii)
 {
     SkRRect rrect;
@@ -78,6 +100,7 @@ struct DisplayListPlayerSkia::CanvasState {
     struct LayerWaitingForDraw {
         Optional<SkRect> bounds;
         float opacity { 1 };
+        bool content_is_one_command_taking_opacity { false };
     };
     struct PlainSave {
     };
@@ -105,6 +128,10 @@ struct DisplayListPlayerSkia::CanvasState {
     // Starts with the outermost layer that waits for a draw, and is empty while none does.
     Vector<Change, 8> changes_since_outermost_layer_waiting_for_draw;
     int save_count_below_outermost_layer_waiting_for_draw { 0 };
+    // A layer rounds the pixels drawn into it before its opacity applies, which gives other pixels than drawing with the
+    // opacity where such a clip covers them only partly.
+    int save_count_of_outermost_clip_covering_pixels_partly { NumericLimits<int>::max() };
+    int save_count_of_layer_left_out_for_its_one_draw { NumericLimits<int>::max() };
 
     void make(SkCanvas& canvas, Change change)
     {
@@ -133,10 +160,14 @@ struct DisplayListPlayerSkia::CanvasState {
             [&](ClipToRoundedRect const& clip) {
                 canvas.save();
                 clip_to_rounded_rect(canvas, clip.rect, clip.corner_radii, clip.clip_op);
+                if (clip.corner_radii.has_any_radius() || !covers_whole_device_pixels(canvas, to_skia_rect(clip.rect)))
+                    note_clip_covering_pixels_partly(canvas);
             },
             [&](ClipToPath const& clip) {
                 canvas.save();
                 canvas.clipPath(clip.path, clip.clip_op, clip.anti_aliased);
+                if (clip.anti_aliased)
+                    note_clip_covering_pixels_partly(canvas);
             },
             [&](ClipToDeviceSpacePolygon const& clip) {
                 canvas.save();
@@ -161,20 +192,47 @@ struct DisplayListPlayerSkia::CanvasState {
             canvas.saveLayer(nullptr, &paint);
     }
 
-    void open_layers_waiting_for_draw(SkCanvas& canvas)
+    // Where the innermost layer only lowers the opacity of the one command it holds in every replay, and the draw of
+    // that command gives the same pixels with the opacity as inside the layer, the layer stays a plain save and the
+    // draw takes its opacity.
+    float open_layers_waiting_for_draw(SkCanvas& canvas, DrawCanTakeLayerOpacity draw_can_take_layer_opacity)
     {
+        VERIFY(canvas.getSaveCount() < save_count_of_layer_left_out_for_its_one_draw);
         auto& changes = changes_since_outermost_layer_waiting_for_draw;
         if (changes.is_empty())
-            return;
+            return 1;
+        auto innermost_layer_index = changes.size() - 1;
+        while (!changes[innermost_layer_index].has<LayerWaitingForDraw>())
+            --innermost_layer_index;
+        auto const& innermost_layer = changes[innermost_layer_index].get<LayerWaitingForDraw>();
+        bool leaves_out_innermost_layer = draw_can_take_layer_opacity == DrawCanTakeLayerOpacity::Yes
+            && innermost_layer.content_is_one_command_taking_opacity
+            && !clips_cover_pixels_partly(canvas);
+        auto opacity_of_innermost_layer = innermost_layer.opacity;
+
+        if (leaves_out_innermost_layer && innermost_layer_index == 0) {
+            save_count_of_layer_left_out_for_its_one_draw = save_count_below_outermost_layer_waiting_for_draw + 1;
+            changes.clear_with_capacity();
+            return opacity_of_innermost_layer;
+        }
+
         auto changes_to_make_again = move(changes);
         changes.clear_with_capacity();
         canvas.restoreToCount(save_count_below_outermost_layer_waiting_for_draw);
-        for (auto const& change : changes_to_make_again) {
-            if (auto const* layer = change.get_pointer<LayerWaitingForDraw>())
-                open_layer(canvas, *layer);
-            else
+        forget_what_restores_undid(canvas);
+        for (size_t index = 0; index < changes_to_make_again.size(); ++index) {
+            auto const& change = changes_to_make_again[index];
+            auto const* layer = change.get_pointer<LayerWaitingForDraw>();
+            if (!layer) {
                 apply(canvas, change);
+            } else if (leaves_out_innermost_layer && index == innermost_layer_index) {
+                canvas.save();
+                save_count_of_layer_left_out_for_its_one_draw = canvas.getSaveCount();
+            } else {
+                open_layer(canvas, *layer);
+            }
         }
+        return leaves_out_innermost_layer ? opacity_of_innermost_layer : 1;
     }
 
     void restore(SkCanvas& canvas)
@@ -184,6 +242,26 @@ struct DisplayListPlayerSkia::CanvasState {
             while (changes.take_last().has<SetMatrix>()) { }
         }
         canvas.restore();
+        forget_what_restores_undid(canvas);
+    }
+
+    void forget_what_restores_undid(SkCanvas const& canvas)
+    {
+        auto save_count = canvas.getSaveCount();
+        if (save_count < save_count_of_outermost_clip_covering_pixels_partly)
+            save_count_of_outermost_clip_covering_pixels_partly = NumericLimits<int>::max();
+        if (save_count < save_count_of_layer_left_out_for_its_one_draw)
+            save_count_of_layer_left_out_for_its_one_draw = NumericLimits<int>::max();
+    }
+
+    void note_clip_covering_pixels_partly(SkCanvas const& canvas)
+    {
+        save_count_of_outermost_clip_covering_pixels_partly = min(save_count_of_outermost_clip_covering_pixels_partly, canvas.getSaveCount());
+    }
+
+    bool clips_cover_pixels_partly(SkCanvas const& canvas) const
+    {
+        return canvas.getSaveCount() >= save_count_of_outermost_clip_covering_pixels_partly;
     }
 };
 
@@ -307,9 +385,9 @@ DisplayListPlayerSkia::CanvasState& DisplayListPlayerSkia::canvas_state()
     return m_raster_state->canvas_states.last();
 }
 
-void DisplayListPlayerSkia::open_layers_waiting_for_draw()
+float DisplayListPlayerSkia::open_layers_waiting_for_draw(DrawCanTakeLayerOpacity draw_can_take_layer_opacity)
 {
-    canvas_state().open_layers_waiting_for_draw(surface().canvas());
+    return canvas_state().open_layers_waiting_for_draw(surface().canvas(), draw_can_take_layer_opacity);
 }
 
 void DisplayListPlayerSkia::restore()
@@ -320,7 +398,8 @@ void DisplayListPlayerSkia::restore()
 void DisplayListPlayerSkia::play_command_bytes(DisplayListCommandType command_type, u8 const* command, ReadonlyBytes payload)
 {
     TemporaryChange current_command_payload_change { m_current_command_payload, payload };
-    if (command_type != DisplayListCommandType::BackdropFilterRegion)
+    // NB: A scaled image opens the layers itself, as its draw may take the opacity of the innermost one.
+    if (command_type != DisplayListCommandType::BackdropFilterRegion && command_type != DisplayListCommandType::DrawScaledDecodedImageFrame)
         open_layers_waiting_for_draw();
     switch (command_type) {
 #define PLAY_DISPLAY_LIST_COMMAND(command_type)                                                  \
@@ -381,11 +460,6 @@ void DisplayListPlayerSkia::flush_async(Gfx::PaintingSurface& surface, Function<
     else
         callback();
     surface.flush();
-}
-
-static bool rect_is_pixel_aligned(SkRect const& rect)
-{
-    return rect.left() == roundf(rect.left()) && rect.top() == roundf(rect.top()) && rect.right() == roundf(rect.right()) && rect.bottom() == roundf(rect.bottom());
 }
 
 void DisplayListPlayerSkia::paint_scrollbar(PresentedScrollbar const& scrollbar)
@@ -703,9 +777,18 @@ void DisplayListPlayerSkia::play_command(DrawScaledDecodedImageFrame const& comm
 
     auto dst_rect = to_skia_rect(command.dst_rect);
     auto& canvas = surface().canvas();
+    auto should_force_dark = command.apply_force_dark && image_frame(command.frame_id).should_force_dark();
+    auto drawn_rect_of_image = command.src_rect.has_value() ? to_skia_rect(*command.src_rect) : SkRect::MakeIWH(image->width(), image->height());
+    auto opacity = open_layers_waiting_for_draw(!command.isolated_backdrop_color.has_value()
+                && !should_force_dark
+                && command.compositing_and_blending_operator == Gfx::CompositingAndBlendingOperator::Normal
+                && draws_image_pixels_one_to_one(canvas, drawn_rect_of_image, dst_rect)
+            ? DrawCanTakeLayerOpacity::Yes
+            : DrawCanTakeLayerOpacity::No);
     SkPaint paint;
     paint.setAntiAlias(true);
-    auto should_force_dark = command.apply_force_dark && image_frame(command.frame_id).should_force_dark();
+    if (opacity < 1.0f)
+        paint.setAlphaf(opacity);
     if (command.isolated_backdrop_color.has_value()) {
         auto src_rect = command.src_rect.value_or(Gfx::FloatRect { 0, 0, static_cast<float>(image->width()), static_cast<float>(image->height()) });
         SkMatrix matrix;
@@ -1584,6 +1667,7 @@ void DisplayListPlayerSkia::begin_isolated_group(RustFFI::IsolatedGroup const& g
     auto& canvas = surface().canvas();
     canvas.save();
     canvas.clipRect(to_skia_rect(group.clip_rect), true);
+    canvas_state().note_clip_covering_pixels_partly(canvas);
     SkPaint group_paint;
     if (group.opacity < 1.0f)
         group_paint.setAlphaf(group.opacity);
@@ -1660,10 +1744,12 @@ RustFFI::VectorImageReplay DisplayListPlayerSkia::begin_vector_image(RustFFI::Ve
                 auto source_rect = visible_rect_in_raster_pixels.translated(-raster_rect.location());
                 auto destination_rect = placement.mapRect(to_skia_rect(visible_rect_in_raster_pixels));
                 auto sampling = draws_pixel_exact ? SkSamplingOptions() : SkSamplingOptions(SkFilterMode::kLinear);
-                open_layers_waiting_for_draw();
+                auto opacity = open_layers_waiting_for_draw(draws_pixel_exact ? DrawCanTakeLayerOpacity::Yes : DrawCanTakeLayerOpacity::No);
+                SkPaint paint;
+                paint.setAlphaf(opacity);
                 canvas.save();
                 canvas.setMatrix(SkMatrix::I());
-                canvas.drawImageRect(&image, to_skia_rect(source_rect), destination_rect, sampling, nullptr, SkCanvas::kStrict_SrcRectConstraint);
+                canvas.drawImageRect(&image, to_skia_rect(source_rect), destination_rect, sampling, opacity < 1.0f ? &paint : nullptr, SkCanvas::kStrict_SrcRectConstraint);
                 canvas.restore();
             };
 
@@ -1754,10 +1840,12 @@ void DisplayListPlayerSkia::end_vector_image()
     auto source_rect = vector_image.visible_rect_in_raster_pixels.translated(-vector_image.raster_rect_in_raster_pixels.location());
     auto destination_rect = vector_image.placement.mapRect(to_skia_rect(vector_image.visible_rect_in_raster_pixels));
     auto sampling = vector_image.draws_pixel_exact ? SkSamplingOptions() : SkSamplingOptions(SkFilterMode::kLinear);
-    open_layers_waiting_for_draw();
+    auto opacity = open_layers_waiting_for_draw(vector_image.draws_pixel_exact ? DrawCanTakeLayerOpacity::Yes : DrawCanTakeLayerOpacity::No);
+    SkPaint paint;
+    paint.setAlphaf(opacity);
     canvas.save();
     canvas.setMatrix(SkMatrix::I());
-    canvas.drawImageRect(image.get(), to_skia_rect(source_rect), destination_rect, sampling, nullptr, SkCanvas::kStrict_SrcRectConstraint);
+    canvas.drawImageRect(image.get(), to_skia_rect(source_rect), destination_rect, sampling, opacity < 1.0f ? &paint : nullptr, SkCanvas::kStrict_SrcRectConstraint);
     canvas.restore();
 }
 
@@ -1803,6 +1891,7 @@ void DisplayListPlayerSkia::push_layer(ReplayLayer const& layer)
             CanvasState::LayerWaitingForDraw {
                 .bounds = layer.content_bounds.map([](auto const& bounds) { return to_skia_rect(bounds); }),
                 .opacity = layer.opacity,
+                .content_is_one_command_taking_opacity = layer.content_is_one_command_taking_opacity,
             });
         return;
     }
@@ -1932,6 +2021,7 @@ void DisplayListPlayerSkia::push_mask(ReplayMask const& mask, ReplayLayer const*
     auto& canvas = surface().canvas();
     canvas.save();
     canvas.clipRect(to_skia_rect(mask.rect.to_type<float>()), true);
+    canvas_state().note_clip_covering_pixels_partly(canvas);
     if (backdrop && backdrop->backdrop_filter_bytes_size) {
         SkPaint paint;
         if (backdrop->opacity < 1.0f)

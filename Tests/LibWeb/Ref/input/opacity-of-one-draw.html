@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<link rel="match" href="../expected/opacity-of-one-draw-ref.html" />
+<style>
+    html {
+        background-color: rgb(40, 180, 90);
+    }
+    body {
+        margin: 0;
+        font: 20px sans-serif;
+    }
+    div, img {
+        position: absolute;
+    }
+    .translucent {
+        opacity: 0.3;
+    }
+    .orange {
+        background-color: rgb(250, 100, 3);
+    }
+    .blue {
+        background-color: rgb(3, 100, 250);
+    }
+</style>
+<div class="translucent" style="left: 10px; top: 10px"><img src="../data/smiley.png"></div>
+<div class="translucent" style="left: 70px; top: 10px"><img src="../data/transparent-100x50-blue-100x50.png"></div>
+<div class="translucent orange" style="left: 180px; top: 10px; width: 40px; height: 40px"></div>
+<div class="translucent" style="left: 230px; top: 10px">Opacity</div>
+<div class="translucent" style="left: 330px; top: 10px"><img src="../data/50x50-green.svg" width="50" height="50"></div><div class="translucent" style="left: 10px; top: 120px">
+    <div class="orange" style="left: 0; top: 0; width: 40px; height: 40px"></div>
+    <div class="blue" style="left: 20px; top: 20px; width: 40px; height: 40px"></div>
+</div>

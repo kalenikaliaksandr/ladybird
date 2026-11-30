@@ -20,7 +20,7 @@ use crate::display_list::effect_geometry::{
     EffectGeometry, Extent, compute_effect_geometry, nearest_effects_at_or_above_where,
 };
 use crate::display_list::nested_records::{holds_nested_records, span_bytes};
-use crate::display_list::storage::{ChunkIndexInList, DisplayListStorage, ListSpan};
+use crate::display_list::storage::{ChunkIndexInList, CommandsInRunsOfEffect, DisplayListStorage, ListSpan};
 use crate::host::{
     CompositedContextDraw, IsolatedGroup, PresentedScrollbar, ResolvedFillRect, ResolvedFillRectWithRoundedCorners,
     SurfaceDraw, TileRaster, VectorImagePlacement, VectorImageReplay,
@@ -775,6 +775,15 @@ enum SwitchResult {
     CulledByEffect,
 }
 
+/// What is drawn in the context a replay switches to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrawnInContext {
+    /// Records of the list, so a layer whose output the clips cull, and the records inside it, can be left out.
+    RecordsOfRun,
+    /// What the list does not record, such as the rasters the compositor composites inside the context.
+    SomethingElse,
+}
+
 struct ReplayDriver<'a, Painter: ReplayPainter + ?Sized> {
     tree: &'a VisualContextTree,
     display_list: &'a DisplayListStorage,
@@ -800,6 +809,38 @@ struct ReplayDriver<'a, Painter: ReplayPainter + ?Sized> {
     clips_left_to_composite_around_composited_effect: Vec<bool>,
     content_reads_layer_by_effect_index: Option<Vec<bool>>,
     first_backdrop_drawn_by_masks_by_reading_mask: std::cell::OnceCell<Vec<EffectNodeIndex>>,
+    content_is_one_command_by_effect_index: Option<Vec<bool>>,
+}
+
+// Per effect, whether all the list records inside it, in the effects inside it too, is one command of its own runs.
+fn content_is_one_command_by_effect_index(
+    tree: &VisualContextTree,
+    commands_in_runs_by_effect_index: &[CommandsInRunsOfEffect],
+) -> Vec<bool> {
+    let mut commands_inside_by_effect_index = vec![CommandsInRunsOfEffect::None; tree.effect_nodes.len()];
+    for (commands_inside, commands_in_runs) in commands_inside_by_effect_index
+        .iter_mut()
+        .zip(commands_in_runs_by_effect_index)
+    {
+        *commands_inside = *commands_in_runs;
+    }
+    for (index, commands_in_runs) in commands_in_runs_by_effect_index.iter().enumerate() {
+        if *commands_in_runs == CommandsInRunsOfEffect::None || index >= tree.effect_nodes.len() {
+            continue;
+        }
+        // An effect that already holds more has had each effect around it marked as holding more, or will have.
+        let mut enclosing_effect = tree.effect_nodes[index].parent;
+        while !enclosing_effect.is_none()
+            && commands_inside_by_effect_index[enclosing_effect.0 as usize] != CommandsInRunsOfEffect::More
+        {
+            commands_inside_by_effect_index[enclosing_effect.0 as usize] = CommandsInRunsOfEffect::More;
+            enclosing_effect = tree.effect_nodes[enclosing_effect.0 as usize].parent;
+        }
+    }
+    commands_inside_by_effect_index
+        .into_iter()
+        .map(|commands_inside| commands_inside == CommandsInRunsOfEffect::One)
+        .collect()
 }
 
 fn effects_and_clips_left_to_composite_around(
@@ -874,6 +915,7 @@ fn replay_layer_of(
         backdrop_blur_edge: OptionalFloatRect::none(),
         filter_cache_key,
         content_bounds: OptionalFloatRect::from(content_bounds),
+        content_is_one_command_taking_opacity: false,
     }
 }
 
@@ -892,6 +934,7 @@ fn plain_layer_of_bounds(content_bounds: Option<FloatRect>) -> ReplayLayer {
         backdrop_blur_edge: OptionalFloatRect::none(),
         filter_cache_key: 0,
         content_bounds: OptionalFloatRect::from(content_bounds),
+        content_is_one_command_taking_opacity: false,
     }
 }
 
@@ -1023,6 +1066,35 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
     fn effect_layer_is_pushed(&self, effect: EffectNodeIndex) -> bool {
         self.tree.effect_pushes_layer_at_replay(effect)
             && !(self.selection.skip_root_isolation_layer && self.tree.root_isolation_effect == Some(effect))
+    }
+
+    // Holds in every replay of the list, whichever part of it the replay draws, so that the painter treats the layer
+    // alike in every tile.
+    fn layer_only_lowers_opacity_of_one_command(&mut self, effect: EffectNodeIndex) -> bool {
+        let tree = self.tree;
+        let node = &tree.effect_nodes[effect.0 as usize];
+        let EffectNodeData::Effects(effects) = &node.data else {
+            return false;
+        };
+        let is_masked_by_parent =
+            !node.parent.is_none() && matches!(tree.effect_nodes[node.parent.0 as usize].data, EffectNodeData::Mask(_));
+        if effects.opacity >= 1.0
+            || effects.blend_mode != CompositingAndBlendingOperator::Normal
+            || effects.filter.is_some()
+            || effects.backdrop_filter.is_some()
+            || tree.root_isolation_effect == Some(effect)
+            || is_masked_by_parent
+        {
+            return false;
+        }
+        let display_list = self.display_list;
+        self.content_is_one_command_by_effect_index
+            .get_or_insert_with(|| {
+                content_is_one_command_by_effect_index(tree, display_list.commands_in_runs_by_effect_index())
+            })
+            .get(effect.0 as usize)
+            .copied()
+            .unwrap_or(false)
     }
 
     fn ensure_canvas_matrix_in_draw_space_of(&mut self, spatial: SpatialNodeIndex) {
@@ -1305,7 +1377,7 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
 
     // OPTIMIZATION: A layer whose whole output the clips entered so far cull is not pushed, which spares off-screen
     //               elements a saveLayer/restore. Those clips are all outside the layer, so the test is conservative.
-    fn switch_to_context(&mut self, context: ContextRef, may_cull_layers: bool) -> SwitchResult {
+    fn switch_to_context(&mut self, context: ContextRef, drawn_in_context: DrawnInContext) -> SwitchResult {
         if self.clip_and_effect_of_canvas_stack == Some((context.clip, context.effect)) {
             return SwitchResult::Switched;
         }
@@ -1351,7 +1423,7 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
                 }
                 CanvasStackEntry::Effect(effect) => {
                     let node = &tree.effect_nodes[effect.0 as usize];
-                    if node.data.pushes_layer() && may_cull_layers {
+                    if node.data.pushes_layer() && drawn_in_context == DrawnInContext::RecordsOfRun {
                         let layer_output_is_culled = match self.effect_geometry(effect).output {
                             Extent::Nothing => true,
                             Extent::Within(output) => match enclosing_int_rect_if_representable(output) {
@@ -1393,6 +1465,9 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
                                 layer.can_draw_directly_for_lcd_text = self.selection.allows_lcd_text
                                     && tree.root_isolation_effect == Some(effect)
                                     && !effects.needs_layer();
+                                layer.content_is_one_command_taking_opacity = drawn_in_context
+                                    == DrawnInContext::RecordsOfRun
+                                    && self.layer_only_lowers_opacity_of_one_command(effect);
                                 self.painter.push_layer(&layer);
                                 if self.effect_isolates_content_from_filtered_backdrop(effect) {
                                     self.painter.push_layer(&plain_layer_of_bounds(content_bounds));
@@ -1453,7 +1528,7 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
         if run.ink_bounds.is_empty() {
             return;
         }
-        if self.switch_to_context(run.context, true) == SwitchResult::CulledByEffect {
+        if self.switch_to_context(run.context, DrawnInContext::RecordsOfRun) == SwitchResult::CulledByEffect {
             return;
         }
         self.ensure_canvas_matrix_in_draw_space_of(run.context.spatial);
@@ -1567,7 +1642,7 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
                                     clip: ClipNodeIndex::NONE,
                                     effect: root_isolation_effect,
                                 },
-                                false,
+                                DrawnInContext::SomethingElse,
                             );
                         }
                         self.restore_canvas_stack_to_length(canvas_stack_length_below_plane_clips);
@@ -1657,6 +1732,7 @@ impl<'a, Painter: ReplayPainter + ?Sized> ReplayDriver<'a, Painter> {
             clips_left_to_composite_around_composited_effect: clips_left_to_composite,
             content_reads_layer_by_effect_index: None,
             first_backdrop_drawn_by_masks_by_reading_mask: std::cell::OnceCell::new(),
+            content_is_one_command_by_effect_index: None,
         };
         driver.world.fill(
             tree,
@@ -1697,7 +1773,7 @@ impl<Painter: ReplayPainter + ?Sized> CompositingInsideEffects<'_, '_, Painter> 
             clip: self.driver.effect_clips.output_clip(effect),
             effect,
         };
-        self.driver.switch_to_context(context, false);
+        self.driver.switch_to_context(context, DrawnInContext::SomethingElse);
         self.canvas_stack_lengths_inside_entered_effects
             .push(self.driver.canvas_stack.len());
     }
@@ -1963,6 +2039,7 @@ mod tests {
         fully_clipped_x: i32,
         layer_content_bounds: Vec<Option<FloatRect>>,
         layers_that_can_draw_directly_for_lcd_text: Vec<bool>,
+        layers_whose_content_is_one_command_taking_opacity: Vec<bool>,
         backdrop_base_colors: Vec<Color>,
         masks_drawing_backdrop: Vec<bool>,
         run_record_sizes: Vec<usize>,
@@ -1978,6 +2055,7 @@ mod tests {
                 fully_clipped_x: i32::MIN,
                 layer_content_bounds: Vec::new(),
                 layers_that_can_draw_directly_for_lcd_text: Vec::new(),
+                layers_whose_content_is_one_command_taking_opacity: Vec::new(),
                 backdrop_base_colors: Vec::new(),
                 masks_drawing_backdrop: Vec::new(),
                 run_record_sizes: Vec::new(),
@@ -2011,6 +2089,8 @@ mod tests {
             self.layer_content_bounds.push(layer.content_bounds.get());
             self.layers_that_can_draw_directly_for_lcd_text
                 .push(layer.can_draw_directly_for_lcd_text);
+            self.layers_whose_content_is_one_command_taking_opacity
+                .push(layer.content_is_one_command_taking_opacity);
             if layer.backdrop_filter_bytes_size != 0 {
                 self.backdrop_base_colors.push(layer.backdrop_base_color);
             }
@@ -2452,6 +2532,120 @@ mod tests {
             );
             assert_eq!(painter.layers_that_can_draw_directly_for_lcd_text, expected);
         }
+    }
+
+    fn with_opacity_blending_with(opacity: f32, blend_mode: CompositingAndBlendingOperator) -> EffectNodeData {
+        EffectNodeData::Effects(EffectsData {
+            isolation: false,
+            opacity,
+            blend_mode,
+            filter: None,
+            backdrop_filter: None,
+        })
+    }
+
+    #[test]
+    fn only_a_layer_that_lowers_the_opacity_of_the_one_command_inside_it_lets_the_command_take_the_opacity() {
+        let mut tree = identity_tree();
+        let root = effect_under(&mut tree, effects(0.5), EffectNodeIndex::NONE, ClipNodeIndex::NONE);
+        tree.root_isolation_effect = Some(root);
+        let holding_one_command = effect_under(&mut tree, effects(0.5), root, ClipNodeIndex::NONE);
+        let holding_two_commands = effect_under(&mut tree, effects(0.5), root, ClipNodeIndex::NONE);
+        let holding_a_layer = effect_under(&mut tree, effects(0.5), root, ClipNodeIndex::NONE);
+        let inside_a_layer = effect_under(&mut tree, effects(0.5), holding_a_layer, ClipNodeIndex::NONE);
+        let isolating = effect_under(
+            &mut tree,
+            EffectNodeData::Effects(EffectsData {
+                isolation: true,
+                opacity: 1.0,
+                blend_mode: CompositingAndBlendingOperator::Normal,
+                filter: None,
+                backdrop_filter: None,
+            }),
+            root,
+            ClipNodeIndex::NONE,
+        );
+        let blending = effect_under(
+            &mut tree,
+            with_opacity_blending_with(0.5, CompositingAndBlendingOperator::Multiply),
+            root,
+            ClipNodeIndex::NONE,
+        );
+        let blurring = effect_under(&mut tree, blurring(2.0), root, ClipNodeIndex::NONE);
+        let masking = effect_under(&mut tree, mask(visible_bounds()), root, ClipNodeIndex::NONE);
+        let masked = effect_under(&mut tree, effects(0.5), masking, ClipNodeIndex::NONE);
+        let runs = [
+            holding_one_command,
+            holding_two_commands,
+            holding_two_commands,
+            inside_a_layer,
+            isolating,
+            blending,
+            blurring,
+            masked,
+        ]
+        .map(|effect| {
+            run(
+                VISUAL_VIEWPORT_NODE_INDEX,
+                context_of(ClipNodeIndex::NONE, effect),
+                visible_bounds(),
+            )
+        });
+        let mut painter = RecordingPainter::new();
+        replay(&tree, &runs, &mut painter);
+        // The root, then the layers in the order of their runs, with the one around a layer before it.
+        assert_eq!(
+            painter.layers_whose_content_is_one_command_taking_opacity,
+            vec![false, true, false, false, true, false, false, false, false]
+        );
+    }
+
+    #[test]
+    fn a_layer_holds_one_command_by_the_whole_list_and_not_by_what_a_replay_draws_into_it() {
+        let mut tree = identity_tree();
+        let holding_two_commands = effect_under(&mut tree, effects(0.5), EffectNodeIndex::NONE, ClipNodeIndex::NONE);
+        let holding_one_command = effect_under(&mut tree, effects(0.5), EffectNodeIndex::NONE, ClipNodeIndex::NONE);
+        let runs = [holding_two_commands, holding_two_commands, holding_one_command].map(|effect| {
+            run(
+                VISUAL_VIEWPORT_NODE_INDEX,
+                context_of(ClipNodeIndex::NONE, effect),
+                visible_bounds(),
+            )
+        });
+        let list = list_of_runs(&runs);
+        let span_of_first_command = [list.span_of_run(0)];
+        let mut painter = RecordingPainter::new();
+        replay_display_list(
+            &tree,
+            &list,
+            Color::TRANSPARENT,
+            &ReplayFrame::unscrolled(0),
+            ReplaySelection {
+                record_spans: Some(&span_of_first_command),
+                ..Default::default()
+            },
+            &mut painter,
+        );
+        assert_eq!(painter.layers_whose_content_is_one_command_taking_opacity, vec![false]);
+
+        // What the compositor composites inside an effect is not the command the list records there.
+        let mut painter = RecordingPainter::new();
+        composite_inside_effects(
+            &tree,
+            &list,
+            Color::TRANSPARENT,
+            &ReplayFrame::unscrolled(0),
+            &mut painter,
+            |compositing| {
+                compositing.enter_effect(holding_one_command);
+                compositing.leave_effect();
+                compositing.replay_records(list.span_of_run(2));
+            },
+        );
+        assert_eq!(
+            painter.layers_whose_content_is_one_command_taking_opacity,
+            vec![false, true]
+        );
     }
 
     #[test]

@@ -121,7 +121,12 @@ private:
     struct CanvasState;
     CanvasState& canvas_state();
 
-    void open_layers_waiting_for_draw();
+    enum class DrawCanTakeLayerOpacity : u8 {
+        No,
+        Yes,
+    };
+    // Answers the opacity the draw about to be made takes in place of the innermost layer, which is 1 unless it does.
+    float open_layers_waiting_for_draw(DrawCanTakeLayerOpacity = DrawCanTakeLayerOpacity::No);
     void restore();
 
     SkPaint paint_style_to_skia_paint(Compositing::DisplayListPaintStyle const&, Gfx::FloatRect const& bounding_rect);

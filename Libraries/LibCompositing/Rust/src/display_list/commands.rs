@@ -196,6 +196,10 @@ pub struct ReplayLayer {
     pub filter_cache_key: u64,
     /// Bounds of everything replay draws into the layer, in the effect's space, when known.
     pub content_bounds: OptionalFloatRect,
+    /// Whether the layer only lowers the opacity of what the list records inside it, and that is one command, in every
+    /// replay of the list. Where drawing the command with the opacity gives the pixels the layer would, the painter can
+    /// do that in place of opening the layer.
+    pub content_is_one_command_taking_opacity: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

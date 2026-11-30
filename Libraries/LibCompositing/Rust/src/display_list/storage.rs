@@ -266,6 +266,25 @@ pub struct DisplayListStorage {
     cached_run_groups: Mutex<Option<(u64, Arc<RunGroups>)>>,
     summary: OnceLock<DisplayListSummary>,
     declaration_of_mask_content_by_mask_effect: OnceLock<HashMap<EffectNodeIndex, ListPosition>>,
+    commands_in_runs_by_effect_index: OnceLock<Vec<CommandsInRunsOfEffect>>,
+}
+
+/// How many commands that a replay plays the runs of an effect hold, not counting those of the effects inside it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CommandsInRunsOfEffect {
+    #[default]
+    None,
+    One,
+    More,
+}
+
+impl CommandsInRunsOfEffect {
+    fn adding(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::None, other) | (other, Self::None) => other,
+            _ => Self::More,
+        }
+    }
 }
 
 impl DisplayListStorage {
@@ -288,6 +307,7 @@ impl DisplayListStorage {
             cached_run_groups: Mutex::new(None),
             summary: OnceLock::new(),
             declaration_of_mask_content_by_mask_effect: OnceLock::new(),
+            commands_in_runs_by_effect_index: OnceLock::new(),
         })
     }
 
@@ -476,6 +496,38 @@ impl DisplayListStorage {
     pub fn records_of_mask_content(&self, mask_effect: EffectNodeIndex) -> Option<&[u8]> {
         let (_, payload) = self.record_at(self.declaration_of_mask_content(mask_effect)?);
         Some(span_bytes(payload, read_command::<DeclareMaskContent>(payload).content))
+    }
+
+    /// Per effect that runs of the list name, the commands a replay plays in those runs. A run without ink is never
+    /// played, and neither is compositor metadata or the declaration of the content of a mask.
+    pub fn commands_in_runs_by_effect_index(&self) -> &[CommandsInRunsOfEffect] {
+        self.commands_in_runs_by_effect_index.get_or_init(|| {
+            let mut commands_by_effect_index = Vec::new();
+            for chunk in &self.chunks_in_paint_order {
+                let records = chunk.records();
+                for run in chunk.runs() {
+                    if run.ink_bounds.is_empty() || run.context.effect.is_none() {
+                        continue;
+                    }
+                    let mut commands_in_run = CommandsInRunsOfEffect::None;
+                    let run_records = &records[run.offset as usize..(run.offset + run.size) as usize];
+                    for_each_command(run_records, |header, _, _| {
+                        if !header.command_type.is_compositor_metadata()
+                            && header.command_type != DisplayListCommandType::DeclareMaskContent
+                        {
+                            commands_in_run = commands_in_run.adding(CommandsInRunsOfEffect::One);
+                        }
+                    });
+                    let effect_index = run.context.effect.0 as usize;
+                    if commands_by_effect_index.len() <= effect_index {
+                        commands_by_effect_index.resize(effect_index + 1, CommandsInRunsOfEffect::None);
+                    }
+                    commands_by_effect_index[effect_index] =
+                        commands_by_effect_index[effect_index].adding(commands_in_run);
+                }
+            }
+            commands_by_effect_index
+        })
     }
 
     pub fn effect_clip_plan(&self, tree: &VisualContextTree) -> &EffectClipPlan {

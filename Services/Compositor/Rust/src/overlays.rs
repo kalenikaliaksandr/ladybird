@@ -348,6 +348,7 @@ impl OverlayPicture {
                 backdrop_blur_edge: OptionalFloatRect::none(),
                 filter_cache_key: 0,
                 content_bounds: OptionalFloatRect::from(Some(controls.bounds.to_float())),
+                content_is_one_command_taking_opacity: false,
             });
             replay_overlay_records(&controls.records, painter);
             painter.pop();
