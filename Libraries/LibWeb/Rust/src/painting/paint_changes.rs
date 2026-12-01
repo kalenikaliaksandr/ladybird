@@ -14,7 +14,7 @@ use super::host::{
 };
 use super::image_map_areas::{AreaCoverage, AreaShape, PublishedImageMapArea};
 use super::layer_image_paint_facts::{LayerImagePaintFacts, LayerImagePaintFactsEntry};
-use super::paint_read::GeometryRead;
+use super::paint_read::{GeometryRead, PaintRead};
 use super::paintable_data::{
     FfiCustomHighlightReplacedEntry, FfiCustomHighlightTextEntry, FfiSearchTextRange, FfiSelectionEntry,
     FfiSpellingError, PaintableFlag,
@@ -27,7 +27,7 @@ use crate::css::css_pixels::{CssPixelPoint, FfiCssPixelPoint};
 use crate::css::style::index::StyleAtomID;
 use crate::css::style::tree::StyleNodeID;
 use crate::layout::LayoutNodeArena;
-use crate::layout::node_data::NodeSlotId;
+use crate::layout::node_data::{NodeKind, NodeSlotId};
 use crate::layout::tree_update_marks::MarkedBox;
 use crate::render_state::{ArenaChange, DocumentHost};
 use std::sync::Arc;
@@ -590,19 +590,42 @@ pub extern "C" fn render_state_publish_image_map_areas(
     queue(host, PaintChange::PublishImageMapAreas { node, areas });
 }
 
-/// Notes a style change of `node` for its visual contexts: one that changes their structure, or only their values.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_note_visual_context_style_change(
+/// Notes a style change of the box `node`, where it is committed, for its visual contexts: one that changes their
+/// structure, or only their values. Answers whether the box is committed, spending `wait`.
+pub(crate) fn note_visual_context_style_change(
     host: &DocumentHost,
+    wait: impl crate::render_state::RenderWait,
     node: NodeSlotId,
     changes_structure: bool,
-) {
+) -> bool {
+    if host.known_paintable_row_is_populated(node) == Some(false) {
+        return false;
+    }
+    let (is_committed, wrapper) = host.read_rows(wait, false, |rows| {
+        // A table box's wrapper carries table properties of its own, such as its clip and what makes its stacking
+        // context, so the visual contexts they make move with the table's.
+        let wrapper = rows.node_parent_if_live(node).filter(|&parent| {
+            rows.node_kind_if_live(parent) == Some(NodeKind::TableWrapper)
+                && rows.paintable_row_is_populated(parent)
+                && rows
+                    .node_style_if_live(node)
+                    .is_some_and(|style| style.display().is_table_inside())
+        });
+        (rows.paintable_row_is_populated(node), wrapper)
+    });
+    if !is_committed {
+        return false;
+    }
     let kind = if changes_structure {
         VisualContextBoxDirtyKind::StyleStructuralChange
     } else {
         VisualContextBoxDirtyKind::StyleValueChange
     };
-    queue(host, PaintChange::NoteVisualContextBoxDirty { node, kind });
+    for node in std::iter::once(node).chain(wrapper) {
+        queue(host, PaintChange::NoteVisualContextBoxDirty { node, kind });
+    }
+    host.paint_preparation().visual_contexts_need_update.set(true);
+    true
 }
 
 #[unsafe(no_mangle)]

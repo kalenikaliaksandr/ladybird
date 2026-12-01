@@ -142,11 +142,8 @@ public:
     bool needs_layout_update() const { return has_flag(RustFFI::NodeFlag::NeedsLayoutUpdate); }
     bool retains_compositor_animated_content() const { return has_flag(RustFFI::NodeFlag::HasAnimatedOpacityOrTransform); }
     bool compensates_for_default_anchor_scroll() const { return has_flag(RustFFI::NodeFlag::CompensatesForHorizontalScroll) || has_flag(RustFFI::NodeFlag::CompensatesForVerticalScroll); }
-    void set_retains_compositor_animated_content(bool value) { set_flag(RustFFI::NodeFlag::HasAnimatedOpacityOrTransform, value); }
     bool needs_compositor_effects_layer() const { return has_compositor_animation_frame(RustFFI::CompositorAnimationFrameKind::Opacity); }
-    void set_needs_compositor_effects_layer(bool value) { set_needs_compositor_animation_frame(RustFFI::CompositorAnimationFrameKind::Opacity, value); }
     bool needs_compositor_background_color_frame() const { return has_compositor_animation_frame(RustFFI::CompositorAnimationFrameKind::BackgroundColor); }
-    void set_needs_compositor_background_color_frame(bool value) { set_needs_compositor_animation_frame(RustFFI::CompositorAnimationFrameKind::BackgroundColor, value); }
 
     void set_needs_layout_update(DOM::SetNeedsLayoutReason);
 
@@ -238,11 +235,6 @@ protected:
     bool has_compositor_animation_frame(RustFFI::CompositorAnimationFrameKind kind) const
     {
         return RustFFI::layout_row_has_compositor_animation_frame(document_host(), m_slot, kind);
-    }
-
-    void set_needs_compositor_animation_frame(RustFFI::CompositorAnimationFrameKind kind, bool value)
-    {
-        RustFFI::render_state_set_node_needs_compositor_animation_frame(m_arena->host(), m_slot, kind, value);
     }
 
     void set_flag(RustFFI::NodeFlag flag, bool value)

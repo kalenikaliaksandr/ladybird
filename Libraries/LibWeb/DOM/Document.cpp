@@ -8737,15 +8737,6 @@ struct CompositorAnimationUpdatePass {
         return Layout::Node::slot_id(target_of(target).unsafe_layout_node(of(context).read));
     }
 
-    static void set_retains_animated_content(void* context, Compositing::RustFFI::NodeSlotId slot, bool retains)
-    {
-        auto* layout_node = of(context).node(slot);
-        if (!layout_node)
-            return;
-        layout_node->set_retains_compositor_animated_content(retains);
-        Painting::set_needs_repaint(*layout_node, InvalidateDisplayList::PaintCommandsAndHitTestList);
-    }
-
     static bool visibility_is_observed(void* context, void* element)
     {
         return of(context).elements_with_visibility_observation_descendants.contains(*static_cast<Element*>(element));
@@ -8763,36 +8754,9 @@ struct CompositorAnimationUpdatePass {
         return pass.transform_subtree_is_clipped_outside(*static_cast<Element*>(element), viewport_bounds);
     }
 
-    static void set_needs_frame(Layout::Node& layout_node, Animations::RustFFI::FfiCompositorFrameKind kind, bool needs_frame)
+    static void request_document_repaint(void* context, bool repaints_hit_testing)
     {
-        if (kind == Animations::RustFFI::FfiCompositorFrameKind::EffectsLayer)
-            layout_node.set_needs_compositor_effects_layer(needs_frame);
-        else
-            layout_node.set_needs_compositor_background_color_frame(needs_frame);
-        layout_node.document().schedule_accumulated_visual_context_update(layout_node, Document::AccumulatedVisualContextUpdateScope::Structure);
-        CSS::RequiredInvalidationAfterStyleChange invalidation;
-        invalidation.ensure_at_least(CSS::InvalidationLevel::Repaint);
-        Painting::repaint_after_style_change(layout_node, invalidation);
-    }
-
-    static bool request_frame(void* context, Compositing::RustFFI::NodeSlotId slot, Animations::RustFFI::FfiCompositorFrameKind kind)
-    {
-        auto* layout_node = of(context).node(slot);
-        if (!layout_node)
-            return false;
-        bool const needs_frame = kind == Animations::RustFFI::FfiCompositorFrameKind::EffectsLayer
-            ? layout_node->needs_compositor_effects_layer()
-            : layout_node->needs_compositor_background_color_frame();
-        if (needs_frame)
-            return false;
-        set_needs_frame(*layout_node, kind, true);
-        return true;
-    }
-
-    static void release_frame(void* context, Compositing::RustFFI::NodeSlotId slot, Animations::RustFFI::FfiCompositorFrameKind kind)
-    {
-        if (auto* layout_node = of(context).node(slot))
-            set_needs_frame(*layout_node, kind, false);
+        Painting::request_document_repaint(of(context).document, repaints_hit_testing ? InvalidateDisplayList::PaintCommandsAndHitTestList : InvalidateDisplayList::PaintCommands);
     }
 
     static void refresh_viewport_mapping(void* context)
@@ -9202,14 +9166,12 @@ void Document::update_compositor_animations(Layout::BegunRead const& read)
         .keep_alive = CompositorAnimationUpdatePass::keep_alive,
         .tree_order = Animations::compare_elements_in_tree_order_for_composite_order,
         .layout_node = CompositorAnimationUpdatePass::layout_node,
-        .set_retains_animated_content = CompositorAnimationUpdatePass::set_retains_animated_content,
         .visibility_is_observed = CompositorAnimationUpdatePass::visibility_is_observed,
         .prepare_compositor_animation = CompositorAnimationUpdatePass::prepare_compositor_animation,
         .paint_is_offscreen = CompositorAnimationUpdatePass::paint_is_offscreen,
         .transform_affects_intersection_observation = CompositorAnimationUpdatePass::transform_affects_intersection_observation,
         .transform_subtree_is_clipped_outside_viewport = CompositorAnimationUpdatePass::transform_subtree_is_clipped_outside_viewport,
-        .request_frame = CompositorAnimationUpdatePass::request_frame,
-        .release_frame = CompositorAnimationUpdatePass::release_frame,
+        .request_document_repaint = CompositorAnimationUpdatePass::request_document_repaint,
         .refresh_viewport_mapping = CompositorAnimationUpdatePass::refresh_viewport_mapping,
         .note_throttled_animation_style_update = CompositorAnimationUpdatePass::note_throttled_animation_style_update,
     };
@@ -10905,22 +10867,8 @@ void Document::schedule_full_accumulated_visual_context_rebuild(Layout::RustFFI:
 
 void Document::schedule_accumulated_visual_context_update(Layout::Node const& layout_node, AccumulatedVisualContextUpdateScope scope)
 {
-    if (!Painting::has_committed_box(layout_node))
-        return;
-    auto note_style_change = [&](Layout::Node const& box) {
-        Layout::RustFFI::render_state_note_visual_context_style_change(
-            layout_node_arena().host(),
-            Painting::committed_row_slot(box),
-            scope == AccumulatedVisualContextUpdateScope::Structure);
-    };
-    note_style_change(layout_node);
-    // A table box's wrapper carries table properties of its own, such as its clip and what makes its stacking context,
-    // so the visual contexts they make move with the table's.
-    if (auto const* wrapper = layout_node.parent(); wrapper && wrapper->is_table_wrapper()
-        && Painting::display(layout_node).is_table_inside() && Painting::has_committed_box(*wrapper))
-        note_style_change(*wrapper);
-
-    set_needs_accumulated_visual_contexts_update();
+    if (Layout::RustFFI::render_state_note_visual_context_style_change(layout_node.document_host(), Painting::committed_row_slot(layout_node), scope == AccumulatedVisualContextUpdateScope::Structure))
+        set_needs_repaint(InvalidateDisplayList::No);
 }
 
 void Document::schedule_accumulated_visual_context_update(Layout::BegunRead const& read, Element& element, AccumulatedVisualContextUpdateScope scope)

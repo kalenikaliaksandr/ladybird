@@ -6866,19 +6866,6 @@ pub extern "C" fn style_resets_forward_list_item_counter(
     )
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_node_needs_compositor_animation_frame(
-    host: &DocumentHost,
-    id: NodeSlotId,
-    kind: super::node_data::CompositorAnimationFrameKind,
-    value: bool,
-) {
-    queue(
-        host,
-        LayoutChange::SetNodeNeedsCompositorAnimationFrame { node: id, kind, value },
-    );
-}
-
 /// What the row is scrolled to, as the document published it.
 #[unsafe(no_mangle)]
 pub extern "C" fn render_state_row_scroll_offset(host: &DocumentHost, slot: NodeSlotId, out: &mut FfiCssPixelPoint) {

@@ -133,6 +133,17 @@ pub extern "C" fn render_state_paintable_row(host: &DocumentHost, slot: NodeSlot
     true
 }
 
+/// Notes a style change of the box `node` for its visual contexts, as
+/// [`crate::painting::paint_changes::note_visual_context_style_change`] does, answering whether the box is committed.
+#[unsafe(no_mangle)]
+pub extern "C" fn render_state_note_visual_context_style_change(
+    host: &DocumentHost,
+    node: NodeSlotId,
+    changes_structure: bool,
+) -> bool {
+    crate::painting::paint_changes::note_visual_context_style_change(host, node_read(), node, changes_structure)
+}
+
 /// Whether the row in `slot` is populated, which the host answers without asking where it knows.
 #[unsafe(no_mangle)]
 pub extern "C" fn render_state_has_paintable_row(host: &DocumentHost, slot: NodeSlotId) -> bool {

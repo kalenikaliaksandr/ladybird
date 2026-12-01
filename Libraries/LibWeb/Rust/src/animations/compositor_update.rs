@@ -19,13 +19,17 @@ use super::throttling::{can_skip_per_frame_animation_tick, can_skip_per_frame_st
 use super::timing::{AnimationEffectPhase, AnimationPlayState, TimeValueType};
 use crate::css::property_metadata::property_id;
 use crate::fast_hash::{FastMap, FastSet};
-use crate::layout::node_data::{NodeFlag, NodeSlotId};
+use crate::layout::layout_changes::{LayoutChange, queue};
+use crate::layout::node_data::{CompositorAnimationFrameKind, NodeFlag, NodeSlotId};
+use crate::layout::tree_update_marks::{FfiBoxMarks, MarkedBox, queue_marks};
 use crate::painting::ffi::background_color_can_be_compositor_animated;
 use crate::painting::host::{
     FfiCompositorAnimationBuildOutcome, FfiCompositorAnimationHost, FfiCompositorAnimationRequest,
     FfiCompositorAnimationTiming, FfiVisualAnimationTargetKind, TARGETED_TRANSFORM_PROPERTY_ROTATE,
     TARGETED_TRANSFORM_PROPERTY_SCALE, TARGETED_TRANSFORM_PROPERTY_TRANSFORM, TARGETED_TRANSFORM_PROPERTY_TRANSLATE,
 };
+use crate::painting::paint_changes::note_visual_context_style_change;
+use crate::painting::paint_read::GeometryRead;
 use crate::painting::visual_animation_builder::{
     CompositorAnimationEffectState, Host, Request, effect_only_translates_horizontally, effect_transform_preserves_axes,
 };
@@ -53,6 +57,16 @@ pub struct FfiCompositorTarget {
 pub enum FfiCompositorFrameKind {
     EffectsLayer,
     BackgroundColor,
+}
+
+impl FfiCompositorFrameKind {
+    /// What the box's row calls the kind.
+    fn row_kind(self) -> CompositorAnimationFrameKind {
+        match self {
+            Self::EffectsLayer => CompositorAnimationFrameKind::Opacity,
+            Self::BackgroundColor => CompositorAnimationFrameKind::BackgroundColor,
+        }
+    }
 }
 
 /// What the host prepares a compositor animation of an effect for: the target kind, the target and its box, the
@@ -118,9 +132,6 @@ pub struct FfiCompositorUpdateHost {
     pub keep_alive: FfiKeepAlive,
     pub tree_order: FfiTreeOrder,
     pub layout_node: unsafe extern "C" fn(context: *mut c_void, target: FfiCompositorTarget) -> NodeSlotId,
-    /// Has the box retain content that its compositor animations may show, or stop retaining it.
-    pub set_retains_animated_content:
-        unsafe extern "C" fn(context: *mut c_void, layout_node: NodeSlotId, retains: bool),
     /// Whether an observer tracks the visibility of the element or of something in it.
     pub visibility_is_observed: unsafe extern "C" fn(context: *mut c_void, element: NonNull<c_void>) -> bool,
     /// Fills in what the host knows of the request and the host the keyframes' values resolve with, answering whether
@@ -141,12 +152,8 @@ pub struct FfiCompositorUpdateHost {
     ) -> bool,
     pub transform_subtree_is_clipped_outside_viewport:
         unsafe extern "C" fn(context: *mut c_void, element: NonNull<c_void>) -> bool,
-    /// Forces the node on the box where it has none yet, answering whether it did.
-    pub request_frame:
-        unsafe extern "C" fn(context: *mut c_void, layout_node: NodeSlotId, kind: FfiCompositorFrameKind) -> bool,
-    /// Stops forcing the node on the box, which an earlier pass kept.
-    pub release_frame:
-        unsafe extern "C" fn(context: *mut c_void, layout_node: NodeSlotId, kind: FfiCompositorFrameKind),
+    /// Has the document paint again what the pass marked, and hit-test it again where the flag says.
+    pub request_document_repaint: unsafe extern "C" fn(context: *mut c_void, repaints_hit_testing: bool),
     /// Maps the viewport again, through the visual contexts forcing a node changed.
     pub refresh_viewport_mapping: unsafe extern "C" fn(context: *mut c_void),
     pub note_throttled_animation_style_update: unsafe extern "C" fn(context: *mut c_void),
@@ -418,10 +425,61 @@ impl Pass<'_> {
             .or_insert_with(|| rows.flags(layout_node) & NodeFlag::HasAnimatedOpacityOrTransform as u32 != 0);
     }
 
-    /// Forces the node on the box, which the host repaints, where it has none yet, answering whether it did.
+    /// Forces the node on the box, which repaints, where it is live and has none yet, answering whether it did.
     fn request_frame(&self, layout_node: NodeSlotId, kind: FfiCompositorFrameKind) -> bool {
+        let lacks_frame = self
+            .document_host
+            .fresh_rows(self.read)
+            .node(layout_node)
+            .is_some_and(|node| node.compositor_animation_frame_kinds & kind.row_kind() as u8 == 0);
+        if lacks_frame {
+            self.set_needs_frame(layout_node, kind, true);
+        }
+        lacks_frame
+    }
+
+    fn set_needs_frame(&self, layout_node: NodeSlotId, kind: FfiCompositorFrameKind, needs_frame: bool) {
+        // NB: The box and its wrapper are read before the writes below, which would have the rows published again.
+        let is_committed = note_visual_context_style_change(self.document_host, self.read, layout_node, true);
+        queue(
+            self.document_host,
+            LayoutChange::SetNodeNeedsCompositorAnimationFrame {
+                node: layout_node,
+                kind: kind.row_kind(),
+                value: needs_frame,
+            },
+        );
+        if is_committed {
+            self.repaint_box(layout_node, false);
+        }
+    }
+
+    fn set_retains_animated_content(&self, layout_node: NodeSlotId, retains: bool) {
+        let is_committed = self
+            .document_host
+            .read_rows(self.read, false, |rows| rows.paintable_row_is_populated(layout_node));
+        queue(
+            self.document_host,
+            LayoutChange::SetNodeFlag {
+                node: layout_node,
+                flag: NodeFlag::HasAnimatedOpacityOrTransform,
+                value: retains,
+            },
+        );
+        if is_committed {
+            self.repaint_box(layout_node, true);
+        }
+    }
+
+    fn repaint_box(&self, layout_node: NodeSlotId, repaints_hit_testing: bool) {
+        let marks = FfiBoxMarks {
+            repaint: true,
+            repaint_hit_testing: repaints_hit_testing,
+            ..Default::default()
+        };
+        queue_marks(self.document_host, MarkedBox::Row(layout_node), marks);
         // SAFETY: The host answers synchronously.
-        unsafe { (self.host.request_frame)(self.host.context, layout_node, kind) }
+        unsafe { (self.host.request_document_repaint)(self.host.context, repaints_hit_testing) };
     }
 
     fn keep_frame(&self, layout_node: NodeSlotId, kind: FfiCompositorFrameKind) {
@@ -434,28 +492,33 @@ impl Pass<'_> {
             && !self.kept_frames.borrow().of_kind(kind).contains(layout_node)
     }
 
-    /// Has the host take in what the pass decided of the boxes, and answers the frames it kept.
+    /// Writes what the pass decided of the live boxes, and answers the frames it kept.
     fn finish(self) -> ForcedCompositorFrames {
+        // Which boxes are live, read only where something changed, and before the writes below, which would have the
+        // rows published again.
+        let rows = std::cell::OnceCell::new();
+        let is_live = |layout_node: NodeSlotId| {
+            let rows = rows.get_or_init(|| self.document_host.fresh_rows(self.read));
+            rows.node(layout_node).is_some()
+        };
         // Retention changes whether zero-opacity or singular-transform content is recorded. It is written once the
         // pass is complete, so an animation that stays on the compositor changes nothing.
-        let boxes_retaining_content = self.boxes_retaining_content.into_inner();
+        let boxes_retaining_content = self.boxes_retaining_content.take();
         for (&layout_node, &retained_before) in &self.retained_content_before {
             let retains = boxes_retaining_content.contains(&layout_node);
-            if retains != retained_before {
-                // SAFETY: The host answers synchronously.
-                unsafe { (self.host.set_retains_animated_content)(self.host.context, layout_node, retains) };
+            if retains != retained_before && is_live(layout_node) {
+                self.set_retains_animated_content(layout_node, retains);
             }
         }
 
-        let kept_frames = self.kept_frames.into_inner();
+        let kept_frames = self.kept_frames.take();
         for kind in [
             FfiCompositorFrameKind::EffectsLayer,
             FfiCompositorFrameKind::BackgroundColor,
         ] {
             for &layout_node in &self.frames_kept_by_last_pass.of_kind(kind).boxes {
-                if !kept_frames.of_kind(kind).contains(layout_node) {
-                    // SAFETY: The host answers synchronously.
-                    unsafe { (self.host.release_frame)(self.host.context, layout_node, kind) };
+                if !kept_frames.of_kind(kind).contains(layout_node) && is_live(layout_node) {
+                    self.set_needs_frame(layout_node, kind, false);
                 }
             }
         }
