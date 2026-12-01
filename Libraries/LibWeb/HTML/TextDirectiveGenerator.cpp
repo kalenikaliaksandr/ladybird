@@ -19,6 +19,7 @@
 #include <LibWeb/HTML/TextDirectiveGenerator.h>
 #include <LibWeb/Layout/SearchableText.h>
 #include <LibWeb/Layout/Viewport.h>
+#include <LibWeb/Painting/DocumentPaintState.h>
 
 namespace Web::HTML {
 
@@ -399,7 +400,7 @@ Optional<URL::URL> generate_text_fragment_url(DOM::Document& document, DOM::Rang
     auto* viewport = document.layout_node(read);
     if (!viewport)
         return {};
-    auto const& searchable_text = viewport->searchable_text();
+    auto const& searchable_text = document.paint_state().searchable_text(*viewport);
     auto selected_range = map_range_to_searchable_text(selection_range, searchable_text);
     if (!selected_range.has_value())
         return {};

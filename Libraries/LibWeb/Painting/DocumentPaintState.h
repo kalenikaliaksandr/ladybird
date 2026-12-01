@@ -17,6 +17,7 @@
 #include <LibWeb/Forward.h>
 #include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/Layout/NodeArena.h>
+#include <LibWeb/Layout/SearchableText.h>
 
 namespace Web::Painting {
 
@@ -77,12 +78,18 @@ public:
 
     u64 visual_context_tree_structural_epoch(Layout::BegunRead const& read) const;
 
+    // The text of the layout tree the paint state is for, collected the first time it is asked for after a layout.
+    Layout::SearchableText const& searchable_text(Layout::Viewport&);
+    void invalidate_searchable_text() { m_searchable_text.clear(); }
+
 private:
     Vector<String> m_recording_traces;
 
     NonnullRefPtr<Layout::NodeArena> m_layout_node_arena;
 
     Vector<Compositing::RustFFI::NodeSlotId> m_boxes_with_auto_content_visibility;
+
+    Optional<Layout::SearchableText> m_searchable_text;
 };
 
 }

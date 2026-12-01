@@ -31,6 +31,13 @@ DocumentPaintState::DocumentPaintState(Layout::NodeArena& layout_node_arena)
     Layout::RustFFI::document_host_viewport_row_was_reset(m_layout_node_arena->host());
 }
 
+Layout::SearchableText const& DocumentPaintState::searchable_text(Layout::Viewport& viewport)
+{
+    if (!m_searchable_text.has_value())
+        m_searchable_text = Layout::SearchableText::collect(viewport);
+    return *m_searchable_text;
+}
+
 bool DocumentPaintState::has_visual_context_tree(Layout::BegunRead const& read) const
 {
     return Layout::RustFFI::render_state_has_visual_context_tree(m_layout_node_arena->host(), &read);

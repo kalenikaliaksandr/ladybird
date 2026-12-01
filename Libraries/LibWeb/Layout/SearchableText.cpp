@@ -390,11 +390,4 @@ Optional<DOM::BoundaryPoint> SearchableText::boundary_point_at_offset(Block cons
     return DOM::BoundaryPoint { *node, static_cast<WebIDL::UnsignedLong>(dom_offset) };
 }
 
-SearchableText const& SearchableTextCache::get()
-{
-    if (!m_searchable_text.has_value())
-        m_searchable_text = SearchableText::collect(m_viewport);
-    return *m_searchable_text;
-}
-
 }

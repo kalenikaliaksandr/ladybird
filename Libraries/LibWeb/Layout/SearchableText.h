@@ -57,22 +57,4 @@ private:
     Vector<Block> m_blocks;
 };
 
-class SearchableTextCache {
-public:
-    explicit SearchableTextCache(Viewport& viewport)
-        : m_viewport(viewport)
-    {
-    }
-
-    SearchableText const& get();
-    void invalidate()
-    {
-        m_searchable_text.clear();
-    }
-
-private:
-    Viewport& m_viewport;
-    Optional<SearchableText> m_searchable_text;
-};
-
 }

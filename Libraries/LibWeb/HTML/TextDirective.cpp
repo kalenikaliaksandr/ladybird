@@ -16,6 +16,7 @@
 #include <LibWeb/HTML/TextDirective.h>
 #include <LibWeb/Layout/SearchableText.h>
 #include <LibWeb/Layout/Viewport.h>
+#include <LibWeb/Painting/DocumentPaintState.h>
 
 namespace Web::HTML {
 
@@ -681,7 +682,7 @@ Optional<GC::Ref<DOM::Range>> find_a_range_from_a_text_directive(TextDirective c
     if (!viewport)
         return {};
 
-    auto const& searchable_text = viewport->searchable_text();
+    auto const& searchable_text = document.paint_state().searchable_text(*viewport);
     if (searchable_text.blocks().is_empty())
         return {};
 
