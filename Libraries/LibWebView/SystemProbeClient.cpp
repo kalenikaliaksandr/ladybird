@@ -71,7 +71,7 @@ NonnullOwnPtr<SystemProbeClient> SystemProbeClient::launch(Optional<Gfx::GpuDevi
         client.read_available_output();
     };
     client.m_timeout_timer = Core::Timer::create_single_shot(timeout, [&client] {
-        client.fail("It did not report in time"sv);
+        client.timeout_passed();
     });
     client.m_timeout_timer->start();
     return client_owner;
@@ -103,6 +103,19 @@ void SystemProbeClient::read_available_output()
         return;
     }
     m_report.append(result.value());
+}
+
+void SystemProbeClient::timeout_passed()
+{
+    // A thread that was busy for the whole timeout finds the report and the timeout in the same turn of the event loop,
+    // and the end of the report a turn later. So the timeout only counts once a turn has passed with nothing read.
+    if (m_report_size_at_timeout != m_report.size()) {
+        m_report_size_at_timeout = m_report.size();
+        m_timeout_timer->start(AK::Duration::zero());
+        return;
+    }
+
+    fail("It did not report in time"sv);
 }
 
 void SystemProbeClient::finish_with_report()
