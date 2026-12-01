@@ -2107,9 +2107,14 @@ Application::CompositorLaunch Application::prepare_platform_features()
     }
 
     auto cached_facts = read_cached_system_facts(platform_features_cache_path());
-    m_system_probe = SystemProbeClient::launch(platform_presentation_gpu_device(), [this](SystemFacts const& facts) {
-        system_facts_arrived(facts);
-    });
+    m_system_probe = SystemProbeClient::launch(
+        platform_presentation_gpu_device(),
+        [this](SystemFacts const& facts) {
+            system_facts_arrived(facts);
+        },
+        [this, has_cached_facts = cached_facts.has_value()] {
+            system_probe_is_late(has_cached_facts);
+        });
     // A probe that could not be launched has already reported so.
     if (m_system_probe->has_finished())
         return CompositorLaunch::Now;
@@ -2126,8 +2131,28 @@ Application::CompositorLaunch Application::prepare_platform_features()
     return launch;
 }
 
+void Application::system_probe_is_late(bool has_cached_facts)
+{
+    // The probe keeps running, and system_facts_arrived() takes its report when it comes.
+    warnln("The system probe did not report in time, continuing without its report");
+
+    // Cached facts stay in use. Without them, the features that need the report are off, and say why.
+    if (!has_cached_facts) {
+        m_system_facts.probe_failure = "It did not report in time"_string;
+        reevaluate_platform_features();
+    }
+
+    auto callbacks = move(m_callbacks_awaiting_current_platform_features);
+    for (auto& callback : callbacks)
+        callback();
+}
+
 void Application::system_facts_arrived(SystemFacts const& facts)
 {
+    // NB: A probe that could not be launched reports so before the client is ours.
+    if (m_system_probe && m_system_probe->is_late())
+        warnln("The system probe finished after {} ms", m_system_probe->time_since_launch().to_milliseconds());
+
     if (facts.probe_failure.has_value()) {
         warnln("The system probe failed: {}", *facts.probe_failure);
         // The next launch waits for its probe rather than trusting facts that this one could not confirm.
@@ -2230,7 +2255,7 @@ ByteString Application::describe_platform_features_for_report(Optional<FeaturePr
 
 void Application::when_platform_features_are_current(Function<void()> callback)
 {
-    if (m_system_probe && !m_system_probe->has_finished()) {
+    if (m_system_probe && m_system_probe->is_awaited()) {
         m_callbacks_awaiting_current_platform_features.append(move(callback));
         return;
     }
@@ -2384,8 +2409,8 @@ void Application::recover_compositor_process()
     bool counts_as_crash = !exchange(m_compositor_relaunch_is_planned, false);
 
     // A Compositor started from cached facts may have died of what changed since they were cached, so it is held until
-    // the probe reports. It only counts as a crash if the probe leaves it with the same features.
-    if (counts_as_crash && m_system_probe && !m_system_probe->has_finished()) {
+    // the probe reports or is late. It only counts as a crash if that leaves it with the same features.
+    if (counts_as_crash && m_system_probe && m_system_probe->is_awaited()) {
         when_platform_features_are_current([this] {
             auto features = m_platform_feature_decisions->features_for(FeatureProcess::Compositor).to_byte_string();
             relaunch_compositor_process(features == m_compositor_launched_features);

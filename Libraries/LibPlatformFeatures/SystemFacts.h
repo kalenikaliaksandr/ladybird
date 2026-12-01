@@ -121,7 +121,8 @@ struct SystemFacts {
     Optional<FFmpegFacts> bundled_ffmpeg;
     Optional<FFmpegFacts> system_ffmpeg;
     Optional<OpenSSLFacts> openssl;
-    // Set instead of the facts when the probe crashed, hung or reported something unreadable. Never serialized.
+    // Set instead of the facts when the probe crashed, reported something unreadable or has not reported in time. Never
+    // serialized.
     Optional<String> probe_failure;
 
     bool operator==(SystemFacts const&) const = default;

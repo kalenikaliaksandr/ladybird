@@ -38,11 +38,12 @@ static ErrorOr<Core::Process> spawn_probe(Optional<Gfx::GpuDeviceIdentity> const
     return Error::from_string_literal("The SystemProbe helper was not found");
 }
 
-NonnullOwnPtr<SystemProbeClient> SystemProbeClient::launch(Optional<Gfx::GpuDeviceIdentity> const& presentation_device, Function<void(PlatformFeatures::SystemFacts const&)> on_finish)
+NonnullOwnPtr<SystemProbeClient> SystemProbeClient::launch(Optional<Gfx::GpuDeviceIdentity> const& presentation_device, Function<void(PlatformFeatures::SystemFacts const&)> on_finish, Function<void()> on_late)
 {
     auto client_owner = adopt_own(*new SystemProbeClient);
     auto& client = *client_owner;
     client.m_on_finish = move(on_finish);
+    client.m_on_late = move(on_late);
 
     auto pipe = Core::System::pipe2(O_CLOEXEC);
     if (pipe.is_error()) {
@@ -115,7 +116,9 @@ void SystemProbeClient::timeout_passed()
         return;
     }
 
-    fail("It did not report in time"sv);
+    m_is_late = true;
+    if (m_on_late)
+        m_on_late();
 }
 
 void SystemProbeClient::finish_with_report()
