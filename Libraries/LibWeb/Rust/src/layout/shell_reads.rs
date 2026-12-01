@@ -14,6 +14,7 @@
 //! The entries that find the layout node of an element, a document or a row take the read the host began, and the
 //! reads of a node found so spend that read (see [`NodeRead`]).
 
+use super::host_tables::FfiHostRowStyle;
 use super::node_data::{CompositorAnimationFrameKind, FfiNodeLink, NodeSlotId};
 use super::row_reads::{RowIdentities, RowSnapshot};
 use crate::css::style::tree::StyleNodeID;
@@ -99,16 +100,29 @@ pub extern "C" fn layout_row_style_node(host: &DocumentHost, id: NodeSlotId) -> 
         .map_or(0, crate::css::style::tree::StyleNodeID::raw)
 }
 
+/// The style of the live, styled row `id` as the host knows it, which is the row's where nothing asked for it before.
 #[unsafe(no_mangle)]
-pub extern "C" fn layout_row_style_record(host: &DocumentHost, id: NodeSlotId) -> u64 {
-    styles(host, id, node_read()).style_record(id)
+pub extern "C" fn layout_row_host_style(host: &DocumentHost, id: NodeSlotId) -> FfiHostRowStyle {
+    if let Some(style) = host.host_tables().row_styles.borrow().get(&id) {
+        return *style;
+    }
+    let styles = styles(host, id, node_read());
+    let record = styles.style_record(id);
+    assert_ne!(record, 0, "a styled row has a style record");
+    let style = FfiHostRowStyle {
+        record,
+        groups: styles.style(id).expect("a styled row has a style").as_ptr(),
+        is_derived: styles.style_is_derived(id),
+        is_pinned_for_host: false,
+    };
+    host.host_tables().row_styles.borrow_mut().insert(id, style);
+    style
 }
 
-/// Whether the arena derived the style record of the row `id`, which only a job changes but for the layout node's own
-/// writes, and a job tells the layout node of.
+/// Keeps `style` as the style of the row `id` as the host knows it. It writes nothing to the row.
 #[unsafe(no_mangle)]
-pub extern "C" fn layout_row_style_is_derived(host: &DocumentHost, id: NodeSlotId) -> bool {
-    styles(host, id, node_read()).style_is_derived(id)
+pub extern "C" fn layout_row_set_host_style(host: &DocumentHost, id: NodeSlotId, style: FfiHostRowStyle) {
+    host.host_tables().row_styles.borrow_mut().insert(id, style);
 }
 
 #[unsafe(no_mangle)]

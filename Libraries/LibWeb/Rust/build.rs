@@ -3915,6 +3915,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         &[
             manifest_dir.join("src/layout/layout_node_arena.rs"),
             manifest_dir.join("src/layout/layout_node_arena/main_thread_entries.rs"),
+            manifest_dir.join("src/layout/host_tables.rs"),
             manifest_dir.join("src/layout/shell_reads.rs"),
             manifest_dir.join("src/layout/trace.rs"),
             manifest_dir.join("src/layout/memory_report.rs"),

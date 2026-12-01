@@ -222,12 +222,7 @@ bool NodeWithStyle::is_sticky_position() const
 NodeWithStyle::NodeWithStyle(DOM::Document& document, BindToPreparedArenaSlot bind, Compositing::RustFFI::NodeSlotId slot, RustFFI::NodeKind kind)
     : Node(document, bind, slot, kind)
 {
-    m_style_record_identity = CSS::StyleRecordID { RustFFI::layout_row_style_record(document_host(), slot) };
-    VERIFY(m_style_record_identity);
-    // The layout node reads its style through the row's style, which the row's live record keeps.
-    m_style_record = RustFFI::layout_row_style(document_host(), slot);
-    VERIFY(m_style_record);
-    m_has_layout_derived_style = RustFFI::layout_row_style_is_derived(document_host(), slot);
+    (void)host_style();
 }
 
 NodeWithStyle::ImageObserver::ImageObserver(NodeWithStyle const& node, NonnullRefPtr<CSS::ImageStyleValue const> image)
@@ -396,12 +391,13 @@ bool style_record_installed_by_render_state(NodeWithStyle const& node, CSS::Styl
 // already passed its own check.
 bool NodeWithStyle::keeps_style_until_rebuilt(CSS::StyleRecordID style_record_identity, CSS::InstalledStyle const* known_style)
 {
-    if (!m_style_record || m_has_layout_derived_style || style_record_installed_by_render_state(*this, style_record_identity))
+    auto const shown = host_style();
+    if (shown.is_derived || style_record_installed_by_render_state(*this, style_record_identity))
         return false;
     // OPTIMIZATION: A caller that holds the style of the record hands it over, sparing a round trip to the engine for
     //               each element whose style changes, as each animated element's does in each frame.
     auto const style = known_style ? *known_style : document().style_computer().install_style(held_read(), style_record_identity);
-    if (!style || RustFFI::layout_box_can_show_style(kind(), m_style_record, style.groups()))
+    if (!style || RustFFI::layout_box_can_show_style(kind(), shown.groups, style.groups()))
         return false;
     pin_style_record_for_cxx_consumers();
     return true;
@@ -414,8 +410,10 @@ void NodeWithStyle::apply_style(CSS::StyleRecordID style_record_identity)
     // The render side installed the record in this node's row ahead of the host, with everything below that follows
     // from it in the layout tree: the node adopts it as its own.
     bool const installed_by_render_state = style_record_installed_by_render_state(*this, style_record_identity);
-    bool const changes_published_record = m_style_record_identity != style_record_identity || m_has_layout_derived_style;
-    m_style_record_identity = style_record_identity;
+    auto style = host_style();
+    bool const changes_published_record = style.record != style_record_identity.value() || style.is_derived;
+    style.record = style_record_identity.value();
+    set_host_style(style);
     // OPTIMIZATION: Installing the DOM record already published a followed layout node's record. Applying its
     //               rendering consequences need not enqueue the same record again.
     if (installed_by_render_state)
@@ -453,14 +451,15 @@ void NodeWithStyle::attach_style_resources()
     // The style engine notes at publication whether a record holds an <image> anywhere this node would load and
     // observe one. Nearly every style holds none, and that answer is one flag read; the walk below stays for the
     // styles that do.
-    auto holds_image_values = style_record_holds_image_values(held_read(), document().style_computer(), m_style_record_identity);
-    attach_style_resources(m_style_record_identity, holds_image_values ? Painting::StyleHoldsImageValues::Yes : Painting::StyleHoldsImageValues::No);
+    auto const style_record = style_record_identity();
+    auto holds_image_values = style_record_holds_image_values(held_read(), document().style_computer(), style_record);
+    attach_style_resources(style_record, holds_image_values ? Painting::StyleHoldsImageValues::Yes : Painting::StyleHoldsImageValues::No);
 }
 
 void NodeWithStyle::attach_style_resources(CSS::StyleRecordID style_record, Painting::StyleHoldsImageValues holds_image_values)
 {
     // What another record holds says nothing of this node's.
-    if (style_record != m_style_record_identity)
+    if (style_record != style_record_identity())
         return attach_style_resources();
     if (holds_image_values == Painting::StyleHoldsImageValues::No) {
         clear_image_observers();
@@ -502,9 +501,7 @@ void NodeWithStyle::attach_style_resources(CSS::StyleRecordID style_record, Pain
 void NodeWithStyle::refresh_style_from_arena(CSS::StyleRecordID record, CSS::ComputedValuesFFI::StyleRecordGroups const* payloads, bool derived, bool should_attach_resources)
 {
     release_pinned_style_record();
-    m_style_record_identity = record;
-    m_style_record = payloads;
-    m_has_layout_derived_style = derived;
+    set_host_style({ .record = record.value(), .groups = payloads, .is_derived = derived, .is_pinned_for_host = false });
     did_update_style_record();
     if (should_attach_resources)
         attach_style_resources();
@@ -549,7 +546,9 @@ void NodeWithStyle::set_computed_values(Layout::BegunRead const& read, NonnullRe
     else
         record = document().style_computer().intern_anonymous_layout_style(read, *computed_values);
     RustFFI::render_state_adopt_derived_node_style(document_host(), slot_id(this), record.value());
-    m_has_layout_derived_style = true;
+    auto style = host_style();
+    style.is_derived = true;
+    set_host_style(style);
 }
 
 static bool uses_button_layout(Node const& node)
@@ -563,11 +562,12 @@ static bool uses_button_layout(Node const& node)
 void NodeWithStyle::set_style_record_identity(CSS::InstalledStyle const& style)
 {
     auto const style_record_identity = style.record();
+    auto shown = host_style();
     // A detached or layout-derived record is independent of its DOM target's record. A
     // rendering consequence replaces and re-derives it explicitly through apply_style().
-    if (m_has_layout_derived_style)
+    if (shown.is_derived)
         return;
-    if (m_style_record_identity == style_record_identity) {
+    if (shown.record == style_record_identity.value()) {
         did_update_style_record();
         return;
     }
@@ -575,8 +575,9 @@ void NodeWithStyle::set_style_record_identity(CSS::InstalledStyle const& style)
     if (keeps_style_until_rebuilt(style_record_identity, &style))
         return;
 
-    bool should_repin_style_record = m_style_record_pinned_for_cxx_consumers;
-    m_style_record_identity = style_record_identity;
+    bool should_repin_style_record = shown.is_pinned_for_host;
+    shown.record = style_record_identity.value();
+    set_host_style(shown);
     if (style_record_installed_by_render_state(*this, style_record_identity))
         adopt_style_record_installed_by_render_state(&style);
     else
@@ -592,20 +593,23 @@ void NodeWithStyle::set_style_record_identity(CSS::InstalledStyle const& style)
 
 void NodeWithStyle::pin_style_record_for_cxx_consumers()
 {
-    VERIFY(m_style_record_identity);
+    auto style = host_style();
     // A row holds one such pin, so pinning again keeps the record pinned first.
-    if (m_style_record_pinned_for_cxx_consumers)
+    if (style.is_pinned_for_host)
         return;
-    RustFFI::render_state_pin_node_style_record_for_host(document_host(), slot_id(this), m_style_record_identity.value());
-    m_style_record_pinned_for_cxx_consumers = true;
+    RustFFI::render_state_pin_node_style_record_for_host(document_host(), slot_id(this), style.record);
+    style.is_pinned_for_host = true;
+    set_host_style(style);
 }
 
 void NodeWithStyle::release_pinned_style_record()
 {
-    if (!m_style_record_pinned_for_cxx_consumers)
+    auto style = host_style();
+    if (!style.is_pinned_for_host)
         return;
     RustFFI::render_state_release_node_style_record_pin_for_host(document_host(), slot_id(this));
-    m_style_record_pinned_for_cxx_consumers = false;
+    style.is_pinned_for_host = false;
+    set_host_style(style);
 }
 
 static Node const* scroll_snap_container_of(NodeWithStyle const& node)
@@ -624,22 +628,26 @@ void NodeWithStyle::publish_style_record_to_node_data(CSS::InstalledStyle const*
     // A row the render side styled is never published with another record behind its back.
     if constexpr (LIBWEB_CHECK_RENDER_STATE_INSTALLS) {
         auto const installed = RustFFI::render_state_installed_style_record(document_host(), slot_id(this));
-        VERIFY(installed == 0 || installed == m_style_record_identity.value());
+        VERIFY(installed == 0 || installed == style_record_identity().value());
     }
-    auto const style = known_style ? *known_style : document().style_computer().install_style(held_read(), m_style_record_identity);
+    auto const style = known_style ? *known_style : document().style_computer().install_style(held_read(), style_record_identity());
     VERIFY(style);
-    m_style_record = style.groups();
-    RustFFI::render_state_set_node_style(document_host(), slot_id(this), m_style_record_identity.value(), style.groups());
-    m_has_layout_derived_style = false;
+    auto shown = host_style();
+    shown.groups = style.groups();
+    shown.is_derived = false;
+    set_host_style(shown);
+    RustFFI::render_state_set_node_style(document_host(), slot_id(this), shown.record, style.groups());
     did_update_style_record();
 }
 
 void NodeWithStyle::adopt_style_record_installed_by_render_state(CSS::InstalledStyle const* known_style)
 {
-    auto const style = known_style ? *known_style : document().style_computer().install_style(held_read(), m_style_record_identity);
+    auto const style = known_style ? *known_style : document().style_computer().install_style(held_read(), style_record_identity());
     VERIFY(style);
-    m_style_record = style.groups();
-    m_has_layout_derived_style = false;
+    auto shown = host_style();
+    shown.groups = style.groups();
+    shown.is_derived = false;
+    set_host_style(shown);
     did_update_style_record();
 }
 

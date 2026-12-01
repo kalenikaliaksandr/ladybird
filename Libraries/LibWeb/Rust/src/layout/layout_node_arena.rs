@@ -846,6 +846,7 @@ impl FreedSubtree {
                 }
             }
             for &slot in &self.rows {
+                host_tables.row_styles.borrow_mut().remove(&slot);
                 host_tables.rows_with_layer_image_paint_facts.borrow_mut().remove(&slot);
                 let provider = host_tables.owned_image_providers.borrow_mut().remove(&slot);
                 if let Some(provider) = provider {

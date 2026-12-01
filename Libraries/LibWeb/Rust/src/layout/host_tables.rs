@@ -15,6 +15,7 @@ use super::layout_node_arena::{FfiStyleRecordHostCallbacks, ShellFactory};
 use super::node_data::{NodeKind, NodeSlotId};
 use super::trace::DescribeNode;
 use super::update_layout::FfiLayoutUpdateHostCallbacks;
+use crate::css::computed_value_views::StyleRecordGroups;
 use crate::css::style::fast_hash::{FastMap as HashMap, FastSet as HashSet};
 use crate::painting::host::{FfiGeometryHostCallbacks, FfiPaintPreparationHostCallbacks};
 use crate::painting::paintable_rows::ChromeStateCallback;
@@ -28,6 +29,22 @@ use std::ptr::NonNull;
 pub(crate) struct ShellFacts {
     pub(crate) id: NodeSlotId,
     pub(crate) kind: NodeKind,
+}
+
+/// The style of a row as the host knows it: the last one it installed in the row, or heard the render state derived for
+/// the row, whichever came later. The host queues a style it installs, and the row takes it with the next job, so the
+/// host reads its own answer rather than waiting for the row's.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct FfiHostRowStyle {
+    pub record: u64,
+    /// The groups of the record, which the row or what the host installed keeps alive.
+    pub groups: *const StyleRecordGroups,
+    /// Whether the arena derived the record. Only the host publishes a record of the row's node to the row or has the
+    /// arena adopt one it derived, and a job that derives one tells the host.
+    pub is_derived: bool,
+    /// Whether the row holds a pin of the record for the host's readers, which only the host takes and drops.
+    pub is_pinned_for_host: bool,
 }
 
 #[derive(Default)]
@@ -54,6 +71,8 @@ pub(crate) struct HostTables {
     /// not name. A row is keyed with its generation, so a slot restamped before the layout node of
     /// the row it replaced is destroyed holds both apart.
     pub(crate) shells: RefCell<HashMap<NodeSlotId, NonNull<c_void>>>,
+    /// The style of each row something asked the host for the style of.
+    pub(super) row_styles: RefCell<HashMap<NodeSlotId, FfiHostRowStyle>>,
     /// Whether the document runs a layout update, which it does one at a time.
     pub(crate) update_layout_running: Cell<bool>,
     /// Whether the host gave the rows search text highlights that it has not cleared since.
