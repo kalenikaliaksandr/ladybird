@@ -200,8 +200,8 @@ static bool is_contentful(Layout::Node const& node)
 
     // - target has a background-image which is a contentful image, and its used background-size has non-zero width
     //   and height values.
-    auto background_layer_count = node_with_style->background_images().size();
-    for (size_t layer_index = 0; layer_index < background_layer_count; ++layer_index) {
+    auto const* observers = node_with_style->image_observers();
+    for (size_t layer_index = 0; observers && layer_index < observers->background_layers.size(); ++layer_index) {
         if (is_contentful_image(node_with_style->background_image_observer(layer_index)) && !background_size_is_empty(*node_with_style, layer_index))
             return true;
     }
@@ -236,10 +236,8 @@ static bool paints_non_default_content(Layout::Node const& node)
     if (node_with_style->background_color().alpha() > 0)
         return true;
 
-    for (auto const& background_image : node_with_style->background_images()) {
-        if (background_image)
-            return true;
-    }
+    if (node_with_style->style_group<CSS::ComputedValues::BackgroundValues>().has_background_image())
+        return true;
 
     auto border_is_painted = [](CSS::BorderData const& border) {
         return border.width > 0 && border.line_style != CSS::LineStyle::None && border.line_style != CSS::LineStyle::Hidden && border.color.alpha() > 0;

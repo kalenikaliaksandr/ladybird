@@ -294,15 +294,20 @@ static StyleValueFFI::StyleValueData const* first_animation_item_data(ComputedVa
     return value;
 }
 
-static RefPtr<AbstractImageStyleValue const> abstract_image_value(StyleValueFFI::StyleValueData const* image_data)
+static bool is_abstract_image(StyleValueFFI::StyleValueData const* image_data)
 {
     VERIFY(image_data);
-    if (!AK::first_is_one_of(image_data->tag,
-            StyleValueFFI::StyleValueData::Tag::Image,
-            StyleValueFFI::StyleValueData::Tag::ImageSet,
-            StyleValueFFI::StyleValueData::Tag::LinearGradient,
-            StyleValueFFI::StyleValueData::Tag::ConicGradient,
-            StyleValueFFI::StyleValueData::Tag::RadialGradient))
+    return AK::first_is_one_of(image_data->tag,
+        StyleValueFFI::StyleValueData::Tag::Image,
+        StyleValueFFI::StyleValueData::Tag::ImageSet,
+        StyleValueFFI::StyleValueData::Tag::LinearGradient,
+        StyleValueFFI::StyleValueData::Tag::ConicGradient,
+        StyleValueFFI::StyleValueData::Tag::RadialGradient);
+}
+
+static RefPtr<AbstractImageStyleValue const> abstract_image_value(StyleValueFFI::StyleValueData const* image_data)
+{
+    if (!is_abstract_image(image_data))
         return nullptr;
     return StyleValue::adopt_rust_style_value_data(StyleValueFFI::rust_style_value_retain(image_data))->as_abstract_image();
 }
@@ -320,6 +325,21 @@ static Vector<RefPtr<AbstractImageStyleValue const>> abstract_image_items(Comput
     for (size_t i = 0; i < value->value_list.values.length(); ++i)
         images.unchecked_append(abstract_image_value(static_cast<StyleValueFFI::StyleValueData const*>(value->value_list.values.pointer[i].pointer)));
     return images;
+}
+
+// Whether any layer of a comma-separated image list has an image.
+static bool any_item_is_abstract_image(ComputedValuesFFI::ComputedStyleValueHandle const& handle)
+{
+    auto const* value = static_cast<StyleValueFFI::StyleValueData const*>(handle.pointer);
+    VERIFY(value);
+    if (value->tag != StyleValueFFI::StyleValueData::Tag::ValueList
+        || value->value_list.separator != to_underlying(StyleValueList::Separator::Comma))
+        return is_abstract_image(value);
+    for (size_t i = 0; i < value->value_list.values.length(); ++i) {
+        if (is_abstract_image(static_cast<StyleValueFFI::StyleValueData const*>(value->value_list.values.pointer[i].pointer)))
+            return true;
+    }
+    return false;
 }
 
 RefPtr<AbstractImageStyleValue const> ComputedValues::InheritedListTableValues::list_style_image_value() const
@@ -349,6 +369,21 @@ RefPtr<AbstractImageStyleValue const> ComputedValues::BorderValues::border_image
 Vector<RefPtr<AbstractImageStyleValue const>> ComputedValues::BackgroundValues::background_images_value() const
 {
     return abstract_image_items(background_image);
+}
+
+bool ComputedValues::BackgroundValues::has_background_image() const
+{
+    return any_item_is_abstract_image(background_image);
+}
+
+bool ComputedValues::MaskValues::has_mask_image() const
+{
+    return any_item_is_abstract_image(mask_image);
+}
+
+bool ComputedValues::MaskValues::has_mask_border_source() const
+{
+    return is_abstract_image(static_cast<StyleValueFFI::StyleValueData const*>(mask_border_source.pointer));
 }
 
 Optional<URL> ComputedValues::MaskValues::mask_url_value() const

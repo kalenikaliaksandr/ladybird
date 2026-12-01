@@ -284,7 +284,8 @@ void NodeWithStyle::clear_image_observers()
     delete static_cast<ImageObserverSlots*>(RustFFI::document_host_replace_image_observers(document_host(), slot_id(this), nullptr));
 }
 
-void NodeWithStyle::rebuild_image_observers(Vector<RefPtr<CSS::CursorStyleValue const>> cursor_style_values)
+// Observes the images `new_observers` holds, which are loaded.
+void NodeWithStyle::rebuild_image_observers(NonnullOwnPtr<ImageObserverSlots> new_observers)
 {
     auto observer_for = [&](CSS::AbstractImageStyleValue const* abstract_image) -> OwnPtr<ImageObserver> {
         if (!abstract_image)
@@ -311,25 +312,19 @@ void NodeWithStyle::rebuild_image_observers(Vector<RefPtr<CSS::CursorStyleValue 
     if (!background_image_element && is_generated_for_pseudo_element())
         background_image_element = pseudo_element_generator().ptr();
 
-    auto new_observers = make<ImageObserverSlots>();
-    new_observers->background_images = Vector<RefPtr<CSS::AbstractImageStyleValue const>> { background_images() };
-    new_observers->mask_images = Vector<RefPtr<CSS::AbstractImageStyleValue const>> { mask_images() };
-    new_observers->border_image_source_value = border_image_source();
-    new_observers->mask_border_source_value = mask_border_source();
-    for (auto const& image : background_images()) {
+    for (auto const& image : new_observers->background_images) {
         auto observer = observer_for(image.ptr());
         if (observer && background_image_element)
             observer->set_observes_background_image_of(*background_image_element, background_image_was_reported_to_paint_timing(observer->image()));
         new_observers->background_layers.append(move(observer));
     }
-    for (auto const& image : mask_images())
+    for (auto const& image : new_observers->mask_images)
         new_observers->mask_layers.append(observer_for(image.ptr()));
-    for (auto const& cursor_style_value : cursor_style_values)
+    for (auto const& cursor_style_value : new_observers->cursor_style_values)
         new_observers->cursors.append(cursor_style_value ? observer_for(&cursor_style_value->image()) : nullptr);
-    new_observers->border_image_source = observer_for(border_image_source());
-    new_observers->mask_border_source = observer_for(mask_border_source());
-    new_observers->list_style_image = observer_for(list_style_image());
-    new_observers->cursor_style_values = move(cursor_style_values);
+    new_observers->border_image_source = observer_for(new_observers->border_image_source_value.ptr());
+    new_observers->mask_border_source = observer_for(new_observers->mask_border_source_value.ptr());
+    new_observers->list_style_image = observer_for(new_observers->list_style_image_value.ptr());
     // TODO: Observe other <image> accepting properties once we support them.
 
     // Register the new observers before the old ones unregister so a shared resource is never dropped and refetched.
@@ -420,11 +415,6 @@ void NodeWithStyle::apply_style(CSS::StyleRecordID style_record_identity)
     // from it in the layout tree: the node adopts it as its own.
     bool const installed_by_render_state = style_record_installed_by_render_state(*this, style_record_identity);
     bool const changes_published_record = m_style_record_identity != style_record_identity || m_has_layout_derived_style;
-    m_background_images.clear();
-    m_mask_images.clear();
-    m_border_image_source.clear();
-    m_mask_border_source.clear();
-    m_list_style_image.clear();
     m_style_record_identity = style_record_identity;
     // OPTIMIZATION: Installing the DOM record already published a followed layout node's record. Applying its
     //               rendering consequences need not enqueue the same record again.
@@ -483,23 +473,29 @@ void NodeWithStyle::attach_style_resources(CSS::StyleRecordID style_record, Pain
             const_cast<CSS::AbstractImageStyleValue&>(*image).load_any_resources(*this);
     };
 
-    for (auto const& image : background_images())
+    auto new_observers = make<ImageObserverSlots>();
+    new_observers->background_images = style_group<CSS::ComputedValues::BackgroundValues>().background_images_value();
+    new_observers->mask_images = style_group<CSS::ComputedValues::MaskValues>().mask_images_value();
+    new_observers->border_image_source_value = style_group<CSS::ComputedValues::BorderValues>().border_image_source_value();
+    new_observers->mask_border_source_value = style_group<CSS::ComputedValues::MaskValues>().mask_border_source_value();
+    new_observers->list_style_image_value = style_group<CSS::ComputedValues::InheritedListTableValues>().list_style_image_value();
+
+    for (auto const& image : new_observers->background_images)
         load_image(image.ptr());
-    for (auto const& image : mask_images())
+    for (auto const& image : new_observers->mask_images)
         load_image(image.ptr());
-    load_image(border_image_source());
-    load_image(mask_border_source());
-    Vector<RefPtr<CSS::CursorStyleValue const>> cursor_style_values;
-    cursor_style_values.ensure_capacity(cursor().size());
+    load_image(new_observers->border_image_source_value.ptr());
+    load_image(new_observers->mask_border_source_value.ptr());
+    new_observers->cursor_style_values.ensure_capacity(cursor().size());
     for (auto const& cursor_data : cursor()) {
         auto cursor_style_value = CSS::ComputedValues::InheritedUIValues::cursor_style_value(cursor_data);
         if (cursor_style_value)
             load_image(&cursor_style_value->image());
-        cursor_style_values.unchecked_append(move(cursor_style_value));
+        new_observers->cursor_style_values.unchecked_append(move(cursor_style_value));
     }
-    load_image(list_style_image());
+    load_image(new_observers->list_style_image_value.ptr());
 
-    rebuild_image_observers(move(cursor_style_values));
+    rebuild_image_observers(move(new_observers));
     Painting::push_paint_facts_after_style_attach(*this, Painting::StyleHoldsImageValues::Yes);
 }
 
@@ -509,11 +505,6 @@ void NodeWithStyle::refresh_style_from_arena(CSS::StyleRecordID record, CSS::Com
     m_style_record_identity = record;
     m_style_record = payloads;
     m_has_layout_derived_style = derived;
-    m_background_images.clear();
-    m_mask_images.clear();
-    m_border_image_source.clear();
-    m_mask_border_source.clear();
-    m_list_style_image.clear();
     did_update_style_record();
     if (should_attach_resources)
         attach_style_resources();
@@ -585,11 +576,6 @@ void NodeWithStyle::set_style_record_identity(CSS::InstalledStyle const& style)
         return;
 
     bool should_repin_style_record = m_style_record_pinned_for_cxx_consumers;
-    m_background_images.clear();
-    m_mask_images.clear();
-    m_border_image_source.clear();
-    m_mask_border_source.clear();
-    m_list_style_image.clear();
     m_style_record_identity = style_record_identity;
     if (style_record_installed_by_render_state(*this, style_record_identity))
         adopt_style_record_installed_by_render_state(&style);

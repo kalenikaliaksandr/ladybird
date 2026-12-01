@@ -8651,7 +8651,7 @@ static bool svg_box_uses_its_bounding_box(Layout::NodeWithStyle const& svg_box)
     }
 
     // NB: A mask image or mask border image is sized from the bounding box.
-    if (any_of(svg_box.mask_images(), [](auto const& image) { return image; }) || svg_box.mask_border_source())
+    if (auto const& mask = svg_box.style_group<CSS::ComputedValues::MaskValues>(); mask.has_mask_image() || mask.has_mask_border_source())
         return true;
 
     // NB: So is a mask element, unless its area and content are both in user space.

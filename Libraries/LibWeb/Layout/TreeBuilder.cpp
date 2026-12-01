@@ -238,7 +238,7 @@ bool attach_owed_generated_image(Layout::BegunRead const& read, DOM::Document& d
     auto image = [&] -> NonnullRefPtr<CSS::AbstractImageStyleValue const> {
         if (generated_image.kind == RustFFI::FfiGeneratedImageKind::ListStyleImage) {
             auto& marker = as<NodeWithStyle>(*static_cast<Node*>(RustFFI::render_state_node_shell_if_live(arena.host(), &read, generated_image.marker)));
-            return *marker.list_style_image();
+            return *marker.style_group<CSS::ComputedValues::InheritedListTableValues>().list_style_image_value();
         }
         auto const* groups = DOM::AbstractElement { *element, css_pseudo_element(ffi_pseudo) }.style_record_groups();
         VERIFY(groups);

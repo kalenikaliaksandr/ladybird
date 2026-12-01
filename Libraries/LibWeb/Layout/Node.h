@@ -314,11 +314,13 @@ public:
 
         Vector<RefPtr<CSS::CursorStyleValue const>> cursor_style_values;
         // NB: The images these observers paint with, which a decode beside a frame in flight reads, as the frame may
-        //     have swept the style the node last read.
+        //     have swept the style the node last read. An image set remembers which of its images it loaded, so the
+        //     style is asked for them once. A list holds an image per layer, null where the layer has none.
         Vector<RefPtr<CSS::AbstractImageStyleValue const>> background_images;
         Vector<RefPtr<CSS::AbstractImageStyleValue const>> mask_images;
         RefPtr<CSS::AbstractImageStyleValue const> border_image_source_value;
         RefPtr<CSS::AbstractImageStyleValue const> mask_border_source_value;
+        RefPtr<CSS::AbstractImageStyleValue const> list_style_image_value;
         Vector<OwnPtr<ImageObserver>> background_layers;
         Vector<OwnPtr<ImageObserver>> mask_layers;
         Vector<OwnPtr<ImageObserver>> cursors;
@@ -371,32 +373,6 @@ public:
     CSS::UserSelect user_select() const { return static_cast<CSS::UserSelect>(style_group<CSS::ComputedValues::MiscInteractionValues>().user_select); }
     Optional<Utf16FlyString> view_transition_name() const { return style_group<CSS::ComputedValues::MiscInteractionValues>().view_transition_name_value(); }
     Color background_color() const { return style_group<CSS::ComputedValues::BackgroundValues>().background_color_value(color()); }
-    // One image per background layer, null where the layer has no image.
-    ReadonlySpan<RefPtr<CSS::AbstractImageStyleValue const>> background_images() const
-    {
-        if (!m_background_images.has_value())
-            m_background_images = style_group<CSS::ComputedValues::BackgroundValues>().background_images_value();
-        return *m_background_images;
-    }
-    // One image per mask layer, null where the layer has no image.
-    ReadonlySpan<RefPtr<CSS::AbstractImageStyleValue const>> mask_images() const
-    {
-        if (!m_mask_images.has_value())
-            m_mask_images = style_group<CSS::ComputedValues::MaskValues>().mask_images_value();
-        return *m_mask_images;
-    }
-    CSS::AbstractImageStyleValue const* mask_border_source() const
-    {
-        if (!m_mask_border_source.has_value())
-            m_mask_border_source = style_group<CSS::ComputedValues::MaskValues>().mask_border_source_value();
-        return m_mask_border_source->ptr();
-    }
-    CSS::AbstractImageStyleValue const* list_style_image() const
-    {
-        if (!m_list_style_image.has_value())
-            m_list_style_image = style_group<CSS::ComputedValues::InheritedListTableValues>().list_style_image_value();
-        return m_list_style_image->ptr();
-    }
     CSS::ComputedFilterView backdrop_filter() const { return style_group<CSS::ComputedValues::EffectsValues>().backdrop_filter_value(); }
     CSS::ComputedFilterView filter() const { return style_group<CSS::ComputedValues::EffectsValues>().filter_value(); }
     CSS::MixBlendMode mix_blend_mode() const { return style_group<CSS::ComputedValues::EffectsValues>().mix_blend_mode_value(); }
@@ -405,12 +381,6 @@ public:
     CSS::BorderData border_top() const { return style_group<CSS::ComputedValues::BorderValues>().border_top_value(color()); }
     CSS::BorderData border_right() const { return style_group<CSS::ComputedValues::BorderValues>().border_right_value(color()); }
     CSS::BorderData border_bottom() const { return style_group<CSS::ComputedValues::BorderValues>().border_bottom_value(color()); }
-    CSS::AbstractImageStyleValue const* border_image_source() const
-    {
-        if (!m_border_image_source.has_value())
-            m_border_image_source = style_group<CSS::ComputedValues::BorderValues>().border_image_source_value();
-        return m_border_image_source->ptr();
-    }
     Color color() const { return style_group<CSS::ComputedValues::InheritedTextValues>().color_value(); }
     CSSPixels letter_spacing() const { return style_group<CSS::ComputedValues::InheritedTextValues>().letter_spacing_value(); }
     CSSPixels line_height() const { return style_group<CSS::ComputedValues::FontValues>().line_height_used_value(); }
@@ -478,7 +448,7 @@ private:
     void adopt_style_record_installed_by_render_state(CSS::InstalledStyle const* = nullptr);
     void did_update_style_record();
 
-    void rebuild_image_observers(Vector<RefPtr<CSS::CursorStyleValue const>>);
+    void rebuild_image_observers(NonnullOwnPtr<ImageObserverSlots> new_observers);
     CSS::ComputedValuesFFI::StyleRecordGroups const* m_style_record { nullptr };
     // Whether the row holds a pin of its style record for C++'s readers, which only this layout node takes and drops.
     bool m_style_record_pinned_for_cxx_consumers { false };
@@ -486,11 +456,6 @@ private:
     // or has the arena adopt one it derived, and a job that derives one tells the layout node.
     bool m_has_layout_derived_style { false };
     CSS::StyleRecordID m_style_record_identity;
-    mutable Optional<Vector<RefPtr<CSS::AbstractImageStyleValue const>>> m_background_images;
-    mutable Optional<Vector<RefPtr<CSS::AbstractImageStyleValue const>>> m_mask_images;
-    mutable Optional<RefPtr<CSS::AbstractImageStyleValue const>> m_border_image_source;
-    mutable Optional<RefPtr<CSS::AbstractImageStyleValue const>> m_mask_border_source;
-    mutable Optional<RefPtr<CSS::AbstractImageStyleValue const>> m_list_style_image;
 };
 
 template<>
