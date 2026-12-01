@@ -56,7 +56,11 @@ Layout::RustFFI::FfiLayoutUpdateHostCallbacks Document::layout_update_host_callb
                 .document_style_node = document.style_node_id().value(),
                 .has_stale_list_item_counters = !document.m_list_owners_with_stale_item_counters.is_empty(),
             }; },
-        .needs_style_update_after_layout = [](void* context, Layout::BegunRead const* read) -> bool { return static_cast<Document*>(context)->needs_style_update_after_layout(*read); },
+        .holds_pending_style_work = [](void* context) -> bool {
+            auto& document = *static_cast<Document*>(context);
+            return document.style_computer().style_engine().has_pending_arrivals()
+                || document.has_flown_style_update()
+                || document.m_needs_animated_style_update; },
         .prepare_layout_tree_build = [](void* context, Layout::BegunRead const* read, bool may_create_viewport) -> u64 {
             auto& document = *static_cast<Document*>(context);
             // The viewport's style is the document's, which the style computer makes rather than publishes, so a build

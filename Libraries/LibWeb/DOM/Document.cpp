@@ -2769,13 +2769,6 @@ bool Document::reconcile_stale_list_item_counters_after_tree_build(ReadonlySpan<
     return true;
 }
 
-bool Document::needs_style_update_after_layout(Layout::BegunRead const& read)
-{
-    return has_size_containers_needing_evaluation_after_layout(read)
-        || m_needs_animated_style_update
-        || style_computer().style_engine().has_pending_transaction(read);
-}
-
 // Collect elements with content-visibility: auto. This is used in the HTML event loop to avoid traversing the whole tree every time.
 void Document::collect_boxes_with_auto_content_visibility(Layout::BegunRead const& read)
 {

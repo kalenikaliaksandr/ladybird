@@ -519,6 +519,10 @@ pub extern "C" fn style_engine_stage_element_declaration_delta(
 /// Whether the host wrote anything of its elements it has not published yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn style_engine_has_staged_input(host: &DocumentHost) -> bool {
+    has_staged_input(host)
+}
+
+pub(crate) fn has_staged_input(host: &DocumentHost) -> bool {
     host.engine_memo().has_unpublished_writes()
 }
 
@@ -1171,6 +1175,10 @@ pub extern "C" fn style_engine_end_composition_settling(host: &DocumentHost, rea
 
 #[unsafe(no_mangle)]
 pub extern "C" fn style_engine_has_pending_transaction(host: &DocumentHost, read: &BegunRead) -> bool {
+    has_pending_transaction(host, read)
+}
+
+pub(crate) fn has_pending_transaction(host: &DocumentHost, read: &BegunRead) -> bool {
     match host.known_engine_facts() {
         Some(facts) => facts.has_pending_style_update,
         None => with_engine(read, host, |engine| engine.has_pending_transaction()),

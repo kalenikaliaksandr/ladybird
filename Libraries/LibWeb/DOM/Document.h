@@ -1972,7 +1972,6 @@ private:
 
     void update_active_element();
     void collect_boxes_with_auto_content_visibility(Layout::BegunRead const& read);
-    bool needs_style_update_after_layout(Layout::BegunRead const& read);
     Layout::RustFFI::FfiLayoutUpdateHostCallbacks layout_update_host_callbacks();
     Layout::RustFFI::FfiPaintPreparationHostCallbacks paint_preparation_host_callbacks();
 

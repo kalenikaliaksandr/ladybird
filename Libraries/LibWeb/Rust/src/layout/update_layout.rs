@@ -21,7 +21,9 @@ use super::tree_update_marks::LayoutTreeUpdateMarks;
 use super::{ArenaHandle, LayoutNodeArena};
 use crate::abort_on_panic;
 use crate::css::css_pixels::CssPixelPoint;
-use crate::css::style::engine_calls::{has_size_containers_needing_evaluation_after_layout, with_engine};
+use crate::css::style::engine_calls::{
+    has_pending_transaction, has_size_containers_needing_evaluation_after_layout, has_staged_input, with_engine,
+};
 use crate::css::style::tree::StyleNodeID;
 use crate::painting::host::FfiNodeIdentity;
 use crate::painting::recording_slot::FlightLicense;
@@ -77,7 +79,8 @@ pub struct FfiLayoutUpdateHostCallbacks {
     process_pending_list_item_renumbers: extern "C" fn(*mut c_void, &BegunRead),
     process_pending_top_layer_layout_changes: extern "C" fn(*mut c_void, &BegunRead),
     document_facts: extern "C" fn(*mut c_void, &BegunRead) -> FfiLayoutUpdateDocumentFacts,
-    needs_style_update_after_layout: extern "C" fn(*mut c_void, &BegunRead) -> bool,
+    /// Whether the host holds work for a style update that the style engine has not been told of.
+    holds_pending_style_work: extern "C" fn(*mut c_void) -> bool,
     /// Readies the document for a layout tree build, and answers the document's style, interned as a
     /// record, where the flag says the build may build the viewport, and 0 otherwise.
     prepare_layout_tree_build: extern "C" fn(*mut c_void, &BegunRead, bool) -> u64,
@@ -193,8 +196,13 @@ impl FfiLayoutUpdateHostCallbacks {
         }
     }
 
-    fn needs_style_update_after_layout(&self, _: &MainThread, read: &BegunRead) -> bool {
-        (self.needs_style_update_after_layout)(self.context, read)
+    /// Whether layout left the document a style update to run. What is cheap to ask comes first: a pending transaction
+    /// and size containers may be the render state's to answer.
+    fn needs_style_update_after_layout(&self, _: &MainThread, document_host: &DocumentHost, read: &BegunRead) -> bool {
+        (self.holds_pending_style_work)(self.context)
+            || has_staged_input(document_host)
+            || has_pending_transaction(document_host, read)
+            || has_size_containers_needing_evaluation_after_layout(document_host, read)
     }
 
     fn prepare_layout_tree_build(&self, _: &MainThread, read: &BegunRead, may_create_viewport: bool) -> Option<u64> {
@@ -1252,7 +1260,8 @@ fn update_layout(
             Some(LayoutRoundEnd::PartialLayout) => {
                 // A round that built the tree changed it, whichever of its jobs ran the build.
                 host.after_layout_commit(main_thread, read, rebuilds_tree);
-                let leaves_style = !inspection_round_pending && host.needs_style_update_after_layout(main_thread, read);
+                let leaves_style =
+                    !inspection_round_pending && host.needs_style_update_after_layout(main_thread, document_host, read);
                 let leaves_layout = !inspection_round_pending
                     && !leaves_style
                     && !host_layout_is_up_to_date(
@@ -1274,7 +1283,7 @@ fn update_layout(
 
         host.evaluate_pending_container_queries(main_thread, read);
 
-        if host.needs_style_update_after_layout(main_thread, read) {
+        if host.needs_style_update_after_layout(main_thread, document_host, read) {
             trace.full_layouts_leaving_style += 1;
             continue;
         }
@@ -1296,7 +1305,7 @@ fn update_layout(
         }
     }
 
-    if host.needs_style_update_after_layout(main_thread, read)
+    if host.needs_style_update_after_layout(main_thread, document_host, read)
         || !host_layout_is_up_to_date(
             document_host,
             read,
