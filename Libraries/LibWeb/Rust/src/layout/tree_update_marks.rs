@@ -265,13 +265,6 @@ fn write_marks(host: &DocumentHost, write: LayoutTreeUpdateMarkWrite) -> bool {
     host.write_marks(write)
 }
 
-/// Whether a node of `host`'s document was marked for a layout tree update since the build took the marks last, see
-/// [`LayoutTreeUpdateMarks::need_build`].
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_layout_tree_update_marks_need_build(host: &DocumentHost) -> bool {
-    host.read_marks(LayoutTreeUpdateMarks::need_build)
-}
-
 /// Whether the node `style_node` names holds a layout tree update mark of its own.
 #[unsafe(no_mangle)]
 pub extern "C" fn render_state_needs_layout_tree_update(host: &DocumentHost, style_node: u32) -> bool {

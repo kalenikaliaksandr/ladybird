@@ -17,6 +17,7 @@ use super::node_facts;
 use super::partial_relayout::FfiPartialRelayoutHostFacts;
 use super::tree_builder::{FfiGeneratedImage, FfiPseudoElement, TreeBuildAnswer, TreeBuildJob};
 use super::tree_mutation::{HostWorkDue, OwedHostWork};
+use super::tree_update_marks::LayoutTreeUpdateMarks;
 use super::{ArenaHandle, LayoutNodeArena};
 use crate::abort_on_panic;
 use crate::css::css_pixels::CssPixelPoint;
@@ -121,8 +122,6 @@ pub struct FfiLayoutUpdateHostCallbacks {
 pub struct FfiLayoutUpdateDocumentFacts {
     /// The document is its navigable's active document; an inactive document counts as laid out.
     pub document_is_active: bool,
-    /// The document node or one of its descendants needs a layout tree update.
-    pub document_needs_layout_tree_build: bool,
     /// A top layer membership change is waiting for the next pass.
     pub top_layer_work_pending: bool,
     pub should_collect_devtools_layout_data: bool,
@@ -136,6 +135,13 @@ pub struct FfiLayoutUpdateDocumentFacts {
     /// The document holds list owners whose item counters went stale without changing what they
     /// render, which it reconciles with what a layout tree build rebuilt before the tree lays out.
     pub has_stale_list_item_counters: bool,
+}
+
+/// The document's facts, with whether the host marked a node of it for a layout tree update as they were taken.
+#[derive(Clone, Copy)]
+pub(crate) struct LayoutUpdateDocumentFacts {
+    host: FfiLayoutUpdateDocumentFacts,
+    needs_layout_tree_build: bool,
 }
 
 /// What the document still has pending when a layout update runs out of its exact bound, as far as the host knows
@@ -175,8 +181,16 @@ impl FfiLayoutUpdateHostCallbacks {
         (self.process_pending_top_layer_layout_changes)(self.context, read);
     }
 
-    fn document_facts(&self, _: &MainThread, read: &BegunRead) -> FfiLayoutUpdateDocumentFacts {
-        (self.document_facts)(self.context, read)
+    fn document_facts(
+        &self,
+        _: &MainThread,
+        document_host: &DocumentHost,
+        read: &BegunRead,
+    ) -> LayoutUpdateDocumentFacts {
+        LayoutUpdateDocumentFacts {
+            host: (self.document_facts)(self.context, read),
+            needs_layout_tree_build: document_host.read_marks(LayoutTreeUpdateMarks::need_build),
+        }
     }
 
     fn needs_style_update_after_layout(&self, _: &MainThread, read: &BegunRead) -> bool {
@@ -320,20 +334,20 @@ impl FfiStyleImageFacts {
 
 /// The same predicate the document exposes: an inactive document is left alone, and the arena
 /// answers for the tree it holds.
-fn layout_is_up_to_date(arena: &LayoutNodeArena, facts: &FfiLayoutUpdateDocumentFacts) -> bool {
-    if !facts.document_is_active {
+fn layout_is_up_to_date(arena: &LayoutNodeArena, facts: &LayoutUpdateDocumentFacts) -> bool {
+    if !facts.host.document_is_active {
         return true;
     }
-    arena.layout_is_up_to_date(facts.document_needs_layout_tree_build)
+    arena.layout_is_up_to_date(facts.needs_layout_tree_build)
 }
 
 /// Whether the layout of `host`'s document is up to date, as [`layout_is_up_to_date`] answers.
-fn host_layout_is_up_to_date(host: &DocumentHost, read: &BegunRead, facts: &FfiLayoutUpdateDocumentFacts) -> bool {
-    if !facts.document_is_active {
+fn host_layout_is_up_to_date(host: &DocumentHost, read: &BegunRead, facts: &LayoutUpdateDocumentFacts) -> bool {
+    if !facts.host.document_is_active {
         return true;
     }
     if let Some(state) = host.known_arena_facts() {
-        return state.layout_is_up_to_date_unless_built && !facts.document_needs_layout_tree_build;
+        return state.layout_is_up_to_date_unless_built && !facts.needs_layout_tree_build;
     }
     read_arena(host, read, *facts, |arena, facts| layout_is_up_to_date(arena, &facts))
 }
@@ -391,7 +405,7 @@ impl StabilizationTrace {
         passes: u64,
         host_facts: FfiStabilizationBoundFailureHostFacts,
     ) -> String {
-        let facts = host.document_facts(main_thread, read);
+        let facts = host.document_facts(main_thread, document_host, read);
         let connected_elements = connected_element_count(document_host, read);
         let (root_is_invalid, root_needs_layout, needs_full_tree_update, boundary_roots, updates_escaped) =
             read_arena(document_host, read, (), |arena, ()| {
@@ -405,10 +419,10 @@ impl StabilizationTrace {
                 )
             });
         let facts_that_hold: Vec<&str> = [
-            (facts.top_layer_work_pending, "top layer work"),
-            (facts.has_stale_list_item_counters, "stale list item counters"),
-            (facts.should_collect_devtools_layout_data, "devtools layout data"),
-            (!facts.document_is_active, "document inactive"),
+            (facts.host.top_layer_work_pending, "top layer work"),
+            (facts.host.has_stale_list_item_counters, "stale list item counters"),
+            (facts.host.should_collect_devtools_layout_data, "devtools layout data"),
+            (!facts.host.document_is_active, "document inactive"),
             (root_is_invalid, "no layout root"),
             (root_needs_layout, "root needs layout"),
             (needs_full_tree_update, "full tree update"),
@@ -467,7 +481,7 @@ impl StabilizationTrace {
 /// The registered boundaries stay in the arena until the round's layout takes them, so a round that stops after its
 /// build leaves them to the job that goes on with it, or to the next round.
 pub(crate) struct LayoutRoundJob {
-    facts: FfiLayoutUpdateDocumentFacts,
+    facts: LayoutUpdateDocumentFacts,
     build: Option<TreeBuildJob>,
     /// The layout the round goes on with, which a round that stopped after its build had chosen.
     layout: RoundLayout,
@@ -599,7 +613,7 @@ impl SealedRound {
     pub(crate) fn run(self, state: &mut ArenaHandle) -> Option<FlownRound> {
         if state
             .arena()
-            .layout_is_up_to_date(self.job.facts.document_needs_layout_tree_build)
+            .layout_is_up_to_date(self.job.facts.needs_layout_tree_build)
         {
             return None;
         }
@@ -632,7 +646,7 @@ impl FlownRound {
 /// The layout round each tick of a clock lane runs once it has shown the samples of the document's animations: the
 /// document's facts, sealed where the clock's plan was, at the end of a rendering update that left the layout up to date.
 pub(crate) struct ClockRound {
-    facts: FfiLayoutUpdateDocumentFacts,
+    facts: LayoutUpdateDocumentFacts,
 }
 
 impl ClockRound {
@@ -725,7 +739,7 @@ impl ClockRound {
             build,
             &work,
             &mut answer,
-            self.facts.has_stale_list_item_counters,
+            self.facts.host.has_stale_list_item_counters,
         );
         let arena = state.arena_mut();
         answer.work = work.resolve(arena);
@@ -756,8 +770,8 @@ pub(crate) struct ClockRoundDeclined(pub(crate) &'static str);
 /// `read`.
 fn seal_clock_round(main_thread: &MainThread, document_host: &DocumentHost, read: &BegunRead) -> Option<ClockRound> {
     let host = document_host.host_tables().layout_update_host.get()?;
-    let facts = host.document_facts(main_thread, read);
-    if !facts.document_is_active || !host_layout_is_up_to_date(document_host, read, &facts) {
+    let facts = host.document_facts(main_thread, document_host, read);
+    if !facts.host.document_is_active || !host_layout_is_up_to_date(document_host, read, &facts) {
         return None;
     }
     Some(ClockRound { facts })
@@ -776,7 +790,7 @@ impl LayoutRoundJob {
 
     fn run_with(mut self, state: &mut ArenaHandle, work: &OwedHostWork) -> LayoutRoundAnswer {
         let facts = self.facts;
-        state.arena_mut().suppresses_viewport_scrolling = facts.suppresses_viewport_scrolling;
+        state.arena_mut().suppresses_viewport_scrolling = facts.host.suppresses_viewport_scrolling;
         if self.build.is_none()
             && state.arena().layout_tree_update_marks_need_build()
             && let Some(document) = state.arena().document_style_node()
@@ -793,10 +807,10 @@ impl LayoutRoundJob {
             clamped_scroll_offsets: Vec::new(),
         };
         let stage = LayoutStageFacts {
-            viewport_inline_size: crate::layout::CssPixels::from_raw(facts.viewport_inline_size_raw),
-            viewport_block_size: crate::layout::CssPixels::from_raw(facts.viewport_block_size_raw),
-            document_in_quirks_mode: facts.document_in_quirks_mode,
-            document_in_limited_quirks_mode: facts.document_in_limited_quirks_mode,
+            viewport_inline_size: crate::layout::CssPixels::from_raw(facts.host.viewport_inline_size_raw),
+            viewport_block_size: crate::layout::CssPixels::from_raw(facts.host.viewport_block_size_raw),
+            document_in_quirks_mode: facts.host.document_in_quirks_mode,
+            document_in_limited_quirks_mode: facts.host.document_in_limited_quirks_mode,
         };
         // The round cannot call the host, which hears of the boxes nodes gain and lose once it is over.
         state.arena_mut().queue_box_presence();
@@ -813,7 +827,7 @@ impl LayoutRoundJob {
         // building again.
         let partial_relayout_facts = FfiPartialRelayoutHostFacts {
             container_query_evaluation_is_pending: self.container_query_evaluation_is_pending,
-            should_collect_devtools_layout_data: facts.should_collect_devtools_layout_data,
+            should_collect_devtools_layout_data: facts.host.should_collect_devtools_layout_data,
         };
         let arena = state.arena();
         if self.layout == RoundLayout::PartialIfPlanned
@@ -824,7 +838,7 @@ impl LayoutRoundJob {
             )
         {
             if let Some(build) = self.build.take() {
-                let end = Self::build(state, build, work, &mut answer, facts.has_stale_list_item_counters);
+                let end = Self::build(state, build, work, &mut answer, facts.host.has_stale_list_item_counters);
                 if end != BuildEnd::LayOut {
                     answer.end = LayoutRoundEnd::Built {
                         needs_another_build_pass: end == BuildEnd::AnotherPass,
@@ -857,7 +871,7 @@ impl LayoutRoundJob {
         }
 
         if let Some(build) = self.build.take() {
-            let end = Self::build(state, build, work, &mut answer, facts.has_stale_list_item_counters);
+            let end = Self::build(state, build, work, &mut answer, facts.host.has_stale_list_item_counters);
             if end == BuildEnd::AnotherPass {
                 answer.end = LayoutRoundEnd::Built {
                     needs_another_build_pass: true,
@@ -884,7 +898,7 @@ impl LayoutRoundJob {
             work,
             layout_root,
             stage,
-            facts.should_collect_devtools_layout_data,
+            facts.host.should_collect_devtools_layout_data,
         );
         answer.commits.push(commit);
         answer
@@ -1013,17 +1027,17 @@ fn next_round(
     document_host: &DocumentHost,
     read: &BegunRead,
     host: &FfiLayoutUpdateHostCallbacks,
-    facts: FfiLayoutUpdateDocumentFacts,
+    facts: LayoutUpdateDocumentFacts,
     with_document_style: bool,
 ) -> SealedRound {
-    let rebuilds_tree = facts.document_needs_layout_tree_build
+    let rebuilds_tree = facts.needs_layout_tree_build
         || read_arena(document_host, read, (), |arena, ()| {
             arena.layout_root().is_invalid()
                 || arena.needs_full_layout_tree_update()
                 || arena.layout_tree_update_marks_need_build()
         });
     let build = rebuilds_tree.then(|| {
-        let document_style_node = StyleNodeID::from_raw(facts.document_style_node)
+        let document_style_node = StyleNodeID::from_raw(facts.host.document_style_node)
             .expect("a document that lays out is named in the style mirror");
         TreeBuildJob::new(
             document_style_node,
@@ -1076,8 +1090,8 @@ fn fly_first_round(
     let host = layout_update_host(document_host);
     host.process_pending_list_item_renumbers(main_thread, read);
     host.process_pending_top_layer_layout_changes(main_thread, read);
-    let facts = host.document_facts(main_thread, read);
-    if !facts.document_is_active
+    let facts = host.document_facts(main_thread, document_host, read);
+    if !facts.host.document_is_active
         || inputs.is_template_contents_document
         || host_layout_is_up_to_date(document_host, read, &facts)
     {
@@ -1165,9 +1179,9 @@ fn update_layout(
                 host.process_pending_list_item_renumbers(main_thread, read);
                 host.process_pending_top_layer_layout_changes(main_thread, read);
 
-                let facts = host.document_facts(main_thread, read);
+                let facts = host.document_facts(main_thread, document_host, read);
                 let force_devtools_layout_data_collection =
-                    inspection_round_pending && facts.should_collect_devtools_layout_data;
+                    inspection_round_pending && facts.host.should_collect_devtools_layout_data;
                 inspection_round_pending = false;
                 if host_layout_is_up_to_date(document_host, read, &facts) && !force_devtools_layout_data_collection {
                     crate::painting::paint_passes::prepare_for_rendering_if_pending(main_thread, document_host, read);
@@ -1192,7 +1206,7 @@ fn update_layout(
             rebuilds_tree |= answer.build.is_some();
             answer.pay(main_thread, document_host, read);
             if matches!(answer.end, LayoutRoundEnd::NeedsDocumentStyle) {
-                let facts = host.document_facts(main_thread, read);
+                let facts = host.document_facts(main_thread, document_host, read);
                 next = NextRound::Job(next_round(main_thread, document_host, read, &host, facts, true).job);
                 continue;
             }
@@ -1217,7 +1231,7 @@ fn update_layout(
             // The round goes on to lay out what it built, as of the document's facts now: paying for the build may
             // have resized this document's viewport through its embedding document.
             next = NextRound::Job(LayoutRoundJob {
-                facts: host.document_facts(main_thread, read),
+                facts: host.document_facts(main_thread, document_host, read),
                 build: None,
                 layout,
                 container_query_evaluation_is_pending: layout == RoundLayout::PartialIfPlanned
@@ -1241,7 +1255,11 @@ fn update_layout(
                 let leaves_style = !inspection_round_pending && host.needs_style_update_after_layout(main_thread, read);
                 let leaves_layout = !inspection_round_pending
                     && !leaves_style
-                    && !host_layout_is_up_to_date(document_host, read, &host.document_facts(main_thread, read));
+                    && !host_layout_is_up_to_date(
+                        document_host,
+                        read,
+                        &host.document_facts(main_thread, document_host, read),
+                    );
                 if inspection_round_pending || leaves_style || leaves_layout {
                     trace.partial_layouts_leaving_style += u64::from(leaves_style);
                     trace.partial_layouts_leaving_layout += u64::from(leaves_layout);
@@ -1261,9 +1279,9 @@ fn update_layout(
             continue;
         }
 
-        let facts = host.document_facts(main_thread, read);
+        let facts = host.document_facts(main_thread, document_host, read);
         // A top layer membership change made during layout runs as another pass.
-        if facts.top_layer_work_pending {
+        if facts.host.top_layer_work_pending {
             trace.full_layouts_leaving_top_layer += 1;
             continue;
         }
@@ -1279,7 +1297,11 @@ fn update_layout(
     }
 
     if host.needs_style_update_after_layout(main_thread, read)
-        || !host_layout_is_up_to_date(document_host, read, &host.document_facts(main_thread, read))
+        || !host_layout_is_up_to_date(
+            document_host,
+            read,
+            &host.document_facts(main_thread, document_host, read),
+        )
     {
         let host_facts = host.record_stabilization_bound_failure(main_thread, read);
         unreachable!(
@@ -1322,10 +1344,9 @@ pub extern "C" fn document_host_update_layout_is_running(host: &DocumentHost) ->
 mod tests {
     use super::*;
 
-    fn facts_for() -> FfiLayoutUpdateDocumentFacts {
-        FfiLayoutUpdateDocumentFacts {
+    fn facts_for() -> LayoutUpdateDocumentFacts {
+        let host = FfiLayoutUpdateDocumentFacts {
             document_is_active: true,
-            document_needs_layout_tree_build: false,
             top_layer_work_pending: false,
             should_collect_devtools_layout_data: false,
             document_in_quirks_mode: false,
@@ -1335,6 +1356,10 @@ mod tests {
             viewport_block_size_raw: 0,
             document_style_node: 0,
             has_stale_list_item_counters: false,
+        };
+        LayoutUpdateDocumentFacts {
+            host,
+            needs_layout_tree_build: false,
         }
     }
 
@@ -1343,7 +1368,7 @@ mod tests {
         let arena = LayoutNodeArena::new();
         let mut facts = facts_for();
         assert!(!layout_is_up_to_date(&arena, &facts));
-        facts.document_is_active = false;
+        facts.host.document_is_active = false;
         assert!(layout_is_up_to_date(&arena, &facts));
     }
 
@@ -1357,7 +1382,7 @@ mod tests {
         assert!(layout_is_up_to_date(&arena, &facts));
 
         let mut tree_build_pending = facts;
-        tree_build_pending.document_needs_layout_tree_build = true;
+        tree_build_pending.needs_layout_tree_build = true;
         assert!(!layout_is_up_to_date(&arena, &tree_build_pending));
 
         arena.set_needs_full_layout_tree_update(true);
