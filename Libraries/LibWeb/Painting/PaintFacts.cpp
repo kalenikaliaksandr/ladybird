@@ -199,9 +199,9 @@ static GC::Ptr<HTML::DecodedImageData> decoded_image_data_of(Layout::NodeWithSty
 
 // NB: This reads the images the node's observers hold rather than its style: it also runs as an image decodes beside a
 //     frame in flight, which may have swept the record the node's style points to.
-static void push_layer_image_paint_facts_onto(Layout::NodeWithStyle const& layout_node)
+static void push_layer_image_paint_facts_onto(Layout::RustFFI::DocumentHost* host, Compositing::RustFFI::NodeSlotId row)
 {
-    auto const* observers = layout_node.image_observers();
+    auto const* observers = Layout::NodeWithStyle::image_observers_of_row(host, row);
     if (!observers)
         return;
     Vector<Layout::RustFFI::FfiLayerImagePaintFactsEntry> entries;
@@ -223,7 +223,7 @@ static void push_layer_image_paint_facts_onto(Layout::NodeWithStyle const& layou
         append_entry(Layout::RustFFI::FfiLayerImageList::Mask, layer_index, observers->mask_images[layer_index].ptr(), observers->mask_layers[layer_index].ptr());
     append_entry(Layout::RustFFI::FfiLayerImageList::BorderImageSource, 0, observers->border_image_source_value.ptr(), observers->border_image_source.ptr());
     append_entry(Layout::RustFFI::FfiLayerImageList::MaskBorderSource, 0, observers->mask_border_source_value.ptr(), observers->mask_border_source.ptr());
-    Layout::RustFFI::render_state_set_layer_image_paint_facts(layout_node.document_host(), Layout::Node::slot_id(&layout_node), entries.data(), entries.size());
+    Layout::RustFFI::render_state_set_layer_image_paint_facts(host, row, entries.data(), entries.size());
 }
 
 // Hands `queue` the facts of the image `image_provider` provides, which live as long as the call.
@@ -282,11 +282,6 @@ static void queue_video_paint_facts(HTML::HTMLVideoElement const& element)
     });
 }
 
-static bool paints_replaced_image_from_facts(Layout::Node const& layout_node)
-{
-    return layout_node.kind() == Layout::RustFFI::NodeKind::ImageBox || layout_node.kind() == Layout::RustFFI::NodeKind::SVGImageBox;
-}
-
 static void queue_box_image_paint_facts(Layout::Node const& layout_node)
 {
     Layout::ImageProvider const* image_provider = layout_node.kind() == Layout::RustFFI::NodeKind::ImageBox
@@ -299,18 +294,19 @@ static void queue_box_image_paint_facts(Layout::Node const& layout_node)
     });
 }
 
-void push_layer_image_paint_facts(Layout::NodeWithStyle& layout_node)
+void push_layer_image_paint_facts(DOM::Document const& document, Layout::RustFFI::DocumentHost* host, Compositing::RustFFI::NodeSlotId row)
 {
-    push_layer_image_paint_facts_onto(layout_node);
-    mark_box(layout_node, repaint_marks(InvalidateDisplayList::PaintCommands));
+    push_layer_image_paint_facts_onto(host, row);
+    Layout::RustFFI::render_state_mark_row_box(host, row, repaint_marks(InvalidateDisplayList::PaintCommands));
+    request_document_repaint(document, InvalidateDisplayList::PaintCommands);
 }
 
-void push_replaced_image_paint_facts(Layout::Node& layout_node)
+void push_replaced_image_paint_facts(DOM::Document const& document, Layout::RustFFI::DocumentHost* host, Compositing::RustFFI::NodeSlotId row, Layout::ImageProvider const& image_provider)
 {
-    if (!paints_replaced_image_from_facts(layout_node))
-        return;
-    queue_box_image_paint_facts(layout_node);
-    request_document_repaint(layout_node.document(), InvalidateDisplayList::PaintCommands);
+    with_replaced_image_paint_facts(image_provider, [&](auto const& facts) {
+        Layout::RustFFI::render_state_set_replaced_image_paint_facts(host, row, facts);
+    });
+    request_document_repaint(document, InvalidateDisplayList::PaintCommands);
 }
 
 void push_replaced_image_paint_facts(DOM::Element const& element, Layout::ImageProvider const& image_provider)
@@ -389,7 +385,7 @@ void push_paint_facts_after_style_attach(Layout::NodeWithStyle& layout_node, Sty
             push_image_map_area_facts_onto(map_element, layout_node);
     }
     if (style_holds_image_values == StyleHoldsImageValues::Yes)
-        push_layer_image_paint_facts_onto(layout_node);
+        push_layer_image_paint_facts_onto(layout_node.document_host(), Layout::Node::slot_id(&layout_node));
     else
         Layout::RustFFI::render_state_set_layer_image_paint_facts(layout_node.document_host(), Layout::Node::slot_id(&layout_node), nullptr, 0);
     // NB: A box a layout built beside the removal of its element has no DOM node left to take facts from. It paints from

@@ -230,9 +230,10 @@ NodeWithStyle::NodeWithStyle(DOM::Document& document, BindToPreparedArenaSlot bi
     m_has_layout_derived_style = RustFFI::layout_row_style_is_derived(document_host(), slot);
 }
 
-NodeWithStyle::ImageObserver::ImageObserver(NodeWithStyle& owner, NonnullRefPtr<CSS::ImageStyleValue const> image)
-    : CSS::ImageStyleValue::Client(owner.document(), *image)
-    , m_owner(owner)
+NodeWithStyle::ImageObserver::ImageObserver(NodeWithStyle const& node, NonnullRefPtr<CSS::ImageStyleValue const> image)
+    : CSS::ImageStyleValue::Client(const_cast<DOM::Document&>(node.document()), *image)
+    , m_host(node.document_host())
+    , m_row(slot_id(&node))
     , m_image(move(image))
 {
 }
@@ -244,8 +245,8 @@ NodeWithStyle::ImageObserver::~ImageObserver()
 
 void NodeWithStyle::ImageObserver::image_style_value_did_update(CSS::ImageStyleValue&)
 {
-    VERIFY(m_owner);
-    Painting::push_layer_image_paint_facts(*m_owner);
+    if (auto document = this->document())
+        Painting::push_layer_image_paint_facts(*document, m_host, m_row);
     report_to_paint_timing_if_available();
 }
 
@@ -335,9 +336,9 @@ void NodeWithStyle::rebuild_image_observers(Vector<RefPtr<CSS::CursorStyleValue 
     delete static_cast<ImageObserverSlots*>(RustFFI::document_host_replace_image_observers(document_host(), slot_id(this), new_observers.leak_ptr()));
 }
 
-NodeWithStyle::ImageObserverSlots const* NodeWithStyle::image_observers() const
+NodeWithStyle::ImageObserverSlots const* NodeWithStyle::image_observers_of_row(RustFFI::DocumentHost* host, Compositing::RustFFI::NodeSlotId row)
 {
-    return static_cast<ImageObserverSlots const*>(RustFFI::document_host_image_observers(document_host(), slot_id(this)));
+    return static_cast<ImageObserverSlots const*>(RustFFI::document_host_image_observers(host, row));
 }
 
 ReadonlySpan<RefPtr<CSS::CursorStyleValue const>> NodeWithStyle::cursor_style_values() const

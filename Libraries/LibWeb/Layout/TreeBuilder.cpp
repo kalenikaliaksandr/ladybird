@@ -56,7 +56,7 @@ public:
     virtual void layout_node_was_detached() const override
     {
         m_image_client = nullptr;
-        m_layout_node = nullptr;
+        m_row = {};
     }
 
     static NonnullOwnPtr<GeneratedContentImageProvider> create(DOM::Document& document, NonnullRefPtr<CSS::AbstractImageStyleValue> image)
@@ -64,9 +64,10 @@ public:
         return adopt_own(*new GeneratedContentImageProvider(document, move(image)));
     }
 
-    void set_layout_node(Layout::Node& layout_node)
+    void set_layout_node(Layout::Node const& layout_node)
     {
-        m_layout_node = layout_node;
+        m_host = layout_node.document_host();
+        m_row = Node::slot_id(&layout_node);
         publish_natural_size();
     }
 
@@ -99,11 +100,13 @@ private:
 
         virtual void image_style_value_did_update(CSS::ImageStyleValue&) override
         {
-            if (!m_owner.m_layout_node)
+            auto document = this->document();
+            if (!m_owner.m_row.has_value() || !document)
                 return;
             m_owner.publish_natural_size();
-            Painting::push_replaced_image_paint_facts(*m_owner.m_layout_node);
-            m_owner.m_layout_node->set_needs_layout_update(DOM::SetNeedsLayoutReason::GeneratedContentImageFinishedLoading);
+            Painting::push_replaced_image_paint_facts(*document, m_owner.m_host, *m_owner.m_row, m_owner);
+            dbgln_if(UPDATE_LAYOUT_DEBUG, "NEED LAYOUT {}", DOM::to_string(DOM::SetNeedsLayoutReason::GeneratedContentImageFinishedLoading));
+            RustFFI::render_state_set_needs_layout_update(m_owner.m_host, *m_owner.m_row);
         }
 
     private:
@@ -130,7 +133,7 @@ private:
             published.aspect_ratio_numerator = natural_size.aspect_ratio->numerator();
             published.aspect_ratio_denominator = natural_size.aspect_ratio->denominator();
         }
-        RustFFI::render_state_set_owned_image_natural_size(m_layout_node->document_host(), Node::slot_id(m_layout_node.ptr()), published);
+        RustFFI::render_state_set_owned_image_natural_size(m_host, *m_row, published);
     }
 
     CSS::SizeWithAspectRatio natural_size() const
@@ -141,7 +144,9 @@ private:
         return m_image->natural_size(*decoded_image_data);
     }
 
-    mutable WeakPtr<Layout::Node> m_layout_node;
+    // The row of the box, which owns the provider in the tables of its document's host, until it leaves the tree.
+    RustFFI::DocumentHost* m_host { nullptr };
+    mutable Optional<Compositing::RustFFI::NodeSlotId> m_row;
     NonnullRefPtr<CSS::AbstractImageStyleValue> m_image;
     mutable OwnPtr<ImageClient> m_image_client;
 };

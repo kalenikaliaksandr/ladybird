@@ -7,13 +7,12 @@
 
 #pragma once
 
+#include <AK/Noncopyable.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/NonnullRefPtr.h>
 #include <AK/OwnPtr.h>
 #include <AK/RefCounted.h>
 #include <AK/Vector.h>
-#include <AK/WeakPtr.h>
-#include <AK/Weakable.h>
 #include <AK/kmalloc.h>
 #include <LibGC/Cell.h>
 #include <LibGC/Root.h>
@@ -48,7 +47,10 @@ enum class BindToPreparedArenaSlot {
     Yes,
 };
 
-class WEB_API Node : public Weakable<Node> {
+class WEB_API Node {
+    AK_MAKE_NONCOPYABLE(Node);
+    AK_MAKE_NONMOVABLE(Node);
+
 public:
     AK_ALLOC_WITH_KMALLOC_PARTITION(HeapPartition::Layout);
 
@@ -279,7 +281,7 @@ public:
     public:
         AK_ALLOC_WITH_KMALLOC;
 
-        ImageObserver(NodeWithStyle&, NonnullRefPtr<CSS::ImageStyleValue const> image);
+        ImageObserver(NodeWithStyle const&, NonnullRefPtr<CSS::ImageStyleValue const> image);
         virtual ~ImageObserver() override;
 
         virtual void image_style_value_did_update(CSS::ImageStyleValue&) override;
@@ -295,7 +297,10 @@ public:
     private:
         void report_to_paint_timing_if_available();
 
-        WeakPtr<NodeWithStyle> m_owner;
+        // NB: The row holds the observer in the tables of its document's host, so both outlive it. The image may finish
+        //     decoding beside a frame in flight, which the row can't be looked up in without waiting.
+        RustFFI::DocumentHost* m_host;
+        Compositing::RustFFI::NodeSlotId m_row;
         NonnullRefPtr<CSS::ImageStyleValue const> m_image;
         // NB: The image may finish decoding beside a frame in flight, which the owner's box can't be read from.
         GC::Weak<DOM::Element> m_background_image_element;
@@ -322,7 +327,8 @@ public:
         OwnPtr<ImageObserver> list_style_image;
     };
 
-    ImageObserverSlots const* image_observers() const;
+    ImageObserverSlots const* image_observers() const { return image_observers_of_row(document_host(), slot_id(this)); }
+    static ImageObserverSlots const* image_observers_of_row(RustFFI::DocumentHost*, Compositing::RustFFI::NodeSlotId);
     ImageObserver const* background_image_observer(size_t layer_index) const;
     ImageObserver const* mask_image_observer(size_t layer_index) const;
     ImageObserver const* cursor_image_observer(size_t cursor_index) const;
