@@ -15,6 +15,8 @@ StringView feature_id(Feature feature)
         return "gpu_painting"sv;
     case Feature::YCbCrImport:
         return "ycbcr_import"sv;
+    case Feature::WgpuPainting:
+        return "wgpu_painting"sv;
     case Feature::VulkanVideo:
         return "vulkan_video"sv;
     case Feature::VulkanVideoBundledFFmpeg:
@@ -67,6 +69,7 @@ FeatureProcess process_of(Feature feature)
     switch (feature) {
     case Feature::GpuPainting:
     case Feature::YCbCrImport:
+    case Feature::WgpuPainting:
         return FeatureProcess::Compositor;
     case Feature::VulkanVideo:
     case Feature::VulkanVideoBundledFFmpeg:
@@ -94,6 +97,7 @@ Optional<Feature> dependency_of(Feature feature)
 {
     switch (feature) {
     case Feature::GpuPainting:
+    case Feature::WgpuPainting:
         return {};
     case Feature::YCbCrImport:
         return Feature::GpuPainting;
@@ -125,6 +129,12 @@ Optional<Feature> dependency_of(Feature feature)
         return Feature::VAAPIVideoSystemFFmpeg;
     }
     VERIFY_NOT_REACHED();
+}
+
+bool is_on_by_default(Feature feature)
+{
+    // The renderer that paints through wgpu is still being written.
+    return feature != Feature::WgpuPainting;
 }
 
 StringView process_name(FeatureProcess process)

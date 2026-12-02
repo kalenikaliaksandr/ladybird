@@ -371,12 +371,15 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
     bool disable_content_blocker = false;
     bool disable_sandbox = false;
     bool force_video_decoder_server = false;
+    bool use_software_wgpu_adapter = false;
+    bool wgpu_self_check = false;
     Vector<ByteString> content_blocker_list_paths;
     Optional<StringView> resource_substitution_map_path;
     bool enable_autoplay = false;
     bool expose_experimental_interfaces = false;
     bool expose_internals_object = false;
     bool force_cpu_painting = false;
+    HashTable<PlatformFeatures::Feature> enabled_features;
     HashTable<PlatformFeatures::Feature> disabled_features;
     HashTable<PlatformFeatures::Feature> force_enabled_features;
     auto parse_feature_list = [](StringView list, HashTable<PlatformFeatures::Feature>& features) {
@@ -508,6 +511,15 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
     args_parser.add_option(force_cpu_painting, "Force CPU painting, the same as --disable-features=gpu_painting", "force-cpu-painting");
     args_parser.add_option(Core::ArgsParser::Option {
         .argument_mode = Core::ArgsParser::OptionArgumentMode::Required,
+        .help_string = "Turn on platform features that are off by default",
+        .long_name = "enable-features",
+        .value_name = "feature,...",
+        .accept_value = [&](StringView value) -> ErrorOr<bool> {
+            return parse_feature_list(value, enabled_features);
+        },
+    });
+    args_parser.add_option(Core::ArgsParser::Option {
+        .argument_mode = Core::ArgsParser::OptionArgumentMode::Required,
         .help_string = "Turn off platform features, and the features that depend on them",
         .long_name = "disable-features",
         .value_name = "feature,...",
@@ -524,6 +536,8 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
             return parse_feature_list(value, force_enabled_features);
         },
     });
+    args_parser.add_option(use_software_wgpu_adapter, "With wgpu_painting, paint on the software Vulkan device, such as llvmpipe", "wgpu-software-adapter");
+    args_parser.add_option(wgpu_self_check, "With wgpu_painting, check that wgpu draws, before and after the sandbox is in place", "wgpu-self-check");
     args_parser.add_option(force_fontconfig, "Force using fontconfig for font loading", "force-fontconfig");
     args_parser.add_option(collect_garbage_on_every_allocation, "Collect garbage after every JS heap allocation", "collect-garbage-on-every-allocation", 'g');
     args_parser.add_option(disable_scrollbar_painting, "Don't paint horizontal or vertical scrollbars on the main viewport", "disable-scrollbar-painting");
@@ -624,6 +638,8 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
         .enable_content_blocker = disable_content_blocker ? EnableContentBlocker::No : EnableContentBlocker::Yes,
         .disable_sandbox = disable_sandbox ? DisableSandbox::Yes : DisableSandbox::No,
         .force_video_decoder_server = force_video_decoder_server ? ForceVideoDecoderServer::Yes : ForceVideoDecoderServer::No,
+        .wgpu_adapter = use_software_wgpu_adapter ? WgpuAdapter::Software : WgpuAdapter::Default,
+        .wgpu_self_check = wgpu_self_check ? WgpuSelfCheck::Yes : WgpuSelfCheck::No,
     };
 
     if (web_content_memory_limit_in_mebibytes.has_value()) {
@@ -752,6 +768,7 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
         m_web_content_options.force_cpu_painting = ForceCPUPainting::Yes;
     }
 
+    m_feature_overrides.enabled = move(enabled_features);
     m_feature_overrides.disabled = move(disabled_features);
     m_feature_overrides.force_enabled = move(force_enabled_features);
     if (m_web_content_options.force_cpu_painting == ForceCPUPainting::Yes)

@@ -23,6 +23,7 @@ enum class FeatureProcess : u8 {
 enum class Feature : u8 {
     GpuPainting,
     YCbCrImport,
+    WgpuPainting,
     VulkanVideo,
     VulkanVideoBundledFFmpeg,
     VulkanVideoBundledFFmpegDirectExport,
@@ -45,6 +46,7 @@ enum class Feature : u8 {
 constexpr Array all_features {
     Feature::GpuPainting,
     Feature::YCbCrImport,
+    Feature::WgpuPainting,
     Feature::VulkanVideo,
     Feature::VulkanVideoBundledFFmpeg,
     Feature::VulkanVideoBundledFFmpegDirectExport,
@@ -68,6 +70,8 @@ StringView feature_id(Feature);
 Optional<Feature> feature_from_id(StringView);
 FeatureProcess process_of(Feature);
 Optional<Feature> dependency_of(Feature);
+// A feature that is off by default is only enabled when the user turns it on.
+bool is_on_by_default(Feature);
 
 StringView process_name(FeatureProcess);
 
