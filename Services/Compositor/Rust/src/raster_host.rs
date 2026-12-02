@@ -55,7 +55,7 @@ pub enum SurfaceSampling {
 }
 
 /// Whose resources a painting draws with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum PaintingResources {
     Page,
@@ -251,6 +251,68 @@ pub struct FfiCanvasState {
     pub draws_lcd_text: bool,
 }
 
+/// A glyph run that the GPU painter draws, with what the host needs to find the Skia font that Skia draws it with.
+#[repr(C)]
+pub struct FfiGlyphRun {
+    pub context_id: u64,
+    pub resources: PaintingResources,
+    pub font_id: u64,
+    /// The scale and the font smoothing of the command.
+    pub scale: f32,
+    pub font_smoothing: u8,
+    /// The scale of the canvas matrix, which only scales and translates, by positive factors.
+    pub matrix_scale_x: f32,
+    pub matrix_scale_y: f32,
+    /// The surface that the run is drawn into. Its text contrast and gamma change the masks.
+    pub surface: *const PaintingSurface,
+}
+
+/// How Skia draws the glyphs of a run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GlyphRunDrawing {
+    /// Each glyph from a mask of coverage, which `make_glyph_masks` makes.
+    Masks,
+    /// Skia draws nothing, as for an invisible font.
+    #[default]
+    Nothing,
+    /// The host does not hold the font.
+    UnknownFont,
+    /// The font has glyphs in color.
+    ColorGlyphs,
+    /// As paths, as the glyphs are too large for masks.
+    Paths,
+    /// With LCD antialiasing.
+    SubpixelAntialiasing,
+    /// At places that were not measured, such as without subpixel positions.
+    UnmeasuredPlacement,
+}
+
+/// The number of words that tell strikes apart.
+pub const STRIKE_WORDS: usize = 12;
+
+/// How the host draws the glyphs of a run.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FfiGlyphRunFont {
+    pub drawing: GlyphRunDrawing,
+    /// The ascent of the font, which the run adds to the y of each glyph.
+    pub ascent: f32,
+    /// Whether the masks depend on the color only through its luminance class. Else they depend on its RGB.
+    pub masks_follow_luminance: bool,
+    /// Everything else that the masks depend on: the typeface, the size and style of the font, the scale of the matrix,
+    /// and the text settings of the surface. Equal words name the same masks.
+    pub strike: [u32; STRIKE_WORDS],
+}
+
+/// A glyph mask to make: the glyph, placed at a whole pixel plus `subpixel_x` quarters of a pixel along x.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct FfiGlyphMaskRequest {
+    pub glyph_id: u16,
+    pub subpixel_x: u8,
+}
+
 /// The entry points of the mechanism the core drives, and the object they are called on:
 /// `Compositor::RustFFI::FfiRasterHost`.
 #[repr(C)]
@@ -299,6 +361,20 @@ pub struct FfiRasterHost {
     pub begin_painting:
         unsafe extern "C" fn(*mut c_void, u64, *const PaintingSurface, PaintingResources, bool, *mut FfiRasterPainter),
     pub end_painting: unsafe extern "C" fn(*mut c_void),
+    /// Writes how Skia draws the glyphs of the run.
+    pub glyph_run_font: unsafe extern "C" fn(*mut c_void, *const FfiGlyphRun, *mut FfiGlyphRunFont),
+    /// Makes the masks of glyphs of a run that Skia draws from masks, as Skia draws each glyph alone in the color, which
+    /// is opaque. Hands each mask to the receiver with the index of its request, the rect it covers next to the pixel
+    /// that the glyph is placed at, and its coverage, one byte per pixel, row after row. A rect with a negative width
+    /// tells that no mask could be made.
+    pub make_glyph_masks: unsafe extern "C" fn(
+        *mut c_void,
+        *const FfiGlyphRun,
+        Color,
+        ak::Span<'_, FfiGlyphMaskRequest>,
+        *mut c_void,
+        unsafe extern "C" fn(*mut c_void, usize, IntRect, ak::Span<'_, u8>),
+    ),
 
     /// Makes a store of the context, writing what it made. Answers false where none could be made.
     /// Arguments: the context, the kind and size of the store, and where the store is written.
@@ -941,8 +1017,18 @@ impl RasterHost {
     }
 
     pub fn set_drawn_resources(&self, context_id: CompositorContextId, resources: &FfiDrawnResources<'_>) {
+        if let Some(composition) = &self.1 {
+            composition.keep_only_glyphs_of_fonts(context_id.0, Some(resources.font_ids.as_slice()));
+        }
         // SAFETY: The host outlives this, and reads the IDs during the call.
         unsafe { (self.0.set_drawn_resources)(self.host(), context_id.0, resources) };
+    }
+
+    /// Lets go of what the GPU kept for the context, which is gone.
+    pub fn context_destroyed(&self, context_id: CompositorContextId) {
+        if let Some(composition) = &self.1 {
+            composition.keep_only_glyphs_of_fonts(context_id.0, None);
+        }
     }
 
     pub fn context_holds_fonts(&self, context_id: CompositorContextId, font_ids: &[u64]) -> bool {

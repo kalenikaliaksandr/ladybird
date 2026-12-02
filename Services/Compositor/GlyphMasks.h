@@ -1,0 +1,28 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#pragma once
+
+#include <AK/Span.h>
+#include <Compositor/CompositorCoreRustFFI.h>
+#include <LibGfx/Forward.h>
+
+class SkSurfaceProps;
+
+namespace Compositor {
+
+// How Skia draws the glyphs of a run of the font into a surface with these properties, under a canvas matrix that
+// scales by the factors of the run and translates.
+RustFFI::FfiGlyphRunFont describe_glyph_run_font(Gfx::Font const&, RustFFI::FfiGlyphRun const&, SkSurfaceProps const&);
+
+using GlyphMaskReceiver = void (*)(void*, size_t, Gfx::IntRect, ReadonlyBytes);
+
+// Makes the masks of the glyphs of such a run that Skia draws from masks. Skia draws each glyph alone, in the color,
+// which is opaque, at a whole pixel plus the quarters of a pixel that the request asks for. The coverage that it leaves
+// goes to the receiver, see `make_glyph_masks` of `FfiRasterHost`.
+void make_glyph_masks(Gfx::Font const&, RustFFI::FfiGlyphRun const&, SkSurfaceProps const&, Gfx::Color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest>, void* receiver, GlyphMaskReceiver);
+
+}

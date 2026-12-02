@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+pub mod glyph_masks;
 pub mod gpu_composition;
 pub mod gpu_painter;
 pub mod paint_classes;
