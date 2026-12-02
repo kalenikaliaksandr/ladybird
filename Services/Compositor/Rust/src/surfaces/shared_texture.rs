@@ -1,0 +1,369 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! Textures whose memory the presentation shares: the stores that the frames of a context are drawn into and shown
+//! from, when the renderer draws through wgpu on a GPU.
+//!
+//! C++ makes each image and its memory on the device of the renderer, as it makes the stores for Skia on the GPU, see
+//! BackingStoreFactory.cpp. wgpu wraps the image as a texture that it does not own. The texture holds the one
+//! reference to the C++ image, and gives it up when wgpu destroys the texture, which wgpu does only after the GPU is
+//! done with the texture. The C++ image then destroys the image before its memory.
+//!
+//! Another process reads the image, or a display scans it out, so the image is handed over at the end of each frame,
+//! and taken back before the GPU uses it again, as Skia does it:
+//!
+//! - The hand-off has wgpu put the image in a state whose layout is the general one, and then releases the image from
+//!   the queue family of the renderer to the queue family that the presentation takes it over from: the external one
+//!   where the presentation uses the same device and driver, or else the foreign one. Vulkan needs this transfer before
+//!   another instance or device uses memory that is shared. It also makes the driver write out what it keeps in a form
+//!   that only it knows, such as compressed pixels.
+//! - The take-back acquires the image from that queue family, in the general layout, before any other GPU work on it.
+//!
+//! wgpu knows nothing of the release and the acquire. Neither changes the layout, so the state that wgpu tracks stays
+//! true. Each goes in a command buffer of its own: a barrier orders all work that comes before it in submission order
+//! on the queue against all work that comes after it.
+
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "android"))]
+pub use vulkan::{SharedTexture, SharedTextures};
+
+#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "android")))]
+pub use unsupported::{SharedTexture, SharedTextures};
+
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "android"))]
+mod vulkan {
+    use crate::backing_stores::RendererImage;
+    use crate::ffi::FfiRendererVulkanDevice;
+    use ash::vk::{self, Handle};
+    use compositor_renderer::device::GpuDevice;
+    use compositor_renderer::{Renderer, TEXTURE_FORMAT, Texture, wgpu};
+    use libgfx_rust::IntSize;
+    use std::ffi::CStr;
+    use std::task::{Context, Poll, Waker};
+
+    /// The state of a texture, as wgpu tracks it, whose layout is the general one: read as a resource and as the source
+    /// of a copy.
+    const GENERAL_LAYOUT_STATE: wgpu::TextureUses = wgpu::TextureUses::RESOURCE.union(wgpu::TextureUses::COPY_SRC);
+
+    /// What the extensions of the device that share images as dma-bufs are called.
+    const EXTENSIONS_TO_SHARE_IMAGES: [&CStr; 3] = [
+        ash::khr::external_memory_fd::NAME,
+        ash::ext::external_memory_dma_buf::NAME,
+        ash::ext::image_drm_format_modifier::NAME,
+    ];
+
+    /// How the textures that the presentation shares are made and handed over, on the device of the renderer.
+    #[derive(Clone)]
+    pub struct SharedTextures {
+        device: ash::Device,
+        queue_family: u32,
+        /// The queue family that the presentation takes the images over from.
+        receiving_queue_family: u32,
+        presentation_is_on_this_device: bool,
+    }
+
+    /// The part of a surface that is shown from a texture that the presentation shares.
+    pub struct SharedTexture {
+        image: vk::Image,
+        is_handed_off: bool,
+    }
+
+    impl SharedTexture {
+        pub fn is_handed_off(&self) -> bool {
+            self.is_handed_off
+        }
+    }
+
+    /// The release of a C++ image, which wgpu runs when it destroys the texture over the image.
+    struct ReleaseWhenDestroyed(RendererImage);
+
+    // SAFETY: Nothing but the texture holds the image. wgpu destroys textures on the thread that drops the last handle,
+    //         polls the device or submits work, which in the Compositor is always the main thread.
+    unsafe impl Send for ReleaseWhenDestroyed {}
+    // SAFETY: As for Send. The release is only run once, by value.
+    unsafe impl Sync for ReleaseWhenDestroyed {}
+
+    impl ReleaseWhenDestroyed {
+        fn run(self) {
+            drop(self.0);
+        }
+    }
+
+    impl SharedTextures {
+        /// Where the device can share images as dma-bufs. `presentation_is_on_this_device` tells whether whoever shows the
+        /// images uses this device and driver.
+        pub fn new(device: &GpuDevice, presentation_is_on_this_device: bool) -> Option<Self> {
+            // SAFETY: Reading what the device enabled leaves it as it was, and the handle of the device stays valid for
+            //         as long as wgpu keeps the device, which outlives every texture of it.
+            let hal_device = unsafe { device.device.as_hal::<wgpu::hal::api::Vulkan>() }?;
+            let enabled = hal_device.enabled_device_extensions();
+            let is_enabled = |name: &CStr| enabled.contains(&name);
+            if !EXTENSIONS_TO_SHARE_IMAGES.into_iter().all(is_enabled) {
+                return None;
+            }
+            let receiving_queue_family =
+                if !presentation_is_on_this_device && is_enabled(ash::ext::queue_family_foreign::NAME) {
+                    vk::QUEUE_FAMILY_FOREIGN_EXT
+                } else {
+                    vk::QUEUE_FAMILY_EXTERNAL
+                };
+            Some(Self {
+                device: hal_device.raw_device().clone(),
+                queue_family: hal_device.queue_family_index(),
+                receiving_queue_family,
+                presentation_is_on_this_device,
+            })
+        }
+
+        /// The handles that C++ makes the images with.
+        pub fn vulkan_device(&self, device: &GpuDevice) -> Option<FfiRendererVulkanDevice> {
+            // SAFETY: Reading the handles leaves the adapter, the device and the queue as they were.
+            let (adapter, hal_device, queue) = unsafe {
+                (
+                    device.adapter.as_hal::<wgpu::hal::api::Vulkan>()?,
+                    device.device.as_hal::<wgpu::hal::api::Vulkan>()?,
+                    device.queue.as_hal::<wgpu::hal::api::Vulkan>()?,
+                )
+            };
+            let instance = adapter.shared_instance();
+            Some(FfiRendererVulkanDevice {
+                api_version: instance.instance_api_version(),
+                instance: instance.raw_instance().handle().as_raw() as usize as *mut std::ffi::c_void,
+                physical_device: adapter.raw_physical_device().as_raw() as usize as *mut std::ffi::c_void,
+                device: hal_device.raw_device().handle().as_raw() as usize as *mut std::ffi::c_void,
+                queue: queue.as_raw().as_raw() as usize as *mut std::ffi::c_void,
+                queue_family: self.queue_family,
+                presentation_is_on_this_device: self.presentation_is_on_this_device,
+            })
+        }
+
+        /// Wraps the image, of the size, as a texture that the renderer draws into. The texture gives the image up once
+        /// wgpu destroys it.
+        pub fn wrap(
+            &self,
+            device: &wgpu::Device,
+            renderer: &Renderer,
+            image: RendererImage,
+            size: IntSize,
+        ) -> Result<(Texture, SharedTexture), String> {
+            let (Ok(width), Ok(height)) = (u32::try_from(size.width), u32::try_from(size.height)) else {
+                return Err("The size of the image is negative".to_string());
+            };
+            let size = wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            };
+            let raw_image = vk::Image::from_raw(image.image);
+            // SAFETY: Reading the handle leaves the device as it was.
+            let hal_device = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }
+                .ok_or("The device of the renderer is not a Vulkan device")?;
+            let release = ReleaseWhenDestroyed(image);
+            // SAFETY: C++ made the image on this device as 2D B8G8R8A8_UNORM of the size, with one level and one layer,
+            //         to be a color attachment, sampled, and the source and the destination of copies, without other
+            //         formats for its views. The memory is bound and stays with the image, which lives until the
+            //         callback runs, and wgpu owns neither.
+            let hal_texture = unsafe {
+                hal_device.texture_from_raw(
+                    raw_image,
+                    &wgpu::hal::TextureDescriptor {
+                        label: Some("Shared store"),
+                        size,
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: TEXTURE_FORMAT,
+                        usage: wgpu::TextureUses::COLOR_TARGET
+                            | wgpu::TextureUses::RESOURCE
+                            | wgpu::TextureUses::COPY_SRC
+                            | wgpu::TextureUses::COPY_DST,
+                        memory_flags: wgpu::hal::MemoryFlags::empty(),
+                        view_formats: Vec::new(),
+                    },
+                    Some(Box::new(move || release.run())),
+                    wgpu::hal::vulkan::TextureMemory::External,
+                )
+            };
+            drop(hal_device);
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            // SAFETY: The texture is of this device and fits the descriptor. Nothing used the image yet, so wgpu can take
+            //         its contents to be undefined.
+            let texture = unsafe {
+                device.create_texture_from_hal::<wgpu::hal::api::Vulkan>(
+                    hal_texture,
+                    &wgpu::TextureDescriptor {
+                        label: Some("Shared store"),
+                        size,
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: TEXTURE_FORMAT,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::TEXTURE_BINDING
+                            | wgpu::TextureUsages::COPY_SRC
+                            | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    },
+                    wgpu::TextureUses::UNINITIALIZED,
+                )
+            };
+            // A native backend answers at once.
+            match std::pin::pin!(scope.pop()).poll(&mut Context::from_waker(Waker::noop())) {
+                Poll::Ready(None) => {}
+                Poll::Ready(Some(error)) => return Err(error.to_string()),
+                Poll::Pending => return Err("wgpu did not answer at once".to_string()),
+            }
+            Ok((
+                renderer.wrap_texture(texture),
+                SharedTexture {
+                    image: raw_image,
+                    is_handed_off: false,
+                },
+            ))
+        }
+
+        /// Hands the image to the presentation, after the GPU work submitted so far.
+        pub fn hand_off(
+            &self,
+            device: &wgpu::Device,
+            queue: &wgpu::Queue,
+            texture: &Texture,
+            shared: &mut SharedTexture,
+        ) {
+            if shared.is_handed_off {
+                return;
+            }
+            let mut to_general_layout = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Hand-off of a shared store"),
+            });
+            to_general_layout.transition_resources(
+                std::iter::empty(),
+                std::iter::once(wgpu::TextureTransition {
+                    texture: texture.wgpu_texture(),
+                    selector: None,
+                    state: GENERAL_LAYOUT_STATE,
+                }),
+            );
+            let release = self.transfer(device, shared.image, self.queue_family, self.receiving_queue_family);
+            queue.submit([to_general_layout.finish(), release]);
+            shared.is_handed_off = true;
+        }
+
+        /// Takes the image back from the presentation, before any other GPU work on it.
+        pub fn take_back(&self, device: &wgpu::Device, queue: &wgpu::Queue, shared: &mut SharedTexture) {
+            if !shared.is_handed_off {
+                return;
+            }
+            let acquire = self.transfer(device, shared.image, self.receiving_queue_family, self.queue_family);
+            queue.submit([acquire]);
+            shared.is_handed_off = false;
+        }
+
+        /// A command buffer that moves the image from one queue family to another, in the general layout.
+        fn transfer(&self, device: &wgpu::Device, image: vk::Image, from: u32, to: u32) -> wgpu::CommandBuffer {
+            let is_release = from == self.queue_family;
+            // A release makes the writes before it available. An acquire makes them visible to what comes after it.
+            let (source_stage, source_access, destination_stage, destination_access) = if is_release {
+                (
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::AccessFlags::MEMORY_WRITE,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    vk::AccessFlags::empty(),
+                )
+            } else {
+                (
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::AccessFlags::empty(),
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                )
+            };
+            let barrier = vk::ImageMemoryBarrier::default()
+                .src_access_mask(source_access)
+                .dst_access_mask(destination_access)
+                .old_layout(vk::ImageLayout::GENERAL)
+                .new_layout(vk::ImageLayout::GENERAL)
+                .src_queue_family_index(from)
+                .dst_queue_family_index(to)
+                .image(image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                });
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Queue family transfer of a shared store"),
+            });
+            // SAFETY: The encoder is new and records only this barrier, into a command buffer of this device that wgpu
+            //         began and ends. The image is of this device, and the texture over it outlives the submission.
+            unsafe {
+                encoder.as_hal_mut::<wgpu::hal::api::Vulkan, _, _>(|encoder| {
+                    let encoder = encoder.expect("a new encoder of a Vulkan device records");
+                    self.device.cmd_pipeline_barrier(
+                        encoder.raw_handle(),
+                        source_stage,
+                        destination_stage,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[barrier],
+                    );
+                });
+            }
+            encoder.finish()
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "android")))]
+mod unsupported {
+    use crate::backing_stores::RendererImage;
+    use crate::ffi::FfiRendererVulkanDevice;
+    use compositor_renderer::device::GpuDevice;
+    use compositor_renderer::{Renderer, Texture, wgpu};
+    use libgfx_rust::IntSize;
+
+    /// The presentation shares no textures on this platform yet.
+    #[derive(Clone)]
+    pub enum SharedTextures {}
+
+    pub enum SharedTexture {}
+
+    impl SharedTexture {
+        pub fn is_handed_off(&self) -> bool {
+            match *self {}
+        }
+    }
+
+    impl SharedTextures {
+        pub fn new(_: &GpuDevice, _: bool) -> Option<Self> {
+            None
+        }
+
+        pub fn vulkan_device(&self, _: &GpuDevice) -> Option<FfiRendererVulkanDevice> {
+            match *self {}
+        }
+
+        pub fn wrap(
+            &self,
+            _: &wgpu::Device,
+            _: &Renderer,
+            _: RendererImage,
+            _: IntSize,
+        ) -> Result<(Texture, SharedTexture), String> {
+            match *self {}
+        }
+
+        pub fn hand_off(&self, _: &wgpu::Device, _: &wgpu::Queue, _: &Texture, _: &mut SharedTexture) {
+            match *self {}
+        }
+
+        pub fn take_back(&self, _: &wgpu::Device, _: &wgpu::Queue, _: &mut SharedTexture) {
+            match *self {}
+        }
+    }
+}

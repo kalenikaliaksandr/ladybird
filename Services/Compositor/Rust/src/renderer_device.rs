@@ -4,14 +4,22 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Opening the device of the renderer that composites through wgpu, and checking that it draws.
+//! Opening the device of the renderer that composites through wgpu, checking that it draws, and waiting for its work.
 
-use compositor_renderer::device::{AdapterChoice, GpuDevice};
+use crate::surfaces::shared_texture::SharedTextures;
+use compositor_renderer::device::{AdapterChoice, GpuDevice, OpenDevice};
 use compositor_renderer::wgpu;
+use std::ffi::c_void;
+use std::sync::mpsc;
 
 /// Opens the device on the GPU that `preferred_device_identity` names, as LibGfx names it, or on the one that Skia
-/// would pick without it. Logs the device that opened, or why none did.
-pub fn create(preferred_device_identity: &[u8], use_software_adapter: bool) -> Option<GpuDevice> {
+/// would pick without it. Logs the device that opened, or why none did. With `shares_textures`, also gives how the
+/// stores that the presentation shares are made as textures of the device, where it can share them.
+pub fn create(
+    preferred_device_identity: &[u8],
+    use_software_adapter: bool,
+    shares_textures: bool,
+) -> Option<(GpuDevice, Option<SharedTextures>)> {
     let is_preferred = |adapter: &wgpu::Adapter| {
         !preferred_device_identity.is_empty() && device_identity(adapter).as_deref() == Some(preferred_device_identity)
     };
@@ -20,7 +28,12 @@ pub fn create(preferred_device_identity: &[u8], use_software_adapter: bool) -> O
     } else {
         AdapterChoice::Default(&is_preferred)
     };
-    match GpuDevice::create(choice) {
+    let open: Option<OpenDevice<'_>> = if shares_textures {
+        Some(&open_device_that_shares_textures)
+    } else {
+        None
+    };
+    match GpuDevice::create(choice, open) {
         Ok(device) => {
             let wgpu::AdapterInfo {
                 name,
@@ -33,13 +46,116 @@ pub fn create(preferred_device_identity: &[u8], use_software_adapter: bool) -> O
             ak::warnln!(
                 "Compositor: Opened a wgpu device on {name} ({device_type:?}, {backend}, {driver} {driver_info})"
             );
-            Some(device)
+            // The presentation cannot be taken to import images from a GPU that runs on the CPU.
+            let shared_textures = (shares_textures && device_type != wgpu::DeviceType::Cpu)
+                .then(|| SharedTextures::new(&device, is_preferred(&device.adapter)))
+                .flatten();
+            Some((device, shared_textures))
         }
         Err(error) => {
             ak::warnln!("Compositor: Unable to open a wgpu device, so the Compositor paints without it: {error}");
             None
         }
     }
+}
+
+/// Calls of C++ that wait for the GPU to finish the work submitted to the device.
+pub struct WorkDoneCalls {
+    sender: mpsc::Sender<WorkDoneCall>,
+    receiver: mpsc::Receiver<WorkDoneCall>,
+}
+
+struct WorkDoneCall {
+    callback: unsafe extern "C" fn(*mut c_void),
+    argument: *mut c_void,
+}
+
+// SAFETY: wgpu runs the callback of `on_submitted_work_done()` on the thread that polls the device or submits work, the
+//         main thread of the Compositor, and the callback only sends the call to the receiver, which the main thread
+//         reads. The argument is not touched on the way.
+unsafe impl Send for WorkDoneCall {}
+
+impl Default for WorkDoneCalls {
+    fn default() -> Self {
+        let (sender, receiver) = mpsc::channel();
+        Self { sender, receiver }
+    }
+}
+
+impl WorkDoneCalls {
+    /// Calls `callback` with `argument` from a later `poll()`, once the GPU is done with the work submitted so far.
+    ///
+    /// # Safety
+    ///
+    /// `callback` must take `argument` on the main thread.
+    pub unsafe fn call_when_done(
+        &self,
+        queue: &wgpu::Queue,
+        callback: unsafe extern "C" fn(*mut c_void),
+        argument: *mut c_void,
+    ) {
+        let sender = self.sender.clone();
+        let call = WorkDoneCall { callback, argument };
+        queue.on_submitted_work_done(move || {
+            // The receiver lives as long as the device.
+            let _ = sender.send(call);
+        });
+    }
+
+    /// Calls the callbacks of the work that is done. Does not wait for the GPU.
+    pub fn poll(&self, device: &wgpu::Device) {
+        if let Err(error) = device.poll(wgpu::PollType::Poll) {
+            ak::warnln!("Compositor: Polling the wgpu device failed: {error}");
+        }
+        while let Ok(call) = self.receiver.try_recv() {
+            // SAFETY: C++ gave the callback with an argument it takes on the main thread, which this is.
+            unsafe { (call.callback)(call.argument) };
+        }
+    }
+}
+
+/// Opens the device with `VK_EXT_queue_family_foreign` too, where it has it, so that the presentation can take the
+/// textures it shares over on another device or driver, as with Skia on the GPU. Gives None to open as usual.
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "android"))]
+fn open_device_that_shares_textures(
+    adapter: &wgpu::Adapter,
+    descriptor: &wgpu::DeviceDescriptor<'_>,
+) -> Option<Result<(wgpu::Device, wgpu::Queue), String>> {
+    // SAFETY: Reading the extensions of the adapter leaves it as it was.
+    let hal_adapter = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }?;
+    if !hal_adapter
+        .physical_device_capabilities()
+        .supports_extension(ash::ext::queue_family_foreign::NAME)
+    {
+        return None;
+    }
+    let add_foreign_queue_family: Box<wgpu::hal::vulkan::CreateDeviceCallback<'_>> = Box::new(|arguments| {
+        arguments.extensions.push(ash::ext::queue_family_foreign::NAME);
+    });
+    // SAFETY: The callback only adds an extension that the adapter has, which changes nothing that wgpu uses.
+    let opened = unsafe {
+        hal_adapter.open_with_callback(
+            descriptor.required_features,
+            &descriptor.required_limits,
+            &descriptor.memory_hints,
+            Some(add_foreign_queue_family),
+        )
+    };
+    drop(hal_adapter);
+    let opened = match opened {
+        Ok(opened) => opened,
+        Err(error) => return Some(Err(error.to_string())),
+    };
+    // SAFETY: The device was opened on this adapter, with the features and limits of the descriptor.
+    Some(unsafe { adapter.create_device_from_hal(opened, descriptor) }.map_err(|error| error.to_string()))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "android")))]
+fn open_device_that_shares_textures(
+    _: &wgpu::Adapter,
+    _: &wgpu::DeviceDescriptor<'_>,
+) -> Option<Result<(wgpu::Device, wgpu::Queue), String>> {
+    None
 }
 
 pub fn log_self_check(device: &GpuDevice, sandboxed: bool) {

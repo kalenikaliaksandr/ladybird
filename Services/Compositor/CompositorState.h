@@ -158,7 +158,7 @@ private:
     bool window_server_gpu_device(RustFFI::FfiWindowServerGpuDevice&);
     Gfx::PaintingSurface const* wrap_d3d12_resource_as_surface(void* resource, Gfx::IntSize);
     void finish_gpu_work();
-    u64 submit_frame(Gfx::PaintingSurface*);
+    u64 submit_frame(Gfx::PaintingSurface*, bool is_in_texture_of_renderer);
     void hand_off_once_gpu_work_is_scheduled(u64 token);
     void release_store_later(Web::CompositorContextId, i32 bitmap_id);
     void gpu_work_finished(u64 token);
@@ -216,6 +216,8 @@ private:
     HashMap<u64, NonnullRefPtr<Core::Timer>> m_timers;
 
     RefPtr<Gfx::SkiaBackendContext> m_skia_backend_context;
+    // The device of the renderer that composites through wgpu, or null.
+    RustFFI::RendererGpuDevice const* m_renderer_gpu_device { nullptr };
     CanvasSurfaceRegistry m_canvas_surface_registry;
     CanvasHost* m_canvas_host_painting_2d_context { nullptr };
     // A context nested in another is painted while the frame of the other is, by a player of its own.

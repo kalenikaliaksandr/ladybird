@@ -33,7 +33,7 @@
 //! innermost one, which is where Skia draws.
 
 use crate::raster_host::{FfiCanvasState, PaintingResources};
-use crate::surfaces::gpu_composition::{self, CurrentPixels, Fallback as SurfaceFallback, GpuComposition, GpuSide};
+use crate::surfaces::gpu_composition::{self, Fallback as SurfaceFallback, GpuComposition, GpuSide};
 use crate::surfaces::paint_classes::{Bound, Class, Fallback, class_of};
 use crate::surfaces::painter_calls::{self, Answer, CALL_ROW_COUNT, Call, CallHandler, Isolation, row_name};
 use crate::surfaces::painter_differential::Reference;
@@ -1246,7 +1246,5 @@ fn to_gpu_int_rect(rect: IntRect) -> compositor_renderer::IntRect {
 
 /// Marks the pixels in the texture of the target as current after the paint.
 pub fn target_texture_is_current(target: &PaintingSurface) {
-    if let GpuSide::Texture(side) = &mut *target.gpu_side().borrow_mut() {
-        side.set_current(CurrentPixels::InTexture);
-    }
+    gpu_composition::texture_alone_is_current(target);
 }
