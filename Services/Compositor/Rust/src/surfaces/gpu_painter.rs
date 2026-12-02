@@ -32,16 +32,19 @@
 //! Ranges are not cut, so the only Skia layers open at a cut are those of native layers, and the cut takes the
 //! innermost one, which is where Skia draws.
 
-use crate::raster_host::{FfiCanvasState, PaintingResources};
+use crate::raster_host::{FfiCanvasState, FfiGlyphRun, GlyphRunDrawing, PaintingResources};
+use crate::surfaces::glyph_masks::{GLYPH_RECORD_SIZE, MOST_GLYPHS_OF_A_RUN, PlacedMask, RunFallback, RunToPlace};
 use crate::surfaces::gpu_composition::{self, Fallback as SurfaceFallback, GpuComposition, GpuSide};
 use crate::surfaces::paint_classes::{Bound, Class, Fallback, class_of};
 use crate::surfaces::painter_calls::{self, Answer, CALL_ROW_COUNT, Call, CallHandler, Isolation, row_name};
 use crate::surfaces::painter_differential::Reference;
 use crate::surfaces::painting_surface::PaintingSurface;
-use compositor_renderer::{BlendMode, Color as GpuColor, Draw, Filter, Rect, Texture, Transform};
-use libcompositing_rust::display_list::commands::{PaintCaret, ReplayLayer};
+use compositor_renderer::{Atlas, BlendMode, Color as GpuColor, Draw, Filter, Rect, Texture, Transform};
+use libcompositing_rust::display_list::commands::{DisplayListCommandType, DrawGlyphRun, PaintCaret, ReplayLayer};
 use libcompositing_rust::host::FfiRasterPainter;
-use libgfx_rust::{Color, CompositingAndBlendingOperator, FloatMatrix4x4, FloatRect, IntRect, IntSize};
+use libgfx_rust::{
+    Color, CompositingAndBlendingOperator, FloatMatrix4x4, FloatRect, GlyphRunOrientation, IntRect, IntSize,
+};
 use std::fmt::Write;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -62,6 +65,8 @@ pub struct DrawList {
     scissor: Option<IntRect>,
     /// The rects of the cut texture that the draws read.
     cut_regions: Vec<IntRect>,
+    /// The masks that the glyph runs of the list draw.
+    glyph_masks: Vec<PlacedMask>,
     /// Textures of native layers that the draws read, which go back to the spares once the draws ran.
     pub textures_to_release: Vec<Texture>,
 }
@@ -73,6 +78,7 @@ impl DrawList {
             draws: Vec::new(),
             scissor: None,
             cut_regions: Vec::new(),
+            glyph_masks: Vec::new(),
             textures_to_release: Vec::new(),
         }
     }
@@ -89,9 +95,37 @@ impl DrawList {
         self.draws.push(draw);
     }
 
-    /// The draws for the renderer, which borrow the textures of the list.
-    pub fn draws(&self) -> Vec<Draw<'_>> {
-        self.draws.iter().map(ListedDraw::as_draw).collect()
+    fn push_glyphs(&mut self, scissor: IntRect, color: GpuColor, masks: &[PlacedMask]) {
+        let start = self.glyph_masks.len();
+        self.glyph_masks.extend_from_slice(masks);
+        self.push(
+            scissor,
+            ListedDraw::Glyphs {
+                color,
+                masks: start..self.glyph_masks.len(),
+            },
+        );
+    }
+
+    /// The draws for the renderer, which borrow the textures of the list and the atlas of glyph masks.
+    pub fn draws<'a>(&'a self, glyph_atlas: &'a Atlas) -> Vec<Draw<'a>> {
+        let mut draws = Vec::with_capacity(self.draws.len());
+        for draw in &self.draws {
+            match draw {
+                ListedDraw::Glyphs { color, masks } => {
+                    draws.extend(self.glyph_masks[masks.clone()].iter().map(|mask| Draw::DrawMask {
+                        atlas: glyph_atlas,
+                        location: mask.location,
+                        x: mask.x,
+                        y: mask.y,
+                        color: *color,
+                        opacity: 1.0,
+                    }));
+                }
+                draw => draws.push(draw.as_draw()),
+            }
+        }
+        draws
     }
 
     /// Forgets the draws after they ran. Answers the textures that they no longer read.
@@ -99,6 +133,7 @@ impl DrawList {
         self.draws.clear();
         self.scissor = None;
         self.cut_regions.clear();
+        self.glyph_masks.clear();
         std::mem::take(&mut self.textures_to_release)
     }
 }
@@ -115,6 +150,11 @@ enum ListedDraw {
     },
     /// Boxed, as the handles of the texture make it much larger than the other draws.
     Texture(Box<TextureDraw>),
+    /// The masks of a glyph run in `DrawList::glyph_masks`, in the color of the run.
+    Glyphs {
+        color: GpuColor,
+        masks: std::ops::Range<usize>,
+    },
 }
 
 struct TextureDraw {
@@ -151,8 +191,16 @@ impl ListedDraw {
                 opacity: draw.opacity,
                 blend_mode: BlendMode::SourceOver,
             },
+            Self::Glyphs { .. } => unreachable!("DrawList::draws() draws the masks of glyph runs"),
         }
     }
+}
+
+/// What a native leaf draws.
+enum NativeDraw {
+    Draw(ListedDraw),
+    /// The masks of a glyph run, which `GpuPainter::glyph_masks` holds, in the color of the run.
+    Glyphs(GpuColor),
 }
 
 /// The draws of a painter that is open: in the list of its target, and in that of each native layer that is open,
@@ -240,16 +288,43 @@ enum LeafFallback {
     SourceTexture,
     /// The surface drawn is the target of a painter that is open.
     SourceIsTarget,
+    /// Skia strokes the outlines of the glyphs.
+    TextStroke,
+    /// The run is vertical, which Skia draws under a rotation.
+    TextVertical,
+    /// Skia draws the glyphs with LCD antialiasing.
+    TextLcd,
+    /// The font has glyphs in color.
+    TextColorGlyphs,
+    /// The glyphs are so large that Skia draws them as paths.
+    TextPaths,
+    /// The host does not hold the font of the run.
+    TextFont,
+    /// Skia places the glyphs in a way that was not measured.
+    TextPlacement,
+    /// The run has more glyphs than Skia draws.
+    TextGlyphCount,
+    /// A glyph has no mask that the atlas can hold.
+    TextMask,
 }
 
 impl LeafFallback {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 15] = [
         Self::ClipNotRect,
         Self::Matrix,
         Self::Geometry,
         Self::Shape,
         Self::SourceTexture,
         Self::SourceIsTarget,
+        Self::TextStroke,
+        Self::TextVertical,
+        Self::TextLcd,
+        Self::TextColorGlyphs,
+        Self::TextPaths,
+        Self::TextFont,
+        Self::TextPlacement,
+        Self::TextGlyphCount,
+        Self::TextMask,
     ];
 
     fn name(self) -> &'static str {
@@ -260,6 +335,26 @@ impl LeafFallback {
             Self::Shape => "shape",
             Self::SourceTexture => "source_texture",
             Self::SourceIsTarget => "source_is_target",
+            Self::TextStroke => "text_stroke",
+            Self::TextVertical => "text_vertical",
+            Self::TextLcd => "text_lcd",
+            Self::TextColorGlyphs => "text_color_glyphs",
+            Self::TextPaths => "text_paths",
+            Self::TextFont => "text_font",
+            Self::TextPlacement => "text_placement",
+            Self::TextGlyphCount => "text_glyph_count",
+            Self::TextMask => "text_mask",
+        }
+    }
+
+    fn from_run_fallback(fallback: RunFallback) -> Self {
+        match fallback {
+            RunFallback::Drawing(GlyphRunDrawing::ColorGlyphs) => Self::TextColorGlyphs,
+            RunFallback::Drawing(GlyphRunDrawing::Paths) => Self::TextPaths,
+            RunFallback::Drawing(GlyphRunDrawing::SubpixelAntialiasing) => Self::TextLcd,
+            RunFallback::Drawing(GlyphRunDrawing::UnmeasuredPlacement) => Self::TextPlacement,
+            RunFallback::Drawing(_) => Self::TextFont,
+            RunFallback::Mask => Self::TextMask,
         }
     }
 
@@ -469,6 +564,9 @@ pub struct GpuPainter<'a> {
     /// The index of the lists of this painter in those of the composition.
     depth: usize,
     size: IntSize,
+    context_id: u64,
+    resources: PaintingResources,
+    allows_lcd_text: bool,
     shadow: FfiRasterPainter,
     scratch: Option<Scratch>,
     save_count_of_scratch: i32,
@@ -476,6 +574,8 @@ pub struct GpuPainter<'a> {
     range: Option<Range>,
     /// The part of the scratch that Skia can have drawn into since the last cut.
     dirty: IntRect,
+    /// The masks of the glyph run that is drawn now.
+    glyph_masks: Vec<PlacedMask>,
     pub counters: PainterCounters,
     /// A developer mode, see painter_differential.rs.
     pub reference: Option<Reference>,
@@ -520,12 +620,16 @@ impl<'a> GpuPainter<'a> {
             composition,
             depth,
             size: target.size(),
+            context_id,
+            resources,
+            allows_lcd_text,
             shadow,
             scratch: Some(scratch),
             save_count_of_scratch,
             open: Vec::new(),
             range: None,
             dirty: IntRect::default(),
+            glyph_masks: Vec::new(),
             counters: PainterCounters {
                 paints: 1,
                 ..Default::default()
@@ -628,11 +732,19 @@ impl<'a> GpuPainter<'a> {
                 self.count(&call, NATIVE);
                 if let Some((scissor, draw)) = draw {
                     self.cut();
-                    self.composition.painters.borrow_mut()[self.depth]
-                        .current()
-                        .push(scissor, draw);
+                    let is_glyph_run = matches!(draw, NativeDraw::Glyphs(_));
+                    let mut painters = self.composition.painters.borrow_mut();
+                    let list = painters[self.depth].current();
+                    match draw {
+                        NativeDraw::Draw(draw) => list.push(scissor, draw),
+                        NativeDraw::Glyphs(color) => list.push_glyphs(scissor, color, &self.glyph_masks),
+                    }
+                    drop(painters);
                     if let Some(reference) = &mut self.reference {
                         reference.note("native", call.row(), scissor);
+                        if is_glyph_run {
+                            self.check_glyph_run(call);
+                        }
                     }
                 }
                 Answer::Nothing
@@ -654,7 +766,7 @@ impl<'a> GpuPainter<'a> {
 
     /// The draw of a native leaf, with its scissor, or None where it draws nothing. Fails where the GPU cannot draw it
     /// as Skia does.
-    fn native_draw(&mut self, call: Call<'_>) -> Result<Option<(IntRect, ListedDraw)>, LeafFallback> {
+    fn native_draw(&mut self, call: Call<'_>) -> Result<Option<(IntRect, NativeDraw)>, LeafFallback> {
         let state = self.shadow_state();
         if !state.clip_is_rect {
             return Err(LeafFallback::ClipNotRect);
@@ -672,11 +784,11 @@ impl<'a> GpuPainter<'a> {
             let draws_nothing = rect.is_empty() || (color.alpha() == 0 && blend_mode == BlendMode::SourceOver);
             Ok((!draws_nothing).then_some((
                 clip,
-                ListedDraw::Fill {
+                NativeDraw::Draw(ListedDraw::Fill {
                     rect,
                     color: GpuColor::from_argb(color.0),
                     blend_mode,
-                },
+                }),
             )))
         };
         match call {
@@ -686,6 +798,14 @@ impl<'a> GpuPainter<'a> {
                     _ => BlendMode::SourceOver,
                 };
                 fill(fill_rect.rect.to_float(), fill_rect.color, blend_mode)
+            }
+            Call::PlayCommand {
+                command_type: DisplayListCommandType::DrawGlyphRun,
+                payload,
+                ..
+            } => {
+                let run = call.command::<DrawGlyphRun>().ok_or(LeafFallback::Shape)?;
+                self.native_glyph_run(&state, &run, payload)
             }
             Call::PlayCommand { .. } => {
                 let caret = call.command::<PaintCaret>().ok_or(LeafFallback::Shape)?;
@@ -739,14 +859,14 @@ impl<'a> GpuPainter<'a> {
                     .map_err(LeafFallback::from_surface_fallback)?;
                 Ok(Some((
                     planned.scissor,
-                    ListedDraw::Texture(Box::new(TextureDraw {
+                    NativeDraw::Draw(ListedDraw::Texture(Box::new(TextureDraw {
                         texture,
                         source: planned.source,
                         destination: planned.destination,
                         transform: planned.transform,
                         filter: planned.filter,
                         opacity: 1.0,
-                    })),
+                    }))),
                 )))
             }
             Call::DrawCompositedContext(draw) => {
@@ -777,17 +897,106 @@ impl<'a> GpuPainter<'a> {
                     .map_err(LeafFallback::from_surface_fallback)?;
                 Ok(Some((
                     clip,
-                    ListedDraw::Texture(Box::new(TextureDraw {
+                    NativeDraw::Draw(ListedDraw::Texture(Box::new(TextureDraw {
                         texture,
                         source: to_gpu_rect(source_rect.to_float()),
                         destination: to_gpu_rect(destination.to_float()),
                         transform: Transform::IDENTITY,
                         filter: Filter::Nearest,
                         opacity: 1.0,
-                    })),
+                    }))),
                 )))
             }
             _ => unreachable!("only the calls that paint_classes.rs makes native leaves get here"),
+        }
+    }
+
+    /// The masks of a glyph run, which Skia blends with the color of the run at whole pixels where it fills the glyphs
+    /// of a horizontal run under a matrix that scales by positive factors, see glyph_masks.rs.
+    fn native_glyph_run(
+        &mut self,
+        state: &FfiCanvasState,
+        run: &DrawGlyphRun,
+        payload: &[u8],
+    ) -> Result<Option<(IntRect, NativeDraw)>, LeafFallback> {
+        if run.stroke_width > 0.0 {
+            return Err(LeafFallback::TextStroke);
+        }
+        if run.orientation != GlyphRunOrientation::Horizontal {
+            return Err(LeafFallback::TextVertical);
+        }
+        if !(state.scale_x > 0.0 && state.scale_y > 0.0) {
+            return Err(LeafFallback::Matrix);
+        }
+        // NB: A painting with LCD text goes to Skia whole, see GpuComposition::paint().
+        if self.allows_lcd_text && state.draws_lcd_text {
+            return Err(LeafFallback::TextLcd);
+        }
+        let start = run.glyphs.offset as usize;
+        let glyphs = payload
+            .get(start..start + run.glyphs.size as usize)
+            .filter(|glyphs| glyphs.len().is_multiple_of(GLYPH_RECORD_SIZE))
+            .ok_or(LeafFallback::Shape)?;
+        if glyphs.is_empty() || run.color.alpha() == 0 {
+            return Ok(None);
+        }
+        if glyphs.len() / GLYPH_RECORD_SIZE > MOST_GLYPHS_OF_A_RUN {
+            return Err(LeafFallback::TextGlyphCount);
+        }
+        let request = FfiGlyphRun {
+            context_id: self.context_id,
+            resources: self.resources,
+            font_id: run.font_id.0,
+            scale: run.scale,
+            font_smoothing: run.font_smoothing,
+            matrix_scale_x: state.scale_x,
+            matrix_scale_y: state.scale_y,
+            surface: Rc::as_ptr(&self.scratch().surface),
+        };
+        let to_place = RunToPlace {
+            glyphs,
+            scale: run.scale,
+            translation: run.translation,
+            color: run.color,
+            state,
+        };
+        self.glyph_masks.clear();
+        let draws = self
+            .composition
+            .place_glyph_run(&request, &to_place, &mut self.glyph_masks)
+            .map_err(LeafFallback::from_run_fallback)?;
+        if !draws || self.glyph_masks.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((
+            state.device_clip,
+            NativeDraw::Glyphs(GpuColor::from_argb(run.color.0)),
+        )))
+    }
+
+    /// In the check against Skia, compares the masks of the glyph run that was just drawn with what Skia draws for it.
+    fn check_glyph_run(&mut self, call: Call<'_>) {
+        let Answer::Matrix(matrix) = self.forward(Call::CanvasMatrix) else {
+            unreachable!("a painter answers canvas_matrix with a matrix");
+        };
+        let clip = self.shadow_state().device_clip;
+        let bound = match class_of(&call) {
+            Class::NativeLeaf(Fallback::SelfContained(bound)) => self.device_rect(bound),
+            _ => clip,
+        };
+        let scratch = self.scratch().surface.clone();
+        if let Some(reference) = &mut self.reference {
+            reference.check_glyph_run(
+                self.composition,
+                &scratch,
+                self.context_id,
+                self.resources,
+                call,
+                &matrix,
+                bound,
+                clip,
+                &self.glyph_masks,
+            );
         }
     }
 

@@ -489,15 +489,15 @@ static u64 text_blob_glyph_hash(ReadonlySpan<DisplayListGlyph> glyphs)
     return hash;
 }
 
-static sk_sp<SkTextBlob> make_text_blob(Gfx::Font const& font, float scale, ReadonlySpan<DisplayListGlyph> glyphs, [[maybe_unused]] u8 font_smoothing, bool uses_lcd_text)
+Optional<SkFont> glyph_run_skia_font(Gfx::Font const& font, float scale, [[maybe_unused]] u8 font_smoothing, bool uses_lcd_text)
 {
     if (font.is_invisible())
-        return nullptr;
+        return {};
     auto maybe_sk_font = skia_font(font, scale, uses_lcd_text);
     if (!maybe_sk_font.has_value())
-        return nullptr;
-    auto& sk_font = *maybe_sk_font;
+        return {};
 #ifdef AK_OS_MACOS
+    auto& sk_font = *maybe_sk_font;
     // INTEROP: Blink disables CoreGraphics outline dilation for antialiased text.
     // https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/platform/fonts/mac/font_platform_data_mac.mm
     switch (static_cast<FontSmoothing>(font_smoothing)) {
@@ -515,8 +515,16 @@ static sk_sp<SkTextBlob> make_text_blob(Gfx::Font const& font, float scale, Read
         break;
     }
 #endif
+    return maybe_sk_font;
+}
+
+static sk_sp<SkTextBlob> make_text_blob(Gfx::Font const& font, float scale, ReadonlySpan<DisplayListGlyph> glyphs, u8 font_smoothing, bool uses_lcd_text)
+{
+    auto sk_font = glyph_run_skia_font(font, scale, font_smoothing, uses_lcd_text);
+    if (!sk_font.has_value())
+        return nullptr;
     SkTextBlobBuilder builder;
-    auto const& run = builder.allocRunPos(sk_font, glyphs.size());
+    auto const& run = builder.allocRunPos(*sk_font, glyphs.size());
 
     auto font_ascent = font.pixel_metrics().ascent;
     for (size_t i = 0; i < glyphs.size(); ++i) {

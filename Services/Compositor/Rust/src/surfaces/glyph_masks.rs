@@ -1,0 +1,658 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The glyph masks that the GPU painter draws glyph runs with.
+//!
+//! Skia draws a glyph of a run from a mask: one byte of coverage per pixel, which it blends with the color of the run at
+//! whole pixels. The host makes the masks here with Skia itself: Skia draws one glyph alone into a small surface, as it
+//! draws it in a run. So the GPU blends the same coverage at the same pixels. One atlas of the renderer holds the masks
+//! of the whole Compositor.
+//!
+//! These rules were found by drawing single glyphs with Skia and comparing the pixels:
+//!
+//! 1. Skia maps the position of a glyph as `x * scale_x + (origin_x * scale_x + translate_x)`, where the origin is
+//!    where the run is drawn. The order of the float operations matters at the edges between pixels.
+//! 2. Along x, Skia adds 1/8 to the device position and takes the whole pixel below the result. The fraction above
+//!    it picks one of four masks, one for each quarter of a pixel; a fraction on the edge of a quarter takes the
+//!    higher quarter. Along y, Skia adds 1/2 and takes the whole pixel below. This holds at negative positions too.
+//! 3. A mask depends on the strike (the typeface, the size and style of the font, the scale of the matrix, and the
+//!    text contrast and gamma of the surface), on the glyph, on the quarter of a pixel, and on the color. With
+//!    FreeType, it depends on the color only through a luminance class: Skia keeps the top 3 bits of each channel, and
+//!    the class is the top 3 bits of the luminance of those. The alpha of the color does not change it.
+//! 4. Skia draws the glyphs of text that is larger than 256 pixels on the device as paths, which no mask stands for.
+//! 5. Skia draws nothing of a run of more than 2^21 glyphs.
+
+use crate::raster_host::{
+    FfiCanvasState, FfiGlyphMaskRequest, FfiGlyphRun, FfiGlyphRunFont, FfiRasterHost, GlyphRunDrawing,
+    PaintingResources, STRIKE_WORDS,
+};
+use ak::FastHasher;
+use compositor_renderer::{Atlas, AtlasFormat, AtlasLocation, AtlasRegion, Renderer};
+use libgfx_rust::{Color, FloatPoint, IntRect};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::ffi::c_void;
+use std::hash::BuildHasherDefault;
+use std::ops::Range;
+use std::time::{Duration, Instant};
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+
+/// The bytes of the pages of the atlas, one per texel, above which all masks are dropped before the next run.
+pub const ATLAS_BUDGET_BYTES: u64 = 16 << 20;
+
+/// A mask that is larger on a side is not kept, and the runs that draw its glyph fall back.
+const LARGEST_MASK_SIDE: i32 = 1024;
+
+/// The size of a glyph of a glyph run command: its x and y as f32, then its id as u32.
+pub const GLYPH_RECORD_SIZE: usize = 12;
+
+/// The most glyphs of a run that Skia draws, see rule 5.
+pub const MOST_GLYPHS_OF_A_RUN: usize = 1 << 21;
+
+/// The key of a glyph holds the index of its strike in the bits from here up.
+const STRIKE_SHIFT: u32 = 42;
+const STRIKE_COUNT: u32 = 1 << (64 - STRIKE_SHIFT);
+
+/// Why the GPU does not draw a glyph run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunFallback {
+    /// Skia does not draw the run from masks of coverage, or the host does not hold its font.
+    Drawing(GlyphRunDrawing),
+    /// A glyph has no mask that the atlas can hold, or lies too far away.
+    Mask,
+}
+
+/// A glyph run, with the state of the canvas that it is drawn under.
+pub struct RunToPlace<'a> {
+    /// The glyphs of the command, `GLYPH_RECORD_SIZE` bytes each.
+    pub glyphs: &'a [u8],
+    pub scale: f32,
+    pub translation: FloatPoint,
+    pub color: Color,
+    pub state: &'a FfiCanvasState,
+}
+
+/// A mask to draw at a pixel of the target.
+#[derive(Clone, Copy, Debug)]
+pub struct PlacedMask {
+    pub location: AtlasLocation,
+    pub x: i32,
+    pub y: i32,
+}
+
+/// What a font of runs draws with, as the host answered it.
+#[derive(Clone, Copy)]
+struct RunFont {
+    drawing: GlyphRunDrawing,
+    ascent: f32,
+    masks_follow_luminance: bool,
+    strike: u32,
+}
+
+/// What names the font of a run in a painting. Font ids are those of a context and of its kind of resources, and
+/// stay with one font while the context draws it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct RunFontKey {
+    context_id: u64,
+    resources: PaintingResources,
+    font_id: u64,
+    scale: u32,
+    font_smoothing: u8,
+    matrix_scale_x: u32,
+    matrix_scale_y: u32,
+    draws_lcd_text: bool,
+}
+
+struct Strike {
+    index: u32,
+    /// The run fonts that draw with the strike.
+    users: u32,
+}
+
+/// A mask in the atlas, and where it lies next to the pixel that its glyph is placed at.
+#[derive(Clone, Copy)]
+struct GlyphMask {
+    location: AtlasLocation,
+    left: i32,
+    top: i32,
+}
+
+enum GlyphSlot {
+    /// The glyph covers no pixel, as a space.
+    Empty,
+    Mask {
+        mask: GlyphMask,
+        region: AtlasRegion,
+    },
+    /// No mask could be made, or it is too large: runs with the glyph fall back.
+    Unusable,
+    /// Asked of the host during the current run, by the index of the request.
+    Requested(u32),
+}
+
+enum MaskOfGlyph {
+    Ready(GlyphMask),
+    Requested(u32),
+}
+
+struct RunGlyph {
+    x: i32,
+    y: i32,
+    mask: MaskOfGlyph,
+}
+
+/// The masks that the host made for the requests of a run.
+#[derive(Default)]
+struct MadeMasks {
+    /// By request: the rect next to the pixel of the glyph, and the bytes of the mask in `bytes`.
+    masks: Vec<Option<(IntRect, Range<usize>)>>,
+    bytes: Vec<u8>,
+}
+
+/// What the cache did, since the counters were last taken.
+#[derive(Clone, Copy, Default)]
+pub struct GlyphCounters {
+    pub runs: u64,
+    pub glyphs: u64,
+    /// Glyphs whose mask, or whose lack of one, was known, or was asked for earlier in the run.
+    pub hits: u64,
+    /// Masks asked of the host, of which `empty` cover no pixel.
+    pub misses: u64,
+    pub empty: u64,
+    pub uploads: u64,
+    pub upload_bytes: u64,
+    /// In the host, making masks, and putting them into the atlas.
+    pub making: Duration,
+    pub uploading: Duration,
+    pub evictions: u64,
+    /// Strikes that no font of a context draws with any more, and their masks, which were dropped.
+    pub forgotten_strikes: u64,
+    pub forgotten_masks: u64,
+}
+
+impl GlyphCounters {
+    pub fn add(&mut self, other: &Self) {
+        self.runs += other.runs;
+        self.glyphs += other.glyphs;
+        self.hits += other.hits;
+        self.misses += other.misses;
+        self.empty += other.empty;
+        self.uploads += other.uploads;
+        self.upload_bytes += other.upload_bytes;
+        self.making += other.making;
+        self.uploading += other.uploading;
+        self.evictions += other.evictions;
+        self.forgotten_strikes += other.forgotten_strikes;
+        self.forgotten_masks += other.forgotten_masks;
+    }
+
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"runs\":{},\"glyphs\":{},\"hits\":{},\"misses\":{},\"empty\":{},\"uploads\":{},\"upload_bytes\":{},\
+             \"making_us\":{},\"uploading_us\":{},\"evictions\":{},\"forgotten_strikes\":{},\"forgotten_masks\":{}}}",
+            self.runs,
+            self.glyphs,
+            self.hits,
+            self.misses,
+            self.empty,
+            self.uploads,
+            self.upload_bytes,
+            self.making.as_micros(),
+            self.uploading.as_micros(),
+            self.evictions,
+            self.forgotten_strikes,
+            self.forgotten_masks,
+        )
+    }
+}
+
+/// The masks of glyphs, in an atlas of the renderer, by strike, glyph, quarter of a pixel and color.
+pub struct GlyphCache {
+    atlas: Atlas,
+    run_fonts: HashMap<RunFontKey, RunFont, BuildHasherDefault<FastHasher>>,
+    strikes: HashMap<[u32; STRIKE_WORDS], Strike, BuildHasherDefault<FastHasher>>,
+    next_strike: u32,
+    glyphs: FastMap<u64, GlyphSlot>,
+    /// For the check against Skia: a copy of each mask, by its place in the atlas.
+    coverage: Option<FastMap<u64, Vec<u8>>>,
+    counters: GlyphCounters,
+    // What one run uses, kept to save allocations.
+    run_glyphs: Vec<RunGlyph>,
+    requests: Vec<FfiGlyphMaskRequest>,
+    request_keys: Vec<u64>,
+    made: MadeMasks,
+    made_masks: Vec<Option<GlyphMask>>,
+}
+
+impl GlyphCache {
+    /// With `keeps_coverage`, the cache keeps a copy of each mask in memory, see `coverage_of()`.
+    pub fn new(renderer: &Renderer, keeps_coverage: bool) -> Self {
+        Self {
+            atlas: renderer.create_atlas(AtlasFormat::Mask),
+            run_fonts: HashMap::default(),
+            strikes: HashMap::default(),
+            next_strike: 0,
+            glyphs: FastMap::default(),
+            coverage: keeps_coverage.then(FastMap::default),
+            counters: GlyphCounters::default(),
+            run_glyphs: Vec::new(),
+            requests: Vec::new(),
+            request_keys: Vec::new(),
+            made: MadeMasks::default(),
+            made_masks: Vec::new(),
+        }
+    }
+
+    pub fn atlas(&self) -> &Atlas {
+        &self.atlas
+    }
+
+    pub fn take_counters(&mut self) -> GlyphCounters {
+        std::mem::take(&mut self.counters)
+    }
+
+    /// The pages of the atlas, their bytes, the bytes of the masks in them, and the masks.
+    pub fn usage(&self) -> (usize, u64, u64, usize) {
+        let (bytes, used) = (0..self.atlas.page_count())
+            .filter_map(|page| self.atlas.page_usage(page))
+            .fold((0, 0), |(bytes, used), usage| {
+                (
+                    bytes + u64::from(usage.width) * u64::from(usage.height),
+                    used + usage.used_texels,
+                )
+            });
+        (self.atlas.page_count(), bytes, used, self.glyphs.len())
+    }
+
+    /// Whether the masks must be dropped before the next run, because the atlas is over its budget or no strike index
+    /// is left. Draws that read the atlas must run first.
+    pub fn needs_eviction(&self) -> bool {
+        self.usage().1 > ATLAS_BUDGET_BYTES || self.next_strike >= STRIKE_COUNT
+    }
+
+    /// Drops all masks and starts a new atlas, and where no strike index is left, also the strikes.
+    pub fn evict(&mut self, renderer: &Renderer) {
+        self.atlas = renderer.create_atlas(AtlasFormat::Mask);
+        self.glyphs.clear();
+        if let Some(coverage) = &mut self.coverage {
+            coverage.clear();
+        }
+        if self.next_strike >= STRIKE_COUNT {
+            self.run_fonts.clear();
+            self.strikes.clear();
+            self.next_strike = 0;
+        }
+        self.counters.evictions += 1;
+    }
+
+    /// Places the masks of the glyphs of a run, and has the host make those that are missing. Writes the masks that
+    /// fall within the clip in part to `placed`. Answers false where the run draws nothing.
+    pub fn place(
+        &mut self,
+        renderer: &Renderer,
+        host: &FfiRasterHost,
+        request: &FfiGlyphRun,
+        run: &RunToPlace<'_>,
+        placed: &mut Vec<PlacedMask>,
+    ) -> Result<bool, RunFallback> {
+        let font = self.run_font(host, request, run.state.draws_lcd_text);
+        match font.drawing {
+            GlyphRunDrawing::Masks => {}
+            GlyphRunDrawing::Nothing => return Ok(false),
+            drawing => return Err(RunFallback::Drawing(drawing)),
+        }
+        self.counters.runs += 1;
+        let result = self
+            .look_up(run, font)
+            .and_then(|()| self.make_requested(renderer, host, request, run.color, font));
+        if let Err(fallback) = result {
+            self.abandon_requests();
+            return Err(fallback);
+        }
+        let clip = run.state.device_clip;
+        for glyph in &self.run_glyphs {
+            let mask = match glyph.mask {
+                MaskOfGlyph::Ready(mask) => mask,
+                MaskOfGlyph::Requested(index) => match self.made_masks[index as usize] {
+                    Some(mask) => mask,
+                    None => continue,
+                },
+            };
+            let rect = IntRect::new(
+                glyph.x + mask.left,
+                glyph.y + mask.top,
+                mask.location.rect.width,
+                mask.location.rect.height,
+            );
+            if rect.intersected(clip).is_empty() {
+                continue;
+            }
+            placed.push(PlacedMask {
+                location: mask.location,
+                x: rect.x,
+                y: rect.y,
+            });
+        }
+        Ok(true)
+    }
+
+    /// How the host draws the glyphs of runs of the font, as it answered for the same font before, or from the host.
+    fn run_font(&mut self, host: &FfiRasterHost, request: &FfiGlyphRun, draws_lcd_text: bool) -> RunFont {
+        let key = RunFontKey {
+            context_id: request.context_id,
+            resources: request.resources,
+            font_id: request.font_id,
+            scale: request.scale.to_bits(),
+            font_smoothing: request.font_smoothing,
+            matrix_scale_x: request.matrix_scale_x.to_bits(),
+            matrix_scale_y: request.matrix_scale_y.to_bits(),
+            draws_lcd_text,
+        };
+        if let Some(font) = self.run_fonts.get(&key) {
+            return *font;
+        }
+        let mut answer = FfiGlyphRunFont::default();
+        // SAFETY: The host outlives the cache, reads the run during the call, and writes the answer.
+        unsafe { (host.glyph_run_font)(host.host, request, &raw mut answer) };
+        let mut font = RunFont {
+            drawing: answer.drawing,
+            ascent: answer.ascent,
+            masks_follow_luminance: answer.masks_follow_luminance,
+            strike: 0,
+        };
+        if font.drawing == GlyphRunDrawing::Masks {
+            font.strike = match self.strikes.get_mut(&answer.strike) {
+                Some(strike) => {
+                    strike.users += 1;
+                    strike.index
+                }
+                None => {
+                    let index = self.next_strike;
+                    self.next_strike += 1;
+                    self.strikes.insert(answer.strike, Strike { index, users: 1 });
+                    index
+                }
+            };
+        }
+        // NB: The host can hold the font later. A strike index runs out only after the run that takes the last one, see
+        //     `needs_eviction()`.
+        if font.drawing != GlyphRunDrawing::UnknownFont {
+            self.run_fonts.insert(key, font);
+        }
+        font
+    }
+
+    /// Finds the pixel and the mask of each glyph of the run, and requests the masks that are missing.
+    fn look_up(&mut self, run: &RunToPlace<'_>, font: RunFont) -> Result<(), RunFallback> {
+        self.run_glyphs.clear();
+        self.requests.clear();
+        self.request_keys.clear();
+        let state = run.state;
+        let (scale_x, scale_y) = (state.scale_x, state.scale_y);
+        // NB: Skia adds the origin to the translation of the matrix first, see rule 1.
+        let origin_x = run.translation.x * scale_x + state.translate_x;
+        let origin_y = run.translation.y * scale_y + state.translate_y;
+        let color = color_key(run.color, font.masks_follow_luminance);
+        let base_key = u64::from(font.strike) << STRIKE_SHIFT | u64::from(color) << 18;
+        for record in run.glyphs.as_chunks::<GLYPH_RECORD_SIZE>().0 {
+            let (words, _) = record.as_chunks::<4>();
+            let x = f32::from_ne_bytes(words[0]);
+            let y = f32::from_ne_bytes(words[1]);
+            // NB: Skia takes 16 bits of a glyph id.
+            let glyph_id = u32::from_ne_bytes(words[2]) as u16;
+            self.counters.glyphs += 1;
+            // The blob of the run holds these positions, see make_text_blob().
+            let position_x = x * run.scale;
+            let position_y = (y + font.ascent) * run.scale;
+            let shifted_x = position_x * scale_x + origin_x + 0.125;
+            let pixel_x = shifted_x.floor();
+            let pixel_y = (position_y * scale_y + origin_y + 0.5).floor();
+            if !(pixel_x.abs() < 1e8 && pixel_y.abs() < 1e8) {
+                return Err(RunFallback::Mask);
+            }
+            let quarter = ((shifted_x - pixel_x) * 4.0).floor().clamp(0.0, 3.0) as u8;
+            let key = base_key | u64::from(quarter) << 16 | u64::from(glyph_id);
+            let mask = match self.glyphs.entry(key) {
+                Entry::Occupied(slot) => match slot.get() {
+                    GlyphSlot::Empty => {
+                        self.counters.hits += 1;
+                        continue;
+                    }
+                    GlyphSlot::Unusable => return Err(RunFallback::Mask),
+                    GlyphSlot::Mask { mask, .. } => {
+                        self.counters.hits += 1;
+                        MaskOfGlyph::Ready(*mask)
+                    }
+                    GlyphSlot::Requested(index) => {
+                        self.counters.hits += 1;
+                        MaskOfGlyph::Requested(*index)
+                    }
+                },
+                Entry::Vacant(slot) => {
+                    let index = self.requests.len() as u32;
+                    slot.insert(GlyphSlot::Requested(index));
+                    self.requests.push(FfiGlyphMaskRequest {
+                        glyph_id,
+                        subpixel_x: quarter,
+                    });
+                    self.request_keys.push(key);
+                    MaskOfGlyph::Requested(index)
+                }
+            };
+            self.run_glyphs.push(RunGlyph {
+                x: pixel_x as i32,
+                y: pixel_y as i32,
+                mask,
+            });
+        }
+        Ok(())
+    }
+
+    /// Has the host make the masks that the run requested, and puts them into the atlas.
+    fn make_requested(
+        &mut self,
+        renderer: &Renderer,
+        host: &FfiRasterHost,
+        request: &FfiGlyphRun,
+        color: Color,
+        font: RunFont,
+    ) -> Result<(), RunFallback> {
+        self.made_masks.clear();
+        if self.requests.is_empty() {
+            return Ok(());
+        }
+        let start = Instant::now();
+        make_masks(
+            host,
+            request,
+            mask_color(color, font.masks_follow_luminance),
+            &self.requests,
+            &mut self.made,
+        );
+        self.counters.making += start.elapsed();
+        self.counters.misses += self.requests.len() as u64;
+        let start = Instant::now();
+        let mut result = Ok(());
+        for (index, key) in self.request_keys.iter().enumerate() {
+            let made = self.made.masks.get(index).cloned().flatten();
+            let (slot, mask) = match made {
+                Some((rect, _)) if rect.width == 0 || rect.height == 0 => {
+                    self.counters.empty += 1;
+                    (GlyphSlot::Empty, None)
+                }
+                Some((rect, bytes)) if rect.width <= LARGEST_MASK_SIDE && rect.height <= LARGEST_MASK_SIDE => {
+                    match renderer.allocate_in_atlas(&mut self.atlas, rect.width as u32, rect.height as u32) {
+                        Some(region) => {
+                            let bytes = &self.made.bytes[bytes];
+                            if !renderer.upload_to_atlas(&self.atlas, &region, bytes, rect.width as usize) {
+                                self.atlas.free(region);
+                                result = Err(RunFallback::Mask);
+                                self.glyphs.insert(*key, GlyphSlot::Unusable);
+                                self.made_masks.push(None);
+                                continue;
+                            }
+                            self.counters.uploads += 1;
+                            self.counters.upload_bytes += bytes.len() as u64;
+                            let mask = GlyphMask {
+                                location: region.location(),
+                                left: rect.x,
+                                top: rect.y,
+                            };
+                            if let Some(coverage) = &mut self.coverage {
+                                coverage.insert(location_key(mask.location), bytes.to_vec());
+                            }
+                            (GlyphSlot::Mask { mask, region }, Some(mask))
+                        }
+                        None => (GlyphSlot::Unusable, None),
+                    }
+                }
+                _ => (GlyphSlot::Unusable, None),
+            };
+            if matches!(slot, GlyphSlot::Unusable) {
+                result = Err(RunFallback::Mask);
+            }
+            self.glyphs.insert(*key, slot);
+            self.made_masks.push(mask);
+        }
+        self.request_keys.clear();
+        self.counters.uploading += start.elapsed();
+        result
+    }
+
+    /// Forgets the requests of a run that falls back, which were not answered.
+    fn abandon_requests(&mut self) {
+        for key in self.request_keys.drain(..) {
+            if let Some(GlyphSlot::Requested(_)) = self.glyphs.get(&key) {
+                self.glyphs.remove(&key);
+            }
+        }
+    }
+
+    /// The copy of the mask at a place in the atlas, where the cache keeps copies.
+    pub fn coverage_of(&self, location: AtlasLocation) -> Option<&[u8]> {
+        self.coverage.as_ref()?.get(&location_key(location)).map(Vec::as_slice)
+    }
+
+    /// Drops what the fonts of the context that it no longer draws were drawn with: the fonts of its page other than
+    /// these, or all of its fonts. Draws that read the atlas must run first, as the masks of strikes that no other font
+    /// uses are freed.
+    pub fn keep_only_fonts(&mut self, context_id: u64, page_font_ids: Option<&[u64]>) {
+        let mut released = Vec::new();
+        self.run_fonts.retain(|key, font| {
+            let keeps = key.context_id != context_id
+                || page_font_ids
+                    .is_some_and(|ids| key.resources != PaintingResources::Page || ids.contains(&key.font_id));
+            if !keeps && font.drawing == GlyphRunDrawing::Masks {
+                released.push(font.strike);
+            }
+            keeps
+        });
+        if released.is_empty() {
+            return;
+        }
+        let mut forgotten = Vec::new();
+        self.strikes.retain(|_, strike| {
+            let releases = released.iter().filter(|index| **index == strike.index).count() as u32;
+            strike.users = strike.users.saturating_sub(releases);
+            if strike.users == 0 {
+                forgotten.push(strike.index);
+            }
+            strike.users > 0
+        });
+        if forgotten.is_empty() {
+            return;
+        }
+        self.counters.forgotten_strikes += forgotten.len() as u64;
+        let mut freed = 0;
+        self.glyphs.retain(|key, slot| {
+            if !forgotten.contains(&((key >> STRIKE_SHIFT) as u32)) {
+                return true;
+            }
+            if let GlyphSlot::Mask { mask, region } = std::mem::replace(slot, GlyphSlot::Empty) {
+                if let Some(coverage) = &mut self.coverage {
+                    coverage.remove(&location_key(mask.location));
+                }
+                self.atlas.free(region);
+                freed += 1;
+            }
+            false
+        });
+        self.counters.forgotten_masks += freed;
+    }
+}
+
+/// Has the host make the masks of the requests, see `make_glyph_masks` of `FfiRasterHost`.
+fn make_masks(
+    host: &FfiRasterHost,
+    request: &FfiGlyphRun,
+    color: Color,
+    requests: &[FfiGlyphMaskRequest],
+    made: &mut MadeMasks,
+) {
+    made.masks.clear();
+    made.masks.resize(requests.len(), None);
+    made.bytes.clear();
+    unsafe extern "C" fn receive(receiver: *mut c_void, index: usize, rect: IntRect, bytes: ak::Span<'_, u8>) {
+        // SAFETY: The receiver is the masks below, and the host lends the bytes for the call.
+        let (made, bytes) = unsafe { (&mut *receiver.cast::<MadeMasks>(), bytes.as_slice()) };
+        let size = rect.width.max(0) as usize * rect.height.max(0) as usize;
+        if rect.width < 0 || bytes.len() != size || index >= made.masks.len() {
+            return;
+        }
+        let start = made.bytes.len();
+        made.bytes.extend_from_slice(bytes);
+        made.masks[index] = Some((rect, start..made.bytes.len()));
+    }
+    // SAFETY: The host outlives the cache, reads the run and the requests during the call, and calls the receiver only
+    //         before it returns.
+    unsafe {
+        (host.make_glyph_masks)(
+            host.host,
+            request,
+            color,
+            ak::Span::new(requests),
+            (&raw mut *made).cast(),
+            receive,
+        );
+    }
+}
+
+/// The luminance class of a color, see rule 3: the top 3 bits of each channel, widened back to 8 bits by repeating
+/// them, weighted as the luminance of Rec. 709, and the top 3 bits of that.
+fn luminance_class(color: Color) -> u32 {
+    let widened = |channel: u8| {
+        let top = u32::from(channel >> 5);
+        top << 5 | top << 2 | top >> 1
+    };
+    let luminance = (54 * widened(color.red()) + 183 * widened(color.green()) + 19 * widened(color.blue())) >> 8;
+    luminance >> 5
+}
+
+/// The part of the color that the masks depend on: its luminance class, or its RGB.
+fn color_key(color: Color, follows_luminance: bool) -> u32 {
+    if follows_luminance {
+        luminance_class(color)
+    } else {
+        color.0 & 0x00ff_ffff
+    }
+}
+
+/// An opaque color with the same key, which the host draws the masks in.
+fn mask_color(color: Color, follows_luminance: bool) -> Color {
+    if follows_luminance {
+        // A gray has the luminance of its channels, so this gray has the class.
+        let gray = (luminance_class(color) * 32) as u8;
+        Color::from_rgb(gray, gray, gray)
+    } else {
+        color.with_alpha(255)
+    }
+}
+
+fn location_key(location: AtlasLocation) -> u64 {
+    // Pages are at most 4096 texels wide and high.
+    u64::from(location.page) << 32 | (location.rect.x as u64) << 16 | location.rect.y as u64
+}

@@ -177,10 +177,10 @@ fn class_of_command(call: &Call<'_>, command_type: DisplayListCommandType) -> Cl
         }
     };
     match command_type {
-        T::PaintCaret => Class::NativeLeaf(Fallback::SelfContained(bound)),
-        // Without LCD text, which a painting on the GPU does not draw, these draw with source-over.
-        T::DrawGlyphRun
-        | T::PaintOuterBoxShadow
+        // Without LCD text, which a painting on the GPU does not draw, glyph runs draw with source-over.
+        T::PaintCaret | T::DrawGlyphRun => Class::NativeLeaf(Fallback::SelfContained(bound)),
+        // Without LCD text, these draw with source-over too.
+        T::PaintOuterBoxShadow
         | T::PaintInnerBoxShadow
         | T::PaintPathBoxShadow
         | T::PaintTextShadow

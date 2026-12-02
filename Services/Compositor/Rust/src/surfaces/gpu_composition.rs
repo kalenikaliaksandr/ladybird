@@ -41,9 +41,10 @@
 
 use crate::backing_stores::RendererImage;
 use crate::raster_host::{
-    FfiCanvasState, FfiLayerPixels, FfiRasterHost, FfiSurfacePixels, PaintingResources, SurfaceBlend, SurfaceSampling,
-    paint_through_host,
+    FfiCanvasState, FfiGlyphRun, FfiLayerPixels, FfiRasterHost, FfiSurfacePixels, PaintingResources, SurfaceBlend,
+    SurfaceSampling, paint_through_host,
 };
+use crate::surfaces::glyph_masks::{GlyphCache, GlyphCounters, PlacedMask, RunFallback, RunToPlace};
 use crate::surfaces::gpu_painter::{
     DrawList, GpuPainter, PainterCounters, PainterLists, Scratch, WholeSkiaPaint, target_texture_is_current,
 };
@@ -186,6 +187,7 @@ struct Counters {
     /// Of the outermost paints through a painter of the GPU, without the transfers and the GPU draws.
     painter_paint: Duration,
     painter: PainterCounters,
+    glyphs: GlyphCounters,
     skia_clears: u64,
     /// Draws of a surface into another that Skia does in place of the GPU.
     skia_draws: u64,
@@ -223,6 +225,7 @@ impl Counters {
         self.skia_paint += other.skia_paint;
         self.painter_paint += other.painter_paint;
         self.painter.add(&other.painter);
+        self.glyphs.add(&other.glyphs);
         self.skia_clears += other.skia_clears;
         self.skia_draws += other.skia_draws;
         self.uploads += other.uploads;
@@ -293,6 +296,7 @@ impl Counters {
             let _ = write!(json, "{separator}\"{name}\":{value}");
         }
         let _ = write!(json, ",\"painter\":{}", self.painter.to_json());
+        let _ = write!(json, ",\"glyphs\":{}", self.glyphs.to_json());
         json.push('}');
         json
     }
@@ -332,6 +336,8 @@ pub struct GpuComposition {
     /// Scratch surfaces and textures of native layers that no painter uses now.
     spare_scratches: RefCell<Vec<Scratch>>,
     spare_layer_textures: RefCell<Vec<Texture>>,
+    /// The masks of glyphs that native glyph runs draw.
+    glyphs: RefCell<GlyphCache>,
     /// A developer mode that paints each painting with Skia too and compares the pixels, see painter_differential.rs.
     checks_paints_against_skia: bool,
     differential: RefCell<DifferentialCounters>,
@@ -343,13 +349,17 @@ const SPARE_LAYER_TEXTURE_COUNT: usize = 8;
 
 /// How often the totals go to the standard error.
 const TOTALS_LOG_INTERVAL: Duration = Duration::from_secs(10);
+const CHECKED_TOTALS_LOG_INTERVAL: Duration = Duration::from_secs(1);
 
 impl GpuComposition {
     pub fn new(device: &GpuDevice, shared_textures: Option<SharedTextures>, host: FfiRasterHost) -> Self {
+        let renderer = Renderer::new(&device.device, &device.queue);
+        let checks_paints_against_skia = std::env::var_os("LADYBIRD_WGPU_PAINTING_CHECK_AGAINST_SKIA").is_some();
         Self {
             device: device.device.clone(),
             queue: device.queue.clone(),
-            renderer: RefCell::new(Renderer::new(&device.device, &device.queue)),
+            glyphs: RefCell::new(GlyphCache::new(&renderer, checks_paints_against_skia)),
+            renderer: RefCell::new(renderer),
             shares_textures: Cell::new(shared_textures.is_some()),
             shared_textures,
             host,
@@ -361,7 +371,7 @@ impl GpuComposition {
             painters: RefCell::default(),
             spare_scratches: RefCell::default(),
             spare_layer_textures: RefCell::default(),
-            checks_paints_against_skia: std::env::var_os("LADYBIRD_WGPU_PAINTING_CHECK_AGAINST_SKIA").is_some(),
+            checks_paints_against_skia,
             differential: RefCell::default(),
         }
     }
@@ -627,12 +637,44 @@ impl GpuComposition {
         if list.is_empty() {
             return;
         }
-        self.render(&list.target, &list.draws());
+        let glyphs = self.glyphs.borrow();
+        self.render(&list.target, &list.draws(glyphs.atlas()));
+        drop(glyphs);
         let released = list.did_render();
         let mut spares = self.spare_layer_textures.borrow_mut();
         spares.extend(released);
         let excess = spares.len().saturating_sub(SPARE_LAYER_TEXTURE_COUNT);
         spares.drain(..excess);
+    }
+
+    /// Places the masks of a glyph run, see `GlyphCache::place()`. Drops all masks first where the atlas is over its
+    /// budget, after the draws that read them ran.
+    pub(super) fn place_glyph_run(
+        &self,
+        request: &FfiGlyphRun,
+        run: &RunToPlace<'_>,
+        placed: &mut Vec<PlacedMask>,
+    ) -> Result<bool, RunFallback> {
+        if self.glyphs.borrow().needs_eviction() {
+            self.flush_painters();
+            self.glyphs.borrow_mut().evict(&self.renderer.borrow());
+        }
+        self.glyphs
+            .borrow_mut()
+            .place(&self.renderer.borrow(), &self.host, request, run, placed)
+    }
+
+    /// Drops the masks of the fonts that the context no longer draws: the fonts of its page other than these, or all of
+    /// its fonts.
+    pub fn keep_only_glyphs_of_fonts(&self, context_id: u64, page_font_ids: Option<&[u64]>) {
+        // The masks that are freed can be given out again, so the draws that read them run first.
+        self.flush_painters();
+        self.glyphs.borrow_mut().keep_only_fonts(context_id, page_font_ids);
+    }
+
+    /// The copy of a mask that native glyph runs draw, which the check against Skia keeps.
+    pub(super) fn glyph_coverage(&self, mask: &PlacedMask) -> Option<Vec<u8>> {
+        self.glyphs.borrow().coverage_of(mask.location).map(<[u8]>::to_vec)
     }
 
     pub(super) fn differential_counters(&self) -> std::cell::RefMut<'_, DifferentialCounters> {
@@ -792,14 +834,18 @@ impl GpuComposition {
         if self.paint_depth.get() > 0 {
             return;
         }
-        let frame = std::mem::take(&mut *self.frame.borrow_mut());
+        let mut frame = std::mem::take(&mut *self.frame.borrow_mut());
+        let glyphs = self.glyphs.borrow_mut().take_counters();
+        frame.glyphs.add(&glyphs);
         let mut total = self.total.borrow_mut();
         total.add(&frame);
         let json = format!(
-            "{{\"ended_by\":\"{ended_by}\",\"frame\":{},\"total\":{}}}",
+            "{{\"ended_by\":\"{ended_by}\",\"frame\":{},\"total\":{},\"glyph_atlas\":{}}}",
             frame.to_json(),
-            total.to_json()
+            total.to_json(),
+            self.glyph_atlas_json()
         );
+        drop(total);
         // SAFETY: The host outlives this, and reads the name and the data during the call.
         unsafe {
             (self.host.log_stats_event)(
@@ -808,15 +854,32 @@ impl GpuComposition {
                 ak::Span::new(json.as_bytes()),
             );
         }
-        if self.totals_logged_at.get().elapsed() >= TOTALS_LOG_INTERVAL {
+        // The check against Skia logs its totals more often, as the processes of tests live only for a short time.
+        let interval = if self.checks_paints_against_skia {
+            CHECKED_TOTALS_LOG_INTERVAL
+        } else {
+            TOTALS_LOG_INTERVAL
+        };
+        if self.totals_logged_at.get().elapsed() >= interval {
             self.totals_logged_at.set(Instant::now());
-            ak::warnln!("Compositor: wgpu composition so far: {}", total.to_json());
-            if self.checks_paints_against_skia {
-                ak::warnln!(
-                    "Compositor: wgpu paints checked against Skia so far: {}",
-                    self.differential.borrow().to_json()
-                );
-            }
+            self.log_totals();
+        }
+    }
+
+    fn glyph_atlas_json(&self) -> String {
+        let (pages, page_bytes, mask_bytes, masks) = self.glyphs.borrow().usage();
+        format!("{{\"pages\":{pages},\"page_bytes\":{page_bytes},\"mask_bytes\":{mask_bytes},\"masks\":{masks}}}")
+    }
+
+    /// Writes the totals so far to the standard error, which helper processes log.
+    fn log_totals(&self) {
+        ak::warnln!("Compositor: wgpu composition so far: {}", self.total.borrow().to_json());
+        ak::warnln!("Compositor: wgpu glyph atlas: {}", self.glyph_atlas_json());
+        if self.checks_paints_against_skia {
+            ak::warnln!(
+                "Compositor: wgpu paints checked against Skia so far: {}",
+                self.differential.borrow().to_json()
+            );
         }
     }
 

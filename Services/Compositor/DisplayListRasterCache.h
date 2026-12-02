@@ -10,6 +10,7 @@
 #include <AK/HashMap.h>
 #include <AK/Noncopyable.h>
 #include <AK/NonnullOwnPtr.h>
+#include <AK/Optional.h>
 #include <AK/OwnPtr.h>
 #include <AK/RefPtr.h>
 #include <AK/Span.h>
@@ -23,6 +24,7 @@
 #include <LibMedia/VideoSinkHandle.h>
 #include <LibMediaCodecs/Forward.h>
 
+class SkFont;
 class SkImage;
 class SkImageFilter;
 class SkPath;
@@ -65,6 +67,10 @@ struct Traits<Compositor::TextBlobCacheKey> : public DefaultTraits<Compositor::T
 }
 
 namespace Compositor {
+
+// The Skia font that the glyph runs of a font at a scale are drawn with, in text blobs and in glyph masks alike. Empty
+// where nothing is drawn: for an invisible font, or one whose typeface Skia cannot load.
+Optional<SkFont> glyph_run_skia_font(Gfx::Font const&, float scale, u8 font_smoothing, bool uses_lcd_text);
 
 // The Skia images and text blobs that the player makes from the fonts and the image frames that one display list, or
 // what else is painted, draws. They are kept until it stops drawing what they were made from.

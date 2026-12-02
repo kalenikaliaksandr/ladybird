@@ -12,6 +12,7 @@ set(SOURCES
     DrawnResources.cpp
     FontSkia.cpp
     GainMapSkia.cpp
+    GlyphMasks.cpp
     ConnectionFromClient.cpp
     ConnectionFromPresentation.cpp
     ConnectionFromWebContent.cpp
