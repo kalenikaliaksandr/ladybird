@@ -7,6 +7,7 @@
 //! The GPU renderer of the Compositor.
 
 mod atlas;
+mod blur;
 mod color_space;
 mod coverage;
 pub mod device;
@@ -18,12 +19,14 @@ mod instance;
 mod mipmap;
 mod path;
 mod renderer;
+mod shadow;
 
 pub use atlas::{Atlas, AtlasFormat, AtlasLocation, AtlasRegion, PageUsage};
+pub use blur::BlurEdge;
 pub use coverage::{Coverage, CoverageQuad};
 pub use draw::{
-    AlphaType, BlendMode, Color, CornerRadii, CornerRadius, Draw, Filter, IntRect, Paint, Rect, RoundedRect,
-    SourceConstraint, Tiling, Transform,
+    AlphaType, BlendMode, Color, CornerRadii, CornerRadius, Draw, Filter, IntRect, MaskPlacement, Paint, Rect,
+    RoundedRect, Shadow, ShadowClip, ShadowShape, SourceConstraint, Tiling, Transform,
 };
 pub use gradient::{
     ColorStop, Gradient, GradientDescription, GradientShape, HueInterpolation, Interpolation, InterpolationColorSpace,
@@ -33,5 +36,5 @@ pub use path::{
     AffineTransform, DEFAULT_MAX_LINES, DEFAULT_TOLERANCE, FillRefusal, FillRule, MAX_CLIP_SIZE,
     MAX_LINES_LEFT_OF_CLIP_PER_ROW, PathElement, PathRasterizer, Point,
 };
-pub use renderer::{ImageError, ReadbackError, RenderStats, Renderer, TEXTURE_FORMAT, Texture};
+pub use renderer::{BlurError, BlurRequest, ImageError, ReadbackError, RenderStats, Renderer, TEXTURE_FORMAT, Texture};
 pub use wgpu;

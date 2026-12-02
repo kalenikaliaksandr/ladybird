@@ -1,0 +1,138 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+// The passes of blurs. The renderer puts region.wgsl before this file. One rect is read from a vertex buffer that
+// steps once per instance. The locations must match BlurInstance in blur.rs.
+struct BlurInput {
+    // The rect to draw, in clip space, as (left, top, right, bottom).
+    @location(0) clip_rect: vec4<f32>,
+    // The target texel at the top-left corner of the rect.
+    @location(1) origin: vec2<i32>,
+    // Added to the position of a target texel from the origin, gives the position in the source that the pass reads.
+    @location(2) offset: vec2<i32>,
+    // The source texels that the pass reads, as (left, top, right, bottom).
+    @location(3) source_rect: vec4<i32>,
+    // Blur: the first texel of the kernel in kernel_texture, the radius, and 1 for a vertical pass.
+    // Prepare: the edge mode, 1 to keep only the alpha, and the scales along x and y.
+    // Output: the scales of the region along x and y, and 1 to tint the coverage with the color.
+    @location(4) params: vec4<u32>,
+    // Output: the premultiplied color of the tint.
+    @location(5) color: vec4<f32>,
+}
+
+// The edge modes of a prepare pass, as BlurEdge in blur.rs.
+const TRANSPARENT: u32 = 0u;
+const CLAMP: u32 = 1u;
+const MIRROR: u32 = 2u;
+
+// The texture of kernel weights is 2^8 = 256 texels wide, as KERNEL_TEXTURE_WIDTH in blur.rs.
+const KERNEL_WIDTH_BITS: u32 = 8u;
+
+@group(0) @binding(0) var source: texture_2d<f32>;
+@group(0) @binding(1) var bilinear_sampler: sampler;
+// The weights of a kernel at the offsets 0 to radius, four to a texel. The binding is the one of the gradient texture,
+// whose bind group layout the blur passes share.
+@group(1) @binding(2) var kernel_texture: texture_2d<f32>;
+
+struct Varyings {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) origin: vec2<i32>,
+    @location(1) @interpolate(flat) offset: vec2<i32>,
+    @location(2) @interpolate(flat) source_rect: vec4<i32>,
+    @location(3) @interpolate(flat) params: vec4<u32>,
+    @location(4) @interpolate(flat) color: vec4<f32>,
+}
+
+@vertex
+fn vertex_main(@builtin(vertex_index) vertex: u32, input: BlurInput) -> Varyings {
+    // Two triangles that share the diagonal from the top-right corner to the bottom-left corner.
+    var right = array<bool, 6>(false, true, false, false, true, true);
+    var bottom = array<bool, 6>(false, false, true, true, false, true);
+    let rect = input.clip_rect;
+    let position = vec4<f32>(select(rect.x, rect.z, right[vertex]), select(rect.y, rect.w, bottom[vertex]), 0.0, 1.0);
+    return Varyings(position, input.origin, input.offset, input.source_rect, input.params, input.color);
+}
+
+// The position of the target texel from the origin of the rect, plus the offset.
+fn source_position(varyings: Varyings) -> vec2<i32> {
+    return vec2<i32>(floor(varyings.position.xy)) - varyings.origin + varyings.offset;
+}
+
+fn kernel_weights(index: u32) -> vec4<f32> {
+    let width_mask = (1u << KERNEL_WIDTH_BITS) - 1u;
+    return textureLoad(kernel_texture, vec2<u32>(index & width_mask, index >> KERNEL_WIDTH_BITS), 0);
+}
+
+// Applies the kernel along one axis. Taps outside the source rect read transparent texels.
+@fragment
+fn blur_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
+    let center = source_position(varyings);
+    let step = select(vec2<i32>(1, 0), vec2<i32>(0, 1), varyings.params.z != 0u);
+    let radius = i32(varyings.params.y);
+    let rect = varyings.source_rect;
+    var sum = load_in_region(source, center, rect) * kernel_weights(varyings.params.x).x;
+    for (var distance = 1; distance <= radius; distance++) {
+        let weight = kernel_weights(varyings.params.x + u32(distance >> 2u))[distance & 3];
+        let taps = load_in_region(source, center + step * distance, rect) +
+            load_in_region(source, center - step * distance, rect);
+        sum += weight * taps;
+    }
+    return sum;
+}
+
+// Maps a position on one axis into [start, start + size) as the mirror mode does: ... c b a | a b c ... .
+fn mirrored(position: i32, start: i32, size: i32) -> i32 {
+    let period = 2 * size;
+    var offset = (position - start) % period;
+    if offset < 0 {
+        offset += period;
+    }
+    if offset >= size {
+        offset = period - 1 - offset;
+    }
+    return start + offset;
+}
+
+fn edge_texel(position: vec2<i32>, rect: vec4<i32>, mode: u32) -> vec4<f32> {
+    var texel = position;
+    if mode == CLAMP {
+        texel = clamp(position, rect.xy, rect.zw - 1);
+    } else if mode == MIRROR {
+        let size = rect.zw - rect.xy;
+        texel = vec2<i32>(mirrored(position.x, rect.x, size.x), mirrored(position.y, rect.y, size.y));
+    }
+    return load_in_region(source, texel, rect);
+}
+
+// Copies the source rect into a region, with what the edge mode gives past it. With scales above 1, each target
+// texel gets the average of a rect of scale x by scale y source texels.
+@fragment
+fn prepare_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
+    let scale = vec2<i32>(max(varyings.params.zw, vec2<u32>(1u)));
+    let first = (vec2<i32>(floor(varyings.position.xy)) - varyings.origin) * scale + varyings.offset;
+    var sum = vec4<f32>(0.0);
+    for (var row = 0; row < scale.y; row++) {
+        for (var column = 0; column < scale.x; column++) {
+            sum += edge_texel(first + vec2<i32>(column, row), varyings.source_rect, varyings.params.x);
+        }
+    }
+    let color = sum / f32(scale.x * scale.y);
+    if varyings.params.y != 0u {
+        return vec4<f32>(color.a);
+    }
+    return color;
+}
+
+// Writes a blurred region into the target. A region of coverage is drawn in the tint color.
+@fragment
+fn output_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
+    let position = vec2<i32>(floor(varyings.position.xy)) - varyings.origin + varyings.offset;
+    let value = read_region(source, bilinear_sampler, position, varyings.source_rect, varyings.params.xy);
+    if varyings.params.z != 0u {
+        return varyings.color * value.r;
+    }
+    return value;
+}

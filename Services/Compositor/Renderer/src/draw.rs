@@ -241,6 +241,62 @@ pub struct Tiling {
     pub repeat_y: bool,
 }
 
+/// A region of a mask atlas at a whole-pixel position in the target, as `Draw::DrawMask` places it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaskPlacement {
+    pub location: AtlasLocation,
+    pub x: i32,
+    pub y: i32,
+}
+
+/// The shape whose coverage a shadow blurs.
+#[derive(Clone, Copy, Debug)]
+pub enum ShadowShape<'a> {
+    /// A rounded rect in local space, antialiased.
+    RoundedRect(RoundedRect),
+    /// What lies inside `outer` and outside `inner`, both in local space, as an inner box shadow blurs it. The
+    /// coverage of a pixel is that of `outer` minus that of `inner`, which is exact where `inner` lies inside `outer`.
+    Ring { outer: RoundedRect, inner: RoundedRect },
+    /// The coverage of a path, at its place in target pixels. The transform does not apply to it.
+    Coverage(&'a Coverage),
+    /// Regions of a mask atlas, such as glyphs, at whole target pixels, blurred as one mask. The transform does not
+    /// apply to them. Nothing is drawn if the atlas is not a mask atlas, and a region outside its pages is left out.
+    Masks {
+        atlas: &'a Atlas,
+        masks: &'a [MaskPlacement],
+    },
+}
+
+/// Where a shadow is drawn, besides the scissor rect.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum ShadowClip<'a> {
+    #[default]
+    None,
+    /// Only inside the rounded rect, which is in local space: each pixel is drawn times its coverage.
+    InsideRoundedRect(RoundedRect),
+    /// Only outside the rounded rect: each pixel is drawn times 1 minus its coverage.
+    OutsideRoundedRect(RoundedRect),
+    /// Only inside the coverage of a path, in target pixels: each pixel is drawn times its coverage.
+    InsideCoverage(&'a Coverage),
+    /// Only outside the coverage of a path: each pixel is drawn times 1 minus its coverage.
+    OutsideCoverage(&'a Coverage),
+}
+
+/// A blurred shadow, see `Draw::Shadow`.
+#[derive(Clone, Copy, Debug)]
+pub struct Shadow<'a> {
+    pub shape: ShadowShape<'a>,
+    /// Maps the rounded rects of the shape and of the clip from local space to target pixels.
+    pub transform: Transform,
+    /// The standard deviation of the blur in local units. The renderer scales it to target pixels as Skia scales the
+    /// sigma of a mask filter: by the geometric mean of the lengths that the transform gives to the local x and y
+    /// units, at the origin, or at the middle of the shape under a transform with perspective. A sigma that is not a
+    /// positive number blurs nothing.
+    pub sigma: f32,
+    pub color: Color,
+    pub clip: ShadowClip<'a>,
+}
+
 /// One step of a draw list. The renderer runs the steps in order, so later draws paint over earlier ones.
 #[derive(Clone, Copy, Debug)]
 pub enum Draw<'a> {
@@ -350,4 +406,13 @@ pub enum Draw<'a> {
         clip: Option<&'a RoundedRect>,
         blend_mode: BlendMode,
     },
+    /// Draws the coverage of the shape, blurred, in the color with source-over blending, as Skia's mask filter of the
+    /// normal blur style draws it: Skia's kernels (see blur.rs), with transparent pixels around the shape. At a sigma of
+    /// 1/3 of a target pixel or less, the shape is drawn without a blur. The blurred coverage of a rect whose sides are
+    /// parallel to the target follows the closed form that Skia uses for it. `ShadowShape::Masks` follows Skia's blur
+    /// image filter instead, as a text shadow does: it blurs at every sigma above zero.
+    ///
+    /// The renderer makes the blurred coverage of the shadows of a list in passes before the list, so a shadow costs
+    /// no break of the draw list.
+    Shadow(&'a Shadow<'a>),
 }
