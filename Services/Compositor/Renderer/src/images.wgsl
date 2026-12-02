@@ -1,0 +1,264 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+// Image draws. The renderer puts coverage.wgsl before this file. One draw is read from a vertex buffer that steps
+// once per instance. The locations must match ImageInstance in image.rs.
+//
+// The texels are read with loads, and filtered here: a bilinear filter mixes the four texels around the point with
+// weights in floats, as Skia's CPU raster backend does, and each tap can wrap, repeat the edge or be transparent.
+struct ImageInput {
+    // Rows of the map from a local point (x, y, 1) to clip space (x, y, w).
+    @location(0) to_clip_x: vec3<f32>,
+    @location(1) to_clip_y: vec3<f32>,
+    @location(2) to_clip_w: vec3<f32>,
+    // Rows of the map from a target pixel position (x, y, 1) to a local point in homogeneous form.
+    @location(3) to_local_x: vec3<f32>,
+    @location(4) to_local_y: vec3<f32>,
+    @location(5) to_local_w: vec3<f32>,
+    // The map from a local point to texel space: texel = local * xy + zw.
+    @location(6) to_texel: vec4<f32>,
+    // The quad to rasterize, as (left, top, right, bottom) in local space.
+    @location(7) quad: vec4<f32>,
+    // The edges that get antialiasing, in local space.
+    @location(8) shape: vec4<f32>,
+    // The texels that the draw reads, in texels of the texture. Whole numbers.
+    @location(9) source: vec4<f32>,
+    // The rounded rect that limits the draw, in local space, and its radii.
+    @location(10) clip: vec4<f32>,
+    @location(11) clip_radii_x: vec4<f32>,
+    @location(12) clip_radii_y: vec4<f32>,
+    // The distance from one copy to the next in texels, the first mip level to read and the weight of the next.
+    @location(13) sampling: vec4<f32>,
+    @location(14) flags: u32,
+}
+
+// The flags, as in image.rs.
+const BILINEAR: u32 = 1u;
+const MIPMAPS: u32 = 2u;
+// Two bits of AlphaType: 0 premultiplied, 1 unpremultiplied, 2 opaque.
+const ALPHA_SHIFT: u32 = 2u;
+const UNPREMULTIPLIED: u32 = 1u;
+const OPAQUE: u32 = 2u;
+const ANTIALIAS: u32 = 16u;
+const CLIP: u32 = 32u;
+// Two bits for the mode of x, then two bits for the mode of y.
+const MODE_SHIFT: u32 = 6u;
+const ERASE: u32 = 1024u;
+const ROUNDED: u32 = 2048u;
+
+// The modes of an axis. CLAMP positions are in texels of the texture, the other positions in texels of the copy at
+// the tile.
+const CLAMP: u32 = 0u;
+const REPEAT: u32 = 1u;
+const REPEAT_WITH_GAPS: u32 = 2u;
+const DECAL: u32 = 3u;
+
+@group(0) @binding(0) var base_level: texture_2d<f32>;
+// Mip levels 1 and on of the texture, as its levels 0 and on. A texture without them binds its base level here, which
+// no draw then reads.
+@group(0) @binding(1) var mip_levels: texture_2d<f32>;
+
+// The values of the instance that the fragment stage needs. They are the same for every vertex of the quad.
+struct Varyings {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) to_local_x: vec3<f32>,
+    @location(1) @interpolate(flat) to_local_y: vec3<f32>,
+    @location(2) @interpolate(flat) to_local_w: vec3<f32>,
+    @location(3) @interpolate(flat) to_texel: vec4<f32>,
+    @location(4) @interpolate(flat) shape: vec4<f32>,
+    @location(5) @interpolate(flat) source: vec4<f32>,
+    @location(6) @interpolate(flat) clip: vec4<f32>,
+    @location(7) @interpolate(flat) clip_radii_x: vec4<f32>,
+    @location(8) @interpolate(flat) clip_radii_y: vec4<f32>,
+    @location(9) @interpolate(flat) sampling: vec4<f32>,
+    @location(10) @interpolate(flat) flags: u32,
+}
+
+@vertex
+fn vertex_main(@builtin(vertex_index) vertex: u32, instance: ImageInput) -> Varyings {
+    // Two triangles that share the diagonal from the top-right corner to the bottom-left corner.
+    var right = array<bool, 6>(false, true, false, false, true, true);
+    var bottom = array<bool, 6>(false, false, true, true, false, true);
+    let quad = instance.quad;
+    let point = vec3<f32>(select(quad.x, quad.z, right[vertex]), select(quad.y, quad.w, bottom[vertex]), 1.0);
+    let clip = vec3<f32>(
+        dot(instance.to_clip_x, point),
+        dot(instance.to_clip_y, point),
+        dot(instance.to_clip_w, point),
+    );
+    // With a depth of zero, the rasterizer clips away the parts where w < 0. They are behind the viewer.
+    return Varyings(
+        vec4<f32>(clip.x, clip.y, 0.0, clip.z),
+        instance.to_local_x,
+        instance.to_local_y,
+        instance.to_local_w,
+        instance.to_texel,
+        instance.shape,
+        instance.source,
+        instance.clip,
+        instance.clip_radii_x,
+        instance.clip_radii_y,
+        instance.sampling,
+        instance.flags,
+    );
+}
+
+// The taps of the filter along one axis: the texel indices of the first and the second tap, the weight of the second,
+// and whether each tap reads a texel. A tap that does not is transparent.
+struct AxisTaps {
+    first: i32,
+    second: i32,
+    fraction: f32,
+    first_inside: bool,
+    second_inside: bool,
+}
+
+// Maps a tap of a copy, where 0 is the first texel of the source, to a texel of the texture. The second value is 1 if
+// the tap reads that texel, or 0 if it is transparent. A tap past the copy reads the texel of the copy before or after
+// it that holds the center of the tap, or nothing in a gap.
+fn copy_tap(index: i32, mode: u32, start: i32, size: i32, period: f32) -> vec2<i32> {
+    if index >= 0 && index < size {
+        return vec2<i32>(start + index, 1);
+    }
+    if mode == DECAL {
+        return vec2<i32>(start, 0);
+    }
+    let center = f32(index) + 0.5 + select(-period, period, index < 0);
+    let other = i32(floor(center));
+    if other >= 0 && other < size {
+        return vec2<i32>(start + other, 1);
+    }
+    return vec2<i32>(start, 0);
+}
+
+// `position` is in texels of the level. `start` and `size` give the texels of the source in the level, and `period`
+// the distance from one copy to the next.
+fn axis_taps(position: f32, mode: u32, start: i32, size: i32, period: f32, bilinear: bool) -> AxisTaps {
+    // The copies of REPEAT touch, so the period is the size.
+    let copy_period = select(period, f32(size), mode == REPEAT);
+    var point = position;
+    if mode == REPEAT || mode == REPEAT_WITH_GAPS {
+        point = position - copy_period * floor(position / copy_period);
+    }
+    var taps = AxisTaps(0, 0, 0.0, true, true);
+    if bilinear {
+        // Texel centers are at half-integers, so the first tap is the texel center at or before the point.
+        let shifted = point - 0.5;
+        let first = floor(shifted);
+        taps.first = i32(first);
+        taps.fraction = shifted - first;
+    } else {
+        taps.first = i32(floor(point));
+    }
+    taps.second = taps.first + 1;
+    if mode == CLAMP {
+        taps.first = clamp(taps.first, start, start + size - 1);
+        taps.second = clamp(taps.second, start, start + size - 1);
+        return taps;
+    }
+    let first = copy_tap(taps.first, mode, start, size, copy_period);
+    let second = copy_tap(taps.second, mode, start, size, copy_period);
+    taps.first = first.x;
+    taps.second = second.x;
+    taps.first_inside = first.y != 0;
+    taps.second_inside = second.y != 0;
+    return taps;
+}
+
+// Reads a texel of a level. The alpha of an opaque texture counts as 1.
+fn load(level: u32, x: i32, y: i32, inside: bool, opaque: bool) -> vec4<f32> {
+    if !inside {
+        return vec4<f32>(0.0);
+    }
+    var texel: vec4<f32>;
+    if level == 0u {
+        texel = textureLoad(base_level, vec2<i32>(x, y), 0);
+    } else {
+        texel = textureLoad(mip_levels, vec2<i32>(x, y), level - 1u);
+    }
+    if opaque {
+        texel.a = 1.0;
+    }
+    return texel;
+}
+
+// Returns the filtered texels of a level at `point`, in texel space.
+fn sample_level(varyings: Varyings, point: vec2<f32>, level: u32) -> vec4<f32> {
+    let flags = varyings.flags;
+    let bilinear = (flags & BILINEAR) != 0u;
+    let opaque = ((flags >> ALPHA_SHIFT) & 3u) == OPAQUE;
+    var position = point;
+    var start = vec2<i32>(varyings.source.xy);
+    var size = vec2<i32>(varyings.source.zw) - start;
+    var period = varyings.sampling.xy;
+    if level > 0u {
+        // Only draws whose source is the whole texture read mip levels. A level has the size of the level above,
+        // halved and rounded down, so positions scale by the ratio of the sizes, as in Skia.
+        let level_size = vec2<i32>(textureDimensions(mip_levels, level - 1u));
+        let ratio = vec2<f32>(level_size) / vec2<f32>(textureDimensions(base_level));
+        position = point * ratio;
+        period = period * ratio;
+        start = vec2<i32>(0);
+        size = level_size;
+    }
+    let x = axis_taps(position.x, (flags >> MODE_SHIFT) & 3u, start.x, size.x, period.x, bilinear);
+    let y = axis_taps(position.y, (flags >> (MODE_SHIFT + 2u)) & 3u, start.y, size.y, period.y, bilinear);
+    let top_left = load(level, x.first, y.first, x.first_inside && y.first_inside, opaque);
+    if !bilinear {
+        return top_left;
+    }
+    let top_right = load(level, x.second, y.first, x.second_inside && y.first_inside, opaque);
+    let bottom_left = load(level, x.first, y.second, x.first_inside && y.second_inside, opaque);
+    let bottom_right = load(level, x.second, y.second, x.second_inside && y.second_inside, opaque);
+    return mix(mix(top_left, top_right, x.fraction), mix(bottom_left, bottom_right, x.fraction), y.fraction);
+}
+
+@fragment
+fn fragment_main(varyings: Varyings) -> @location(0) vec4<f32> {
+    let flags = varyings.flags;
+    let to_local_rows = array<vec3<f32>, 3>(varyings.to_local_x, varyings.to_local_y, varyings.to_local_w);
+    var coverage = 1.0;
+    if (flags & ANTIALIAS) != 0u {
+        let shape = Shape(to_local_rows, varyings.shape, vec4<f32>(0.0), vec4<f32>(0.0));
+        coverage = fill_coverage(shape, varyings.position.xy);
+    }
+    if (flags & CLIP) != 0u {
+        let clip = Shape(to_local_rows, varyings.clip, varyings.clip_radii_x, varyings.clip_radii_y);
+        coverage *= fill_coverage(clip, varyings.position.xy);
+    }
+    if coverage <= 0.0 {
+        discard;
+    }
+    if (flags & ERASE) != 0u {
+        return vec4<f32>(coverage);
+    }
+    let local = to_local(to_local_rows, varyings.position.xy);
+    let point = local.xy / local.z * varyings.to_texel.xy + varyings.to_texel.zw;
+    var level = 0u;
+    var weight = 0.0;
+    if (flags & MIPMAPS) != 0u {
+        // Skia reads one level, or mixes two levels next to each other with the weight of the second.
+        level = u32(varyings.sampling.z);
+        weight = varyings.sampling.w;
+    }
+    var color = sample_level(varyings, point, level);
+    if weight > 0.0 {
+        color = mix(color, sample_level(varyings, point, level + 1u), weight);
+    }
+    let unpremultiplied = ((flags >> ALPHA_SHIFT) & 3u) == UNPREMULTIPLIED;
+    if (flags & ROUNDED) != 0u {
+        // As in Skia, the filtered color is rounded to 8 bits, and premultiplied as 8-bit colors are. The products are
+        // whole numbers below 2^16, which floats hold exactly.
+        color = round(color * 255.0);
+        if unpremultiplied {
+            color = vec4<f32>(floor((color.rgb * color.a + 127.0) / 255.0), color.a);
+        }
+        color /= 255.0;
+    } else if unpremultiplied {
+        color = vec4<f32>(color.rgb * color.a, color.a);
+    }
+    return color * coverage;
+}

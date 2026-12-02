@@ -172,17 +172,17 @@ const _: () = {
     assert!(QuadInstance::ATTRIBUTES.len() as u32 <= limits.max_vertex_attributes);
 };
 
-type Matrix3 = [[f64; 3]; 3];
+pub(crate) type Matrix3 = [[f64; 3]; 3];
 
 /// The 2D projective map that a 4x4 transform applies to points with z = 0.
-struct Projection {
+pub(crate) struct Projection {
     local_to_target: Matrix3,
-    target_to_local: Matrix3,
+    pub(crate) target_to_local: Matrix3,
 }
 
 impl Projection {
     /// Returns None if the map is not invertible. Such a transform squashes the shape to a line or a point.
-    fn new(transform: &Transform) -> Option<Self> {
+    pub(crate) fn new(transform: &Transform) -> Option<Self> {
         let m = transform.elements.map(|row| row.map(f64::from));
         let local_to_target = [
             [m[0][0], m[0][1], m[0][3]],
@@ -196,7 +196,7 @@ impl Projection {
         })
     }
 
-    fn to_clip(&self, target_size: (u32, u32)) -> [[f32; 3]; 3] {
+    pub(crate) fn to_clip(&self, target_size: (u32, u32)) -> [[f32; 3]; 3] {
         let [x, y, w] = self.local_to_target;
         let width = f64::from(target_size.0);
         let height = f64::from(target_size.1);
@@ -209,7 +209,7 @@ impl Projection {
     /// Returns how far the edges of `edges` must move out, in local units along x and along y, so that the quad
     /// reaches at least one pixel past the shape in the target. The pixels that an antialiased edge touches lie
     /// within 0.71 pixels of it. Returns None if no corner is in front of the viewer.
-    fn antialias_outset(&self, edges: [f32; 4]) -> Option<(f32, f32)> {
+    pub(crate) fn antialias_outset(&self, edges: [f32; 4]) -> Option<(f32, f32)> {
         let h = &self.local_to_target;
         let mut outset: Option<(f64, f64)> = None;
         for (x, y) in [(0, 1), (2, 1), (2, 3), (0, 3)] {
@@ -313,7 +313,7 @@ pub(crate) fn texture(
         radii_x: [0.0; 4],
         radii_y: [0.0; 4],
         color: [opacity_255 / 255.0; 4],
-        flags: if filter == Filter::Bilinear {
+        flags: if filter != Filter::Nearest {
             FILTERED_OR_ANTIALIASED
         } else {
             0
@@ -362,7 +362,7 @@ fn apply(m: &Matrix3, v: [f64; 3]) -> [f64; 3] {
     std::array::from_fn(|row| m[row][0] * v[0] + m[row][1] * v[1] + m[row][2] * v[2])
 }
 
-fn multiply(a: &Matrix3, b: &Matrix3) -> Matrix3 {
+pub(crate) fn multiply(a: &Matrix3, b: &Matrix3) -> Matrix3 {
     std::array::from_fn(|row| std::array::from_fn(|column| (0..3).map(|i| a[row][i] * b[i][column]).sum()))
 }
 
@@ -385,6 +385,6 @@ fn invert(m: &Matrix3) -> Option<Matrix3> {
         .then_some(inverse)
 }
 
-fn rows_to_f32(m: &Matrix3) -> [[f32; 3]; 3] {
+pub(crate) fn rows_to_f32(m: &Matrix3) -> [[f32; 3]; 3] {
     m.map(|row| row.map(|value| value as f32))
 }

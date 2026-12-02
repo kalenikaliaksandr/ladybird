@@ -1,0 +1,403 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The instances of image draws, and how `Draw::DrawImage` and `Draw::DrawImageRepeated` turn into them.
+//!
+//! An image draw samples its texels in the shader with loads, not with a sampler, so that it can read only the texels
+//! that the draw allows, wrap the taps of a filter at the seams of repeated copies, and mix the mip levels with the
+//! weights that Skia uses. Its coverage comes from the same functions and the same values as that of a fill of the
+//! same rect or rounded rect, so that both cover the same pixels.
+
+use crate::draw::{AlphaType, Filter, Rect, RoundedRect, SourceConstraint, Tiling, Transform};
+use crate::instance::{Matrix3, Projection, clamped_radii, multiply, rows_to_f32};
+use ak::math::{hypot, log2};
+use bytemuck::{Pod, Zeroable};
+
+/// One image draw. The shaders read it as a vertex buffer that steps once per instance, so it must fit the vertex
+/// limits of WebGL 2 class devices: at most 16 attributes and a stride of at most 255 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub(crate) struct ImageInstance {
+    /// Rows of the map from a local point (x, y, 1) to clip space (x, y, w).
+    to_clip: [[f32; 3]; 3],
+    /// Rows of the map from a target pixel position (x, y, 1) to a local point in homogeneous form.
+    to_local: [[f32; 3]; 3],
+    /// The map from a local point to texel space: texel = local * (x, y) + (z, w). Texel space is the space of the
+    /// texture for `DrawImage`, and the space of the copy at the tile for `DrawImageRepeated`, with the first texel of
+    /// the source at (0, 0).
+    to_texel: [f32; 4],
+    /// The quad to rasterize, as (left, top, right, bottom) in local space.
+    quad: [f32; 4],
+    /// The edges that get antialiasing, in local space.
+    shape: [f32; 4],
+    /// The texels that the draw reads, as (left, top, right, bottom) in texels of the texture. Whole numbers.
+    source: [f32; 4],
+    /// The rounded rect that limits the draw, in local space, and its radii in the order top-left, top-right,
+    /// bottom-right, bottom-left.
+    clip: [f32; 4],
+    clip_radii_x: [f32; 4],
+    clip_radii_y: [f32; 4],
+    /// The distance from one copy to the next in texels along x and y, the first mip level to read, and the weight
+    /// of the level after it.
+    sampling: [f32; 4],
+    flags: u32,
+}
+
+/// Flags of `ImageInstance`. images.wgsl has the same values.
+const BILINEAR: u32 = 1;
+const MIPMAPS: u32 = 1 << 1;
+const ALPHA_SHIFT: u32 = 2;
+const ANTIALIAS: u32 = 1 << 4;
+const CLIP: u32 = 1 << 5;
+/// How each axis reads past the source: two bits for x from here, then two bits for y.
+const MODE_SHIFT: u32 = 6;
+/// The output is the coverage in every channel. The first half of a draw with `BlendMode::Source` and antialiasing.
+const ERASE: u32 = 1 << 10;
+/// The filtered color is rounded to 8 bits before it is premultiplied and blended. Skia's CPU raster backend does this
+/// for draws without mipmaps, and keeps floats for draws with mipmaps, whether they read a mip level or not.
+const ROUNDED: u32 = 1 << 11;
+
+/// How an axis of an image draw reads texels past the edge of its source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AxisMode {
+    /// The filter repeats the edge texels. Texel space is the space of the texture.
+    Clamp = 0,
+    /// The copies touch, and the filter reads the texels of the next copy.
+    Repeat = 1,
+    /// The copies have gaps between them, and the filter reads transparent texels past each copy.
+    RepeatWithGaps = 2,
+    /// One copy, and transparent texels around it.
+    Decal = 3,
+}
+
+impl ImageInstance {
+    /// The attributes in field order. Their shader locations must match `ImageInput` in images.wgsl.
+    const ATTRIBUTES: [wgpu::VertexAttribute; 15] = wgpu::vertex_attr_array![
+        0 => Float32x3,
+        1 => Float32x3,
+        2 => Float32x3,
+        3 => Float32x3,
+        4 => Float32x3,
+        5 => Float32x3,
+        6 => Float32x4,
+        7 => Float32x4,
+        8 => Float32x4,
+        9 => Float32x4,
+        10 => Float32x4,
+        11 => Float32x4,
+        12 => Float32x4,
+        13 => Float32x4,
+        14 => Uint32,
+    ];
+
+    pub(crate) const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: size_of::<Self>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &Self::ATTRIBUTES,
+    };
+
+    /// The same draw, with the coverage as its output in every channel.
+    pub(crate) fn erasing(mut self) -> Self {
+        self.flags |= ERASE;
+        self
+    }
+
+    /// The deepest mip level that the draw reads, or 0 if it reads only the base level.
+    pub(crate) fn deepest_mip_level(&self) -> u32 {
+        if self.flags & MIPMAPS == 0 {
+            return 0;
+        }
+        self.sampling[2] as u32 + u32::from(self.sampling[3] > 0.0)
+    }
+
+    /// True if the draw has edges with partial coverage: antialiasing or a clip.
+    pub(crate) fn has_partial_coverage(&self) -> bool {
+        self.flags & (ANTIALIAS | CLIP) != 0
+    }
+}
+
+// The attributes must cover the struct exactly, and the struct must fit the vertex limits of every device. The shader
+// passes 11 of them on to the fragment stage.
+const _: () = {
+    let limits = wgpu::Limits::downlevel_webgl2_defaults();
+    assert!(ImageInstance::ATTRIBUTES[14].offset == std::mem::offset_of!(ImageInstance, flags) as u64);
+    assert!(size_of::<ImageInstance>() == std::mem::offset_of!(ImageInstance, flags) + size_of::<u32>());
+    assert!(size_of::<ImageInstance>() as u32 <= limits.max_vertex_buffer_array_stride);
+    assert!(ImageInstance::ATTRIBUTES.len() as u32 <= limits.max_vertex_attributes);
+    assert!(11 <= limits.max_inter_stage_shader_variables);
+};
+
+/// The texture that a draw reads, as the instance builders need it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SourceTexture {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) alpha: AlphaType,
+}
+
+impl SourceTexture {
+    fn rect(&self) -> [f64; 4] {
+        [0.0, 0.0, f64::from(self.width), f64::from(self.height)]
+    }
+}
+
+/// The parts of an image draw that both kinds share.
+#[derive(Clone, Copy)]
+pub(crate) struct Common<'a> {
+    pub(crate) transform: &'a Transform,
+    pub(crate) filter: Filter,
+    pub(crate) antialias: bool,
+    pub(crate) clip: Option<&'a RoundedRect>,
+    pub(crate) target_size: (u32, u32),
+}
+
+/// Makes the instance of `Draw::DrawImage`. Returns None if nothing would be drawn.
+pub(crate) fn image(
+    texture: SourceTexture,
+    source: Rect,
+    destination: Rect,
+    constraint: SourceConstraint,
+    common: &Common<'_>,
+) -> Option<ImageInstance> {
+    if source.is_empty_or_invalid() || destination.is_empty_or_invalid() {
+        return None;
+    }
+    let uncut = to_f64(source);
+    let destination = to_f64(destination);
+    let scale = [
+        (destination[2] - destination[0]) / (uncut[2] - uncut[0]),
+        (destination[3] - destination[1]) / (uncut[3] - uncut[1]),
+    ];
+    // A source that reaches past the texture is cut to it, and the destination with it, as Skia does. So no pixel
+    // maps to a place past the texture.
+    let source = intersection(uncut, texture.rect())?;
+    let to_destination = |texel: f64, axis: usize| destination[axis] + (texel - uncut[axis]) * scale[axis];
+    let destination = [
+        to_destination(source[0], 0),
+        to_destination(source[1], 1),
+        to_destination(source[2], 0),
+        to_destination(source[3], 1),
+    ];
+    let readable = match constraint {
+        SourceConstraint::Strict => [source[0].floor(), source[1].floor(), source[2].ceil(), source[3].ceil()],
+        SourceConstraint::Fast => texture.rect(),
+    };
+    // The map from local space to texel space.
+    let local_to_texel = [
+        [1.0 / scale[0], 0.0, source[0] - destination[0] / scale[0]],
+        [0.0, 1.0 / scale[1], source[1] - destination[1] / scale[1]],
+        [0.0, 0.0, 1.0],
+    ];
+    // As Skia does, a strict source is drawn without mipmaps, whose levels would mix in texels past its edge.
+    let common = match (constraint, common.filter) {
+        (SourceConstraint::Strict, Filter::BilinearMipmap) => &Common {
+            filter: Filter::Bilinear,
+            ..*common
+        },
+        _ => common,
+    };
+    let modes = (AxisMode::Clamp, AxisMode::Clamp);
+    build(
+        texture,
+        destination,
+        readable,
+        &local_to_texel,
+        [0.0, 0.0],
+        modes,
+        common,
+    )
+}
+
+/// Makes the instance of `Draw::DrawImageRepeated`. Returns None if nothing would be drawn.
+pub(crate) fn repeated(
+    texture: SourceTexture,
+    source: Rect,
+    tiling: &Tiling,
+    area: Rect,
+    common: &Common<'_>,
+) -> Option<ImageInstance> {
+    if source.is_empty_or_invalid() || tiling.tile.is_empty_or_invalid() || area.is_empty_or_invalid() {
+        return None;
+    }
+    let source = to_f64(source);
+    // The copies are made of whole texels of the texture.
+    if source.iter().any(|edge| edge.fract() != 0.0) || intersection(source, texture.rect()) != Some(source) {
+        return None;
+    }
+    let tile = to_f64(tiling.tile);
+    let texels_per_unit = [
+        (source[2] - source[0]) / (tile[2] - tile[0]),
+        (source[3] - source[1]) / (tile[3] - tile[1]),
+    ];
+    let step = [f64::from(tiling.step_x), f64::from(tiling.step_y)];
+    if !step.iter().all(|step| step.is_finite()) {
+        return None;
+    }
+    let mut period = [0.0; 2];
+    let mut modes = [AxisMode::Decal; 2];
+    for axis in 0..2 {
+        let size = source[axis + 2] - source[axis];
+        period[axis] = (step[axis] * texels_per_unit[axis]).max(size);
+        let repeats = if axis == 0 { tiling.repeat_x } else { tiling.repeat_y };
+        modes[axis] = match (repeats, period[axis] > size) {
+            (false, _) => AxisMode::Decal,
+            (true, false) => AxisMode::Repeat,
+            (true, true) => AxisMode::RepeatWithGaps,
+        };
+    }
+    // Texel space has the first texel of the copy at the tile at (0, 0).
+    let local_to_texel = [
+        [texels_per_unit[0], 0.0, -tile[0] * texels_per_unit[0]],
+        [0.0, texels_per_unit[1], -tile[1] * texels_per_unit[1]],
+        [0.0, 0.0, 1.0],
+    ];
+    build(
+        texture,
+        to_f64(area),
+        source,
+        &local_to_texel,
+        period,
+        (modes[0], modes[1]),
+        common,
+    )
+}
+
+/// Makes the instance of an image draw that fills `edges` in local space and reads the texels of `readable`.
+fn build(
+    texture: SourceTexture,
+    edges: [f64; 4],
+    readable: [f64; 4],
+    local_to_texel: &Matrix3,
+    period: [f64; 2],
+    modes: (AxisMode, AxisMode),
+    common: &Common<'_>,
+) -> Option<ImageInstance> {
+    let readable = intersection(readable, texture.rect())?;
+    let projection = Projection::new(common.transform)?;
+    let target_to_texel = multiply(local_to_texel, &projection.target_to_local);
+
+    let alpha = match texture.alpha {
+        AlphaType::Premultiplied => 0,
+        AlphaType::Unpremultiplied => 1,
+        AlphaType::Opaque => 2,
+    };
+    let mut flags = alpha << ALPHA_SHIFT | (modes.0 as u32) << MODE_SHIFT | (modes.1 as u32) << (MODE_SHIFT + 2);
+    let mut quad = edges;
+    let mut clip = [0.0; 4];
+    let mut clip_radii = ([0.0; 4], [0.0; 4]);
+    if let Some(rounded) = common.clip {
+        if rounded.rect.is_empty_or_invalid() {
+            return None;
+        }
+        quad = intersection(quad, to_f64(rounded.rect))?;
+        clip = rounded.rect.edges();
+        clip_radii = clamped_radii(rounded.radii, rounded.rect).unwrap_or_default();
+        flags |= CLIP;
+    }
+    if common.antialias {
+        flags |= ANTIALIAS;
+    }
+    let mut quad = quad.map(|value| value as f32);
+    if common.antialias || common.clip.is_some() {
+        let (outset_x, outset_y) = projection.antialias_outset(quad)?;
+        quad = [
+            quad[0] - outset_x,
+            quad[1] - outset_y,
+            quad[2] + outset_x,
+            quad[3] + outset_y,
+        ];
+        // Without antialiasing, the pixels whose centers are inside the destination are drawn.
+        if !common.antialias {
+            let edges = edges.map(|value| value as f32);
+            quad = [
+                quad[0].max(edges[0]),
+                quad[1].max(edges[1]),
+                quad[2].min(edges[2]),
+                quad[3].min(edges[3]),
+            ];
+        }
+    }
+
+    let mut sampling = [period[0] as f32, period[1] as f32, 0.0, 0.0];
+    match common.filter {
+        Filter::Nearest => flags |= ROUNDED,
+        Filter::Bilinear => flags |= BILINEAR | ROUNDED,
+        Filter::BilinearMipmap => {
+            flags |= BILINEAR;
+            // Mip levels mix in the texels next to a source that is not the whole texture.
+            let whole_texture = readable == texture.rect();
+            if whole_texture && let Some((level, weight)) = mip_level(&target_to_texel, texture) {
+                flags |= MIPMAPS;
+                sampling[2] = level as f32;
+                sampling[3] = weight;
+            }
+        }
+    }
+
+    Some(ImageInstance {
+        to_clip: projection.to_clip(common.target_size),
+        to_local: rows_to_f32(&projection.target_to_local),
+        to_texel: [
+            local_to_texel[0][0],
+            local_to_texel[1][1],
+            local_to_texel[0][2],
+            local_to_texel[1][2],
+        ]
+        .map(|value| value as f32),
+        quad,
+        shape: edges.map(|value| value as f32),
+        source: [readable[0], readable[1], readable[2], readable[3]].map(|value| value as f32),
+        clip,
+        clip_radii_x: clip_radii.0,
+        clip_radii_y: clip_radii.1,
+        sampling,
+        flags,
+    })
+}
+
+/// The number of mip levels below the base level of a texture: the base level halves, rounded down, until its longer
+/// side is 1.
+pub(crate) fn mip_level_count(width: u32, height: u32) -> u32 {
+    width.max(height).max(1).ilog2()
+}
+
+/// Returns the first mip level to read and the weight of the level after it, or None if the draw reads only the base
+/// level. This is the choice of Skia's CPU raster backend: one level for the whole draw, from the longer of the two
+/// distances in texels that one pixel spans along x and along y, half a level finer than log2 of that distance. A
+/// transform with perspective reads the base level.
+fn mip_level(target_to_texel: &Matrix3, texture: SourceTexture) -> Option<(u32, f32)> {
+    let m = target_to_texel;
+    if m[2][0] != 0.0 || m[2][1] != 0.0 || m[2][2] == 0.0 {
+        return None;
+    }
+    let w = m[2][2];
+    let span_x = hypot(m[0][0] / w, m[1][0] / w);
+    let span_y = hypot(m[0][1] / w, m[1][1] / w);
+    let level = log2(span_x.max(span_y)) - 0.5;
+    if level.is_nan() || level <= 0.0 || level.is_infinite() {
+        return None;
+    }
+    let first = level.floor();
+    let count = f64::from(mip_level_count(texture.width, texture.height));
+    if first > count {
+        // Skia has no level this coarse, and reads the base level.
+        return None;
+    }
+    let weight = if first == count { 0.0 } else { level - first };
+    Some((first as u32, weight as f32))
+}
+
+fn to_f64(rect: Rect) -> [f64; 4] {
+    let x = f64::from(rect.x);
+    let y = f64::from(rect.y);
+    [x, y, x + f64::from(rect.width), y + f64::from(rect.height)]
+}
+
+/// The intersection of two rects given as edges, or None if it is empty.
+fn intersection(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
+    let rect = [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])];
+    (rect[0] < rect[2] && rect[1] < rect[3]).then_some(rect)
+}
