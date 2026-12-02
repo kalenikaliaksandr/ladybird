@@ -138,7 +138,7 @@ impl ListedDraw {
             } => Draw::FillRect {
                 rect: to_gpu_rect(rect.to_float()),
                 transform: Transform::IDENTITY,
-                color: *color,
+                paint: (*color).into(),
                 blend_mode: *blend_mode,
                 antialias: false,
             },

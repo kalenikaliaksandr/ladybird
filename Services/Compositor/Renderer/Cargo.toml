@@ -7,6 +7,7 @@ publish = false
 # After changing dependencies, regenerate the Flatpak sources:
 #   python3 Meta/CMake/flatpak/generate-cargo-sources.py
 [dependencies]
+ak = { path = "../../../AK/Rust" }
 bytemuck = { version = "1", features = ["derive"] }
 guillotiere = "0.7"
 # One of "std" and "libm" is required. The default features add PNG decoding.

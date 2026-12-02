@@ -10,6 +10,7 @@
 
 use crate::atlas::{Atlas, AtlasLocation};
 use crate::coverage::Coverage;
+use crate::gradient::Gradient;
 use crate::renderer::Texture;
 
 /// An 8-bit color that is not premultiplied.
@@ -46,6 +47,19 @@ impl Color {
             premultiply(self.blue) as f32 / 255.0,
             f32::from(self.alpha) / 255.0,
         ]
+    }
+}
+
+/// What a fill draws its pixels with.
+#[derive(Clone, Copy, Debug)]
+pub enum Paint<'a> {
+    Color(Color),
+    Gradient(&'a Gradient),
+}
+
+impl From<Color> for Paint<'_> {
+    fn from(color: Color) -> Self {
+        Self::Color(color)
     }
 }
 
@@ -188,7 +202,7 @@ pub enum Draw<'a> {
     FillRect {
         rect: Rect,
         transform: Transform,
-        color: Color,
+        paint: Paint<'a>,
         blend_mode: BlendMode,
         /// With antialiasing, an edge pixel gets the part of its area that is inside the rect. Without it, a pixel
         /// is filled if its center is inside the rect.
@@ -199,7 +213,7 @@ pub enum Draw<'a> {
         rect: Rect,
         radii: CornerRadii,
         transform: Transform,
-        color: Color,
+        paint: Paint<'a>,
         blend_mode: BlendMode,
     },
     /// Draws the texels of `source` into `destination`. A pixel is drawn if its center is inside the destination;
@@ -218,11 +232,11 @@ pub enum Draw<'a> {
         opacity: f32,
         blend_mode: BlendMode,
     },
-    /// Draws the coverage of a path in the color, with source-over blending. The pixels of the coverage are at their
-    /// place in its clip rect, in target pixels. `opacity` multiplies the color.
+    /// Draws the coverage of a path with the paint, with source-over blending. The pixels of the coverage are at their
+    /// place in its clip rect, in target pixels. `opacity` multiplies the paint.
     FillCoverage {
         coverage: &'a Coverage,
-        color: Color,
+        paint: Paint<'a>,
         opacity: f32,
     },
     /// Draws a region of a mask atlas at a whole-pixel position, with source-over blending: target pixel (x + i,

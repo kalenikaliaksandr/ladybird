@@ -6,8 +6,10 @@
 
 use crate::atlas::AtlasFormat;
 use crate::coverage::{Coverage, CoverageQuad};
-use crate::draw::{BlendMode, Color, Draw, IntRect, Rect, Transform};
+use crate::draw::{BlendMode, Color, Draw, IntRect, Paint, Rect, Transform};
+use crate::gradient::{Gradient, Prepared};
 use crate::instance::{self, Instance, QuadInstance, QuadKind};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -27,6 +29,24 @@ const ALPHA_TEXTURE_WIDTH: u32 = 2048;
 const MAX_ALPHA_TEXTURE_ROWS: u32 = 4096;
 /// The most such textures that one draw list fills. A path coverage whose bytes do not fit any more is not drawn.
 const MAX_ALPHA_TEXTURES: usize = 4;
+
+/// The width of the texture of gradient data, in texels of four 32-bit floats. It is a power of two, and
+/// gradient.wgsl has the same value. A gradient continues from the end of one row at the start of the next.
+const GRADIENT_TEXTURE_WIDTH: u32 = 1024;
+/// The rows of that texture grow in powers of two from the first to the most rows. The most rows hold 8 MiB. A draw
+/// list whose gradients need more texels does not draw the draws whose gradients do not fit.
+const FIRST_GRADIENT_TEXTURE_ROWS: u32 = 16;
+const MAX_GRADIENT_TEXTURE_ROWS: u32 = 512;
+
+// The texture of gradient data must fit the texture limits of every device.
+const _: () = {
+    let limits = wgpu::Limits::downlevel_webgl2_defaults();
+    assert!(GRADIENT_TEXTURE_WIDTH.is_power_of_two());
+    assert!(GRADIENT_TEXTURE_WIDTH <= limits.max_texture_dimension_2d);
+    assert!(MAX_GRADIENT_TEXTURE_ROWS <= limits.max_texture_dimension_2d);
+    // The flags of the instances hold a texel index plus 1 above PAINT_SHIFT.
+    assert!((GRADIENT_TEXTURE_WIDTH as u64 * MAX_GRADIENT_TEXTURE_ROWS as u64) < (1 << (32 - instance::PAINT_SHIFT)));
+};
 
 /// A texture that the renderer can draw into and sample from. A new texture is transparent black. A clone is another
 /// handle to the same texture.
@@ -67,11 +87,13 @@ pub struct RenderStats {
     pub instances: u32,
     /// Instances of the quad pipeline, which draws path coverage and masks.
     pub quads: u32,
-    /// Bytes written to the GPU for the draw list: instances and coverage bytes.
+    /// Bytes written to the GPU for the draw list: instances, coverage bytes and gradient data.
     pub upload_bytes: u64,
+    /// The gradients whose data the draw list uploaded. A gradient that several draws use counts once.
+    pub gradients: u32,
     /// The textures of coverage bytes that the draw list used.
     pub alpha_textures: u32,
-    /// `Draw::FillCoverage` draws that were not drawn, because their coverage bytes did not fit.
+    /// Draws that were not drawn, because their coverage bytes or their gradient data did not fit.
     pub dropped_draws: u32,
 }
 
@@ -148,8 +170,9 @@ enum Step<'a> {
     },
 }
 
-/// A texture that holds coverage bytes of paths, in rows of ALPHA_TEXTURE_WIDTH bytes.
-struct AlphaTexture {
+/// A texture that holds coverage bytes of paths, in rows of ALPHA_TEXTURE_WIDTH bytes, or gradient data, in rows of
+/// GRADIENT_TEXTURE_WIDTH texels.
+struct DataTexture {
     texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
 }
@@ -159,6 +182,13 @@ struct AlphaTexture {
 enum Bound {
     Pipeline(Pipeline),
     QuadPipeline,
+}
+
+/// What group 0 of the shape and texture pipelines holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Group0 {
+    Texture(*const Texture),
+    Gradients,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -180,14 +210,17 @@ fn must_bind<T: PartialEq>(bound: Option<Option<T>>, wanted: Option<T>) -> bool 
 /// Draws lists of rects, rounded rects, textures, path coverage and masks into textures.
 ///
 /// It needs no device features and stays within `wgpu::Limits::downlevel_webgl2_defaults()`: it uses no storage
-/// buffers, no uniform buffers and one vertex buffer. The shape and texture pipelines use one bind group with one
-/// texture and one sampler, the quad pipeline two bind groups with one texture each.
+/// buffers, no uniform buffers and one vertex buffer. The texture pipelines use one bind group with one texture and one
+/// sampler, the shape pipelines one bind group with the gradient texture, and the quad pipeline three bind groups with
+/// one texture each.
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     texture_bind_group_layout: wgpu::BindGroupLayout,
     /// One texture that the quad pipeline loads texels from.
     quad_bind_group_layout: wgpu::BindGroupLayout,
+    /// The texture of gradient data, at binding 2, for the shape pipelines and the quad pipeline.
+    gradient_bind_group_layout: wgpu::BindGroupLayout,
     bilinear_sampler: wgpu::Sampler,
     pipelines: [wgpu::RenderPipeline; Pipeline::ALL.len()],
     quad_pipeline: wgpu::RenderPipeline,
@@ -199,10 +232,17 @@ pub struct Renderer {
     quads: Vec<QuadInstance>,
     /// The textures of coverage bytes, and their bytes for the next upload. The renderer keeps both between draw
     /// lists, and writes the bytes of each list again.
-    alpha_textures: Vec<AlphaTexture>,
+    alpha_textures: Vec<DataTexture>,
     alpha_bytes: Vec<Vec<u8>>,
     /// Binds a texture of one transparent texel where a step of quads reads no alpha or mask texture.
     empty_bind_group: wgpu::BindGroup,
+    /// The texture of gradient data, and the texels and places of the gradients of a list, by the gradient's address.
+    /// The renderer keeps them between draw lists, and writes the gradients of each list again.
+    gradient_texture: Option<DataTexture>,
+    gradient_texels: Vec<[f32; 4]>,
+    gradient_headers: HashMap<usize, u32>,
+    /// Binds a texture of one texel where no gradient texture exists yet.
+    empty_gradient_bind_group: wgpu::BindGroup,
     next_atlas_id: AtomicU32,
     last_stats: RenderStats,
 }
@@ -237,13 +277,29 @@ impl Renderer {
             ..Default::default()
         });
 
+        let gradient_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("compositor_renderer gradients"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("compositor_renderer primitives"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("primitives.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(include_str!("primitives.wgsl"), include_str!("gradient.wgsl")).into(),
+            ),
         });
         let fill_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("compositor_renderer fill"),
-            bind_group_layouts: &[],
+            bind_group_layouts: &[Some(&gradient_bind_group_layout)],
             immediate_size: 0,
         });
         let texture_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -275,23 +331,31 @@ impl Renderer {
         });
         let quad_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("compositor_renderer quads"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("quads.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("quads.wgsl"), include_str!("gradient.wgsl")).into()),
         });
-        // Group 0 holds the alpha texture, group 1 the mask texture.
+        // Group 0 holds the alpha texture, group 1 the mask texture and group 2 the gradient texture.
         let quad_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("compositor_renderer quads"),
-            bind_group_layouts: &[Some(&quad_bind_group_layout), Some(&quad_bind_group_layout)],
+            bind_group_layouts: &[
+                Some(&quad_bind_group_layout),
+                Some(&quad_bind_group_layout),
+                Some(&gradient_bind_group_layout),
+            ],
             immediate_size: 0,
         });
         let quad_pipeline = create_quad_pipeline(device, &quad_module, &quad_layout);
         let empty_texture = create_byte_texture(device, "compositor_renderer empty", 1, 1);
         let empty_bind_group = create_quad_bind_group(device, &quad_bind_group_layout, &empty_texture);
+        let empty_gradient_texture = create_gradient_texture(device, 1, 1);
+        let empty_gradient_bind_group =
+            create_gradient_bind_group(device, &gradient_bind_group_layout, &empty_gradient_texture);
 
         Self {
             device: device.clone(),
             queue: queue.clone(),
             texture_bind_group_layout,
             quad_bind_group_layout,
+            gradient_bind_group_layout,
             bilinear_sampler,
             pipelines,
             quad_pipeline,
@@ -302,6 +366,10 @@ impl Renderer {
             alpha_textures: Vec::new(),
             alpha_bytes: Vec::new(),
             empty_bind_group,
+            gradient_texture: None,
+            gradient_texels: Vec::new(),
+            gradient_headers: HashMap::new(),
+            empty_gradient_bind_group,
             next_atlas_id: AtomicU32::new(0),
             last_stats: RenderStats::default(),
         }
@@ -518,6 +586,9 @@ impl Renderer {
             alpha_bytes: std::mem::take(&mut self.alpha_bytes),
             used_alpha_textures: 0,
             alpha_texture_capacity: ALPHA_TEXTURE_WIDTH as usize * self.max_alpha_texture_rows() as usize,
+            gradient_texels: std::mem::take(&mut self.gradient_texels),
+            gradient_headers: std::mem::take(&mut self.gradient_headers),
+            gradient_capacity: GRADIENT_TEXTURE_WIDTH as usize * self.max_gradient_texture_rows() as usize,
             steps: Vec::new(),
             target_size,
             scissor: (0, 0, target_size.0, target_size.1),
@@ -526,6 +597,8 @@ impl Renderer {
         };
         batches.instances.clear();
         batches.quads.clear();
+        batches.gradient_texels.clear();
+        batches.gradient_headers.clear();
         for draw in draws {
             batches.add(draw);
         }
@@ -533,12 +606,18 @@ impl Renderer {
             instances: batches.instances.len() as u32,
             quads: batches.quads.len() as u32,
             alpha_textures: batches.used_alpha_textures as u32,
+            gradients: batches.gradient_headers.len() as u32,
             dropped_draws: batches.dropped_draws,
             ..RenderStats::default()
         };
         stats.upload_bytes += self.upload_instances(&batches.instances);
         stats.upload_bytes += self.upload_quads(&batches.quads);
         stats.upload_bytes += self.upload_alpha_bytes(&mut batches.alpha_bytes[..batches.used_alpha_textures]);
+        stats.upload_bytes += self.upload_gradient_texels(&batches.gradient_texels);
+        let gradient_bind_group = self
+            .gradient_texture
+            .as_ref()
+            .map_or(&self.empty_gradient_bind_group, |texture| &texture.bind_group);
 
         let mut encoder = self
             .device
@@ -563,7 +642,7 @@ impl Renderer {
             // The shape and texture pipelines and the quad pipeline have different bind group layouts, so the bind
             // groups are set again after a change between them.
             let mut current_pipeline = None;
-            let mut current_texture = None;
+            let mut current_group0 = None;
             let mut current_alpha_texture = None;
             let mut current_mask = None;
             let mut current_buffer = None;
@@ -577,16 +656,19 @@ impl Renderer {
                     } => {
                         if current_pipeline != Some(Bound::Pipeline(*pipeline)) {
                             if current_pipeline == Some(Bound::QuadPipeline) {
-                                current_texture = None;
+                                current_group0 = None;
                             }
                             pass.set_pipeline(&self.pipelines[*pipeline as usize]);
                             current_pipeline = Some(Bound::Pipeline(*pipeline));
                         }
-                        if let Some(texture) = texture
-                            && current_texture != Some(std::ptr::from_ref(*texture))
-                        {
-                            pass.set_bind_group(0, &texture.bind_group, &[]);
-                            current_texture = Some(std::ptr::from_ref(*texture));
+                        // Texture draws read their texture from group 0, fills the gradient texture.
+                        let group0 = texture.map_or(Group0::Gradients, |texture| {
+                            Group0::Texture(std::ptr::from_ref(texture))
+                        });
+                        if current_group0 != Some(group0) {
+                            let bind_group = texture.map_or(gradient_bind_group, |texture| &texture.bind_group);
+                            pass.set_bind_group(0, bind_group, &[]);
+                            current_group0 = Some(group0);
                         }
                         // A step never spans two buffers, see Batches::push().
                         let buffer = instances.start as usize / INSTANCES_PER_BUFFER;
@@ -605,8 +687,9 @@ impl Renderer {
                     } => {
                         if current_pipeline != Some(Bound::QuadPipeline) {
                             pass.set_pipeline(&self.quad_pipeline);
+                            pass.set_bind_group(2, gradient_bind_group, &[]);
                             current_pipeline = Some(Bound::QuadPipeline);
-                            current_texture = None;
+                            current_group0 = None;
                             current_alpha_texture = None;
                             current_mask = None;
                         }
@@ -643,11 +726,17 @@ impl Renderer {
         self.instances = batches.instances;
         self.quads = batches.quads;
         self.alpha_bytes = batches.alpha_bytes;
+        self.gradient_texels = batches.gradient_texels;
+        self.gradient_headers = batches.gradient_headers;
         self.last_stats = stats;
     }
 
     fn max_alpha_texture_rows(&self) -> u32 {
         self.max_texture_size().min(MAX_ALPHA_TEXTURE_ROWS)
+    }
+
+    fn max_gradient_texture_rows(&self) -> u32 {
+        self.max_texture_size().min(MAX_GRADIENT_TEXTURE_ROWS)
     }
 
     /// Returns the number of bytes written.
@@ -708,7 +797,7 @@ impl Renderer {
                 let texture =
                     create_byte_texture(&self.device, "compositor_renderer alphas", ALPHA_TEXTURE_WIDTH, height);
                 let bind_group = create_quad_bind_group(&self.device, &self.quad_bind_group_layout, &texture);
-                let alpha_texture = AlphaTexture { texture, bind_group };
+                let alpha_texture = DataTexture { texture, bind_group };
                 if index < self.alpha_textures.len() {
                     self.alpha_textures[index] = alpha_texture;
                 } else {
@@ -733,6 +822,62 @@ impl Renderer {
         }
         written
     }
+
+    /// Writes the gradient data of the draw list, and makes the texture larger where needed. Returns the number of
+    /// bytes written.
+    fn upload_gradient_texels(&mut self, texels: &[[f32; 4]]) -> u64 {
+        if texels.is_empty() {
+            return 0;
+        }
+        let width = GRADIENT_TEXTURE_WIDTH as usize;
+        let rows = texels.len().div_ceil(width) as u32;
+        if self
+            .gradient_texture
+            .as_ref()
+            .is_none_or(|texture| texture.texture.height() < rows)
+        {
+            let height = rows
+                .next_power_of_two()
+                .clamp(FIRST_GRADIENT_TEXTURE_ROWS, self.max_gradient_texture_rows());
+            let texture = create_gradient_texture(&self.device, GRADIENT_TEXTURE_WIDTH, height);
+            let bind_group = create_gradient_bind_group(&self.device, &self.gradient_bind_group_layout, &texture);
+            self.gradient_texture = Some(DataTexture { texture, bind_group });
+        }
+        let Some(gradient_texture) = &self.gradient_texture else {
+            return 0;
+        };
+        // The whole rows, then the start of the last row.
+        let whole_rows = texels.len() / width;
+        let (whole, rest) = texels.split_at(whole_rows * width);
+        for (y, part, part_width, part_rows) in [
+            (0, whole, GRADIENT_TEXTURE_WIDTH, whole_rows as u32),
+            (whole_rows as u32, rest, rest.len() as u32, 1),
+        ] {
+            if part.is_empty() {
+                continue;
+            }
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &gradient_texture.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: 0, y, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytemuck::cast_slice(part),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(part_width * size_of::<[f32; 4]>() as u32),
+                    rows_per_image: None,
+                },
+                wgpu::Extent3d {
+                    width: part_width,
+                    height: part_rows,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        size_of_val(texels) as u64
+    }
 }
 
 /// A texture with one byte per texel that the renderer samples and copies, but never draws into.
@@ -750,6 +895,40 @@ fn create_byte_texture(device: &wgpu::Device, label: &str, width: u32, height: u
         format: wgpu::TextureFormat::R8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+    })
+}
+
+/// A texture of four 32-bit floats per texel that the shaders load texels from.
+fn create_gradient_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("compositor_renderer gradients"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+fn create_gradient_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    texture: &wgpu::Texture,
+) -> wgpu::BindGroup {
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("compositor_renderer gradients"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 2,
+            resource: wgpu::BindingResource::TextureView(&view),
+        }],
     })
 }
 
@@ -839,6 +1018,10 @@ struct Batches<'a> {
     alpha_bytes: Vec<Vec<u8>>,
     used_alpha_textures: usize,
     alpha_texture_capacity: usize,
+    /// The data of the gradients of the list, and the first texel of each gradient in it, by the gradient's address.
+    gradient_texels: Vec<[f32; 4]>,
+    gradient_headers: HashMap<usize, u32>,
+    gradient_capacity: usize,
     steps: Vec<Step<'a>>,
     target_size: (u32, u32),
     /// The current scissor rect, as (x, y, width, height) in target pixels.
@@ -858,7 +1041,7 @@ impl<'a> Batches<'a> {
                 let rect = Rect::new(0.0, 0.0, target_size.0 as f32, target_size.1 as f32);
                 let premultiplied = color.premultiplied();
                 if let Some(instance) =
-                    instance::fill(rect, None, &Transform::IDENTITY, premultiplied, false, target_size)
+                    instance::fill(rect, None, &Transform::IDENTITY, premultiplied, 0, false, target_size)
                 {
                     self.push(Pipeline::FillReplace, None, instance);
                 }
@@ -875,12 +1058,14 @@ impl<'a> Batches<'a> {
             Draw::FillRect {
                 rect,
                 transform,
-                color,
+                paint,
                 blend_mode,
                 antialias,
             } => {
-                let premultiplied = color.premultiplied();
-                if let Some(instance) = instance::fill(rect, None, &transform, premultiplied, antialias, target_size) {
+                let Some((color, paint)) = self.paint(paint, 1.0) else {
+                    return;
+                };
+                if let Some(instance) = instance::fill(rect, None, &transform, color, paint, antialias, target_size) {
                     self.push_fill(instance, blend_mode, antialias);
                 }
             }
@@ -888,12 +1073,14 @@ impl<'a> Batches<'a> {
                 rect,
                 radii,
                 transform,
-                color,
+                paint,
                 blend_mode,
             } => {
                 let radii = instance::clamped_radii(radii, rect);
-                let premultiplied = color.premultiplied();
-                if let Some(instance) = instance::fill(rect, radii, &transform, premultiplied, true, target_size) {
+                let Some((color, paint)) = self.paint(paint, 1.0) else {
+                    return;
+                };
+                if let Some(instance) = instance::fill(rect, radii, &transform, color, paint, true, target_size) {
                     self.push_fill(instance, blend_mode, true);
                 }
             }
@@ -917,9 +1104,9 @@ impl<'a> Batches<'a> {
             }
             Draw::FillCoverage {
                 coverage,
-                color,
+                paint,
                 opacity,
-            } => self.add_coverage(coverage, color, opacity),
+            } => self.add_coverage(coverage, paint, opacity),
             Draw::DrawMask {
                 atlas,
                 location,
@@ -938,7 +1125,7 @@ impl<'a> Batches<'a> {
                 };
                 // Pages are at most 4096 texels wide and high, so each position fits 16 bits.
                 let source = location.rect.x as u32 | (location.rect.y as u32) << 16;
-                let quad = QuadInstance::new(rect, QuadKind::Mask, source, color, target_size);
+                let quad = QuadInstance::new(rect, QuadKind::Mask, source, color, 0, target_size);
                 self.push_quad(quad, None, Some(texture));
             }
             Draw::DrawMaskTransformed {
@@ -973,9 +1160,8 @@ impl<'a> Batches<'a> {
     /// Adds the quads of a path coverage. The solid quads need no coverage bytes. The other quads get their columns
     /// of coverage bytes copied into the alpha textures, and a quad that does not fit into the rest of a texture is
     /// cut at a column. If the bytes of all visible quads do not fit, the coverage is not drawn.
-    fn add_coverage(&mut self, coverage: &Coverage, color: Color, opacity: f32) {
-        let color = premultiplied_with_opacity(color, opacity);
-        if color[3] <= 0.0 {
+    fn add_coverage(&mut self, coverage: &Coverage, paint: Paint<'a>, opacity: f32) {
+        if clamped_opacity(opacity) <= 0.0 {
             return;
         }
         let clip = coverage.clip();
@@ -993,6 +1179,12 @@ impl<'a> Batches<'a> {
             self.dropped_draws += 1;
             return;
         }
+        let Some((color, paint)) = self.paint(paint, opacity) else {
+            return;
+        };
+        if color[3] <= 0.0 {
+            return;
+        }
         let target_size = self.target_size;
         for quad in coverage.quads() {
             let Some(rect) = target_rect(&quad) else {
@@ -1003,7 +1195,7 @@ impl<'a> Batches<'a> {
             }
             let Some(column) = quad.alpha_column else {
                 self.push_quad(
-                    QuadInstance::new(rect, QuadKind::Solid, 0, color, target_size),
+                    QuadInstance::new(rect, QuadKind::Solid, 0, color, paint, target_size),
                     None,
                     None,
                 );
@@ -1016,12 +1208,45 @@ impl<'a> Batches<'a> {
             let mut x = rect.x;
             while let Some((texture, first_column, columns)) = self.append_alpha_columns(bytes) {
                 let part = IntRect::new(x, rect.y, columns as i32, rect.height);
-                let instance = QuadInstance::new(part, QuadKind::AlphaColumns, first_column, color, target_size);
+                let instance = QuadInstance::new(part, QuadKind::AlphaColumns, first_column, color, paint, target_size);
                 self.push_quad(instance, Some(texture), None);
                 x += columns as i32;
                 bytes = &bytes[columns * 4..];
             }
         }
+    }
+
+    /// Returns the premultiplied color of an instance and its paint: 0 for a solid color, or the first texel of a
+    /// gradient plus 1. Returns None if nothing is drawn, as for a gradient whose data does not fit.
+    fn paint(&mut self, paint: Paint<'a>, opacity: f32) -> Option<([f32; 4], u32)> {
+        match paint {
+            Paint::Color(color) => Some((premultiplied_with_opacity(color, opacity), 0)),
+            Paint::Gradient(gradient) => match gradient.prepared() {
+                Prepared::Nothing => None,
+                Prepared::Solid(color) => Some((color.map(|channel| channel * clamped_opacity(opacity)), 0)),
+                Prepared::Texels(texels) => {
+                    let header = self.gradient_header(gradient, texels)?;
+                    Some(([clamped_opacity(opacity); 4], header + 1))
+                }
+            },
+        }
+    }
+
+    /// The first texel of the gradient in the gradient data of the list. A gradient is added once. Returns None if
+    /// its data does not fit.
+    fn gradient_header(&mut self, gradient: &'a Gradient, texels: &[[f32; 4]]) -> Option<u32> {
+        let key = std::ptr::from_ref(gradient).addr();
+        if let Some(header) = self.gradient_headers.get(&key) {
+            return Some(*header);
+        }
+        if self.gradient_texels.len() + texels.len() > self.gradient_capacity {
+            self.dropped_draws += 1;
+            return None;
+        }
+        let header = self.gradient_texels.len() as u32;
+        self.gradient_texels.extend_from_slice(texels);
+        self.gradient_headers.insert(key, header);
+        Some(header)
     }
 
     /// The coverage bytes that still fit into the alpha textures of the list.
@@ -1146,8 +1371,13 @@ impl<'a> Batches<'a> {
 
 /// The premultiplied color times the opacity, which is clamped to 0 to 1, with NaN as 0.
 fn premultiplied_with_opacity(color: Color, opacity: f32) -> [f32; 4] {
-    let opacity = if opacity.is_nan() { 0.0 } else { opacity.clamp(0.0, 1.0) };
+    let opacity = clamped_opacity(opacity);
     color.premultiplied().map(|channel| channel * opacity)
+}
+
+/// The opacity clamped to 0 to 1, with NaN as 0.
+fn clamped_opacity(opacity: f32) -> f32 {
+    if opacity.is_nan() { 0.0 } else { opacity.clamp(0.0, 1.0) }
 }
 
 fn clamp_to_target(rect: Option<IntRect>, target_size: (u32, u32)) -> (u32, u32, u32, u32) {
