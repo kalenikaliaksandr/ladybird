@@ -24,6 +24,7 @@ use crate::raster_host::{FfiDrawnResources, RasterHost};
 use crate::remote_layers::RemoteLayers;
 use crate::surfaces::painting_surface::PaintingSurface;
 use crate::wheel_gesture_routing::WheelGestureIdAllocator;
+use compositor_renderer::device::GpuDevice;
 use libcompositing_rust::display_list::summary::DisplayListSummary;
 use libcompositing_rust::ipc_types::Compositing_ContextVisibility as ContextVisibility;
 use libcompositing_rust::scrolling::{CompositorContextId, DisplayList, KeyboardScrollState, ScrollStateSnapshot};
@@ -40,6 +41,8 @@ pub struct CompositorCore {
     host: Rc<Host>,
     raster: RasterHost,
     gpu: GpuBackend,
+    // The device of the renderer that composites through wgpu, when the Compositor has one.
+    renderer_gpu_device: Option<GpuDevice>,
     contexts: HashMap<CompositorContextId, RefCell<ContextState>>,
     presenting: HashMap<CompositorContextId, RefCell<ContextPresenting>>,
     presentations: RefCell<HashMap<PresentationId, PresentationCapabilities>>,
@@ -110,11 +113,18 @@ impl Drop for Entered<'_> {
 }
 
 impl CompositorCore {
-    pub fn new(host: Rc<Host>, raster: RasterHost, scrollbars_always_shown: bool, gpu: GpuBackend) -> Self {
+    pub fn new(
+        host: Rc<Host>,
+        raster: RasterHost,
+        scrollbars_always_shown: bool,
+        gpu: GpuBackend,
+        renderer_gpu_device: Option<GpuDevice>,
+    ) -> Self {
         Self {
             host,
             raster,
             gpu,
+            renderer_gpu_device,
             contexts: HashMap::new(),
             presenting: HashMap::new(),
             presentations: RefCell::new(HashMap::new()),
@@ -148,6 +158,10 @@ impl CompositorCore {
 
     pub fn raster(&self) -> &RasterHost {
         &self.raster
+    }
+
+    pub fn renderer_gpu_device(&self) -> Option<&GpuDevice> {
+        self.renderer_gpu_device.as_ref()
     }
 
     pub fn canvas_2d_contexts(&self) -> std::cell::RefMut<'_, crate::canvas_2d_contexts::Canvas2DContexts> {

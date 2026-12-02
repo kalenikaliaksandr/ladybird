@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/ScopeGuard.h>
 #include <Compositor/BackingStoreFactory.h>
 #include <Compositor/ConnectionFromClient.h>
 #include <Compositor/FontSkia.h>
@@ -61,6 +62,10 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     args_parser.add_option(gpu_device, "The GPU to paint on, as the presentation identifies it", "gpu-device", 0, "identity");
     StringView drm_format_modifiers;
     args_parser.add_option(drm_format_modifiers, "The DRM format modifiers the presentation can import from that GPU", "drm-format-modifiers", 0, "hex,...");
+    bool use_software_wgpu_adapter = false;
+    args_parser.add_option(use_software_wgpu_adapter, "With wgpu_painting, paint on the software Vulkan device", "wgpu-software-adapter");
+    bool wgpu_self_check = false;
+    args_parser.add_option(wgpu_self_check, "With wgpu_painting, check that wgpu draws, before and after the sandbox is in place", "wgpu-self-check");
     args_parser.parse(arguments);
 
     auto stats_log = TRY(Core::StatsLog::create(stats_log_directory, "ladybird-gpu"sv));
@@ -127,7 +132,25 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     // Test results must not depend on which of Skia's raster pipelines the CPU that runs them gets.
     if (!enable_test_mode)
         Gfx::SkiaBackendContext::initialize_cpu_raster_for_this_cpu();
-    if (features.is_enabled(PlatformFeatures::Feature::GpuPainting))
+
+    // The renderer that composites through wgpu takes the GPU in place of Skia, which then rasters on the CPU.
+    Compositor::RustFFI::RendererGpuDevice* renderer_gpu_device = nullptr;
+    ScopeGuard destroy_renderer_gpu_device = [&] {
+        if (renderer_gpu_device)
+            Compositor::RustFFI::compositor_renderer_gpu_device_destroy(renderer_gpu_device);
+    };
+    if (features.is_enabled(PlatformFeatures::Feature::WgpuPainting)) {
+#ifdef USE_VULKAN
+        auto preferred_device_identity = preferred_gpu_device.has_value() ? preferred_gpu_device->bytes.bytes() : ReadonlyBytes {};
+        renderer_gpu_device = Compositor::RustFFI::compositor_renderer_gpu_device_create(preferred_device_identity, use_software_wgpu_adapter);
+        if (renderer_gpu_device && wgpu_self_check)
+            Compositor::RustFFI::compositor_renderer_gpu_device_self_check(renderer_gpu_device, false);
+#else
+        warnln("Compositor: Painting through wgpu is not done on this platform yet, so the Compositor paints without it");
+#endif
+    }
+
+    if (features.is_enabled(PlatformFeatures::Feature::GpuPainting) && !renderer_gpu_device)
         Gfx::SkiaBackendContext::initialize_gpu_backend(preferred_gpu_device);
     auto skia_backend_context = Gfx::SkiaBackendContext::the_main_thread_context();
 
@@ -164,8 +187,16 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 #endif
 
     auto client = TRY(IPC::take_over_accepted_client_from_system_server<Compositor::ConnectionFromClient>(
-        mach_server_name, move(skia_backend_context), enable_test_mode));
+        mach_server_name, move(skia_backend_context), renderer_gpu_device, enable_test_mode));
     client->async_gpu_device_reported(move(gpu_device_identity), gpu_render_node);
+
+    // The sandbox is in place for every thread by now. The check runs again from the event loop, where the renderer
+    // will draw.
+    if (renderer_gpu_device && wgpu_self_check) {
+        Core::deferred_invoke([renderer_gpu_device] {
+            Compositor::RustFFI::compositor_renderer_gpu_device_self_check(renderer_gpu_device, true);
+        });
+    }
 
     if (stats_log)
         stats_log->start_sampling([](JsonObject& values) {
