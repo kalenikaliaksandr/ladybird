@@ -12,8 +12,9 @@ use crate::core::presenting::{GpuBackend, PresentationCapabilities};
 use crate::core::{CompositorCore, ContextOwnerCheckResult};
 use crate::host::{FfiCompositorCoreHost, Host, PresentationId, WebContentClientId};
 use crate::raster_host::{FfiRasterHost, RasterHost};
-use crate::renderer_device;
+use crate::renderer_device::{self, WorkDoneCalls};
 use crate::surfaces::painting_surface::PaintingSurface;
+use crate::surfaces::shared_texture::SharedTextures;
 use compositor_renderer::device::GpuDevice;
 use libcompositing_rust::display_list::commands::CompositorContextId;
 use libcompositing_rust::ipc_types::{
@@ -23,6 +24,7 @@ use libcompositing_rust::ipc_types::{
 use libcompositing_rust::time::MonotonicTime;
 use libgfx_rust::{IntPoint, IntSize};
 use libipc_rust::cpp_connection::RawMessage;
+use std::ffi::c_void;
 use std::rc::Rc;
 
 fn time(nanoseconds: i64) -> MonotonicTime {
@@ -48,22 +50,56 @@ pub unsafe extern "C" fn compositor_core_create(
         raster_host,
         scrollbars_always_shown,
         gpu,
-        renderer_gpu_device.map(|device| device.0.clone()),
+        renderer_gpu_device.map(|device| (device.device.clone(), device.shared_textures.clone())),
     )))
 }
 
 /// The device of the renderer that composites through wgpu. C++ holds one, and the core keeps another handle on the
 /// same device.
-pub struct RendererGpuDevice(GpuDevice);
+pub struct RendererGpuDevice {
+    device: GpuDevice,
+    /// Set where the stores that the presentation shares are textures of the device.
+    shared_textures: Option<SharedTextures>,
+    work_done_calls: WorkDoneCalls,
+}
+
+/// The Vulkan objects of the device of the renderer, which C++ makes the images of stores with. Each lives as long as
+/// the device.
+#[repr(C)]
+pub struct FfiRendererVulkanDevice {
+    pub api_version: u32,
+    /// The `VkInstance`.
+    pub instance: *mut c_void,
+    /// The `VkPhysicalDevice`.
+    pub physical_device: *mut c_void,
+    /// The `VkDevice`.
+    pub device: *mut c_void,
+    /// The `VkQueue` that wgpu submits to.
+    pub queue: *mut c_void,
+    pub queue_family: u32,
+    /// Whether the presentation uses this device and driver.
+    pub presentation_is_on_this_device: bool,
+}
 
 /// Opens the device of the renderer, or gives null after it logs why it cannot. An empty identity prefers no GPU.
+/// With `shares_textures`, the stores that the presentation shares are to be textures of the device where it can share
+/// them.
 #[unsafe(no_mangle)]
 pub extern "C" fn compositor_renderer_gpu_device_create(
     preferred_device_identity: ak::Span<'_, u8>,
     use_software_adapter: bool,
+    shares_textures: bool,
 ) -> *mut RendererGpuDevice {
-    match renderer_device::create(preferred_device_identity.as_slice(), use_software_adapter) {
-        Some(device) => Box::into_raw(Box::new(RendererGpuDevice(device))),
+    match renderer_device::create(
+        preferred_device_identity.as_slice(),
+        use_software_adapter,
+        shares_textures,
+    ) {
+        Some((device, shared_textures)) => Box::into_raw(Box::new(RendererGpuDevice {
+            device,
+            shared_textures,
+            work_done_calls: WorkDoneCalls::default(),
+        })),
         None => std::ptr::null_mut(),
     }
 }
@@ -71,7 +107,51 @@ pub extern "C" fn compositor_renderer_gpu_device_create(
 /// Logs whether the device draws, as checked before or in the sandbox.
 #[unsafe(no_mangle)]
 pub extern "C" fn compositor_renderer_gpu_device_self_check(device: &RendererGpuDevice, sandboxed: bool) {
-    renderer_device::log_self_check(&device.0, sandboxed);
+    renderer_device::log_self_check(&device.device, sandboxed);
+}
+
+/// Writes the objects that C++ makes the images of the stores that the presentation shares with, and answers whether
+/// those stores are to be textures of the device.
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_renderer_gpu_device_vulkan_device(
+    device: &RendererGpuDevice,
+    vulkan_device: &mut FfiRendererVulkanDevice,
+) -> bool {
+    let Some(written) = device
+        .shared_textures
+        .as_ref()
+        .and_then(|shared_textures| shared_textures.vulkan_device(&device.device))
+    else {
+        return false;
+    };
+    *vulkan_device = written;
+    true
+}
+
+/// Has `callback` called with `argument` from a later `compositor_renderer_gpu_device_poll()`, once the GPU is done with
+/// the work submitted to the device so far.
+///
+/// # Safety
+///
+/// `callback` must take `argument` on the main thread, and give it up.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compositor_renderer_gpu_device_call_when_work_is_done(
+    device: &RendererGpuDevice,
+    callback: unsafe extern "C" fn(*mut c_void),
+    argument: *mut c_void,
+) {
+    // SAFETY: The caller passes a callback that takes the argument on the main thread, which polls.
+    unsafe {
+        device
+            .work_done_calls
+            .call_when_done(&device.device.queue, callback, argument);
+    }
+}
+
+/// Calls the callbacks of work that the GPU is done with, and lets wgpu free what that work used.
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_renderer_gpu_device_poll(device: &RendererGpuDevice) {
+    device.work_done_calls.poll(&device.device.device);
 }
 
 /// # Safety

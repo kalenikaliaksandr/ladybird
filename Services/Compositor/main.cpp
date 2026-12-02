@@ -142,9 +142,21 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     if (features.is_enabled(PlatformFeatures::Feature::WgpuPainting)) {
 #ifdef USE_VULKAN
         auto preferred_device_identity = preferred_gpu_device.has_value() ? preferred_gpu_device->bytes.bytes() : ReadonlyBytes {};
-        renderer_gpu_device = Compositor::RustFFI::compositor_renderer_gpu_device_create(preferred_device_identity, use_software_wgpu_adapter);
+        // Frames are presented from GPU memory where Skia would paint on the GPU. Test mode and the software device keep
+        // them in shared memory.
+        auto shares_frames_in_gpu_memory = features.is_enabled(PlatformFeatures::Feature::GpuPainting) && !enable_test_mode && !use_software_wgpu_adapter;
+        renderer_gpu_device = Compositor::RustFFI::compositor_renderer_gpu_device_create(preferred_device_identity, use_software_wgpu_adapter, shares_frames_in_gpu_memory);
         if (renderer_gpu_device && wgpu_self_check)
             Compositor::RustFFI::compositor_renderer_gpu_device_self_check(renderer_gpu_device, false);
+#    ifdef USE_VULKAN_DMABUF_IMAGES
+        Compositor::RustFFI::FfiRendererVulkanDevice renderer_vulkan_device {};
+        if (renderer_gpu_device && Compositor::RustFFI::compositor_renderer_gpu_device_vulkan_device(renderer_gpu_device, &renderer_vulkan_device)) {
+            if (Compositor::make_shared_gpu_backing_stores_on_renderer_device(renderer_vulkan_device))
+                warnln("Compositor: Frames are presented from GPU memory of the wgpu device");
+            else
+                warnln("Compositor: The wgpu device cannot make images to share, so frames are presented from shared memory");
+        }
+#    endif
 #else
         warnln("Compositor: Painting through wgpu is not done on this platform yet, so the Compositor paints without it");
 #endif

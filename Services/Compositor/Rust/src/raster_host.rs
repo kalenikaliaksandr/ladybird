@@ -8,12 +8,13 @@
 //! stores of each context, the surfaces the window server shows, the media that live content comes from, GPU
 //! submission, and the display ticks. None of these calls comes back into the core before it returns.
 
-use crate::backing_stores::{FfiNewStore, NewStore, Publication, SharedImageToPublish, StoreKind};
+use crate::backing_stores::{FfiNewStore, NewStore, Publication, RendererImage, SharedImageToPublish, StoreKind};
 use crate::cpp_object::{CppObject, FfiCppObject};
 use crate::host::WebContentClientId;
 use crate::surfaces::gpu_composition::GpuComposition;
 use crate::surfaces::painting_surface::{PaintingSurface, PixelRange};
 use crate::surfaces::presentable_surface::PresentableSurface;
+use crate::surfaces::shared_texture::SharedTextures;
 use crate::webgl::host::{
     ContextOptions, DefaultBuffers, ImageConversion, ImageConversionOutcome, PresentOutcome, VideoFrameCopy, WebGLHost,
 };
@@ -297,6 +298,9 @@ pub struct FfiRasterHost {
     /// Writes where the pixels of the innermost layer open on the canvas of the surface are, and answers false where
     /// they are not in memory, in 8-bit BGRA with premultiplied alpha, at whole pixels of the surface.
     pub surface_top_layer_pixels: unsafe extern "C" fn(*const PaintingSurface, *mut FfiLayerPixels) -> bool,
+    /// Gives the memory of the pixels of a surface that is shown from a texture back to the system, as they are stale.
+    /// Does nothing for other surfaces.
+    pub discard_surface_pixels: unsafe extern "C" fn(*const PaintingSurface),
 
     /// Arguments: the host, the context, the surface, whose resources it draws with, whether it allows LCD text,
     /// the gain map headroom (1.0 where it is disabled), and where the painter is written. The painting lasts until `end_painting`, and paintings nest.
@@ -336,8 +340,9 @@ pub struct FfiRasterHost {
     ),
 
     /// Submits the GPU work drawn into the surface, or into the surfaces the window server shows where it is null,
-    /// answering a token that `compositor_core_gpu_work_finished` hands back once it is done, on a later turn.
-    pub submit_frame: unsafe extern "C" fn(*mut c_void, u64, *const PaintingSurface) -> u64,
+    /// answering a token that `compositor_core_gpu_work_finished` hands back once it is done, on a later turn. The last
+    /// argument tells that the frame is in a texture of the renderer, whose GPU work the core submitted through wgpu.
+    pub submit_frame: unsafe extern "C" fn(*mut c_void, u64, *const PaintingSurface, bool) -> u64,
     /// Calls `compositor_core_frame_ready_for_hand_off` with the token on a later turn, once the work is scheduled.
     pub hand_off_once_gpu_work_is_scheduled: unsafe extern "C" fn(*mut c_void, u64),
     /// Writes the GPU that the main thread's Skia context paints with, where it paints with Direct3D 12, which the
@@ -554,9 +559,10 @@ impl RasterHost {
         Self(ffi, None)
     }
 
-    /// Has clears and draws of a surface into another go through wgpu on the device where they can.
-    pub fn compositing_through(self, device: &GpuDevice) -> Self {
-        let composition = GpuComposition::new(device, self.0);
+    /// Has clears and draws of a surface into another go through wgpu on the device where they can, and with
+    /// `shared_textures`, stores that the presentation shares be textures of the device.
+    pub fn compositing_through(self, device: &GpuDevice, shared_textures: Option<SharedTextures>) -> Self {
+        let composition = GpuComposition::new(device, shared_textures, self.0);
         Self(self.0, Some(Rc::new(composition)))
     }
 
@@ -648,7 +654,7 @@ impl RasterHost {
 
     pub fn flush(&self, surface: &Rc<PaintingSurface>) {
         if let Some(composition) = &self.1 {
-            composition.make_memory_current_to_present(surface);
+            composition.make_pixels_current_to_present(surface, false);
         }
         // SAFETY: The surface is live.
         unsafe { (self.0.flush_surface)(Rc::as_ptr(surface)) };
@@ -684,13 +690,34 @@ impl RasterHost {
     }
 
     pub fn create_store(&self, context_id: CompositorContextId, kind: StoreKind, size: IntSize) -> Option<NewStore> {
+        let shares_textures = self.1.as_ref().is_some_and(|composition| composition.shares_textures());
+        if kind == StoreKind::SharedGpuImage && self.1.is_some() && !shares_textures {
+            return None;
+        }
         let mut store = FfiNewStore::default();
         // SAFETY: The host outlives this, and writes the store it made.
         if !unsafe { (self.0.create_store)(self.host(), context_id.0, kind, size, &raw mut store) } {
+            // The host logged why, once. Stores are shared bitmaps from now on.
+            if kind == StoreKind::SharedGpuImage
+                && let Some(composition) = &self.1
+            {
+                composition.stop_sharing_textures();
+            }
             return None;
         }
+        // SAFETY: The host handed the image of the store over with it, if it made one.
+        let renderer_image = unsafe { RendererImage::adopt(std::mem::take(&mut store.renderer_image)) };
         // SAFETY: The host handed the store over.
-        unsafe { NewStore::adopt(store) }
+        let store = unsafe { NewStore::adopt(store) }?;
+        if let Some(image) = renderer_image
+            && !self
+                .1
+                .as_ref()
+                .is_some_and(|composition| composition.show_from_texture(&store.surface, image))
+        {
+            return None;
+        }
+        Some(store)
     }
 
     pub fn publish_stores(
@@ -829,14 +856,13 @@ impl RasterHost {
     }
 
     pub fn submit_frame(&self, context_id: CompositorContextId, surface: Option<&Rc<PaintingSurface>>) -> u64 {
-        if let Some(composition) = &self.1
-            && let Some(surface) = surface
-        {
-            composition.make_memory_current_to_present(surface);
-        }
+        let is_shown_from_texture = match (&self.1, surface) {
+            (Some(composition), Some(surface)) => composition.make_pixels_current_to_present(surface, true),
+            _ => false,
+        };
         let surface = surface.map_or(std::ptr::null(), Rc::as_ptr);
         // SAFETY: The host outlives this, and the surface is live.
-        let token = unsafe { (self.0.submit_frame)(self.host(), context_id.0, surface) };
+        let token = unsafe { (self.0.submit_frame)(self.host(), context_id.0, surface, is_shown_from_texture) };
         if let Some(composition) = &self.1 {
             composition.end_frame("submit_frame");
         }

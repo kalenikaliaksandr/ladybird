@@ -28,6 +28,7 @@
 #    include <LibGfx/VulkanImage.h>
 #    include <gpu/ganesh/vk/GrVkBackendSurface.h>
 #    include <gpu/ganesh/vk/GrVkTypes.h>
+#    include <sys/mman.h>
 #elif defined(USE_DIRECTX)
 #    include <AK/Windows.h>
 #    include <LibGfx/D3DSharedTexture.h>
@@ -46,6 +47,7 @@ struct PaintingSurface::Impl {
     bool wraps_shared_image { false };
     Function<void(PaintingSurface&)> on_flush {};
     PixelRange pixel_range { PixelRange::Standard };
+    bool has_discardable_pixels { false };
 };
 
 void PaintingSurface::destroy_impl(void* impl)
@@ -135,6 +137,26 @@ NonnullRefPtr<PaintingSurface> PaintingSurface::create_from_vkimage(NonnullRefPt
     sk_sp<SkSurface> surface = SkSurfaces::WrapBackendRenderTarget(context->sk_context(), rt, origin_to_sk_origin(origin), vk_format_to_sk_color_type(vulkan_image->info.format),
         SkColorSpace::MakeSRGB(), &properties, release_vulkan_image, vulkan_image.ptr());
     return adopt_impl(size, make<Impl>(context, surface, nullptr, true));
+}
+
+ErrorOr<NonnullRefPtr<PaintingSurface>> PaintingSurface::create_with_discardable_pixels(IntSize size, TextAntialiasing text_antialiasing)
+{
+    auto pitch = Bitmap::minimum_pitch(size.width(), BitmapFormat::BGRA8888);
+    auto data_size = Bitmap::size_in_bytes(pitch, size.height());
+    // NB: The pages of an anonymous mapping take no memory until they are written.
+    auto* data = ::mmap(nullptr, data_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (data == MAP_FAILED)
+        return Error::from_errno(errno);
+    auto bitmap = Bitmap::create_wrapper(BitmapFormat::BGRA8888, AlphaType::Premultiplied, size, pitch, data, [data, data_size] {
+        VERIFY(::munmap(data, data_size) == 0);
+    });
+    if (bitmap.is_error()) {
+        VERIFY(::munmap(data, data_size) == 0);
+        return bitmap.release_error();
+    }
+    auto surface = wrap_bitmap(*bitmap.value(), text_antialiasing);
+    surface->impl().has_discardable_pixels = true;
+    return surface;
 }
 #endif
 
@@ -414,6 +436,24 @@ u8* PaintingSurface::pixels_for_gpu_copy(bool will_write, size_t& stride) const
 void PaintingSurface::notify_content_will_change()
 {
     impl_for_writing().surface->notifyContentWillChange(SkSurface::kDiscard_ContentChangeMode);
+}
+
+void PaintingSurface::discard_pixels()
+{
+    auto& impl = this->impl();
+    if (!impl.has_discardable_pixels)
+        return;
+#ifdef USE_VULKAN_DMABUF_IMAGES
+    // NB: Where a snapshot shares the pixels, the surface draws into a copy from now on, and the pixels stay with the
+    //     snapshot.
+    impl.surface->notifyContentWillChange(SkSurface::kDiscard_ContentChangeMode);
+    SkPixmap pixels;
+    if (!impl.surface->peekPixels(&pixels) || pixels.addr() != impl.bitmap->begin())
+        return;
+    // NB: The pages of a private anonymous mapping read as zeros after this, and take no memory until written again.
+    if (madvise(impl.bitmap->begin(), impl.bitmap->size_in_bytes(), MADV_DONTNEED) < 0)
+        dbgln("Compositor: Unable to discard the pixels of a surface: {}", Error::from_errno(errno));
+#endif
 }
 
 template<>

@@ -64,6 +64,7 @@ NonnullRefPtr<CompositorState> CompositorState::create(RefPtr<Gfx::SkiaBackendCo
 
 CompositorState::CompositorState(RefPtr<Gfx::SkiaBackendContext> skia_backend_context, RustFFI::RendererGpuDevice const* renderer_gpu_device, bool scrollbars_always_shown)
     : m_skia_backend_context(move(skia_backend_context))
+    , m_renderer_gpu_device(renderer_gpu_device)
     , m_core(RustFFI::compositor_core_create(core_host(*this), raster_host(*this), scrollbars_always_shown, gpu_backend(m_skia_backend_context), renderer_gpu_device))
 {
 #ifdef USE_DIRECTX
@@ -82,7 +83,7 @@ CompositorState::CompositorState(RefPtr<Gfx::SkiaBackendContext> skia_backend_co
 RustFFI::GpuBackend CompositorState::gpu_backend([[maybe_unused]] RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context)
 {
     RustFFI::GpuBackend backend {
-        .has_gpu = skia_backend_context != nullptr,
+        .has_gpu = skia_backend_context != nullptr || makes_shared_gpu_backing_stores_on_renderer_device(),
         .shared_stores_need_the_same_adapter = false,
         .adapter_luid = 0,
     };
@@ -997,6 +998,15 @@ bool CompositorState::create_store(Web::CompositorContextId context_id, RustFFI:
         new_store.shared_image = make<SharedImageToPublish>(store.shared_image.release_value()).leak_ptr();
         new_store.destroy_shared_image = [](void* image) { (void)adopt_own(*static_cast<SharedImageToPublish*>(image)); };
     }
+#ifdef USE_VULKAN_DMABUF_IMAGES
+    if (store.renderer_image) {
+        new_store.renderer_image = {
+            .image = reinterpret_cast<u64>(store.renderer_image->image),
+            .owner = &store.renderer_image.release_nonnull().leak_ref(),
+            .release = [](void* image) { static_cast<Gfx::VulkanImage*>(image)->unref(); },
+        };
+    }
+#endif
     return true;
 }
 
@@ -1329,7 +1339,15 @@ void CompositorState::finish_gpu_work()
 #endif
 }
 
-u64 CompositorState::submit_frame(Gfx::PaintingSurface* surface)
+static void call_function_and_delete_it(void* function)
+{
+    auto* function_to_call = static_cast<Function<void()>*>(function);
+    auto function_to_invoke = move(*function_to_call);
+    delete function_to_call;
+    function_to_invoke();
+}
+
+u64 CompositorState::submit_frame(Gfx::PaintingSurface* surface, bool is_in_texture_of_renderer)
 {
     auto token = m_next_gpu_work_token++;
     m_gpu_work_in_flight.set(token);
@@ -1343,7 +1361,9 @@ u64 CompositorState::submit_frame(Gfx::PaintingSurface* surface)
     };
     // A flush that finds no GPU work to submit, with none submitted before still in flight, finishes before it returns.
     m_frame_being_submitted = token;
-    if (surface)
+    if (is_in_texture_of_renderer)
+        RustFFI::compositor_renderer_gpu_device_call_when_work_is_done(m_renderer_gpu_device, call_function_and_delete_it, new Function<void()>(move(did_finish)));
+    else if (surface)
         DisplayListPlayerSkia::flush_async(*surface, move(did_finish));
     else if (m_skia_backend_context)
         m_skia_backend_context->flush_and_submit_async(move(did_finish));
@@ -1410,7 +1430,7 @@ static void log_presented_frame(u64 page_id, Gfx::IntRect damage)
 
 void CompositorState::schedule_gpu_completion_check()
 {
-    if (!m_skia_backend_context || m_gpu_work_in_flight.is_empty())
+    if ((!m_skia_backend_context && !m_renderer_gpu_device) || m_gpu_work_in_flight.is_empty())
         return;
 #ifdef USE_DIRECTX
     if (m_gpu_completion_fence) {
@@ -1437,6 +1457,8 @@ void CompositorState::check_gpu_completions()
 
     if (m_skia_backend_context)
         m_skia_backend_context->check_async_work_completion();
+    if (m_renderer_gpu_device)
+        RustFFI::compositor_renderer_gpu_device_poll(m_renderer_gpu_device);
 
     if (m_gpu_work_in_flight.is_empty() && m_gpu_completion_timer)
         m_gpu_completion_timer->stop();
@@ -1615,6 +1637,7 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
             pixels->stride = row_bytes;
             pixels->rect = { origin.x(), origin.y(), info.width(), info.height() };
             return true; },
+        .discard_surface_pixels = [](Gfx::PaintingSurface const* surface) { mutable_surface(surface).discard_pixels(); },
         .begin_painting = [](void* host, u64 context_id, Gfx::PaintingSurface const* surface, RustFFI::PaintingResources resources, bool allows_lcd_text, float gain_map_headroom, Compositing::RustFFI::FfiRasterPainter* painter) { *painter = state_of(host).begin_painting(Context { context_id }, mutable_surface(surface), resources, allows_lcd_text, gain_map_headroom); },
         .end_painting = [](void* host) { state_of(host).end_painting(); },
         .create_store = [](void* host, u64 context_id, RustFFI::StoreKind kind, Gfx::IntSize size, RustFFI::FfiNewStore* new_store) { return state_of(host).create_store(Context { context_id }, kind, size, *new_store); },
@@ -1632,7 +1655,7 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
 #endif
         },
         .live_content = [](void* host, u64 context_id, ReadonlySpan<u64> canvas_ids, void* receiver, void (*receive)(void*, RustFFI::FfiLiveContent const*)) { state_of(host).report_live_content(Context { context_id }, canvas_ids, receiver, receive); },
-        .submit_frame = [](void* host, u64, Gfx::PaintingSurface const* surface) { return state_of(host).submit_frame(const_cast<Gfx::PaintingSurface*>(surface)); },
+        .submit_frame = [](void* host, u64, Gfx::PaintingSurface const* surface, bool is_in_texture_of_renderer) { return state_of(host).submit_frame(const_cast<Gfx::PaintingSurface*>(surface), is_in_texture_of_renderer); },
         .hand_off_once_gpu_work_is_scheduled = [](void* host, u64 token) { state_of(host).hand_off_once_gpu_work_is_scheduled(token); },
         .window_server_gpu_device = [](void* host, RustFFI::FfiWindowServerGpuDevice* device) { return state_of(host).window_server_gpu_device(*device); },
         .wrap_d3d12_resource_as_surface = [](void* host, void* resource, Gfx::IntSize size) { return state_of(host).wrap_d3d12_resource_as_surface(resource, size); },

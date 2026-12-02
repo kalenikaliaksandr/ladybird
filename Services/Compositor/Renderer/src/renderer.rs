@@ -370,7 +370,9 @@ impl Renderer {
         self.queue.submit([encoder.finish()]);
     }
 
-    fn wrap_texture(&self, texture: wgpu::Texture) -> Texture {
+    /// Makes a texture that the renderer can use of one made elsewhere, as one that wraps an image of the backend. It must
+    /// have `TEXTURE_FORMAT` and the usages of the textures that `create_texture()` makes.
+    pub fn wrap_texture(&self, texture: wgpu::Texture) -> Texture {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("compositor_renderer texture"),

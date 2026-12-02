@@ -20,6 +20,11 @@ pub enum AdapterChoice<'a> {
     Software,
 }
 
+/// Opens the device and the queue on the adapter, as `wgpu::Adapter::request_device()` does, for a caller that needs
+/// more of the backend than wgpu asks for. Gives None to have the device opened as usual.
+pub type OpenDevice<'a> =
+    &'a dyn Fn(&wgpu::Adapter, &wgpu::DeviceDescriptor<'_>) -> Option<Result<(wgpu::Device, wgpu::Queue), String>>;
+
 /// The adapter, and the device and queue that the renderer opened on it.
 #[derive(Clone)]
 pub struct GpuDevice {
@@ -32,8 +37,9 @@ pub struct GpuDevice {
 const SELF_CHECK_COLOR: [u8; 4] = [0x33, 0x66, 0x99, 0xff];
 
 impl GpuDevice {
-    /// Opens a device on the adapter that `choice` names. A system without a usable adapter gives an error.
-    pub fn create(choice: AdapterChoice<'_>) -> Result<Self, String> {
+    /// Opens a device on the adapter that `choice` names, through `open` where it is given. A system without a usable
+    /// adapter gives an error.
+    pub fn create(choice: AdapterChoice<'_>, open: Option<OpenDevice<'_>>) -> Result<Self, String> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY,
             // wgpu validates each call in every build. Debug builds also turn on the driver's validation layer, where
@@ -68,7 +74,7 @@ impl GpuDevice {
 
         // A 2D renderer needs no compute and no storage buffers, so it asks for what WebGL 2 has. Only its textures
         // can be as large as the adapter allows.
-        let (device, queue) = ready_now(adapter.request_device(&wgpu::DeviceDescriptor {
+        let descriptor = wgpu::DeviceDescriptor {
             label: Some("Compositor"),
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
@@ -76,8 +82,12 @@ impl GpuDevice {
             // blocks, rather than the 128 MiB blocks that it takes for speed.
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
-        }))?
-        .map_err(|error| format!("Unable to open the device: {error}"))?;
+        };
+        let opened = match open.and_then(|open| open(&adapter, &descriptor)) {
+            Some(opened) => opened,
+            None => ready_now(adapter.request_device(&descriptor))?.map_err(|error| error.to_string()),
+        };
+        let (device, queue) = opened.map_err(|error| format!("Unable to open the device: {error}"))?;
 
         // Without a handler, wgpu panics on an error that no error scope catches.
         device.on_uncaptured_error(Arc::new(|error: wgpu::Error| {

@@ -23,6 +23,7 @@ use crate::presenting::ContextPresenting;
 use crate::raster_host::{FfiDrawnResources, RasterHost};
 use crate::remote_layers::RemoteLayers;
 use crate::surfaces::painting_surface::PaintingSurface;
+use crate::surfaces::shared_texture::SharedTextures;
 use crate::wheel_gesture_routing::WheelGestureIdAllocator;
 use compositor_renderer::device::GpuDevice;
 use libcompositing_rust::display_list::summary::DisplayListSummary;
@@ -116,10 +117,10 @@ impl CompositorCore {
         raster: RasterHost,
         scrollbars_always_shown: bool,
         gpu: GpuBackend,
-        renderer_gpu_device: Option<GpuDevice>,
+        renderer_gpu_device: Option<(GpuDevice, Option<SharedTextures>)>,
     ) -> Self {
         let raster = match renderer_gpu_device {
-            Some(device) => raster.compositing_through(&device),
+            Some((device, shared_textures)) => raster.compositing_through(&device, shared_textures),
             None => raster,
         };
         Self {

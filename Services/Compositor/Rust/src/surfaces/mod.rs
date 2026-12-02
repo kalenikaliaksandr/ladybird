@@ -11,3 +11,4 @@ pub mod painter_calls;
 pub mod painter_differential;
 pub mod painting_surface;
 pub mod presentable_surface;
+pub mod shared_texture;
