@@ -11,12 +11,14 @@
 use crate::backing_stores::{FfiNewStore, NewStore, Publication, SharedImageToPublish, StoreKind};
 use crate::cpp_object::{CppObject, FfiCppObject};
 use crate::host::WebContentClientId;
+use crate::surfaces::gpu_composition::GpuComposition;
 use crate::surfaces::painting_surface::{PaintingSurface, PixelRange};
 use crate::surfaces::presentable_surface::PresentableSurface;
 use crate::webgl::host::{
     ContextOptions, DefaultBuffers, ImageConversion, ImageConversionOutcome, PresentOutcome, VideoFrameCopy, WebGLHost,
 };
 use crate::window_server::{VideoColorMetadata, VideoFrameForWindowServer};
+use compositor_renderer::device::GpuDevice;
 use libcompositing_rust::display_list::commands::VideoSinkHandle;
 use libcompositing_rust::display_list::commands::{CanvasId, CompositorContextId, DisplayListCommandType};
 use libcompositing_rust::display_list::storage::{
@@ -219,6 +221,30 @@ pub type NativeHandle = std::os::fd::RawFd;
 #[cfg(windows)]
 pub type NativeHandle = std::os::windows::io::RawHandle;
 
+/// Where the pixels of a surface are in memory, as the host writes it.
+#[repr(C)]
+pub struct FfiSurfacePixels {
+    pub data: *mut u8,
+    /// Bytes per row.
+    pub stride: usize,
+}
+
+/// The matrix and the clip of the Skia canvas of a surface, as the host writes them.
+#[repr(C)]
+#[derive(Default)]
+pub struct FfiCanvasState {
+    /// Whether the matrix only scales and translates, by the values below.
+    pub is_scale_translate: bool,
+    pub scale_x: f32,
+    pub scale_y: f32,
+    pub translate_x: f32,
+    pub translate_y: f32,
+    /// Whether the clip is one rect, or empty.
+    pub clip_is_rect: bool,
+    /// The bounds of the clip, in pixels of the surface.
+    pub device_clip: IntRect,
+}
+
 /// The entry points of the mechanism the core drives, and the object they are called on:
 /// `Compositor::RustFFI::FfiRasterHost`.
 #[repr(C)]
@@ -249,6 +275,12 @@ pub struct FfiRasterHost {
         SurfaceSampling,
     ) -> bool,
     pub flush_surface: unsafe extern "C" fn(*const PaintingSurface),
+    /// Writes where the pixels of the surface are in memory, where Skia paints them on the CPU in 8-bit BGRA with
+    /// premultiplied alpha in sRGB, and answers false for any other surface. Where the second argument is set, Skia is
+    /// told first that the pixels change.
+    pub surface_pixels: unsafe extern "C" fn(*const PaintingSurface, bool, *mut FfiSurfacePixels) -> bool,
+    /// Writes the matrix and the clip that draws into the surface go through.
+    pub surface_canvas_state: unsafe extern "C" fn(*const PaintingSurface, *mut FfiCanvasState),
 
     /// Arguments: the host, the context, the surface, whose resources it draws with, whether it allows LCD text,
     /// the gain map headroom (1.0 where it is disabled), and where the painter is written. The painting lasts until `end_painting`, and paintings nest.
@@ -304,6 +336,9 @@ pub struct FfiRasterHost {
     /// Waits until the GPU is done with every work submitted to it.
     pub finish_gpu_work: unsafe extern "C" fn(*mut c_void),
     pub log_presented_frame: unsafe extern "C" fn(*mut c_void, u64, IntRect),
+    /// Arguments: the host, the name of an event, and its data as a JSON object. Writes the event to the stats log of
+    /// the process, where it has one.
+    pub log_stats_event: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u8>, ak::Span<'_, u8>),
     /// Calls `compositor_core_presented_store_released` on a later turn.
     pub release_store_later: unsafe extern "C" fn(*mut c_void, u64, i32),
 
@@ -491,15 +526,22 @@ impl Drop for SharedMemory {
     }
 }
 
+/// The entry points, and the renderer that composites surfaces through wgpu where the Compositor has a wgpu device.
 #[derive(Clone)]
-pub struct RasterHost(FfiRasterHost);
+pub struct RasterHost(FfiRasterHost, Option<Rc<GpuComposition>>);
 
 impl RasterHost {
     /// # Safety
     ///
     /// `ffi.host` must outlive the `RasterHost`, and none of its entry points may call back into the core.
     pub unsafe fn new(ffi: FfiRasterHost) -> Self {
-        Self(ffi)
+        Self(ffi, None)
+    }
+
+    /// Has clears and draws of a surface into another go through wgpu on the device where they can.
+    pub fn compositing_through(self, device: &GpuDevice) -> Self {
+        let composition = GpuComposition::new(device, self.0);
+        Self(self.0, Some(Rc::new(composition)))
     }
 
     fn host(&self) -> *mut c_void {
@@ -553,7 +595,11 @@ impl RasterHost {
 
     pub fn clear(&self, surface: &Rc<PaintingSurface>, color: Color) {
         // SAFETY: The surface is live.
-        unsafe { (self.0.surface_clear)(Rc::as_ptr(surface), color) };
+        let skia_clear = || unsafe { (self.0.surface_clear)(Rc::as_ptr(surface), color) };
+        match &self.1 {
+            Some(composition) => composition.clear(surface, color, skia_clear),
+            None => skia_clear(),
+        }
     }
 
     pub fn draw_surface(
@@ -566,7 +612,7 @@ impl RasterHost {
         sampling: SurfaceSampling,
     ) -> bool {
         // SAFETY: Both surfaces are live.
-        unsafe {
+        let skia_draw = || unsafe {
             (self.0.surface_draw_surface)(
                 Rc::as_ptr(target),
                 Rc::as_ptr(source),
@@ -575,12 +621,24 @@ impl RasterHost {
                 blend,
                 sampling,
             )
+        };
+        match &self.1 {
+            Some(composition) => {
+                composition.draw_surface(target, source, source_rect, target_rect, blend, sampling, skia_draw)
+            }
+            None => skia_draw(),
         }
     }
 
     pub fn flush(&self, surface: &Rc<PaintingSurface>) {
+        if let Some(composition) = &self.1 {
+            composition.make_memory_current_to_present(surface);
+        }
         // SAFETY: The surface is live.
         unsafe { (self.0.flush_surface)(Rc::as_ptr(surface)) };
+        if let Some(composition) = &self.1 {
+            composition.end_frame("flush");
+        }
     }
 
     /// Paints into the surface through a painter, which `paint` drives.
@@ -593,23 +651,29 @@ impl RasterHost {
         gain_map_headroom: Option<f32>,
         paint: impl FnOnce(&mut FfiRasterPainter),
     ) {
-        let mut painter = std::mem::MaybeUninit::<FfiRasterPainter>::uninit();
-        // SAFETY: The host outlives this, the surface is live, and the host writes the painter.
-        let mut painter = unsafe {
-            (self.0.begin_painting)(
-                self.host(),
-                context_id.0,
-                Rc::as_ptr(surface),
-                resources,
-                allows_lcd_text,
-                gain_map_headroom.unwrap_or(1.0),
-                painter.as_mut_ptr(),
-            );
-            painter.assume_init()
+        let paint_through_host = || {
+            let mut painter = std::mem::MaybeUninit::<FfiRasterPainter>::uninit();
+            // SAFETY: The host outlives this, the surface is live, and the host writes the painter.
+            let mut painter = unsafe {
+                (self.0.begin_painting)(
+                    self.host(),
+                    context_id.0,
+                    Rc::as_ptr(surface),
+                    resources,
+                    allows_lcd_text,
+                    gain_map_headroom.unwrap_or(1.0),
+                    painter.as_mut_ptr(),
+                );
+                painter.assume_init()
+            };
+            paint(&mut painter);
+            // SAFETY: The host outlives this, and the painting began above.
+            unsafe { (self.0.end_painting)(self.host()) };
         };
-        paint(&mut painter);
-        // SAFETY: The host outlives this, and the painting began above.
-        unsafe { (self.0.end_painting)(self.host()) };
+        match &self.1 {
+            Some(composition) => composition.paint(resources, paint_through_host),
+            None => paint_through_host(),
+        }
     }
 
     pub fn create_store(&self, context_id: CompositorContextId, kind: StoreKind, size: IntSize) -> Option<NewStore> {
@@ -758,9 +822,18 @@ impl RasterHost {
     }
 
     pub fn submit_frame(&self, context_id: CompositorContextId, surface: Option<&Rc<PaintingSurface>>) -> u64 {
+        if let Some(composition) = &self.1
+            && let Some(surface) = surface
+        {
+            composition.make_memory_current_to_present(surface);
+        }
         let surface = surface.map_or(std::ptr::null(), Rc::as_ptr);
         // SAFETY: The host outlives this, and the surface is live.
-        unsafe { (self.0.submit_frame)(self.host(), context_id.0, surface) }
+        let token = unsafe { (self.0.submit_frame)(self.host(), context_id.0, surface) };
+        if let Some(composition) = &self.1 {
+            composition.end_frame("submit_frame");
+        }
+        token
     }
 
     pub fn hand_off_once_gpu_work_is_scheduled(&self, token: u64) {

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/JsonValue.h>
 #include <AK/Math.h>
 #include <AK/Random.h>
 #include <AK/StdLibExtras.h>
@@ -1488,9 +1489,10 @@ static CompositorState& state_of(void* host)
     return *static_cast<CompositorState*>(host);
 }
 
+// NB: The core tracks the pixels of what it clears itself, and the rest draws nothing.
 static SkCanvas& canvas_of(Gfx::PaintingSurface const* surface)
 {
-    return surface->canvas();
+    return surface->untracked_canvas();
 }
 
 static Gfx::PaintingSurface& mutable_surface(Gfx::PaintingSurface const* surface)
@@ -1584,9 +1586,23 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
             SkPaint paint;
             paint.setBlendMode(blend == RustFFI::SurfaceBlend::Source ? SkBlendMode::kSrc : SkBlendMode::kSrcOver);
             // Only tiles are drawn filtered.
-            Gfx::draw_tile_image_rect(canvas_of(target), *image, Gfx::to_skia_rect(source_rect), Gfx::to_skia_rect(target_rect), sampling == RustFFI::SurfaceSampling::Linear, paint);
+            Gfx::draw_tile_image_rect(target->canvas(), *image, Gfx::to_skia_rect(source_rect), Gfx::to_skia_rect(target_rect), sampling == RustFFI::SurfaceSampling::Linear, paint);
             return true; },
         .flush_surface = [](Gfx::PaintingSurface const* surface) { DisplayListPlayerSkia::flush(mutable_surface(surface)); },
+        .surface_pixels = [](Gfx::PaintingSurface const* surface, bool will_write, RustFFI::FfiSurfacePixels* pixels) {
+            pixels->data = surface->pixels_for_gpu_copy(will_write, pixels->stride);
+            return pixels->data != nullptr; },
+        .surface_canvas_state = [](Gfx::PaintingSurface const* surface, RustFFI::FfiCanvasState* state) {
+            auto& canvas = canvas_of(surface);
+            auto matrix = canvas.getTotalMatrix();
+            state->is_scale_translate = matrix.isScaleTranslate();
+            state->scale_x = matrix.getScaleX();
+            state->scale_y = matrix.getScaleY();
+            state->translate_x = matrix.getTranslateX();
+            state->translate_y = matrix.getTranslateY();
+            state->clip_is_rect = canvas.isClipRect() || canvas.isClipEmpty();
+            auto clip = canvas.getDeviceClipBounds();
+            state->device_clip = { clip.x(), clip.y(), clip.width(), clip.height() }; },
         .begin_painting = [](void* host, u64 context_id, Gfx::PaintingSurface const* surface, RustFFI::PaintingResources resources, bool allows_lcd_text, float gain_map_headroom, Compositing::RustFFI::FfiRasterPainter* painter) { *painter = state_of(host).begin_painting(Context { context_id }, mutable_surface(surface), resources, allows_lcd_text, gain_map_headroom); },
         .end_painting = [](void* host) { state_of(host).end_painting(); },
         .create_store = [](void* host, u64 context_id, RustFFI::StoreKind kind, Gfx::IntSize size, RustFFI::FfiNewStore* new_store) { return state_of(host).create_store(Context { context_id }, kind, size, *new_store); },
@@ -1611,6 +1627,13 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
         .flush_surface_for_presentation = [](Gfx::PaintingSurface const* surface) { flush_surface_for_presentation(mutable_surface(surface)); },
         .finish_gpu_work = [](void* host) { state_of(host).finish_gpu_work(); },
         .log_presented_frame = [](void*, u64 page_id, Gfx::IntRect damage_rect) { log_presented_frame(page_id, damage_rect); },
+        .log_stats_event = [](void*, ReadonlyBytes name, ReadonlyBytes data) {
+            auto* log = Core::StatsLog::the();
+            if (!log)
+                return;
+            auto json = JsonValue::from_string(StringView { data });
+            if (!json.is_error() && json.value().is_object())
+                log->event(StringView { name }, json.value().as_object()); },
         .release_store_later = [](void* host, u64 context_id, i32 bitmap_id) { state_of(host).release_store_later(Context { context_id }, bitmap_id); },
         .request_vsync = [](void* host, bool has_display_id, u64 display_id, double refresh_rate) { state_of(host).vsync_scheduler_for_display(display_of(has_display_id, display_id)).schedule(refresh_rate); },
         .most_recent_tick_time = [](void* host, bool has_display_id, u64 display_id, i64 now_nanoseconds, double refresh_rate, i64* tick_time_nanoseconds) {

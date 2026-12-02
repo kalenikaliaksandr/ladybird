@@ -157,7 +157,7 @@ RustFFI::FfiRasterPainter DisplayListPlayerSkia::begin_painting(Gfx::PaintingSur
     m_canvas_surfaces = canvas_surfaces;
     m_allows_lcd_text = allows_lcd_text;
     m_gain_map_headroom = gain_map_headroom;
-    m_raster_state->base_save_count = surface.canvas().getSaveCount();
+    m_raster_state->base_save_count = surface.untracked_canvas().getSaveCount();
     m_current_video_frame = move(current_video_frame);
     return PainterCallbacks::for_player(*this);
 }

@@ -6,9 +6,12 @@
 
 //! A surface the Compositor paints into, which the core and the C++ around it share by reference counting: a pointer to
 //! a `Gfx::PaintingSurface` is the `PaintingSurface` of an `Rc`. The Skia part of the surface is C++, and the surface
-//! owns it. Only the Compositor's main thread may retain, release or read a surface.
+//! owns it. With wgpu painting, the surface can also have a texture, see gpu_composition.rs. Only the Compositor's main
+//! thread may retain, release or read a surface.
 
+use crate::surfaces::gpu_composition::{self, GpuSide};
 use libgfx_rust::IntSize;
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::rc::Rc;
@@ -26,6 +29,7 @@ pub struct PaintingSurface {
     gpu_backend_context: *const c_void,
     skia_surface: NonNull<c_void>,
     destroy_skia_surface: unsafe extern "C" fn(*mut c_void),
+    gpu_side: RefCell<GpuSide>,
 }
 
 impl PaintingSurface {
@@ -35,6 +39,10 @@ impl PaintingSurface {
 
     pub fn pixel_range(&self) -> PixelRange {
         self.pixel_range
+    }
+
+    pub fn gpu_side(&self) -> &RefCell<GpuSide> {
+        &self.gpu_side
     }
 
     pub fn shares_backend_with(&self, other: &PaintingSurface) -> bool {
@@ -107,6 +115,7 @@ pub unsafe extern "C" fn compositor_painting_surface_create(
         gpu_backend_context,
         skia_surface,
         destroy_skia_surface,
+        gpu_side: RefCell::default(),
     }))
 }
 
@@ -130,8 +139,24 @@ pub unsafe extern "C" fn compositor_painting_surface_release(surface: *const Pai
     unsafe { Rc::decrement_strong_count(surface) };
 }
 
+/// The Skia part, for C++ that does not touch the pixels.
 #[unsafe(no_mangle)]
 pub extern "C" fn compositor_painting_surface_skia_surface(surface: &PaintingSurface) -> *mut c_void {
+    surface.skia_surface.as_ptr()
+}
+
+/// The Skia part, for C++ that reads the pixels in memory, which then hold the current pixels.
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_painting_surface_skia_surface_for_reading(surface: &PaintingSurface) -> *mut c_void {
+    gpu_composition::before_memory_is_read(surface);
+    surface.skia_surface.as_ptr()
+}
+
+/// The Skia part, for C++ that writes the pixels in memory, which then hold the current pixels. The texture of the
+/// surface is then stale.
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_painting_surface_skia_surface_for_writing(surface: &PaintingSurface) -> *mut c_void {
+    gpu_composition::before_memory_is_written(surface);
     surface.skia_surface.as_ptr()
 }
 
