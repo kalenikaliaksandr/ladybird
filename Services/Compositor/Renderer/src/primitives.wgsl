@@ -23,15 +23,20 @@ struct InstanceInput {
     // Corner radii in the order top-left, top-right, bottom-right, bottom-left.
     @location(8) radii_x: vec4<f32>,
     @location(9) radii_y: vec4<f32>,
-    // Premultiplied RGBA. Texture draws multiply the texels by it.
+    // Premultiplied RGBA. Texture draws multiply the texels by it, and gradient fills the gradient color.
     @location(10) color: vec4<f32>,
     // Bit 0: an antialiased fill, or a bilinear texture draw. Bit 1: a texture draw with an opacity below 1. Bit 2: a
-    // texture draw from a mask, which multiplies the color by the red channel of the texel.
+    // texture draw from a mask, which multiplies the color by the red channel of the texel. The bits from PAINT_SHIFT
+    // up: for fills with a gradient, the first texel of the gradient in gradient_texture plus 1, else 0.
     @location(11) flags: u32,
 }
 
+const PAINT_SHIFT: u32 = 3u;
+
+// Texture draws read group 0 with bindings 0 and 1, fills group 0 with binding 2.
 @group(0) @binding(0) var source_texture: texture_2d<f32>;
 @group(0) @binding(1) var bilinear_sampler: sampler;
+@group(0) @binding(2) var gradient_texture: texture_2d<f32>;
 
 // The values of the instance that the fragment stage needs. They are the same for every vertex of the quad.
 struct Varyings {
@@ -229,17 +234,22 @@ fn fill_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
     if varyings.flags == 0u {
         return varyings.color;
     }
-    let shape = Shape(
-        array<vec3<f32>, 3>(varyings.to_local_x, varyings.to_local_y, varyings.to_local_w),
-        varyings.rect,
-        varyings.radii_x,
-        varyings.radii_y,
-    );
+    let to_local_rows = array<vec3<f32>, 3>(varyings.to_local_x, varyings.to_local_y, varyings.to_local_w);
+    var color = varyings.color;
+    let paint = varyings.flags >> PAINT_SHIFT;
+    if paint != 0u {
+        let local = to_local(to_local_rows, varyings.position.xy);
+        color = gradient_color(paint - 1u, local.xy / local.z, varyings.position.xy, color);
+    }
+    if (varyings.flags & 1u) == 0u {
+        return color;
+    }
+    let shape = Shape(to_local_rows, varyings.rect, varyings.radii_x, varyings.radii_y);
     let coverage = fill_coverage(shape, varyings.position.xy);
     if coverage <= 0.0 {
         discard;
     }
-    return varyings.color * coverage;
+    return color * coverage;
 }
 
 @fragment

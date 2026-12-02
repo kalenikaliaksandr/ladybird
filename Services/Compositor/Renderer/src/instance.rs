@@ -26,10 +26,11 @@ pub(crate) struct Instance {
     /// Corner radii in the order top-left, top-right, bottom-right, bottom-left.
     radii_x: [f32; 4],
     radii_y: [f32; 4],
-    /// Premultiplied RGBA. Texture draws multiply the texels by it.
+    /// Premultiplied RGBA. Texture draws multiply the texels by it, and fills with a gradient the gradient color.
     color: [f32; 4],
     /// Bit 0: an antialiased fill, or a bilinear texture draw. Bit 1: a texture draw with an opacity below 1. Bit 2: a
-    /// texture draw from a mask, which multiplies the color by the red channel of the texel.
+    /// texture draw from a mask, which multiplies the color by the red channel of the texel. The bits from
+    /// `PAINT_SHIFT` up hold the paint.
     flags: u32,
 }
 
@@ -37,6 +38,10 @@ pub(crate) struct Instance {
 const FILTERED_OR_ANTIALIASED: u32 = 1;
 const OPACITY_BELOW_ONE: u32 = 2;
 const MASK: u32 = 4;
+
+/// The flags of `Instance` and the kind of `QuadInstance` hold the paint in the bits from here up: 0 for the color of
+/// the instance, or the first texel of a gradient in the gradient texture plus 1. The shaders have the same value.
+pub(crate) const PAINT_SHIFT: u32 = 3;
 
 impl Instance {
     /// The attributes in field order. Their shader locations must match `InstanceInput` in primitives.wgsl.
@@ -61,9 +66,10 @@ impl Instance {
         attributes: &Self::ATTRIBUTES,
     };
 
-    /// The same quad drawn in opaque white. Its alpha output is the coverage of each pixel.
+    /// The same quad drawn in opaque white, without a gradient. Its alpha output is the coverage of each pixel.
     pub(crate) fn with_white_color(mut self) -> Self {
         self.color = [1.0; 4];
+        self.flags &= (1 << PAINT_SHIFT) - 1;
         self
     }
 
@@ -108,8 +114,9 @@ pub(crate) struct QuadInstance {
     origin: [i32; 2],
     /// Where the coverage comes from, see `QuadKind`.
     source: u32,
+    /// The `QuadKind`, and the paint in the bits from `PAINT_SHIFT` up.
     kind: u32,
-    /// Premultiplied RGBA.
+    /// Premultiplied RGBA. Quads with a gradient multiply the gradient color by it.
     color: [f32; 4],
 }
 
@@ -129,8 +136,15 @@ impl QuadInstance {
         attributes: &Self::ATTRIBUTES,
     };
 
-    /// `rect` is in target pixels.
-    pub(crate) fn new(rect: IntRect, kind: QuadKind, source: u32, color: [f32; 4], target_size: (u32, u32)) -> Self {
+    /// `rect` is in target pixels. `paint` is 0, or the first texel of a gradient in the gradient texture plus 1.
+    pub(crate) fn new(
+        rect: IntRect,
+        kind: QuadKind,
+        source: u32,
+        color: [f32; 4],
+        paint: u32,
+        target_size: (u32, u32),
+    ) -> Self {
         let (width, height) = (f64::from(target_size.0), f64::from(target_size.1));
         let clip_x = |x: i32| (2.0 * f64::from(x) / width - 1.0) as f32;
         let clip_y = |y: i32| (1.0 - 2.0 * f64::from(y) / height) as f32;
@@ -143,7 +157,7 @@ impl QuadInstance {
             ],
             origin: [rect.x, rect.y],
             source,
-            kind: kind as u32,
+            kind: kind as u32 | paint << PAINT_SHIFT,
             color,
         }
     }
@@ -225,12 +239,14 @@ impl Projection {
     }
 }
 
-/// Makes the instance of a fill. `radii` must be clamped already. Returns None if nothing would be drawn.
+/// Makes the instance of a fill. `radii` must be clamped already. `paint` is 0, or the first texel of a gradient in
+/// the gradient texture plus 1. Returns None if nothing would be drawn.
 pub(crate) fn fill(
     rect: Rect,
     radii: Option<([f32; 4], [f32; 4])>,
     transform: &Transform,
     color: [f32; 4],
+    paint: u32,
     antialias: bool,
     target_size: (u32, u32),
 ) -> Option<Instance> {
@@ -250,6 +266,7 @@ pub(crate) fn fill(
         ];
     }
     let (radii_x, radii_y) = radii.unwrap_or_default();
+    let antialias_flag = if antialias { FILTERED_OR_ANTIALIASED } else { 0 };
     Some(Instance {
         to_clip: projection.to_clip(target_size),
         to_local: rows_to_f32(&projection.target_to_local),
@@ -258,7 +275,7 @@ pub(crate) fn fill(
         radii_x,
         radii_y,
         color,
-        flags: if antialias { FILTERED_OR_ANTIALIASED } else { 0 },
+        flags: antialias_flag | paint << PAINT_SHIFT,
     })
 }
 
