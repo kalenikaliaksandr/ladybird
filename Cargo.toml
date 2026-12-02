@@ -38,6 +38,7 @@ members = [
     "Libraries/LibWebSocket/Rust",
     "Libraries/LibXML/Rust",
     "Libraries/RustAllocator",
+    "Services/Compositor/Renderer",
     "Services/Compositor/Rust",
     "Services/RequestServer/Rust",
     "Services/WebRTCClient",
