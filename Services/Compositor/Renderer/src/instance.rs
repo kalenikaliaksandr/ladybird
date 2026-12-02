@@ -1,0 +1,277 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The per-quad data that the shaders read, and how draws turn into it.
+
+use crate::draw::{CornerRadii, Filter, Rect, Transform};
+use bytemuck::{Pod, Zeroable};
+
+/// One quad. The shaders read it as a vertex buffer that steps once per instance, so it must fit the vertex limits
+/// of WebGL 2 class devices: at most 16 attributes and a stride of at most 255 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub(crate) struct Instance {
+    /// Rows of the map from a local point (x, y, 1) to clip space (x, y, w).
+    to_clip: [[f32; 3]; 3],
+    /// Rows of the map from a target pixel position (x, y, 1) to a local point in homogeneous form. For texture
+    /// draws, this map goes on to texels of the source texture.
+    to_local: [[f32; 3]; 3],
+    /// The quad to rasterize, as (left, top, right, bottom) in local space.
+    quad: [f32; 4],
+    /// Fills: the shape. Texture draws: the source rect in texels. As (left, top, right, bottom).
+    rect: [f32; 4],
+    /// Corner radii in the order top-left, top-right, bottom-right, bottom-left.
+    radii_x: [f32; 4],
+    radii_y: [f32; 4],
+    /// Premultiplied RGBA. Texture draws multiply the texels by it.
+    color: [f32; 4],
+    /// 1 for antialiased fills and for bilinear texture draws, else 0.
+    flags: u32,
+}
+
+impl Instance {
+    /// The attributes in field order. Their shader locations must match `InstanceInput` in primitives.wgsl.
+    const ATTRIBUTES: [wgpu::VertexAttribute; 12] = wgpu::vertex_attr_array![
+        0 => Float32x3,
+        1 => Float32x3,
+        2 => Float32x3,
+        3 => Float32x3,
+        4 => Float32x3,
+        5 => Float32x3,
+        6 => Float32x4,
+        7 => Float32x4,
+        8 => Float32x4,
+        9 => Float32x4,
+        10 => Float32x4,
+        11 => Uint32,
+    ];
+
+    pub(crate) const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: size_of::<Self>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &Self::ATTRIBUTES,
+    };
+
+    /// The same quad drawn in opaque white. Its alpha output is the coverage of each pixel.
+    pub(crate) fn with_white_color(mut self) -> Self {
+        self.color = [1.0; 4];
+        self
+    }
+}
+
+// The attributes must cover the struct exactly, and the struct must fit the vertex limits of every device.
+const _: () = {
+    let limits = wgpu::Limits::downlevel_webgl2_defaults();
+    assert!(Instance::ATTRIBUTES[11].offset == std::mem::offset_of!(Instance, flags) as u64);
+    assert!(size_of::<Instance>() == std::mem::offset_of!(Instance, flags) + size_of::<u32>());
+    assert!(size_of::<Instance>() as u32 <= limits.max_vertex_buffer_array_stride);
+    assert!(Instance::ATTRIBUTES.len() as u32 <= limits.max_vertex_attributes);
+};
+
+type Matrix3 = [[f64; 3]; 3];
+
+/// The 2D projective map that a 4x4 transform applies to points with z = 0.
+struct Projection {
+    local_to_target: Matrix3,
+    target_to_local: Matrix3,
+}
+
+impl Projection {
+    /// Returns None if the map is not invertible. Such a transform squashes the shape to a line or a point.
+    fn new(transform: &Transform) -> Option<Self> {
+        let m = transform.elements.map(|row| row.map(f64::from));
+        let local_to_target = [
+            [m[0][0], m[0][1], m[0][3]],
+            [m[1][0], m[1][1], m[1][3]],
+            [m[3][0], m[3][1], m[3][3]],
+        ];
+        let target_to_local = invert(&local_to_target)?;
+        Some(Self {
+            local_to_target,
+            target_to_local,
+        })
+    }
+
+    fn to_clip(&self, target_size: (u32, u32)) -> [[f32; 3]; 3] {
+        let [x, y, w] = self.local_to_target;
+        let width = f64::from(target_size.0);
+        let height = f64::from(target_size.1);
+        // Clip x is 2 * x / width - 1 and clip y is 1 - 2 * y / height, both multiplied by w.
+        let clip_x: [f64; 3] = std::array::from_fn(|i| 2.0 / width * x[i] - w[i]);
+        let clip_y: [f64; 3] = std::array::from_fn(|i| w[i] - 2.0 / height * y[i]);
+        rows_to_f32(&[clip_x, clip_y, w])
+    }
+
+    /// Returns how far the edges of `edges` must move out, in local units along x and along y, so that the quad
+    /// reaches at least one pixel past the shape in the target. The pixels that an antialiased edge touches lie
+    /// within 0.71 pixels of it. Returns None if no corner is in front of the viewer.
+    fn antialias_outset(&self, edges: [f32; 4]) -> Option<(f32, f32)> {
+        let h = &self.local_to_target;
+        let mut outset: Option<(f64, f64)> = None;
+        for (x, y) in [(0, 1), (2, 1), (2, 3), (0, 3)] {
+            let local = [f64::from(edges[x]), f64::from(edges[y]), 1.0];
+            let [target_x, target_y, w] = apply(h, local);
+            if w.is_nan() || w <= 1e-9 {
+                continue;
+            }
+            // The Jacobian of the target position with respect to the local position.
+            let w2 = w * w;
+            let a = (h[0][0] * w - target_x * h[2][0]) / w2;
+            let b = (h[0][1] * w - target_x * h[2][1]) / w2;
+            let c = (h[1][0] * w - target_y * h[2][0]) / w2;
+            let d = (h[1][1] * w - target_y * h[2][1]) / w2;
+            let determinant = (a * d - b * c).abs();
+            // The rows of the inverse Jacobian are (d, -b) and (-c, a) over the determinant. The length of a row is
+            // the number of local units that one target pixel spans across the edges of that axis.
+            let units_x = (d * d + b * b).sqrt() / determinant;
+            let units_y = (c * c + a * a).sqrt() / determinant;
+            if !(units_x.is_finite() && units_y.is_finite()) {
+                continue;
+            }
+            let (max_x, max_y) = outset.unwrap_or((0.0, 0.0));
+            outset = Some((max_x.max(units_x), max_y.max(units_y)));
+        }
+        outset.map(|(x, y)| (x as f32, y as f32))
+    }
+}
+
+/// Makes the instance of a fill. `radii` must be clamped already. Returns None if nothing would be drawn.
+pub(crate) fn fill(
+    rect: Rect,
+    radii: Option<([f32; 4], [f32; 4])>,
+    transform: &Transform,
+    color: [f32; 4],
+    antialias: bool,
+    target_size: (u32, u32),
+) -> Option<Instance> {
+    if rect.is_empty_or_invalid() {
+        return None;
+    }
+    let projection = Projection::new(transform)?;
+    let edges = rect.edges();
+    let mut quad = edges;
+    if antialias {
+        let (outset_x, outset_y) = projection.antialias_outset(edges)?;
+        quad = [
+            edges[0] - outset_x,
+            edges[1] - outset_y,
+            edges[2] + outset_x,
+            edges[3] + outset_y,
+        ];
+    }
+    let (radii_x, radii_y) = radii.unwrap_or_default();
+    Some(Instance {
+        to_clip: projection.to_clip(target_size),
+        to_local: rows_to_f32(&projection.target_to_local),
+        quad,
+        rect: edges,
+        radii_x,
+        radii_y,
+        color,
+        flags: u32::from(antialias),
+    })
+}
+
+/// Makes the instance of a texture draw. Returns None if nothing would be drawn.
+pub(crate) fn texture(
+    source: Rect,
+    destination: Rect,
+    transform: &Transform,
+    filter: Filter,
+    opacity: f32,
+    target_size: (u32, u32),
+) -> Option<Instance> {
+    if source.is_empty_or_invalid() || destination.is_empty_or_invalid() {
+        return None;
+    }
+    let projection = Projection::new(transform)?;
+    // The map from the destination rect in local space to the source rect in texels.
+    let scale_x = f64::from(source.width) / f64::from(destination.width);
+    let scale_y = f64::from(source.height) / f64::from(destination.height);
+    let local_to_texel = [
+        [scale_x, 0.0, f64::from(source.x) - f64::from(destination.x) * scale_x],
+        [0.0, scale_y, f64::from(source.y) - f64::from(destination.y) * scale_y],
+        [0.0, 0.0, 1.0],
+    ];
+    let target_to_texel = multiply(&local_to_texel, &projection.target_to_local);
+    let opacity = if opacity.is_nan() { 0.0 } else { opacity.clamp(0.0, 1.0) };
+    Some(Instance {
+        to_clip: projection.to_clip(target_size),
+        to_local: rows_to_f32(&target_to_texel),
+        quad: destination.edges(),
+        rect: source.edges(),
+        radii_x: [0.0; 4],
+        radii_y: [0.0; 4],
+        color: [opacity; 4],
+        flags: u32::from(filter == Filter::Bilinear),
+    })
+}
+
+/// Returns the horizontal and vertical radii in the order top-left, top-right, bottom-right, bottom-left, or None if
+/// all corners are square.
+///
+/// A corner with a radius of zero or less (or NaN) is square. If the radii on a side add up to more than the length
+/// of that side, all radii shrink by the same factor until no side overflows. This is the rule of CSS border-radius.
+pub(crate) fn clamped_radii(radii: CornerRadii, rect: Rect) -> Option<([f32; 4], [f32; 4])> {
+    let corners = [radii.top_left, radii.top_right, radii.bottom_right, radii.bottom_left];
+    let mut radii_x = [0.0; 4];
+    let mut radii_y = [0.0; 4];
+    for (index, corner) in corners.iter().enumerate() {
+        if corner.horizontal > 0.0 && corner.vertical > 0.0 {
+            radii_x[index] = corner.horizontal;
+            radii_y[index] = corner.vertical;
+        }
+    }
+    if radii_x.iter().all(|radius| *radius == 0.0) {
+        return None;
+    }
+    let mut scale = 1.0f32;
+    for (length, sum) in [
+        (rect.width, radii_x[0] + radii_x[1]),
+        (rect.width, radii_x[3] + radii_x[2]),
+        (rect.height, radii_y[0] + radii_y[3]),
+        (rect.height, radii_y[1] + radii_y[2]),
+    ] {
+        if sum > length {
+            scale = scale.min(length / sum);
+        }
+    }
+    Some((
+        radii_x.map(|radius| radius * scale),
+        radii_y.map(|radius| radius * scale),
+    ))
+}
+
+fn apply(m: &Matrix3, v: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|row| m[row][0] * v[0] + m[row][1] * v[1] + m[row][2] * v[2])
+}
+
+fn multiply(a: &Matrix3, b: &Matrix3) -> Matrix3 {
+    std::array::from_fn(|row| std::array::from_fn(|column| (0..3).map(|i| a[row][i] * b[i][column]).sum()))
+}
+
+fn invert(m: &Matrix3) -> Option<Matrix3> {
+    let cofactor = |row: usize, column: usize| {
+        let (r0, r1) = ((row + 1) % 3, (row + 2) % 3);
+        let (c0, c1) = ((column + 1) % 3, (column + 2) % 3);
+        m[r0][c0] * m[r1][c1] - m[r0][c1] * m[r1][c0]
+    };
+    let determinant = m[0][0] * cofactor(0, 0) + m[0][1] * cofactor(0, 1) + m[0][2] * cofactor(0, 2);
+    if determinant == 0.0 || !determinant.is_finite() {
+        return None;
+    }
+    // The inverse is the transposed cofactor matrix over the determinant.
+    let inverse: Matrix3 = std::array::from_fn(|row| std::array::from_fn(|column| cofactor(column, row) / determinant));
+    inverse
+        .iter()
+        .flatten()
+        .all(|value| value.is_finite())
+        .then_some(inverse)
+}
+
+fn rows_to_f32(m: &Matrix3) -> [[f32; 3]; 3] {
+    m.map(|row| row.map(|value| value as f32))
+}
