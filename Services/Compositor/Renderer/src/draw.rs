@@ -34,14 +34,15 @@ impl Color {
         Self::new((argb >> 16) as u8, (argb >> 8) as u8, argb as u8, (argb >> 24) as u8)
     }
 
-    /// Returns the color as premultiplied RGBA in the range 0 to 1.
+    /// Returns the color as premultiplied RGBA in the range 0 to 1. Each channel is rounded to 8 bits first, as Skia
+    /// rounds it, so that a draw blends what Skia blends.
     pub(crate) fn premultiplied(self) -> [f32; 4] {
-        let alpha = f32::from(self.alpha) / 255.0;
+        let premultiply = |channel: u8| (u32::from(channel) * u32::from(self.alpha) + 127) / 255;
         [
-            f32::from(self.red) / 255.0 * alpha,
-            f32::from(self.green) / 255.0 * alpha,
-            f32::from(self.blue) / 255.0 * alpha,
-            alpha,
+            premultiply(self.red) as f32 / 255.0,
+            premultiply(self.green) as f32 / 255.0,
+            premultiply(self.blue) as f32 / 255.0,
+            f32::from(self.alpha) / 255.0,
         ]
     }
 }
@@ -210,6 +211,8 @@ pub enum Draw<'a> {
         destination: Rect,
         transform: Transform,
         filter: Filter,
+        /// Below 1, the opacity is rounded to 8 bits, and the texels are scaled and blended with it as Skia's CPU
+        /// blitter does for a layer with an opacity. The result is then within one level of Skia's.
         opacity: f32,
         blend_mode: BlendMode,
     },

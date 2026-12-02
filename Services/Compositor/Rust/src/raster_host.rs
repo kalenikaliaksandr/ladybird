@@ -221,6 +221,17 @@ pub struct FfiSurfacePixels {
     pub stride: usize,
 }
 
+/// Where the pixels of the innermost layer open on the Skia canvas of a surface are in memory, as the host writes it.
+/// Without a layer open, these are the pixels of the surface.
+#[repr(C)]
+pub struct FfiLayerPixels {
+    pub data: *mut u8,
+    /// Bytes per row.
+    pub stride: usize,
+    /// Where the pixels of the layer lie, in pixels of the surface.
+    pub rect: IntRect,
+}
+
 /// The matrix and the clip of the Skia canvas of a surface, as the host writes them.
 #[repr(C)]
 #[derive(Default)]
@@ -235,6 +246,8 @@ pub struct FfiCanvasState {
     pub clip_is_rect: bool,
     /// The bounds of the clip, in pixels of the surface.
     pub device_clip: IntRect,
+    /// Whether Skia can draw LCD text into the surface, where a painting allows it.
+    pub draws_lcd_text: bool,
 }
 
 /// The entry points of the mechanism the core drives, and the object they are called on:
@@ -273,6 +286,9 @@ pub struct FfiRasterHost {
     pub surface_pixels: unsafe extern "C" fn(*const PaintingSurface, bool, *mut FfiSurfacePixels) -> bool,
     /// Writes the matrix and the clip that draws into the surface go through.
     pub surface_canvas_state: unsafe extern "C" fn(*const PaintingSurface, *mut FfiCanvasState),
+    /// Writes where the pixels of the innermost layer open on the canvas of the surface are, and answers false where
+    /// they are not in memory, in 8-bit BGRA with premultiplied alpha, at whole pixels of the surface.
+    pub surface_top_layer_pixels: unsafe extern "C" fn(*const PaintingSurface, *mut FfiLayerPixels) -> bool,
 
     /// Arguments: the host, the context, the surface, whose resources it draws with, whether it allows LCD text,
     /// and where the painter is written. The painting lasts until `end_painting`, and paintings nest.
@@ -625,27 +641,9 @@ impl RasterHost {
         allows_lcd_text: bool,
         paint: impl FnOnce(&mut FfiRasterPainter),
     ) {
-        let paint_through_host = || {
-            let mut painter = std::mem::MaybeUninit::<FfiRasterPainter>::uninit();
-            // SAFETY: The host outlives this, the surface is live, and the host writes the painter.
-            let mut painter = unsafe {
-                (self.0.begin_painting)(
-                    self.host(),
-                    context_id.0,
-                    Rc::as_ptr(surface),
-                    resources,
-                    allows_lcd_text,
-                    painter.as_mut_ptr(),
-                );
-                painter.assume_init()
-            };
-            paint(&mut painter);
-            // SAFETY: The host outlives this, and the painting began above.
-            unsafe { (self.0.end_painting)(self.host()) };
-        };
         match &self.1 {
-            Some(composition) => composition.paint(resources, paint_through_host),
-            None => paint_through_host(),
+            Some(composition) => composition.paint(context_id.0, surface, resources, allows_lcd_text, paint),
+            None => paint_through_host(&self.0, context_id.0, surface, resources, allows_lcd_text, paint),
         }
     }
 
@@ -1046,6 +1044,33 @@ impl RasterHost {
         // SAFETY: The host outlives this, and reads the IDs during the call.
         unsafe { (self.0.flush_canvas_2d_contexts)(self.host(), client, ak::Span::new(canvas_ids)) };
     }
+}
+
+/// Paints into the surface through the Skia painter of the host, which `paint` drives.
+pub fn paint_through_host(
+    host: &FfiRasterHost,
+    context_id: u64,
+    surface: &Rc<PaintingSurface>,
+    resources: PaintingResources,
+    allows_lcd_text: bool,
+    paint: impl FnOnce(&mut FfiRasterPainter),
+) {
+    let mut painter = std::mem::MaybeUninit::<FfiRasterPainter>::uninit();
+    // SAFETY: The host outlives this, the surface is live, and the host writes the painter.
+    let mut painter = unsafe {
+        (host.begin_painting)(
+            host.host,
+            context_id,
+            Rc::as_ptr(surface),
+            resources,
+            allows_lcd_text,
+            painter.as_mut_ptr(),
+        );
+        painter.assume_init()
+    };
+    paint(&mut painter);
+    // SAFETY: The host outlives this, and the painting began above.
+    unsafe { (host.end_painting)(host.host) };
 }
 
 impl WebGLHost for RasterHost {

@@ -25,7 +25,7 @@ struct InstanceInput {
     @location(9) radii_y: vec4<f32>,
     // Premultiplied RGBA. Texture draws multiply the texels by it.
     @location(10) color: vec4<f32>,
-    // 1 for antialiased fills and for bilinear texture draws, else 0.
+    // Bit 0: an antialiased fill, or a bilinear texture draw. Bit 1: a texture draw with an opacity below 1.
     @location(11) flags: u32,
 }
 
@@ -248,7 +248,7 @@ fn texture_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
     let texel = q.xy / q.z;
     let source = varyings.rect;
     var color: vec4<f32>;
-    if varyings.flags == 0u {
+    if (varyings.flags & 1u) == 0u {
         let first = vec2<i32>(floor(source.xy));
         let last = vec2<i32>(ceil(source.zw)) - 1;
         color = textureLoad(source_texture, clamp(vec2<i32>(floor(texel)), first, last), 0);
@@ -260,6 +260,16 @@ fn texture_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
         let high = max(source.zw - 0.5, middle);
         let size = vec2<f32>(textureDimensions(source_texture));
         color = textureSampleLevel(source_texture, bilinear_sampler, clamp(texel, low, high) / size, 0.0);
+    }
+    if (varyings.flags & 2u) != 0u {
+        // Skia's CPU blitter draws a layer with an opacity as (source * scale + destination * destination_scale) / 256,
+        // rounded down, where the scale is the 8-bit opacity plus 1. The source part goes out as the color, and the
+        // alpha makes the blending scale the destination by the same factor.
+        let scale = round(varyings.color.a * 255.0) + 1.0;
+        let source = round(color * 255.0);
+        let product = 65535.0 - source.a * scale;
+        let destination_scale = floor((product + floor(product / 256.0)) / 256.0);
+        return vec4<f32>(source.rgb * scale / (256.0 * 255.0), (256.0 - destination_scale) / 256.0);
     }
     return varyings.color * color;
 }

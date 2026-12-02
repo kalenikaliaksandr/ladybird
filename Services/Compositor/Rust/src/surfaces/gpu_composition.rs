@@ -27,13 +27,24 @@
 //!
 //! A GPU draw takes the matrix and the clip from the Skia canvas of the target, so both sides always draw with the same
 //! state. A draw that the GPU cannot do as Skia does falls back to Skia, under rules 2 and 3.
+//!
+//! A painting goes through a painter of the GPU, see gpu_painter.rs, which holds a list of GPU draws until it renders
+//! them. So that rule 1 holds for these draws too, the draws that open painters hold run before any other GPU work and
+//! before any transfer of the pixels of a surface.
 
 use crate::raster_host::{
-    FfiCanvasState, FfiRasterHost, FfiSurfacePixels, PaintingResources, SurfaceBlend, SurfaceSampling,
+    FfiCanvasState, FfiLayerPixels, FfiRasterHost, FfiSurfacePixels, PaintingResources, SurfaceBlend, SurfaceSampling,
+    paint_through_host,
 };
+use crate::surfaces::gpu_painter::{
+    DrawList, GpuPainter, PainterCounters, PainterLists, Scratch, WholeSkiaPaint, target_texture_is_current,
+};
+use crate::surfaces::painter_calls;
+use crate::surfaces::painter_differential::{DifferentialCounters, Reference};
 use crate::surfaces::painting_surface::PaintingSurface;
 use compositor_renderer::device::GpuDevice;
 use compositor_renderer::{BlendMode, Draw, Filter, Rect, Renderer, Texture, Transform, wgpu};
+use libcompositing_rust::host::FfiRasterPainter;
 use libgfx_rust::{Color, IntRect, IntSize};
 use std::cell::{Cell, RefCell};
 use std::fmt::Write;
@@ -65,6 +76,16 @@ pub struct SurfaceTexture {
     composition: Rc<GpuComposition>,
     texture: Texture,
     current: CurrentPixels,
+}
+
+impl SurfaceTexture {
+    pub fn texture(&self) -> &Texture {
+        &self.texture
+    }
+
+    pub fn set_current(&mut self, current: CurrentPixels) {
+        self.current = current;
+    }
 }
 
 /// Why a draw went to Skia instead of the GPU.
@@ -151,9 +172,13 @@ struct Counters {
     gpu_clears: u64,
     /// Recording and submitting the GPU draws and clears.
     render: Duration,
+    /// Paints that Skia does whole, in place of a painter of the GPU.
     skia_paints: u64,
-    /// Without the readbacks that the paints need.
+    /// Of the outermost paints, without the transfers and the GPU draws that the paints need.
     skia_paint: Duration,
+    /// Of the outermost paints through a painter of the GPU, without the transfers and the GPU draws.
+    painter_paint: Duration,
+    painter: PainterCounters,
     skia_clears: u64,
     /// Draws of a surface into another that Skia does in place of the GPU.
     skia_draws: u64,
@@ -178,6 +203,8 @@ impl Counters {
         self.render += other.render;
         self.skia_paints += other.skia_paints;
         self.skia_paint += other.skia_paint;
+        self.painter_paint += other.painter_paint;
+        self.painter.add(&other.painter);
         self.skia_clears += other.skia_clears;
         self.skia_draws += other.skia_draws;
         self.uploads += other.uploads;
@@ -194,6 +221,11 @@ impl Counters {
         }
     }
 
+    /// The time of the GPU draws and of the transfers.
+    fn gpu_work(&self) -> Duration {
+        self.render + self.upload + self.readback
+    }
+
     /// Transfers that a switch between the GPU and Skia on one surface forces.
     fn alternations(&self) -> u64 {
         let readbacks_to_present = self.readbacks[Activity::Presenting as usize];
@@ -208,6 +240,7 @@ impl Counters {
             ("render_us", microseconds(self.render)),
             ("skia_paints", self.skia_paints),
             ("skia_paint_us", microseconds(self.skia_paint)),
+            ("painter_paint_us", microseconds(self.painter_paint)),
             ("skia_clears", self.skia_clears),
             ("skia_draws", self.skia_draws),
             ("uploads", self.uploads),
@@ -226,20 +259,21 @@ impl Counters {
             let separator = if index == 0 { "" } else { "," };
             let _ = write!(json, "{separator}\"{name}\":{value}");
         }
+        let _ = write!(json, ",\"painter\":{}", self.painter.to_json());
         json.push('}');
         json
     }
 }
 
-/// A surface-level draw that the GPU does as Skia would.
-struct SurfaceDraw {
-    scissor: IntRect,
-    source: Rect,
-    destination: Rect,
-    transform: Transform,
-    filter: Filter,
+/// A draw of a surface that the GPU does as Skia would.
+pub struct SurfaceDraw {
+    pub scissor: IntRect,
+    pub source: Rect,
+    pub destination: Rect,
+    pub transform: Transform,
+    pub filter: Filter,
     /// Whether the draw replaces every pixel of the target, so that the target's pixels before it do not matter.
-    replaces_every_pixel: bool,
+    pub replaces_every_pixel: bool,
 }
 
 /// The renderer that composites surfaces through wgpu, with the counters of what it did. Each surface that it drew holds
@@ -256,7 +290,19 @@ pub struct GpuComposition {
     total: RefCell<Counters>,
     /// When the totals last went to the standard error, which helper processes log.
     totals_logged_at: Cell<Instant>,
+    /// The draws that the painters of the GPU that are open hold, outermost first.
+    pub(super) painters: RefCell<Vec<PainterLists>>,
+    /// Scratch surfaces and textures of native layers that no painter uses now.
+    spare_scratches: RefCell<Vec<Scratch>>,
+    spare_layer_textures: RefCell<Vec<Texture>>,
+    /// A developer mode that paints each painting with Skia too and compares the pixels, see painter_differential.rs.
+    checks_paints_against_skia: bool,
+    differential: RefCell<DifferentialCounters>,
 }
+
+/// How many spare scratch surfaces and textures of layers are kept.
+const SPARE_SCRATCH_COUNT: usize = 4;
+const SPARE_LAYER_TEXTURE_COUNT: usize = 8;
 
 /// How often the totals go to the standard error.
 const TOTALS_LOG_INTERVAL: Duration = Duration::from_secs(10);
@@ -272,12 +318,36 @@ impl GpuComposition {
             frame: RefCell::default(),
             total: RefCell::default(),
             totals_logged_at: Cell::new(Instant::now()),
+            painters: RefCell::default(),
+            spare_scratches: RefCell::default(),
+            spare_layer_textures: RefCell::default(),
+            checks_paints_against_skia: std::env::var_os("LADYBIRD_WGPU_PAINTING_CHECK_AGAINST_SKIA").is_some(),
+            differential: RefCell::default(),
         }
     }
 
     /// Clears what the clip of the surface's canvas holds. `skia_clear` clears memory through the Skia canvas, which
     /// does not track the pixels.
     pub fn clear(self: &Rc<Self>, surface: &Rc<PaintingSurface>, color: Color, skia_clear: impl FnOnce()) {
+        self.flush_painters();
+        // A clear of every pixel leaves the texture current without an upload, so it goes to the texture alone where
+        // the surface has or can have one. A painting of the GPU that comes next then uploads nothing.
+        let state = self.canvas_state(surface);
+        let clears_every_pixel = state.clip_is_rect && state.device_clip == rect_of_size(surface.size());
+        if clears_every_pixel
+            && current_pixels(surface) != Some(CurrentPixels::InTexture)
+            && self.ensure_texture(surface).is_ok()
+        {
+            match self.clear_texture(surface, color) {
+                Ok(()) => {
+                    if let GpuSide::Texture(side) = &mut *surface.gpu_side().borrow_mut() {
+                        side.current = CurrentPixels::InTexture;
+                    }
+                    return;
+                }
+                Err(reason) => self.count_fallback(reason),
+            }
+        }
         let current = current_pixels(surface);
         let mut cleared_texture = false;
         if matches!(current, Some(CurrentPixels::InTexture | CurrentPixels::InBoth)) {
@@ -311,6 +381,7 @@ impl GpuComposition {
         sampling: SurfaceSampling,
         skia_draw: impl FnOnce() -> bool,
     ) -> bool {
+        self.flush_painters();
         let Err(reason) = self.draw_surface_on_gpu(target, source, source_rect, target_rect, blend, sampling) else {
             return true;
         };
@@ -322,8 +393,16 @@ impl GpuComposition {
         drawn
     }
 
-    /// Runs a Skia paint, and counts and times it.
-    pub fn paint(&self, resources: PaintingResources, paint: impl FnOnce()) {
+    /// Paints into the surface through a painter of the GPU, or through Skia where the GPU cannot paint into it, and
+    /// counts and times it.
+    pub fn paint(
+        self: &Rc<Self>,
+        context_id: u64,
+        surface: &Rc<PaintingSurface>,
+        resources: PaintingResources,
+        allows_lcd_text: bool,
+        paint: impl FnOnce(&mut FfiRasterPainter),
+    ) {
         let activity = match resources {
             PaintingResources::Page => Activity::PagePaint,
             PaintingResources::Overlays => Activity::OverlayPaint,
@@ -331,18 +410,243 @@ impl GpuComposition {
         let previous_activity = self.activity.replace(activity);
         let depth = self.paint_depth.get();
         self.paint_depth.set(depth + 1);
-        let readback_before = self.frame.borrow().readback;
+        let work_before = self.frame.borrow().gpu_work();
         let start = Instant::now();
-        paint();
+        let scratch = match self.reason_to_paint_with_skia(surface, allows_lcd_text) {
+            Some(reason) => Err(reason),
+            None => self.take_scratch(surface).ok_or(WholeSkiaPaint::NoScratch),
+        };
+        let on_gpu = scratch.is_ok();
+        match scratch {
+            Ok(scratch) => self.paint_on_gpu(context_id, surface, scratch, resources, allows_lcd_text, paint),
+            Err(reason) => {
+                self.frame.borrow_mut().painter.whole_skia_paints[reason as usize] += 1;
+                paint_through_host(&self.host, context_id, surface, resources, allows_lcd_text, paint);
+            }
+        }
         let elapsed = start.elapsed();
         self.paint_depth.set(depth);
         self.activity.set(previous_activity);
         let mut frame = self.frame.borrow_mut();
-        frame.skia_paints += 1;
-        if depth == 0 {
-            let readback_during_paint = frame.readback.saturating_sub(readback_before);
-            frame.skia_paint += elapsed.saturating_sub(readback_during_paint);
+        if !on_gpu {
+            frame.skia_paints += 1;
         }
+        if depth == 0 {
+            let time = elapsed.saturating_sub(frame.gpu_work().saturating_sub(work_before));
+            if on_gpu {
+                frame.painter_paint += time;
+            } else {
+                frame.skia_paint += time;
+            }
+        }
+    }
+
+    fn reason_to_paint_with_skia(
+        self: &Rc<Self>,
+        surface: &Rc<PaintingSurface>,
+        allows_lcd_text: bool,
+    ) -> Option<WholeSkiaPaint> {
+        let state = self.canvas_state(surface);
+        if allows_lcd_text && state.draws_lcd_text {
+            return Some(WholeSkiaPaint::LcdText);
+        }
+        if !state.is_scale_translate || !state.clip_is_rect {
+            return Some(WholeSkiaPaint::TargetState);
+        }
+        self.ensure_texture(surface).err().map(|_| WholeSkiaPaint::NoTexture)
+    }
+
+    fn paint_on_gpu(
+        self: &Rc<Self>,
+        context_id: u64,
+        target: &Rc<PaintingSurface>,
+        scratch: Scratch,
+        resources: PaintingResources,
+        allows_lcd_text: bool,
+        paint: impl FnOnce(&mut FfiRasterPainter),
+    ) {
+        // The draws that open painters hold run first, as this painting can change what they read.
+        self.flush_painters();
+        self.make_texture_current(target, true, false);
+        target_texture_is_current(target);
+        let mut painter = GpuPainter::begin(self, target, scratch, context_id, resources, allows_lcd_text);
+        if self.checks_paints_against_skia {
+            painter.reference = Reference::begin(self, target, context_id, resources, allows_lcd_text);
+        }
+        paint(&mut painter_calls::painter_for(&mut painter));
+        let (scratch, counters, reference) = painter.finish();
+        if let Some(reference) = reference {
+            reference.compare(self, target, &scratch, &counters);
+        }
+        self.frame.borrow_mut().painter.add(&counters);
+        let mut spares = self.spare_scratches.borrow_mut();
+        spares.push(scratch);
+        if spares.len() > SPARE_SCRATCH_COUNT {
+            spares.remove(0);
+        }
+    }
+
+    /// A transparent scratch surface of the size of the target, made like it.
+    fn take_scratch(&self, target: &Rc<PaintingSurface>) -> Option<Scratch> {
+        let size = target.size();
+        let mut spares = self.spare_scratches.borrow_mut();
+        if let Some(index) = spares.iter().position(|scratch| scratch.surface.size() == size) {
+            return Some(spares.remove(index));
+        }
+        drop(spares);
+        // SAFETY: The host outlives this, the target is live, and the host hands over a new surface or null.
+        let surface = unsafe {
+            PaintingSurface::adopted_from_ffi((self.host.create_surface)(
+                self.host.host,
+                size,
+                Rc::as_ptr(target),
+                true,
+            ))
+        }?;
+        let (pixels, _) = self.memory_pixels(&surface, true)?;
+        pixels.fill(0);
+        let (Ok(width), Ok(height)) = (u32::try_from(size.width), u32::try_from(size.height)) else {
+            return None;
+        };
+        let cut_texture = self.renderer.borrow().create_texture(width, height);
+        Some(Scratch { surface, cut_texture })
+    }
+
+    /// A texture of the size, whose pixels can be anything.
+    pub(super) fn take_layer_texture(&self, size: IntSize) -> Texture {
+        let mut spares = self.spare_layer_textures.borrow_mut();
+        if let Some(index) = spares
+            .iter()
+            .position(|texture| texture.width() as i32 == size.width && texture.height() as i32 == size.height)
+        {
+            return spares.remove(index);
+        }
+        drop(spares);
+        self.renderer
+            .borrow()
+            .create_texture(size.width as u32, size.height as u32)
+    }
+
+    pub(super) fn host(&self) -> &FfiRasterHost {
+        &self.host
+    }
+
+    pub(super) fn begin_painting(
+        &self,
+        context_id: u64,
+        surface: &Rc<PaintingSurface>,
+        resources: PaintingResources,
+        allows_lcd_text: bool,
+    ) -> FfiRasterPainter {
+        let mut painter = std::mem::MaybeUninit::<FfiRasterPainter>::uninit();
+        // SAFETY: The host outlives this, the surface is live, and the host writes the painter.
+        unsafe {
+            (self.host.begin_painting)(
+                self.host.host,
+                context_id,
+                Rc::as_ptr(surface),
+                resources,
+                allows_lcd_text,
+                painter.as_mut_ptr(),
+            );
+            painter.assume_init()
+        }
+    }
+
+    /// Ends the painting that began last.
+    pub(super) fn end_painting(&self) {
+        // SAFETY: The host outlives this, and a painting began.
+        unsafe { (self.host.end_painting)(self.host.host) };
+    }
+
+    /// Runs the draws that the painters of the GPU that are open hold.
+    pub fn flush_painters(&self) {
+        let depth = self.painters.borrow().len();
+        for index in 0..depth {
+            self.flush_painter(index);
+        }
+    }
+
+    /// Runs the draws that the painter of the GPU at `depth` holds, one render for each target.
+    pub(super) fn flush_painter(&self, depth: usize) {
+        let mut lists = std::mem::take(&mut self.painters.borrow_mut()[depth].lists);
+        for list in &mut lists {
+            self.render_list(list);
+        }
+        self.painters.borrow_mut()[depth].lists = lists;
+    }
+
+    pub(super) fn render_list(&self, list: &mut DrawList) {
+        if list.is_empty() {
+            return;
+        }
+        self.render(&list.target, &list.draws());
+        let released = list.did_render();
+        let mut spares = self.spare_layer_textures.borrow_mut();
+        spares.extend(released);
+        let excess = spares.len().saturating_sub(SPARE_LAYER_TEXTURE_COUNT);
+        spares.drain(..excess);
+    }
+
+    pub(super) fn differential_counters(&self) -> std::cell::RefMut<'_, DifferentialCounters> {
+        self.differential.borrow_mut()
+    }
+
+    /// Whether the surface is the target of a painter of the GPU that is open.
+    pub(super) fn is_target_of_open_painter(&self, surface: &Rc<PaintingSurface>) -> bool {
+        self.painters
+            .borrow()
+            .iter()
+            .any(|painter| Rc::ptr_eq(&painter.target, surface))
+    }
+
+    /// The texture of a surface that a GPU draw reads, with the current pixels.
+    pub(super) fn current_texture_of(self: &Rc<Self>, surface: &Rc<PaintingSurface>) -> Result<Texture, Fallback> {
+        self.ensure_texture(surface)?;
+        self.make_texture_current(surface, false, false);
+        match &*surface.gpu_side().borrow() {
+            GpuSide::Texture(side) => Ok(side.texture.clone()),
+            _ => unreachable!("the surface has a texture"),
+        }
+    }
+
+    /// Writes pixels in memory into a rect of the texture. Row y of the rect starts at `pixels[y * stride]`.
+    pub(super) fn upload_pixels(&self, texture: &Texture, rect: IntRect, pixels: &[u8], stride: usize) {
+        if rect.is_empty() {
+            return;
+        }
+        let start = Instant::now();
+        self.renderer
+            .borrow()
+            .upload(texture, to_renderer_rect(rect), pixels, stride);
+        let mut frame = self.frame.borrow_mut();
+        frame.upload_bytes += byte_count(IntSize {
+            width: rect.width,
+            height: rect.height,
+        });
+        frame.upload += start.elapsed();
+    }
+
+    /// Reads a rect of the texture into memory, after the GPU work so far. Row y of the rect goes to
+    /// `pixels[y * stride]`.
+    pub(super) fn read_back_pixels(&self, texture: &Texture, rect: IntRect, pixels: &mut [u8], stride: usize) {
+        if rect.is_empty() {
+            return;
+        }
+        let start = Instant::now();
+        let read = self
+            .renderer
+            .borrow()
+            .read_back(texture, to_renderer_rect(rect), pixels, stride);
+        if read.is_err() {
+            ak::warnln!("Compositor: Reading pixels back from a texture failed");
+        }
+        let mut frame = self.frame.borrow_mut();
+        frame.readback_bytes += byte_count(IntSize {
+            width: rect.width,
+            height: rect.height,
+        });
+        frame.readback += start.elapsed();
     }
 
     /// Rule 5: whoever shows the surface reads it from memory.
@@ -378,6 +682,12 @@ impl GpuComposition {
         if self.totals_logged_at.get().elapsed() >= TOTALS_LOG_INTERVAL {
             self.totals_logged_at.set(Instant::now());
             ak::warnln!("Compositor: wgpu composition so far: {}", total.to_json());
+            if self.checks_paints_against_skia {
+                ak::warnln!(
+                    "Compositor: wgpu paints checked against Skia so far: {}",
+                    self.differential.borrow().to_json()
+                );
+            }
         }
     }
 
@@ -393,21 +703,9 @@ impl GpuComposition {
         if Rc::ptr_eq(target, source) {
             return Err(Fallback::SameSurface);
         }
-        if !rect_of_size(source.size()).contains_rect(source_rect) {
-            return Err(Fallback::SourceRectOutsideSurface);
-        }
         let state = self.canvas_state(target);
-        let Some(clip) = clip_of(&state)? else {
-            return Ok(());
-        };
-        if !state.is_scale_translate || state.scale_x <= 0.0 || state.scale_y <= 0.0 {
-            return Err(Fallback::Transform);
-        }
-        let draw = match sampling {
-            SurfaceSampling::Nearest => draw_at_whole_pixels(&state, clip, source_rect, target_rect, target.size())?,
-            SurfaceSampling::Linear => draw_filtered(&state, clip, source_rect, target_rect, source.size()),
-        };
-        let Some(draw) = draw else {
+        let Some(draw) = plan_surface_draw(&state, source.size(), source_rect, target_rect, target.size(), sampling)?
+        else {
             return Ok(());
         };
         let blend_mode = match blend {
@@ -510,17 +808,21 @@ impl GpuComposition {
 
     /// Rule 1: uploads the pixels where the texture is stale, unless the draw replaces every one.
     fn make_texture_current(&self, surface: &PaintingSurface, is_target: bool, replaces_every_pixel: bool) {
-        let mut gpu_side = surface.gpu_side().borrow_mut();
-        let GpuSide::Texture(side) = &mut *gpu_side else {
-            unreachable!("the surface has a texture");
-        };
-        if side.current != CurrentPixels::InMemory {
+        if current_pixels(surface) != Some(CurrentPixels::InMemory) {
             return;
         }
         if !replaces_every_pixel {
-            self.upload(surface, &side.texture, is_target);
+            // The upload lands before the next render, so the draws that wait, which can read the texture, run first.
+            self.flush_painters();
+            let texture = match &*surface.gpu_side().borrow() {
+                GpuSide::Texture(side) => side.texture.clone(),
+                _ => unreachable!("the surface has a texture"),
+            };
+            self.upload(surface, &texture, is_target);
         }
-        side.current = CurrentPixels::InBoth;
+        if let GpuSide::Texture(side) = &mut *surface.gpu_side().borrow_mut() {
+            side.current = CurrentPixels::InBoth;
+        }
     }
 
     fn upload(&self, surface: &PaintingSurface, texture: &Texture, is_target: bool) {
@@ -561,7 +863,11 @@ impl GpuComposition {
     /// The pixels of the surface in memory and the bytes per row, or None where they are not 8-bit BGRA with
     /// premultiplied alpha in sRGB. With `will_write`, Skia is told first that they change.
     #[allow(clippy::mut_from_ref)]
-    fn memory_pixels<'a>(&self, surface: &'a PaintingSurface, will_write: bool) -> Option<(&'a mut [u8], usize)> {
+    pub(super) fn memory_pixels<'a>(
+        &self,
+        surface: &'a PaintingSurface,
+        will_write: bool,
+    ) -> Option<(&'a mut [u8], usize)> {
         let mut pixels = FfiSurfacePixels {
             data: std::ptr::null_mut(),
             stride: 0,
@@ -580,7 +886,29 @@ impl GpuComposition {
         ))
     }
 
-    fn canvas_state(&self, surface: &PaintingSurface) -> FfiCanvasState {
+    /// The pixels in memory of the innermost layer open on the canvas of the surface, or of the surface where none is,
+    /// with the bytes per row and where they lie on the surface.
+    #[allow(clippy::mut_from_ref)]
+    pub(super) fn top_layer_pixels<'a>(&self, surface: &'a PaintingSurface) -> Option<(&'a mut [u8], usize, IntRect)> {
+        let mut pixels = FfiLayerPixels {
+            data: std::ptr::null_mut(),
+            stride: 0,
+            rect: IntRect::default(),
+        };
+        // SAFETY: The surface is live, and the host writes where the pixels are where it answers true.
+        if !unsafe { (self.host.surface_top_layer_pixels)(surface, &raw mut pixels) } || pixels.rect.is_empty() {
+            return None;
+        }
+        let length = pixels.stride * (pixels.rect.height as usize - 1) + pixels.rect.width as usize * 4;
+        // SAFETY: The pixels stay where they are until the layer closes, which is after the caller is done with them.
+        Some((
+            unsafe { ak::slice_from_raw_parts_mut(pixels.data, length) },
+            pixels.stride,
+            pixels.rect,
+        ))
+    }
+
+    pub(super) fn canvas_state(&self, surface: &PaintingSurface) -> FfiCanvasState {
         let mut state = FfiCanvasState::default();
         // SAFETY: The surface is live, and the host writes the state.
         unsafe { (self.host.surface_canvas_state)(surface, &raw mut state) };
@@ -600,6 +928,7 @@ impl GpuComposition {
 
 /// Rule 2, before C++ reads the pixels of the surface in memory.
 pub fn before_memory_is_read(surface: &PaintingSurface) {
+    flush_painters_before_read_back(surface);
     if let GpuSide::Texture(side) = &mut *surface.gpu_side().borrow_mut() {
         make_memory_current(surface, side);
     }
@@ -607,10 +936,20 @@ pub fn before_memory_is_read(surface: &PaintingSurface) {
 
 /// Rule 3, before C++ writes the pixels of the surface in memory.
 pub fn before_memory_is_written(surface: &PaintingSurface) {
+    flush_painters_before_read_back(surface);
     if let GpuSide::Texture(side) = &mut *surface.gpu_side().borrow_mut() {
         make_memory_current(surface, side);
         side.current = CurrentPixels::InMemory;
     }
+}
+
+/// A read back of the texture of the surface must come after the draws that open painters hold.
+fn flush_painters_before_read_back(surface: &PaintingSurface) {
+    let composition = match &*surface.gpu_side().borrow() {
+        GpuSide::Texture(side) if side.current == CurrentPixels::InTexture => side.composition.clone(),
+        _ => return,
+    };
+    composition.flush_painters();
 }
 
 fn make_memory_current(surface: &PaintingSurface, side: &mut SurfaceTexture) {
@@ -624,6 +963,31 @@ fn current_pixels(surface: &PaintingSurface) -> Option<CurrentPixels> {
     match &*surface.gpu_side().borrow() {
         GpuSide::Texture(side) => Some(side.current),
         _ => None,
+    }
+}
+
+/// How the GPU draws `source_rect` of a source into `target_rect` under the canvas state, as `draw_tile_image_rect()`
+/// draws it with Skia. None where nothing would be drawn.
+pub fn plan_surface_draw(
+    state: &FfiCanvasState,
+    source_size: IntSize,
+    source_rect: IntRect,
+    target_rect: IntRect,
+    target_size: IntSize,
+    sampling: SurfaceSampling,
+) -> Result<Option<SurfaceDraw>, Fallback> {
+    if !rect_of_size(source_size).contains_rect(source_rect) {
+        return Err(Fallback::SourceRectOutsideSurface);
+    }
+    let Some(clip) = clip_of(state)? else {
+        return Ok(None);
+    };
+    if !state.is_scale_translate || state.scale_x <= 0.0 || state.scale_y <= 0.0 {
+        return Err(Fallback::Transform);
+    }
+    match sampling {
+        SurfaceSampling::Nearest => draw_at_whole_pixels(state, clip, source_rect, target_rect, target_size),
+        SurfaceSampling::Linear => Ok(draw_filtered(state, clip, source_rect, target_rect, source_size)),
     }
 }
 
@@ -709,7 +1073,7 @@ fn draw_filtered(
     })
 }
 
-fn rect_of_size(size: IntSize) -> IntRect {
+pub fn rect_of_size(size: IntSize) -> IntRect {
     IntRect::new(0, 0, size.width, size.height)
 }
 
