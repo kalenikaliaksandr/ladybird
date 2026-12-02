@@ -15,8 +15,9 @@ pub const TEXTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 /// The number of instances in one instance buffer. A longer draw list fills several buffers.
 const INSTANCES_PER_BUFFER: usize = 4096;
 
-/// A texture that the renderer can draw into and sample from. A new texture is transparent black.
-#[derive(Debug)]
+/// A texture that the renderer can draw into and sample from. A new texture is transparent black. A clone is another
+/// handle to the same texture.
+#[derive(Clone, Debug)]
 pub struct Texture {
     texture: wgpu::Texture,
     view: wgpu::TextureView,

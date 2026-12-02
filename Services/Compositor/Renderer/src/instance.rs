@@ -28,7 +28,7 @@ pub(crate) struct Instance {
     radii_y: [f32; 4],
     /// Premultiplied RGBA. Texture draws multiply the texels by it.
     color: [f32; 4],
-    /// 1 for antialiased fills and for bilinear texture draws, else 0.
+    /// Bit 0: an antialiased fill, or a bilinear texture draw. Bit 1: a texture draw with an opacity below 1.
     flags: u32,
 }
 
@@ -198,6 +198,9 @@ pub(crate) fn texture(
     ];
     let target_to_texel = multiply(&local_to_texel, &projection.target_to_local);
     let opacity = if opacity.is_nan() { 0.0 } else { opacity.clamp(0.0, 1.0) };
+    // Skia rounds the opacity of a paint to 8 bits.
+    let opacity_255 = (opacity * 255.0 + 0.5).floor();
+    let scales_like_skia = opacity_255 < 255.0;
     Some(Instance {
         to_clip: projection.to_clip(target_size),
         to_local: rows_to_f32(&target_to_texel),
@@ -205,13 +208,13 @@ pub(crate) fn texture(
         rect: source.edges(),
         radii_x: [0.0; 4],
         radii_y: [0.0; 4],
-        color: [opacity; 4],
-        flags: u32::from(filter == Filter::Bilinear),
+        color: [opacity_255 / 255.0; 4],
+        flags: u32::from(filter == Filter::Bilinear) | (u32::from(scales_like_skia) << 1),
     })
 }
 
 /// Returns the horizontal and vertical radii in the order top-left, top-right, bottom-right, bottom-left, or None if
-/// all corners are square.
+/// all corners are square. The sums are taken in f64, as radii near the largest f32 overflow when added in f32.
 ///
 /// A corner with a radius of zero or less (or NaN) is square. If the radii on a side add up to more than the length
 /// of that side, all radii shrink by the same factor until no side overflows. This is the rule of CSS border-radius.
@@ -228,20 +231,22 @@ pub(crate) fn clamped_radii(radii: CornerRadii, rect: Rect) -> Option<([f32; 4],
     if radii_x.iter().all(|radius| *radius == 0.0) {
         return None;
     }
-    let mut scale = 1.0f32;
+    let mut scale = 1.0f64;
+    let sum = |a: f32, b: f32| f64::from(a) + f64::from(b);
     for (length, sum) in [
-        (rect.width, radii_x[0] + radii_x[1]),
-        (rect.width, radii_x[3] + radii_x[2]),
-        (rect.height, radii_y[0] + radii_y[3]),
-        (rect.height, radii_y[1] + radii_y[2]),
+        (rect.width, sum(radii_x[0], radii_x[1])),
+        (rect.width, sum(radii_x[3], radii_x[2])),
+        (rect.height, sum(radii_y[0], radii_y[3])),
+        (rect.height, sum(radii_y[1], radii_y[2])),
     ] {
+        let length = f64::from(length);
         if sum > length {
             scale = scale.min(length / sum);
         }
     }
     Some((
-        radii_x.map(|radius| radius * scale),
-        radii_y.map(|radius| radius * scale),
+        radii_x.map(|radius| (f64::from(radius) * scale) as f32),
+        radii_y.map(|radius| (f64::from(radius) * scale) as f32),
     ))
 }
 

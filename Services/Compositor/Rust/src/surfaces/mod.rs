@@ -5,5 +5,9 @@
  */
 
 pub mod gpu_composition;
+pub mod gpu_painter;
+pub mod paint_classes;
+pub mod painter_calls;
+pub mod painter_differential;
 pub mod painting_surface;
 pub mod presentable_surface;

@@ -1602,7 +1602,19 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
             state->translate_y = matrix.getTranslateY();
             state->clip_is_rect = canvas.isClipRect() || canvas.isClipEmpty();
             auto clip = canvas.getDeviceClipBounds();
-            state->device_clip = { clip.x(), clip.y(), clip.width(), clip.height() }; },
+            state->device_clip = { clip.x(), clip.y(), clip.width(), clip.height() };
+            state->draws_lcd_text = canvas.getBaseProps().pixelGeometry() != kUnknown_SkPixelGeometry; },
+        .surface_top_layer_pixels = [](Gfx::PaintingSurface const* surface, RustFFI::FfiLayerPixels* pixels) {
+            SkImageInfo info;
+            size_t row_bytes = 0;
+            SkIPoint origin;
+            auto* data = canvas_of(surface).accessTopLayerPixels(&info, &row_bytes, &origin);
+            if (!data || info.colorType() != kBGRA_8888_SkColorType || info.alphaType() != kPremul_SkAlphaType)
+                return false;
+            pixels->data = static_cast<u8*>(data);
+            pixels->stride = row_bytes;
+            pixels->rect = { origin.x(), origin.y(), info.width(), info.height() };
+            return true; },
         .begin_painting = [](void* host, u64 context_id, Gfx::PaintingSurface const* surface, RustFFI::PaintingResources resources, bool allows_lcd_text, float gain_map_headroom, Compositing::RustFFI::FfiRasterPainter* painter) { *painter = state_of(host).begin_painting(Context { context_id }, mutable_surface(surface), resources, allows_lcd_text, gain_map_headroom); },
         .end_painting = [](void* host) { state_of(host).end_painting(); },
         .create_store = [](void* host, u64 context_id, RustFFI::StoreKind kind, Gfx::IntSize size, RustFFI::FfiNewStore* new_store) { return state_of(host).create_store(Context { context_id }, kind, size, *new_store); },

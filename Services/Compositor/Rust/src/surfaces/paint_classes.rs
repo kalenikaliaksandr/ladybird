@@ -1,0 +1,253 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The class of each call of the GPU painter. gpu_painter.rs tells what the painter does with each class:
+//!
+//! 1. State: the matrix, the clip and queries. The shadow, a Skia painter, always takes them.
+//! 2. Native leaf: a draw that the GPU does exactly as Skia does.
+//! 3. Self-contained fallback: Skia draws it into the transparent scratch, and the scratch is cut into the target later.
+//! 4. Destination-reading fallback: Skia draws it over the pixels of the target, which are read back first.
+//! 5. Native layer: a layer that only has an opacity. The GPU draws its content into a texture of its own.
+//!
+//! A call that can be native falls back to class 3 or 4 where the state of the canvas does not let the GPU draw it.
+//! To make a draw native, give it `Class::NativeLeaf` here and draw it in `GpuPainter::native_draw()`.
+
+use crate::surfaces::painter_calls::Call;
+use libcompositing_rust::display_list::commands::{
+    DisplayListCommandType, DrawRepeatedDecodedImageFrame, DrawRepeatedTile, DrawScaledDecodedImageFrame, FillPath,
+    PaintConicGradient, PaintLinearGradient, PaintRadialGradient, command_bounding_rect_computed_from_payload,
+};
+use libgfx_rust::{CompositingAndBlendingOperator, FloatRect};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Class {
+    /// Class 1.
+    State,
+    /// Class 2 where the canvas lets the GPU draw it, else the fallback.
+    NativeLeaf(Fallback),
+    /// Class 5 where the canvas lets the GPU draw it, else a self-contained range.
+    NativeLayer,
+    /// Class 3 or 4.
+    Fallback(Fallback),
+    /// A call that is only right inside a range that an earlier call opened, where the class of the range holds.
+    InsideRange,
+}
+
+/// What a call is where Skia draws it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fallback {
+    /// Class 3. What Skia draws lies within the bound.
+    SelfContained(Bound),
+    /// Class 4. What Skia changes lies within `writes`. With `reads_around`, it also reads pixels outside of that, as
+    /// a backdrop filter does.
+    ReadsDestination { writes: Bound, reads_around: bool },
+}
+
+/// Where a call draws, in pixels of the target.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Bound {
+    /// It draws nothing into the target.
+    Nothing,
+    /// Within the clip.
+    Clip,
+    /// Within the clip that the call itself sets.
+    ClipAfterCall,
+    /// Within the clip, and within this rect under the matrix of the canvas, grown for antialiasing.
+    Local(FloatRect),
+}
+
+const READS_DESTINATION_IN_CLIP: Fallback = Fallback::ReadsDestination {
+    writes: Bound::Clip,
+    reads_around: false,
+};
+
+/// The table. A call that it does not name reads the destination, which is always right.
+pub fn class_of(call: &Call<'_>) -> Class {
+    match *call {
+        Call::CanvasMatrix
+        | Call::SetMatrix(_)
+        | Call::WouldBeFullyClippedByPainter(_)
+        | Call::DeviceClipBounds
+        | Call::PushClip(_)
+        | Call::PushClipPath { .. }
+        | Call::PushClipPathBytes { .. }
+        | Call::PushDeviceSpacePlaneClip(_)
+        | Call::PushTransform(_)
+        | Call::Pop => Class::State,
+
+        Call::FillRect(fill) => {
+            let bound = Bound::Local(fill.rect.to_float());
+            match fill.compositing_and_blending_operator {
+                CompositingAndBlendingOperator::Normal | CompositingAndBlendingOperator::SourceOver => {
+                    Class::NativeLeaf(Fallback::SelfContained(bound))
+                }
+                // Skia replaces what lies below, so where Skia draws it, it reads the destination.
+                CompositingAndBlendingOperator::Copy => Class::NativeLeaf(Fallback::ReadsDestination {
+                    writes: bound,
+                    reads_around: false,
+                }),
+                _ => Class::Fallback(Fallback::ReadsDestination {
+                    writes: bound,
+                    reads_around: false,
+                }),
+            }
+        }
+        // The GPU covers the pixels on a curved edge other than Skia does, by up to a tenth of a pixel, so only a
+        // rect without rounded corners is native.
+        Call::FillRectWithRoundedCorners(fill) => {
+            let bound = Fallback::SelfContained(Bound::Local(fill.rect.to_float()));
+            if fill.corner_radii.has_any_radius() {
+                Class::Fallback(bound)
+            } else {
+                Class::NativeLeaf(bound)
+            }
+        }
+        Call::DrawSurface(draw) => {
+            Class::NativeLeaf(Fallback::SelfContained(Bound::Local(draw.target_rect.to_float())))
+        }
+        Call::DrawCompositedContext(draw) => Class::NativeLeaf(Fallback::SelfContained(Bound::Local(draw.dst_rect))),
+        Call::PaintScrollbar(scrollbar) => {
+            // The outline of the thumb is a stroke of one pixel, half of which lies outside the thumb.
+            let bound = scrollbar.gutter_rect.united(scrollbar.thumb_rect.inflated(2.0, 2.0));
+            Class::NativeLeaf(Fallback::SelfContained(Bound::Local(bound)))
+        }
+        Call::PlayCommand { command_type, .. } => class_of_command(call, command_type),
+
+        Call::PushLayer(layer) => {
+            if layer.backdrop_filter_bytes_size != 0 {
+                // A backdrop filter, such as a blur, reads pixels around where it writes.
+                Class::Fallback(Fallback::ReadsDestination {
+                    writes: Bound::Clip,
+                    reads_around: true,
+                })
+            } else if !is_source_over(layer.blend_mode) {
+                Class::Fallback(READS_DESTINATION_IN_CLIP)
+            } else if layer.filter_bytes_size != 0 {
+                // A filter can draw past the bounds of the content, as a blur does.
+                Class::Fallback(Fallback::SelfContained(Bound::Clip))
+            } else {
+                Class::NativeLayer
+            }
+        }
+        Call::PushMask {
+            backdrop: Some(backdrop),
+            ..
+        } if backdrop.backdrop_filter_bytes_size != 0 => Class::Fallback(Fallback::ReadsDestination {
+            writes: Bound::Clip,
+            reads_around: true,
+        }),
+        Call::PushMask { .. } => Class::Fallback(Fallback::SelfContained(Bound::ClipAfterCall)),
+        Call::BeginIsolatedGroup(group) if is_source_over(group.compositing_and_blending_operator) => {
+            Class::Fallback(Fallback::SelfContained(Bound::ClipAfterCall))
+        }
+        Call::BeginIsolatedGroup(_) => Class::Fallback(READS_DESTINATION_IN_CLIP),
+        // The records of the tile go into a raster of its own. The command that comes next draws that raster.
+        Call::BeginTileRaster(_) => Class::Fallback(Fallback::SelfContained(Bound::Nothing)),
+        // Skia draws the image from a raster, or replays its records in place, clipped to its rect.
+        Call::BeginVectorImage { placement, .. } => {
+            Class::Fallback(Fallback::SelfContained(Bound::Local(placement.rect)))
+        }
+
+        Call::BeginMaskContent(_)
+        | Call::PopMask
+        | Call::BeginIsolatedGroupMask(_)
+        | Call::EndIsolatedGroupMask
+        | Call::EndIsolatedGroup
+        | Call::EndTileRaster
+        | Call::EndVectorImage => Class::InsideRange,
+    }
+}
+
+fn class_of_command(call: &Call<'_>, command_type: DisplayListCommandType) -> Class {
+    use DisplayListCommandType as T;
+    let bound = command_bound(call);
+    let self_contained = Class::Fallback(Fallback::SelfContained(bound));
+    let reads_destination = Class::Fallback(Fallback::ReadsDestination {
+        writes: bound,
+        reads_around: false,
+    });
+    let by_operator = |operator| {
+        if is_source_over(operator) {
+            self_contained
+        } else {
+            reads_destination
+        }
+    };
+    match command_type {
+        T::PaintCaret => Class::NativeLeaf(Fallback::SelfContained(bound)),
+        // Without LCD text, which a painting on the GPU does not draw, these draw with source-over.
+        T::DrawGlyphRun
+        | T::PaintOuterBoxShadow
+        | T::PaintInnerBoxShadow
+        | T::PaintPathBoxShadow
+        | T::PaintTextShadow
+        | T::FillRoundedRectRing
+        | T::StrokePath
+        | T::DrawEllipse
+        | T::DrawLine
+        | T::DrawRect
+        | T::DrawCanvas
+        | T::DrawVideoFrame
+        | T::DrawTiledDecodedImageFrame
+        | T::BackdropFilterRegion => self_contained,
+        T::FillPath => by_operator(call.command::<FillPath>().map(|c| c.compositing_and_blending_operator)),
+        T::PaintLinearGradient => by_operator(
+            call.command::<PaintLinearGradient>()
+                .map(|c| c.compositing_and_blending_operator),
+        ),
+        T::PaintRadialGradient => by_operator(
+            call.command::<PaintRadialGradient>()
+                .map(|c| c.compositing_and_blending_operator),
+        ),
+        T::PaintConicGradient => by_operator(
+            call.command::<PaintConicGradient>()
+                .map(|c| c.compositing_and_blending_operator),
+        ),
+        T::DrawRepeatedTile => by_operator(
+            call.command::<DrawRepeatedTile>()
+                .map(|c| c.compositing_and_blending_operator),
+        ),
+        // With a backdrop color, the image is blended with that color, and the result is drawn with source-over.
+        T::DrawScaledDecodedImageFrame => by_operator(call.command::<DrawScaledDecodedImageFrame>().map(|c| {
+            if c.isolated_backdrop_color.has_value {
+                CompositingAndBlendingOperator::Normal
+            } else {
+                c.compositing_and_blending_operator
+            }
+        })),
+        T::DrawRepeatedDecodedImageFrame => by_operator(call.command::<DrawRepeatedDecodedImageFrame>().map(|c| {
+            if c.isolated_backdrop_color.has_value {
+                CompositingAndBlendingOperator::Normal
+            } else {
+                c.compositing_and_blending_operator
+            }
+        })),
+        _ => reads_destination,
+    }
+}
+
+/// Where a `play_command` call draws. Skia fills the whole clip for an image repeated by a shader, so its bound is the
+/// clip, which the replay sets to the rect of the command.
+fn command_bound(call: &Call<'_>) -> Bound {
+    let Call::PlayCommand { command_type, .. } = *call else {
+        return Bound::Clip;
+    };
+    match command_type {
+        DisplayListCommandType::BackdropFilterRegion => Bound::Nothing,
+        DisplayListCommandType::DrawRepeatedTile | DisplayListCommandType::DrawRepeatedDecodedImageFrame => Bound::Clip,
+        _ => call
+            .command_bytes()
+            .and_then(|bytes| command_bounding_rect_computed_from_payload(command_type, bytes))
+            .map_or(Bound::Clip, |rect| Bound::Local(rect.to_float())),
+    }
+}
+
+fn is_source_over(operator: impl Into<Option<CompositingAndBlendingOperator>>) -> bool {
+    matches!(
+        operator.into(),
+        Some(CompositingAndBlendingOperator::Normal | CompositingAndBlendingOperator::SourceOver)
+    )
+}
