@@ -6,11 +6,14 @@
 
 use crate::atlas::AtlasFormat;
 use crate::coverage::{Coverage, CoverageQuad};
-use crate::draw::{BlendMode, Color, Draw, IntRect, Paint, Rect, Transform};
+use crate::draw::{AlphaType, BlendMode, Color, Draw, IntRect, Paint, Rect, Transform};
 use crate::gradient::{Gradient, Prepared};
+use crate::image::{self, ImageInstance, SourceTexture};
 use crate::instance::{self, Instance, QuadInstance, QuadKind};
+use crate::mipmap::{self, MipGenerator, MipJob, TextureState};
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// The format of every texture: BGRA, 8 bits per channel, premultiplied alpha. The renderer does not use an sRGB
@@ -21,6 +24,8 @@ pub const TEXTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 const INSTANCES_PER_BUFFER: usize = 4096;
 /// The number of instances in one buffer of quad instances.
 const QUADS_PER_BUFFER: usize = 8192;
+/// The number of instances in one buffer of image instances.
+const IMAGES_PER_BUFFER: usize = 4096;
 
 /// The width of the textures that hold the coverage bytes of paths, a power of two. quads.wgsl has the same value. A
 /// column of 4 bytes never crosses the end of a texture row.
@@ -51,7 +56,8 @@ const _: () = {
 /// A texture that the renderer can draw into and sample from. A new texture is transparent black. A clone is another
 /// handle to the same texture.
 ///
-/// The pages of a mask atlas are textures with one byte per texel. The renderer only samples them.
+/// The pages of a mask atlas are textures with one byte per texel. The renderer only samples them. A texture that
+/// `Renderer::create_image()` makes holds decoded pixels, which the renderer only samples.
 #[derive(Clone, Debug)]
 pub struct Texture {
     texture: wgpu::Texture,
@@ -59,6 +65,7 @@ pub struct Texture {
     bind_group: wgpu::BindGroup,
     /// For textures with one byte per texel: the bind group of the quad pipeline.
     mask_bind_group: Option<wgpu::BindGroup>,
+    state: Arc<TextureState>,
 }
 
 impl Texture {
@@ -70,8 +77,26 @@ impl Texture {
         self.texture.height()
     }
 
+    pub fn alpha_type(&self) -> AlphaType {
+        self.state.alpha
+    }
+
+    /// The bytes of GPU memory that the texels of the texture take: its base level, and the mip levels that image
+    /// draws made for it, if any.
+    pub fn memory_bytes(&self) -> u64 {
+        u64::from(self.width()) * u64::from(self.height()) * self.bytes_per_texel() as u64 + self.state.mip_bytes()
+    }
+
     pub fn wgpu_texture(&self) -> &wgpu::Texture {
         &self.texture
+    }
+
+    /// The same texture, whose texels have another alpha type.
+    fn with_alpha(self, alpha: AlphaType) -> Self {
+        Self {
+            state: Arc::new(self.state.with_alpha(alpha)),
+            ..self
+        }
     }
 
     pub(crate) fn bytes_per_texel(&self) -> usize {
@@ -87,7 +112,7 @@ pub struct RenderStats {
     pub instances: u32,
     /// Instances of the quad pipeline, which draws path coverage and masks.
     pub quads: u32,
-    /// Bytes written to the GPU for the draw list: instances, coverage bytes and gradient data.
+    /// Bytes written to the GPU for the draw list: instances, coverage bytes, gradient data and image instances.
     pub upload_bytes: u64,
     /// The gradients whose data the draw list uploaded. A gradient that several draws use counts once.
     pub gradients: u32,
@@ -95,6 +120,20 @@ pub struct RenderStats {
     pub alpha_textures: u32,
     /// Draws that were not drawn, because their coverage bytes or their gradient data did not fit.
     pub dropped_draws: u32,
+    /// Instances of the image pipelines.
+    pub image_instances: u32,
+    /// Mip levels that the draw list made before its draws.
+    pub mip_levels_made: u32,
+}
+
+/// Why `Renderer::create_image()` or `Renderer::update_image()` refused the pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageError {
+    /// A side is 0, or the pixels do not hold every row.
+    Invalid,
+    /// A side is larger than `Renderer::max_texture_size()`. The renderer cannot hold the image in one texture, so it
+    /// must be drawn another way.
+    TooLarge,
 }
 
 /// The GPU did not finish a read back, for example because the device was lost.
@@ -150,6 +189,29 @@ impl Pipeline {
     }
 }
 
+/// The pipelines of image draws. Their blending is that of the fill pipeline of the same name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImagePipeline {
+    SourceOver,
+    Replace,
+    Erase,
+    Add,
+}
+
+impl ImagePipeline {
+    const ALL: [Self; 4] = [Self::SourceOver, Self::Replace, Self::Erase, Self::Add];
+
+    fn blend(self) -> Option<wgpu::BlendState> {
+        match self {
+            Self::SourceOver => Pipeline::FillSourceOver,
+            Self::Replace => Pipeline::FillReplace,
+            Self::Erase => Pipeline::FillErase,
+            Self::Add => Pipeline::FillAdd,
+        }
+        .blend()
+    }
+}
+
 enum Step<'a> {
     Scissor {
         x: u32,
@@ -168,6 +230,12 @@ enum Step<'a> {
         mask: Option<&'a Texture>,
         instances: Range<u32>,
     },
+    /// A range of image instances that read the textures of one bind group.
+    Images {
+        pipeline: ImagePipeline,
+        bind_group: wgpu::BindGroup,
+        instances: Range<u32>,
+    },
 }
 
 /// A texture that holds coverage bytes of paths, in rows of ALPHA_TEXTURE_WIDTH bytes, or gradient data, in rows of
@@ -182,6 +250,7 @@ struct DataTexture {
 enum Bound {
     Pipeline(Pipeline),
     QuadPipeline,
+    ImagePipeline(ImagePipeline),
 }
 
 /// What group 0 of the shape and texture pipelines holds.
@@ -195,6 +264,7 @@ enum Group0 {
 enum BoundBuffer {
     Instances(usize),
     Quads(usize),
+    Images(usize),
 }
 
 /// Returns true if a binding must be set: nothing is bound yet, or the step needs another one than is bound. `None`
@@ -211,8 +281,10 @@ fn must_bind<T: PartialEq>(bound: Option<Option<T>>, wanted: Option<T>) -> bool 
 ///
 /// It needs no device features and stays within `wgpu::Limits::downlevel_webgl2_defaults()`: it uses no storage
 /// buffers, no uniform buffers and one vertex buffer. The texture pipelines use one bind group with one texture and one
-/// sampler, the shape pipelines one bind group with the gradient texture, and the quad pipeline three bind groups with
-/// one texture each.
+/// sampler, the shape pipelines one bind group with the gradient texture, the quad pipeline three bind groups with
+/// one texture each, and the image pipelines and the pipeline that makes mip levels one bind group with two textures
+/// and one texture. Textures are only sampled through loads, except by `Draw::DrawTexture` and
+/// `Draw::DrawMaskTransformed`, and the renderer only draws into textures of `TEXTURE_FORMAT`.
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -224,6 +296,13 @@ pub struct Renderer {
     bilinear_sampler: wgpu::Sampler,
     pipelines: [wgpu::RenderPipeline; Pipeline::ALL.len()],
     quad_pipeline: wgpu::RenderPipeline,
+    /// The base level and the mip levels of a texture, for the image pipelines.
+    image_bind_group_layout: wgpu::BindGroupLayout,
+    image_pipelines: [wgpu::RenderPipeline; ImagePipeline::ALL.len()],
+    mip_generator: MipGenerator,
+    /// Each holds IMAGES_PER_BUFFER image instances.
+    image_buffers: Vec<wgpu::Buffer>,
+    images: Vec<ImageInstance>,
     /// Each holds INSTANCES_PER_BUFFER instances. The renderer keeps the ones that the last draw list used.
     instance_buffers: Vec<wgpu::Buffer>,
     instances: Vec<Instance>,
@@ -294,7 +373,12 @@ impl Renderer {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("compositor_renderer primitives"),
             source: wgpu::ShaderSource::Wgsl(
-                concat!(include_str!("primitives.wgsl"), include_str!("gradient.wgsl")).into(),
+                concat!(
+                    include_str!("coverage.wgsl"),
+                    include_str!("primitives.wgsl"),
+                    include_str!("gradient.wgsl")
+                )
+                .into(),
             ),
         });
         let fill_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -344,6 +428,34 @@ impl Renderer {
             immediate_size: 0,
         });
         let quad_pipeline = create_quad_pipeline(device, &quad_module, &quad_layout);
+
+        let image_texture_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let image_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("compositor_renderer image"),
+            entries: &[image_texture_entry(0), image_texture_entry(1)],
+        });
+        let image_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("compositor_renderer images"),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(include_str!("coverage.wgsl"), include_str!("images.wgsl")).into(),
+            ),
+        });
+        let image_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("compositor_renderer images"),
+            bind_group_layouts: &[Some(&image_bind_group_layout)],
+            immediate_size: 0,
+        });
+        let image_pipelines = ImagePipeline::ALL
+            .map(|pipeline| create_image_pipeline(device, &image_module, &image_layout, pipeline.blend()));
         let empty_texture = create_byte_texture(device, "compositor_renderer empty", 1, 1);
         let empty_bind_group = create_quad_bind_group(device, &quad_bind_group_layout, &empty_texture);
         let empty_gradient_texture = create_gradient_texture(device, 1, 1);
@@ -359,6 +471,11 @@ impl Renderer {
             bilinear_sampler,
             pipelines,
             quad_pipeline,
+            image_bind_group_layout,
+            image_pipelines,
+            mip_generator: MipGenerator::new(device),
+            image_buffers: Vec::new(),
+            images: Vec::new(),
             instance_buffers: Vec::new(),
             instances: Vec::new(),
             quad_buffers: Vec::new(),
@@ -380,7 +497,8 @@ impl Renderer {
         self.last_stats
     }
 
-    pub(crate) fn max_texture_size(&self) -> u32 {
+    /// The longest side of a texture that the device allows.
+    pub fn max_texture_size(&self) -> u32 {
         self.device.limits().max_texture_dimension_2d
     }
 
@@ -408,6 +526,59 @@ impl Renderer {
             view_formats: &[],
         });
         self.wrap_texture(texture)
+    }
+
+    /// Makes a texture that holds decoded pixels: BGRA, 8 bits per channel, with the alpha type that the pixels have.
+    /// Row y starts at `pixels[y * stride]`. Draws only sample the texture; it is never a draw target.
+    ///
+    /// The texture takes `width * height * 4` bytes of GPU memory, and a third more once a draw reads mip levels of it.
+    /// The pixels are copied into a staging buffer at once and go to the texture with the next submission.
+    pub fn create_image(
+        &self,
+        width: u32,
+        height: u32,
+        alpha: AlphaType,
+        pixels: &[u8],
+        stride: usize,
+    ) -> Result<Texture, ImageError> {
+        check_image_pixels(width, height, pixels.len(), stride)?;
+        if width > self.max_texture_size() || height > self.max_texture_size() {
+            return Err(ImageError::TooLarge);
+        }
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("compositor_renderer image"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: TEXTURE_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let texture = self.wrap_texture(texture).with_alpha(alpha);
+        self.upload(
+            &texture,
+            IntRect::new(0, 0, width as i32, height as i32),
+            pixels,
+            stride,
+        );
+        Ok(texture)
+    }
+
+    /// Replaces all pixels of a texture, as the next frame of an animated image does. The pixels have the size and the
+    /// alpha type of the texture.
+    pub fn update_image(&self, texture: &Texture, pixels: &[u8], stride: usize) -> Result<(), ImageError> {
+        let (width, height) = (texture.width(), texture.height());
+        check_image_pixels(width, height, pixels.len(), stride)?;
+        if texture.texture.format() != TEXTURE_FORMAT {
+            return Err(ImageError::Invalid);
+        }
+        self.upload(texture, IntRect::new(0, 0, width as i32, height as i32), pixels, stride);
+        Ok(())
     }
 
     /// Makes a page of an atlas. A mask page has one byte per texel and is never a draw target.
@@ -456,11 +627,14 @@ impl Renderer {
                 },
             ],
         });
+        let image_bind_group =
+            mipmap::create_image_bind_group(&self.device, &self.image_bind_group_layout, &texture, &view);
         Texture {
             texture,
             view,
             bind_group,
             mask_bind_group: None,
+            state: Arc::new(TextureState::new(AlphaType::Premultiplied, image_bind_group)),
         }
     }
 
@@ -469,6 +643,7 @@ impl Renderer {
         let Some(copy) = TexelCopy::new(texture, rect, pixels.len(), stride) else {
             return;
         };
+        texture.state.texels_change();
         self.queue.write_texture(
             copy.texture_info(texture),
             pixels,
@@ -564,8 +739,15 @@ impl Renderer {
             .map_err(|_| ReadbackError)
     }
 
-    /// Runs a draw list on the target and submits it to the GPU. Later draw lists may sample the target.
+    /// Runs a draw list on the target and submits it to the GPU. Later draw lists may sample the target. Nothing is
+    /// drawn into a texture that only holds decoded pixels or mask coverage.
     pub fn render(&mut self, target: &Texture, draws: &[Draw]) {
+        if !target.texture.usage().contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            || target.texture.format() != TEXTURE_FORMAT
+        {
+            return;
+        }
+        target.state.texels_change();
         let mut draws = draws;
         let mut load = wgpu::LoadOp::Load;
         if let Some((Draw::Clear(color), rest)) = draws.split_first() {
@@ -589,6 +771,11 @@ impl Renderer {
             gradient_texels: std::mem::take(&mut self.gradient_texels),
             gradient_headers: std::mem::take(&mut self.gradient_headers),
             gradient_capacity: GRADIENT_TEXTURE_WIDTH as usize * self.max_gradient_texture_rows() as usize,
+            images: std::mem::take(&mut self.images),
+            mip_jobs: Vec::new(),
+            device: self.device.clone(),
+            image_bind_group_layout: self.image_bind_group_layout.clone(),
+            target: target.state.clone(),
             steps: Vec::new(),
             target_size,
             scissor: (0, 0, target_size.0, target_size.1),
@@ -597,6 +784,7 @@ impl Renderer {
         };
         batches.instances.clear();
         batches.quads.clear();
+        batches.images.clear();
         batches.gradient_texels.clear();
         batches.gradient_headers.clear();
         for draw in draws {
@@ -608,12 +796,14 @@ impl Renderer {
             alpha_textures: batches.used_alpha_textures as u32,
             gradients: batches.gradient_headers.len() as u32,
             dropped_draws: batches.dropped_draws,
+            image_instances: batches.images.len() as u32,
             ..RenderStats::default()
         };
         stats.upload_bytes += self.upload_instances(&batches.instances);
         stats.upload_bytes += self.upload_quads(&batches.quads);
         stats.upload_bytes += self.upload_alpha_bytes(&mut batches.alpha_bytes[..batches.used_alpha_textures]);
         stats.upload_bytes += self.upload_gradient_texels(&batches.gradient_texels);
+        stats.upload_bytes += self.upload_images(&batches.images);
         let gradient_bind_group = self
             .gradient_texture
             .as_ref()
@@ -622,6 +812,8 @@ impl Renderer {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        // The mip levels that the draws read are made first.
+        stats.mip_levels_made = self.mip_generator.encode(&self.device, &mut encoder, &batches.mip_jobs);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("compositor_renderer draw list"),
@@ -639,12 +831,13 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            // The shape and texture pipelines and the quad pipeline have different bind group layouts, so the bind
-            // groups are set again after a change between them.
+            // The shape and texture pipelines, the quad pipeline and the image pipelines have different bind group
+            // layouts, so the bind groups are set again after a change between them.
             let mut current_pipeline = None;
             let mut current_group0 = None;
             let mut current_alpha_texture = None;
             let mut current_mask = None;
+            let mut current_image_bind_group = None;
             let mut current_buffer = None;
             for step in &batches.steps {
                 match step {
@@ -655,7 +848,7 @@ impl Renderer {
                         instances,
                     } => {
                         if current_pipeline != Some(Bound::Pipeline(*pipeline)) {
-                            if current_pipeline == Some(Bound::QuadPipeline) {
+                            if !matches!(current_pipeline, Some(Bound::Pipeline(_))) {
                                 current_group0 = None;
                             }
                             pass.set_pipeline(&self.pipelines[*pipeline as usize]);
@@ -719,6 +912,32 @@ impl Renderer {
                         pass.draw(0..6, instances.start - first..instances.end - first);
                         stats.draw_calls += 1;
                     }
+                    Step::Images {
+                        pipeline,
+                        bind_group,
+                        instances,
+                    } => {
+                        if current_pipeline != Some(Bound::ImagePipeline(*pipeline)) {
+                            if !matches!(current_pipeline, Some(Bound::ImagePipeline(_))) {
+                                current_image_bind_group = None;
+                            }
+                            pass.set_pipeline(&self.image_pipelines[*pipeline as usize]);
+                            current_pipeline = Some(Bound::ImagePipeline(*pipeline));
+                        }
+                        if current_image_bind_group.as_ref() != Some(bind_group) {
+                            pass.set_bind_group(0, bind_group, &[]);
+                            current_image_bind_group = Some(bind_group.clone());
+                        }
+                        // A step never spans two buffers, see Batches::push_image().
+                        let buffer = instances.start as usize / IMAGES_PER_BUFFER;
+                        if current_buffer != Some(BoundBuffer::Images(buffer)) {
+                            pass.set_vertex_buffer(0, self.image_buffers[buffer].slice(..));
+                            current_buffer = Some(BoundBuffer::Images(buffer));
+                        }
+                        let first = (buffer * IMAGES_PER_BUFFER) as u32;
+                        pass.draw(0..6, instances.start - first..instances.end - first);
+                        stats.draw_calls += 1;
+                    }
                 }
             }
         }
@@ -728,6 +947,7 @@ impl Renderer {
         self.alpha_bytes = batches.alpha_bytes;
         self.gradient_texels = batches.gradient_texels;
         self.gradient_headers = batches.gradient_headers;
+        self.images = batches.images;
         self.last_stats = stats;
     }
 
@@ -757,6 +977,26 @@ impl Renderer {
             self.queue.write_buffer(buffer, 0, bytemuck::cast_slice(chunk));
         }
         size_of_val(instances) as u64
+    }
+
+    /// Returns the number of bytes written.
+    fn upload_images(&mut self, images: &[ImageInstance]) -> u64 {
+        let buffer_count = images.len().div_ceil(IMAGES_PER_BUFFER);
+        // Drop the buffers that a longer list needed before.
+        self.image_buffers.truncate(buffer_count.max(1));
+        while self.image_buffers.len() < buffer_count {
+            self.image_buffers
+                .push(self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("compositor_renderer images"),
+                    size: (IMAGES_PER_BUFFER * size_of::<ImageInstance>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+        }
+        for (buffer, chunk) in self.image_buffers.iter().zip(images.chunks(IMAGES_PER_BUFFER)) {
+            self.queue.write_buffer(buffer, 0, bytemuck::cast_slice(chunk));
+        }
+        size_of_val(images) as u64
     }
 
     /// Returns the number of bytes written.
@@ -878,6 +1118,17 @@ impl Renderer {
         }
         size_of_val(texels) as u64
     }
+}
+
+/// Checks the size of decoded pixels and of their memory.
+fn check_image_pixels(width: u32, height: u32, memory_size: usize, stride: usize) -> Result<(), ImageError> {
+    let row_size = width as usize * 4;
+    let fits = width > 0
+        && height > 0
+        && stride >= row_size
+        && u32::try_from(stride).is_ok()
+        && memory_size >= stride * (height as usize - 1) + row_size;
+    if fits { Ok(()) } else { Err(ImageError::Invalid) }
 }
 
 /// A texture with one byte per texel that the renderer samples and copies, but never draws into.
@@ -1014,6 +1265,13 @@ impl TexelCopy {
 struct Batches<'a> {
     instances: Vec<Instance>,
     quads: Vec<QuadInstance>,
+    images: Vec<ImageInstance>,
+    /// The mip levels that the draws read and that are not up to date.
+    mip_jobs: Vec<MipJob>,
+    device: wgpu::Device,
+    image_bind_group_layout: wgpu::BindGroupLayout,
+    /// The state of the target, which no draw may read.
+    target: Arc<TextureState>,
     /// The coverage bytes for each alpha texture, and how many textures the list fills so far.
     alpha_bytes: Vec<Vec<u8>>,
     used_alpha_textures: usize,
@@ -1107,6 +1365,56 @@ impl<'a> Batches<'a> {
                 paint,
                 opacity,
             } => self.add_coverage(coverage, paint, opacity),
+            Draw::DrawImage {
+                texture,
+                source,
+                destination,
+                transform,
+                filter,
+                constraint,
+                antialias,
+                clip,
+                blend_mode,
+            } => {
+                let Some(source_texture) = self.image_source(texture) else {
+                    return;
+                };
+                let common = image::Common {
+                    transform: &transform,
+                    filter,
+                    antialias,
+                    clip,
+                    target_size,
+                };
+                if let Some(instance) = image::image(source_texture, source, destination, constraint, &common) {
+                    self.push_image(texture, instance, blend_mode);
+                }
+            }
+            Draw::DrawImageRepeated {
+                texture,
+                source,
+                tiling,
+                area,
+                transform,
+                filter,
+                antialias,
+                clip,
+                blend_mode,
+            } => {
+                let Some(source_texture) = self.image_source(texture) else {
+                    return;
+                };
+                let common = image::Common {
+                    transform: &transform,
+                    filter,
+                    antialias,
+                    clip,
+                    target_size,
+                };
+                if let Some(instance) = image::repeated(source_texture, source, &tiling, area, &common) {
+                    self.push_image(texture, instance, blend_mode);
+                }
+            }
             Draw::DrawMask {
                 atlas,
                 location,
@@ -1155,6 +1463,65 @@ impl<'a> Batches<'a> {
                 }
             }
         }
+    }
+
+    /// The texture as an image draw reads it, or None if the draw must not read it: it is the target, or it holds
+    /// mask coverage.
+    fn image_source(&self, texture: &Texture) -> Option<SourceTexture> {
+        let readable = !Arc::ptr_eq(&texture.state, &self.target)
+            && texture.texture.format() == TEXTURE_FORMAT
+            && texture.texture.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING);
+        readable.then(|| SourceTexture {
+            width: texture.width(),
+            height: texture.height(),
+            alpha: texture.state.alpha,
+        })
+    }
+
+    fn push_image(&mut self, texture: &Texture, instance: ImageInstance, blend_mode: BlendMode) {
+        let bind_group = mipmap::image_bind_group(
+            &self.device,
+            &self.image_bind_group_layout,
+            &texture.texture,
+            &texture.state,
+            instance.deepest_mip_level(),
+            &mut self.mip_jobs,
+        );
+        match (blend_mode, instance.has_partial_coverage()) {
+            (BlendMode::SourceOver, _) => self.push_image_instance(ImagePipeline::SourceOver, &bind_group, instance),
+            (BlendMode::Source, false) => self.push_image_instance(ImagePipeline::Replace, &bind_group, instance),
+            (BlendMode::Source, true) => {
+                // As for fills, see push_fill(): the destination is scaled by 1 - coverage, then the image times the
+                // coverage is added.
+                self.push_image_instance(ImagePipeline::Erase, &bind_group, instance.erasing());
+                self.push_image_instance(ImagePipeline::Add, &bind_group, instance);
+            }
+        }
+    }
+
+    /// Adds the instance to the last step if that step is a step of images with the same pipeline and bind group, and
+    /// if the instance goes into the same instance buffer.
+    fn push_image_instance(&mut self, pipeline: ImagePipeline, bind_group: &wgpu::BindGroup, instance: ImageInstance) {
+        let index = self.images.len() as u32;
+        self.images.push(instance);
+        let starts_buffer = (index as usize).is_multiple_of(IMAGES_PER_BUFFER);
+        if !starts_buffer
+            && let Some(Step::Images {
+                pipeline: last_pipeline,
+                bind_group: last_bind_group,
+                instances,
+            }) = self.steps.last_mut()
+            && *last_pipeline == pipeline
+            && last_bind_group == bind_group
+        {
+            instances.end = index + 1;
+            return;
+        }
+        self.steps.push(Step::Images {
+            pipeline,
+            bind_group: bind_group.clone(),
+            instances: index..index + 1,
+        });
     }
 
     /// Adds the quads of a path coverage. The solid quads need no coverage bytes. The other quads get their columns
@@ -1429,6 +1796,39 @@ fn create_pipeline(
             targets: &[Some(wgpu::ColorTargetState {
                 format: TEXTURE_FORMAT,
                 blend: pipeline.blend(),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn create_image_pipeline(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    blend: Option<wgpu::BlendState>,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("images"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vertex_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(ImageInstance::LAYOUT)],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some("fragment_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: TEXTURE_FORMAT,
+                blend,
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),

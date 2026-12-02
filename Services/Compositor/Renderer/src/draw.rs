@@ -190,6 +190,55 @@ pub enum Filter {
     #[default]
     Nearest,
     Bilinear,
+    /// Bilinear in the two mip levels nearest to the scale of the draw, mixed linearly, as Skia chooses and makes them.
+    /// Only `DrawImage` with `SourceConstraint::Fast` and `DrawImageRepeated` of a whole texture read mip levels, and
+    /// not under a transform with perspective. `DrawImage` with `SourceConstraint::Strict` filters as `Bilinear`, as
+    /// Skia does. `DrawTexture` and `DrawMaskTransformed` filter as `Bilinear`.
+    BilinearMipmap,
+}
+
+/// What the color channels of the texels of a texture hold.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AlphaType {
+    /// Color times alpha. Render targets and atlas pages always hold this.
+    #[default]
+    Premultiplied,
+    /// Color and alpha apart. Image draws filter the texels and mix the mip levels as they are, and multiply color by
+    /// alpha after that, as Skia does.
+    Unpremultiplied,
+    /// Every texel is opaque. Image draws take the alpha channel as 1, whatever it holds.
+    Opaque,
+}
+
+/// Which texels an image draw may read, as the source rect constraint of Skia.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SourceConstraint {
+    /// Only the texels that the source rect touches. Past the edge of those texels, filters repeat the edge texels.
+    #[default]
+    Strict,
+    /// Any texel of the texture. Filters at the edge of the source rect read the texels next to it.
+    Fast,
+}
+
+/// A rect with rounded corners, which limits a draw. The radii follow the rules of `CornerRadii`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RoundedRect {
+    pub rect: Rect,
+    pub radii: CornerRadii,
+}
+
+/// How copies of an image repeat over an area.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Tiling {
+    /// Where one copy of the source lands, in local space.
+    pub tile: Rect,
+    /// The distance from one copy to the next, in local space. A step larger than the tile leaves a transparent gap
+    /// between the copies. A step smaller than the tile counts as the size of the tile.
+    pub step_x: f32,
+    pub step_y: f32,
+    /// Without a repeat on an axis, only the copies at the tile are drawn on that axis, and the rest is transparent.
+    pub repeat_x: bool,
+    pub repeat_y: bool,
 }
 
 /// One step of a draw list. The renderer runs the steps in order, so later draws paint over earlier ones.
@@ -217,7 +266,8 @@ pub enum Draw<'a> {
         blend_mode: BlendMode,
     },
     /// Draws the texels of `source` into `destination`. A pixel is drawn if its center is inside the destination;
-    /// the edges are not antialiased. Sampling never reads texels outside `source`.
+    /// the edges are not antialiased. Sampling never reads texels outside `source`. The texels count as
+    /// premultiplied, whatever the alpha type of the texture; `DrawImage` follows it.
     ///
     /// The texture must not be the target of the same draw list.
     DrawTexture {
@@ -260,5 +310,44 @@ pub enum Draw<'a> {
         filter: Filter,
         color: Color,
         opacity: f32,
+    },
+    /// Draws the texels of `source` into `destination`, as Skia's CPU raster backend draws an image rect: the texels
+    /// are filtered as the alpha type of the texture says, and `constraint` tells which texels the filter may read. A
+    /// source that reaches past the texture is cut to it, and the destination with it. Without `Filter::BilinearMipmap`,
+    /// the filtered color is rounded to 8 bits before it is premultiplied and blended, as Skia does. Nothing is drawn
+    /// if the texture is the target of the list or the page of a mask atlas.
+    DrawImage {
+        texture: &'a Texture,
+        /// In texels.
+        source: Rect,
+        destination: Rect,
+        transform: Transform,
+        filter: Filter,
+        constraint: SourceConstraint,
+        /// With antialiasing, an edge pixel gets the part of its area that is inside the destination. Without it, a
+        /// pixel is drawn if its center is inside the destination.
+        antialias: bool,
+        /// Limits the draw to a rounded rect in local space, always with antialiasing.
+        clip: Option<&'a RoundedRect>,
+        blend_mode: BlendMode,
+    },
+    /// Fills `area` with copies of the texels of `source`, as Skia fills with a repeating image shader. Every copy is
+    /// filtered as one image: at the seam between two copies that touch, the filter reads the texels of the next copy,
+    /// and next to a gap or on an axis without repeat, transparent texels. The rules of `DrawImage` for the alpha type,
+    /// the rounding and the texture hold.
+    DrawImageRepeated {
+        texture: &'a Texture,
+        /// In texels. Nothing is drawn if it is not a rect of whole texels inside the texture.
+        source: Rect,
+        tiling: Tiling,
+        /// In local space.
+        area: Rect,
+        transform: Transform,
+        filter: Filter,
+        /// With antialiasing, an edge pixel of the area gets the part of its area that is inside. Without it, a pixel
+        /// is drawn if its center is inside.
+        antialias: bool,
+        clip: Option<&'a RoundedRect>,
+        blend_mode: BlendMode,
     },
 }
