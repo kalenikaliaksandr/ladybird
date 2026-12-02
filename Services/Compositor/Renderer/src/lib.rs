@@ -6,11 +6,21 @@
 
 //! The GPU renderer of the Compositor.
 
+mod atlas;
+mod coverage;
 pub mod device;
 mod draw;
+mod flatten;
 mod instance;
+mod path;
 mod renderer;
 
+pub use atlas::{Atlas, AtlasFormat, AtlasLocation, AtlasRegion, PageUsage};
+pub use coverage::{Coverage, CoverageQuad};
 pub use draw::{BlendMode, Color, CornerRadii, CornerRadius, Draw, Filter, IntRect, Rect, Transform};
-pub use renderer::{ReadbackError, Renderer, TEXTURE_FORMAT, Texture};
+pub use path::{
+    AffineTransform, DEFAULT_MAX_LINES, DEFAULT_TOLERANCE, FillRefusal, FillRule, MAX_CLIP_SIZE,
+    MAX_LINES_LEFT_OF_CLIP_PER_ROW, PathElement, PathRasterizer, Point,
+};
+pub use renderer::{ReadbackError, RenderStats, Renderer, TEXTURE_FORMAT, Texture};
 pub use wgpu;

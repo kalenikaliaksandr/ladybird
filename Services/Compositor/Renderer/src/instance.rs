@@ -6,7 +6,7 @@
 
 //! The per-quad data that the shaders read, and how draws turn into it.
 
-use crate::draw::{CornerRadii, Filter, Rect, Transform};
+use crate::draw::{CornerRadii, Filter, IntRect, Rect, Transform};
 use bytemuck::{Pod, Zeroable};
 
 /// One quad. The shaders read it as a vertex buffer that steps once per instance, so it must fit the vertex limits
@@ -28,9 +28,15 @@ pub(crate) struct Instance {
     radii_y: [f32; 4],
     /// Premultiplied RGBA. Texture draws multiply the texels by it.
     color: [f32; 4],
-    /// Bit 0: an antialiased fill, or a bilinear texture draw. Bit 1: a texture draw with an opacity below 1.
+    /// Bit 0: an antialiased fill, or a bilinear texture draw. Bit 1: a texture draw with an opacity below 1. Bit 2: a
+    /// texture draw from a mask, which multiplies the color by the red channel of the texel.
     flags: u32,
 }
+
+/// Flags of `Instance`.
+const FILTERED_OR_ANTIALIASED: u32 = 1;
+const OPACITY_BELOW_ONE: u32 = 2;
+const MASK: u32 = 4;
 
 impl Instance {
     /// The attributes in field order. Their shader locations must match `InstanceInput` in primitives.wgsl.
@@ -60,6 +66,13 @@ impl Instance {
         self.color = [1.0; 4];
         self
     }
+
+    /// The same texture draw, from a mask in the premultiplied color.
+    pub(crate) fn with_mask_color(mut self, color: [f32; 4]) -> Self {
+        self.color = color;
+        self.flags |= MASK;
+        self
+    }
 }
 
 // The attributes must cover the struct exactly, and the struct must fit the vertex limits of every device.
@@ -69,6 +82,80 @@ const _: () = {
     assert!(size_of::<Instance>() == std::mem::offset_of!(Instance, flags) + size_of::<u32>());
     assert!(size_of::<Instance>() as u32 <= limits.max_vertex_buffer_array_stride);
     assert!(Instance::ATTRIBUTES.len() as u32 <= limits.max_vertex_attributes);
+};
+
+/// What a `QuadInstance` draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub(crate) enum QuadKind {
+    /// Every pixel is fully covered.
+    Solid = 0,
+    /// The coverage of pixel (x + i, y + j) is byte (source + i) * 4 + j of the alpha texture.
+    AlphaColumns = 1,
+    /// The coverage of pixel (x + i, y + j) is texel (source_x + i, source_y + j) of the mask texture, where source_x
+    /// is the low and source_y the high 16 bits of the source.
+    Mask = 2,
+}
+
+/// One quad of whole target pixels for the quad pipeline, which draws path coverage and mask regions. The shaders
+/// read it as a vertex buffer that steps once per instance.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub(crate) struct QuadInstance {
+    /// The quad in clip space, as (left, top, right, bottom).
+    clip_rect: [f32; 4],
+    /// The target pixel at the top-left corner of the quad.
+    origin: [i32; 2],
+    /// Where the coverage comes from, see `QuadKind`.
+    source: u32,
+    kind: u32,
+    /// Premultiplied RGBA.
+    color: [f32; 4],
+}
+
+impl QuadInstance {
+    /// The attributes in field order. Their shader locations must match `QuadInput` in quads.wgsl.
+    const ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
+        0 => Float32x4,
+        1 => Sint32x2,
+        2 => Uint32,
+        3 => Uint32,
+        4 => Float32x4,
+    ];
+
+    pub(crate) const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: size_of::<Self>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &Self::ATTRIBUTES,
+    };
+
+    /// `rect` is in target pixels.
+    pub(crate) fn new(rect: IntRect, kind: QuadKind, source: u32, color: [f32; 4], target_size: (u32, u32)) -> Self {
+        let (width, height) = (f64::from(target_size.0), f64::from(target_size.1));
+        let clip_x = |x: i32| (2.0 * f64::from(x) / width - 1.0) as f32;
+        let clip_y = |y: i32| (1.0 - 2.0 * f64::from(y) / height) as f32;
+        Self {
+            clip_rect: [
+                clip_x(rect.x),
+                clip_y(rect.y),
+                clip_x(rect.x.saturating_add(rect.width)),
+                clip_y(rect.y.saturating_add(rect.height)),
+            ],
+            origin: [rect.x, rect.y],
+            source,
+            kind: kind as u32,
+            color,
+        }
+    }
+}
+
+// The attributes must cover the struct exactly, and the struct must fit the vertex limits of every device.
+const _: () = {
+    let limits = wgpu::Limits::downlevel_webgl2_defaults();
+    assert!(QuadInstance::ATTRIBUTES[4].offset == std::mem::offset_of!(QuadInstance, color) as u64);
+    assert!(size_of::<QuadInstance>() == std::mem::offset_of!(QuadInstance, color) + size_of::<[f32; 4]>());
+    assert!(size_of::<QuadInstance>() as u32 <= limits.max_vertex_buffer_array_stride);
+    assert!(QuadInstance::ATTRIBUTES.len() as u32 <= limits.max_vertex_attributes);
 };
 
 type Matrix3 = [[f64; 3]; 3];
@@ -171,7 +258,7 @@ pub(crate) fn fill(
         radii_x,
         radii_y,
         color,
-        flags: u32::from(antialias),
+        flags: if antialias { FILTERED_OR_ANTIALIASED } else { 0 },
     })
 }
 
@@ -209,7 +296,11 @@ pub(crate) fn texture(
         radii_x: [0.0; 4],
         radii_y: [0.0; 4],
         color: [opacity_255 / 255.0; 4],
-        flags: u32::from(filter == Filter::Bilinear) | (u32::from(scales_like_skia) << 1),
+        flags: if filter == Filter::Bilinear {
+            FILTERED_OR_ANTIALIASED
+        } else {
+            0
+        } | if scales_like_skia { OPACITY_BELOW_ONE } else { 0 },
     })
 }
 

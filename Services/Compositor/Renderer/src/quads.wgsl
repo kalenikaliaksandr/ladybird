@@ -1,0 +1,70 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+// Quads of whole target pixels: the coverage of paths and the regions of mask atlases. One quad is read from a vertex
+// buffer that steps once per instance. The locations must match QuadInstance in instance.rs.
+struct QuadInput {
+    // The quad in clip space, as (left, top, right, bottom).
+    @location(0) clip_rect: vec4<f32>,
+    // The target pixel at the top-left corner of the quad.
+    @location(1) origin: vec2<i32>,
+    // Where the coverage comes from. See the kinds below.
+    @location(2) source: u32,
+    @location(3) kind: u32,
+    // Premultiplied RGBA.
+    @location(4) color: vec4<f32>,
+}
+
+// The kinds of quads. They must match QuadKind in instance.rs.
+const SOLID: u32 = 0u;
+// The coverage of pixel (x + i, y + j) is byte (source + i) * 4 + j of the alpha texture.
+const ALPHA_COLUMNS: u32 = 1u;
+// The coverage of pixel (x + i, y + j) is texel (source_x + i, source_y + j) of the mask texture, where source_x is
+// the low and source_y the high 16 bits of the source.
+const MASK: u32 = 2u;
+
+// The alpha texture is 2^11 = 2048 texels wide, as ALPHA_TEXTURE_WIDTH in renderer.rs.
+const ALPHA_WIDTH_BITS: u32 = 11u;
+
+@group(0) @binding(0) var alpha_texture: texture_2d<f32>;
+@group(1) @binding(0) var mask_texture: texture_2d<f32>;
+
+struct Varyings {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) origin: vec2<i32>,
+    @location(1) @interpolate(flat) source: u32,
+    @location(2) @interpolate(flat) kind: u32,
+    @location(3) @interpolate(flat) color: vec4<f32>,
+}
+
+@vertex
+fn vertex_main(@builtin(vertex_index) vertex: u32, quad: QuadInput) -> Varyings {
+    // Two triangles that share the diagonal from the top-right corner to the bottom-left corner.
+    var right = array<bool, 6>(false, true, false, false, true, true);
+    var bottom = array<bool, 6>(false, false, true, true, false, true);
+    let rect = quad.clip_rect;
+    let position = vec4<f32>(select(rect.x, rect.z, right[vertex]), select(rect.y, rect.w, bottom[vertex]), 0.0, 1.0);
+    return Varyings(position, quad.origin, quad.source, quad.kind, quad.color);
+}
+
+@fragment
+fn fragment_main(varyings: Varyings) -> @location(0) vec4<f32> {
+    if varyings.kind == SOLID {
+        return varyings.color;
+    }
+    // Pixel centers are at half-integers, so this is the position of the pixel in the quad.
+    let offset = vec2<u32>(vec2<i32>(floor(varyings.position.xy)) - varyings.origin);
+    var coverage: f32;
+    if varyings.kind == ALPHA_COLUMNS {
+        let index = (varyings.source + offset.x) * 4u + offset.y;
+        let width_mask = (1u << ALPHA_WIDTH_BITS) - 1u;
+        coverage = textureLoad(alpha_texture, vec2<u32>(index & width_mask, index >> ALPHA_WIDTH_BITS), 0).r;
+    } else {
+        let texel = vec2<u32>(varyings.source & 0xffffu, varyings.source >> 16u) + offset;
+        coverage = textureLoad(mask_texture, texel, 0).r;
+    }
+    return varyings.color * coverage;
+}

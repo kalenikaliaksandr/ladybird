@@ -172,7 +172,8 @@ impl PainterLists {
 enum Open {
     /// A clip or a transform, which only the shadow holds.
     State,
-    NativeLayer(NativeLayer),
+    /// Boxed, so that a clip or a transform stays small.
+    NativeLayer(Box<NativeLayer>),
 }
 
 struct NativeLayer {
@@ -541,7 +542,7 @@ impl<'a> GpuPainter<'a> {
         }
         while let Some(open) = self.open.pop() {
             if let Open::NativeLayer(layer) = open {
-                self.close_native_layer(layer);
+                self.close_native_layer(*layer);
             }
         }
         self.cut();
@@ -609,7 +610,7 @@ impl<'a> GpuPainter<'a> {
             let Some(Open::NativeLayer(layer)) = self.open.pop() else {
                 unreachable!()
             };
-            self.close_native_layer(layer);
+            self.close_native_layer(*layer);
             return Answer::Nothing;
         }
         let answer = self.forward(call);
@@ -835,11 +836,11 @@ impl<'a> GpuPainter<'a> {
         } else {
             1.0
         };
-        self.open.push(Open::NativeLayer(NativeLayer {
+        self.open.push(Open::NativeLayer(Box::new(NativeLayer {
             bounds,
             opacity,
             texture,
-        }));
+        })));
         Answer::Nothing
     }
 

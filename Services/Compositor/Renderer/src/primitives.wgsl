@@ -25,7 +25,8 @@ struct InstanceInput {
     @location(9) radii_y: vec4<f32>,
     // Premultiplied RGBA. Texture draws multiply the texels by it.
     @location(10) color: vec4<f32>,
-    // Bit 0: an antialiased fill, or a bilinear texture draw. Bit 1: a texture draw with an opacity below 1.
+    // Bit 0: an antialiased fill, or a bilinear texture draw. Bit 1: a texture draw with an opacity below 1. Bit 2: a
+    // texture draw from a mask, which multiplies the color by the red channel of the texel.
     @location(11) flags: u32,
 }
 
@@ -260,6 +261,9 @@ fn texture_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
         let high = max(source.zw - 0.5, middle);
         let size = vec2<f32>(textureDimensions(source_texture));
         color = textureSampleLevel(source_texture, bilinear_sampler, clamp(texel, low, high) / size, 0.0);
+    }
+    if (varyings.flags & 4u) != 0u {
+        return varyings.color * color.r;
     }
     if (varyings.flags & 2u) != 0u {
         // Skia's CPU blitter draws a layer with an opacity as (source * scale + destination * destination_scale) / 256,

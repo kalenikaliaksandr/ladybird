@@ -4,9 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use crate::draw::{BlendMode, Draw, IntRect, Rect, Transform};
-use crate::instance::{self, Instance};
+use crate::atlas::AtlasFormat;
+use crate::coverage::{Coverage, CoverageQuad};
+use crate::draw::{BlendMode, Color, Draw, IntRect, Rect, Transform};
+use crate::instance::{self, Instance, QuadInstance, QuadKind};
 use std::ops::Range;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// The format of every texture: BGRA, 8 bits per channel, premultiplied alpha. The renderer does not use an sRGB
 /// format, so it blends the stored values as they are.
@@ -14,14 +17,28 @@ pub const TEXTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 
 /// The number of instances in one instance buffer. A longer draw list fills several buffers.
 const INSTANCES_PER_BUFFER: usize = 4096;
+/// The number of instances in one buffer of quad instances.
+const QUADS_PER_BUFFER: usize = 8192;
+
+/// The width of the textures that hold the coverage bytes of paths, a power of two. quads.wgsl has the same value. A
+/// column of 4 bytes never crosses the end of a texture row.
+const ALPHA_TEXTURE_WIDTH: u32 = 2048;
+/// The most rows of such a texture. The device limit can be lower.
+const MAX_ALPHA_TEXTURE_ROWS: u32 = 4096;
+/// The most such textures that one draw list fills. A path coverage whose bytes do not fit any more is not drawn.
+const MAX_ALPHA_TEXTURES: usize = 4;
 
 /// A texture that the renderer can draw into and sample from. A new texture is transparent black. A clone is another
 /// handle to the same texture.
+///
+/// The pages of a mask atlas are textures with one byte per texel. The renderer only samples them.
 #[derive(Clone, Debug)]
 pub struct Texture {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
+    /// For textures with one byte per texel: the bind group of the quad pipeline.
+    mask_bind_group: Option<wgpu::BindGroup>,
 }
 
 impl Texture {
@@ -36,6 +53,26 @@ impl Texture {
     pub fn wgpu_texture(&self) -> &wgpu::Texture {
         &self.texture
     }
+
+    pub(crate) fn bytes_per_texel(&self) -> usize {
+        self.texture.format().block_copy_size(None).unwrap_or(4) as usize
+    }
+}
+
+/// What the last `Renderer::render()` did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RenderStats {
+    pub draw_calls: u32,
+    /// Instances of the shape and texture pipelines.
+    pub instances: u32,
+    /// Instances of the quad pipeline, which draws path coverage and masks.
+    pub quads: u32,
+    /// Bytes written to the GPU for the draw list: instances and coverage bytes.
+    pub upload_bytes: u64,
+    /// The textures of coverage bytes that the draw list used.
+    pub alpha_textures: u32,
+    /// `Draw::FillCoverage` draws that were not drawn, because their coverage bytes did not fit.
+    pub dropped_draws: u32,
 }
 
 /// The GPU did not finish a read back, for example because the device was lost.
@@ -103,21 +140,71 @@ enum Step<'a> {
         texture: Option<&'a Texture>,
         instances: Range<u32>,
     },
+    /// A range of quad instances. The alpha texture and the mask texture are None if no quad of the step reads them.
+    Quads {
+        alpha_texture: Option<u32>,
+        mask: Option<&'a Texture>,
+        instances: Range<u32>,
+    },
 }
 
-/// Draws lists of rects, rounded rects and textures into textures.
+/// A texture that holds coverage bytes of paths, in rows of ALPHA_TEXTURE_WIDTH bytes.
+struct AlphaTexture {
+    texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+}
+
+/// What the render pass has bound, so that it binds only what changes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Bound {
+    Pipeline(Pipeline),
+    QuadPipeline,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoundBuffer {
+    Instances(usize),
+    Quads(usize),
+}
+
+/// Returns true if a binding must be set: nothing is bound yet, or the step needs another one than is bound. `None`
+/// as `wanted` means that the step reads nothing from it.
+fn must_bind<T: PartialEq>(bound: Option<Option<T>>, wanted: Option<T>) -> bool {
+    match (bound, wanted) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(bound), Some(wanted)) => bound != Some(wanted),
+    }
+}
+
+/// Draws lists of rects, rounded rects, textures, path coverage and masks into textures.
 ///
 /// It needs no device features and stays within `wgpu::Limits::downlevel_webgl2_defaults()`: it uses no storage
-/// buffers, no uniform buffers, one vertex buffer, and one bind group with one texture and one sampler.
+/// buffers, no uniform buffers and one vertex buffer. The shape and texture pipelines use one bind group with one
+/// texture and one sampler, the quad pipeline two bind groups with one texture each.
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     texture_bind_group_layout: wgpu::BindGroupLayout,
+    /// One texture that the quad pipeline loads texels from.
+    quad_bind_group_layout: wgpu::BindGroupLayout,
     bilinear_sampler: wgpu::Sampler,
     pipelines: [wgpu::RenderPipeline; Pipeline::ALL.len()],
+    quad_pipeline: wgpu::RenderPipeline,
     /// Each holds INSTANCES_PER_BUFFER instances. The renderer keeps the ones that the last draw list used.
     instance_buffers: Vec<wgpu::Buffer>,
     instances: Vec<Instance>,
+    /// Each holds QUADS_PER_BUFFER quad instances.
+    quad_buffers: Vec<wgpu::Buffer>,
+    quads: Vec<QuadInstance>,
+    /// The textures of coverage bytes, and their bytes for the next upload. The renderer keeps both between draw
+    /// lists, and writes the bytes of each list again.
+    alpha_textures: Vec<AlphaTexture>,
+    alpha_bytes: Vec<Vec<u8>>,
+    /// Binds a texture of one transparent texel where a step of quads reads no alpha or mask texture.
+    empty_bind_group: wgpu::BindGroup,
+    next_atlas_id: AtomicU32,
+    last_stats: RenderStats,
 }
 
 impl Renderer {
@@ -173,15 +260,64 @@ impl Renderer {
             create_pipeline(device, &module, layout, pipeline)
         });
 
+        let quad_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("compositor_renderer quads"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let quad_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("compositor_renderer quads"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("quads.wgsl").into()),
+        });
+        // Group 0 holds the alpha texture, group 1 the mask texture.
+        let quad_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("compositor_renderer quads"),
+            bind_group_layouts: &[Some(&quad_bind_group_layout), Some(&quad_bind_group_layout)],
+            immediate_size: 0,
+        });
+        let quad_pipeline = create_quad_pipeline(device, &quad_module, &quad_layout);
+        let empty_texture = create_byte_texture(device, "compositor_renderer empty", 1, 1);
+        let empty_bind_group = create_quad_bind_group(device, &quad_bind_group_layout, &empty_texture);
+
         Self {
             device: device.clone(),
             queue: queue.clone(),
             texture_bind_group_layout,
+            quad_bind_group_layout,
             bilinear_sampler,
             pipelines,
+            quad_pipeline,
             instance_buffers: Vec::new(),
             instances: Vec::new(),
+            quad_buffers: Vec::new(),
+            quads: Vec::new(),
+            alpha_textures: Vec::new(),
+            alpha_bytes: Vec::new(),
+            empty_bind_group,
+            next_atlas_id: AtomicU32::new(0),
+            last_stats: RenderStats::default(),
         }
+    }
+
+    /// What the last `render()` did.
+    pub fn last_render_stats(&self) -> RenderStats {
+        self.last_stats
+    }
+
+    pub(crate) fn max_texture_size(&self) -> u32 {
+        self.device.limits().max_texture_dimension_2d
+    }
+
+    pub(crate) fn next_atlas_id(&self) -> u32 {
+        self.next_atlas_id.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Each side must be from 1 to `max_texture_dimension_2d` of the device limits.
@@ -203,6 +339,38 @@ impl Renderer {
                 | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
+        self.wrap_texture(texture)
+    }
+
+    /// Makes a page of an atlas. A mask page has one byte per texel and is never a draw target.
+    pub(crate) fn create_atlas_texture(&self, format: AtlasFormat, width: u32, height: u32) -> Texture {
+        match format {
+            AtlasFormat::Color => self.create_texture(width, height),
+            AtlasFormat::Mask => {
+                let texture = create_byte_texture(&self.device, "compositor_renderer mask atlas", width, height);
+                let mask_bind_group = create_quad_bind_group(&self.device, &self.quad_bind_group_layout, &texture);
+                Texture {
+                    mask_bind_group: Some(mask_bind_group),
+                    ..self.wrap_texture(texture)
+                }
+            }
+        }
+    }
+
+    /// Copies all texels of `source` to the top-left corner of `destination`, which must be at least as large.
+    pub(crate) fn copy_texture(&self, source: &Texture, destination: &Texture) {
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.copy_texture_to_texture(
+            source.texture.as_image_copy(),
+            destination.texture.as_image_copy(),
+            source.texture.size(),
+        );
+        self.queue.submit([encoder.finish()]);
+    }
+
+    fn wrap_texture(&self, texture: wgpu::Texture) -> Texture {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("compositor_renderer texture"),
@@ -222,6 +390,7 @@ impl Renderer {
             texture,
             view,
             bind_group,
+            mask_bind_group: None,
         }
     }
 
@@ -256,7 +425,7 @@ impl Renderer {
         };
         // A copy to a buffer needs rows padded to 256 bytes. The buffer cannot be larger than the device allows,
         // so a large rect goes through it in bands of rows.
-        let row_size = copy.width as usize * 4;
+        let row_size = copy.width as usize * texture.bytes_per_texel();
         let padded_row_size = row_size.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
         let max_rows = (self.device.limits().max_buffer_size / padded_row_size as u64).max(1);
         let band_height = copy.height.min(u32::try_from(max_rows).unwrap_or(u32::MAX));
@@ -340,17 +509,34 @@ impl Renderer {
             draws = rest;
         }
 
+        let target_size = (target.width(), target.height());
         let mut batches = Batches {
             instances: std::mem::take(&mut self.instances),
+            quads: std::mem::take(&mut self.quads),
+            alpha_bytes: std::mem::take(&mut self.alpha_bytes),
+            used_alpha_textures: 0,
+            alpha_texture_capacity: ALPHA_TEXTURE_WIDTH as usize * self.max_alpha_texture_rows() as usize,
             steps: Vec::new(),
-            target_size: (target.width(), target.height()),
+            target_size,
+            scissor: (0, 0, target_size.0, target_size.1),
             scissor_is_empty: false,
+            dropped_draws: 0,
         };
         batches.instances.clear();
+        batches.quads.clear();
         for draw in draws {
             batches.add(draw);
         }
-        self.upload_instances(&batches.instances);
+        let mut stats = RenderStats {
+            instances: batches.instances.len() as u32,
+            quads: batches.quads.len() as u32,
+            alpha_textures: batches.used_alpha_textures as u32,
+            dropped_draws: batches.dropped_draws,
+            ..RenderStats::default()
+        };
+        stats.upload_bytes += self.upload_instances(&batches.instances);
+        stats.upload_bytes += self.upload_quads(&batches.quads);
+        stats.upload_bytes += self.upload_alpha_bytes(&mut batches.alpha_bytes[..batches.used_alpha_textures]);
 
         let mut encoder = self
             .device
@@ -372,8 +558,12 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            // The shape and texture pipelines and the quad pipeline have different bind group layouts, so the bind
+            // groups are set again after a change between them.
             let mut current_pipeline = None;
             let mut current_texture = None;
+            let mut current_alpha_texture = None;
+            let mut current_mask = None;
             let mut current_buffer = None;
             for step in &batches.steps {
                 match step {
@@ -383,9 +573,12 @@ impl Renderer {
                         texture,
                         instances,
                     } => {
-                        if current_pipeline != Some(*pipeline) {
+                        if current_pipeline != Some(Bound::Pipeline(*pipeline)) {
+                            if current_pipeline == Some(Bound::QuadPipeline) {
+                                current_texture = None;
+                            }
                             pass.set_pipeline(&self.pipelines[*pipeline as usize]);
-                            current_pipeline = Some(*pipeline);
+                            current_pipeline = Some(Bound::Pipeline(*pipeline));
                         }
                         if let Some(texture) = texture
                             && current_texture != Some(std::ptr::from_ref(*texture))
@@ -395,21 +588,68 @@ impl Renderer {
                         }
                         // A step never spans two buffers, see Batches::push().
                         let buffer = instances.start as usize / INSTANCES_PER_BUFFER;
-                        if current_buffer != Some(buffer) {
+                        if current_buffer != Some(BoundBuffer::Instances(buffer)) {
                             pass.set_vertex_buffer(0, self.instance_buffers[buffer].slice(..));
-                            current_buffer = Some(buffer);
+                            current_buffer = Some(BoundBuffer::Instances(buffer));
                         }
                         let first = (buffer * INSTANCES_PER_BUFFER) as u32;
                         pass.draw(0..6, instances.start - first..instances.end - first);
+                        stats.draw_calls += 1;
+                    }
+                    Step::Quads {
+                        alpha_texture,
+                        mask,
+                        instances,
+                    } => {
+                        if current_pipeline != Some(Bound::QuadPipeline) {
+                            pass.set_pipeline(&self.quad_pipeline);
+                            current_pipeline = Some(Bound::QuadPipeline);
+                            current_texture = None;
+                            current_alpha_texture = None;
+                            current_mask = None;
+                        }
+                        // A step that reads no alpha or mask texture keeps what is bound, if anything is.
+                        if must_bind(current_alpha_texture, *alpha_texture) {
+                            let bind_group = alpha_texture
+                                .and_then(|index| self.alpha_textures.get(index as usize))
+                                .map_or(&self.empty_bind_group, |texture| &texture.bind_group);
+                            pass.set_bind_group(0, bind_group, &[]);
+                            current_alpha_texture = Some(*alpha_texture);
+                        }
+                        let mask_pointer = mask.map(std::ptr::from_ref);
+                        if must_bind(current_mask, mask_pointer) {
+                            let bind_group = mask
+                                .and_then(|mask| mask.mask_bind_group.as_ref())
+                                .unwrap_or(&self.empty_bind_group);
+                            pass.set_bind_group(1, bind_group, &[]);
+                            current_mask = Some(mask_pointer);
+                        }
+                        // A step never spans two buffers, see Batches::push_quad().
+                        let buffer = instances.start as usize / QUADS_PER_BUFFER;
+                        if current_buffer != Some(BoundBuffer::Quads(buffer)) {
+                            pass.set_vertex_buffer(0, self.quad_buffers[buffer].slice(..));
+                            current_buffer = Some(BoundBuffer::Quads(buffer));
+                        }
+                        let first = (buffer * QUADS_PER_BUFFER) as u32;
+                        pass.draw(0..6, instances.start - first..instances.end - first);
+                        stats.draw_calls += 1;
                     }
                 }
             }
         }
         self.queue.submit([encoder.finish()]);
         self.instances = batches.instances;
+        self.quads = batches.quads;
+        self.alpha_bytes = batches.alpha_bytes;
+        self.last_stats = stats;
     }
 
-    fn upload_instances(&mut self, instances: &[Instance]) {
+    fn max_alpha_texture_rows(&self) -> u32 {
+        self.max_texture_size().min(MAX_ALPHA_TEXTURE_ROWS)
+    }
+
+    /// Returns the number of bytes written.
+    fn upload_instances(&mut self, instances: &[Instance]) -> u64 {
         let buffer_count = instances.len().div_ceil(INSTANCES_PER_BUFFER);
         // Drop the buffers that a longer list needed before.
         self.instance_buffers.truncate(buffer_count.max(1));
@@ -425,7 +665,106 @@ impl Renderer {
         for (buffer, chunk) in self.instance_buffers.iter().zip(instances.chunks(INSTANCES_PER_BUFFER)) {
             self.queue.write_buffer(buffer, 0, bytemuck::cast_slice(chunk));
         }
+        size_of_val(instances) as u64
     }
+
+    /// Returns the number of bytes written.
+    fn upload_quads(&mut self, quads: &[QuadInstance]) -> u64 {
+        let buffer_count = quads.len().div_ceil(QUADS_PER_BUFFER);
+        // Drop the buffers that a longer list needed before.
+        self.quad_buffers.truncate(buffer_count.max(1));
+        while self.quad_buffers.len() < buffer_count {
+            self.quad_buffers
+                .push(self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("compositor_renderer quads"),
+                    size: (QUADS_PER_BUFFER * size_of::<QuadInstance>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+        }
+        for (buffer, chunk) in self.quad_buffers.iter().zip(quads.chunks(QUADS_PER_BUFFER)) {
+            self.queue.write_buffer(buffer, 0, bytemuck::cast_slice(chunk));
+        }
+        size_of_val(quads) as u64
+    }
+
+    /// Writes the coverage bytes of each alpha texture that the draw list uses, in whole rows, and makes textures
+    /// larger where needed. Returns the number of bytes written.
+    fn upload_alpha_bytes(&mut self, pages: &mut [Vec<u8>]) -> u64 {
+        let width = ALPHA_TEXTURE_WIDTH as usize;
+        let mut written = 0;
+        for (index, bytes) in pages.iter_mut().enumerate() {
+            let rows = bytes.len().div_ceil(width).max(1) as u32;
+            bytes.resize(rows as usize * width, 0);
+            let needs_texture = self
+                .alpha_textures
+                .get(index)
+                .is_none_or(|texture| texture.texture.height() < rows);
+            if needs_texture {
+                // Textures grow in powers of two, so that a list that grows a little does not make new ones each time.
+                let height = rows.next_power_of_two().clamp(64, self.max_alpha_texture_rows());
+                let texture =
+                    create_byte_texture(&self.device, "compositor_renderer alphas", ALPHA_TEXTURE_WIDTH, height);
+                let bind_group = create_quad_bind_group(&self.device, &self.quad_bind_group_layout, &texture);
+                let alpha_texture = AlphaTexture { texture, bind_group };
+                if index < self.alpha_textures.len() {
+                    self.alpha_textures[index] = alpha_texture;
+                } else {
+                    self.alpha_textures.push(alpha_texture);
+                }
+            }
+            self.queue.write_texture(
+                self.alpha_textures[index].texture.as_image_copy(),
+                bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(ALPHA_TEXTURE_WIDTH),
+                    rows_per_image: None,
+                },
+                wgpu::Extent3d {
+                    width: ALPHA_TEXTURE_WIDTH,
+                    height: rows,
+                    depth_or_array_layers: 1,
+                },
+            );
+            written += bytes.len() as u64;
+        }
+        written
+    }
+}
+
+/// A texture with one byte per texel that the renderer samples and copies, but never draws into.
+fn create_byte_texture(device: &wgpu::Device, label: &str, width: u32, height: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+fn create_quad_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    texture: &wgpu::Texture,
+) -> wgpu::BindGroup {
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("compositor_renderer quads"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(&view),
+        }],
+    })
 }
 
 /// A validated rect of a texture for a copy to or from memory.
@@ -456,7 +795,7 @@ impl TexelCopy {
         if width == 0 || height == 0 {
             return None;
         }
-        let row_size = width as usize * 4;
+        let row_size = width as usize * texture.bytes_per_texel();
         assert!(
             stride >= row_size && u32::try_from(stride).is_ok(),
             "stride {stride} does not fit a row"
@@ -493,9 +832,17 @@ impl TexelCopy {
 /// The instances of a draw list, and the steps that draw them in order.
 struct Batches<'a> {
     instances: Vec<Instance>,
+    quads: Vec<QuadInstance>,
+    /// The coverage bytes for each alpha texture, and how many textures the list fills so far.
+    alpha_bytes: Vec<Vec<u8>>,
+    used_alpha_textures: usize,
+    alpha_texture_capacity: usize,
     steps: Vec<Step<'a>>,
     target_size: (u32, u32),
+    /// The current scissor rect, as (x, y, width, height) in target pixels.
+    scissor: (u32, u32, u32, u32),
     scissor_is_empty: bool,
+    dropped_draws: u32,
 }
 
 impl<'a> Batches<'a> {
@@ -518,6 +865,7 @@ impl<'a> Batches<'a> {
                 let (x, y, width, height) = clamp_to_target(rect, target_size);
                 // Draws under an empty scissor rect are skipped, so the empty rect never reaches the GPU.
                 self.scissor_is_empty = width == 0 || height == 0;
+                self.scissor = (x, y, width, height);
                 if !self.scissor_is_empty {
                     self.steps.push(Step::Scissor { x, y, width, height });
                 }
@@ -565,7 +913,193 @@ impl<'a> Batches<'a> {
                     self.push(pipeline, Some(texture), instance);
                 }
             }
+            Draw::FillCoverage {
+                coverage,
+                color,
+                opacity,
+            } => self.add_coverage(coverage, color, opacity),
+            Draw::DrawMask {
+                atlas,
+                location,
+                x,
+                y,
+                color,
+                opacity,
+            } => {
+                let color = premultiplied_with_opacity(color, opacity);
+                let rect = IntRect::new(x, y, location.rect.width, location.rect.height);
+                if atlas.format() != AtlasFormat::Mask || color[3] <= 0.0 || !self.is_visible(rect) {
+                    return;
+                }
+                let Some(texture) = atlas.texture_for(location) else {
+                    return;
+                };
+                // Pages are at most 4096 texels wide and high, so each position fits 16 bits.
+                let source = location.rect.x as u32 | (location.rect.y as u32) << 16;
+                let quad = QuadInstance::new(rect, QuadKind::Mask, source, color, target_size);
+                self.push_quad(quad, None, Some(texture));
+            }
+            Draw::DrawMaskTransformed {
+                atlas,
+                location,
+                destination,
+                transform,
+                filter,
+                color,
+                opacity,
+            } => {
+                let color = premultiplied_with_opacity(color, opacity);
+                if atlas.format() != AtlasFormat::Mask || color[3] <= 0.0 {
+                    return;
+                }
+                let Some(texture) = atlas.texture_for(location) else {
+                    return;
+                };
+                let rect = location.rect;
+                let source = Rect::new(rect.x as f32, rect.y as f32, rect.width as f32, rect.height as f32);
+                if let Some(instance) = instance::texture(source, destination, &transform, filter, 1.0, target_size) {
+                    self.push(
+                        Pipeline::TextureSourceOver,
+                        Some(texture),
+                        instance.with_mask_color(color),
+                    );
+                }
+            }
         }
+    }
+
+    /// Adds the quads of a path coverage. The solid quads need no coverage bytes. The other quads get their columns
+    /// of coverage bytes copied into the alpha textures, and a quad that does not fit into the rest of a texture is
+    /// cut at a column. If the bytes of all visible quads do not fit, the coverage is not drawn.
+    fn add_coverage(&mut self, coverage: &Coverage, color: Color, opacity: f32) {
+        let color = premultiplied_with_opacity(color, opacity);
+        if color[3] <= 0.0 {
+            return;
+        }
+        let clip = coverage.clip();
+        let target_rect = |quad: &CoverageQuad| {
+            let x = i32::try_from(i64::from(clip.x) + i64::from(quad.x)).ok()?;
+            let y = i32::try_from(i64::from(clip.y) + i64::from(quad.y)).ok()?;
+            Some(IntRect::new(x, y, i32::from(quad.width), i32::from(quad.height)))
+        };
+        let needed: usize = coverage
+            .quads()
+            .filter(|quad| quad.alpha_column.is_some() && target_rect(quad).is_some_and(|rect| self.is_visible(rect)))
+            .map(|quad| usize::from(quad.width) * 4)
+            .sum();
+        if needed > self.free_alpha_bytes() {
+            self.dropped_draws += 1;
+            return;
+        }
+        let target_size = self.target_size;
+        for quad in coverage.quads() {
+            let Some(rect) = target_rect(&quad) else {
+                continue;
+            };
+            if !self.is_visible(rect) {
+                continue;
+            }
+            let Some(column) = quad.alpha_column else {
+                self.push_quad(
+                    QuadInstance::new(rect, QuadKind::Solid, 0, color, target_size),
+                    None,
+                    None,
+                );
+                continue;
+            };
+            let start = column as usize * 4;
+            let Some(mut bytes) = coverage.alphas().get(start..start + usize::from(quad.width) * 4) else {
+                continue;
+            };
+            let mut x = rect.x;
+            while let Some((texture, first_column, columns)) = self.append_alpha_columns(bytes) {
+                let part = IntRect::new(x, rect.y, columns as i32, rect.height);
+                let instance = QuadInstance::new(part, QuadKind::AlphaColumns, first_column, color, target_size);
+                self.push_quad(instance, Some(texture), None);
+                x += columns as i32;
+                bytes = &bytes[columns * 4..];
+            }
+        }
+    }
+
+    /// The coverage bytes that still fit into the alpha textures of the list.
+    fn free_alpha_bytes(&self) -> usize {
+        let used_in_current = match self.used_alpha_textures {
+            0 => 0,
+            used => self.alpha_bytes[used - 1].len(),
+        };
+        let textures_left = MAX_ALPHA_TEXTURES - self.used_alpha_textures.max(1);
+        self.alpha_texture_capacity - used_in_current + textures_left * self.alpha_texture_capacity
+    }
+
+    /// Appends as many whole columns of 4 bytes as fit into the current alpha texture, after starting a new one if
+    /// it is full. Returns the texture, the first column in it and the number of columns, or None if no bytes are
+    /// left or no texture is left.
+    fn append_alpha_columns(&mut self, bytes: &[u8]) -> Option<(u32, u32, usize)> {
+        let columns = bytes.len() / 4;
+        if columns == 0 {
+            return None;
+        }
+        loop {
+            if let Some(current) = self.used_alpha_textures.checked_sub(1) {
+                let page = &mut self.alpha_bytes[current];
+                let free_columns = (self.alpha_texture_capacity - page.len()) / 4;
+                if free_columns > 0 {
+                    let count = free_columns.min(columns);
+                    let first_column = (page.len() / 4) as u32;
+                    page.extend_from_slice(&bytes[..count * 4]);
+                    return Some((current as u32, first_column, count));
+                }
+            }
+            if self.used_alpha_textures == MAX_ALPHA_TEXTURES {
+                return None;
+            }
+            if self.alpha_bytes.len() == self.used_alpha_textures {
+                self.alpha_bytes.push(Vec::new());
+            }
+            self.alpha_bytes[self.used_alpha_textures].clear();
+            self.used_alpha_textures += 1;
+        }
+    }
+
+    /// Returns true if the rect has pixels inside the scissor rect.
+    fn is_visible(&self, rect: IntRect) -> bool {
+        let (x, y, width, height) = self.scissor;
+        let (left, top) = (i64::from(rect.x), i64::from(rect.y));
+        let (right, bottom) = (left + i64::from(rect.width), top + i64::from(rect.height));
+        left < i64::from(x) + i64::from(width)
+            && right > i64::from(x)
+            && top < i64::from(y) + i64::from(height)
+            && bottom > i64::from(y)
+    }
+
+    /// Adds the quad to the last step if that step is a step of quads that binds the same alpha texture and mask
+    /// texture, or none where the quad needs one, and if the quad goes into the same instance buffer.
+    fn push_quad(&mut self, quad: QuadInstance, alpha_texture: Option<u32>, mask: Option<&'a Texture>) {
+        let index = self.quads.len() as u32;
+        self.quads.push(quad);
+        let starts_buffer = (index as usize).is_multiple_of(QUADS_PER_BUFFER);
+        if !starts_buffer
+            && let Some(Step::Quads {
+                alpha_texture: last_alpha_texture,
+                mask: last_mask,
+                instances,
+            }) = self.steps.last_mut()
+            && (alpha_texture.is_none() || last_alpha_texture.is_none() || *last_alpha_texture == alpha_texture)
+            && (mask.is_none()
+                || last_mask.is_none()
+                || last_mask.map(std::ptr::from_ref) == mask.map(std::ptr::from_ref))
+        {
+            *last_alpha_texture = last_alpha_texture.or(alpha_texture);
+            *last_mask = last_mask.or(mask);
+            instances.end = index + 1;
+            return;
+        }
+        self.steps.push(Step::Quads {
+            alpha_texture,
+            mask,
+            instances: index..index + 1,
+        });
     }
 
     /// Adds the instance to the last draw step if that step uses the same pipeline and texture, and if the instance
@@ -606,6 +1140,12 @@ impl<'a> Batches<'a> {
             }
         }
     }
+}
+
+/// The premultiplied color times the opacity, which is clamped to 0 to 1, with NaN as 0.
+fn premultiplied_with_opacity(color: Color, opacity: f32) -> [f32; 4] {
+    let opacity = if opacity.is_nan() { 0.0 } else { opacity.clamp(0.0, 1.0) };
+    color.premultiplied().map(|channel| channel * opacity)
 }
 
 fn clamp_to_target(rect: Option<IntRect>, target_size: (u32, u32)) -> (u32, u32, u32, u32) {
@@ -657,6 +1197,39 @@ fn create_pipeline(
             targets: &[Some(wgpu::ColorTargetState {
                 format: TEXTURE_FORMAT,
                 blend: pipeline.blend(),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn create_quad_pipeline(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+) -> wgpu::RenderPipeline {
+    let blend = Pipeline::FillSourceOver.blend();
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("quads"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vertex_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(QuadInstance::LAYOUT)],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some("fragment_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: TEXTURE_FORMAT,
+                blend,
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),

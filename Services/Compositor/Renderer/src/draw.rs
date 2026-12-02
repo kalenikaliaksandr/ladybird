@@ -8,6 +8,8 @@
 //!
 //! All coordinates are in pixels with the origin at the top-left corner. Pixel centers are at half-integers.
 
+use crate::atlas::{Atlas, AtlasLocation};
+use crate::coverage::Coverage;
 use crate::renderer::Texture;
 
 /// An 8-bit color that is not premultiplied.
@@ -215,5 +217,34 @@ pub enum Draw<'a> {
         /// blitter does for a layer with an opacity. The result is then within one level of Skia's.
         opacity: f32,
         blend_mode: BlendMode,
+    },
+    /// Draws the coverage of a path in the color, with source-over blending. The pixels of the coverage are at their
+    /// place in its clip rect, in target pixels. `opacity` multiplies the color.
+    FillCoverage {
+        coverage: &'a Coverage,
+        color: Color,
+        opacity: f32,
+    },
+    /// Draws a region of a mask atlas at a whole-pixel position, with source-over blending: target pixel (x + i,
+    /// y + j) gets the color times texel (i, j) of the region. `opacity` multiplies the color. Nothing is drawn if
+    /// the atlas is not a mask atlas or the location is not inside one of its pages.
+    DrawMask {
+        atlas: &'a Atlas,
+        location: AtlasLocation,
+        x: i32,
+        y: i32,
+        color: Color,
+        opacity: f32,
+    },
+    /// Draws a region of a mask atlas into `destination` under a transform, with source-over blending, as
+    /// `DrawTexture` draws a texture. The color times the filtered texel is drawn. `opacity` multiplies the color.
+    DrawMaskTransformed {
+        atlas: &'a Atlas,
+        location: AtlasLocation,
+        destination: Rect,
+        transform: Transform,
+        filter: Filter,
+        color: Color,
+        opacity: f32,
     },
 }
