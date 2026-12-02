@@ -98,8 +98,19 @@ public:
     IntSize size() const;
     IntRect rect() const;
 
+    // With wgpu painting, a surface can also hold its pixels in a texture, which the Rust core tracks. These make the
+    // pixels in memory current first, and take the texture to be stale where the pixels can change.
     SkCanvas& canvas() const;
     SkSurface& sk_surface() const;
+
+    // For the matrix, the clip and the save stack. A draw through it leaves the texture as current as it was, so only
+    // the Rust core draws through it, which tracks that itself.
+    SkCanvas& untracked_canvas() const;
+
+    // The pixels in memory of a surface that Skia paints on the CPU in 8-bit BGRA with premultiplied alpha in sRGB, so
+    // that the GPU can copy them, or null for any other surface. Writes the bytes per row. With `will_write`, Skia is
+    // told first that the pixels change.
+    u8* pixels_for_gpu_copy(bool will_write, size_t& stride) const;
 
     template<typename T>
     T sk_image_snapshot() const;
@@ -125,6 +136,8 @@ private:
     static NonnullRefPtr<PaintingSurface> adopt_impl(IntSize, NonnullOwnPtr<Impl>);
     static void destroy_impl(void*);
     Impl& impl() const;
+    Impl& impl_for_reading() const;
+    Impl& impl_for_writing() const;
 };
 
 }

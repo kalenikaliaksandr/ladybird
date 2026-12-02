@@ -41,8 +41,6 @@ pub struct CompositorCore {
     host: Rc<Host>,
     raster: RasterHost,
     gpu: GpuBackend,
-    // The device of the renderer that composites through wgpu, when the Compositor has one.
-    renderer_gpu_device: Option<GpuDevice>,
     contexts: HashMap<CompositorContextId, RefCell<ContextState>>,
     presenting: HashMap<CompositorContextId, RefCell<ContextPresenting>>,
     presentations: RefCell<HashMap<PresentationId, PresentationCapabilities>>,
@@ -120,11 +118,14 @@ impl CompositorCore {
         gpu: GpuBackend,
         renderer_gpu_device: Option<GpuDevice>,
     ) -> Self {
+        let raster = match renderer_gpu_device {
+            Some(device) => raster.compositing_through(&device),
+            None => raster,
+        };
         Self {
             host,
             raster,
             gpu,
-            renderer_gpu_device,
             contexts: HashMap::new(),
             presenting: HashMap::new(),
             presentations: RefCell::new(HashMap::new()),
@@ -158,10 +159,6 @@ impl CompositorCore {
 
     pub fn raster(&self) -> &RasterHost {
         &self.raster
-    }
-
-    pub fn renderer_gpu_device(&self) -> Option<&GpuDevice> {
-        self.renderer_gpu_device.as_ref()
     }
 
     pub fn canvas_2d_contexts(&self) -> std::cell::RefMut<'_, crate::canvas_2d_contexts::Canvas2DContexts> {

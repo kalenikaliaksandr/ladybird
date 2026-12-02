@@ -66,6 +66,16 @@ PaintingSurface::Impl& PaintingSurface::impl() const
     return *static_cast<Impl*>(Compositor::RustFFI::compositor_painting_surface_skia_surface(this));
 }
 
+PaintingSurface::Impl& PaintingSurface::impl_for_reading() const
+{
+    return *static_cast<Impl*>(Compositor::RustFFI::compositor_painting_surface_skia_surface_for_reading(this));
+}
+
+PaintingSurface::Impl& PaintingSurface::impl_for_writing() const
+{
+    return *static_cast<Impl*>(Compositor::RustFFI::compositor_painting_surface_skia_surface_for_writing(this));
+}
+
 #if defined(AK_OS_MACOS) || defined(USE_VULKAN_DMABUF_IMAGES) || defined(USE_DIRECTX)
 static GrSurfaceOrigin origin_to_sk_origin(PaintingSurface::Origin origin)
 {
@@ -262,9 +272,10 @@ void PaintingSurface::read_into_bitmap(Bitmap& bitmap, IntPoint source_position,
     auto image_info = SkImageInfo::Make(bitmap.width(), bitmap.height(), color_type, alpha_type, skia_color_space_of_pixels(color_space));
     SkPixmap const pixmap(image_info, bitmap.begin(), bitmap.pitch());
 
-    auto surface_color_space = impl().surface->imageInfo().refColorSpace();
+    auto& surface = *impl_for_reading().surface;
+    auto surface_color_space = surface.imageInfo().refColorSpace();
     if (SkColorSpace::Equals(surface_color_space.get(), image_info.colorSpace())) {
-        impl().surface->readPixels(pixmap, source_position.x(), source_position.y());
+        surface.readPixels(pixmap, source_position.x(), source_position.y());
         return;
     }
 
@@ -285,7 +296,7 @@ void PaintingSurface::read_into_bitmap(Bitmap& bitmap, IntPoint source_position,
     for (int y = 0; y < bitmap.height(); y += strip_height) {
         auto rows = min(strip_height, bitmap.height() - y);
         SkPixmap const unpremultiplied_pixmap(strip_info.makeWH(bitmap.width(), rows), strip_pixels.value().data(), strip_info.minRowBytes());
-        if (!impl().surface->readPixels(unpremultiplied_pixmap, source_position.x(), source_position.y() + y))
+        if (!surface.readPixels(unpremultiplied_pixmap, source_position.x(), source_position.y() + y))
             return;
         auto components = Span<float> { reinterpret_cast<float*>(strip_pixels.value().data()), unpremultiplied_pixmap.computeByteSize() / sizeof(float) };
         for (auto& component : components)
@@ -303,7 +314,7 @@ void PaintingSurface::write_from_bitmap(Bitmap const& bitmap, IntPoint destinati
     auto alpha_type = to_skia_alpha_type(bitmap.format(), bitmap.alpha_type());
     auto image_info = SkImageInfo::Make(bitmap.width(), bitmap.height(), color_type, alpha_type, skia_color_space_of_pixels(color_space));
     SkPixmap const pixmap(image_info, bitmap.begin(), bitmap.pitch());
-    impl().surface->writePixels(pixmap, destination_position.x(), destination_position.y());
+    impl_for_writing().surface->writePixels(pixmap, destination_position.x(), destination_position.y());
 }
 
 void PaintingSurface::copy_from_surface(PaintingSurface& source)
@@ -314,12 +325,12 @@ void PaintingSurface::copy_from_surface(PaintingSurface& source)
     //               upload. A snapshot of them would copy them first, and the GPU would upload the copy into a texture
     //               of its own before drawing it here.
     SkPixmap source_pixels;
-    if (source.size() == size() && source.impl().surface->peekPixels(&source_pixels)) {
-        impl().surface->writePixels(source_pixels, 0, 0);
+    if (source.size() == size() && source.impl_for_reading().surface->peekPixels(&source_pixels)) {
+        impl_for_writing().surface->writePixels(source_pixels, 0, 0);
         return;
     }
 
-    auto image = source.impl().surface->makeImageSnapshot();
+    auto image = source.impl_for_reading().surface->makeImageSnapshot();
     if (!image)
         return;
 
@@ -348,23 +359,44 @@ IntRect PaintingSurface::rect() const
 
 SkCanvas& PaintingSurface::canvas() const
 {
-    return *impl().surface->getCanvas();
+    return *impl_for_writing().surface->getCanvas();
 }
 
 SkSurface& PaintingSurface::sk_surface() const
 {
-    return *impl().surface;
+    return *impl_for_writing().surface;
+}
+
+SkCanvas& PaintingSurface::untracked_canvas() const
+{
+    return *impl().surface->getCanvas();
+}
+
+u8* PaintingSurface::pixels_for_gpu_copy(bool will_write, size_t& stride) const
+{
+    auto& surface = *impl().surface;
+    auto const& info = surface.imageInfo();
+    if (info.colorType() != kBGRA_8888_SkColorType || info.alphaType() != kPremul_SkAlphaType || !info.colorSpace() || !info.colorSpace()->isSRGB())
+        return nullptr;
+    // NB: A snapshot of the surface can hold a copy of the pixels, which Skia then drops.
+    if (will_write)
+        surface.notifyContentWillChange(SkSurface::kRetain_ContentChangeMode);
+    SkPixmap pixels;
+    if (!surface.peekPixels(&pixels))
+        return nullptr;
+    stride = pixels.rowBytes();
+    return static_cast<u8*>(pixels.writable_addr());
 }
 
 void PaintingSurface::notify_content_will_change()
 {
-    impl().surface->notifyContentWillChange(SkSurface::kDiscard_ContentChangeMode);
+    impl_for_writing().surface->notifyContentWillChange(SkSurface::kDiscard_ContentChangeMode);
 }
 
 template<>
 sk_sp<SkImage> PaintingSurface::sk_image_snapshot() const
 {
-    return impl().surface->makeImageSnapshot();
+    return impl_for_reading().surface->makeImageSnapshot();
 }
 
 RefPtr<SkiaBackendContext> PaintingSurface::skia_backend_context() const

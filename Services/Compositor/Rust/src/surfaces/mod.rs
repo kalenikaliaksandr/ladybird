@@ -4,5 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+pub mod gpu_composition;
 pub mod painting_surface;
 pub mod presentable_surface;
