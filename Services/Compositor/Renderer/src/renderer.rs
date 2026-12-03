@@ -217,6 +217,8 @@ pub struct RenderStats {
     pub shadows: u32,
     /// Regions that the passes before the list made for its shadows: blurred shapes, and clips.
     pub shadow_regions: u32,
+    /// The render passes among `passes` that made those regions.
+    pub shadow_passes: u32,
     /// The most bytes of textures of the pool in use at once during the list.
     pub blur_texture_bytes: u64,
     /// The clips that the list set, each once.
@@ -1686,6 +1688,7 @@ impl Renderer {
                 stats.draw_calls += self.encode_mask_steps(&mut pass, &page.steps);
             }
             stats.draw_calls += shadow_draw_calls;
+            stats.shadow_passes = shadow_passes_recorded;
             stats.passes = stats.mip_levels_made + shadow_passes_recorded + clip_pages.len() as u32;
             // Then the graphs of the layers with filters.
             stats.draw_calls += recording.record(&mut encoder, &filter_passes[..layer_passes]);

@@ -147,6 +147,9 @@ pub struct GradientDescription<'a> {
 /// each gradient that it uses once.
 pub struct Gradient {
     prepared: Prepared,
+    /// The map from gradient space to field space, which `with_transform()` composes again. None where the gradient
+    /// draws nothing or one color.
+    field_map: Option<Affine>,
 }
 
 pub(crate) enum Prepared {
@@ -160,8 +163,50 @@ pub(crate) enum Prepared {
 
 impl Gradient {
     pub fn new(description: &GradientDescription<'_>) -> Self {
+        match prepare(description) {
+            Some((prepared, field_map)) => Self { prepared, field_map },
+            None => Self {
+                prepared: Prepared::Nothing,
+                field_map: None,
+            },
+        }
+    }
+
+    /// The same gradient under another transform, as `new()` makes it with that transform, see
+    /// `GradientDescription::transform`. This copies the knots, which costs much less than to make them. A gradient of
+    /// one color keeps it under any transform. The pattern of a dither starts at the pixel `dither_origin` of the
+    /// target instead of (0, 0), as Skia starts it at the corner of the layer that it draws into.
+    pub fn with_transform(&self, transform: AffineTransform, dither_origin: [i32; 2]) -> Self {
+        let nothing = Self {
+            prepared: Prepared::Nothing,
+            field_map: None,
+        };
+        let (Prepared::Texels(texels), Some(field_map)) = (&self.prepared, self.field_map) else {
+            return match self.prepared {
+                Prepared::Solid(color) => Self {
+                    prepared: Prepared::Solid(color),
+                    field_map: None,
+                },
+                _ => nothing,
+            };
+        };
+        let Some(local_to_gradient) = invert(&transform) else {
+            return nothing;
+        };
+        let map = compose(&field_map, &local_to_gradient);
+        if !map.iter().flatten().all(|value| value.is_finite()) {
+            return nothing;
+        }
+        let mut texels = texels.clone();
+        for (row, values) in texels.iter_mut().zip(map) {
+            row[..3].copy_from_slice(&values.map(|value| value as f32));
+        }
+        // See gradient.wgsl. No field uses the last parameter.
+        let [x, y] = dither_origin.map(|value| (8 - value.rem_euclid(8)) % 8);
+        texels[2][3] = (x + 8 * y) as f32;
         Self {
-            prepared: prepare(description).unwrap_or(Prepared::Nothing),
+            prepared: Prepared::Texels(texels),
+            field_map: Some(field_map),
         }
     }
 
@@ -229,12 +274,13 @@ struct Stop {
     color: [f64; 4],
 }
 
-fn prepare(description: &GradientDescription<'_>) -> Option<Prepared> {
+/// The data of the gradient, and the map from gradient space to field space where it has knots.
+fn prepare(description: &GradientDescription<'_>) -> Option<(Prepared, Option<Affine>)> {
     let mut stops = normalized_stops(description.stops);
     let ramp = Ramp::new(description.interpolation, description.linear_light);
     let (first, last) = (stops.first()?, stops.last()?);
     if stops.len() == 1 {
-        return Some(Prepared::Solid(ramp.solid(first.color)));
+        return Some((Prepared::Solid(ramp.solid(first.color)), None));
     }
     let local_to_gradient = invert(&description.transform)?;
     let field = match geometry(description.shape, description.spread)? {
@@ -257,8 +303,8 @@ fn prepare(description: &GradientDescription<'_>) -> Option<Prepared> {
             ];
             field
         }
-        Geometry::LastColor => return Some(Prepared::Solid(ramp.solid(last.color))),
-        Geometry::Average => return Some(Prepared::Solid(ramp.solid(average_color(&stops)))),
+        Geometry::LastColor => return Some((Prepared::Solid(ramp.solid(last.color)), None)),
+        Geometry::Average => return Some((Prepared::Solid(ramp.solid(average_color(&stops))), None)),
     };
     let map = compose(&field.map, &local_to_gradient);
     if !map.iter().flatten().all(|value| value.is_finite()) {
@@ -283,7 +329,7 @@ fn prepare(description: &GradientDescription<'_>) -> Option<Prepared> {
         texels.push(std::array::from_fn(|i| chunk.get(i).map_or(last, |knot| knot.position)));
     }
     texels.extend(knots.iter().map(|knot| knot.color));
-    Some(Prepared::Texels(texels))
+    Some((Prepared::Texels(texels), Some(field.map)))
 }
 
 /// Positions become no smaller than the one before (or 0) and no larger than 1. NaN takes the position before.

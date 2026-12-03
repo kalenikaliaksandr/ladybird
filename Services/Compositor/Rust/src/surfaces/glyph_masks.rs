@@ -220,6 +220,8 @@ pub struct GlyphCache {
     /// For the check against Skia: a copy of each mask, by its place in the atlas.
     coverage: Option<FastMap<u64, Vec<u8>>>,
     counters: GlyphCounters,
+    /// How many times all masks were dropped, which makes the masks placed before invalid.
+    evictions: u64,
     // What one run uses, kept to save allocations.
     run_glyphs: Vec<RunGlyph>,
     requests: Vec<FfiGlyphMaskRequest>,
@@ -239,6 +241,7 @@ impl GlyphCache {
             glyphs: FastMap::default(),
             coverage: keeps_coverage.then(FastMap::default),
             counters: GlyphCounters::default(),
+            evictions: 0,
             run_glyphs: Vec::new(),
             requests: Vec::new(),
             request_keys: Vec::new(),
@@ -287,6 +290,12 @@ impl GlyphCache {
             self.next_strike = 0;
         }
         self.counters.evictions += 1;
+        self.evictions += 1;
+    }
+
+    /// How many times all masks were dropped so far.
+    pub fn evictions(&self) -> u64 {
+        self.evictions
     }
 
     /// Places the masks of the glyphs of a run, and has the host make those that are missing. Writes the masks that

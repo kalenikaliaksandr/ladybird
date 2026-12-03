@@ -20,12 +20,13 @@
 //!   its own and the shaders run over its inside too: on a page of 800 rounded borders, 6.4 against 9.1 ms of the CPU
 //!   and 10.6 against 6.6 ms of the GPU per frame of a resize.
 //! - FillPath with a color: the coverage of the path, with its winding rule and compositing operator. A path of rounded
-//!   rects that lie apart, see rounded_rect_paths.rs, is a fill of each rounded rect.
-//! - StrokePath with a color: the coverage of the outline that `stroke_to_fill_for_rasterizer()` makes of the stroke, in
-//!   pieces that only touch. The rasterizer adds the coverage of the pieces, so where the strokes of two subpaths can
-//!   overlap, or pieces of one stroke still overlap, as where the path turns back on itself or its lines are shorter
-//!   than the stroke is wide, Skia draws it. Skia draws a stroke without width as a hairline, which is not drawn here
-//!   either.
+//!   rects that lie apart, see rounded_rect_paths.rs, is a fill of each rounded rect. With a gradient paint style, it
+//!   is the same coverage with the gradient, see gradient_draws.rs.
+//! - StrokePath with a color or a gradient: the coverage of the outline that `stroke_to_fill_for_rasterizer()` makes of
+//!   the stroke, in pieces that only touch. The rasterizer adds the coverage of the pieces, so where the strokes of two
+//!   subpaths can overlap, or pieces of one stroke still overlap, as where the path turns back on itself or its lines
+//!   are shorter than the stroke is wide, Skia draws it. Skia draws a stroke without width as a hairline, which is not
+//!   drawn here either.
 //! - DrawLine: a stroke of the line with butt caps; dotted lines are dashes of no length with round caps, and dashed lines
 //!   dashes as long as their gaps, with the ends moved as the player moves them.
 //! - DrawRect: a stroke of one pixel, which is the rect grown by half a pixel without the rect shrunk by half a pixel.
@@ -41,6 +42,7 @@ use crate::surfaces::canvas_state::{
     is_scale_translate, map_rect_4x4, map_rect_scale_translate, normalized_perspective, round_to_int,
 };
 use crate::surfaces::gpu_painter::LeafFallback;
+use crate::surfaces::gradient_draws::{self, Fill, GradientCache};
 use crate::surfaces::native_clips::{NativeElement, NativeShape, affine_of, mapped_rounded_rect, radii_of};
 use crate::surfaces::path_coverage::{
     CoverageFailure, PathCoverages, PathFill, fill_rule_of, path_elements, projected_path, push_floats_key,
@@ -48,11 +50,11 @@ use crate::surfaces::path_coverage::{
 use crate::surfaces::rounded_rect_paths::rounded_rects_of_contours;
 use compositor_renderer::{
     AffineTransform, BlendMode, ClipMode, Color as GpuColor, CornerRadii, CornerRadius, Coverage, Draw, FillRule,
-    IntRect as GpuIntRect, PathElement, Point, Rect, Transform,
+    Gradient, IntRect as GpuIntRect, Paint, PathElement, Point, Rect, Transform,
 };
 use libcompositing_rust::display_list::commands::{
-    DisplayListCommandType, DisplayListDataSpan, DrawEllipse, DrawLine, DrawRect, FillPath, FillRoundedRectRing,
-    PathPaintKind, StrokePath,
+    DisplayListCommandType, DisplayListDataSpan, DisplayListPaintStyle, DrawEllipse, DrawLine, DrawRect, FillPath,
+    FillRoundedRectRing, PathPaintKind, StrokePath,
 };
 use libcompositing_rust::host::PresentedScrollbar;
 use libgfx_rust::path::{Path, StrokeStyle};
@@ -66,13 +68,30 @@ use std::rc::Rc;
 /// The coverage of a larger path is made within the scissor rect only.
 const MOST_PIXELS_OF_WHOLE_COVERAGE: i64 = 2048 * 2048;
 
-/// One draw of the renderer for a shape, which holds the coverage that it reads.
+/// What a shape draw paints its pixels with.
+#[derive(Clone, Debug)]
+pub enum ShapePaint {
+    Color(GpuColor),
+    /// A gradient whose space maps to the local space of the draw.
+    Gradient(Rc<Gradient>),
+}
+
+impl ShapePaint {
+    fn as_paint(&self) -> Paint<'_> {
+        match self {
+            Self::Color(color) => Paint::Color(*color),
+            Self::Gradient(gradient) => Paint::Gradient(gradient),
+        }
+    }
+}
+
+/// One draw of the renderer for a shape, which holds the coverage and the gradient that it reads.
 #[derive(Clone, Debug)]
 pub enum ShapeDraw {
     FillRect {
         rect: Rect,
         transform: Transform,
-        color: GpuColor,
+        paint: ShapePaint,
         blend_mode: BlendMode,
         antialias: bool,
     },
@@ -80,12 +99,13 @@ pub enum ShapeDraw {
         rect: Rect,
         radii: CornerRadii,
         transform: Transform,
-        color: GpuColor,
+        paint: ShapePaint,
         blend_mode: BlendMode,
     },
     FillCoverage {
         coverage: Rc<Coverage>,
-        color: GpuColor,
+        paint: ShapePaint,
+        opacity: f32,
         blend_mode: BlendMode,
     },
 }
@@ -96,13 +116,13 @@ impl ShapeDraw {
             Self::FillRect {
                 rect,
                 transform,
-                color,
+                paint,
                 blend_mode,
                 antialias,
             } => Draw::FillRect {
                 rect: *rect,
                 transform: *transform,
-                paint: (*color).into(),
+                paint: paint.as_paint(),
                 blend_mode: *blend_mode,
                 antialias: *antialias,
             },
@@ -110,25 +130,34 @@ impl ShapeDraw {
                 rect,
                 radii,
                 transform,
-                color,
+                paint,
                 blend_mode,
             } => Draw::FillRoundedRect {
                 rect: *rect,
                 radii: *radii,
                 transform: *transform,
-                paint: (*color).into(),
+                paint: paint.as_paint(),
                 blend_mode: *blend_mode,
             },
             Self::FillCoverage {
                 coverage,
-                color,
+                paint,
+                opacity,
                 blend_mode,
             } => Draw::FillCoverage {
                 coverage,
-                paint: (*color).into(),
-                opacity: 1.0,
+                paint: paint.as_paint(),
+                opacity: *opacity,
                 blend_mode: *blend_mode,
             },
+        }
+    }
+
+    pub fn paint(&self) -> &ShapePaint {
+        match self {
+            Self::FillRect { paint, .. } | Self::FillRoundedRect { paint, .. } | Self::FillCoverage { paint, .. } => {
+                paint
+            }
         }
     }
 
@@ -137,6 +166,14 @@ impl ShapeDraw {
         match self {
             Self::FillCoverage { coverage, .. } => coverage.alphas().len(),
             _ => 0,
+        }
+    }
+
+    /// The texels of the data of its gradient that the draw puts into the data texture of a list.
+    pub fn gradient_texels(&self) -> usize {
+        match self.paint() {
+            ShapePaint::Color(_) => 0,
+            ShapePaint::Gradient(gradient) => gradient_draws::data_texels(gradient),
         }
     }
 }
@@ -159,6 +196,13 @@ impl Shapes {
     fn push(&mut self, draw: ShapeDraw) {
         self.draws.push((draw, false));
     }
+
+    /// Whether a draw paints with a gradient.
+    pub fn has_gradient(&self) -> bool {
+        self.draws
+            .iter()
+            .any(|(draw, _)| matches!(draw.paint(), ShapePaint::Gradient(_)))
+    }
 }
 
 /// What the shape draws of a command take from the painter.
@@ -169,6 +213,9 @@ pub struct ShapeContext<'a> {
     /// All pixels of the target.
     pub target: IntRect,
     pub coverages: &'a mut PathCoverages,
+    pub gradients: &'a mut GradientCache,
+    /// The corner of the innermost layer, where Skia starts the pattern of the dither of gradients.
+    pub dither_origin: [i32; 2],
 }
 
 /// The blend mode of the renderer that composites as the operator does in Skia, see `to_skia_blender()`.
@@ -207,24 +254,19 @@ pub fn blend_mode_of_operator(operator: CompositingAndBlendingOperator) -> Blend
     }
 }
 
-/// Whether a draw in a transparent color changes nothing.
-fn draws_nothing(color: Color, blend_mode: BlendMode) -> bool {
-    color.alpha() == 0 && blend_mode == BlendMode::SourceOver
-}
-
 fn gpu_color(color: Color) -> GpuColor {
     GpuColor::from_argb(color.0)
 }
 
 /// How a matrix places shapes.
-enum Placing {
+pub(super) enum Placing {
     /// It scales by positive factors and translates: shapes are mapped to pixels.
     Pixels { matrix: FloatMatrix4x4 },
     /// Any other matrix that keeps every corner of the shape in front of the viewer.
     Transformed(Transform),
 }
 
-fn placing(matrix: &FloatMatrix4x4, rect: Rect) -> Result<Placing, LeafFallback> {
+pub(super) fn placing(matrix: &FloatMatrix4x4, rect: Rect) -> Result<Placing, LeafFallback> {
     let device = normalized_perspective(matrix);
     let m = &device.elements;
     if is_scale_translate(&device) && m[0][0] > 0.0 && m[1][1] > 0.0 {
@@ -255,23 +297,32 @@ fn pixels_of(matrix: &FloatMatrix4x4, rect: Rect) -> (Rect, Option<IntRect>) {
     (Rect::new(left, top, right - left, bottom - top), whole)
 }
 
-/// An antialiased rect, or one whose pixels are those whose centers are inside, as Skia fills it.
+/// An antialiased rect, or one whose pixels are those whose centers are inside, as Skia fills it. Under a matrix that
+/// scales by positive factors and translates, those are the pixels between its edges rounded to whole pixels, halves
+/// up.
 pub(super) fn fill_rect(
-    context: &ShapeContext<'_>,
+    context: &mut ShapeContext<'_>,
     rect: FloatRect,
-    color: Color,
+    fill: &Fill,
     blend_mode: BlendMode,
     antialias: bool,
     out: &mut Shapes,
 ) -> Result<(), LeafFallback> {
-    if draws_nothing(color, blend_mode) {
+    if fill.draws_nothing(blend_mode) {
         return Ok(());
     }
     let rect = Rect::new(rect.x, rect.y, rect.width, rect.height);
     let draw = match placing(&context.matrix, rect)? {
         Placing::Pixels { matrix } => {
             let (pixels, whole) = pixels_of(&matrix, rect);
-            match whole {
+            let paint = fill.paint(context.gradients, context.dither_origin, Some(&matrix))?;
+            let rounded = || {
+                let [left, top, right, bottom] =
+                    map_rect_scale_translate(&matrix, [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height])
+                        .map(round_to_int);
+                IntRect::new(left, top, right - left, bottom - top)
+            };
+            match whole.or_else(|| (!antialias).then(rounded)) {
                 Some(whole) => {
                     let whole = whole.intersected(context.scissor);
                     if whole.is_empty() {
@@ -280,7 +331,7 @@ pub(super) fn fill_rect(
                     ShapeDraw::FillRect {
                         rect: to_gpu_rect(whole),
                         transform: Transform::IDENTITY,
-                        color: gpu_color(color),
+                        paint,
                         blend_mode,
                         antialias: false,
                     }
@@ -288,7 +339,7 @@ pub(super) fn fill_rect(
                 None => ShapeDraw::FillRect {
                     rect: pixels,
                     transform: Transform::IDENTITY,
-                    color: gpu_color(color),
+                    paint,
                     blend_mode,
                     antialias,
                 },
@@ -297,7 +348,7 @@ pub(super) fn fill_rect(
         Placing::Transformed(transform) => ShapeDraw::FillRect {
             rect,
             transform,
-            color: gpu_color(color),
+            paint: fill.paint(context.gradients, context.dither_origin, None)?,
             blend_mode,
             antialias,
         },
@@ -308,21 +359,21 @@ pub(super) fn fill_rect(
 
 /// An antialiased rounded rect, as Skia's drawRRect() fills it. Without radii, it is an antialiased rect.
 pub(super) fn fill_rounded_rect(
-    context: &ShapeContext<'_>,
+    context: &mut ShapeContext<'_>,
     rect: Rect,
     radii: CornerRadii,
     color: Color,
     out: &mut Shapes,
 ) -> Result<(), LeafFallback> {
-    fill_shape(context, rect, radii, color, BlendMode::SourceOver, out)
+    fill_shape(context, rect, radii, &Fill::Color(color), BlendMode::SourceOver, out)
 }
 
 /// An antialiased rounded rect with the blend mode, or an antialiased rect without radii.
 fn fill_shape(
-    context: &ShapeContext<'_>,
+    context: &mut ShapeContext<'_>,
     rect: Rect,
     radii: CornerRadii,
-    color: Color,
+    fill: &Fill,
     blend_mode: BlendMode,
     out: &mut Shapes,
 ) -> Result<(), LeafFallback> {
@@ -333,18 +384,22 @@ fn fill_shape(
             width: rect.width,
             height: rect.height,
         };
-        return fill_rect(context, rect, color, blend_mode, true, out);
+        return fill_rect(context, rect, fill, blend_mode, true, out);
     }
-    if draws_nothing(color, blend_mode) {
+    if fill.draws_nothing(blend_mode) {
         return Ok(());
     }
-    placing(&context.matrix, rect)?;
+    let in_pixels = match placing(&context.matrix, rect)? {
+        Placing::Pixels { matrix } => Some(matrix),
+        Placing::Transformed(_) => None,
+    };
+    let paint = fill.paint(context.gradients, context.dither_origin, in_pixels.as_ref())?;
     let (rect, radii, transform) = mapped_rounded_rect(&context.matrix, rect, radii);
     out.push(ShapeDraw::FillRoundedRect {
         rect,
         radii,
         transform,
-        color: gpu_color(color),
+        paint,
         blend_mode,
     });
     Ok(())
@@ -396,7 +451,14 @@ pub(super) fn ring(
                     width: width as f32,
                     height: height as f32,
                 };
-                fill_rect(context, band, command.color, BlendMode::SourceOver, true, out)?;
+                fill_rect(
+                    context,
+                    band,
+                    &Fill::Color(command.color),
+                    BlendMode::SourceOver,
+                    true,
+                    out,
+                )?;
             }
         }
         return Ok(());
@@ -453,7 +515,7 @@ fn ring_as_path(
     push_floats_key(&mut key, &rect_and_radii_floats(outer, radii));
     push_floats_key(&mut key, &rect_and_radii_floats(inner, inner_radii));
     let local = [outer.x, outer.y, outer.x + outer.width, outer.y + outer.height];
-    let Some(coverage) = path_coverage(context, &key, FillRule::NonZero, local, || {
+    let Some(coverage) = path_coverage(context, &key, FillRule::NonZero, local, 0, || {
         let mut elements = rounded_rect_path(outer, radii);
         elements.extend(reversed_contour(&rounded_rect_path(inner, inner_radii)));
         Some(elements)
@@ -463,7 +525,8 @@ fn ring_as_path(
     };
     out.push(ShapeDraw::FillCoverage {
         coverage,
-        color: gpu_color(color),
+        paint: ShapePaint::Color(gpu_color(color)),
+        opacity: 1.0,
         blend_mode: BlendMode::SourceOver,
     });
     Ok(())
@@ -555,14 +618,16 @@ pub fn rounded_rect_path(rect: Rect, radii: CornerRadii) -> Vec<compositor_rende
 /// The coverage of a path in its own space, within the local bounds, under the matrix of the context. Under an affine
 /// matrix, the rasterizer maps the path, and the cache reuses the coverage at other whole pixels. Under perspective,
 /// the path is mapped to pixels first, see `projected_path()`. None where the coverage holds no pixel of the target.
-fn path_coverage<I: IntoIterator<Item = PathElement>>(
+/// `margin` is how many pixels around the target a blur of the coverage can bring into it.
+pub(super) fn path_coverage<I: IntoIterator<Item = PathElement>>(
     context: &mut ShapeContext<'_>,
     key: &[u8],
     fill_rule: FillRule,
     local: [f32; 4],
+    margin: i32,
     elements: impl FnOnce() -> Option<I>,
 ) -> Result<Option<Rc<Coverage>>, LeafFallback> {
-    let Some(region) = coverage_region(context, local) else {
+    let Some(region) = coverage_region(context, local, margin) else {
         return Ok(None);
     };
     let coverage = match affine_of(&context.matrix) {
@@ -606,8 +671,9 @@ fn path_coverage<I: IntoIterator<Item = PathElement>>(
 }
 
 /// The pixels that the coverage of a path within the local bounds holds: its bounds in pixels and a pixel around them,
-/// within the target where that is not too large, else within the scissor rect. None where it holds none.
-fn coverage_region(context: &ShapeContext<'_>, local: [f32; 4]) -> Option<GpuIntRect> {
+/// within the target where that is not too large, else within the scissor rect, each grown by the margin. None where
+/// it holds none.
+fn coverage_region(context: &ShapeContext<'_>, local: [f32; 4], margin: i32) -> Option<GpuIntRect> {
     let mapped = map_rect_4x4(&context.matrix, local);
     let edges = mapped.map(f64::from);
     if !edges.iter().all(|edge| edge.is_finite()) {
@@ -627,12 +693,12 @@ fn coverage_region(context: &ShapeContext<'_>, local: [f32; 4]) -> Option<GpuInt
         let bottom = bounds[3].min(i64::from(rect.y) + i64::from(rect.height));
         (left < right && top < bottom).then_some([left, top, right, bottom])
     };
-    let whole = within(context.target)?;
+    let whole = within(context.target.inflated(margin, margin))?;
     let pixels = (whole[2] - whole[0]) * (whole[3] - whole[1]);
     let [left, top, right, bottom] = if pixels <= MOST_PIXELS_OF_WHOLE_COVERAGE {
         whole
     } else {
-        within(context.scissor)?
+        within(context.scissor.inflated(margin, margin))?
     };
     Some(GpuIntRect::new(
         left as i32,
@@ -651,7 +717,7 @@ fn span_bytes(payload: &[u8], span: DisplayListDataSpan) -> Result<&[u8], LeafFa
 }
 
 /// The bounds of the points of a path, as (left, top, right, bottom).
-fn path_bounds(path: &Path) -> Option<[f32; 4]> {
+pub(super) fn path_bounds(path: &Path) -> Option<[f32; 4]> {
     let first = path.points().first()?;
     Some(
         path.points()
@@ -667,30 +733,59 @@ fn path_bounds(path: &Path) -> Option<[f32; 4]> {
     )
 }
 
+/// What a path command fills or strokes with.
+fn fill_of_path(
+    context: &mut ShapeContext<'_>,
+    paint_kind: PathPaintKind,
+    color: Color,
+    style: &DisplayListPaintStyle,
+    bounds: FloatRect,
+    opacity: f32,
+    payload: &[u8],
+) -> Result<Fill, LeafFallback> {
+    if paint_kind == PathPaintKind::Color {
+        return Ok(Fill::Color(color));
+    }
+    let fill = gradient_draws::fill_of_paint_style(context.gradients, style, bounds, opacity, payload)?;
+    // The coverage is in pixels of the target, where a gradient takes no perspective.
+    if affine_of(&context.matrix).is_none() {
+        return Err(LeafFallback::GradientPerspective);
+    }
+    Ok(fill)
+}
+
 pub(super) fn fill_path(
     context: &mut ShapeContext<'_>,
     command: &FillPath,
     payload: &[u8],
     out: &mut Shapes,
 ) -> Result<(), LeafFallback> {
-    if command.paint_kind == PathPaintKind::PaintStyle {
-        return Err(LeafFallback::ShapePaintStyle);
-    }
     if command.should_anti_alias == ShouldAntiAlias::No {
         return Err(LeafFallback::ShapeNotAntialiased);
     }
+    let fill = fill_of_path(
+        context,
+        command.paint_kind,
+        command.color,
+        &command.paint_style,
+        command.path_bounding_rect,
+        command.opacity,
+        payload,
+    )?;
     let blend_mode = blend_mode_of_operator(command.compositing_and_blending_operator);
-    if draws_nothing(command.color, blend_mode) {
+    if fill.draws_nothing(blend_mode) {
         return Ok(());
     }
     let bytes = span_bytes(payload, command.path_data)?;
     let path = Path::from_serialized_bytes(bytes);
-    // A path of rounded rects that lie apart in pixels fills each of them alone, with the same pixels.
-    if let Some(rects) = rounded_rects_of_contours(path.verbs(), path.points(), path.conic_weights())
+    // A path of rounded rects that lie apart in pixels fills each of them alone, with the same pixels. A fill with an
+    // opacity takes the coverage, which takes the opacity.
+    if fill.opacity() == 1.0
+        && let Some(rects) = rounded_rects_of_contours(path.verbs(), path.points(), path.conic_weights())
         && lie_apart(&context.matrix, &rects)
     {
         for (rect, radii) in rects {
-            fill_shape(context, rect, radii, command.color, blend_mode, out)?;
+            fill_shape(context, rect, radii, &fill, blend_mode, out)?;
         }
         return Ok(());
     }
@@ -699,7 +794,7 @@ pub(super) fn fill_path(
     };
     let mut key = vec![b'f'];
     key.extend_from_slice(bytes);
-    let Some(coverage) = path_coverage(context, &key, fill_rule_of(command.winding_rule), local, || {
+    let Some(coverage) = path_coverage(context, &key, fill_rule_of(command.winding_rule), local, 0, || {
         Some(path_elements(
             path.verbs().iter().copied(),
             path.points(),
@@ -709,9 +804,11 @@ pub(super) fn fill_path(
     else {
         return Ok(());
     };
+    let paint = fill.paint(context.gradients, context.dither_origin, Some(&context.matrix))?;
     out.push(ShapeDraw::FillCoverage {
         coverage,
-        color: gpu_color(command.color),
+        paint,
+        opacity: fill.opacity(),
         blend_mode,
     });
     Ok(())
@@ -882,11 +979,11 @@ fn outline_of_stroke(path: &Path, style: &StrokeStyle, scale: f32) -> Option<Pat
     Some(outline.copy_transformed([1.0 / scale, 0.0, 0.0, 1.0 / scale, 0.0, 0.0]))
 }
 
-/// A stroke of a path in a color, through `stroke_to_fill_for_rasterizer()`.
+/// A stroke of a path, through `stroke_to_fill_for_rasterizer()`.
 struct Stroke<'a> {
     path: Path,
     style: StrokeStyle,
-    color: Color,
+    fill: Fill,
     /// What the key of the coverage starts with, which tells the stroke from others.
     key: &'a [u8],
 }
@@ -897,7 +994,7 @@ fn stroke(context: &mut ShapeContext<'_>, stroke: Stroke<'_>, out: &mut Shapes) 
     if !style.thickness.is_finite() || style.thickness <= 0.0 {
         return Err(LeafFallback::Hairline);
     }
-    if stroke.color.alpha() == 0 {
+    if stroke.fill.draws_nothing(BlendMode::SourceOver) {
         return Ok(());
     }
     let Some(bounds) = path_bounds(&stroke.path) else {
@@ -937,16 +1034,20 @@ fn stroke(context: &mut ShapeContext<'_>, stroke: Stroke<'_>, out: &mut Shapes) 
     key.extend_from_slice(&[style.cap_style as u8, style.join_style as u8]);
     push_floats_key(&mut key, &style.dash_array);
     let scale = outline_scale(&context.matrix);
-    let Some(coverage) = path_coverage(context, &key, FillRule::NonZero, local, || {
+    let Some(coverage) = path_coverage(context, &key, FillRule::NonZero, local, 0, || {
         let outline = outline_of_stroke(&stroke.path, &stroke.style, scale)?;
         Some(path_elements(outline.verbs().to_vec(), outline.points(), outline.conic_weights()).collect::<Vec<_>>())
     })?
     else {
         return Ok(());
     };
+    let paint = stroke
+        .fill
+        .paint(context.gradients, context.dither_origin, Some(&context.matrix))?;
     out.push(ShapeDraw::FillCoverage {
         coverage,
-        color: gpu_color(stroke.color),
+        paint,
+        opacity: stroke.fill.opacity(),
         blend_mode: BlendMode::SourceOver,
     });
     Ok(())
@@ -958,12 +1059,18 @@ pub(super) fn stroke_path(
     payload: &[u8],
     out: &mut Shapes,
 ) -> Result<(), LeafFallback> {
-    if command.paint_kind == PathPaintKind::PaintStyle {
-        return Err(LeafFallback::ShapePaintStyle);
-    }
     if command.should_anti_alias == ShouldAntiAlias::No {
         return Err(LeafFallback::ShapeNotAntialiased);
     }
+    let fill = fill_of_path(
+        context,
+        command.paint_kind,
+        command.color,
+        &command.paint_style,
+        command.path_bounding_rect,
+        command.opacity,
+        payload,
+    )?;
     let bytes = span_bytes(payload, command.path_data)?;
     let dash_bytes = span_bytes(payload, command.dash_array)?;
     let dash_array: Vec<f32> = dash_bytes
@@ -987,7 +1094,7 @@ pub(super) fn stroke_path(
                 dash_array,
                 dash_offset: command.dash_offset,
             },
-            color: command.color,
+            fill,
             key: &key,
         },
         out,
@@ -1059,7 +1166,7 @@ pub(super) fn line(context: &mut ShapeContext<'_>, command: &DrawLine, out: &mut
                 dash_array,
                 dash_offset: 0.0,
             },
-            color: command.color,
+            fill: Fill::Color(command.color),
             key: &key,
         },
         out,
@@ -1101,7 +1208,7 @@ pub(super) fn ellipse(
                 dash_array: Vec::new(),
                 dash_offset: 0.0,
             },
-            color: command.color,
+            fill: Fill::Color(command.color),
             key: &key,
         },
         out,
@@ -1133,7 +1240,7 @@ pub(super) fn rect_outline(
 }
 
 /// A fill of the outer shape without the inner one, which is empty where it has no area.
-fn outlined(
+pub(super) fn outlined(
     context: &mut ShapeContext<'_>,
     outer: Rect,
     inner: Rect,
@@ -1185,7 +1292,7 @@ pub(super) fn scrollbar(
         fill_rect(
             context,
             scrollbar.gutter_rect,
-            gutter,
+            &Fill::Color(gutter),
             BlendMode::SourceOver,
             !is_on_whole_units(scrollbar.gutter_rect),
             out,
@@ -1291,7 +1398,7 @@ fn thumb_without_antialiasing(
                 out.push(ShapeDraw::FillRect {
                     rect: to_gpu_rect(rect),
                     transform: Transform::IDENTITY,
-                    color: gpu_color(color),
+                    paint: ShapePaint::Color(gpu_color(color)),
                     blend_mode: BlendMode::SourceOver,
                     antialias: false,
                 });
