@@ -52,15 +52,26 @@ static OwnPtr<Gfx::MetalTexture> create_renderer_texture(Gfx::SharedImageBuffer 
     return renderer_metal_context()->create_texture_from_iosurface(buffer.iosurface_handle(), Gfx::MetalTextureFormat::BGRA8, 0);
 }
 
+Gfx::MetalContext* metal_context_of_renderer_device()
+{
+    return renderer_metal_context().ptr();
+}
+
+ErrorOr<NonnullRefPtr<PresentableSurface>> create_presentable_surface_on_renderer_device(Gfx::IntSize size, OwnPtr<Gfx::MetalTexture>& renderer_texture)
+{
+    auto buffer = make<Gfx::SharedImageBuffer>(TRY(Gfx::SharedImageBuffer::try_create(size)));
+    renderer_texture = create_renderer_texture(*buffer);
+    auto painting_surface = Gfx::PaintingSurface::wrap_bitmap(*buffer->bitmap());
+    auto const& buffer_of_surface = *buffer;
+    return PresentableSurface::create_over_iosurface(move(painting_surface), Gfx::PaintingSurface::Origin::TopLeft, buffer_of_surface, move(buffer));
+}
+
 // A store over a new IOSurface that the window server shows, which the renderer draws into through a texture over it.
 // Skia paints into it in memory.
 static ErrorOr<NewBackingStore> create_renderer_store_shown_by_window_server(Gfx::IntSize size)
 {
-    auto buffer = make<Gfx::SharedImageBuffer>(TRY(Gfx::SharedImageBuffer::try_create(size)));
-    auto renderer_texture = create_renderer_texture(*buffer);
-    auto painting_surface = Gfx::PaintingSurface::wrap_bitmap(*buffer->bitmap());
-    auto const& buffer_of_surface = *buffer;
-    auto surface = PresentableSurface::create_over_iosurface(move(painting_surface), Gfx::PaintingSurface::Origin::TopLeft, buffer_of_surface, move(buffer));
+    OwnPtr<Gfx::MetalTexture> renderer_texture;
+    auto surface = TRY(create_presentable_surface_on_renderer_device(size, renderer_texture));
     return NewBackingStore {
         .surface = surface->painting_surface(),
         .window_server_surface = move(surface),
@@ -238,6 +249,8 @@ bool makes_shared_gpu_backing_stores_on_renderer_device()
 {
 #ifdef USE_VULKAN_DMABUF_IMAGES
     return renderer_vulkan_context().has_value();
+#elif defined(AK_OS_MACOS)
+    return !renderer_metal_context().is_null();
 #else
     return false;
 #endif

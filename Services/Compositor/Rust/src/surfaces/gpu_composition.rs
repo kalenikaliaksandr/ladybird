@@ -28,6 +28,10 @@
 //! 7. The submission of a frame shown from its texture hands the texture to the presentation. GPU work on the texture
 //!    takes it back first. A read back of a texture that is handed off takes it back and hands it off again.
 //!
+//! Where the memory of a surface is its texture, as an IOSurface on macOS is, rules 1, 2, 3 and 6 copy nothing. So
+//! that the GPU and C++ never touch the memory at the same time, C++ waits before it touches the memory until the GPU
+//! is done with the work that used the texture since C++ last waited, which rules 2 and 3 submit first.
+//!
 //! The GPU work of these rules and of the painters does not go to the GPU at once. The renderer records it into one
 //! pending frame, in the order of the calls, see frame.rs of the renderer. These rules tell when it is submitted:
 //!
@@ -124,6 +128,8 @@ pub struct SurfaceTexture {
     /// The sweep of rule 11 that was next when C++ or a read back last touched the memory. None where the memory was
     /// given back since.
     memory_touched_before_sweep: Option<u64>,
+    /// For a surface whose memory is its texture: whether GPU work used the texture since C++ last waited for the GPU.
+    gpu_used_memory: bool,
 }
 
 impl SurfaceTexture {
@@ -262,6 +268,10 @@ struct Counters {
     temporary_copies: u64,
     /// Uploads of a temporary copy that C++ wrote, which `uploads` does not count. Each is an alternation.
     temporary_copy_uploads: u64,
+    /// Waits for the GPU before C++ touches the memory of a surface whose memory is its texture, with their time. Each
+    /// is an alternation.
+    gpu_waits: u64,
+    gpu_wait: Duration,
     /// Frames handed to the presentation in a texture that it shares.
     frames_from_texture: u64,
     /// Textures that the presentation shares handed to it, and taken back from it, and the time to submit both.
@@ -317,6 +327,8 @@ impl Counters {
         self.readback += other.readback;
         self.temporary_copies += other.temporary_copies;
         self.temporary_copy_uploads += other.temporary_copy_uploads;
+        self.gpu_waits += other.gpu_waits;
+        self.gpu_wait += other.gpu_wait;
         self.frames_from_texture += other.frames_from_texture;
         self.hand_offs += other.hand_offs;
         self.take_backs += other.take_backs;
@@ -337,7 +349,7 @@ impl Counters {
 
     /// The time of the GPU draws and of the transfers.
     fn gpu_work(&self) -> Duration {
-        self.render + self.upload + self.readback + self.hand_off
+        self.render + self.upload + self.readback + self.hand_off + self.gpu_wait
     }
 
     /// Transfers that a switch between the GPU and Skia on one surface forces.
@@ -347,6 +359,7 @@ impl Counters {
             + self.uploads_of_targets
             + self.temporary_copies
             + self.temporary_copy_uploads
+            + self.gpu_waits
     }
 
     fn to_json(self) -> String {
@@ -369,6 +382,8 @@ impl Counters {
             ("readback_us", microseconds(self.readback)),
             ("temporary_copies", self.temporary_copies),
             ("temporary_copy_uploads", self.temporary_copy_uploads),
+            ("gpu_waits", self.gpu_waits),
+            ("gpu_wait_us", microseconds(self.gpu_wait)),
             ("frames_from_texture", self.frames_from_texture),
             ("hand_offs", self.hand_offs),
             ("take_backs", self.take_backs),
@@ -1136,6 +1151,7 @@ impl GpuComposition {
                     current: CurrentPixels::InTexture,
                     shared: Some(shared),
                     memory_touched_before_sweep: None,
+                    gpu_used_memory: false,
                 }));
                 true
             }
@@ -1154,6 +1170,15 @@ impl GpuComposition {
         self.shares_textures.get()
     }
 
+    /// Whether stores of the kind `SharedGpuImage` are to be made, as textures that the presentation shares.
+    pub fn makes_shared_gpu_images(&self) -> bool {
+        self.shares_textures()
+            && self
+                .shared_textures
+                .as_ref()
+                .is_some_and(SharedTextures::makes_gpu_images)
+    }
+
     /// After a store that the presentation shares could not be made, stores are shared bitmaps.
     pub fn stop_sharing_textures(&self) {
         self.shares_textures.set(false);
@@ -1165,6 +1190,7 @@ impl GpuComposition {
         let (Some(shared_textures), Some(shared)) = (&self.shared_textures, &mut side.shared) else {
             return;
         };
+        side.gpu_used_memory |= shared.memory_is_texture();
         if shared.is_handed_off() {
             let start = Instant::now();
             if let Some(acquire) = shared_textures.take_back(&self.device, shared) {
@@ -1454,6 +1480,7 @@ impl GpuComposition {
                     current: CurrentPixels::InMemory,
                     shared: None,
                     memory_touched_before_sweep: None,
+                    gpu_used_memory: false,
                 })),
                 Ok(()),
             ),
@@ -1493,7 +1520,7 @@ impl GpuComposition {
         if current_pixels(surface) != Some(CurrentPixels::InMemory) {
             return;
         }
-        if !replaces_every_pixel {
+        if !replaces_every_pixel && !memory_is_texture(surface) {
             // The upload lands before the next render, so the draws that wait, which can read the texture, run first.
             self.flush_painters();
             let texture = match &*surface.gpu_side().borrow() {
@@ -1630,6 +1657,19 @@ impl GpuComposition {
         frame.dropped_draws += u64::from(stats.dropped_draws);
     }
 
+    /// Submits the GPU work that waits, and waits until the GPU is done with all work, before C++ touches memory that
+    /// is the texture of a surface.
+    fn wait_for_gpu_work(&self) {
+        let start = Instant::now();
+        self.renderer.borrow_mut().flush();
+        if let Err(error) = self.device.poll(wgpu::PollType::wait_indefinitely()) {
+            ak::warnln!("Compositor: Waiting for the GPU failed: {error}");
+        }
+        let mut frame = self.frame.borrow_mut();
+        frame.gpu_waits += 1;
+        frame.gpu_wait += start.elapsed();
+    }
+
     fn count_fallback(&self, reason: Fallback) {
         self.frame.borrow_mut().fallbacks[reason as usize] += 1;
     }
@@ -1671,16 +1711,28 @@ fn note_memory_touch(surface: &PaintingSurface, side: &mut SurfaceTexture) {
     }
 }
 
-/// A read back of the texture of the surface must come after the draws that open painters hold.
+/// A read back of the texture of the surface, and a wait for the GPU work on memory that is the texture, must come
+/// after the draws that open painters hold.
 fn flush_painters_before_read_back(surface: &PaintingSurface) {
     let composition = match &*surface.gpu_side().borrow() {
-        GpuSide::Texture(side) if side.current == CurrentPixels::InTexture => side.composition.clone(),
+        GpuSide::Texture(side) if side.current == CurrentPixels::InTexture || side.gpu_used_memory => {
+            side.composition.clone()
+        }
         _ => return,
     };
     composition.flush_painters();
 }
 
 fn make_memory_current(surface: &PaintingSurface, side: &mut SurfaceTexture) {
+    if side.shared.as_ref().is_some_and(SharedTexture::memory_is_texture) {
+        if std::mem::take(&mut side.gpu_used_memory) {
+            side.composition.wait_for_gpu_work();
+        }
+        if side.current == CurrentPixels::InTexture {
+            side.current = CurrentPixels::InBoth;
+        }
+        return;
+    }
     if side.current != CurrentPixels::InTexture {
         return;
     }
@@ -1703,7 +1755,8 @@ pub fn texture_alone_is_current(surface: &PaintingSurface) {
     let GpuSide::Texture(side) = &mut *gpu_side else {
         return;
     };
-    let had_temporary_copy = side.shared.is_some() && side.current != CurrentPixels::InTexture;
+    let had_temporary_copy = side.shared.as_ref().is_some_and(|shared| !shared.memory_is_texture())
+        && side.current != CurrentPixels::InTexture;
     side.current = CurrentPixels::InTexture;
     let composition = side.composition.clone();
     drop(gpu_side);
@@ -1711,6 +1764,15 @@ pub fn texture_alone_is_current(surface: &PaintingSurface) {
         // SAFETY: The host outlives the composition, and the surface is live.
         unsafe { (composition.host.discard_surface_pixels)(surface) };
     }
+}
+
+/// Whether the pixels in memory of the surface are its texture.
+fn memory_is_texture(surface: &PaintingSurface) -> bool {
+    let gpu_side = surface.gpu_side().borrow();
+    let GpuSide::Texture(side) = &*gpu_side else {
+        return false;
+    };
+    side.shared.as_ref().is_some_and(SharedTexture::memory_is_texture)
 }
 
 /// Whether the surface is shown from a texture that the presentation shares.

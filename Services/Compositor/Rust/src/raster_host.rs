@@ -8,7 +8,9 @@
 //! stores of each context, the surfaces the window server shows, the media that live content comes from, GPU
 //! submission, and the display ticks. None of these calls comes back into the core before it returns.
 
-use crate::backing_stores::{FfiNewStore, NewStore, Publication, RendererImage, SharedImageToPublish, StoreKind};
+use crate::backing_stores::{
+    FfiNewStore, FfiRendererImage, NewStore, Publication, RendererImage, SharedImageToPublish, StoreKind,
+};
 use crate::cpp_object::{CppObject, FfiCppObject};
 use crate::host::WebContentClientId;
 use crate::surfaces::gpu_composition::GpuComposition;
@@ -415,9 +417,14 @@ pub struct FfiRasterHost {
     pub retire_published_stores: unsafe extern "C" fn(*mut c_void, u64, u64, ak::Span<'_, i32>),
 
     /// A new surface of the size, made like the one given, with one reference that the caller takes over, or null
-    /// where none could be made.
-    pub create_presentable_surface:
-        unsafe extern "C" fn(*mut c_void, IntSize, *const PaintingSurface) -> *const PresentableSurface,
+    /// where none could be made. Where the renderer that draws through wgpu draws the surface through an image over the
+    /// memory that the window server shows, the host also writes that image, which the caller takes over.
+    pub create_presentable_surface: unsafe extern "C" fn(
+        *mut c_void,
+        IntSize,
+        *const PaintingSurface,
+        *mut FfiRendererImage,
+    ) -> *const PresentableSurface,
 
     pub live_content: unsafe extern "C" fn(
         *mut c_void,
@@ -778,8 +785,11 @@ impl RasterHost {
     }
 
     pub fn create_store(&self, context_id: CompositorContextId, kind: StoreKind, size: IntSize) -> Option<NewStore> {
-        let shares_textures = self.1.as_ref().is_some_and(|composition| composition.shares_textures());
-        if kind == StoreKind::SharedGpuImage && self.1.is_some() && !shares_textures {
+        let makes_gpu_images = self
+            .1
+            .as_ref()
+            .is_some_and(|composition| composition.makes_shared_gpu_images());
+        if kind == StoreKind::SharedGpuImage && self.1.is_some() && !makes_gpu_images {
             return None;
         }
         let mut store = FfiNewStore::default();
@@ -847,14 +857,27 @@ impl RasterHost {
         size: IntSize,
         like: &Rc<PaintingSurface>,
     ) -> Option<Rc<PresentableSurface>> {
-        // SAFETY: The host outlives this, and hands over a new surface or null.
-        unsafe {
-            PresentableSurface::adopted_from_ffi((self.0.create_presentable_surface)(
+        let mut image = FfiRendererImage::default();
+        // SAFETY: The host outlives this, and hands over a new surface or null, with the image that it writes.
+        let (surface, image) = unsafe {
+            let surface = PresentableSurface::adopted_from_ffi((self.0.create_presentable_surface)(
                 self.host(),
                 size,
                 Rc::as_ptr(like),
-            ))
-        }
+                &raw mut image,
+            ));
+            (surface, RendererImage::adopt(image))
+        };
+        let Some(image) = image else {
+            return surface;
+        };
+        // The window server shows the memory that the image is over, so the surface is of no use where the renderer
+        // cannot draw into the image.
+        let surface = surface?;
+        self.1
+            .as_ref()
+            .is_some_and(|composition| composition.show_from_texture(surface.painting_surface(), image))
+            .then_some(surface)
     }
 
     pub fn live_content(&self, context_id: CompositorContextId, canvas_ids: &[u64]) -> LiveContent {
