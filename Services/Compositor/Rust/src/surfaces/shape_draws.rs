@@ -15,10 +15,9 @@
 //!   Otherwise the outer shape is drawn under a clip that takes the inner shape away, the cutout. So a ring covers the
 //!   same pixels at its outer edge as a fill of the outer shape, and at its inner edge, the pixels that a fill of the
 //!   inner shape does not cover. Where an edge has no width, the two outlines lie on each other, and both coverages
-//!   would leave a faint line there, so the ring is the coverage of a path with both outlines instead. A ring under a
-//!   cutout costs less time on the CPU than the coverage of its path, and more on the GPU, as each ring sets a clip of
-//!   its own and the shaders run over its inside too: on a page of 800 rounded borders, 6.4 against 9.1 ms of the CPU
-//!   and 10.6 against 6.6 ms of the GPU per frame of a resize.
+//!   would leave a faint line there, so the ring is the coverage of a path with both outlines instead. The renderer
+//!   draws an antialiased fill with a color under a cutout as one ring of its own, see `ShapeDraw::as_ring()`, which
+//!   gives the same pixels without a clip for each ring.
 //! - FillPath with a color: the coverage of the path, with its winding rule and compositing operator. A path of rounded
 //!   rects that lie apart, see rounded_rect_paths.rs, is a fill of each rounded rect. With a gradient paint style, it
 //!   is the same coverage with the gradient, see gradient_draws.rs.
@@ -50,7 +49,7 @@ use crate::surfaces::path_coverage::{
 use crate::surfaces::rounded_rect_paths::rounded_rects_of_contours;
 use compositor_renderer::{
     AffineTransform, BlendMode, ClipMode, Color as GpuColor, CornerRadii, CornerRadius, Coverage, Draw, FillRule,
-    Gradient, IntRect as GpuIntRect, Paint, PathElement, Point, Rect, Transform,
+    Gradient, IntRect as GpuIntRect, Paint, PathElement, Point, Rect, RoundedRect, RoundedRectRing, Transform,
 };
 use libcompositing_rust::display_list::commands::{
     DisplayListCommandType, DisplayListDataSpan, DisplayListPaintStyle, DrawEllipse, DrawLine, DrawRect, FillPath,
@@ -176,7 +175,58 @@ impl ShapeDraw {
             ShapePaint::Gradient(gradient) => gradient_draws::data_texels(gradient),
         }
     }
+
+    /// The ring of the renderer that gives the pixels of this draw under a clip that takes the cutout away too. The
+    /// renderer has one for an antialiased rect or rounded rect with a color, where the cutout is a rounded rect under
+    /// the same transform.
+    pub fn as_ring(&self, cutout: &NativeElement) -> Option<RoundedRectRing<'static>> {
+        let (rect, radii, transform, paint, blend_mode) = match self {
+            Self::FillRect {
+                rect,
+                transform,
+                paint,
+                blend_mode,
+                antialias: true,
+            } => (rect, CornerRadii::default(), transform, paint, blend_mode),
+            Self::FillRoundedRect {
+                rect,
+                radii,
+                transform,
+                paint,
+                blend_mode,
+            } => (rect, *radii, transform, paint, blend_mode),
+            _ => return None,
+        };
+        let ShapePaint::Color(color) = paint else {
+            return None;
+        };
+        let NativeElement {
+            shape:
+                NativeShape::RoundedRect {
+                    rect: inner,
+                    radii: inner_radii,
+                    transform: inner_transform,
+                },
+            mode: ClipMode::Difference,
+        } = cutout
+        else {
+            return None;
+        };
+        (transform == inner_transform).then_some(RoundedRectRing {
+            outer: RoundedRect { rect: *rect, radii },
+            inner: RoundedRect {
+                rect: *inner,
+                radii: *inner_radii,
+            },
+            transform: *transform,
+            paint: Paint::Color(*color),
+            blend_mode: *blend_mode,
+        })
+    }
 }
+
+/// The texels that a ring of the renderer puts into the data texture of a list.
+pub const RING_DATA_TEXELS: usize = 3;
 
 /// The draws of one shape command.
 #[derive(Default)]

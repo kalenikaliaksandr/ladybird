@@ -332,6 +332,10 @@ fn to_rect(rect: IntRect) -> Rect {
     Rect::new(rect.x as f32, rect.y as f32, rect.width as f32, rect.height as f32)
 }
 
+/// The most texels that a shadow puts into the data texture of a list where the renderer draws it from its cache of
+/// shadows.
+pub const CACHED_SHADOW_DATA_TEXELS: usize = 6;
+
 /// The largest sigma in pixels whose blur was measured against Skia's: from 2 up to it, a blurred rounded rect stays
 /// within 2 levels of Skia away from the edges of its clip.
 const LARGEST_MEASURED_SIGMA: f32 = 100.0;
