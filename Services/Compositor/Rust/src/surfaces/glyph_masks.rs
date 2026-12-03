@@ -24,6 +24,13 @@
 //!    the class is the top 3 bits of the luminance of those. The alpha of the color does not change it.
 //! 4. Skia draws the glyphs of text that is larger than 256 pixels on the device as paths, which no mask stands for.
 //! 5. Skia draws nothing of a run of more than 2^21 glyphs.
+//! 6. Under a matrix that turns, skews or flips, without perspective, Skia maps the position of a glyph through the whole
+//!    matrix, and adds 1/8 on both axes: a mask depends on the quarter of a pixel along x and along y, and on the
+//!    linear part of the matrix, which takes the place of its scale in the strike. Where the matrix turns by a multiple
+//!    of 90 degrees, only the axis that the text runs along has quarters, and Skia adds 1/2 along the other, as along y
+//!    in rule 2. The masks of such a strike change with any change of the angle, so an animation makes new masks in
+//!    each frame. The painter makes at most `MOST_TRANSFORMED_MASKS_PER_FRAME` of them in a frame, and drops the
+//!    strikes of matrices that were not drawn for `TRANSFORMED_STRIKE_FRAMES` frames.
 
 use crate::raster_host::{
     FfiCanvasState, FfiGlyphMaskRequest, FfiGlyphRun, FfiGlyphRunFont, FfiRasterHost, GlyphRunDrawing,
@@ -53,9 +60,20 @@ pub const GLYPH_RECORD_SIZE: usize = 12;
 /// The most glyphs of a run that Skia draws, see rule 5.
 pub const MOST_GLYPHS_OF_A_RUN: usize = 1 << 21;
 
-/// The key of a glyph holds the index of its strike in the bits from here up.
-const STRIKE_SHIFT: u32 = 42;
+/// The key of a glyph holds, from bit 0 up: the glyph id in 16 bits, the quarter of a pixel along x and along y in 2
+/// bits each, the color key in 24 bits, and the index of its strike.
+const QUARTER_X_SHIFT: u32 = 16;
+const QUARTER_Y_SHIFT: u32 = 18;
+const COLOR_SHIFT: u32 = 20;
+const STRIKE_SHIFT: u32 = 44;
 const STRIKE_COUNT: u32 = 1 << (64 - STRIKE_SHIFT);
+
+/// The most masks of strikes of matrices that turn, skew or flip that the cache makes in one frame, see rule 6. Runs that
+/// need more fall back to Skia.
+const MOST_TRANSFORMED_MASKS_PER_FRAME: u32 = 512;
+
+/// The strikes of such matrices that no run drew for this many frames are dropped with their masks.
+const TRANSFORMED_STRIKE_FRAMES: u64 = 30;
 
 /// Why the GPU does not draw a glyph run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +82,32 @@ pub enum RunFallback {
     Drawing(GlyphRunDrawing),
     /// A glyph has no mask that the atlas can hold, or lies too far away.
     Mask,
+    /// The masks of the run would take more than the masks of such strikes may take in a frame, see rule 6.
+    TransformedMaskBudget,
+}
+
+/// The canvas matrix of a run that turns, skews or flips, without perspective: x' = a x + c y + e and y' = b x + d y + f.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RunMatrix {
+    pub a: f32,
+    pub b: f32,
+    pub c: f32,
+    pub d: f32,
+    pub e: f32,
+    pub f: f32,
+}
+
+impl RunMatrix {
+    /// Which axes get quarters of a pixel, see rule 6.
+    fn subpixel_axes(&self) -> (bool, bool) {
+        if self.b == 0.0 && self.c == 0.0 {
+            (true, false)
+        } else if self.a == 0.0 && self.d == 0.0 {
+            (false, true)
+        } else {
+            (true, true)
+        }
+    }
 }
 
 /// A glyph run, with the state of the canvas that it is drawn under.
@@ -73,7 +117,10 @@ pub struct RunToPlace<'a> {
     pub scale: f32,
     pub translation: FloatPoint,
     pub color: Color,
+    /// The clip, and the matrix where it only scales by positive factors and translates.
     pub state: &'a FfiCanvasState,
+    /// The matrix where it turns, skews or flips, which takes the place of that of `state`.
+    pub matrix: Option<RunMatrix>,
 }
 
 /// A mask to draw at a pixel of the target.
@@ -91,6 +138,8 @@ struct RunFont {
     ascent: f32,
     masks_follow_luminance: bool,
     strike: u32,
+    /// For a strike of a matrix that turns, skews or flips: the frame in which a run last drew with it.
+    last_frame: Option<u64>,
 }
 
 /// What names the font of a run in a painting. Font ids are those of a context and of its kind of resources, and
@@ -104,6 +153,8 @@ struct RunFontKey {
     font_smoothing: u8,
     matrix_scale_x: u32,
     matrix_scale_y: u32,
+    matrix_skew_x: u32,
+    matrix_skew_y: u32,
     draws_lcd_text: bool,
 }
 
@@ -172,6 +223,12 @@ pub struct GlyphCounters {
     /// Strikes that no font of a context draws with any more, and their masks, which were dropped.
     pub forgotten_strikes: u64,
     pub forgotten_masks: u64,
+    /// Runs under a matrix that turns, skews or flips, the masks asked of the host for them, the runs that fell back as their
+    /// masks were over the budget of a frame, and the strikes of such matrices dropped as no run drew with them.
+    pub transformed_runs: u64,
+    pub transformed_misses: u64,
+    pub transformed_over_budget: u64,
+    pub transformed_strikes_dropped: u64,
 }
 
 impl GlyphCounters {
@@ -188,12 +245,18 @@ impl GlyphCounters {
         self.evictions += other.evictions;
         self.forgotten_strikes += other.forgotten_strikes;
         self.forgotten_masks += other.forgotten_masks;
+        self.transformed_runs += other.transformed_runs;
+        self.transformed_misses += other.transformed_misses;
+        self.transformed_over_budget += other.transformed_over_budget;
+        self.transformed_strikes_dropped += other.transformed_strikes_dropped;
     }
 
     pub fn to_json(&self) -> String {
         format!(
             "{{\"runs\":{},\"glyphs\":{},\"hits\":{},\"misses\":{},\"empty\":{},\"uploads\":{},\"upload_bytes\":{},\
-             \"making_us\":{},\"uploading_us\":{},\"evictions\":{},\"forgotten_strikes\":{},\"forgotten_masks\":{}}}",
+             \"making_us\":{},\"uploading_us\":{},\"evictions\":{},\"forgotten_strikes\":{},\"forgotten_masks\":{},\
+             \"transformed_runs\":{},\"transformed_misses\":{},\"transformed_over_budget\":{},\
+             \"transformed_strikes_dropped\":{}}}",
             self.runs,
             self.glyphs,
             self.hits,
@@ -206,6 +269,10 @@ impl GlyphCounters {
             self.evictions,
             self.forgotten_strikes,
             self.forgotten_masks,
+            self.transformed_runs,
+            self.transformed_misses,
+            self.transformed_over_budget,
+            self.transformed_strikes_dropped,
         )
     }
 }
@@ -222,6 +289,9 @@ pub struct GlyphCache {
     counters: GlyphCounters,
     /// How many times all masks were dropped, which makes the masks placed before invalid.
     evictions: u64,
+    /// The number of the frame, and the masks of strikes of matrices that turn, skew or flip made in it, see rule 6.
+    frame: u64,
+    transformed_masks_in_frame: u32,
     // What one run uses, kept to save allocations.
     run_glyphs: Vec<RunGlyph>,
     requests: Vec<FfiGlyphMaskRequest>,
@@ -242,6 +312,8 @@ impl GlyphCache {
             coverage: keeps_coverage.then(FastMap::default),
             counters: GlyphCounters::default(),
             evictions: 0,
+            frame: 0,
+            transformed_masks_in_frame: 0,
             run_glyphs: Vec::new(),
             requests: Vec::new(),
             request_keys: Vec::new(),
@@ -315,9 +387,20 @@ impl GlyphCache {
             drawing => return Err(RunFallback::Drawing(drawing)),
         }
         self.counters.runs += 1;
-        let result = self
-            .look_up(run, font)
-            .and_then(|()| self.make_requested(renderer, host, request, run.color, font));
+        let transformed = run.matrix.is_some();
+        self.counters.transformed_runs += u64::from(transformed);
+        let result = self.look_up(run, font).and_then(|()| {
+            if transformed {
+                let masks = self.transformed_masks_in_frame + self.requests.len() as u32;
+                if masks > MOST_TRANSFORMED_MASKS_PER_FRAME {
+                    self.counters.transformed_over_budget += 1;
+                    return Err(RunFallback::TransformedMaskBudget);
+                }
+                self.transformed_masks_in_frame = masks;
+                self.counters.transformed_misses += self.requests.len() as u64;
+            }
+            self.make_requested(renderer, host, request, run.color, font)
+        });
         if let Err(fallback) = result {
             self.abandon_requests();
             return Err(fallback);
@@ -359,19 +442,29 @@ impl GlyphCache {
             font_smoothing: request.font_smoothing,
             matrix_scale_x: request.matrix_scale_x.to_bits(),
             matrix_scale_y: request.matrix_scale_y.to_bits(),
+            matrix_skew_x: request.matrix_skew_x.to_bits(),
+            matrix_skew_y: request.matrix_skew_y.to_bits(),
             draws_lcd_text,
         };
-        if let Some(font) = self.run_fonts.get(&key) {
+        if let Some(font) = self.run_fonts.get_mut(&key) {
+            if font.last_frame.is_some() {
+                font.last_frame = Some(self.frame);
+            }
             return *font;
         }
         let mut answer = FfiGlyphRunFont::default();
         // SAFETY: The host outlives the cache, reads the run during the call, and writes the answer.
         unsafe { (host.glyph_run_font)(host.host, request, &raw mut answer) };
+        let upright = request.matrix_skew_x == 0.0
+            && request.matrix_skew_y == 0.0
+            && request.matrix_scale_x > 0.0
+            && request.matrix_scale_y > 0.0;
         let mut font = RunFont {
             drawing: answer.drawing,
             ascent: answer.ascent,
             masks_follow_luminance: answer.masks_follow_luminance,
             strike: 0,
+            last_frame: (!upright).then_some(self.frame),
         };
         if font.drawing == GlyphRunDrawing::Masks {
             font.strike = match self.strikes.get_mut(&answer.strike) {
@@ -401,12 +494,32 @@ impl GlyphCache {
         self.requests.clear();
         self.request_keys.clear();
         let state = run.state;
-        let (scale_x, scale_y) = (state.scale_x, state.scale_y);
-        // NB: Skia adds the origin to the translation of the matrix first, see rule 1.
-        let origin_x = run.translation.x * scale_x + state.translate_x;
-        let origin_y = run.translation.y * scale_y + state.translate_y;
+        let matrix = run.matrix.unwrap_or(RunMatrix {
+            a: state.scale_x,
+            b: 0.0,
+            c: 0.0,
+            d: state.scale_y,
+            e: state.translate_x,
+            f: state.translate_y,
+        });
+        // NB: Skia adds the origin to the translation of the matrix first, see rules 1 and 6.
+        let (origin_x, origin_y) = match run.matrix {
+            None => (
+                run.translation.x * matrix.a + matrix.e,
+                run.translation.y * matrix.d + matrix.f,
+            ),
+            Some(m) => (
+                run.translation.x * m.a + (run.translation.y * m.c + m.e),
+                run.translation.x * m.b + (run.translation.y * m.d + m.f),
+            ),
+        };
+        let (subpixel_x, subpixel_y) = match run.matrix {
+            None => (true, false),
+            Some(m) => m.subpixel_axes(),
+        };
+        let shift = |subpixel: bool| if subpixel { 0.125 } else { 0.5 };
         let color = color_key(run.color, font.masks_follow_luminance);
-        let base_key = u64::from(font.strike) << STRIKE_SHIFT | u64::from(color) << 18;
+        let base_key = u64::from(font.strike) << STRIKE_SHIFT | u64::from(color) << COLOR_SHIFT;
         for record in run.glyphs.as_chunks::<GLYPH_RECORD_SIZE>().0 {
             let (words, _) = record.as_chunks::<4>();
             let x = f32::from_ne_bytes(words[0]);
@@ -417,14 +530,33 @@ impl GlyphCache {
             // The blob of the run holds these positions, see make_text_blob().
             let position_x = x * run.scale;
             let position_y = (y + font.ascent) * run.scale;
-            let shifted_x = position_x * scale_x + origin_x + 0.125;
+            let (device_x, device_y) = match run.matrix {
+                None => (position_x * matrix.a + origin_x, position_y * matrix.d + origin_y),
+                Some(m) => (
+                    position_x * m.a + (position_y * m.c + origin_x),
+                    position_x * m.b + (position_y * m.d + origin_y),
+                ),
+            };
+            let shifted_x = device_x + shift(subpixel_x);
+            let shifted_y = device_y + shift(subpixel_y);
             let pixel_x = shifted_x.floor();
-            let pixel_y = (position_y * scale_y + origin_y + 0.5).floor();
+            let pixel_y = shifted_y.floor();
             if !(pixel_x.abs() < 1e8 && pixel_y.abs() < 1e8) {
                 return Err(RunFallback::Mask);
             }
-            let quarter = ((shifted_x - pixel_x) * 4.0).floor().clamp(0.0, 3.0) as u8;
-            let key = base_key | u64::from(quarter) << 16 | u64::from(glyph_id);
+            let quarter = |subpixel: bool, shifted: f32, pixel: f32| {
+                if subpixel {
+                    ((shifted - pixel) * 4.0).floor().clamp(0.0, 3.0) as u8
+                } else {
+                    0
+                }
+            };
+            let quarter_x = quarter(subpixel_x, shifted_x, pixel_x);
+            let quarter_y = quarter(subpixel_y, shifted_y, pixel_y);
+            let key = base_key
+                | u64::from(quarter_x) << QUARTER_X_SHIFT
+                | u64::from(quarter_y) << QUARTER_Y_SHIFT
+                | u64::from(glyph_id);
             let mask = match self.glyphs.entry(key) {
                 Entry::Occupied(slot) => match slot.get() {
                     GlyphSlot::Empty => {
@@ -446,7 +578,8 @@ impl GlyphCache {
                     slot.insert(GlyphSlot::Requested(index));
                     self.requests.push(FfiGlyphMaskRequest {
                         glyph_id,
-                        subpixel_x: quarter,
+                        subpixel_x: quarter_x,
+                        subpixel_y: quarter_y,
                     });
                     self.request_keys.push(key);
                     MaskOfGlyph::Requested(index)
@@ -560,6 +693,41 @@ impl GlyphCache {
             }
             keeps
         });
+        self.release_strikes(&released);
+    }
+
+    /// Starts the next frame. Drops the strikes of matrices that turn, skew or flip that no run drew with for
+    /// `TRANSFORMED_STRIKE_FRAMES` frames, with their masks, see rule 6. Draws that read the atlas must run first.
+    pub fn end_frame(&mut self) {
+        self.frame += 1;
+        self.transformed_masks_in_frame = 0;
+        let mut released = Vec::new();
+        let frame = self.frame;
+        self.run_fonts.retain(|_, font| {
+            let keeps = font
+                .last_frame
+                .is_none_or(|last| last + TRANSFORMED_STRIKE_FRAMES >= frame);
+            if !keeps && font.drawing == GlyphRunDrawing::Masks {
+                released.push(font.strike);
+            }
+            keeps
+        });
+        let forgotten_before = self.counters.forgotten_strikes;
+        self.release_strikes(&released);
+        self.counters.transformed_strikes_dropped += self.counters.forgotten_strikes - forgotten_before;
+    }
+
+    /// Whether `end_frame()` can drop masks, so that the draws that read the atlas must run first.
+    pub fn drops_masks_at_frame_end(&self) -> bool {
+        let frame = self.frame + 1;
+        self.run_fonts.values().any(|font| {
+            font.last_frame
+                .is_some_and(|last| last + TRANSFORMED_STRIKE_FRAMES < frame)
+        })
+    }
+
+    /// Takes one user from each of the strikes, and drops the strikes that no run font uses any more, with their masks.
+    fn release_strikes(&mut self, released: &[u32]) {
         if released.is_empty() {
             return;
         }

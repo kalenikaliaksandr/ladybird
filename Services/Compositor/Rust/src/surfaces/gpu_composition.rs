@@ -1238,6 +1238,12 @@ impl GpuComposition {
         if self.paint_depth.get() > 0 {
             return;
         }
+        // The masks that the glyph cache drops at the end of the frame can be given out again, so the draws that read
+        // them run first.
+        if self.glyphs.borrow().drops_masks_at_frame_end() {
+            self.flush_painters();
+        }
+        self.glyphs.borrow_mut().end_frame();
         let mut frame = std::mem::take(&mut *self.frame.borrow_mut());
         let glyphs = self.glyphs.borrow_mut().take_counters();
         frame.glyphs.add(&glyphs);

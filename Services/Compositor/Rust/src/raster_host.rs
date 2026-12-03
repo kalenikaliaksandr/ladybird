@@ -262,9 +262,12 @@ pub struct FfiGlyphRun {
     /// The scale and the font smoothing of the command.
     pub scale: f32,
     pub font_smoothing: u8,
-    /// The scale of the canvas matrix, which only scales and translates, by positive factors.
+    /// The linear part of the canvas matrix, which has no perspective: x' = scale_x * x + skew_x * y and
+    /// y' = skew_y * x + scale_y * y. Where the skews are 0, the scales are positive.
     pub matrix_scale_x: f32,
     pub matrix_scale_y: f32,
+    pub matrix_skew_x: f32,
+    pub matrix_skew_y: f32,
     /// A surface with the text settings of the one that the run is drawn into. Its text contrast and gamma change the
     /// masks.
     pub surface: *const PaintingSurface,
@@ -320,7 +323,7 @@ pub struct FfiImageFramePixels {
 }
 
 /// The number of words that tell strikes apart.
-pub const STRIKE_WORDS: usize = 12;
+pub const STRIKE_WORDS: usize = 13;
 
 /// How the host draws the glyphs of a run.
 #[repr(C)]
@@ -331,17 +334,19 @@ pub struct FfiGlyphRunFont {
     pub ascent: f32,
     /// Whether the masks depend on the color only through its luminance class. Else they depend on its RGB.
     pub masks_follow_luminance: bool,
-    /// Everything else that the masks depend on: the typeface, the size and style of the font, the scale of the matrix,
-    /// and the text settings of the surface. Equal words name the same masks.
+    /// Everything else that the masks depend on: the typeface, the size and style of the font, the linear part of the
+    /// matrix, and the text settings of the surface. Equal words name the same masks.
     pub strike: [u32; STRIKE_WORDS],
 }
 
-/// A glyph mask to make: the glyph, placed at a whole pixel plus `subpixel_x` quarters of a pixel along x.
+/// A glyph mask to make: the glyph, placed at a whole pixel plus `subpixel_x` quarters of a pixel along x and
+/// `subpixel_y` quarters along y.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct FfiGlyphMaskRequest {
     pub glyph_id: u16,
     pub subpixel_x: u8,
+    pub subpixel_y: u8,
 }
 
 /// The entry points of the mechanism the core drives, and the object they are called on:

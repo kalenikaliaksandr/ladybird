@@ -22,8 +22,9 @@
 //!   the pixels that it covers at all.
 //! - A rounded rect clips as its rect where its corners lie outside the clip.
 //! - A layer starts with a clip of its own bounds: the bounds of the clip around it, cut to its content bounds mapped and
-//!   rounded out with a tolerance of 1/1000 of a pixel. A layer that draws nothing, as one whose opacity rounds to 0,
-//!   one under an empty clip or one under a matrix that cannot be inverted, empties the clip instead.
+//!   rounded out with a tolerance of 1/1000 of a pixel. Under perspective, only Skia knows them. A layer that draws
+//!   nothing, as one whose opacity rounds to 0, one under an empty clip or one under a matrix that cannot be inverted,
+//!   empties the clip instead.
 //! - `device_clip_bounds()` answers the bounds, and (0, 0, 0, 0) for an empty clip.
 //! - `would_be_fully_clipped()` maps the rect through the matrix, clipped to w > 0 under perspective, and answers whether
 //!   it misses the bounds grown by one pixel on each side. An empty clip rejects every rect, and so does a rect that
@@ -866,7 +867,10 @@ impl CanvasState {
                 [0.0; 4]
             } else if is_scale_translate(&device) {
                 map_rect_scale_translate(&device, content)
+            } else if MatrixClass::of(&device) == MatrixClass::Affine {
+                map_rect_4x4(&device, content)
             } else {
+                // Under perspective, Skia's bounds were measured a pixel narrower than the rect mapped and rounded out.
                 return LayerBounds::Unknown;
             };
             // Skia rounds out with a tolerance of 1/1000 of a pixel.
@@ -1084,6 +1088,39 @@ pub fn normalized_perspective(matrix: &FloatMatrix4x4) -> FloatMatrix4x4 {
         m[3][3] = 1.0;
     }
     result
+}
+
+/// What a matrix does to points with z = 0, which the counters of the painter tell apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatrixClass {
+    ScaleTranslate,
+    /// Rotation, skew and the rest of 2D maps.
+    Affine,
+    Perspective,
+}
+
+impl MatrixClass {
+    pub const ALL: [Self; 3] = [Self::ScaleTranslate, Self::Affine, Self::Perspective];
+
+    pub fn of(matrix: &FloatMatrix4x4) -> Self {
+        let device = normalized_perspective(matrix);
+        let m = &device.elements;
+        if is_scale_translate(&device) {
+            Self::ScaleTranslate
+        } else if m[3][0] == 0.0 && m[3][1] == 0.0 && m[3][3] == 1.0 {
+            Self::Affine
+        } else {
+            Self::Perspective
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ScaleTranslate => "scale_translate",
+            Self::Affine => "affine",
+            Self::Perspective => "perspective",
+        }
+    }
 }
 
 /// Whether the 3x3 matrix that Skia makes of the 4x4 one only scales and translates, see SkMatrix::getType().

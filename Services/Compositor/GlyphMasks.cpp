@@ -5,6 +5,7 @@
  */
 
 #include <AK/BitCast.h>
+#include <AK/Math.h>
 #include <AK/StdLibExtras.h>
 #include <AK/Vector.h>
 #include <Compositor/DisplayListRasterCache.h>
@@ -64,7 +65,25 @@ RustFFI::FfiGlyphRunFont describe_glyph_run_font(Gfx::Font const& font, RustFFI:
         result.drawing = RustFFI::GlyphRunDrawing::ColorGlyphs;
         return result;
     }
-    auto largest_scale = max(run.matrix_scale_x * sk_font->getScaleX(), run.matrix_scale_y);
+    bool is_upright = run.matrix_skew_x == 0 && run.matrix_skew_y == 0 && run.matrix_scale_x > 0 && run.matrix_scale_y > 0;
+#if defined(AK_OS_MACOS) || defined(AK_OS_WINDOWS)
+    // NB: How Skia places glyphs under a matrix that turns, skews or flips was only measured with FreeType.
+    if (!is_upright) {
+        result.drawing = RustFFI::GlyphRunDrawing::UnmeasuredPlacement;
+        return result;
+    }
+#endif
+    // The longest that the matrix makes a unit of the font: the largest singular value of its linear part, with the
+    // horizontal scale of the font.
+    auto a = run.matrix_scale_x * sk_font->getScaleX();
+    auto b = run.matrix_skew_y * sk_font->getScaleX();
+    auto c = run.matrix_skew_x;
+    auto d = run.matrix_scale_y;
+    auto sum_of_squares = a * a + b * b + c * c + d * d;
+    auto determinant = a * d - b * c;
+    auto largest_scale = is_upright
+        ? max(a, d)
+        : AK::sqrt((sum_of_squares + AK::sqrt(max(0.0f, sum_of_squares * sum_of_squares - 4 * determinant * determinant))) / 2);
     if (sk_font->getSize() * largest_scale * (1 + AK::abs(sk_font->getSkewX())) > largest_text_size_drawn_from_masks) {
         result.drawing = RustFFI::GlyphRunDrawing::Paths;
         return result;
@@ -97,7 +116,8 @@ RustFFI::FfiGlyphRunFont describe_glyph_run_font(Gfx::Font const& font, RustFFI:
         bit_cast<u32>(properties.textGamma()),
         properties.flags(),
         static_cast<u32>(properties.pixelGeometry()),
-        0,
+        bit_cast<u32>(run.matrix_skew_x),
+        bit_cast<u32>(run.matrix_skew_y),
     };
     static_assert(sizeof(strike) == sizeof(result.strike));
     for (size_t i = 0; i < array_size(strike); ++i)
@@ -124,7 +144,7 @@ void make_glyph_masks(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, Sk
     auto largest_font_bounds = 4 * sk_font->getSize();
     if ((metrics.fFlags & SkFontMetrics::kBoundsInvalid_Flag) != 0 || !font_bounds.isFinite() || font_bounds.width() > largest_font_bounds || font_bounds.height() > largest_font_bounds)
         font_bounds = SkRect::MakeEmpty();
-    auto device_scale = SkMatrix::Scale(run.matrix_scale_x, run.matrix_scale_y);
+    auto device_matrix = SkMatrix::MakeAll(run.matrix_scale_x, run.matrix_skew_x, 0, run.matrix_skew_y, run.matrix_scale_y, 0, 0, 0, 1);
 
     SkPaint paint;
     paint.setColor(Gfx::to_skia_color(color.with_alpha(255)));
@@ -135,7 +155,7 @@ void make_glyph_masks(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, Sk
         SkRect glyph_bounds;
         sk_font->getBounds({ &glyph, 1 }, { &glyph_bounds, 1 }, nullptr);
         glyph_bounds.join(font_bounds);
-        auto bounds = device_scale.mapRect(glyph_bounds).roundOut();
+        auto bounds = device_matrix.mapRect(glyph_bounds).roundOut();
         SkTextBlobBuilder builder;
         auto const& blob_run = builder.allocRunPos(*sk_font, 1);
         blob_run.glyphs[0] = glyph;
@@ -159,8 +179,10 @@ void make_glyph_masks(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, Sk
                 break;
             auto& canvas = *surface->getCanvas();
             canvas.clear(SK_ColorTRANSPARENT);
-            // A glyph at (0, 0) of the blob lands at the translation, so at the requested quarter of a pixel exactly.
-            canvas.setMatrix(SkMatrix::MakeAll(run.matrix_scale_x, 0, origin_x + requests[i].subpixel_x * 0.25f, 0, run.matrix_scale_y, origin_y, 0, 0, 1));
+            // A glyph at (0, 0) of the blob lands at the translation, so at the requested quarters of a pixel exactly.
+            auto x = origin_x + requests[i].subpixel_x * 0.25f;
+            auto y = origin_y + requests[i].subpixel_y * 0.25f;
+            canvas.setMatrix(SkMatrix::MakeAll(run.matrix_scale_x, run.matrix_skew_x, x, run.matrix_skew_y, run.matrix_scale_y, y, 0, 0, 1));
             canvas.drawTextBlob(blob, 0, 0, paint);
 
             int left = width, top = height, right = -1, bottom = -1;
