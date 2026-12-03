@@ -26,6 +26,18 @@ rustc-demangle = "0.1"
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "android"))'.dependencies]
 ash = { version = "0.38", default-features = false }
 
+# Names the Metal device of an adapter, which wgpu does not report, and hands Metal textures to wgpu, which takes them
+# as objects of these crates. wgpu depends on both already.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-metal = { version = "0.3", default-features = false, features = [
+    "std",
+    "MTLDevice",
+    "MTLPixelFormat",
+    "MTLResource",
+    "MTLTexture",
+] }
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",

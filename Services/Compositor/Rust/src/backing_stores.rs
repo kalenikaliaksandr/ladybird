@@ -126,8 +126,9 @@ impl Default for FfiNewStore {
     }
 }
 
-/// An image that C++ made on the device of the renderer, as it hands it over: the `VkImage`, and the C++ object that
-/// owns the image and its memory, with the function that gives up the one reference to that object.
+/// An image that C++ made on the device of the renderer, as it hands it over: the `VkImage`, or on macOS the
+/// `id<MTLTexture>` over the IOSurface of the store, and the C++ object that owns the image and its memory, with the
+/// function that gives up the one reference to that object.
 #[repr(C)]
 pub struct FfiRendererImage {
     pub image: u64,

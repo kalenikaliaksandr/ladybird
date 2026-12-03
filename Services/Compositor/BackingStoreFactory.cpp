@@ -22,7 +22,54 @@
 #    include <LibGfx/D3DSharedTexture.h>
 #endif
 
+#ifdef AK_OS_MACOS
+#    include <AK/NeverDestroyed.h>
+#endif
+
 namespace Compositor {
+
+#ifdef AK_OS_MACOS
+// The device of the renderer that draws through wgpu, which owns it. The textures made on it refer to it until they
+// are gone, so it is never released.
+static RefPtr<Gfx::MetalContext>& renderer_metal_context()
+{
+    static NeverDestroyed<RefPtr<Gfx::MetalContext>> context;
+    return *context;
+}
+
+void draw_stores_on_renderer_device(RustFFI::FfiRendererMetalDevice const& device)
+{
+    VERIFY(!renderer_metal_context());
+    renderer_metal_context() = Gfx::create_metal_context_over(device.device, device.queue);
+}
+
+// A texture over the IOSurface of the buffer on the device of the renderer, or null where the renderer does not draw
+// the stores.
+static OwnPtr<Gfx::MetalTexture> create_renderer_texture(Gfx::SharedImageBuffer const& buffer)
+{
+    if (!renderer_metal_context())
+        return {};
+    return renderer_metal_context()->create_texture_from_iosurface(buffer.iosurface_handle(), Gfx::MetalTextureFormat::BGRA8, 0);
+}
+
+// A store over a new IOSurface that the window server shows, which the renderer draws into through a texture over it.
+// Skia paints into it in memory.
+static ErrorOr<NewBackingStore> create_renderer_store_shown_by_window_server(Gfx::IntSize size)
+{
+    auto buffer = make<Gfx::SharedImageBuffer>(TRY(Gfx::SharedImageBuffer::try_create(size)));
+    auto renderer_texture = create_renderer_texture(*buffer);
+    auto painting_surface = Gfx::PaintingSurface::wrap_bitmap(*buffer->bitmap());
+    auto const& buffer_of_surface = *buffer;
+    auto surface = PresentableSurface::create_over_iosurface(move(painting_surface), Gfx::PaintingSurface::Origin::TopLeft, buffer_of_surface, move(buffer));
+    return NewBackingStore {
+        .surface = surface->painting_surface(),
+        .window_server_surface = move(surface),
+        .shared_image_buffer = nullptr,
+        .shared_image = {},
+        .renderer_texture = move(renderer_texture),
+    };
+}
+#endif
 
 #if defined(USE_DIRECTX) || defined(USE_VULKAN)
 static NonnullRefPtr<Gfx::PaintingSurface> create_gpu_painting_surface_with_bitmap_flush(Gfx::IntSize size, Gfx::SharedImageBuffer& buffer, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context)
@@ -214,11 +261,17 @@ static ErrorOr<NewBackingStore> create_shared_bitmap_backing_store(Gfx::IntSize 
     auto shared_image_buffer = make<Gfx::SharedImageBuffer>(Gfx::SharedImageBuffer::create(size));
     auto surface = create_shareable_bitmap_backing_store(size, *shared_image_buffer, skia_backend_context);
     auto shared_image = shared_image_buffer->export_shared_image();
+#ifdef AK_OS_MACOS
+    auto renderer_texture = create_renderer_texture(*shared_image_buffer);
+#endif
     return NewBackingStore {
         .surface = move(surface),
         .window_server_surface = nullptr,
         .shared_image_buffer = move(shared_image_buffer),
         .shared_image = move(shared_image),
+#ifdef AK_OS_MACOS
+        .renderer_texture = move(renderer_texture),
+#endif
     };
 }
 
@@ -272,6 +325,10 @@ ErrorOr<NewBackingStore> create_backing_store(RustFFI::StoreKind kind, Gfx::IntS
     case RustFFI::StoreKind::SharedGpuImage:
         return create_shared_gpu_image_backing_store(size, skia_backend_context);
     case RustFFI::StoreKind::ShownByWindowServer: {
+#ifdef AK_OS_MACOS
+        if (renderer_metal_context())
+            return create_renderer_store_shown_by_window_server(size);
+#endif
         auto surface = TRY(PresentableSurface::try_create_for_stores(size, skia_backend_context));
         return NewBackingStore {
             .surface = surface->painting_surface(),

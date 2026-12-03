@@ -128,6 +128,36 @@ pub extern "C" fn compositor_renderer_gpu_device_vulkan_device(
     true
 }
 
+/// The Metal objects of the device of the renderer, which C++ makes the textures of stores with. Each lives as long as
+/// the device.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+pub struct FfiRendererMetalDevice {
+    /// The `id<MTLDevice>`.
+    pub device: *mut c_void,
+    /// The `id<MTLCommandQueue>` that wgpu submits to.
+    pub queue: *mut c_void,
+}
+
+/// Writes the objects that C++ makes the textures of the stores that the presentation shares with, and answers
+/// whether those stores are to be textures of the device.
+#[cfg(target_os = "macos")]
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_renderer_gpu_device_metal_device(
+    device: &RendererGpuDevice,
+    metal_device: &mut FfiRendererMetalDevice,
+) -> bool {
+    let Some(written) = device
+        .shared_textures
+        .as_ref()
+        .and_then(|shared_textures| shared_textures.metal_device(&device.device))
+    else {
+        return false;
+    };
+    *metal_device = written;
+    true
+}
+
 /// Has `callback` called with `argument` from a later `compositor_renderer_gpu_device_poll()`, once the GPU is done with
 /// the work submitted to the device so far.
 ///

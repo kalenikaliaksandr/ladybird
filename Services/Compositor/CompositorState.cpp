@@ -1019,6 +1019,14 @@ bool CompositorState::create_store(Web::CompositorContextId context_id, RustFFI:
             .release = [](void* image) { static_cast<Gfx::VulkanImage*>(image)->unref(); },
         };
     }
+#elif defined(AK_OS_MACOS)
+    if (store.renderer_texture) {
+        new_store.renderer_image = {
+            .image = reinterpret_cast<u64>(store.renderer_texture->texture()),
+            .owner = store.renderer_texture.leak_ptr(),
+            .release = [](void* texture) { delete static_cast<Gfx::MetalTexture*>(texture); },
+        };
+    }
 #endif
     return true;
 }

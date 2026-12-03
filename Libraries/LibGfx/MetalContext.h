@@ -52,5 +52,8 @@ public:
 };
 
 RefPtr<MetalContext> get_metal_context();
+// A context over an `id<MTLDevice>` and an `id<MTLCommandQueue>` of it that another API made, of which it keeps a
+// reference each.
+NonnullRefPtr<MetalContext> create_metal_context_over(void* device, void* queue);
 
 }

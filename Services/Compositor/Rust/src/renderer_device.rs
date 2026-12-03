@@ -20,6 +20,11 @@ pub fn create(
     use_software_adapter: bool,
     shares_textures: bool,
 ) -> Option<(GpuDevice, Option<SharedTextures>)> {
+    let default_device_identity = default_device_identity();
+    let preferred_device_identity = match &default_device_identity {
+        Some(identity) if preferred_device_identity.is_empty() => identity,
+        _ => preferred_device_identity,
+    };
     let is_preferred = |adapter: &wgpu::Adapter| {
         !preferred_device_identity.is_empty() && device_identity(adapter).as_deref() == Some(preferred_device_identity)
     };
@@ -43,9 +48,13 @@ pub fn create(
                 driver_info,
                 ..
             } = device.adapter.get_info();
-            ak::warnln!(
-                "Compositor: Opened a wgpu device on {name} ({device_type:?}, {backend}, {driver} {driver_info})"
-            );
+            // Metal names no driver.
+            let driver = format!("{driver} {driver_info}");
+            let driver = match driver.trim() {
+                "" => String::new(),
+                driver => format!(", {driver}"),
+            };
+            ak::warnln!("Compositor: Opened a wgpu device on {name} ({device_type:?}, {backend}{driver})");
             // The presentation cannot be taken to import images from a GPU that runs on the CPU.
             let shared_textures = (shares_textures && device_type != wgpu::DeviceType::Cpu)
                 .then(|| SharedTextures::new(&device, is_preferred(&device.adapter)))
@@ -187,7 +196,34 @@ fn device_identity(adapter: &wgpu::Adapter) -> Option<Vec<u8>> {
     Some([id_properties.device_uuid, id_properties.driver_uuid].concat())
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "android")))]
+/// The registry ID of the Metal device of the adapter.
+#[cfg(target_os = "macos")]
+fn device_identity(adapter: &wgpu::Adapter) -> Option<Vec<u8>> {
+    use objc2_metal::MTLDevice;
+    // SAFETY: Reading the registry ID of the device leaves the adapter as it was.
+    let adapter = unsafe { adapter.as_hal::<wgpu::hal::api::Metal>() }?;
+    Some(adapter.raw_device().registryID().to_ne_bytes().to_vec())
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "android",
+    target_os = "macos"
+)))]
 fn device_identity(_: &wgpu::Adapter) -> Option<Vec<u8>> {
+    None
+}
+
+/// The identity of the device that Skia paints on through Metal, the default device of the system, which is preferred
+/// where the presentation names none.
+#[cfg(target_os = "macos")]
+fn default_device_identity() -> Option<Vec<u8>> {
+    use objc2_metal::MTLDevice;
+    objc2_metal::MTLCreateSystemDefaultDevice().map(|device| device.registryID().to_ne_bytes().to_vec())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn default_device_identity() -> Option<Vec<u8>> {
     None
 }
