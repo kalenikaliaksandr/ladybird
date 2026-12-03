@@ -35,12 +35,19 @@
 use crate::raster_host::{FfiCanvasState, FfiGlyphRun, GlyphRunDrawing, PaintingResources};
 use crate::surfaces::glyph_masks::{GLYPH_RECORD_SIZE, MOST_GLYPHS_OF_A_RUN, PlacedMask, RunFallback, RunToPlace};
 use crate::surfaces::gpu_composition::{self, Fallback as SurfaceFallback, GpuComposition, GpuSide};
+use crate::surfaces::image_draws::{self, ImageDraw, ImageShape};
+use crate::surfaces::image_textures::ImageFallback;
 use crate::surfaces::paint_classes::{Bound, Class, Fallback, class_of};
 use crate::surfaces::painter_calls::{self, Answer, CALL_ROW_COUNT, Call, CallHandler, Isolation, row_name};
 use crate::surfaces::painter_differential::Reference;
 use crate::surfaces::painting_surface::PaintingSurface;
-use compositor_renderer::{Atlas, BlendMode, Color as GpuColor, Draw, Filter, Rect, Texture, Transform};
-use libcompositing_rust::display_list::commands::{DisplayListCommandType, DrawGlyphRun, PaintCaret, ReplayLayer};
+use compositor_renderer::{
+    Atlas, BlendMode, Color as GpuColor, Draw, Filter, Rect, SourceConstraint, Texture, Tiling, Transform,
+};
+use libcompositing_rust::display_list::commands::{
+    DisplayListCommandType, DrawCanvas, DrawGlyphRun, DrawRepeatedDecodedImageFrame, DrawScaledDecodedImageFrame,
+    DrawTiledDecodedImageFrame, PaintCaret, ReplayLayer,
+};
 use libcompositing_rust::host::FfiRasterPainter;
 use libgfx_rust::{
     Color, CompositingAndBlendingOperator, FloatMatrix4x4, FloatRect, GlyphRunOrientation, IntRect, IntSize,
@@ -67,6 +74,8 @@ pub struct DrawList {
     cut_regions: Vec<IntRect>,
     /// The masks that the glyph runs of the list draw.
     glyph_masks: Vec<PlacedMask>,
+    /// The image draws of the list.
+    images: Vec<ImageDraw>,
     /// Textures of native layers that the draws read, which go back to the spares once the draws ran.
     pub textures_to_release: Vec<Texture>,
 }
@@ -79,6 +88,7 @@ impl DrawList {
             scissor: None,
             cut_regions: Vec::new(),
             glyph_masks: Vec::new(),
+            images: Vec::new(),
             textures_to_release: Vec::new(),
         }
     }
@@ -107,6 +117,12 @@ impl DrawList {
         );
     }
 
+    fn push_images(&mut self, scissor: IntRect, images: &[ImageDraw]) {
+        let start = self.images.len();
+        self.images.extend_from_slice(images);
+        self.push(scissor, ListedDraw::Images(start..self.images.len()));
+    }
+
     /// The draws for the renderer, which borrow the textures of the list and the atlas of glyph masks.
     pub fn draws<'a>(&'a self, glyph_atlas: &'a Atlas) -> Vec<Draw<'a>> {
         let mut draws = Vec::with_capacity(self.draws.len());
@@ -122,6 +138,7 @@ impl DrawList {
                         opacity: 1.0,
                     }));
                 }
+                ListedDraw::Images(range) => draws.extend(self.images[range.clone()].iter().map(ImageDraw::as_draw)),
                 draw => draws.push(draw.as_draw()),
             }
         }
@@ -134,6 +151,7 @@ impl DrawList {
         self.scissor = None;
         self.cut_regions.clear();
         self.glyph_masks.clear();
+        self.images.clear();
         std::mem::take(&mut self.textures_to_release)
     }
 }
@@ -155,6 +173,8 @@ enum ListedDraw {
         color: GpuColor,
         masks: std::ops::Range<usize>,
     },
+    /// Draws in `DrawList::images`.
+    Images(std::ops::Range<usize>),
 }
 
 struct TextureDraw {
@@ -191,7 +211,9 @@ impl ListedDraw {
                 opacity: draw.opacity,
                 blend_mode: BlendMode::SourceOver,
             },
-            Self::Glyphs { .. } => unreachable!("DrawList::draws() draws the masks of glyph runs"),
+            Self::Glyphs { .. } | Self::Images(_) => {
+                unreachable!("DrawList::draws() draws the masks of glyph runs and the images")
+            }
         }
     }
 }
@@ -201,6 +223,8 @@ enum NativeDraw {
     Draw(ListedDraw),
     /// The masks of a glyph run, which `GpuPainter::glyph_masks` holds, in the color of the run.
     Glyphs(GpuColor),
+    /// The draws in `GpuPainter::image_draws`.
+    Images,
 }
 
 /// The draws of a painter that is open: in the list of its target, and in that of each native layer that is open,
@@ -276,7 +300,7 @@ impl WholeSkiaPaint {
 
 /// Why a call that the GPU can draw went to the shadow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LeafFallback {
+pub(super) enum LeafFallback {
     ClipNotRect,
     /// The matrix does more than scale and translate.
     Matrix,
@@ -306,10 +330,32 @@ enum LeafFallback {
     TextGlyphCount,
     /// A glyph has no mask that the atlas can hold.
     TextMask,
+    /// The context holds no such image frame.
+    ImageMissing,
+    /// The pixels of the image are not 8-bit BGRA or BGRx.
+    ImageFormat,
+    /// Skia changes the color space of the pixels of the image.
+    ImageColorSpace,
+    /// The image is larger than a texture can be, or than the share of the budget that one image may take.
+    ImageTooLarge,
+    ImageTextureCreationFailed,
+    /// Skia filters the image for force dark.
+    ImageForceDark,
+    /// The image blends with an operator other than source-over and copy.
+    ImageOperator,
+    /// The image blends with a backdrop color first.
+    ImageBackdrop,
+    /// The copies of a tiled image are not at whole pixels, where Skia filters them twice.
+    ImageFractionalTiles,
+    /// A tiled image has more copies than the GPU draws.
+    ImageTileCount,
+    /// An image without filtering is not drawn at its own size at whole pixels, where Skia and the GPU can pick other
+    /// texels where two texels meet.
+    ImageNearestScaled,
 }
 
 impl LeafFallback {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 26] = [
         Self::ClipNotRect,
         Self::Matrix,
         Self::Geometry,
@@ -325,6 +371,17 @@ impl LeafFallback {
         Self::TextPlacement,
         Self::TextGlyphCount,
         Self::TextMask,
+        Self::ImageMissing,
+        Self::ImageFormat,
+        Self::ImageColorSpace,
+        Self::ImageTooLarge,
+        Self::ImageTextureCreationFailed,
+        Self::ImageForceDark,
+        Self::ImageOperator,
+        Self::ImageBackdrop,
+        Self::ImageFractionalTiles,
+        Self::ImageTileCount,
+        Self::ImageNearestScaled,
     ];
 
     fn name(self) -> &'static str {
@@ -344,6 +401,27 @@ impl LeafFallback {
             Self::TextPlacement => "text_placement",
             Self::TextGlyphCount => "text_glyph_count",
             Self::TextMask => "text_mask",
+            Self::ImageMissing => "image_missing",
+            Self::ImageFormat => "image_format",
+            Self::ImageColorSpace => "image_color_space",
+            Self::ImageTooLarge => "image_too_large",
+            Self::ImageTextureCreationFailed => "image_texture_creation_failed",
+            Self::ImageForceDark => "image_force_dark",
+            Self::ImageOperator => "image_operator",
+            Self::ImageBackdrop => "image_backdrop",
+            Self::ImageFractionalTiles => "image_fractional_tiles",
+            Self::ImageTileCount => "image_tile_count",
+            Self::ImageNearestScaled => "image_nearest_scaled",
+        }
+    }
+
+    fn from_image_fallback(fallback: ImageFallback) -> Self {
+        match fallback {
+            ImageFallback::Missing => Self::ImageMissing,
+            ImageFallback::Format => Self::ImageFormat,
+            ImageFallback::ColorSpace => Self::ImageColorSpace,
+            ImageFallback::TooLarge => Self::ImageTooLarge,
+            ImageFallback::TextureCreationFailed => Self::ImageTextureCreationFailed,
         }
     }
 
@@ -576,6 +654,8 @@ pub struct GpuPainter<'a> {
     dirty: IntRect,
     /// The masks of the glyph run that is drawn now.
     glyph_masks: Vec<PlacedMask>,
+    /// The draws of the image command that is drawn now.
+    image_draws: Vec<ImageDraw>,
     pub counters: PainterCounters,
     /// A developer mode, see painter_differential.rs.
     pub reference: Option<Reference>,
@@ -630,6 +710,7 @@ impl<'a> GpuPainter<'a> {
             range: None,
             dirty: IntRect::default(),
             glyph_masks: Vec::new(),
+            image_draws: Vec::new(),
             counters: PainterCounters {
                 paints: 1,
                 ..Default::default()
@@ -733,17 +814,22 @@ impl<'a> GpuPainter<'a> {
                 if let Some((scissor, draw)) = draw {
                     self.cut();
                     let is_glyph_run = matches!(draw, NativeDraw::Glyphs(_));
+                    let is_image = matches!(draw, NativeDraw::Images);
                     let mut painters = self.composition.painters.borrow_mut();
                     let list = painters[self.depth].current();
                     match draw {
                         NativeDraw::Draw(draw) => list.push(scissor, draw),
                         NativeDraw::Glyphs(color) => list.push_glyphs(scissor, color, &self.glyph_masks),
+                        NativeDraw::Images => list.push_images(scissor, &self.image_draws),
                     }
                     drop(painters);
                     if let Some(reference) = &mut self.reference {
                         reference.note("native", call.row(), scissor);
                         if is_glyph_run {
                             self.check_glyph_run(call);
+                        }
+                        if is_image {
+                            self.check_image_draws(call, scissor);
                         }
                     }
                 }
@@ -770,6 +856,17 @@ impl<'a> GpuPainter<'a> {
         let state = self.shadow_state();
         if !state.clip_is_rect {
             return Err(LeafFallback::ClipNotRect);
+        }
+        if let Call::PlayCommand {
+            command_type:
+                command_type @ (DisplayListCommandType::DrawScaledDecodedImageFrame
+                | DisplayListCommandType::DrawRepeatedDecodedImageFrame
+                | DisplayListCommandType::DrawTiledDecodedImageFrame
+                | DisplayListCommandType::DrawCanvas),
+            ..
+        } = call
+        {
+            return self.native_image(call, command_type, &state);
         }
         if !state.is_scale_translate {
             return Err(LeafFallback::Matrix);
@@ -908,6 +1005,244 @@ impl<'a> GpuPainter<'a> {
                 )))
             }
             _ => unreachable!("only the calls that paint_classes.rs makes native leaves get here"),
+        }
+    }
+
+    /// The draws of an image command into `image_draws`, with their scissor, as Skia draws the command, see
+    /// image_draws.rs.
+    fn native_image(
+        &mut self,
+        call: Call<'_>,
+        command_type: DisplayListCommandType,
+        state: &FfiCanvasState,
+    ) -> Result<Option<(IntRect, NativeDraw)>, LeafFallback> {
+        let clip = state.device_clip;
+        if clip.is_empty() {
+            return Ok(None);
+        }
+        self.image_draws.clear();
+        // Under a matrix that only scales by positive factors and translates, the draws are made in pixels of the
+        // target, with their rects mapped as Skia maps them. Then two commands that land on the same pixels draw the
+        // same edges, whatever matrix each is drawn under. The commands draw under other matrices too, except where
+        // noted below.
+        let in_pixels = state.is_scale_translate && state.scale_x > 0.0 && state.scale_y > 0.0;
+        let transform = if in_pixels {
+            Transform::IDENTITY
+        } else if state.is_scale_translate {
+            image_draws::scale_translate_transform(state)
+        } else {
+            let Answer::Matrix(matrix) = self.forward(Call::CanvasMatrix) else {
+                unreachable!("a painter answers canvas_matrix with a matrix");
+            };
+            Transform {
+                elements: matrix.elements,
+            }
+        };
+        let place = |rect: FloatRect| {
+            if in_pixels {
+                image_draws::map_to_pixels(state, rect)
+            } else {
+                to_gpu_rect(rect)
+            }
+        };
+        let outside_clip =
+            |rect: FloatRect| state.is_scale_translate && image_draws::is_outside_clip(state, rect, clip);
+        match command_type {
+            DisplayListCommandType::DrawScaledDecodedImageFrame => {
+                let command = call
+                    .command::<DrawScaledDecodedImageFrame>()
+                    .ok_or(LeafFallback::Shape)?;
+                if command.isolated_backdrop_color.has_value {
+                    return Err(LeafFallback::ImageBackdrop);
+                }
+                if command.apply_force_dark {
+                    return Err(LeafFallback::ImageForceDark);
+                }
+                let blend_mode = image_draws::blend_mode_of(command.compositing_and_blending_operator)?;
+                if outside_clip(command.dst_rect) {
+                    return Ok(None);
+                }
+                let texture = self.image_frame_texture(command.frame_id.0)?;
+                let (source, constraint) = match command.src_rect.get() {
+                    Some(source) => (to_gpu_rect(source), SourceConstraint::Strict),
+                    None => (texture_rect(&texture), SourceConstraint::Fast),
+                };
+                self.image_draws.push(ImageDraw {
+                    texture,
+                    shape: ImageShape::Rect {
+                        source,
+                        destination: place(command.dst_rect),
+                        constraint,
+                    },
+                    transform,
+                    filter: image_draws::filter_of(command.scaling_mode),
+                    antialias: true,
+                    blend_mode,
+                });
+            }
+            DisplayListCommandType::DrawRepeatedDecodedImageFrame => {
+                let command = call
+                    .command::<DrawRepeatedDecodedImageFrame>()
+                    .ok_or(LeafFallback::Shape)?;
+                if command.isolated_backdrop_color.has_value {
+                    return Err(LeafFallback::ImageBackdrop);
+                }
+                if command.apply_force_dark {
+                    return Err(LeafFallback::ImageForceDark);
+                }
+                let blend_mode = image_draws::blend_mode_of(command.compositing_and_blending_operator)?;
+                // The draw fills the clip, which is a rect in pixels of the target.
+                if !in_pixels {
+                    return Err(LeafFallback::Matrix);
+                }
+                let texture = self.image_frame_texture(command.frame_id.0)?;
+                let tile = image_draws::first_copy_from_origin(
+                    place(command.dst_rect.to_float()),
+                    command.repeat.x,
+                    command.repeat.y,
+                );
+                // A pixel of margin keeps every pixel of the clip inside the area.
+                let area = Rect::new(
+                    (clip.x - 1) as f32,
+                    (clip.y - 1) as f32,
+                    (clip.width + 2) as f32,
+                    (clip.height + 2) as f32,
+                );
+                self.image_draws.push(ImageDraw {
+                    shape: ImageShape::Repeated {
+                        source: texture_rect(&texture),
+                        tiling: Tiling {
+                            tile,
+                            step_x: tile.width,
+                            step_y: tile.height,
+                            repeat_x: command.repeat.x,
+                            repeat_y: command.repeat.y,
+                        },
+                        area,
+                    },
+                    texture,
+                    transform,
+                    filter: image_draws::filter_of(command.scaling_mode),
+                    // The clip is one rect of whole pixels, which Skia fills whole.
+                    antialias: false,
+                    blend_mode,
+                });
+            }
+            DisplayListCommandType::DrawTiledDecodedImageFrame => {
+                let command = call
+                    .command::<DrawTiledDecodedImageFrame>()
+                    .ok_or(LeafFallback::Shape)?;
+                if command.apply_force_dark {
+                    return Err(LeafFallback::ImageForceDark);
+                }
+                if !state.is_scale_translate {
+                    return Err(LeafFallback::Matrix);
+                }
+                let Some(copies) = image_draws::tile_copies(&command, state, clip)? else {
+                    return Ok(None);
+                };
+                let texture = self.image_frame_texture(command.frame_id.0)?;
+                let filter = image_draws::filter_of(command.scaling_mode);
+                for destination in copies.rects() {
+                    self.image_draws.push(ImageDraw {
+                        texture: texture.clone(),
+                        shape: ImageShape::Rect {
+                            source: to_gpu_rect(command.src_rect),
+                            destination,
+                            constraint: SourceConstraint::Strict,
+                        },
+                        transform: Transform::IDENTITY,
+                        filter,
+                        antialias: true,
+                        blend_mode: BlendMode::SourceOver,
+                    });
+                }
+                self.check_nearest_draws(true)?;
+                return Ok(Some((copies.scissor, NativeDraw::Images)));
+            }
+            _ => {
+                let command = call.command::<DrawCanvas>().ok_or(LeafFallback::Shape)?;
+                if outside_clip(command.dst_rect.to_float()) {
+                    return Ok(None);
+                }
+                if self.resources != PaintingResources::Page {
+                    return Err(LeafFallback::SourceTexture);
+                }
+                let Some(surface) = self.composition.canvas_surface(self.context_id, command.canvas_id.0) else {
+                    return Ok(None);
+                };
+                if self.composition.is_target_of_open_painter(&surface) {
+                    return Err(LeafFallback::SourceIsTarget);
+                }
+                let texture = self
+                    .composition
+                    .current_texture_of(&surface)
+                    .map_err(LeafFallback::from_surface_fallback)?;
+                self.image_draws.push(ImageDraw {
+                    shape: ImageShape::Rect {
+                        source: texture_rect(&texture),
+                        destination: place(command.dst_rect.to_float()),
+                        constraint: SourceConstraint::Strict,
+                    },
+                    texture,
+                    transform,
+                    filter: image_draws::filter_of(command.scaling_mode),
+                    antialias: true,
+                    blend_mode: BlendMode::SourceOver,
+                });
+            }
+        }
+        self.check_nearest_draws(in_pixels)?;
+        Ok(Some((clip, NativeDraw::Images)))
+    }
+
+    /// Fails where an image draw without filtering samples other places than the centers of texels.
+    fn check_nearest_draws(&self, in_pixels: bool) -> Result<(), LeafFallback> {
+        let samples_texel_centers =
+            |draw: &ImageDraw| draw.filter != Filter::Nearest || (in_pixels && draw.samples_texel_centers());
+        if self.image_draws.iter().all(samples_texel_centers) {
+            Ok(())
+        } else {
+            Err(LeafFallback::ImageNearestScaled)
+        }
+    }
+
+    /// The texture of an image frame of the page that is painted.
+    fn image_frame_texture(&self, frame_id: u64) -> Result<Texture, LeafFallback> {
+        if self.resources != PaintingResources::Page {
+            return Err(LeafFallback::ImageMissing);
+        }
+        self.composition
+            .image_frame_texture(self.context_id, frame_id)
+            .map_err(LeafFallback::from_image_fallback)
+    }
+
+    /// In the check against Skia, compares the image draws that were just made with what Skia draws for the command.
+    fn check_image_draws(&mut self, call: Call<'_>, scissor: IntRect) {
+        let Answer::Matrix(matrix) = self.forward(Call::CanvasMatrix) else {
+            unreachable!("a painter answers canvas_matrix with a matrix");
+        };
+        let clip = self.shadow_state().device_clip;
+        let bound = match class_of(&call) {
+            Class::NativeLeaf(Fallback::SelfContained(bound) | Fallback::ReadsDestination { writes: bound, .. }) => {
+                self.device_rect(bound)
+            }
+            _ => clip,
+        };
+        let scratch = self.scratch().surface.clone();
+        if let Some(reference) = &mut self.reference {
+            reference.check_image_draws(
+                self.composition,
+                &scratch,
+                self.context_id,
+                self.resources,
+                call,
+                &matrix,
+                bound,
+                clip,
+                scissor,
+                &self.image_draws,
+            );
         }
     }
 
@@ -1447,6 +1782,10 @@ fn byte_count(rect: IntRect) -> u64 {
 
 fn to_gpu_rect(rect: FloatRect) -> Rect {
     Rect::new(rect.x, rect.y, rect.width, rect.height)
+}
+
+fn texture_rect(texture: &Texture) -> Rect {
+    Rect::new(0.0, 0.0, texture.width() as f32, texture.height() as f32)
 }
 
 fn to_gpu_int_rect(rect: IntRect) -> compositor_renderer::IntRect {

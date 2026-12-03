@@ -1,0 +1,316 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The textures that the GPU painter draws image frames from.
+//!
+//! The cache keeps one texture for each image frame that the page of a context draws, by the context and the id of the
+//! frame. That id names a frame of one context, but the pixels of the frame can change: an animated image shows its
+//! next frame under the same id, and a frame that is registered again can take an id that the context held before. So
+//! each texture also keeps the identity of the pixels that it holds, which the host gives each set of pixels and never
+//! gives again. At each draw, the host answers the identity of the pixels that the frame has now. Where it differs, the
+//! host lends the new pixels for the call, and they go into the texture: into the same texture where the size and the
+//! alpha type stay, as for the frames of an animated image.
+//!
+//! A texture goes when the context no longer draws its frame, when the context ends, and when the textures take more
+//! than the budget. Then the textures drawn least recently go first, but no texture drawn in the current frame. The draws
+//! that wait in a painter hold the textures that they read, so a texture is freed only after them. The cache runs those
+//! draws first where it drops textures for the budget, so that the memory goes at once, and before it fills a texture
+//! again, so that they read the pixels they were made for.
+//!
+//! The decoded pixels of a frame stay in memory for as long as the context holds the frame, so the textures take GPU
+//! memory on top of them: 4 bytes per pixel, and a third more where a draw reads mip levels.
+
+use crate::raster_host::{FfiImageFramePixels, ImageFramePixelFormat};
+use ak::FastHasher;
+use compositor_renderer::{AlphaType, ImageError, Renderer, Texture, wgpu};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
+
+/// The bytes of GPU memory that the textures of image frames take, with their mip levels, above which those drawn least
+/// recently go.
+pub const IMAGE_TEXTURE_BUDGET_BYTES: u64 = 256 << 20;
+
+/// A frame whose texture would take more falls back to Skia, so that one image cannot push out all others.
+const LARGEST_IMAGE_BYTES: u64 = IMAGE_TEXTURE_BUDGET_BYTES / 4;
+
+/// Why the GPU does not draw an image frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageFallback {
+    /// The context holds no such frame, or the painting draws with no image frames.
+    Missing,
+    /// The pixels are not 8-bit BGRA or BGRx.
+    Format,
+    /// Skia changes the color space of the pixels.
+    ColorSpace,
+    /// A side is longer than a texture can be, or the texture would take too much of the budget.
+    TooLarge,
+    TextureCreationFailed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ImageKey {
+    context_id: u64,
+    frame_id: u64,
+}
+
+struct ImageEntry {
+    /// The identity of the pixels that the texture holds, or that could not go into a texture.
+    pixels_id: u64,
+    texture: Result<Texture, ImageFallback>,
+    /// The value of the clock at the last draw.
+    last_drawn: u64,
+}
+
+/// What the cache did, since the counters were last taken.
+#[derive(Clone, Copy, Default)]
+pub struct ImageCounters {
+    /// Draws that got a texture.
+    pub draws: u64,
+    /// Textures made, and textures filled again in place, with the bytes of both.
+    pub uploads: u64,
+    pub updates: u64,
+    pub upload_bytes: u64,
+    pub uploading: Duration,
+    /// Textures dropped for the budget, and their bytes.
+    pub evictions: u64,
+    pub evicted_bytes: u64,
+    /// Textures dropped as their context no longer draws their frame.
+    pub forgotten: u64,
+    /// Mip levels that renders made, which only image draws read.
+    pub mip_levels_made: u64,
+}
+
+impl ImageCounters {
+    pub fn add(&mut self, other: &Self) {
+        self.draws += other.draws;
+        self.uploads += other.uploads;
+        self.updates += other.updates;
+        self.upload_bytes += other.upload_bytes;
+        self.uploading += other.uploading;
+        self.evictions += other.evictions;
+        self.evicted_bytes += other.evicted_bytes;
+        self.forgotten += other.forgotten;
+        self.mip_levels_made += other.mip_levels_made;
+    }
+
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"draws\":{},\"uploads\":{},\"updates\":{},\"upload_bytes\":{},\"uploading_us\":{},\"evictions\":{},\
+             \"evicted_bytes\":{},\"forgotten\":{},\"mip_levels_made\":{}}}",
+            self.draws,
+            self.uploads,
+            self.updates,
+            self.upload_bytes,
+            self.uploading.as_micros(),
+            self.evictions,
+            self.evicted_bytes,
+            self.forgotten,
+            self.mip_levels_made,
+        )
+    }
+}
+
+#[derive(Default)]
+pub struct ImageTextures {
+    entries: HashMap<ImageKey, ImageEntry, BuildHasherDefault<FastHasher>>,
+    /// Advances at each draw.
+    clock: u64,
+    /// The value of the clock when the current frame began.
+    frame_start: u64,
+    counters: ImageCounters,
+    /// Kept to save allocations.
+    eviction_order: Vec<(u64, ImageKey)>,
+}
+
+impl ImageTextures {
+    /// The identity of the pixels that the cache holds for the frame, or 0.
+    pub fn held_pixels_id(&self, context_id: u64, frame_id: u64) -> u64 {
+        self.entries
+            .get(&ImageKey { context_id, frame_id })
+            .map_or(0, |entry| entry.pixels_id)
+    }
+
+    /// The texture of the frame, whose pixels the host answered are those that the cache holds.
+    pub fn draw_held(&mut self, context_id: u64, frame_id: u64) -> Result<Texture, ImageFallback> {
+        let Some(entry) = self.entries.get_mut(&ImageKey { context_id, frame_id }) else {
+            return Err(ImageFallback::Missing);
+        };
+        self.clock += 1;
+        entry.last_drawn = self.clock;
+        let texture = entry.texture.clone();
+        self.counters.draws += u64::from(texture.is_ok());
+        texture
+    }
+
+    /// Puts pixels that the host lent into the texture of the frame, and answers the texture. `run_waiting_draws` runs
+    /// the draws that wait in painters, which borrows the renderer.
+    pub fn draw_lent(
+        &mut self,
+        renderer: &RefCell<Renderer>,
+        device: &wgpu::Device,
+        context_id: u64,
+        frame_id: u64,
+        pixels: &FfiImageFramePixels,
+        run_waiting_draws: &dyn Fn(),
+    ) -> Result<Texture, ImageFallback> {
+        let key = ImageKey { context_id, frame_id };
+        let texture = self.fill(renderer, device, key, pixels, run_waiting_draws);
+        self.clock += 1;
+        self.counters.draws += u64::from(texture.is_ok());
+        self.entries.insert(
+            key,
+            ImageEntry {
+                pixels_id: pixels.id,
+                texture: texture.clone(),
+                last_drawn: self.clock,
+            },
+        );
+        texture
+    }
+
+    fn fill(
+        &mut self,
+        renderer: &RefCell<Renderer>,
+        device: &wgpu::Device,
+        key: ImageKey,
+        pixels: &FfiImageFramePixels,
+        run_waiting_draws: &dyn Fn(),
+    ) -> Result<Texture, ImageFallback> {
+        let alpha = match pixels.format {
+            ImageFramePixelFormat::Bgra8888Premultiplied => AlphaType::Premultiplied,
+            ImageFramePixelFormat::Bgra8888Unpremultiplied => AlphaType::Unpremultiplied,
+            // NB: The decoders of the page write 255 into the fourth byte, which Skia then copies as alpha.
+            ImageFramePixelFormat::Bgrx8888 => AlphaType::Opaque,
+            ImageFramePixelFormat::Other => return Err(ImageFallback::Format),
+        };
+        if !pixels.is_srgb {
+            return Err(ImageFallback::ColorSpace);
+        }
+        let (Ok(width), Ok(height)) = (u32::try_from(pixels.size.width), u32::try_from(pixels.size.height)) else {
+            return Err(ImageFallback::Missing);
+        };
+        if width == 0 || height == 0 || pixels.data.is_null() || pixels.stride < width as usize * 4 {
+            return Err(ImageFallback::Missing);
+        }
+        let bytes = u64::from(width) * u64::from(height) * 4;
+        let max_side = renderer.borrow().max_texture_size();
+        if width > max_side || height > max_side || bytes > LARGEST_IMAGE_BYTES {
+            return Err(ImageFallback::TooLarge);
+        }
+        let length = pixels.stride * (height as usize - 1) + width as usize * 4;
+        // SAFETY: The host lends the pixels of the frame, every row of them, until this call returns, and the copy for
+        //         the GPU below is made before that.
+        let data = unsafe { ak::slice_from_raw_parts(pixels.data, length) };
+
+        let start = Instant::now();
+        let same_texture = self.entries.get(&key).and_then(|entry| {
+            entry
+                .texture
+                .as_ref()
+                .ok()
+                .filter(|texture| {
+                    texture.width() == width && texture.height() == height && texture.alpha_type() == alpha
+                })
+                .cloned()
+        });
+        let texture = match same_texture {
+            Some(texture) => {
+                // The new pixels land before the next render, so the draws that read the old ones run first.
+                run_waiting_draws();
+                renderer
+                    .borrow()
+                    .update_image(&texture, data, pixels.stride)
+                    .map_err(|_| ImageFallback::Missing)?;
+                self.counters.updates += 1;
+                texture
+            }
+            None => {
+                self.entries.remove(&key);
+                self.make_room(bytes, run_waiting_draws);
+                let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+                let texture = renderer
+                    .borrow()
+                    .create_image(width, height, alpha, data, pixels.stride);
+                // A native backend answers at once.
+                let created = matches!(
+                    std::pin::pin!(scope.pop()).poll(&mut Context::from_waker(Waker::noop())),
+                    Poll::Ready(None)
+                );
+                let texture = match texture {
+                    Ok(texture) if created => texture,
+                    Err(ImageError::TooLarge) => return Err(ImageFallback::TooLarge),
+                    Err(ImageError::Invalid) => return Err(ImageFallback::Missing),
+                    Ok(_) => return Err(ImageFallback::TextureCreationFailed),
+                };
+                self.counters.uploads += 1;
+                texture
+            }
+        };
+        self.counters.upload_bytes += bytes;
+        self.counters.uploading += start.elapsed();
+        Ok(texture)
+    }
+
+    /// Drops the textures drawn least recently, but none drawn in the current frame, until `bytes` more fit the budget.
+    fn make_room(&mut self, bytes: u64, run_waiting_draws: &dyn Fn()) {
+        let mut used = self.usage().1;
+        if used + bytes <= IMAGE_TEXTURE_BUDGET_BYTES {
+            return;
+        }
+        // The memory of a texture goes once no draw that waits holds it.
+        run_waiting_draws();
+        self.eviction_order.clear();
+        self.eviction_order.extend(
+            self.entries
+                .iter()
+                .filter(|(_, entry)| entry.texture.is_ok() && entry.last_drawn <= self.frame_start)
+                .map(|(key, entry)| (entry.last_drawn, *key)),
+        );
+        self.eviction_order.sort_unstable_by_key(|(last_drawn, _)| *last_drawn);
+        for (_, key) in &self.eviction_order {
+            if used + bytes <= IMAGE_TEXTURE_BUDGET_BYTES {
+                break;
+            }
+            let Some(entry) = self.entries.remove(key) else {
+                continue;
+            };
+            let freed = entry.texture.map_or(0, |texture| texture.memory_bytes());
+            used -= freed;
+            self.counters.evictions += 1;
+            self.counters.evicted_bytes += freed;
+        }
+    }
+
+    /// Drops the textures of the frames that the context no longer draws: those of its page other than these, or all.
+    pub fn keep_only(&mut self, context_id: u64, frame_ids: Option<&[u64]>) {
+        let mut forgotten = 0;
+        self.entries.retain(|key, entry| {
+            let keeps = key.context_id != context_id || frame_ids.is_some_and(|ids| ids.contains(&key.frame_id));
+            forgotten += u64::from(!keeps && entry.texture.is_ok());
+            keeps
+        });
+        self.counters.forgotten += forgotten;
+    }
+
+    /// Starts a frame: the textures drawn so far can go for the budget.
+    pub fn end_frame(&mut self) -> ImageCounters {
+        self.frame_start = self.clock;
+        std::mem::take(&mut self.counters)
+    }
+
+    /// The textures and the bytes of GPU memory that they take, with their mip levels.
+    pub fn usage(&self) -> (usize, u64) {
+        self.entries
+            .values()
+            .filter_map(|entry| entry.texture.as_ref().ok())
+            .fold((0, 0), |(count, bytes), texture| {
+                (count + 1, bytes + texture.memory_bytes())
+            })
+    }
+}
