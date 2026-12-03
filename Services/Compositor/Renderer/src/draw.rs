@@ -9,6 +9,7 @@
 //! All coordinates are in pixels with the origin at the top-left corner. Pixel centers are at half-integers.
 
 use crate::atlas::{Atlas, AtlasLocation};
+use crate::clip::Clip;
 use crate::coverage::Coverage;
 use crate::gradient::Gradient;
 use crate::renderer::Texture;
@@ -241,6 +242,16 @@ pub struct Tiling {
     pub repeat_y: bool,
 }
 
+/// What a masked texture draw multiplies the texels of its texture by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MaskKind {
+    /// The alpha of the texel of the mask.
+    #[default]
+    Alpha,
+    /// The luminance of the premultiplied texel of the mask: 0.2126 red + 0.7152 green + 0.0722 blue.
+    Luminance,
+}
+
 /// A region of a mask atlas at a whole-pixel position in the target, as `Draw::DrawMask` places it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MaskPlacement {
@@ -304,6 +315,10 @@ pub enum Draw<'a> {
     Clear(Color),
     /// Limits the following draws to a rect of target pixels. `None` removes the limit.
     SetScissor(Option<IntRect>),
+    /// Limits the following draws to a clip, see clip.rs, in addition to the scissor rect. `None` removes the clip.
+    /// Each draw multiplies its coverage by that of the clip. Under a clip, a draw with `BlendMode::Source` and a clear
+    /// give out = source * clip coverage + destination * (1 - clip coverage).
+    SetClip(Option<&'a Clip<'a>>),
     FillRect {
         rect: Rect,
         transform: Transform,
@@ -405,6 +420,24 @@ pub enum Draw<'a> {
         antialias: bool,
         clip: Option<&'a RoundedRect>,
         blend_mode: BlendMode,
+    },
+    /// Draws the texels of `source` multiplied by the texels of `mask_source` of `mask`, as `DrawTexture` draws them
+    /// with source-over blending: each texel of the source is multiplied by the alpha or the luminance of the texel of
+    /// the mask at the same place, then by the opacity. This composites a layer through a mask layer. Nothing is drawn
+    /// if a texture is the target of the list or does not have the format of targets.
+    DrawMaskedTexture {
+        texture: &'a Texture,
+        /// In texels.
+        source: Rect,
+        mask: &'a Texture,
+        /// In texels of the mask.
+        mask_source: Rect,
+        kind: MaskKind,
+        destination: Rect,
+        transform: Transform,
+        filter: Filter,
+        /// As for `DrawTexture`. Below 1, the masked texels are rounded to 8 bits first, as a layer holds them.
+        opacity: f32,
     },
     /// Draws the coverage of the shape, blurred, in the color with source-over blending, as Skia's mask filter of the
     /// normal blur style draws it: Skia's kernels (see blur.rs), with transparent pixels around the shape. At a sigma of

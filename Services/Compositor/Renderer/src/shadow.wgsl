@@ -4,8 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-// Draws shadows in a draw list. The renderer puts coverage.wgsl and region.wgsl before this file. One shadow is read
-// from a vertex buffer that steps once per instance. The locations must match ShadowInstance in shadow.rs.
+// Draws shadows in a draw list. The renderer puts coverage.wgsl, clip.wgsl and region.wgsl before this file. One shadow
+// is read from a vertex buffer that steps once per instance. The locations must match ShadowInstance in shadow.rs.
 struct ShadowInput {
     // The quad to draw, in clip space, as (left, top, right, bottom).
     @location(0) clip_rect: vec4<f32>,
@@ -30,6 +30,8 @@ struct ShadowInput {
     // The flags; the scale of the level of the region, or the bits of sigma for the closed form; the offset from a
     // target pixel to its texel in clip_texture.
     @location(12) params: vec4<u32>,
+    // The clip of the draw, see clip.wgsl.
+    @location(15) draw_clip: u32,
 }
 
 // The kinds and the clips, as in shadow.rs.
@@ -40,9 +42,10 @@ const CLIP_OUTSIDE_ROUNDED_RECT: u32 = 2u;
 const CLIP_INSIDE_COVERAGE: u32 = 3u;
 const CLIP_OUTSIDE_COVERAGE: u32 = 4u;
 
-@group(0) @binding(0) var mask_texture: texture_2d<f32>;
-@group(0) @binding(1) var mask_sampler: sampler;
-@group(1) @binding(0) var clip_texture: texture_2d<f32>;
+// Group 0 holds the clip of the draw.
+@group(1) @binding(0) var mask_texture: texture_2d<f32>;
+@group(1) @binding(1) var mask_sampler: sampler;
+@group(2) @binding(0) var clip_texture: texture_2d<f32>;
 
 struct Varyings {
     @builtin(position) position: vec4<f32>,
@@ -58,6 +61,7 @@ struct Varyings {
     @location(9) @interpolate(flat) shape: vec4<f32>,
     @location(10) @interpolate(flat) color: vec4<f32>,
     @location(11) @interpolate(flat) params: vec4<u32>,
+    @location(12) @interpolate(flat) draw_clip: u32,
 }
 
 @vertex
@@ -81,6 +85,7 @@ fn vertex_main(@builtin(vertex_index) vertex: u32, input: ShadowInput) -> Varyin
         input.shape,
         input.color,
         input.params,
+        input.draw_clip,
     );
 }
 
@@ -129,6 +134,7 @@ fn fragment_main(varyings: Varyings) -> @location(0) vec4<f32> {
         let coverage = load_in_region(clip_texture, texel, vec4<i32>(varyings.clip)).r;
         value *= select(1.0 - coverage, coverage, clip == CLIP_INSIDE_COVERAGE);
     }
+    value *= clip_coverage(varyings.draw_clip, varyings.position.xy);
     if value <= 0.0 {
         discard;
     }

@@ -17,7 +17,7 @@ use crate::atlas::{Atlas, AtlasFormat};
 use crate::blur::{self, KernelRef, KernelStyle, KernelTable};
 use crate::coverage::Coverage;
 use crate::draw::{IntRect, MaskPlacement, Rect, Shadow, ShadowClip, ShadowShape, Transform};
-use crate::instance::{Projection, clamped_radii, rows_to_f32};
+use crate::instance::{self, Projection, clamped_radii, rows_to_f32};
 use ak::math::hypot;
 use bytemuck::{Pod, Zeroable};
 
@@ -110,15 +110,16 @@ impl ShadowInstance {
     }
 }
 
-// The attributes must cover the struct exactly, and the struct must fit the vertex limits of every device.
+// The attributes must cover the struct exactly, the struct must fit the vertex limits of every device, and the
+// locations must stay below the one of the clip.
 const _: () = {
     let limits = wgpu::Limits::downlevel_webgl2_defaults();
     assert!(ShadowInstance::ATTRIBUTES[12].offset == std::mem::offset_of!(ShadowInstance, params) as u64);
     assert!(size_of::<ShadowInstance>() == std::mem::offset_of!(ShadowInstance, params) + size_of::<[u32; 4]>());
     assert!(size_of::<ShadowInstance>() as u32 <= limits.max_vertex_buffer_array_stride);
-    assert!(ShadowInstance::ATTRIBUTES.len() as u32 <= limits.max_vertex_attributes);
-    // The shader passes 12 of them on to the fragment stage.
-    assert!(12 <= limits.max_inter_stage_shader_variables);
+    assert!(ShadowInstance::ATTRIBUTES.len() as u32 <= instance::CLIP_LOCATION);
+    // The shader passes 13 values on to the fragment stage.
+    assert!(13 <= limits.max_inter_stage_shader_variables);
 };
 
 /// A rect and the radii that `clamped_radii()` gives for it.
@@ -237,9 +238,9 @@ pub(crate) struct Planned<'a> {
 pub(crate) struct Dropped;
 
 /// Edges of a rect of pixels as (left, top, right, bottom). Wide, so that outsets do not overflow.
-type Edges = [i64; 4];
+pub(crate) type Edges = [i64; 4];
 
-fn intersect(a: Edges, b: Edges) -> Option<Edges> {
+pub(crate) fn intersect(a: Edges, b: Edges) -> Option<Edges> {
     let edges = [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])];
     (edges[0] < edges[2] && edges[1] < edges[3]).then_some(edges)
 }
@@ -269,7 +270,7 @@ fn to_int_rect(edges: Edges) -> IntRect {
 
 /// The pixels that a rect under the transform touches, with one more pixel around them for antialiasing, cut to
 /// `limit`. A rect with a corner behind the viewer touches all of `limit`.
-fn device_bounds(rect: Rect, transform: &Transform, limit: Edges) -> Option<Edges> {
+pub(crate) fn device_bounds(rect: Rect, transform: &Transform, limit: Edges) -> Option<Edges> {
     if rect.is_empty_or_invalid() {
         return None;
     }
@@ -360,7 +361,7 @@ fn masks_bounds(atlas: &Atlas, masks: &[MaskPlacement]) -> Option<Edges> {
 }
 
 /// The rect of target pixels of the quads of a coverage, or None if it has none.
-fn coverage_bounds(coverage: &Coverage) -> Option<Edges> {
+pub(crate) fn coverage_bounds(coverage: &Coverage) -> Option<Edges> {
     let clip = coverage.clip();
     let origin = (i64::from(clip.x), i64::from(clip.y));
     coverage

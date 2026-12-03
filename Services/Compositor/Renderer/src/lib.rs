@@ -8,6 +8,7 @@
 
 mod atlas;
 mod blur;
+mod clip;
 mod color_space;
 mod coverage;
 pub mod device;
@@ -23,10 +24,11 @@ mod shadow;
 
 pub use atlas::{Atlas, AtlasFormat, AtlasLocation, AtlasRegion, PageUsage};
 pub use blur::BlurEdge;
+pub use clip::{Clip, ClipElement, ClipMode, ClipShape};
 pub use coverage::{Coverage, CoverageQuad};
 pub use draw::{
-    AlphaType, BlendMode, Color, CornerRadii, CornerRadius, Draw, Filter, IntRect, MaskPlacement, Paint, Rect,
-    RoundedRect, Shadow, ShadowClip, ShadowShape, SourceConstraint, Tiling, Transform,
+    AlphaType, BlendMode, Color, CornerRadii, CornerRadius, Draw, Filter, IntRect, MaskKind, MaskPlacement, Paint,
+    Rect, RoundedRect, Shadow, ShadowClip, ShadowShape, SourceConstraint, Tiling, Transform,
 };
 pub use gradient::{
     ColorStop, Gradient, GradientDescription, GradientShape, HueInterpolation, Interpolation, InterpolationColorSpace,

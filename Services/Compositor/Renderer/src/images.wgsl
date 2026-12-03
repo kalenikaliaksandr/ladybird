@@ -4,8 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-// Image draws. The renderer puts coverage.wgsl before this file. One draw is read from a vertex buffer that steps
-// once per instance. The locations must match ImageInstance in image.rs.
+// Image draws. The renderer puts coverage.wgsl and clip.wgsl before this file. One draw is read from a vertex buffer
+// that steps once per instance. The locations must match ImageInstance in image.rs.
 //
 // The texels are read with loads, and filtered here: a bilinear filter mixes the four texels around the point with
 // weights in floats, as Skia's CPU raster backend does, and each tap can wrap, repeat the edge or be transparent.
@@ -33,6 +33,8 @@ struct ImageInput {
     // The distance from one copy to the next in texels, the first mip level to read and the weight of the next.
     @location(13) sampling: vec4<f32>,
     @location(14) flags: u32,
+    // The clip of the draw, see clip.wgsl.
+    @location(15) draw_clip: u32,
 }
 
 // The flags, as in image.rs.
@@ -56,10 +58,11 @@ const REPEAT: u32 = 1u;
 const REPEAT_WITH_GAPS: u32 = 2u;
 const DECAL: u32 = 3u;
 
-@group(0) @binding(0) var base_level: texture_2d<f32>;
+// Group 0 holds the clip.
+@group(1) @binding(0) var base_level: texture_2d<f32>;
 // Mip levels 1 and on of the texture, as its levels 0 and on. A texture without them binds its base level here, which
 // no draw then reads.
-@group(0) @binding(1) var mip_levels: texture_2d<f32>;
+@group(1) @binding(1) var mip_levels: texture_2d<f32>;
 
 // The values of the instance that the fragment stage needs. They are the same for every vertex of the quad.
 struct Varyings {
@@ -75,6 +78,7 @@ struct Varyings {
     @location(8) @interpolate(flat) clip_radii_y: vec4<f32>,
     @location(9) @interpolate(flat) sampling: vec4<f32>,
     @location(10) @interpolate(flat) flags: u32,
+    @location(11) @interpolate(flat) draw_clip: u32,
 }
 
 @vertex
@@ -103,6 +107,7 @@ fn vertex_main(@builtin(vertex_index) vertex: u32, instance: ImageInput) -> Vary
         instance.clip_radii_y,
         instance.sampling,
         instance.flags,
+        instance.draw_clip,
     );
 }
 
@@ -220,10 +225,10 @@ fn sample_level(varyings: Varyings, point: vec2<f32>, level: u32) -> vec4<f32> {
 fn fragment_main(varyings: Varyings) -> @location(0) vec4<f32> {
     let flags = varyings.flags;
     let to_local_rows = array<vec3<f32>, 3>(varyings.to_local_x, varyings.to_local_y, varyings.to_local_w);
-    var coverage = 1.0;
+    var coverage = clip_coverage(varyings.draw_clip, varyings.position.xy);
     if (flags & ANTIALIAS) != 0u {
         let shape = Shape(to_local_rows, varyings.shape, vec4<f32>(0.0), vec4<f32>(0.0));
-        coverage = fill_coverage(shape, varyings.position.xy);
+        coverage *= fill_coverage(shape, varyings.position.xy);
     }
     if (flags & CLIP) != 0u {
         let clip = Shape(to_local_rows, varyings.clip, varyings.clip_radii_x, varyings.clip_radii_y);

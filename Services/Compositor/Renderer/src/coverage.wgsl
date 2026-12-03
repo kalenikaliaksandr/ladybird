@@ -5,7 +5,7 @@
  */
 
 // The coverage of rects and rounded rects under a projective map. The renderer puts this file before the shader
-// modules that draw fills and images.
+// modules that draw into targets and into masks of clips.
 
 // The shape of a fill, in local space.
 struct Shape {

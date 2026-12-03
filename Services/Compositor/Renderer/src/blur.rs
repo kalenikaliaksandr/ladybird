@@ -489,7 +489,7 @@ impl PooledTexture {
         (self.texture.width(), self.texture.height())
     }
 
-    fn bytes(&self) -> u64 {
+    pub(crate) fn bytes(&self) -> u64 {
         u64::from(self.texture.width()) * u64::from(self.texture.height()) * self.format.bytes_per_texel()
     }
 }
