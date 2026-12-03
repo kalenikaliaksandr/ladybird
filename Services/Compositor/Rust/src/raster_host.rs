@@ -14,7 +14,7 @@ use crate::host::WebContentClientId;
 use crate::surfaces::gpu_composition::GpuComposition;
 use crate::surfaces::painting_surface::PaintingSurface;
 use crate::surfaces::presentable_surface::PresentableSurface;
-use crate::surfaces::shared_texture::SharedTextures;
+use crate::surfaces::shared_texture::{self, SharedTextures};
 use crate::webgl::host::{
     ContextOptions, DefaultBuffers, ImageConversion, ImageConversionOutcome, PresentOutcome, VideoFrameCopy, WebGLHost,
 };
@@ -381,9 +381,9 @@ pub struct FfiRasterHost {
     /// Writes where the pixels of the innermost layer open on the canvas of the surface are, and answers false where
     /// they are not in memory, in 8-bit BGRA with premultiplied alpha, at whole pixels of the surface.
     pub surface_top_layer_pixels: unsafe extern "C" fn(*const PaintingSurface, *mut FfiLayerPixels) -> bool,
-    /// Gives the memory of the pixels of a surface that is shown from a texture back to the system, as they are stale.
-    /// Does nothing for other surfaces.
-    pub discard_surface_pixels: unsafe extern "C" fn(*const PaintingSurface),
+    /// Gives the memory of the pixels of a surface made with discardable pixels back to the system, after which they
+    /// read as transparent. Answers false, and does nothing, for other surfaces.
+    pub discard_surface_pixels: unsafe extern "C" fn(*const PaintingSurface) -> bool,
 
     /// Arguments: the host, the context, the surface, whose resources it draws with, whether it allows LCD text,
     /// and where the painter is written. The painting lasts until `end_painting`, and paintings nest.
@@ -428,9 +428,11 @@ pub struct FfiRasterHost {
     ),
 
     /// Submits the GPU work drawn into the surface, or into the surfaces the window server shows where it is null,
-    /// answering a token that `compositor_core_gpu_work_finished` hands back once it is done, on a later turn. The last
-    /// argument tells that the frame is in a texture of the renderer, whose GPU work the core submitted through wgpu.
-    pub submit_frame: unsafe extern "C" fn(*mut c_void, u64, *const PaintingSurface, bool) -> u64,
+    /// answering a token that `compositor_core_gpu_work_finished` hands back once it is done, on a later turn. The
+    /// fourth argument tells that the frame is in a texture of the renderer, whose GPU work the core submitted through
+    /// wgpu. The last one is a sync file that becomes readable once the GPU is done with that work, which the host takes
+    /// over and closes, or -1 where the host is to poll the device of the renderer instead.
+    pub submit_frame: unsafe extern "C" fn(*mut c_void, u64, *const PaintingSurface, bool, i32) -> u64,
     /// Calls `compositor_core_frame_ready_for_hand_off` with the token on a later turn, once the work is scheduled.
     pub hand_off_once_gpu_work_is_scheduled: unsafe extern "C" fn(*mut c_void, u64),
     /// Writes the GPU that the main thread's Skia context paints with, where it paints with Direct3D 12, which the
@@ -445,6 +447,8 @@ pub struct FfiRasterHost {
     /// Waits until the GPU is done with every work submitted to it.
     pub finish_gpu_work: unsafe extern "C" fn(*mut c_void),
     pub log_presented_frame: unsafe extern "C" fn(*mut c_void, u64, IntRect),
+    /// Answers whether the process has a stats log, which takes the events of `log_stats_event`.
+    pub has_stats_log: unsafe extern "C" fn(*mut c_void) -> bool,
     /// Arguments: the host, the name of an event, and its data as a JSON object. Writes the event to the stats log of
     /// the process, where it has one.
     pub log_stats_event: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u8>, ak::Span<'_, u8>),
@@ -930,13 +934,19 @@ impl RasterHost {
     }
 
     pub fn submit_frame(&self, context_id: CompositorContextId, surface: Option<&Rc<PaintingSurface>>) -> u64 {
-        let is_shown_from_texture = match (&self.1, surface) {
+        let (is_shown_from_texture, work_done) = match (&self.1, surface) {
             (Some(composition), Some(surface)) => composition.make_pixels_current_to_present(surface, true),
-            _ => false,
+            (Some(composition), None) => {
+                composition.submit_waiting_work();
+                (false, None)
+            }
+            (None, _) => (false, None),
         };
         let surface = surface.map_or(std::ptr::null(), Rc::as_ptr);
-        // SAFETY: The host outlives this, and the surface is live.
-        let token = unsafe { (self.0.submit_frame)(self.host(), context_id.0, surface, is_shown_from_texture) };
+        let work_done = shared_texture::into_raw_file_descriptor(work_done);
+        // SAFETY: The host outlives this, and the surface is live. The host takes the file over.
+        let token =
+            unsafe { (self.0.submit_frame)(self.host(), context_id.0, surface, is_shown_from_texture, work_done) };
         if let Some(composition) = &self.1 {
             composition.end_frame("submit_frame");
         }

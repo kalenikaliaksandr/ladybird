@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use crate::atlas::AtlasFormat;
+use crate::atlas::{AtlasFormat, PageTexels};
 use crate::blend::{self, DestinationReads, Output, Program, RareKey, RarePipelines, Route};
 use crate::blur::{
     self, BlurEdge, BlurFormat, BlurInstance, BlurPipelines, KERNEL_TEXTURE_WIDTH, KernelRef, KernelStyle, KernelTable,
@@ -16,6 +16,7 @@ use crate::draw::{
     AlphaType, BackdropFilter, BlendMode, Color, Draw, FilteredTexture, IntRect, Paint, Rect, Transform,
 };
 use crate::filter::{self, FilterGraph, FilterInstance, FilterPass, FilterPipelines, FilterTextures, Geometry};
+use crate::frame::{FrameCounters, PendingFrame};
 use crate::gradient::{Gradient, Prepared};
 use crate::image::{self, ImageInstance, SourceTexture};
 use crate::instance::{self, CLIP_LAYOUT, Instance, QuadInstance, QuadKind};
@@ -26,8 +27,8 @@ use crate::video::{self, VideoConverter, VideoFrame};
 use bytemuck::Zeroable;
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// The format of every texture: BGRA, 8 bits per channel, premultiplied alpha. The renderer does not use an sRGB
 /// format, so it blends the stored values as they are.
@@ -57,6 +58,9 @@ const MAX_CLIP_MASK_TEXELS: u64 = 16 << 20;
 
 /// The bind group of the clip in every pipeline that draws, see clip.wgsl.
 const CLIP_GROUP: u32 = 0;
+
+/// A buffer of a read back that is larger than this is not kept for the next read back.
+const MAX_KEPT_READBACK_BYTES: u64 = 32 << 20;
 
 const _: () = {
     let limits = wgpu::Limits::downlevel_webgl2_defaults();
@@ -88,6 +92,13 @@ const MAX_GRADIENT_TEXTURE_ROWS: u32 = 512;
 // The texture of gradient data must fit the texture limits of every device.
 const _: () = {
     let limits = wgpu::Limits::downlevel_webgl2_defaults();
+    // A copy from a buffer into a texture needs rows of a multiple of 256 bytes, see `DataWriter::texel_rows()`.
+    let row_alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+    assert!((GRADIENT_TEXTURE_WIDTH as usize * size_of::<[f32; 4]>()).is_multiple_of(row_alignment));
+    assert!((KERNEL_TEXTURE_WIDTH as usize * size_of::<[f32; 4]>()).is_multiple_of(row_alignment));
+    assert!((ALPHA_TEXTURE_WIDTH as usize).is_multiple_of(row_alignment));
+    // The buffer of a read back can be as large as the device allows.
+    assert!(MAX_KEPT_READBACK_BYTES <= limits.max_buffer_size);
     assert!(GRADIENT_TEXTURE_WIDTH.is_power_of_two());
     assert!(GRADIENT_TEXTURE_WIDTH <= limits.max_texture_dimension_2d);
     assert!(MAX_GRADIENT_TEXTURE_ROWS <= limits.max_texture_dimension_2d);
@@ -133,6 +144,11 @@ impl Texture {
 
     pub fn wgpu_texture(&self) -> &wgpu::Texture {
         &self.texture
+    }
+
+    /// Tells that the texels change, see `TextureState::texels_change()`.
+    pub(crate) fn texels_change(&self) {
+        self.state.texels_change();
     }
 
     /// The same texture, whose texels have another alpha type and another conversion to sRGB.
@@ -602,23 +618,30 @@ pub struct Renderer {
     image_bind_group_layout: wgpu::BindGroupLayout,
     image_pipelines: [[wgpu::RenderPipeline; ImagePipeline::ALL.len()]; 2],
     mip_generator: MipGenerator,
+    /// The work that is not submitted yet, see frame.rs. The arrays of instances, values and texels below hold the
+    /// data of its draw lists and blurs, and the buffers and textures next to them hold that data once it is flushed.
+    frame: PendingFrame,
+    /// Buffers and textures of the data of the pending frame that larger ones replaced, see rule 3 of frame.rs.
+    replaced: Vec<Replaced>,
+    /// The pages of atlases with changes that are not recorded yet, see rule 6 of frame.rs.
+    atlas_pages: Vec<Arc<Mutex<PageTexels>>>,
     /// Each holds IMAGES_PER_BUFFER image instances.
     image_buffers: Vec<wgpu::Buffer>,
     images: Vec<ImageInstance>,
-    /// Each holds INSTANCES_PER_BUFFER instances. The renderer keeps the ones that the last draw list used.
+    /// Each holds INSTANCES_PER_BUFFER instances. The renderer keeps the ones that the last frame used.
     instance_buffers: Vec<wgpu::Buffer>,
     instances: Vec<Instance>,
     /// Each holds QUADS_PER_BUFFER quad instances.
     quad_buffers: Vec<wgpu::Buffer>,
     quads: Vec<QuadInstance>,
-    /// The textures of coverage bytes, and their bytes for the next upload. The renderer keeps both between draw
-    /// lists, and writes the bytes of each list again.
+    /// The textures of coverage bytes, their bytes, and how many of them the frame fills so far.
     alpha_textures: Vec<DataTexture>,
     alpha_bytes: Vec<Vec<u8>>,
+    used_alpha_textures: usize,
     /// Binds a texture of one transparent texel where a step of quads reads no alpha or mask texture.
     empty_bind_group: wgpu::BindGroup,
-    /// The texture of gradient data, and the texels and places of the gradients of a list, by the gradient's address.
-    /// The renderer keeps them between draw lists, and writes the gradients of each list again.
+    /// The texture of gradient data, and the texels of the frame and the places of the gradients of a list, by the
+    /// gradient's address. A list adds the gradients that it draws again, even where an earlier list added them.
     gradient_texture: Option<DataTexture>,
     gradient_texels: Vec<[f32; 4]>,
     gradient_headers: HashMap<usize, u32>,
@@ -634,7 +657,7 @@ pub struct Renderer {
     empty_texture_bind_group: wgpu::BindGroup,
     blur_pipelines: BlurPipelines,
     pool: TexturePool,
-    /// The kernels of the blurs of a list, and the texture that holds them. The renderer keeps both between lists.
+    /// The kernels of the blurs of the frame, and the texture that holds them.
     kernels: KernelTable,
     kernel_texture: Option<DataTexture>,
     /// The instances of the passes of blurs, and the buffer that holds them.
@@ -660,8 +683,38 @@ pub struct Renderer {
     filter_buffer: Option<wgpu::Buffer>,
     /// The pass that converts video frames and the pool of the textures of their planes, made on first use.
     video: Option<VideoConverter>,
+    /// The buffer that the last read back used, which the next one uses again where it is large enough.
+    readback_buffer: Option<wgpu::Buffer>,
     next_atlas_id: AtomicU32,
     last_stats: RenderStats,
+}
+
+/// A buffer or texture of the data of the pending frame that a larger one replaced. The passes recorded before still
+/// read it, so the flush writes the data that fits into it too.
+enum Replaced {
+    Clips(wgpu::Buffer),
+    Blurs(wgpu::Buffer),
+    Filters(wgpu::Buffer),
+    Gradients(wgpu::Texture),
+    Kernels(wgpu::Texture),
+    Alphas(usize, wgpu::Texture),
+}
+
+/// The lengths of the arrays of the frame's data when a draw list began, so that its statistics count its own data.
+#[derive(Clone, Copy)]
+struct DataMarks {
+    instances: usize,
+    quads: usize,
+    images: usize,
+    shadows: usize,
+    blurs: usize,
+    filters: usize,
+    clip_values: usize,
+    gradient_texels: usize,
+    kernel_texels: usize,
+    /// The coverage textures that the frame fills, and the bytes of the last one.
+    alpha_textures: usize,
+    alpha_bytes: usize,
 }
 
 impl Renderer {
@@ -965,6 +1018,9 @@ impl Renderer {
             image_bind_group_layout,
             image_pipelines,
             mip_generator: MipGenerator::new(device),
+            frame: PendingFrame::new(device),
+            replaced: Vec::new(),
+            atlas_pages: Vec::new(),
             image_buffers: Vec::new(),
             images: Vec::new(),
             instance_buffers: Vec::new(),
@@ -973,6 +1029,7 @@ impl Renderer {
             quads: Vec::new(),
             alpha_textures: Vec::new(),
             alpha_bytes: Vec::new(),
+            used_alpha_textures: 0,
             empty_bind_group,
             gradient_texture: None,
             gradient_texels: Vec::new(),
@@ -994,13 +1051,15 @@ impl Renderer {
             clip_bind_group,
             empty_gradient_texture,
             empty_view,
-            clip_values: Vec::new(),
+            // Value 0 is no clip.
+            clip_values: vec![0],
             clip_buffer,
             rare_pipelines,
             filter_pipelines,
             filter_instances: Vec::new(),
             filter_buffer: None,
             video: None,
+            readback_buffer: None,
             next_atlas_id: AtomicU32::new(0),
             last_stats: RenderStats::default(),
         }
@@ -1047,13 +1106,13 @@ impl Renderer {
     /// target.
     ///
     /// The texture takes `width * height * 4` bytes of GPU memory, and a third more once a draw reads mip levels of it.
-    /// The pixels are copied into a staging buffer at once and go to the texture with the next submission.
+    /// The pixels are copied into a staging buffer at once, as for `upload()`.
     ///
     /// `Draw::DrawImage` and `Draw::DrawImageRepeated` convert the texels of a color space other than sRGB to sRGB,
     /// after the filter, see source_color.rs. Other draws of such a texture draw nothing. A color space with a value
     /// that is not finite, a matrix that cannot be inverted or a table of the wrong length is `ImageError::Invalid`.
     pub fn create_image(
-        &self,
+        &mut self,
         width: u32,
         height: u32,
         alpha: AlphaType,
@@ -1094,7 +1153,7 @@ impl Renderer {
 
     /// Replaces all pixels of a texture, as the next frame of an animated image does. The pixels have the size, the
     /// alpha type and the color space of the texture.
-    pub fn update_image(&self, texture: &Texture, pixels: &[u8], stride: usize) -> Result<(), ImageError> {
+    pub fn update_image(&mut self, texture: &Texture, pixels: &[u8], stride: usize) -> Result<(), ImageError> {
         let (width, height) = (texture.width(), texture.height());
         check_image_pixels(width, height, pixels.len(), stride)?;
         if texture.texture.format() != TEXTURE_FORMAT {
@@ -1106,7 +1165,8 @@ impl Renderer {
 
     /// Makes a texture of a video frame: uploads the planes of the frame and converts them into a texture of
     /// `TEXTURE_FORMAT` with the size of the frame, see video.rs. Draws read it as an opaque image in the color space
-    /// of the frame, or in sRGB for a frame with a tone map. The conversion is submitted to the GPU at once.
+    /// of the frame, or in sRGB for a frame with a tone map. The uploads and the conversion go into the pending frame,
+    /// see frame.rs.
     ///
     /// The texture takes `width * height * 4` bytes of GPU memory. The textures of the planes go back to a pool, which
     /// keeps those of the last two layouts and sizes of frames; see `video_pool_bytes()`.
@@ -1141,7 +1201,7 @@ impl Renderer {
 
     /// Puts the next frame of a video into the texture that `create_video_frame()` made. The frame must have the size
     /// of the texture, and its texels the same color space, or else nothing changes and the result is
-    /// `ImageError::Invalid`. Draws submitted before see the frame before.
+    /// `ImageError::Invalid`. Draws recorded before see the frame before.
     pub fn update_video_frame(&mut self, texture: &Texture, frame: &VideoFrame<'_>) -> Result<(), ImageError> {
         let conversion = video::output_conversion(frame, self.max_texture_size()).map_err(image_error)?;
         let same = texture.width() == frame.width
@@ -1156,18 +1216,33 @@ impl Renderer {
         self.convert_video_frame(texture, frame)
     }
 
+    /// Records the uploads of the planes of the frame and the pass that converts them into the texture.
     fn convert_video_frame(&mut self, texture: &Texture, frame: &VideoFrame<'_>) -> Result<(), ImageError> {
         let video = self
             .video
             .get_or_insert_with(|| VideoConverter::new(&self.device, TEXTURE_FORMAT));
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        video
-            .convert(&self.device, &self.queue, &mut encoder, frame, &texture.view)
-            .map_err(image_error)?;
+        let (set, uploads) = video.take_set(&self.device, frame).map_err(image_error)?;
+        self.frame.record_clear_of(&self.device, &texture.texture);
+        for (plane_texture, upload) in uploads {
+            let copy = TexelCopy {
+                x: 0,
+                y: 0,
+                width: plane_texture.width(),
+                height: plane_texture.height(),
+            };
+            match upload {
+                video::Upload::Plane(plane) => self.write_texels(&plane_texture, copy, plane.data, plane.stride),
+                video::Upload::Parameters(parameters) => {
+                    let bytes: &[u8] = bytemuck::cast_slice(parameters.as_slice());
+                    self.write_texels(&plane_texture, copy, bytes, bytes.len());
+                }
+            }
+        }
+        self.frame.counters.render_passes += 1;
+        if let Some(video) = &mut self.video {
+            video.record_pass(self.frame.encoder(&self.device), set, &texture.view);
+        }
         texture.state.texels_change();
-        self.queue.submit([encoder.finish()]);
         Ok(())
     }
 
@@ -1192,16 +1267,14 @@ impl Renderer {
     }
 
     /// Copies all texels of `source` to the top-left corner of `destination`, which must be at least as large.
-    pub(crate) fn copy_texture(&self, source: &Texture, destination: &Texture) {
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        encoder.copy_texture_to_texture(
+    pub(crate) fn copy_texture(&mut self, source: &Texture, destination: &Texture) {
+        self.record_atlas_uploads();
+        self.frame.settle(&self.device);
+        self.frame.encoder(&self.device).copy_texture_to_texture(
             source.texture.as_image_copy(),
             destination.texture.as_image_copy(),
             source.texture.size(),
         );
-        self.queue.submit([encoder.finish()]);
     }
 
     /// Makes a texture that the renderer can use of one made elsewhere, as one that wraps an image of the backend. It must
@@ -1233,28 +1306,69 @@ impl Renderer {
         }
     }
 
-    /// Writes pixels into a rect of the texture. Row y of the rect starts at `pixels[y * stride]`.
-    pub fn upload(&self, texture: &Texture, rect: IntRect, pixels: &[u8], stride: usize) {
+    /// Writes pixels into a rect of the texture. Row y of the rect starts at `pixels[y * stride]`. The pixels are
+    /// copied into a staging buffer at once, and land in the texture after the work that the calls before recorded,
+    /// see frame.rs.
+    pub fn upload(&mut self, texture: &Texture, rect: IntRect, pixels: &[u8], stride: usize) {
         let Some(copy) = TexelCopy::new(texture, rect, pixels.len(), stride) else {
             return;
         };
         texture.state.texels_change();
-        self.queue.write_texture(
-            copy.texture_info(texture),
-            pixels,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(stride as u32),
-                rows_per_image: None,
-            },
-            copy.extent(),
-        );
+        self.record_atlas_uploads_into(&texture.texture);
+        self.frame.record_clear_of(&self.device, &texture.texture);
+        self.write_texels(&texture.texture, copy, pixels, stride);
     }
 
-    /// Reads a rect of the texture into `pixels`, after all draws so far are done. Row y of the rect goes to
+    /// Records copies of rows of texels into a rect of the texture, through staging buffers, in bands of rows that fit
+    /// a staging buffer. Row y of the rect starts at `pixels[y * stride]`.
+    pub(crate) fn write_texels(&mut self, texture: &wgpu::Texture, copy: TexelCopy, pixels: &[u8], stride: usize) {
+        let bytes_per_texel = texture.format().block_copy_size(None).unwrap_or(4) as usize;
+        let row_size = copy.width as usize * bytes_per_texel;
+        // A copy from a buffer needs rows padded to 256 bytes.
+        let padded_row_size = row_size.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
+        let band_height = (self.frame.staging.max_write() / padded_row_size).max(1) as u32;
+        for band_top in (0..copy.height).step_by(band_height as usize) {
+            let band = TexelCopy {
+                y: copy.y + band_top,
+                height: band_height.min(copy.height - band_top),
+                ..copy
+            };
+            let rows = &pixels[band_top as usize * stride..];
+            let size = padded_row_size * band.height as usize;
+            let frame = &mut self.frame;
+            let staged = frame
+                .staging
+                .write(&self.device, &mut frame.counters, size as u64, |mut staging| {
+                    for row in 0..band.height as usize {
+                        let start = row * padded_row_size;
+                        staging
+                            .slice(start..start + row_size)
+                            .copy_from_slice(&rows[row * stride..][..row_size]);
+                    }
+                });
+            let Some((buffer, offset)) = staged else {
+                return;
+            };
+            frame.counters.copies += 1;
+            frame.encoder(&self.device).copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset,
+                        bytes_per_row: Some(padded_row_size as u32),
+                        rows_per_image: None,
+                    },
+                },
+                band.texture_info(texture),
+                band.extent(),
+            );
+        }
+    }
+
+    /// Reads a rect of the texture into `pixels`, after all work so far, which this submits. Row y of the rect goes to
     /// `pixels[y * stride]`. This blocks until the GPU is done.
     pub fn read_back(
-        &self,
+        &mut self,
         texture: &Texture,
         rect: IntRect,
         pixels: &mut [u8],
@@ -1267,44 +1381,62 @@ impl Renderer {
         // so a large rect goes through it in bands of rows.
         let row_size = copy.width as usize * texture.bytes_per_texel();
         let padded_row_size = row_size.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
-        let max_rows = (self.device.limits().max_buffer_size / padded_row_size as u64).max(1);
+        let max_buffer_size = self.device.limits().max_buffer_size;
+        let max_rows = (max_buffer_size / padded_row_size as u64).max(1);
         let band_height = copy.height.min(u32::try_from(max_rows).unwrap_or(u32::MAX));
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("compositor_renderer read back"),
-            size: (padded_row_size * band_height as usize) as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        for band_top in (0..copy.height).step_by(band_height as usize) {
+        let size = (padded_row_size * band_height as usize) as u64;
+        let buffer = match &self.readback_buffer {
+            Some(buffer) if buffer.size() >= size => buffer.clone(),
+            _ => {
+                self.frame.counters.buffers_made += 1;
+                let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("compositor_renderer read back"),
+                    size: size.next_power_of_two().min(max_buffer_size).max(size),
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                self.readback_buffer = Some(buffer.clone());
+                buffer
+            }
+        };
+        let result = (0..copy.height).step_by(band_height as usize).try_for_each(|band_top| {
             let band = TexelCopy {
                 y: copy.y + band_top,
                 height: band_height.min(copy.height - band_top),
                 ..copy
             };
             self.read_band(texture, &band, &buffer, padded_row_size)?;
-            let mapped = buffer.slice(..).get_mapped_range().map_err(|_| ReadbackError)?;
-            for (row, source) in mapped.chunks(padded_row_size).take(band.height as usize).enumerate() {
+            let mapped = buffer
+                .slice(..padded_row_size as u64 * u64::from(band.height))
+                .get_mapped_range()
+                .map_err(|_| ReadbackError)?;
+            for (row, source) in mapped.chunks(padded_row_size).enumerate() {
                 pixels[(band_top as usize + row) * stride..][..row_size].copy_from_slice(&source[..row_size]);
             }
             drop(mapped);
             buffer.unmap();
+            Ok(())
+        });
+        // A buffer for a large read back is not kept.
+        if buffer.size() > MAX_KEPT_READBACK_BYTES {
+            self.readback_buffer = None;
         }
-        Ok(())
+        result
     }
 
-    /// Copies a band of rows into the buffer, and maps the buffer once the GPU is done.
+    /// Copies a band of rows into the start of the buffer, submits the frame, and maps that part of the buffer once the
+    /// GPU is done.
     fn read_band(
-        &self,
+        &mut self,
         texture: &Texture,
         band: &TexelCopy,
         buffer: &wgpu::Buffer,
         padded_row_size: usize,
     ) -> Result<(), ReadbackError> {
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        encoder.copy_texture_to_buffer(
-            band.texture_info(texture),
+        self.record_atlas_uploads();
+        self.frame.settle(&self.device);
+        self.frame.encoder(&self.device).copy_texture_to_buffer(
+            band.texture_info(&texture.texture),
             wgpu::TexelCopyBufferInfo {
                 buffer,
                 layout: wgpu::TexelCopyBufferLayout {
@@ -1315,9 +1447,10 @@ impl Renderer {
             },
             band.extent(),
         );
-        let submission = self.queue.submit([encoder.finish()]);
+        let submission = self.flush().ok_or(ReadbackError)?;
         let (sender, receiver) = std::sync::mpsc::channel();
-        buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+        let size = padded_row_size as u64 * u64::from(band.height);
+        buffer.slice(..size).map_async(wgpu::MapMode::Read, move |result| {
             // The receiver only goes away if this function returned early.
             let _ = sender.send(result);
         });
@@ -1334,8 +1467,74 @@ impl Renderer {
             .map_err(|_| ReadbackError)
     }
 
-    /// Runs a draw list on the target and submits it to the GPU. Later draw lists may sample the target. Nothing is
-    /// drawn into a texture that only holds decoded pixels or mask coverage.
+    /// Submits the pending frame, see frame.rs: the data of its draw lists and blurs, then its work. Returns the index
+    /// of the submission, or None where no work was pending.
+    pub fn flush(&mut self) -> Option<wgpu::SubmissionIndex> {
+        self.flush_with([])
+    }
+
+    /// Submits the pending frame as `flush()` does, with command buffers of the caller after its work. Submits them
+    /// even where no work is pending.
+    pub fn flush_with(&mut self, last: impl IntoIterator<Item = wgpu::CommandBuffer>) -> Option<wgpu::SubmissionIndex> {
+        self.record_atlas_uploads();
+        let data = self.write_frame_data();
+        let (first, work) = self.frame.finish(&self.device);
+        let mut command_buffers: Vec<wgpu::CommandBuffer> = first.into_iter().chain(data).chain(work).collect();
+        command_buffers.extend(last);
+        if command_buffers.is_empty() {
+            return None;
+        }
+        self.frame.staging.unmap_written();
+        let submission = self.queue.submit(command_buffers);
+        self.frame.staging.map_again();
+        self.frame.counters.submissions += 1;
+        self.end_frame_data();
+        Some(submission)
+    }
+
+    /// Puts a command buffer of the caller first in the next submission, before the work that the renderer records. The
+    /// buffer must not depend on work of the renderer that is not submitted yet.
+    pub fn put_first(&mut self, command_buffer: wgpu::CommandBuffer) {
+        self.frame.put_first(command_buffer);
+    }
+
+    pub(crate) fn queue_atlas_page(&mut self, page: Arc<Mutex<PageTexels>>) {
+        self.atlas_pages.push(page);
+    }
+
+    /// Records the changes of the pages of atlases, before work that can read them.
+    pub(crate) fn record_atlas_uploads(&mut self) {
+        if !self.atlas_pages.is_empty() {
+            let pages = std::mem::take(&mut self.atlas_pages);
+            self.record_page_changes(pages);
+        }
+    }
+
+    /// Records the changes of the pages of atlases before an upload into `texture` where it is one of the pages.
+    fn record_atlas_uploads_into(&mut self, texture: &wgpu::Texture) {
+        let is_page = |page: &Arc<Mutex<PageTexels>>| page.lock().is_ok_and(|page| page.texture() == texture);
+        if self.atlas_pages.iter().any(is_page) {
+            self.record_atlas_uploads();
+        }
+    }
+
+    /// Readies the frame for a copy into a page of an atlas.
+    pub(crate) fn before_atlas_upload(&mut self, texture: &wgpu::Texture) {
+        self.frame.record_clear_of(&self.device, texture);
+    }
+
+    /// What the renderer did since it was made.
+    pub fn frame_counters(&self) -> FrameCounters {
+        self.frame.counters
+    }
+
+    /// The bytes of the staging buffers that the renderer keeps.
+    pub fn staging_bytes(&self) -> u64 {
+        self.frame.staging.bytes()
+    }
+
+    /// Runs a draw list on the target: records its passes into the pending frame, see frame.rs. Later draw lists may
+    /// sample the target. Nothing is drawn into a texture that only holds decoded pixels or mask coverage.
     pub fn render(&mut self, target: &Texture, draws: &[Draw]) {
         if !target.texture.usage().contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
             || target.texture.format() != TEXTURE_FORMAT
@@ -1343,26 +1542,32 @@ impl Renderer {
             return;
         }
         target.state.texels_change();
-        let mut draws = draws;
-        let mut load = wgpu::LoadOp::Load;
-        if let Some((Draw::Clear(color), rest)) = draws.split_first() {
-            let [red, green, blue, alpha] = color.premultiplied().map(f64::from);
-            load = wgpu::LoadOp::Clear(wgpu::Color {
-                r: red,
-                g: green,
-                b: blue,
-                a: alpha,
-            });
-            draws = rest;
+        self.record_atlas_uploads();
+        let (load, clear_index) = leading_clear(draws, (target.width(), target.height()));
+        let frame_had_data = !self.frame_data_is_empty();
+        let mut list = self.plan(target, draws, clear_index);
+        // A list that drops draws can have found the textures of the frame's data full of the data of earlier lists. It
+        // is planned again on a new frame, where it has as much room as a list alone.
+        if list.batches.dropped_draws > 0 && frame_had_data {
+            self.abandon(list);
+            self.flush();
+            list = self.plan(target, draws, clear_index);
         }
+        self.record(target, load, list);
+    }
 
+    /// Plans a draw list: puts its instances and data at the end of the arrays of the frame, and plans the passes that
+    /// make the regions of its shadows, the masks of its clips and its filters. Skips the draw at `skipped`.
+    fn plan<'a>(&mut self, target: &Texture, draws: &[Draw<'a>], skipped: Option<usize>) -> PlannedList<'a> {
+        let marks = self.data_marks();
         let target_size = (target.width(), target.height());
         let max_region_side = self.max_texture_size().min(blur::MAX_POOL_SIDE);
         let mut batches = Batches {
             instances: std::mem::take(&mut self.instances),
             quads: std::mem::take(&mut self.quads),
             alpha_bytes: std::mem::take(&mut self.alpha_bytes),
-            used_alpha_textures: 0,
+            used_alpha_textures: self.used_alpha_textures,
+            first_alpha_texture: None,
             alpha_texture_capacity: ALPHA_TEXTURE_WIDTH as usize * self.max_alpha_texture_rows() as usize,
             gradient_texels: std::mem::take(&mut self.gradient_texels),
             gradient_headers: std::mem::take(&mut self.gradient_headers),
@@ -1396,20 +1601,14 @@ impl Renderer {
             target_readable: target.texture.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING),
             filter_jobs: Vec::new(),
         };
-        batches.instances.clear();
-        batches.quads.clear();
-        batches.images.clear();
-        batches.gradient_texels.clear();
+        // The gradients of a list are known by their addresses, which other lists can use for other gradients.
         batches.gradient_headers.clear();
-        batches.shadow_instances.clear();
-        batches.kernels.clear();
-        batches.clip_values.clear();
-        batches.clip_values.push(0);
-        for draw in draws {
-            batches.add(draw);
+        for (index, draw) in draws.iter().enumerate() {
+            if Some(index) != skipped {
+                batches.add(draw);
+            }
         }
         let mut blur_instances = std::mem::take(&mut self.blur_instances);
-        blur_instances.clear();
         let mut resources = ShadowResources {
             device: &self.device,
             pool: &mut self.pool,
@@ -1417,11 +1616,10 @@ impl Renderer {
             sampler: &self.bilinear_sampler,
         };
         let shadow_passes = batches.place_shadows(&mut resources, &mut blur_instances);
-        let mut clip_pages = batches.place_clips(&mut resources);
+        let clip_pages = batches.place_clips(&mut resources);
         let mut filter_textures = FilterTextures::default();
         let mut filter_passes = Vec::new();
         let mut filter_instances = std::mem::take(&mut self.filter_instances);
-        filter_instances.clear();
         batches.place_filters(
             &mut resources,
             &mut filter_textures,
@@ -1429,14 +1627,73 @@ impl Renderer {
             &mut filter_instances,
             &mut blur_instances,
         );
+        PlannedList {
+            batches,
+            shadow_passes,
+            clip_pages,
+            filter_textures,
+            filter_passes,
+            blur_instances,
+            filter_instances,
+            marks,
+        }
+    }
+
+    /// Gives back what a planned list took, without recording its passes. Its data stays in the arrays of the frame
+    /// until the flush. The mip levels that it planned are recorded, as their textures count them as made.
+    fn abandon(&mut self, list: PlannedList<'_>) {
+        let PlannedList {
+            mut batches,
+            shadow_passes,
+            clip_pages,
+            filter_textures,
+            blur_instances,
+            filter_instances,
+            ..
+        } = list;
+        if !batches.mip_jobs.is_empty() {
+            self.frame.settle(&self.device);
+            let encoder = self.frame.encoder(&self.device);
+            self.mip_generator.encode(&self.device, encoder, &batches.mip_jobs);
+        }
+        for page in shadow_passes.pages {
+            for texture in [page.mask, page.temp].into_iter().flatten() {
+                self.pool.release(texture);
+            }
+        }
+        for page in clip_pages {
+            self.pool.release(page.texture);
+        }
+        for texture in filter_textures.textures {
+            self.pool.release(texture);
+        }
+        self.pool.end_round();
+        self.give_back(&mut batches, blur_instances, filter_instances);
+    }
+
+    /// Records the passes of a planned list into the pending frame: the passes before its draws, then the pass of its
+    /// draws, which continues the open pass into the target where no pass comes before it.
+    fn record(&mut self, target: &Texture, load: wgpu::LoadOp<wgpu::Color>, list: PlannedList<'_>) {
+        let PlannedList {
+            mut batches,
+            shadow_passes,
+            mut clip_pages,
+            filter_textures,
+            filter_passes,
+            blur_instances,
+            filter_instances,
+            marks,
+        } = list;
         let mut stats = RenderStats {
-            instances: batches.instances.len() as u32,
-            quads: batches.quads.len() as u32,
-            alpha_textures: batches.used_alpha_textures as u32,
+            instances: (batches.instances.len() - marks.instances) as u32,
+            quads: (batches.quads.len() - marks.quads) as u32,
+            alpha_textures: batches
+                .first_alpha_texture
+                .map_or(0, |first| batches.used_alpha_textures - first) as u32,
             gradients: batches.gradient_headers.len() as u32,
             dropped_draws: batches.dropped_draws,
-            image_instances: batches.images.len() as u32,
-            shadows: batches.shadow_instances.len() as u32,
+            image_instances: (batches.images.len() - marks.images) as u32,
+            shadows: (batches.shadow_instances.len() - marks.shadows) as u32,
             shadow_regions: shadow_passes.regions,
             clips: batches.clips.len() as u32,
             clip_masks: batches.clips.iter().filter(|clip| clip.page.is_some()).count() as u32,
@@ -1444,18 +1701,12 @@ impl Renderer {
             filters: batches.filter_jobs.len() as u32,
             filter_passes: filter_passes.len() as u32,
             filter_texture_bytes: filter_textures.bytes(),
+            upload_bytes: list_data_bytes(&batches, &blur_instances, &filter_instances, &marks),
             ..RenderStats::default()
         };
-        stats.upload_bytes += self.upload_instances(&batches.instances);
-        stats.upload_bytes += self.upload_clip_values(&batches.clip_values);
-        stats.upload_bytes += self.upload_quads(&batches.quads);
-        stats.upload_bytes += self.upload_alpha_bytes(&mut batches.alpha_bytes[..batches.used_alpha_textures]);
-        stats.upload_bytes += self.upload_gradient_texels(&batches.gradient_texels);
-        stats.upload_bytes += self.upload_images(&batches.images);
-        stats.upload_bytes += self.upload_shadows(&batches.shadow_instances);
-        stats.upload_bytes += self.upload_blur_instances(&blur_instances);
-        stats.upload_bytes += self.upload_kernels(&batches.kernels);
-        stats.upload_bytes += self.upload_filter_instances(&filter_instances);
+        // The arrays go back to the renderer at once, as the reservation below reads them.
+        self.give_back(&mut batches, blur_instances, filter_instances);
+        self.reserve_frame_resources();
         stats.pipelines_made = self.prepare_rare_pipelines(&batches)
             + filter::prepare_pipelines(&self.device, &mut self.filter_pipelines, &filter_passes);
         let gradient_bind_group = self
@@ -1498,19 +1749,19 @@ impl Renderer {
             )
         });
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        // The mip levels that the draws read are made first, then the regions of the shadows.
-        stats.mip_levels_made = self.mip_generator.encode(&self.device, &mut encoder, &batches.mip_jobs);
-        let (shadow_passes_recorded, shadow_draw_calls) = self.encode_shadow_passes(&mut encoder, &shadow_passes);
-        // Then the masks of the clips, one pass per page.
-        for page in &clip_pages {
-            let mut pass = blur::begin_pass(&mut encoder, "compositor_renderer clip masks", &page.texture.view, true);
-            stats.draw_calls += self.encode_mask_steps(&mut pass, &page.steps);
-        }
-        stats.passes = stats.mip_levels_made + shadow_passes_recorded + clip_pages.len() as u32 + stats.filter_passes;
-        stats.draw_calls += shadow_draw_calls;
+        // The graphs of the layers with filters come first in the passes of filters.
+        let layer_passes = batches
+            .filter_jobs
+            .iter()
+            .filter(|job| matches!(job.kind, FilterKind::Layer { .. }))
+            .map(|job| job.passes.end)
+            .max()
+            .unwrap_or(0);
+        let has_passes_before = !batches.mip_jobs.is_empty()
+            || shadow_passes.pages.iter().any(|page| page.mask.is_some())
+            || !clip_pages.is_empty()
+            || layer_passes > 0;
+        self.frame.begin_list(&self.device, &target.texture, !has_passes_before);
         let recording = filter::Recording {
             pipelines: &self.filter_pipelines,
             blur_pipelines: &self.blur_pipelines,
@@ -1525,15 +1776,25 @@ impl Renderer {
             empty: &self.empty_texture_bind_group,
             target: &target.bind_group,
         };
-        // Then the graphs of the layers with filters, which come first in the passes of filters.
-        let layer_passes = batches
-            .filter_jobs
-            .iter()
-            .filter(|job| matches!(job.kind, FilterKind::Layer { .. }))
-            .map(|job| job.passes.end)
-            .max()
-            .unwrap_or(0);
-        stats.draw_calls += recording.record(&mut encoder, &filter_passes[..layer_passes]);
+        if has_passes_before {
+            let mut encoder = self.frame.take_encoder(&self.device);
+            // The mip levels that the draws read are made first, then the regions of the shadows.
+            stats.mip_levels_made = self.mip_generator.encode(&self.device, &mut encoder, &batches.mip_jobs);
+            let (shadow_passes_recorded, shadow_draw_calls) = self.encode_shadow_passes(&mut encoder, &shadow_passes);
+            // Then the masks of the clips, one pass per page.
+            for page in &clip_pages {
+                let mut pass =
+                    blur::begin_pass(&mut encoder, "compositor_renderer clip masks", &page.texture.view, true);
+                stats.draw_calls += self.encode_mask_steps(&mut pass, &page.steps);
+            }
+            stats.draw_calls += shadow_draw_calls;
+            stats.passes = stats.mip_levels_made + shadow_passes_recorded + clip_pages.len() as u32;
+            // Then the graphs of the layers with filters.
+            stats.draw_calls += recording.record(&mut encoder, &filter_passes[..layer_passes]);
+            self.frame.put_encoder(encoder);
+        }
+        stats.passes += stats.filter_passes;
+        self.frame.counters.render_passes += u64::from(stats.passes);
         let bindings = ListBindings {
             clips: &batches.clips,
             clip_pages: &clip_pages,
@@ -1543,82 +1804,84 @@ impl Renderer {
             filter_jobs: &batches.filter_jobs,
             filter_textures: &filter_textures,
         };
-        // The steps between two breaks, for copies of the destination and for backdrop filters, go into one render pass
-        // each.
-        let mut list_state = ListState::default();
-        let mut start = 0;
-        loop {
-            let end = batches.steps[start..]
-                .iter()
-                .position(|step| matches!(step, Step::CopyDestination(_) | Step::Backdrop(_)))
-                .map_or(batches.steps.len(), |offset| start + offset);
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("compositor_renderer draw list"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &target.view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
+        if let (wgpu::LoadOp::Clear(color), true) = (load, batches.steps.is_empty() && !has_passes_before) {
+            // A list that only clears its target records no pass, see rule 5 of frame.rs.
+            self.frame
+                .clear_later(&self.device, &target.texture, &target.view, color);
+            stats.passes += 1;
+        } else {
+            // The steps between two breaks, for copies of the destination and for backdrop filters, go into one render
+            // pass each. The first pass continues the open pass into the target where the list allows it.
+            let (mut pass, continued) =
+                self.frame
+                    .pass_for_list(&self.device, &target.texture, &target.view, load, !has_passes_before);
+            let mut list_state = ListState {
+                // A pass that an earlier list began has the scissor rect of that list.
+                scissor: continued.then_some((0, 0, target.width(), target.height())),
+                clip: None,
+            };
+            let mut start = 0;
+            loop {
+                let end = batches.steps[start..]
+                    .iter()
+                    .position(|step| matches!(step, Step::CopyDestination(_) | Step::Backdrop(_)))
+                    .map_or(batches.steps.len(), |offset| start + offset);
                 stats.draw_calls +=
                     self.encode_list_steps(&mut pass, &batches.steps[start..end], &mut list_state, &bindings);
-            }
-            stats.passes += 1;
-            if let Some(Step::Backdrop(job)) = batches.steps.get(end) {
-                let passes = &filter_passes[batches.filter_jobs[*job].passes.clone()];
-                stats.draw_calls += recording.record(&mut encoder, passes);
-                load = wgpu::LoadOp::Load;
+                stats.passes += 1;
+                match (batches.steps.get(end), &destination_copy) {
+                    (Some(Step::Backdrop(job)), _) => {
+                        drop(pass);
+                        let mut encoder = self.frame.take_encoder(&self.device);
+                        let passes = &filter_passes[batches.filter_jobs[*job].passes.clone()];
+                        stats.draw_calls += recording.record(&mut encoder, passes);
+                        self.frame.put_encoder(encoder);
+                    }
+                    (Some(Step::CopyDestination(index)), Some(copy)) => {
+                        drop(pass);
+                        let mut encoder = self.frame.take_encoder(&self.device);
+                        for destination in &batches.destination.breaks[*index] {
+                            let source = destination.source;
+                            encoder.copy_texture_to_texture(
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &target.texture,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d {
+                                        x: source.x as u32,
+                                        y: source.y as u32,
+                                        z: 0,
+                                    },
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &copy.texture,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d {
+                                        x: destination.place.0,
+                                        y: destination.place.1,
+                                        z: 0,
+                                    },
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                wgpu::Extent3d {
+                                    width: source.width as u32,
+                                    height: source.height as u32,
+                                    depth_or_array_layers: 1,
+                                },
+                            );
+                            stats.destination_copies += 1;
+                        }
+                        self.frame.put_encoder(encoder);
+                        stats.destination_breaks += 1;
+                    }
+                    _ => break,
+                }
+                pass = self.frame.begin_pass(&self.device, &target.view, wgpu::LoadOp::Load);
                 start = end + 1;
-                continue;
             }
-            let (Some(Step::CopyDestination(index)), Some(copy)) = (batches.steps.get(end), &destination_copy) else {
-                break;
-            };
-            for destination in &batches.destination.breaks[*index] {
-                let source = destination.source;
-                encoder.copy_texture_to_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &target.texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d {
-                            x: source.x as u32,
-                            y: source.y as u32,
-                            z: 0,
-                        },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &copy.texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d {
-                            x: destination.place.0,
-                            y: destination.place.1,
-                            z: 0,
-                        },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::Extent3d {
-                        width: source.width as u32,
-                        height: source.height as u32,
-                        depth_or_array_layers: 1,
-                    },
-                );
-                stats.destination_copies += 1;
-            }
-            stats.destination_breaks += 1;
-            load = wgpu::LoadOp::Load;
-            start = end + 1;
+            self.frame.keep_open(&target.texture, pass);
         }
-        self.queue.submit([encoder.finish()]);
+        // The textures of the pool can go to the next list: the GPU runs its passes after these.
         for page in shadow_passes.pages {
             for texture in [page.mask, page.temp].into_iter().flatten() {
                 self.pool.release(texture);
@@ -1634,19 +1897,62 @@ impl Renderer {
         for texture in filter_textures.textures {
             self.pool.release(texture);
         }
-        self.filter_instances = filter_instances;
         stats.blur_texture_bytes = self.pool.end_round();
-        self.instances = batches.instances;
-        self.quads = batches.quads;
-        self.alpha_bytes = batches.alpha_bytes;
-        self.gradient_texels = batches.gradient_texels;
-        self.gradient_headers = batches.gradient_headers;
-        self.images = batches.images;
-        self.shadow_instances = batches.shadow_instances;
-        self.kernels = batches.kernels;
-        self.clip_values = batches.clip_values;
-        self.blur_instances = blur_instances;
         self.last_stats = stats;
+    }
+
+    /// Puts the arrays of the frame that a planned list took back into the renderer.
+    fn give_back(
+        &mut self,
+        batches: &mut Batches<'_>,
+        blur_instances: Vec<BlurInstance>,
+        filter_instances: Vec<FilterInstance>,
+    ) {
+        self.instances = std::mem::take(&mut batches.instances);
+        self.quads = std::mem::take(&mut batches.quads);
+        self.alpha_bytes = std::mem::take(&mut batches.alpha_bytes);
+        self.used_alpha_textures = batches.used_alpha_textures;
+        self.gradient_texels = std::mem::take(&mut batches.gradient_texels);
+        self.gradient_headers = std::mem::take(&mut batches.gradient_headers);
+        self.images = std::mem::take(&mut batches.images);
+        self.shadow_instances = std::mem::take(&mut batches.shadow_instances);
+        self.kernels = std::mem::take(&mut batches.kernels);
+        self.clip_values = std::mem::take(&mut batches.clip_values);
+        self.blur_instances = blur_instances;
+        self.filter_instances = filter_instances;
+    }
+
+    /// Whether the arrays of the frame hold no data of draw lists or blurs.
+    fn frame_data_is_empty(&self) -> bool {
+        self.instances.is_empty()
+            && self.quads.is_empty()
+            && self.images.is_empty()
+            && self.shadow_instances.is_empty()
+            && self.blur_instances.is_empty()
+            && self.filter_instances.is_empty()
+            && self.clip_values.len() <= 1
+            && self.gradient_texels.is_empty()
+            && self.kernels.texels.is_empty()
+            && self.used_alpha_textures == 0
+    }
+
+    fn data_marks(&self) -> DataMarks {
+        DataMarks {
+            instances: self.instances.len(),
+            quads: self.quads.len(),
+            images: self.images.len(),
+            shadows: self.shadow_instances.len(),
+            blurs: self.blur_instances.len(),
+            filters: self.filter_instances.len(),
+            clip_values: self.clip_values.len(),
+            gradient_texels: self.gradient_texels.len(),
+            kernel_texels: self.kernels.texels.len(),
+            alpha_textures: self.used_alpha_textures,
+            alpha_bytes: self
+                .used_alpha_textures
+                .checked_sub(1)
+                .map_or(0, |current| self.alpha_bytes[current].len()),
+        }
     }
 
     fn max_alpha_texture_rows(&self) -> u32 {
@@ -1657,242 +1963,261 @@ impl Renderer {
         self.max_texture_size().min(MAX_GRADIENT_TEXTURE_ROWS)
     }
 
-    /// Returns the number of bytes written.
-    fn upload_instances(&mut self, instances: &[Instance]) -> u64 {
-        let buffer_count = instances.len().div_ceil(INSTANCES_PER_BUFFER);
-        // Drop the buffers that a longer list needed before.
-        self.instance_buffers.truncate(buffer_count.max(1));
-        while self.instance_buffers.len() < buffer_count {
-            self.instance_buffers
-                .push(self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("compositor_renderer instances"),
-                    size: (INSTANCES_PER_BUFFER * size_of::<Instance>()) as u64,
+    /// Makes the buffers and textures of the frame's data large enough for the data so far, before passes are recorded
+    /// with them. A larger buffer or texture replaces the one that the passes before were recorded with, see rule 3 of
+    /// frame.rs.
+    fn reserve_frame_resources(&mut self) {
+        let max_gradient_rows = self.max_gradient_texture_rows();
+        let max_alpha_rows = self.max_alpha_texture_rows();
+        let device = &self.device;
+        let counters = &mut self.frame.counters;
+        for (buffers, count, per_buffer, size, label) in [
+            (
+                &mut self.instance_buffers,
+                self.instances.len(),
+                INSTANCES_PER_BUFFER,
+                size_of::<Instance>(),
+                "compositor_renderer instances",
+            ),
+            (
+                &mut self.quad_buffers,
+                self.quads.len(),
+                QUADS_PER_BUFFER,
+                size_of::<QuadInstance>(),
+                "compositor_renderer quads",
+            ),
+            (
+                &mut self.image_buffers,
+                self.images.len(),
+                IMAGES_PER_BUFFER,
+                size_of::<ImageInstance>(),
+                "compositor_renderer images",
+            ),
+            (
+                &mut self.shadow_buffers,
+                self.shadow_instances.len(),
+                SHADOWS_PER_BUFFER,
+                size_of::<ShadowInstance>(),
+                "compositor_renderer shadows",
+            ),
+        ] {
+            while buffers.len() < count.div_ceil(per_buffer) {
+                counters.buffers_made += 1;
+                buffers.push(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size: (per_buffer * size) as u64,
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 }));
-        }
-        for (buffer, chunk) in self.instance_buffers.iter().zip(instances.chunks(INSTANCES_PER_BUFFER)) {
-            self.queue.write_buffer(buffer, 0, bytemuck::cast_slice(chunk));
-        }
-        size_of_val(instances) as u64
-    }
-
-    /// Returns the number of bytes written.
-    fn upload_images(&mut self, images: &[ImageInstance]) -> u64 {
-        let buffer_count = images.len().div_ceil(IMAGES_PER_BUFFER);
-        // Drop the buffers that a longer list needed before.
-        self.image_buffers.truncate(buffer_count.max(1));
-        while self.image_buffers.len() < buffer_count {
-            self.image_buffers
-                .push(self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("compositor_renderer images"),
-                    size: (IMAGES_PER_BUFFER * size_of::<ImageInstance>()) as u64,
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }));
-        }
-        for (buffer, chunk) in self.image_buffers.iter().zip(images.chunks(IMAGES_PER_BUFFER)) {
-            self.queue.write_buffer(buffer, 0, bytemuck::cast_slice(chunk));
-        }
-        size_of_val(images) as u64
-    }
-
-    /// Returns the number of bytes written.
-    fn upload_quads(&mut self, quads: &[QuadInstance]) -> u64 {
-        let buffer_count = quads.len().div_ceil(QUADS_PER_BUFFER);
-        // Drop the buffers that a longer list needed before.
-        self.quad_buffers.truncate(buffer_count.max(1));
-        while self.quad_buffers.len() < buffer_count {
-            self.quad_buffers
-                .push(self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("compositor_renderer quads"),
-                    size: (QUADS_PER_BUFFER * size_of::<QuadInstance>()) as u64,
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }));
-        }
-        for (buffer, chunk) in self.quad_buffers.iter().zip(quads.chunks(QUADS_PER_BUFFER)) {
-            self.queue.write_buffer(buffer, 0, bytemuck::cast_slice(chunk));
-        }
-        size_of_val(quads) as u64
-    }
-
-    /// Writes the coverage bytes of each alpha texture that the draw list uses, in whole rows, and makes textures
-    /// larger where needed. Returns the number of bytes written.
-    fn upload_alpha_bytes(&mut self, pages: &mut [Vec<u8>]) -> u64 {
-        let width = ALPHA_TEXTURE_WIDTH as usize;
-        let mut written = 0;
-        for (index, bytes) in pages.iter_mut().enumerate() {
-            let rows = bytes.len().div_ceil(width).max(1) as u32;
-            bytes.resize(rows as usize * width, 0);
-            let needs_texture = self
-                .alpha_textures
-                .get(index)
-                .is_none_or(|texture| texture.texture.height() < rows);
-            if needs_texture {
-                // Textures grow in powers of two, so that a list that grows a little does not make new ones each time.
-                let height = rows.next_power_of_two().clamp(64, self.max_alpha_texture_rows());
-                let texture =
-                    create_byte_texture(&self.device, "compositor_renderer alphas", ALPHA_TEXTURE_WIDTH, height);
-                let bind_group = create_quad_bind_group(&self.device, &self.quad_bind_group_layout, &texture);
-                let alpha_texture = DataTexture { texture, bind_group };
-                if index < self.alpha_textures.len() {
-                    self.alpha_textures[index] = alpha_texture;
-                } else {
-                    self.alpha_textures.push(alpha_texture);
-                }
             }
-            self.queue.write_texture(
-                self.alpha_textures[index].texture.as_image_copy(),
-                bytes,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(ALPHA_TEXTURE_WIDTH),
-                    rows_per_image: None,
-                },
-                wgpu::Extent3d {
-                    width: ALPHA_TEXTURE_WIDTH,
-                    height: rows,
-                    depth_or_array_layers: 1,
-                },
+        }
+        if self.clip_values.len() > 1 && self.clip_buffer.size() < size_of_val(self.clip_values.as_slice()) as u64 {
+            counters.buffers_made += 1;
+            let old = std::mem::replace(
+                &mut self.clip_buffer,
+                create_clip_buffer(device, self.clip_values.len()),
             );
-            written += bytes.len() as u64;
+            self.replaced.push(Replaced::Clips(old));
         }
-        written
-    }
+        let blur_bytes = size_of_val(self.blur_instances.as_slice()) as u64;
+        if let Some(old) = grow_buffer(
+            device,
+            counters,
+            &mut self.blur_buffer,
+            blur_bytes,
+            "compositor_renderer blurs",
+        ) {
+            self.replaced.push(Replaced::Blurs(old));
+        }
+        let filter_bytes = size_of_val(self.filter_instances.as_slice()) as u64;
+        if let Some(old) = grow_buffer(
+            device,
+            counters,
+            &mut self.filter_buffer,
+            filter_bytes,
+            "compositor_renderer filters",
+        ) {
+            self.replaced.push(Replaced::Filters(old));
+        }
 
-    /// Writes the gradient data of the draw list, and makes the texture larger where needed. Returns the number of
-    /// bytes written.
-    fn upload_gradient_texels(&mut self, texels: &[[f32; 4]]) -> u64 {
-        if texels.is_empty() {
-            return 0;
-        }
-        let rows = texels.len().div_ceil(GRADIENT_TEXTURE_WIDTH as usize) as u32;
-        if self
-            .gradient_texture
-            .as_ref()
-            .is_none_or(|texture| texture.texture.height() < rows)
+        // Textures grow in powers of two, so that data that grows a little does not make new ones each time.
+        let rows = self.gradient_texels.len().div_ceil(GRADIENT_TEXTURE_WIDTH as usize) as u32;
+        if rows > 0
+            && self
+                .gradient_texture
+                .as_ref()
+                .is_none_or(|texture| texture.texture.height() < rows)
         {
             let height = rows
                 .next_power_of_two()
-                .clamp(FIRST_GRADIENT_TEXTURE_ROWS, self.max_gradient_texture_rows());
-            let texture = create_gradient_texture(&self.device, GRADIENT_TEXTURE_WIDTH, height);
-            let bind_group = create_gradient_bind_group(&self.device, &self.gradient_bind_group_layout, &texture);
+                .clamp(FIRST_GRADIENT_TEXTURE_ROWS, max_gradient_rows);
+            counters.data_textures_made += 1;
+            let texture = create_gradient_texture(device, GRADIENT_TEXTURE_WIDTH, height);
+            let bind_group = create_gradient_bind_group(device, &self.gradient_bind_group_layout, &texture);
             self.clip_bind_group = create_clip_bind_group(
-                &self.device,
+                device,
                 &self.clip_bind_group_layout,
                 &texture,
                 &self.empty_view,
                 &self.empty_view,
             );
-            self.gradient_texture = Some(DataTexture { texture, bind_group });
+            if let Some(old) = self.gradient_texture.replace(DataTexture { texture, bind_group }) {
+                self.replaced.push(Replaced::Gradients(old.texture));
+            }
         }
-        let Some(gradient_texture) = &self.gradient_texture else {
-            return 0;
-        };
-        write_texel_rows(&self.queue, &gradient_texture.texture, GRADIENT_TEXTURE_WIDTH, texels);
-        size_of_val(texels) as u64
-    }
-
-    /// Writes the values of the clips of a list, and makes the buffer larger where needed. Returns the number of bytes
-    /// written. A list without clips writes nothing, as the first value is always 0.
-    fn upload_clip_values(&mut self, values: &[u32]) -> u64 {
-        if values.len() <= 1 {
-            return 0;
+        for (index, bytes) in self.alpha_bytes[..self.used_alpha_textures].iter().enumerate() {
+            let rows = bytes.len().div_ceil(ALPHA_TEXTURE_WIDTH as usize).max(1) as u32;
+            if self
+                .alpha_textures
+                .get(index)
+                .is_some_and(|texture| texture.texture.height() >= rows)
+            {
+                continue;
+            }
+            let height = rows.next_power_of_two().clamp(64, max_alpha_rows);
+            counters.data_textures_made += 1;
+            let texture = create_byte_texture(device, "compositor_renderer alphas", ALPHA_TEXTURE_WIDTH, height);
+            let bind_group = create_quad_bind_group(device, &self.quad_bind_group_layout, &texture);
+            let alpha_texture = DataTexture { texture, bind_group };
+            if index < self.alpha_textures.len() {
+                let old = std::mem::replace(&mut self.alpha_textures[index], alpha_texture);
+                self.replaced.push(Replaced::Alphas(index, old.texture));
+            } else {
+                self.alpha_textures.push(alpha_texture);
+            }
         }
-        if self.clip_buffer.size() < size_of_val(values) as u64 {
-            self.clip_buffer = create_clip_buffer(&self.device, values.len());
-        }
-        self.queue
-            .write_buffer(&self.clip_buffer, 0, bytemuck::cast_slice(values));
-        size_of_val(values) as u64
-    }
-
-    /// Writes the kernel weights of the blurs of a list or a blur, and makes the texture larger where needed. Returns
-    /// the number of bytes written.
-    fn upload_kernels(&mut self, kernels: &KernelTable) -> u64 {
-        let texels = &kernels.texels;
-        if texels.is_empty() {
-            return 0;
-        }
-        let rows = texels.len().div_ceil(KERNEL_TEXTURE_WIDTH as usize) as u32;
-        if self
-            .kernel_texture
-            .as_ref()
-            .is_none_or(|texture| texture.texture.height() < rows)
+        let rows = self.kernels.texels.len().div_ceil(KERNEL_TEXTURE_WIDTH as usize) as u32;
+        if rows > 0
+            && self
+                .kernel_texture
+                .as_ref()
+                .is_none_or(|texture| texture.texture.height() < rows)
         {
             let height = rows.next_power_of_two().clamp(4, MAX_KERNEL_TEXTURE_ROWS);
-            let texture = create_gradient_texture(&self.device, KERNEL_TEXTURE_WIDTH, height);
-            let bind_group = create_gradient_bind_group(&self.device, &self.gradient_bind_group_layout, &texture);
-            self.kernel_texture = Some(DataTexture { texture, bind_group });
+            counters.data_textures_made += 1;
+            let texture = create_gradient_texture(device, KERNEL_TEXTURE_WIDTH, height);
+            let bind_group = create_gradient_bind_group(device, &self.gradient_bind_group_layout, &texture);
+            if let Some(old) = self.kernel_texture.replace(DataTexture { texture, bind_group }) {
+                self.replaced.push(Replaced::Kernels(old.texture));
+            }
         }
-        let Some(kernel_texture) = &self.kernel_texture else {
-            return 0;
+    }
+
+    /// Records the copies of the frame's data into the buffers and textures that its passes read, into a command buffer
+    /// of its own that goes before the work of the frame. Returns None where the frame has no data.
+    fn write_frame_data(&mut self) -> Option<wgpu::CommandBuffer> {
+        if self.frame_data_is_empty() && self.replaced.is_empty() {
+            return None;
+        }
+        self.reserve_frame_resources();
+        let mut writer = DataWriter {
+            device: &self.device,
+            frame: &mut self.frame,
+            encoder: self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("compositor_renderer frame data"),
+            }),
         };
-        write_texel_rows(&self.queue, &kernel_texture.texture, KERNEL_TEXTURE_WIDTH, texels);
-        size_of_val(texels.as_slice()) as u64
-    }
-
-    /// Returns the number of bytes written.
-    fn upload_shadows(&mut self, shadows: &[ShadowInstance]) -> u64 {
-        let buffer_count = shadows.len().div_ceil(SHADOWS_PER_BUFFER);
-        // Drop the buffers that a longer list needed before.
-        self.shadow_buffers.truncate(buffer_count.max(1));
-        while self.shadow_buffers.len() < buffer_count {
-            self.shadow_buffers
-                .push(self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("compositor_renderer shadows"),
-                    size: (SHADOWS_PER_BUFFER * size_of::<ShadowInstance>()) as u64,
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }));
+        for (buffers, data, per_buffer) in [
+            (
+                &self.instance_buffers,
+                bytemuck::cast_slice(&self.instances),
+                INSTANCES_PER_BUFFER * size_of::<Instance>(),
+            ),
+            (
+                &self.quad_buffers,
+                bytemuck::cast_slice(&self.quads),
+                QUADS_PER_BUFFER * size_of::<QuadInstance>(),
+            ),
+            (
+                &self.image_buffers,
+                bytemuck::cast_slice(&self.images),
+                IMAGES_PER_BUFFER * size_of::<ImageInstance>(),
+            ),
+            (
+                &self.shadow_buffers,
+                bytemuck::cast_slice(&self.shadow_instances),
+                SHADOWS_PER_BUFFER * size_of::<ShadowInstance>(),
+            ),
+        ] {
+            for (buffer, chunk) in buffers.iter().zip(data.chunks(per_buffer)) {
+                writer.buffer(buffer, chunk);
+            }
         }
-        for (buffer, chunk) in self.shadow_buffers.iter().zip(shadows.chunks(SHADOWS_PER_BUFFER)) {
-            self.queue.write_buffer(buffer, 0, bytemuck::cast_slice(chunk));
-        }
-        size_of_val(shadows) as u64
-    }
-
-    /// Writes the instances of the passes of blurs into one buffer, which grows in powers of two. Returns the number
-    /// of bytes written.
-    fn upload_blur_instances(&mut self, instances: &[BlurInstance]) -> u64 {
-        if instances.is_empty() {
-            return 0;
-        }
-        let size = size_of_val(instances) as u64;
-        if self.blur_buffer.as_ref().is_none_or(|buffer| buffer.size() < size) {
-            self.blur_buffer = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("compositor_renderer blurs"),
-                size: size.next_power_of_two().max(4096),
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
-        }
+        // Value 0 of the clip buffer is always 0, so a frame without clips writes nothing.
+        let clip_values: &[u8] = if self.clip_values.len() > 1 {
+            bytemuck::cast_slice(&self.clip_values)
+        } else {
+            &[]
+        };
+        let blur_instances: &[u8] = bytemuck::cast_slice(&self.blur_instances);
+        let filter_instances: &[u8] = bytemuck::cast_slice(&self.filter_instances);
+        let gradient_texels: &[u8] = bytemuck::cast_slice(&self.gradient_texels);
+        let kernel_texels: &[u8] = bytemuck::cast_slice(&self.kernels.texels);
+        let gradient_row = GRADIENT_TEXTURE_WIDTH * size_of::<[f32; 4]>() as u32;
+        let kernel_row = KERNEL_TEXTURE_WIDTH * size_of::<[f32; 4]>() as u32;
+        writer.buffer(&self.clip_buffer, clip_values);
         if let Some(buffer) = &self.blur_buffer {
-            self.queue.write_buffer(buffer, 0, bytemuck::cast_slice(instances));
-        }
-        size
-    }
-
-    /// Writes the instances of the passes of filters into one buffer, which grows in powers of two. Returns the number
-    /// of bytes written.
-    fn upload_filter_instances(&mut self, instances: &[FilterInstance]) -> u64 {
-        if instances.is_empty() {
-            return 0;
-        }
-        let size = size_of_val(instances) as u64;
-        if self.filter_buffer.as_ref().is_none_or(|buffer| buffer.size() < size) {
-            self.filter_buffer = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("compositor_renderer filters"),
-                size: size.next_power_of_two().max(4096),
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
+            writer.buffer(buffer, blur_instances);
         }
         if let Some(buffer) = &self.filter_buffer {
-            self.queue.write_buffer(buffer, 0, bytemuck::cast_slice(instances));
+            writer.buffer(buffer, filter_instances);
         }
-        size
+        if let Some(texture) = &self.gradient_texture {
+            writer.texel_rows(&texture.texture, gradient_row, gradient_texels);
+        }
+        for (texture, bytes) in self
+            .alpha_textures
+            .iter()
+            .zip(&self.alpha_bytes[..self.used_alpha_textures])
+        {
+            writer.texel_rows(&texture.texture, ALPHA_TEXTURE_WIDTH, bytes);
+        }
+        if let Some(texture) = &self.kernel_texture {
+            writer.texel_rows(&texture.texture, kernel_row, kernel_texels);
+        }
+        for replaced in &self.replaced {
+            match replaced {
+                Replaced::Clips(buffer) => writer.buffer(buffer, clip_values),
+                Replaced::Blurs(buffer) => writer.buffer(buffer, blur_instances),
+                Replaced::Filters(buffer) => writer.buffer(buffer, filter_instances),
+                Replaced::Gradients(texture) => writer.texel_rows(texture, gradient_row, gradient_texels),
+                Replaced::Kernels(texture) => writer.texel_rows(texture, kernel_row, kernel_texels),
+                Replaced::Alphas(index, texture) => {
+                    if let Some(bytes) = self.alpha_bytes[..self.used_alpha_textures].get(*index) {
+                        writer.texel_rows(texture, ALPHA_TEXTURE_WIDTH, bytes);
+                    }
+                }
+            }
+        }
+        Some(writer.encoder.finish())
+    }
+
+    /// Empties the arrays of the frame's data after a flush, and drops the buffers of instances that a larger frame
+    /// needed before.
+    fn end_frame_data(&mut self) {
+        for (buffers, count, per_buffer) in [
+            (&mut self.instance_buffers, self.instances.len(), INSTANCES_PER_BUFFER),
+            (&mut self.quad_buffers, self.quads.len(), QUADS_PER_BUFFER),
+            (&mut self.image_buffers, self.images.len(), IMAGES_PER_BUFFER),
+            (
+                &mut self.shadow_buffers,
+                self.shadow_instances.len(),
+                SHADOWS_PER_BUFFER,
+            ),
+        ] {
+            buffers.truncate(count.div_ceil(per_buffer).max(1));
+        }
+        self.instances.clear();
+        self.quads.clear();
+        self.images.clear();
+        self.shadow_instances.clear();
+        self.blur_instances.clear();
+        self.filter_instances.clear();
+        self.clip_values.truncate(1);
+        self.gradient_texels.clear();
+        self.kernels.clear();
+        self.used_alpha_textures = 0;
+        self.replaced.clear();
     }
 
     /// Records the passes that make the regions of the shadows of a list: the shapes, the averages of the shapes that
@@ -2331,7 +2656,7 @@ impl Renderer {
 
     /// Blurs the texels of a rect of `source` and writes a rect of the result into `destination`, as Skia's blur image
     /// filter does, with the edge mode of the request past the source rect. A sigma of zero on both axes copies the
-    /// texels as they are. The passes are submitted to the GPU at once.
+    /// texels as they are. The passes go into the pending frame, see frame.rs.
     ///
     /// The source and the destination may be the same texture. The blur takes textures of the pool for the texels that
     /// it reads around the result, at the level of its sigma, see blur.rs.
@@ -2379,16 +2704,13 @@ impl Renderer {
         let sigma_x = blur::applied_sigma(f64::from(request.sigma_x), KernelStyle::Image);
         let sigma_y = blur::applied_sigma(f64::from(request.sigma_y), KernelStyle::Image);
         let scale = (blur::level_scale(sigma_x), blur::level_scale(sigma_y));
-        self.kernels.clear();
-        let mut kernel_for = |sigma: f64, scale: u32| {
-            if sigma > 0.0 {
-                self.kernels.kernel(sigma, scale).map(Some).ok_or(BlurError::TooLarge)
-            } else {
-                Ok(None)
-            }
-        };
-        let kernel_x = kernel_for(sigma_x, scale.0)?;
-        let kernel_y = kernel_for(sigma_y, scale.1)?;
+        let mut kernels = self.blur_kernels((sigma_x, sigma_y), scale);
+        // The kernels of earlier lists and blurs can fill the table of the frame. A new frame has room.
+        if kernels.is_err() && !self.frame_data_is_empty() {
+            self.flush();
+            kernels = self.blur_kernels((sigma_x, sigma_y), scale);
+        }
+        let (kernel_x, kernel_y) = kernels?;
         let reach =
             |kernel: Option<KernelRef>, scale: u32| kernel.map_or(0, |kernel| i64::from(blur::reach(kernel, scale)));
         let (reach_x, reach_y) = (reach(kernel_x, scale.0), reach(kernel_y, scale.1));
@@ -2420,7 +2742,7 @@ impl Renderer {
         }
         let place = IntRect::new(0, 0, level_width as i32, level_height as i32);
         let mut instances = std::mem::take(&mut self.blur_instances);
-        instances.clear();
+        let first = instances.len() as u32;
         // The source rect is averaged down into the first texture at the level, with what the edge mode gives.
         instances.push(BlurInstance::new(
             place,
@@ -2463,14 +2785,15 @@ impl Renderer {
             blur::output_params(scale, request.tint.is_some()),
             tint,
         ));
-        self.upload_blur_instances(&instances);
-        let kernels = std::mem::take(&mut self.kernels);
-        self.upload_kernels(&kernels);
+        let last = instances.len() as u32 - 1;
+        self.blur_instances = instances;
+        self.reserve_frame_resources();
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        self.record_atlas_uploads();
+        self.frame.settle(&self.device);
+        let mut encoder = self.frame.take_encoder(&self.device);
         if let Some(buffer) = &self.blur_buffer {
+            self.frame.counters.render_passes += 2 + blurs as u64;
             let kernel_bind_group = self
                 .kernel_texture
                 .as_ref()
@@ -2485,7 +2808,7 @@ impl Renderer {
                 pass.set_pipeline(self.blur_pipelines.prepare(format));
                 pass.set_bind_group(0, &source.bind_group, &[]);
                 pass.set_vertex_buffer(0, buffer.slice(..));
-                pass.draw(0..6, 0..1);
+                pass.draw(0..6, first..first + 1);
             }
             // Each axis reads one texture and writes the other.
             let mut current = 0;
@@ -2496,7 +2819,7 @@ impl Renderer {
                 pass.set_bind_group(0, &textures[current].bind_group, &[]);
                 pass.set_bind_group(1, kernel_bind_group, &[]);
                 pass.set_vertex_buffer(0, buffer.slice(..));
-                let instance = index as u32 + 1;
+                let instance = first + index as u32 + 1;
                 pass.draw(0..6, instance..instance + 1);
                 current = next;
             }
@@ -2519,18 +2842,31 @@ impl Renderer {
             pass.set_pipeline(self.blur_pipelines.output());
             pass.set_bind_group(0, &textures[current].bind_group, &[]);
             pass.set_vertex_buffer(0, buffer.slice(..));
-            let last = instances.len() as u32 - 1;
             pass.draw(0..6, last..last + 1);
         }
+        self.frame.put_encoder(encoder);
         destination.state.texels_change();
-        self.queue.submit([encoder.finish()]);
         for texture in textures {
             self.pool.release(texture);
         }
         self.pool.end_round();
-        self.blur_instances = instances;
-        self.kernels = kernels;
         Ok(())
+    }
+
+    /// The kernels of a blur along x and along y, in the kernel table of the frame.
+    fn blur_kernels(
+        &mut self,
+        sigma: (f64, f64),
+        scale: (u32, u32),
+    ) -> Result<(Option<KernelRef>, Option<KernelRef>), BlurError> {
+        let mut kernel_for = |sigma: f64, scale: u32| {
+            if sigma > 0.0 {
+                self.kernels.kernel(sigma, scale).map(Some).ok_or(BlurError::TooLarge)
+            } else {
+                Ok(None)
+            }
+        };
+        Ok((kernel_for(sigma.0, scale.0)?, kernel_for(sigma.1, scale.1)?))
     }
 
     fn acquire(&mut self, format: BlurFormat, width: u32, height: u32) -> PooledTexture {
@@ -2550,38 +2886,182 @@ impl Renderer {
     }
 }
 
-/// Writes texels into the rows of a texture that are `row_width` texels wide: the whole rows, then the start of the
-/// last row.
-fn write_texel_rows(queue: &wgpu::Queue, texture: &wgpu::Texture, row_width: u32, texels: &[[f32; 4]]) {
-    let width = row_width as usize;
-    let whole_rows = texels.len() / width;
-    let (whole, rest) = texels.split_at(whole_rows * width);
-    for (y, part, part_width, part_rows) in [
-        (0, whole, row_width, whole_rows as u32),
-        (whole_rows as u32, rest, rest.len() as u32, 1),
-    ] {
-        if part.is_empty() {
-            continue;
+/// A draw list that `Renderer::plan()` planned, with the arrays of the frame that it took.
+struct PlannedList<'a> {
+    batches: Batches<'a>,
+    shadow_passes: ShadowPasses<'a>,
+    clip_pages: Vec<ClipPage<'a>>,
+    filter_textures: FilterTextures,
+    filter_passes: Vec<FilterPass<'a>>,
+    blur_instances: Vec<BlurInstance>,
+    filter_instances: Vec<FilterInstance>,
+    marks: DataMarks,
+}
+
+/// The clear that a draw list begins with, as the load operation of its first pass, and the index of that draw. A
+/// scissor rect that covers the whole target can come before the clear.
+fn leading_clear(draws: &[Draw], target_size: (u32, u32)) -> (wgpu::LoadOp<wgpu::Color>, Option<usize>) {
+    let whole_target = (0, 0, target_size.0, target_size.1);
+    let (index, color) = match draws {
+        [Draw::Clear(color), ..] => (0, *color),
+        [Draw::SetScissor(rect), Draw::Clear(color), ..] if clamp_to_target(*rect, target_size) == whole_target => {
+            (1, *color)
         }
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d { x: 0, y, z: 0 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytemuck::cast_slice(part),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(part_width * size_of::<[f32; 4]>() as u32),
-                rows_per_image: None,
-            },
-            wgpu::Extent3d {
-                width: part_width,
-                height: part_rows,
-                depth_or_array_layers: 1,
-            },
-        );
+        _ => return (wgpu::LoadOp::Load, None),
+    };
+    let [red, green, blue, alpha] = color.premultiplied().map(f64::from);
+    let color = wgpu::Color {
+        r: red,
+        g: green,
+        b: blue,
+        a: alpha,
+    };
+    (wgpu::LoadOp::Clear(color), Some(index))
+}
+
+/// The bytes of the data that a list added to the arrays of the frame, which the flush writes for it.
+fn list_data_bytes(
+    batches: &Batches<'_>,
+    blur_instances: &[BlurInstance],
+    filter_instances: &[FilterInstance],
+    marks: &DataMarks,
+) -> u64 {
+    let added = |length: usize, mark: usize, size: usize| ((length - mark) * size) as u64;
+    let texel = size_of::<[f32; 4]>();
+    let mut bytes = added(batches.instances.len(), marks.instances, size_of::<Instance>())
+        + added(batches.quads.len(), marks.quads, size_of::<QuadInstance>())
+        + added(batches.images.len(), marks.images, size_of::<ImageInstance>())
+        + added(
+            batches.shadow_instances.len(),
+            marks.shadows,
+            size_of::<ShadowInstance>(),
+        )
+        + added(blur_instances.len(), marks.blurs, size_of::<BlurInstance>())
+        + added(filter_instances.len(), marks.filters, size_of::<FilterInstance>())
+        + added(batches.gradient_texels.len(), marks.gradient_texels, texel)
+        + added(batches.kernels.texels.len(), marks.kernel_texels, texel);
+    // The first list with clips also writes value 0, which is no clip.
+    if batches.clip_values.len() > marks.clip_values {
+        bytes += added(batches.clip_values.len(), marks.clip_values, size_of::<u32>());
+        if marks.clip_values == 1 {
+            bytes += size_of::<u32>() as u64;
+        }
+    }
+    // Coverage bytes go in whole rows.
+    if let Some(first) = batches.first_alpha_texture {
+        for index in first..batches.used_alpha_textures {
+            let length = batches.alpha_bytes[index].len();
+            let before = if index + 1 == marks.alpha_textures {
+                marks.alpha_bytes
+            } else {
+                0
+            };
+            bytes += (length - before) as u64;
+            if index + 1 == batches.used_alpha_textures {
+                bytes += (length.next_multiple_of(ALPHA_TEXTURE_WIDTH as usize) - length) as u64;
+            }
+        }
+    }
+    bytes
+}
+
+/// Makes the buffer at least `bytes` large, in powers of two, where it is smaller. Returns the buffer that a new one
+/// replaced.
+fn grow_buffer(
+    device: &wgpu::Device,
+    counters: &mut FrameCounters,
+    buffer: &mut Option<wgpu::Buffer>,
+    bytes: u64,
+    label: &str,
+) -> Option<wgpu::Buffer> {
+    if bytes == 0 || buffer.as_ref().is_some_and(|buffer| buffer.size() >= bytes) {
+        return None;
+    }
+    counters.buffers_made += 1;
+    buffer.replace(device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: bytes.next_power_of_two().max(4096),
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    }))
+}
+
+/// Records copies of the data of the frame through staging buffers.
+struct DataWriter<'r> {
+    device: &'r wgpu::Device,
+    frame: &'r mut PendingFrame,
+    encoder: wgpu::CommandEncoder,
+}
+
+impl DataWriter<'_> {
+    /// Writes the bytes that fit into the start of the buffer, in parts that fit a staging buffer.
+    fn buffer(&mut self, buffer: &wgpu::Buffer, bytes: &[u8]) {
+        let size = bytes.len().min(buffer.size() as usize);
+        let frame = &mut *self.frame;
+        let part_size = frame.staging.max_write();
+        for (index, part) in bytes[..size].chunks(part_size).enumerate() {
+            let staged = frame
+                .staging
+                .write(self.device, &mut frame.counters, part.len() as u64, |mut staging| {
+                    staging.slice(..part.len()).copy_from_slice(part);
+                });
+            let Some((staging, offset)) = staged else {
+                return;
+            };
+            frame.counters.copies += 1;
+            self.encoder
+                .copy_buffer_to_buffer(&staging, offset, buffer, (index * part_size) as u64, part.len() as u64);
+        }
+    }
+
+    /// Writes the bytes that fit into the first rows of the texture, in rows of `row_size` bytes, in bands of rows that
+    /// fit a staging buffer. The last row is filled up with zeros.
+    fn texel_rows(&mut self, texture: &wgpu::Texture, row_size: u32, bytes: &[u8]) {
+        let rows = bytes.len().div_ceil(row_size as usize).min(texture.height() as usize);
+        let row_size = row_size as usize;
+        let band_rows = (self.frame.staging.max_write() / row_size).max(1);
+        for band_top in (0..rows).step_by(band_rows) {
+            let band_height = band_rows.min(rows - band_top);
+            let size = band_height * row_size;
+            let start = (band_top * row_size).min(bytes.len());
+            let band = &bytes[start..bytes.len().min(start + size)];
+            let frame = &mut *self.frame;
+            let staged = frame
+                .staging
+                .write(self.device, &mut frame.counters, size as u64, |mut staging| {
+                    staging.slice(..band.len()).copy_from_slice(band);
+                    staging.slice(band.len()..size).fill(0);
+                });
+            let Some((staging, offset)) = staged else {
+                return;
+            };
+            frame.counters.copies += 1;
+            self.encoder.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &staging,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset,
+                        bytes_per_row: Some(row_size as u32),
+                        rows_per_image: None,
+                    },
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: band_top as u32,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: texture.width(),
+                    height: band_height as u32,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
     }
 }
 
@@ -2712,11 +3192,11 @@ fn create_quad_bind_group(
 
 /// A validated rect of a texture for a copy to or from memory.
 #[derive(Clone, Copy)]
-struct TexelCopy {
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
+pub(crate) struct TexelCopy {
+    pub(crate) x: u32,
+    pub(crate) y: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
 }
 
 impl TexelCopy {
@@ -2750,9 +3230,9 @@ impl TexelCopy {
         Some(Self { x, y, width, height })
     }
 
-    fn texture_info<'a>(&self, texture: &'a Texture) -> wgpu::TexelCopyTextureInfo<'a> {
+    fn texture_info<'a>(&self, texture: &'a wgpu::Texture) -> wgpu::TexelCopyTextureInfo<'a> {
         wgpu::TexelCopyTextureInfo {
-            texture: &texture.texture,
+            texture,
             mip_level: 0,
             origin: wgpu::Origin3d {
                 x: self.x,
@@ -2783,9 +3263,11 @@ struct Batches<'a> {
     image_bind_group_layout: wgpu::BindGroupLayout,
     /// The state of the target, which no draw may read.
     target: Arc<TextureState>,
-    /// The coverage bytes for each alpha texture, and how many textures the list fills so far.
+    /// The coverage bytes for each alpha texture, how many textures the frame fills so far, and the first one that the
+    /// list fills.
     alpha_bytes: Vec<Vec<u8>>,
     used_alpha_textures: usize,
+    first_alpha_texture: Option<usize>,
     alpha_texture_capacity: usize,
     /// The data of the gradients of the list, and the first texel of each gradient in it, by the gradient's address.
     gradient_texels: Vec<[f32; 4]>,
@@ -3706,6 +4188,7 @@ impl<'a> Batches<'a> {
                     let count = free_columns.min(columns);
                     let first_column = (page.len() / 4) as u32;
                     page.extend_from_slice(&bytes[..count * 4]);
+                    self.first_alpha_texture.get_or_insert(current);
                     return Some((current as u32, first_column, count));
                 }
             }

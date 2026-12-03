@@ -224,7 +224,7 @@ impl ImageTextures {
                 // The new pixels land before the next render, so the draws that read the old ones run first.
                 run_waiting_draws();
                 renderer
-                    .borrow()
+                    .borrow_mut()
                     .update_image(&texture, data, pixels.stride)
                     .map_err(|_| ImageFallback::Missing)?;
                 self.counters.updates += 1;
@@ -236,7 +236,7 @@ impl ImageTextures {
                 let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
                 let texture =
                     renderer
-                        .borrow()
+                        .borrow_mut()
                         .create_image(width, height, alpha, &ColorSpace::Srgb, data, pixels.stride);
                 // A native backend answers at once.
                 let created = matches!(

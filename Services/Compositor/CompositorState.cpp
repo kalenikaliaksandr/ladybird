@@ -25,7 +25,9 @@
 #include <LibCompositing/RustFFI.h>
 #include <LibCore/AnonymousBuffer.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/Notifier.h>
 #include <LibCore/StatsLog.h>
+#include <LibCore/System.h>
 #include <LibCore/Timer.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/ExportFormat.h>
@@ -1386,10 +1388,14 @@ static void call_function_and_delete_it(void* function)
     function_to_invoke();
 }
 
-u64 CompositorState::submit_frame(Gfx::PaintingSurface* surface, bool is_in_texture_of_renderer)
+u64 CompositorState::submit_frame(Gfx::PaintingSurface* surface, bool is_in_texture_of_renderer, int work_done_sync_file)
 {
     auto token = m_next_gpu_work_token++;
     m_gpu_work_in_flight.set(token);
+    if (work_done_sync_file >= 0) {
+        watch_sync_file_of_gpu_work(token, work_done_sync_file);
+        return token;
+    }
     auto& event_loop = Core::EventLoop::current();
     auto did_finish = [self = NonnullRefPtr { *this }, &event_loop, token] {
         if (self->m_frame_being_submitted == token)
@@ -1413,10 +1419,36 @@ u64 CompositorState::submit_frame(Gfx::PaintingSurface* surface, bool is_in_text
     return token;
 }
 
+// The event loop waits until the sync file is readable, which it is once the GPU is done with the work. So the frame is
+// delivered then, without polls of the timer.
+void CompositorState::watch_sync_file_of_gpu_work(u64 token, int sync_file)
+{
+    auto notifier = Core::Notifier::construct(sync_file, Core::Notifier::Type::Read);
+    notifier->on_activation = [self = NonnullRefPtr { *this }, token] {
+        self->sync_file_of_gpu_work_signaled(token);
+    };
+    m_gpu_work_sync_files.set(token, move(notifier));
+}
+
+void CompositorState::sync_file_of_gpu_work_signaled(u64 token)
+{
+    auto notifier = m_gpu_work_sync_files.take(token);
+    if (!notifier.has_value())
+        return;
+    auto sync_file = (*notifier)->fd();
+    (*notifier)->close();
+    (void)Core::System::close(sync_file);
+    // NB: The notifier is the one whose callback is running.
+    Core::deferred_invoke([notifier = notifier.release_value()] { });
+    // Lets wgpu run the callbacks of the work that is done and free what that work used.
+    RustFFI::compositor_renderer_gpu_device_poll(m_renderer_gpu_device);
+    gpu_work_finished(token);
+}
+
 void CompositorState::gpu_work_finished(u64 token)
 {
     m_gpu_work_in_flight.remove(token);
-    if (m_gpu_work_in_flight.is_empty() && m_gpu_completion_timer)
+    if (m_gpu_work_in_flight.size() == m_gpu_work_sync_files.size() && m_gpu_completion_timer)
         m_gpu_completion_timer->stop();
     RustFFI::compositor_core_gpu_work_finished(m_core, token, now_nanoseconds());
 }
@@ -1468,7 +1500,8 @@ static void log_presented_frame(u64 page_id, Gfx::IntRect damage)
 
 void CompositorState::schedule_gpu_completion_check()
 {
-    if ((!m_skia_backend_context && !m_renderer_gpu_device) || m_gpu_work_in_flight.is_empty())
+    // Work that a sync file tells the end of needs no polls.
+    if ((!m_skia_backend_context && !m_renderer_gpu_device) || m_gpu_work_in_flight.size() == m_gpu_work_sync_files.size())
         return;
     if (!m_gpu_completion_timer) {
         m_gpu_completion_timer = Core::Timer::create_repeating(AK::Duration::from_milliseconds(gpu_completion_check_interval_ms), [this] {
@@ -1481,7 +1514,7 @@ void CompositorState::schedule_gpu_completion_check()
 
 void CompositorState::check_gpu_completions()
 {
-    if (m_gpu_work_in_flight.is_empty()) {
+    if (m_gpu_work_in_flight.size() == m_gpu_work_sync_files.size()) {
         if (m_gpu_completion_timer)
             m_gpu_completion_timer->stop();
         return;
@@ -1492,7 +1525,7 @@ void CompositorState::check_gpu_completions()
     if (m_renderer_gpu_device)
         RustFFI::compositor_renderer_gpu_device_poll(m_renderer_gpu_device);
 
-    if (m_gpu_work_in_flight.is_empty() && m_gpu_completion_timer)
+    if (m_gpu_work_in_flight.size() == m_gpu_work_sync_files.size() && m_gpu_completion_timer)
         m_gpu_completion_timer->stop();
 }
 
@@ -1617,10 +1650,21 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
     return {
         .host = &state,
         .create_surface = [](void* host, Gfx::IntSize size, Gfx::PaintingSurface const* like, bool inherits_lcd_text) -> Gfx::PaintingSurface const* {
-            auto skia_backend_context = like ? like->skia_backend_context() : state_of(host).m_skia_backend_context;
+            auto& state = state_of(host);
+            auto skia_backend_context = like ? like->skia_backend_context() : state.m_skia_backend_context;
             auto text_antialiasing = Gfx::PaintingSurface::TextAntialiasing::Grayscale;
             if (inherits_lcd_text && like && canvas_of(like).getBaseProps().pixelGeometry() != kUnknown_SkPixelGeometry)
                 text_antialiasing = Gfx::PaintingSurface::TextAntialiasing::LCD;
+#ifdef USE_VULKAN_DMABUF_IMAGES
+            // With wgpu painting, the GPU draws most of what a surface holds, so its pixels in memory take no memory until
+            // Skia writes them.
+            if (!skia_backend_context && state.m_renderer_gpu_device) {
+                auto surface = Gfx::PaintingSurface::create_with_discardable_pixels(size, text_antialiasing);
+                if (surface.is_error())
+                    return nullptr;
+                return &surface.release_value().leak_ref();
+            }
+#endif
             auto surface = Gfx::PaintingSurface::try_create_with_size(size, Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, skia_backend_context, {}, text_antialiasing);
             if (surface.is_error())
                 return nullptr;
@@ -1668,7 +1712,7 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
             pixels->stride = row_bytes;
             pixels->rect = { origin.x(), origin.y(), info.width(), info.height() };
             return true; },
-        .discard_surface_pixels = [](Gfx::PaintingSurface const* surface) { mutable_surface(surface).discard_pixels(); },
+        .discard_surface_pixels = [](Gfx::PaintingSurface const* surface) { return mutable_surface(surface).discard_pixels(); },
         .begin_painting = [](void* host, u64 context_id, Gfx::PaintingSurface const* surface, RustFFI::PaintingResources resources, bool allows_lcd_text, Compositing::RustFFI::FfiRasterPainter* painter) { *painter = state_of(host).begin_painting(Context { context_id }, mutable_surface(surface), resources, allows_lcd_text); },
         .end_painting = [](void* host) { state_of(host).end_painting(); },
         .glyph_run_font = [](void* host, RustFFI::FfiGlyphRun const* run, RustFFI::FfiGlyphRunFont* font) {
@@ -1697,13 +1741,14 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
             return &surface.release_value().leak_ref();
         },
         .live_content = [](void* host, u64 context_id, ReadonlySpan<u64> canvas_ids, void* receiver, void (*receive)(void*, RustFFI::FfiLiveContent const*)) { state_of(host).report_live_content(Context { context_id }, canvas_ids, receiver, receive); },
-        .submit_frame = [](void* host, u64, Gfx::PaintingSurface const* surface, bool is_in_texture_of_renderer) { return state_of(host).submit_frame(const_cast<Gfx::PaintingSurface*>(surface), is_in_texture_of_renderer); },
+        .submit_frame = [](void* host, u64, Gfx::PaintingSurface const* surface, bool is_in_texture_of_renderer, int work_done_sync_file) { return state_of(host).submit_frame(const_cast<Gfx::PaintingSurface*>(surface), is_in_texture_of_renderer, work_done_sync_file); },
         .hand_off_once_gpu_work_is_scheduled = [](void* host, u64 token) { state_of(host).hand_off_once_gpu_work_is_scheduled(token); },
         .window_server_gpu_device = [](void* host, RustFFI::FfiWindowServerGpuDevice* device) { return state_of(host).window_server_gpu_device(*device); },
         .wrap_d3d12_resource_as_surface = [](void* host, void* resource, Gfx::IntSize size) { return state_of(host).wrap_d3d12_resource_as_surface(resource, size); },
         .flush_surface_for_presentation = [](Gfx::PaintingSurface const* surface) { flush_surface_for_presentation(mutable_surface(surface)); },
         .finish_gpu_work = [](void* host) { state_of(host).finish_gpu_work(); },
         .log_presented_frame = [](void*, u64 page_id, Gfx::IntRect damage_rect) { log_presented_frame(page_id, damage_rect); },
+        .has_stats_log = [](void*) { return Core::StatsLog::the() != nullptr; },
         .log_stats_event = [](void*, ReadonlyBytes name, ReadonlyBytes data) {
             auto* log = Core::StatsLog::the();
             if (!log)

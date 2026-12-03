@@ -415,21 +415,26 @@ void PaintingSurface::notify_content_will_change()
     impl_for_writing().surface->notifyContentWillChange(SkSurface::kDiscard_ContentChangeMode);
 }
 
-void PaintingSurface::discard_pixels()
+bool PaintingSurface::discard_pixels()
 {
     auto& impl = this->impl();
     if (!impl.has_discardable_pixels)
-        return;
+        return false;
 #ifdef USE_VULKAN_DMABUF_IMAGES
     // NB: Where a snapshot shares the pixels, the surface draws into a copy from now on, and the pixels stay with the
     //     snapshot.
     impl.surface->notifyContentWillChange(SkSurface::kDiscard_ContentChangeMode);
     SkPixmap pixels;
     if (!impl.surface->peekPixels(&pixels) || pixels.addr() != impl.bitmap->begin())
-        return;
+        return false;
     // NB: The pages of a private anonymous mapping read as zeros after this, and take no memory until written again.
-    if (madvise(impl.bitmap->begin(), impl.bitmap->size_in_bytes(), MADV_DONTNEED) < 0)
+    if (madvise(impl.bitmap->begin(), impl.bitmap->size_in_bytes(), MADV_DONTNEED) < 0) {
         dbgln("Compositor: Unable to discard the pixels of a surface: {}", Error::from_errno(errno));
+        return false;
+    }
+    return true;
+#else
+    return false;
 #endif
 }
 

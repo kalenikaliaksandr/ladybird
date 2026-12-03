@@ -5,14 +5,23 @@
  */
 
 //! Texture atlases for small images that many draws use, such as glyphs.
+//!
+//! Each page keeps a copy of its texels in memory. An upload changes that copy at once, and the renderer records the
+//! changes into the texture before the next work that can read the page, one copy for each part of `PLOT_SIDE` texels
+//! that changed, see rule 6 of frame.rs. So the uploads of many small regions make few copies. The copy in memory
+//! takes as many bytes as the texture.
 
 use crate::draw::IntRect;
-use crate::renderer::{Renderer, Texture};
+use crate::renderer::{Renderer, TexelCopy, Texture};
 use guillotiere::{AllocId, AtlasAllocator, size2};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// The size of a new page. A page grows by doubling its smaller side, up to `MAX_PAGE_SIZE` or the device limit.
 const FIRST_PAGE_SIZE: u32 = 512;
 const MAX_PAGE_SIZE: u32 = 4096;
+
+/// The side of the parts of a page whose changes go to the texture in one copy each.
+const PLOT_SIDE: u32 = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AtlasFormat {
@@ -59,6 +68,55 @@ struct Page {
     allocator: AtlasAllocator,
     used_texels: u64,
     regions: u32,
+    /// Shared with the renderer while the page has changes that are not recorded.
+    texels: Arc<Mutex<PageTexels>>,
+}
+
+/// The texels of a page in memory, and the rects of each part of the page that changed since the renderer last
+/// recorded them.
+pub(crate) struct PageTexels {
+    texture: wgpu::Texture,
+    bytes_per_texel: usize,
+    texels: Vec<u8>,
+    /// By part, row by row: the rect that holds the changes whose top-left corner lies in the part.
+    changed: Vec<Option<IntRect>>,
+    /// Whether the renderer holds the page in its list of pages with changes.
+    queued: bool,
+}
+
+impl PageTexels {
+    fn new(texture: &Texture) -> Self {
+        let parts = texture.width().div_ceil(PLOT_SIDE) * texture.height().div_ceil(PLOT_SIDE);
+        Self {
+            texture: texture.wgpu_texture().clone(),
+            bytes_per_texel: texture.bytes_per_texel(),
+            texels: vec![0; texture.width() as usize * texture.height() as usize * texture.bytes_per_texel()],
+            changed: vec![None; parts as usize],
+            queued: false,
+        }
+    }
+
+    fn row_size(&self) -> usize {
+        self.texture.width() as usize * self.bytes_per_texel
+    }
+
+    pub(crate) fn texture(&self) -> &wgpu::Texture {
+        &self.texture
+    }
+
+    /// Writes rows of texels into a rect, which lies inside the page.
+    fn write(&mut self, rect: IntRect, pixels: &[u8], stride: usize) {
+        let (row_size, rect_row_size) = (self.row_size(), rect.width as usize * self.bytes_per_texel);
+        let start = rect.y as usize * row_size + rect.x as usize * self.bytes_per_texel;
+        for row in 0..rect.height as usize {
+            self.texels[start + row * row_size..][..rect_row_size]
+                .copy_from_slice(&pixels[row * stride..][..rect_row_size]);
+        }
+        let parts_per_row = self.texture.width().div_ceil(PLOT_SIDE) as usize;
+        let part = (rect.y as u32 / PLOT_SIDE) as usize * parts_per_row + (rect.x as u32 / PLOT_SIDE) as usize;
+        let changed = &mut self.changed[part];
+        *changed = Some(changed.map_or(rect, |changed| union(changed, rect)));
+    }
 }
 
 /// A set of pages that hold regions of one format. `Renderer::create_atlas()` makes one,
@@ -166,7 +224,7 @@ impl Renderer {
 
     /// Gives out a region of `width` by `height` texels. Tries the pages in order, then grows the last page, then adds
     /// a page. Returns None if a side is zero or larger than the largest page.
-    pub fn allocate_in_atlas(&self, atlas: &mut Atlas, width: u32, height: u32) -> Option<AtlasRegion> {
+    pub fn allocate_in_atlas(&mut self, atlas: &mut Atlas, width: u32, height: u32) -> Option<AtlasRegion> {
         if width == 0 || height == 0 || width > atlas.max_page_size || height > atlas.max_page_size {
             return None;
         }
@@ -199,8 +257,10 @@ impl Renderer {
             .max(width.next_power_of_two())
             .max(height.next_power_of_two());
         let side = side.min(atlas.max_page_size);
+        let texture = self.create_atlas_texture(atlas.format, side, side);
         atlas.pages.push(Page {
-            texture: self.create_atlas_texture(atlas.format, side, side),
+            texels: Arc::new(Mutex::new(PageTexels::new(&texture))),
+            texture,
             allocator: AtlasAllocator::new(size2(side as i32, side as i32)),
             used_texels: 0,
             regions: 0,
@@ -211,25 +271,68 @@ impl Renderer {
     /// Writes the texels of a region. Row y of the region starts at `pixels[y * stride]`, with 1 byte per texel for a
     /// mask atlas and 4 for a color atlas. Returns false, and writes nothing, if the region is not valid for the atlas
     /// or the memory is too small.
-    pub fn upload_to_atlas(&self, atlas: &Atlas, region: &AtlasRegion, pixels: &[u8], stride: usize) -> bool {
+    ///
+    /// The texels go into the copy of the page in memory at once, and into the texture before the next work that can
+    /// read the page, see rule 6 of frame.rs.
+    pub fn upload_to_atlas(&mut self, atlas: &Atlas, region: &AtlasRegion, pixels: &[u8], stride: usize) -> bool {
         if !atlas.owns(region) {
             return false;
         }
-        let texture = &atlas.pages[region.location.page as usize].texture;
+        let page = &atlas.pages[region.location.page as usize];
         let rect = region.location.rect;
-        let row_size = rect.width as usize * texture.bytes_per_texel();
+        let row_size = rect.width as usize * page.texture.bytes_per_texel();
         if stride < row_size || pixels.len() < stride * (rect.height as usize - 1) + row_size {
             return false;
         }
-        self.upload(texture, rect, pixels, stride);
+        page.texture.texels_change();
+        let mut texels = page.texels.lock().unwrap_or_else(PoisonError::into_inner);
+        texels.write(rect, pixels, stride);
+        if !texels.queued {
+            texels.queued = true;
+            self.queue_atlas_page(page.texels.clone());
+        }
         true
     }
 
+    /// Records the changes of the pages of atlases into their textures.
+    pub(crate) fn record_page_changes(&mut self, pages: Vec<Arc<Mutex<PageTexels>>>) {
+        for page in pages {
+            let mut page = page.lock().unwrap_or_else(PoisonError::into_inner);
+            page.queued = false;
+            let texture = page.texture.clone();
+            self.before_atlas_upload(&texture);
+            let (row_size, bytes_per_texel) = (page.row_size(), page.bytes_per_texel);
+            for part in 0..page.changed.len() {
+                let Some(rect) = page.changed[part].take() else {
+                    continue;
+                };
+                let copy = TexelCopy {
+                    x: rect.x as u32,
+                    y: rect.y as u32,
+                    width: rect.width as u32,
+                    height: rect.height as u32,
+                };
+                let start = rect.y as usize * row_size + rect.x as usize * bytes_per_texel;
+                self.write_texels(&texture, copy, &page.texels[start..], row_size);
+            }
+        }
+    }
+
     /// Makes the page larger and copies its texels into the new texture.
-    fn grow_page(&self, atlas: &mut Atlas, index: usize, width: u32, height: u32) {
+    fn grow_page(&mut self, atlas: &mut Atlas, index: usize, width: u32, height: u32) {
         let texture = self.create_atlas_texture(atlas.format, width, height);
+        // The changes that wait go into the old texture first, which the copy then carries over.
+        self.record_atlas_uploads();
         self.copy_texture(&atlas.pages[index].texture, &texture);
         let page = &mut atlas.pages[index];
+        let mut texels = PageTexels::new(&texture);
+        let old = page.texels.lock().unwrap_or_else(PoisonError::into_inner);
+        let (old_row_size, row_size) = (old.row_size(), texels.row_size());
+        for (row, old_row) in old.texels.chunks(old_row_size).enumerate() {
+            texels.texels[row * row_size..][..old_row_size].copy_from_slice(old_row);
+        }
+        drop(old);
+        page.texels = Arc::new(Mutex::new(texels));
         page.texture = texture;
         page.allocator.grow(size2(width as i32, height as i32));
     }
@@ -250,4 +353,12 @@ fn allocate_in_page(atlas: &mut Atlas, index: usize, width: u32, height: u32) ->
         },
         allocation: allocation.id,
     })
+}
+
+/// The smallest rect that holds both rects.
+fn union(a: IntRect, b: IntRect) -> IntRect {
+    let (left, top) = (a.x.min(b.x), a.y.min(b.y));
+    let right = (a.x + a.width).max(b.x + b.width);
+    let bottom = (a.y + a.height).max(b.y + b.height);
+    IntRect::new(left, top, right - left, bottom - top)
 }

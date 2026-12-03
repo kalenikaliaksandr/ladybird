@@ -123,8 +123,11 @@ impl WorkDoneCalls {
     }
 }
 
-/// Opens the device with `VK_EXT_queue_family_foreign` too, where it has it, so that the presentation can take the
-/// textures it shares over on another device or driver, as with Skia on the GPU. Gives None to open as usual.
+/// Opens the device with these extensions too, where it has them, or gives None to open as usual:
+/// - `VK_EXT_queue_family_foreign`, so that the presentation can take the textures it shares over on another device or
+///   driver, as with Skia on the GPU.
+/// - `VK_KHR_external_semaphore_fd`, so that the submission of a frame can signal a sync file, see `FrameSignal` in
+///   shared_texture.rs. It needs the external semaphores of Vulkan 1.1.
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "android"))]
 fn open_device_that_shares_textures(
     adapter: &wgpu::Adapter,
@@ -132,22 +135,29 @@ fn open_device_that_shares_textures(
 ) -> Option<Result<(wgpu::Device, wgpu::Queue), String>> {
     // SAFETY: Reading the extensions of the adapter leaves it as it was.
     let hal_adapter = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }?;
-    if !hal_adapter
-        .physical_device_capabilities()
-        .supports_extension(ash::ext::queue_family_foreign::NAME)
+    let capabilities = hal_adapter.physical_device_capabilities();
+    let mut extensions = Vec::new();
+    if capabilities.supports_extension(ash::ext::queue_family_foreign::NAME) {
+        extensions.push(ash::ext::queue_family_foreign::NAME);
+    }
+    if capabilities.properties().api_version >= ash::vk::API_VERSION_1_1
+        && capabilities.supports_extension(ash::khr::external_semaphore_fd::NAME)
     {
+        extensions.push(ash::khr::external_semaphore_fd::NAME);
+    }
+    if extensions.is_empty() {
         return None;
     }
-    let add_foreign_queue_family: Box<wgpu::hal::vulkan::CreateDeviceCallback<'_>> = Box::new(|arguments| {
-        arguments.extensions.push(ash::ext::queue_family_foreign::NAME);
+    let add_extensions: Box<wgpu::hal::vulkan::CreateDeviceCallback<'_>> = Box::new(move |arguments| {
+        arguments.extensions.extend(extensions);
     });
-    // SAFETY: The callback only adds an extension that the adapter has, which changes nothing that wgpu uses.
+    // SAFETY: The callback only adds extensions that the adapter has, which change nothing that wgpu uses.
     let opened = unsafe {
         hal_adapter.open_with_callback(
             descriptor.required_features,
             &descriptor.required_limits,
             &descriptor.memory_hints,
-            Some(add_foreign_queue_family),
+            Some(add_extensions),
         )
     };
     drop(hal_adapter);
