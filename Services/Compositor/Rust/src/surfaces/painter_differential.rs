@@ -14,12 +14,18 @@
 //! with the masks that the GPU drew, laid over each other. Where Skia covers a pixel fully or not at all, the masks
 //! must agree exactly, or a mask or its place is wrong. Elsewhere, glyphs that overlap can round differently.
 //!
+//! The painter answers the queries of the replay from its own save stack. Unless the variable is set to "lazy", its
+//! Skia painter starts with the paint, and each answer, the matrix and the clip of each GPU draw, and the bounds of each
+//! layer of the GPU are compared with those of Skia. With "lazy", the Skia painter starts as without the check, which
+//! checks the pixels of a paint whose Skia painter starts late.
+//!
 //! Each image command that the GPU draws is also checked alone: Skia draws the command on a transparent surface, under
 //! the same matrix and clip, and the GPU draws its image draws on a transparent texture. A pixel more than one pixel
 //! inside the area that a draw fills is an interior pixel, where only the filter and the rounding of the blend can
 //! differ. The other pixels are edge pixels, where the coverage of an antialiased edge can differ too.
 
 use crate::raster_host::PaintingResources;
+use crate::surfaces::canvas_state::Edges;
 use crate::surfaces::glyph_masks::PlacedMask;
 use crate::surfaces::gpu_composition::{GpuComposition, GpuSide, rect_of_size};
 use crate::surfaces::gpu_painter::{PainterCounters, Scratch};
@@ -39,6 +45,44 @@ const LOGGED_GLYPH_RUN_COUNT: u64 = 40;
 /// How many image commands are logged: those with interior pixels that differ by more than one level, and those whose
 /// edges differ by more than any before.
 const LOGGED_IMAGE_COMMAND_COUNT: u64 = 40;
+/// How many answers that differ from Skia's are logged.
+const LOGGED_ANSWER_COUNT: u64 = 40;
+
+/// What of the save stack of the GPU painter can differ from Skia.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnswerKind {
+    CanvasMatrix,
+    WouldBeFullyClipped,
+    DeviceClipBounds,
+    /// Whether the clip of a draw is one rect, and its bounds.
+    DrawClip,
+    /// The scale and the translation of the matrix of a draw.
+    DrawMatrix,
+    /// The pixels of a layer.
+    LayerBounds,
+}
+
+impl AnswerKind {
+    const ALL: [Self; 6] = [
+        Self::CanvasMatrix,
+        Self::WouldBeFullyClipped,
+        Self::DeviceClipBounds,
+        Self::DrawClip,
+        Self::DrawMatrix,
+        Self::LayerBounds,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::CanvasMatrix => "canvas_matrix",
+            Self::WouldBeFullyClipped => "would_be_fully_clipped",
+            Self::DeviceClipBounds => "device_clip_bounds",
+            Self::DrawClip => "draw_clip",
+            Self::DrawMatrix => "draw_matrix",
+            Self::LayerBounds => "layer_bounds",
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct DifferentialCounters {
@@ -63,6 +107,10 @@ pub struct DifferentialCounters {
     text_paints_logged: u64,
     glyph_runs: GlyphRunCounters,
     images: ImageDrawCounters,
+    /// Answers of the save stack of the GPU painter compared with Skia's, and those that differ by `AnswerKind::ALL`.
+    answers_compared: u64,
+    answers_differing: [u64; AnswerKind::ALL.len()],
+    answers_logged: u64,
 }
 
 /// What the check of image commands alone found.
@@ -115,7 +163,30 @@ struct GlyphRunCounters {
 }
 
 impl DifferentialCounters {
+    /// Counts an answer that was compared with Skia's. Answers whether to log it, as it differs.
+    pub fn count_answer(&mut self, mismatch: Option<AnswerKind>) -> bool {
+        self.answers_compared += 1;
+        let Some(kind) = mismatch else {
+            return false;
+        };
+        self.answers_differing[kind as usize] += 1;
+        self.answers_logged += 1;
+        self.answers_logged <= LOGGED_ANSWER_COUNT
+    }
+
+    /// Counts the bounds of a layer that Skia opened, which `ours` gives where they are the same.
+    pub fn count_layer_bounds(&mut self, ours: Edges, skia: Edges) {
+        if self.count_answer(Some(AnswerKind::LayerBounds)) {
+            ak::warnln!("Compositor: wgpu paint check: a layer has the pixels {ours:?} where Skia has {skia:?}");
+        }
+    }
+
     pub fn to_json(&self) -> String {
+        let answers: Vec<String> = AnswerKind::ALL
+            .iter()
+            .zip(self.answers_differing)
+            .map(|(kind, count)| format!("\"{}\":{count}", kind.name()))
+            .collect();
         let runs = &self.glyph_runs;
         format!(
             "{{\"compared\":{},\"identical\":{},\"within_one_level\":{},\"beyond_one_level\":{},\
@@ -129,7 +200,8 @@ impl DifferentialCounters {
              \"image_draws\":{{\"commands\":{},\"draws\":{},\"commands_by_geometry\":{:?},\"interior_pixels\":{},\
              \"interior_differing\":{},\"interior_beyond_one_level\":{},\"largest_interior_difference\":{},\
              \"edge_pixels\":{},\"edges_by_difference\":{:?},\"whole_pixel_edges_differing\":{},\
-             \"whole_pixel_edges_beyond_one_level\":{},\"largest_edge_by_geometry\":{:?}}}}}",
+             \"whole_pixel_edges_beyond_one_level\":{},\"largest_edge_by_geometry\":{:?}}},\
+             \"answers_compared\":{},\"answers_differing\":{{{}}}}}",
             self.compared,
             self.identical,
             self.within_one_level,
@@ -161,6 +233,8 @@ impl DifferentialCounters {
             self.images.whole_pixel_edges_differing,
             self.images.whole_pixel_edges_beyond_one_level,
             self.images.largest_edge_by_geometry,
+            self.answers_compared,
+            answers.join(","),
         )
     }
 }
@@ -613,7 +687,7 @@ impl Reference {
         self,
         composition: &Rc<GpuComposition>,
         target: &Rc<PaintingSurface>,
-        scratch: &Scratch,
+        scratch: Option<&Scratch>,
         counters: &PainterCounters,
     ) {
         let size = target.size();
@@ -655,9 +729,11 @@ impl Reference {
             }
         }
 
-        let scratch_left_with_pixels = composition
-            .memory_pixels(&scratch.surface, false)
-            .is_some_and(|(pixels, _)| pixels.iter().any(|byte| *byte != 0));
+        let scratch_left_with_pixels = scratch.is_some_and(|scratch| {
+            composition
+                .memory_pixels(&scratch.surface, false)
+                .is_some_and(|(pixels, _)| pixels.iter().any(|byte| *byte != 0))
+        });
 
         // Pixels that differ by more than one level where the masks of glyph runs of the GPU cover them, by how many runs
         // cover them and whether a native layer holds them. Each blend can round by one level.

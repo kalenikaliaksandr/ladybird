@@ -73,7 +73,7 @@ pub enum Call<'a> {
 }
 
 /// What a painter answers to a call. Most calls get no answer.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum Answer {
     Nothing,
     Matrix(FloatMatrix4x4),

@@ -6,13 +6,19 @@
 
 //! A painter that draws what it can through wgpu and has Skia draw the rest, with the pixels that Skia alone makes.
 //!
-//! The painter keeps a shadow: a Skia painter on a scratch surface in memory, of the size of the target, which is
-//! transparent where nothing is pending in it. paint_classes.rs gives each call one of five classes:
+//! The painter keeps the matrix, the clips and the layers of the save stack itself, as Skia's raster canvas keeps them,
+//! see canvas_state.rs. It answers the queries of the replay from them, and takes the matrix and the clip of each GPU
+//! draw from them. For what Skia draws, it keeps a shadow: a Skia painter on a scratch surface in memory, of the size of
+//! the target, which is transparent where nothing is pending in it. The shadow starts at the first call that needs Skia,
+//! see `GpuPainter::ensure_shadow()`, so a paint that the GPU draws entirely makes no call into Skia. paint_classes.rs
+//! gives each call one of five classes:
 //!
-//! 1. The shadow takes every call of the state, so that its canvas holds the true matrix and clip at every moment, and
-//!    it answers every query. So the replay decides as it does without the GPU.
+//! 1. A call of the state changes the save stack of the painter, which answers the queries. Where only Skia knows the
+//!    clip, as on a rounded corner or a path, the shadow answers. Before the shadow takes any call, it is brought in
+//!    step: it pops the levels that the painter popped since, and makes the calls that opened the levels it does not
+//!    hold yet.
 //! 2. A native leaf does not go to the shadow. It goes to the list of GPU draws of the target, with the matrix and the
-//!    clip that the canvas of the shadow holds.
+//!    clip of the painter.
 //! 3. A self-contained fallback goes to the shadow, which draws it into the scratch. Before the next GPU draw, before a
 //!    native layer opens or closes, and at the end of the paint, the scratch is cut: the part that holds pixels is
 //!    uploaded and drawn over the target with source-over, and set back to transparent in memory. Skia drew into a
@@ -21,25 +27,30 @@
 //!    pixels of the target are read back into the scratch. Skia then draws over them, the result replaces those pixels
 //!    of the target, and the scratch is set back to transparent.
 //! 5. A native layer gets a texture of its own, which the GPU draws inside go to, and which is drawn into its parent
-//!    with the opacity when the layer closes. The shadow opens the same layer, so that Skia draws what falls back inside
-//!    it at the same pixels as without the GPU. Cuts and destination reads then take the pixels of that layer, and the
-//!    layer is transparent when it closes, so it leaves the scratch below as it was.
+//!    with the opacity when the layer closes. Where the shadow is brought in step inside the layer, it opens the same
+//!    layer, so that Skia draws what falls back inside it at the same pixels as without the GPU. Cuts and destination
+//!    reads then take the pixels of that layer, and the layer is transparent when it closes, so it leaves the scratch
+//!    below as it was.
 //!
 //! A fallback that opens something, such as a layer, makes a range: every call goes to the shadow until the call that
-//! closes it. A self-contained range that draws in place, such as a vector image, can hold a call that reads the
-//! destination. The range then reads the target back at that call, and replaces the pixels of its bound at its end.
+//! closes it, and the save stack of the painter does not change. A self-contained range that draws in place, such as a
+//! vector image, can hold a call that reads the destination. The range then reads the target back at that call, and
+//! replaces the pixels of its bound at its end.
 //!
 //! Ranges are not cut, so the only Skia layers open at a cut are those of native layers, and the cut takes the
-//! innermost one, which is where Skia draws.
+//! innermost one, which is where Skia draws. Skia only draws after the shadow is brought in step, and every native
+//! layer cuts when it opens or closes, so the scratch holds pending pixels only while the innermost layer of the shadow
+//! is that of the painter.
 
 use crate::raster_host::{FfiCanvasState, FfiGlyphRun, GlyphRunDrawing, PaintingResources};
+use crate::surfaces::canvas_state::{CanvasState, Coverage, Edges, LayerBounds, Opener};
 use crate::surfaces::glyph_masks::{GLYPH_RECORD_SIZE, MOST_GLYPHS_OF_A_RUN, PlacedMask, RunFallback, RunToPlace};
 use crate::surfaces::gpu_composition::{self, Fallback as SurfaceFallback, GpuComposition, GpuSide};
 use crate::surfaces::image_draws::{self, ImageDraw, ImageShape};
 use crate::surfaces::image_textures::ImageFallback;
 use crate::surfaces::paint_classes::{Bound, Class, Fallback, class_of};
 use crate::surfaces::painter_calls::{self, Answer, CALL_ROW_COUNT, Call, CallHandler, Isolation, row_name};
-use crate::surfaces::painter_differential::Reference;
+use crate::surfaces::painter_differential::{AnswerKind, Reference};
 use crate::surfaces::painting_surface::PaintingSurface;
 use compositor_renderer::{
     Atlas, BlendMode, Color as GpuColor, Draw, Filter, Rect, SourceConstraint, Texture, Tiling, Transform,
@@ -48,7 +59,7 @@ use libcompositing_rust::display_list::commands::{
     DisplayListCommandType, DrawCanvas, DrawGlyphRun, DrawRepeatedDecodedImageFrame, DrawScaledDecodedImageFrame,
     DrawTiledDecodedImageFrame, PaintCaret, ReplayLayer,
 };
-use libcompositing_rust::host::FfiRasterPainter;
+use libcompositing_rust::host::{FfiRasterPainter, VectorImageReplay};
 use libgfx_rust::{
     Color, CompositingAndBlendingOperator, FloatMatrix4x4, FloatRect, GlyphRunOrientation, IntRect, IntSize,
 };
@@ -240,18 +251,90 @@ impl PainterLists {
     }
 }
 
-/// What is open outside ranges, innermost last.
-enum Open {
-    /// A clip or a transform, which only the shadow holds.
-    State,
-    /// Boxed, so that a clip or a transform stays small.
-    NativeLayer(Box<NativeLayer>),
-}
-
+/// A layer that the GPU draws, which the level of `serial` of the save stack opened.
 struct NativeLayer {
+    serial: u64,
     bounds: IntRect,
     opacity: f32,
     texture: Texture,
+}
+
+/// The Skia painter on a scratch surface, which draws what the GPU does not.
+struct Shadow {
+    painter: FfiRasterPainter,
+    scratch: Scratch,
+    save_count_of_scratch: i32,
+    /// The calls of the save stack that the shadow holds, outermost first, see `GpuPainter::bring_shadow_in_step()`.
+    holds: Vec<Held>,
+    /// Whether the shadow was brought in step since it started.
+    was_brought_in_step: bool,
+    /// The version of the save stack that the shadow was last brought in step with.
+    in_step_with: Option<u64>,
+    /// Whether the shadow began painting after the reference of the check against Skia, so that it ends first.
+    began_after_reference: bool,
+}
+
+/// A call of the save stack that the shadow holds: the call that opened a level, or the last set_matrix in it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Held {
+    serial: u64,
+    opens: bool,
+}
+
+/// Why the shadow of a paint started: the first call that needed Skia.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShadowStart {
+    /// A leaf that the GPU does not draw.
+    Leaf,
+    /// A layer, a mask or a group that the GPU does not draw.
+    Range,
+    /// A call that Skia draws over the pixels of the target.
+    DestinationRead,
+    /// Only Skia knows whether it replays the records of a tile, or how it replays a vector image.
+    TileRaster,
+    VectorImage,
+    /// Only Skia knows the clip, as for a rounded corner or a path.
+    Clip,
+    /// Only Skia knows the bounds of a layer, as under a turn.
+    LayerBounds,
+    /// The check against Skia compares every answer from the start.
+    Check,
+}
+
+impl ShadowStart {
+    const ALL: [Self; 8] = [
+        Self::Leaf,
+        Self::Range,
+        Self::DestinationRead,
+        Self::TileRaster,
+        Self::VectorImage,
+        Self::Clip,
+        Self::LayerBounds,
+        Self::Check,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Leaf => "leaf",
+            Self::Range => "range",
+            Self::DestinationRead => "destination_read",
+            Self::TileRaster => "tile_raster",
+            Self::VectorImage => "vector_image",
+            Self::Clip => "clip",
+            Self::LayerBounds => "layer_bounds",
+            Self::Check => "check",
+        }
+    }
+
+    fn of_fallback(call: &Call<'_>, fallback: Fallback) -> Self {
+        match (fallback, call) {
+            (Fallback::ReadsDestination { .. }, _) => Self::DestinationRead,
+            (_, Call::BeginTileRaster(_)) => Self::TileRaster,
+            (_, Call::BeginVectorImage { .. }) => Self::VectorImage,
+            (_, Call::PushLayer(_) | Call::PushMask { .. } | Call::BeginIsolatedGroup(_)) => Self::Range,
+            _ => Self::Leaf,
+        }
+    }
 }
 
 /// Calls that all go to the shadow, from the call that opened something to the call that closes it.
@@ -281,19 +364,16 @@ pub enum WholeSkiaPaint {
     TargetState,
     /// The target cannot have a texture.
     NoTexture,
-    /// No scratch surface could be made.
-    NoScratch,
 }
 
 impl WholeSkiaPaint {
-    pub const ALL: [Self; 4] = [Self::LcdText, Self::TargetState, Self::NoTexture, Self::NoScratch];
+    pub const ALL: [Self; 3] = [Self::LcdText, Self::TargetState, Self::NoTexture];
 
     fn name(self) -> &'static str {
         match self {
             Self::LcdText => "lcd_text",
             Self::TargetState => "target_state",
             Self::NoTexture => "no_texture",
-            Self::NoScratch => "no_scratch",
         }
     }
 }
@@ -523,6 +603,26 @@ pub struct PainterCounters {
     pub leaf_fallbacks: [u64; LeafFallback::ALL.len()],
     /// Time in the shadow for what it draws.
     pub shadow: Duration,
+    /// Paints that never started their shadow.
+    pub paints_without_shadow: u64,
+    /// Paints that started their shadow, by `ShadowStart::ALL` of the first call that needed Skia, and by its row.
+    pub shadow_starts: [u64; ShadowStart::ALL.len()],
+    pub shadow_starts_by_row: [u64; CALL_ROW_COUNT],
+    /// Shadows that could not start, after which Skia drew nothing in the paint.
+    pub shadow_start_failures: u64,
+    /// Calls of the state made to the shadow when it was first brought in step, and later to keep it in step.
+    pub state_calls_replayed: u64,
+    pub state_calls_forwarded: u64,
+    /// Calls into the C++ painter of the shadow, with those that begin and end its painting.
+    pub shadow_painter_calls: u64,
+    /// Calls into the host for the canvas and the pixels of the scratch.
+    pub scratch_host_calls: u64,
+    /// Queries, draws and layers that the shadow answered, as only Skia knew the clip or the bounds of a layer.
+    pub answers_from_skia: u64,
+    /// Layers that Skia sized other than the painter, which should not happen.
+    pub layer_bounds_differed: u64,
+    /// Layers that empty the clip, inside which nothing draws.
+    pub empty_layers: u64,
 }
 
 impl Default for PainterCounters {
@@ -541,6 +641,17 @@ impl Default for PainterCounters {
             layer_fallbacks: [0; LayerFallback::ALL.len()],
             leaf_fallbacks: [0; LeafFallback::ALL.len()],
             shadow: Duration::ZERO,
+            paints_without_shadow: 0,
+            shadow_starts: [0; ShadowStart::ALL.len()],
+            shadow_starts_by_row: [0; CALL_ROW_COUNT],
+            shadow_start_failures: 0,
+            state_calls_replayed: 0,
+            state_calls_forwarded: 0,
+            shadow_painter_calls: 0,
+            scratch_host_calls: 0,
+            answers_from_skia: 0,
+            layer_bounds_differed: 0,
+            empty_layers: 0,
         }
     }
 }
@@ -563,6 +674,17 @@ impl PainterCounters {
         add(&mut self.layer_fallbacks, &other.layer_fallbacks);
         add(&mut self.leaf_fallbacks, &other.leaf_fallbacks);
         self.shadow += other.shadow;
+        self.paints_without_shadow += other.paints_without_shadow;
+        add(&mut self.shadow_starts, &other.shadow_starts);
+        add(&mut self.shadow_starts_by_row, &other.shadow_starts_by_row);
+        self.shadow_start_failures += other.shadow_start_failures;
+        self.state_calls_replayed += other.state_calls_replayed;
+        self.state_calls_forwarded += other.state_calls_forwarded;
+        self.shadow_painter_calls += other.shadow_painter_calls;
+        self.scratch_host_calls += other.scratch_host_calls;
+        self.answers_from_skia += other.answers_from_skia;
+        self.layer_bounds_differed += other.layer_bounds_differed;
+        self.empty_layers += other.empty_layers;
     }
 
     /// A JSON object. `calls_by_row` lists the rows that are not all zero, as [native, self-contained, reads
@@ -570,7 +692,10 @@ impl PainterCounters {
     pub fn to_json(&self) -> String {
         let mut json = format!(
             "{{\"paints\":{},\"shadow_us\":{},\"cuts\":{},\"cut_bytes\":{},\"destination_reads\":{},\
-             \"destination_read_bytes\":{},\"promotions\":{},\"native_layers\":{}",
+             \"destination_read_bytes\":{},\"promotions\":{},\"native_layers\":{},\"empty_layers\":{},\
+             \"paints_without_shadow\":{},\"shadow_start_failures\":{},\"state_calls_replayed\":{},\
+             \"state_calls_forwarded\":{},\"shadow_painter_calls\":{},\"scratch_host_calls\":{},\
+             \"answers_from_skia\":{},\"layer_bounds_differed\":{}",
             self.paints,
             self.shadow.as_micros(),
             self.cuts,
@@ -579,6 +704,15 @@ impl PainterCounters {
             self.destination_read_bytes,
             self.promotions,
             self.native_layers,
+            self.empty_layers,
+            self.paints_without_shadow,
+            self.shadow_start_failures,
+            self.state_calls_replayed,
+            self.state_calls_forwarded,
+            self.shadow_painter_calls,
+            self.scratch_host_calls,
+            self.answers_from_skia,
+            self.layer_bounds_differed,
         );
         let classes = [
             "state",
@@ -624,6 +758,22 @@ impl PainterCounters {
                 .map(|(reason, count)| (reason.name().to_string(), count.to_string())),
         );
         object(
+            "shadow_starts",
+            &mut ShadowStart::ALL
+                .iter()
+                .zip(self.shadow_starts)
+                .map(|(reason, count)| (reason.name().to_string(), count.to_string())),
+        );
+        object(
+            "shadow_starts_by_row",
+            &mut self
+                .shadow_starts_by_row
+                .iter()
+                .enumerate()
+                .filter(|(_, count)| **count != 0)
+                .map(|(row, count)| (row_name(row), count.to_string())),
+        );
+        object(
             "calls_by_row",
             &mut self
                 .calls_by_row
@@ -641,14 +791,20 @@ pub struct GpuPainter<'a> {
     composition: &'a Rc<GpuComposition>,
     /// The index of the lists of this painter in those of the composition.
     depth: usize,
+    target: Rc<PaintingSurface>,
+    /// The matrix and the clip of the canvas of the target, which the paint starts from.
+    target_state: FfiCanvasState,
     size: IntSize,
     context_id: u64,
     resources: PaintingResources,
     allows_lcd_text: bool,
-    shadow: FfiRasterPainter,
-    scratch: Option<Scratch>,
-    save_count_of_scratch: i32,
-    open: Vec<Open>,
+    state: CanvasState,
+    /// Starts at the first call that needs Skia.
+    shadow: Option<Shadow>,
+    /// Set where the shadow could not start, after which Skia draws nothing in the paint.
+    shadow_failed: bool,
+    /// The native layers that are open, innermost last.
+    layers: Vec<NativeLayer>,
     range: Option<Range>,
     /// The part of the scratch that Skia can have drawn into since the last cut.
     dirty: IntRect,
@@ -662,29 +818,16 @@ pub struct GpuPainter<'a> {
 }
 
 impl<'a> GpuPainter<'a> {
-    /// Opens a painter on the target, whose texture holds its current pixels, and whose canvas only scales and
-    /// translates and clips to one rect.
+    /// Opens a painter on the target, whose texture holds its current pixels, and whose canvas has `target_state`: a
+    /// matrix that only scales and translates, and a clip of one rect.
     pub fn begin(
         composition: &'a Rc<GpuComposition>,
         target: &Rc<PaintingSurface>,
-        scratch: Scratch,
+        target_state: FfiCanvasState,
         context_id: u64,
         resources: PaintingResources,
         allows_lcd_text: bool,
     ) -> Self {
-        let host = composition.host();
-        let state = composition.canvas_state(target);
-        let scratch_surface = Rc::as_ptr(&scratch.surface);
-        // SAFETY: The host outlives this, and the scratch is live. The canvas of the scratch has no matrix and no clip
-        //         while no painter uses it.
-        let save_count_of_scratch = unsafe {
-            let save_count = (host.surface_save)(scratch_surface);
-            (host.surface_clip_rect)(scratch_surface, state.device_clip);
-            (host.surface_translate)(scratch_surface, state.translate_x, state.translate_y);
-            (host.surface_scale)(scratch_surface, state.scale_x, state.scale_y);
-            save_count
-        };
-        let shadow = composition.begin_painting(context_id, &scratch.surface, resources, allows_lcd_text);
         let target_texture = match &*target.gpu_side().borrow() {
             GpuSide::Texture(side) => side.texture().clone(),
             _ => unreachable!("a painter of the GPU paints into a surface with a texture"),
@@ -696,17 +839,19 @@ impl<'a> GpuPainter<'a> {
             lists: vec![DrawList::new(target_texture)],
         });
         drop(painters);
-        Self {
+        let mut painter = Self {
             composition,
             depth,
+            target: target.clone(),
+            target_state,
             size: target.size(),
             context_id,
             resources,
             allows_lcd_text,
-            shadow,
-            scratch: Some(scratch),
-            save_count_of_scratch,
-            open: Vec::new(),
+            state: CanvasState::new(&target_state, target.size()),
+            shadow: None,
+            shadow_failed: false,
+            layers: Vec::new(),
             range: None,
             dirty: IntRect::default(),
             glyph_masks: Vec::new(),
@@ -716,19 +861,22 @@ impl<'a> GpuPainter<'a> {
                 ..Default::default()
             },
             reference: None,
+        };
+        if composition.checks_answers() {
+            painter.ensure_shadow(ShadowStart::Check, painter_calls::Entry::SetMatrix as usize);
         }
+        painter
     }
 
-    /// Closes what the replay left open, cuts the scratch, and runs the GPU draws. Answers the scratch, which is
-    /// transparent again, the counters of the paint, and the reference of the developer mode.
-    pub fn finish(mut self) -> (Scratch, PainterCounters, Option<Reference>) {
+    /// Closes what the replay left open, cuts the scratch, and runs the GPU draws. Answers the scratch where the shadow
+    /// started, which is transparent again, the counters of the paint, and the reference of the developer mode.
+    pub fn finish(mut self) -> (Option<Scratch>, PainterCounters, Option<Reference>) {
         if let Some(read) = self.range.take().and_then(|range| range.destination) {
             self.end_destination_read(read);
         }
-        while let Some(open) = self.open.pop() {
-            if let Open::NativeLayer(layer) = open {
-                self.close_native_layer(*layer);
-            }
+        while let Some(layer) = self.layers.pop() {
+            while self.state.top_serial() != layer.serial && self.state.pop().is_some() {}
+            self.close_native_layer(layer);
         }
         self.cut();
         self.composition.flush_painter(self.depth);
@@ -741,39 +889,222 @@ impl<'a> GpuPainter<'a> {
         painters.pop();
         drop(painters);
         // The paintings end in the reverse order they began.
-        let reference = self.reference.take().map(|reference| reference.end(self.composition));
-        self.composition.end_painting();
-        let scratch = self
-            .scratch
-            .take()
-            .expect("the painter has its scratch until it finishes");
-        let restore_to_count = self.composition.host().surface_restore_to_count;
-        // SAFETY: The host outlives this, and the scratch is live.
-        unsafe { restore_to_count(Rc::as_ptr(&scratch.surface), self.save_count_of_scratch) };
+        let shadow = self.shadow.take();
+        let mut reference = self.reference.take();
+        if !shadow.as_ref().is_some_and(|shadow| shadow.began_after_reference) {
+            reference = reference.map(|reference| reference.end(self.composition));
+        }
+        let scratch = shadow.map(|shadow| {
+            self.composition.end_painting();
+            let restore_to_count = self.composition.host().surface_restore_to_count;
+            // SAFETY: The host outlives this, and the scratch is live.
+            unsafe { restore_to_count(Rc::as_ptr(&shadow.scratch.surface), shadow.save_count_of_scratch) };
+            self.counters.shadow_painter_calls += 1;
+            self.counters.scratch_host_calls += 1;
+            if shadow.began_after_reference {
+                reference = reference.take().map(|reference| reference.end(self.composition));
+            }
+            shadow.scratch
+        });
+        if scratch.is_none() {
+            self.counters.paints_without_shadow += 1;
+        }
         (scratch, self.counters, reference)
     }
 
-    fn scratch(&self) -> &Scratch {
-        self.scratch
-            .as_ref()
-            .expect("the painter has its scratch until it finishes")
+    /// The rule for when the shadow starts: at the first call that needs Skia, which `reason` and `row` name. Brings the
+    /// shadow in step with the save stack. Answers false where no shadow could start.
+    fn ensure_shadow(&mut self, reason: ShadowStart, row: usize) -> bool {
+        if self.shadow.is_none() && !self.start_shadow(reason, row) {
+            return false;
+        }
+        self.bring_shadow_in_step();
+        true
     }
 
-    fn shadow_state(&self) -> FfiCanvasState {
-        self.composition.canvas_state(&self.scratch().surface)
+    /// Starts a Skia painter on a transparent scratch surface, with the matrix and the clip that the paint began with.
+    fn start_shadow(&mut self, reason: ShadowStart, row: usize) -> bool {
+        if self.shadow_failed {
+            return false;
+        }
+        let Some(scratch) = self.composition.take_scratch(&self.target) else {
+            ak::warnln!("Compositor: No scratch surface could be made, so Skia draws nothing in this paint");
+            self.shadow_failed = true;
+            self.counters.shadow_start_failures += 1;
+            return false;
+        };
+        let host = self.composition.host();
+        let state = &self.target_state;
+        let scratch_surface = Rc::as_ptr(&scratch.surface);
+        // SAFETY: The host outlives this, and the scratch is live. The canvas of the scratch has no matrix and no clip
+        //         while no painter uses it.
+        let save_count_of_scratch = unsafe {
+            let save_count = (host.surface_save)(scratch_surface);
+            (host.surface_clip_rect)(scratch_surface, state.device_clip);
+            (host.surface_translate)(scratch_surface, state.translate_x, state.translate_y);
+            (host.surface_scale)(scratch_surface, state.scale_x, state.scale_y);
+            save_count
+        };
+        let painter =
+            self.composition
+                .begin_painting(self.context_id, &scratch.surface, self.resources, self.allows_lcd_text);
+        self.shadow = Some(Shadow {
+            painter,
+            scratch,
+            save_count_of_scratch,
+            holds: Vec::new(),
+            was_brought_in_step: false,
+            in_step_with: None,
+            began_after_reference: self.reference.is_some(),
+        });
+        self.counters.shadow_starts[reason as usize] += 1;
+        self.counters.shadow_starts_by_row[row] += 1;
+        self.counters.shadow_painter_calls += 1;
+        self.counters.scratch_host_calls += 4;
+        true
+    }
+
+    /// Makes the save stack of the shadow that of the painter. Each level of the painter was opened by one call, and can
+    /// hold the last set_matrix made in it. The shadow pops the levels that it holds and the painter popped since, then
+    /// makes the calls of the levels that it does not hold yet, in order.
+    fn bring_shadow_in_step(&mut self) {
+        let composition = self.composition;
+        let Some(shadow) = self.shadow.as_mut() else {
+            return;
+        };
+        if shadow.in_step_with == Some(self.state.version()) {
+            return;
+        }
+        let levels = self.state.levels();
+        let common = shadow
+            .holds
+            .iter()
+            .zip(self.state.calls())
+            .take_while(|(held, (_, opens, serial))| held.serial == *serial && held.opens == *opens)
+            .count();
+        let mut calls = 0;
+        for held in shadow.holds.drain(common..).rev() {
+            if held.opens {
+                painter_calls::forward(&shadow.painter, Call::Pop);
+                calls += 1;
+            }
+        }
+        for (index, opens, serial) in self.state.calls().skip(common) {
+            let level = &levels[index];
+            if !opens {
+                let (_, matrix) = level.set_matrix.expect("the level holds a set_matrix");
+                painter_calls::forward(&shadow.painter, Call::SetMatrix(&matrix));
+            } else if let Opener::Layer(layer) = &level.opener {
+                // The shadow opens the same layer as the painter, which must have the same pixels.
+                let pixels_before = composition.top_layer_pixels(&shadow.scratch.surface);
+                let pixels_before = pixels_before.map(|(pixels, _, rect)| (pixels.as_ptr(), rect));
+                painter_calls::forward(&shadow.painter, Call::PushLayer(layer));
+                let pixels_after = composition.top_layer_pixels(&shadow.scratch.surface);
+                let opened = pixels_after
+                    .map(|(pixels, _, rect)| (pixels.as_ptr(), rect))
+                    .filter(|after| Some(*after) != pixels_before)
+                    .map(|(_, rect)| Edges::of(rect))
+                    .unwrap_or(Edges::EMPTY);
+                self.counters.scratch_host_calls += 2;
+                let bounds = level.layer_bounds().unwrap_or(Edges::EMPTY);
+                if opened != bounds {
+                    self.counters.layer_bounds_differed += 1;
+                    composition.differential_counters().count_layer_bounds(bounds, opened);
+                }
+            } else {
+                level
+                    .opener
+                    .with_call(|call| painter_calls::forward(&shadow.painter, call));
+            }
+            shadow.holds.push(Held { serial, opens });
+            calls += 1;
+        }
+        if shadow.was_brought_in_step {
+            self.counters.state_calls_forwarded += calls;
+        } else {
+            self.counters.state_calls_replayed += calls;
+        }
+        self.counters.shadow_painter_calls += calls;
+        shadow.was_brought_in_step = true;
+        shadow.in_step_with = Some(self.state.version());
+    }
+
+    /// Pops the levels that the shadow holds and the painter popped since, as when a native layer closes.
+    fn pop_shadow_to_state(&mut self) {
+        let Some(shadow) = self.shadow.as_mut() else {
+            return;
+        };
+        let common = shadow
+            .holds
+            .iter()
+            .zip(self.state.calls())
+            .take_while(|(held, (_, opens, serial))| held.serial == *serial && held.opens == *opens)
+            .count();
+        for held in shadow.holds.drain(common..).rev() {
+            if held.opens {
+                painter_calls::forward(&shadow.painter, Call::Pop);
+                self.counters.state_calls_forwarded += 1;
+                self.counters.shadow_painter_calls += 1;
+            }
+        }
+    }
+
+    fn shadow(&self) -> &Shadow {
+        self.shadow.as_ref().expect("the shadow runs")
+    }
+
+    /// The matrix and the clip of the canvas of the shadow, which must be in step.
+    fn shadow_canvas_state(&mut self) -> FfiCanvasState {
+        self.counters.scratch_host_calls += 1;
+        self.composition.canvas_state(&self.shadow().scratch.surface)
+    }
+
+    /// The matrix and the clip that a draw has now: from the save stack of the painter, or from the shadow where only
+    /// Skia knows the clip. None where no shadow could start. In the check against Skia, compares both.
+    fn canvas_state(&mut self, row: usize) -> Option<FfiCanvasState> {
+        let state = self.current_canvas_state(row);
+        if let Some(state) = &state
+            && self.composition.checks_answers()
+        {
+            self.check_draw_state(state, row);
+        }
+        state
+    }
+
+    fn current_canvas_state(&mut self, row: usize) -> Option<FfiCanvasState> {
+        if let Some(state) = self.state.draw_state(self.target_state.draws_lcd_text) {
+            return Some(state);
+        }
+        self.counters.answers_from_skia += 1;
+        if !self.ensure_shadow(ShadowStart::Clip, row) {
+            return None;
+        }
+        Some(self.shadow_canvas_state())
     }
 
     /// Hands the call to the shadow.
     fn forward(&mut self, call: Call<'_>) -> Answer {
-        painter_calls::forward(&self.shadow, call)
+        self.counters.shadow_painter_calls += 1;
+        painter_calls::forward(&self.shadow().painter, call)
     }
 
     /// Hands a call that draws to the shadow, and counts the time it takes.
     fn forward_draw(&mut self, call: Call<'_>) -> Answer {
         let start = Instant::now();
-        let answer = painter_calls::forward(&self.shadow, call);
+        let answer = self.forward(call);
         self.counters.shadow += start.elapsed();
         answer
+    }
+
+    /// What Skia answers to a call that it does not take, as when no shadow could start.
+    fn answer_without_skia(&self, call: Call<'_>) -> Answer {
+        match call {
+            Call::CanvasMatrix => Answer::Matrix(self.state.matrix()),
+            Call::WouldBeFullyClippedByPainter(_) | Call::BeginTileRaster(_) => Answer::Bool(false),
+            Call::DeviceClipBounds => Answer::Rect(self.target_state.device_clip),
+            Call::BeginVectorImage { .. } => Answer::VectorImage(VectorImageReplay::Skipped),
+            _ => Answer::Nothing,
+        }
     }
 
     fn count(&mut self, call: &Call<'_>, column: usize) {
@@ -789,22 +1120,109 @@ impl<'a> GpuPainter<'a> {
 
     fn handle_state(&mut self, call: Call<'_>) -> Answer {
         self.counters.calls_by_class[0] += 1;
-        if matches!(call, Call::Pop)
-            && let Some(Open::NativeLayer(_)) = self.open.last()
+        match call {
+            Call::CanvasMatrix => self.answer(call, Some(Answer::Matrix(self.state.matrix()))),
+            Call::WouldBeFullyClippedByPainter(rect) => {
+                let answer = self.state.would_be_fully_clipped(rect).map(Answer::Bool);
+                self.answer(call, answer)
+            }
+            Call::DeviceClipBounds => {
+                let answer = self.state.device_clip_bounds().map(Answer::Rect);
+                self.answer(call, answer)
+            }
+            Call::Pop => {
+                if let Some(layer) = self.layers.pop_if(|layer| layer.serial == self.state.top_serial()) {
+                    self.close_native_layer(layer);
+                } else {
+                    self.state.pop();
+                }
+                Answer::Nothing
+            }
+            _ => {
+                self.state.apply(call);
+                Answer::Nothing
+            }
+        }
+    }
+
+    /// Answers a query from the save stack where it tells, and in the check against Skia compares that answer with
+    /// Skia's. Else the shadow answers.
+    fn answer(&mut self, call: Call<'_>, answer: Option<Answer>) -> Answer {
+        if let Some(answer) = answer {
+            if self.composition.checks_answers() {
+                self.check_answer(call, answer);
+            }
+            return answer;
+        }
+        self.counters.answers_from_skia += 1;
+        if !self.ensure_shadow(ShadowStart::Clip, call.row()) {
+            return self.answer_without_skia(call);
+        }
+        self.forward(call)
+    }
+
+    /// In the check against Skia, compares an answer of the save stack with that of the shadow.
+    fn check_answer(&mut self, call: Call<'_>, answer: Answer) {
+        if !self.ensure_shadow(ShadowStart::Check, call.row()) {
+            return;
+        }
+        let skia = self.forward(call);
+        let kind = match (answer, skia) {
+            (Answer::Matrix(ours), Answer::Matrix(skia)) => {
+                let same = ours
+                    .elements
+                    .iter()
+                    .flatten()
+                    .zip(skia.elements.iter().flatten())
+                    .all(|(a, b)| a == b || (a.is_nan() && b.is_nan()));
+                (!same).then_some(AnswerKind::CanvasMatrix)
+            }
+            (Answer::Bool(ours), Answer::Bool(skia)) => (ours != skia).then_some(AnswerKind::WouldBeFullyClipped),
+            (Answer::Rect(ours), Answer::Rect(skia)) => (ours != skia).then_some(AnswerKind::DeviceClipBounds),
+            _ => unreachable!("both painters answer a query alike"),
+        };
+        self.note_answer(kind, call.row(), || format!("{answer:?} where Skia answers {skia:?}"));
+    }
+
+    /// In the check against Skia, compares the matrix and the clip of a draw with those of the shadow, where the
+    /// painter knows the clip.
+    fn check_draw_state(&mut self, state: &FfiCanvasState, row: usize) {
+        if self.state.coverage() == Coverage::Unknown || !self.ensure_shadow(ShadowStart::Check, row) {
+            return;
+        }
+        let skia = self.shadow_canvas_state();
+        let kind = if state.clip_is_rect != skia.clip_is_rect || state.device_clip != skia.device_clip {
+            Some(AnswerKind::DrawClip)
+        } else if state.is_scale_translate != skia.is_scale_translate
+            || state.scale_x != skia.scale_x
+            || state.scale_y != skia.scale_y
+            || state.translate_x != skia.translate_x
+            || state.translate_y != skia.translate_y
         {
-            let Some(Open::NativeLayer(layer)) = self.open.pop() else {
-                unreachable!()
-            };
-            self.close_native_layer(*layer);
-            return Answer::Nothing;
+            Some(AnswerKind::DrawMatrix)
+        } else {
+            None
+        };
+        self.note_answer(kind, row, || format!("{state:?} where Skia has {skia:?}"));
+    }
+
+    fn note_answer(&mut self, mismatch: Option<AnswerKind>, row: usize, describe: impl FnOnce() -> String) {
+        let logs = self.composition.differential_counters().count_answer(mismatch);
+        if let (Some(kind), true) = (mismatch, logs) {
+            let elements: Vec<String> = self
+                .state
+                .clip_elements()
+                .map(|element| format!("{element:?}"))
+                .collect();
+            ak::warnln!(
+                "Compositor: wgpu paint check: {kind:?} of {} differs: {}; clip {:?}, matrix {:?}, clips {}",
+                row_name(row),
+                describe(),
+                self.state.coverage(),
+                self.state.matrix().elements,
+                elements.join("; ")
+            );
         }
-        let answer = self.forward(call);
-        if call.opens(answer).is_some() {
-            self.open.push(Open::State);
-        } else if call.closes() {
-            self.open.pop();
-        }
-        answer
     }
 
     fn draw_leaf(&mut self, call: Call<'_>, fallback: Fallback) -> Answer {
@@ -853,7 +1271,9 @@ impl<'a> GpuPainter<'a> {
     /// The draw of a native leaf, with its scissor, or None where it draws nothing. Fails where the GPU cannot draw it
     /// as Skia does.
     fn native_draw(&mut self, call: Call<'_>) -> Result<Option<(IntRect, NativeDraw)>, LeafFallback> {
-        let state = self.shadow_state();
+        let Some(state) = self.canvas_state(call.row()) else {
+            return Ok(None);
+        };
         if !state.clip_is_rect {
             return Err(LeafFallback::ClipNotRect);
         }
@@ -1031,11 +1451,8 @@ impl<'a> GpuPainter<'a> {
         } else if state.is_scale_translate {
             image_draws::scale_translate_transform(state)
         } else {
-            let Answer::Matrix(matrix) = self.forward(Call::CanvasMatrix) else {
-                unreachable!("a painter answers canvas_matrix with a matrix");
-            };
             Transform {
-                elements: matrix.elements,
+                elements: self.state.matrix().elements,
             }
         };
         let place = |rect: FloatRect| {
@@ -1219,21 +1636,21 @@ impl<'a> GpuPainter<'a> {
 
     /// In the check against Skia, compares the image draws that were just made with what Skia draws for the command.
     fn check_image_draws(&mut self, call: Call<'_>, scissor: IntRect) {
-        let Answer::Matrix(matrix) = self.forward(Call::CanvasMatrix) else {
-            unreachable!("a painter answers canvas_matrix with a matrix");
+        let matrix = self.state.matrix();
+        let Some(clip) = self.current_canvas_state(call.row()).map(|state| state.device_clip) else {
+            return;
         };
-        let clip = self.shadow_state().device_clip;
         let bound = match class_of(&call) {
             Class::NativeLeaf(Fallback::SelfContained(bound) | Fallback::ReadsDestination { writes: bound, .. }) => {
                 self.device_rect(bound)
             }
             _ => clip,
         };
-        let scratch = self.scratch().surface.clone();
+        let target = self.target.clone();
         if let Some(reference) = &mut self.reference {
             reference.check_image_draws(
                 self.composition,
-                &scratch,
+                &target,
                 self.context_id,
                 self.resources,
                 call,
@@ -1278,6 +1695,7 @@ impl<'a> GpuPainter<'a> {
         if glyphs.len() / GLYPH_RECORD_SIZE > MOST_GLYPHS_OF_A_RUN {
             return Err(LeafFallback::TextGlyphCount);
         }
+        // NB: The text settings of the target are those of the scratch, which is made like it.
         let request = FfiGlyphRun {
             context_id: self.context_id,
             resources: self.resources,
@@ -1286,7 +1704,7 @@ impl<'a> GpuPainter<'a> {
             font_smoothing: run.font_smoothing,
             matrix_scale_x: state.scale_x,
             matrix_scale_y: state.scale_y,
-            surface: Rc::as_ptr(&self.scratch().surface),
+            surface: Rc::as_ptr(&self.target),
         };
         let to_place = RunToPlace {
             glyphs,
@@ -1311,19 +1729,19 @@ impl<'a> GpuPainter<'a> {
 
     /// In the check against Skia, compares the masks of the glyph run that was just drawn with what Skia draws for it.
     fn check_glyph_run(&mut self, call: Call<'_>) {
-        let Answer::Matrix(matrix) = self.forward(Call::CanvasMatrix) else {
-            unreachable!("a painter answers canvas_matrix with a matrix");
+        let matrix = self.state.matrix();
+        let Some(clip) = self.current_canvas_state(call.row()).map(|state| state.device_clip) else {
+            return;
         };
-        let clip = self.shadow_state().device_clip;
         let bound = match class_of(&call) {
             Class::NativeLeaf(Fallback::SelfContained(bound)) => self.device_rect(bound),
             _ => clip,
         };
-        let scratch = self.scratch().surface.clone();
+        let target = self.target.clone();
         if let Some(reference) = &mut self.reference {
             reference.check_glyph_run(
                 self.composition,
-                &scratch,
+                &target,
                 self.context_id,
                 self.resources,
                 call,
@@ -1341,12 +1759,53 @@ impl<'a> GpuPainter<'a> {
         };
         // The GPU draws the layer into its parent within the bounds of the layer, which only stands for the clip that
         // the layer is drawn through where that clip is one rect.
-        let state = self.shadow_state();
-        if !state.clip_is_rect {
+        let bounds = match self.state.layer_bounds(layer) {
+            LayerBounds::Known(bounds) => {
+                if self.composition.checks_answers() {
+                    let _ = self.canvas_state(call.row());
+                }
+                bounds
+            }
+            LayerBounds::ClipNotRect => {
+                self.counters.layer_fallbacks[LayerFallback::ClipNotRect as usize] += 1;
+                return self.fall_back(call, Fallback::SelfContained(Bound::Clip));
+            }
+            LayerBounds::Unknown => return self.push_layer_that_skia_sizes(call, layer),
+        };
+        // What Skia drew before the layer goes below it.
+        self.cut();
+        self.counters.calls_by_class[4] += 1;
+        self.state.push_layer(layer, bounds);
+        if bounds.is_empty() {
+            // Skia makes no layer, and empties the clip, so nothing inside draws.
+            self.counters.empty_layers += 1;
+        } else {
+            self.open_native_layer(bounds.to_int_rect(), layer.opacity);
+        }
+        if self.composition.checks_answers() {
+            // Brings the shadow in step, which checks the bounds of the layer.
+            self.ensure_shadow(ShadowStart::Check, call.row());
+        }
+        Answer::Nothing
+    }
+
+    /// Opens a native layer where only Skia knows its bounds, or the clip around it.
+    fn push_layer_that_skia_sizes(&mut self, call: Call<'_>, layer: &ReplayLayer) -> Answer {
+        let reason = if self.state.coverage() == Coverage::Unknown {
+            ShadowStart::Clip
+        } else {
+            ShadowStart::LayerBounds
+        };
+        self.counters.answers_from_skia += 1;
+        if !self.ensure_shadow(reason, call.row()) {
+            // Nothing inside draws, as Skia draws nothing without a shadow.
+            self.state.push_layer(layer, Edges::EMPTY);
+            return Answer::Nothing;
+        }
+        if !self.shadow_canvas_state().clip_is_rect {
             self.counters.layer_fallbacks[LayerFallback::ClipNotRect as usize] += 1;
             return self.fall_back(call, Fallback::SelfContained(Bound::Clip));
         }
-        // What Skia drew before the layer goes below it.
         self.cut();
         // The shadow opens the same layer, so that Skia draws what falls back inside the layer into pixels of the
         // layer, as it does without the GPU. A cut takes them from there.
@@ -1360,39 +1819,48 @@ impl<'a> GpuPainter<'a> {
             // Skia made no layer with pixels, as for an empty clip. Every call up to the pop goes to the shadow.
             self.counters.layer_fallbacks[LayerFallback::NoLayerPixels as usize] += 1;
             self.count(&call, SELF_CONTAINED);
-            self.dirty = self.dirty.united(state.device_clip);
+            let clip = self.shadow_canvas_state().device_clip;
+            self.dirty = self.dirty.united(clip);
             self.range = Some(Range {
                 open: vec![Isolation::Layer],
-                bound: state.device_clip,
+                bound: clip,
                 destination: None,
             });
             return Answer::Nothing;
         };
         self.counters.calls_by_class[4] += 1;
+        self.state.push_layer(layer, Edges::of(bounds));
+        let serial = self.state.top_serial();
+        let shadow = self.shadow.as_mut().expect("the shadow runs");
+        shadow.holds.push(Held { serial, opens: true });
+        self.open_native_layer(bounds, layer.opacity);
+        Answer::Nothing
+    }
+
+    /// Gives the layer of the top level of the save stack a texture, which the GPU draws inside go to.
+    fn open_native_layer(&mut self, bounds: IntRect, opacity: f32) {
         self.counters.native_layers += 1;
         let texture = self.composition.take_layer_texture(self.size);
         let mut list = DrawList::new(texture.clone());
         list.draws.push(ListedDraw::Clear);
         self.composition.painters.borrow_mut()[self.depth].lists.push(list);
         // NB: Skia takes an opacity that is not below 1, or that is not a number, as no opacity.
-        let opacity = if layer.opacity < 1.0 {
-            layer.opacity.max(0.0)
-        } else {
-            1.0
-        };
-        self.open.push(Open::NativeLayer(Box::new(NativeLayer {
+        let opacity = if opacity < 1.0 { opacity.max(0.0) } else { 1.0 };
+        self.layers.push(NativeLayer {
+            serial: self.state.top_serial(),
             bounds,
             opacity,
             texture,
-        })));
-        Answer::Nothing
+        });
     }
 
+    /// Closes the native layer of the top level of the save stack.
     fn close_native_layer(&mut self, layer: NativeLayer) {
         // What Skia drew inside the layer goes into it. The layer of the shadow is then transparent, so closing it
         // leaves the pixels below as they are.
         self.cut();
-        self.forward(Call::Pop);
+        self.state.pop();
+        self.pop_shadow_to_state();
         let mut painters = self.composition.painters.borrow_mut();
         let mut list = painters[self.depth]
             .lists
@@ -1424,12 +1892,16 @@ impl<'a> GpuPainter<'a> {
     }
 
     fn fall_back(&mut self, call: Call<'_>, fallback: Fallback) -> Answer {
+        if !self.ensure_shadow(ShadowStart::of_fallback(&call, fallback), call.row()) {
+            return self.skip(call);
+        }
         match fallback {
             Fallback::SelfContained(bound) => {
                 self.count(&call, SELF_CONTAINED);
                 let bound_before = (bound != Bound::ClipAfterCall).then(|| self.device_rect(bound));
                 let answer = self.forward_draw(call);
-                let bound = bound_before.unwrap_or_else(|| self.device_rect(Bound::Clip));
+                // The clip that the call set is only on the canvas of the shadow.
+                let bound = bound_before.unwrap_or_else(|| self.shadow_canvas_state().device_clip);
                 self.dirty = self.dirty.united(bound);
                 if let Some(isolation) = call.opens(answer) {
                     self.range = Some(Range {
@@ -1471,7 +1943,34 @@ impl<'a> GpuPainter<'a> {
         }
     }
 
+    /// Takes a call for Skia where no shadow could start: Skia draws nothing, and the calls up to the one that closes
+    /// what the call opens are taken in a range that also draws nothing.
+    fn skip(&mut self, call: Call<'_>) -> Answer {
+        let answer = self.answer_without_skia(call);
+        if let Some(isolation) = call.opens(answer) {
+            self.range = Some(Range {
+                open: vec![isolation],
+                bound: IntRect::default(),
+                destination: None,
+            });
+        }
+        answer
+    }
+
     fn handle_in_range(&mut self, call: Call<'_>, class: Class) -> Answer {
+        if self.shadow.is_none() {
+            let answer = self.answer_without_skia(call);
+            let range = self.range.as_mut().expect("the call is in a range");
+            if let Some(isolation) = call.opens(answer) {
+                range.open.push(isolation);
+            } else if call.closes() {
+                range.open.pop();
+                if range.open.is_empty() {
+                    self.range = None;
+                }
+            }
+            return answer;
+        }
         let range = self.range.as_ref().expect("the call is in a range");
         let draws_in_place = range.open.iter().all(|isolation| *isolation == Isolation::None);
         if range.destination.is_none() && draws_in_place {
@@ -1510,7 +2009,9 @@ impl<'a> GpuPainter<'a> {
 
     /// The pixels of the target that a bound covers now, within the clip.
     fn device_rect(&mut self, bound: Bound) -> IntRect {
-        let state = self.shadow_state();
+        let Some(state) = self.current_canvas_state(painter_calls::Entry::PlayCommand as usize) else {
+            return IntRect::default();
+        };
         let clip = state.device_clip;
         let rect = match bound {
             Bound::Nothing => return IntRect::default(),
@@ -1520,10 +2021,7 @@ impl<'a> GpuPainter<'a> {
         let mapped = if state.is_scale_translate {
             Some(map_scale_translate(&state, rect))
         } else {
-            let Answer::Matrix(matrix) = self.forward(Call::CanvasMatrix) else {
-                unreachable!("a painter answers canvas_matrix with a matrix");
-            };
-            map_projective(&matrix, rect)
+            map_projective(&self.state.matrix(), rect)
         };
         let Some([left, top, right, bottom]) = mapped.filter(|edges| edges.iter().all(|edge| edge.is_finite())) else {
             return clip;
@@ -1540,8 +2038,9 @@ impl<'a> GpuPainter<'a> {
     }
 
     /// The pixels that Skia draws into now: those of the innermost layer open on the shadow, or of the scratch.
-    fn top_layer_pixels(&self) -> Option<(&mut [u8], usize, IntRect)> {
-        self.composition.top_layer_pixels(&self.scratch().surface)
+    fn top_layer_pixels(&mut self) -> Option<(&mut [u8], usize, IntRect)> {
+        self.counters.scratch_host_calls += 1;
+        self.composition.top_layer_pixels(&self.shadow().scratch.surface)
     }
 
     /// Puts what Skia drew since the last cut over the current target, and makes those pixels transparent again.
@@ -1550,10 +2049,8 @@ impl<'a> GpuPainter<'a> {
         if dirty.is_empty() {
             return;
         }
-        let scratch = self
-            .scratch
-            .as_ref()
-            .expect("the painter has its scratch until it finishes");
+        self.counters.scratch_host_calls += 1;
+        let scratch = &self.shadow().scratch;
         let Some((pixels, stride, layer)) = self.composition.top_layer_pixels(&scratch.surface) else {
             unreachable!("the shadow draws into pixels in memory");
         };
@@ -1609,10 +2106,8 @@ impl<'a> GpuPainter<'a> {
         self.cut();
         self.composition.flush_painters();
         let target = self.current_target_texture();
-        let scratch = self
-            .scratch
-            .as_ref()
-            .expect("the painter has its scratch until it finishes");
+        self.counters.scratch_host_calls += 1;
+        let scratch = &self.shadow().scratch;
         let Some((pixels, stride, layer)) = self.composition.top_layer_pixels(&scratch.surface) else {
             unreachable!("the shadow draws into pixels in memory");
         };
@@ -1638,10 +2133,8 @@ impl<'a> GpuPainter<'a> {
             .all(DrawList::is_empty);
         assert!(lists_are_empty, "no GPU draw waits during a destination read");
         let target = self.current_target_texture();
-        let scratch = self
-            .scratch
-            .as_ref()
-            .expect("the painter has its scratch until it finishes");
+        self.counters.scratch_host_calls += 1;
+        let scratch = &self.shadow().scratch;
         let Some((pixels, stride, layer)) = self.composition.top_layer_pixels(&scratch.surface) else {
             unreachable!("the shadow draws into pixels in memory");
         };
