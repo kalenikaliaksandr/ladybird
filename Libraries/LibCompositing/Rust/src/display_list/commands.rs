@@ -1641,16 +1641,74 @@ display_list_record_fields!(Canvas2DCompositing {
     shadow
 });
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Canvas2DShapeKind {
+    /// The path is not one simple shape.
+    #[default]
+    None,
+    Rect,
+    RoundRect,
+    Ellipse,
+    Line,
+}
+ffi_enum_bytes!(Canvas2DShapeKind as u8);
+
+/// Which calls built the path that a shape stands for. Only a player that draws paths needs it, to build the same
+/// path again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Canvas2DShapePathForm {
+    /// rect(), roundRect(), arc() or ellipse() over a whole turn, or moveTo() and lineTo().
+    #[default]
+    Built,
+    /// arc() or ellipse() over a whole turn, and then closePath().
+    Closed,
+    /// fillRect(), whose path goes around the rectangle and is not closed.
+    FilledRect,
+    /// strokeRect(), whose path goes around the rectangle and is then closed.
+    StrokedRect,
+}
+ffi_enum_bytes!(Canvas2DShapePathForm as u8);
+
+/// The simple shape that the path of a 2D canvas draw is, if it is one, so that a player can draw the shape and not
+/// read the path. `display_list::canvas_2d::ShapeOfPath` tells what the numbers of each kind are.
+///
+/// The path bytes of the draw are empty where the shape says everything about the path. They are there for a rounded
+/// rectangle and for a shape with a transform, whose paths the shape does not give back bit for bit.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+pub struct Canvas2DShape {
+    pub kind: Canvas2DShapeKind,
+    pub path_form: Canvas2DShapePathForm,
+    /// Whether the outline of an ellipse turns counterclockwise from its start angle.
+    pub is_counterclockwise: bool,
+    /// Whether the six numbers of a transform follow those of the shape. The transform maps the coordinates that the
+    /// shape was built in to those of the draw, which differ where the transformation matrix of the canvas changed
+    /// between the two.
+    pub has_transform: bool,
+    pub numbers: DisplayListDataSpan,
+}
+display_list_record_fields!(Canvas2DShape {
+    kind,
+    path_form,
+    is_counterclockwise,
+    has_transform,
+    numbers
+});
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 pub struct Canvas2DFillPath {
     pub path_data: DisplayListDataSpan,
+    pub shape: Canvas2DShape,
     pub paint: Canvas2DPaint,
     pub winding_rule: WindingRule,
     pub compositing: Canvas2DCompositing,
 }
 display_list_record_fields!(Canvas2DFillPath {
     path_data,
+    shape,
     paint,
     winding_rule,
     compositing
@@ -1661,6 +1719,7 @@ display_list_command_drawing_no_known_rect!(Canvas2DFillPath);
 #[repr(C)]
 pub struct Canvas2DStrokePath {
     pub path_data: DisplayListDataSpan,
+    pub shape: Canvas2DShape,
     pub paint: Canvas2DPaint,
     pub thickness: f32,
     pub cap_style: CapStyle,
@@ -1672,6 +1731,7 @@ pub struct Canvas2DStrokePath {
 }
 display_list_record_fields!(Canvas2DStrokePath {
     path_data,
+    shape,
     paint,
     thickness,
     cap_style,
@@ -1812,10 +1872,12 @@ display_list_command_drawing_no_known_rect!(Canvas2DRestore);
 #[repr(C)]
 pub struct Canvas2DClipPath {
     pub path_data: DisplayListDataSpan,
+    pub shape: Canvas2DShape,
     pub winding_rule: WindingRule,
 }
 display_list_record_fields!(Canvas2DClipPath {
     path_data,
+    shape,
     winding_rule
 });
 display_list_command_drawing_no_known_rect!(Canvas2DClipPath);

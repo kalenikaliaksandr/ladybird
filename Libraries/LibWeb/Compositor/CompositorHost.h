@@ -13,6 +13,7 @@
 #include <AK/Optional.h>
 #include <AK/OwnPtr.h>
 #include <AK/Types.h>
+#include <AK/Utf16String.h>
 #include <AK/Vector.h>
 #include <AK/Weakable.h>
 #include <LibCompositing/DisplayList/DisplayListResources.h>
@@ -147,6 +148,8 @@ public:
     Optional<Canvas2DTransport> create_canvas_2d_transport();
     void flush_canvas_2d_stream();
     void discard_canvas_2d_stream();
+    // The commands that the 2D canvases recorded and that are not sent to the Compositor yet, one per line.
+    Utf16String dump_canvas_2d_stream() const;
 
     Optional<PlaceholderCanvasLink> allocate_placeholder_canvas();
     void release_placeholder_canvas(Compositing::CanvasId);
