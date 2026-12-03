@@ -172,36 +172,34 @@ fn class_of_command(call: &Call<'_>, command_type: DisplayListCommandType) -> Cl
     match command_type {
         // Without LCD text, which a painting on the GPU does not draw, glyph runs draw with source-over.
         T::PaintCaret | T::DrawGlyphRun => Class::NativeLeaf(Fallback::SelfContained(bound)),
-        // These draw with source-over.
+        // These draw with source-over. Without LCD text, so do the shadows.
         T::DrawCanvas
         | T::DrawTiledDecodedImageFrame
         | T::FillRoundedRectRing
         | T::StrokePath
         | T::DrawEllipse
         | T::DrawLine
-        | T::DrawRect => Class::NativeLeaf(Fallback::SelfContained(bound)),
-        // Without LCD text, these draw with source-over too.
-        T::PaintOuterBoxShadow
+        | T::DrawRect
+        | T::PaintOuterBoxShadow
         | T::PaintInnerBoxShadow
         | T::PaintPathBoxShadow
-        | T::PaintTextShadow
-        | T::DrawVideoFrame
-        | T::BackdropFilterRegion => self_contained,
+        | T::PaintTextShadow => Class::NativeLeaf(Fallback::SelfContained(bound)),
+        T::DrawVideoFrame | T::BackdropFilterRegion => self_contained,
         T::FillPath => native(by_operator(
             call.command::<FillPath>().map(|c| c.compositing_and_blending_operator),
         )),
-        T::PaintLinearGradient => by_operator(
+        T::PaintLinearGradient => native(by_operator(
             call.command::<PaintLinearGradient>()
                 .map(|c| c.compositing_and_blending_operator),
-        ),
-        T::PaintRadialGradient => by_operator(
+        )),
+        T::PaintRadialGradient => native(by_operator(
             call.command::<PaintRadialGradient>()
                 .map(|c| c.compositing_and_blending_operator),
-        ),
-        T::PaintConicGradient => by_operator(
+        )),
+        T::PaintConicGradient => native(by_operator(
             call.command::<PaintConicGradient>()
                 .map(|c| c.compositing_and_blending_operator),
-        ),
+        )),
         T::DrawRepeatedTile => by_operator(
             call.command::<DrawRepeatedTile>()
                 .map(|c| c.compositing_and_blending_operator),

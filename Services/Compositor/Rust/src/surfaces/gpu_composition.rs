@@ -74,6 +74,7 @@ use crate::surfaces::glyph_masks::{GlyphCache, GlyphCounters, PlacedMask, RunFal
 use crate::surfaces::gpu_painter::{
     DrawList, GpuPainter, PainterCounters, PainterLists, Scratch, WholeSkiaPaint, target_texture_is_current,
 };
+use crate::surfaces::gradient_draws::{GradientCache, GradientCounters};
 use crate::surfaces::image_textures::{IMAGE_TEXTURE_BUDGET_BYTES, ImageCounters, ImageFallback, ImageTextures};
 use crate::surfaces::native_clips::NativeClip;
 use crate::surfaces::painter_calls;
@@ -225,10 +226,24 @@ struct Counters {
     glyphs: GlyphCounters,
     images: ImageCounters,
     coverages: CoverageCounters,
+    gradients: GradientCounters,
     /// Of the renders: the clips that their lists set, those of them with a mask, and the bytes of the pages of masks.
     clips: u64,
     clip_masks: u64,
     clip_mask_bytes: u64,
+    /// Of the renders: all, the render passes they recorded, and the gradients whose data they uploaded.
+    renders: u64,
+    render_passes_of_lists: u64,
+    gradients_uploaded: u64,
+    /// The shadows that they drew, the renders with shadows, the regions and the passes that they made for them, and
+    /// the sum of the most bytes of blur pages in use at once in each render.
+    shadows: u64,
+    renders_with_shadows: u64,
+    shadow_regions: u64,
+    shadow_passes: u64,
+    blur_page_bytes: u64,
+    /// Draws that the renderer dropped, as what they needed did not fit.
+    dropped_draws: u64,
     skia_clears: u64,
     /// Draws of a surface into another that Skia does in place of the GPU.
     skia_draws: u64,
@@ -276,9 +291,19 @@ impl Counters {
         self.glyphs.add(&other.glyphs);
         self.images.add(&other.images);
         self.coverages.add(&other.coverages);
+        self.gradients.add(&other.gradients);
         self.clips += other.clips;
         self.clip_masks += other.clip_masks;
         self.clip_mask_bytes += other.clip_mask_bytes;
+        self.renders += other.renders;
+        self.render_passes_of_lists += other.render_passes_of_lists;
+        self.gradients_uploaded += other.gradients_uploaded;
+        self.shadows += other.shadows;
+        self.renders_with_shadows += other.renders_with_shadows;
+        self.shadow_regions += other.shadow_regions;
+        self.shadow_passes += other.shadow_passes;
+        self.blur_page_bytes += other.blur_page_bytes;
+        self.dropped_draws += other.dropped_draws;
         self.skia_clears += other.skia_clears;
         self.skia_draws += other.skia_draws;
         self.uploads += other.uploads;
@@ -352,6 +377,15 @@ impl Counters {
             ("clips", self.clips),
             ("clip_masks", self.clip_masks),
             ("clip_mask_bytes", self.clip_mask_bytes),
+            ("renders", self.renders),
+            ("render_passes_of_lists", self.render_passes_of_lists),
+            ("gradients_uploaded", self.gradients_uploaded),
+            ("shadows", self.shadows),
+            ("renders_with_shadows", self.renders_with_shadows),
+            ("shadow_regions", self.shadow_regions),
+            ("shadow_passes", self.shadow_passes),
+            ("blur_page_bytes", self.blur_page_bytes),
+            ("dropped_draws", self.dropped_draws),
             ("submissions", self.submission.submissions),
             ("render_passes", self.submission.render_passes),
             ("staging_copies", self.submission.copies),
@@ -373,19 +407,23 @@ impl Counters {
         let _ = write!(json, ",\"glyphs\":{}", self.glyphs.to_json());
         let _ = write!(json, ",\"images\":{}", self.images.to_json());
         let _ = write!(json, ",\"path_coverages\":{}", self.coverages.to_json());
+        let _ = write!(json, ",\"gradients\":{}", self.gradients.to_json());
         json.push('}');
         json
     }
 }
 
 /// What a render of one draw list holds besides its draws: the bytes of path coverage, the texels of the masks of clips,
-/// and the texels of the data of clips. A painter renders its lists before one would hold more than the budget, which
-/// keeps well within what the renderer takes, see renderer.rs.
+/// the texels of the data of clips and of gradients, and about the texels of the regions of shadows. A painter renders
+/// its lists before one would hold more than the budget, which keeps well within what the renderer takes, see
+/// renderer.rs.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ListBudget {
     pub coverage_bytes: usize,
     pub mask_texels: u64,
     pub clip_data_texels: usize,
+    pub gradient_texels: usize,
+    pub shadow_texels: u64,
 }
 
 impl ListBudget {
@@ -395,10 +433,20 @@ impl ListBudget {
         self.clip_data_texels += clip.data_texels();
     }
 
+    pub fn add(&mut self, other: &Self) {
+        self.coverage_bytes += other.coverage_bytes;
+        self.mask_texels += other.mask_texels;
+        self.clip_data_texels += other.clip_data_texels;
+        self.gradient_texels += other.gradient_texels;
+        self.shadow_texels += other.shadow_texels;
+    }
+
     pub fn fits(&self, budget: &Self) -> bool {
         self.coverage_bytes <= budget.coverage_bytes
             && self.mask_texels <= budget.mask_texels
             && self.clip_data_texels <= budget.clip_data_texels
+            && self.gradient_texels <= budget.gradient_texels
+            && self.shadow_texels <= budget.shadow_texels
     }
 }
 
@@ -452,6 +500,8 @@ pub struct GpuComposition {
     images: RefCell<ImageTextures>,
     /// The coverage of the paths that native draws fill and clip to.
     coverages: RefCell<PathCoverages>,
+    /// The gradients that native draws fill with.
+    gradients: RefCell<GradientCache>,
     /// What one render of a draw list holds, see `ListBudget`.
     list_budget: ListBudget,
     /// A developer mode that paints each painting with Skia too and compares the pixels, see painter_differential.rs.
@@ -494,13 +544,16 @@ impl GpuComposition {
         let check = std::env::var_os("LADYBIRD_WGPU_PAINTING_CHECK_AGAINST_SKIA");
         let checks_paints_against_skia = check.is_some();
         let checks_answers = check.is_some_and(|value| value != "lazy");
-        // The renderer holds 4 textures of 2048 coverage bytes per row, with at most 4096 rows, and 16 Mi texels of masks
-        // of clips. A list takes at most half of each.
+        // The renderer holds 4 textures of 2048 coverage bytes per row, with at most 4096 rows, 16 Mi texels of masks
+        // of clips, 512 Ki texels of the data of clips and gradients, and 16 Mi texels of regions of shadows. A list
+        // takes at most half of each.
         let max_side = device.device.limits().max_texture_dimension_2d.min(4096);
         let list_budget = ListBudget {
             coverage_bytes: 4 * 2048 * max_side as usize / 2,
             mask_texels: 8 << 20,
             clip_data_texels: 1 << 16,
+            gradient_texels: 3 << 16,
+            shadow_texels: 8 << 20,
         };
         let frame_signal = shared_textures
             .as_ref()
@@ -511,6 +564,7 @@ impl GpuComposition {
             glyphs: RefCell::new(GlyphCache::new(&renderer, checks_paints_against_skia)),
             images: RefCell::default(),
             coverages: RefCell::default(),
+            gradients: RefCell::default(),
             list_budget,
             renderer: RefCell::new(renderer),
             shares_textures: Cell::new(shared_textures.is_some()),
@@ -841,7 +895,9 @@ impl GpuComposition {
             .map(|clip| clip.elements.iter().map(|element| element.as_element()).collect())
             .collect();
         let clips: Vec<Clip<'_>> = elements.iter().map(|elements| Clip { elements }).collect();
-        self.render(&list.target, &list.draws(glyphs.atlas(), &clips));
+        let shadows = list.renderer_shadows(glyphs.atlas());
+        self.render(&list.target, &list.draws(glyphs.atlas(), &clips, &shadows));
+        drop(shadows);
         drop(clips);
         drop(elements);
         drop(glyphs);
@@ -870,6 +926,11 @@ impl GpuComposition {
     /// The coverage of paths, and its cache.
     pub(super) fn coverages(&self) -> &RefCell<PathCoverages> {
         &self.coverages
+    }
+
+    /// The cache of gradients.
+    pub(super) fn gradients(&self) -> &RefCell<GradientCache> {
+        &self.gradients
     }
 
     pub(super) fn list_budget(&self) -> ListBudget {
@@ -1158,6 +1219,8 @@ impl GpuComposition {
         frame.images.add(&images);
         let coverages = self.coverages.borrow_mut().take_counters();
         frame.coverages.add(&coverages);
+        let gradients = self.gradients.borrow_mut().take_counters();
+        frame.gradients.add(&gradients);
         let submission = self.renderer.borrow().frame_counters();
         frame.submission = counters_between(&self.submission_at_frame_end.replace(submission), &submission);
         let mut total = self.total.borrow_mut();
@@ -1167,12 +1230,13 @@ impl GpuComposition {
         if unsafe { (self.host.has_stats_log)(self.host.host) } {
             let json = format!(
                 "{{\"ended_by\":\"{ended_by}\",\"frame\":{},\"total\":{},\"glyph_atlas\":{},\"image_textures\":{},\
-                 \"path_coverage_cache\":{}}}",
+                 \"path_coverage_cache\":{},\"gradient_cache\":{}}}",
                 frame.to_json(),
                 total.to_json(),
                 self.glyph_atlas_json(),
                 self.image_textures_json(),
-                self.coverage_cache_json()
+                self.coverage_cache_json(),
+                self.gradient_cache_json()
             );
             // SAFETY: The host outlives this, and reads the name and the data during the call.
             unsafe {
@@ -1271,6 +1335,11 @@ impl GpuComposition {
         format!("{{\"entries\":{entries},\"bytes\":{bytes}}}")
     }
 
+    fn gradient_cache_json(&self) -> String {
+        let (entries, bytes) = self.gradients.borrow().usage();
+        format!("{{\"entries\":{entries},\"bytes\":{bytes}}}")
+    }
+
     fn image_textures_json(&self) -> String {
         let (textures, bytes) = self.images.borrow().usage();
         format!("{{\"textures\":{textures},\"bytes\":{bytes},\"budget\":{IMAGE_TEXTURE_BUDGET_BYTES}}}")
@@ -1282,6 +1351,7 @@ impl GpuComposition {
         ak::warnln!("Compositor: wgpu glyph atlas: {}", self.glyph_atlas_json());
         ak::warnln!("Compositor: wgpu image textures: {}", self.image_textures_json());
         ak::warnln!("Compositor: wgpu path coverage cache: {}", self.coverage_cache_json());
+        ak::warnln!("Compositor: wgpu gradient cache: {}", self.gradient_cache_json());
         if self.checks_paints_against_skia {
             ak::warnln!(
                 "Compositor: wgpu paints checked against Skia so far: {}",
@@ -1549,6 +1619,15 @@ impl GpuComposition {
         frame.clips += u64::from(stats.clips);
         frame.clip_masks += u64::from(stats.clip_masks);
         frame.clip_mask_bytes += stats.clip_mask_bytes;
+        frame.renders += 1;
+        frame.render_passes_of_lists += u64::from(stats.passes) + 1;
+        frame.gradients_uploaded += u64::from(stats.gradients);
+        frame.shadows += u64::from(stats.shadows);
+        frame.renders_with_shadows += u64::from(stats.shadows > 0);
+        frame.shadow_regions += u64::from(stats.shadow_regions);
+        frame.shadow_passes += u64::from(stats.shadow_passes);
+        frame.blur_page_bytes += stats.blur_texture_bytes;
+        frame.dropped_draws += u64::from(stats.dropped_draws);
     }
 
     fn count_fallback(&self, reason: Fallback) {

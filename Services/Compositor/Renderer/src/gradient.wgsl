@@ -10,7 +10,7 @@
 // A gradient is a run of texels, which gradient.rs writes:
 //   texel 0: the first row of the affine map from the draw's local space to field space, then the flags
 //   texel 1: the second row of that map, then the number of knots
-//   texel 2: the parameters of the field
+//   texel 2: the parameters of the field, the last of which also holds where the pattern of the dither starts
 //   then the knot positions, 4 to a texel, in order
 //   then the knot colors, one to a texel
 // The texels store whole numbers as floats, which hold them exactly.
@@ -188,7 +188,9 @@ fn gradient_color(header: u32, point: vec2<f32>, pixel: vec2<f32>, opacity: vec4
     }
     color *= opacity;
     if (flags & DITHER) != 0u {
-        color = dither(color, pixel);
+        // The pattern starts at the pixel (8 - x, 8 - y) of the target, for x and y below 8 in the last parameter.
+        let start = u32(params.w);
+        color = dither(color, pixel + vec2<f32>(f32(start & 7u), f32(start >> 3u)));
     }
     return color;
 }

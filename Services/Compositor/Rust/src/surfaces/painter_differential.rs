@@ -32,6 +32,15 @@
 //! the rounding of the blend; outside, not at all. Where every mask is empty or full in every pixel, the draw is at
 //! whole pixels, and its edges may differ as its inside may.
 //!
+//! Gradients and shadows are checked alone in the same way, with other classes of pixels. The inside of a gradient is
+//! split into smooth pixels, which may differ by the rounding of the blend, and pixels next to a jump of the colors, as
+//! at a hard stop, which a place a little apart can make differ. The pixels of a shadow are counted by the class of its
+//! sigma in pixels, below 2, from 2 to 8, and above 8, and by where they are: outside the clip, away from its edges, at
+//! its edges, and, where the sigma is below 8, within twice the sigma of the edges of the shape, where the coverage of
+//! the edges of the shape shows through the blur. A draw that differs by more than
+//! `VISIBLE_LEVELS` in more than `VISIBLE_PIXELS` smooth pixels, or pixels away from the edges, is logged, and where
+//! LADYBIRD_WGPU_PAINTING_CHECK_DUMP_DIR names a directory, the pixels of both are written there.
+//!
 //! Where the painter answers a query from the bounds of a clip that only Skia knows exactly, the answer can be wider
 //! than Skia's by a pixel. Those answers are counted apart, and the pixels that only the wider bounds hold are checked:
 //! nothing that the replay draws for such an answer should show there.
@@ -68,6 +77,41 @@ const LOGGED_ANSWER_COUNT: u64 = 40;
 /// many whose edges differ by more than any before for their command.
 const LOGGED_NATIVE_DRAW_COUNT: u64 = 100;
 const LOGGED_NATIVE_EDGE_COUNT: u64 = 60;
+
+/// A pixel next to one that differs by more than this in a channel is next to a jump of the colors.
+const JUMP_LEVELS: u8 = 16;
+/// A draw that differs by more than this many levels in more than this many pixels away from edges is visibly different.
+const VISIBLE_LEVELS: u8 = 8;
+const VISIBLE_PIXELS: usize = 4;
+/// How far a shadow with a sigma of 2 or more may differ from Skia away from the edges of its clip.
+const SHADOW_LEVELS: u8 = 2;
+
+/// What a check of native draws compares, which tells how its pixels are split and counted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CheckKind {
+    Shapes,
+    Gradient,
+    /// Shadows whose largest sigma in pixels is this.
+    Shadow {
+        sigma: f32,
+    },
+}
+
+/// The bucket of a difference: 0, 1, 2 to 3, 4 to 7, 8 to 15, 16 to 31, 32 to 63, 64 to 127, and more levels.
+fn bucket_of(difference: u8) -> usize {
+    if difference == 0 {
+        0
+    } else {
+        (difference.ilog2() as usize + 1).min(8)
+    }
+}
+
+/// Keeps the pixel that differs most.
+fn note_worst(worst: &mut Option<WorstPixel>, x: usize, y: usize, difference: u8) {
+    if difference > worst.map_or(0, |(_, _, d)| d) {
+        *worst = Some((x as i32, y as i32, difference));
+    }
+}
 
 /// What of the save stack of the GPU painter can differ from Skia.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,12 +191,49 @@ pub struct DifferentialCounters {
     native_draws: Vec<NativeDrawCounters>,
     native_draws_logged: u64,
     native_edges_logged: u64,
+    /// By the row of the call.
+    gradient_draws: Vec<GradientDrawCounters>,
+    gradient_draws_logged: u64,
+    /// By the class of sigma: below 2, 2 to 8, above 8.
+    shadow_draws: [ShadowDrawCounters; 3],
+    shadow_draws_logged: u64,
+    /// Draws whose pixels were written to the directory of dumps.
+    dumps: u64,
+}
+
+/// A pixel that differs, for the log: x and y in the region, and the difference.
+type WorstPixel = (i32, i32, u8);
+
+/// What the check of native gradients alone found for the commands of one row.
+#[derive(Clone, Copy, Default)]
+struct GradientDrawCounters {
+    commands: u64,
+    /// The pixels in each class, and how much they differ, by `bucket_of()`.
+    smooth_pixels: u64,
+    smooth_by_difference: [u64; 9],
+    jump_pixels: u64,
+    jumps_by_difference: [u64; 9],
+    edge_pixels: u64,
+    edges_by_difference: [u64; 9],
+    exterior_pixels: u64,
+    exterior_differing: u64,
+    /// Commands that differ visibly in smooth pixels.
+    visible: u64,
+}
+
+/// What the check of native shadows alone found for the shadows of one class of sigma.
+#[derive(Clone, Copy, Default)]
+struct ShadowDrawCounters {
+    draws: u64,
+    /// By place: outside the clip, away from its edges, at its edges, at the edges of the shape.
+    pixels: [u64; 4],
+    by_difference: [[u64; 9]; 4],
+    largest: [u8; 4],
+    /// Draws that differ visibly away from edges.
+    visible: u64,
 }
 
 /// What the check of native draws alone found for the commands of one row.
-/// A pixel that differs, for the log: x, y, the difference, and the pixels of the GPU and of Skia.
-type WorstPixel = (i32, i32, u8, [u8; 4], [u8; 4]);
-
 #[derive(Clone, Copy, Default)]
 struct NativeDrawCounters {
     commands: u64,
@@ -287,6 +368,60 @@ impl DifferentialCounters {
         format!("{{{}}}", rows.join(","))
     }
 
+    fn gradient_draws_json(&self) -> String {
+        let rows: Vec<String> = self
+            .gradient_draws
+            .iter()
+            .enumerate()
+            .filter(|(_, counters)| counters.commands != 0)
+            .map(|(row, counters)| {
+                format!(
+                    "\"{}\":{{\"commands\":{},\"smooth_pixels\":{},\"smooth_by_difference\":{:?},\"jump_pixels\":{},\
+                     \"jumps_by_difference\":{:?},\"edge_pixels\":{},\"edges_by_difference\":{:?},\
+                     \"exterior_pixels\":{},\"exterior_differing\":{},\"visible\":{}}}",
+                    row_name(row),
+                    counters.commands,
+                    counters.smooth_pixels,
+                    counters.smooth_by_difference,
+                    counters.jump_pixels,
+                    counters.jumps_by_difference,
+                    counters.edge_pixels,
+                    counters.edges_by_difference,
+                    counters.exterior_pixels,
+                    counters.exterior_differing,
+                    counters.visible,
+                )
+            })
+            .collect();
+        format!("{{{}}}", rows.join(","))
+    }
+
+    fn shadow_draws_json(&self) -> String {
+        let classes: Vec<String> = ["below_2", "2_to_8", "above_8"]
+            .iter()
+            .zip(&self.shadow_draws)
+            .map(|(name, counters)| {
+                let places: Vec<String> = ["outside_clip", "away_from_edges", "at_clip_edges", "at_shape_edges"]
+                    .iter()
+                    .enumerate()
+                    .map(|(place, place_name)| {
+                        format!(
+                            "\"{place_name}\":{{\"pixels\":{},\"by_difference\":{:?},\"largest\":{}}}",
+                            counters.pixels[place], counters.by_difference[place], counters.largest[place]
+                        )
+                    })
+                    .collect();
+                format!(
+                    "\"{name}\":{{\"draws\":{},\"visible\":{},{}}}",
+                    counters.draws,
+                    counters.visible,
+                    places.join(",")
+                )
+            })
+            .collect();
+        format!("{{{}}}", classes.join(","))
+    }
+
     pub fn to_json(&self) -> String {
         let answers: Vec<String> = AnswerKind::ALL
             .iter()
@@ -310,7 +445,8 @@ impl DifferentialCounters {
              \"answers_compared\":{},\"answers_differing\":{{{}}},\"shape_bounds_answers\":{{\
              \"would_be_fully_clipped\":{:?},\"device_clip_bounds\":{:?}}},\"wider_layer_bounds\":{},\
              \"wider_bounds_pixels\":{},\"wider_bounds_pixels_beyond_one_level\":{},\
-             \"wider_bounds_largest_difference\":{},\"native_draws\":{}}}",
+             \"wider_bounds_largest_difference\":{},\"native_draws\":{},\"gradient_draws\":{},\"shadow_draws\":{},\
+             \"dumps\":{}}}",
             self.compared,
             self.identical,
             self.within_one_level,
@@ -351,6 +487,9 @@ impl DifferentialCounters {
             self.wider_bounds_pixels_beyond_one_level,
             self.wider_bounds_largest_difference,
             self.native_draws_json(),
+            self.gradient_draws_json(),
+            self.shadow_draws_json(),
+            self.dumps,
         )
     }
 }
@@ -890,6 +1029,7 @@ impl Reference {
         replay: &dyn Fn(&FfiRasterPainter),
         gpu: &[Draw<'_>],
         masks: &[CheckMask],
+        kind: CheckKind,
         describe: &dyn Fn() -> String,
     ) {
         let size = like.size();
@@ -932,6 +1072,46 @@ impl Reference {
         let whole_pixels = masks
             .iter()
             .all(|mask| mask.values.iter().all(|value| *value == 0 || *value == 255));
+        // Whether a mask has an edge at the pixel: a pixel around it or the pixel itself is neither empty nor full, or the
+        // mask differs around it.
+        let has_edge = |mask: &CheckMask, x: usize, y: usize| {
+            let center = mask.values[(y + 2) * outer_width + x + 2];
+            (center != 0 && center != 255)
+                || (1..=3).any(|dy| (1..=3).any(|dx| mask.values[(y + dy) * outer_width + x + dx] != center))
+        };
+        // The pixels near an edge of the shape of a shadow whose blur does not hide it: within twice the sigma.
+        let near_shadow_shape_edge = match kind {
+            CheckKind::Shadow { sigma } if masks.iter().any(|mask| mask.role == MaskRole::ShadowShape) => {
+                let (width, height) = (region.width as usize, region.height as usize);
+                let reach = (2.0 * sigma).ceil() as usize;
+                // A pixel near an edge along x, then along y.
+                let mut along_x = vec![false; width * height];
+                for y in 0..height {
+                    for x in 0..width {
+                        let edge = masks
+                            .iter()
+                            .any(|mask| mask.role == MaskRole::ShadowShape && has_edge(mask, x, y));
+                        if edge {
+                            for near in x.saturating_sub(reach)..(x + reach + 1).min(width) {
+                                along_x[y * width + near] = true;
+                            }
+                        }
+                    }
+                }
+                let mut near = vec![false; width * height];
+                for y in 0..height {
+                    for x in 0..width {
+                        if along_x[y * width + x] {
+                            for near_y in y.saturating_sub(reach)..(y + reach + 1).min(height) {
+                                near[near_y * width + x] = true;
+                            }
+                        }
+                    }
+                }
+                near
+            }
+            _ => Vec::new(),
+        };
         let class_of = |x: usize, y: usize| -> u8 {
             // (x, y) is in the region; the masks start two pixels up and left.
             let mut shape = masks
@@ -939,7 +1119,7 @@ impl Reference {
                 .all(|mask| !matches!(mask.role, MaskRole::Shape | MaskRole::CutShape));
             let (mut cut_shape, mut in_cutout) = (false, false);
             let mut inside_clip = true;
-            for mask in masks {
+            for mask in masks.iter().filter(|mask| mask.role != MaskRole::ShadowShape) {
                 let center = mask.values[(y + 2) * outer_width + x + 2];
                 for dy in 1..=3 {
                     for dx in 1..=3 {
@@ -957,6 +1137,7 @@ impl Reference {
                     MaskRole::Cutout => in_cutout |= center == 255,
                     MaskRole::Intersect => inside_clip &= center == 255,
                     MaskRole::Difference => inside_clip &= center == 0,
+                    MaskRole::ShadowShape => {}
                 }
             }
             u8::from((shape || (cut_shape && !in_cutout)) && inside_clip)
@@ -965,90 +1146,244 @@ impl Reference {
         let Some((pixels, stride)) = composition.memory_pixels(&surface, true) else {
             return;
         };
-        let mut totals = composition.differential_counters();
-        if totals.native_draws.is_empty() {
-            totals.native_draws = vec![NativeDrawCounters::default(); CALL_ROW_COUNT * 2];
-        }
-        let counters = &mut totals.native_draws[row * 2 + usize::from(clipped)];
-        counters.commands += 1;
-        counters.whole_pixel_commands += u64::from(whole_pixels);
-        let largest_edge_before = counters.largest_edge;
-        let mut worst: [Option<WorstPixel>; 3] = [None; 3];
+        // What Skia drew in the region, which is set back to transparent.
+        let mut skia_pixels = vec![0u8; row_size * region.height as usize];
         for y in 0..region.height as usize {
             let skia_row = &mut pixels[(region.y as usize + y) * stride + region.x as usize * 4..][..row_size];
-            let gpu_row = &gpu_pixels[y * row_size..][..row_size];
-            for x in 0..region.width as usize {
-                let (a, b) = (&gpu_row[x * 4..][..4], &skia_row[x * 4..][..4]);
-                let difference = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
-                let class = class_of(x, y);
-                match class {
-                    0 => {
-                        counters.exterior_pixels += 1;
-                        counters.exterior_differing += u64::from(difference != 0);
-                        counters.largest_exterior = counters.largest_exterior.max(difference);
-                    }
-                    1 => {
-                        counters.interior_pixels += 1;
-                        counters.interior_beyond_one_level += u64::from(difference > 1);
-                        counters.largest_interior = counters.largest_interior.max(difference);
-                    }
-                    _ => {
-                        counters.edge_pixels += 1;
-                        let bucket = if difference == 0 {
-                            0
-                        } else {
-                            (difference.ilog2() as usize + 1).min(8)
-                        };
-                        counters.edges_by_difference[bucket] += 1;
-                        if whole_pixels {
-                            counters.whole_pixel_edges_beyond_one_level += u64::from(difference > 1);
-                        }
-                        counters.largest_edge = counters.largest_edge.max(difference);
-                    }
-                }
-                let worst_of_class = &mut worst[usize::from(class)];
-                if difference > worst_of_class.map_or(0, |(_, _, d, _, _)| d) {
-                    *worst_of_class = Some((
-                        region.x + x as i32,
-                        region.y + y as i32,
-                        difference,
-                        [a[0], a[1], a[2], a[3]],
-                        [b[0], b[1], b[2], b[3]],
-                    ));
-                }
-            }
+            skia_pixels[y * row_size..][..row_size].copy_from_slice(skia_row);
             skia_row.fill(0);
         }
-        let bad_inside = worst[1].is_some_and(|(_, _, d, _, _)| d > 1) || worst[0].is_some_and(|(_, _, d, _, _)| d > 0);
-        let bad_edge = worst[2].is_some_and(|(_, _, d, _, _)| d > 1 && (whole_pixels || d > largest_edge_before));
-        let logs = if bad_inside {
-            totals.native_draws_logged += 1;
-            totals.native_draws_logged <= LOGGED_NATIVE_DRAW_COUNT
-        } else if bad_edge {
-            totals.native_edges_logged += 1;
-            totals.native_edges_logged <= LOGGED_NATIVE_EDGE_COUNT
-        } else {
-            false
+        let (width, height) = (region.width as usize, region.height as usize);
+        let difference_at = |x: usize, y: usize| {
+            let index = y * row_size + x * 4;
+            let (a, b) = (&gpu_pixels[index..][..4], &skia_pixels[index..][..4]);
+            a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0)
+        };
+        let pixel_at = |pixels: &[u8], x: usize, y: usize| {
+            let index = y * row_size + x * 4;
+            [pixels[index], pixels[index + 1], pixels[index + 2], pixels[index + 3]]
+        };
+        // A pixel next to a jump of the colors, as at a hard stop of a gradient: a pixel beside it differs by more than
+        // JUMP_LEVELS in a channel, in what the GPU or Skia drew.
+        let next_to_jump = |x: usize, y: usize| {
+            let neighbors = [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)];
+            [&gpu_pixels, &skia_pixels].iter().any(|pixels| {
+                let here = pixel_at(pixels, x, y);
+                neighbors.iter().any(|&(nx, ny)| {
+                    nx < width
+                        && ny < height
+                        && pixel_at(pixels, nx, ny)
+                            .iter()
+                            .zip(here)
+                            .any(|(a, b)| a.abs_diff(b) > JUMP_LEVELS)
+                })
+            })
+        };
+
+        let mut totals = composition.differential_counters();
+        let worst = match kind {
+            CheckKind::Shapes => {
+                if totals.native_draws.is_empty() {
+                    totals.native_draws = vec![NativeDrawCounters::default(); CALL_ROW_COUNT * 2];
+                }
+                let counters = &mut totals.native_draws[row * 2 + usize::from(clipped)];
+                let largest_edge_before = counters.largest_edge;
+                counters.commands += 1;
+                counters.whole_pixel_commands += u64::from(whole_pixels);
+                let mut worst: [Option<WorstPixel>; 3] = [None; 3];
+                for y in 0..height {
+                    for x in 0..width {
+                        let difference = difference_at(x, y);
+                        let class = class_of(x, y);
+                        match class {
+                            0 => {
+                                counters.exterior_pixels += 1;
+                                counters.exterior_differing += u64::from(difference != 0);
+                                counters.largest_exterior = counters.largest_exterior.max(difference);
+                            }
+                            1 => {
+                                counters.interior_pixels += 1;
+                                counters.interior_beyond_one_level += u64::from(difference > 1);
+                                counters.largest_interior = counters.largest_interior.max(difference);
+                            }
+                            _ => {
+                                counters.edge_pixels += 1;
+                                counters.edges_by_difference[bucket_of(difference)] += 1;
+                                if whole_pixels {
+                                    counters.whole_pixel_edges_beyond_one_level += u64::from(difference > 1);
+                                }
+                                counters.largest_edge = counters.largest_edge.max(difference);
+                            }
+                        }
+                        note_worst(&mut worst[usize::from(class)], x, y, difference);
+                    }
+                }
+                let bad_inside = worst[1].is_some_and(|(_, _, d)| d > 1) || worst[0].is_some_and(|(_, _, d)| d > 0);
+                let bad_edge = worst[2].is_some_and(|(_, _, d)| d > 1 && (whole_pixels || d > largest_edge_before));
+                let logs = if bad_inside {
+                    totals.native_draws_logged += 1;
+                    totals.native_draws_logged <= LOGGED_NATIVE_DRAW_COUNT
+                } else if bad_edge {
+                    totals.native_edges_logged += 1;
+                    totals.native_edges_logged <= LOGGED_NATIVE_EDGE_COUNT
+                } else {
+                    false
+                };
+                logs.then(|| (worst.to_vec(), vec!["outside", "inside", "edge"], false))
+            }
+            CheckKind::Gradient => {
+                if totals.gradient_draws.is_empty() {
+                    totals.gradient_draws = vec![GradientDrawCounters::default(); CALL_ROW_COUNT];
+                }
+                let counters = &mut totals.gradient_draws[row];
+                counters.commands += 1;
+                let mut worst: [Option<WorstPixel>; 4] = [None; 4];
+                let mut visible = 0;
+                for y in 0..height {
+                    for x in 0..width {
+                        let difference = difference_at(x, y);
+                        let class = match class_of(x, y) {
+                            1 if next_to_jump(x, y) => 3,
+                            class => class,
+                        };
+                        match class {
+                            0 => {
+                                counters.exterior_pixels += 1;
+                                counters.exterior_differing += u64::from(difference != 0);
+                            }
+                            1 => {
+                                counters.smooth_pixels += 1;
+                                counters.smooth_by_difference[bucket_of(difference)] += 1;
+                                visible += usize::from(difference > VISIBLE_LEVELS);
+                            }
+                            3 => {
+                                counters.jump_pixels += 1;
+                                counters.jumps_by_difference[bucket_of(difference)] += 1;
+                            }
+                            _ => {
+                                counters.edge_pixels += 1;
+                                counters.edges_by_difference[bucket_of(difference)] += 1;
+                            }
+                        }
+                        note_worst(&mut worst[usize::from(class)], x, y, difference);
+                    }
+                }
+                let visible = visible > VISIBLE_PIXELS;
+                counters.visible += u64::from(visible);
+                let bad = worst[1].is_some_and(|(_, _, d)| d > 1) || worst[0].is_some_and(|(_, _, d)| d > 0);
+                let logs = (bad || visible) && {
+                    totals.gradient_draws_logged += 1;
+                    totals.gradient_draws_logged <= LOGGED_NATIVE_DRAW_COUNT || visible
+                };
+                logs.then(|| {
+                    (
+                        worst.to_vec(),
+                        vec!["outside", "smooth", "edge", "next to a jump"],
+                        visible,
+                    )
+                })
+            }
+            CheckKind::Shadow { sigma } => {
+                let sigma_class = if sigma < 2.0 {
+                    0
+                } else if sigma <= 8.0 {
+                    1
+                } else {
+                    2
+                };
+                let counters = &mut totals.shadow_draws[sigma_class];
+                counters.draws += 1;
+                let mut worst: [Option<WorstPixel>; 4] = [None; 4];
+                let mut visible = 0;
+                for y in 0..height {
+                    for x in 0..width {
+                        let difference = difference_at(x, y);
+                        // Outside the clip, inside away from its edges, at its edges, and at an edge of a shape that
+                        // the blur does not hide.
+                        let place = match class_of(x, y) {
+                            1 if near_shadow_shape_edge.get(y * width + x) == Some(&true) => 3,
+                            class => usize::from(class),
+                        };
+                        counters.pixels[place] += 1;
+                        counters.by_difference[place][bucket_of(difference)] += 1;
+                        counters.largest[place] = counters.largest[place].max(difference);
+                        visible += usize::from(place == 1 && difference > VISIBLE_LEVELS);
+                        note_worst(&mut worst[place], x, y, difference);
+                    }
+                }
+                let visible = visible > VISIBLE_PIXELS;
+                counters.visible += u64::from(visible);
+                // The bounds of the background of the module comment of the renderer: 1 level from sigma 2 up away
+                // from the edges of clips.
+                let bad = worst[0].is_some_and(|(_, _, d)| d > 0)
+                    || (sigma_class > 0 && worst[1].is_some_and(|(_, _, d)| d > SHADOW_LEVELS));
+                let logs = (bad || visible) && {
+                    totals.shadow_draws_logged += 1;
+                    totals.shadow_draws_logged <= LOGGED_NATIVE_DRAW_COUNT || visible
+                };
+                logs.then(|| {
+                    (
+                        worst.to_vec(),
+                        vec![
+                            "outside the clip",
+                            "away from clip edges",
+                            "at clip edges",
+                            "at shape edges",
+                        ],
+                        visible,
+                    )
+                })
+            }
+        };
+        let dump = match &worst {
+            Some((_, _, true)) => {
+                totals.dumps += 1;
+                Some(totals.dumps)
+            }
+            _ => None,
         };
         drop(totals);
-        if logs {
-            let class_names = ["outside", "inside", "edge"];
-            let worst: Vec<String> = worst
-                .iter()
-                .zip(class_names)
-                .filter_map(|(worst, name)| {
-                    worst.map(|(x, y, d, gpu, skia)| format!("{name} ({x}, {y}) by {d}: GPU {gpu:?} Skia {skia:?}"))
+        let Some((worst, class_names, _)) = worst else {
+            return;
+        };
+        let dumped = dump.and_then(|index| {
+            let directory = std::env::var_os("LADYBIRD_WGPU_PAINTING_CHECK_DUMP_DIR")?;
+            let directory = std::path::Path::new(&directory);
+            let name = |side: &str| directory.join(format!("{index}-{side}-{}x{}.bgra", region.width, region.height));
+            std::fs::write(name("gpu"), &gpu_pixels).ok()?;
+            std::fs::write(name("skia"), &skia_pixels).ok()?;
+            Some(name("gpu").display().to_string())
+        });
+        let worst: Vec<String> = worst
+            .iter()
+            .zip(class_names)
+            .filter_map(|(worst, name)| {
+                worst.map(|(x, y, d)| {
+                    let (gpu, skia) = (
+                        pixel_at(&gpu_pixels, x as usize, y as usize),
+                        pixel_at(&skia_pixels, x as usize, y as usize),
+                    );
+                    format!(
+                        "{name} ({}, {}) by {d}: GPU {gpu:?} Skia {skia:?}",
+                        region.x + x,
+                        region.y + y
+                    )
                 })
-                .collect();
-            ak::warnln!(
-                "Compositor: wgpu paint check: native {}{} differs from Skia{}: {}; region {region:?}; {}",
-                row_name(row),
-                if clipped { " under a clip" } else { "" },
-                if whole_pixels { " at whole pixels" } else { "" },
-                worst.join("; "),
-                describe()
-            );
-        }
+            })
+            .collect();
+        ak::warnln!(
+            "Compositor: wgpu paint check: native {}{} {:?} differs from Skia{}{}: {}; region {region:?}{}; {}",
+            row_name(row),
+            if clipped { " under a clip" } else { "" },
+            kind,
+            if whole_pixels { " at whole pixels" } else { "" },
+            if dump.is_some() { " visibly" } else { "" },
+            worst.join("; "),
+            dumped.map_or(String::new(), |path| format!(
+                "; pictures {path} and the same with skia"
+            )),
+            describe()
+        );
     }
 
     /// Ends the Skia painting, which began after the painting of the shadow.
@@ -1296,6 +1631,8 @@ pub enum MaskRole {
     Intersect,
     /// A shape of the clip that subtracts.
     Difference,
+    /// The shape of a shadow whose blur leaves its edges, which only tells where those are.
+    ShadowShape,
 }
 
 /// Where a mask comes from.
