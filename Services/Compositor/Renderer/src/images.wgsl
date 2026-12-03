@@ -242,7 +242,9 @@ fn image_coverage(varyings: Varyings, draw_clip: u32) -> f32 {
 }
 
 @fragment
-fn fragment_main(varyings: Varyings) -> @location(0) vec4<f32> {
+fn fragment_main(input: Varyings) -> @location(0) vec4<f32> {
+    var varyings = input;
+    varyings.position = in_target(input.position);
     let coverage = image_coverage(varyings, varyings.draw_clip);
     if (varyings.flags & ERASE) != 0u {
         return vec4<f32>(coverage);
@@ -260,7 +262,7 @@ fn filtered_color(varyings: Varyings) -> vec4<f32> {
     var weight = 0.0;
     if (flags & MIPMAPS) != 0u {
         // Skia reads one level, or mixes two levels next to each other with the weight of the second.
-        level = u32(varyings.sampling.z);
+        level = u32(varyings.sampling.z) % OPACITY_STEP;
         weight = varyings.sampling.w;
     }
     var color = sample_level(varyings, point, level);
@@ -270,8 +272,32 @@ fn filtered_color(varyings: Varyings) -> vec4<f32> {
     return color;
 }
 
+// The opacity of a draw in levels is stored times this value in sampling.z, above its first mip level, and above the
+// opacity, whether the draw puts each texel on one pixel, as in image.rs.
+const OPACITY_STEP: u32 = 16u;
+
+// The premultiplied color times the opacity of the draw. Below an opacity of 1, the color is rounded to 8 bits and
+// scaled as Skia's CPU raster backend scales the color of an image that it draws with an alpha: one way in its blitter
+// of unscaled images, another way in its other code.
+fn with_opacity(color: vec4<f32>, varyings: Varyings) -> vec4<f32> {
+    let packed = floor(varyings.sampling.z / f32(OPACITY_STEP));
+    let opacity = packed % 256.0;
+    if opacity >= 255.0 {
+        return color;
+    }
+    let levels = round(color * 255.0);
+    if packed >= 256.0 {
+        return floor(levels * (opacity + 1.0) / 256.0) / 255.0;
+    }
+    return floor((levels * opacity + 255.0) / 256.0) / 255.0;
+}
+
 // The premultiplied color of the image at the pixel.
 fn image_color(varyings: Varyings) -> vec4<f32> {
+    return with_opacity(image_color_without_opacity(varyings), varyings);
+}
+
+fn image_color_without_opacity(varyings: Varyings) -> vec4<f32> {
     let flags = varyings.flags;
     var color = filtered_color(varyings);
     let unpremultiplied = ((flags >> ALPHA_SHIFT) & 3u) == UNPREMULTIPLIED;

@@ -78,9 +78,13 @@ impl GpuDevice {
             label: Some("Compositor"),
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
-            // The Compositor holds few resources, and a weak GPU has little memory. So the allocator takes small
-            // blocks, rather than the 128 MiB blocks that it takes for speed.
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            // The Compositor holds few resources, and a weak GPU has little memory. So the allocator takes blocks of
+            // 8 MiB, rather than the 128 MiB blocks that it takes for speed, or the blocks that grow to 64 MiB with
+            // MemoryUsage: a few small resources that stay in a large block after a frame with much data or a resize
+            // keep all of the block. A resource larger than a block gets memory of its own.
+            memory_hints: wgpu::MemoryHints::Manual {
+                suballocated_device_memory_block_size: (8 << 20)..(8 << 20),
+            },
             ..Default::default()
         };
         let opened = match open.and_then(|open| open(&adapter, &descriptor)) {

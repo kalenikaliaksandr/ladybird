@@ -7,7 +7,7 @@
 //! The per-quad data that the shaders read, and how draws turn into it.
 
 use crate::draw::{CornerRadii, Filter, IntRect, MaskKind, Rect, Transform};
-use crate::shadow::{Edges, intersect};
+use crate::shadow::{ClampedRoundedRect, Edges, intersect};
 use bytemuck::{Pod, Zeroable};
 
 /// The location of the clip of a draw in the instances of every pipeline that draws: a u32, the last field of the
@@ -22,6 +22,8 @@ const _: () = assert!(CLIP_LOCATION < wgpu::Limits::downlevel_webgl2_defaults().
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Target {
     pub(crate) size: (u32, u32),
+    /// 2 / width and 2 / height, which map target pixels to clip space.
+    pub(crate) pixel_to_clip: [f64; 2],
     pub(crate) scissor: Option<Edges>,
     pub(crate) clip: u32,
 }
@@ -31,6 +33,7 @@ impl Target {
     pub(crate) fn whole(size: (u32, u32)) -> Self {
         Self {
             size,
+            pixel_to_clip: [2.0 / f64::from(size.0), 2.0 / f64::from(size.1)],
             scissor: None,
             clip: 0,
         }
@@ -44,6 +47,11 @@ pub(crate) struct Fitted<T> {
     pub(crate) instance: T,
     pub(crate) needs_scissor: bool,
 }
+
+/// The GPU time of one more quad of a ring is about that of the shader of a ring on this many pixels. On radv, rings of
+/// cards of 21 by 21 pixels were fastest with one quad or four, and those of 76 by 74 pixels with eight, around both
+/// holes. See `ring()`.
+const RING_PART_COST: f32 = 32.0;
 
 /// The largest translation, in target pixels, for which a quad is cut to the scissor rect. Below it, the GPU puts the
 /// cut edges within 0.15 pixels of the edges of the scissor rect, and pixel centers are 0.5 pixels away from those. So
@@ -71,7 +79,8 @@ pub(crate) struct Instance {
     color: [f32; 4],
     /// Bit 0: an antialiased fill, or a bilinear texture draw. Bit 1: a texture draw with an opacity below 1. Bit 2: a
     /// texture draw from a mask, which multiplies the color by the red channel of the texel, or a masked texture draw
-    /// by the luminance of its mask. The bits from `PAINT_SHIFT` up hold the paint.
+    /// by the luminance of its mask. Bit 3: a fill of a ring, see `RING`. Bit 4: a shadow, see `SHADOW`. The bits from
+    /// `PAINT_SHIFT` up hold the paint.
     flags: u32,
     /// The clip of the draw, see clip.wgsl.
     draw_clip: u32,
@@ -82,10 +91,25 @@ const FILTERED_OR_ANTIALIASED: u32 = 1;
 const OPACITY_BELOW_ONE: u32 = 2;
 const MASK: u32 = 4;
 const LUMINANCE: u32 = 4;
+/// A fill of a ring: the bits from `PAINT_SHIFT` up hold the first texel of the data of the inner rounded rect plus 1,
+/// in place of the paint, and the paint is the color. See primitives.wgsl.
+const RING: u32 = 8;
+/// A shadow from the cache of regions, see shadow_cache.rs: the bits from `PAINT_SHIFT` up hold the first texel of its
+/// data, in place of the paint, and the paint is the color. See primitives.wgsl.
+const SHADOW: u32 = 16;
 
 /// The flags of `Instance` and the kind of `QuadInstance` hold the paint in the bits from here up: 0 for the color of
 /// the instance, or the first texel of a gradient in the gradient texture plus 1. The shaders have the same value.
-pub(crate) const PAINT_SHIFT: u32 = 3;
+pub(crate) const PAINT_SHIFT: u32 = 5;
+
+/// A paint with this bit is a pattern: the bits below it hold the first texel of the data of the pattern in the data
+/// texture plus 1, see pattern.wgsl, which has the same value. It is the highest bit of the paint, which takes the bits
+/// from `PAINT_SHIFT` up, so it moves down when a flag takes a bit from the paint. The data texture has fewer than 2^20
+/// texels.
+pub(crate) const PATTERN_PAINT: u32 = 1 << (31 - PAINT_SHIFT);
+
+// pattern.wgsl has the value as a number.
+const _: () = assert!(PATTERN_PAINT == 0x400_0000);
 
 /// Bits 1 and 2 of the flags of a fill: 0 for a fill of a shape, or the `QuadKind` of a quad of whole pixels plus 1,
 /// see primitives.wgsl.
@@ -123,10 +147,18 @@ impl Instance {
         self.draw_clip = clip;
     }
 
+    /// True for a fill whose paint is a pattern, see `PATTERN_PAINT`.
+    pub(crate) fn has_pattern(&self) -> bool {
+        self.flags & (RING | SHADOW) == 0 && (self.flags >> PAINT_SHIFT) & PATTERN_PAINT != 0
+    }
+
     /// The same quad drawn in opaque white, without a gradient. Its alpha output is the coverage of each pixel.
     pub(crate) fn with_white_color(mut self) -> Self {
         self.color = [1.0; 4];
-        self.flags &= (1 << PAINT_SHIFT) - 1;
+        // The bits of a ring hold its inner rounded rect, those of a shadow its data, and their paint is the color.
+        if self.flags & (RING | SHADOW) == 0 {
+            self.flags &= (1 << PAINT_SHIFT) - 1;
+        }
         self
     }
 
@@ -229,7 +261,8 @@ impl QuadInstance {
     };
 
     /// `rect` is in target pixels. `paint` is 0, or the first texel of a gradient in the gradient texture plus 1. The
-    /// quad covers the pixels of `rect` inside the scissor rect, or None if there are none.
+    /// quad covers the pixels of `rect` inside the scissor rect, or None if there are none. The caller tells with
+    /// `inside` that `rect` lies inside the scissor rect, where the quad needs no cut.
     pub(crate) fn new(
         rect: IntRect,
         kind: QuadKind,
@@ -237,15 +270,12 @@ impl QuadInstance {
         color: [f32; 4],
         paint: u32,
         target: &Target,
+        inside: bool,
     ) -> Option<Self> {
-        let (left, top) = (i64::from(rect.x), i64::from(rect.y));
-        let edges = [left, top, left + i64::from(rect.width), top + i64::from(rect.height)];
-        let drawn = target
-            .scissor
-            .map_or(Some(edges), |scissor| intersect(edges, scissor))?;
-        let (width, height) = (f64::from(target.size.0), f64::from(target.size.1));
-        let clip_x = |x: i64| (2.0 * x as f64 / width - 1.0) as f32;
-        let clip_y = |y: i64| (1.0 - 2.0 * y as f64 / height) as f32;
+        let drawn = cut_quad(rect, target, inside)?;
+        let [scale_x, scale_y] = target.pixel_to_clip;
+        let clip_x = |x: i64| (x as f64 * scale_x - 1.0) as f32;
+        let clip_y = |y: i64| (1.0 - y as f64 * scale_y) as f32;
         Some(Self {
             clip_rect: [clip_x(drawn[0]), clip_y(drawn[1]), clip_x(drawn[2]), clip_y(drawn[3])],
             origin: [rect.x, rect.y],
@@ -337,6 +367,61 @@ impl Projection {
             outset = Some((max_x.max(units_x), max_y.max(units_y)));
         }
         outset.map(|(x, y)| (x as f32, y as f32))
+    }
+
+    /// Maps a rect of target pixels into local space, under a transform that only scales and translates, and cuts it to
+    /// `quad`. Returns None for other transforms, or if nothing is left.
+    fn local_hole(&self, hole: Edges, quad: [f32; 4]) -> Option<[f32; 4]> {
+        let [x, y, w] = &self.local_to_target;
+        let empty = hole[0] >= hole[2] || hole[1] >= hole[3];
+        if empty || x[1] != 0.0 || y[0] != 0.0 || w[0] != 0.0 || w[1] != 0.0 || w[2] != 1.0 {
+            return None;
+        }
+        // Each axis maps as target = scale * local + offset, and the scales are not zero, as the map is invertible.
+        let local_x = |edge: i64| ((edge as f64 - x[2]) / x[0]) as f32;
+        let local_y = |edge: i64| ((edge as f64 - y[2]) / y[1]) as f32;
+        let (left, right) = (local_x(hole[0]), local_x(hole[2]));
+        let (top, bottom) = (local_y(hole[1]), local_y(hole[3]));
+        let local = [
+            left.min(right).max(quad[0]),
+            top.min(bottom).max(quad[1]),
+            left.max(right).min(quad[2]),
+            top.max(bottom).min(quad[3]),
+        ];
+        (local[0] < local[2] && local[1] < local[3]).then_some(local)
+    }
+
+    /// Moves the edges of a quad that is drawn without antialiasing to whole pixels, as Skia rounds them: each edge goes
+    /// to the whole number at or below its place in the target plus one half. The quad then covers the same pixel
+    /// centers as before, except for a center that lies exactly on an edge: Skia draws it at the right and bottom
+    /// edges and not at the left and top edges, and the GPU has it the other way round. Only under a transform that
+    /// scales and translates. Under other transforms, the quad stays as it is.
+    #[inline(always)]
+    pub(crate) fn snapped(&self, quad: [f32; 4]) -> [f32; 4] {
+        let [x, y, w] = &self.local_to_target;
+        if x[1] != 0.0 || y[0] != 0.0 || w[0] != 0.0 || w[1] != 0.0 || w[2] != 1.0 {
+            return quad;
+        }
+        // Edges at whole numbers that a transform moves by whole pixels are at whole pixels already, as those of most
+        // rects and images of a page are.
+        let moves_by_whole_pixels =
+            x[0] == 1.0 && y[1] == 1.0 && nearest_whole(x[2]) == x[2] && nearest_whole(y[2]) == y[2];
+        // As nearest_whole(), for the 24 bits of an f32. The sign plays no role in the test.
+        let is_whole = |edge: f32| (edge.abs() + 8_388_608.0) - 8_388_608.0 == edge.abs();
+        if moves_by_whole_pixels && is_whole(quad[0]) && is_whole(quad[1]) && is_whole(quad[2]) && is_whole(quad[3]) {
+            return quad;
+        }
+        // Each axis maps as target = scale * local + offset, and the scales are not zero, as the map is invertible.
+        let snap = |local: f32, scale: f64, offset: f64| {
+            let target = floor(scale * f64::from(local) + offset + 0.5);
+            ((target - offset) / scale) as f32
+        };
+        [
+            snap(quad[0], x[0], x[2]),
+            snap(quad[1], y[1], y[2]),
+            snap(quad[2], x[0], x[2]),
+            snap(quad[3], y[1], y[2]),
+        ]
     }
 
     /// Cuts `quad`, (left, top, right, bottom) in local space, to the scissor rect of the target, under a transform
@@ -459,6 +544,8 @@ pub(crate) fn fill(
             edges[2] + outset_x,
             edges[3] + outset_y,
         ];
+    } else {
+        quad = projection.snapped(quad);
     }
     let (quad, needs_scissor) = projection.cut(quad, target)?;
     let (radii_x, radii_y) = radii.unwrap_or_default();
@@ -480,6 +567,218 @@ pub(crate) fn fill(
     })
 }
 
+/// Makes the instances of a shadow that the fill pipelines draw from the cache of shadows: `quad` in local space, and
+/// the rounded rect of its clip in local space, if it has one, with radii that `clamped_radii()` gave. The fill of that
+/// rounded rect, antialiased, is then the shape of the instances. The data of the shadow starts at texel `data` of the
+/// data texture, see primitives.wgsl. A shadow outside its clip draws nothing at the pixels that the clip covers
+/// fully: `holes` are those of `clip::covered_pixels()`, around which the quad is cut into parts, as for `ring()`.
+/// Returns the instances that have pixels inside the scissor rect.
+pub(crate) fn shadow(
+    quad: [f32; 4],
+    (clip, holes): (Option<ClampedRoundedRect>, Option<[Edges; 2]>),
+    transform: &Transform,
+    color: [f32; 4],
+    data: u32,
+    target: &Target,
+) -> [Option<Fitted<Instance>>; 8] {
+    let mut parts = [None; 8];
+    let Some(projection) = Projection::new(transform) else {
+        return parts;
+    };
+    let (rect, (radii_x, radii_y)) = clip.map_or(([0.0; 4], ([0.0; 4], [0.0; 4])), |(rect, radii)| {
+        (rect.edges(), radii.unwrap_or_default())
+    });
+    let instance = Instance {
+        to_clip: projection.to_clip(target.size),
+        to_local: rows_to_f32(&projection.target_to_local),
+        quad,
+        rect,
+        radii_x,
+        radii_y,
+        color,
+        flags: SHADOW | data << PAINT_SHIFT | if clip.is_some() { FILTERED_OR_ANTIALIASED } else { 0 },
+        draw_clip: target.clip,
+    };
+    for (part, quad) in parts.iter_mut().zip(parts_around(&projection, quad, holes)) {
+        if quad[0] < quad[2] && quad[1] < quad[3] {
+            *part = projection.cut(quad, target).map(|(quad, needs_scissor)| Fitted {
+                instance: Instance { quad, ..instance },
+                needs_scissor,
+            });
+        }
+    }
+    parts
+}
+
+/// Makes the instance of a fill whose quad covers `region` of the target, (left, top, right, bottom) in pixels, in place
+/// of the shape alone: a fill that the list composites as a layer, see `Draw::Layered`, which also changes the pixels
+/// around its shape. The GPU must apply the scissor rect to it. Returns None if the fill covers no pixel: the rect is
+/// empty, or the transform cannot be inverted. Also None where a corner of the region maps behind the viewer.
+pub(crate) fn fill_over(
+    rect: Rect,
+    radii: Option<([f32; 4], [f32; 4])>,
+    transform: &Transform,
+    (color, paint): ([f32; 4], u32),
+    antialias: bool,
+    target: &Target,
+    region: Edges,
+) -> Option<Instance> {
+    if rect.is_empty_or_invalid() {
+        return None;
+    }
+    let projection = Projection::new(transform)?;
+    let mut quad = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for (x, y) in [(0, 1), (2, 1), (2, 3), (0, 3)] {
+        let [local_x, local_y, w] = apply(&projection.target_to_local, [region[x] as f64, region[y] as f64, 1.0]);
+        if w.is_nan() || w <= 1e-9 {
+            return None;
+        }
+        quad = [
+            quad[0].min(local_x / w),
+            quad[1].min(local_y / w),
+            quad[2].max(local_x / w),
+            quad[3].max(local_y / w),
+        ];
+    }
+    let (radii_x, radii_y) = radii.unwrap_or_default();
+    let antialias_flag = if antialias { FILTERED_OR_ANTIALIASED } else { 0 };
+    Some(Instance {
+        to_clip: projection.to_clip(target.size),
+        to_local: rows_to_f32(&projection.target_to_local),
+        quad: quad.map(|value| value as f32),
+        rect: rect.edges(),
+        radii_x,
+        radii_y,
+        color,
+        flags: antialias_flag | paint << PAINT_SHIFT,
+        draw_clip: target.clip,
+    })
+}
+
+/// Makes the instances of a ring: fills of the outer rounded rect, whose shader takes away the inner rounded rect. The
+/// data of the inner one starts at texel `inner` of the data texture. `radii` must be clamped already, and the color is
+/// the paint.
+///
+/// `holes` are the two rects of target pixels of `clip::covered_pixels()`, the rows and the columns of the inner
+/// rounded rect between its corners, as (left, top, right, bottom). The inner rounded rect covers their pixel centers
+/// fully, so the ring has no coverage there. Under a transform that only scales and translates, the ring then gets up
+/// to eight quads around them, see `cheapest_holes()`, so that the shader does not run over the inside of the ring. The
+/// edges of the holes are whole numbers, half a pixel away from the pixel centers, so these quads cover the same pixel
+/// centers as the quad of `fill()`, less those of the holes. Returns the instances that have pixels inside the scissor
+/// rect.
+pub(crate) fn ring(
+    rect: Rect,
+    radii: Option<([f32; 4], [f32; 4])>,
+    transform: &Transform,
+    color: [f32; 4],
+    inner: u32,
+    holes: Option<[Edges; 2]>,
+    target: &Target,
+) -> [Option<Fitted<Instance>>; 8] {
+    let mut parts = [None; 8];
+    if rect.is_empty_or_invalid() {
+        return parts;
+    }
+    let Some(projection) = Projection::new(transform) else {
+        return parts;
+    };
+    let edges = rect.edges();
+    let Some((outset_x, outset_y)) = projection.antialias_outset(edges) else {
+        return parts;
+    };
+    let quad = [
+        edges[0] - outset_x,
+        edges[1] - outset_y,
+        edges[2] + outset_x,
+        edges[3] + outset_y,
+    ];
+    let (radii_x, radii_y) = radii.unwrap_or_default();
+    let instance = Instance {
+        to_clip: projection.to_clip(target.size),
+        to_local: rows_to_f32(&projection.target_to_local),
+        quad,
+        rect: edges,
+        radii_x,
+        radii_y,
+        color,
+        flags: FILTERED_OR_ANTIALIASED | RING | (inner + 1) << PAINT_SHIFT,
+        draw_clip: target.clip,
+    };
+    for (part, quad) in parts.iter_mut().zip(parts_around(&projection, quad, holes)) {
+        if quad[0] < quad[2] && quad[1] < quad[3] {
+            *part = projection.cut(quad, target).map(|(quad, needs_scissor)| Fitted {
+                instance: Instance { quad, ..instance },
+                needs_scissor,
+            });
+        }
+    }
+    parts
+}
+
+/// The quads of `quad` around the holes, rects of target pixels, as `ring()` takes them: up to eight, or the quad
+/// alone. A quad that is empty has its right edge at its left one.
+fn parts_around(projection: &Projection, quad: [f32; 4], holes: Option<[Edges; 2]>) -> [[f32; 4]; 8] {
+    let holes = holes.map(|[rows, columns]| [projection.local_hole(rows, quad), projection.local_hole(columns, quad)]);
+    let [x, y, _] = &projection.local_to_target;
+    let pixels_per_unit = (x[0] * y[1]).abs() as f32;
+    let holes = holes.map(|holes| cheapest_holes(holes, quad, pixels_per_unit));
+    let empty = [0.0; 4];
+    match holes {
+        // The holes cross: the rows reach further left and right, and the columns further up and down. The parts are
+        // above and below the columns, and left and right of the holes in three bands: beside the columns above the
+        // rows, beside the rows, and beside the columns below the rows.
+        Some([Some(r), Some(c)]) => [
+            [quad[0], quad[1], quad[2], c[1]],
+            [quad[0], c[3], quad[2], quad[3]],
+            [quad[0], c[1], c[0], r[1]],
+            [quad[0], r[1], r[0], r[3]],
+            [quad[0], r[3], c[0], c[3]],
+            [c[2], c[1], quad[2], r[1]],
+            [r[2], r[1], quad[2], r[3]],
+            [c[2], r[3], quad[2], c[3]],
+        ],
+        // One hole: the parts above and below it, and those left and right of it.
+        Some([Some(h), None] | [None, Some(h)]) => [
+            [quad[0], quad[1], quad[2], h[1]],
+            [quad[0], h[3], quad[2], quad[3]],
+            [quad[0], h[1], h[0], h[3]],
+            [h[2], h[1], quad[2], h[3]],
+            empty,
+            empty,
+            empty,
+            empty,
+        ],
+        _ => [quad, empty, empty, empty, empty, empty, empty, empty],
+    }
+}
+
+/// Picks the holes of a ring around which its quads go: none, the larger one, or both, whichever costs the least, at
+/// the cost of the pixels of the quads plus `RING_PART_COST` pixels per quad. `holes` and `quad` are in local space,
+/// where a unit of area covers `pixels_per_unit` target pixels.
+fn cheapest_holes(holes: [Option<[f32; 4]>; 2], quad: [f32; 4], pixels_per_unit: f32) -> [Option<[f32; 4]>; 2] {
+    let area = |rect: Option<[f32; 4]>| rect.map_or(0.0, |r| (r[2] - r[0]) * (r[3] - r[1]) * pixels_per_unit);
+    let overlap = match holes {
+        [Some(a), Some(b)] => area(Some([a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])])),
+        _ => 0.0,
+    };
+    let (first, second) = (area(holes[0]), area(holes[1]));
+    let larger = if first >= second {
+        [holes[0], None]
+    } else {
+        [None, holes[1]]
+    };
+    let pixels = area(Some(quad));
+    let choices = [
+        (pixels + RING_PART_COST, [None, None]),
+        (pixels - first.max(second) + 4.0 * RING_PART_COST, larger),
+        (pixels - (first + second - overlap) + 8.0 * RING_PART_COST, holes),
+    ];
+    choices
+        .iter()
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map_or([None, None], |choice| choice.1)
+}
+
 /// Makes the instance of a fill of a quad of whole target pixels, as `QuadInstance::new()` makes the quad: the fill
 /// pipelines draw it with the quad pipeline's computation, so that fills and quads share a draw call. The instance maps
 /// target pixels to themselves. Its rect holds the target pixel at the top-left corner of the quad and the source of
@@ -493,21 +792,18 @@ pub(crate) fn quad(
     color: [f32; 4],
     paint: u32,
     target: &Target,
+    inside: bool,
 ) -> Option<Instance> {
-    let (left, top) = (i64::from(rect.x), i64::from(rect.y));
-    let edges = [left, top, left + i64::from(rect.width), top + i64::from(rect.height)];
-    let drawn = target
-        .scissor
-        .map_or(Some(edges), |scissor| intersect(edges, scissor))?;
+    let drawn = cut_quad(rect, target, inside)?;
     let source = match kind {
         QuadKind::Mask => [source & 0xffff, source >> 16],
         QuadKind::Solid | QuadKind::AlphaColumns => [source, 0],
     };
-    let (width, height) = (f64::from(target.size.0), f64::from(target.size.1));
+    let [scale_x, scale_y] = target.pixel_to_clip;
     Some(Instance {
         to_clip: [
-            [(2.0 / width) as f32, 0.0, -1.0],
-            [0.0, (-2.0 / height) as f32, 1.0],
+            [scale_x as f32, 0.0, -1.0],
+            [0.0, -scale_y as f32, 1.0],
             [0.0, 0.0, 1.0],
         ],
         to_local: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
@@ -519,6 +815,18 @@ pub(crate) fn quad(
         flags: (kind as u32 + 1) << QUAD_SHIFT | paint << PAINT_SHIFT,
         draw_clip: target.clip,
     })
+}
+
+/// The edges of a quad of whole target pixels, cut to the scissor rect of the target unless it lies `inside` it, or
+/// None if nothing is left.
+#[inline]
+fn cut_quad(rect: IntRect, target: &Target, inside: bool) -> Option<Edges> {
+    let (left, top) = (i64::from(rect.x), i64::from(rect.y));
+    let edges = [left, top, left + i64::from(rect.width), top + i64::from(rect.height)];
+    match target.scissor {
+        Some(scissor) if !inside => intersect(edges, scissor),
+        _ => Some(edges),
+    }
 }
 
 /// Makes the instance of a texture draw. Returns None if nothing would be drawn.
@@ -631,6 +939,29 @@ fn invert(m: &Matrix3) -> Option<Matrix3> {
         .flatten()
         .all(|value| value.is_finite())
         .then_some(inverse)
+}
+
+/// From 2^52 on, every f64 is a whole number, and the sum of a smaller value that is not negative and 2^52 is rounded
+/// to a whole number.
+const WHOLE_FROM: f64 = 4_503_599_627_370_496.0;
+
+/// The whole number nearest to `value`, where `value` is below 2^52 in size. Other values give a value that can
+/// differ from them, and NaN gives NaN. Unlike a conversion to an integer and back, this checks no range.
+#[inline(always)]
+fn nearest_whole(value: f64) -> f64 {
+    ((value.abs() + WHOLE_FROM) - WHOLE_FROM).copysign(value)
+}
+
+/// The whole number at or below `value`, as `f64::floor()` gives it. That function is a call into the C library on
+/// x86-64 without SSE4.1, which each rect and image without antialiasing would make four times.
+#[inline(always)]
+fn floor(value: f64) -> f64 {
+    // A value from 2^52 on is a whole number, and so is an infinity. NaN stays NaN.
+    if value.abs() >= WHOLE_FROM || value.is_nan() {
+        return value;
+    }
+    let nearest = nearest_whole(value);
+    if nearest > value { nearest - 1.0 } else { nearest }
 }
 
 pub(crate) fn rows_to_f32(m: &Matrix3) -> [[f32; 3]; 3] {

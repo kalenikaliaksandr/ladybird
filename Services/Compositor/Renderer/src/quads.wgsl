@@ -25,7 +25,7 @@ struct QuadInput {
 // The kinds of quads are in quad_coverage.wgsl. For a mask, source_x is the low and source_y the high 16 bits of the
 // source.
 
-const PAINT_SHIFT: u32 = 3u;
+const PAINT_SHIFT: u32 = 5u;
 
 // Group 0 holds the clip.
 @group(1) @binding(0) var alpha_texture: texture_2d<f32>;
@@ -62,7 +62,9 @@ fn quad_coverage(varyings: Varyings, kind: u32) -> f32 {
 }
 
 @fragment
-fn fragment_main(varyings: Varyings) -> @location(0) vec4<f32> {
+fn fragment_main(input: Varyings) -> @location(0) vec4<f32> {
+    var varyings = input;
+    varyings.position = in_target(input.position);
     var color = varyings.color * clip_coverage(varyings.draw_clip, varyings.position.xy);
     let paint = varyings.kind >> PAINT_SHIFT;
     if paint != 0u {
@@ -79,7 +81,9 @@ fn fragment_main(varyings: Varyings) -> @location(0) vec4<f32> {
 // Draws the shapes of a clip into its region of a mask. The quad covers the region in the page of the mask, and the
 // source is the first texel of the data of the clip.
 @fragment
-fn shapes_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
+fn shapes_fragment(input: Varyings) -> @location(0) vec4<f32> {
+    var varyings = input;
+    varyings.position = in_target(input.position);
     let offset = clip_texel(varyings.source).zw;
     return vec4<f32>(clip_shapes(varyings.source, varyings.position.xy - offset));
 }

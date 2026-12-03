@@ -50,6 +50,43 @@ fn strip_coverage(near: f32, far: f32, normal: vec2<f32>) -> f32 {
     return clamp(area_before(far, normal) - area_before(-near, normal), 0.0, 1.0);
 }
 
+// Returns the part of the box area that is inside a circle. The edge of the circle is `offset` box widths past the box
+// center along `normal`, a unit vector that points away from the center of the circle, and its radius is `radius` box
+// widths. This is the area before the tangent of the circle, see area_before(), less the area between the tangent and
+// the arc: over the length t of the tangent inside the box, the arc moves away from it by x^2 / (2 radius) at the
+// distance x from the middle, which adds up to t^3 / (24 radius). From a radius of 3 box widths on, the result is within
+// 2 levels of 8 bits of the exact area.
+fn arc_coverage(offset: f32, normal: vec2<f32>, radius: f32) -> f32 {
+    let wide = max(abs(normal.x), abs(normal.y));
+    let narrow = min(abs(normal.x), abs(normal.y));
+    let s = offset + 0.5 * (wide + narrow);
+    if s <= 0.0 {
+        return 0.0;
+    }
+    if s >= wide + narrow {
+        return 1.0;
+    }
+    // The area before the tangent, and the length of the tangent inside the box, which is how fast that area grows.
+    var area: f32;
+    var tangent: f32;
+    if s < narrow {
+        area = s * s / (2.0 * wide * narrow);
+        tangent = s / (wide * narrow);
+    } else if s <= wide {
+        area = (s - 0.5 * narrow) / wide;
+        tangent = 1.0 / wide;
+    } else {
+        let rest = wide + narrow - s;
+        area = 1.0 - rest * rest / (2.0 * wide * narrow);
+        tangent = rest / (wide * narrow);
+    }
+    return clamp(area - tangent * tangent * tangent / (24.0 * radius), 0.0, 1.0);
+}
+
+// An arc of a rounded corner that is a circle of at least this many pixels in radius on the target gets its coverage
+// from arc_coverage(). Smaller arcs and arcs of ellipses get it from smaller boxes, see box_coverage().
+const SMALLEST_ARC_RADIUS: f32 = 3.0;
+
 struct BoxCoverage {
     value: f32,
     // The number of rows and columns of smaller boxes that give a better value, or 1. A box needs a finer split if
@@ -92,6 +129,8 @@ fn box_coverage(
     // The box reaches at most this far from its center, in local units.
     let half_extent =
         0.5 * size * vec2<f32>(abs(gradient_x.x) + abs(gradient_x.y), abs(gradient_y.x) + abs(gradient_y.y));
+    // True if the map keeps the shape of a circle: it scales x and y alike and keeps them at a right angle.
+    let keeps_circles = abs(length_x - length_y) <= 1e-4 * length_x && abs(dot(normal_x, normal_y)) <= 1e-4;
     // Each rounded corner limits the shape inside its corner box. The boxes of two opposite corners can overlap.
     for (var corner = 0u; corner < 4u; corner++) {
         let radius = vec2<f32>(shape.radii_x[corner], shape.radii_y[corner]);
@@ -105,6 +144,23 @@ fn box_coverage(
         // How far the point lies past the ellipse center toward the corner, in local units. The point is in the
         // corner box if both values are positive.
         let past = (center - local) * inward;
+        // An arc that is a circle on the target, and not a small one, needs no finer split: where the center of the
+        // box is in the corner box, the circle limits the shape, and elsewhere the straight edges do. At the box where
+        // the arc meets a straight edge, that is off by at most 1 / (48 radius) of the box area.
+        let arc_radius = radius.x / length_x;
+        if keeps_circles && radius.x == radius.y && arc_radius >= SMALLEST_ARC_RADIUS {
+            if all(past > vec2<f32>(0.0)) {
+                let offset = local - center;
+                // The direction on the target in which the distance from the center of the circle grows.
+                let outward = gradient_x * offset.x + gradient_y * offset.y;
+                let outward_length = length(outward);
+                if outward_length > 0.0 {
+                    let distance = (radius.x - length(offset)) / (length_x * size);
+                    result.value = min(result.value, arc_coverage(distance, outward / outward_length, arc_radius / size));
+                }
+            }
+            continue;
+        }
         // A box that reaches into the corner box needs a finer split too: there, the arc meets the straight edge.
         if any(past <= -half_extent) {
             continue;

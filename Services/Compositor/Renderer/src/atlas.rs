@@ -181,6 +181,26 @@ impl Atlas {
         inside.then_some(texture)
     }
 
+    /// Calls `row` with each row of the texels of the location, from the top, as the copy of its page in memory holds
+    /// them, which has every upload so far. Returns false, and calls nothing, if the location is not inside a page.
+    pub(crate) fn read_rows(&self, location: AtlasLocation, mut row: impl FnMut(&[u8])) -> bool {
+        if self.texture_for(location).is_none() {
+            return false;
+        }
+        let page = self.pages[location.page as usize]
+            .texels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (row_size, bytes_per_texel) = (page.row_size(), page.bytes_per_texel);
+        let rect = location.rect;
+        let start = rect.y as usize * row_size + rect.x as usize * bytes_per_texel;
+        let length = rect.width as usize * bytes_per_texel;
+        for index in 0..rect.height as usize {
+            row(&page.texels[start + index * row_size..][..length]);
+        }
+        true
+    }
+
     /// Returns true if the region was given out by this atlas and is still valid.
     fn owns(&self, region: &AtlasRegion) -> bool {
         region.atlas_id == self.id

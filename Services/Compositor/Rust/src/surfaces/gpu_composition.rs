@@ -1918,6 +1918,7 @@ fn counters_between(earlier: &FrameCounters, later: &FrameCounters) -> FrameCoun
         staging_bytes: later.staging_bytes - earlier.staging_bytes,
         buffers_made: later.buffers_made - earlier.buffers_made,
         data_textures_made: later.data_textures_made - earlier.data_textures_made,
+        shadow_region_passes: later.shadow_region_passes - earlier.shadow_region_passes,
     }
 }
 

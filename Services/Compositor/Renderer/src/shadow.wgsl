@@ -109,7 +109,9 @@ fn span_profile(position: f32, low: f32, high: f32, sigma: f32) -> f32 {
 }
 
 @fragment
-fn fragment_main(varyings: Varyings) -> @location(0) vec4<f32> {
+fn fragment_main(input: Varyings) -> @location(0) vec4<f32> {
+    var varyings = input;
+    varyings.position = in_target(input.position);
     let flags = varyings.params.x;
     let pixel = vec2<i32>(floor(varyings.position.xy));
     var value: f32;

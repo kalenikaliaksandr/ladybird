@@ -9,7 +9,9 @@
 // it makes on first use.
 
 @fragment
-fn converted_destination_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
+fn converted_destination_fragment(input: Varyings) -> @location(0) vec4<f32> {
+    var varyings = input;
+    varyings.position = in_target(input.position);
     let draw = destination_draw(varyings.draw_clip);
     let coverage = image_coverage(varyings, draw.clip);
     let destination = destination_pixel(draw, varyings.position.xy);

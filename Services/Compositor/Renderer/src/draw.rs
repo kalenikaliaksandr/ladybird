@@ -13,6 +13,7 @@ use crate::clip::Clip;
 use crate::coverage::Coverage;
 use crate::filter::FilterGraph;
 use crate::gradient::Gradient;
+use crate::path::AffineTransform;
 use crate::renderer::Texture;
 
 /// An 8-bit color that is not premultiplied.
@@ -57,6 +58,30 @@ impl Color {
 pub enum Paint<'a> {
     Color(Color),
     Gradient(&'a Gradient),
+    Pattern(&'a Pattern<'a>),
+}
+
+/// An image that a fill draws its pixels with, as Skia fills with an image shader: a pattern of a 2D canvas or of SVG.
+///
+/// The texels are filtered as the alpha type of the texture says, and premultiplied after that. Skia keeps the filtered
+/// color of an image shader in floats, so it is not rounded to 8 bits first, unlike that of `Draw::DrawImage`. Within
+/// a draw list, the renderer knows a pattern by its address, as it
+/// knows a gradient. A fill draws nothing if the texture is the target of the list, if it does not hold decoded pixels
+/// or the pixels of a target, if its texels are in another color space than sRGB, or if the transform cannot be
+/// inverted.
+#[derive(Clone, Copy, Debug)]
+pub struct Pattern<'a> {
+    pub texture: &'a Texture,
+    /// Maps texels of the texture, with the top-left corner of the first texel at (0, 0), to the space where the draw
+    /// fills: the local space of the rect of `Draw::FillRect` and `Draw::FillRoundedRect`, or target pixels for
+    /// `Draw::FillCoverage`.
+    pub transform: AffineTransform,
+    /// With a repeat on an axis, the copies of the image touch, and the filter reads the texels of the next copy at
+    /// their seams. Without it, there is one copy on that axis, with transparent texels around it.
+    pub repeat_x: bool,
+    pub repeat_y: bool,
+    /// `Filter::BilinearMipmap` filters as `Filter::Bilinear`.
+    pub filter: Filter,
 }
 
 impl From<Color> for Paint<'_> {
@@ -106,6 +131,17 @@ impl IntRect {
     pub const fn new(x: i32, y: i32, width: i32, height: i32) -> Self {
         Self { x, y, width, height }
     }
+}
+
+/// Where a target texture lies in the space of the draws, see `Renderer::render_part()`: the texture holds the pixels
+/// of a rect of a larger target, whose top-left pixel is (x, y).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TargetPart {
+    pub x: u32,
+    pub y: u32,
+    /// The size of the larger target.
+    pub width: u32,
+    pub height: u32,
 }
 
 /// A 4x4 matrix that maps a column vector (x, y, z, w). The elements are stored row by row, so the translation is
@@ -186,8 +222,8 @@ impl CornerRadii {
 /// SourceAtop and Xor, this is the same as the result for the source times c. For Plus, Skia multiplies the source by c
 /// before the sum is clamped, and the renderer does the same.
 ///
-/// SourceOver, Source, Clear, DestinationOver, DestinationOut, SourceAtop, Xor and Plus use the blending of the GPU.
-/// The other operators read the pixels that the list drew before them: the renderer copies those pixels first, see
+/// SourceOver, Source, Clear, DestinationOver, DestinationOut, SourceAtop, Xor, Plus and Screen use the blending of the
+/// GPU. The other operators read the pixels that the list drew before them: the renderer copies those pixels first, see
 /// `Draw`. For most of them, the renderer rounds as Skia's CPU raster backend does, see blend.wgsl.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum BlendMode {
@@ -283,6 +319,19 @@ pub enum SourceConstraint {
 pub struct RoundedRect {
     pub rect: Rect,
     pub radii: CornerRadii,
+}
+
+/// The part of `outer` that is outside `inner`: a border, see `Draw::FillRoundedRectRing`. Both rounded rects are in
+/// local space under the transform. It gives the pixels of `Draw::FillRoundedRect` of `outer` under the current clip
+/// with one more element, `inner` with `ClipMode::Difference` and the same transform, bit for bit. An `inner` without
+/// area takes nothing away. Always antialiased.
+#[derive(Clone, Copy, Debug)]
+pub struct RoundedRectRing<'a> {
+    pub outer: RoundedRect,
+    pub inner: RoundedRect,
+    pub transform: Transform,
+    pub paint: Paint<'a>,
+    pub blend_mode: BlendMode,
 }
 
 /// How copies of an image repeat over an area.
@@ -415,7 +464,9 @@ pub enum Draw<'a> {
         paint: Paint<'a>,
         blend_mode: BlendMode,
         /// With antialiasing, an edge pixel gets the part of its area that is inside the rect. Without it, a pixel
-        /// is filled if its center is inside the rect.
+        /// is filled if its center is inside the rect. Under a transform that only scales and translates, a center
+        /// exactly on an edge is inside at the right and bottom edges and outside at the left and top edges, as Skia
+        /// rounds the edges of such a rect. The same holds for an image draw without antialiasing and without a clip.
         antialias: bool,
     },
     /// Always antialiased.
@@ -426,6 +477,8 @@ pub enum Draw<'a> {
         paint: Paint<'a>,
         blend_mode: BlendMode,
     },
+    /// Fills a border, see `RoundedRectRing`. By reference, so that the other draws stay small.
+    FillRoundedRectRing(&'a RoundedRectRing<'a>),
     /// Draws the texels of `source` into `destination`. A pixel is drawn if its center is inside the destination;
     /// the edges are not antialiased. Sampling never reads texels outside `source`. The texels count as
     /// premultiplied, whatever the alpha type of the texture; `DrawImage` follows it. With a blend mode other than
@@ -494,6 +547,10 @@ pub enum Draw<'a> {
         antialias: bool,
         /// Limits the draw to a rounded rect in local space, always with antialiasing.
         clip: Option<&'a RoundedRect>,
+        /// Multiplies the color of the image, as the global alpha of a 2D canvas does. It is rounded to 8 bits, and
+        /// below 1, each premultiplied channel c in levels becomes floor(c * (opacity + 1) / 256) before the blend, as
+        /// Skia's CPU raster backend scales an image that it draws with an alpha.
+        opacity: f32,
         blend_mode: BlendMode,
     },
     /// Fills `area` with copies of the texels of `source`, as Skia fills with a repeating image shader. Every copy is
@@ -548,6 +605,20 @@ pub enum Draw<'a> {
     /// under a transparent source, such as SourceIn, changes all those pixels. Nothing is drawn if the texture is the
     /// target of the list.
     DrawFiltered(&'a FilteredTexture<'a>),
+    /// Draws a draw as Skia composites a layer that holds only that draw, with the blend mode of the draw, over all the
+    /// pixels inside the scissor rect and the clip. A 2D canvas draws this way with the operators that change pixels
+    /// outside the shape: copy, source-in, source-out, destination-in and destination-atop.
+    ///
+    /// Each pixel gets blend(source * coverage, destination), mixed with the destination by the coverage of the clip.
+    /// So the coverage of the shape scales the source before the blend, and a pixel that the shape does not cover
+    /// gets blend(transparent, destination), which is transparent for these five blend modes. Without this, a draw
+    /// mixes the blended color with the destination by the coverage of the shape, and leaves the other pixels alone.
+    ///
+    /// The draw is a `FillRect`, a `FillRoundedRect` or a `FillCoverage`, with any paint. With `BlendMode::Source`, it
+    /// can also be a `DrawImage` or a `DrawTexture`. With a blend mode other than the five, the draw is drawn as it
+    /// is. Any other draw draws nothing. The four modes other than Source use the blending of the GPU where the clip
+    /// is only a scissor rect; under another clip they read the destination, see `Draw`.
+    Layered(&'a Draw<'a>),
     /// Filters the pixels that the list drew before it, as the `backdrop-filter` property does: the list breaks, the
     /// renderer reads the backdrop over the base color, runs the graph on it, and draws the result over the pixels
     /// inside the region with source-over, under the scissor rect and the clip. Past the edges of the target, the

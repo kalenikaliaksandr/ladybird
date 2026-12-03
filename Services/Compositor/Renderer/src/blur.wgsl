@@ -21,6 +21,8 @@ struct BlurInput {
     @location(4) params: vec4<u32>,
     // Output: the premultiplied color of the tint. Prepare: the premultiplied color that the source is read over.
     @location(5) color: vec4<f32>,
+    // Prepare: the source texels that hold the image, as (left, top, right, bottom). Outside them, it is transparent.
+    @location(6) texels: vec4<i32>,
 }
 
 // The edge modes of a prepare pass, as BlurEdge in blur.rs.
@@ -44,6 +46,7 @@ struct Varyings {
     @location(2) @interpolate(flat) source_rect: vec4<i32>,
     @location(3) @interpolate(flat) params: vec4<u32>,
     @location(4) @interpolate(flat) color: vec4<f32>,
+    @location(5) @interpolate(flat) texels: vec4<i32>,
 }
 
 @vertex
@@ -53,7 +56,7 @@ fn vertex_main(@builtin(vertex_index) vertex: u32, input: BlurInput) -> Varyings
     var bottom = array<bool, 6>(false, false, true, true, false, true);
     let rect = input.clip_rect;
     let position = vec4<f32>(select(rect.x, rect.z, right[vertex]), select(rect.y, rect.w, bottom[vertex]), 0.0, 1.0);
-    return Varyings(position, input.origin, input.offset, input.source_rect, input.params, input.color);
+    return Varyings(position, input.origin, input.offset, input.source_rect, input.params, input.color, input.texels);
 }
 
 // The position of the target texel from the origin of the rect, plus the offset.
@@ -96,7 +99,8 @@ fn mirrored(position: i32, start: i32, size: i32) -> i32 {
     return start + offset;
 }
 
-fn edge_texel(position: vec2<i32>, rect: vec4<i32>, mode: u32) -> vec4<f32> {
+// The texel at `position` with what the edge mode gives past `rect`, from the texels of `texels`.
+fn edge_texel(position: vec2<i32>, rect: vec4<i32>, texels: vec4<i32>, mode: u32) -> vec4<f32> {
     var texel = position;
     if mode == CLAMP {
         texel = clamp(position, rect.xy, rect.zw - 1);
@@ -104,7 +108,10 @@ fn edge_texel(position: vec2<i32>, rect: vec4<i32>, mode: u32) -> vec4<f32> {
         let size = rect.zw - rect.xy;
         texel = vec2<i32>(mirrored(position.x, rect.x, size.x), mirrored(position.y, rect.y, size.y));
     }
-    return load_in_region(source, texel, rect);
+    if any(texel < rect.xy) || any(texel >= rect.zw) {
+        return vec4<f32>(0.0);
+    }
+    return load_in_region(source, texel, texels);
 }
 
 // Copies the source rect into a region, with what the edge mode gives past it. With scales above 1, each target
@@ -116,7 +123,7 @@ fn prepare_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
     var sum = vec4<f32>(0.0);
     for (var row = 0; row < scale.y; row++) {
         for (var column = 0; column < scale.x; column++) {
-            sum += edge_texel(first + vec2<i32>(column, row), varyings.source_rect, varyings.params.x);
+            sum += edge_texel(first + vec2<i32>(column, row), varyings.source_rect, varyings.texels, varyings.params.x);
         }
     }
     let color = sum / f32(scale.x * scale.y);

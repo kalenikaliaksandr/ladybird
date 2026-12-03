@@ -10,9 +10,10 @@
 //! The blending of the GPU gives out = source * F + destination * G. Where a pixel is partly covered, Skia gives
 //! destination + (result - destination) * coverage. For DestinationOver, DestinationOut, SourceAtop and Xor, the
 //! result is linear in the source, so the shader multiplies the source by the coverage and the GPU blends the product.
-//! Plus clamps the sum, and Skia multiplies the source by the coverage before the clamp, as the GPU does. Clear is the
-//! erase of the fills with the source of Source. Every other mode reads a copy of the pixels below the draw in the
-//! shader, see blend.wgsl.
+//! Plus clamps the sum, and Skia multiplies the source by the coverage before the clamp, as the GPU does. Screen is
+//! source + destination * (1 - source) in each channel, which is linear in the source too. Clear is the erase of the
+//! fills with the source of Source. Every other mode reads a copy of the pixels below the draw in the shader, see
+//! blend.wgsl.
 
 use crate::blur::{self, Shelves};
 use crate::draw::{BlendMode, IntRect};
@@ -39,6 +40,7 @@ pub(crate) fn route(mode: BlendMode) -> Route {
         BlendMode::SourceAtop => Route::Fixed(Output::SourceAtop),
         BlendMode::Xor => Route::Fixed(Output::Xor),
         BlendMode::Plus => Route::Fixed(Output::Plus),
+        BlendMode::Screen => Route::Fixed(Output::Screen),
         _ => Route::ReadsDestination,
     }
 }
@@ -67,6 +69,52 @@ const _: () = {
     assert!(BlendMode::Luminosity as u32 == 28);
 };
 
+/// How the pipelines blend the alpha of source-over, see `source_over()`.
+///
+/// On a GPU of AMD, a draw that blends with the factors (1, 1 - source alpha) loses texels of alpha 1 now and then,
+/// where the two triangles of a quad meet, when the same draw call also holds texels of a lower alpha. With those
+/// factors its drivers let the GPU write a texel of alpha 1 without a read of the destination, and blend the others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SourceOverAlpha {
+    /// The factors (1, 1 - source alpha): a + d * (1 - a). The GPU can write an opaque texel without a read.
+    FromSource,
+    /// The factors (1 - destination alpha, 1): a * (1 - d) + d, the same value. The GPU reads the destination for
+    /// every texel, so it has no choice between a write and a blend.
+    ReadsDestination,
+}
+
+impl SourceOverAlpha {
+    /// The choice for a device, which the renderer makes once: every blend state reads the destination on a GPU of
+    /// AMD, where a Radeon 780M lost texels with two drivers of Mesa. The read costs GPU time where draws are opaque,
+    /// 4 to 9 percent of a frame of scrolled tiles there, so the other devices, which lost no texel, do without it.
+    pub(crate) fn for_device(device: &wgpu::Device) -> Self {
+        if crate::frame::is_amd(device) {
+            Self::ReadsDestination
+        } else {
+            Self::FromSource
+        }
+    }
+}
+
+/// Source-over of premultiplied colors into a target with an alpha channel: s + d * (1 - source alpha). The color has
+/// the factors (1, 1 - source alpha), and the alpha those of `alpha`. `MaskQuads::blend()` has the factors for pages
+/// of one byte per texel, which have no alpha channel.
+pub(crate) fn source_over(alpha: SourceOverAlpha) -> wgpu::BlendState {
+    use wgpu::BlendFactor::{One, OneMinusDstAlpha, OneMinusSrcAlpha};
+    let component = |src_factor, dst_factor| wgpu::BlendComponent {
+        src_factor,
+        dst_factor,
+        operation: wgpu::BlendOperation::Add,
+    };
+    wgpu::BlendState {
+        color: component(One, OneMinusSrcAlpha),
+        alpha: match alpha {
+            SourceOverAlpha::FromSource => component(One, OneMinusSrcAlpha),
+            SourceOverAlpha::ReadsDestination => component(OneMinusDstAlpha, One),
+        },
+    }
+}
+
 /// How a pipeline that the renderer makes on first use writes its output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Output {
@@ -76,21 +124,43 @@ pub(crate) enum Output {
     SourceAtop,
     Xor,
     Plus,
+    Screen,
     /// The shader computes the whole result, which replaces the pixel.
     ReadsDestination,
+    /// The blend modes of `Draw::Layered` that the blending of the GPU gives where the shader writes the source times
+    /// the coverage of its shape, and the clip has no coverage of its own.
+    LayerSourceIn,
+    LayerSourceOut,
+    LayerDestinationIn,
+    LayerDestinationAtop,
 }
 
 impl Output {
-    pub(crate) fn blend(self) -> Option<wgpu::BlendState> {
-        use wgpu::BlendFactor::{DstAlpha, One, OneMinusDstAlpha, OneMinusSrcAlpha, Zero};
+    /// The blend state of the output. `alpha` picks the factors of the two states whose factors let a GPU write a
+    /// texel without a read of the destination, source-over and Screen. The other states read the destination for
+    /// their source, or have a source factor of 0, with which the GPU of `SourceOverAlpha` lost no texel.
+    pub(crate) fn blend(self, alpha: SourceOverAlpha) -> Option<wgpu::BlendState> {
+        use wgpu::BlendFactor::{
+            DstAlpha, One, OneMinusDst, OneMinusDstAlpha, OneMinusSrc, OneMinusSrcAlpha, SrcAlpha, Zero,
+        };
         let (source, destination) = match self {
-            Self::SourceOver => (One, OneMinusSrcAlpha),
+            Self::SourceOver => return Some(source_over(alpha)),
             Self::DestinationOver => (OneMinusDstAlpha, One),
             Self::DestinationOut => (Zero, OneMinusSrcAlpha),
             Self::SourceAtop => (DstAlpha, OneMinusSrcAlpha),
             Self::Xor => (OneMinusDstAlpha, OneMinusSrcAlpha),
             Self::Plus => (One, One),
+            // s + d * (1 - s) in each channel, also in the alpha channel: the factor of the destination is 1 - source.
+            // As s * (1 - d) + d, the same value, each channel reads the destination.
+            Self::Screen => match alpha {
+                SourceOverAlpha::FromSource => (One, OneMinusSrc),
+                SourceOverAlpha::ReadsDestination => (OneMinusDst, One),
+            },
             Self::ReadsDestination => return None,
+            Self::LayerSourceIn => (DstAlpha, Zero),
+            Self::LayerSourceOut => (OneMinusDstAlpha, Zero),
+            Self::LayerDestinationIn => (Zero, SrcAlpha),
+            Self::LayerDestinationAtop => (OneMinusDstAlpha, SrcAlpha),
         };
         let component = wgpu::BlendComponent {
             src_factor: source,
@@ -117,6 +187,14 @@ pub(crate) enum Program {
     Image,
     /// `ImageInstance`s of textures in another color space than sRGB, see source_color.rs.
     ConvertedImage,
+    /// `Instance`s of fills with a pattern, see pattern.wgsl.
+    PatternFill,
+    /// `QuadInstance`s with a pattern.
+    PatternQuads,
+    /// `Instance`s of fills that are composited as a layer, see `Draw::Layered` and layer_fills.wgsl.
+    LayerFill,
+    /// `QuadInstance`s that are composited as a layer.
+    LayerQuads,
 }
 
 impl Program {
@@ -131,19 +209,35 @@ impl Program {
             (Self::Quads | Self::Image, true) => "destination_fragment",
             (Self::ConvertedImage, false) => "converted_fragment",
             (Self::ConvertedImage, true) => "converted_destination_fragment",
+            (Self::PatternFill | Self::PatternQuads, false) => "pattern_fragment",
+            (Self::PatternFill | Self::PatternQuads, true) => "pattern_destination_fragment",
+            (Self::LayerFill | Self::LayerQuads, false) => "layer_fragment",
+            (Self::LayerFill | Self::LayerQuads, true) => "layer_destination_fragment",
         }
     }
 }
 
 impl Program {
-    /// The index of the module of the entry points that read the destination.
+    /// The index of the module of the entry points that read the destination. The module of a program of patterns or
+    /// of layers holds all its entry points.
     fn destination_module(self) -> usize {
         match self {
             Self::Fill | Self::Texture => 0,
             Self::Quads => 1,
             Self::Image => 2,
             Self::ConvertedImage => 3,
+            Self::PatternFill => 4,
+            Self::PatternQuads => 5,
+            Self::LayerFill => 6,
+            Self::LayerQuads => 7,
         }
+    }
+
+    fn has_one_module(self) -> bool {
+        matches!(
+            self,
+            Self::PatternFill | Self::PatternQuads | Self::LayerFill | Self::LayerQuads
+        )
     }
 }
 
@@ -189,6 +283,50 @@ fn create_destination_module(device: &wgpu::Device, program: Program) -> wgpu::S
             include_str!("images_converted.wgsl"),
             include_str!("images_converted_destination.wgsl")
         ),
+        Program::PatternFill => concat!(
+            include_str!("coverage.wgsl"),
+            include_str!("clip.wgsl"),
+            include_str!("blend.wgsl"),
+            include_str!("destination.wgsl"),
+            include_str!("primitives.wgsl"),
+            include_str!("quad_coverage.wgsl"),
+            include_str!("gradient.wgsl"),
+            include_str!("pattern.wgsl"),
+            include_str!("pattern_fills.wgsl")
+        ),
+        Program::PatternQuads => concat!(
+            include_str!("coverage.wgsl"),
+            include_str!("clip.wgsl"),
+            include_str!("blend.wgsl"),
+            include_str!("destination.wgsl"),
+            include_str!("quads.wgsl"),
+            include_str!("quad_coverage.wgsl"),
+            include_str!("gradient.wgsl"),
+            include_str!("pattern.wgsl"),
+            include_str!("pattern_quads.wgsl")
+        ),
+        Program::LayerFill => concat!(
+            include_str!("coverage.wgsl"),
+            include_str!("clip.wgsl"),
+            include_str!("blend.wgsl"),
+            include_str!("destination.wgsl"),
+            include_str!("primitives.wgsl"),
+            include_str!("quad_coverage.wgsl"),
+            include_str!("gradient.wgsl"),
+            include_str!("pattern.wgsl"),
+            include_str!("layer_fills.wgsl")
+        ),
+        Program::LayerQuads => concat!(
+            include_str!("coverage.wgsl"),
+            include_str!("clip.wgsl"),
+            include_str!("blend.wgsl"),
+            include_str!("destination.wgsl"),
+            include_str!("quads.wgsl"),
+            include_str!("quad_coverage.wgsl"),
+            include_str!("gradient.wgsl"),
+            include_str!("pattern.wgsl"),
+            include_str!("layer_quads.wgsl")
+        ),
     };
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("compositor_renderer destination reads"),
@@ -206,17 +344,31 @@ pub(crate) struct RareKey {
 }
 
 /// The pipelines that the renderer made on first use, and the modules that only they use.
-#[derive(Default)]
 pub(crate) struct RarePipelines {
+    source_over_alpha: SourceOverAlpha,
     /// The module of the draws of images in another color space than sRGB, made on first use.
     converted_image_module: Option<wgpu::ShaderModule>,
     /// The modules with the entry points of the draws that read the destination, made on first use, as the pipelines.
     /// By `Program::destination_module()`.
-    destination_modules: [Option<wgpu::ShaderModule>; 4],
+    destination_modules: [Option<wgpu::ShaderModule>; 8],
     pipelines: HashMap<RareKey, wgpu::RenderPipeline>,
 }
 
 impl RarePipelines {
+    pub(crate) fn new(source_over_alpha: SourceOverAlpha) -> Self {
+        Self {
+            source_over_alpha,
+            converted_image_module: None,
+            destination_modules: Default::default(),
+            pipelines: HashMap::new(),
+        }
+    }
+
+    /// The pipelines that `prepare()` made.
+    pub(crate) fn count(&self) -> usize {
+        self.pipelines.len()
+    }
+
     /// Makes the pipeline if it does not exist yet, with the modules and layouts of the other pipelines that draw.
     /// Returns true if it made it.
     pub(crate) fn prepare(
@@ -230,9 +382,9 @@ impl RarePipelines {
             return false;
         }
         let entry = key.program.fragment_entry(key.output);
-        let blend = key.output.blend();
+        let blend = key.output.blend(self.source_over_alpha);
         let format = crate::renderer::TEXTURE_FORMAT;
-        let module = if key.output == Output::ReadsDestination {
+        let module = if key.output == Output::ReadsDestination || key.program.has_one_module() {
             let index = key.program.destination_module();
             self.destination_modules[index]
                 .get_or_insert_with(|| create_destination_module(device, key.program))
@@ -242,6 +394,9 @@ impl RarePipelines {
                 Program::Fill | Program::Texture => modules.get(device, Module::Primitives).clone(),
                 Program::Quads => modules.get(device, Module::Quads).clone(),
                 Program::Image => modules.get(device, Module::Images).clone(),
+                Program::PatternFill | Program::PatternQuads | Program::LayerFill | Program::LayerQuads => {
+                    unreachable!("handled above")
+                }
                 Program::ConvertedImage => self
                     .converted_image_module
                     .get_or_insert_with(|| {
@@ -264,12 +419,18 @@ impl RarePipelines {
         };
         let pipeline = match key.program {
             Program::Fill => {
-                crate::renderer::create_pipeline(device, &module, &layouts.fill, entry, format, blend, key.clipped)
+                let options = crate::renderer::primitives_options(key.clipped, true);
+                crate::renderer::create_pipeline(device, &module, &layouts.fill, entry, format, blend, options)
+            }
+            Program::PatternFill | Program::LayerFill => {
+                let options = crate::renderer::primitives_options(key.clipped, false);
+                crate::renderer::create_pipeline(device, &module, &layouts.fill, entry, format, blend, options)
             }
             Program::Texture => {
-                crate::renderer::create_pipeline(device, &module, &layouts.texture, entry, format, blend, key.clipped)
+                let options = crate::renderer::primitives_options(key.clipped, false);
+                crate::renderer::create_pipeline(device, &module, &layouts.texture, entry, format, blend, options)
             }
-            Program::Quads => crate::renderer::create_quad_pipeline(
+            Program::Quads | Program::PatternQuads | Program::LayerQuads => crate::renderer::create_quad_pipeline(
                 device,
                 &module,
                 &layouts.quads,

@@ -307,17 +307,21 @@ pub(crate) struct BlurInstance {
     params: [u32; 4],
     /// A premultiplied color.
     color: [f32; 4],
+    /// The texels of the source that hold its image, which the prepare pass loads, as (left, top, right, bottom).
+    /// Outside them, the image is transparent. The source rect, except where the source is a part of a larger target.
+    texels: [i32; 4],
 }
 
 impl BlurInstance {
     /// The attributes in field order. Their shader locations must match `BlurInput` in blur.wgsl.
-    const ATTRIBUTES: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
+    const ATTRIBUTES: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![
         0 => Float32x4,
         1 => Sint32x2,
         2 => Sint32x2,
         3 => Sint32x4,
         4 => Uint32x4,
         5 => Float32x4,
+        6 => Sint32x4,
     ];
 
     pub(crate) const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
@@ -338,6 +342,7 @@ impl BlurInstance {
         let (width, height) = (f64::from(target_size.0), f64::from(target_size.1));
         let clip_x = |x: i32| (2.0 * f64::from(x) / width - 1.0) as f32;
         let clip_y = |y: i32| (1.0 - 2.0 * f64::from(y) / height) as f32;
+        let source = [source.x, source.y, source.x + source.width, source.y + source.height];
         Self {
             clip_rect: [
                 clip_x(rect.x),
@@ -347,21 +352,28 @@ impl BlurInstance {
             ],
             origin: [rect.x, rect.y],
             offset,
-            source: [source.x, source.y, source.x + source.width, source.y + source.height],
+            source,
             params,
             color,
+            texels: source,
         }
+    }
+
+    /// The same prepare pass, which loads only the texels of `texels`, as (left, top, right, bottom).
+    pub(crate) fn with_texels(mut self, texels: [i32; 4]) -> Self {
+        self.texels = texels;
+        self
     }
 }
 
 const _: () = {
     let limits = wgpu::Limits::downlevel_webgl2_defaults();
-    assert!(BlurInstance::ATTRIBUTES[5].offset == std::mem::offset_of!(BlurInstance, color) as u64);
-    assert!(size_of::<BlurInstance>() == std::mem::offset_of!(BlurInstance, color) + size_of::<[f32; 4]>());
+    assert!(BlurInstance::ATTRIBUTES[6].offset == std::mem::offset_of!(BlurInstance, texels) as u64);
+    assert!(size_of::<BlurInstance>() == std::mem::offset_of!(BlurInstance, texels) + size_of::<[i32; 4]>());
     assert!(size_of::<BlurInstance>() as u32 <= limits.max_vertex_buffer_array_stride);
     assert!(BlurInstance::ATTRIBUTES.len() as u32 <= limits.max_vertex_attributes);
-    // The shader passes 5 of them on to the fragment stage.
-    assert!(5 <= limits.max_inter_stage_shader_variables);
+    // The shader passes 6 of them on to the fragment stage.
+    assert!(6 <= limits.max_inter_stage_shader_variables);
 };
 
 /// What the edge of the source of a prepare pass gives past it. blur.wgsl has the same values.
@@ -471,6 +483,12 @@ impl BlurPipelines {
         };
         *slot = Some(create_pipeline(device, module, layout, entry, format));
         true
+    }
+
+    /// The pipelines that `make()` made.
+    pub(crate) fn count(&self) -> usize {
+        let made = self.blur.iter().chain(&self.prepare).chain([&self.output]);
+        made.filter(|pipeline| pipeline.is_some()).count()
     }
 
     /// The pipeline of the pass, if `make()` made it.
@@ -584,7 +602,7 @@ impl TexturePool {
             .map(|(index, _)| index);
         let texture = match found {
             Some(index) => self.free.swap_remove(index).0,
-            None => create_pooled_texture(device, layout, sampler, format, width, height),
+            None => create_pooled_texture(device, layout, sampler, format, (width, height), POOL_USAGES),
         };
         self.in_use_bytes += texture.bytes();
         self.peak_in_use_bytes = self.peak_in_use_bytes.max(self.in_use_bytes);
@@ -615,7 +633,20 @@ impl TexturePool {
 
     /// The bytes of all textures of the pool: free ones and those in use.
     pub(crate) fn bytes(&self) -> u64 {
-        self.free.iter().map(|(texture, _)| texture.bytes()).sum::<u64>() + self.in_use_bytes
+        self.free_bytes() + self.in_use_bytes
+    }
+
+    pub(crate) fn free_bytes(&self) -> u64 {
+        self.free.iter().map(|(texture, _)| texture.bytes()).sum()
+    }
+
+    pub(crate) fn in_use_bytes(&self) -> u64 {
+        self.in_use_bytes
+    }
+
+    /// Drops the free textures.
+    pub(crate) fn trim(&mut self) {
+        self.free.clear();
     }
 }
 
@@ -624,13 +655,18 @@ pub(crate) fn pool_side(length: u32) -> u32 {
     length.max(1).next_multiple_of(POOL_SIDE_STEP)
 }
 
-fn create_pooled_texture(
+/// What the textures of the pool are used for. Copies of the destination of a list go into them.
+pub(crate) const POOL_USAGES: wgpu::TextureUsages = wgpu::TextureUsages::RENDER_ATTACHMENT
+    .union(wgpu::TextureUsages::TEXTURE_BINDING)
+    .union(wgpu::TextureUsages::COPY_DST);
+
+pub(crate) fn create_pooled_texture(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     sampler: &wgpu::Sampler,
     format: BlurFormat,
-    width: u32,
-    height: u32,
+    (width, height): (u32, u32),
+    usage: wgpu::TextureUsages,
 ) -> PooledTexture {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("compositor_renderer blur"),
@@ -643,10 +679,7 @@ fn create_pooled_texture(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: format.texture_format(),
-        // Copies of the destination of a list go into textures of the pool.
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_DST,
+        usage,
         view_formats: &[],
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -720,31 +753,18 @@ impl Shelves {
     }
 }
 
-/// Records one render pass into a texture of the pool. It clears the texture to transparent black first if `clear`.
+/// Records one render pass into a texture of the pool. It clears the texture to transparent black first if `clear`, in
+/// a pass of its own if `clear_alone`, see `frame::begin_render_pass()`.
 pub(crate) fn begin_pass<'a>(
     encoder: &'a mut wgpu::CommandEncoder,
     label: &str,
     view: &wgpu::TextureView,
-    clear: bool,
+    (clear, clear_alone): (bool, bool),
 ) -> wgpu::RenderPass<'a> {
-    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some(label),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view,
-            depth_slice: None,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load: if clear {
-                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
-                } else {
-                    wgpu::LoadOp::Load
-                },
-                store: wgpu::StoreOp::Store,
-            },
-        })],
-        depth_stencil_attachment: None,
-        timestamp_writes: None,
-        occlusion_query_set: None,
-        multiview_mask: None,
-    })
+    let load = if clear {
+        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+    } else {
+        wgpu::LoadOp::Load
+    };
+    crate::frame::begin_render_pass(encoder, label, view, load, clear_alone)
 }

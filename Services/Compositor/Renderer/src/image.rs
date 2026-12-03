@@ -40,8 +40,8 @@ pub(crate) struct ImageInstance {
     clip: [f32; 4],
     clip_radii_x: [f32; 4],
     clip_radii_y: [f32; 4],
-    /// The distance from one copy to the next in texels along x and y, the first mip level to read, and the weight
-    /// of the level after it.
+    /// The distance from one copy to the next in texels along x and y; the first mip level to read plus
+    /// `OPACITY_STEP` times the opacity of the draw in levels; and the weight of the level after it.
     sampling: [f32; 4],
     flags: u32,
     /// The clip of the draw, see clip.wgsl.
@@ -64,6 +64,13 @@ const ROUNDED: u32 = 1 << 11;
 /// The bits from here on hold the first texel of the data of the conversion of the texels to sRGB in the data texture,
 /// plus 1, see images_converted.wgsl, or 0 for texels in sRGB.
 pub(crate) const CONVERSION_SHIFT: u32 = 12;
+
+/// The opacity of a draw in levels, 0 to 255, is stored times this value next to its first mip level, which is below
+/// this value. Both are whole numbers, which a float holds exactly. images.wgsl has the same values.
+const OPACITY_STEP: f32 = 16.0;
+/// Added to that sum for a draw that Skia's CPU raster backend draws with its blitter of unscaled images, which scales
+/// a color by an opacity in another way than its other code, see `ImageInstance::with_opacity()`.
+const UNSCALED: f32 = OPACITY_STEP * 256.0;
 
 /// How an axis of an image draw reads texels past the edge of its source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,7 +131,18 @@ impl ImageInstance {
         if self.flags & MIPMAPS == 0 {
             return 0;
         }
-        self.sampling[2] as u32 + u32::from(self.sampling[3] > 0.0)
+        (self.sampling[2] % OPACITY_STEP) as u32 + u32::from(self.sampling[3] > 0.0)
+    }
+
+    /// The same draw with an opacity, which is rounded to 8 bits. Returns the opacity in levels with it. `unscaled`
+    /// tells that the draw puts each texel on one pixel: Skia then scales a channel c in levels by the opacity a as
+    /// floor(c * (a + 1) / 256), and else as floor((c * a + 255) / 256).
+    pub(crate) fn with_opacity(mut self, opacity: f32, unscaled: bool) -> (Self, u32) {
+        let opacity = if opacity.is_nan() { 0.0 } else { opacity.clamp(0.0, 1.0) };
+        let levels = (opacity * 255.0 + 0.5).floor();
+        let blitter = if unscaled { UNSCALED } else { 0.0 };
+        self.sampling[2] = self.sampling[2] % OPACITY_STEP + OPACITY_STEP * levels + blitter;
+        (self, levels as u32)
     }
 
     /// True if the draw has edges with partial coverage: antialiasing or a clip.
@@ -149,6 +167,8 @@ const _: () = {
     assert!(ImageInstance::ATTRIBUTES.len() as u32 <= limits.max_vertex_attributes);
     assert!(ImageInstance::ATTRIBUTES.len() as u32 - 1 <= instance::CLIP_LOCATION);
     assert!(12 <= limits.max_inter_stage_shader_variables);
+    // The mip levels of the largest texture stay below OPACITY_STEP.
+    assert!(limits.max_texture_dimension_2d.ilog2() < OPACITY_STEP as u32);
 };
 
 /// The texture that a draw reads, as the instance builders need it.
@@ -238,6 +258,27 @@ pub(crate) fn image(
         modes,
         common,
     )
+}
+
+/// True if a draw of `source` into `destination` puts each texel on one pixel: both rects have the same size and lie on
+/// whole numbers, and the transform does nothing or moves by whole pixels.
+pub(crate) fn is_unscaled(source: Rect, destination: Rect, transform: &Transform) -> bool {
+    let whole = |rect: Rect| {
+        [rect.x, rect.y, rect.width, rect.height]
+            .iter()
+            .all(|value| value.fract() == 0.0)
+    };
+    let (x, y) = (transform.elements[0][3], transform.elements[1][3]);
+    let mut moved_back = *transform;
+    moved_back.elements[0][3] = 0.0;
+    moved_back.elements[1][3] = 0.0;
+    moved_back == Transform::IDENTITY
+        && x.fract() == 0.0
+        && y.fract() == 0.0
+        && whole(source)
+        && whole(destination)
+        && source.width == destination.width
+        && source.height == destination.height
 }
 
 /// Makes the instance of `Draw::DrawImageRepeated`. Returns None if nothing would be drawn.
@@ -348,10 +389,13 @@ fn build(
                 quad[3].min(edges[3]),
             ];
         }
+    } else {
+        quad = projection.snapped(quad);
     }
     let (quad, needs_scissor) = projection.cut(quad, &common.target)?;
 
-    let mut sampling = [period[0] as f32, period[1] as f32, 0.0, 0.0];
+    // A draw is opaque unless `ImageInstance::with_opacity()` says otherwise.
+    let mut sampling = [period[0] as f32, period[1] as f32, OPACITY_STEP * 255.0, 0.0];
     let rounded = if texture.converted { 0 } else { ROUNDED };
     match common.filter {
         Filter::Nearest => flags |= rounded,
@@ -362,7 +406,7 @@ fn build(
             let whole_texture = readable == texture.rect();
             if whole_texture && let Some((level, weight)) = mip_level(&target_to_texel, texture) {
                 flags |= MIPMAPS;
-                sampling[2] = level as f32;
+                sampling[2] += level as f32;
                 sampling[3] = weight;
             }
         }

@@ -33,6 +33,18 @@ const CLIP_DATA_WIDTH_BITS: u32 = 10u;
 @group(0) @binding(3) var clip_mask_2: texture_2d<f32>;
 @group(0) @binding(4) var clip_mask_3: texture_2d<f32>;
 
+// Where the texture of the target holds a part of a larger target, see Renderer::render_part(): the pixel of the
+// larger target at its top-left texel, in x and y. (0, 0) for whole targets and for the pages of masks. Group 0 binds
+// it at the offset of the slot of the list, see TargetOrigins in renderer.rs.
+@group(0) @binding(6) var<uniform> target_origin: vec4<f32>;
+
+// The position of a fragment in pixels of the larger target, in which the renderer plans the draws. Both terms are
+// whole numbers or halves far below 2^24, so the sum is exact, and the shaders compute the values of the larger
+// target.
+fn in_target(position: vec4<f32>) -> vec4<f32> {
+    return vec4<f32>(position.xy + target_origin.xy, position.zw);
+}
+
 fn clip_texel(index: u32) -> vec4<f32> {
     let width_mask = (1u << CLIP_DATA_WIDTH_BITS) - 1u;
     return textureLoad(clip_data, vec2<u32>(index & width_mask, index >> CLIP_DATA_WIDTH_BITS), 0);

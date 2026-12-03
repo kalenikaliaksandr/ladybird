@@ -88,6 +88,7 @@ impl ImageDraw {
                 constraint,
                 antialias: self.antialias,
                 clip: None,
+                opacity: 1.0,
                 blend_mode: self.blend_mode,
             },
             ImageShape::Repeated { source, tiling, area } => Draw::DrawImageRepeated {
