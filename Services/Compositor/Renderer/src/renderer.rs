@@ -7,8 +7,8 @@
 use crate::atlas::{AtlasFormat, PageTexels};
 use crate::blend::{self, DestinationReads, Output, Program, RareKey, RarePipelines, Route};
 use crate::blur::{
-    self, BlurEdge, BlurFormat, BlurInstance, BlurPipelines, KERNEL_TEXTURE_WIDTH, KernelRef, KernelStyle, KernelTable,
-    MAX_KERNEL_TEXTURE_ROWS, PooledTexture, Shelves, TexturePool,
+    self, BlurEdge, BlurFormat, BlurInstance, BlurPass, BlurPipelines, KERNEL_TEXTURE_WIDTH, KernelRef, KernelStyle,
+    KernelTable, MAX_KERNEL_TEXTURE_ROWS, PooledTexture, Shelves, TexturePool,
 };
 use crate::clip::{self, Clip, ClipMode, Mechanism, PlannedClip};
 use crate::coverage::{Coverage, CoverageQuad};
@@ -19,8 +19,9 @@ use crate::filter::{self, FilterGraph, FilterInstance, FilterPass, FilterPipelin
 use crate::frame::{FrameCounters, PendingFrame};
 use crate::gradient::{Gradient, Prepared};
 use crate::image::{self, ImageInstance, SourceTexture};
-use crate::instance::{self, CLIP_LAYOUT, Instance, QuadInstance, QuadKind};
+use crate::instance::{self, Fitted, Instance, QuadInstance, QuadKind, Target};
 use crate::mipmap::{self, MipGenerator, MipJob, TextureState};
+use crate::pipelines::{Key, Layouts, Pipelines};
 use crate::shadow::{self, Edges, JobShape, Planned, ShadowInstance, ShadowJob};
 use crate::source_color::{self, ColorSpace};
 use crate::video::{self, VideoConverter, VideoFrame};
@@ -43,6 +44,19 @@ const IMAGES_PER_BUFFER: usize = 4096;
 /// The number of instances in one buffer of shadow instances.
 const SHADOWS_PER_BUFFER: usize = 4096;
 
+/// A run of draws of quads with source-over (glyph masks, path coverage), with only changes of the clip or the scissor
+/// rect between them, goes to the quad pipeline if it has at least this many quads. A shorter run goes to the fill
+/// pipeline, in the batch of the draws around it. A quad is an instance of 52 bytes in the quad pipeline and of 160
+/// bytes in the fill pipeline, whose shader is also larger, but a run in the quad pipeline takes draw calls of its own.
+///
+/// The values come from lists of tiles of text: a background rect, then a run of k glyph masks, then a rect or a rounded
+/// rect, repeated, with k from 1 to 500, and lists of glyph masks alone and of path coverage alone. On a GPU (radv), a
+/// change of pipeline between such small draws costs more GPU time than the fill pipeline loses on runs of up to 500
+/// glyph masks, and the quad pipeline is faster from about 1000. On a CPU device (llvmpipe), the quad pipeline is
+/// faster from runs of about 100 glyph masks, and the fill pipeline up to about 50.
+const LONG_QUAD_RUN: usize = 512;
+const LONG_QUAD_RUN_ON_CPU: usize = 64;
+
 /// The most pages of regions that the shadows of one draw list fill, each a texture of the pool for the shapes and
 /// another for the pass between the two axes, and the most texels of regions in all pages. As the pages round their
 /// sides up and the pool can give larger textures, they take at most about 4 * MAX_SHADOW_TEXELS bytes. The shadows
@@ -52,7 +66,8 @@ const MAX_SHADOW_TEXELS: u64 = 16 << 20;
 
 /// The most pages of masks of clips that one draw list fills, and the most texels of their regions in all pages. A
 /// page is a texture of the pool with one byte per texel, at most blur::MAX_POOL_SIDE texels wide and high, so the
-/// masks of a list take at most 64 MiB. A clip whose region does not fit leaves nothing to draw.
+/// masks of a list take at most 64 MiB. A clip whose region does not fit leaves nothing to draw. Group 0 binds every
+/// page, see clip.wgsl.
 const MAX_CLIP_PAGES: usize = 4;
 const MAX_CLIP_MASK_TEXELS: u64 = 16 << 20;
 
@@ -65,9 +80,9 @@ const MAX_KEPT_READBACK_BYTES: u64 = 32 << 20;
 const _: () = {
     let limits = wgpu::Limits::downlevel_webgl2_defaults();
     assert!(CLIP_GROUP < limits.max_bind_groups);
-    // The fragment stage of the quad pipeline has the most textures in its layout: alpha, mask, gradients, and the three
-    // of group 0: the data texture, the mask of the clip and the copy of the destination.
-    assert!(6 <= limits.max_sampled_textures_per_shader_stage);
+    // The fragment stage of the quad pipeline has the most textures in its layout: alpha, mask, gradients, and those of
+    // group 0: the data texture, the pages of the masks of clips and the copy of the destination.
+    assert!(3 + 2 + MAX_CLIP_PAGES as u32 <= limits.max_sampled_textures_per_shader_stage);
     // The quad pipeline uses four bind groups.
     assert!(4 <= limits.max_bind_groups);
 };
@@ -178,9 +193,10 @@ impl Texture {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RenderStats {
     pub draw_calls: u32,
-    /// Instances of the shape and texture pipelines.
+    /// Instances of the shape and texture pipelines, without the quads among them.
     pub instances: u32,
-    /// Instances of the quad pipeline, which draws path coverage and masks.
+    /// Quads of path coverage and masks: the fill pipelines draw those with source-over in short runs, see
+    /// `LONG_QUAD_RUN`, the quad pipeline the others.
     pub quads: u32,
     /// Bytes written to the GPU for the draw list: instances, coverage bytes, gradient data and image instances.
     pub upload_bytes: u64,
@@ -267,7 +283,7 @@ pub enum ImageError {
 pub struct ReadbackError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Pipeline {
+pub(crate) enum Pipeline {
     FillSourceOver,
     FillReplace,
     /// destination * (1 - coverage). The first half of an antialiased fill with BlendMode::Source.
@@ -284,7 +300,7 @@ enum Pipeline {
 
 impl Pipeline {
     /// All pipelines, in the order of their values.
-    const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::FillSourceOver,
         Self::FillReplace,
         Self::FillErase,
@@ -295,14 +311,14 @@ impl Pipeline {
         Self::MaskedTexture,
     ];
 
-    fn samples_texture(self) -> bool {
+    pub(crate) fn samples_texture(self) -> bool {
         matches!(
             self,
             Self::TextureSourceOver | Self::TextureReplace | Self::TextureAdd | Self::MaskedTexture
         )
     }
 
-    fn blend(self) -> Option<wgpu::BlendState> {
+    pub(crate) fn blend(self) -> Option<wgpu::BlendState> {
         use wgpu::BlendFactor::{One, OneMinusSrcAlpha, Zero};
         let blend = |src_factor, dst_factor| {
             let component = wgpu::BlendComponent {
@@ -326,7 +342,7 @@ impl Pipeline {
 
 /// The pipelines of image draws. Their blending is that of the fill pipeline of the same name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ImagePipeline {
+pub(crate) enum ImagePipeline {
     SourceOver,
     Replace,
     Erase,
@@ -334,9 +350,9 @@ enum ImagePipeline {
 }
 
 impl ImagePipeline {
-    const ALL: [Self; 4] = [Self::SourceOver, Self::Replace, Self::Erase, Self::Add];
+    pub(crate) const ALL: [Self; 4] = [Self::SourceOver, Self::Replace, Self::Erase, Self::Add];
 
-    fn blend(self) -> Option<wgpu::BlendState> {
+    pub(crate) fn blend(self) -> Option<wgpu::BlendState> {
         match self {
             Self::SourceOver => Pipeline::FillSourceOver,
             Self::Replace => Pipeline::FillReplace,
@@ -347,49 +363,44 @@ impl ImagePipeline {
     }
 }
 
+/// The steps of a draw list. A draw step holds `clipped`, which picks the variant of its pipeline: true if an instance
+/// of the step has a clip. The instances of one step can have different clips.
 enum Step<'a> {
-    Scissor {
-        x: u32,
-        y: u32,
-        width: u32,
-        height: u32,
-    },
-    /// Sets the clip of the draws that follow, by its index in the clips of the list. None for no clip and for a clip
-    /// that only the scissor rect applies.
-    Clip(Option<usize>),
+    /// Limits the following draws to a rect of target pixels. Only the draws that the renderer cannot cut to their
+    /// scissor rect need it, see `Batches::emit_state()`.
+    Scissor { x: u32, y: u32, width: u32, height: u32 },
+    /// A range of instances of fills or texture draws. A fill pipeline reads `alpha_texture` and `mask` for the quads
+    /// of whole pixels among its fills, see primitives.wgsl. They are None if no quad of the step reads them.
     Draw {
         pipeline: Pipeline,
         texture: Option<&'a Texture>,
+        alpha_texture: Option<u32>,
+        mask: Option<&'a Texture>,
+        clipped: bool,
         instances: Range<u32>,
     },
     /// A range of instances of texture draws from one texture through one mask.
     MaskedTextures {
         texture: &'a Texture,
         mask: &'a Texture,
-        instances: Range<u32>,
-    },
-    /// A range of quad instances. The alpha texture and the mask texture are None if no quad of the step reads them.
-    Quads {
-        alpha_texture: Option<u32>,
-        mask: Option<&'a Texture>,
+        clipped: bool,
         instances: Range<u32>,
     },
     /// A range of image instances that read the textures of one bind group.
     Images {
         pipeline: ImagePipeline,
         bind_group: wgpu::BindGroup,
+        clipped: bool,
         instances: Range<u32>,
     },
     /// A range of shadow instances. Each reads the page of its region and the page of its clip, see `ShadowPages`.
-    Shadows {
-        instances: Range<u32>,
-    },
-    /// A range of instances of a pipeline that the renderer makes on first use. `slot` is the place of the value of the
-    /// draw in the clip buffer, for a draw that reads the destination; else the draws read the clip.
+    Shadows { clipped: bool, instances: Range<u32> },
+    /// A range of instances of a pipeline that the renderer makes on first use. An instance of a draw that reads the
+    /// destination holds the header of the draw in place of its clip.
     Rare {
         pipeline: (Program, Output),
         source: RareSource<'a>,
-        slot: Option<u32>,
+        clipped: bool,
         instances: Range<u32>,
     },
     /// Ends the render pass, makes the copies of the destination of the break with this index, and starts a new render
@@ -416,8 +427,11 @@ enum RareSource<'a> {
     Filtered(usize),
 }
 
-impl RareSource<'_> {
-    fn is_same(&self, other: &Self) -> bool {
+impl<'a> RareSource<'a> {
+    /// Returns true if the draws of `other` can read what this source binds. Quads join if each texture is the same or
+    /// one of the two quads reads none, and this source then binds the textures of both.
+    #[inline]
+    fn join(&mut self, other: &RareSource<'a>) -> bool {
         match (self, other) {
             (Self::Gradients, Self::Gradients) => true,
             (Self::Texture(a), Self::Texture(b)) => std::ptr::eq(*a, *b),
@@ -430,7 +444,17 @@ impl RareSource<'_> {
                     alpha_texture: b_alpha,
                     mask: b_mask,
                 },
-            ) => a_alpha == b_alpha && a_mask.map(std::ptr::from_ref) == b_mask.map(std::ptr::from_ref),
+            ) => {
+                let alpha_joins = a_alpha.is_none() || b_alpha.is_none() || a_alpha == b_alpha;
+                let mask_joins = a_mask.is_none()
+                    || b_mask.is_none()
+                    || a_mask.map(std::ptr::from_ref) == b_mask.map(std::ptr::from_ref);
+                if alpha_joins && mask_joins {
+                    *a_alpha = a_alpha.or(*b_alpha);
+                    *a_mask = a_mask.or(*b_mask);
+                }
+                alpha_joins && mask_joins
+            }
             (Self::Image(a), Self::Image(b)) => a == b,
             (Self::Filtered(a), Self::Filtered(b)) => a == b,
             _ => false,
@@ -454,7 +478,7 @@ enum MaskStep<'a> {
 
 /// The pipelines that draw quads into pages of one byte per texel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MaskQuads {
+pub(crate) enum MaskQuads {
     /// Coverage drawn over the page with source-over: the shapes of shadows.
     Over,
     /// The product of the shapes of a clip, which replaces what the page holds.
@@ -466,16 +490,16 @@ enum MaskQuads {
 }
 
 impl MaskQuads {
-    const ALL: [Self; 4] = [Self::Over, Self::ClipShapes, Self::Multiply, Self::MultiplyInverse];
+    pub(crate) const ALL: [Self; 4] = [Self::Over, Self::ClipShapes, Self::Multiply, Self::MultiplyInverse];
 
-    fn fragment_entry(self) -> &'static str {
+    pub(crate) fn fragment_entry(self) -> &'static str {
         match self {
             Self::ClipShapes => "shapes_fragment",
             _ => "fragment_main",
         }
     }
 
-    fn blend(self) -> Option<wgpu::BlendState> {
+    pub(crate) fn blend(self) -> Option<wgpu::BlendState> {
         let multiply = |dst_factor| {
             let component = wgpu::BlendComponent {
                 src_factor: wgpu::BlendFactor::Zero,
@@ -496,12 +520,10 @@ impl MaskQuads {
     }
 }
 
-/// A texture of the pool that holds the masks of clips, the draws that make them, and the bind group of the clip with
-/// it, which the draws under the clips read.
+/// A texture of the pool that holds the masks of clips, and the draws that make them.
 struct ClipPage<'a> {
     texture: PooledTexture,
     steps: Vec<MaskStep<'a>>,
-    bind_group: Option<wgpu::BindGroup>,
 }
 
 /// A clip that a draw list set.
@@ -509,8 +531,9 @@ struct ListClip<'a> {
     planned: PlannedClip<'a>,
     /// The first texel of its data in the data texture, for a clip with a mask or an analytic one.
     header: Option<u32>,
-    /// Its offset in the clip buffer, in u32s, or 0 for a clip that only the scissor rect applies.
-    slot: u32,
+    /// The value of the clip in the instances of the draws under it, see clip.wgsl. 0 for a clip that only the scissor
+    /// rect applies.
+    value: u32,
     /// For a mask: the pixels that the draws under the clip can touch, and the page of its region once it is placed.
     used: Option<Edges>,
     page: Option<usize>,
@@ -547,14 +570,10 @@ struct DataTexture {
     bind_group: wgpu::BindGroup,
 }
 
-/// What the render pass has bound, so that it binds only what changes.
+/// The pipeline that the render pass has bound, so that it binds only what changes.
 #[derive(Clone, Copy, PartialEq, Eq)]
-/// Each pipeline with whether it is the variant for draws with a clip.
 enum Bound {
-    Pipeline(Pipeline, bool),
-    QuadPipeline(bool),
-    ImagePipeline(ImagePipeline, bool),
-    ShadowPipeline(bool),
+    Pipeline(Key),
     Rare(RareKey),
 }
 
@@ -586,37 +605,37 @@ fn must_bind<T: PartialEq>(bound: Option<Option<T>>, wanted: Option<T>) -> bool 
 /// Draws lists of rects, rounded rects, textures, path coverage, masks and shadows into textures, under clips, and
 /// blurs textures.
 ///
-/// It needs no device features and stays within `wgpu::Limits::downlevel_webgl2_defaults()`: it uses no storage
-/// buffers and no uniform buffers. The texture pipelines use one bind group with one texture and one sampler, the
-/// masked texture pipeline two of them, the shape pipelines one bind group with the gradient texture, the quad pipeline
-/// three bind groups with one texture each, and the image pipelines and the pipeline that makes mip levels one bind
-/// group with two textures and one texture. The shadow pipeline uses two bind groups of the layout of the texture
-/// pipelines, the blur passes that and the one of the gradient texture. Every pipeline that draws into a target or into
-/// a mask of a clip has the clip as group 0, with the gradient texture and a mask page, and the groups above after it,
-/// and reads the clip of its draw call from a second vertex buffer, see clip.wgsl. Each pipeline that draws comes in
-/// two variants, for draws with and without a clip. Textures are only sampled through loads, except by
-/// `Draw::DrawTexture`, `Draw::DrawMaskTransformed`, `Draw::DrawMaskedTexture`, and the shadows and blurs that run at a
-/// coarser level. The renderer draws into textures of `TEXTURE_FORMAT`, and the passes of shadows, blurs and clips also
-/// into textures of `R8Unorm`, which every device can draw into, blend and filter. The image pipelines that convert
-/// texels of other color spaces than sRGB, and the pass of video frames, are made on first use; the pass reads the
-/// planes from textures of `R8Uint`, `Rg8Uint`, `R16Uint` or `Rg16Uint` and its parameters from one of `Rgba32Float`,
-/// all with loads, from one bind group.
+/// It needs no device features and stays within `wgpu::Limits::downlevel_webgl2_defaults()`: it uses no storage buffers
+/// and no uniform buffers. The texture pipelines use one bind group with one texture and one sampler, the masked
+/// texture pipeline two of them, the shape pipelines three bind groups with the gradient texture and the mask and alpha
+/// textures of the quads that they draw, the quad pipeline three bind groups with one texture each, and the image
+/// pipelines and the pipeline that makes mip levels one bind group with two textures and one texture. The shadow
+/// pipeline uses two bind groups of the layout of the texture pipelines, the blur passes that and the one of the
+/// gradient texture. Every pipeline that draws into a target or into a mask of a clip has the clip as group 0, with the
+/// gradient texture, the pages of masks of the list and the copy of the destination, and the groups above after it, and
+/// reads the clip of each draw from its instance, see clip.wgsl. Each pipeline that draws comes in two variants, for
+/// batches with and without a clip. Textures are only sampled through loads, except by `Draw::DrawTexture`,
+/// `Draw::DrawMaskTransformed`, `Draw::DrawMaskedTexture`, and the shadows and blurs that run at a coarser level. The
+/// renderer draws into textures of `TEXTURE_FORMAT`, and the passes of shadows, blurs and clips also into textures of
+/// `R8Unorm`, which every device can draw into, blend and filter. The pass of video frames reads the planes from
+/// textures of `R8Uint`, `Rg8Uint`, `R16Uint` or `Rg16Uint` and its parameters from one of `Rgba32Float`, all with
+/// loads, from one bind group. The renderer makes most of its pipelines on first use, see pipelines.rs.
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    /// `LONG_QUAD_RUN` for this device.
+    long_quad_run: usize,
     texture_bind_group_layout: wgpu::BindGroupLayout,
     /// One texture that the quad pipeline loads texels from.
     quad_bind_group_layout: wgpu::BindGroupLayout,
     /// The texture of gradient data, at binding 2, for the shape pipelines and the quad pipeline.
     gradient_bind_group_layout: wgpu::BindGroupLayout,
     bilinear_sampler: wgpu::Sampler,
-    /// The pipelines that draw come in two variants: for draws without a clip, whose shaders hold no code of clips,
-    /// and for draws with one. They are indexed by `usize::from(clipped)`.
-    pipelines: [[wgpu::RenderPipeline; Pipeline::ALL.len()]; 2],
-    quad_pipelines: [wgpu::RenderPipeline; 2],
+    /// The pipelines that draw, made on first use. They come in two variants: for draws without a clip, whose shaders
+    /// hold no code of clips, and for draws with one.
+    pipelines: Pipelines,
     /// The base level and the mip levels of a texture, for the image pipelines.
     image_bind_group_layout: wgpu::BindGroupLayout,
-    image_pipelines: [[wgpu::RenderPipeline; ImagePipeline::ALL.len()]; 2],
     mip_generator: MipGenerator,
     /// The work that is not submitted yet, see frame.rs. The arrays of instances, values and texels below hold the
     /// data of its draw lists and blurs, and the buffers and textures next to them hold that data once it is flushed.
@@ -647,12 +666,6 @@ pub struct Renderer {
     gradient_headers: HashMap<usize, u32>,
     /// Binds a texture of one texel where no gradient texture exists yet.
     empty_gradient_bind_group: wgpu::BindGroup,
-    /// Fills into textures of one byte per texel, drawn over what they hold with source-over or subtracted from it,
-    /// and quads, drawn with source-over.
-    mask_fill_pipelines: [wgpu::RenderPipeline; 2],
-    /// By `MaskQuads`.
-    mask_quad_pipelines: [wgpu::RenderPipeline; MaskQuads::ALL.len()],
-    shadow_pipelines: [wgpu::RenderPipeline; 2],
     /// Binds a texture of one transparent texel in the layout of `Texture::bind_group`, where a shadow reads no page.
     empty_texture_bind_group: wgpu::BindGroup,
     blur_pipelines: BlurPipelines,
@@ -666,15 +679,13 @@ pub struct Renderer {
     /// Each holds SHADOWS_PER_BUFFER shadow instances.
     shadow_buffers: Vec<wgpu::Buffer>,
     shadow_instances: Vec<ShadowInstance>,
-    /// Group 0 of the pipelines that draw: the data texture and a mask page.
+    /// Group 0 of the pipelines that draw: the data texture, the pages of masks and the copy of the destination.
     clip_bind_group_layout: wgpu::BindGroupLayout,
-    /// The data texture of the last list with a transparent texel as the mask, for draws without a mask.
+    /// The data texture of the last list, with a transparent texel as each page and as the copy, for lists without
+    /// masks and copies.
     clip_bind_group: wgpu::BindGroup,
     empty_gradient_texture: wgpu::Texture,
     empty_view: wgpu::TextureView,
-    /// The values that draw calls read as their clip, and the buffer that holds them. Value 0 is no clip.
-    clip_values: Vec<u32>,
-    clip_buffer: wgpu::Buffer,
     /// The pipelines of rare blend modes, made on first use.
     rare_pipelines: RarePipelines,
     /// The pipelines of filters, made on first use, the instances of their passes, and the buffer that holds them.
@@ -692,7 +703,6 @@ pub struct Renderer {
 /// A buffer or texture of the data of the pending frame that a larger one replaced. The passes recorded before still
 /// read it, so the flush writes the data that fits into it too.
 enum Replaced {
-    Clips(wgpu::Buffer),
     Blurs(wgpu::Buffer),
     Filters(wgpu::Buffer),
     Gradients(wgpu::Texture),
@@ -709,7 +719,6 @@ struct DataMarks {
     shadows: usize,
     blurs: usize,
     filters: usize,
-    clip_values: usize,
     gradient_texels: usize,
     kernel_texels: usize,
     /// The coverage textures that the frame fills, and the bytes of the last one.
@@ -771,82 +780,13 @@ impl Renderer {
             },
             count: None,
         };
-        // The data texture, the mask of the clip, and the copy of the destination for the draws that read it.
+        // The data texture, the pages of the masks of clips, and the copy of the destination for the draws that read
+        // it.
         let clip_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("compositor_renderer clip"),
-            entries: &[load_entry(0), load_entry(1), load_entry(2)],
+            entries: &(0..2 + MAX_CLIP_PAGES as u32).map(load_entry).collect::<Vec<_>>(),
         });
         let clip = Some(&clip_bind_group_layout);
-
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("compositor_renderer primitives"),
-            source: wgpu::ShaderSource::Wgsl(
-                concat!(
-                    include_str!("coverage.wgsl"),
-                    include_str!("clip.wgsl"),
-                    include_str!("primitives.wgsl"),
-                    include_str!("gradient.wgsl")
-                )
-                .into(),
-            ),
-        });
-        let fill_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("compositor_renderer fill"),
-            bind_group_layouts: &[clip, Some(&gradient_bind_group_layout)],
-            immediate_size: 0,
-        });
-        let texture_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("compositor_renderer texture"),
-            bind_group_layouts: &[clip, Some(&texture_bind_group_layout)],
-            immediate_size: 0,
-        });
-        // Group 2 holds the mask.
-        let masked_texture_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("compositor_renderer masked texture"),
-            bind_group_layouts: &[clip, Some(&texture_bind_group_layout), Some(&texture_bind_group_layout)],
-            immediate_size: 0,
-        });
-        let pipelines = [false, true].map(|clipped| {
-            Pipeline::ALL.map(|pipeline| {
-                let (layout, entry) = match pipeline {
-                    Pipeline::MaskedTexture => (&masked_texture_layout, "masked_texture_fragment"),
-                    _ if pipeline.samples_texture() => (&texture_layout, "texture_fragment"),
-                    _ => (&fill_layout, "fill_fragment"),
-                };
-                create_pipeline(
-                    device,
-                    &module,
-                    layout,
-                    entry,
-                    TEXTURE_FORMAT,
-                    pipeline.blend(),
-                    clipped,
-                )
-            })
-        });
-        // The shapes of shadows are drawn in white into a texture of one byte per texel, which takes the red channel,
-        // with source-over blending, as Skia draws the glyphs of a text shadow into a layer. The inner part of a ring is
-        // subtracted.
-        let subtract = wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::One,
-            dst_factor: wgpu::BlendFactor::One,
-            operation: wgpu::BlendOperation::ReverseSubtract,
-        };
-        let subtract = Some(wgpu::BlendState {
-            color: subtract,
-            alpha: subtract,
-        });
-        let mask_fill_pipelines = [Pipeline::FillSourceOver.blend(), subtract].map(|blend| {
-            create_pipeline(
-                device,
-                &module,
-                &fill_layout,
-                "fill_fragment",
-                wgpu::TextureFormat::R8Unorm,
-                blend,
-                false,
-            )
-        });
 
         let quad_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("compositor_renderer quads"),
@@ -861,19 +801,27 @@ impl Renderer {
                 count: None,
             }],
         });
-        let quad_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("compositor_renderer quads"),
-            source: wgpu::ShaderSource::Wgsl(
-                concat!(
-                    include_str!("coverage.wgsl"),
-                    include_str!("clip.wgsl"),
-                    include_str!("quads.wgsl"),
-                    include_str!("gradient.wgsl")
-                )
-                .into(),
-            ),
+        // Groups 2 and 3 hold the mask texture and the alpha texture of the quads that fills draw.
+        let fill_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("compositor_renderer fill"),
+            bind_group_layouts: &[
+                clip,
+                Some(&gradient_bind_group_layout),
+                Some(&quad_bind_group_layout),
+                Some(&quad_bind_group_layout),
+            ],
+            immediate_size: 0,
         });
-        // Group 1 holds the alpha texture, group 2 the mask texture and group 3 the gradient texture.
+        let texture_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("compositor_renderer texture"),
+            bind_group_layouts: &[clip, Some(&texture_bind_group_layout)],
+            immediate_size: 0,
+        });
+        let masked_texture_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("compositor_renderer masked texture"),
+            bind_group_layouts: &[clip, Some(&texture_bind_group_layout), Some(&texture_bind_group_layout)],
+            immediate_size: 0,
+        });
         let quad_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("compositor_renderer quads"),
             bind_group_layouts: &[
@@ -884,49 +832,11 @@ impl Renderer {
             ],
             immediate_size: 0,
         });
-        let quad_pipelines = [false, true].map(|clipped| {
-            create_quad_pipeline(
-                device,
-                &quad_module,
-                &quad_layout,
-                "fragment_main",
-                TEXTURE_FORMAT,
-                Pipeline::FillSourceOver.blend(),
-                clipped,
-            )
-        });
-        let mask_quad_pipelines = MaskQuads::ALL.map(|pipeline| {
-            create_quad_pipeline(
-                device,
-                &quad_module,
-                &quad_layout,
-                pipeline.fragment_entry(),
-                wgpu::TextureFormat::R8Unorm,
-                pipeline.blend(),
-                false,
-            )
-        });
-
-        let shadow_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("compositor_renderer shadows"),
-            source: wgpu::ShaderSource::Wgsl(
-                concat!(
-                    include_str!("coverage.wgsl"),
-                    include_str!("clip.wgsl"),
-                    include_str!("region.wgsl"),
-                    include_str!("shadow.wgsl")
-                )
-                .into(),
-            ),
-        });
-        // Group 1 holds the page of the region of a shadow, group 2 the page of its clip.
         let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("compositor_renderer shadows"),
             bind_group_layouts: &[clip, Some(&texture_bind_group_layout), Some(&texture_bind_group_layout)],
             immediate_size: 0,
         });
-        let shadow_pipelines =
-            [false, true].map(|clipped| create_shadow_pipeline(device, &shadow_module, &shadow_layout, clipped));
         let blur_pipelines = BlurPipelines::new(device, &texture_bind_group_layout, &gradient_bind_group_layout);
 
         let image_texture_entry = |binding| wgpu::BindGroupLayoutEntry {
@@ -943,34 +853,30 @@ impl Renderer {
             label: Some("compositor_renderer image"),
             entries: &[image_texture_entry(0), image_texture_entry(1)],
         });
-        let image_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("compositor_renderer images"),
-            source: wgpu::ShaderSource::Wgsl(
-                concat!(
-                    include_str!("coverage.wgsl"),
-                    include_str!("clip.wgsl"),
-                    include_str!("images.wgsl")
-                )
-                .into(),
-            ),
-        });
         let image_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("compositor_renderer images"),
             bind_group_layouts: &[clip, Some(&image_bind_group_layout)],
             immediate_size: 0,
         });
-        let image_pipelines = [false, true].map(|clipped| {
-            ImagePipeline::ALL.map(|pipeline| {
-                create_image_pipeline(
-                    device,
-                    &image_module,
-                    &image_layout,
-                    "fragment_main",
-                    pipeline.blend(),
-                    clipped,
-                )
-            })
-        });
+        let mut pipelines = Pipelines::new(
+            device,
+            Layouts {
+                fill: fill_layout,
+                texture: texture_layout,
+                masked_texture: masked_texture_layout,
+                quads: quad_layout,
+                images: image_layout,
+                shadows: shadow_layout,
+            },
+        );
+        // Long runs of glyph masks are on the first frame of most pages.
+        let mut rare_pipelines = RarePipelines::default();
+        rare_pipelines.prepare(
+            device,
+            &mut pipelines.modules,
+            &pipelines.layouts,
+            LONG_QUAD_RUN_PIPELINE,
+        );
         let empty_texture = create_byte_texture(device, "compositor_renderer empty", 1, 1);
         let empty_bind_group = create_quad_bind_group(device, &quad_bind_group_layout, &empty_texture);
         let empty_view = empty_texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -995,16 +901,11 @@ impl Renderer {
             device,
             &clip_bind_group_layout,
             &empty_gradient_texture,
+            &[],
             &empty_view,
             &empty_view,
         );
-        // A new buffer is zeroed, so value 0 is no clip.
-        let clip_buffer = create_clip_buffer(device, 1);
         let filter_pipelines = FilterPipelines::new(device, &texture_bind_group_layout, &gradient_bind_group_layout);
-        let rare_pipelines = RarePipelines::new(
-            [module, quad_module, image_module],
-            [fill_layout, texture_layout, quad_layout, image_layout],
-        );
 
         Self {
             device: device.clone(),
@@ -1014,9 +915,7 @@ impl Renderer {
             gradient_bind_group_layout,
             bilinear_sampler,
             pipelines,
-            quad_pipelines,
             image_bind_group_layout,
-            image_pipelines,
             mip_generator: MipGenerator::new(device),
             frame: PendingFrame::new(device),
             replaced: Vec::new(),
@@ -1035,9 +934,6 @@ impl Renderer {
             gradient_texels: Vec::new(),
             gradient_headers: HashMap::new(),
             empty_gradient_bind_group,
-            mask_fill_pipelines,
-            mask_quad_pipelines,
-            shadow_pipelines,
             empty_texture_bind_group,
             blur_pipelines,
             pool: TexturePool::default(),
@@ -1051,10 +947,11 @@ impl Renderer {
             clip_bind_group,
             empty_gradient_texture,
             empty_view,
-            // Value 0 is no clip.
-            clip_values: vec![0],
-            clip_buffer,
             rare_pipelines,
+            long_quad_run: match device.adapter_info().device_type {
+                wgpu::DeviceType::Cpu => LONG_QUAD_RUN_ON_CPU,
+                _ => LONG_QUAD_RUN,
+            },
             filter_pipelines,
             filter_instances: Vec::new(),
             filter_buffer: None,
@@ -1564,6 +1461,8 @@ impl Renderer {
         let max_region_side = self.max_texture_size().min(blur::MAX_POOL_SIDE);
         let mut batches = Batches {
             instances: std::mem::take(&mut self.instances),
+            quad_count: 0,
+            quads_in_long_run: false,
             quads: std::mem::take(&mut self.quads),
             alpha_bytes: std::mem::take(&mut self.alpha_bytes),
             used_alpha_textures: self.used_alpha_textures,
@@ -1587,13 +1486,12 @@ impl Renderer {
             scissor: (0, 0, target_size.0, target_size.1),
             scissor_is_empty: false,
             requested_scissor: (0, 0, target_size.0, target_size.1),
-            emitted_scissor: Some((0, 0, target_size.0, target_size.1)),
+            emitted_scissor: (0, 0, target_size.0, target_size.1),
+            draw_target: Target::whole(target_size),
             clips: Vec::new(),
             clip_indices: HashMap::new(),
             clip: None,
-            emitted_clip: None,
             state_changed: false,
-            clip_values: std::mem::take(&mut self.clip_values),
             dropped_draws: 0,
             destination: DestinationReads::default(),
             target_copyable: target.texture.usage().contains(wgpu::TextureUsages::COPY_SRC),
@@ -1603,7 +1501,13 @@ impl Renderer {
         };
         // The gradients of a list are known by their addresses, which other lists can use for other gradients.
         batches.gradient_headers.clear();
+        let mut run_end = 0;
         for (index, draw) in draws.iter().enumerate() {
+            if index >= run_end {
+                let (length, quads) = quad_run(&draws[index..]);
+                run_end = index + length;
+                batches.quads_in_long_run = quads >= self.long_quad_run;
+            }
             if Some(index) != skipped {
                 batches.add(draw);
             }
@@ -1652,6 +1556,7 @@ impl Renderer {
             ..
         } = list;
         if !batches.mip_jobs.is_empty() {
+            self.mip_generator.make_pipeline(&self.device);
             self.frame.settle(&self.device);
             let encoder = self.frame.encoder(&self.device);
             self.mip_generator.encode(&self.device, encoder, &batches.mip_jobs);
@@ -1674,10 +1579,11 @@ impl Renderer {
     /// Records the passes of a planned list into the pending frame: the passes before its draws, then the pass of its
     /// draws, which continues the open pass into the target where no pass comes before it.
     fn record(&mut self, target: &Texture, load: wgpu::LoadOp<wgpu::Color>, list: PlannedList<'_>) {
+        let pipelines_made = self.prepare_pipelines(&list);
         let PlannedList {
             mut batches,
             shadow_passes,
-            mut clip_pages,
+            clip_pages,
             filter_textures,
             filter_passes,
             blur_instances,
@@ -1685,8 +1591,8 @@ impl Renderer {
             marks,
         } = list;
         let mut stats = RenderStats {
-            instances: (batches.instances.len() - marks.instances) as u32,
-            quads: (batches.quads.len() - marks.quads) as u32,
+            instances: (batches.instances.len() - marks.instances) as u32 - batches.quad_count,
+            quads: (batches.quads.len() - marks.quads) as u32 + batches.quad_count,
             alpha_textures: batches
                 .first_alpha_texture
                 .map_or(0, |first| batches.used_alpha_textures - first) as u32,
@@ -1707,8 +1613,7 @@ impl Renderer {
         // The arrays go back to the renderer at once, as the reservation below reads them.
         self.give_back(&mut batches, blur_instances, filter_instances);
         self.reserve_frame_resources();
-        stats.pipelines_made = self.prepare_rare_pipelines(&batches)
-            + filter::prepare_pipelines(&self.device, &mut self.filter_pipelines, &filter_passes);
+        stats.pipelines_made = pipelines_made;
         let gradient_bind_group = self
             .gradient_texture
             .as_ref()
@@ -1729,23 +1634,16 @@ impl Renderer {
                 height,
             )
         });
-        let destination_view = destination_copy.as_ref().map_or(&self.empty_view, |copy| &copy.view);
-        for page in &mut clip_pages {
-            page.bind_group = Some(create_clip_bind_group(
-                &self.device,
-                &self.clip_bind_group_layout,
-                data_texture,
-                &page.texture.view,
-                destination_view,
-            ));
-        }
-        let clip_group_with_copy = destination_copy.as_ref().map(|copy| {
+        // Group 0 of the list: the data texture, the pages of the masks of its clips, and the copy of the destination.
+        let list_clip_group = (!clip_pages.is_empty() || destination_copy.is_some()).then(|| {
+            let pages: Vec<&wgpu::TextureView> = clip_pages.iter().map(|page| &page.texture.view).collect();
             create_clip_bind_group(
                 &self.device,
                 &self.clip_bind_group_layout,
                 data_texture,
+                &pages,
                 &self.empty_view,
-                &copy.view,
+                destination_copy.as_ref().map_or(&self.empty_view, |copy| &copy.view),
             )
         });
 
@@ -1796,9 +1694,7 @@ impl Renderer {
         stats.passes += stats.filter_passes;
         self.frame.counters.render_passes += u64::from(stats.passes);
         let bindings = ListBindings {
-            clips: &batches.clips,
-            clip_pages: &clip_pages,
-            clip_group: clip_group_with_copy.as_ref().unwrap_or(&self.clip_bind_group),
+            clip_group: list_clip_group.as_ref().unwrap_or(&self.clip_bind_group),
             gradients: gradient_bind_group,
             shadow_passes: &shadow_passes,
             filter_jobs: &batches.filter_jobs,
@@ -1815,11 +1711,8 @@ impl Renderer {
             let (mut pass, continued) =
                 self.frame
                     .pass_for_list(&self.device, &target.texture, &target.view, load, !has_passes_before);
-            let mut list_state = ListState {
-                // A pass that an earlier list began has the scissor rect of that list.
-                scissor: continued.then_some((0, 0, target.width(), target.height())),
-                clip: None,
-            };
+            // A pass that an earlier list began has the scissor rect of that list.
+            let mut scissor = continued.then_some((0, 0, target.width(), target.height()));
             let mut start = 0;
             loop {
                 let end = batches.steps[start..]
@@ -1827,7 +1720,7 @@ impl Renderer {
                     .position(|step| matches!(step, Step::CopyDestination(_) | Step::Backdrop(_)))
                     .map_or(batches.steps.len(), |offset| start + offset);
                 stats.draw_calls +=
-                    self.encode_list_steps(&mut pass, &batches.steps[start..end], &mut list_state, &bindings);
+                    self.encode_list_steps(&mut pass, &batches.steps[start..end], &mut scissor, &bindings);
                 stats.passes += 1;
                 match (batches.steps.get(end), &destination_copy) {
                     (Some(Step::Backdrop(job)), _) => {
@@ -1917,7 +1810,6 @@ impl Renderer {
         self.images = std::mem::take(&mut batches.images);
         self.shadow_instances = std::mem::take(&mut batches.shadow_instances);
         self.kernels = std::mem::take(&mut batches.kernels);
-        self.clip_values = std::mem::take(&mut batches.clip_values);
         self.blur_instances = blur_instances;
         self.filter_instances = filter_instances;
     }
@@ -1930,7 +1822,6 @@ impl Renderer {
             && self.shadow_instances.is_empty()
             && self.blur_instances.is_empty()
             && self.filter_instances.is_empty()
-            && self.clip_values.len() <= 1
             && self.gradient_texels.is_empty()
             && self.kernels.texels.is_empty()
             && self.used_alpha_textures == 0
@@ -1944,7 +1835,6 @@ impl Renderer {
             shadows: self.shadow_instances.len(),
             blurs: self.blur_instances.len(),
             filters: self.filter_instances.len(),
-            clip_values: self.clip_values.len(),
             gradient_texels: self.gradient_texels.len(),
             kernel_texels: self.kernels.texels.len(),
             alpha_textures: self.used_alpha_textures,
@@ -2011,14 +1901,6 @@ impl Renderer {
                 }));
             }
         }
-        if self.clip_values.len() > 1 && self.clip_buffer.size() < size_of_val(self.clip_values.as_slice()) as u64 {
-            counters.buffers_made += 1;
-            let old = std::mem::replace(
-                &mut self.clip_buffer,
-                create_clip_buffer(device, self.clip_values.len()),
-            );
-            self.replaced.push(Replaced::Clips(old));
-        }
         let blur_bytes = size_of_val(self.blur_instances.as_slice()) as u64;
         if let Some(old) = grow_buffer(
             device,
@@ -2058,6 +1940,7 @@ impl Renderer {
                 device,
                 &self.clip_bind_group_layout,
                 &texture,
+                &[],
                 &self.empty_view,
                 &self.empty_view,
             );
@@ -2143,19 +2026,12 @@ impl Renderer {
                 writer.buffer(buffer, chunk);
             }
         }
-        // Value 0 of the clip buffer is always 0, so a frame without clips writes nothing.
-        let clip_values: &[u8] = if self.clip_values.len() > 1 {
-            bytemuck::cast_slice(&self.clip_values)
-        } else {
-            &[]
-        };
         let blur_instances: &[u8] = bytemuck::cast_slice(&self.blur_instances);
         let filter_instances: &[u8] = bytemuck::cast_slice(&self.filter_instances);
         let gradient_texels: &[u8] = bytemuck::cast_slice(&self.gradient_texels);
         let kernel_texels: &[u8] = bytemuck::cast_slice(&self.kernels.texels);
         let gradient_row = GRADIENT_TEXTURE_WIDTH * size_of::<[f32; 4]>() as u32;
         let kernel_row = KERNEL_TEXTURE_WIDTH * size_of::<[f32; 4]>() as u32;
-        writer.buffer(&self.clip_buffer, clip_values);
         if let Some(buffer) = &self.blur_buffer {
             writer.buffer(buffer, blur_instances);
         }
@@ -2177,7 +2053,6 @@ impl Renderer {
         }
         for replaced in &self.replaced {
             match replaced {
-                Replaced::Clips(buffer) => writer.buffer(buffer, clip_values),
                 Replaced::Blurs(buffer) => writer.buffer(buffer, blur_instances),
                 Replaced::Filters(buffer) => writer.buffer(buffer, filter_instances),
                 Replaced::Gradients(texture) => writer.texel_rows(texture, gradient_row, gradient_texels),
@@ -2213,7 +2088,6 @@ impl Renderer {
         self.shadow_instances.clear();
         self.blur_instances.clear();
         self.filter_instances.clear();
-        self.clip_values.truncate(1);
         self.gradient_texels.clear();
         self.kernels.clear();
         self.used_alpha_textures = 0;
@@ -2246,7 +2120,10 @@ impl Renderer {
             };
             let mut pass = blur::begin_pass(encoder, "compositor_renderer shadow levels", &mask.view, false);
             pass_count += 1;
-            pass.set_pipeline(self.blur_pipelines.prepare(BlurFormat::Mask));
+            let Some(pipeline) = self.blur_pipelines.get(BlurPass::Prepare(BlurFormat::Mask)) else {
+                continue;
+            };
+            pass.set_pipeline(pipeline);
             pass.set_vertex_buffer(0, blur_buffer.slice(..));
             for (source, instances) in runs {
                 let Some(source) = &passes.pages[*source].mask else {
@@ -2266,7 +2143,10 @@ impl Renderer {
             for (source, target, instances, clear) in [(mask, temp, horizontal, true), (temp, mask, vertical, false)] {
                 let mut pass = blur::begin_pass(encoder, "compositor_renderer shadow blur", &target.view, clear);
                 pass_count += 1;
-                pass.set_pipeline(self.blur_pipelines.blur(BlurFormat::Mask));
+                let Some(pipeline) = self.blur_pipelines.get(BlurPass::Blur(BlurFormat::Mask)) else {
+                    continue;
+                };
+                pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &source.bind_group, &[]);
                 pass.set_bind_group(1, kernel_bind_group, &[]);
                 pass.set_vertex_buffer(0, blur_buffer.slice(..));
@@ -2283,7 +2163,6 @@ impl Renderer {
         let mut bound_fills = None;
         let mut bound_quads = None;
         // The draws into a page have no clip. Group 0 gives the shapes of clips their data.
-        pass.set_vertex_buffer(1, self.clip_buffer.slice(..));
         pass.set_bind_group(CLIP_GROUP, &self.clip_bind_group, &[]);
         for step in steps {
             match step {
@@ -2292,8 +2171,13 @@ impl Renderer {
                 }
                 MaskStep::Fills { subtract, instances } => {
                     if bound_fills != Some(*subtract) {
-                        pass.set_pipeline(&self.mask_fill_pipelines[usize::from(*subtract)]);
+                        let Some(pipeline) = self.pipelines.get(Key::MaskFill(*subtract)) else {
+                            continue;
+                        };
+                        pass.set_pipeline(pipeline);
                         pass.set_bind_group(1, &self.empty_gradient_bind_group, &[]);
+                        pass.set_bind_group(2, &self.empty_bind_group, &[]);
+                        pass.set_bind_group(3, &self.empty_bind_group, &[]);
                         bound_fills = Some(*subtract);
                         bound_quads = None;
                     }
@@ -2311,7 +2195,10 @@ impl Renderer {
                     instances,
                 } => {
                     if bound_quads != Some(*pipeline) {
-                        pass.set_pipeline(&self.mask_quad_pipelines[*pipeline as usize]);
+                        let Some(render_pipeline) = self.pipelines.get(Key::MaskQuads(*pipeline)) else {
+                            continue;
+                        };
+                        pass.set_pipeline(render_pipeline);
                         pass.set_bind_group(3, &self.empty_gradient_bind_group, &[]);
                         bound_quads = Some(*pipeline);
                         bound_fills = None;
@@ -2336,13 +2223,13 @@ impl Renderer {
         draw_calls
     }
 
-    /// Records the steps of a draw list between two breaks into a render pass. `state` holds the scissor rect and the
-    /// clip that the steps before set, and gets those that these steps set. Returns the number of draw calls.
+    /// Records the steps of a draw list between two breaks into a render pass. `scissor` holds the scissor rect that
+    /// the steps before set, and gets the one that these steps set. Returns the number of draw calls.
     fn encode_list_steps(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         steps: &[Step<'_>],
-        state: &mut ListState,
+        scissor: &mut Option<(u32, u32, u32, u32)>,
         bindings: &ListBindings<'_, '_>,
     ) -> u32 {
         let mut draw_calls = 0;
@@ -2355,48 +2242,36 @@ impl Renderer {
         let mut current_image_bind_group = None;
         let mut current_shadow_pages = None;
         let mut current_buffer = None;
-        // Every pipeline reads the clip from the second vertex buffer and from group 0. A new pass starts with the
-        // scissor rect and the clip of the pass before.
-        let mut clip_slot = state.clip.map_or(0, |index| bindings.clips[index].slot);
-        let mut current_clip_page = state.clip.and_then(|index| bindings.clips[index].page);
-        pass.set_vertex_buffer(1, self.clip_buffer.slice(u64::from(clip_slot) * 4..));
-        pass.set_bind_group(CLIP_GROUP, bindings.clip_group(current_clip_page), &[]);
-        if let Some((x, y, width, height)) = state.scissor {
+        // Every pipeline reads the clips of its instances with group 0, which the list binds once. A new pass starts
+        // with the scissor rect of the pass before.
+        pass.set_bind_group(CLIP_GROUP, bindings.clip_group, &[]);
+        if let Some((x, y, width, height)) = *scissor {
             pass.set_scissor_rect(x, y, width, height);
         }
-        // Whether the draws that follow have a clip, which selects the variant of their pipeline.
-        let mut clipped = clip_slot != 0;
         for step in steps {
             match step {
                 Step::Scissor { x, y, width, height } => {
                     pass.set_scissor_rect(*x, *y, *width, *height);
-                    state.scissor = Some((*x, *y, *width, *height));
-                }
-                Step::Clip(clip) => {
-                    state.clip = *clip;
-                    let clip = clip.map(|index| &bindings.clips[index]);
-                    clip_slot = clip.map_or(0, |clip| clip.slot);
-                    clipped = clip_slot != 0;
-                    pass.set_vertex_buffer(1, self.clip_buffer.slice(u64::from(clip_slot) * 4..));
-                    let page = clip.and_then(|clip| clip.page);
-                    if current_clip_page != page {
-                        pass.set_bind_group(CLIP_GROUP, bindings.clip_group(page), &[]);
-                        current_clip_page = page;
-                    }
+                    *scissor = Some((*x, *y, *width, *height));
                 }
                 Step::MaskedTextures {
                     texture,
                     mask,
+                    clipped,
                     instances,
                 } => {
-                    let pipeline = Pipeline::MaskedTexture;
-                    if current_pipeline != Some(Bound::Pipeline(pipeline, clipped)) {
-                        if !matches!(current_pipeline, Some(Bound::Pipeline(..))) {
+                    let key = Key::Draw(Pipeline::MaskedTexture, *clipped);
+                    if current_pipeline != Some(Bound::Pipeline(key)) {
+                        let Some(pipeline) = self.pipelines.get(key) else {
+                            continue;
+                        };
+                        if !matches!(current_pipeline, Some(Bound::Pipeline(Key::Draw(..)))) {
                             current_group1 = None;
                         }
-                        pass.set_pipeline(&self.pipelines[usize::from(clipped)][pipeline as usize]);
-                        current_pipeline = Some(Bound::Pipeline(pipeline, clipped));
+                        pass.set_pipeline(pipeline);
+                        current_pipeline = Some(Bound::Pipeline(key));
                     }
+                    current_mask = None;
                     let group1 = Group1::Texture(std::ptr::from_ref(*texture));
                     if current_group1 != Some(group1) {
                         pass.set_bind_group(1, &texture.bind_group, &[]);
@@ -2417,14 +2292,43 @@ impl Renderer {
                 Step::Draw {
                     pipeline,
                     texture,
+                    alpha_texture,
+                    mask,
+                    clipped,
                     instances,
                 } => {
-                    if current_pipeline != Some(Bound::Pipeline(*pipeline, clipped)) {
-                        if !matches!(current_pipeline, Some(Bound::Pipeline(..))) {
+                    let key = Key::Draw(*pipeline, *clipped);
+                    if current_pipeline != Some(Bound::Pipeline(key)) {
+                        let Some(render_pipeline) = self.pipelines.get(key) else {
+                            continue;
+                        };
+                        if !matches!(current_pipeline, Some(Bound::Pipeline(Key::Draw(..)))) {
                             current_group1 = None;
                         }
-                        pass.set_pipeline(&self.pipelines[usize::from(clipped)][*pipeline as usize]);
-                        current_pipeline = Some(Bound::Pipeline(*pipeline, clipped));
+                        // Only the fill pipelines have the textures of quads in groups 2 and 3.
+                        if pipeline.samples_texture() {
+                            current_alpha_texture = None;
+                            current_mask = None;
+                        }
+                        pass.set_pipeline(render_pipeline);
+                        current_pipeline = Some(Bound::Pipeline(key));
+                    }
+                    if !pipeline.samples_texture() {
+                        // A step that reads no alpha or mask texture keeps what is bound, if anything is.
+                        if must_bind(current_mask, mask.map(std::ptr::from_ref)) {
+                            let bind_group = mask
+                                .and_then(|mask| mask.mask_bind_group.as_ref())
+                                .unwrap_or(&self.empty_bind_group);
+                            pass.set_bind_group(2, bind_group, &[]);
+                            current_mask = Some(mask.map(std::ptr::from_ref));
+                        }
+                        if must_bind(current_alpha_texture, *alpha_texture) {
+                            let bind_group = alpha_texture
+                                .and_then(|index| self.alpha_textures.get(index as usize))
+                                .map_or(&self.empty_bind_group, |texture| &texture.bind_group);
+                            pass.set_bind_group(3, bind_group, &[]);
+                            current_alpha_texture = Some(*alpha_texture);
+                        }
                     }
                     // Texture draws read their texture from group 1, fills the gradient texture.
                     let group1 = texture.map_or(Group1::Gradients, |texture| {
@@ -2445,56 +2349,25 @@ impl Renderer {
                     pass.draw(0..6, instances.start - first..instances.end - first);
                     draw_calls += 1;
                 }
-                Step::Quads {
-                    alpha_texture,
-                    mask,
-                    instances,
-                } => {
-                    if current_pipeline != Some(Bound::QuadPipeline(clipped)) {
-                        pass.set_pipeline(&self.quad_pipelines[usize::from(clipped)]);
-                        pass.set_bind_group(3, bindings.gradients, &[]);
-                        current_pipeline = Some(Bound::QuadPipeline(clipped));
-                        current_group1 = None;
-                        current_alpha_texture = None;
-                        current_mask = None;
-                    }
-                    // A step that reads no alpha or mask texture keeps what is bound, if anything is.
-                    if must_bind(current_alpha_texture, *alpha_texture) {
-                        let bind_group = alpha_texture
-                            .and_then(|index| self.alpha_textures.get(index as usize))
-                            .map_or(&self.empty_bind_group, |texture| &texture.bind_group);
-                        pass.set_bind_group(1, bind_group, &[]);
-                        current_alpha_texture = Some(*alpha_texture);
-                    }
-                    let mask_pointer = mask.map(std::ptr::from_ref);
-                    if must_bind(current_mask, mask_pointer) {
-                        let bind_group = mask
-                            .and_then(|mask| mask.mask_bind_group.as_ref())
-                            .unwrap_or(&self.empty_bind_group);
-                        pass.set_bind_group(2, bind_group, &[]);
-                        current_mask = Some(mask_pointer);
-                    }
-                    // A step never spans two buffers, see Batches::push_quad().
-                    let buffer = instances.start as usize / QUADS_PER_BUFFER;
-                    if current_buffer != Some(BoundBuffer::Quads(buffer)) {
-                        pass.set_vertex_buffer(0, self.quad_buffers[buffer].slice(..));
-                        current_buffer = Some(BoundBuffer::Quads(buffer));
-                    }
-                    let first = (buffer * QUADS_PER_BUFFER) as u32;
-                    pass.draw(0..6, instances.start - first..instances.end - first);
-                    draw_calls += 1;
-                }
                 Step::Images {
                     pipeline,
                     bind_group,
+                    clipped,
                     instances,
                 } => {
-                    if current_pipeline != Some(Bound::ImagePipeline(*pipeline, clipped)) {
-                        if !matches!(current_pipeline, Some(Bound::ImagePipeline(..))) {
+                    let key = Key::Image(*pipeline, *clipped);
+                    if current_pipeline != Some(Bound::Pipeline(key)) {
+                        let Some(pipeline) = self.pipelines.get(key) else {
+                            continue;
+                        };
+                        if !matches!(current_pipeline, Some(Bound::Pipeline(Key::Image(..)))) {
                             current_image_bind_group = None;
                         }
-                        pass.set_pipeline(&self.image_pipelines[usize::from(clipped)][*pipeline as usize]);
-                        current_pipeline = Some(Bound::ImagePipeline(*pipeline, clipped));
+                        pass.set_pipeline(pipeline);
+                        current_pipeline = Some(Bound::Pipeline(key));
+                        current_group1 = None;
+                        current_alpha_texture = None;
+                        current_mask = None;
                     }
                     if current_image_bind_group.as_ref() != Some(bind_group) {
                         pass.set_bind_group(1, bind_group, &[]);
@@ -2510,10 +2383,17 @@ impl Renderer {
                     pass.draw(0..6, instances.start - first..instances.end - first);
                     draw_calls += 1;
                 }
-                Step::Shadows { instances } => {
-                    if current_pipeline != Some(Bound::ShadowPipeline(clipped)) {
-                        pass.set_pipeline(&self.shadow_pipelines[usize::from(clipped)]);
-                        current_pipeline = Some(Bound::ShadowPipeline(clipped));
+                Step::Shadows { clipped, instances } => {
+                    let key = Key::Shadow(*clipped);
+                    if current_pipeline != Some(Bound::Pipeline(key)) {
+                        let Some(pipeline) = self.pipelines.get(key) else {
+                            continue;
+                        };
+                        pass.set_pipeline(pipeline);
+                        current_pipeline = Some(Bound::Pipeline(key));
+                        current_group1 = None;
+                        current_alpha_texture = None;
+                        current_mask = None;
                         current_shadow_pages = None;
                     }
                     // A step never spans two buffers, see Batches::push_shadow().
@@ -2553,13 +2433,13 @@ impl Renderer {
                 Step::Rare {
                     pipeline: (program, output),
                     source,
-                    slot,
+                    clipped,
                     instances,
                 } => {
                     let key = RareKey {
                         program: *program,
                         output: *output,
-                        clipped,
+                        clipped: *clipped,
                     };
                     // The pipelines of the steps were made before the list was recorded.
                     let Some(pipeline) = self.rare_pipelines.get(key) else {
@@ -2581,7 +2461,11 @@ impl Renderer {
                             };
                             pass.set_bind_group(1, bind_group, &[]);
                         }
-                        RareSource::Gradients => pass.set_bind_group(1, bindings.gradients, &[]),
+                        RareSource::Gradients => {
+                            pass.set_bind_group(1, bindings.gradients, &[]);
+                            pass.set_bind_group(2, &self.empty_bind_group, &[]);
+                            pass.set_bind_group(3, &self.empty_bind_group, &[]);
+                        }
                         RareSource::Texture(texture) => pass.set_bind_group(1, &texture.bind_group, &[]),
                         RareSource::Image(bind_group) => pass.set_bind_group(1, bind_group, &[]),
                         RareSource::Quads { alpha_texture, mask } => {
@@ -2612,16 +2496,9 @@ impl Renderer {
                         pass.set_vertex_buffer(0, buffers[buffer].slice(..));
                         current_buffer = Some(bound(buffer));
                     }
-                    // A draw that reads the destination reads its own value in place of the clip.
-                    if let Some(slot) = slot {
-                        pass.set_vertex_buffer(1, self.clip_buffer.slice(u64::from(*slot) * 4..));
-                    }
                     let first = (buffer * per_buffer) as u32;
                     pass.draw(0..6, instances.start - first..instances.end - first);
                     draw_calls += 1;
-                    if slot.is_some() {
-                        pass.set_vertex_buffer(1, self.clip_buffer.slice(u64::from(clip_slot) * 4..));
-                    }
                 }
                 // The steps are split at the breaks.
                 Step::CopyDestination(_) | Step::Backdrop(_) => {}
@@ -2630,28 +2507,58 @@ impl Renderer {
         draw_calls
     }
 
-    /// Makes the pipelines that the rare steps of the list use and that do not exist yet. Returns how many it made.
-    fn prepare_rare_pipelines(&mut self, batches: &Batches<'_>) -> u32 {
-        let mut made = 0;
-        let mut clipped = false;
-        for step in &batches.steps {
+    /// Makes the pipelines that a planned list uses and that do not exist yet: those of its steps, of the passes of
+    /// its shadows, clips and filters, and of its mip levels. Returns how many it made.
+    fn prepare_pipelines(&mut self, list: &PlannedList<'_>) -> u32 {
+        let device = &self.device;
+        let mut made = u32::from(!list.batches.mip_jobs.is_empty() && self.mip_generator.make_pipeline(device));
+        let mut make = |key| made += u32::from(self.pipelines.make(device, key));
+        for step in &list.batches.steps {
             match step {
-                Step::Clip(clip) => clipped = clip.is_some(),
-                Step::Rare {
-                    pipeline: (program, output),
-                    ..
-                } => {
-                    let key = RareKey {
-                        program: *program,
-                        output: *output,
-                        clipped,
-                    };
-                    made += u32::from(self.rare_pipelines.prepare(&self.device, key));
-                }
-                _ => {}
+                Step::Draw { pipeline, clipped, .. } => make(Key::Draw(*pipeline, *clipped)),
+                Step::MaskedTextures { clipped, .. } => make(Key::Draw(Pipeline::MaskedTexture, *clipped)),
+                Step::Images { pipeline, clipped, .. } => make(Key::Image(*pipeline, *clipped)),
+                Step::Shadows { clipped, .. } => make(Key::Shadow(*clipped)),
+                Step::Scissor { .. } | Step::Rare { .. } | Step::CopyDestination(_) | Step::Backdrop(_) => {}
             }
         }
-        made
+        let shadow_steps = list.shadow_passes.pages.iter().flat_map(|page| &page.steps);
+        for step in shadow_steps.chain(list.clip_pages.iter().flat_map(|page| &page.steps)) {
+            match step {
+                MaskStep::Fills { subtract, .. } => make(Key::MaskFill(*subtract)),
+                MaskStep::Quads { pipeline, .. } => make(Key::MaskQuads(*pipeline)),
+                MaskStep::Scissor(_) => {}
+            }
+        }
+        for step in &list.batches.steps {
+            if let Step::Rare {
+                pipeline: (program, output),
+                clipped,
+                ..
+            } = step
+            {
+                let key = RareKey {
+                    program: *program,
+                    output: *output,
+                    clipped: *clipped,
+                };
+                let (modules, layouts) = (&mut self.pipelines.modules, &self.pipelines.layouts);
+                made += u32::from(self.rare_pipelines.prepare(device, modules, layouts, key));
+            }
+        }
+        let shadow_passes = &list.shadow_passes;
+        for (needed, pass) in [
+            (!shadow_passes.prepares.is_empty(), BlurPass::Prepare(BlurFormat::Mask)),
+            (!shadow_passes.blurs.is_empty(), BlurPass::Blur(BlurFormat::Mask)),
+        ] {
+            made += u32::from(needed && self.blur_pipelines.make(device, pass));
+        }
+        made + filter::prepare_pipelines(
+            device,
+            &mut self.filter_pipelines,
+            &mut self.blur_pipelines,
+            &list.filter_passes,
+        )
     }
 
     /// Blurs the texels of a rect of `source` and writes a rect of the result into `destination`, as Skia's blur image
@@ -2789,6 +2696,15 @@ impl Renderer {
         self.blur_instances = instances;
         self.reserve_frame_resources();
 
+        for (needed, pass) in [
+            (true, BlurPass::Prepare(format)),
+            (blurs > 0, BlurPass::Blur(format)),
+            (true, BlurPass::Output),
+        ] {
+            if needed {
+                self.blur_pipelines.make(&self.device, pass);
+            }
+        }
         self.record_atlas_uploads();
         self.frame.settle(&self.device);
         let mut encoder = self.frame.take_encoder(&self.device);
@@ -2805,7 +2721,9 @@ impl Renderer {
                     &textures[0].view,
                     true,
                 );
-                pass.set_pipeline(self.blur_pipelines.prepare(format));
+                if let Some(pipeline) = self.blur_pipelines.get(BlurPass::Prepare(format)) {
+                    pass.set_pipeline(pipeline);
+                }
                 pass.set_bind_group(0, &source.bind_group, &[]);
                 pass.set_vertex_buffer(0, buffer.slice(..));
                 pass.draw(0..6, first..first + 1);
@@ -2815,7 +2733,9 @@ impl Renderer {
             for index in 0..blurs {
                 let next = 1 - current;
                 let mut pass = blur::begin_pass(&mut encoder, "compositor_renderer blur", &textures[next].view, true);
-                pass.set_pipeline(self.blur_pipelines.blur(format));
+                if let Some(pipeline) = self.blur_pipelines.get(BlurPass::Blur(format)) {
+                    pass.set_pipeline(pipeline);
+                }
                 pass.set_bind_group(0, &textures[current].bind_group, &[]);
                 pass.set_bind_group(1, kernel_bind_group, &[]);
                 pass.set_vertex_buffer(0, buffer.slice(..));
@@ -2839,7 +2759,9 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(self.blur_pipelines.output());
+            if let Some(pipeline) = self.blur_pipelines.get(BlurPass::Output) {
+                pass.set_pipeline(pipeline);
+            }
             pass.set_bind_group(0, &textures[current].bind_group, &[]);
             pass.set_vertex_buffer(0, buffer.slice(..));
             pass.draw(0..6, last..last + 1);
@@ -2940,13 +2862,6 @@ fn list_data_bytes(
         + added(filter_instances.len(), marks.filters, size_of::<FilterInstance>())
         + added(batches.gradient_texels.len(), marks.gradient_texels, texel)
         + added(batches.kernels.texels.len(), marks.kernel_texels, texel);
-    // The first list with clips also writes value 0, which is no clip.
-    if batches.clip_values.len() > marks.clip_values {
-        bytes += added(batches.clip_values.len(), marks.clip_values, size_of::<u32>());
-        if marks.clip_values == 1 {
-            bytes += size_of::<u32>() as u64;
-        }
-    }
     // Coverage bytes go in whole rows.
     if let Some(first) = batches.first_alpha_texture {
         for index in first..batches.used_alpha_textures {
@@ -3135,42 +3050,33 @@ fn create_gradient_bind_group(
     })
 }
 
-/// The bind group of the clip: the data texture, a mask page, and the copy of the destination.
+/// The bind group of the clip: the data texture, the pages of masks, with `empty` where a list has fewer, and the copy
+/// of the destination.
 fn create_clip_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     data: &wgpu::Texture,
-    mask: &wgpu::TextureView,
+    pages: &[&wgpu::TextureView],
+    empty: &wgpu::TextureView,
     destination: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     let data = data.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut entries = vec![wgpu::BindGroupEntry {
+        binding: 0,
+        resource: wgpu::BindingResource::TextureView(&data),
+    }];
+    entries.extend((0..MAX_CLIP_PAGES).map(|index| wgpu::BindGroupEntry {
+        binding: 1 + index as u32,
+        resource: wgpu::BindingResource::TextureView(pages.get(index).copied().unwrap_or(empty)),
+    }));
+    entries.push(wgpu::BindGroupEntry {
+        binding: 1 + MAX_CLIP_PAGES as u32,
+        resource: wgpu::BindingResource::TextureView(destination),
+    });
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("compositor_renderer clip"),
         layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&data),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(mask),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::TextureView(destination),
-            },
-        ],
-    })
-}
-
-/// A buffer of the values of `count` clips. The draws read it as a vertex buffer.
-fn create_clip_buffer(device: &wgpu::Device, count: usize) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("compositor_renderer clips"),
-        size: (count.next_power_of_two().max(256) * size_of::<u32>()) as u64,
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
+        entries: &entries,
     })
 }
 
@@ -3255,6 +3161,10 @@ impl TexelCopy {
 /// The instances of a draw list, and the steps that draw them in order.
 struct Batches<'a> {
     instances: Vec<Instance>,
+    /// The quads of whole pixels of the list in `instances`, which fill pipelines draw, see `push_any_quad()`.
+    quad_count: u32,
+    /// True while the draws of a run of at least `Renderer::long_quad_run` quads come.
+    quads_in_long_run: bool,
     quads: Vec<QuadInstance>,
     images: Vec<ImageInstance>,
     /// The mip levels that the draws read and that are not up to date.
@@ -3290,18 +3200,16 @@ struct Batches<'a> {
     scissor_is_empty: bool,
     /// The scissor rect that the list set.
     requested_scissor: (u32, u32, u32, u32),
-    /// The scissor rect and the clip that the steps set last. The steps set them before the first draw that needs
-    /// them, so that a change that no draw sees does not break a batch.
-    emitted_scissor: Option<(u32, u32, u32, u32)>,
-    emitted_clip: Option<usize>,
+    /// The scissor rect that the steps set last, see `emit_state()`.
+    emitted_scissor: (u32, u32, u32, u32),
+    /// The target of the draws that come now, see `update_draw_target()`.
+    draw_target: Target,
     /// Set when the scissor rect or the clip changes, until the next draw.
     state_changed: bool,
     /// The clips of the list, the index of each by its address, and the current one.
     clips: Vec<ListClip<'a>>,
     clip_indices: HashMap<usize, usize>,
     clip: Option<usize>,
-    /// The value of each clip in the clip buffer, by its slot.
-    clip_values: Vec<u32>,
     dropped_draws: u32,
     /// The copies of the destination that draws with blend modes read, and whether the target can be copied.
     destination: DestinationReads,
@@ -3341,26 +3249,17 @@ enum FilterKind<'a> {
     },
 }
 
-/// An instance of a `Step::Rare`, which goes into the buffers of its kind.
-enum RareInstance {
-    Shape(Instance),
-    Quad(QuadInstance),
-    Image(ImageInstance),
-}
-
-/// What the passes of a draw list keep from one pass to the next, when the list breaks for a copy of the destination:
-/// the scissor rect and the clip that the steps set last.
-#[derive(Clone, Copy, Default)]
-struct ListState {
-    scissor: Option<(u32, u32, u32, u32)>,
-    clip: Option<usize>,
+/// An instance of a `Step::Rare`, which goes into the buffers of its kind. It holds a reference. When an arm of a match
+/// moved an instance into it, the compiler copied the instance before the match, so every draw paid for the copy.
+enum RareInstance<'i> {
+    Shape(&'i Instance),
+    Quad(&'i QuadInstance),
+    Image(&'i ImageInstance),
 }
 
 /// What the steps of a draw list bind, besides what they hold.
 struct ListBindings<'b, 'a> {
-    clips: &'b [ListClip<'a>],
-    clip_pages: &'b [ClipPage<'a>],
-    /// Group 0 for draws without a mask of a clip.
+    /// Group 0 of the list.
     clip_group: &'b wgpu::BindGroup,
     gradients: &'b wgpu::BindGroup,
     shadow_passes: &'b ShadowPasses<'a>,
@@ -3369,11 +3268,6 @@ struct ListBindings<'b, 'a> {
 }
 
 impl ListBindings<'_, '_> {
-    fn clip_group(&self, page: Option<usize>) -> &wgpu::BindGroup {
-        page.and_then(|page| self.clip_pages[page].bind_group.as_ref())
-            .unwrap_or(self.clip_group)
-    }
-
     /// The bind group of the result of a filter job for the program: in the layout of `Texture::bind_group` for texture
     /// draws, in that of image draws for the others.
     fn filtered(&self, job: usize, program: Program) -> Option<&wgpu::BindGroup> {
@@ -3436,10 +3330,10 @@ impl<'a> Batches<'a> {
             Draw::Clear(color) => {
                 let rect = Rect::new(0.0, 0.0, target_size.0 as f32, target_size.1 as f32);
                 let premultiplied = color.premultiplied();
-                if let Some(instance) =
-                    instance::fill(rect, None, &Transform::IDENTITY, premultiplied, 0, false, target_size)
+                let target = self.draw_target;
+                if let Some(fitted) = instance::fill(rect, None, &Transform::IDENTITY, premultiplied, 0, false, &target)
                 {
-                    self.push_fill(instance, BlendMode::Source, false, || None);
+                    self.push_fill(&fitted, BlendMode::Source, false, || None);
                 }
             }
             Draw::SetScissor(rect) => {
@@ -3457,9 +3351,10 @@ impl<'a> Batches<'a> {
                 let Some((color, paint)) = self.paint(paint, 1.0) else {
                     return;
                 };
-                if let Some(instance) = instance::fill(rect, None, &transform, color, paint, antialias, target_size) {
+                let target = self.draw_target;
+                if let Some(fitted) = instance::fill(rect, None, &transform, color, paint, antialias, &target) {
                     let bounds = || shadow::pixel_bounds(rect, &transform, target_edges(target_size));
-                    self.push_fill(instance, blend_mode, antialias, bounds);
+                    self.push_fill(&fitted, blend_mode, antialias, bounds);
                 }
             }
             Draw::FillRoundedRect {
@@ -3473,9 +3368,10 @@ impl<'a> Batches<'a> {
                 let Some((color, paint)) = self.paint(paint, 1.0) else {
                     return;
                 };
-                if let Some(instance) = instance::fill(rect, radii, &transform, color, paint, true, target_size) {
+                let target = self.draw_target;
+                if let Some(fitted) = instance::fill(rect, radii, &transform, color, paint, true, &target) {
                     let bounds = || shadow::pixel_bounds(rect, &transform, target_edges(target_size));
-                    self.push_fill(instance, blend_mode, true, bounds);
+                    self.push_fill(&fitted, blend_mode, true, bounds);
                 }
             }
             Draw::DrawTexture {
@@ -3490,34 +3386,40 @@ impl<'a> Batches<'a> {
                 if Arc::ptr_eq(&texture.state, &self.target) || texture.is_converted() {
                     return;
                 }
-                let Some(instance) = instance::texture(source, destination, &transform, filter, opacity, target_size)
-                else {
+                let target = self.draw_target;
+                let Some(fitted) = instance::texture(source, destination, &transform, filter, opacity, &target) else {
                     return;
                 };
+                let (instance, needs_scissor) = (&fitted.instance, fitted.needs_scissor);
                 match (blend_mode, self.is_clipped()) {
-                    (BlendMode::SourceOver, _) => self.push(Pipeline::TextureSourceOver, Some(texture), instance),
-                    (BlendMode::Source, false) => self.push(Pipeline::TextureReplace, Some(texture), instance),
+                    (BlendMode::SourceOver, _) => {
+                        self.push(Pipeline::TextureSourceOver, Some(texture), instance, needs_scissor);
+                    }
+                    (BlendMode::Source, false) => {
+                        self.push(Pipeline::TextureReplace, Some(texture), instance, needs_scissor);
+                    }
                     (BlendMode::Source, true) => {
                         // As for fills, see push_fill(): a fill of the same quad scales the destination by 1 - the
                         // coverage of the clip, then the texels times that coverage are added.
-                        let erase = instance::fill(destination, None, &transform, [1.0; 4], 0, false, target_size);
+                        let erase = instance::fill(destination, None, &transform, [1.0; 4], 0, false, &target);
                         if let Some(erase) = erase {
-                            self.push(Pipeline::FillErase, None, erase);
-                            self.push(Pipeline::TextureAdd, Some(texture), instance);
+                            self.push(Pipeline::FillErase, None, &erase.instance, erase.needs_scissor);
+                            self.push(Pipeline::TextureAdd, Some(texture), instance, needs_scissor);
                         }
                     }
                     (BlendMode::Clear, _) => {
                         // The fill of the same quad scales the destination by 1 - the coverage of the clip.
-                        let erase = instance::fill(destination, None, &transform, [1.0; 4], 0, false, target_size);
+                        let erase = instance::fill(destination, None, &transform, [1.0; 4], 0, false, &target);
                         if let Some(erase) = erase {
-                            self.push(Pipeline::FillErase, None, erase);
+                            self.push(Pipeline::FillErase, None, &erase.instance, erase.needs_scissor);
                         }
                     }
                     (mode, _) => {
                         let bounds = || shadow::pixel_bounds(destination, &transform, target_edges(target_size));
-                        if let Some((output, slot)) = self.rare_output(mode, bounds) {
-                            let instance = RareInstance::Shape(instance.without_blitter_opacity());
-                            self.push_rare(Program::Texture, output, RareSource::Texture(texture), slot, instance);
+                        if let Some((output, header)) = self.rare_output(mode, bounds) {
+                            let instance = RareInstance::Shape(&instance.without_blitter_opacity());
+                            let source = RareSource::Texture(texture);
+                            self.push_rare(Program::Texture, output, source, header, instance, needs_scissor);
                         }
                     }
                 }
@@ -3536,10 +3438,12 @@ impl<'a> Batches<'a> {
                 if self.plain_source(texture).is_none() || self.plain_source(mask).is_none() {
                     return;
                 }
-                let instance = instance::texture(source, destination, &transform, filter, opacity, target_size)
-                    .and_then(|instance| instance.with_mask(source, mask_source, kind));
-                if let Some(instance) = instance {
-                    self.push_masked(texture, mask, instance);
+                let target = self.draw_target;
+                let Some(fitted) = instance::texture(source, destination, &transform, filter, opacity, &target) else {
+                    return;
+                };
+                if let Some(instance) = fitted.instance.with_mask(source, mask_source, kind) {
+                    self.push_masked(texture, mask, &instance, fitted.needs_scissor);
                 }
             }
             Draw::FillCoverage {
@@ -3567,11 +3471,11 @@ impl<'a> Batches<'a> {
                     filter,
                     antialias,
                     clip,
-                    target_size,
+                    target: self.draw_target,
                 };
-                if let Some(instance) = image::image(source_texture, source, destination, constraint, &common) {
+                if let Some(fitted) = image::image(source_texture, source, destination, constraint, &common) {
                     let bounds = || shadow::pixel_bounds(destination, &transform, target_edges(target_size));
-                    self.push_image(texture, instance, blend_mode, bounds);
+                    self.push_image(texture, &fitted, blend_mode, bounds);
                 }
             }
             Draw::DrawImageRepeated {
@@ -3593,11 +3497,11 @@ impl<'a> Batches<'a> {
                     filter,
                     antialias,
                     clip,
-                    target_size,
+                    target: self.draw_target,
                 };
-                if let Some(instance) = image::repeated(source_texture, source, &tiling, area, &common) {
+                if let Some(fitted) = image::repeated(source_texture, source, &tiling, area, &common) {
                     let bounds = || shadow::pixel_bounds(area, &transform, target_edges(target_size));
-                    self.push_image(texture, instance, blend_mode, bounds);
+                    self.push_image(texture, &fitted, blend_mode, bounds);
                 }
             }
             Draw::DrawMask {
@@ -3612,15 +3516,17 @@ impl<'a> Batches<'a> {
                 let color = premultiplied_with_opacity(color, opacity);
                 let rect = IntRect::new(x, y, location.rect.width, location.rect.height);
                 let invisible = color[3] <= 0.0 && blend::keeps_destination_under_transparent(blend_mode);
-                if atlas.format() != AtlasFormat::Mask || invisible || !self.is_visible(rect) {
+                if atlas.format() != AtlasFormat::Mask || invisible {
                     return;
                 }
                 let Some(texture) = atlas.texture_for(location) else {
                     return;
                 };
+                if !self.is_visible(rect) {
+                    return;
+                }
                 // Pages are at most 4096 texels wide and high, so each position fits 16 bits.
                 let source = location.rect.x as u32 | (location.rect.y as u32) << 16;
-                let quad = QuadInstance::new(rect, QuadKind::Mask, source, color, 0, target_size);
                 let route = if blend_mode == BlendMode::SourceOver {
                     None
                 } else {
@@ -3630,15 +3536,16 @@ impl<'a> Batches<'a> {
                     };
                     Some(output)
                 };
-                self.push_any_quad(route, quad, None, Some(texture));
+                self.push_any_quad(route, (rect, QuadKind::Mask, source), color, 0, None, Some(texture));
             }
             Draw::Shadow(shadow) => {
                 let limits = shadow::Limits::new(self.scissor, target_size, self.max_region_side);
                 match shadow::plan(shadow, &limits, &mut self.kernels) {
                     Ok(None) => {}
                     Err(shadow::Dropped) => self.dropped_draws += 1,
-                    Ok(Some(Planned { instance, jobs })) => {
+                    Ok(Some(Planned { mut instance, jobs })) => {
                         let index = self.shadow_instances.len() as u32;
+                        instance.set_draw_clip(self.clip_value());
                         self.shadow_instances.push(instance);
                         for mut job in jobs.into_iter().flatten() {
                             job.instance = index;
@@ -3668,24 +3575,40 @@ impl<'a> Batches<'a> {
                 };
                 let rect = location.rect;
                 let source = Rect::new(rect.x as f32, rect.y as f32, rect.width as f32, rect.height as f32);
-                let Some(instance) = instance::texture(source, destination, &transform, filter, 1.0, target_size)
-                else {
+                let target = self.draw_target;
+                let Some(fitted) = instance::texture(source, destination, &transform, filter, 1.0, &target) else {
                     return;
                 };
-                let instance = instance.with_mask_color(color);
+                let instance = fitted.instance.with_mask_color(color);
                 if blend_mode == BlendMode::SourceOver {
-                    self.push(Pipeline::TextureSourceOver, Some(texture), instance);
+                    self.push(
+                        Pipeline::TextureSourceOver,
+                        Some(texture),
+                        &instance,
+                        fitted.needs_scissor,
+                    );
                     return;
                 }
                 let bounds = || shadow::pixel_bounds(destination, &transform, target_edges(target_size));
-                if let Some((output, slot)) = self.rare_output(blend_mode, bounds) {
+                if let Some((output, header)) = self.rare_output(blend_mode, bounds) {
                     let source = RareSource::Texture(texture);
-                    self.push_rare(Program::Texture, output, source, slot, RareInstance::Shape(instance));
+                    let instance = RareInstance::Shape(&instance);
+                    self.push_rare(Program::Texture, output, source, header, instance, fitted.needs_scissor);
                 }
             }
             Draw::DrawFiltered(filtered) => self.add_filtered(filtered),
             Draw::BackdropFilter(backdrop) => self.add_backdrop(backdrop),
         }
+    }
+
+    /// Sets the target of the draws that come now: their scissor rect, where the GPU does not apply it already, and
+    /// their clip.
+    fn update_draw_target(&mut self) {
+        self.draw_target = Target {
+            size: self.target_size,
+            scissor: (self.scissor != self.emitted_scissor).then(|| self.scissor_edges()),
+            clip: self.clip.map_or(0, |index| self.clips[index].value),
+        };
     }
 
     /// The scissor rect, as edges.
@@ -3739,7 +3662,7 @@ impl<'a> Batches<'a> {
         let Some(covered) = covered else {
             return;
         };
-        let (output, slot) = if draw.blend_mode == BlendMode::SourceOver {
+        let (output, header) = if draw.blend_mode == BlendMode::SourceOver {
             (Output::SourceOver, None)
         } else {
             let Some(route) = self.rare_output(draw.blend_mode, || Some(covered)) else {
@@ -3761,8 +3684,16 @@ impl<'a> Batches<'a> {
             passes: 0..0,
             image_bind_group: None,
         });
-        let instance = RareInstance::Shape(Instance::zeroed());
-        self.push_rare(Program::Texture, output, RareSource::Filtered(job), slot, instance);
+        // The result can reach past the scissor rect, so the GPU applies it.
+        let instance = RareInstance::Shape(&Instance::zeroed());
+        self.push_rare(
+            Program::Texture,
+            output,
+            RareSource::Filtered(job),
+            header,
+            instance,
+            true,
+        );
     }
 
     /// Plans the rects of a backdrop filter, and adds the break that runs it and the draw of its result, whose instance
@@ -3796,14 +3727,9 @@ impl<'a> Batches<'a> {
             image_bind_group: None,
         });
         self.steps.push(Step::Backdrop(job));
-        let instance = RareInstance::Image(ImageInstance::zeroed());
-        self.push_rare(
-            Program::Image,
-            Output::SourceOver,
-            RareSource::Filtered(job),
-            None,
-            instance,
-        );
+        let instance = RareInstance::Image(&ImageInstance::zeroed());
+        let source = RareSource::Filtered(job);
+        self.push_rare(Program::Image, Output::SourceOver, source, None, instance, true);
     }
 
     /// The texture as an image draw reads it, or None if the draw must not read it: it is the target, or it holds
@@ -3829,10 +3755,11 @@ impl<'a> Batches<'a> {
     fn push_image(
         &mut self,
         texture: &Texture,
-        instance: ImageInstance,
+        fitted: &Fitted<ImageInstance>,
         blend_mode: BlendMode,
         bounds: impl FnOnce() -> Option<Edges>,
     ) {
+        let (instance, needs_scissor) = (&fitted.instance, fitted.needs_scissor);
         let bind_group = mipmap::image_bind_group(
             &self.device,
             &self.image_bind_group_layout,
@@ -3849,30 +3776,38 @@ impl<'a> Batches<'a> {
             let Some(header) = self.conversion_header(&texture.state, conversion) else {
                 return;
             };
-            let instance = RareInstance::Image(instance.converting(header));
+            let instance = RareInstance::Image(&instance.converting(header));
             let source = RareSource::Image(bind_group);
             if blend_mode == BlendMode::SourceOver {
-                self.push_rare(Program::ConvertedImage, Output::SourceOver, source, None, instance);
-            } else if let Some((output, slot)) = self.rare_output(blend_mode, bounds) {
-                self.push_rare(Program::ConvertedImage, output, source, slot, instance);
+                let output = Output::SourceOver;
+                self.push_rare(Program::ConvertedImage, output, source, None, instance, needs_scissor);
+            } else if let Some((output, header)) = self.rare_output(blend_mode, bounds) {
+                self.push_rare(Program::ConvertedImage, output, source, header, instance, needs_scissor);
             }
             return;
         }
         match (blend_mode, instance.has_partial_coverage() || self.is_clipped()) {
-            (BlendMode::SourceOver, _) => self.push_image_instance(ImagePipeline::SourceOver, &bind_group, instance),
-            (BlendMode::Source, false) => self.push_image_instance(ImagePipeline::Replace, &bind_group, instance),
+            (BlendMode::SourceOver, _) => {
+                self.push_image_instance(ImagePipeline::SourceOver, &bind_group, instance, needs_scissor);
+            }
+            (BlendMode::Source, false) => {
+                self.push_image_instance(ImagePipeline::Replace, &bind_group, instance, needs_scissor);
+            }
             (BlendMode::Source, true) => {
                 // As for fills, see push_fill(): the destination is scaled by 1 - coverage, then the image times the
                 // coverage is added.
-                self.push_image_instance(ImagePipeline::Erase, &bind_group, instance.erasing());
-                self.push_image_instance(ImagePipeline::Add, &bind_group, instance);
+                self.push_image_instance(ImagePipeline::Erase, &bind_group, &instance.erasing(), needs_scissor);
+                self.push_image_instance(ImagePipeline::Add, &bind_group, instance, needs_scissor);
             }
             // out = destination * (1 - coverage).
-            (BlendMode::Clear, _) => self.push_image_instance(ImagePipeline::Erase, &bind_group, instance.erasing()),
+            (BlendMode::Clear, _) => {
+                self.push_image_instance(ImagePipeline::Erase, &bind_group, &instance.erasing(), needs_scissor);
+            }
             (mode, _) => {
-                if let Some((output, slot)) = self.rare_output(mode, bounds) {
+                if let Some((output, header)) = self.rare_output(mode, bounds) {
                     let source = RareSource::Image(bind_group);
-                    self.push_rare(Program::Image, output, source, slot, RareInstance::Image(instance));
+                    let instance = RareInstance::Image(instance);
+                    self.push_rare(Program::Image, output, source, header, instance, needs_scissor);
                 }
             }
         }
@@ -3880,26 +3815,36 @@ impl<'a> Batches<'a> {
 
     /// Adds the instance to the last step if that step is a step of images with the same pipeline and bind group, and
     /// if the instance goes into the same instance buffer.
-    fn push_image_instance(&mut self, pipeline: ImagePipeline, bind_group: &wgpu::BindGroup, instance: ImageInstance) {
-        self.emit_state();
+    fn push_image_instance(
+        &mut self,
+        pipeline: ImagePipeline,
+        bind_group: &wgpu::BindGroup,
+        instance: &ImageInstance,
+        needs_scissor: bool,
+    ) {
+        self.emit_state(needs_scissor);
+        let clip = instance.draw_clip();
         let index = self.images.len() as u32;
-        self.images.push(instance);
+        self.images.push(*instance);
         let starts_buffer = (index as usize).is_multiple_of(IMAGES_PER_BUFFER);
         if !starts_buffer
             && let Some(Step::Images {
                 pipeline: last_pipeline,
                 bind_group: last_bind_group,
+                clipped,
                 instances,
             }) = self.steps.last_mut()
             && *last_pipeline == pipeline
             && last_bind_group == bind_group
         {
+            *clipped |= clip != 0;
             instances.end = index + 1;
             return;
         }
         self.steps.push(Step::Images {
             pipeline,
             bind_group: bind_group.clone(),
+            clipped: clip != 0,
             instances: index..index + 1,
         });
     }
@@ -3941,7 +3886,6 @@ impl<'a> Batches<'a> {
             };
             Some(output)
         };
-        let target_size = self.target_size;
         for quad in coverage.quads() {
             let Some(rect) = target_rect(&quad) else {
                 continue;
@@ -3950,8 +3894,7 @@ impl<'a> Batches<'a> {
                 continue;
             }
             let Some(column) = quad.alpha_column else {
-                let instance = QuadInstance::new(rect, QuadKind::Solid, 0, color, paint, target_size);
-                self.push_any_quad(route, instance, None, None);
+                self.push_any_quad(route, (rect, QuadKind::Solid, 0), color, paint, None, None);
                 continue;
             };
             let start = column as usize * 4;
@@ -3961,34 +3904,83 @@ impl<'a> Batches<'a> {
             let mut x = rect.x;
             while let Some((texture, first_column, columns)) = self.append_alpha_columns(bytes) {
                 let part = IntRect::new(x, rect.y, columns as i32, rect.height);
-                let instance = QuadInstance::new(part, QuadKind::AlphaColumns, first_column, color, paint, target_size);
-                self.push_any_quad(route, instance, Some(texture), None);
+                let quad = (part, QuadKind::AlphaColumns, first_column);
+                self.push_any_quad(route, quad, color, paint, Some(texture), None);
                 x += columns as i32;
                 bytes = &bytes[columns * 4..];
             }
         }
     }
 
-    /// Adds a quad with source-over blending, or with `route` from `rare_output()`.
+    /// Adds a quad of whole pixels, with the rect, kind and source of `QuadInstance::new()`: with source-over blending
+    /// as a fill, see primitives.wgsl, or to the quad pipeline in a long run, or with `route` from `rare_output()`.
     fn push_any_quad(
         &mut self,
         route: Option<(Output, Option<u32>)>,
-        quad: QuadInstance,
+        (rect, kind, source): (IntRect, QuadKind, u32),
+        color: [f32; 4],
+        paint: u32,
         alpha_texture: Option<u32>,
         mask: Option<&'a Texture>,
     ) {
         match route {
-            None => self.push_quad(quad, alpha_texture, mask),
-            Some((output, slot)) => {
-                let source = RareSource::Quads { alpha_texture, mask };
-                self.push_rare(Program::Quads, output, source, slot, RareInstance::Quad(quad));
+            None if self.quads_in_long_run => {
+                if let Some(quad) = QuadInstance::new(rect, kind, source, color, paint, &self.draw_target) {
+                    self.push_long_run_quad(&quad, alpha_texture, mask);
+                }
+            }
+            None => {
+                if let Some(instance) = instance::quad(rect, kind, source, color, paint, &self.draw_target) {
+                    self.quad_count += 1;
+                    let quad_textures = (alpha_texture, mask);
+                    self.push_draw(Pipeline::FillSourceOver, None, quad_textures, &instance, false);
+                }
+            }
+            Some((output, header)) => {
+                if let Some(quad) = QuadInstance::new(rect, kind, source, color, paint, &self.draw_target) {
+                    let source = RareSource::Quads { alpha_texture, mask };
+                    self.push_rare(Program::Quads, output, source, header, RareInstance::Quad(&quad), false);
+                }
             }
         }
     }
 
+    /// Adds a quad of a long run to the quad pipeline with source-over, see `LONG_QUAD_RUN`: to the last step if that
+    /// step uses that pipeline, binds textures that the quad can read, see `RareSource::join()`, and if the quad goes
+    /// into the same buffer.
+    fn push_long_run_quad(&mut self, quad: &QuadInstance, alpha_texture: Option<u32>, mask: Option<&'a Texture>) {
+        self.emit_state(false);
+        let clip = self.clip_value();
+        let index = self.quads.len() as u32;
+        self.quads.push(*quad);
+        let pipeline = (LONG_QUAD_RUN_PIPELINE.program, LONG_QUAD_RUN_PIPELINE.output);
+        let source = RareSource::Quads { alpha_texture, mask };
+        if !(index as usize).is_multiple_of(QUADS_PER_BUFFER)
+            && let Some(Step::Rare {
+                pipeline: last_pipeline,
+                source: last_source,
+                clipped,
+                instances,
+            }) = self.steps.last_mut()
+            && *last_pipeline == pipeline
+            && instances.end == index
+            && last_source.join(&source)
+        {
+            *clipped |= clip != 0;
+            instances.end = index + 1;
+            return;
+        }
+        self.steps.push(Step::Rare {
+            pipeline,
+            source,
+            clipped: clip != 0,
+            instances: index..index + 1,
+        });
+    }
+
     /// How the draws of a blend mode that the pipelines made at start do not cover go into `Step::Rare`: the output of
-    /// their pipeline, and for a draw that reads the destination, the slot of its value. `bounds` gives the target
-    /// pixels that the draw can touch. Returns None if the draw draws nothing.
+    /// their pipeline, and for a draw that reads the destination, the first texel of its header in the data texture.
+    /// `bounds` gives the target pixels that the draw can touch. Returns None if the draw draws nothing.
     fn rare_output(
         &mut self,
         mode: BlendMode,
@@ -3997,15 +3989,15 @@ impl<'a> Batches<'a> {
         match blend::route(mode) {
             Route::Fixed(output) => Some((output, None)),
             Route::Common | Route::ReadsDestination => {
-                let slot = self.read_destination(bounds(), mode)?;
-                Some((Output::ReadsDestination, Some(slot)))
+                let header = self.read_destination(bounds(), mode)?;
+                Some((Output::ReadsDestination, Some(header)))
             }
         }
     }
 
     /// Plans the copy of the pixels that a draw that reads the destination can touch, inside the scissor rect, and adds
-    /// the header of the draw to the data texture, see blend.wgsl. Returns the slot of the value of the draw in the clip
-    /// buffer, or None if the draw draws nothing.
+    /// the header of the draw to the data texture, see blend.wgsl. Returns the first texel of the header, or None if
+    /// the draw draws nothing.
     fn read_destination(&mut self, bounds: Option<Edges>, mode: BlendMode) -> Option<u32> {
         let (x, y, width, height) = self.scissor;
         let (x, y) = (i64::from(x), i64::from(y));
@@ -4019,9 +4011,7 @@ impl<'a> Batches<'a> {
             .steps
             .get(self.destination.steps_after_last_read..)
             .unwrap_or_default();
-        let joins = after_last_read
-            .iter()
-            .all(|step| matches!(step, Step::Scissor { .. } | Step::Clip(_)));
+        let joins = after_last_read.iter().all(|step| matches!(step, Step::Scissor { .. }));
         let Some((place, starts_break)) =
             self.destination
                 .place(region, joins, self.target_size.0, self.max_texture_side)
@@ -4042,42 +4032,48 @@ impl<'a> Batches<'a> {
         ]);
         // The region is inside the target, so its edges are whole numbers that floats hold exactly.
         self.gradient_texels.push(region.map(|edge| edge as f32));
-        let slot = self.clip_values.len() as u32;
-        self.clip_values.push(header);
-        Some(slot)
+        Some(header)
     }
 
-    /// The value that the draws under the current clip read: 0 for no clip.
+    /// The value of the current clip in the instances, see clip.wgsl: 0 for no clip.
     fn clip_value(&self) -> u32 {
-        match self.clip {
-            Some(index) if self.clips[index].slot != 0 => self.clip_values[self.clips[index].slot as usize],
-            _ => 0,
-        }
+        self.draw_target.clip
     }
 
-    /// Adds the instance to the last step if that step is a `Step::Rare` of the same pipeline, source and slot, that
-    /// ends just before it in the same instance buffer.
+    /// Adds the instance to the last step if that step is a `Step::Rare` of the same pipeline and source that ends just
+    /// before it in the same instance buffer. `header` is the first texel of the header of a draw that reads the
+    /// destination, which its instance holds in place of its clip. Draws that read the copies of one break touch no
+    /// pixel in common, so they can share a draw call.
     fn push_rare(
         &mut self,
         program: Program,
         output: Output,
         source: RareSource<'a>,
-        slot: Option<u32>,
-        instance: RareInstance,
+        header: Option<u32>,
+        instance: RareInstance<'_>,
+        needs_scissor: bool,
     ) {
-        self.emit_state();
+        self.emit_state(needs_scissor);
+        let clip = header.unwrap_or_else(|| self.clip_value());
+        let clipped = self.clip_value() != 0;
         let (index, per_buffer) = match instance {
             RareInstance::Shape(instance) => {
-                self.instances.push(instance);
-                (self.instances.len() - 1, INSTANCES_PER_BUFFER)
+                self.instances.push(*instance);
+                let index = self.instances.len() - 1;
+                self.instances[index].set_draw_clip(clip);
+                (index, INSTANCES_PER_BUFFER)
             }
             RareInstance::Quad(quad) => {
-                self.quads.push(quad);
-                (self.quads.len() - 1, QUADS_PER_BUFFER)
+                self.quads.push(*quad);
+                let index = self.quads.len() - 1;
+                self.quads[index].set_draw_clip(clip);
+                (index, QUADS_PER_BUFFER)
             }
             RareInstance::Image(image) => {
-                self.images.push(image);
-                (self.images.len() - 1, IMAGES_PER_BUFFER)
+                self.images.push(*image);
+                let index = self.images.len() - 1;
+                self.images[index].set_draw_clip(clip);
+                (index, IMAGES_PER_BUFFER)
             }
         };
         let index = index as u32;
@@ -4087,15 +4083,15 @@ impl<'a> Batches<'a> {
                 Some(Step::Rare {
                     pipeline,
                     source: last_source,
-                    slot: last_slot,
+                    clipped: last_clipped,
                     instances,
-                }) if *pipeline == (program, output)
-                    && last_source.is_same(&source)
-                    && *last_slot == slot
-                    && instances.end == index =>
-                {
-                    instances.end = index + 1;
-                    true
+                }) if *pipeline == (program, output) && instances.end == index => {
+                    let joins = last_source.join(&source);
+                    if joins {
+                        *last_clipped |= clipped;
+                        instances.end = index + 1;
+                    }
+                    joins
                 }
                 _ => false,
             };
@@ -4103,11 +4099,11 @@ impl<'a> Batches<'a> {
             self.steps.push(Step::Rare {
                 pipeline: (program, output),
                 source,
-                slot,
+                clipped,
                 instances: index..index + 1,
             });
         }
-        if slot.is_some() {
+        if header.is_some() {
             self.destination.steps_after_last_read = self.steps.len();
         }
     }
@@ -4214,19 +4210,35 @@ impl<'a> Batches<'a> {
             && bottom > i64::from(y)
     }
 
-    /// Adds the quad to the last step if that step is a step of quads that binds the same alpha texture and mask
-    /// texture, or none where the quad needs one, and if the quad goes into the same instance buffer.
-    fn push_quad(&mut self, quad: QuadInstance, alpha_texture: Option<u32>, mask: Option<&'a Texture>) {
-        self.emit_state();
-        let index = self.quads.len() as u32;
-        self.quads.push(quad);
-        let starts_buffer = (index as usize).is_multiple_of(QUADS_PER_BUFFER);
+    /// Adds the instance to the last draw step if that step uses the same pipeline and texture, and the same alpha and
+    /// mask textures of quads, or none where the instance or the step needs none, and if the instance goes into the
+    /// same instance buffer. Always inlined, so that the fills and texture draws, which have no textures of quads, skip
+    /// their checks.
+    #[inline(always)]
+    fn push_draw(
+        &mut self,
+        pipeline: Pipeline,
+        texture: Option<&'a Texture>,
+        (alpha_texture, mask): (Option<u32>, Option<&'a Texture>),
+        instance: &Instance,
+        needs_scissor: bool,
+    ) {
+        self.emit_state(needs_scissor);
+        let clip = instance.draw_clip();
+        let index = self.instances.len() as u32;
+        self.instances.push(*instance);
+        let starts_buffer = (index as usize).is_multiple_of(INSTANCES_PER_BUFFER);
         if !starts_buffer
-            && let Some(Step::Quads {
+            && let Some(Step::Draw {
+                pipeline: last_pipeline,
+                texture: last_texture,
                 alpha_texture: last_alpha_texture,
                 mask: last_mask,
+                clipped,
                 instances,
             }) = self.steps.last_mut()
+            && *last_pipeline == pipeline
+            && last_texture.map(std::ptr::from_ref) == texture.map(std::ptr::from_ref)
             && (alpha_texture.is_none() || last_alpha_texture.is_none() || *last_alpha_texture == alpha_texture)
             && (mask.is_none()
                 || last_mask.is_none()
@@ -4234,71 +4246,52 @@ impl<'a> Batches<'a> {
         {
             *last_alpha_texture = last_alpha_texture.or(alpha_texture);
             *last_mask = last_mask.or(mask);
-            instances.end = index + 1;
-            return;
-        }
-        self.steps.push(Step::Quads {
-            alpha_texture,
-            mask,
-            instances: index..index + 1,
-        });
-    }
-
-    /// Adds the instance to the last draw step if that step uses the same pipeline and texture, and if the instance
-    /// goes into the same instance buffer.
-    fn push(&mut self, pipeline: Pipeline, texture: Option<&'a Texture>, instance: Instance) {
-        self.emit_state();
-        let index = self.instances.len() as u32;
-        self.instances.push(instance);
-        let starts_buffer = (index as usize).is_multiple_of(INSTANCES_PER_BUFFER);
-        if !starts_buffer
-            && let Some(Step::Draw {
-                pipeline: last_pipeline,
-                texture: last_texture,
-                instances,
-            }) = self.steps.last_mut()
-            && *last_pipeline == pipeline
-            && last_texture.map(std::ptr::from_ref) == texture.map(std::ptr::from_ref)
-        {
+            *clipped |= clip != 0;
             instances.end = index + 1;
             return;
         }
         self.steps.push(Step::Draw {
             pipeline,
             texture,
+            alpha_texture,
+            mask,
+            clipped: clip != 0,
             instances: index..index + 1,
         });
+    }
+
+    fn push(&mut self, pipeline: Pipeline, texture: Option<&'a Texture>, instance: &Instance, needs_scissor: bool) {
+        self.push_draw(pipeline, texture, (None, None), instance, needs_scissor);
     }
 
     /// `bounds` gives the target pixels that the fill can touch.
     fn push_fill(
         &mut self,
-        instance: Instance,
+        fitted: &Fitted<Instance>,
         blend_mode: BlendMode,
         antialias: bool,
         bounds: impl FnOnce() -> Option<Edges>,
     ) {
+        let (instance, needs_scissor) = (&fitted.instance, fitted.needs_scissor);
         match (blend_mode, antialias || self.is_clipped()) {
-            (BlendMode::SourceOver, _) => self.push(Pipeline::FillSourceOver, None, instance),
-            (BlendMode::Source, false) => self.push(Pipeline::FillReplace, None, instance),
+            (BlendMode::SourceOver, _) => self.push(Pipeline::FillSourceOver, None, instance, needs_scissor),
+            (BlendMode::Source, false) => self.push(Pipeline::FillReplace, None, instance, needs_scissor),
             (BlendMode::Source, true) => {
                 // The result is source * coverage + destination * (1 - coverage). Fixed function blending cannot
                 // scale the destination by the coverage while it adds the source, so this takes two quads. Each
                 // pair gets its own steps, because a batch of such pairs is only right if the quads do not overlap.
-                self.push(Pipeline::FillErase, None, instance.with_white_color());
-                self.push(Pipeline::FillAdd, None, instance);
+                self.push(Pipeline::FillErase, None, &instance.with_white_color(), needs_scissor);
+                self.push(Pipeline::FillAdd, None, instance, needs_scissor);
             }
             // out = destination * (1 - coverage).
-            (BlendMode::Clear, _) => self.push(Pipeline::FillErase, None, instance.with_white_color()),
+            (BlendMode::Clear, _) => {
+                self.push(Pipeline::FillErase, None, &instance.with_white_color(), needs_scissor);
+            }
             (mode, _) => {
-                if let Some((output, slot)) = self.rare_output(mode, bounds) {
-                    self.push_rare(
-                        Program::Fill,
-                        output,
-                        RareSource::Gradients,
-                        slot,
-                        RareInstance::Shape(instance),
-                    );
+                if let Some((output, header)) = self.rare_output(mode, bounds) {
+                    let instance = RareInstance::Shape(instance);
+                    let source = RareSource::Gradients;
+                    self.push_rare(Program::Fill, output, source, header, instance, needs_scissor);
                 }
             }
         }
@@ -4306,26 +4299,30 @@ impl<'a> Batches<'a> {
 
     /// Adds the instance to the last step if that step draws from the same texture through the same mask, and if the
     /// instance goes into the same instance buffer.
-    fn push_masked(&mut self, texture: &'a Texture, mask: &'a Texture, instance: Instance) {
-        self.emit_state();
+    fn push_masked(&mut self, texture: &'a Texture, mask: &'a Texture, instance: &Instance, needs_scissor: bool) {
+        self.emit_state(needs_scissor);
+        let clip = instance.draw_clip();
         let index = self.instances.len() as u32;
-        self.instances.push(instance);
+        self.instances.push(*instance);
         let starts_buffer = (index as usize).is_multiple_of(INSTANCES_PER_BUFFER);
         if !starts_buffer
             && let Some(Step::MaskedTextures {
                 texture: last_texture,
                 mask: last_mask,
+                clipped,
                 instances,
             }) = self.steps.last_mut()
             && std::ptr::eq(*last_texture, texture)
             && std::ptr::eq(*last_mask, mask)
         {
+            *clipped |= clip != 0;
             instances.end = index + 1;
             return;
         }
         self.steps.push(Step::MaskedTextures {
             texture,
             mask,
+            clipped: clip != 0,
             instances: index..index + 1,
         });
     }
@@ -4340,14 +4337,13 @@ impl<'a> Batches<'a> {
             }
             let mut planned = clip::plan(clip, self.target_size);
             let mut header = None;
-            let mut slot = 0;
+            let mut value = 0;
             if planned.mechanism != Mechanism::Scissor {
                 if self.gradient_texels.len() + planned.texels.len() <= self.gradient_capacity {
                     let first = self.gradient_texels.len() as u32;
                     self.gradient_texels.extend_from_slice(&planned.texels);
                     header = Some(first);
-                    slot = self.clip_values.len() as u32;
-                    self.clip_values.push(first + 1);
+                    value = first + 1;
                 } else {
                     // The data does not fit, so the clip leaves nothing to draw.
                     planned.bounds = None;
@@ -4358,7 +4354,7 @@ impl<'a> Batches<'a> {
             self.clips.push(ListClip {
                 planned,
                 header,
-                slot,
+                value,
                 used: None,
                 page: None,
             });
@@ -4390,43 +4386,53 @@ impl<'a> Batches<'a> {
         };
         // Draws under an empty scissor rect are skipped, so the empty rect never reaches the GPU.
         self.scissor_is_empty = self.scissor.2 == 0 || self.scissor.3 == 0;
+        self.update_draw_target();
     }
 
     /// True if the coverage of the current clip can be below 1 inside the scissor rect.
     fn is_clipped(&self) -> bool {
-        self.clip.is_some_and(|index| self.clips[index].slot != 0)
+        self.clip_value() != 0
     }
 
-    /// Adds the steps that set the scissor rect and the clip that the next draw needs, where they differ from those
-    /// that the steps set last. A mask must cover all pixels that the draws under its clip can touch. Only the first
-    /// draw after a change of either does work here.
+    /// Readies the steps for the next draw. Most draws are cut to their scissor rect, see `Projection::cut()`, so they
+    /// only need a scissor rect of the GPU that holds theirs, and a change of the scissor rect does not end a batch. A
+    /// draw that `needs_scissor` gets its scissor rect on the GPU. A mask must cover all pixels that the draws under
+    /// its clip can touch. Only the first draw after a change of the scissor rect or the clip does work here, and the
+    /// draws that need the scissor rect.
     #[inline]
-    fn emit_state(&mut self) {
-        if self.state_changed {
-            self.emit_changed_state();
+    fn emit_state(&mut self, needs_scissor: bool) {
+        if self.state_changed || needs_scissor {
+            self.emit_changed_state(needs_scissor);
         }
     }
 
-    fn emit_changed_state(&mut self) {
-        self.state_changed = false;
-        if self.emitted_scissor != Some(self.scissor) {
-            let (x, y, width, height) = self.scissor;
+    fn emit_changed_state(&mut self, needs_scissor: bool) {
+        if self.state_changed {
+            self.state_changed = false;
+            if let Some(index) = self.clip
+                && self.clips[index].planned.mechanism == Mechanism::Mask
+            {
+                let drawn = self.scissor_edges();
+                let used = &mut self.clips[index].used;
+                *used = Some(used.map_or(drawn, |used| union(used, drawn)));
+            }
+        }
+        let (x, y, width, height) = self.scissor;
+        let (emitted_x, emitted_y, emitted_width, emitted_height) = self.emitted_scissor;
+        let holds_scissor = emitted_x <= x
+            && emitted_y <= y
+            && x + width <= emitted_x + emitted_width
+            && y + height <= emitted_y + emitted_height;
+        let wanted = match (needs_scissor, holds_scissor) {
+            (true, _) => self.scissor,
+            (false, true) => return,
+            (false, false) => (0, 0, self.target_size.0, self.target_size.1),
+        };
+        if self.emitted_scissor != wanted {
+            let (x, y, width, height) = wanted;
             self.steps.push(Step::Scissor { x, y, width, height });
-            self.emitted_scissor = Some(self.scissor);
-        }
-        let clip = self.clip.filter(|index| self.clips[*index].slot != 0);
-        if self.emitted_clip != clip {
-            self.steps.push(Step::Clip(clip));
-            self.emitted_clip = clip;
-        }
-        if let Some(index) = clip
-            && self.clips[index].planned.mechanism == Mechanism::Mask
-        {
-            let (x, y, width, height) = self.scissor;
-            let (x, y) = (i64::from(x), i64::from(y));
-            let drawn = [x, y, x + i64::from(width), y + i64::from(height)];
-            let used = &mut self.clips[index].used;
-            *used = Some(used.map_or(drawn, |used| union(used, drawn)));
+            self.emitted_scissor = wanted;
+            self.update_draw_target();
         }
     }
 
@@ -4493,7 +4499,7 @@ impl<'a> Batches<'a> {
                 Some((page, (x, y))) => {
                     let offset = (x as i32 - region[0] as i32, y as i32 - region[1] as i32);
                     let shapes = self.gradient_texels[header as usize][1];
-                    self.gradient_texels[header as usize] = clip::mask_header(shapes, offset);
+                    self.gradient_texels[header as usize] = clip::mask_header(shapes, page, offset);
                     self.clips[index].page = Some(page);
                     places.push((index, page, region, offset));
                 }
@@ -4518,7 +4524,6 @@ impl<'a> Batches<'a> {
                         height,
                     ),
                     steps: Vec::new(),
-                    bind_group: None,
                 }
             })
             .collect();
@@ -4540,7 +4545,7 @@ impl<'a> Batches<'a> {
                 header,
                 [1.0; 4],
                 0,
-                pages[page].texture.size(),
+                &Target::whole(pages[page].texture.size()),
             );
             let mut steps = std::mem::take(&mut pages[page].steps);
             self.push_mask_quad(&mut steps, MaskQuads::ClipShapes, shapes, None, None);
@@ -4574,7 +4579,8 @@ impl<'a> Batches<'a> {
                         continue;
                     }
                     let Some(column) = quad.alpha_column else {
-                        let instance = QuadInstance::new(rect, QuadKind::Solid, 0, [1.0; 4], 0, page_size);
+                        let instance =
+                            QuadInstance::new(rect, QuadKind::Solid, 0, [1.0; 4], 0, &Target::whole(page_size));
                         self.push_mask_quad(&mut steps, pipeline, instance, None, None);
                         continue;
                     };
@@ -4585,8 +4591,14 @@ impl<'a> Batches<'a> {
                     let mut x = rect.x;
                     while let Some((texture, first_column, columns)) = self.append_alpha_columns(bytes) {
                         let part = IntRect::new(x, rect.y, columns as i32, rect.height);
-                        let instance =
-                            QuadInstance::new(part, QuadKind::AlphaColumns, first_column, [1.0; 4], 0, page_size);
+                        let instance = QuadInstance::new(
+                            part,
+                            QuadKind::AlphaColumns,
+                            first_column,
+                            [1.0; 4],
+                            0,
+                            &Target::whole(page_size),
+                        );
                         self.push_mask_quad(&mut steps, pipeline, instance, Some(texture), None);
                         x += columns as i32;
                         bytes = &bytes[columns * 4..];
@@ -4598,7 +4610,8 @@ impl<'a> Batches<'a> {
                     clip::uncovered_rects(coverage, region, &mut uncovered);
                     for rect in &uncovered {
                         let rect = IntRect::new(rect.x + offset.0, rect.y + offset.1, rect.width, rect.height);
-                        let instance = QuadInstance::new(rect, QuadKind::Solid, 0, [0.0; 4], 0, page_size);
+                        let instance =
+                            QuadInstance::new(rect, QuadKind::Solid, 0, [0.0; 4], 0, &Target::whole(page_size));
                         self.push_mask_quad(&mut steps, pipeline, instance, None, None);
                     }
                 }
@@ -4678,16 +4691,19 @@ impl<'a> Batches<'a> {
                         &Transform::IDENTITY,
                         crate::draw::Filter::Nearest,
                         draw.opacity,
-                        self.target_size,
+                        &Target::whole(self.target_size),
                     );
-                    let instance = match instance {
-                        Some(instance) if draw.blend_mode != BlendMode::SourceOver => {
-                            instance.without_blitter_opacity()
+                    let mut instance = match instance {
+                        Some(fitted) if draw.blend_mode != BlendMode::SourceOver => {
+                            fitted.instance.without_blitter_opacity()
                         }
-                        Some(instance) => instance,
+                        Some(fitted) => fitted.instance,
                         None => Instance::zeroed(),
                     };
-                    self.instances[job.instance as usize] = instance;
+                    // The instance that the list added keeps the clip of the draw.
+                    let index = job.instance as usize;
+                    instance.set_draw_clip(self.instances[index].draw_clip());
+                    self.instances[index] = instance;
                 }
                 FilterKind::Backdrop { draw } => {
                     let filter::Input::Pooled(index) = result.input else {
@@ -4706,7 +4722,7 @@ impl<'a> Batches<'a> {
                         filter: crate::draw::Filter::Nearest,
                         antialias: false,
                         clip: Some(&draw.region),
-                        target_size: self.target_size,
+                        target: Target::whole(self.target_size),
                     };
                     let instance = image::image(
                         source,
@@ -4715,7 +4731,11 @@ impl<'a> Batches<'a> {
                         crate::draw::SourceConstraint::Strict,
                         &common,
                     );
-                    self.images[job.instance as usize] = instance.unwrap_or_else(ImageInstance::zeroed);
+                    let mut instance = instance.map_or_else(ImageInstance::zeroed, |fitted| fitted.instance);
+                    // The instance that the list added keeps the clip of the draw.
+                    let index = job.instance as usize;
+                    instance.set_draw_clip(self.images[index].draw_clip());
+                    self.images[index] = instance;
                     job.image_bind_group = Some(mipmap::create_image_bind_group(
                         resources.device,
                         &self.image_bind_group_layout,
@@ -4728,19 +4748,25 @@ impl<'a> Batches<'a> {
         self.filter_jobs = jobs;
     }
 
-    /// Adds the shadow instance to the last step if that step is a step of shadows that ends just before it, and if
-    /// the instance goes into the same instance buffer.
+    /// Adds the shadow instance to the last step if that step is a step of shadows that ends just before it, and if the
+    /// instance goes into the same instance buffer. A shadow draws only inside its scissor rect, see shadow::plan().
     fn push_shadow(&mut self, index: u32) {
-        self.emit_state();
+        self.emit_state(false);
+        let clipped = self.is_clipped();
         let starts_buffer = (index as usize).is_multiple_of(SHADOWS_PER_BUFFER);
         if !starts_buffer
-            && let Some(Step::Shadows { instances }) = self.steps.last_mut()
+            && let Some(Step::Shadows {
+                clipped: last_clipped,
+                instances,
+            }) = self.steps.last_mut()
             && instances.end == index
         {
+            *last_clipped |= clipped;
             instances.end = index + 1;
             return;
         }
         self.steps.push(Step::Shadows {
+            clipped,
             instances: index..index + 1,
         });
     }
@@ -5060,10 +5086,11 @@ impl<'a> Batches<'a> {
         };
         match job.shape {
             JobShape::RoundedRect { rect, radii, transform } => {
+                let page = Target::whole(page_size);
                 if !subtract
-                    && let Some(instance) = instance::fill(rect, radii, &to_page(&transform), white, 0, true, page_size)
+                    && let Some(fitted) = instance::fill(rect, radii, &to_page(&transform), white, 0, true, &page)
                 {
-                    self.push_mask_fill(steps, false, instance);
+                    self.push_mask_fill(steps, false, fitted.instance);
                 }
             }
             JobShape::Ring {
@@ -5072,8 +5099,9 @@ impl<'a> Batches<'a> {
                 transform,
             } => {
                 let (rect, radii) = if subtract { inner } else { outer };
-                if let Some(instance) = instance::fill(rect, radii, &to_page(&transform), white, 0, true, page_size) {
-                    self.push_mask_fill(steps, subtract, instance);
+                let page = Target::whole(page_size);
+                if let Some(fitted) = instance::fill(rect, radii, &to_page(&transform), white, 0, true, &page) {
+                    self.push_mask_fill(steps, subtract, fitted.instance);
                 }
             }
             JobShape::Coverage(coverage) => {
@@ -5093,7 +5121,7 @@ impl<'a> Batches<'a> {
                         continue;
                     }
                     let Some(column) = quad.alpha_column else {
-                        let instance = QuadInstance::new(rect, QuadKind::Solid, 0, white, 0, page_size);
+                        let instance = QuadInstance::new(rect, QuadKind::Solid, 0, white, 0, &Target::whole(page_size));
                         self.push_mask_quad(steps, MaskQuads::Over, instance, None, None);
                         continue;
                     };
@@ -5104,8 +5132,14 @@ impl<'a> Batches<'a> {
                     let mut x = rect.x;
                     while let Some((texture, first_column, columns)) = self.append_alpha_columns(bytes) {
                         let part = IntRect::new(x, rect.y, columns as i32, rect.height);
-                        let instance =
-                            QuadInstance::new(part, QuadKind::AlphaColumns, first_column, white, 0, page_size);
+                        let instance = QuadInstance::new(
+                            part,
+                            QuadKind::AlphaColumns,
+                            first_column,
+                            white,
+                            0,
+                            &Target::whole(page_size),
+                        );
                         self.push_mask_quad(steps, MaskQuads::Over, instance, Some(texture), None);
                         x += columns as i32;
                         bytes = &bytes[columns * 4..];
@@ -5132,7 +5166,7 @@ impl<'a> Batches<'a> {
                     }
                     // Pages are at most 4096 texels wide and high, so each position fits 16 bits.
                     let source = size.x as u32 | (size.y as u32) << 16;
-                    let instance = QuadInstance::new(rect, QuadKind::Mask, source, white, 0, page_size);
+                    let instance = QuadInstance::new(rect, QuadKind::Mask, source, white, 0, &Target::whole(page_size));
                     self.push_mask_quad(steps, MaskQuads::Over, instance, None, Some(texture));
                 }
             }
@@ -5160,14 +5194,18 @@ impl<'a> Batches<'a> {
         });
     }
 
+    /// Adds the quad, where it has pixels in the page.
     fn push_mask_quad(
         &mut self,
         steps: &mut Vec<MaskStep<'a>>,
         pipeline: MaskQuads,
-        quad: QuadInstance,
+        quad: Option<QuadInstance>,
         alpha_texture: Option<u32>,
         mask: Option<&'a Texture>,
     ) {
+        let Some(quad) = quad else {
+            return;
+        };
         let index = self.quads.len() as u32;
         self.quads.push(quad);
         let starts_buffer = (index as usize).is_multiple_of(QUADS_PER_BUFFER);
@@ -5291,6 +5329,36 @@ fn target_edges(target_size: (u32, u32)) -> Edges {
     [0, 0, i64::from(target_size.0), i64::from(target_size.1)]
 }
 
+/// The pipeline of the quads of long runs, see `LONG_QUAD_RUN`.
+const LONG_QUAD_RUN_PIPELINE: RareKey = RareKey {
+    program: Program::Quads,
+    output: Output::SourceOver,
+    clipped: false,
+};
+
+/// Returns the length of the run of draws at the start of `draws` that only draw quads with source-over or change the
+/// clip or the scissor rect, and about how many quads they draw: one for each glyph mask, and one for each strip of a
+/// coverage. The length is at least 1.
+fn quad_run(draws: &[Draw<'_>]) -> (usize, usize) {
+    let mut quads = 0;
+    for (index, draw) in draws.iter().enumerate() {
+        match draw {
+            Draw::DrawMask {
+                blend_mode: BlendMode::SourceOver,
+                ..
+            } => quads += 1,
+            Draw::FillCoverage {
+                coverage,
+                blend_mode: BlendMode::SourceOver,
+                ..
+            } => quads += coverage.strips.len().saturating_sub(1),
+            Draw::SetClip(_) | Draw::SetScissor(_) => {}
+            _ => return (index.max(1), quads),
+        }
+    }
+    (draws.len().max(1), quads)
+}
+
 fn clamp_to_target(rect: Option<IntRect>, target_size: (u32, u32)) -> (u32, u32, u32, u32) {
     let Some(rect) = rect else {
         return (0, 0, target_size.0, target_size.1);
@@ -5336,7 +5404,7 @@ pub(crate) fn create_pipeline(
             module,
             entry_point: Some("vertex_main"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers: &[Some(Instance::LAYOUT), Some(CLIP_LAYOUT)],
+            buffers: &[Some(Instance::LAYOUT)],
         },
         primitive: wgpu::PrimitiveState::default(),
         depth_stencil: None,
@@ -5371,7 +5439,7 @@ pub(crate) fn create_image_pipeline(
             module,
             entry_point: Some("vertex_main"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers: &[Some(ImageInstance::LAYOUT), Some(CLIP_LAYOUT)],
+            buffers: &[Some(ImageInstance::LAYOUT)],
         },
         primitive: wgpu::PrimitiveState::default(),
         depth_stencil: None,
@@ -5407,7 +5475,7 @@ pub(crate) fn create_quad_pipeline(
             module,
             entry_point: Some("vertex_main"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers: &[Some(QuadInstance::LAYOUT), Some(CLIP_LAYOUT)],
+            buffers: &[Some(QuadInstance::LAYOUT)],
         },
         primitive: wgpu::PrimitiveState::default(),
         depth_stencil: None,
@@ -5427,7 +5495,7 @@ pub(crate) fn create_quad_pipeline(
     })
 }
 
-fn create_shadow_pipeline(
+pub(crate) fn create_shadow_pipeline(
     device: &wgpu::Device,
     module: &wgpu::ShaderModule,
     layout: &wgpu::PipelineLayout,
@@ -5440,7 +5508,7 @@ fn create_shadow_pipeline(
             module,
             entry_point: Some("vertex_main"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers: &[Some(ShadowInstance::LAYOUT), Some(CLIP_LAYOUT)],
+            buffers: &[Some(ShadowInstance::LAYOUT)],
         },
         primitive: wgpu::PrimitiveState::default(),
         depth_stencil: None,

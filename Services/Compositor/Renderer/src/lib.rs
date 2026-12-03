@@ -22,6 +22,7 @@ mod image;
 mod instance;
 mod mipmap;
 mod path;
+mod pipelines;
 mod renderer;
 mod shadow;
 mod source_color;

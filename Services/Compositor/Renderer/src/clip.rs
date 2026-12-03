@@ -19,7 +19,8 @@
 //!    costs no pass and no texture.
 //! 3. Every other clip gets a mask: before the draws of the list, one pass per page draws the coverage of the clip
 //!    into a region of a texture with one byte per texel, at the pixels that the draws under the clip can touch. The
-//!    draws load the byte of their pixel.
+//!    draws load the byte of their pixel. The draws of a list bind all its pages at once, so a change of clip does
+//!    not end a batch of draws.
 //!
 //! The renderer keeps the data of analytic clips and of the shapes of masks in the data texture of the list, next to
 //! the gradients, see clip.wgsl.
@@ -34,10 +35,11 @@ use ak::math::hypot;
 /// The most rounded rects that an analytic clip has. A clip with more gets a mask.
 const MAX_ANALYTIC_ELEMENTS: usize = 2;
 
-/// The kinds of clips and of their shapes in the data texture. clip.wgsl has the same values.
+/// The kinds of clips and of their shapes in the data texture. clip.wgsl has the same values. The kind of a mask is
+/// CLIP_MASK plus the index of its page.
 const CLIP_ANALYTIC: f32 = 0.0;
-const CLIP_MASK: f32 = 1.0;
-const CLIP_NOTHING: f32 = 2.0;
+const CLIP_NOTHING: f32 = 1.0;
+const CLIP_MASK: f32 = 2.0;
 const SHAPE_ROUNDED_RECT: f32 = 0.0;
 const SHAPE_POLYGON: f32 = 1.0;
 
@@ -216,9 +218,10 @@ pub(crate) fn plan<'a>(clip: &Clip<'a>, target_size: (u32, u32)) -> PlannedClip<
     }
 }
 
-/// The header texel of a clip with a mask in its page: what is added to a target pixel to give its texel in the page.
-pub(crate) fn mask_header(shapes: f32, offset: (i32, i32)) -> [f32; 4] {
-    [CLIP_MASK, shapes, offset.0 as f32, offset.1 as f32]
+/// The header texel of a clip with a mask in a page: the page, and what is added to a target pixel to give its texel in
+/// the page.
+pub(crate) fn mask_header(shapes: f32, page: usize, offset: (i32, i32)) -> [f32; 4] {
+    [CLIP_MASK + page as f32, shapes, offset.0 as f32, offset.1 as f32]
 }
 
 /// The header texel of a clip that leaves nothing, for a mask that did not fit.

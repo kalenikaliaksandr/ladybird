@@ -22,18 +22,10 @@ struct QuadInput {
     @location(15) draw_clip: u32,
 }
 
-// The kinds of quads. They must match QuadKind in instance.rs.
-const SOLID: u32 = 0u;
-// The coverage of pixel (x + i, y + j) is byte (source + i) * 4 + j of the alpha texture.
-const ALPHA_COLUMNS: u32 = 1u;
-// The coverage of pixel (x + i, y + j) is texel (source_x + i, source_y + j) of the mask texture, where source_x is
-// the low and source_y the high 16 bits of the source.
-const MASK: u32 = 2u;
+// The kinds of quads are in quad_coverage.wgsl. For a mask, source_x is the low and source_y the high 16 bits of the
+// source.
 
 const PAINT_SHIFT: u32 = 3u;
-
-// The alpha texture is 2^11 = 2048 texels wide, as ALPHA_TEXTURE_WIDTH in renderer.rs.
-const ALPHA_WIDTH_BITS: u32 = 11u;
 
 // Group 0 holds the clip.
 @group(1) @binding(0) var alpha_texture: texture_2d<f32>;
@@ -64,13 +56,9 @@ fn vertex_main(@builtin(vertex_index) vertex: u32, quad: QuadInput) -> Varyings 
 fn quad_coverage(varyings: Varyings, kind: u32) -> f32 {
     // Pixel centers are at half-integers, so this is the position of the pixel in the quad.
     let offset = vec2<u32>(vec2<i32>(floor(varyings.position.xy)) - varyings.origin);
-    if kind == ALPHA_COLUMNS {
-        let index = (varyings.source + offset.x) * 4u + offset.y;
-        let width_mask = (1u << ALPHA_WIDTH_BITS) - 1u;
-        return textureLoad(alpha_texture, vec2<u32>(index & width_mask, index >> ALPHA_WIDTH_BITS), 0).r;
-    }
-    let texel = vec2<u32>(varyings.source & 0xffffu, varyings.source >> 16u) + offset;
-    return textureLoad(mask_texture, texel, 0).r;
+    let mask_source = vec2<u32>(varyings.source & 0xffffu, varyings.source >> 16u);
+    let source = select(mask_source, vec2<u32>(varyings.source, 0u), kind == ALPHA_COLUMNS);
+    return whole_pixel_coverage(kind, offset, source);
 }
 
 @fragment
