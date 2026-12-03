@@ -25,11 +25,25 @@
 //! wgpu knows nothing of the release and the acquire. Neither changes the layout, so the state that wgpu tracks stays
 //! true. Each goes in a command buffer of its own: a barrier orders all work that comes before it in submission order
 //! on the queue against all work that comes after it.
+//!
+//! On macOS, the stores are IOSurfaces, which the presentation or the window server shows. C++ makes a Metal texture
+//! over the IOSurface of each store on the device of the renderer, which wgpu wraps. The surface of the store also
+//! paints into the memory of the IOSurface, so a temporary copy of rule 6 in gpu_composition.rs lands in the memory
+//! that the texture holds, with the same pixels. Metal needs no transfer of the texture: the hand-off only submits the
+//! writes that wait in the queue of wgpu, and whoever shows the store waits until the GPU is done with them.
 
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "android"))]
 pub use vulkan::{SharedTexture, SharedTextures};
 
-#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "android")))]
+#[cfg(target_os = "macos")]
+pub use metal::{SharedTexture, SharedTextures};
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "android",
+    target_os = "macos"
+)))]
 pub use unsupported::{SharedTexture, SharedTextures};
 
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "android"))]
@@ -319,7 +333,158 @@ mod vulkan {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "android")))]
+#[cfg(target_os = "macos")]
+mod metal {
+    use crate::backing_stores::RendererImage;
+    use crate::ffi::{FfiRendererMetalDevice, FfiRendererVulkanDevice};
+    use compositor_renderer::device::GpuDevice;
+    use compositor_renderer::{Renderer, TEXTURE_FORMAT, Texture, wgpu};
+    use libgfx_rust::IntSize;
+    use objc2::rc::Retained;
+    use objc2::runtime::ProtocolObject;
+    use objc2_metal::{MTLPixelFormat, MTLTexture, MTLTextureType};
+    use std::task::{Context, Poll, Waker};
+
+    /// How the textures that the presentation shares are made and handed over, on the device of the renderer.
+    #[derive(Clone)]
+    pub struct SharedTextures;
+
+    /// The part of a surface that is shown from a texture that the presentation shares.
+    pub struct SharedTexture {
+        is_handed_off: bool,
+    }
+
+    impl SharedTexture {
+        pub fn is_handed_off(&self) -> bool {
+            self.is_handed_off
+        }
+    }
+
+    impl SharedTextures {
+        pub fn new(_: &GpuDevice, _: bool) -> Option<Self> {
+            Some(Self)
+        }
+
+        /// The stores are not Vulkan images on macOS.
+        pub fn vulkan_device(&self, _: &GpuDevice) -> Option<FfiRendererVulkanDevice> {
+            None
+        }
+
+        /// The objects that C++ makes the textures over the IOSurfaces of the stores with.
+        pub fn metal_device(&self, device: &GpuDevice) -> Option<FfiRendererMetalDevice> {
+            // SAFETY: Reading the handles leaves the device and the queue as they were.
+            let (hal_device, queue) = unsafe {
+                (
+                    device.device.as_hal::<wgpu::hal::api::Metal>()?,
+                    device.queue.as_hal::<wgpu::hal::api::Metal>()?,
+                )
+            };
+            Some(FfiRendererMetalDevice {
+                device: Retained::as_ptr(hal_device.raw_device()).cast_mut().cast(),
+                queue: std::ptr::from_ref(queue.as_raw()).cast_mut().cast(),
+            })
+        }
+
+        /// Wraps the Metal texture of the image, of the size, as a texture that the renderer draws into.
+        pub fn wrap(
+            &self,
+            device: &wgpu::Device,
+            renderer: &Renderer,
+            image: RendererImage,
+            size: IntSize,
+        ) -> Result<(Texture, SharedTexture), String> {
+            let (Ok(width), Ok(height)) = (u32::try_from(size.width), u32::try_from(size.height)) else {
+                return Err("The size of the image is negative".to_string());
+            };
+            let raw_texture = image.image as usize as *mut ProtocolObject<dyn MTLTexture>;
+            // SAFETY: C++ made the image as an `id<MTLTexture>` that it keeps alive while the image lives. wgpu takes a
+            //         reference of its own, so the image can go once this returns.
+            let raw_texture = unsafe { Retained::retain(raw_texture) }.ok_or("The image has no Metal texture")?;
+            drop(image);
+            if raw_texture.width() != width as usize
+                || raw_texture.height() != height as usize
+                || raw_texture.pixelFormat() != MTLPixelFormat::BGRA8Unorm
+                || raw_texture.textureType() != MTLTextureType::Type2D
+            {
+                return Err("The Metal texture of the store is not 2D BGRA of the size of the store".to_string());
+            }
+            let size = wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            };
+            // SAFETY: C++ made the texture on the device of the renderer, to be a render target and to be sampled. It is
+            //         2D B8G8R8A8_UNORM of the size, with one level and one layer, as checked above. Metal needs no usage
+            //         for copies. The texture keeps the IOSurface that it is over alive.
+            let hal_texture = unsafe {
+                wgpu::hal::metal::Device::texture_from_raw(
+                    raw_texture,
+                    TEXTURE_FORMAT,
+                    MTLTextureType::Type2D,
+                    1,
+                    1,
+                    wgpu::hal::CopyExtent {
+                        width,
+                        height,
+                        depth: 1,
+                    },
+                    None,
+                )
+            };
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            // SAFETY: The texture is of this device and fits the descriptor. Nothing of wgpu used it yet, so wgpu can
+            //         take its contents to be undefined.
+            let texture = unsafe {
+                device.create_texture_from_hal::<wgpu::hal::api::Metal>(
+                    hal_texture,
+                    &wgpu::TextureDescriptor {
+                        label: Some("Shared store"),
+                        size,
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: TEXTURE_FORMAT,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::TEXTURE_BINDING
+                            | wgpu::TextureUsages::COPY_SRC
+                            | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    },
+                    wgpu::TextureUses::UNINITIALIZED,
+                )
+            };
+            // A native backend answers at once.
+            match std::pin::pin!(scope.pop()).poll(&mut Context::from_waker(Waker::noop())) {
+                Poll::Ready(None) => {}
+                Poll::Ready(Some(error)) => return Err(error.to_string()),
+                Poll::Pending => return Err("wgpu did not answer at once".to_string()),
+            }
+            Ok((renderer.wrap_texture(texture), SharedTexture { is_handed_off: false }))
+        }
+
+        /// Hands the texture to the presentation, after the GPU work submitted so far.
+        pub fn hand_off(&self, _: &wgpu::Device, queue: &wgpu::Queue, _: &Texture, shared: &mut SharedTexture) {
+            if shared.is_handed_off {
+                return;
+            }
+            // Writes to textures, such as uploads, wait in wgpu for the next submission.
+            queue.submit([]);
+            shared.is_handed_off = true;
+        }
+
+        /// Takes the texture back from the presentation, before any other GPU work on it.
+        pub fn take_back(&self, _: &wgpu::Device, _: &wgpu::Queue, shared: &mut SharedTexture) {
+            shared.is_handed_off = false;
+        }
+    }
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "android",
+    target_os = "macos"
+)))]
 mod unsupported {
     use crate::backing_stores::RendererImage;
     use crate::ffi::FfiRendererVulkanDevice;

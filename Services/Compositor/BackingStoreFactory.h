@@ -24,6 +24,10 @@
 #    include <LibGfx/VulkanImage.h>
 #endif
 
+#ifdef AK_OS_MACOS
+#    include <LibGfx/MetalContext.h>
+#endif
+
 namespace Compositor {
 
 // A store of the kind that the backing stores of a context in the Rust core asked for: the surface frames are rendered
@@ -39,6 +43,11 @@ struct NewBackingStore {
     // draws into.
     RefPtr<Gfx::VulkanImage> renderer_image {};
 #endif
+#ifdef AK_OS_MACOS
+    // For a store of the renderer that draws through wgpu: a texture over the IOSurface of the store on the device of
+    // the renderer, which the renderer draws into.
+    OwnPtr<Gfx::MetalTexture> renderer_texture {};
+#endif
 };
 
 // The layouts that the presentation can import shared GPU backing stores in. Any layout the GPU renders to goes while
@@ -52,6 +61,12 @@ bool make_shared_gpu_backing_stores_on_renderer_device(RustFFI::FfiRendererVulka
 #endif
 // Whether shared GPU backing stores are made on the device of the renderer.
 bool makes_shared_gpu_backing_stores_on_renderer_device();
+
+#ifdef AK_OS_MACOS
+// Has the stores that the presentation or the window server shows made with a texture over their IOSurface on the
+// device of the renderer that draws through wgpu, while Skia paints on the CPU.
+void draw_stores_on_renderer_device(RustFFI::FfiRendererMetalDevice const&);
+#endif
 
 ErrorOr<NewBackingStore> create_backing_store(RustFFI::StoreKind, Gfx::IntSize, RefPtr<Gfx::SkiaBackendContext> const&);
 

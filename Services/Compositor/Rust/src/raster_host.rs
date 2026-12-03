@@ -793,13 +793,15 @@ impl RasterHost {
         let renderer_image = unsafe { RendererImage::adopt(std::mem::take(&mut store.renderer_image)) };
         // SAFETY: The host handed the store over.
         let store = unsafe { NewStore::adopt(store) }?;
-        if let Some(image) = renderer_image
-            && !self
+        if let Some(image) = renderer_image {
+            let is_shown_from_texture = self
                 .1
                 .as_ref()
-                .is_some_and(|composition| composition.show_from_texture(&store.surface, image))
-        {
-            return None;
+                .is_some_and(|composition| composition.show_from_texture(&store.surface, image));
+            // A store of another kind than a shared GPU image also holds its pixels where whoever shows it reads them.
+            if !is_shown_from_texture && kind == StoreKind::SharedGpuImage {
+                return None;
+            }
         }
         Some(store)
     }

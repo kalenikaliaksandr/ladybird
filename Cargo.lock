@@ -721,6 +721,8 @@ dependencies = [
  "libcompositing_rust",
  "libgfx_rust",
  "libipc_rust",
+ "objc2",
+ "objc2-metal",
  "rustc-demangle",
  "serde_json",
  "windows 0.62.2",
