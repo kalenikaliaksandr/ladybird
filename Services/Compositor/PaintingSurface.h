@@ -75,6 +75,9 @@ public:
 
 #ifdef USE_VULKAN_DMABUF_IMAGES
     static NonnullRefPtr<PaintingSurface> create_from_vkimage(NonnullRefPtr<SkiaBackendContext> context, NonnullRefPtr<VulkanImage> vulkan_image, Origin origin, TextAntialiasing = TextAntialiasing::Grayscale);
+#endif
+
+#if defined(USE_VULKAN_DMABUF_IMAGES) || defined(AK_OS_MACOS)
     // A surface in memory whose pixels take no memory until they are written, as for a store that the renderer shows
     // from a texture, or a surface that the renderer mostly draws. See discard_pixels().
     static ErrorOr<NonnullRefPtr<PaintingSurface>> create_with_discardable_pixels(IntSize, TextAntialiasing = TextAntialiasing::Grayscale);

@@ -59,13 +59,19 @@ void set_presentation_drm_format_modifiers(Vector<u64>);
 // CPU. Fails where the device cannot share images.
 bool make_shared_gpu_backing_stores_on_renderer_device(RustFFI::FfiRendererVulkanDevice const&);
 #endif
-// Whether shared GPU backing stores are made on the device of the renderer.
+// Whether shared GPU backing stores are made on the device of the renderer: images that the presentation imports, or on
+// macOS, IOSurfaces with a texture over them.
 bool makes_shared_gpu_backing_stores_on_renderer_device();
 
 #ifdef AK_OS_MACOS
 // Has the stores that the presentation or the window server shows made with a texture over their IOSurface on the
 // device of the renderer that draws through wgpu, while Skia paints on the CPU.
 void draw_stores_on_renderer_device(RustFFI::FfiRendererMetalDevice const&);
+// The Metal context over the device and the queue of the renderer, or null where the renderer does not draw the stores.
+Gfx::MetalContext* metal_context_of_renderer_device();
+// A surface over a new IOSurface that the window server can show, with a texture over the IOSurface on the device of
+// the renderer, through which the renderer draws into it.
+ErrorOr<NonnullRefPtr<PresentableSurface>> create_presentable_surface_on_renderer_device(Gfx::IntSize, OwnPtr<Gfx::MetalTexture>& renderer_texture);
 #endif
 
 ErrorOr<NewBackingStore> create_backing_store(RustFFI::StoreKind, Gfx::IntSize, RefPtr<Gfx::SkiaBackendContext> const&);

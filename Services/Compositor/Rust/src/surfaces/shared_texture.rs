@@ -33,9 +33,9 @@
 //!
 //! On macOS, the stores are IOSurfaces, which the presentation or the window server shows. C++ makes a Metal texture
 //! over the IOSurface of each store on the device of the renderer, which wgpu wraps. The surface of the store also
-//! paints into the memory of the IOSurface, so a temporary copy of rule 6 in gpu_composition.rs lands in the memory
-//! that the texture holds, with the same pixels. Metal needs no transfer of the texture: the hand-off only submits the
-//! work that waits in the pending frame of the renderer, and whoever shows the store waits until the GPU is done with it.
+//! paints into the memory of the IOSurface, so its memory is its texture, and gpu_composition.rs copies nothing between
+//! them. Metal needs no transfer of the texture: the hand-off only submits the work that waits in the pending frame of
+//! the renderer.
 
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "android"))]
 pub use vulkan::{FrameSignal, SharedTexture, SharedTextures};
@@ -117,6 +117,11 @@ mod vulkan {
     impl SharedTexture {
         pub fn is_handed_off(&self) -> bool {
             self.is_handed_off
+        }
+
+        /// The pixels in memory of the surface are a copy of the image, see rule 6 in gpu_composition.rs.
+        pub fn memory_is_texture(&self) -> bool {
+            false
         }
     }
 
@@ -206,6 +211,11 @@ mod vulkan {
                 semaphore,
                 failed: Cell::new(false),
             })
+        }
+
+        /// Stores of the kind `SharedGpuImage` are images of the device.
+        pub fn makes_gpu_images(&self) -> bool {
+            true
         }
 
         /// The handles that C++ makes the images with.
@@ -503,11 +513,22 @@ mod metal {
         pub fn is_handed_off(&self) -> bool {
             self.is_handed_off
         }
+
+        /// The surface paints into the memory of the IOSurface that the texture is over.
+        pub fn memory_is_texture(&self) -> bool {
+            true
+        }
     }
 
     impl SharedTextures {
         pub fn new(_: &GpuDevice, _: bool) -> Option<Self> {
             Some(Self)
+        }
+
+        /// The stores that carry textures are those that the presentation and the window server show anyway, not stores
+        /// of the kind `SharedGpuImage`, which macOS does not make.
+        pub fn makes_gpu_images(&self) -> bool {
+            false
         }
 
         /// The stores are not Vulkan images on macOS.
@@ -620,7 +641,8 @@ mod metal {
             None
         }
 
-        /// Frames are not signaled through sync files on Metal.
+        /// Frames are not signaled through files on Metal: a pipe that the listener of a shared event writes cost the
+        /// Compositor more CPU time than the poll of the device.
         pub fn frame_signal(&self, _: &wgpu::Device) -> Option<FrameSignal> {
             None
         }
@@ -658,11 +680,19 @@ mod unsupported {
         pub fn is_handed_off(&self) -> bool {
             match *self {}
         }
+
+        pub fn memory_is_texture(&self) -> bool {
+            match *self {}
+        }
     }
 
     impl SharedTextures {
         pub fn new(_: &GpuDevice, _: bool) -> Option<Self> {
             None
+        }
+
+        pub fn makes_gpu_images(&self) -> bool {
+            match *self {}
         }
 
         pub fn vulkan_device(&self, _: &GpuDevice) -> Option<FfiRendererVulkanDevice> {

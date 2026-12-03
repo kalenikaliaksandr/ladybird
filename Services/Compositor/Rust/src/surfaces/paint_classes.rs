@@ -17,8 +17,9 @@
 
 use crate::surfaces::painter_calls::Call;
 use libcompositing_rust::display_list::commands::{
-    DisplayListCommandType, DrawRepeatedDecodedImageFrame, DrawRepeatedTile, DrawScaledDecodedImageFrame, FillPath,
-    PaintConicGradient, PaintLinearGradient, PaintRadialGradient, command_bounding_rect_computed_from_payload,
+    DisplayListCommandType, DrawGlyphRun, DrawRepeatedDecodedImageFrame, DrawRepeatedTile, DrawScaledDecodedImageFrame,
+    FillPath, PaintConicGradient, PaintLinearGradient, PaintRadialGradient,
+    command_bounding_rect_computed_from_payload,
 };
 use libgfx_rust::{CompositingAndBlendingOperator, FloatRect};
 
@@ -234,6 +235,13 @@ fn command_bound(call: &Call<'_>) -> Bound {
     match command_type {
         DisplayListCommandType::BackdropFilterRegion => Bound::Nothing,
         DisplayListCommandType::DrawRepeatedTile | DisplayListCommandType::DrawRepeatedDecodedImageFrame => Bound::Clip,
+        // CoreText draws the bitmaps of the color glyphs of an installed font, as emoji, lower than the bounds of the
+        // glyphs say, but within the line box of the run, and up to a few pixels past its ends.
+        DisplayListCommandType::DrawGlyphRun => call.command::<DrawGlyphRun>().map_or(Bound::Clip, |run| {
+            let line_box = run.rect;
+            let bound = run.glyph_bounding_rect.united(line_box.inflated(line_box.height, 0));
+            Bound::Local(bound.to_float())
+        }),
         _ => call
             .command_bytes()
             .and_then(|bytes| command_bounding_rect_computed_from_payload(command_type, bytes))

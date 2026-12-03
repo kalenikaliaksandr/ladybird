@@ -24,6 +24,7 @@
 
 #ifdef AK_OS_MACOS
 #    include <gpu/ganesh/mtl/GrMtlBackendSurface.h>
+#    include <sys/mman.h>
 #elif defined(USE_VULKAN_DMABUF_IMAGES)
 #    include <LibGfx/VulkanImage.h>
 #    include <gpu/ganesh/vk/GrVkBackendSurface.h>
@@ -138,7 +139,9 @@ NonnullRefPtr<PaintingSurface> PaintingSurface::create_from_vkimage(NonnullRefPt
         SkColorSpace::MakeSRGB(), &properties, release_vulkan_image, vulkan_image.ptr());
     return adopt_impl(size, make<Impl>(context, surface, nullptr, true));
 }
+#endif
 
+#if defined(USE_VULKAN_DMABUF_IMAGES) || defined(AK_OS_MACOS)
 ErrorOr<NonnullRefPtr<PaintingSurface>> PaintingSurface::create_with_discardable_pixels(IntSize size, TextAntialiasing text_antialiasing)
 {
     auto pitch = Bitmap::minimum_pitch(size.width(), BitmapFormat::BGRA8888);
@@ -443,15 +446,22 @@ bool PaintingSurface::discard_pixels()
     auto& impl = this->impl();
     if (!impl.has_discardable_pixels)
         return false;
-#ifdef USE_VULKAN_DMABUF_IMAGES
+#if defined(USE_VULKAN_DMABUF_IMAGES) || defined(AK_OS_MACOS)
     // NB: Where a snapshot shares the pixels, the surface draws into a copy from now on, and the pixels stay with the
     //     snapshot.
     impl.surface->notifyContentWillChange(SkSurface::kDiscard_ContentChangeMode);
     SkPixmap pixels;
     if (!impl.surface->peekPixels(&pixels) || pixels.addr() != impl.bitmap->begin())
         return false;
+#    ifdef AK_OS_MACOS
+    // NB: macOS keeps the pages that MADV_DONTNEED names, so a new private anonymous mapping takes the place of the old
+    //     one. Its pages read as zeros, and take no memory until written.
+    auto discarded = ::mmap(impl.bitmap->begin(), impl.bitmap->size_in_bytes(), PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) != MAP_FAILED;
+#    else
     // NB: The pages of a private anonymous mapping read as zeros after this, and take no memory until written again.
-    if (madvise(impl.bitmap->begin(), impl.bitmap->size_in_bytes(), MADV_DONTNEED) < 0) {
+    auto discarded = madvise(impl.bitmap->begin(), impl.bitmap->size_in_bytes(), MADV_DONTNEED) == 0;
+#    endif
+    if (!discarded) {
         dbgln("Compositor: Unable to discard the pixels of a surface: {}", Error::from_errno(errno));
         return false;
     }
