@@ -79,11 +79,15 @@ impl GpuDevice {
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
             // The Compositor holds few resources, and a weak GPU has little memory. So the allocator takes blocks of
-            // 8 MiB, rather than the 128 MiB blocks that it takes for speed, or the blocks that grow to 64 MiB with
+            // 16 MiB, rather than the 128 MiB blocks that it takes for speed, or the blocks that grow to 64 MiB with
             // MemoryUsage: a few small resources that stay in a large block after a frame with much data or a resize
             // keep all of the block. A resource larger than a block gets memory of its own.
+            //
+            // A block must hold some textures of the size of a window. With blocks of 8 MiB, each such texture took a
+            // new block, which the kernel fills with zeros: a resize of a window of 1280x900 then took 13 to 25% more
+            // time on the CPU, for about the same memory.
             memory_hints: wgpu::MemoryHints::Manual {
-                suballocated_device_memory_block_size: (8 << 20)..(8 << 20),
+                suballocated_device_memory_block_size: (16 << 20)..(16 << 20),
             },
             ..Default::default()
         };
