@@ -28,6 +28,32 @@
 //! 7. The submission of a frame shown from its texture hands the texture to the presentation. GPU work on the texture
 //!    takes it back first. A read back of a texture that is handed off takes it back and hands it off again.
 //!
+//! The GPU work of these rules and of the painters does not go to the GPU at once. The renderer records it into one
+//! pending frame, in the order of the calls, see frame.rs of the renderer. These rules tell when it is submitted:
+//!
+//! 8. The take-back of rule 7 goes first in the next submission, and the hand-off goes last in the submission that
+//!    it makes. So a frame that draws only into its store, as a frame that only scrolls does, is one submission: the
+//!    take-back, all draws, and the hand-off.
+//! 9. What needs the results of the GPU submits first: a read back of rules 2 and 3 and of the painters, a flush of a
+//!    surface, after which C++ reads it, and the submission of a frame, after which the presentation is told that the
+//!    frame is done once the GPU is done with that submission. Where the device can export sync files, the submission
+//!    of a frame signals a semaphore, which C++ waits for as a file, see `FrameSignal` in shared_texture.rs. Else C++
+//!    polls the device until wgpu reports that the work is done.
+//! 10. A paint into a tile does not submit, nor does any other work: a frame that rasters tiles is one submission
+//!     too, besides those of rule 9. A submission after each paint into a tile lets the GPU draw a tile while the CPU
+//!     paints the next one, but each submission takes GPU time of its own, and on the pages that were measured that
+//!     cost more than the earlier start saved.
+//!
+//! The pixels in memory of a surface that the Compositor makes with wgpu painting take no memory until they are written,
+//! see `PaintingSurface::create_with_discardable_pixels()`. So a surface that only the GPU draws, as most tiles, has
+//! no pixels in memory at all. Rule 6 gives the memory of a surface shown from its texture back at once. For other
+//! surfaces with a texture:
+//!
+//! 11. Where the texture holds the current pixels, and neither C++ nor a read back touched the memory since the last
+//!     sweep, which runs at the end of a frame at most every `MEMORY_SWEEP_INTERVAL`, the memory goes back to the
+//!     system, and only the texture is current. A surface that Skia paints or reads in each frame is never swept, so
+//!     its memory is not given back and taken again in each frame.
+//!
 //! C++ calls `compositor_painting_surface_skia_surface_for_reading()` or `..._for_writing()` before it touches the pixels
 //! in memory, which apply rules 2 and 3. A use of the canvas only for its matrix, its clip and its save stack does not
 //! go through them, and neither does the Skia clear of rule 4, which this module tracks itself.
@@ -54,15 +80,17 @@ use crate::surfaces::painter_calls;
 use crate::surfaces::painter_differential::{DifferentialCounters, Reference};
 use crate::surfaces::painting_surface::PaintingSurface;
 use crate::surfaces::path_coverage::{CoverageCounters, PathCoverages};
-use crate::surfaces::shared_texture::{SharedTexture, SharedTextures};
+use crate::surfaces::shared_texture::{FrameSignal, SharedTexture, SharedTextures, WorkDoneFile};
 use compositor_renderer::device::GpuDevice;
-use compositor_renderer::{BlendMode, Clip, ClipElement, Draw, Filter, Rect, Renderer, Texture, Transform, wgpu};
+use compositor_renderer::{
+    BlendMode, Clip, ClipElement, Draw, Filter, FrameCounters, Rect, Renderer, Texture, Transform, wgpu,
+};
 use libcompositing_rust::host::FfiRasterPainter;
 use libgfx_rust::{Color, IntRect, IntSize};
 use std::cell::{Cell, Ref, RefCell};
 use std::ffi::c_void;
 use std::fmt::Write;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -92,6 +120,9 @@ pub struct SurfaceTexture {
     current: CurrentPixels,
     /// For a surface shown from its texture, which the presentation shares, see rules 6 and 7.
     shared: Option<SharedTexture>,
+    /// The sweep of rule 11 that was next when C++ or a read back last touched the memory. None where the memory was
+    /// given back since.
+    memory_touched_before_sweep: Option<u64>,
 }
 
 impl SurfaceTexture {
@@ -224,6 +255,13 @@ struct Counters {
     hand_off: Duration,
     /// In the order of `Fallback::ALL`.
     fallbacks: [u64; Fallback::ALL.len()],
+    /// What the renderer recorded and submitted, see frame.rs of the renderer.
+    submission: FrameCounters,
+    /// Frames whose submission signals a sync file, see rule 9.
+    frames_signaled: u64,
+    /// Surfaces whose memory went back to the system by rule 11, and the bytes of their pixels.
+    memory_given_back: u64,
+    memory_given_back_bytes: u64,
 }
 
 impl Counters {
@@ -261,6 +299,15 @@ impl Counters {
         for (count, other) in self.fallbacks.iter_mut().zip(other.fallbacks) {
             *count += other;
         }
+        self.submission.submissions += other.submission.submissions;
+        self.submission.render_passes += other.submission.render_passes;
+        self.submission.copies += other.submission.copies;
+        self.submission.staging_bytes += other.submission.staging_bytes;
+        self.submission.buffers_made += other.submission.buffers_made;
+        self.submission.data_textures_made += other.submission.data_textures_made;
+        self.frames_signaled += other.frames_signaled;
+        self.memory_given_back += other.memory_given_back;
+        self.memory_given_back_bytes += other.memory_given_back_bytes;
     }
 
     /// The time of the GPU draws and of the transfers.
@@ -305,6 +352,15 @@ impl Counters {
             ("clips", self.clips),
             ("clip_masks", self.clip_masks),
             ("clip_mask_bytes", self.clip_mask_bytes),
+            ("submissions", self.submission.submissions),
+            ("render_passes", self.submission.render_passes),
+            ("staging_copies", self.submission.copies),
+            ("staging_bytes", self.submission.staging_bytes),
+            ("buffers_made", self.submission.buffers_made),
+            ("data_textures_made", self.submission.data_textures_made),
+            ("frames_signaled", self.frames_signaled),
+            ("memory_given_back", self.memory_given_back),
+            ("memory_given_back_bytes", self.memory_given_back_bytes),
         ];
         fields.extend(Activity::ALL.map(|activity| (activity.readbacks_name(), self.readbacks[activity as usize])));
         fields.extend(Fallback::ALL.map(|reason| (reason.name(), self.fallbacks[reason as usize])));
@@ -366,6 +422,8 @@ pub struct GpuComposition {
     /// Set where stores are shown from textures that the presentation shares, until one cannot be made.
     shared_textures: Option<SharedTextures>,
     shares_textures: Cell<bool>,
+    /// Signals the submission of each frame shown from a texture, where the device can, see rule 9.
+    frame_signal: Option<FrameSignal>,
     host: FfiRasterHost,
     activity: Cell<Activity>,
     /// How deep the Skia paints nest, so that only the outermost one is timed.
@@ -375,11 +433,19 @@ pub struct GpuComposition {
     total: RefCell<Counters>,
     /// When the totals last went to the standard error, which helper processes log.
     totals_logged_at: Cell<Instant>,
+    /// The counters of the renderer at the end of the last frame.
+    submission_at_frame_end: Cell<FrameCounters>,
     /// The draws that the painters of the GPU that are open hold, outermost first.
     pub(super) painters: RefCell<Vec<PainterLists>>,
-    /// Scratch surfaces and textures of native layers that no painter uses now.
-    spare_scratches: RefCell<Vec<Scratch>>,
-    spare_layer_textures: RefCell<Vec<Texture>>,
+    /// Scratch surfaces, and textures of native layers and of cuts, that no painter uses now, with when they were
+    /// spared.
+    spare_scratches: RefCell<Vec<SpareScratch>>,
+    spare_textures: RefCell<Vec<(Texture, Instant)>>,
+    /// Surfaces with a texture whose memory C++ or a read back touched, see rule 11.
+    memory_holders: RefCell<Vec<Weak<PaintingSurface>>>,
+    /// The number of the next sweep of rule 11, and when the last one ran.
+    next_memory_sweep: Cell<u64>,
+    memory_swept_at: Cell<Instant>,
     /// The masks of glyphs that native glyph runs draw.
     glyphs: RefCell<GlyphCache>,
     /// The textures of the image frames that native image draws read.
@@ -395,9 +461,28 @@ pub struct GpuComposition {
     differential: RefCell<DifferentialCounters>,
 }
 
-/// How many spare scratch surfaces and textures of layers are kept.
-const SPARE_SCRATCH_COUNT: usize = 4;
-const SPARE_LAYER_TEXTURE_COUNT: usize = 8;
+/// The surface of a scratch that no painter uses now. Its texture for cuts goes back to the spare textures meanwhile.
+struct SpareScratch {
+    surface: Rc<PaintingSurface>,
+    spared_at: Instant,
+    /// Whether its memory went back to the system since it was spared, see `GpuComposition::sweep()`.
+    memory_given_back: bool,
+}
+
+/// How many spare scratch surfaces and textures are kept, and the most bytes that the spare textures take. Spares that
+/// no paint took for `SPARE_KEEP_TIME` are dropped. A spare scratch has the size of a target, and the tiles of a frame
+/// can have many sizes. Its memory takes no pages once a sweep gave it back, so many are kept.
+const SPARE_SCRATCH_COUNT: usize = 16;
+const SPARE_TEXTURE_COUNT: usize = 8;
+const SPARE_TEXTURE_BYTES: u64 = 64 << 20;
+const SPARE_KEEP_TIME: Duration = Duration::from_secs(5);
+
+/// The sides of the textures of cuts are multiples of this, so that sizes that differ a little, as while a window is
+/// resized, share spares.
+const SPARE_TEXTURE_SIDE_STEP: u32 = 256;
+
+/// How often the sweep of rule 11 runs at most.
+const MEMORY_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How often the totals go to the standard error.
 const TOTALS_LOG_INTERVAL: Duration = Duration::from_secs(10);
@@ -417,6 +502,9 @@ impl GpuComposition {
             mask_texels: 8 << 20,
             clip_data_texels: 1 << 16,
         };
+        let frame_signal = shared_textures
+            .as_ref()
+            .and_then(|shared_textures| shared_textures.frame_signal(&device.device));
         Self {
             device: device.device.clone(),
             queue: device.queue.clone(),
@@ -427,15 +515,20 @@ impl GpuComposition {
             renderer: RefCell::new(renderer),
             shares_textures: Cell::new(shared_textures.is_some()),
             shared_textures,
+            frame_signal,
             host,
             activity: Cell::new(Activity::Other),
             paint_depth: Cell::new(0),
             frame: RefCell::default(),
             total: RefCell::default(),
             totals_logged_at: Cell::new(Instant::now()),
+            submission_at_frame_end: Cell::default(),
             painters: RefCell::default(),
             spare_scratches: RefCell::default(),
-            spare_layer_textures: RefCell::default(),
+            spare_textures: RefCell::default(),
+            memory_holders: RefCell::default(),
+            next_memory_sweep: Cell::new(0),
+            memory_swept_at: Cell::new(Instant::now()),
             checks_paints_against_skia,
             checks_answers,
             differential: RefCell::default(),
@@ -601,9 +694,14 @@ impl GpuComposition {
             reference.compare(self, target, scratch.as_ref(), &counters);
         }
         self.frame.borrow_mut().painter.add(&counters);
-        if let Some(scratch) = scratch {
+        if let Some(Scratch { surface, cut_texture }) = scratch {
+            self.spare_texture(cut_texture);
             let mut spares = self.spare_scratches.borrow_mut();
-            spares.push(scratch);
+            spares.push(SpareScratch {
+                surface,
+                spared_at: Instant::now(),
+                memory_given_back: false,
+            });
             if spares.len() > SPARE_SCRATCH_COUNT {
                 spares.remove(0);
             }
@@ -615,45 +713,81 @@ impl GpuComposition {
         self.checks_answers
     }
 
-    /// A transparent scratch surface of the size of the target, made like it.
+    /// A transparent scratch surface of the size of the target, made like it, with a texture for its cuts that is at
+    /// least as large.
     pub(super) fn take_scratch(&self, target: &Rc<PaintingSurface>) -> Option<Scratch> {
         let size = target.size();
-        let mut spares = self.spare_scratches.borrow_mut();
-        if let Some(index) = spares.iter().position(|scratch| scratch.surface.size() == size) {
-            return Some(spares.remove(index));
-        }
-        drop(spares);
-        // SAFETY: The host outlives this, the target is live, and the host hands over a new surface or null.
-        let surface = unsafe {
-            PaintingSurface::adopted_from_ffi((self.host.create_surface)(
-                self.host.host,
-                size,
-                Rc::as_ptr(target),
-                true,
-            ))
-        }?;
-        let (pixels, _) = self.memory_pixels(&surface, true)?;
-        pixels.fill(0);
-        let (Ok(width), Ok(height)) = (u32::try_from(size.width), u32::try_from(size.height)) else {
+        if size.is_empty() {
             return None;
+        }
+        let mut spares = self.spare_scratches.borrow_mut();
+        let spare = spares
+            .iter()
+            .position(|spare| spare.surface.size() == size)
+            .map(|index| spares.remove(index).surface);
+        drop(spares);
+        let surface = match spare {
+            Some(surface) => surface,
+            None => {
+                // SAFETY: The host outlives this, the target is live, and the host hands over a new surface or null.
+                let surface = unsafe {
+                    PaintingSurface::adopted_from_ffi((self.host.create_surface)(
+                        self.host.host,
+                        size,
+                        Rc::as_ptr(target),
+                        true,
+                    ))
+                }?;
+                // A new surface is transparent, and its memory takes no pages until Skia writes it.
+                self.memory_pixels(&surface, false)?;
+                surface
+            }
         };
-        let cut_texture = self.renderer.borrow().create_texture(width, height);
-        Some(Scratch { surface, cut_texture })
+        // The cuts are drawn at whole pixels without filtering, which gives the same pixels from a larger texture. Its
+        // sides are those of the size rounded up to a multiple of `SPARE_TEXTURE_SIDE_STEP`, at most the longest side of
+        // a texture.
+        let max_side = self.max_texture_side();
+        let side = |length: i32| (length as u32).next_multiple_of(SPARE_TEXTURE_SIDE_STEP).min(max_side);
+        Some(Scratch {
+            surface,
+            cut_texture: self.take_texture(side(size.width), side(size.height)),
+        })
     }
 
-    /// A texture of the size, whose pixels can be anything.
+    /// A texture of the size, whose pixels can be anything. A native layer has the size of its target, as the renderer
+    /// places draws and clamps regions of blurs by the size of the target.
     pub(super) fn take_layer_texture(&self, size: IntSize) -> Texture {
-        let mut spares = self.spare_layer_textures.borrow_mut();
+        self.take_texture(size.width.max(1) as u32, size.height.max(1) as u32)
+    }
+
+    /// A spare texture of the size, or a new one.
+    fn take_texture(&self, width: u32, height: u32) -> Texture {
+        let mut spares = self.spare_textures.borrow_mut();
         if let Some(index) = spares
             .iter()
-            .position(|texture| texture.width() as i32 == size.width && texture.height() as i32 == size.height)
+            .position(|(texture, _)| texture.width() == width && texture.height() == height)
         {
-            return spares.remove(index);
+            return spares.swap_remove(index).0;
         }
         drop(spares);
-        self.renderer
-            .borrow()
-            .create_texture(size.width as u32, size.height as u32)
+        self.renderer.borrow().create_texture(width, height)
+    }
+
+    /// Keeps a texture that no draw reads now for a later take. The newest spares are kept, within the count and the
+    /// bytes of spares.
+    fn spare_texture(&self, texture: Texture) {
+        let mut spares = self.spare_textures.borrow_mut();
+        spares.push((texture, Instant::now()));
+        if spares.len() > SPARE_TEXTURE_COUNT || spare_texture_bytes(&spares) > SPARE_TEXTURE_BYTES {
+            spares.sort_by_key(|(_, spared_at)| std::cmp::Reverse(*spared_at));
+            let mut bytes = 0;
+            let mut count = 0;
+            spares.retain(|(texture, _)| {
+                bytes += texture.memory_bytes();
+                count += 1;
+                count <= SPARE_TEXTURE_COUNT && bytes <= SPARE_TEXTURE_BYTES
+            });
+        }
     }
 
     pub(super) fn host(&self) -> &FfiRasterHost {
@@ -720,11 +854,9 @@ impl GpuComposition {
         drop(clips);
         drop(elements);
         drop(glyphs);
-        let released = list.did_render();
-        let mut spares = self.spare_layer_textures.borrow_mut();
-        spares.extend(released);
-        let excess = spares.len().saturating_sub(SPARE_LAYER_TEXTURE_COUNT);
-        spares.drain(..excess);
+        for texture in list.did_render() {
+            self.spare_texture(texture);
+        }
     }
 
     /// Places the masks of a glyph run, see `GlyphCache::place()`. Drops all masks first where the atlas is over its
@@ -741,7 +873,7 @@ impl GpuComposition {
         }
         self.glyphs
             .borrow_mut()
-            .place(&self.renderer.borrow(), &self.host, request, run, placed)
+            .place(&mut self.renderer.borrow_mut(), &self.host, request, run, placed)
     }
 
     /// The coverage of paths, and its cache.
@@ -867,7 +999,7 @@ impl GpuComposition {
         }
         let start = Instant::now();
         self.renderer
-            .borrow()
+            .borrow_mut()
             .upload(texture, to_renderer_rect(rect), pixels, stride);
         let mut frame = self.frame.borrow_mut();
         frame.upload_bytes += byte_count(IntSize {
@@ -886,7 +1018,7 @@ impl GpuComposition {
         let start = Instant::now();
         let read = self
             .renderer
-            .borrow()
+            .borrow_mut()
             .read_back(texture, to_renderer_rect(rect), pixels, stride);
         if read.is_err() {
             ak::warnln!("Compositor: Reading pixels back from a texture failed");
@@ -899,14 +1031,20 @@ impl GpuComposition {
         frame.readback += start.elapsed();
     }
 
-    /// Rule 5 for a flush, and with `hands_off`, rules 5 and 7 for the submission of a frame. Answers whether whoever
-    /// shows the surface reads it from its texture.
-    pub fn make_pixels_current_to_present(self: &Rc<Self>, surface: &PaintingSurface, hands_off: bool) -> bool {
+    /// Rule 5 for a flush, and with `hands_off`, rules 5 and 7 for the submission of a frame. Submits the GPU work that
+    /// waits, see rule 9. Answers whether whoever shows the surface reads it from its texture, and where the device can
+    /// make one, a file that becomes readable once the GPU is done with the frame.
+    pub fn make_pixels_current_to_present(
+        self: &Rc<Self>,
+        surface: &PaintingSurface,
+        hands_off: bool,
+    ) -> (bool, Option<WorkDoneFile>) {
         if !is_shown_from_texture(surface) {
             let previous_activity = self.activity.replace(Activity::Presenting);
             before_memory_is_read(surface);
             self.activity.set(previous_activity);
-            return false;
+            self.renderer.borrow_mut().flush();
+            return (false, None);
         }
         self.flush_painters();
         if current_pixels(surface) == Some(CurrentPixels::InMemory) {
@@ -916,11 +1054,19 @@ impl GpuComposition {
             self.make_texture_current(surface, true, false);
         }
         texture_alone_is_current(surface);
+        let mut work_done = None;
         if hands_off && let GpuSide::Texture(side) = &mut *surface.gpu_side().borrow_mut() {
-            self.hand_off(side);
+            work_done = self.hand_off(side, true);
             self.frame.borrow_mut().frames_from_texture += 1;
         }
-        true
+        self.renderer.borrow_mut().flush();
+        (true, work_done)
+    }
+
+    /// Rule 9: submits the GPU work that waits, as for a frame without a store.
+    pub fn submit_waiting_work(&self) {
+        self.flush_painters();
+        self.renderer.borrow_mut().flush();
     }
 
     /// Wraps the image that C++ made for the store as the texture that the surface is shown from, see rule 6. Fails,
@@ -937,6 +1083,7 @@ impl GpuComposition {
                     texture,
                     current: CurrentPixels::InTexture,
                     shared: Some(shared),
+                    memory_touched_before_sweep: None,
                 }));
                 true
             }
@@ -960,32 +1107,50 @@ impl GpuComposition {
         self.shares_textures.set(false);
     }
 
-    /// Rule 7: takes a texture that the presentation shares back before GPU work on it.
+    /// Rules 7 and 8: takes a texture that the presentation shares back before GPU work on it, first in the next
+    /// submission.
     fn take_back(&self, side: &mut SurfaceTexture) {
         let (Some(shared_textures), Some(shared)) = (&self.shared_textures, &mut side.shared) else {
             return;
         };
         if shared.is_handed_off() {
             let start = Instant::now();
-            shared_textures.take_back(&self.device, &self.queue, shared);
+            if let Some(acquire) = shared_textures.take_back(&self.device, shared) {
+                self.renderer.borrow_mut().put_first(acquire);
+            }
             let mut frame = self.frame.borrow_mut();
             frame.take_backs += 1;
             frame.hand_off += start.elapsed();
         }
     }
 
-    /// Rule 7: hands a texture that the presentation shares to it, after the GPU work so far.
-    fn hand_off(&self, side: &mut SurfaceTexture) {
+    /// Rules 7 and 8: hands a texture that the presentation shares to it, at the end of a submission of the GPU work
+    /// that waits. With `signals`, that submission signals the frame where it can, see rule 9, and the file of the
+    /// signal is answered.
+    fn hand_off(&self, side: &mut SurfaceTexture, signals: bool) -> Option<WorkDoneFile> {
         let (Some(shared_textures), Some(shared)) = (&self.shared_textures, &mut side.shared) else {
-            return;
+            return None;
         };
-        if !shared.is_handed_off() {
-            let start = Instant::now();
-            shared_textures.hand_off(&self.device, &self.queue, &side.texture, shared);
-            let mut frame = self.frame.borrow_mut();
-            frame.hand_offs += 1;
-            frame.hand_off += start.elapsed();
+        if shared.is_handed_off() {
+            return None;
         }
+        let start = Instant::now();
+        let release = shared_textures.hand_off(&self.device, &side.texture, shared);
+        let submit = || {
+            self.renderer.borrow_mut().flush_with(release);
+        };
+        let work_done = match self.frame_signal.as_ref().filter(|_| signals) {
+            Some(frame_signal) => frame_signal.submit_with_signal(&self.queue, submit),
+            None => {
+                submit();
+                None
+            }
+        };
+        let mut frame = self.frame.borrow_mut();
+        frame.hand_offs += 1;
+        frame.hand_off += start.elapsed();
+        frame.frames_signaled += u64::from(work_done.is_some());
+        work_done
     }
 
     /// Ends the counting for a frame, and logs what it did to the stats log, with the totals so far. Every few seconds,
@@ -1002,26 +1167,32 @@ impl GpuComposition {
         frame.images.add(&images);
         let coverages = self.coverages.borrow_mut().take_counters();
         frame.coverages.add(&coverages);
+        let submission = self.renderer.borrow().frame_counters();
+        frame.submission = counters_between(&self.submission_at_frame_end.replace(submission), &submission);
         let mut total = self.total.borrow_mut();
         total.add(&frame);
-        let json = format!(
-            "{{\"ended_by\":\"{ended_by}\",\"frame\":{},\"total\":{},\"glyph_atlas\":{},\"image_textures\":{},\
-             \"path_coverage_cache\":{}}}",
-            frame.to_json(),
-            total.to_json(),
-            self.glyph_atlas_json(),
-            self.image_textures_json(),
-            self.coverage_cache_json()
-        );
-        drop(total);
-        // SAFETY: The host outlives this, and reads the name and the data during the call.
-        unsafe {
-            (self.host.log_stats_event)(
-                self.host.host,
-                ak::Span::new(b"gpu_composition".as_slice()),
-                ak::Span::new(json.as_bytes()),
+        // The event of a frame costs more than the counting, so it is only made where a stats log takes it.
+        // SAFETY: The host outlives this.
+        if unsafe { (self.host.has_stats_log)(self.host.host) } {
+            let json = format!(
+                "{{\"ended_by\":\"{ended_by}\",\"frame\":{},\"total\":{},\"glyph_atlas\":{},\"image_textures\":{},\
+                 \"path_coverage_cache\":{}}}",
+                frame.to_json(),
+                total.to_json(),
+                self.glyph_atlas_json(),
+                self.image_textures_json(),
+                self.coverage_cache_json()
             );
+            // SAFETY: The host outlives this, and reads the name and the data during the call.
+            unsafe {
+                (self.host.log_stats_event)(
+                    self.host.host,
+                    ak::Span::new(b"gpu_composition".as_slice()),
+                    ak::Span::new(json.as_bytes()),
+                );
+            }
         }
+        drop(total);
         // The check against Skia logs its totals more often, as the processes of tests live only for a short time.
         let interval = if self.checks_paints_against_skia {
             CHECKED_TOTALS_LOG_INTERVAL
@@ -1032,6 +1203,71 @@ impl GpuComposition {
             self.totals_logged_at.set(Instant::now());
             self.log_totals();
         }
+        self.sweep();
+    }
+
+    /// Rule 11, and the end of spares that no paint took for `SPARE_KEEP_TIME`. Runs at most every
+    /// `MEMORY_SWEEP_INTERVAL`.
+    fn sweep(&self) {
+        let now = Instant::now();
+        if now.duration_since(self.memory_swept_at.get()) < MEMORY_SWEEP_INTERVAL {
+            return;
+        }
+        self.memory_swept_at.set(now);
+        let sweep = self.next_memory_sweep.get();
+        self.next_memory_sweep.set(sweep + 1);
+        let (mut given_back, mut given_back_bytes) = (0, 0);
+        let mut holders = std::mem::take(&mut *self.memory_holders.borrow_mut());
+        holders.retain(|holder| {
+            let Some(surface) = holder.upgrade() else {
+                return false;
+            };
+            let mut gpu_side = surface.gpu_side().borrow_mut();
+            let GpuSide::Texture(side) = &mut *gpu_side else {
+                return false;
+            };
+            let Some(touched_before_sweep) = side.memory_touched_before_sweep else {
+                return false;
+            };
+            if touched_before_sweep >= sweep || side.current == CurrentPixels::InMemory {
+                return true;
+            }
+            side.memory_touched_before_sweep = None;
+            drop(gpu_side);
+            // SAFETY: The host outlives the composition, and the surface is live.
+            if unsafe { (self.host.discard_surface_pixels)(Rc::as_ptr(&surface)) } {
+                if let GpuSide::Texture(side) = &mut *surface.gpu_side().borrow_mut() {
+                    side.current = CurrentPixels::InTexture;
+                }
+                given_back += 1;
+                given_back_bytes += byte_count(surface.size());
+            }
+            false
+        });
+        self.memory_holders.borrow_mut().extend(holders);
+
+        // A spare scratch is transparent, which its memory still is once given back. A scratch spared since the last
+        // sweep is kept as it is, as a paint of the next frame can take it again.
+        let mut spares = self.spare_scratches.borrow_mut();
+        spares.retain(|spare| now.duration_since(spare.spared_at) < SPARE_KEEP_TIME);
+        for spare in spares
+            .iter_mut()
+            .filter(|spare| !spare.memory_given_back && now.duration_since(spare.spared_at) >= MEMORY_SWEEP_INTERVAL)
+        {
+            spare.memory_given_back = true;
+            // SAFETY: The host outlives the composition, and the scratch is live.
+            if unsafe { (self.host.discard_surface_pixels)(Rc::as_ptr(&spare.surface)) } {
+                given_back += 1;
+                given_back_bytes += byte_count(spare.surface.size());
+            }
+        }
+        drop(spares);
+        self.spare_textures
+            .borrow_mut()
+            .retain(|(_, spared_at)| now.duration_since(*spared_at) < SPARE_KEEP_TIME);
+        let mut frame = self.frame.borrow_mut();
+        frame.memory_given_back += given_back;
+        frame.memory_given_back_bytes += given_back_bytes;
     }
 
     fn glyph_atlas_json(&self) -> String {
@@ -1156,12 +1392,17 @@ impl GpuComposition {
                     texture,
                     current: CurrentPixels::InMemory,
                     shared: None,
+                    memory_touched_before_sweep: None,
                 })),
                 Ok(()),
             ),
             Err(reason) => (GpuSide::Unusable(reason), Err(reason)),
         };
         *surface.gpu_side().borrow_mut() = side;
+        // Skia may have written the memory before the surface had a texture.
+        if let GpuSide::Texture(side) = &mut *surface.gpu_side().borrow_mut() {
+            note_memory_touch(surface, side);
+        }
         result
     }
 
@@ -1212,7 +1453,7 @@ impl GpuComposition {
         };
         let size = surface.size();
         self.renderer
-            .borrow()
+            .borrow_mut()
             .upload(texture, to_renderer_rect(rect_of_size(size)), pixels, stride);
         let mut frame = self.frame.borrow_mut();
         if is_shown_from_texture(surface) {
@@ -1235,7 +1476,7 @@ impl GpuComposition {
         let size = surface.size();
         let read = self
             .renderer
-            .borrow()
+            .borrow_mut()
             .read_back(texture, to_renderer_rect(rect_of_size(size)), pixels, stride);
         if read.is_err() {
             ak::warnln!("Compositor: Reading the pixels of a surface back from its texture failed");
@@ -1329,6 +1570,7 @@ pub fn before_memory_is_read(surface: &PaintingSurface) {
     flush_painters_before_read_back(surface);
     if let GpuSide::Texture(side) = &mut *surface.gpu_side().borrow_mut() {
         make_memory_current(surface, side);
+        note_memory_touch(surface, side);
     }
 }
 
@@ -1338,6 +1580,24 @@ pub fn before_memory_is_written(surface: &PaintingSurface) {
     if let GpuSide::Texture(side) = &mut *surface.gpu_side().borrow_mut() {
         make_memory_current(surface, side);
         side.current = CurrentPixels::InMemory;
+        note_memory_touch(surface, side);
+    }
+}
+
+/// Rule 11: notes that C++ or a read back touched the memory of the surface, which keeps the memory until a sweep after
+/// the next one.
+fn note_memory_touch(surface: &PaintingSurface, side: &mut SurfaceTexture) {
+    if side.shared.is_some() {
+        return;
+    }
+    let next_sweep = side.composition.next_memory_sweep.get();
+    if side.memory_touched_before_sweep.replace(next_sweep).is_none() {
+        // SAFETY: Every surface is the value of an Rc, see painting_surface.rs, and this one is live.
+        let surface = unsafe { PaintingSurface::retained_from_ffi(surface) };
+        side.composition
+            .memory_holders
+            .borrow_mut()
+            .push(Rc::downgrade(&surface));
     }
 }
 
@@ -1360,9 +1620,10 @@ fn make_memory_current(surface: &PaintingSurface, side: &mut SurfaceTexture) {
     composition.take_back(side);
     composition.read_back(surface, &side.texture, side.shared.is_some());
     if was_handed_off {
-        composition.hand_off(side);
+        composition.hand_off(side, false);
     }
     side.current = CurrentPixels::InBoth;
+    note_memory_touch(surface, side);
 }
 
 /// Only the texture of the surface holds the current pixels now, as after a GPU draw into it. Rule 6: the memory of a
@@ -1501,8 +1762,24 @@ fn draw_filtered(
     })
 }
 
+/// What the renderer did between two readings of its counters.
+fn counters_between(earlier: &FrameCounters, later: &FrameCounters) -> FrameCounters {
+    FrameCounters {
+        submissions: later.submissions - earlier.submissions,
+        render_passes: later.render_passes - earlier.render_passes,
+        copies: later.copies - earlier.copies,
+        staging_bytes: later.staging_bytes - earlier.staging_bytes,
+        buffers_made: later.buffers_made - earlier.buffers_made,
+        data_textures_made: later.data_textures_made - earlier.data_textures_made,
+    }
+}
+
 pub fn rect_of_size(size: IntSize) -> IntRect {
     IntRect::new(0, 0, size.width, size.height)
+}
+
+fn spare_texture_bytes(spares: &[(Texture, Instant)]) -> u64 {
+    spares.iter().map(|(texture, _)| texture.memory_bytes()).sum()
 }
 
 fn byte_count(size: IntSize) -> u64 {

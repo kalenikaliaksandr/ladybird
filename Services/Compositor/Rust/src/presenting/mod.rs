@@ -1282,17 +1282,20 @@ impl ContextPresenting {
         target: &Rc<PaintingSurface>,
         frame_inputs: &FrameInputs,
     ) {
-        env.raster.paint(
-            env.context_id,
-            target,
-            PaintingResources::Overlays,
-            false,
-            None,
-            |painter| {
-                let start = painter.start;
-                frame_inputs.overlays.paint(&mut ReplayCanvas::new(painter, start));
-            },
-        );
+        // Overlays that cover nothing draw nothing, and a paint costs even when it draws nothing.
+        if !frame_inputs.overlays.bounds.is_empty() {
+            env.raster.paint(
+                env.context_id,
+                target,
+                PaintingResources::Overlays,
+                false,
+                None,
+                |painter| {
+                    let start = painter.start;
+                    frame_inputs.overlays.paint(&mut ReplayCanvas::new(painter, start));
+                },
+            );
+        }
         let Some(layer_overlay_frame) = self.layer_overlay.latest_frame() else {
             return;
         };

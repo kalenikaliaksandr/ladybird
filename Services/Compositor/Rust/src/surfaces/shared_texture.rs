@@ -24,19 +24,24 @@
 //!
 //! wgpu knows nothing of the release and the acquire. Neither changes the layout, so the state that wgpu tracks stays
 //! true. Each goes in a command buffer of its own: a barrier orders all work that comes before it in submission order
-//! on the queue against all work that comes after it.
+//! on the queue against all work that comes after it. The renderer puts the acquire first and the release last in the
+//! next submission of its pending frame, see frame.rs of the renderer.
+//!
+//! Where the device can export sync files, the submission of a frame also signals a semaphore, whose signal goes to C++
+//! as a sync file, see `FrameSignal`. The event loop of C++ waits for the file to become readable, so the main thread
+//! learns when the GPU is done with the frame without polling and without blocking.
 //!
 //! On macOS, the stores are IOSurfaces, which the presentation or the window server shows. C++ makes a Metal texture
 //! over the IOSurface of each store on the device of the renderer, which wgpu wraps. The surface of the store also
 //! paints into the memory of the IOSurface, so a temporary copy of rule 6 in gpu_composition.rs lands in the memory
 //! that the texture holds, with the same pixels. Metal needs no transfer of the texture: the hand-off only submits the
-//! writes that wait in the queue of wgpu, and whoever shows the store waits until the GPU is done with them.
+//! work that waits in the pending frame of the renderer, and whoever shows the store waits until the GPU is done with it.
 
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "android"))]
-pub use vulkan::{SharedTexture, SharedTextures};
+pub use vulkan::{FrameSignal, SharedTexture, SharedTextures};
 
 #[cfg(target_os = "macos")]
-pub use metal::{SharedTexture, SharedTextures};
+pub use metal::{FrameSignal, SharedTexture, SharedTextures};
 
 #[cfg(not(any(
     target_os = "linux",
@@ -44,18 +49,41 @@ pub use metal::{SharedTexture, SharedTextures};
     target_os = "android",
     target_os = "macos"
 )))]
-pub use unsupported::{SharedTexture, SharedTextures};
+pub use unsupported::{FrameSignal, SharedTexture, SharedTextures};
+
+/// A file that becomes readable once the GPU is done with the submission of a frame. Its owner closes it.
+#[cfg(unix)]
+pub type WorkDoneFile = std::os::fd::OwnedFd;
+#[cfg(not(unix))]
+pub type WorkDoneFile = std::convert::Infallible;
+
+/// Gives up the file as a raw file descriptor, which the receiver then closes, or -1 where there is no file.
+#[cfg(unix)]
+pub fn into_raw_file_descriptor(file: Option<WorkDoneFile>) -> i32 {
+    file.map_or(-1, std::os::fd::IntoRawFd::into_raw_fd)
+}
+
+#[cfg(not(unix))]
+pub fn into_raw_file_descriptor(file: Option<WorkDoneFile>) -> i32 {
+    file.map_or(-1, |never| match never {})
+}
 
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "android"))]
 mod vulkan {
+    use super::WorkDoneFile;
     use crate::backing_stores::RendererImage;
     use crate::ffi::FfiRendererVulkanDevice;
     use ash::vk::{self, Handle};
     use compositor_renderer::device::GpuDevice;
     use compositor_renderer::{Renderer, TEXTURE_FORMAT, Texture, wgpu};
     use libgfx_rust::IntSize;
+    use std::cell::Cell;
     use std::ffi::CStr;
+    use std::os::fd::{FromRawFd, OwnedFd};
     use std::task::{Context, Poll, Waker};
+
+    /// The kind of handle that a `FrameSignal` gives its signal out as.
+    const SYNC_FILE: vk::ExternalSemaphoreHandleTypeFlags = vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD;
 
     /// The state of a texture, as wgpu tracks it, whose layout is the general one: read as a resource and as the source
     /// of a copy.
@@ -76,6 +104,8 @@ mod vulkan {
         /// The queue family that the presentation takes the images over from.
         receiving_queue_family: u32,
         presentation_is_on_this_device: bool,
+        /// Whether the device has `VK_KHR_external_semaphore_fd`, which a `FrameSignal` needs.
+        exports_sync_files: bool,
     }
 
     /// The part of a surface that is shown from a texture that the presentation shares.
@@ -128,6 +158,53 @@ mod vulkan {
                 queue_family: hal_device.queue_family_index(),
                 receiving_queue_family,
                 presentation_is_on_this_device,
+                exports_sync_files: is_enabled(ash::khr::external_semaphore_fd::NAME),
+            })
+        }
+
+        /// A semaphore that the submissions of frames can signal, where the device can give the signal out as a sync
+        /// file.
+        pub fn frame_signal(&self, device: &wgpu::Device) -> Option<FrameSignal> {
+            if !self.exports_sync_files {
+                return None;
+            }
+            // SAFETY: Reading the handles leaves the device as it was, and they stay valid for as long as wgpu keeps
+            //         the device, which the signal keeps.
+            let hal_device = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }?;
+            let instance = hal_device.shared_instance();
+            if instance.instance_api_version() < vk::API_VERSION_1_1 {
+                return None;
+            }
+            let info = vk::PhysicalDeviceExternalSemaphoreInfo::default().handle_type(SYNC_FILE);
+            let mut properties = vk::ExternalSemaphoreProperties::default();
+            // SAFETY: The physical device belongs to the instance, whose version has this call.
+            unsafe {
+                instance
+                    .raw_instance()
+                    .get_physical_device_external_semaphore_properties(
+                        hal_device.raw_physical_device(),
+                        &info,
+                        &mut properties,
+                    );
+            }
+            if !properties
+                .external_semaphore_features
+                .contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE)
+            {
+                return None;
+            }
+            let raw_device = hal_device.raw_device().clone();
+            let mut export = vk::ExportSemaphoreCreateInfo::default().handle_types(SYNC_FILE);
+            let create_info = vk::SemaphoreCreateInfo::default().push_next(&mut export);
+            // SAFETY: The device is live, and a binary semaphore of it can export sync files, as checked above. The
+            //         `FrameSignal` destroys the semaphore.
+            let semaphore = unsafe { raw_device.create_semaphore(&create_info, None) }.ok()?;
+            Some(FrameSignal {
+                device: device.clone(),
+                semaphore_fd: ash::khr::external_semaphore_fd::Device::new(instance.raw_instance(), &raw_device),
+                raw_device,
+                semaphore,
+                failed: Cell::new(false),
             })
         }
 
@@ -238,16 +315,15 @@ mod vulkan {
             ))
         }
 
-        /// Hands the image to the presentation, after the GPU work submitted so far.
+        /// The command buffers that hand the image to the presentation, after the GPU work submitted before them.
         pub fn hand_off(
             &self,
             device: &wgpu::Device,
-            queue: &wgpu::Queue,
             texture: &Texture,
             shared: &mut SharedTexture,
-        ) {
+        ) -> Vec<wgpu::CommandBuffer> {
             if shared.is_handed_off {
-                return;
+                return Vec::new();
             }
             let mut to_general_layout = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Hand-off of a shared store"),
@@ -261,18 +337,18 @@ mod vulkan {
                 }),
             );
             let release = self.transfer(device, shared.image, self.queue_family, self.receiving_queue_family);
-            queue.submit([to_general_layout.finish(), release]);
             shared.is_handed_off = true;
+            vec![to_general_layout.finish(), release]
         }
 
-        /// Takes the image back from the presentation, before any other GPU work on it.
-        pub fn take_back(&self, device: &wgpu::Device, queue: &wgpu::Queue, shared: &mut SharedTexture) {
+        /// The command buffer that takes the image back from the presentation, which must come before any other GPU
+        /// work on it in submission order.
+        pub fn take_back(&self, device: &wgpu::Device, shared: &mut SharedTexture) -> Option<wgpu::CommandBuffer> {
             if !shared.is_handed_off {
-                return;
+                return None;
             }
-            let acquire = self.transfer(device, shared.image, self.receiving_queue_family, self.queue_family);
-            queue.submit([acquire]);
             shared.is_handed_off = false;
+            Some(self.transfer(device, shared.image, self.receiving_queue_family, self.queue_family))
         }
 
         /// A command buffer that moves the image from one queue family to another, in the general layout.
@@ -329,6 +405,75 @@ mod vulkan {
                 });
             }
             encoder.finish()
+        }
+    }
+
+    /// A binary semaphore that the submission of a frame signals. Its signal goes out as a sync file, which becomes
+    /// readable once the GPU is done with that submission and with all submissions before it, as wgpu orders each
+    /// submission after the one before.
+    ///
+    /// The semaphore lives as long as this, and the sync files that it gives out belong to the caller. Taking a sync file
+    /// out resets the semaphore, so that the next frame can signal it again.
+    pub struct FrameSignal {
+        /// Keeps the device of the semaphore alive until the semaphore is destroyed.
+        device: wgpu::Device,
+        raw_device: ash::Device,
+        semaphore_fd: ash::khr::external_semaphore_fd::Device,
+        semaphore: vk::Semaphore,
+        /// Set where a sync file could not be taken out, after which the semaphore can still have a signal, so it is
+        /// not used again.
+        failed: Cell<bool>,
+    }
+
+    impl FrameSignal {
+        /// Runs `submit`, and has the submission that it makes also signal the semaphore. Answers the sync file of the
+        /// signal, or None where `submit` submitted nothing, or where no sync file could be made.
+        pub fn submit_with_signal(&self, queue: &wgpu::Queue, submit: impl FnOnce()) -> Option<WorkDoneFile> {
+            if self.failed.get() {
+                submit();
+                return None;
+            }
+            // SAFETY: Adding a semaphore to the next submission leaves the queue as it was otherwise. The semaphore
+            //         is unsignaled, and no other submission signals it.
+            let armed = unsafe { queue.as_hal::<wgpu::hal::api::Vulkan>() }
+                .map(|hal_queue| hal_queue.add_signal_semaphore(self.semaphore, None))
+                .is_some();
+            submit();
+            if !armed {
+                return None;
+            }
+            // SAFETY: As above.
+            let hal_queue = unsafe { queue.as_hal::<wgpu::hal::api::Vulkan>() }?;
+            // A submission takes the semaphore off the list of the queue, so where it is still there, nothing was
+            // submitted.
+            if hal_queue.remove_signal_semaphore(self.semaphore) {
+                return None;
+            }
+            drop(hal_queue);
+            let info = vk::SemaphoreGetFdInfoKHR::default()
+                .semaphore(self.semaphore)
+                .handle_type(SYNC_FILE);
+            // SAFETY: The submission above has the signal of the semaphore pending, and the semaphore can export sync
+            //         files. The file that this makes is ours.
+            let Ok(fd) = (unsafe { self.semaphore_fd.get_semaphore_fd(&info) }) else {
+                ak::warnln!(
+                    "Compositor: Unable to take a sync file out of the semaphore of frames, so frames are polled"
+                );
+                self.failed.set(true);
+                return None;
+            };
+            // A sync file of -1 tells that the GPU is done already. The caller then learns it by polling.
+            // SAFETY: A sync file that is not -1 is a file descriptor that nothing else owns.
+            (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+        }
+    }
+
+    impl Drop for FrameSignal {
+        fn drop(&mut self) {
+            // A semaphore that a submission in flight signals cannot be destroyed.
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+            // SAFETY: No submission signals the semaphore any more, and nothing uses it after this.
+            unsafe { self.raw_device.destroy_semaphore(self.semaphore, None) };
         }
     }
 }
@@ -462,19 +607,30 @@ mod metal {
             Ok((renderer.wrap_texture(texture), SharedTexture { is_handed_off: false }))
         }
 
-        /// Hands the texture to the presentation, after the GPU work submitted so far.
-        pub fn hand_off(&self, _: &wgpu::Device, queue: &wgpu::Queue, _: &Texture, shared: &mut SharedTexture) {
-            if shared.is_handed_off {
-                return;
-            }
-            // Writes to textures, such as uploads, wait in wgpu for the next submission.
-            queue.submit([]);
+        /// Hands the texture to the presentation. Metal needs no command for it: the caller submits the GPU work that
+        /// waits, and whoever shows the store waits until the GPU is done with it.
+        pub fn hand_off(&self, _: &wgpu::Device, _: &Texture, shared: &mut SharedTexture) -> Vec<wgpu::CommandBuffer> {
             shared.is_handed_off = true;
+            Vec::new()
         }
 
-        /// Takes the texture back from the presentation, before any other GPU work on it.
-        pub fn take_back(&self, _: &wgpu::Device, _: &wgpu::Queue, shared: &mut SharedTexture) {
+        /// Takes the texture back from the presentation, before any other GPU work on it, which needs no command.
+        pub fn take_back(&self, _: &wgpu::Device, shared: &mut SharedTexture) -> Option<wgpu::CommandBuffer> {
             shared.is_handed_off = false;
+            None
+        }
+
+        /// Frames are not signaled through sync files on Metal.
+        pub fn frame_signal(&self, _: &wgpu::Device) -> Option<FrameSignal> {
+            None
+        }
+    }
+
+    pub enum FrameSignal {}
+
+    impl FrameSignal {
+        pub fn submit_with_signal(&self, _: &wgpu::Queue, _: impl FnOnce()) -> Option<super::WorkDoneFile> {
+            match *self {}
         }
     }
 }
@@ -523,11 +679,23 @@ mod unsupported {
             match *self {}
         }
 
-        pub fn hand_off(&self, _: &wgpu::Device, _: &wgpu::Queue, _: &Texture, _: &mut SharedTexture) {
+        pub fn hand_off(&self, _: &wgpu::Device, _: &Texture, _: &mut SharedTexture) -> Vec<wgpu::CommandBuffer> {
             match *self {}
         }
 
-        pub fn take_back(&self, _: &wgpu::Device, _: &wgpu::Queue, _: &mut SharedTexture) {
+        pub fn take_back(&self, _: &wgpu::Device, _: &mut SharedTexture) -> Option<wgpu::CommandBuffer> {
+            match *self {}
+        }
+
+        pub fn frame_signal(&self, _: &wgpu::Device) -> Option<FrameSignal> {
+            match *self {}
+        }
+    }
+
+    pub enum FrameSignal {}
+
+    impl FrameSignal {
+        pub fn submit_with_signal(&self, _: &wgpu::Queue, _: impl FnOnce()) -> Option<super::WorkDoneFile> {
             match *self {}
         }
     }

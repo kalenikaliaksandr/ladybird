@@ -293,7 +293,7 @@ impl GlyphCache {
     /// fall within the clip in part to `placed`. Answers false where the run draws nothing.
     pub fn place(
         &mut self,
-        renderer: &Renderer,
+        renderer: &mut Renderer,
         host: &FfiRasterHost,
         request: &FfiGlyphRun,
         run: &RunToPlace<'_>,
@@ -455,7 +455,7 @@ impl GlyphCache {
     /// Has the host make the masks that the run requested, and puts them into the atlas.
     fn make_requested(
         &mut self,
-        renderer: &Renderer,
+        renderer: &mut Renderer,
         host: &FfiRasterHost,
         request: &FfiGlyphRun,
         color: Color,

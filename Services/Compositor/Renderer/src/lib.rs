@@ -16,6 +16,7 @@ pub mod device;
 mod draw;
 mod filter;
 mod flatten;
+mod frame;
 mod gradient;
 mod image;
 mod instance;
@@ -36,6 +37,7 @@ pub use draw::{
     Transform,
 };
 pub use filter::{ColorChannel, CropEdge, CssColorFunction, FilterGraph, FilterInput, FilterNode, css_color_matrix};
+pub use frame::FrameCounters;
 pub use gradient::{
     ColorStop, Gradient, GradientDescription, GradientShape, HueInterpolation, Interpolation, InterpolationColorSpace,
     Spread,

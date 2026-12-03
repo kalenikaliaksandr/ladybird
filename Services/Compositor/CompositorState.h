@@ -164,7 +164,9 @@ private:
     bool window_server_gpu_device(RustFFI::FfiWindowServerGpuDevice&);
     Gfx::PaintingSurface const* wrap_d3d12_resource_as_surface(void* resource, Gfx::IntSize);
     void finish_gpu_work();
-    u64 submit_frame(Gfx::PaintingSurface*, bool is_in_texture_of_renderer);
+    u64 submit_frame(Gfx::PaintingSurface*, bool is_in_texture_of_renderer, int work_done_sync_file);
+    void watch_sync_file_of_gpu_work(u64 token, int sync_file);
+    void sync_file_of_gpu_work_signaled(u64 token);
     void hand_off_once_gpu_work_is_scheduled(u64 token);
     void release_store_later(Web::CompositorContextId, i32 bitmap_id);
     void gpu_work_finished(u64 token);
@@ -239,6 +241,9 @@ private:
 #ifdef USE_DIRECTX
     OwnPtr<Direct3DCompletionFence> m_gpu_completion_fence;
 #endif
+    // The GPU work in flight whose end a sync file tells, which needs no polls of the timer. Each notifier watches a
+    // file that this owns, and keeps this alive until the file is readable.
+    HashMap<u64, NonnullRefPtr<Core::Notifier>> m_gpu_work_sync_files;
     // The contexts that draw a video sink with a new frame, while the video sinks are updated for a display tick.
     Vector<u64>* m_contexts_with_new_video_frames { nullptr };
 

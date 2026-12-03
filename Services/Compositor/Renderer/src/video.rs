@@ -18,8 +18,9 @@
 //! 8 bits. Every device loads texels from these formats without features; the formats of 16-bit normalized samples need
 //! a feature. A pool keeps the textures of the planes, so that the frames of a video that plays take no new textures:
 //! the textures of one frame go back to the pool when its pass is recorded, and the next frame of the same layout and
-//! size takes them. The texture of a frame stays its own, so that it can be drawn many times, in many tiles and while
-//! the video pauses, and `Renderer::update_video_frame()` puts the next frame into it.
+//! size takes them. The uploads into them and the pass go into the pending frame in order, see frame.rs. The texture
+//! of a frame stays its own, so that it can be drawn many times, in many tiles and while the video pauses, and
+//! `Renderer::update_video_frame()` puts the next frame into it.
 
 use crate::source_color::{self, ColorSpace, ParametricCurve, TransferFunction};
 use ak::math::exp2;
@@ -135,9 +136,15 @@ impl PlaneLayout {
     }
 }
 
+/// What an upload of a video frame writes into a texture of a `PlaneSet`.
+pub(crate) enum Upload<'f> {
+    Plane(Plane<'f>),
+    Parameters(Box<[[f32; 4]; PARAMETER_TEXELS as usize]>),
+}
+
 /// The textures of the planes of one layout and size, the texture of the parameters of the pass, and the bind group of
 /// all of them.
-struct PlaneSet {
+pub(crate) struct PlaneSet {
     layout: PlaneLayout,
     planes: Vec<wgpu::Texture>,
     parameters: wgpu::Texture,
@@ -228,16 +235,14 @@ impl VideoConverter {
         }
     }
 
-    /// Uploads the planes of the frame and records the pass that converts them into `target`, which has the size of
-    /// the frame. The frame was checked with `output_conversion()`.
-    pub(crate) fn convert(
+    /// Takes the textures of the planes of the frame's layout and size from the pool, or makes them. Returns them with
+    /// what goes into each, the samples of a plane or the parameters of the pass. The frame was checked with
+    /// `output_conversion()`.
+    pub(crate) fn take_set<'f>(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        frame: &VideoFrame<'_>,
-        target: &wgpu::TextureView,
-    ) -> Result<(), FrameError> {
+        frame: &VideoFrame<'f>,
+    ) -> Result<(PlaneSet, Vec<(wgpu::Texture, Upload<'f>)>), FrameError> {
         let layout = plane_layout(frame)?;
         let parameters = parameters(frame)?;
         let set = match self.free.iter().position(|set| set.layout == layout) {
@@ -245,31 +250,27 @@ impl VideoConverter {
             None => self.create_set(device, layout),
         };
         let planes = match &frame.planes {
-            VideoPlanes::Planar { y, u, v } => [Some(y), Some(u), Some(v)],
-            VideoPlanes::Biplanar { y, uv } => [Some(y), Some(uv), None],
+            VideoPlanes::Planar { y, u, v } => [Some(*y), Some(*u), Some(*v)],
+            VideoPlanes::Biplanar { y, uv } => [Some(*y), Some(*uv), None],
         };
-        for (texture, plane) in set.planes.iter().zip(planes.into_iter().flatten()) {
-            queue.write_texture(
-                texture.as_image_copy(),
-                plane.data,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(plane.stride as u32),
-                    rows_per_image: None,
-                },
-                texture.size(),
-            );
-        }
-        queue.write_texture(
-            set.parameters.as_image_copy(),
-            bytemuck::cast_slice(&parameters),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(PARAMETER_TEXELS * 16),
-                rows_per_image: None,
-            },
-            set.parameters.size(),
-        );
+        let mut uploads: Vec<(wgpu::Texture, Upload<'f>)> = set
+            .planes
+            .iter()
+            .zip(planes.into_iter().flatten())
+            .map(|(texture, plane)| (texture.clone(), Upload::Plane(plane)))
+            .collect();
+        uploads.push((set.parameters.clone(), Upload::Parameters(Box::new(parameters))));
+        Ok((set, uploads))
+    }
+
+    /// Records the pass that converts the planes of the set into `target`, which has the size of the frame, after the
+    /// uploads into the planes. Gives the set back to the pool.
+    pub(crate) fn record_pass(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        set: PlaneSet,
+        target: &wgpu::TextureView,
+    ) {
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("compositor_renderer video"),
@@ -291,12 +292,11 @@ impl VideoConverter {
             pass.set_bind_group(0, &set.bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
-        // The writes and the pass of the next frame that takes these textures come after this pass on the queue.
+        // The uploads and the pass of the next frame that takes these textures come after this pass in the frame.
         self.free.push(set);
         if self.free.len() > MAX_FREE_SETS {
             self.free.remove(0);
         }
-        Ok(())
     }
 
     fn create_set(&self, device: &wgpu::Device, layout: PlaneLayout) -> PlaneSet {
