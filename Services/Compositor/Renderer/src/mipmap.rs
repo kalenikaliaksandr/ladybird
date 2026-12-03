@@ -16,7 +16,7 @@ use crate::draw::AlphaType;
 use crate::image::mip_level_count;
 use crate::renderer::TEXTURE_FORMAT;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// What the clones of a texture share beyond the texture itself.
 #[derive(Debug)]
@@ -27,6 +27,9 @@ pub(crate) struct TextureState {
     /// Grows each time the texels change, so that mip levels made before are made again.
     version: AtomicU64,
     mips: Mutex<Mips>,
+    /// The texture in the layout that the fill and quad pipelines load texels through, for the image of a pattern. The
+    /// first list that fills with the texture makes it, so the other textures hold none.
+    pub(crate) pattern_bind_group: OnceLock<wgpu::BindGroup>,
 }
 
 #[derive(Debug)]
@@ -63,6 +66,7 @@ impl TextureState {
                 levels: None,
                 bind_group,
             }),
+            pattern_bind_group: OnceLock::new(),
         }
     }
 
@@ -94,6 +98,11 @@ pub(crate) struct MipGenerator {
 }
 
 impl MipGenerator {
+    /// The pipelines that the generator made: 0 or 1.
+    pub(crate) fn pipelines(&self) -> usize {
+        usize::from(self.pipeline.is_some())
+    }
+
     pub(crate) fn new(device: &wgpu::Device) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("compositor_renderer mip level"),
@@ -294,13 +303,14 @@ fn level_view(texture: &wgpu::Texture, level: u32) -> wgpu::TextureView {
     })
 }
 
-/// The bytes of all levels of a texture of 4 bytes per texel.
+/// The bytes of all levels of a texture.
 pub(crate) fn texture_bytes(texture: &wgpu::Texture) -> u64 {
+    let texel = u64::from(texture.format().block_copy_size(None).unwrap_or(4));
     (0..texture.mip_level_count())
         .map(|level| {
             let width = u64::from((texture.width() >> level).max(1));
             let height = u64::from((texture.height() >> level).max(1));
-            width * height * 4
+            width * height * texel
         })
         .sum()
 }

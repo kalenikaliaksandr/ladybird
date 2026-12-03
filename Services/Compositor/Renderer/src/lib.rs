@@ -23,8 +23,10 @@ mod instance;
 mod mipmap;
 mod path;
 mod pipelines;
+mod pixels;
 mod renderer;
 mod shadow;
+mod shadow_cache;
 mod source_color;
 mod video;
 
@@ -34,8 +36,8 @@ pub use clip::{Clip, ClipElement, ClipMode, ClipShape};
 pub use coverage::{Coverage, CoverageQuad};
 pub use draw::{
     AlphaType, BackdropFilter, BlendMode, Color, CornerRadii, CornerRadius, Draw, Filter, FilteredTexture, IntRect,
-    MaskKind, MaskPlacement, Paint, Rect, RoundedRect, Shadow, ShadowClip, ShadowShape, SourceConstraint, Tiling,
-    Transform,
+    MaskKind, MaskPlacement, Paint, Pattern, Rect, RoundedRect, RoundedRectRing, Shadow, ShadowClip, ShadowShape,
+    SourceConstraint, TargetPart, Tiling, Transform,
 };
 pub use filter::{ColorChannel, CropEdge, CssColorFunction, FilterGraph, FilterInput, FilterNode, css_color_matrix};
 pub use frame::FrameCounters;
@@ -47,7 +49,11 @@ pub use path::{
     AffineTransform, DEFAULT_MAX_LINES, DEFAULT_TOLERANCE, FillRefusal, FillRule, MAX_CLIP_SIZE,
     MAX_LINES_LEFT_OF_CLIP_PER_ROW, PathElement, PathRasterizer, Point,
 };
-pub use renderer::{BlurError, BlurRequest, ImageError, ReadbackError, RenderStats, Renderer, TEXTURE_FORMAT, Texture};
+pub use pixels::{premultiply_rgba_to_bgra, unpremultiply_bgra_to_rgba};
+pub use renderer::{
+    BlurError, BlurRequest, ImageError, MemoryReport, ReadbackError, RenderStats, Renderer, TEXTURE_FORMAT, Texture,
+};
+pub use shadow_cache::ShadowCacheCounters;
 pub use source_color::{ColorSpace, MAX_TABLE_SAMPLES, ParametricCurve, TransferFunction};
 pub use video::{Plane, ToneMap, VideoFrame, VideoPlanes, YuvMatrix};
 pub use wgpu;

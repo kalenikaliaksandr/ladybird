@@ -336,9 +336,9 @@ fn to_rect(rect: IntRect) -> Rect {
 /// within 2 levels of Skia away from the edges of its clip.
 const LARGEST_MEASURED_SIGMA: f32 = 100.0;
 
-/// The largest sigma in pixels for a ring: above it, the inside of a ring with rounded corners is darker than Skia's
-/// by up to 31 levels at a sigma of 100, as the outer edge of the ring gets near the blur.
-const LARGEST_MEASURED_RING_SIGMA: f32 = 64.0;
+/// The largest sigma in pixels for a ring: up to it, the blurred inside of a ring stays within 2 levels of Skia's.
+/// Above it, Skia's leaves the exact blur, by up to 45 levels at a sigma of 100.
+const LARGEST_MEASURED_RING_SIGMA: f32 = 50.0;
 
 fn checked(draw: ShadowDraw, context: &ShapeContext<'_>, out: &mut Vec<ShadowDraw>) -> Result<(), LeafFallback> {
     let largest = match draw.shape {

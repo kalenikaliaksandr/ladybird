@@ -31,9 +31,12 @@
 //! 7. The caller can put command buffers of its own first and last in the next submission, such as barriers that hand
 //!    a texture between queue families.
 
+use crate::draw::TargetPart;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+const LIST_LABEL: &str = "compositor_renderer draw list";
 
 /// The size of a staging buffer. A larger upload gets a buffer of its own size, rounded up to a power of two. A buffer
 /// that a submission reads waits for the GPU before the next write, so each submission in flight holds at least one.
@@ -74,6 +77,8 @@ pub struct FrameCounters {
     pub buffers_made: u64,
     /// Textures that the renderer made for the data of its passes: the data, kernel and coverage textures.
     pub data_textures_made: u64,
+    /// Render passes among `render_passes` that made new regions of the cache of shadows, see shadow_cache.rs.
+    pub shadow_region_passes: u64,
 }
 
 /// The state of a staging buffer.
@@ -213,6 +218,13 @@ impl StagingRing {
     pub(crate) fn bytes(&self) -> u64 {
         self.chunks.iter().map(|chunk| chunk.buffer.size()).sum()
     }
+
+    /// Drops the buffers that the pending frame does not write: the free ones, and those in flight, which wgpu keeps
+    /// until the GPU is done with them.
+    pub(crate) fn trim(&mut self) {
+        self.chunks
+            .retain(|chunk| chunk.state == ChunkState::Mapped && chunk.used > 0);
+    }
 }
 
 /// The render pass that the frame recorded last, or the clear that waits for one.
@@ -224,9 +236,10 @@ enum Pass {
         view: wgpu::TextureView,
         color: wgpu::Color,
     },
-    /// A pass that is still open, which a draw list into the same target can continue.
+    /// A pass that is still open, which a draw list into the same part of the same target can continue.
     Open {
         target: wgpu::Texture,
+        part: TargetPart,
         pass: Box<wgpu::RenderPass<'static>>,
     },
 }
@@ -240,6 +253,8 @@ pub(crate) struct PendingFrame {
     first: Vec<wgpu::CommandBuffer>,
     pub(crate) staging: StagingRing,
     pub(crate) counters: FrameCounters,
+    /// See `begin_render_pass()`.
+    pub(crate) clear_alone: bool,
 }
 
 impl PendingFrame {
@@ -250,6 +265,7 @@ impl PendingFrame {
             first: Vec::new(),
             staging: StagingRing::new(device),
             counters: FrameCounters::default(),
+            clear_alone: needs_clear_alone(device),
         }
     }
 
@@ -273,6 +289,19 @@ impl PendingFrame {
         }
     }
 
+    /// Takes the clear that waits for `texture`, which a draw list into it then draws, see `Renderer::render_part()`.
+    pub(crate) fn take_clear_of(&mut self, texture: &wgpu::Texture) -> Option<wgpu::Color> {
+        let Pass::Clear { target, color, .. } = &self.pass else {
+            return None;
+        };
+        if target != texture {
+            return None;
+        }
+        let color = *color;
+        self.pass = Pass::None;
+        Some(color)
+    }
+
     /// Records the clear that waits, unless its target is `texture`, before a draw list into the texture.
     fn record_other_clear(&mut self, device: &wgpu::Device, texture: &wgpu::Texture) {
         if matches!(&self.pass, Pass::Clear { target, .. } if target != texture) {
@@ -285,7 +314,8 @@ impl PendingFrame {
             return;
         };
         self.counters.render_passes += 1;
-        drop(begin(self.encoder(device), &view, wgpu::LoadOp::Clear(color)));
+        let clear = wgpu::LoadOp::Clear(color);
+        drop(begin_render_pass(self.encoder(device), LIST_LABEL, &view, clear, false));
     }
 
     /// Ends an open pass and records a clear that waits, so that the encoder holds all work so far.
@@ -320,10 +350,11 @@ impl PendingFrame {
         self.encoder = Some(encoder);
     }
 
-    /// Keeps the pass of a draw list into `target` open for the next list into it.
-    pub(crate) fn keep_open(&mut self, target: &wgpu::Texture, pass: wgpu::RenderPass<'static>) {
+    /// Keeps the pass of a draw list into `target` open for the next list into the same part of it.
+    pub(crate) fn keep_open(&mut self, target: &wgpu::Texture, part: TargetPart, pass: wgpu::RenderPass<'static>) {
         self.pass = Pass::Open {
             target: target.clone(),
+            part,
             pass: Box::new(pass),
         };
     }
@@ -348,19 +379,26 @@ impl PendingFrame {
         };
     }
 
-    /// The pass of a draw list into `target`: the open pass where the list `continues` it and it draws into the target,
-    /// or else a new pass, which loads the target, or clears it with `load` or with the clear that waits for it.
-    /// Answers whether the list continues the open pass. The caller holds the pass, and gives it back with
-    /// `keep_open()` before any other call to the frame.
+    /// The pass of a draw list into `part` of `target`: the open pass where the list `continues` it and it draws into
+    /// the same part of the target, or else a new pass, which loads the target, or clears it with `load` or with the
+    /// clear that waits for it. Answers whether the list continues the open pass. The caller holds the pass, and gives
+    /// it back with `keep_open()` before any other call to the frame.
     pub(crate) fn pass_for_list(
         &mut self,
         device: &wgpu::Device,
-        target: &wgpu::Texture,
+        (target, part): (&wgpu::Texture, TargetPart),
         view: &wgpu::TextureView,
         load: wgpu::LoadOp<wgpu::Color>,
         continues: bool,
     ) -> (wgpu::RenderPass<'static>, bool) {
-        let open_on_target = matches!(&self.pass, Pass::Open { target: open, .. } if open == target);
+        let open_on_target = match &self.pass {
+            Pass::Open {
+                target: open,
+                part: open_part,
+                ..
+            } => open == target && *open_part == part,
+            _ => false,
+        };
         if continues && open_on_target && matches!(load, wgpu::LoadOp::Load) {
             let Pass::Open { pass, .. } = std::mem::replace(&mut self.pass, Pass::None) else {
                 unreachable!("the pass is open");
@@ -392,8 +430,9 @@ impl PendingFrame {
         load: wgpu::LoadOp<wgpu::Color>,
     ) -> wgpu::RenderPass<'static> {
         self.settle(device);
-        self.counters.render_passes += 1;
-        begin(self.encoder(device), view, load).forget_lifetime()
+        let clear_alone = self.clear_alone;
+        self.counters.render_passes += 1 + u64::from(clear_alone && matches!(load, wgpu::LoadOp::Clear(_)));
+        begin_render_pass(self.encoder(device), LIST_LABEL, view, load, clear_alone).forget_lifetime()
     }
 
     /// Puts a command buffer of the caller first in the next submission.
@@ -409,14 +448,47 @@ impl PendingFrame {
     }
 }
 
-/// Begins a render pass into the view that stores what it draws.
+/// Whether the GPU of the device is one of AMD, by its PCI vendor id, which wgpu gives with every backend. Two faults
+/// of a Radeon 780M have remedies that cost time, so only these devices get them, see `SourceOverAlpha` and
+/// `PageWrites`.
+pub(crate) fn is_amd(device: &wgpu::Device) -> bool {
+    device.adapter_info().vendor == 0x1002
+}
+
+/// Whether the device needs each clear in a render pass of its own, see `begin_render_pass()`: radv does.
+pub(crate) fn needs_clear_alone(device: &wgpu::Device) -> bool {
+    let info = device.adapter_info();
+    info.backend == wgpu::Backend::Vulkan && info.driver == "radv"
+}
+
+/// Begins a render pass into the view that stores what it draws, and that begins with `load`.
+///
+/// With `clear_alone`, a clear goes into a render pass of its own, and the returned pass loads. On radv (Mesa 26.1.8,
+/// Radeon 780M), a draw that blends with the destination right after the clear of its render pass read some texels
+/// from before the clear, when other render passes came before it in the same submission. At the end of a render pass
+/// that only clears, radv flushes the color caches and waits for that, so the draws of the next pass see the clear.
+pub(crate) fn begin_render_pass<'e>(
+    encoder: &'e mut wgpu::CommandEncoder,
+    label: &str,
+    view: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+    clear_alone: bool,
+) -> wgpu::RenderPass<'e> {
+    if clear_alone && matches!(load, wgpu::LoadOp::Clear(_)) {
+        drop(begin(encoder, label, view, load));
+        return begin(encoder, label, view, wgpu::LoadOp::Load);
+    }
+    begin(encoder, label, view, load)
+}
+
 fn begin<'e>(
     encoder: &'e mut wgpu::CommandEncoder,
+    label: &str,
     view: &wgpu::TextureView,
     load: wgpu::LoadOp<wgpu::Color>,
 ) -> wgpu::RenderPass<'e> {
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("compositor_renderer draw list"),
+        label: Some(label),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
             view,
             depth_slice: None,

@@ -365,6 +365,11 @@ impl VideoConverter {
     pub(crate) fn pool_bytes(&self) -> u64 {
         self.free.iter().map(PlaneSet::bytes).sum()
     }
+
+    /// Drops the textures of planes that the pool holds.
+    pub(crate) fn trim(&mut self) {
+        self.free.clear();
+    }
 }
 
 /// The data of the conversion of the texels that the pass writes to sRGB, which draws apply: that of the color space of

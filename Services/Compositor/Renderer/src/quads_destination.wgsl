@@ -9,7 +9,9 @@
 
 // Quads with a blend mode that reads the destination, see blend.wgsl. Their draw value is the header of the draw.
 @fragment
-fn destination_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
+fn destination_fragment(input: Varyings) -> @location(0) vec4<f32> {
+    var varyings = input;
+    varyings.position = in_target(input.position);
     let draw = destination_draw(varyings.draw_clip);
     let kind = varyings.kind & ((1u << PAINT_SHIFT) - 1u);
     var coverage = clip_coverage(draw.clip, varyings.position.xy);

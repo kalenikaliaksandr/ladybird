@@ -27,18 +27,44 @@ struct InstanceInput {
     @location(10) color: vec4<f32>,
     // Bit 0: an antialiased fill, or a bilinear texture draw. Bit 1: a texture draw with an opacity below 1. Bit 2: a
     // texture draw from a mask, which multiplies the color by the red channel of the texel, or a masked texture draw by
-    // the luminance of its mask. Bits 1 and 2 of a fill: see QUAD_SHIFT. The bits from PAINT_SHIFT up: for fills with
-    // a gradient, the first texel of the gradient in gradient_texture plus 1, else 0.
+    // the luminance of its mask. Bits 1 and 2 of a fill: see QUAD_SHIFT. Bit 3 of a fill: see RING. Bit 4: see SHADOW.
+    // The bits from PAINT_SHIFT up: for fills with a gradient, the first texel of the gradient in gradient_texture plus
+    // 1, else 0.
     @location(11) flags: u32,
     // The clip of the draw, see clip.wgsl.
     @location(15) draw_clip: u32,
 }
 
-const PAINT_SHIFT: u32 = 3u;
+const PAINT_SHIFT: u32 = 5u;
 // Bits 1 and 2 of the flags of a fill: 0 for a fill of a shape, or the kind of a quad of whole pixels plus 1, see
 // quad_coverage.wgsl. Such a fill draws as quads.wgsl draws a quad with source-over, so that fills and quads share a
 // draw call. Its rect holds the target pixel at the top-left corner of the quad and the source of its coverage.
 const QUAD_SHIFT: u32 = 1u;
+// A fill of a ring: its shape is the outer rounded rect, and the bits from PAINT_SHIFT up hold the first texel of the
+// inner rounded rect in the data texture plus 1. Its paint is the color.
+const RING: u32 = 8u;
+// A shadow from the cache of shadows, see shadow_cache.rs and plan_cached() in shadow.rs. Its shape is the rounded rect
+// of its clip, if it has one, which bit 0 then tells. The bits from PAINT_SHIFT up hold the first texel of its data in
+// the data texture:
+//   0: the place of its region in shadow_page, in texels of the level of the region, as (left, top, right, bottom)
+//   1, 2: rows of the map from a target pixel position to a position in the region, in pixels of full resolution from
+//      its top-left corner; then in w, the pixels per texel of the level, and the mode
+//   3: where the region stretches: a position along x and y from (x, y) on reads the region there for (z, w) more
+//      pixels, and the positions after those read it (z, w) pixels back
+//   4, 5: for a clip by coverage, the place of its region in shadow_page, and the offset from a target pixel to its
+//      texel there
+// Its paint is the color.
+const SHADOW: u32 = 16u;
+// The mode of a shadow, as in shadow.rs: 1 minus the value of the region, as for an inner shadow; a region read at
+// whole texels; and the clip from SHADOW_CLIP_SHIFT up.
+const SHADOW_INVERTED: u32 = 1u;
+const SHADOW_EXACT: u32 = 2u;
+const SHADOW_CLIP_SHIFT: u32 = 2u;
+// The clips of shadows, as in shadow.rs.
+const SHADOW_INSIDE_ROUNDED_RECT: u32 = 1u;
+const SHADOW_OUTSIDE_ROUNDED_RECT: u32 = 2u;
+const SHADOW_INSIDE_COVERAGE: u32 = 3u;
+const SHADOW_OUTSIDE_COVERAGE: u32 = 4u;
 
 // Group 0 holds the clip. Texture draws read group 1 with bindings 0 and 1, fills group 1 with binding 2. Masked
 // texture draws read their mask from group 2. Fills read the mask atlas of their quads from group 2, and the alpha
@@ -48,6 +74,9 @@ const QUAD_SHIFT: u32 = 1u;
 @group(1) @binding(2) var gradient_texture: texture_2d<f32>;
 @group(2) @binding(0) var mask_texture: texture_2d<f32>;
 @group(3) @binding(0) var alpha_texture: texture_2d<f32>;
+// The page of the cache of shadows, and the sampler that filters it. Bindings 0 to 6 of group 0 are in clip.wgsl.
+@group(0) @binding(7) var shadow_page: texture_2d<f32>;
+@group(0) @binding(8) var shadow_sampler: sampler;
 
 // The values of the instance that the fragment stage needs. They are the same for every vertex of the quad.
 struct Varyings {
@@ -96,18 +125,45 @@ struct Painted {
     coverage: f32,
 }
 
-// Discards the pixels that the fill does not cover.
+// False in the variants of the fill pipelines for batches without rings and shadows. The driver then leaves out their
+// code, which takes more registers, so that the other fills run as many at once as they did before rings.
+override RINGS: bool = true;
+
+// The clip of a ring at a pixel: the clip of the draw times 1 minus the coverage of the inner rounded rect, whose data
+// starts at texel `inner`. This is the value that clip_shapes() gives for the clip of the draw with the inner rounded
+// rect as one more shape that subtracts, with the same operations in the same order.
+fn ring_clip(clip: f32, inner: u32, to_local_rows: array<vec3<f32>, 3>, pixel: vec2<f32>) -> f32 {
+    let shape = Shape(to_local_rows, clip_texel(inner), clip_texel(inner + 1u), clip_texel(inner + 2u));
+    // A pixel that maps behind the viewer is not inside the inner rounded rect.
+    let value = select(0.0, fill_coverage(shape, pixel), to_local(to_local_rows, pixel).z > 0.0);
+    let coverage = clip * (1.0 - value);
+    return select(0.0, min(coverage, 1.0), coverage > 0.0);
+}
+
+// Discards the pixels that the fill does not cover. A ring is the fill of its outer rounded rect under ring_clip(). A
+// shadow is the fill of the rounded rect of its clip, or of 1 minus it for a clip outside it, under the value of its
+// region, see shadow_value(). So the three share the code of fill_coverage(), which takes the most registers.
 fn fill_painted(varyings: Varyings) -> Painted {
-    let clip = clip_coverage(varyings.draw_clip, varyings.position.xy);
+    var clip = clip_coverage(varyings.draw_clip, varyings.position.xy);
+    let to_local_rows = array<vec3<f32>, 3>(varyings.to_local_x, varyings.to_local_y, varyings.to_local_w);
+    var paint = varyings.flags >> PAINT_SHIFT;
+    var outside = false;
+    if RINGS && (varyings.flags & SHADOW) != 0u {
+        let shadow = shadow_value(paint, varyings.position.xy);
+        clip *= shadow.value;
+        outside = shadow.outside;
+        paint = 0u;
+    } else if RINGS && (varyings.flags & RING) != 0u {
+        clip = ring_clip(clip, paint - 1u, to_local_rows, varyings.position.xy);
+        paint = 0u;
+    }
     if clip <= 0.0 {
         discard;
     }
     if varyings.flags == 0u {
         return Painted(varyings.color, clip);
     }
-    let to_local_rows = array<vec3<f32>, 3>(varyings.to_local_x, varyings.to_local_y, varyings.to_local_w);
     var color = varyings.color;
-    let paint = varyings.flags >> PAINT_SHIFT;
     if paint != 0u {
         let local = to_local(to_local_rows, varyings.position.xy);
         color = gradient_color(paint - 1u, local.xy / local.z, varyings.position.xy, color);
@@ -116,7 +172,11 @@ fn fill_painted(varyings: Varyings) -> Painted {
         return Painted(color, clip);
     }
     let shape = Shape(to_local_rows, varyings.rect, varyings.radii_x, varyings.radii_y);
-    let coverage = fill_coverage(shape, varyings.position.xy) * clip;
+    var coverage = fill_coverage(shape, varyings.position.xy);
+    if outside {
+        coverage = 1.0 - coverage;
+    }
+    coverage *= clip;
     if coverage <= 0.0 {
         discard;
     }
@@ -124,13 +184,62 @@ fn fill_painted(varyings: Varyings) -> Painted {
 }
 
 @fragment
-fn fill_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
+fn fill_fragment(input: Varyings) -> @location(0) vec4<f32> {
+    var varyings = input;
+    varyings.position = in_target(input.position);
     let quad = (varyings.flags >> QUAD_SHIFT) & 3u;
     if quad != 0u {
         return quad_color(varyings, quad - 1u);
     }
     let painted = fill_painted(varyings);
     return painted.color * painted.coverage;
+}
+
+// The value of a region of shadow_page at a position in pixels of full resolution from its top-left corner, as
+// read_region() of region.wgsl gives it: the texel at the position, or the value filtered from a level of `scale`
+// pixels per texel, where the edge texels repeat past their centers.
+fn shadow_region(position: vec2<f32>, place: vec4<f32>, scale: f32, exact: bool) -> f32 {
+    if exact {
+        let texel = vec2<i32>(floor(position) + place.xy);
+        if any(texel < vec2<i32>(place.xy)) || any(texel >= vec2<i32>(place.zw)) {
+            return 0.0;
+        }
+        return textureLoad(shadow_page, texel, 0).r;
+    }
+    let point = clamp(position / scale + place.xy, place.xy + 0.5, place.zw - 0.5);
+    return textureSampleLevel(shadow_page, shadow_sampler, point / vec2<f32>(textureDimensions(shadow_page)), 0.0).r;
+}
+
+// The value of a shadow at a pixel, see SHADOW: the value of its region, times a clip by coverage, and whether the
+// rounded rect of its clip clips it outside.
+struct ShadowValue {
+    value: f32,
+    outside: bool,
+}
+
+fn shadow_value(data: u32, pixel: vec2<f32>) -> ShadowValue {
+    let place = clip_texel(data);
+    let map_x = clip_texel(data + 1u);
+    let map_y = clip_texel(data + 2u);
+    let stretch = clip_texel(data + 3u);
+    var position = vec2<f32>(dot(map_x.xyz, vec3<f32>(pixel, 1.0)), dot(map_y.xyz, vec3<f32>(pixel, 1.0)));
+    position -= clamp(position - stretch.xy, vec2<f32>(0.0), stretch.zw);
+    let mode = u32(map_y.w);
+    var value = shadow_region(position, place, map_x.w, (mode & SHADOW_EXACT) != 0u);
+    if (mode & SHADOW_INVERTED) != 0u {
+        value = 1.0 - value;
+    }
+    let clip = mode >> SHADOW_CLIP_SHIFT;
+    if clip == SHADOW_INSIDE_COVERAGE || clip == SHADOW_OUTSIDE_COVERAGE {
+        let clip_place = clip_texel(data + 4u);
+        let texel = vec2<i32>(floor(pixel) + clip_texel(data + 5u).xy);
+        var coverage = 0.0;
+        if all(texel >= vec2<i32>(clip_place.xy)) && all(texel < vec2<i32>(clip_place.zw)) {
+            coverage = textureLoad(shadow_page, texel, 0).r;
+        }
+        value *= select(1.0 - coverage, coverage, clip == SHADOW_INSIDE_COVERAGE);
+    }
+    return ShadowValue(value, clip == SHADOW_OUTSIDE_ROUNDED_RECT);
 }
 
 // The color of a fill of a quad of whole pixels, with the computation of fragment_main of quads.wgsl.
@@ -188,7 +297,9 @@ fn texture_color(varyings: Varyings, color: vec4<f32>) -> vec4<f32> {
 }
 
 @fragment
-fn texture_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
+fn texture_fragment(input: Varyings) -> @location(0) vec4<f32> {
+    var varyings = input;
+    varyings.position = in_target(input.position);
     let clip = clip_coverage(varyings.draw_clip, varyings.position.xy);
     let color = sample_source(source_texture, source_texel(varyings), varyings.rect, (varyings.flags & 1u) != 0u);
     if (varyings.flags & 4u) != 0u {
@@ -201,7 +312,9 @@ fn texture_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
 // flags by its luminance. radii_x maps a texel of the source to a texel of the mask, as texel * xy + zw, and radii_y
 // holds the rect of texels of the mask that the draw reads.
 @fragment
-fn masked_texture_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
+fn masked_texture_fragment(input: Varyings) -> @location(0) vec4<f32> {
+    var varyings = input;
+    varyings.position = in_target(input.position);
     let clip = clip_coverage(varyings.draw_clip, varyings.position.xy);
     let bilinear = (varyings.flags & 1u) != 0u;
     let texel = source_texel(varyings);

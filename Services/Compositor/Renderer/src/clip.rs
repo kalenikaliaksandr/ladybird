@@ -33,7 +33,7 @@ use crate::shadow::{Edges, coverage_bounds, device_bounds, intersect};
 use ak::math::hypot;
 
 /// The most rounded rects that an analytic clip has. A clip with more gets a mask.
-const MAX_ANALYTIC_ELEMENTS: usize = 2;
+pub(crate) const MAX_ANALYTIC_ELEMENTS: usize = 2;
 
 /// The kinds of clips and of their shapes in the data texture. clip.wgsl has the same values. The kind of a mask is
 /// CLIP_MASK plus the index of its page.
@@ -99,6 +99,8 @@ pub(crate) struct PlannedClip<'a> {
     /// coverage at all.
     pub(crate) bounds: Option<Edges>,
     pub(crate) mechanism: Mechanism,
+    /// The rounded rects and polygons in the data.
+    pub(crate) shapes: usize,
     /// The data of the clip for the data texture: a header, then the rounded rects and polygons. Empty for
     /// `Mechanism::Scissor`.
     pub(crate) texels: Vec<[f32; 4]>,
@@ -106,8 +108,11 @@ pub(crate) struct PlannedClip<'a> {
     pub(crate) coverages: Vec<(&'a Coverage, ClipMode)>,
 }
 
-/// Plans how a list applies the clip on a target of the size.
-pub(crate) fn plan<'a>(clip: &Clip<'a>, target_size: (u32, u32)) -> PlannedClip<'a> {
+/// Plans how a list applies a clip with the elements on a target of the size.
+pub(crate) fn plan<'a>(
+    elements: impl IntoIterator<Item = ClipElement<'a>>,
+    target_size: (u32, u32),
+) -> PlannedClip<'a> {
     let mut bounds = Some([0, 0, i64::from(target_size.0), i64::from(target_size.1)]);
     // The header, and two boxes of pixels where each shape gives a coverage of 1.
     let mut texels = vec![[0.0; 4]; 3];
@@ -117,7 +122,7 @@ pub(crate) fn plan<'a>(clip: &Clip<'a>, target_size: (u32, u32)) -> PlannedClip<
     let mut shapes = 0;
     let mut has_polygon = false;
     let mut coverages = Vec::new();
-    for element in clip.elements {
+    for element in elements {
         let intersects = element.mode == ClipMode::Intersect;
         let mode = if intersects { 0.0 } else { 1.0 };
         let Some(limit) = bounds else {
@@ -213,6 +218,7 @@ pub(crate) fn plan<'a>(clip: &Clip<'a>, target_size: (u32, u32)) -> PlannedClip<
     PlannedClip {
         bounds,
         mechanism,
+        shapes,
         texels,
         coverages,
     }
@@ -230,7 +236,12 @@ pub(crate) const NOTHING_HEADER: [f32; 4] = [CLIP_NOTHING, 0.0, 0.0, 0.0];
 /// Two boxes of target pixels, as (left, top, right, bottom), such that the rounded rect covers every pixel whose
 /// center is inside one of them fully: the rect without the rows of its corners, and without their columns, 1 pixel
 /// smaller on each side. None if the transform does more than scale and translate.
-fn inside_boxes(rect: Rect, radii_x: [f32; 4], radii_y: [f32; 4], transform: &Transform) -> Option<[[f64; 4]; 2]> {
+pub(crate) fn inside_boxes(
+    rect: Rect,
+    radii_x: [f32; 4],
+    radii_y: [f32; 4],
+    transform: &Transform,
+) -> Option<[[f64; 4]; 2]> {
     let m = transform.elements.map(|row| row.map(f64::from));
     if m[0][1] != 0.0 || m[1][0] != 0.0 || m[3][0] != 0.0 || m[3][1] != 0.0 || m[3][3] != 1.0 {
         return None;
@@ -253,6 +264,29 @@ fn inside_boxes(rect: Rect, radii_x: [f32; 4], radii_y: [f32; 4], transform: &Tr
         to_target([left, inner_top, right, inner_bottom]),
         to_target([inner_left, top, inner_right, bottom]),
     ])
+}
+
+/// The two boxes of `inside_boxes()`, each as the rect of the whole pixels whose centers it holds, which can be empty:
+/// the rows of the rounded rect between its corners, and its columns between its corners. None if the transform does
+/// more than scale and translate.
+pub(crate) fn covered_pixels(
+    rect: Rect,
+    radii_x: [f32; 4],
+    radii_y: [f32; 4],
+    transform: &Transform,
+) -> Option<[Edges; 2]> {
+    let boxes = inside_boxes(rect, radii_x, radii_y, transform)?;
+    // Pixel i has its center at i + 0.5. Values far outside any target only need to stay outside it.
+    let pixels = |[left, top, right, bottom]: [f64; 4]| {
+        let edge = |value: f64| value.clamp(-1e9, 1e9) as i64;
+        [
+            edge((left - 0.5).ceil()),
+            edge((top - 0.5).ceil()),
+            edge((right - 0.5).floor()) + 1,
+            edge((bottom - 0.5).floor()) + 1,
+        ]
+    };
+    Some(boxes.map(pixels))
 }
 
 /// The edges in target pixels of a rect whose transform only scales and translates it, if they lie on whole pixels.

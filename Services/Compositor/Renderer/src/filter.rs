@@ -126,6 +126,16 @@ pub enum FilterNode<'a> {
         sigma_y: f32,
         color: Color,
     },
+    /// The shadow of the input alone, as `DropShadow` makes it, without the input over it. The shadow of a draw of a
+    /// 2D canvas is this node on a layer that holds the draw.
+    DropShadowOnly {
+        input: FilterInput,
+        dx: f32,
+        dy: f32,
+        sigma_x: f32,
+        sigma_y: f32,
+        color: Color,
+    },
     /// The minimum (erode) or the maximum (dilate) of each channel over 2 * radius + 1 texels along each axis, as
     /// feMorphology. Skia rounds each radius to a whole number. Outside the input, the image is transparent.
     Morphology {
@@ -331,6 +341,7 @@ impl FilterNode<'_> {
             | Self::Crop { input, .. }
             | Self::Blur { input, .. }
             | Self::DropShadow { input, .. }
+            | Self::DropShadowOnly { input, .. }
             | Self::Morphology { input, .. } => visit(0, input),
             Self::Blend {
                 background, foreground, ..
@@ -509,6 +520,20 @@ pub(crate) fn geometry(
                 let shadow = outset(shift(needed, -round_offset(dx), -round_offset(dy)), x, y);
                 wants(input, union(Some(needed), Some(shadow)));
             }
+            FilterNode::DropShadowOnly {
+                input,
+                dx,
+                dy,
+                sigma_x,
+                sigma_y,
+                ..
+            } => {
+                let (x, y) = (blur_reach(sigma_x, kernels)?, blur_reach(sigma_y, kernels)?);
+                wants(
+                    input,
+                    Some(outset(shift(needed, -round_offset(dx), -round_offset(dy)), x, y)),
+                );
+            }
             FilterNode::Morphology {
                 input,
                 radius_x,
@@ -601,6 +626,17 @@ pub(crate) fn geometry(
                 let input = input_valid(input);
                 let shadow = input.map(|rect| outset(shift(rect, round_offset(dx), round_offset(dy)), x, y));
                 union(input, shadow)
+            }
+            FilterNode::DropShadowOnly {
+                input,
+                dx,
+                dy,
+                sigma_x,
+                sigma_y,
+                ..
+            } => {
+                let (x, y) = (blur_reach(sigma_x, kernels)?, blur_reach(sigma_y, kernels)?);
+                input_valid(input).map(|rect| outset(shift(rect, round_offset(dx), round_offset(dy)), x, y))
             }
             FilterNode::Morphology {
                 input,
@@ -737,16 +773,24 @@ impl FilterPipeline {
 /// The pipelines of filters, made on first use, as filters are rare.
 pub(crate) struct FilterPipelines {
     layout: wgpu::PipelineLayout,
+    /// How the pipeline that draws one input over another blends its alpha, which the device tells.
+    source_over_alpha: crate::blend::SourceOverAlpha,
     module: Option<wgpu::ShaderModule>,
     pipelines: HashMap<FilterPipeline, wgpu::RenderPipeline>,
 }
 
 impl FilterPipelines {
+    /// The pipelines that `prepare()` made.
+    pub(crate) fn count(&self) -> usize {
+        self.pipelines.len()
+    }
+
     /// `texture_layout` is the layout of `Texture::bind_group`, `data_layout` that of the gradient texture.
     pub(crate) fn new(
         device: &wgpu::Device,
         texture_layout: &wgpu::BindGroupLayout,
         data_layout: &wgpu::BindGroupLayout,
+        source_over_alpha: crate::blend::SourceOverAlpha,
     ) -> Self {
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("compositor_renderer filters"),
@@ -755,6 +799,7 @@ impl FilterPipelines {
         });
         Self {
             layout,
+            source_over_alpha,
             module: None,
             pipelines: HashMap::new(),
         }
@@ -776,17 +821,7 @@ impl FilterPipelines {
                 })
             })
             .clone();
-        let blend = (pipeline == FilterPipeline::CopyOver).then(|| {
-            let component = wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                operation: wgpu::BlendOperation::Add,
-            };
-            wgpu::BlendState {
-                color: component,
-                alpha: component,
-            }
-        });
+        let blend = (pipeline == FilterPipeline::CopyOver).then(|| crate::blend::source_over(self.source_over_alpha));
         let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(pipeline.entry()),
             layout: Some(&self.layout),
@@ -1183,7 +1218,7 @@ impl<'a> Runner<'_, 'a> {
             (rect[2] - rect[0] + i64::from(scale.0) - 1) / i64::from(scale.0),
             (rect[3] - rect[1] + i64::from(scale.1) - 1) / i64::from(scale.1),
         ];
-        let instance = BlurInstance::new(
+        let mut instance = BlurInstance::new(
             to_int_rect(level),
             self.pass_size(),
             [(rect[0] - image.origin.0) as i32, (rect[1] - image.origin.1) as i32],
@@ -1191,6 +1226,10 @@ impl<'a> Runner<'_, 'a> {
             blur::prepare_params(edge, alpha_only, scale),
             base,
         );
+        // The target of a list can hold only a part of the larger target, whose other pixels are transparent.
+        if matches!(image.input, Input::Target) {
+            instance = instance.with_texels(image.texel_rect());
+        }
         let draw = FilterDraw::BlurPrepare {
             format,
             input: image.input,
@@ -1444,6 +1483,20 @@ impl<'a> Runner<'_, 'a> {
                 self.done_with(&image);
                 Ok(result)
             }
+            FilterNode::DropShadowOnly {
+                dx,
+                dy,
+                sigma_x,
+                sigma_y,
+                color,
+                ..
+            } => match first {
+                Some(image) => {
+                    let shadow = ((round_offset(dx), round_offset(dy)), color);
+                    self.blur(graph, image, bounds, (sigma_x, sigma_y), Some(shadow))
+                }
+                None => Ok(None),
+            },
             FilterNode::Morphology {
                 radius_x,
                 radius_y,
@@ -1924,6 +1977,8 @@ pub(crate) struct Recording<'b> {
     pub(crate) empty: &'b wgpu::BindGroup,
     /// The target of the list, in that layout.
     pub(crate) target: &'b wgpu::BindGroup,
+    /// See `frame::begin_render_pass()`.
+    pub(crate) clear_alone: bool,
 }
 
 impl Recording<'_> {
@@ -1948,27 +2003,19 @@ impl Recording<'_> {
                 continue;
             };
             let [red, green, blue, alpha] = pass.clear.map(f64::from);
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("compositor_renderer filter"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target.view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: red,
-                            g: green,
-                            b: blue,
-                            a: alpha,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
+            let clear = wgpu::LoadOp::Clear(wgpu::Color {
+                r: red,
+                g: green,
+                b: blue,
+                a: alpha,
             });
+            let mut render_pass = crate::frame::begin_render_pass(
+                encoder,
+                "compositor_renderer filter",
+                &target.view,
+                clear,
+                self.clear_alone,
+            );
             for draw in &pass.draws {
                 let instance = match *draw {
                     FilterDraw::Filter {

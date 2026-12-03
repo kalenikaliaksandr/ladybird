@@ -10,16 +10,18 @@
 //! first pipeline that needs it. At start, it makes only the pipelines that a first frame of plain content draws with,
 //! see `Pipelines::new()`. So a renderer pays for no pipeline that it never uses.
 
+use crate::blend::SourceOverAlpha;
 use crate::renderer::{
     ImagePipeline, MaskQuads, Pipeline, TEXTURE_FORMAT, create_image_pipeline, create_pipeline, create_quad_pipeline,
-    create_shadow_pipeline,
+    create_shadow_pipeline, primitives_options,
 };
 
 /// A pipeline that draws. The bool of a variant tells if it is the one for draws with a clip, see clip.wgsl.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Key {
-    /// Fills, which also draw path coverage and masks, and texture draws.
-    Draw(Pipeline, bool),
+    /// Fills, which also draw path coverage and masks, and texture draws. The second bool tells if it is the variant of
+    /// fills for batches with rings, see primitives.wgsl. Texture draws have no rings.
+    Draw(Pipeline, bool, bool),
     Image(ImagePipeline, bool),
     Shadow(bool),
     /// Fills into pages of one byte per texel, drawn over what the page holds, or with true subtracted from it.
@@ -108,8 +110,11 @@ pub(crate) struct Layouts {
 pub(crate) struct Pipelines {
     pub(crate) modules: Modules,
     pub(crate) layouts: Layouts,
-    /// By whether the variant is for draws with a clip, then by `Pipeline` or `ImagePipeline`.
-    draws: [[Option<wgpu::RenderPipeline>; Pipeline::ALL.len()]; 2],
+    /// How the pipelines of source-over blend their alpha, which the device tells.
+    source_over_alpha: SourceOverAlpha,
+    /// By the variant: for draws with a clip, and for the draw pipelines, for batches with rings, see `variant()`. Then
+    /// by `Pipeline` or `ImagePipeline`.
+    draws: [[Option<wgpu::RenderPipeline>; Pipeline::ALL.len()]; 4],
     images: [[Option<wgpu::RenderPipeline>; ImagePipeline::ALL.len()]; 2],
     shadows: [Option<wgpu::RenderPipeline>; 2],
     /// By whether the fill subtracts.
@@ -122,18 +127,19 @@ impl Pipelines {
     /// The pipelines without clips that a first frame draws with: fills (rects, rounded rects, path coverage, glyph
     /// masks, and clears that do not cover the whole target), the composites of tiles and layers, and images.
     const FIRST_FRAME: [Key; 5] = [
-        Key::Draw(Pipeline::FillSourceOver, false),
-        Key::Draw(Pipeline::FillReplace, false),
-        Key::Draw(Pipeline::TextureSourceOver, false),
-        Key::Draw(Pipeline::TextureReplace, false),
+        Key::Draw(Pipeline::FillSourceOver, false, false),
+        Key::Draw(Pipeline::FillReplace, false, false),
+        Key::Draw(Pipeline::TextureSourceOver, false, false),
+        Key::Draw(Pipeline::TextureReplace, false, false),
         Key::Image(ImagePipeline::SourceOver, false),
     ];
 
     /// Makes the pipelines of a first frame, so that it does not wait for them.
-    pub(crate) fn new(device: &wgpu::Device, layouts: Layouts) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, layouts: Layouts, source_over_alpha: SourceOverAlpha) -> Self {
         let mut pipelines = Self {
             modules: Modules::default(),
             layouts,
+            source_over_alpha,
             draws: Default::default(),
             images: Default::default(),
             shadows: Default::default(),
@@ -151,16 +157,26 @@ impl Pipelines {
         if self.get(key).is_some() {
             return false;
         }
+        let alpha = self.source_over_alpha;
         let Self { modules, layouts, .. } = self;
         let pipeline = match key {
-            Key::Draw(pipeline, clipped) => {
+            Key::Draw(pipeline, clipped, rings) => {
                 let (layout, entry) = match pipeline {
                     Pipeline::MaskedTexture => (&layouts.masked_texture, "masked_texture_fragment"),
                     _ if pipeline.samples_texture() => (&layouts.texture, "texture_fragment"),
                     _ => (&layouts.fill, "fill_fragment"),
                 };
                 let module = modules.get(device, Module::Primitives);
-                create_pipeline(device, module, layout, entry, TEXTURE_FORMAT, pipeline.blend(), clipped)
+                let options = primitives_options(clipped, rings);
+                create_pipeline(
+                    device,
+                    module,
+                    layout,
+                    entry,
+                    TEXTURE_FORMAT,
+                    pipeline.blend(alpha),
+                    options,
+                )
             }
             Key::Image(pipeline, clipped) => {
                 let module = modules.get(device, Module::Images);
@@ -169,17 +185,18 @@ impl Pipelines {
                     module,
                     &layouts.images,
                     "fragment_main",
-                    pipeline.blend(),
+                    pipeline.blend(alpha),
                     clipped,
                 )
             }
             Key::Shadow(clipped) => {
-                create_shadow_pipeline(device, modules.get(device, Module::Shadows), &layouts.shadows, clipped)
+                let module = modules.get(device, Module::Shadows);
+                create_shadow_pipeline(device, module, &layouts.shadows, clipped, alpha)
             }
             Key::MaskFill(subtract) => {
                 // The shapes of shadows are drawn in white into a page of one byte per texel, which takes the red
                 // channel, with source-over blending, as Skia draws the glyphs of a text shadow into a layer. The inner
-                // part of a ring is subtracted.
+                // part of a ring is subtracted. See `MaskQuads::blend()` for the factors of source-over in a page.
                 let blend = if subtract {
                     let component = wgpu::BlendComponent {
                         src_factor: wgpu::BlendFactor::One,
@@ -191,11 +208,12 @@ impl Pipelines {
                         alpha: component,
                     })
                 } else {
-                    Pipeline::FillSourceOver.blend()
+                    MaskQuads::Over.blend()
                 };
                 let module = modules.get(device, Module::Primitives);
                 let format = wgpu::TextureFormat::R8Unorm;
-                create_pipeline(device, module, &layouts.fill, "fill_fragment", format, blend, false)
+                let options = primitives_options(false, false);
+                create_pipeline(device, module, &layouts.fill, "fill_fragment", format, blend, options)
             }
             Key::MaskQuads(pipeline) => {
                 let module = modules.get(device, Module::Quads);
@@ -207,10 +225,17 @@ impl Pipelines {
         true
     }
 
+    /// The pipelines that `make()` made.
+    pub(crate) fn count(&self) -> usize {
+        let draws = self.draws.iter().flatten().chain(self.images.iter().flatten());
+        let others = self.shadows.iter().chain(&self.mask_fills).chain(&self.mask_quads);
+        draws.chain(others).filter(|pipeline| pipeline.is_some()).count()
+    }
+
     /// The pipeline, if `make()` made it.
     pub(crate) fn get(&self, key: Key) -> Option<&wgpu::RenderPipeline> {
         match key {
-            Key::Draw(pipeline, clipped) => self.draws[usize::from(clipped)][pipeline as usize].as_ref(),
+            Key::Draw(pipeline, clipped, rings) => self.draws[variant(clipped, rings)][pipeline as usize].as_ref(),
             Key::Image(pipeline, clipped) => self.images[usize::from(clipped)][pipeline as usize].as_ref(),
             Key::Shadow(clipped) => self.shadows[usize::from(clipped)].as_ref(),
             Key::MaskFill(subtract) => self.mask_fills[usize::from(subtract)].as_ref(),
@@ -220,11 +245,16 @@ impl Pipelines {
 
     fn slot(&mut self, key: Key) -> &mut Option<wgpu::RenderPipeline> {
         match key {
-            Key::Draw(pipeline, clipped) => &mut self.draws[usize::from(clipped)][pipeline as usize],
+            Key::Draw(pipeline, clipped, rings) => &mut self.draws[variant(clipped, rings)][pipeline as usize],
             Key::Image(pipeline, clipped) => &mut self.images[usize::from(clipped)][pipeline as usize],
             Key::Shadow(clipped) => &mut self.shadows[usize::from(clipped)],
             Key::MaskFill(subtract) => &mut self.mask_fills[usize::from(subtract)],
             Key::MaskQuads(pipeline) => &mut self.mask_quads[pipeline as usize],
         }
     }
+}
+
+/// The index of the variant of a draw pipeline.
+fn variant(clipped: bool, rings: bool) -> usize {
+    usize::from(clipped) | usize::from(rings) << 1
 }

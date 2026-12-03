@@ -28,11 +28,13 @@ fn converted_color(varyings: Varyings) -> vec4<f32> {
     let header = (varyings.flags >> CONVERSION_SHIFT) - 1u;
     let srgb = linear_to_srgb(source_to_linear(color.rgb, header));
     // As Skia does, the premultiplied color is clamped to 0 to 1 before the coverage and the blend, but not to alpha.
-    return clamp(vec4<f32>(srgb * color.a, color.a), vec4<f32>(0.0), vec4<f32>(1.0));
+    return with_opacity(clamp(vec4<f32>(srgb * color.a, color.a), vec4<f32>(0.0), vec4<f32>(1.0)), varyings);
 }
 
 @fragment
-fn converted_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
+fn converted_fragment(input: Varyings) -> @location(0) vec4<f32> {
+    var varyings = input;
+    varyings.position = in_target(input.position);
     let coverage = image_coverage(varyings, varyings.draw_clip);
     return converted_color(varyings) * coverage;
 }
