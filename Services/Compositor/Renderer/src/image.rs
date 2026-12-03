@@ -12,7 +12,7 @@
 //! same rect or rounded rect, so that both cover the same pixels.
 
 use crate::draw::{AlphaType, Filter, Rect, RoundedRect, SourceConstraint, Tiling, Transform};
-use crate::instance::{self, Matrix3, Projection, clamped_radii, multiply, rows_to_f32};
+use crate::instance::{self, Fitted, Matrix3, Projection, Target, clamped_radii, multiply, rows_to_f32};
 use ak::math::{hypot, log2};
 use bytemuck::{Pod, Zeroable};
 
@@ -44,6 +44,8 @@ pub(crate) struct ImageInstance {
     /// of the level after it.
     sampling: [f32; 4],
     flags: u32,
+    /// The clip of the draw, see clip.wgsl.
+    draw_clip: u32,
 }
 
 /// Flags of `ImageInstance`. images.wgsl has the same values.
@@ -78,7 +80,7 @@ enum AxisMode {
 
 impl ImageInstance {
     /// The attributes in field order. Their shader locations must match `ImageInput` in images.wgsl.
-    const ATTRIBUTES: [wgpu::VertexAttribute; 15] = wgpu::vertex_attr_array![
+    const ATTRIBUTES: [wgpu::VertexAttribute; 16] = wgpu::vertex_attr_array![
         0 => Float32x3,
         1 => Float32x3,
         2 => Float32x3,
@@ -94,6 +96,7 @@ impl ImageInstance {
         12 => Float32x4,
         13 => Float32x4,
         14 => Uint32,
+        instance::CLIP_LOCATION => Uint32,
     ];
 
     pub(crate) const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
@@ -101,6 +104,14 @@ impl ImageInstance {
         step_mode: wgpu::VertexStepMode::Instance,
         attributes: &Self::ATTRIBUTES,
     };
+
+    pub(crate) fn draw_clip(&self) -> u32 {
+        self.draw_clip
+    }
+
+    pub(crate) fn set_draw_clip(&mut self, clip: u32) {
+        self.draw_clip = clip;
+    }
 
     /// The same draw, with the coverage as its output in every channel.
     pub(crate) fn erasing(mut self) -> Self {
@@ -132,10 +143,11 @@ impl ImageInstance {
 // locations must stay below the one of the clip. The shader passes 12 values on to the fragment stage.
 const _: () = {
     let limits = wgpu::Limits::downlevel_webgl2_defaults();
-    assert!(ImageInstance::ATTRIBUTES[14].offset == std::mem::offset_of!(ImageInstance, flags) as u64);
-    assert!(size_of::<ImageInstance>() == std::mem::offset_of!(ImageInstance, flags) + size_of::<u32>());
+    assert!(ImageInstance::ATTRIBUTES[15].offset == std::mem::offset_of!(ImageInstance, draw_clip) as u64);
+    assert!(size_of::<ImageInstance>() == std::mem::offset_of!(ImageInstance, draw_clip) + size_of::<u32>());
     assert!(size_of::<ImageInstance>() as u32 <= limits.max_vertex_buffer_array_stride);
-    assert!(ImageInstance::ATTRIBUTES.len() as u32 <= instance::CLIP_LOCATION);
+    assert!(ImageInstance::ATTRIBUTES.len() as u32 <= limits.max_vertex_attributes);
+    assert!(ImageInstance::ATTRIBUTES.len() as u32 - 1 <= instance::CLIP_LOCATION);
     assert!(12 <= limits.max_inter_stage_shader_variables);
 };
 
@@ -163,7 +175,7 @@ pub(crate) struct Common<'a> {
     pub(crate) filter: Filter,
     pub(crate) antialias: bool,
     pub(crate) clip: Option<&'a RoundedRect>,
-    pub(crate) target_size: (u32, u32),
+    pub(crate) target: Target,
 }
 
 /// Makes the instance of `Draw::DrawImage`. Returns None if nothing would be drawn.
@@ -173,7 +185,7 @@ pub(crate) fn image(
     destination: Rect,
     constraint: SourceConstraint,
     common: &Common<'_>,
-) -> Option<ImageInstance> {
+) -> Option<Fitted<ImageInstance>> {
     if source.is_empty_or_invalid() || destination.is_empty_or_invalid() {
         return None;
     }
@@ -235,7 +247,7 @@ pub(crate) fn repeated(
     tiling: &Tiling,
     area: Rect,
     common: &Common<'_>,
-) -> Option<ImageInstance> {
+) -> Option<Fitted<ImageInstance>> {
     if source.is_empty_or_invalid() || tiling.tile.is_empty_or_invalid() || area.is_empty_or_invalid() {
         return None;
     }
@@ -291,7 +303,7 @@ fn build(
     period: [f64; 2],
     modes: (AxisMode, AxisMode),
     common: &Common<'_>,
-) -> Option<ImageInstance> {
+) -> Option<Fitted<ImageInstance>> {
     let readable = intersection(readable, texture.rect())?;
     let projection = Projection::new(common.transform)?;
     let target_to_texel = multiply(local_to_texel, &projection.target_to_local);
@@ -337,6 +349,7 @@ fn build(
             ];
         }
     }
+    let (quad, needs_scissor) = projection.cut(quad, &common.target)?;
 
     let mut sampling = [period[0] as f32, period[1] as f32, 0.0, 0.0];
     let rounded = if texture.converted { 0 } else { ROUNDED };
@@ -355,8 +368,8 @@ fn build(
         }
     }
 
-    Some(ImageInstance {
-        to_clip: projection.to_clip(common.target_size),
+    let instance = ImageInstance {
+        to_clip: projection.to_clip(common.target.size),
         to_local: rows_to_f32(&projection.target_to_local),
         to_texel: [
             local_to_texel[0][0],
@@ -373,6 +386,11 @@ fn build(
         clip_radii_y: clip_radii.1,
         sampling,
         flags,
+        draw_clip: common.target.clip,
+    };
+    Some(Fitted {
+        instance,
+        needs_scissor,
     })
 }
 

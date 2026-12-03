@@ -1893,14 +1893,18 @@ impl Noise {
 pub(crate) fn prepare_pipelines(
     device: &wgpu::Device,
     pipelines: &mut FilterPipelines,
+    blur_pipelines: &mut blur::BlurPipelines,
     passes: &[FilterPass<'_>],
 ) -> u32 {
     let mut made = 0;
     for pass in passes {
         for draw in &pass.draws {
-            if let FilterDraw::Filter { pipeline, .. } = draw {
-                made += u32::from(pipelines.prepare(device, *pipeline));
-            }
+            made += u32::from(match draw {
+                FilterDraw::Filter { pipeline, .. } => pipelines.prepare(device, *pipeline),
+                FilterDraw::BlurPrepare { format, .. } => blur_pipelines.make(device, blur::BlurPass::Prepare(*format)),
+                FilterDraw::Blur { format, .. } => blur_pipelines.make(device, blur::BlurPass::Blur(*format)),
+                FilterDraw::BlurOutput { .. } => blur_pipelines.make(device, blur::BlurPass::Output),
+            });
         }
     }
     made
@@ -1992,7 +1996,10 @@ impl Recording<'_> {
                         let Some(buffer) = self.blur_buffer else {
                             continue;
                         };
-                        render_pass.set_pipeline(self.blur_pipelines.prepare(format));
+                        let Some(pipeline) = self.blur_pipelines.get(blur::BlurPass::Prepare(format)) else {
+                            continue;
+                        };
+                        render_pass.set_pipeline(pipeline);
                         render_pass.set_bind_group(0, self.bind_group(&input), &[]);
                         render_pass.set_vertex_buffer(0, buffer.slice(..));
                         instance
@@ -2005,7 +2012,10 @@ impl Recording<'_> {
                         let Some(buffer) = self.blur_buffer else {
                             continue;
                         };
-                        render_pass.set_pipeline(self.blur_pipelines.blur(format));
+                        let Some(pipeline) = self.blur_pipelines.get(blur::BlurPass::Blur(format)) else {
+                            continue;
+                        };
+                        render_pass.set_pipeline(pipeline);
                         render_pass.set_bind_group(0, self.bind_group(&input), &[]);
                         render_pass.set_bind_group(1, self.kernels, &[]);
                         render_pass.set_vertex_buffer(0, buffer.slice(..));
@@ -2015,7 +2025,10 @@ impl Recording<'_> {
                         let Some(buffer) = self.blur_buffer else {
                             continue;
                         };
-                        render_pass.set_pipeline(self.blur_pipelines.output());
+                        let Some(pipeline) = self.blur_pipelines.get(blur::BlurPass::Output) else {
+                            continue;
+                        };
+                        render_pass.set_pipeline(pipeline);
                         render_pass.set_bind_group(0, self.bind_group(&input), &[]);
                         render_pass.set_vertex_buffer(0, buffer.slice(..));
                         instance

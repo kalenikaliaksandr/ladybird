@@ -51,6 +51,8 @@ pub(crate) struct ShadowInstance {
     /// The flags; the scale of the level of the job, or for the closed form the bits of sigma; and for a clip by
     /// coverage the offset from a target pixel to its texel in the page of the clip.
     params: [u32; 4],
+    /// The clip of the draw, see clip.wgsl.
+    draw_clip: u32,
 }
 
 /// The kinds of `ShadowInstance`, in the low bits of its flags. shadow.wgsl has the same values.
@@ -65,7 +67,7 @@ const CLIP_OUTSIDE_COVERAGE: u32 = 4;
 
 impl ShadowInstance {
     /// The attributes in field order. Their shader locations must match `ShadowInput` in shadow.wgsl.
-    const ATTRIBUTES: [wgpu::VertexAttribute; 13] = wgpu::vertex_attr_array![
+    const ATTRIBUTES: [wgpu::VertexAttribute; 14] = wgpu::vertex_attr_array![
         0 => Float32x4,
         1 => Sint32x2,
         2 => Sint32x2,
@@ -79,6 +81,7 @@ impl ShadowInstance {
         10 => Float32x4,
         11 => Float32x4,
         12 => Uint32x4,
+        instance::CLIP_LOCATION => Uint32,
     ];
 
     pub(crate) const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
@@ -104,6 +107,10 @@ impl ShadowInstance {
         self.params[3] = (place.y - clip_region.y) as u32;
     }
 
+    pub(crate) fn set_draw_clip(&mut self, clip: u32) {
+        self.draw_clip = clip;
+    }
+
     /// Makes the instance draw nothing, for a job that did not fit.
     pub(crate) fn hide(&mut self) {
         self.color = [0.0; 4];
@@ -114,10 +121,10 @@ impl ShadowInstance {
 // locations must stay below the one of the clip.
 const _: () = {
     let limits = wgpu::Limits::downlevel_webgl2_defaults();
-    assert!(ShadowInstance::ATTRIBUTES[12].offset == std::mem::offset_of!(ShadowInstance, params) as u64);
-    assert!(size_of::<ShadowInstance>() == std::mem::offset_of!(ShadowInstance, params) + size_of::<[u32; 4]>());
+    assert!(ShadowInstance::ATTRIBUTES[13].offset == std::mem::offset_of!(ShadowInstance, draw_clip) as u64);
+    assert!(size_of::<ShadowInstance>() == std::mem::offset_of!(ShadowInstance, draw_clip) + size_of::<u32>());
     assert!(size_of::<ShadowInstance>() as u32 <= limits.max_vertex_buffer_array_stride);
-    assert!(ShadowInstance::ATTRIBUTES.len() as u32 <= instance::CLIP_LOCATION);
+    assert!(ShadowInstance::ATTRIBUTES.len() as u32 - 1 <= instance::CLIP_LOCATION);
     // The shader passes 13 values on to the fragment stage.
     assert!(13 <= limits.max_inter_stage_shader_variables);
 };

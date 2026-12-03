@@ -7,30 +7,48 @@
 //! The per-quad data that the shaders read, and how draws turn into it.
 
 use crate::draw::{CornerRadii, Filter, IntRect, MaskKind, Rect, Transform};
+use crate::shadow::{Edges, intersect};
 use bytemuck::{Pod, Zeroable};
 
-/// The clip of a draw call: a u32 that every instance of the call reads, from a second vertex buffer with a stride of
-/// 0, at the offset of the clip. See clip.wgsl for its value. Each pipeline that draws reads it at this location, above
-/// the locations of the attributes of its instances.
+/// The location of the clip of a draw in the instances of every pipeline that draws: a u32, the last field of the
+/// instance. See clip.wgsl for its value. The other attributes of an instance have the locations below it.
 pub(crate) const CLIP_LOCATION: u32 = 15;
 
-const CLIP_ATTRIBUTES: [wgpu::VertexAttribute; 1] = [wgpu::VertexAttribute {
-    format: wgpu::VertexFormat::Uint32,
-    offset: 0,
-    shader_location: CLIP_LOCATION,
-}];
+const _: () = assert!(CLIP_LOCATION < wgpu::Limits::downlevel_webgl2_defaults().max_vertex_attributes);
 
-pub(crate) const CLIP_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
-    array_stride: 0,
-    step_mode: wgpu::VertexStepMode::Instance,
-    attributes: &CLIP_ATTRIBUTES,
-};
+/// The target of a draw: its size, the scissor rect that the renderer cuts the quad of the draw to, as edges inside the
+/// target, and the clip of the draw, see clip.wgsl. The scissor rect is None where the scissor rect of the GPU is the
+/// one of the draw, which needs no cut then.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Target {
+    pub(crate) size: (u32, u32),
+    pub(crate) scissor: Option<Edges>,
+    pub(crate) clip: u32,
+}
 
-const _: () = {
-    let limits = wgpu::Limits::downlevel_webgl2_defaults();
-    assert!(CLIP_LOCATION < limits.max_vertex_attributes);
-    assert!(2 <= limits.max_vertex_buffers);
-};
+impl Target {
+    /// The target without a cut and without a clip.
+    pub(crate) fn whole(size: (u32, u32)) -> Self {
+        Self {
+            size,
+            scissor: None,
+            clip: 0,
+        }
+    }
+}
+
+/// An instance whose quad is cut to the scissor rect where the renderer can cut it, and whether the GPU must still
+/// apply the scissor rect to it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Fitted<T> {
+    pub(crate) instance: T,
+    pub(crate) needs_scissor: bool,
+}
+
+/// The largest translation, in target pixels, for which a quad is cut to the scissor rect. Below it, the GPU puts the
+/// cut edges within 0.15 pixels of the edges of the scissor rect, and pixel centers are 0.5 pixels away from those. So
+/// the cut quad covers the pixel centers of the quad that are inside the scissor rect, and no others.
+const MAX_CUT_TRANSLATION: f64 = (1u64 << 19) as f64;
 
 /// One quad. The shaders read it as a vertex buffer that steps once per instance, so it must fit the vertex limits
 /// of WebGL 2 class devices: at most 16 attributes and a stride of at most 255 bytes.
@@ -55,6 +73,8 @@ pub(crate) struct Instance {
     /// texture draw from a mask, which multiplies the color by the red channel of the texel, or a masked texture draw
     /// by the luminance of its mask. The bits from `PAINT_SHIFT` up hold the paint.
     flags: u32,
+    /// The clip of the draw, see clip.wgsl.
+    draw_clip: u32,
 }
 
 /// Flags of `Instance`.
@@ -67,9 +87,13 @@ const LUMINANCE: u32 = 4;
 /// the instance, or the first texel of a gradient in the gradient texture plus 1. The shaders have the same value.
 pub(crate) const PAINT_SHIFT: u32 = 3;
 
+/// Bits 1 and 2 of the flags of a fill: 0 for a fill of a shape, or the `QuadKind` of a quad of whole pixels plus 1,
+/// see primitives.wgsl.
+const QUAD_SHIFT: u32 = 1;
+
 impl Instance {
     /// The attributes in field order. Their shader locations must match `InstanceInput` in primitives.wgsl.
-    const ATTRIBUTES: [wgpu::VertexAttribute; 12] = wgpu::vertex_attr_array![
+    const ATTRIBUTES: [wgpu::VertexAttribute; 13] = wgpu::vertex_attr_array![
         0 => Float32x3,
         1 => Float32x3,
         2 => Float32x3,
@@ -82,6 +106,7 @@ impl Instance {
         9 => Float32x4,
         10 => Float32x4,
         11 => Uint32,
+        CLIP_LOCATION => Uint32,
     ];
 
     pub(crate) const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
@@ -89,6 +114,14 @@ impl Instance {
         step_mode: wgpu::VertexStepMode::Instance,
         attributes: &Self::ATTRIBUTES,
     };
+
+    pub(crate) fn draw_clip(&self) -> u32 {
+        self.draw_clip
+    }
+
+    pub(crate) fn set_draw_clip(&mut self, clip: u32) {
+        self.draw_clip = clip;
+    }
 
     /// The same quad drawn in opaque white, without a gradient. Its alpha output is the coverage of each pixel.
     pub(crate) fn with_white_color(mut self) -> Self {
@@ -138,10 +171,10 @@ impl Instance {
 // locations must stay below the one of the clip.
 const _: () = {
     let limits = wgpu::Limits::downlevel_webgl2_defaults();
-    assert!(Instance::ATTRIBUTES[11].offset == std::mem::offset_of!(Instance, flags) as u64);
-    assert!(size_of::<Instance>() == std::mem::offset_of!(Instance, flags) + size_of::<u32>());
+    assert!(Instance::ATTRIBUTES[12].offset == std::mem::offset_of!(Instance, draw_clip) as u64);
+    assert!(size_of::<Instance>() == std::mem::offset_of!(Instance, draw_clip) + size_of::<u32>());
     assert!(size_of::<Instance>() as u32 <= limits.max_vertex_buffer_array_stride);
-    assert!(Instance::ATTRIBUTES.len() as u32 <= CLIP_LOCATION);
+    assert!(Instance::ATTRIBUTES.len() as u32 - 1 <= CLIP_LOCATION);
     // The shaders pass 9 values on to the fragment stage.
     assert!(9 <= limits.max_inter_stage_shader_variables);
 };
@@ -174,16 +207,19 @@ pub(crate) struct QuadInstance {
     kind: u32,
     /// Premultiplied RGBA. Quads with a gradient multiply the gradient color by it.
     color: [f32; 4],
+    /// The clip of the draw, see clip.wgsl.
+    draw_clip: u32,
 }
 
 impl QuadInstance {
     /// The attributes in field order. Their shader locations must match `QuadInput` in quads.wgsl.
-    const ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
+    const ATTRIBUTES: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
         0 => Float32x4,
         1 => Sint32x2,
         2 => Uint32,
         3 => Uint32,
         4 => Float32x4,
+        CLIP_LOCATION => Uint32,
     ];
 
     pub(crate) const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
@@ -192,30 +228,36 @@ impl QuadInstance {
         attributes: &Self::ATTRIBUTES,
     };
 
-    /// `rect` is in target pixels. `paint` is 0, or the first texel of a gradient in the gradient texture plus 1.
+    /// `rect` is in target pixels. `paint` is 0, or the first texel of a gradient in the gradient texture plus 1. The
+    /// quad covers the pixels of `rect` inside the scissor rect, or None if there are none.
     pub(crate) fn new(
         rect: IntRect,
         kind: QuadKind,
         source: u32,
         color: [f32; 4],
         paint: u32,
-        target_size: (u32, u32),
-    ) -> Self {
-        let (width, height) = (f64::from(target_size.0), f64::from(target_size.1));
-        let clip_x = |x: i32| (2.0 * f64::from(x) / width - 1.0) as f32;
-        let clip_y = |y: i32| (1.0 - 2.0 * f64::from(y) / height) as f32;
-        Self {
-            clip_rect: [
-                clip_x(rect.x),
-                clip_y(rect.y),
-                clip_x(rect.x.saturating_add(rect.width)),
-                clip_y(rect.y.saturating_add(rect.height)),
-            ],
+        target: &Target,
+    ) -> Option<Self> {
+        let (left, top) = (i64::from(rect.x), i64::from(rect.y));
+        let edges = [left, top, left + i64::from(rect.width), top + i64::from(rect.height)];
+        let drawn = target
+            .scissor
+            .map_or(Some(edges), |scissor| intersect(edges, scissor))?;
+        let (width, height) = (f64::from(target.size.0), f64::from(target.size.1));
+        let clip_x = |x: i64| (2.0 * x as f64 / width - 1.0) as f32;
+        let clip_y = |y: i64| (1.0 - 2.0 * y as f64 / height) as f32;
+        Some(Self {
+            clip_rect: [clip_x(drawn[0]), clip_y(drawn[1]), clip_x(drawn[2]), clip_y(drawn[3])],
             origin: [rect.x, rect.y],
             source,
             kind: kind as u32 | paint << PAINT_SHIFT,
             color,
-        }
+            draw_clip: target.clip,
+        })
+    }
+
+    pub(crate) fn set_draw_clip(&mut self, clip: u32) {
+        self.draw_clip = clip;
     }
 }
 
@@ -223,10 +265,10 @@ impl QuadInstance {
 // locations must stay below the one of the clip.
 const _: () = {
     let limits = wgpu::Limits::downlevel_webgl2_defaults();
-    assert!(QuadInstance::ATTRIBUTES[4].offset == std::mem::offset_of!(QuadInstance, color) as u64);
-    assert!(size_of::<QuadInstance>() == std::mem::offset_of!(QuadInstance, color) + size_of::<[f32; 4]>());
+    assert!(QuadInstance::ATTRIBUTES[5].offset == std::mem::offset_of!(QuadInstance, draw_clip) as u64);
+    assert!(size_of::<QuadInstance>() == std::mem::offset_of!(QuadInstance, draw_clip) + size_of::<u32>());
     assert!(size_of::<QuadInstance>() as u32 <= limits.max_vertex_buffer_array_stride);
-    assert!(QuadInstance::ATTRIBUTES.len() as u32 <= CLIP_LOCATION);
+    assert!(QuadInstance::ATTRIBUTES.len() as u32 - 1 <= CLIP_LOCATION);
     // The shader passes 5 values on to the fragment stage.
     assert!(5 <= limits.max_inter_stage_shader_variables);
 };
@@ -296,6 +338,100 @@ impl Projection {
         }
         outset.map(|(x, y)| (x as f32, y as f32))
     }
+
+    /// Cuts `quad`, (left, top, right, bottom) in local space, to the scissor rect of the target, under a transform
+    /// that only scales and translates. Returns the quad, and true where the GPU must still apply the scissor rect: for
+    /// other transforms, if the quad reaches past it. Returns None if the quad has no pixel inside the scissor rect. A
+    /// target without a scissor rect to cut to leaves the quad as it is.
+    #[inline]
+    pub(crate) fn cut(&self, quad: [f32; 4], target: &Target) -> Option<([f32; 4], bool)> {
+        match target.scissor {
+            None => Some((quad, false)),
+            Some(scissor) => self.cut_to(quad, scissor),
+        }
+    }
+
+    fn cut_to(&self, quad: [f32; 4], scissor: Edges) -> Option<([f32; 4], bool)> {
+        let [x, y, w] = &self.local_to_target;
+        let scissor = scissor.map(|edge| edge as f64);
+        if x[1] != 0.0 || y[0] != 0.0 || w[0] != 0.0 || w[1] != 0.0 {
+            return self.check_inside(quad, scissor);
+        }
+        // Each axis maps as target = scale * local + offset.
+        let (scale, offset) = if w[2] == 1.0 {
+            ([x[0], y[1]], [x[2], y[2]])
+        } else {
+            ([x[0] / w[2], y[1] / w[2]], [x[2] / w[2], y[2] / w[2]])
+        };
+        let to_target = |axis: usize, local: f32| scale[axis] * f64::from(local) + offset[axis];
+        let (left, right) = (to_target(0, quad[0]), to_target(0, quad[2]));
+        let (top, bottom) = (to_target(1, quad[1]), to_target(1, quad[3]));
+        let target_quad = [left.min(right), top.min(bottom), left.max(right), top.max(bottom)];
+        if !(target_quad[2] > scissor[0]
+            && target_quad[0] < scissor[2]
+            && target_quad[3] > scissor[1]
+            && target_quad[1] < scissor[3])
+        {
+            return None;
+        }
+        // Most quads lie inside their scissor rect.
+        let reaches_past = [
+            target_quad[0] < scissor[0],
+            target_quad[1] < scissor[1],
+            target_quad[2] > scissor[2],
+            target_quad[3] > scissor[3],
+        ];
+        if !reaches_past.contains(&true) {
+            return Some((quad, false));
+        }
+        if !(offset[0].abs() < MAX_CUT_TRANSLATION && offset[1].abs() < MAX_CUT_TRANSLATION) {
+            return Some((quad, true));
+        }
+        let mut cut = quad;
+        for (index, past) in reaches_past.into_iter().enumerate() {
+            if past {
+                let axis = index % 2;
+                // With a negative scale, the low edge in the target is the high edge in local space.
+                let low_edge_in_target = index < 2;
+                let edge = if (scale[axis] > 0.0) == low_edge_in_target {
+                    axis
+                } else {
+                    axis + 2
+                };
+                cut[edge] = ((scissor[index] - offset[axis]) / scale[axis]) as f32;
+            }
+        }
+        Some((cut, false))
+    }
+
+    /// For a quad that cannot be cut: returns the quad, and whether it reaches past the scissor rect, or None if it
+    /// has no pixel inside it.
+    fn check_inside(&self, quad: [f32; 4], scissor: [f64; 4]) -> Option<([f32; 4], bool)> {
+        let [left, top, right, bottom] = quad.map(f64::from);
+        let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        for (x, y) in [(left, top), (right, top), (right, bottom), (left, bottom)] {
+            let [target_x, target_y, w] = apply(&self.local_to_target, [x, y, 1.0]);
+            // Part of the quad is behind the viewer, where the bounds of the corners do not hold.
+            if w.is_nan() || w <= 1e-9 {
+                return Some((quad, true));
+            }
+            bounds = [
+                bounds[0].min(target_x / w),
+                bounds[1].min(target_y / w),
+                bounds[2].max(target_x / w),
+                bounds[3].max(target_y / w),
+            ];
+        }
+        if !bounds.iter().all(|value| value.is_finite()) {
+            return Some((quad, true));
+        }
+        if bounds[2] <= scissor[0] || bounds[0] >= scissor[2] || bounds[3] <= scissor[1] || bounds[1] >= scissor[3] {
+            return None;
+        }
+        let inside =
+            bounds[0] >= scissor[0] && bounds[1] >= scissor[1] && bounds[2] <= scissor[2] && bounds[3] <= scissor[3];
+        Some((quad, !inside))
+    }
 }
 
 /// Makes the instance of a fill. `radii` must be clamped already. `paint` is 0, or the first texel of a gradient in
@@ -307,8 +443,8 @@ pub(crate) fn fill(
     color: [f32; 4],
     paint: u32,
     antialias: bool,
-    target_size: (u32, u32),
-) -> Option<Instance> {
+    target: &Target,
+) -> Option<Fitted<Instance>> {
     if rect.is_empty_or_invalid() {
         return None;
     }
@@ -324,10 +460,11 @@ pub(crate) fn fill(
             edges[3] + outset_y,
         ];
     }
+    let (quad, needs_scissor) = projection.cut(quad, target)?;
     let (radii_x, radii_y) = radii.unwrap_or_default();
     let antialias_flag = if antialias { FILTERED_OR_ANTIALIASED } else { 0 };
-    Some(Instance {
-        to_clip: projection.to_clip(target_size),
+    let instance = Instance {
+        to_clip: projection.to_clip(target.size),
         to_local: rows_to_f32(&projection.target_to_local),
         quad,
         rect: edges,
@@ -335,6 +472,52 @@ pub(crate) fn fill(
         radii_y,
         color,
         flags: antialias_flag | paint << PAINT_SHIFT,
+        draw_clip: target.clip,
+    };
+    Some(Fitted {
+        instance,
+        needs_scissor,
+    })
+}
+
+/// Makes the instance of a fill of a quad of whole target pixels, as `QuadInstance::new()` makes the quad: the fill
+/// pipelines draw it with the quad pipeline's computation, so that fills and quads share a draw call. The instance maps
+/// target pixels to themselves. Its rect holds the target pixel at the top-left corner of the quad and the source of
+/// its coverage, as floats that hold them exactly: a column of the alpha texture, or the texel of the top-left corner
+/// of the region in its mask page. The quad covers the pixels of `rect` inside the scissor rect, or None if there are
+/// none.
+pub(crate) fn quad(
+    rect: IntRect,
+    kind: QuadKind,
+    source: u32,
+    color: [f32; 4],
+    paint: u32,
+    target: &Target,
+) -> Option<Instance> {
+    let (left, top) = (i64::from(rect.x), i64::from(rect.y));
+    let edges = [left, top, left + i64::from(rect.width), top + i64::from(rect.height)];
+    let drawn = target
+        .scissor
+        .map_or(Some(edges), |scissor| intersect(edges, scissor))?;
+    let source = match kind {
+        QuadKind::Mask => [source & 0xffff, source >> 16],
+        QuadKind::Solid | QuadKind::AlphaColumns => [source, 0],
+    };
+    let (width, height) = (f64::from(target.size.0), f64::from(target.size.1));
+    Some(Instance {
+        to_clip: [
+            [(2.0 / width) as f32, 0.0, -1.0],
+            [0.0, (-2.0 / height) as f32, 1.0],
+            [0.0, 0.0, 1.0],
+        ],
+        to_local: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        quad: drawn.map(|edge| edge as f32),
+        rect: [rect.x as f32, rect.y as f32, source[0] as f32, source[1] as f32],
+        radii_x: [0.0; 4],
+        radii_y: [0.0; 4],
+        color,
+        flags: (kind as u32 + 1) << QUAD_SHIFT | paint << PAINT_SHIFT,
+        draw_clip: target.clip,
     })
 }
 
@@ -345,12 +528,13 @@ pub(crate) fn texture(
     transform: &Transform,
     filter: Filter,
     opacity: f32,
-    target_size: (u32, u32),
-) -> Option<Instance> {
+    target: &Target,
+) -> Option<Fitted<Instance>> {
     if source.is_empty_or_invalid() || destination.is_empty_or_invalid() {
         return None;
     }
     let projection = Projection::new(transform)?;
+    let (quad, needs_scissor) = projection.cut(destination.edges(), target)?;
     // The map from the destination rect in local space to the source rect in texels.
     let scale_x = f64::from(source.width) / f64::from(destination.width);
     let scale_y = f64::from(source.height) / f64::from(destination.height);
@@ -364,10 +548,10 @@ pub(crate) fn texture(
     // Skia rounds the opacity of a paint to 8 bits.
     let opacity_255 = (opacity * 255.0 + 0.5).floor();
     let scales_like_skia = opacity_255 < 255.0;
-    Some(Instance {
-        to_clip: projection.to_clip(target_size),
+    let instance = Instance {
+        to_clip: projection.to_clip(target.size),
         to_local: rows_to_f32(&target_to_texel),
-        quad: destination.edges(),
+        quad,
         rect: source.edges(),
         radii_x: [0.0; 4],
         radii_y: [0.0; 4],
@@ -377,6 +561,11 @@ pub(crate) fn texture(
         } else {
             0
         } | if scales_like_skia { OPACITY_BELOW_ONE } else { 0 },
+        draw_clip: target.clip,
+    };
+    Some(Fitted {
+        instance,
+        needs_scissor,
     })
 }
 

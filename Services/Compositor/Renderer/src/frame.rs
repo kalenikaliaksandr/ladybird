@@ -15,7 +15,7 @@
 //! 2. An upload does not go through `wgpu::Queue::write_texture()`, because that data lands before all command buffers
 //!    of the next submission. The renderer copies the pixels into a staging buffer at once, and records a copy from
 //!    that buffer into the texture at the place of the call.
-//! 3. The data of the draw lists and blurs (instances, clip values, coverage bytes, gradient data and kernels) goes
+//! 3. The data of the draw lists and blurs (instances, coverage bytes, gradient data and kernels) goes
 //!    into arrays that grow through the frame. Each list has its own range of them, so no list changes the data of
 //!    another. The flush copies the arrays into the buffers and textures that the passes read, in a command buffer
 //!    that comes before the one of the frame. A buffer or texture that the frame outgrows is replaced, and the flush

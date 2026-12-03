@@ -7,13 +7,13 @@
 // The reads of the destination by the draws with the blend modes that need it, see blend.rs. The renderer puts clip.wgsl
 // and blend.wgsl before this file, in the modules that it makes on first use for these draws.
 //
-// A draw that reads the destination gets the first texel of its header in the data texture as the value that other
-// draws get for their clip. The header holds the blend mode, what to add to a target pixel to give its texel in the
+// A draw that reads the destination holds the first texel of its header in the data texture where other draws hold
+// their clip. The header holds the blend mode, what to add to a target pixel to give its texel in the
 // copy of the destination, and the value of the clip of the draw; then the region of the target that was copied, as
 // (left, top, right, bottom). All are floats that hold whole numbers. The draw writes no pixel outside the region.
 
 // The copy of the pixels that the list drew before the draw. Group 0 holds it next to the clip.
-@group(0) @binding(2) var destination_copy: texture_2d<f32>;
+@group(0) @binding(5) var destination_copy: texture_2d<f32>;
 
 struct DestinationDraw {
     mode: u32,

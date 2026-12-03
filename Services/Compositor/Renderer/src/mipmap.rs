@@ -87,10 +87,10 @@ impl TextureState {
     }
 }
 
-/// Makes mip levels with render passes.
+/// Makes mip levels with render passes. Its pipeline is made on first use.
 pub(crate) struct MipGenerator {
     layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::RenderPipeline,
+    pipeline: Option<wgpu::RenderPipeline>,
 }
 
 impl MipGenerator {
@@ -108,16 +108,24 @@ impl MipGenerator {
                 count: None,
             }],
         });
+        Self { layout, pipeline: None }
+    }
+
+    /// Makes the pipeline if it does not exist yet. Returns true if it made it.
+    pub(crate) fn make_pipeline(&mut self, device: &wgpu::Device) -> bool {
+        if self.pipeline.is_some() {
+            return false;
+        }
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("compositor_renderer mip levels"),
             source: wgpu::ShaderSource::Wgsl(include_str!("mipmap.wgsl").into()),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("compositor_renderer mip levels"),
-            bind_group_layouts: &[Some(&layout)],
+            bind_group_layouts: &[Some(&self.layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        self.pipeline = Some(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("mip levels"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
@@ -141,12 +149,15 @@ impl MipGenerator {
             }),
             multiview_mask: None,
             cache: None,
-        });
-        Self { layout, pipeline }
+        }));
+        true
     }
 
     /// Records the render passes of the jobs. Returns the number of levels made.
     pub(crate) fn encode(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, jobs: &[MipJob]) -> u32 {
+        let Some(pipeline) = &self.pipeline else {
+            return 0;
+        };
         let mut made = 0;
         for job in jobs {
             for level in job.range.clone() {
@@ -179,7 +190,7 @@ impl MipGenerator {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                pass.set_pipeline(&self.pipeline);
+                pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &bind_group, &[]);
                 pass.draw(0..3, 0..1);
                 made += 1;

@@ -7,10 +7,10 @@
 // Clips, see clip.rs. The renderer puts coverage.wgsl before this file, and adds it to the shader modules of the
 // pipelines that draw into targets and into masks of clips.
 //
-// A draw reads its clip as a u32 that is the same for all its instances: 0 for no clip, else the first texel of the
-// data of the clip plus 1. The data texture holds, for each clip:
+// Each instance holds its clip as a u32: 0 for no clip, else the first texel of the data of the clip plus 1. The data
+// texture holds, for each clip:
 //   a header: the kind of clip, the number of shapes, and for a mask what to add to a pixel to give its texel in the
-//     mask, all as floats that hold whole numbers
+//     mask, all as floats that hold whole numbers. The kind of a mask is CLIP_MASK plus the index of its page.
 //   two boxes (left, top, right, bottom) of pixels that the shapes cover fully, which analytic clips read
 //   then for each shape: its kind, 0 to intersect or 1 to subtract, and for a polygon its number of half-planes
 //   then for a rounded rect: the rows of the map from a target pixel to a local point, its rect and its radii
@@ -18,16 +18,20 @@
 
 // The kinds of clips and of shapes, as in clip.rs.
 const CLIP_ANALYTIC: u32 = 0u;
-const CLIP_MASK: u32 = 1u;
+const CLIP_MASK: u32 = 2u;
 const SHAPE_POLYGON: u32 = 1u;
 
 // The data texture is 2^10 = 1024 texels wide, as GRADIENT_TEXTURE_WIDTH in renderer.rs.
 const CLIP_DATA_WIDTH_BITS: u32 = 10u;
 
-// Group 0 of every pipeline that draws holds the data texture of the list and the page of the mask of the clip. It
-// comes first, so that a change of a group after it does not make the pass bind it again.
+// Group 0 of every pipeline that draws holds the data texture of the list and the pages of the masks of its clips, as
+// MAX_CLIP_PAGES in renderer.rs. It comes first, so that a change of a group after it does not make the pass bind it
+// again.
 @group(0) @binding(0) var clip_data: texture_2d<f32>;
-@group(0) @binding(1) var clip_mask: texture_2d<f32>;
+@group(0) @binding(1) var clip_mask_0: texture_2d<f32>;
+@group(0) @binding(2) var clip_mask_1: texture_2d<f32>;
+@group(0) @binding(3) var clip_mask_2: texture_2d<f32>;
+@group(0) @binding(4) var clip_mask_3: texture_2d<f32>;
 
 fn clip_texel(index: u32) -> vec4<f32> {
     let width_mask = (1u << CLIP_DATA_WIDTH_BITS) - 1u;
@@ -79,8 +83,22 @@ fn clip_coverage(clip: u32, pixel: vec2<f32>) -> f32 {
     }
     let header = clip_texel(clip - 1u);
     let kind = u32(header.x);
-    if kind == CLIP_MASK {
-        return textureLoad(clip_mask, vec2<i32>(floor(pixel) + header.zw), 0).r;
+    if kind >= CLIP_MASK {
+        let texel = vec2<i32>(floor(pixel) + header.zw);
+        switch kind - CLIP_MASK {
+            case 0u: {
+                return textureLoad(clip_mask_0, texel, 0).r;
+            }
+            case 1u: {
+                return textureLoad(clip_mask_1, texel, 0).r;
+            }
+            case 2u: {
+                return textureLoad(clip_mask_2, texel, 0).r;
+            }
+            default: {
+                return textureLoad(clip_mask_3, texel, 0).r;
+            }
+        }
     }
     if kind == CLIP_ANALYTIC {
         // Most pixels lie well inside the shapes, where they need not be computed.

@@ -16,6 +16,7 @@
 
 use crate::blur::{self, Shelves};
 use crate::draw::{BlendMode, IntRect};
+use crate::pipelines::{Layouts, Module, Modules};
 use crate::shadow::{Edges, intersect};
 use std::collections::HashMap;
 
@@ -156,6 +157,7 @@ fn create_destination_module(device: &wgpu::Device, program: Program) -> wgpu::S
             include_str!("blend.wgsl"),
             include_str!("destination.wgsl"),
             include_str!("primitives.wgsl"),
+            include_str!("quad_coverage.wgsl"),
             include_str!("gradient.wgsl"),
             include_str!("primitives_destination.wgsl")
         ),
@@ -165,6 +167,7 @@ fn create_destination_module(device: &wgpu::Device, program: Program) -> wgpu::S
             include_str!("blend.wgsl"),
             include_str!("destination.wgsl"),
             include_str!("quads.wgsl"),
+            include_str!("quad_coverage.wgsl"),
             include_str!("gradient.wgsl"),
             include_str!("quads_destination.wgsl")
         ),
@@ -202,43 +205,27 @@ pub(crate) struct RareKey {
     pub(crate) clipped: bool,
 }
 
-/// The pipelines that the renderer made on first use, and what it needs to make more.
+/// The pipelines that the renderer made on first use, and the modules that only they use.
+#[derive(Default)]
 pub(crate) struct RarePipelines {
-    primitives_module: wgpu::ShaderModule,
-    quad_module: wgpu::ShaderModule,
-    image_module: wgpu::ShaderModule,
     /// The module of the draws of images in another color space than sRGB, made on first use.
     converted_image_module: Option<wgpu::ShaderModule>,
     /// The modules with the entry points of the draws that read the destination, made on first use, as the pipelines.
     /// By `Program::destination_module()`.
     destination_modules: [Option<wgpu::ShaderModule>; 4],
-    fill_layout: wgpu::PipelineLayout,
-    texture_layout: wgpu::PipelineLayout,
-    quad_layout: wgpu::PipelineLayout,
-    image_layout: wgpu::PipelineLayout,
     pipelines: HashMap<RareKey, wgpu::RenderPipeline>,
 }
 
 impl RarePipelines {
-    pub(crate) fn new(modules: [wgpu::ShaderModule; 3], layouts: [wgpu::PipelineLayout; 4]) -> Self {
-        let [primitives_module, quad_module, image_module] = modules;
-        let [fill_layout, texture_layout, quad_layout, image_layout] = layouts;
-        Self {
-            primitives_module,
-            quad_module,
-            image_module,
-            converted_image_module: None,
-            destination_modules: [None, None, None, None],
-            fill_layout,
-            texture_layout,
-            quad_layout,
-            image_layout,
-            pipelines: HashMap::new(),
-        }
-    }
-
-    /// Makes the pipeline if it does not exist yet. Returns true if it made it.
-    pub(crate) fn prepare(&mut self, device: &wgpu::Device, key: RareKey) -> bool {
+    /// Makes the pipeline if it does not exist yet, with the modules and layouts of the other pipelines that draw.
+    /// Returns true if it made it.
+    pub(crate) fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        modules: &mut Modules,
+        layouts: &Layouts,
+        key: RareKey,
+    ) -> bool {
         if self.pipelines.contains_key(&key) {
             return false;
         }
@@ -252,9 +239,9 @@ impl RarePipelines {
                 .clone()
         } else {
             match key.program {
-                Program::Fill | Program::Texture => self.primitives_module.clone(),
-                Program::Quads => self.quad_module.clone(),
-                Program::Image => self.image_module.clone(),
+                Program::Fill | Program::Texture => modules.get(device, Module::Primitives).clone(),
+                Program::Quads => modules.get(device, Module::Quads).clone(),
+                Program::Image => modules.get(device, Module::Images).clone(),
                 Program::ConvertedImage => self
                     .converted_image_module
                     .get_or_insert_with(|| {
@@ -277,28 +264,22 @@ impl RarePipelines {
         };
         let pipeline = match key.program {
             Program::Fill => {
-                crate::renderer::create_pipeline(device, &module, &self.fill_layout, entry, format, blend, key.clipped)
+                crate::renderer::create_pipeline(device, &module, &layouts.fill, entry, format, blend, key.clipped)
             }
-            Program::Texture => crate::renderer::create_pipeline(
-                device,
-                &module,
-                &self.texture_layout,
-                entry,
-                format,
-                blend,
-                key.clipped,
-            ),
+            Program::Texture => {
+                crate::renderer::create_pipeline(device, &module, &layouts.texture, entry, format, blend, key.clipped)
+            }
             Program::Quads => crate::renderer::create_quad_pipeline(
                 device,
                 &module,
-                &self.quad_layout,
+                &layouts.quads,
                 entry,
                 format,
                 blend,
                 key.clipped,
             ),
             Program::Image | Program::ConvertedImage => {
-                crate::renderer::create_image_pipeline(device, &module, &self.image_layout, entry, blend, key.clipped)
+                crate::renderer::create_image_pipeline(device, &module, &layouts.images, entry, blend, key.clipped)
             }
         };
         self.pipelines.insert(key, pipeline);

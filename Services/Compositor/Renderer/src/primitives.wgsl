@@ -27,21 +27,27 @@ struct InstanceInput {
     @location(10) color: vec4<f32>,
     // Bit 0: an antialiased fill, or a bilinear texture draw. Bit 1: a texture draw with an opacity below 1. Bit 2: a
     // texture draw from a mask, which multiplies the color by the red channel of the texel, or a masked texture draw by
-    // the luminance of its mask. The bits from PAINT_SHIFT up: for fills with a gradient, the first texel of the
-    // gradient in gradient_texture plus 1, else 0.
+    // the luminance of its mask. Bits 1 and 2 of a fill: see QUAD_SHIFT. The bits from PAINT_SHIFT up: for fills with
+    // a gradient, the first texel of the gradient in gradient_texture plus 1, else 0.
     @location(11) flags: u32,
     // The clip of the draw, see clip.wgsl.
     @location(15) draw_clip: u32,
 }
 
 const PAINT_SHIFT: u32 = 3u;
+// Bits 1 and 2 of the flags of a fill: 0 for a fill of a shape, or the kind of a quad of whole pixels plus 1, see
+// quad_coverage.wgsl. Such a fill draws as quads.wgsl draws a quad with source-over, so that fills and quads share a
+// draw call. Its rect holds the target pixel at the top-left corner of the quad and the source of its coverage.
+const QUAD_SHIFT: u32 = 1u;
 
 // Group 0 holds the clip. Texture draws read group 1 with bindings 0 and 1, fills group 1 with binding 2. Masked
-// texture draws read their mask from group 2.
+// texture draws read their mask from group 2. Fills read the mask atlas of their quads from group 2, and the alpha
+// texture of their quads from group 3.
 @group(1) @binding(0) var source_texture: texture_2d<f32>;
 @group(1) @binding(1) var bilinear_sampler: sampler;
 @group(1) @binding(2) var gradient_texture: texture_2d<f32>;
 @group(2) @binding(0) var mask_texture: texture_2d<f32>;
+@group(3) @binding(0) var alpha_texture: texture_2d<f32>;
 
 // The values of the instance that the fragment stage needs. They are the same for every vertex of the quad.
 struct Varyings {
@@ -119,8 +125,28 @@ fn fill_painted(varyings: Varyings) -> Painted {
 
 @fragment
 fn fill_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
+    let quad = (varyings.flags >> QUAD_SHIFT) & 3u;
+    if quad != 0u {
+        return quad_color(varyings, quad - 1u);
+    }
     let painted = fill_painted(varyings);
     return painted.color * painted.coverage;
+}
+
+// The color of a fill of a quad of whole pixels, with the computation of fragment_main of quads.wgsl.
+fn quad_color(varyings: Varyings, kind: u32) -> vec4<f32> {
+    var color = varyings.color * clip_coverage(varyings.draw_clip, varyings.position.xy);
+    let paint = varyings.flags >> PAINT_SHIFT;
+    if paint != 0u {
+        // The local space of quads is the space of target pixels.
+        color = gradient_color(paint - 1u, varyings.position.xy, varyings.position.xy, color);
+    }
+    if kind == SOLID {
+        return color;
+    }
+    // Pixel centers are at half-integers, so this is the position of the pixel in the quad.
+    let offset = vec2<u32>(vec2<i32>(floor(varyings.position.xy)) - vec2<i32>(varyings.rect.xy));
+    return color * whole_pixel_coverage(kind, offset, vec2<u32>(varyings.rect.zw));
 }
 
 // Returns the texel of `texture` at the point `texel` in texels, read from the texels of `source` (left, top, right,
