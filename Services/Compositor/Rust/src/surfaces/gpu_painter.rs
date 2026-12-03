@@ -64,8 +64,8 @@ use crate::surfaces::painting_surface::PaintingSurface;
 use crate::surfaces::shadow_draws::{self, ShadowDraw, ShadowDrawClip, ShadowDrawShape};
 use crate::surfaces::shape_draws::{self, ShapeContext, ShapeDraw, Shapes};
 use compositor_renderer::{
-    Atlas, BlendMode, Clip, Color as GpuColor, Draw, Filter, MaskPlacement, Rect, Shadow as RendererShadow,
-    SourceConstraint, Texture, Tiling, Transform,
+    Atlas, BlendMode, Clip, Color as GpuColor, Draw, Filter, MaskPlacement, Rect, RoundedRectRing,
+    Shadow as RendererShadow, SourceConstraint, Texture, Tiling, Transform,
 };
 use libcompositing_rust::display_list::commands::{
     DisplayListCommandType, DisplayListDataSpan, DrawCanvas, DrawEllipse, DrawGlyphRun, DrawLine, DrawRect,
@@ -104,6 +104,8 @@ pub struct DrawList {
     images: Vec<ImageDraw>,
     /// The shape draws of the list.
     shapes: Vec<ShapeDraw>,
+    /// The rings of the list: shape draws under a cutout that the renderer draws as one draw each.
+    rings: Vec<RoundedRectRing<'static>>,
     /// The box and text shadows of the list.
     shadow_draws: Vec<ShadowDraw>,
     /// What the draws take of what one render holds, see `ListBudget`.
@@ -124,6 +126,7 @@ impl DrawList {
             glyph_masks: Vec::new(),
             images: Vec::new(),
             shapes: Vec::new(),
+            rings: Vec::new(),
             shadow_draws: Vec::new(),
             used: ListBudget::default(),
             textures_to_release: Vec::new(),
@@ -165,9 +168,9 @@ impl DrawList {
 
     /// Whether the list can take draws at these placements, which take `more` besides their clips, besides the draws
     /// it holds, with what one render holds.
-    fn fits(&self, placements: &[&Placement], more: &ListBudget, budget: &ListBudget) -> bool {
+    fn fits(&self, placements: [Option<&Placement>; 2], more: &ListBudget, budget: &ListBudget) -> bool {
         let mut used = self.used;
-        for placement in placements {
+        for placement in placements.into_iter().flatten() {
             if let Some(clip) = &placement.clip {
                 used.add_clip(clip);
             }
@@ -195,15 +198,37 @@ impl DrawList {
     }
 
     /// Adds the draws of a shape command. The draws that the cutout takes away from go to `cut`, which is where they
-    /// land with the cutout.
-    fn push_shapes(&mut self, placement: &Placement, cut: Option<&Placement>, shapes: &Shapes) {
+    /// land with the cutout, or become rings where the renderer has a ring for each. Answers whether they became rings.
+    fn push_shapes(&mut self, placement: &Placement, cut: Option<&Placement>, shapes: &Shapes) -> bool {
         let mut index = 0;
+        let mut has_rings = false;
         while index < shapes.draws.len() {
             let is_cut = shapes.draws[index].1;
             let end = shapes.draws[index..]
                 .iter()
                 .position(|(_, cut)| *cut != is_cut)
                 .map_or(shapes.draws.len(), |length| index + length);
+            if is_cut
+                && let (Some(cut), Some(cutout)) = (cut, &shapes.cutout)
+                && shapes.draws[index..end]
+                    .iter()
+                    .all(|(draw, _)| draw.as_ring(cutout).is_some())
+            {
+                // Under a clip with a mask, the renderer makes the clip with the cutout itself, so the list counts it.
+                if let Some(clip) = &cut.clip {
+                    self.used.add_clip(clip);
+                }
+                let start = self.rings.len();
+                let rings = shapes.draws[index..end]
+                    .iter()
+                    .filter_map(|(draw, _)| draw.as_ring(cutout));
+                self.rings.extend(rings);
+                self.used.gradient_texels += (self.rings.len() - start) * shape_draws::RING_DATA_TEXELS;
+                self.push(placement, ListedDraw::Rings(start..self.rings.len()));
+                has_rings = true;
+                index = end;
+                continue;
+            }
             let start = self.shapes.len();
             for (draw, _) in &shapes.draws[index..end] {
                 self.used.coverage_bytes += draw.coverage_bytes();
@@ -217,6 +242,7 @@ impl DrawList {
             self.push(placement, ListedDraw::Shapes(start..self.shapes.len()));
             index = end;
         }
+        has_rings
     }
 
     fn push_shadows(&mut self, placement: &Placement, shadows: &[ShadowDraw]) {
@@ -224,6 +250,7 @@ impl DrawList {
         for shadow in shadows {
             self.used.coverage_bytes += shadow.coverage_bytes();
             self.used.shadow_texels += shadow.region_texels(placement.scissor);
+            self.used.gradient_texels += shadow_draws::CACHED_SHADOW_DATA_TEXELS;
             self.shadow_draws.push(shadow.clone());
         }
         self.push(placement, ListedDraw::Shadows(start..self.shadow_draws.len()));
@@ -255,6 +282,9 @@ impl DrawList {
                     }
                 }
                 ListedDraw::Shapes(range) => draws.extend(self.shapes[range.clone()].iter().map(ShapeDraw::as_draw)),
+                ListedDraw::Rings(range) => {
+                    draws.extend(self.rings[range.clone()].iter().map(Draw::FillRoundedRectRing));
+                }
                 ListedDraw::Glyphs { color, masks } => {
                     draws.extend(self.glyph_masks[masks.clone()].iter().map(|mask| Draw::DrawMask {
                         atlas: glyph_atlas,
@@ -283,6 +313,7 @@ impl DrawList {
         self.glyph_masks.clear();
         self.images.clear();
         self.shapes.clear();
+        self.rings.clear();
         self.shadow_draws.clear();
         self.used = ListBudget::default();
         std::mem::take(&mut self.textures_to_release)
@@ -298,6 +329,8 @@ enum ListedDraw {
     Clear,
     /// Draws in `DrawList::shapes`.
     Shapes(std::ops::Range<usize>),
+    /// Draws in `DrawList::rings`.
+    Rings(std::ops::Range<usize>),
     /// Boxed, as the handles of the texture make it much larger than the other draws.
     Texture(Box<TextureDraw>),
     /// The masks of a glyph run in `DrawList::glyph_masks`, in the color of the run.
@@ -335,7 +368,12 @@ impl ListedDraw {
                 opacity: draw.opacity,
                 blend_mode: BlendMode::SourceOver,
             },
-            Self::Glyphs { .. } | Self::Images(_) | Self::Shapes(_) | Self::Shadows(_) | Self::Clip(_) => {
+            Self::Glyphs { .. }
+            | Self::Images(_)
+            | Self::Shapes(_)
+            | Self::Rings(_)
+            | Self::Shadows(_)
+            | Self::Clip(_) => {
                 unreachable!(
                     "DrawList::draws() draws the masks of glyph runs, the images, the shapes, the shadows and the clips"
                 )
@@ -827,8 +865,9 @@ pub struct PainterCounters {
     /// made of the clips, and a clip of the renderer. Then the native layers composited through a clip of the renderer.
     pub draws_by_clip: [u64; 3],
     pub layers_through_clips: u64,
-    /// Shape commands drawn under a cutout of their own, as rings.
+    /// Shape commands drawn under a cutout of their own, and those drawn as rings of the renderer instead.
     pub cutouts: u64,
+    pub rings: u64,
     /// Box and text shadows that the renderer draws, one for each layer of a text shadow.
     pub shadow_draws: u64,
     /// Renders of the lists of a painter that ran early, as a list held what one render can hold.
@@ -870,6 +909,7 @@ impl Default for PainterCounters {
             draws_by_clip: [0; 3],
             layers_through_clips: 0,
             cutouts: 0,
+            rings: 0,
             shadow_draws: 0,
             early_renders: 0,
             answers_from_shape_bounds: 0,
@@ -916,6 +956,7 @@ impl PainterCounters {
         add(&mut self.draws_by_clip, &other.draws_by_clip);
         self.layers_through_clips += other.layers_through_clips;
         self.cutouts += other.cutouts;
+        self.rings += other.rings;
         self.shadow_draws += other.shadow_draws;
         self.early_renders += other.early_renders;
         self.answers_from_shape_bounds += other.answers_from_shape_bounds;
@@ -930,7 +971,7 @@ impl PainterCounters {
              \"paints_without_shadow\":{},\"shadow_start_failures\":{},\"state_calls_replayed\":{},\
              \"state_calls_forwarded\":{},\"shadow_painter_calls\":{},\"scratch_host_calls\":{},\
              \"answers_from_skia\":{},\"layer_bounds_differed\":{},\"draws_by_clip\":{:?},\
-             \"layers_through_clips\":{},\"cutouts\":{},\"shadow_draws\":{},\"early_renders\":{},\
+             \"layers_through_clips\":{},\"cutouts\":{},\"rings\":{},\"shadow_draws\":{},\"early_renders\":{},\
              \"answers_from_shape_bounds\":{}",
             self.paints,
             self.shadow.as_micros(),
@@ -952,6 +993,7 @@ impl PainterCounters {
             self.draws_by_clip,
             self.layers_through_clips,
             self.cutouts,
+            self.rings,
             self.shadow_draws,
             self.early_renders,
             self.answers_from_shape_bounds,
@@ -1613,8 +1655,9 @@ impl<'a> GpuPainter<'a> {
                             NativeCheck::Images
                         }
                         NativeDraw::Shapes => {
-                            list.push_shapes(&placement, cut.as_ref(), &self.shapes);
-                            self.counters.cutouts += u64::from(cut.is_some());
+                            let has_rings = list.push_shapes(&placement, cut.as_ref(), &self.shapes);
+                            self.counters.rings += u64::from(has_rings);
+                            self.counters.cutouts += u64::from(cut.is_some() && !has_rings);
                             // Fills of whole pixels without a clip were native before shapes, and the check of the
                             // whole paint covers them.
                             let plain_fills = placement.clip.is_none()
@@ -1685,8 +1728,7 @@ impl<'a> GpuPainter<'a> {
         let budget = self.composition.list_budget();
         let painters = self.composition.painters.borrow();
         let list = &painters[self.depth].lists[painters[self.depth].lists.len() - 1];
-        let placements: Vec<&Placement> = std::iter::once(placement).chain(cut).collect();
-        let fits = list.fits(&placements, &more, &budget);
+        let fits = list.fits([Some(placement), cut], &more, &budget);
         drop(painters);
         if !fits {
             self.counters.early_renders += 1;
@@ -1699,15 +1741,18 @@ impl<'a> GpuPainter<'a> {
         let mut budget = ListBudget::default();
         match draw {
             NativeDraw::Shapes => {
-                for (draw, _) in &self.shapes.draws {
+                for (draw, is_cut) in &self.shapes.draws {
                     budget.coverage_bytes += draw.coverage_bytes();
                     budget.gradient_texels += draw.gradient_texels();
+                    // It can become a ring.
+                    budget.gradient_texels += usize::from(*is_cut) * shape_draws::RING_DATA_TEXELS;
                 }
             }
             NativeDraw::Shadows => {
                 for shadow in &self.shadow_draws {
                     budget.coverage_bytes += shadow.coverage_bytes();
                     budget.shadow_texels += shadow.region_texels(placement.scissor);
+                    budget.gradient_texels += shadow_draws::CACHED_SHADOW_DATA_TEXELS;
                 }
             }
             _ => {}
