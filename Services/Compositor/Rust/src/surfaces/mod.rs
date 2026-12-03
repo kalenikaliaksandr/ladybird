@@ -7,6 +7,8 @@
 pub mod glyph_masks;
 pub mod gpu_composition;
 pub mod gpu_painter;
+pub mod image_draws;
+pub mod image_textures;
 pub mod paint_classes;
 pub mod painter_calls;
 pub mod painter_differential;

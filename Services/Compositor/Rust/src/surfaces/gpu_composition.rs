@@ -41,13 +41,14 @@
 
 use crate::backing_stores::RendererImage;
 use crate::raster_host::{
-    FfiCanvasState, FfiGlyphRun, FfiLayerPixels, FfiRasterHost, FfiSurfacePixels, PaintingResources, SurfaceBlend,
-    SurfaceSampling, paint_through_host,
+    FfiCanvasState, FfiGlyphRun, FfiImageFramePixels, FfiLayerPixels, FfiRasterHost, FfiSurfacePixels,
+    PaintingResources, SurfaceBlend, SurfaceSampling, paint_through_host,
 };
 use crate::surfaces::glyph_masks::{GlyphCache, GlyphCounters, PlacedMask, RunFallback, RunToPlace};
 use crate::surfaces::gpu_painter::{
     DrawList, GpuPainter, PainterCounters, PainterLists, Scratch, WholeSkiaPaint, target_texture_is_current,
 };
+use crate::surfaces::image_textures::{IMAGE_TEXTURE_BUDGET_BYTES, ImageCounters, ImageFallback, ImageTextures};
 use crate::surfaces::painter_calls;
 use crate::surfaces::painter_differential::{DifferentialCounters, Reference};
 use crate::surfaces::painting_surface::PaintingSurface;
@@ -57,6 +58,7 @@ use compositor_renderer::{BlendMode, Draw, Filter, Rect, Renderer, Texture, Tran
 use libcompositing_rust::host::FfiRasterPainter;
 use libgfx_rust::{Color, IntRect, IntSize};
 use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
 use std::fmt::Write;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
@@ -188,6 +190,7 @@ struct Counters {
     painter_paint: Duration,
     painter: PainterCounters,
     glyphs: GlyphCounters,
+    images: ImageCounters,
     skia_clears: u64,
     /// Draws of a surface into another that Skia does in place of the GPU.
     skia_draws: u64,
@@ -226,6 +229,7 @@ impl Counters {
         self.painter_paint += other.painter_paint;
         self.painter.add(&other.painter);
         self.glyphs.add(&other.glyphs);
+        self.images.add(&other.images);
         self.skia_clears += other.skia_clears;
         self.skia_draws += other.skia_draws;
         self.uploads += other.uploads;
@@ -297,6 +301,7 @@ impl Counters {
         }
         let _ = write!(json, ",\"painter\":{}", self.painter.to_json());
         let _ = write!(json, ",\"glyphs\":{}", self.glyphs.to_json());
+        let _ = write!(json, ",\"images\":{}", self.images.to_json());
         json.push('}');
         json
     }
@@ -338,6 +343,8 @@ pub struct GpuComposition {
     spare_layer_textures: RefCell<Vec<Texture>>,
     /// The masks of glyphs that native glyph runs draw.
     glyphs: RefCell<GlyphCache>,
+    /// The textures of the image frames that native image draws read.
+    images: RefCell<ImageTextures>,
     /// A developer mode that paints each painting with Skia too and compares the pixels, see painter_differential.rs.
     checks_paints_against_skia: bool,
     differential: RefCell<DifferentialCounters>,
@@ -359,6 +366,7 @@ impl GpuComposition {
             device: device.device.clone(),
             queue: device.queue.clone(),
             glyphs: RefCell::new(GlyphCache::new(&renderer, checks_paints_against_skia)),
+            images: RefCell::default(),
             renderer: RefCell::new(renderer),
             shares_textures: Cell::new(shared_textures.is_some()),
             shared_textures,
@@ -663,6 +671,69 @@ impl GpuComposition {
         self.glyphs.borrow_mut().keep_only_fonts(context_id, page_font_ids);
     }
 
+    /// The texture of an image frame that the page of the context draws, with the pixels that the frame has now, see
+    /// image_textures.rs.
+    pub(super) fn image_frame_texture(&self, context_id: u64, frame_id: u64) -> Result<Texture, ImageFallback> {
+        struct Receiver<'a> {
+            composition: &'a GpuComposition,
+            context_id: u64,
+            frame_id: u64,
+            texture: Option<Result<Texture, ImageFallback>>,
+        }
+        unsafe extern "C" fn receive(receiver: *mut c_void, pixels: *const FfiImageFramePixels) {
+            // SAFETY: The receiver is the one below, and the host lends the pixels for the call.
+            let (receiver, pixels) = unsafe { (&mut *receiver.cast::<Receiver<'_>>(), &*pixels) };
+            let composition = receiver.composition;
+            receiver.texture = Some(composition.images.borrow_mut().draw_lent(
+                &composition.renderer,
+                &composition.device,
+                receiver.context_id,
+                receiver.frame_id,
+                pixels,
+                &|| composition.flush_painters(),
+            ));
+        }
+        let held = self.images.borrow().held_pixels_id(context_id, frame_id);
+        let mut receiver = Receiver {
+            composition: self,
+            context_id,
+            frame_id,
+            texture: None,
+        };
+        // SAFETY: The host outlives this, and calls the receiver only before it returns.
+        let pixels_id = unsafe {
+            (self.host.lend_image_frame_pixels)(
+                self.host.host,
+                context_id,
+                frame_id,
+                held,
+                (&raw mut receiver).cast(),
+                receive,
+            )
+        };
+        if pixels_id == 0 {
+            return Err(ImageFallback::Missing);
+        }
+        match receiver.texture {
+            Some(texture) => texture,
+            None => self.images.borrow_mut().draw_held(context_id, frame_id),
+        }
+    }
+
+    /// Drops the textures of the image frames that the context no longer draws: those of its page other than these, or
+    /// all of them.
+    pub fn keep_only_image_frames(&self, context_id: u64, page_image_frame_ids: Option<&[u64]>) {
+        self.images.borrow_mut().keep_only(context_id, page_image_frame_ids);
+    }
+
+    /// The surface of a canvas that the page of the context draws.
+    pub(super) fn canvas_surface(&self, context_id: u64, canvas_id: u64) -> Option<Rc<PaintingSurface>> {
+        // SAFETY: The host outlives this.
+        let surface = unsafe { (self.host.canvas_surface)(self.host.host, context_id, canvas_id) };
+        // SAFETY: The host lends a live surface, or null.
+        (!surface.is_null()).then(|| unsafe { PaintingSurface::retained_from_ffi(surface) })
+    }
+
     /// The copy of a mask that native glyph runs draw, which the check against Skia keeps.
     pub(super) fn glyph_coverage(&self, mask: &PlacedMask) -> Option<Vec<u8>> {
         self.glyphs.borrow().coverage_of(mask.location).map(<[u8]>::to_vec)
@@ -828,13 +899,16 @@ impl GpuComposition {
         let mut frame = std::mem::take(&mut *self.frame.borrow_mut());
         let glyphs = self.glyphs.borrow_mut().take_counters();
         frame.glyphs.add(&glyphs);
+        let images = self.images.borrow_mut().end_frame();
+        frame.images.add(&images);
         let mut total = self.total.borrow_mut();
         total.add(&frame);
         let json = format!(
-            "{{\"ended_by\":\"{ended_by}\",\"frame\":{},\"total\":{},\"glyph_atlas\":{}}}",
+            "{{\"ended_by\":\"{ended_by}\",\"frame\":{},\"total\":{},\"glyph_atlas\":{},\"image_textures\":{}}}",
             frame.to_json(),
             total.to_json(),
-            self.glyph_atlas_json()
+            self.glyph_atlas_json(),
+            self.image_textures_json()
         );
         drop(total);
         // SAFETY: The host outlives this, and reads the name and the data during the call.
@@ -862,10 +936,16 @@ impl GpuComposition {
         format!("{{\"pages\":{pages},\"page_bytes\":{page_bytes},\"mask_bytes\":{mask_bytes},\"masks\":{masks}}}")
     }
 
+    fn image_textures_json(&self) -> String {
+        let (textures, bytes) = self.images.borrow().usage();
+        format!("{{\"textures\":{textures},\"bytes\":{bytes},\"budget\":{IMAGE_TEXTURE_BUDGET_BYTES}}}")
+    }
+
     /// Writes the totals so far to the standard error, which helper processes log.
     fn log_totals(&self) {
         ak::warnln!("Compositor: wgpu composition so far: {}", self.total.borrow().to_json());
         ak::warnln!("Compositor: wgpu glyph atlas: {}", self.glyph_atlas_json());
+        ak::warnln!("Compositor: wgpu image textures: {}", self.image_textures_json());
         if self.checks_paints_against_skia {
             ak::warnln!(
                 "Compositor: wgpu paints checked against Skia so far: {}",
@@ -1116,10 +1196,15 @@ impl GpuComposition {
         state
     }
 
-    fn render(&self, target: &Texture, draws: &[Draw<'_>]) {
+    pub(super) fn render(&self, target: &Texture, draws: &[Draw<'_>]) {
         let start = Instant::now();
-        self.renderer.borrow_mut().render(target, draws);
-        self.frame.borrow_mut().render += start.elapsed();
+        let mut renderer = self.renderer.borrow_mut();
+        renderer.render(target, draws);
+        let mip_levels_made = renderer.last_render_stats().mip_levels_made;
+        drop(renderer);
+        let mut frame = self.frame.borrow_mut();
+        frame.render += start.elapsed();
+        frame.images.mip_levels_made += u64::from(mip_levels_made);
     }
 
     fn count_fallback(&self, reason: Fallback) {

@@ -165,6 +165,8 @@ pub(crate) fn image(
     if source.is_empty_or_invalid() || destination.is_empty_or_invalid() {
         return None;
     }
+    // Skia keeps a rect as its edges in floats, and a strict source reads the texels that those edges touch.
+    let strict_edges = intersection(source.edges().map(f64::from), texture.rect());
     let uncut = to_f64(source);
     let destination = to_f64(destination);
     let scale = [
@@ -182,7 +184,10 @@ pub(crate) fn image(
         to_destination(source[3], 1),
     ];
     let readable = match constraint {
-        SourceConstraint::Strict => [source[0].floor(), source[1].floor(), source[2].ceil(), source[3].ceil()],
+        SourceConstraint::Strict => {
+            let edges = strict_edges?;
+            [edges[0].floor(), edges[1].floor(), edges[2].ceil(), edges[3].ceil()]
+        }
         SourceConstraint::Fast => texture.rect(),
     };
     // The map from local space to texel space.

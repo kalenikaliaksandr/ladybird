@@ -1056,6 +1056,46 @@ void CompositorState::set_drawn_resources(Web::CompositorContextId context_id, R
     raster_targets.raster_cache().keep_only_layer_filters(resources.layer_filter_cache_keys);
 }
 
+u64 CompositorState::lend_image_frame_pixels(Web::CompositorContextId context_id, Compositing::ImageFrameResourceId id, u64 held_pixels_id, void* receiver, void (*receive)(void*, RustFFI::FfiImageFramePixels const*))
+{
+    auto* context = presented_context_if_present(context_id);
+    if (!context || !context->raster_targets.image_frames().contains(id))
+        return 0;
+    auto const& frame = context->raster_targets.image_frames().image_frame(id).frame();
+    if (frame.id() == held_pixels_id)
+        return frame.id();
+    auto format = [&] {
+        switch (frame.format()) {
+        case Gfx::BitmapFormat::BGRA8888:
+            return frame.alpha_type() == Gfx::AlphaType::Premultiplied ? RustFFI::ImageFramePixelFormat::Bgra8888Premultiplied : RustFFI::ImageFramePixelFormat::Bgra8888Unpremultiplied;
+        case Gfx::BitmapFormat::BGRx8888:
+            return RustFFI::ImageFramePixelFormat::Bgrx8888;
+        default:
+            return RustFFI::ImageFramePixelFormat::Other;
+        }
+    }();
+    // Skia draws a frame into an sRGB surface as it is where the frame has no color space, or one that is sRGB.
+    auto skia_color_space = Gfx::to_skia_color_space(frame.color_space());
+    RustFFI::FfiImageFramePixels pixels {
+        .id = frame.id(),
+        .data = frame.pixels().data(),
+        .stride = frame.pitch(),
+        .size = frame.size(),
+        .format = format,
+        .is_srgb = !skia_color_space || skia_color_space->isSRGB(),
+    };
+    receive(receiver, &pixels);
+    return frame.id();
+}
+
+Gfx::PaintingSurface const* CompositorState::canvas_surface(Web::CompositorContextId context_id, Compositing::CanvasId canvas_id)
+{
+    auto* context = presented_context_if_present(context_id);
+    if (!context)
+        return nullptr;
+    return context->raster_targets.canvas_surfaces().canvas_surface(canvas_id);
+}
+
 bool CompositorState::context_holds_fonts(Web::CompositorContextId context_id, ReadonlySpan<u64> font_ids)
 {
     auto const& fonts = presented_context(context_id).raster_targets.fonts();
@@ -1700,6 +1740,8 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
         .take_registered_image_frames = [](void* host, u64 context_id, ReadonlySpan<u64> image_frame_ids) { return state_of(host).take_registered_image_frames(Context { context_id }, image_frame_ids); },
         .set_drawn_resources = [](void* host, u64 context_id, RustFFI::FfiDrawnResources const* resources) { state_of(host).set_drawn_resources(Context { context_id }, *resources); },
         .context_holds_fonts = [](void* host, u64 context_id, ReadonlySpan<u64> font_ids) { return state_of(host).context_holds_fonts(Context { context_id }, font_ids); },
+        .lend_image_frame_pixels = [](void* host, u64 context_id, u64 image_frame_id, u64 held_pixels_id, void* receiver, void (*receive)(void*, RustFFI::FfiImageFramePixels const*)) { return state_of(host).lend_image_frame_pixels(Context { context_id }, Compositing::ImageFrameResourceId { image_frame_id }, held_pixels_id, receiver, receive); },
+        .canvas_surface = [](void* host, u64 context_id, u64 canvas_id) { return state_of(host).canvas_surface(Context { context_id }, Compositing::CanvasId { canvas_id }); },
         .staged_rasterization_has_resources = [](void* host, u64 client, u64 token, ReadonlySpan<u64> font_ids, ReadonlySpan<u64> image_frame_ids) { return state_of(host).staged_rasterization_has_resources(WebContentClientId { client }, token, font_ids, image_frame_ids); },
         .begin_staged_rasterization = [](void* host, u64 client, u64 token, Compositing::RustFFI::FfiRasterPainter* painter) { return state_of(host).begin_staged_rasterization(WebContentClientId { client }, token, *painter); },
         .finish_staged_rasterization = [](void* host, u64 client, u64 token) { state_of(host).finish_staged_rasterization(WebContentClientId { client }, token); },

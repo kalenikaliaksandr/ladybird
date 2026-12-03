@@ -288,6 +288,34 @@ pub enum GlyphRunDrawing {
     UnmeasuredPlacement,
 }
 
+/// How the pixels of an image frame are stored, for the GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ImageFramePixelFormat {
+    /// 8-bit BGRA with premultiplied alpha.
+    Bgra8888Premultiplied,
+    /// 8-bit BGRA with alpha apart from color.
+    Bgra8888Unpremultiplied,
+    /// 8-bit BGR, and a fourth byte that does not count: every pixel is opaque.
+    Bgrx8888,
+    /// Any other layout, which the GPU does not take.
+    Other,
+}
+
+/// The pixels of an image frame, which the host lends for one call.
+#[repr(C)]
+pub struct FfiImageFramePixels {
+    /// The identity of these pixels. No other pixels ever have it, and it is never 0.
+    pub id: u64,
+    pub data: *const u8,
+    /// Bytes per row.
+    pub stride: usize,
+    pub size: IntSize,
+    pub format: ImageFramePixelFormat,
+    /// Whether Skia draws the pixels into an sRGB surface as they are, without a change of color space.
+    pub is_srgb: bool,
+}
+
 /// The number of words that tell strikes apart.
 pub const STRIKE_WORDS: usize = 12;
 
@@ -445,6 +473,21 @@ pub struct FfiRasterHost {
     /// Arguments: the context, and the ids of the fonts that a display list draws. Answers whether the host holds all
     /// of them for the context.
     pub context_holds_fonts: unsafe extern "C" fn(*mut c_void, u64, ak::Span<'_, u64>) -> bool,
+    /// Arguments: the context, an image frame that its page draws, the identity of the pixels of the frame that the
+    /// caller holds, or 0, and a receiver. Answers the identity of the pixels that the frame has now, or 0 where the
+    /// context holds no such frame. Where that identity differs from the one given, hands the receiver the pixels,
+    /// which stay valid only until the receiver returns.
+    pub lend_image_frame_pixels: unsafe extern "C" fn(
+        *mut c_void,
+        u64,
+        u64,
+        u64,
+        *mut c_void,
+        unsafe extern "C" fn(*mut c_void, *const FfiImageFramePixels),
+    ) -> u64,
+    /// Arguments: the context and a canvas. Answers the surface of the canvas that the page of the context draws, lent
+    /// for the call, or null where there is none.
+    pub canvas_surface: unsafe extern "C" fn(*mut c_void, u64, u64) -> *const PaintingSurface,
     /// Arguments: the client, the token it staged the rasterization under, and the fonts and image frames the display
     /// list draws. Answers whether the rasterization is staged with all of them. A staged rasterization draws no video
     /// frames, so the sinks are not asked about.
@@ -1019,6 +1062,7 @@ impl RasterHost {
     pub fn set_drawn_resources(&self, context_id: CompositorContextId, resources: &FfiDrawnResources<'_>) {
         if let Some(composition) = &self.1 {
             composition.keep_only_glyphs_of_fonts(context_id.0, Some(resources.font_ids.as_slice()));
+            composition.keep_only_image_frames(context_id.0, Some(resources.image_frame_ids.as_slice()));
         }
         // SAFETY: The host outlives this, and reads the IDs during the call.
         unsafe { (self.0.set_drawn_resources)(self.host(), context_id.0, resources) };
@@ -1028,6 +1072,7 @@ impl RasterHost {
     pub fn context_destroyed(&self, context_id: CompositorContextId) {
         if let Some(composition) = &self.1 {
             composition.keep_only_glyphs_of_fonts(context_id.0, None);
+            composition.keep_only_image_frames(context_id.0, None);
         }
     }
 

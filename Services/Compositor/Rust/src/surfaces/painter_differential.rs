@@ -13,13 +13,20 @@
 //! transparent surface, under the same matrix, so that the alpha it leaves is its coverage. That coverage is compared
 //! with the masks that the GPU drew, laid over each other. Where Skia covers a pixel fully or not at all, the masks
 //! must agree exactly, or a mask or its place is wrong. Elsewhere, glyphs that overlap can round differently.
+//!
+//! Each image command that the GPU draws is also checked alone: Skia draws the command on a transparent surface, under
+//! the same matrix and clip, and the GPU draws its image draws on a transparent texture. A pixel more than one pixel
+//! inside the area that a draw fills is an interior pixel, where only the filter and the rounding of the blend can
+//! differ. The other pixels are edge pixels, where the coverage of an antialiased edge can differ too.
 
 use crate::raster_host::PaintingResources;
 use crate::surfaces::glyph_masks::PlacedMask;
 use crate::surfaces::gpu_composition::{GpuComposition, GpuSide, rect_of_size};
 use crate::surfaces::gpu_painter::{PainterCounters, Scratch};
+use crate::surfaces::image_draws::ImageDraw;
 use crate::surfaces::painter_calls::{self, Call, row_name};
 use crate::surfaces::painting_surface::PaintingSurface;
+use compositor_renderer::{Color as GpuColor, Draw, Texture, Transform};
 use libcompositing_rust::display_list::commands::DrawGlyphRun;
 use libcompositing_rust::host::FfiRasterPainter;
 use libgfx_rust::{FloatMatrix4x4, IntRect};
@@ -29,6 +36,9 @@ use std::rc::Rc;
 const LOGGED_PAINT_COUNT: u64 = 40;
 /// How many glyph runs whose masks differ from Skia's coverage are logged.
 const LOGGED_GLYPH_RUN_COUNT: u64 = 40;
+/// How many image commands are logged: those with interior pixels that differ by more than one level, and those whose
+/// edges differ by more than any before.
+const LOGGED_IMAGE_COMMAND_COUNT: u64 = 40;
 
 #[derive(Default)]
 pub struct DifferentialCounters {
@@ -52,6 +62,40 @@ pub struct DifferentialCounters {
     /// than three levels.
     text_paints_logged: u64,
     glyph_runs: GlyphRunCounters,
+    images: ImageDrawCounters,
+}
+
+/// What the check of image commands alone found.
+#[derive(Default)]
+struct ImageDrawCounters {
+    commands: u64,
+    draws: u64,
+    /// Commands by `DrawGeometry`.
+    commands_by_geometry: [u64; 3],
+    interior_pixels: u64,
+    interior_differing: u64,
+    interior_beyond_one_level: u64,
+    largest_interior_difference: u8,
+    edge_pixels: u64,
+    /// Edge pixels by how much they differ: 0, 1, 2 to 3, 4 to 7, 8 to 15, 16 to 31, 32 to 63, and more levels.
+    edges_by_difference: [u64; 8],
+    /// Edge pixels of commands at whole pixels that differ, and of those, by more than one level.
+    whole_pixel_edges_differing: u64,
+    whole_pixel_edges_beyond_one_level: u64,
+    /// By `DrawGeometry`.
+    largest_edge_by_geometry: [u8; 3],
+    commands_logged: u64,
+}
+
+/// What the edges of the draws of an image command are, which tells how they can differ from Skia's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrawGeometry {
+    /// Rects with their edges on whole pixels, which have no partial coverage.
+    WholePixels,
+    /// Rects with their edges parallel to those of the target.
+    AxisAligned,
+    /// Anything else, as under a rotation.
+    Transformed,
 }
 
 /// What the check of glyph runs alone found.
@@ -81,7 +125,11 @@ impl DifferentialCounters {
              \"text_pixels_by_difference\":{:?},\
              \"glyph_runs\":{{\"runs\":{},\"runs_differing\":{},\"pixels\":{},\"pixels_differing\":{},\
              \"pixels_beyond_one_level\":{},\"pixels_differing_at_full_or_no_coverage\":{},\
-             \"of_those_where_masks_overlap\":{},\"largest_difference\":{}}}}}",
+             \"of_those_where_masks_overlap\":{},\"largest_difference\":{}}},\
+             \"image_draws\":{{\"commands\":{},\"draws\":{},\"commands_by_geometry\":{:?},\"interior_pixels\":{},\
+             \"interior_differing\":{},\"interior_beyond_one_level\":{},\"largest_interior_difference\":{},\
+             \"edge_pixels\":{},\"edges_by_difference\":{:?},\"whole_pixel_edges_differing\":{},\
+             \"whole_pixel_edges_beyond_one_level\":{},\"largest_edge_by_geometry\":{:?}}}}}",
             self.compared,
             self.identical,
             self.within_one_level,
@@ -101,6 +149,18 @@ impl DifferentialCounters {
             runs.pixels_differing_at_full_or_no_coverage,
             runs.of_those_where_masks_overlap,
             runs.largest_difference,
+            self.images.commands,
+            self.images.draws,
+            self.images.commands_by_geometry,
+            self.images.interior_pixels,
+            self.images.interior_differing,
+            self.images.interior_beyond_one_level,
+            self.images.largest_interior_difference,
+            self.images.edge_pixels,
+            self.images.edges_by_difference,
+            self.images.whole_pixel_edges_differing,
+            self.images.whole_pixel_edges_beyond_one_level,
+            self.images.largest_edge_by_geometry,
         )
     }
 }
@@ -114,8 +174,10 @@ pub struct Reference {
     notes: Vec<(&'static str, usize, IntRect)>,
     /// For each pixel of the target, how many glyph runs that the GPU drew cover it, made at the first run.
     glyph_runs_at: Vec<u8>,
-    /// Where Skia draws each such run alone, made on the first run.
+    /// Where Skia draws each such run, and each image command that the GPU drew, alone, made at the first.
     run_surface: Option<Rc<PaintingSurface>>,
+    /// Where the GPU draws each image command alone, made at the first.
+    image_texture: Option<Texture>,
 }
 
 impl Reference {
@@ -157,6 +219,7 @@ impl Reference {
             notes: Vec::new(),
             glyph_runs_at: Vec::new(),
             run_surface: None,
+            image_texture: None,
         })
     }
 
@@ -203,22 +266,7 @@ impl Reference {
         if region.is_empty() {
             return;
         }
-        if self.run_surface.is_none() {
-            let host = composition.host();
-            // SAFETY: The host outlives this, the surface is live, and the host hands over a new surface or null.
-            let surface = unsafe {
-                PaintingSurface::adopted_from_ffi((host.create_surface)(host.host, size, Rc::as_ptr(like), true))
-            };
-            let Some(surface) = surface else {
-                return;
-            };
-            let Some((pixels, _)) = composition.memory_pixels(&surface, true) else {
-                return;
-            };
-            pixels.fill(0);
-            self.run_surface = Some(surface);
-        }
-        let Some(surface) = self.run_surface.clone() else {
+        let Some(surface) = self.transparent_surface(composition, like) else {
             return;
         };
 
@@ -343,6 +391,213 @@ impl Reference {
                 matrix.elements[1][3],
             );
         }
+    }
+
+    /// A transparent surface made like `like`, which a check sets back to transparent where Skia drew.
+    fn transparent_surface(
+        &mut self,
+        composition: &Rc<GpuComposition>,
+        like: &Rc<PaintingSurface>,
+    ) -> Option<Rc<PaintingSurface>> {
+        if self.run_surface.is_none() {
+            let host = composition.host();
+            // SAFETY: The host outlives this, the surface is live, and the host hands over a new surface or null.
+            let surface = unsafe {
+                PaintingSurface::adopted_from_ffi((host.create_surface)(host.host, like.size(), Rc::as_ptr(like), true))
+            }?;
+            let (pixels, _) = composition.memory_pixels(&surface, true)?;
+            pixels.fill(0);
+            self.run_surface = Some(surface);
+        }
+        self.run_surface.clone()
+    }
+
+    /// Compares the image draws that the GPU made for an image command with what Skia draws for the command alone,
+    /// within the bound of the command and of the draws, and the clip. `like` is the scratch of the GPU painter.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_image_draws(
+        &mut self,
+        composition: &Rc<GpuComposition>,
+        like: &Rc<PaintingSurface>,
+        context_id: u64,
+        resources: PaintingResources,
+        call: Call<'_>,
+        matrix: &FloatMatrix4x4,
+        bound: IntRect,
+        clip: IntRect,
+        scissor: IntRect,
+        draws: &[ImageDraw],
+    ) {
+        let size = like.size();
+        // The pixels that each draw fills, as a quad of pixel positions, where all its corners are in front.
+        let quads: Vec<Option<[[f64; 2]; 4]>> = draws
+            .iter()
+            .map(|draw| draw.local_rect().and_then(|rect| device_quad(&draw.transform, rect)))
+            .collect();
+        let drawn = quads.iter().fold(IntRect::default(), |drawn, quad| match quad {
+            Some(quad) => drawn.united(bounds_of_quad(quad).inflated(4, 4)),
+            None => drawn.united(scissor),
+        });
+        let region = bound.united(drawn).intersected(clip).intersected(rect_of_size(size));
+        if region.is_empty() {
+            return;
+        }
+        let Some(surface) = self.transparent_surface(composition, like) else {
+            return;
+        };
+        if self.image_texture.is_none() {
+            self.image_texture = Some(composition.take_layer_texture(size));
+        }
+        let Some(texture) = self.image_texture.clone() else {
+            return;
+        };
+
+        // Skia draws the command alone, within the region only, which is compared and set back to transparent.
+        let host = composition.host();
+        // SAFETY: The host outlives this, and the surface is live.
+        let save_count = unsafe {
+            let save_count = (host.surface_save)(Rc::as_ptr(&surface));
+            (host.surface_clip_rect)(Rc::as_ptr(&surface), region);
+            save_count
+        };
+        let painter = composition.begin_painting(context_id, &surface, resources, false);
+        painter_calls::forward(&painter, Call::SetMatrix(matrix));
+        painter_calls::forward(&painter, call);
+        composition.end_painting();
+        // SAFETY: The host outlives this, and the surface is live.
+        unsafe { (host.surface_restore_to_count)(Rc::as_ptr(&surface), save_count) };
+
+        // The GPU draws the draws alone.
+        let mut gpu_draws = Vec::with_capacity(draws.len() + 2);
+        gpu_draws.push(Draw::Clear(GpuColor::default()));
+        gpu_draws.push(Draw::SetScissor(Some(compositor_renderer::IntRect::new(
+            scissor.x,
+            scissor.y,
+            scissor.width,
+            scissor.height,
+        ))));
+        gpu_draws.extend(draws.iter().map(ImageDraw::as_draw));
+        composition.render(&texture, &gpu_draws);
+        let row_size = region.width as usize * 4;
+        let mut gpu = vec![0u8; row_size * region.height as usize];
+        composition.read_back_pixels(&texture, region, &mut gpu, row_size);
+
+        // A pixel is an interior pixel where the square of three pixels around it lies inside the quad of a draw.
+        let (width, height) = (region.width as usize, region.height as usize);
+        let mut interior = vec![false; width * height];
+        for quad in quads.iter().flatten() {
+            let inside = bounds_of_quad(quad).intersected(region).intersected(scissor);
+            for y in inside.y..inside.bottom() {
+                for x in inside.x..inside.right() {
+                    let (x0, y0, x1, y1) = (f64::from(x - 1), f64::from(y - 1), f64::from(x + 2), f64::from(y + 2));
+                    if [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+                        .iter()
+                        .all(|point| is_inside_quad(quad, *point))
+                    {
+                        interior[(y - region.y) as usize * width + (x - region.x) as usize] = true;
+                    }
+                }
+            }
+        }
+        let geometry = quads.iter().fold(DrawGeometry::WholePixels, |geometry, quad| {
+            match (geometry, quad.as_ref().map(geometry_of_quad)) {
+                (DrawGeometry::Transformed, _) | (_, None | Some(DrawGeometry::Transformed)) => {
+                    DrawGeometry::Transformed
+                }
+                (DrawGeometry::AxisAligned, _) | (_, Some(DrawGeometry::AxisAligned)) => DrawGeometry::AxisAligned,
+                _ => DrawGeometry::WholePixels,
+            }
+        });
+        let whole_pixels = geometry == DrawGeometry::WholePixels;
+
+        let Some((pixels, stride)) = composition.memory_pixels(&surface, true) else {
+            return;
+        };
+        let mut totals = composition.differential_counters();
+        let counters = &mut totals.images;
+        counters.commands += 1;
+        counters.draws += draws.len() as u64;
+        counters.commands_by_geometry[geometry as usize] += 1;
+        let mut largest_interior = 0u8;
+        let mut largest_edge = 0u8;
+        let mut first_interior = None;
+        let mut first_largest_edge = None;
+        for y in 0..height {
+            let skia_row = &mut pixels[(region.y as usize + y) * stride + region.x as usize * 4..][..row_size];
+            let gpu_row = &gpu[y * row_size..][..row_size];
+            for x in 0..width {
+                let (a, b) = (&gpu_row[x * 4..][..4], &skia_row[x * 4..][..4]);
+                let difference = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+                let point = (
+                    region.x + x as i32,
+                    region.y + y as i32,
+                    [a[0], a[1], a[2], a[3]],
+                    [b[0], b[1], b[2], b[3]],
+                );
+                if interior[y * width + x] {
+                    counters.interior_pixels += 1;
+                    counters.interior_differing += u64::from(difference != 0);
+                    counters.interior_beyond_one_level += u64::from(difference > 1);
+                    if difference > 1 && first_interior.is_none() {
+                        first_interior = Some(point);
+                    }
+                    largest_interior = largest_interior.max(difference);
+                } else {
+                    counters.edge_pixels += 1;
+                    let bucket = if difference == 0 {
+                        0
+                    } else {
+                        (difference.ilog2() as usize + 1).min(7)
+                    };
+                    counters.edges_by_difference[bucket] += 1;
+                    if whole_pixels {
+                        counters.whole_pixel_edges_differing += u64::from(difference != 0);
+                        counters.whole_pixel_edges_beyond_one_level += u64::from(difference > 1);
+                    }
+                    if difference > largest_edge {
+                        largest_edge = difference;
+                        first_largest_edge = Some(point);
+                    }
+                }
+            }
+            skia_row.fill(0);
+        }
+        counters.largest_interior_difference = counters.largest_interior_difference.max(largest_interior);
+        // The edges of a draw at whole pixels have no partial coverage, so they differ as the interior does.
+        let largest_of_geometry = &mut counters.largest_edge_by_geometry[geometry as usize];
+        let logs_edge = largest_edge > 1 && (whole_pixels || largest_edge > *largest_of_geometry);
+        *largest_of_geometry = (*largest_of_geometry).max(largest_edge);
+        let logs = (first_interior.is_some() || logs_edge) && counters.commands_logged < LOGGED_IMAGE_COMMAND_COUNT;
+        counters.commands_logged += u64::from(logs);
+        drop(totals);
+        if !logs {
+            return;
+        }
+        let (kind, (x, y, gpu_pixel, skia_pixel)) = match (first_interior, first_largest_edge) {
+            (Some(point), _) => ("an interior pixel", point),
+            (None, Some(point)) => ("an edge pixel", point),
+            (None, None) => return,
+        };
+        let geometry: Vec<String> = draws
+            .iter()
+            .zip(&quads)
+            .take(4)
+            .map(|(draw, quad)| format!("{} quad {:?}", draw.describe(), quad))
+            .collect();
+        ak::warnln!(
+            "Compositor: wgpu paint check: image command {} differs from Skia at {kind} ({x}, {y}) by {} levels \
+             (largest interior {largest_interior}, edge {largest_edge}): GPU {gpu_pixel:?} Skia {skia_pixel:?} (BGRA); \
+             region {region:?} scissor {scissor:?} clip {clip:?}; {} draws: {}",
+            row_name(call.row()),
+            gpu_pixel
+                .iter()
+                .zip(skia_pixel)
+                .map(|(a, b)| a.abs_diff(b))
+                .max()
+                .unwrap_or(0),
+            draws.len(),
+            geometry.join("; "),
+        );
     }
 
     /// Ends the Skia painting, which began after the painting of the shadow.
@@ -535,5 +790,65 @@ impl Reference {
             there,
             counters.to_json()
         );
+    }
+}
+
+/// The corners of a rect under a transform, in pixel positions, in order around the rect. None where a corner is not in
+/// front.
+fn device_quad(transform: &Transform, rect: compositor_renderer::Rect) -> Option<[[f64; 2]; 4]> {
+    let m = transform.elements.map(|row| row.map(f64::from));
+    let (left, top) = (f64::from(rect.x), f64::from(rect.y));
+    let (right, bottom) = (left + f64::from(rect.width), top + f64::from(rect.height));
+    let map = |x: f64, y: f64| {
+        let w = m[3][0] * x + m[3][1] * y + m[3][3];
+        (w > 1e-6).then(|| {
+            [
+                (m[0][0] * x + m[0][1] * y + m[0][3]) / w,
+                (m[1][0] * x + m[1][1] * y + m[1][3]) / w,
+            ]
+        })
+    };
+    Some([
+        map(left, top)?,
+        map(right, top)?,
+        map(right, bottom)?,
+        map(left, bottom)?,
+    ])
+}
+
+/// The pixels that a quad touches.
+fn bounds_of_quad(quad: &[[f64; 2]; 4]) -> IntRect {
+    let clamp = |value: f64| value.clamp(-1e8, 1e8) as i32;
+    let left = clamp(quad.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min).floor());
+    let top = clamp(quad.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min).floor());
+    let right = clamp(quad.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max).ceil());
+    let bottom = clamp(quad.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max).ceil());
+    IntRect::new(left, top, right - left, bottom - top)
+}
+
+/// Whether a point lies inside a convex quad, or on its edge.
+fn is_inside_quad(quad: &[[f64; 2]; 4], point: [f64; 2]) -> bool {
+    let sides = (0..4).map(|index| {
+        let (a, b) = (quad[index], quad[(index + 1) % 4]);
+        (b[0] - a[0]) * (point[1] - a[1]) - (b[1] - a[1]) * (point[0] - a[0])
+    });
+    let (mut positive, mut negative) = (false, false);
+    for side in sides {
+        positive |= side > 1e-9;
+        negative |= side < -1e-9;
+    }
+    !(positive && negative)
+}
+
+fn geometry_of_quad(quad: &[[f64; 2]; 4]) -> DrawGeometry {
+    let axis_aligned = (quad[0][1] == quad[1][1] && quad[1][0] == quad[2][0])
+        && (quad[2][1] == quad[3][1] && quad[3][0] == quad[0][0]);
+    let whole = |value: f64| (value - value.round()).abs() < 1e-4;
+    if !axis_aligned {
+        DrawGeometry::Transformed
+    } else if quad.iter().all(|point| whole(point[0]) && whole(point[1])) {
+        DrawGeometry::WholePixels
+    } else {
+        DrawGeometry::AxisAligned
     }
 }

@@ -176,9 +176,16 @@ fn class_of_command(call: &Call<'_>, command_type: DisplayListCommandType) -> Cl
             reads_destination
         }
     };
+    // The GPU tries these itself. Where it cannot draw one, the call has the class that it has without the GPU.
+    let native = |class| match class {
+        Class::Fallback(fallback) => Class::NativeLeaf(fallback),
+        class => class,
+    };
     match command_type {
         // Without LCD text, which a painting on the GPU does not draw, glyph runs draw with source-over.
         T::PaintCaret | T::DrawGlyphRun => Class::NativeLeaf(Fallback::SelfContained(bound)),
+        // These draw with source-over.
+        T::DrawCanvas | T::DrawTiledDecodedImageFrame => Class::NativeLeaf(Fallback::SelfContained(bound)),
         // Without LCD text, these draw with source-over too.
         T::PaintOuterBoxShadow
         | T::PaintInnerBoxShadow
@@ -189,9 +196,7 @@ fn class_of_command(call: &Call<'_>, command_type: DisplayListCommandType) -> Cl
         | T::DrawEllipse
         | T::DrawLine
         | T::DrawRect
-        | T::DrawCanvas
         | T::DrawVideoFrame
-        | T::DrawTiledDecodedImageFrame
         | T::BackdropFilterRegion => self_contained,
         T::FillPath => by_operator(call.command::<FillPath>().map(|c| c.compositing_and_blending_operator)),
         T::PaintLinearGradient => by_operator(
@@ -211,20 +216,22 @@ fn class_of_command(call: &Call<'_>, command_type: DisplayListCommandType) -> Cl
                 .map(|c| c.compositing_and_blending_operator),
         ),
         // With a backdrop color, the image is blended with that color, and the result is drawn with source-over.
-        T::DrawScaledDecodedImageFrame => by_operator(call.command::<DrawScaledDecodedImageFrame>().map(|c| {
+        T::DrawScaledDecodedImageFrame => native(by_operator(call.command::<DrawScaledDecodedImageFrame>().map(|c| {
             if c.isolated_backdrop_color.has_value {
                 CompositingAndBlendingOperator::Normal
             } else {
                 c.compositing_and_blending_operator
             }
-        })),
-        T::DrawRepeatedDecodedImageFrame => by_operator(call.command::<DrawRepeatedDecodedImageFrame>().map(|c| {
-            if c.isolated_backdrop_color.has_value {
-                CompositingAndBlendingOperator::Normal
-            } else {
-                c.compositing_and_blending_operator
-            }
-        })),
+        }))),
+        T::DrawRepeatedDecodedImageFrame => {
+            native(by_operator(call.command::<DrawRepeatedDecodedImageFrame>().map(|c| {
+                if c.isolated_backdrop_color.has_value {
+                    CompositingAndBlendingOperator::Normal
+                } else {
+                    c.compositing_and_blending_operator
+                }
+            })))
+        }
         _ => reads_destination,
     }
 }
