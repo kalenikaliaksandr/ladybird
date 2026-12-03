@@ -7,12 +7,14 @@
 //! The GPU renderer of the Compositor.
 
 mod atlas;
+mod blend;
 mod blur;
 mod clip;
 mod color_space;
 mod coverage;
 pub mod device;
 mod draw;
+mod filter;
 mod flatten;
 mod gradient;
 mod image;
@@ -27,9 +29,11 @@ pub use blur::BlurEdge;
 pub use clip::{Clip, ClipElement, ClipMode, ClipShape};
 pub use coverage::{Coverage, CoverageQuad};
 pub use draw::{
-    AlphaType, BlendMode, Color, CornerRadii, CornerRadius, Draw, Filter, IntRect, MaskKind, MaskPlacement, Paint,
-    Rect, RoundedRect, Shadow, ShadowClip, ShadowShape, SourceConstraint, Tiling, Transform,
+    AlphaType, BackdropFilter, BlendMode, Color, CornerRadii, CornerRadius, Draw, Filter, FilteredTexture, IntRect,
+    MaskKind, MaskPlacement, Paint, Rect, RoundedRect, Shadow, ShadowClip, ShadowShape, SourceConstraint, Tiling,
+    Transform,
 };
+pub use filter::{ColorChannel, CropEdge, CssColorFunction, FilterGraph, FilterInput, FilterNode, css_color_matrix};
 pub use gradient::{
     ColorStop, Gradient, GradientDescription, GradientShape, HueInterpolation, Interpolation, InterpolationColorSpace,
     Spread,

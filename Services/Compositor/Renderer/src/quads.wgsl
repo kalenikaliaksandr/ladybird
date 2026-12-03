@@ -60,6 +60,19 @@ fn vertex_main(@builtin(vertex_index) vertex: u32, quad: QuadInput) -> Varyings 
     return Varyings(position, quad.origin, quad.source, quad.kind, quad.color, quad.draw_clip);
 }
 
+// The coverage of the pixel by a quad that is not solid, from its alpha texture or its mask.
+fn quad_coverage(varyings: Varyings, kind: u32) -> f32 {
+    // Pixel centers are at half-integers, so this is the position of the pixel in the quad.
+    let offset = vec2<u32>(vec2<i32>(floor(varyings.position.xy)) - varyings.origin);
+    if kind == ALPHA_COLUMNS {
+        let index = (varyings.source + offset.x) * 4u + offset.y;
+        let width_mask = (1u << ALPHA_WIDTH_BITS) - 1u;
+        return textureLoad(alpha_texture, vec2<u32>(index & width_mask, index >> ALPHA_WIDTH_BITS), 0).r;
+    }
+    let texel = vec2<u32>(varyings.source & 0xffffu, varyings.source >> 16u) + offset;
+    return textureLoad(mask_texture, texel, 0).r;
+}
+
 @fragment
 fn fragment_main(varyings: Varyings) -> @location(0) vec4<f32> {
     var color = varyings.color * clip_coverage(varyings.draw_clip, varyings.position.xy);
@@ -72,18 +85,7 @@ fn fragment_main(varyings: Varyings) -> @location(0) vec4<f32> {
     if kind == SOLID {
         return color;
     }
-    // Pixel centers are at half-integers, so this is the position of the pixel in the quad.
-    let offset = vec2<u32>(vec2<i32>(floor(varyings.position.xy)) - varyings.origin);
-    var coverage: f32;
-    if kind == ALPHA_COLUMNS {
-        let index = (varyings.source + offset.x) * 4u + offset.y;
-        let width_mask = (1u << ALPHA_WIDTH_BITS) - 1u;
-        coverage = textureLoad(alpha_texture, vec2<u32>(index & width_mask, index >> ALPHA_WIDTH_BITS), 0).r;
-    } else {
-        let texel = vec2<u32>(varyings.source & 0xffffu, varyings.source >> 16u) + offset;
-        coverage = textureLoad(mask_texture, texel, 0).r;
-    }
-    return color * coverage;
+    return color * quad_coverage(varyings, kind);
 }
 
 // Draws the shapes of a clip into its region of a mask. The quad covers the region in the page of the mask, and the

@@ -1,0 +1,36 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+// The fills and texture draws whose blend modes read the destination, see blend.wgsl. The renderer puts blend.wgsl and
+// primitives.wgsl before this file, in a module that it makes on first use.
+
+// A fill with a blend mode that reads the destination, see blend.wgsl. Its draw value is the header of the draw.
+@fragment
+fn fill_destination_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
+    let draw = destination_draw(varyings.draw_clip);
+    var own = varyings;
+    own.draw_clip = draw.clip;
+    let painted = fill_painted(own);
+    let destination = destination_pixel(draw, varyings.position.xy);
+    return composite(painted.color, 1.0, painted.coverage, destination, draw.mode);
+}
+
+// A texture draw with a blend mode that reads the destination, see blend.wgsl. The texels are the source, with the
+// opacity of the draw. A draw from a mask paints its color with the texel as the coverage.
+@fragment
+fn texture_destination_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
+    let draw = destination_draw(varyings.draw_clip);
+    let clip = clip_coverage(draw.clip, varyings.position.xy);
+    if clip <= 0.0 {
+        discard;
+    }
+    let color = sample_source(source_texture, source_texel(varyings), varyings.rect, (varyings.flags & 1u) != 0u);
+    let destination = destination_pixel(draw, varyings.position.xy);
+    if (varyings.flags & 4u) != 0u {
+        return composite(varyings.color, 1.0, clip * color.r, destination, draw.mode);
+    }
+    return composite(color, varyings.color.a, clip, destination, draw.mode);
+}

@@ -19,7 +19,7 @@ struct BlurInput {
     // Prepare: the edge mode, 1 to keep only the alpha, and the scales along x and y.
     // Output: the scales of the region along x and y, and 1 to tint the coverage with the color.
     @location(4) params: vec4<u32>,
-    // Output: the premultiplied color of the tint.
+    // Output: the premultiplied color of the tint. Prepare: the premultiplied color that the source is read over.
     @location(5) color: vec4<f32>,
 }
 
@@ -123,7 +123,8 @@ fn prepare_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
     if varyings.params.y != 0u {
         return vec4<f32>(color.a);
     }
-    return color;
+    // The backdrop of a backdrop filter is read over its base color. Other passes give a transparent color.
+    return color + varyings.color * (1.0 - color.a);
 }
 
 // Writes a blurred region into the target. A region of coverage is drawn in the tint color.

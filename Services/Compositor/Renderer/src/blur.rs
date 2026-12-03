@@ -492,6 +492,10 @@ impl PooledTexture {
     pub(crate) fn bytes(&self) -> u64 {
         u64::from(self.texture.width()) * u64::from(self.texture.height()) * self.format.bytes_per_texel()
     }
+
+    pub(crate) fn format(&self) -> BlurFormat {
+        self.format
+    }
 }
 
 /// The textures that blurs draw into, kept between draw lists. A draw list or a blur takes textures and gives them back
@@ -597,7 +601,10 @@ fn create_pooled_texture(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: format.texture_format(),
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        // Copies of the destination of a list go into textures of the pool.
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -639,6 +646,10 @@ impl Shelves {
             height,
             rows: Vec::new(),
         }
+    }
+
+    pub(crate) fn width(&self) -> u32 {
+        self.width
     }
 
     /// The height that the rows take.

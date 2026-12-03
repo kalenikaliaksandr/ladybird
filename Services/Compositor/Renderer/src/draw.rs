@@ -11,6 +11,7 @@
 use crate::atlas::{Atlas, AtlasLocation};
 use crate::clip::Clip;
 use crate::coverage::Coverage;
+use crate::filter::FilterGraph;
 use crate::gradient::Gradient;
 use crate::renderer::Texture;
 
@@ -177,13 +178,69 @@ impl CornerRadii {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// How a draw combines its color with the pixels below it: the operators of the Compositing and Blending
+/// specification, on premultiplied colors.
+///
+/// Where a pixel is partly covered, by antialiasing or by a clip with coverage c, it gets
+/// destination + (result - destination) * c, as Skia gives it. For SourceOver, DestinationOver, DestinationOut,
+/// SourceAtop and Xor, this is the same as the result for the source times c. For Plus, Skia multiplies the source by c
+/// before the sum is clamped, and the renderer does the same.
+///
+/// SourceOver, Source, Clear, DestinationOver, DestinationOut, SourceAtop, Xor and Plus use the blending of the GPU.
+/// The other operators read the pixels that the list drew before them: the renderer copies those pixels first, see
+/// `Draw`. For most of them, the renderer rounds as Skia's CPU raster backend does, see blend.wgsl.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum BlendMode {
-    /// out = source + destination * (1 - source alpha), on premultiplied values.
+    /// out = source + destination * (1 - source alpha).
     #[default]
     SourceOver,
-    /// out = source. With antialiasing, the edge pixels are out = source * coverage + destination * (1 - coverage).
+    /// out = source.
     Source,
+    /// out = 0.
+    Clear,
+    /// out = source * (1 - destination alpha) + destination.
+    DestinationOver,
+    /// out = source * destination alpha.
+    SourceIn,
+    /// out = destination * source alpha.
+    DestinationIn,
+    /// out = source * (1 - destination alpha).
+    SourceOut,
+    /// out = destination * (1 - source alpha).
+    DestinationOut,
+    /// out = source * destination alpha + destination * (1 - source alpha).
+    SourceAtop,
+    /// out = destination * source alpha + source * (1 - destination alpha).
+    DestinationAtop,
+    /// out = source * (1 - destination alpha) + destination * (1 - source alpha).
+    Xor,
+    /// out = min(source + destination, 1), the "lighter" operator of canvas.
+    Plus,
+    /// out = min(source + destination, 1), with the coverage applied after the clamp, as Skia's runtime blender for
+    /// plus-lighter gives it.
+    PlusLighter,
+    /// The formula that Ladybird gives Skia for plus-darker, on each channel:
+    /// out = clamp(clamp(destination alpha + source alpha) - clamp(destination alpha - destination)
+    /// - clamp(source alpha - source)), where clamp() limits a value to 0 to 1.
+    PlusDarker,
+    /// The separable blend modes: out = source * (1 - destination alpha) + destination * (1 - source alpha)
+    /// + source alpha * destination alpha * B(Cb, Cs), where Cs and Cb are the colors without premultiplication.
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    /// The non-separable blend modes, where B comes from the luminosity and the saturation of Cs and Cb.
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -308,7 +365,40 @@ pub struct Shadow<'a> {
     pub clip: ShadowClip<'a>,
 }
 
+/// A texture drawn through a filter graph, as Skia draws a layer whose paint has an image filter, see `Draw::DrawFiltered`.
+#[derive(Clone, Copy, Debug)]
+pub struct FilteredTexture<'a> {
+    pub texture: &'a Texture,
+    /// The texels of the texture that the graph reads as its source. Around them, it reads transparent texels.
+    pub source: IntRect,
+    /// Where the top-left texel of `source` lands in the target. Filter space is the space of target pixels.
+    pub x: i32,
+    pub y: i32,
+    pub graph: &'a FilterGraph<'a>,
+    /// As for `Draw::DrawTexture`.
+    pub opacity: f32,
+    pub blend_mode: BlendMode,
+}
+
+/// A filter of the backdrop, see `Draw::BackdropFilter`.
+#[derive(Clone, Copy, Debug)]
+pub struct BackdropFilter<'a> {
+    /// The region of the target, in target pixels, that gets the filtered backdrop. Its edges are antialiased.
+    pub region: RoundedRect,
+    /// The graph, whose source is the backdrop. As the player builds it, a blur that mirrors at the edge of the backdrop
+    /// reads its input through a crop with `CropEdge::Mirror`.
+    pub graph: &'a FilterGraph<'a>,
+    /// The color that the backdrop is read over.
+    pub base_color: Color,
+}
+
 /// One step of a draw list. The renderer runs the steps in order, so later draws paint over earlier ones.
+///
+/// A draw whose blend mode reads the pixels below it, and a backdrop filter, see their pixels as the list drew them up
+/// to that draw. For such a draw, the renderer ends the render pass of the list, copies the pixels that the draw can
+/// touch into a texture of the pool, and goes on in a new render pass. Draws of this kind that come one after another
+/// and touch no pixel in common share one such break. So a list with N of them costs at most N more render passes and N
+/// copies of the rects that they touch, and the copies share one texture.
 #[derive(Clone, Copy, Debug)]
 pub enum Draw<'a> {
     /// Sets every pixel inside the current scissor rect to the color.
@@ -338,9 +428,10 @@ pub enum Draw<'a> {
     },
     /// Draws the texels of `source` into `destination`. A pixel is drawn if its center is inside the destination;
     /// the edges are not antialiased. Sampling never reads texels outside `source`. The texels count as
-    /// premultiplied, whatever the alpha type of the texture; `DrawImage` follows it.
-    ///
-    /// The texture must not be the target of the same draw list.
+    /// premultiplied, whatever the alpha type of the texture; `DrawImage` follows it. With a blend mode other than
+    /// SourceOver, every pixel of the destination is blended, also where the texels are transparent, as Skia composites
+    /// a layer with a blend mode inside the bounds of the layer. Nothing is drawn if the texture is the target of the
+    /// list.
     DrawTexture {
         texture: &'a Texture,
         /// In texels.
@@ -353,16 +444,17 @@ pub enum Draw<'a> {
         opacity: f32,
         blend_mode: BlendMode,
     },
-    /// Draws the coverage of a path with the paint, with source-over blending. The pixels of the coverage are at their
-    /// place in its clip rect, in target pixels. `opacity` multiplies the paint.
+    /// Draws the coverage of a path with the paint. The pixels of the coverage are at their place in its clip rect, in
+    /// target pixels. `opacity` multiplies the paint. The coverage of each pixel is its coverage for the blend mode.
     FillCoverage {
         coverage: &'a Coverage,
         paint: Paint<'a>,
         opacity: f32,
+        blend_mode: BlendMode,
     },
-    /// Draws a region of a mask atlas at a whole-pixel position, with source-over blending: target pixel (x + i,
-    /// y + j) gets the color times texel (i, j) of the region. `opacity` multiplies the color. Nothing is drawn if
-    /// the atlas is not a mask atlas or the location is not inside one of its pages.
+    /// Draws a region of a mask atlas at a whole-pixel position: target pixel (x + i, y + j) gets the color with texel
+    /// (i, j) of the region as its coverage. `opacity` multiplies the color. Nothing is drawn if the atlas is not a mask
+    /// atlas or the location is not inside one of its pages.
     DrawMask {
         atlas: &'a Atlas,
         location: AtlasLocation,
@@ -370,9 +462,10 @@ pub enum Draw<'a> {
         y: i32,
         color: Color,
         opacity: f32,
+        blend_mode: BlendMode,
     },
-    /// Draws a region of a mask atlas into `destination` under a transform, with source-over blending, as
-    /// `DrawTexture` draws a texture. The color times the filtered texel is drawn. `opacity` multiplies the color.
+    /// Draws a region of a mask atlas into `destination` under a transform, as `DrawTexture` draws a texture. The
+    /// color is drawn with the filtered texel as its coverage. `opacity` multiplies the color.
     DrawMaskTransformed {
         atlas: &'a Atlas,
         location: AtlasLocation,
@@ -381,6 +474,7 @@ pub enum Draw<'a> {
         filter: Filter,
         color: Color,
         opacity: f32,
+        blend_mode: BlendMode,
     },
     /// Draws the texels of `source` into `destination`, as Skia's CPU raster backend draws an image rect: the texels
     /// are filtered as the alpha type of the texture says, and `constraint` tells which texels the filter may read. A
@@ -448,4 +542,15 @@ pub enum Draw<'a> {
     /// The renderer makes the blurred coverage of the shadows of a list in passes before the list, so a shadow costs
     /// no break of the draw list.
     Shadow(&'a Shadow<'a>),
+    /// Draws a texture through a filter graph with the opacity and the blend mode, as the `filter` property draws a
+    /// layer: the graph runs over the pixels that the draw can touch, those of the scissor rect and the clip, in passes
+    /// before the list, and the list draws the result as `DrawTexture` does. A blend mode that changes the destination
+    /// under a transparent source, such as SourceIn, changes all those pixels. Nothing is drawn if the texture is the
+    /// target of the list.
+    DrawFiltered(&'a FilteredTexture<'a>),
+    /// Filters the pixels that the list drew before it, as the `backdrop-filter` property does: the list breaks, the
+    /// renderer reads the backdrop over the base color, runs the graph on it, and draws the result over the pixels
+    /// inside the region with source-over, under the scissor rect and the clip. Past the edges of the target, the
+    /// backdrop repeats its edge pixels, as Skia reads it. The layer content that follows draws over it.
+    BackdropFilter(&'a BackdropFilter<'a>),
 }

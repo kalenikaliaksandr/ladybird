@@ -221,11 +221,12 @@ fn sample_level(varyings: Varyings, point: vec2<f32>, level: u32) -> vec4<f32> {
     return mix(mix(top_left, top_right, x.fraction), mix(bottom_left, bottom_right, x.fraction), y.fraction);
 }
 
-@fragment
-fn fragment_main(varyings: Varyings) -> @location(0) vec4<f32> {
+// The coverage of the pixel by the draw, with the clip whose value is `draw_clip`. Discards the pixels that it does not
+// cover.
+fn image_coverage(varyings: Varyings, draw_clip: u32) -> f32 {
     let flags = varyings.flags;
     let to_local_rows = array<vec3<f32>, 3>(varyings.to_local_x, varyings.to_local_y, varyings.to_local_w);
-    var coverage = clip_coverage(varyings.draw_clip, varyings.position.xy);
+    var coverage = clip_coverage(draw_clip, varyings.position.xy);
     if (flags & ANTIALIAS) != 0u {
         let shape = Shape(to_local_rows, varyings.shape, vec4<f32>(0.0), vec4<f32>(0.0));
         coverage *= fill_coverage(shape, varyings.position.xy);
@@ -237,9 +238,22 @@ fn fragment_main(varyings: Varyings) -> @location(0) vec4<f32> {
     if coverage <= 0.0 {
         discard;
     }
-    if (flags & ERASE) != 0u {
+    return coverage;
+}
+
+@fragment
+fn fragment_main(varyings: Varyings) -> @location(0) vec4<f32> {
+    let coverage = image_coverage(varyings, varyings.draw_clip);
+    if (varyings.flags & ERASE) != 0u {
         return vec4<f32>(coverage);
     }
+    return image_color(varyings) * coverage;
+}
+
+// The premultiplied color of the image at the pixel.
+fn image_color(varyings: Varyings) -> vec4<f32> {
+    let flags = varyings.flags;
+    let to_local_rows = array<vec3<f32>, 3>(varyings.to_local_x, varyings.to_local_y, varyings.to_local_w);
     let local = to_local(to_local_rows, varyings.position.xy);
     let point = local.xy / local.z * varyings.to_texel.xy + varyings.to_texel.zw;
     var level = 0u;
@@ -265,5 +279,5 @@ fn fragment_main(varyings: Varyings) -> @location(0) vec4<f32> {
     } else if unpremultiplied {
         color = vec4<f32>(color.rgb * color.a, color.a);
     }
-    return color * coverage;
+    return color;
 }

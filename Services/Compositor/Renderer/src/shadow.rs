@@ -271,6 +271,15 @@ fn to_int_rect(edges: Edges) -> IntRect {
 /// The pixels that a rect under the transform touches, with one more pixel around them for antialiasing, cut to
 /// `limit`. A rect with a corner behind the viewer touches all of `limit`.
 pub(crate) fn device_bounds(rect: Rect, transform: &Transform, limit: Edges) -> Option<Edges> {
+    bounds_with_margin(rect, transform, limit, 1)
+}
+
+/// The pixels that a rect under the transform covers in part or in whole, as `device_bounds()` without the margin.
+pub(crate) fn pixel_bounds(rect: Rect, transform: &Transform, limit: Edges) -> Option<Edges> {
+    bounds_with_margin(rect, transform, limit, 0)
+}
+
+fn bounds_with_margin(rect: Rect, transform: &Transform, limit: Edges, margin: i64) -> Option<Edges> {
     if rect.is_empty_or_invalid() {
         return None;
     }
@@ -297,10 +306,10 @@ pub(crate) fn device_bounds(rect: Rect, transform: &Transform, limit: Edges) -> 
     // Beyond the limit, values only need to stay outside it, which also keeps them in range of i64.
     let clamp = |value: f64| value.clamp(limit[0].min(limit[1]) as f64 - 1e9, limit[2].max(limit[3]) as f64 + 1e9);
     let edges = [
-        clamp(bounds[0]).floor() as i64 - 1,
-        clamp(bounds[1]).floor() as i64 - 1,
-        clamp(bounds[2]).ceil() as i64 + 1,
-        clamp(bounds[3]).ceil() as i64 + 1,
+        clamp(bounds[0]).floor() as i64 - margin,
+        clamp(bounds[1]).floor() as i64 - margin,
+        clamp(bounds[2]).ceil() as i64 + margin,
+        clamp(bounds[3]).ceil() as i64 + margin,
     ];
     Some(edges)
 }
