@@ -46,7 +46,7 @@
 //! nothing that the replay draws for such an answer should show there.
 
 use crate::raster_host::PaintingResources;
-use crate::surfaces::canvas_state::Edges;
+use crate::surfaces::canvas_state::{Edges, MatrixClass, normalized_perspective};
 use crate::surfaces::glyph_masks::PlacedMask;
 use crate::surfaces::gpu_composition::{GpuComposition, GpuSide, rect_of_size};
 use crate::surfaces::gpu_painter::{PainterCounters, Scratch};
@@ -170,8 +170,12 @@ pub struct DifferentialCounters {
     /// Paints whose first such pixel was logged: a pixel under one run outside native layers, or one that differs by more
     /// than three levels.
     text_paints_logged: u64,
+    /// Glyph runs under a matrix that only scales by positive factors and translates, and under other matrices.
     glyph_runs: GlyphRunCounters,
+    transformed_glyph_runs: GlyphRunCounters,
     images: ImageDrawCounters,
+    /// The same counts by the call, image commands, draw_surface and draw_composited_context, and by `MatrixClass::ALL`.
+    images_by_call: [[ImageDrawCounters; MatrixClass::ALL.len()]; 3],
     /// Answers of the save stack of the GPU painter compared with Skia's, and those that differ by `AnswerKind::ALL`.
     answers_compared: u64,
     answers_differing: [u64; AnswerKind::ALL.len()],
@@ -272,6 +276,71 @@ struct ImageDrawCounters {
     /// By `DrawGeometry`.
     largest_edge_by_geometry: [u8; 3],
     commands_logged: u64,
+}
+
+impl ImageDrawCounters {
+    fn add(&mut self, other: &Self) {
+        self.commands += other.commands;
+        self.draws += other.draws;
+        for (count, other) in self.commands_by_geometry.iter_mut().zip(other.commands_by_geometry) {
+            *count += other;
+        }
+        self.interior_pixels += other.interior_pixels;
+        self.interior_differing += other.interior_differing;
+        self.interior_beyond_one_level += other.interior_beyond_one_level;
+        self.largest_interior_difference = self.largest_interior_difference.max(other.largest_interior_difference);
+        self.edge_pixels += other.edge_pixels;
+        for (count, other) in self.edges_by_difference.iter_mut().zip(other.edges_by_difference) {
+            *count += other;
+        }
+        self.whole_pixel_edges_differing += other.whole_pixel_edges_differing;
+        self.whole_pixel_edges_beyond_one_level += other.whole_pixel_edges_beyond_one_level;
+        for (largest, other) in self
+            .largest_edge_by_geometry
+            .iter_mut()
+            .zip(other.largest_edge_by_geometry)
+        {
+            *largest = (*largest).max(other);
+        }
+    }
+
+    fn to_json(&self) -> String {
+        format!(
+            "{{\"commands\":{},\"draws\":{},\"commands_by_geometry\":{:?},\"interior_pixels\":{},\
+             \"interior_differing\":{},\"interior_beyond_one_level\":{},\"largest_interior_difference\":{},\
+             \"edge_pixels\":{},\"edges_by_difference\":{:?},\"whole_pixel_edges_differing\":{},\
+             \"whole_pixel_edges_beyond_one_level\":{},\"largest_edge_by_geometry\":{:?}}}",
+            self.commands,
+            self.draws,
+            self.commands_by_geometry,
+            self.interior_pixels,
+            self.interior_differing,
+            self.interior_beyond_one_level,
+            self.largest_interior_difference,
+            self.edge_pixels,
+            self.edges_by_difference,
+            self.whole_pixel_edges_differing,
+            self.whole_pixel_edges_beyond_one_level,
+            self.largest_edge_by_geometry,
+        )
+    }
+}
+
+impl GlyphRunCounters {
+    fn to_json(&self) -> String {
+        format!(
+            "{{\"runs\":{},\"runs_differing\":{},\"pixels\":{},\"pixels_differing\":{},\"pixels_beyond_one_level\":{},\
+             \"pixels_differing_at_full_or_no_coverage\":{},\"of_those_where_masks_overlap\":{},\"largest_difference\":{}}}",
+            self.runs,
+            self.runs_differing,
+            self.pixels,
+            self.pixels_differing,
+            self.pixels_beyond_one_level,
+            self.pixels_differing_at_full_or_no_coverage,
+            self.of_those_where_masks_overlap,
+            self.largest_difference,
+        )
+    }
 }
 
 /// What the edges of the draws of an image command are, which tells how they can differ from Skia's.
@@ -428,23 +497,26 @@ impl DifferentialCounters {
             .zip(self.answers_differing)
             .map(|(kind, count)| format!("\"{}\":{count}", kind.name()))
             .collect();
-        let runs = &self.glyph_runs;
+        let mut images_by_call = Vec::new();
+        for (call, classes) in ["image_commands", "draw_surface", "draw_composited_context"]
+            .iter()
+            .zip(&self.images_by_call)
+        {
+            for (class, counters) in MatrixClass::ALL.iter().zip(classes) {
+                if counters.commands != 0 {
+                    images_by_call.push(format!("\"{call}/{}\":{}", class.name(), counters.to_json()));
+                }
+            }
+        }
         format!(
             "{{\"compared\":{},\"identical\":{},\"within_one_level\":{},\"beyond_one_level\":{},\
              \"scratch_left_with_pixels\":{},\"paints_with_native_text\":{},\
              \"paints_with_native_text_beyond_one_level\":{},\"text_pixels_beyond_one_level\":{},\
              \"text_pixels_beyond_one_level_under_several_runs\":{},\"text_pixels_beyond_one_level_in_native_layers\":{},\
-             \"text_pixels_by_difference\":{:?},\
-             \"glyph_runs\":{{\"runs\":{},\"runs_differing\":{},\"pixels\":{},\"pixels_differing\":{},\
-             \"pixels_beyond_one_level\":{},\"pixels_differing_at_full_or_no_coverage\":{},\
-             \"of_those_where_masks_overlap\":{},\"largest_difference\":{}}},\
-             \"image_draws\":{{\"commands\":{},\"draws\":{},\"commands_by_geometry\":{:?},\"interior_pixels\":{},\
-             \"interior_differing\":{},\"interior_beyond_one_level\":{},\"largest_interior_difference\":{},\
-             \"edge_pixels\":{},\"edges_by_difference\":{:?},\"whole_pixel_edges_differing\":{},\
-             \"whole_pixel_edges_beyond_one_level\":{},\"largest_edge_by_geometry\":{:?}}},\
-             \"answers_compared\":{},\"answers_differing\":{{{}}},\"shape_bounds_answers\":{{\
-             \"would_be_fully_clipped\":{:?},\"device_clip_bounds\":{:?}}},\"wider_layer_bounds\":{},\
-             \"wider_bounds_pixels\":{},\"wider_bounds_pixels_beyond_one_level\":{},\
+             \"text_pixels_by_difference\":{:?},\"glyph_runs\":{},\"transformed_glyph_runs\":{},\"image_draws\":{},\
+             \"image_draws_by_call\":{{{}}},\"answers_compared\":{},\"answers_differing\":{{{}}},\
+             \"shape_bounds_answers\":{{\"would_be_fully_clipped\":{:?},\"device_clip_bounds\":{:?}}},\
+             \"wider_layer_bounds\":{},\"wider_bounds_pixels\":{},\"wider_bounds_pixels_beyond_one_level\":{},\
              \"wider_bounds_largest_difference\":{},\"native_draws\":{},\"gradient_draws\":{},\"shadow_draws\":{},\
              \"dumps\":{}}}",
             self.compared,
@@ -458,26 +530,10 @@ impl DifferentialCounters {
             self.text_pixels_beyond_one_level_under_several_runs,
             self.text_pixels_beyond_one_level_in_native_layers,
             self.text_pixels_by_difference,
-            runs.runs,
-            runs.runs_differing,
-            runs.pixels,
-            runs.pixels_differing,
-            runs.pixels_beyond_one_level,
-            runs.pixels_differing_at_full_or_no_coverage,
-            runs.of_those_where_masks_overlap,
-            runs.largest_difference,
-            self.images.commands,
-            self.images.draws,
-            self.images.commands_by_geometry,
-            self.images.interior_pixels,
-            self.images.interior_differing,
-            self.images.interior_beyond_one_level,
-            self.images.largest_interior_difference,
-            self.images.edge_pixels,
-            self.images.edges_by_difference,
-            self.images.whole_pixel_edges_differing,
-            self.images.whole_pixel_edges_beyond_one_level,
-            self.images.largest_edge_by_geometry,
+            self.glyph_runs.to_json(),
+            self.transformed_glyph_runs.to_json(),
+            self.images.to_json(),
+            images_by_call.join(","),
             self.answers_compared,
             answers.join(","),
             self.shape_bounds_answers[0],
@@ -675,7 +731,13 @@ impl Reference {
             }
         }
         let mut totals = composition.differential_counters();
-        let counters = &mut totals.glyph_runs;
+        let m = &normalized_perspective(matrix).elements;
+        let upright = MatrixClass::of(matrix) == MatrixClass::ScaleTranslate && m[0][0] > 0.0 && m[1][1] > 0.0;
+        let counters = if upright {
+            &mut totals.glyph_runs
+        } else {
+            &mut totals.transformed_glyph_runs
+        };
         counters.runs += 1;
         counters.pixels += (width * height) as u64;
         let mut first_bad_difference = None;
@@ -855,10 +917,12 @@ impl Reference {
         let Some((pixels, stride)) = composition.memory_pixels(&surface, true) else {
             return;
         };
-        let mut totals = composition.differential_counters();
-        let counters = &mut totals.images;
-        counters.commands += 1;
-        counters.draws += draws.len() as u64;
+        let mut command = ImageDrawCounters {
+            commands: 1,
+            draws: draws.len() as u64,
+            ..Default::default()
+        };
+        let counters = &mut command;
         counters.commands_by_geometry[geometry as usize] += 1;
         let mut largest_interior = 0u8;
         let mut largest_edge = 0u8;
@@ -904,11 +968,20 @@ impl Reference {
             }
             skia_row.fill(0);
         }
-        counters.largest_interior_difference = counters.largest_interior_difference.max(largest_interior);
+        counters.largest_interior_difference = largest_interior;
+        counters.largest_edge_by_geometry[geometry as usize] = largest_edge;
+        let call_kind = match call {
+            Call::DrawSurface(_) => 1,
+            Call::DrawCompositedContext(_) => 2,
+            _ => 0,
+        };
+        let mut totals = composition.differential_counters();
+        totals.images_by_call[call_kind][MatrixClass::of(matrix) as usize].add(&command);
+        let counters = &mut totals.images;
+        let largest_of_geometry = counters.largest_edge_by_geometry[geometry as usize];
+        counters.add(&command);
         // The edges of a draw at whole pixels have no partial coverage, so they differ as the interior does.
-        let largest_of_geometry = &mut counters.largest_edge_by_geometry[geometry as usize];
-        let logs_edge = largest_edge > 1 && (whole_pixels || largest_edge > *largest_of_geometry);
-        *largest_of_geometry = (*largest_of_geometry).max(largest_edge);
+        let logs_edge = largest_edge > 1 && (whole_pixels || largest_edge > largest_of_geometry);
         let logs = (first_interior.is_some() || logs_edge) && counters.commands_logged < LOGGED_IMAGE_COMMAND_COUNT;
         counters.commands_logged += u64::from(logs);
         drop(totals);

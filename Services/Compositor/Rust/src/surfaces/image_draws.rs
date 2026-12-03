@@ -17,6 +17,19 @@
 //!   constraint gives the same pixels. Elsewhere, Skia filters the pixels twice, which the GPU does not.
 //! - DrawCanvas: Skia draws an image rect of the whole canvas with antialiasing and the strict constraint.
 //!
+//! The painter draws the surfaces of the Compositor as images too, where the matrix does more than scale by positive
+//! factors and translate, see `draw_tile_image_rect()` and `draw_composited_context()` in the Skia player:
+//!
+//! - draw_surface, with filtering: Skia fills the pixels whose centers lie inside the target rect, without
+//!   antialiasing, and filters bilinearly from any texel of the surface (the fast constraint). The tiles of one layer
+//!   share their edges, so each pixel along a seam belongs to one tile, and the filter of a tile reads the texels past
+//!   its source rect from the border of its surface, which holds the pixels of the next tile.
+//! - draw_composited_context: Skia draws an image rect with antialiasing and the strict constraint, as for DrawCanvas.
+//!
+//! Under rotation, skew and perspective, with the filter of the command, the inside of these draws was measured within
+//! one level of Skia's, but for a few translucent pixels that differ by two. Skia picks the same mip level under
+//! rotation, and reads the base level under perspective, as the renderer does.
+//!
 //! Skia and the GPU find the place that a pixel samples in floats, which round apart. A filter hides that, but a draw
 //! without filtering can pick another texel where two texels meet. So such a draw is only made where each pixel samples
 //! the center of a texel.
@@ -25,7 +38,7 @@ use crate::raster_host::FfiCanvasState;
 use crate::surfaces::gpu_painter::LeafFallback;
 use compositor_renderer::{BlendMode, Draw, Filter, Rect, SourceConstraint, Texture, Tiling, Transform};
 use libcompositing_rust::display_list::commands::DrawTiledDecodedImageFrame;
-use libgfx_rust::{CompositingAndBlendingOperator, FloatRect, IntRect, ScalingMode};
+use libgfx_rust::{CompositingAndBlendingOperator, FloatMatrix4x4, FloatRect, IntRect, ScalingMode};
 
 /// The most copies that one tiled image draws on the GPU. Above that, Skia draws it.
 const MOST_TILE_COPIES: i64 = 1024;
@@ -183,6 +196,29 @@ pub(super) fn blend_mode_of(operator: CompositingAndBlendingOperator) -> Result<
     }
 }
 
+/// The draw of `source_rect` of a surface into `target_rect`, with filtering, under the transform, as
+/// `draw_tile_image_rect()` draws it, see the module comment.
+pub fn filtered_surface(
+    texture: Texture,
+    source_rect: IntRect,
+    target_rect: IntRect,
+    transform: Transform,
+) -> ImageDraw {
+    let rect = |rect: IntRect| Rect::new(rect.x as f32, rect.y as f32, rect.width as f32, rect.height as f32);
+    ImageDraw {
+        texture,
+        shape: ImageShape::Rect {
+            source: rect(source_rect),
+            destination: rect(target_rect),
+            constraint: SourceConstraint::Fast,
+        },
+        transform,
+        filter: Filter::Bilinear,
+        antialias: false,
+        blend_mode: BlendMode::SourceOver,
+    }
+}
+
 /// The matrix of a canvas that only scales and translates.
 pub fn scale_translate_transform(state: &FfiCanvasState) -> Transform {
     let mut transform = Transform::translation(state.translate_x, state.translate_y);
@@ -212,6 +248,65 @@ pub fn map_to_pixels(state: &FfiCanvasState, rect: FloatRect) -> Rect {
     let right = (rect.x + rect.width) * state.scale_x + state.translate_x;
     let bottom = (rect.y + rect.height) * state.scale_y + state.translate_y;
     Rect::new(left, top, right - left, bottom - top)
+}
+
+/// The rect in local space that covers the pixels of `clip` and a pixel around them under the matrix: the bounds of the
+/// corners mapped back. None where a corner maps back to nothing in front of the viewer, or where a part of the bounds
+/// lies behind the viewer.
+pub fn local_area_of_clip(matrix: &FloatMatrix4x4, clip: IntRect) -> Option<Rect> {
+    let m = matrix.elements.map(|row| row.map(f64::from));
+    // The map of points with z = 0, as rows of a 3x3 matrix.
+    let forward = [
+        [m[0][0], m[0][1], m[0][3]],
+        [m[1][0], m[1][1], m[1][3]],
+        [m[3][0], m[3][1], m[3][3]],
+    ];
+    let cofactor = |row: usize, column: usize| {
+        let (r0, r1) = ((row + 1) % 3, (row + 2) % 3);
+        let (c0, c1) = ((column + 1) % 3, (column + 2) % 3);
+        forward[r0][c0] * forward[r1][c1] - forward[r0][c1] * forward[r1][c0]
+    };
+    let determinant: f64 = (0..3).map(|column| forward[0][column] * cofactor(0, column)).sum();
+    if determinant == 0.0 || !determinant.is_finite() {
+        return None;
+    }
+    let apply = |m: &[[f64; 3]; 3], x: f64, y: f64| m.map(|row| row[0] * x + row[1] * y + row[2]);
+    let backward: [[f64; 3]; 3] =
+        std::array::from_fn(|row| std::array::from_fn(|column| cofactor(column, row) / determinant));
+    let (left, top) = (f64::from(clip.x) - 1.0, f64::from(clip.y) - 1.0);
+    let (right, bottom) = (f64::from(clip.right()) + 1.0, f64::from(clip.bottom()) + 1.0);
+    let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for (x, y) in [(left, top), (right, top), (left, bottom), (right, bottom)] {
+        let [x, y, w] = apply(&backward, x, y);
+        if w.is_nan() || w <= 0.0 {
+            return None;
+        }
+        bounds = [
+            bounds[0].min(x / w),
+            bounds[1].min(y / w),
+            bounds[2].max(x / w),
+            bounds[3].max(y / w),
+        ];
+    }
+    // The map of w is a plane, so the bounds are in front of the viewer where their corners are.
+    let in_front = [
+        (bounds[0], bounds[1]),
+        (bounds[2], bounds[1]),
+        (bounds[0], bounds[3]),
+        (bounds[2], bounds[3]),
+    ]
+    .iter()
+    .all(|(x, y)| apply(&forward, *x, *y)[2] > 0.0);
+    let area = Rect::new(
+        bounds[0] as f32,
+        bounds[1] as f32,
+        (bounds[2] - bounds[0]) as f32,
+        (bounds[3] - bounds[1]) as f32,
+    );
+    let finite = [area.x, area.y, area.width, area.height]
+        .iter()
+        .all(|value| value.is_finite());
+    (in_front && finite).then_some(area)
 }
 
 /// The copy of a repeated tile that is nearest to the origin of the target, on each axis that repeats. The GPU finds the

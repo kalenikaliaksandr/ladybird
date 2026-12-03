@@ -44,8 +44,12 @@
 //! is that of the painter.
 
 use crate::raster_host::{FfiCanvasState, FfiGlyphRun, GlyphRunDrawing, PaintingResources};
-use crate::surfaces::canvas_state::{CanvasState, ClipElement, Coverage, Edges, LayerBounds, Opener};
-use crate::surfaces::glyph_masks::{GLYPH_RECORD_SIZE, MOST_GLYPHS_OF_A_RUN, PlacedMask, RunFallback, RunToPlace};
+use crate::surfaces::canvas_state::{
+    CanvasState, ClipElement, Coverage, Edges, LayerBounds, MatrixClass, Opener, normalized_perspective,
+};
+use crate::surfaces::glyph_masks::{
+    GLYPH_RECORD_SIZE, MOST_GLYPHS_OF_A_RUN, PlacedMask, RunFallback, RunMatrix, RunToPlace,
+};
 use crate::surfaces::gpu_composition::{self, Fallback as SurfaceFallback, GpuComposition, GpuSide, ListBudget};
 use crate::surfaces::gradient_draws::{self, Fill};
 use crate::surfaces::image_draws::{self, ImageDraw, ImageShape};
@@ -69,7 +73,7 @@ use libcompositing_rust::display_list::commands::{
     FillRoundedRectRing, PaintCaret, PaintConicGradient, PaintInnerBoxShadow, PaintLinearGradient, PaintOuterBoxShadow,
     PaintPathBoxShadow, PaintRadialGradient, PaintTextShadow, ReplayLayer, StrokePath, TextShadowLayer,
 };
-use libcompositing_rust::host::{FfiRasterPainter, VectorImageReplay};
+use libcompositing_rust::host::{CompositedContextDraw, FfiRasterPainter, SurfaceDraw, VectorImageReplay};
 use libgfx_rust::{CompositingAndBlendingOperator, FloatMatrix4x4, FloatRect, GlyphRunOrientation, IntRect, IntSize};
 use std::fmt::Write;
 use std::rc::Rc;
@@ -412,7 +416,7 @@ pub enum ShadowStart {
     VectorImage,
     /// Only Skia knows the clip, as for a rounded corner or a path.
     Clip,
-    /// Only Skia knows the bounds of a layer, as under a turn.
+    /// Only Skia knows the bounds of a layer, as under perspective.
     LayerBounds,
     /// The check against Skia compares every answer from the start.
     Check,
@@ -561,6 +565,9 @@ pub(super) enum LeafFallback {
     TextGlyphCount,
     /// A glyph has no mask that the atlas can hold.
     TextMask,
+    /// The run is under a matrix that turns, skews or flips, and its masks would take more than such masks may take in a
+    /// frame.
+    TextMaskBudget,
     /// The context holds no such image frame.
     ImageMissing,
     /// The pixels of the image are not 8-bit BGRA or BGRx.
@@ -586,7 +593,7 @@ pub(super) enum LeafFallback {
 }
 
 impl LeafFallback {
-    const ALL: [Self; 42] = [
+    const ALL: [Self; 43] = [
         Self::ClipNotRect,
         Self::Matrix,
         Self::Perspective,
@@ -618,6 +625,7 @@ impl LeafFallback {
         Self::TextPlacement,
         Self::TextGlyphCount,
         Self::TextMask,
+        Self::TextMaskBudget,
         Self::ImageMissing,
         Self::ImageFormat,
         Self::ImageColorSpace,
@@ -664,6 +672,7 @@ impl LeafFallback {
             Self::TextPlacement => "text_placement",
             Self::TextGlyphCount => "text_glyph_count",
             Self::TextMask => "text_mask",
+            Self::TextMaskBudget => "text_mask_budget",
             Self::ImageMissing => "image_missing",
             Self::ImageFormat => "image_format",
             Self::ImageColorSpace => "image_color_space",
@@ -696,6 +705,7 @@ impl LeafFallback {
             RunFallback::Drawing(GlyphRunDrawing::UnmeasuredPlacement) => Self::TextPlacement,
             RunFallback::Drawing(_) => Self::TextFont,
             RunFallback::Mask => Self::TextMask,
+            RunFallback::TransformedMaskBudget => Self::TextMaskBudget,
         }
     }
 
@@ -784,6 +794,11 @@ pub struct PainterCounters {
     pub layer_fallbacks: [u64; LayerFallback::ALL.len()],
     /// Calls that the GPU can draw that went to the shadow, by `LeafFallback::ALL`.
     pub leaf_fallbacks: [u64; LeafFallback::ALL.len()],
+    /// Of those, the calls under a matrix that does more than scale and translate.
+    pub transformed_leaf_fallbacks: [u64; LeafFallback::ALL.len()],
+    /// Calls that the GPU can draw, per row of `Call::row()` and by `MatrixClass::ALL` of their matrix: native, and gone
+    /// to the shadow.
+    pub leaves_by_matrix: [[[u64; 2]; MatrixClass::ALL.len()]; CALL_ROW_COUNT],
     /// Time in the shadow for what it draws.
     pub shadow: Duration,
     /// Paints that never started their shadow.
@@ -837,6 +852,8 @@ impl Default for PainterCounters {
             native_layers: 0,
             layer_fallbacks: [0; LayerFallback::ALL.len()],
             leaf_fallbacks: [0; LeafFallback::ALL.len()],
+            transformed_leaf_fallbacks: [0; LeafFallback::ALL.len()],
+            leaves_by_matrix: [[[0; 2]; MatrixClass::ALL.len()]; CALL_ROW_COUNT],
             shadow: Duration::ZERO,
             paints_without_shadow: 0,
             shadow_starts: [0; ShadowStart::ALL.len()],
@@ -877,6 +894,12 @@ impl PainterCounters {
         self.native_layers += other.native_layers;
         add(&mut self.layer_fallbacks, &other.layer_fallbacks);
         add(&mut self.leaf_fallbacks, &other.leaf_fallbacks);
+        add(&mut self.transformed_leaf_fallbacks, &other.transformed_leaf_fallbacks);
+        for (row, other_row) in self.leaves_by_matrix.iter_mut().zip(&other.leaves_by_matrix) {
+            for (class, other_class) in row.iter_mut().zip(other_row) {
+                add(class, other_class);
+            }
+        }
         self.shadow += other.shadow;
         self.paints_without_shadow += other.paints_without_shadow;
         add(&mut self.shadow_starts, &other.shadow_starts);
@@ -975,6 +998,30 @@ impl PainterCounters {
                 .iter()
                 .zip(self.leaf_fallbacks)
                 .map(|(reason, count)| (reason.name().to_string(), count.to_string())),
+        );
+        object(
+            "transformed_fell_back",
+            &mut LeafFallback::ALL
+                .iter()
+                .zip(self.transformed_leaf_fallbacks)
+                .filter(|(_, count)| *count != 0)
+                .map(|(reason, count)| (reason.name().to_string(), count.to_string())),
+        );
+        object(
+            "leaves_by_matrix",
+            &mut self
+                .leaves_by_matrix
+                .iter()
+                .enumerate()
+                .filter(|(_, classes)| classes.iter().flatten().any(|count| *count != 0))
+                .map(|(row, classes)| {
+                    let classes: Vec<String> = MatrixClass::ALL
+                        .iter()
+                        .zip(classes)
+                        .map(|(class, counts)| format!("\"{}\":{counts:?}", class.name()))
+                        .collect();
+                    (row_name(row), format!("{{{}}}", classes.join(",")))
+                }),
         );
         object(
             "clips_not_taken",
@@ -1525,7 +1572,10 @@ impl<'a> GpuPainter<'a> {
     }
 
     fn draw_leaf(&mut self, call: Call<'_>, fallback: Fallback) -> Answer {
-        match self.native_draw(call) {
+        let matrix_class = MatrixClass::of(&self.state.matrix());
+        let native = self.native_draw(call);
+        self.counters.leaves_by_matrix[call.row()][matrix_class as usize][usize::from(native.is_err())] += 1;
+        match native {
             Ok(draw) => {
                 self.count(&call, NATIVE);
                 if let Some((placement, draw)) = draw {
@@ -1613,6 +1663,9 @@ impl<'a> GpuPainter<'a> {
             }
             Err(reason) => {
                 self.counters.leaf_fallbacks[reason as usize] += 1;
+                if matrix_class != MatrixClass::ScaleTranslate {
+                    self.counters.transformed_leaf_fallbacks[reason as usize] += 1;
+                }
                 let fallback = match (reason, fallback) {
                     // Skia reads the pixels of the target, which only its texture and the scratch hold.
                     (LeafFallback::SourceIsTarget, Fallback::SelfContained(bound)) => Fallback::ReadsDestination {
@@ -1730,9 +1783,6 @@ impl<'a> GpuPainter<'a> {
                 payload,
                 ..
             } => {
-                if !state.is_scale_translate {
-                    return Err(LeafFallback::Matrix);
-                }
                 let run = call.command::<DrawGlyphRun>().ok_or(LeafFallback::Shape)?;
                 Ok(self
                     .native_glyph_run(&state, &run, payload)?
@@ -1765,13 +1815,15 @@ impl<'a> GpuPainter<'a> {
                 })
             }
             Call::DrawSurface(draw) => {
-                if !state.is_scale_translate {
-                    return Err(LeafFallback::Matrix);
-                }
                 // SAFETY: The replay keeps the surface alive during the call.
                 let source = unsafe { PaintingSurface::retained_from_ffi(draw.surface.cast_const().cast()) };
                 if self.composition.is_target_of_open_painter(&source) {
                     return Err(LeafFallback::SourceIsTarget);
+                }
+                if !(state.is_scale_translate && state.scale_x > 0.0 && state.scale_y > 0.0) {
+                    return Ok(self
+                        .native_transformed_surface(&state, &source, draw)?
+                        .map(|(scissor, draw)| (place(scissor), draw)));
                 }
                 let sampling = if draw.filtered {
                     crate::raster_host::SurfaceSampling::Linear
@@ -1807,9 +1859,6 @@ impl<'a> GpuPainter<'a> {
                 )))
             }
             Call::DrawCompositedContext(draw) => {
-                if !state.is_scale_translate {
-                    return Err(LeafFallback::Matrix);
-                }
                 if draw.surface.is_null() {
                     return Ok(None);
                 }
@@ -1819,15 +1868,22 @@ impl<'a> GpuPainter<'a> {
                     return Err(LeafFallback::SourceIsTarget);
                 }
                 // Skia copies the pixels where the source rect lands on whole pixels at its own size, whatever the
-                // sampling. Other draws filter and antialias their edges.
-                let destination = whole_pixel_rect(&state, draw.dst_rect).ok_or(LeafFallback::Geometry)?;
-                let source_rect = whole_rect(draw.src_rect).ok_or(LeafFallback::Geometry)?;
-                if source_rect.width != destination.width
-                    || source_rect.height != destination.height
-                    || !gpu_composition::rect_of_size(source.size()).contains_rect(source_rect)
-                {
-                    return Err(LeafFallback::Geometry);
-                }
+                // sampling. Other draws filter and antialias their edges, as an image rect.
+                let upright = state.is_scale_translate && state.scale_x > 0.0 && state.scale_y > 0.0;
+                let copy = upright
+                    .then(|| whole_pixel_rect(&state, draw.dst_rect))
+                    .flatten()
+                    .zip(whole_rect(draw.src_rect))
+                    .filter(|(destination, source_rect)| {
+                        source_rect.width == destination.width
+                            && source_rect.height == destination.height
+                            && gpu_composition::rect_of_size(source.size()).contains_rect(*source_rect)
+                    });
+                let Some((destination, source_rect)) = copy else {
+                    return Ok(self
+                        .native_composited_context(&state, &source, draw)?
+                        .map(|(scissor, draw)| (place(scissor), draw)));
+                };
                 if destination.intersected(clip).is_empty() {
                     return Ok(None);
                 }
@@ -2032,6 +2088,8 @@ impl<'a> GpuPainter<'a> {
             font_smoothing: command.font_smoothing,
             matrix_scale_x: state.scale_x,
             matrix_scale_y: state.scale_y,
+            matrix_skew_x: 0.0,
+            matrix_skew_y: 0.0,
             surface: Rc::as_ptr(&self.target),
         };
         let composition = self.composition;
@@ -2046,6 +2104,7 @@ impl<'a> GpuPainter<'a> {
                 translation,
                 color,
                 state: &state,
+                matrix: None,
             };
             let mut placed = Vec::new();
             let draws = composition
@@ -2202,22 +2261,23 @@ impl<'a> GpuPainter<'a> {
                     return Err(LeafFallback::ImageForceDark);
                 }
                 let blend_mode = image_draws::blend_mode_of(command.compositing_and_blending_operator)?;
-                // The draw fills the clip, which is a rect in pixels of the target.
-                if !in_pixels {
-                    return Err(LeafFallback::Matrix);
-                }
+                // The draw fills the clip, which is a rect in pixels of the target. A pixel of margin keeps every pixel
+                // of the clip inside the area.
+                let area = if in_pixels {
+                    Rect::new(
+                        (clip.x - 1) as f32,
+                        (clip.y - 1) as f32,
+                        (clip.width + 2) as f32,
+                        (clip.height + 2) as f32,
+                    )
+                } else {
+                    image_draws::local_area_of_clip(&self.state.matrix(), clip).ok_or(LeafFallback::Perspective)?
+                };
                 let texture = self.image_frame_texture(command.frame_id.0)?;
                 let tile = image_draws::first_copy_from_origin(
                     place(command.dst_rect.to_float()),
                     command.repeat.x,
                     command.repeat.y,
-                );
-                // A pixel of margin keeps every pixel of the clip inside the area.
-                let area = Rect::new(
-                    (clip.x - 1) as f32,
-                    (clip.y - 1) as f32,
-                    (clip.width + 2) as f32,
-                    (clip.height + 2) as f32,
                 );
                 self.image_draws.push(ImageDraw {
                     shape: ImageShape::Repeated {
@@ -2303,6 +2363,85 @@ impl<'a> GpuPainter<'a> {
                 });
             }
         }
+        self.check_nearest_draws(in_pixels)?;
+        Ok(Some((clip, NativeDraw::Images)))
+    }
+
+    /// The draw of a surface under a matrix that does more than scale by positive factors and translate, as an image
+    /// draw, see image_draws.rs.
+    fn native_transformed_surface(
+        &mut self,
+        state: &FfiCanvasState,
+        source: &Rc<PaintingSurface>,
+        draw: &SurfaceDraw,
+    ) -> Result<Option<(IntRect, NativeDraw)>, LeafFallback> {
+        let clip = state.device_clip;
+        if clip.is_empty() || draw.source_rect.is_empty() || draw.target_rect.is_empty() {
+            return Ok(None);
+        }
+        // Without filtering, Skia picks the nearest texel in floats, which round otherwise than the GPU's where two
+        // texels meet.
+        if !draw.filtered {
+            return Err(LeafFallback::ImageNearestScaled);
+        }
+        if !gpu_composition::rect_of_size(source.size()).contains_rect(draw.source_rect) {
+            return Err(LeafFallback::Geometry);
+        }
+        let texture = self
+            .composition
+            .current_texture_of(source)
+            .map_err(LeafFallback::from_surface_fallback)?;
+        let transform = Transform {
+            elements: self.state.matrix().elements,
+        };
+        self.image_draws.clear();
+        self.image_draws.push(image_draws::filtered_surface(
+            texture,
+            draw.source_rect,
+            draw.target_rect,
+            transform,
+        ));
+        Ok(Some((clip, NativeDraw::Images)))
+    }
+
+    /// The draw of the frame of another context that Skia does not copy, as an image rect, as DrawCanvas draws.
+    fn native_composited_context(
+        &mut self,
+        state: &FfiCanvasState,
+        source: &Rc<PaintingSurface>,
+        draw: &CompositedContextDraw,
+    ) -> Result<Option<(IntRect, NativeDraw)>, LeafFallback> {
+        let clip = state.device_clip;
+        if clip.is_empty() {
+            return Ok(None);
+        }
+        let in_pixels = state.is_scale_translate && state.scale_x > 0.0 && state.scale_y > 0.0;
+        let (destination, transform) = if in_pixels {
+            if image_draws::is_outside_clip(state, draw.dst_rect, clip) {
+                return Ok(None);
+            }
+            (image_draws::map_to_pixels(state, draw.dst_rect), Transform::IDENTITY)
+        } else {
+            let elements = self.state.matrix().elements;
+            (to_gpu_rect(draw.dst_rect), Transform { elements })
+        };
+        let texture = self
+            .composition
+            .current_texture_of(source)
+            .map_err(LeafFallback::from_surface_fallback)?;
+        self.image_draws.clear();
+        self.image_draws.push(ImageDraw {
+            texture,
+            shape: ImageShape::Rect {
+                source: to_gpu_rect(draw.src_rect),
+                destination,
+                constraint: SourceConstraint::Strict,
+            },
+            transform,
+            filter: image_draws::filter_of(draw.scaling_mode),
+            antialias: true,
+            blend_mode: BlendMode::SourceOver,
+        });
         self.check_nearest_draws(in_pixels)?;
         Ok(Some((clip, NativeDraw::Images)))
     }
@@ -2676,7 +2815,7 @@ impl<'a> GpuPainter<'a> {
     }
 
     /// The masks of a glyph run, which Skia blends with the color of the run at whole pixels where it fills the glyphs
-    /// of a horizontal run under a matrix that scales by positive factors, see glyph_masks.rs.
+    /// of a horizontal run under a matrix without perspective, see glyph_masks.rs.
     fn native_glyph_run(
         &mut self,
         state: &FfiCanvasState,
@@ -2689,9 +2828,27 @@ impl<'a> GpuPainter<'a> {
         if run.orientation != GlyphRunOrientation::Horizontal {
             return Err(LeafFallback::TextVertical);
         }
-        if !(state.scale_x > 0.0 && state.scale_y > 0.0) {
-            return Err(LeafFallback::Matrix);
-        }
+        // Under a matrix that does more than scale by positive factors and translate, the masks are made under the
+        // whole matrix, see rule 6 of glyph_masks.rs.
+        let matrix = if state.is_scale_translate && state.scale_x > 0.0 && state.scale_y > 0.0 {
+            None
+        } else {
+            let device = normalized_perspective(&self.state.matrix());
+            if MatrixClass::of(&device) == MatrixClass::Perspective {
+                return Err(LeafFallback::Perspective);
+            }
+            let m = &device.elements;
+            Some(RunMatrix {
+                a: m[0][0],
+                b: m[1][0],
+                c: m[0][1],
+                d: m[1][1],
+                e: m[0][3],
+                f: m[1][3],
+            })
+        };
+        let (scale_x, scale_y) = matrix.map_or((state.scale_x, state.scale_y), |m| (m.a, m.d));
+        let (skew_x, skew_y) = matrix.map_or((0.0, 0.0), |m| (m.c, m.b));
         // NB: A painting with LCD text goes to Skia whole, see GpuComposition::paint().
         if self.allows_lcd_text && state.draws_lcd_text {
             return Err(LeafFallback::TextLcd);
@@ -2714,8 +2871,10 @@ impl<'a> GpuPainter<'a> {
             font_id: run.font_id.0,
             scale: run.scale,
             font_smoothing: run.font_smoothing,
-            matrix_scale_x: state.scale_x,
-            matrix_scale_y: state.scale_y,
+            matrix_scale_x: scale_x,
+            matrix_scale_y: scale_y,
+            matrix_skew_x: skew_x,
+            matrix_skew_y: skew_y,
             surface: Rc::as_ptr(&self.target),
         };
         let to_place = RunToPlace {
@@ -2724,6 +2883,7 @@ impl<'a> GpuPainter<'a> {
             translation: run.translation,
             color: run.color,
             state,
+            matrix,
         };
         self.glyph_masks.clear();
         let draws = self
