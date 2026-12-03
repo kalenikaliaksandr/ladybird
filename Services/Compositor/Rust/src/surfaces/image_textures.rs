@@ -25,7 +25,7 @@
 
 use crate::raster_host::{FfiImageFramePixels, ImageFramePixelFormat};
 use ak::FastHasher;
-use compositor_renderer::{AlphaType, ImageError, Renderer, Texture, wgpu};
+use compositor_renderer::{AlphaType, ColorSpace, ImageError, Renderer, Texture, wgpu};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
@@ -234,9 +234,10 @@ impl ImageTextures {
                 self.entries.remove(&key);
                 self.make_room(bytes, run_waiting_draws);
                 let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-                let texture = renderer
-                    .borrow()
-                    .create_image(width, height, alpha, data, pixels.stride);
+                let texture =
+                    renderer
+                        .borrow()
+                        .create_image(width, height, alpha, &ColorSpace::Srgb, data, pixels.stride);
                 // A native backend answers at once.
                 let created = matches!(
                     std::pin::pin!(scope.pop()).poll(&mut Context::from_waker(Waker::noop())),

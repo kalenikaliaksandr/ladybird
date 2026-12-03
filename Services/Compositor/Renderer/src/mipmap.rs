@@ -22,6 +22,8 @@ use std::sync::{Mutex, PoisonError};
 #[derive(Debug)]
 pub(crate) struct TextureState {
     pub(crate) alpha: AlphaType,
+    /// The data of the conversion of the texels to sRGB, see source_color.rs, or None for texels in sRGB.
+    pub(crate) conversion: Option<Box<[[f32; 4]]>>,
     /// Grows each time the texels change, so that mip levels made before are made again.
     version: AtomicU64,
     mips: Mutex<Mips>,
@@ -55,6 +57,7 @@ impl TextureState {
     pub(crate) fn new(alpha: AlphaType, bind_group: wgpu::BindGroup) -> Self {
         Self {
             alpha,
+            conversion: None,
             version: AtomicU64::new(0),
             mips: Mutex::new(Mips {
                 levels: None,
@@ -63,10 +66,13 @@ impl TextureState {
         }
     }
 
-    /// A state with another alpha type, for a texture that no draw read yet.
-    pub(crate) fn with_alpha(&self, alpha: AlphaType) -> Self {
+    /// A state with another alpha type and conversion, for a texture that no draw read yet.
+    pub(crate) fn with_source(&self, alpha: AlphaType, conversion: Option<Box<[[f32; 4]]>>) -> Self {
         let mips = self.mips.lock().unwrap_or_else(PoisonError::into_inner);
-        Self::new(alpha, mips.bind_group.clone())
+        Self {
+            conversion,
+            ..Self::new(alpha, mips.bind_group.clone())
+        }
     }
 
     /// Tells that the texels change, so that the next draw that reads mip levels makes them again.

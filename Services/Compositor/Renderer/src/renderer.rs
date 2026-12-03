@@ -21,6 +21,8 @@ use crate::image::{self, ImageInstance, SourceTexture};
 use crate::instance::{self, CLIP_LAYOUT, Instance, QuadInstance, QuadKind};
 use crate::mipmap::{self, MipGenerator, MipJob, TextureState};
 use crate::shadow::{self, Edges, JobShape, Planned, ShadowInstance, ShadowJob};
+use crate::source_color::{self, ColorSpace};
+use crate::video::{self, VideoConverter, VideoFrame};
 use bytemuck::Zeroable;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -89,8 +91,10 @@ const _: () = {
     assert!(GRADIENT_TEXTURE_WIDTH.is_power_of_two());
     assert!(GRADIENT_TEXTURE_WIDTH <= limits.max_texture_dimension_2d);
     assert!(MAX_GRADIENT_TEXTURE_ROWS <= limits.max_texture_dimension_2d);
-    // The flags of the instances hold a texel index plus 1 above PAINT_SHIFT.
+    // The flags of the instances hold a texel index plus 1 above PAINT_SHIFT, and those of image instances above
+    // CONVERSION_SHIFT.
     assert!((GRADIENT_TEXTURE_WIDTH as u64 * MAX_GRADIENT_TEXTURE_ROWS as u64) < (1 << (32 - instance::PAINT_SHIFT)));
+    assert!((GRADIENT_TEXTURE_WIDTH as u64 * MAX_GRADIENT_TEXTURE_ROWS as u64) < (1 << (32 - image::CONVERSION_SHIFT)));
 };
 
 /// A texture that the renderer can draw into and sample from. A new texture is transparent black. A clone is another
@@ -131,10 +135,10 @@ impl Texture {
         &self.texture
     }
 
-    /// The same texture, whose texels have another alpha type.
-    fn with_alpha(self, alpha: AlphaType) -> Self {
+    /// The same texture, whose texels have another alpha type and another conversion to sRGB.
+    fn with_source(self, alpha: AlphaType, conversion: Option<Box<[[f32; 4]]>>) -> Self {
         Self {
-            state: Arc::new(self.state.with_alpha(alpha)),
+            state: Arc::new(self.state.with_source(alpha, conversion)),
             ..self
         }
     }
@@ -146,6 +150,11 @@ impl Texture {
     /// The texture with the bilinear sampler, in the layout of the bind groups of the texture pipelines.
     pub(crate) fn bind_group(&self) -> &wgpu::BindGroup {
         &self.bind_group
+    }
+
+    /// True if the texels are in another color space than sRGB. Only image draws read such a texture.
+    pub(crate) fn is_converted(&self) -> bool {
+        self.state.conversion.is_some()
     }
 }
 
@@ -572,7 +581,10 @@ fn must_bind<T: PartialEq>(bound: Option<Option<T>>, wanted: Option<T>) -> bool 
 /// two variants, for draws with and without a clip. Textures are only sampled through loads, except by
 /// `Draw::DrawTexture`, `Draw::DrawMaskTransformed`, `Draw::DrawMaskedTexture`, and the shadows and blurs that run at a
 /// coarser level. The renderer draws into textures of `TEXTURE_FORMAT`, and the passes of shadows, blurs and clips also
-/// into textures of `R8Unorm`, which every device can draw into, blend and filter.
+/// into textures of `R8Unorm`, which every device can draw into, blend and filter. The image pipelines that convert
+/// texels of other color spaces than sRGB, and the pass of video frames, are made on first use; the pass reads the
+/// planes from textures of `R8Uint`, `Rg8Uint`, `R16Uint` or `Rg16Uint` and its parameters from one of `Rgba32Float`,
+/// all with loads, from one bind group.
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -646,6 +658,8 @@ pub struct Renderer {
     filter_pipelines: FilterPipelines,
     filter_instances: Vec<FilterInstance>,
     filter_buffer: Option<wgpu::Buffer>,
+    /// The pass that converts video frames and the pool of the textures of their planes, made on first use.
+    video: Option<VideoConverter>,
     next_atlas_id: AtomicU32,
     last_stats: RenderStats,
 }
@@ -986,6 +1000,7 @@ impl Renderer {
             filter_pipelines,
             filter_instances: Vec::new(),
             filter_buffer: None,
+            video: None,
             next_atlas_id: AtomicU32::new(0),
             last_stats: RenderStats::default(),
         }
@@ -1027,16 +1042,22 @@ impl Renderer {
         self.wrap_texture(texture)
     }
 
-    /// Makes a texture that holds decoded pixels: BGRA, 8 bits per channel, with the alpha type that the pixels have.
-    /// Row y starts at `pixels[y * stride]`. Draws only sample the texture; it is never a draw target.
+    /// Makes a texture that holds decoded pixels: BGRA, 8 bits per channel, with the alpha type and the color space
+    /// that the pixels have. Row y starts at `pixels[y * stride]`. Draws only sample the texture; it is never a draw
+    /// target.
     ///
     /// The texture takes `width * height * 4` bytes of GPU memory, and a third more once a draw reads mip levels of it.
     /// The pixels are copied into a staging buffer at once and go to the texture with the next submission.
+    ///
+    /// `Draw::DrawImage` and `Draw::DrawImageRepeated` convert the texels of a color space other than sRGB to sRGB,
+    /// after the filter, see source_color.rs. Other draws of such a texture draw nothing. A color space with a value
+    /// that is not finite, a matrix that cannot be inverted or a table of the wrong length is `ImageError::Invalid`.
     pub fn create_image(
         &self,
         width: u32,
         height: u32,
         alpha: AlphaType,
+        color_space: &ColorSpace,
         pixels: &[u8],
         stride: usize,
     ) -> Result<Texture, ImageError> {
@@ -1044,6 +1065,7 @@ impl Renderer {
         if width > self.max_texture_size() || height > self.max_texture_size() {
             return Err(ImageError::TooLarge);
         }
+        let conversion = source_color::conversion_to_srgb(color_space).map_err(|_| ImageError::Invalid)?;
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("compositor_renderer image"),
             size: wgpu::Extent3d {
@@ -1058,7 +1080,9 @@ impl Renderer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let texture = self.wrap_texture(texture).with_alpha(alpha);
+        let texture = self
+            .wrap_texture(texture)
+            .with_source(alpha, conversion.map(Vec::into_boxed_slice));
         self.upload(
             &texture,
             IntRect::new(0, 0, width as i32, height as i32),
@@ -1068,8 +1092,8 @@ impl Renderer {
         Ok(texture)
     }
 
-    /// Replaces all pixels of a texture, as the next frame of an animated image does. The pixels have the size and the
-    /// alpha type of the texture.
+    /// Replaces all pixels of a texture, as the next frame of an animated image does. The pixels have the size, the
+    /// alpha type and the color space of the texture.
     pub fn update_image(&self, texture: &Texture, pixels: &[u8], stride: usize) -> Result<(), ImageError> {
         let (width, height) = (texture.width(), texture.height());
         check_image_pixels(width, height, pixels.len(), stride)?;
@@ -1078,6 +1102,78 @@ impl Renderer {
         }
         self.upload(texture, IntRect::new(0, 0, width as i32, height as i32), pixels, stride);
         Ok(())
+    }
+
+    /// Makes a texture of a video frame: uploads the planes of the frame and converts them into a texture of
+    /// `TEXTURE_FORMAT` with the size of the frame, see video.rs. Draws read it as an opaque image in the color space
+    /// of the frame, or in sRGB for a frame with a tone map. The conversion is submitted to the GPU at once.
+    ///
+    /// The texture takes `width * height * 4` bytes of GPU memory. The textures of the planes go back to a pool, which
+    /// keeps those of the last two layouts and sizes of frames; see `video_pool_bytes()`.
+    ///
+    /// A frame whose planes do not hold all their rows, with a bit depth outside of 8 to 16, or with a color space
+    /// that `create_image()` refuses, is `ImageError::Invalid`. So is a frame with a tone map whose color space is sRGB
+    /// or has a table, or whose encoding cannot be inverted.
+    pub fn create_video_frame(&mut self, frame: &VideoFrame<'_>) -> Result<Texture, ImageError> {
+        let conversion = video::output_conversion(frame, self.max_texture_size()).map_err(image_error)?;
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("compositor_renderer video frame"),
+            size: wgpu::Extent3d {
+                width: frame.width,
+                height: frame.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: TEXTURE_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let texture = self
+            .wrap_texture(texture)
+            .with_source(AlphaType::Opaque, conversion.map(Vec::into_boxed_slice));
+        self.convert_video_frame(&texture, frame)?;
+        Ok(texture)
+    }
+
+    /// Puts the next frame of a video into the texture that `create_video_frame()` made. The frame must have the size
+    /// of the texture, and its texels the same color space, or else nothing changes and the result is
+    /// `ImageError::Invalid`. Draws submitted before see the frame before.
+    pub fn update_video_frame(&mut self, texture: &Texture, frame: &VideoFrame<'_>) -> Result<(), ImageError> {
+        let conversion = video::output_conversion(frame, self.max_texture_size()).map_err(image_error)?;
+        let same = texture.width() == frame.width
+            && texture.height() == frame.height
+            && texture.texture.format() == TEXTURE_FORMAT
+            && texture.texture.usage().contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            && texture.state.alpha == AlphaType::Opaque
+            && texture.state.conversion.as_deref() == conversion.as_deref();
+        if !same {
+            return Err(ImageError::Invalid);
+        }
+        self.convert_video_frame(texture, frame)
+    }
+
+    fn convert_video_frame(&mut self, texture: &Texture, frame: &VideoFrame<'_>) -> Result<(), ImageError> {
+        let video = self
+            .video
+            .get_or_insert_with(|| VideoConverter::new(&self.device, TEXTURE_FORMAT));
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        video
+            .convert(&self.device, &self.queue, &mut encoder, frame, &texture.view)
+            .map_err(image_error)?;
+        texture.state.texels_change();
+        self.queue.submit([encoder.finish()]);
+        Ok(())
+    }
+
+    /// The bytes of the textures of planes of video frames that the pool holds.
+    pub fn video_pool_bytes(&self) -> u64 {
+        self.video.as_ref().map_or(0, VideoConverter::pool_bytes)
     }
 
     /// Makes a page of an atlas. A mask page has one byte per texel and is never a draw target.
@@ -1271,6 +1367,7 @@ impl Renderer {
             gradient_texels: std::mem::take(&mut self.gradient_texels),
             gradient_headers: std::mem::take(&mut self.gradient_headers),
             gradient_capacity: GRADIENT_TEXTURE_WIDTH as usize * self.max_gradient_texture_rows() as usize,
+            conversion_headers: HashMap::new(),
             images: std::mem::take(&mut self.images),
             mip_jobs: Vec::new(),
             shadow_instances: std::mem::take(&mut self.shadow_instances),
@@ -2180,7 +2277,9 @@ impl Renderer {
                             (&self.instance_buffers, INSTANCES_PER_BUFFER, BoundBuffer::Instances)
                         }
                         Program::Quads => (&self.quad_buffers, QUADS_PER_BUFFER, BoundBuffer::Quads),
-                        Program::Image => (&self.image_buffers, IMAGES_PER_BUFFER, BoundBuffer::Images),
+                        Program::Image | Program::ConvertedImage => {
+                            (&self.image_buffers, IMAGES_PER_BUFFER, BoundBuffer::Images)
+                        }
                     };
                     // A step never spans two buffers, see Batches::push_rare().
                     let buffer = instances.start as usize / per_buffer;
@@ -2486,6 +2585,13 @@ fn write_texel_rows(queue: &wgpu::Queue, texture: &wgpu::Texture, row_width: u32
     }
 }
 
+fn image_error(error: video::FrameError) -> ImageError {
+    match error {
+        video::FrameError::Invalid => ImageError::Invalid,
+        video::FrameError::TooLarge => ImageError::TooLarge,
+    }
+}
+
 /// Checks the size of decoded pixels and of their memory.
 fn check_image_pixels(width: u32, height: u32, memory_size: usize, stride: usize) -> Result<(), ImageError> {
     let row_size = width as usize * 4;
@@ -2685,6 +2791,9 @@ struct Batches<'a> {
     gradient_texels: Vec<[f32; 4]>,
     gradient_headers: HashMap<usize, u32>,
     gradient_capacity: usize,
+    /// The first texel of the data of the conversion of each texture whose texels the list converts, in the gradient
+    /// data, by the address of the state of the texture.
+    conversion_headers: HashMap<usize, u32>,
     /// The instances that draw the shadows of the list, and the jobs that make the regions that they read.
     shadow_instances: Vec<ShadowInstance>,
     shadow_jobs: Vec<ShadowJob<'a>>,
@@ -2896,7 +3005,7 @@ impl<'a> Batches<'a> {
                 opacity,
                 blend_mode,
             } => {
-                if Arc::ptr_eq(&texture.state, &self.target) {
+                if Arc::ptr_eq(&texture.state, &self.target) || texture.is_converted() {
                     return;
                 }
                 let Some(instance) = instance::texture(source, destination, &transform, filter, opacity, target_size)
@@ -2942,7 +3051,7 @@ impl<'a> Batches<'a> {
                 filter,
                 opacity,
             } => {
-                if self.image_source(texture).is_none() || self.image_source(mask).is_none() {
+                if self.plain_source(texture).is_none() || self.plain_source(mask).is_none() {
                     return;
                 }
                 let instance = instance::texture(source, destination, &transform, filter, opacity, target_size)
@@ -3108,7 +3217,7 @@ impl<'a> Batches<'a> {
     /// draw of the result, whose instance the run of the graph fills in.
     fn add_filtered(&mut self, draw: &'a FilteredTexture<'a>) {
         let texture = draw.texture;
-        if self.image_source(texture).is_none() {
+        if self.plain_source(texture).is_none() {
             return;
         }
         let source = draw.source;
@@ -3225,7 +3334,14 @@ impl<'a> Batches<'a> {
             width: texture.width(),
             height: texture.height(),
             alpha: texture.state.alpha,
+            converted: texture.is_converted(),
         })
+    }
+
+    /// As `image_source()`, for the draws that read texels as they are: None also for texels in another color space
+    /// than sRGB.
+    fn plain_source(&self, texture: &Texture) -> Option<SourceTexture> {
+        self.image_source(texture).filter(|source| !source.converted)
     }
 
     fn push_image(
@@ -3243,6 +3359,23 @@ impl<'a> Batches<'a> {
             instance.deepest_mip_level(),
             &mut self.mip_jobs,
         );
+        if let Some(conversion) = &texture.state.conversion
+            && blend_mode != BlendMode::Clear
+        {
+            // The draws of texels in another color space go through the pipelines that convert them, which the
+            // renderer makes on first use. Clear needs no color, so it erases as for other images.
+            let Some(header) = self.conversion_header(&texture.state, conversion) else {
+                return;
+            };
+            let instance = RareInstance::Image(instance.converting(header));
+            let source = RareSource::Image(bind_group);
+            if blend_mode == BlendMode::SourceOver {
+                self.push_rare(Program::ConvertedImage, Output::SourceOver, source, None, instance);
+            } else if let Some((output, slot)) = self.rare_output(blend_mode, bounds) {
+                self.push_rare(Program::ConvertedImage, output, source, slot, instance);
+            }
+            return;
+        }
         match (blend_mode, instance.has_partial_coverage() || self.is_clipped()) {
             (BlendMode::SourceOver, _) => self.push_image_instance(ImagePipeline::SourceOver, &bind_group, instance),
             (BlendMode::Source, false) => self.push_image_instance(ImagePipeline::Replace, &bind_group, instance),
@@ -3511,6 +3644,23 @@ impl<'a> Batches<'a> {
                 }
             },
         }
+    }
+
+    /// The first texel of the data of the conversion of a texture in the data of the list. The data of a texture is
+    /// added once. Returns None if it does not fit.
+    fn conversion_header(&mut self, state: &Arc<TextureState>, conversion: &[[f32; 4]]) -> Option<u32> {
+        let key = Arc::as_ptr(state).addr();
+        if let Some(header) = self.conversion_headers.get(&key) {
+            return Some(*header);
+        }
+        if self.gradient_texels.len() + conversion.len() > self.gradient_capacity {
+            self.dropped_draws += 1;
+            return None;
+        }
+        let header = self.gradient_texels.len() as u32;
+        self.gradient_texels.extend_from_slice(conversion);
+        self.conversion_headers.insert(key, header);
+        Some(header)
     }
 
     /// The first texel of the gradient in the gradient data of the list. A gradient is added once. Returns None if
@@ -4066,6 +4216,7 @@ impl<'a> Batches<'a> {
                         width,
                         height,
                         alpha: AlphaType::Premultiplied,
+                        converted: false,
                     };
                     let common = image::Common {
                         transform: &Transform::IDENTITY,

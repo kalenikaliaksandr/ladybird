@@ -59,6 +59,9 @@ const ERASE: u32 = 1 << 10;
 /// The filtered color is rounded to 8 bits before it is premultiplied and blended. Skia's CPU raster backend does this
 /// for draws without mipmaps, and keeps floats for draws with mipmaps, whether they read a mip level or not.
 const ROUNDED: u32 = 1 << 11;
+/// The bits from here on hold the first texel of the data of the conversion of the texels to sRGB in the data texture,
+/// plus 1, see images_converted.wgsl, or 0 for texels in sRGB.
+pub(crate) const CONVERSION_SHIFT: u32 = 12;
 
 /// How an axis of an image draw reads texels past the edge of its source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,6 +120,12 @@ impl ImageInstance {
     pub(crate) fn has_partial_coverage(&self) -> bool {
         self.flags & (ANTIALIAS | CLIP) != 0
     }
+
+    /// The same draw, which converts the texels with the data that starts at texel `header` of the data texture.
+    pub(crate) fn converting(mut self, header: u32) -> Self {
+        self.flags |= (header + 1) << CONVERSION_SHIFT;
+        self
+    }
 }
 
 // The attributes must cover the struct exactly, the struct must fit the vertex limits of every device, and the
@@ -136,6 +145,9 @@ pub(crate) struct SourceTexture {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) alpha: AlphaType,
+    /// The texels are in another color space than sRGB. Skia filters such texels in floats and does not round the
+    /// filtered color to 8 bits.
+    pub(crate) converted: bool,
 }
 
 impl SourceTexture {
@@ -327,9 +339,10 @@ fn build(
     }
 
     let mut sampling = [period[0] as f32, period[1] as f32, 0.0, 0.0];
+    let rounded = if texture.converted { 0 } else { ROUNDED };
     match common.filter {
-        Filter::Nearest => flags |= ROUNDED,
-        Filter::Bilinear => flags |= BILINEAR | ROUNDED,
+        Filter::Nearest => flags |= rounded,
+        Filter::Bilinear => flags |= BILINEAR | rounded,
         Filter::BilinearMipmap => {
             flags |= BILINEAR;
             // Mip levels mix in the texels next to a source that is not the whole texture.
