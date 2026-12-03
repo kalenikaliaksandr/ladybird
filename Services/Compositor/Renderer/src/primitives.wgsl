@@ -26,17 +26,22 @@ struct InstanceInput {
     // Premultiplied RGBA. Texture draws multiply the texels by it, and gradient fills the gradient color.
     @location(10) color: vec4<f32>,
     // Bit 0: an antialiased fill, or a bilinear texture draw. Bit 1: a texture draw with an opacity below 1. Bit 2: a
-    // texture draw from a mask, which multiplies the color by the red channel of the texel. The bits from PAINT_SHIFT
-    // up: for fills with a gradient, the first texel of the gradient in gradient_texture plus 1, else 0.
+    // texture draw from a mask, which multiplies the color by the red channel of the texel, or a masked texture draw by
+    // the luminance of its mask. The bits from PAINT_SHIFT up: for fills with a gradient, the first texel of the
+    // gradient in gradient_texture plus 1, else 0.
     @location(11) flags: u32,
+    // The clip of the draw, see clip.wgsl.
+    @location(15) draw_clip: u32,
 }
 
 const PAINT_SHIFT: u32 = 3u;
 
-// Texture draws read group 0 with bindings 0 and 1, fills group 0 with binding 2.
-@group(0) @binding(0) var source_texture: texture_2d<f32>;
-@group(0) @binding(1) var bilinear_sampler: sampler;
-@group(0) @binding(2) var gradient_texture: texture_2d<f32>;
+// Group 0 holds the clip. Texture draws read group 1 with bindings 0 and 1, fills group 1 with binding 2. Masked
+// texture draws read their mask from group 2.
+@group(1) @binding(0) var source_texture: texture_2d<f32>;
+@group(1) @binding(1) var bilinear_sampler: sampler;
+@group(1) @binding(2) var gradient_texture: texture_2d<f32>;
+@group(2) @binding(0) var mask_texture: texture_2d<f32>;
 
 // The values of the instance that the fragment stage needs. They are the same for every vertex of the quad.
 struct Varyings {
@@ -49,6 +54,7 @@ struct Varyings {
     @location(5) @interpolate(flat) radii_y: vec4<f32>,
     @location(6) @interpolate(flat) color: vec4<f32>,
     @location(7) @interpolate(flat) flags: u32,
+    @location(8) @interpolate(flat) draw_clip: u32,
 }
 
 @vertex
@@ -74,13 +80,18 @@ fn vertex_main(@builtin(vertex_index) vertex: u32, instance: InstanceInput) -> V
         instance.radii_y,
         instance.color,
         instance.flags,
+        instance.draw_clip,
     );
 }
 
 @fragment
 fn fill_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
+    let clip = clip_coverage(varyings.draw_clip, varyings.position.xy);
+    if clip <= 0.0 {
+        discard;
+    }
     if varyings.flags == 0u {
-        return varyings.color;
+        return varyings.color * clip;
     }
     let to_local_rows = array<vec3<f32>, 3>(varyings.to_local_x, varyings.to_local_y, varyings.to_local_w);
     var color = varyings.color;
@@ -90,39 +101,41 @@ fn fill_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
         color = gradient_color(paint - 1u, local.xy / local.z, varyings.position.xy, color);
     }
     if (varyings.flags & 1u) == 0u {
-        return color;
+        return color * clip;
     }
     let shape = Shape(to_local_rows, varyings.rect, varyings.radii_x, varyings.radii_y);
-    let coverage = fill_coverage(shape, varyings.position.xy);
+    let coverage = fill_coverage(shape, varyings.position.xy) * clip;
     if coverage <= 0.0 {
         discard;
     }
     return color * coverage;
 }
 
-@fragment
-fn texture_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
-    let m = array<vec3<f32>, 3>(varyings.to_local_x, varyings.to_local_y, varyings.to_local_w);
-    let q = to_local(m, varyings.position.xy);
-    let texel = q.xy / q.z;
-    let source = varyings.rect;
-    var color: vec4<f32>;
-    if (varyings.flags & 1u) == 0u {
+// Returns the texel of `texture` at the point `texel` in texels, read from the texels of `source` (left, top, right,
+// bottom) only: the nearest one, or bilinear filtered.
+fn sample_source(texture: texture_2d<f32>, texel: vec2<f32>, source: vec4<f32>, bilinear: bool) -> vec4<f32> {
+    if !bilinear {
         let first = vec2<i32>(floor(source.xy));
         let last = vec2<i32>(ceil(source.zw)) - 1;
-        color = textureLoad(source_texture, clamp(vec2<i32>(floor(texel)), first, last), 0);
-    } else {
-        // Keep the sample point half a texel inside the source rect, so that the filter never reads a texel
-        // outside it.
-        let middle = 0.5 * (source.xy + source.zw);
-        let low = min(source.xy + 0.5, middle);
-        let high = max(source.zw - 0.5, middle);
-        let size = vec2<f32>(textureDimensions(source_texture));
-        color = textureSampleLevel(source_texture, bilinear_sampler, clamp(texel, low, high) / size, 0.0);
+        return textureLoad(texture, clamp(vec2<i32>(floor(texel)), first, last), 0);
     }
-    if (varyings.flags & 4u) != 0u {
-        return varyings.color * color.r;
-    }
+    // Keep the sample point half a texel inside the source rect, so that the filter never reads a texel outside it.
+    let middle = 0.5 * (source.xy + source.zw);
+    let low = min(source.xy + 0.5, middle);
+    let high = max(source.zw - 0.5, middle);
+    let size = vec2<f32>(textureDimensions(texture));
+    return textureSampleLevel(texture, bilinear_sampler, clamp(texel, low, high) / size, 0.0);
+}
+
+// The texel of the source texture that a texture draw reads at its pixel, in texels.
+fn source_texel(varyings: Varyings) -> vec2<f32> {
+    let m = array<vec3<f32>, 3>(varyings.to_local_x, varyings.to_local_y, varyings.to_local_w);
+    let q = to_local(m, varyings.position.xy);
+    return q.xy / q.z;
+}
+
+// Returns the premultiplied color that a texture draw blends for a texel of the source.
+fn texture_color(varyings: Varyings, color: vec4<f32>) -> vec4<f32> {
     if (varyings.flags & 2u) != 0u {
         // Skia's CPU blitter draws a layer with an opacity as (source * scale + destination * destination_scale) / 256,
         // rounded down, where the scale is the 8-bit opacity plus 1. The source part goes out as the color, and the
@@ -134,4 +147,32 @@ fn texture_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
         return vec4<f32>(source.rgb * scale / (256.0 * 255.0), (256.0 - destination_scale) / 256.0);
     }
     return varyings.color * color;
+}
+
+@fragment
+fn texture_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
+    let clip = clip_coverage(varyings.draw_clip, varyings.position.xy);
+    let color = sample_source(source_texture, source_texel(varyings), varyings.rect, (varyings.flags & 1u) != 0u);
+    if (varyings.flags & 4u) != 0u {
+        return varyings.color * color.r * clip;
+    }
+    return texture_color(varyings, color) * clip;
+}
+
+// A texture draw whose texels are multiplied by a mask: by the alpha of the texel of the mask, or with bit 2 of the
+// flags by its luminance. radii_x maps a texel of the source to a texel of the mask, as texel * xy + zw, and radii_y
+// holds the rect of texels of the mask that the draw reads.
+@fragment
+fn masked_texture_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
+    let clip = clip_coverage(varyings.draw_clip, varyings.position.xy);
+    let bilinear = (varyings.flags & 1u) != 0u;
+    let texel = source_texel(varyings);
+    let color = sample_source(source_texture, texel, varyings.rect, bilinear);
+    let mask_texel = texel * varyings.radii_x.xy + varyings.radii_x.zw;
+    let mask = sample_source(mask_texture, mask_texel, varyings.radii_y, bilinear);
+    // The luminance of the premultiplied color, with the coefficients of Rec. 709, as Skia's luma color filter gives
+    // it.
+    let luminance = dot(mask.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let value = select(mask.a, luminance, (varyings.flags & 4u) != 0u);
+    return texture_color(varyings, color * value) * clip;
 }

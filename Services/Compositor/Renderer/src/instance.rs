@@ -6,8 +6,31 @@
 
 //! The per-quad data that the shaders read, and how draws turn into it.
 
-use crate::draw::{CornerRadii, Filter, IntRect, Rect, Transform};
+use crate::draw::{CornerRadii, Filter, IntRect, MaskKind, Rect, Transform};
 use bytemuck::{Pod, Zeroable};
+
+/// The clip of a draw call: a u32 that every instance of the call reads, from a second vertex buffer with a stride of
+/// 0, at the offset of the clip. See clip.wgsl for its value. Each pipeline that draws reads it at this location, above
+/// the locations of the attributes of its instances.
+pub(crate) const CLIP_LOCATION: u32 = 15;
+
+const CLIP_ATTRIBUTES: [wgpu::VertexAttribute; 1] = [wgpu::VertexAttribute {
+    format: wgpu::VertexFormat::Uint32,
+    offset: 0,
+    shader_location: CLIP_LOCATION,
+}];
+
+pub(crate) const CLIP_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+    array_stride: 0,
+    step_mode: wgpu::VertexStepMode::Instance,
+    attributes: &CLIP_ATTRIBUTES,
+};
+
+const _: () = {
+    let limits = wgpu::Limits::downlevel_webgl2_defaults();
+    assert!(CLIP_LOCATION < limits.max_vertex_attributes);
+    assert!(2 <= limits.max_vertex_buffers);
+};
 
 /// One quad. The shaders read it as a vertex buffer that steps once per instance, so it must fit the vertex limits
 /// of WebGL 2 class devices: at most 16 attributes and a stride of at most 255 bytes.
@@ -29,8 +52,8 @@ pub(crate) struct Instance {
     /// Premultiplied RGBA. Texture draws multiply the texels by it, and fills with a gradient the gradient color.
     color: [f32; 4],
     /// Bit 0: an antialiased fill, or a bilinear texture draw. Bit 1: a texture draw with an opacity below 1. Bit 2: a
-    /// texture draw from a mask, which multiplies the color by the red channel of the texel. The bits from
-    /// `PAINT_SHIFT` up hold the paint.
+    /// texture draw from a mask, which multiplies the color by the red channel of the texel, or a masked texture draw
+    /// by the luminance of its mask. The bits from `PAINT_SHIFT` up hold the paint.
     flags: u32,
 }
 
@@ -38,6 +61,7 @@ pub(crate) struct Instance {
 const FILTERED_OR_ANTIALIASED: u32 = 1;
 const OPACITY_BELOW_ONE: u32 = 2;
 const MASK: u32 = 4;
+const LUMINANCE: u32 = 4;
 
 /// The flags of `Instance` and the kind of `QuadInstance` hold the paint in the bits from here up: 0 for the color of
 /// the instance, or the first texel of a gradient in the gradient texture plus 1. The shaders have the same value.
@@ -79,15 +103,40 @@ impl Instance {
         self.flags |= MASK;
         self
     }
+
+    /// The same texture draw of `source`, with its texels multiplied by the texels of `mask_source` of a mask texture
+    /// at the same place. Returns None if the mask source is empty or not finite.
+    pub(crate) fn with_mask(mut self, source: Rect, mask_source: Rect, kind: MaskKind) -> Option<Self> {
+        if mask_source.is_empty_or_invalid() {
+            return None;
+        }
+        let scale_x = f64::from(mask_source.width) / f64::from(source.width);
+        let scale_y = f64::from(mask_source.height) / f64::from(source.height);
+        self.radii_x = [
+            scale_x,
+            scale_y,
+            f64::from(mask_source.x) - f64::from(source.x) * scale_x,
+            f64::from(mask_source.y) - f64::from(source.y) * scale_y,
+        ]
+        .map(|value| value as f32);
+        self.radii_y = mask_source.edges();
+        if kind == MaskKind::Luminance {
+            self.flags |= LUMINANCE;
+        }
+        Some(self)
+    }
 }
 
-// The attributes must cover the struct exactly, and the struct must fit the vertex limits of every device.
+// The attributes must cover the struct exactly, the struct must fit the vertex limits of every device, and the
+// locations must stay below the one of the clip.
 const _: () = {
     let limits = wgpu::Limits::downlevel_webgl2_defaults();
     assert!(Instance::ATTRIBUTES[11].offset == std::mem::offset_of!(Instance, flags) as u64);
     assert!(size_of::<Instance>() == std::mem::offset_of!(Instance, flags) + size_of::<u32>());
     assert!(size_of::<Instance>() as u32 <= limits.max_vertex_buffer_array_stride);
-    assert!(Instance::ATTRIBUTES.len() as u32 <= limits.max_vertex_attributes);
+    assert!(Instance::ATTRIBUTES.len() as u32 <= CLIP_LOCATION);
+    // The shaders pass 9 values on to the fragment stage.
+    assert!(9 <= limits.max_inter_stage_shader_variables);
 };
 
 /// What a `QuadInstance` draws.
@@ -163,13 +212,16 @@ impl QuadInstance {
     }
 }
 
-// The attributes must cover the struct exactly, and the struct must fit the vertex limits of every device.
+// The attributes must cover the struct exactly, the struct must fit the vertex limits of every device, and the
+// locations must stay below the one of the clip.
 const _: () = {
     let limits = wgpu::Limits::downlevel_webgl2_defaults();
     assert!(QuadInstance::ATTRIBUTES[4].offset == std::mem::offset_of!(QuadInstance, color) as u64);
     assert!(size_of::<QuadInstance>() == std::mem::offset_of!(QuadInstance, color) + size_of::<[f32; 4]>());
     assert!(size_of::<QuadInstance>() as u32 <= limits.max_vertex_buffer_array_stride);
-    assert!(QuadInstance::ATTRIBUTES.len() as u32 <= limits.max_vertex_attributes);
+    assert!(QuadInstance::ATTRIBUTES.len() as u32 <= CLIP_LOCATION);
+    // The shader passes 5 values on to the fragment stage.
+    assert!(5 <= limits.max_inter_stage_shader_variables);
 };
 
 pub(crate) type Matrix3 = [[f64; 3]; 3];

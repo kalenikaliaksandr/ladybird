@@ -18,6 +18,8 @@ struct QuadInput {
     @location(3) kind: u32,
     // Premultiplied RGBA. Quads with a gradient multiply the gradient color by it.
     @location(4) color: vec4<f32>,
+    // The clip of the draw, see clip.wgsl.
+    @location(15) draw_clip: u32,
 }
 
 // The kinds of quads. They must match QuadKind in instance.rs.
@@ -33,10 +35,11 @@ const PAINT_SHIFT: u32 = 3u;
 // The alpha texture is 2^11 = 2048 texels wide, as ALPHA_TEXTURE_WIDTH in renderer.rs.
 const ALPHA_WIDTH_BITS: u32 = 11u;
 
-@group(0) @binding(0) var alpha_texture: texture_2d<f32>;
-@group(1) @binding(0) var mask_texture: texture_2d<f32>;
+// Group 0 holds the clip.
+@group(1) @binding(0) var alpha_texture: texture_2d<f32>;
+@group(2) @binding(0) var mask_texture: texture_2d<f32>;
 // The binding is the one of the fill pipelines, which share its bind group layout.
-@group(2) @binding(2) var gradient_texture: texture_2d<f32>;
+@group(3) @binding(2) var gradient_texture: texture_2d<f32>;
 
 struct Varyings {
     @builtin(position) position: vec4<f32>,
@@ -44,6 +47,7 @@ struct Varyings {
     @location(1) @interpolate(flat) source: u32,
     @location(2) @interpolate(flat) kind: u32,
     @location(3) @interpolate(flat) color: vec4<f32>,
+    @location(4) @interpolate(flat) draw_clip: u32,
 }
 
 @vertex
@@ -53,12 +57,12 @@ fn vertex_main(@builtin(vertex_index) vertex: u32, quad: QuadInput) -> Varyings 
     var bottom = array<bool, 6>(false, false, true, true, false, true);
     let rect = quad.clip_rect;
     let position = vec4<f32>(select(rect.x, rect.z, right[vertex]), select(rect.y, rect.w, bottom[vertex]), 0.0, 1.0);
-    return Varyings(position, quad.origin, quad.source, quad.kind, quad.color);
+    return Varyings(position, quad.origin, quad.source, quad.kind, quad.color, quad.draw_clip);
 }
 
 @fragment
 fn fragment_main(varyings: Varyings) -> @location(0) vec4<f32> {
-    var color = varyings.color;
+    var color = varyings.color * clip_coverage(varyings.draw_clip, varyings.position.xy);
     let paint = varyings.kind >> PAINT_SHIFT;
     if paint != 0u {
         // The local space of quads is the space of target pixels.
@@ -80,4 +84,12 @@ fn fragment_main(varyings: Varyings) -> @location(0) vec4<f32> {
         coverage = textureLoad(mask_texture, texel, 0).r;
     }
     return color * coverage;
+}
+
+// Draws the shapes of a clip into its region of a mask. The quad covers the region in the page of the mask, and the
+// source is the first texel of the data of the clip.
+@fragment
+fn shapes_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
+    let offset = clip_texel(varyings.source).zw;
+    return vec4<f32>(clip_shapes(varyings.source, varyings.position.xy - offset));
 }

@@ -12,7 +12,7 @@
 //! same rect or rounded rect, so that both cover the same pixels.
 
 use crate::draw::{AlphaType, Filter, Rect, RoundedRect, SourceConstraint, Tiling, Transform};
-use crate::instance::{Matrix3, Projection, clamped_radii, multiply, rows_to_f32};
+use crate::instance::{self, Matrix3, Projection, clamped_radii, multiply, rows_to_f32};
 use ak::math::{hypot, log2};
 use bytemuck::{Pod, Zeroable};
 
@@ -119,15 +119,15 @@ impl ImageInstance {
     }
 }
 
-// The attributes must cover the struct exactly, and the struct must fit the vertex limits of every device. The shader
-// passes 11 of them on to the fragment stage.
+// The attributes must cover the struct exactly, the struct must fit the vertex limits of every device, and the
+// locations must stay below the one of the clip. The shader passes 12 values on to the fragment stage.
 const _: () = {
     let limits = wgpu::Limits::downlevel_webgl2_defaults();
     assert!(ImageInstance::ATTRIBUTES[14].offset == std::mem::offset_of!(ImageInstance, flags) as u64);
     assert!(size_of::<ImageInstance>() == std::mem::offset_of!(ImageInstance, flags) + size_of::<u32>());
     assert!(size_of::<ImageInstance>() as u32 <= limits.max_vertex_buffer_array_stride);
-    assert!(ImageInstance::ATTRIBUTES.len() as u32 <= limits.max_vertex_attributes);
-    assert!(11 <= limits.max_inter_stage_shader_variables);
+    assert!(ImageInstance::ATTRIBUTES.len() as u32 <= instance::CLIP_LOCATION);
+    assert!(12 <= limits.max_inter_stage_shader_variables);
 };
 
 /// The texture that a draw reads, as the instance builders need it.

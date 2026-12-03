@@ -1,0 +1,96 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+// Clips, see clip.rs. The renderer puts coverage.wgsl before this file, and adds it to the shader modules of the
+// pipelines that draw into targets and into masks of clips.
+//
+// A draw reads its clip as a u32 that is the same for all its instances: 0 for no clip, else the first texel of the
+// data of the clip plus 1. The data texture holds, for each clip:
+//   a header: the kind of clip, the number of shapes, and for a mask what to add to a pixel to give its texel in the
+//     mask, all as floats that hold whole numbers
+//   two boxes (left, top, right, bottom) of pixels that the shapes cover fully, which analytic clips read
+//   then for each shape: its kind, 0 to intersect or 1 to subtract, and for a polygon its number of half-planes
+//   then for a rounded rect: the rows of the map from a target pixel to a local point, its rect and its radii
+//   or for a polygon: its half-planes (a, b, c), where a * x + b * y + c >= 0 inside
+
+// The kinds of clips and of shapes, as in clip.rs.
+const CLIP_ANALYTIC: u32 = 0u;
+const CLIP_MASK: u32 = 1u;
+const SHAPE_POLYGON: u32 = 1u;
+
+// The data texture is 2^10 = 1024 texels wide, as GRADIENT_TEXTURE_WIDTH in renderer.rs.
+const CLIP_DATA_WIDTH_BITS: u32 = 10u;
+
+// Group 0 of every pipeline that draws holds the data texture of the list and the page of the mask of the clip. It
+// comes first, so that a change of a group after it does not make the pass bind it again.
+@group(0) @binding(0) var clip_data: texture_2d<f32>;
+@group(0) @binding(1) var clip_mask: texture_2d<f32>;
+
+fn clip_texel(index: u32) -> vec4<f32> {
+    let width_mask = (1u << CLIP_DATA_WIDTH_BITS) - 1u;
+    return textureLoad(clip_data, vec2<u32>(index & width_mask, index >> CLIP_DATA_WIDTH_BITS), 0);
+}
+
+// Returns the product of the coverages of the shapes of the clip whose header is at texel `header`, at a pixel. A
+// mask of a clip holds this value at each pixel, times the coverages of its paths.
+fn clip_shapes(header: u32, pixel: vec2<f32>) -> f32 {
+    let count = u32(clip_texel(header).y);
+    var index = header + 3u;
+    var coverage = 1.0;
+    for (var shape = 0u; shape < count; shape++) {
+        let head = clip_texel(index);
+        var value: f32;
+        if u32(head.x) == SHAPE_POLYGON {
+            let planes = u32(head.z);
+            var inside = true;
+            for (var plane = 1u; plane <= planes; plane++) {
+                inside = inside && dot(clip_texel(index + plane).xyz, vec3<f32>(pixel, 1.0)) >= 0.0;
+            }
+            value = select(0.0, 1.0, inside);
+            index += 1u + planes;
+        } else {
+            let rows = array<vec3<f32>, 3>(
+                clip_texel(index + 1u).xyz,
+                clip_texel(index + 2u).xyz,
+                clip_texel(index + 3u).xyz,
+            );
+            let shape = Shape(rows, clip_texel(index + 4u), clip_texel(index + 5u), clip_texel(index + 6u));
+            // A pixel that maps behind the viewer is not inside the shape.
+            value = select(0.0, fill_coverage(shape, pixel), to_local(rows, pixel).z > 0.0);
+            index += 7u;
+        }
+        coverage *= select(value, 1.0 - value, head.y != 0.0);
+    }
+    // NaN, from values too large for floats, clips the pixel.
+    return select(0.0, min(coverage, 1.0), coverage > 0.0);
+}
+
+// False in the variants of the pipelines for draws without a clip. The driver then leaves out the code below, so that
+// those draws cost what they cost before clips.
+override CLIPPED: bool = true;
+
+// Returns the coverage of the clip of a draw at a pixel.
+fn clip_coverage(clip: u32, pixel: vec2<f32>) -> f32 {
+    if !CLIPPED || clip == 0u {
+        return 1.0;
+    }
+    let header = clip_texel(clip - 1u);
+    let kind = u32(header.x);
+    if kind == CLIP_MASK {
+        return textureLoad(clip_mask, vec2<i32>(floor(pixel) + header.zw), 0).r;
+    }
+    if kind == CLIP_ANALYTIC {
+        // Most pixels lie well inside the shapes, where they need not be computed.
+        let rows = clip_texel(clip);
+        let columns = clip_texel(clip + 1u);
+        if (all(pixel >= rows.xy) && all(pixel <= rows.zw)) || (all(pixel >= columns.xy) && all(pixel <= columns.zw)) {
+            return 1.0;
+        }
+        return clip_shapes(clip - 1u, pixel);
+    }
+    // A clip whose mask did not fit leaves nothing.
+    return 0.0;
+}
