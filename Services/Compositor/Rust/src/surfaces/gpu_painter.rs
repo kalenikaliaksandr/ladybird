@@ -14,11 +14,12 @@
 //! gives each call one of five classes:
 //!
 //! 1. A call of the state changes the save stack of the painter, which answers the queries. Where only Skia knows the
-//!    clip, as on a rounded corner or a path, the shadow answers. Before the shadow takes any call, it is brought in
-//!    step: it pops the levels that the painter popped since, and makes the calls that opened the levels it does not
-//!    hold yet.
+//!    clip exactly, as on a rounded corner or a path, the answers come from the bounds of the shapes of the clip, see
+//!    canvas_state.rs, and only where those are not known either, the shadow answers. Before the shadow takes any call,
+//!    it is brought in step: it pops the levels that the painter popped since, and makes the calls that opened the
+//!    levels it does not hold yet.
 //! 2. A native leaf does not go to the shadow. It goes to the list of GPU draws of the target, with the matrix and the
-//!    clip of the painter.
+//!    clip of the painter. A clip that is not one rect goes to the renderer as its shapes, see native_clips.rs.
 //! 3. A self-contained fallback goes to the shadow, which draws it into the scratch. Before the next GPU draw, before a
 //!    native layer opens or closes, and at the end of the paint, the scratch is cut: the part that holds pixels is
 //!    uploaded and drawn over the target with source-over, and set back to transparent in memory. Skia drew into a
@@ -27,10 +28,10 @@
 //!    pixels of the target are read back into the scratch. Skia then draws over them, the result replaces those pixels
 //!    of the target, and the scratch is set back to transparent.
 //! 5. A native layer gets a texture of its own, which the GPU draws inside go to, and which is drawn into its parent
-//!    with the opacity when the layer closes. Where the shadow is brought in step inside the layer, it opens the same
-//!    layer, so that Skia draws what falls back inside it at the same pixels as without the GPU. Cuts and destination
-//!    reads then take the pixels of that layer, and the layer is transparent when it closes, so it leaves the scratch
-//!    below as it was.
+//!    with the opacity when the layer closes, through the clip that it was pushed under. Where the shadow is brought in
+//!    step inside the layer, it opens the same layer, so that Skia draws what falls back inside it at the same pixels as
+//!    without the GPU. Cuts and destination reads then take the pixels of that layer, and the layer is transparent when
+//!    it closes, so it leaves the scratch below as it was.
 //!
 //! A fallback that opens something, such as a layer, makes a range: every call goes to the shadow until the call that
 //! closes it, and the save stack of the painter does not change. A self-contained range that draws in place, such as a
@@ -43,26 +44,29 @@
 //! is that of the painter.
 
 use crate::raster_host::{FfiCanvasState, FfiGlyphRun, GlyphRunDrawing, PaintingResources};
-use crate::surfaces::canvas_state::{CanvasState, Coverage, Edges, LayerBounds, Opener};
+use crate::surfaces::canvas_state::{CanvasState, ClipElement, Coverage, Edges, LayerBounds, Opener};
 use crate::surfaces::glyph_masks::{GLYPH_RECORD_SIZE, MOST_GLYPHS_OF_A_RUN, PlacedMask, RunFallback, RunToPlace};
-use crate::surfaces::gpu_composition::{self, Fallback as SurfaceFallback, GpuComposition, GpuSide};
+use crate::surfaces::gpu_composition::{self, Fallback as SurfaceFallback, GpuComposition, GpuSide, ListBudget};
 use crate::surfaces::image_draws::{self, ImageDraw, ImageShape};
 use crate::surfaces::image_textures::ImageFallback;
+use crate::surfaces::native_clips::{
+    self, ClipFallback, NativeClip, NativeClips, NativeElement, NativeShape, Placement,
+};
 use crate::surfaces::paint_classes::{Bound, Class, Fallback, class_of};
 use crate::surfaces::painter_calls::{self, Answer, CALL_ROW_COUNT, Call, CallHandler, Isolation, row_name};
-use crate::surfaces::painter_differential::{AnswerKind, Reference};
+use crate::surfaces::painter_differential::{AnswerKind, MaskRole, MaskSource, Reference};
 use crate::surfaces::painting_surface::PaintingSurface;
+use crate::surfaces::shape_draws::{self, ShapeContext, ShapeDraw, Shapes};
 use compositor_renderer::{
-    Atlas, BlendMode, Color as GpuColor, Draw, Filter, Rect, SourceConstraint, Texture, Tiling, Transform,
+    Atlas, BlendMode, Clip, Color as GpuColor, Draw, Filter, Rect, SourceConstraint, Texture, Tiling, Transform,
 };
 use libcompositing_rust::display_list::commands::{
-    DisplayListCommandType, DrawCanvas, DrawGlyphRun, DrawRepeatedDecodedImageFrame, DrawScaledDecodedImageFrame,
-    DrawTiledDecodedImageFrame, PaintCaret, ReplayLayer,
+    DisplayListCommandType, DrawCanvas, DrawEllipse, DrawGlyphRun, DrawLine, DrawRect, DrawRepeatedDecodedImageFrame,
+    DrawScaledDecodedImageFrame, DrawTiledDecodedImageFrame, FillPath, FillRoundedRectRing, PaintCaret, ReplayLayer,
+    StrokePath,
 };
 use libcompositing_rust::host::{FfiRasterPainter, VectorImageReplay};
-use libgfx_rust::{
-    Color, CompositingAndBlendingOperator, FloatMatrix4x4, FloatRect, GlyphRunOrientation, IntRect, IntSize,
-};
+use libgfx_rust::{CompositingAndBlendingOperator, FloatMatrix4x4, FloatRect, GlyphRunOrientation, IntRect, IntSize};
 use std::fmt::Write;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -81,12 +85,19 @@ pub struct DrawList {
     pub target: Texture,
     draws: Vec<ListedDraw>,
     scissor: Option<IntRect>,
+    /// The clips that the draws set, by their index, and the one that the last draw set.
+    pub clips: Vec<Rc<NativeClip>>,
+    clip: Option<usize>,
     /// The rects of the cut texture that the draws read.
     cut_regions: Vec<IntRect>,
     /// The masks that the glyph runs of the list draw.
     glyph_masks: Vec<PlacedMask>,
     /// The image draws of the list.
     images: Vec<ImageDraw>,
+    /// The shape draws of the list.
+    shapes: Vec<ShapeDraw>,
+    /// What the draws take of what one render holds, see `ListBudget`.
+    used: ListBudget,
     /// Textures of native layers that the draws read, which go back to the spares once the draws ran.
     pub textures_to_release: Vec<Texture>,
 }
@@ -97,9 +108,13 @@ impl DrawList {
             target,
             draws: Vec::new(),
             scissor: None,
+            clips: Vec::new(),
+            clip: None,
             cut_regions: Vec::new(),
             glyph_masks: Vec::new(),
             images: Vec::new(),
+            shapes: Vec::new(),
+            used: ListBudget::default(),
             textures_to_release: Vec::new(),
         }
     }
@@ -108,19 +123,52 @@ impl DrawList {
         self.draws.is_empty()
     }
 
-    fn push(&mut self, scissor: IntRect, draw: ListedDraw) {
-        if self.scissor != Some(scissor) {
-            self.draws.push(ListedDraw::Scissor(scissor));
-            self.scissor = Some(scissor);
+    fn push(&mut self, placement: &Placement, draw: ListedDraw) {
+        self.set_clip(placement.clip.as_ref());
+        if self.scissor != Some(placement.scissor) {
+            self.draws.push(ListedDraw::Scissor(placement.scissor));
+            self.scissor = Some(placement.scissor);
         }
         self.draws.push(draw);
     }
 
-    fn push_glyphs(&mut self, scissor: IntRect, color: GpuColor, masks: &[PlacedMask]) {
+    /// The index of the clip in the list. A clip that one of the last draws set has its index already.
+    fn clip_index(&mut self, clip: &Rc<NativeClip>) -> usize {
+        const RECENT_CLIPS: usize = 4;
+        let recent = self.clips.len().saturating_sub(RECENT_CLIPS);
+        if let Some(index) = self.clips[recent..].iter().rposition(|listed| Rc::ptr_eq(listed, clip)) {
+            return recent + index;
+        }
+        self.used.add_clip(clip);
+        self.clips.push(clip.clone());
+        self.clips.len() - 1
+    }
+
+    fn set_clip(&mut self, clip: Option<&Rc<NativeClip>>) {
+        let index = clip.map(|clip| self.clip_index(clip));
+        if self.clip != index {
+            self.draws.push(ListedDraw::Clip(index));
+            self.clip = index;
+        }
+    }
+
+    /// Whether the list can take draws at these placements besides the draws it holds, with what one render holds.
+    fn fits(&self, placements: &[&Placement], coverage_bytes: usize, budget: &ListBudget) -> bool {
+        let mut used = self.used;
+        for placement in placements {
+            if let Some(clip) = &placement.clip {
+                used.add_clip(clip);
+            }
+        }
+        used.coverage_bytes += coverage_bytes;
+        used.fits(budget)
+    }
+
+    fn push_glyphs(&mut self, placement: &Placement, color: GpuColor, masks: &[PlacedMask]) {
         let start = self.glyph_masks.len();
         self.glyph_masks.extend_from_slice(masks);
         self.push(
-            scissor,
+            placement,
             ListedDraw::Glyphs {
                 color,
                 masks: start..self.glyph_masks.len(),
@@ -128,17 +176,44 @@ impl DrawList {
         );
     }
 
-    fn push_images(&mut self, scissor: IntRect, images: &[ImageDraw]) {
+    fn push_images(&mut self, placement: &Placement, images: &[ImageDraw]) {
         let start = self.images.len();
         self.images.extend_from_slice(images);
-        self.push(scissor, ListedDraw::Images(start..self.images.len()));
+        self.push(placement, ListedDraw::Images(start..self.images.len()));
     }
 
-    /// The draws for the renderer, which borrow the textures of the list and the atlas of glyph masks.
-    pub fn draws<'a>(&'a self, glyph_atlas: &'a Atlas) -> Vec<Draw<'a>> {
+    /// Adds the draws of a shape command. The draws that the cutout takes away from go to `cut`, which is where they
+    /// land with the cutout.
+    fn push_shapes(&mut self, placement: &Placement, cut: Option<&Placement>, shapes: &Shapes) {
+        let mut index = 0;
+        while index < shapes.draws.len() {
+            let is_cut = shapes.draws[index].1;
+            let end = shapes.draws[index..]
+                .iter()
+                .position(|(_, cut)| *cut != is_cut)
+                .map_or(shapes.draws.len(), |length| index + length);
+            let start = self.shapes.len();
+            for (draw, _) in &shapes.draws[index..end] {
+                self.used.coverage_bytes += draw.coverage_bytes();
+                self.shapes.push(draw.clone());
+            }
+            let placement = match (cut, is_cut) {
+                (Some(cut), true) => cut,
+                _ => placement,
+            };
+            self.push(placement, ListedDraw::Shapes(start..self.shapes.len()));
+            index = end;
+        }
+    }
+
+    /// The draws for the renderer, which borrow the textures of the list, the atlas of glyph masks and the clips that
+    /// `clips()` lent.
+    pub fn draws<'a>(&'a self, glyph_atlas: &'a Atlas, clips: &'a [Clip<'a>]) -> Vec<Draw<'a>> {
         let mut draws = Vec::with_capacity(self.draws.len());
         for draw in &self.draws {
             match draw {
+                ListedDraw::Clip(index) => draws.push(Draw::SetClip(index.map(|index| &clips[index]))),
+                ListedDraw::Shapes(range) => draws.extend(self.shapes[range.clone()].iter().map(ShapeDraw::as_draw)),
                 ListedDraw::Glyphs { color, masks } => {
                     draws.extend(self.glyph_masks[masks.clone()].iter().map(|mask| Draw::DrawMask {
                         atlas: glyph_atlas,
@@ -161,9 +236,13 @@ impl DrawList {
     pub fn did_render(&mut self) -> Vec<Texture> {
         self.draws.clear();
         self.scissor = None;
+        self.clips.clear();
+        self.clip = None;
         self.cut_regions.clear();
         self.glyph_masks.clear();
         self.images.clear();
+        self.shapes.clear();
+        self.used = ListBudget::default();
         std::mem::take(&mut self.textures_to_release)
     }
 }
@@ -171,13 +250,12 @@ impl DrawList {
 /// A draw in a list, which holds the textures that it reads.
 enum ListedDraw {
     Scissor(IntRect),
+    /// Sets the clip of this index in `DrawList::clips`, or no clip.
+    Clip(Option<usize>),
     /// Makes the pixels transparent. As the first draw of a list, this applies to the whole target.
     Clear,
-    Fill {
-        rect: IntRect,
-        color: GpuColor,
-        blend_mode: BlendMode,
-    },
+    /// Draws in `DrawList::shapes`.
+    Shapes(std::ops::Range<usize>),
     /// Boxed, as the handles of the texture make it much larger than the other draws.
     Texture(Box<TextureDraw>),
     /// The masks of a glyph run in `DrawList::glyph_masks`, in the color of the run.
@@ -189,6 +267,7 @@ enum ListedDraw {
     Images(std::ops::Range<usize>),
 }
 
+#[derive(Clone)]
 struct TextureDraw {
     texture: Texture,
     source: Rect,
@@ -203,17 +282,6 @@ impl ListedDraw {
         match self {
             Self::Scissor(rect) => Draw::SetScissor(Some(to_gpu_int_rect(*rect))),
             Self::Clear => Draw::Clear(GpuColor::default()),
-            Self::Fill {
-                rect,
-                color,
-                blend_mode,
-            } => Draw::FillRect {
-                rect: to_gpu_rect(rect.to_float()),
-                transform: Transform::IDENTITY,
-                paint: (*color).into(),
-                blend_mode: *blend_mode,
-                antialias: false,
-            },
             Self::Texture(draw) => Draw::DrawTexture {
                 texture: &draw.texture,
                 source: draw.source,
@@ -223,8 +291,8 @@ impl ListedDraw {
                 opacity: draw.opacity,
                 blend_mode: BlendMode::SourceOver,
             },
-            Self::Glyphs { .. } | Self::Images(_) => {
-                unreachable!("DrawList::draws() draws the masks of glyph runs and the images")
+            Self::Glyphs { .. } | Self::Images(_) | Self::Shapes(_) | Self::Clip(_) => {
+                unreachable!("DrawList::draws() draws the masks of glyph runs, the images, the shapes and the clips")
             }
         }
     }
@@ -237,6 +305,8 @@ enum NativeDraw {
     Glyphs(GpuColor),
     /// The draws in `GpuPainter::image_draws`.
     Images,
+    /// The draws in `GpuPainter::shapes`.
+    Shapes,
 }
 
 /// The draws of a painter that is open: in the list of its target, and in that of each native layer that is open,
@@ -258,6 +328,8 @@ struct NativeLayer {
     bounds: IntRect,
     opacity: f32,
     texture: Texture,
+    /// Whether it is composited through the clip that it was pushed under, which is not one rect.
+    through_clip: bool,
 }
 
 /// The Skia painter on a scratch surface, which draws what the GPU does not.
@@ -382,9 +454,25 @@ impl WholeSkiaPaint {
 /// Why a call that the GPU can draw went to the shadow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LeafFallback {
+    /// The renderer does not take the clip, for a reason of `ClipFallback`.
     ClipNotRect,
     /// The matrix does more than scale and translate.
     Matrix,
+    /// The matrix has perspective, where the rasterizer of paths does not take it, or a corner of the shape is behind
+    /// the viewer.
+    Perspective,
+    /// Skia draws a stroke without width as a hairline.
+    Hairline,
+    /// The shape is filled or stroked with a gradient or a pattern.
+    ShapePaintStyle,
+    /// Skia fills or strokes the path without antialiasing.
+    ShapeNotAntialiased,
+    /// The rasterizer of paths refused the path, or its coverage is larger than one render holds.
+    PathRefused,
+    /// The strokes of two subpaths of the path can overlap, where the rasterizer would cover their edges twice.
+    StrokeOverlap,
+    /// Pieces of the outline of the stroke overlap, as where the path turns back on itself.
+    StrokePiecesOverlap,
     /// The draw is not at whole pixels, or not at the size of its source, where Skia rounds or filters otherwise.
     Geometry,
     /// The draw holds a shape that the GPU does not draw, as the outline of a scrollbar thumb.
@@ -436,9 +524,16 @@ pub(super) enum LeafFallback {
 }
 
 impl LeafFallback {
-    const ALL: [Self; 26] = [
+    const ALL: [Self; 33] = [
         Self::ClipNotRect,
         Self::Matrix,
+        Self::Perspective,
+        Self::Hairline,
+        Self::ShapePaintStyle,
+        Self::ShapeNotAntialiased,
+        Self::PathRefused,
+        Self::StrokeOverlap,
+        Self::StrokePiecesOverlap,
         Self::Geometry,
         Self::Shape,
         Self::SourceTexture,
@@ -469,6 +564,13 @@ impl LeafFallback {
         match self {
             Self::ClipNotRect => "clip_not_rect",
             Self::Matrix => "matrix",
+            Self::Perspective => "perspective",
+            Self::Hairline => "hairline",
+            Self::ShapePaintStyle => "shape_paint_style",
+            Self::ShapeNotAntialiased => "shape_not_antialiased",
+            Self::PathRefused => "path_refused",
+            Self::StrokeOverlap => "stroke_overlap",
+            Self::StrokePiecesOverlap => "stroke_pieces_overlap",
             Self::Geometry => "geometry",
             Self::Shape => "shape",
             Self::SourceTexture => "source_texture",
@@ -624,6 +726,18 @@ pub struct PainterCounters {
     pub layer_bounds_differed: u64,
     /// Layers that empty the clip, inside which nothing draws.
     pub empty_layers: u64,
+    /// Native draws and layers whose clip the renderer did not take, by `ClipFallback::ALL`.
+    pub clip_fallbacks: [u64; ClipFallback::ALL.len()],
+    /// Native draws by their clip: only a scissor rect where the clip is a rect that Skia knows, only a scissor rect
+    /// made of the clips, and a clip of the renderer. Then the native layers composited through a clip of the renderer.
+    pub draws_by_clip: [u64; 3],
+    pub layers_through_clips: u64,
+    /// Shape commands drawn under a cutout of their own, as rings.
+    pub cutouts: u64,
+    /// Renders of the lists of a painter that ran early, as a list held what one render can hold.
+    pub early_renders: u64,
+    /// Answers that came from the bounds of a clip that only Skia knows exactly.
+    pub answers_from_shape_bounds: u64,
 }
 
 impl Default for PainterCounters {
@@ -653,6 +767,12 @@ impl Default for PainterCounters {
             answers_from_skia: 0,
             layer_bounds_differed: 0,
             empty_layers: 0,
+            clip_fallbacks: [0; ClipFallback::ALL.len()],
+            draws_by_clip: [0; 3],
+            layers_through_clips: 0,
+            cutouts: 0,
+            early_renders: 0,
+            answers_from_shape_bounds: 0,
         }
     }
 }
@@ -686,6 +806,12 @@ impl PainterCounters {
         self.answers_from_skia += other.answers_from_skia;
         self.layer_bounds_differed += other.layer_bounds_differed;
         self.empty_layers += other.empty_layers;
+        add(&mut self.clip_fallbacks, &other.clip_fallbacks);
+        add(&mut self.draws_by_clip, &other.draws_by_clip);
+        self.layers_through_clips += other.layers_through_clips;
+        self.cutouts += other.cutouts;
+        self.early_renders += other.early_renders;
+        self.answers_from_shape_bounds += other.answers_from_shape_bounds;
     }
 
     /// A JSON object. `calls_by_row` lists the rows that are not all zero, as [native, self-contained, reads
@@ -696,7 +822,8 @@ impl PainterCounters {
              \"destination_read_bytes\":{},\"promotions\":{},\"native_layers\":{},\"empty_layers\":{},\
              \"paints_without_shadow\":{},\"shadow_start_failures\":{},\"state_calls_replayed\":{},\
              \"state_calls_forwarded\":{},\"shadow_painter_calls\":{},\"scratch_host_calls\":{},\
-             \"answers_from_skia\":{},\"layer_bounds_differed\":{}",
+             \"answers_from_skia\":{},\"layer_bounds_differed\":{},\"draws_by_clip\":{:?},\
+             \"layers_through_clips\":{},\"cutouts\":{},\"early_renders\":{},\"answers_from_shape_bounds\":{}",
             self.paints,
             self.shadow.as_micros(),
             self.cuts,
@@ -714,6 +841,11 @@ impl PainterCounters {
             self.scratch_host_calls,
             self.answers_from_skia,
             self.layer_bounds_differed,
+            self.draws_by_clip,
+            self.layers_through_clips,
+            self.cutouts,
+            self.early_renders,
+            self.answers_from_shape_bounds,
         );
         let classes = [
             "state",
@@ -756,6 +888,13 @@ impl PainterCounters {
             &mut LeafFallback::ALL
                 .iter()
                 .zip(self.leaf_fallbacks)
+                .map(|(reason, count)| (reason.name().to_string(), count.to_string())),
+        );
+        object(
+            "clips_not_taken",
+            &mut ClipFallback::ALL
+                .iter()
+                .zip(self.clip_fallbacks)
                 .map(|(reason, count)| (reason.name().to_string(), count.to_string())),
         );
         object(
@@ -813,6 +952,10 @@ pub struct GpuPainter<'a> {
     glyph_masks: Vec<PlacedMask>,
     /// The draws of the image command that is drawn now.
     image_draws: Vec<ImageDraw>,
+    /// The draws of the shape command that is drawn now.
+    shapes: Shapes,
+    /// The clips of the save stack as the renderer takes them.
+    native_clips: NativeClips,
     pub counters: PainterCounters,
     /// A developer mode, see painter_differential.rs.
     pub reference: Option<Reference>,
@@ -857,6 +1000,8 @@ impl<'a> GpuPainter<'a> {
             dirty: IntRect::default(),
             glyph_masks: Vec::new(),
             image_draws: Vec::new(),
+            shapes: Shapes::default(),
+            native_clips: NativeClips::default(),
             counters: PainterCounters {
                 paints: 1,
                 ..Default::default()
@@ -1009,8 +1154,14 @@ impl<'a> GpuPainter<'a> {
                 self.counters.scratch_host_calls += 2;
                 let bounds = level.layer_bounds().unwrap_or(Edges::EMPTY);
                 if opened != bounds {
-                    self.counters.layer_bounds_differed += 1;
-                    composition.differential_counters().count_layer_bounds(bounds, opened);
+                    // Under a clip that only Skia knows exactly, the bounds come from those of the clip, which can be
+                    // larger.
+                    let wider = levels[index - 1].coverage() == Coverage::Unknown
+                        && (opened.is_empty() || bounds.contains(opened));
+                    self.counters.layer_bounds_differed += u64::from(!wider);
+                    composition
+                        .differential_counters()
+                        .count_layer_bounds(bounds, opened, wider);
                 }
             } else {
                 level
@@ -1150,8 +1301,14 @@ impl<'a> GpuPainter<'a> {
     /// Skia's. Else the shadow answers.
     fn answer(&mut self, call: Call<'_>, answer: Option<Answer>) -> Answer {
         if let Some(answer) = answer {
+            let from_shape_bounds = self.state.answers_from_shape_bounds() && !matches!(call, Call::CanvasMatrix);
+            self.counters.answers_from_shape_bounds += u64::from(from_shape_bounds);
             if self.composition.checks_answers() {
-                self.check_answer(call, answer);
+                if from_shape_bounds {
+                    self.check_answer_from_shape_bounds(call, answer);
+                } else {
+                    self.check_answer(call, answer);
+                }
             }
             return answer;
         }
@@ -1183,6 +1340,58 @@ impl<'a> GpuPainter<'a> {
             _ => unreachable!("both painters answer a query alike"),
         };
         self.note_answer(kind, call.row(), || format!("{answer:?} where Skia answers {skia:?}"));
+    }
+
+    /// In the check against Skia, compares an answer from the bounds of the clip with Skia's. These bounds contain Skia's
+    /// and can be larger, which the check counts apart. Where they are larger, the paint is checked for pixels that
+    /// differ in the pixels that only they hold.
+    fn check_answer_from_shape_bounds(&mut self, call: Call<'_>, answer: Answer) {
+        if !self.ensure_shadow(ShadowStart::Check, call.row()) {
+            return;
+        }
+        let skia = self.forward(call);
+        let Answer::Rect(skia_bounds) = self.forward(Call::DeviceClipBounds) else {
+            unreachable!("Skia answers device_clip_bounds with a rect")
+        };
+        let ours_bounds = self.state.device_clip_bounds().unwrap_or_default();
+        // Equal, ours wider (ours contains Skia's, or ours draws where Skia culls), or ours narrower.
+        let (outcome, kind) = match (answer, skia) {
+            (Answer::Bool(ours), Answer::Bool(skia)) if ours == skia => (0, AnswerKind::WouldBeFullyClipped),
+            (Answer::Bool(false), Answer::Bool(true)) => (1, AnswerKind::WouldBeFullyClipped),
+            (Answer::Bool(_), Answer::Bool(_)) => (2, AnswerKind::WouldBeFullyClipped),
+            (Answer::Rect(ours), Answer::Rect(skia)) if ours == skia => (0, AnswerKind::DeviceClipBounds),
+            (Answer::Rect(ours), Answer::Rect(skia)) if skia.is_empty() || ours.contains_rect(skia) => {
+                (1, AnswerKind::DeviceClipBounds)
+            }
+            (Answer::Rect(_), Answer::Rect(_)) => (2, AnswerKind::DeviceClipBounds),
+            _ => unreachable!("both painters answer a query alike"),
+        };
+        let logs = self
+            .composition
+            .differential_counters()
+            .count_shape_bounds_answer(kind, outcome);
+        if outcome != 0
+            && let Some(reference) = &mut self.reference
+        {
+            reference.note_wider_bounds(ours_bounds, skia_bounds);
+        }
+        if logs {
+            let elements: Vec<String> = self
+                .state
+                .clip_elements()
+                .map(|element| format!("{element:?}"))
+                .collect();
+            ak::warnln!(
+                "Compositor: wgpu paint check: {kind:?} from the bounds of the clip {} Skia's: {answer:?} where Skia \
+                 answers {skia:?}; bounds {ours_bounds:?} where Skia has {skia_bounds:?}; clips {}",
+                if outcome == 1 {
+                    "is wider than"
+                } else {
+                    "is narrower than"
+                },
+                elements.join("; ")
+            );
+        }
     }
 
     /// In the check against Skia, compares the matrix and the clip of a draw with those of the shadow, where the
@@ -1230,25 +1439,70 @@ impl<'a> GpuPainter<'a> {
         match self.native_draw(call) {
             Ok(draw) => {
                 self.count(&call, NATIVE);
-                if let Some((scissor, draw)) = draw {
+                if let Some((placement, draw)) = draw {
                     self.cut();
-                    let is_glyph_run = matches!(draw, NativeDraw::Glyphs(_));
-                    let is_image = matches!(draw, NativeDraw::Images);
+                    let cut = match (&draw, &self.shapes.cutout) {
+                        (NativeDraw::Shapes, Some(cutout)) => Some(cut_placement(&placement, cutout)),
+                        _ => None,
+                    };
+                    self.make_room(&placement, cut.as_ref(), &draw);
+                    let kind = if placement.clip.is_some() {
+                        2
+                    } else if matches!(self.state.coverage(), Coverage::Rect(_)) {
+                        0
+                    } else {
+                        1
+                    };
+                    self.counters.draws_by_clip[kind] += 1;
                     let mut painters = self.composition.painters.borrow_mut();
                     let list = painters[self.depth].current();
-                    match draw {
-                        NativeDraw::Draw(draw) => list.push(scissor, draw),
-                        NativeDraw::Glyphs(color) => list.push_glyphs(scissor, color, &self.glyph_masks),
-                        NativeDraw::Images => list.push_images(scissor, &self.image_draws),
-                    }
+                    let mut checked_texture = None;
+                    let check = match draw {
+                        NativeDraw::Draw(draw) => {
+                            if let (ListedDraw::Texture(texture), true) = (&draw, self.reference.is_some()) {
+                                checked_texture = Some((**texture).clone());
+                            }
+                            list.push(&placement, draw);
+                            NativeCheck::Clipped
+                        }
+                        NativeDraw::Glyphs(color) => {
+                            list.push_glyphs(&placement, color, &self.glyph_masks);
+                            NativeCheck::GlyphRun
+                        }
+                        NativeDraw::Images => {
+                            list.push_images(&placement, &self.image_draws);
+                            NativeCheck::Images
+                        }
+                        NativeDraw::Shapes => {
+                            list.push_shapes(&placement, cut.as_ref(), &self.shapes);
+                            self.counters.cutouts += u64::from(cut.is_some());
+                            // Fills of whole pixels without a clip were native before shapes, and the check of the
+                            // whole paint covers them.
+                            let plain_fills = placement.clip.is_none()
+                                && self
+                                    .shapes
+                                    .draws
+                                    .iter()
+                                    .all(|(draw, _)| matches!(draw, ShapeDraw::FillRect { antialias: false, .. }));
+                            if plain_fills {
+                                NativeCheck::PlainFills
+                            } else {
+                                NativeCheck::Shapes
+                            }
+                        }
+                    };
                     drop(painters);
                     if let Some(reference) = &mut self.reference {
-                        reference.note("native", call.row(), scissor);
-                        if is_glyph_run {
-                            self.check_glyph_run(call);
+                        reference.note("native", call.row(), placement.scissor);
+                        match check {
+                            NativeCheck::GlyphRun => self.check_glyph_run(call),
+                            NativeCheck::Images => self.check_image_draws(call, placement.scissor),
+                            _ => {}
                         }
-                        if is_image {
-                            self.check_image_draws(call, scissor);
+                        if check == NativeCheck::Shapes
+                            || (placement.clip.is_some() && check != NativeCheck::PlainFills)
+                        {
+                            self.check_native_draws(call, &placement, cut.as_ref(), check, checked_texture.as_ref());
                         }
                     }
                 }
@@ -1269,15 +1523,61 @@ impl<'a> GpuPainter<'a> {
         }
     }
 
-    /// The draw of a native leaf, with its scissor, or None where it draws nothing. Fails where the GPU cannot draw it
+    /// Renders the lists of the painter before a draw that the current list cannot hold besides its draws.
+    fn make_room(&mut self, placement: &Placement, cut: Option<&Placement>, draw: &NativeDraw) {
+        let coverage_bytes = match draw {
+            NativeDraw::Shapes => self.shapes.draws.iter().map(|(draw, _)| draw.coverage_bytes()).sum(),
+            _ => 0,
+        };
+        let budget = self.composition.list_budget();
+        let painters = self.composition.painters.borrow();
+        let list = &painters[self.depth].lists[painters[self.depth].lists.len() - 1];
+        let placements: Vec<&Placement> = std::iter::once(placement).chain(cut).collect();
+        let fits = list.fits(&placements, coverage_bytes, &budget);
+        drop(painters);
+        if !fits {
+            self.counters.early_renders += 1;
+            self.composition.flush_painter(self.depth);
+        }
+    }
+
+    /// Where a native draw lands now: within the clip where Skia knows it to be one rect, else within the bounds of the
+    /// clip and under its shapes, as the renderer takes them. Fails where the renderer does not take the clip.
+    fn placement(&mut self, state: &FfiCanvasState) -> Result<Placement, LeafFallback> {
+        if state.clip_is_rect {
+            return Ok(Placement::rect(state.device_clip));
+        }
+        self.native_placement().map_err(|reason| {
+            self.counters.clip_fallbacks[reason as usize] += 1;
+            LeafFallback::ClipNotRect
+        })
+    }
+
+    /// Where a native draw lands under the clip of the save stack, as the renderer takes it.
+    fn native_placement(&mut self) -> Result<Placement, ClipFallback> {
+        let max_texture_side = self.composition.max_texture_side();
+        let mut coverages = self.composition.coverages().borrow_mut();
+        self.native_clips
+            .placement(&self.state, &mut coverages, max_texture_side)
+    }
+
+    /// The draw of a native leaf, with where it lands, or None where it draws nothing. Fails where the GPU cannot draw it
     /// as Skia does.
-    fn native_draw(&mut self, call: Call<'_>) -> Result<Option<(IntRect, NativeDraw)>, LeafFallback> {
+    fn native_draw(&mut self, call: Call<'_>) -> Result<Option<(Placement, NativeDraw)>, LeafFallback> {
         let Some(state) = self.canvas_state(call.row()) else {
             return Ok(None);
         };
-        if !state.clip_is_rect {
-            return Err(LeafFallback::ClipNotRect);
-        }
+        let placement = self.placement(&state)?;
+        // The draws below take the scissor rect as the clip. The shapes of the clip apply to them where it has any.
+        let state = FfiCanvasState {
+            clip_is_rect: true,
+            device_clip: placement.scissor,
+            ..state
+        };
+        let place = |scissor: IntRect| Placement {
+            scissor,
+            clip: placement.clip.clone(),
+        };
         if let Call::PlayCommand {
             command_type:
                 command_type @ (DisplayListCommandType::DrawScaledDecodedImageFrame
@@ -1287,68 +1587,57 @@ impl<'a> GpuPainter<'a> {
             ..
         } = call
         {
-            return self.native_image(call, command_type, &state);
-        }
-        if !state.is_scale_translate {
-            return Err(LeafFallback::Matrix);
+            return Ok(self
+                .native_image(call, command_type, &state)?
+                .map(|(scissor, draw)| (place(scissor), draw)));
         }
         let clip = state.device_clip;
         if clip.is_empty() {
             return Ok(None);
         }
-        let fill = |rect: FloatRect, color: Color, blend_mode: BlendMode| {
-            let rect = whole_pixel_rect(&state, rect).ok_or(LeafFallback::Geometry)?;
-            let rect = rect.intersected(clip);
-            let draws_nothing = rect.is_empty() || (color.alpha() == 0 && blend_mode == BlendMode::SourceOver);
-            Ok((!draws_nothing).then_some((
-                clip,
-                NativeDraw::Draw(ListedDraw::Fill {
-                    rect,
-                    color: GpuColor::from_argb(color.0),
-                    blend_mode,
-                }),
-            )))
-        };
         match call {
             Call::FillRect(fill_rect) => {
-                let blend_mode = match fill_rect.compositing_and_blending_operator {
-                    CompositingAndBlendingOperator::Copy => BlendMode::Source,
-                    _ => BlendMode::SourceOver,
-                };
-                fill(fill_rect.rect.to_float(), fill_rect.color, blend_mode)
+                let blend_mode = shape_draws::blend_mode_of_operator(fill_rect.compositing_and_blending_operator);
+                let rect = fill_rect.rect.to_float();
+                let color = fill_rect.color;
+                self.native_shapes(&placement, |context, out| {
+                    shape_draws::fill_rect(context, rect, color, blend_mode, true, out)
+                })
             }
             Call::PlayCommand {
                 command_type: DisplayListCommandType::DrawGlyphRun,
                 payload,
                 ..
             } => {
+                if !state.is_scale_translate {
+                    return Err(LeafFallback::Matrix);
+                }
                 let run = call.command::<DrawGlyphRun>().ok_or(LeafFallback::Shape)?;
-                self.native_glyph_run(&state, &run, payload)
+                Ok(self
+                    .native_glyph_run(&state, &run, payload)?
+                    .map(|(scissor, draw)| (place(scissor), draw)))
             }
-            Call::PlayCommand { .. } => {
-                let caret = call.command::<PaintCaret>().ok_or(LeafFallback::Shape)?;
-                fill(caret.rect.to_float(), caret.color, BlendMode::SourceOver)
-            }
+            Call::PlayCommand {
+                command_type, payload, ..
+            } => self.native_shape_command(call, command_type, payload, &placement),
             Call::FillRectWithRoundedCorners(rounded) => {
-                fill(rounded.rect.to_float(), rounded.color, BlendMode::SourceOver)
+                let rect = to_gpu_rect(rounded.rect.to_float());
+                let radii = native_clips::radii_of(rounded.corner_radii);
+                let color = rounded.color;
+                self.native_shapes(&placement, |context, out| {
+                    shape_draws::fill_rounded_rect(context, rect, radii, color, out)
+                })
             }
             Call::PaintScrollbar(scrollbar) => {
-                if scrollbar.opacity <= 0.0 {
-                    return Ok(None);
-                }
-                if !scrollbar.thumb_rect.is_empty() {
-                    return Err(LeafFallback::Shape);
-                }
-                let alpha = f32::from(scrollbar.track_color.alpha()) / 255.0 * scrollbar.opacity;
-                if alpha <= 0.0 {
-                    return Ok(None);
-                }
-                let color = scrollbar
-                    .track_color
-                    .with_alpha((alpha * 255.0).round().clamp(0.0, 255.0) as u8);
-                fill(scrollbar.gutter_rect, color, BlendMode::SourceOver)
+                let scrollbar = *scrollbar;
+                self.native_shapes(&placement, |context, out| {
+                    shape_draws::scrollbar(context, &scrollbar, out)
+                })
             }
             Call::DrawSurface(draw) => {
+                if !state.is_scale_translate {
+                    return Err(LeafFallback::Matrix);
+                }
                 // SAFETY: The replay keeps the surface alive during the call.
                 let source = unsafe { PaintingSurface::retained_from_ffi(draw.surface.cast_const().cast()) };
                 if self.composition.is_target_of_open_painter(&source) {
@@ -1376,7 +1665,7 @@ impl<'a> GpuPainter<'a> {
                     .current_texture_of(&source)
                     .map_err(LeafFallback::from_surface_fallback)?;
                 Ok(Some((
-                    planned.scissor,
+                    place(planned.scissor),
                     NativeDraw::Draw(ListedDraw::Texture(Box::new(TextureDraw {
                         texture,
                         source: planned.source,
@@ -1388,6 +1677,9 @@ impl<'a> GpuPainter<'a> {
                 )))
             }
             Call::DrawCompositedContext(draw) => {
+                if !state.is_scale_translate {
+                    return Err(LeafFallback::Matrix);
+                }
                 if draw.surface.is_null() {
                     return Ok(None);
                 }
@@ -1414,7 +1706,7 @@ impl<'a> GpuPainter<'a> {
                     .current_texture_of(&source)
                     .map_err(LeafFallback::from_surface_fallback)?;
                 Ok(Some((
-                    clip,
+                    place(clip),
                     NativeDraw::Draw(ListedDraw::Texture(Box::new(TextureDraw {
                         texture,
                         source: to_gpu_rect(source_rect.to_float()),
@@ -1427,6 +1719,91 @@ impl<'a> GpuPainter<'a> {
             }
             _ => unreachable!("only the calls that paint_classes.rs makes native leaves get here"),
         }
+    }
+
+    /// The draws of a shape command of the display list, see shape_draws.rs.
+    fn native_shape_command(
+        &mut self,
+        call: Call<'_>,
+        command_type: DisplayListCommandType,
+        payload: &[u8],
+        placement: &Placement,
+    ) -> Result<Option<(Placement, NativeDraw)>, LeafFallback> {
+        use DisplayListCommandType as T;
+        match command_type {
+            T::PaintCaret => {
+                let caret = call.command::<PaintCaret>().ok_or(LeafFallback::Shape)?;
+                self.native_shapes(placement, |context, out| {
+                    shape_draws::fill_rect(
+                        context,
+                        caret.rect.to_float(),
+                        caret.color,
+                        BlendMode::SourceOver,
+                        true,
+                        out,
+                    )
+                })
+            }
+            T::FillRoundedRectRing => {
+                let ring = call.command::<FillRoundedRectRing>().ok_or(LeafFallback::Shape)?;
+                self.native_shapes(placement, |context, out| shape_draws::ring(context, &ring, out))
+            }
+            T::FillPath => {
+                let fill = call.command::<FillPath>().ok_or(LeafFallback::Shape)?;
+                self.native_shapes(placement, |context, out| {
+                    shape_draws::fill_path(context, &fill, payload, out)
+                })
+            }
+            T::StrokePath => {
+                let stroke = call.command::<StrokePath>().ok_or(LeafFallback::Shape)?;
+                self.native_shapes(placement, |context, out| {
+                    shape_draws::stroke_path(context, &stroke, payload, out)
+                })
+            }
+            T::DrawLine => {
+                let line = call.command::<DrawLine>().ok_or(LeafFallback::Shape)?;
+                self.native_shapes(placement, |context, out| shape_draws::line(context, &line, out))
+            }
+            T::DrawRect => {
+                let rect = call.command::<DrawRect>().ok_or(LeafFallback::Shape)?;
+                self.native_shapes(placement, |context, out| shape_draws::rect_outline(context, &rect, out))
+            }
+            T::DrawEllipse => {
+                let ellipse = call.command::<DrawEllipse>().ok_or(LeafFallback::Shape)?;
+                self.native_shapes(placement, |context, out| shape_draws::ellipse(context, &ellipse, out))
+            }
+            _ => unreachable!("only the commands that paint_classes.rs makes native leaves get here"),
+        }
+    }
+
+    /// The draws of a shape into `shapes`, or None where it draws nothing.
+    fn native_shapes(
+        &mut self,
+        placement: &Placement,
+        build: impl FnOnce(&mut ShapeContext<'_>, &mut Shapes) -> Result<(), LeafFallback>,
+    ) -> Result<Option<(Placement, NativeDraw)>, LeafFallback> {
+        if placement.scissor.is_empty() {
+            return Ok(None);
+        }
+        self.shapes.clear();
+        let mut coverages = self.composition.coverages().borrow_mut();
+        let mut context = ShapeContext {
+            matrix: self.state.matrix(),
+            scissor: placement.scissor,
+            target: gpu_composition::rect_of_size(self.size),
+            coverages: &mut coverages,
+        };
+        build(&mut context, &mut self.shapes)?;
+        drop(coverages);
+        if self.shapes.draws.is_empty() {
+            return Ok(None);
+        }
+        // A coverage larger than half of what one render holds goes to Skia.
+        let coverage_bytes: usize = self.shapes.draws.iter().map(|(draw, _)| draw.coverage_bytes()).sum();
+        if coverage_bytes > self.composition.list_budget().coverage_bytes / 2 {
+            return Err(LeafFallback::PathRefused);
+        }
+        Ok(Some((placement.clone(), NativeDraw::Shapes)))
     }
 
     /// The draws of an image command into `image_draws`, with their scissor, as Skia draws the command, see
@@ -1625,6 +2002,237 @@ impl<'a> GpuPainter<'a> {
         }
     }
 
+    /// In the check against Skia, compares the native draws of a call that were just made with what Skia draws for the
+    /// call alone under the same clips, see painter_differential.rs.
+    fn check_native_draws(
+        &mut self,
+        call: Call<'_>,
+        placement: &Placement,
+        cut: Option<&Placement>,
+        check: NativeCheck,
+        texture: Option<&TextureDraw>,
+    ) {
+        let matrix = self.state.matrix();
+        let bound = match class_of(&call) {
+            Class::NativeLeaf(Fallback::SelfContained(bound) | Fallback::ReadsDestination { writes: bound, .. }) => {
+                bound
+            }
+            _ => Bound::Clip,
+        };
+        let region = self.device_rect(bound).intersected(placement.scissor);
+        if region.is_empty() {
+            return;
+        }
+        let Some(reference) = self.reference.as_mut() else {
+            return;
+        };
+        // The clips of the draw for Skia: those since the innermost layer, each under the matrix of its push. The scissor
+        // rect holds the bounds of that layer.
+        let levels = &self.state.levels()[self.state.innermost_layer() + 1..];
+        let replay = |painter: &FfiRasterPainter| {
+            for level in levels {
+                let Opener::Clip(element) = &level.opener else {
+                    continue;
+                };
+                let clip_matrix = match element {
+                    ClipElement::Rect { matrix, .. } | ClipElement::Path { matrix, .. } => *matrix,
+                    ClipElement::Polygon(_) => FloatMatrix4x4::identity(),
+                };
+                painter_calls::forward(painter, Call::SetMatrix(&clip_matrix));
+                level.opener.with_call(|call| painter_calls::forward(painter, call));
+            }
+            painter_calls::forward(painter, Call::SetMatrix(&matrix));
+            painter_calls::forward(painter, call);
+        };
+
+        // The draws of the renderer and the masks of their shapes.
+        let cut = cut.and_then(|cut| cut.clip.as_deref());
+        let clips: Vec<&NativeClip> = placement.clip.iter().map(|clip| &**clip).chain(cut).collect();
+        let elements: Vec<Vec<compositor_renderer::ClipElement<'_>>> = clips
+            .iter()
+            .map(|clip| clip.elements.iter().map(|element| element.as_element()).collect())
+            .collect();
+        let renderer_clips: Vec<Clip<'_>> = elements.iter().map(|elements| Clip { elements }).collect();
+        let base_clip = placement.clip.as_ref().map(|_| &renderer_clips[0]);
+        let cut_clip = cut.map(|_| &renderer_clips[renderer_clips.len() - 1]);
+        let mut draws = vec![
+            Draw::SetScissor(Some(to_gpu_int_rect(placement.scissor))),
+            Draw::SetClip(base_clip),
+        ];
+        let mut sources = Vec::new();
+        if let Some(clip) = &placement.clip {
+            MaskSource::of_clip(clip, &mut sources);
+        }
+        let glyphs = self.composition.glyphs();
+        match check {
+            NativeCheck::Shapes => {
+                for (draw, is_cut) in &self.shapes.draws {
+                    draws.push(Draw::SetClip(if *is_cut { cut_clip } else { base_clip }));
+                    draws.push(draw.as_draw());
+                    let role = if *is_cut { MaskRole::CutShape } else { MaskRole::Shape };
+                    sources.push((role, MaskSource::of_shape(draw)));
+                }
+                if let Some(NativeElement {
+                    shape: NativeShape::RoundedRect { rect, radii, transform },
+                    ..
+                }) = &self.shapes.cutout
+                {
+                    sources.push((
+                        MaskRole::Cutout,
+                        MaskSource::RoundedRect {
+                            rect: *rect,
+                            radii: *radii,
+                            transform: *transform,
+                        },
+                    ));
+                }
+            }
+            NativeCheck::GlyphRun => {
+                let color = match call.command::<DrawGlyphRun>() {
+                    Some(run) => GpuColor::from_argb(run.color.0),
+                    None => return,
+                };
+                let mut bounds: Option<IntRect> = None;
+                for mask in &self.glyph_masks {
+                    draws.push(Draw::DrawMask {
+                        atlas: glyphs.atlas(),
+                        location: mask.location,
+                        x: mask.x,
+                        y: mask.y,
+                        color,
+                        opacity: 1.0,
+                        blend_mode: BlendMode::SourceOver,
+                    });
+                    let rect = IntRect::new(mask.x, mask.y, mask.location.rect.width, mask.location.rect.height);
+                    bounds = Some(bounds.map_or(rect, |bounds| bounds.united(rect)));
+                }
+                let Some(bounds) = bounds else {
+                    return;
+                };
+                let mut bytes = vec![0u8; bounds.width as usize * bounds.height as usize];
+                for mask in &self.glyph_masks {
+                    let Some(coverage) = self.composition.glyph_coverage(mask) else {
+                        continue;
+                    };
+                    let (width, height) = (mask.location.rect.width, mask.location.rect.height);
+                    for y in 0..height {
+                        for x in 0..width {
+                            let index = ((mask.y + y - bounds.y) * bounds.width + mask.x + x - bounds.x) as usize;
+                            bytes[index] = bytes[index].max(coverage[(y * width + x) as usize]);
+                        }
+                    }
+                }
+                sources.push((MaskRole::Shape, MaskSource::Bytes { rect: bounds, bytes }));
+            }
+            NativeCheck::Images => {
+                for image in &self.image_draws {
+                    draws.push(image.as_draw());
+                    if let Some(rect) = image.local_rect() {
+                        sources.push((
+                            MaskRole::Shape,
+                            MaskSource::RoundedRect {
+                                rect,
+                                radii: compositor_renderer::CornerRadii::default(),
+                                transform: image.transform,
+                            },
+                        ));
+                    }
+                }
+            }
+            NativeCheck::PlainFills => {
+                for (draw, _) in &self.shapes.draws {
+                    draws.push(draw.as_draw());
+                    sources.push((MaskRole::Shape, MaskSource::of_shape(draw)));
+                }
+            }
+            NativeCheck::Clipped => {
+                let Some(texture) = texture else {
+                    return;
+                };
+                draws.push(Draw::DrawTexture {
+                    texture: &texture.texture,
+                    source: texture.source,
+                    destination: texture.destination,
+                    transform: texture.transform,
+                    filter: texture.filter,
+                    opacity: texture.opacity,
+                    blend_mode: BlendMode::SourceOver,
+                });
+                sources.push((
+                    MaskRole::Shape,
+                    MaskSource::RoundedRect {
+                        rect: texture.destination,
+                        radii: compositor_renderer::CornerRadii::default(),
+                        transform: texture.transform,
+                    },
+                ));
+            }
+        }
+        let masks = reference.masks(region, &sources);
+        let describe = || {
+            let clip: Vec<String> = clips
+                .iter()
+                .flat_map(|clip| {
+                    clip.elements
+                        .iter()
+                        .map(|element| format!("{:?} {:?}", element.mode, element.shape))
+                })
+                .map(|text| text.chars().take(240).collect())
+                .collect();
+            let shapes: Vec<String> = self
+                .shapes
+                .draws
+                .iter()
+                .take(4)
+                .map(|(draw, cut)| match draw {
+                    ShapeDraw::FillCoverage {
+                        coverage,
+                        color,
+                        blend_mode,
+                    } => format!(
+                        "coverage of {:?} with {} bytes in {color:?} {blend_mode:?} cut {cut}",
+                        coverage.clip(),
+                        coverage.alphas().len()
+                    ),
+                    _ => format!("{draw:?} cut {cut}"),
+                })
+                .collect();
+            let command = match call {
+                Call::PlayCommand {
+                    command_type,
+                    command,
+                    payload,
+                } => shape_draws::describe_path_command(command_type, command, payload),
+                _ => String::new(),
+            };
+            format!(
+                "matrix {:?}, scissor {:?}, clip [{}], {command}, draws [{}]",
+                matrix.elements,
+                placement.scissor,
+                clip.join("; "),
+                if check == NativeCheck::Shapes {
+                    shapes.join("; ")
+                } else {
+                    String::new()
+                }
+            )
+        };
+        let target = self.target.clone();
+        reference.check_native_draws(
+            self.composition,
+            &target,
+            self.context_id,
+            self.resources,
+            call.row(),
+            placement.clip.is_some(),
+            region,
+            &replay,
+            &draws,
+            &masks,
+            &describe,
+        );
+    }
+
     /// The texture of an image frame of the page that is painted.
     fn image_frame_texture(&self, frame_id: u64) -> Result<Texture, LeafFallback> {
         if self.resources != PaintingResources::Page {
@@ -1767,12 +2375,20 @@ impl<'a> GpuPainter<'a> {
                 }
                 bounds
             }
-            LayerBounds::ClipNotRect => {
-                self.counters.layer_fallbacks[LayerFallback::ClipNotRect as usize] += 1;
-                return self.fall_back(call, Fallback::SelfContained(Bound::Clip));
-            }
             LayerBounds::Unknown => return self.push_layer_that_skia_sizes(call, layer),
         };
+        // Under a clip that is not one rect, the layer is composited through the clip, which the renderer must take.
+        let mut through_clip = false;
+        if !bounds.is_empty() && !matches!(self.state.coverage(), Coverage::Rect(_)) {
+            match self.native_placement() {
+                Ok(placement) => through_clip = placement.clip.is_some(),
+                Err(reason) => {
+                    self.counters.clip_fallbacks[reason as usize] += 1;
+                    self.counters.layer_fallbacks[LayerFallback::ClipNotRect as usize] += 1;
+                    return self.fall_back(call, Fallback::SelfContained(Bound::Clip));
+                }
+            }
+        }
         // What Skia drew before the layer goes below it.
         self.cut();
         self.counters.calls_by_class[4] += 1;
@@ -1781,7 +2397,7 @@ impl<'a> GpuPainter<'a> {
             // Skia makes no layer, and empties the clip, so nothing inside draws.
             self.counters.empty_layers += 1;
         } else {
-            self.open_native_layer(bounds.to_int_rect(), layer.opacity);
+            self.open_native_layer(bounds.to_int_rect(), layer.opacity, through_clip);
         }
         if self.composition.checks_answers() {
             // Brings the shadow in step, which checks the bounds of the layer.
@@ -1803,9 +2419,17 @@ impl<'a> GpuPainter<'a> {
             self.state.push_layer(layer, Edges::EMPTY);
             return Answer::Nothing;
         }
+        // Under a clip that is not one rect, the layer is composited through the clip, which the renderer must take.
+        let mut through_clip = false;
         if !self.shadow_canvas_state().clip_is_rect {
-            self.counters.layer_fallbacks[LayerFallback::ClipNotRect as usize] += 1;
-            return self.fall_back(call, Fallback::SelfContained(Bound::Clip));
+            match self.native_placement() {
+                Ok(placement) => through_clip = placement.clip.is_some(),
+                Err(reason) => {
+                    self.counters.clip_fallbacks[reason as usize] += 1;
+                    self.counters.layer_fallbacks[LayerFallback::ClipNotRect as usize] += 1;
+                    return self.fall_back(call, Fallback::SelfContained(Bound::Clip));
+                }
+            }
         }
         self.cut();
         // The shadow opens the same layer, so that Skia draws what falls back inside the layer into pixels of the
@@ -1834,13 +2458,14 @@ impl<'a> GpuPainter<'a> {
         let serial = self.state.top_serial();
         let shadow = self.shadow.as_mut().expect("the shadow runs");
         shadow.holds.push(Held { serial, opens: true });
-        self.open_native_layer(bounds, layer.opacity);
+        self.open_native_layer(bounds, layer.opacity, through_clip);
         Answer::Nothing
     }
 
     /// Gives the layer of the top level of the save stack a texture, which the GPU draws inside go to.
-    fn open_native_layer(&mut self, bounds: IntRect, opacity: f32) {
+    fn open_native_layer(&mut self, bounds: IntRect, opacity: f32, through_clip: bool) {
         self.counters.native_layers += 1;
+        self.counters.layers_through_clips += u64::from(through_clip);
         let texture = self.composition.take_layer_texture(self.size);
         let mut list = DrawList::new(texture.clone());
         list.draws.push(ListedDraw::Clear);
@@ -1852,6 +2477,7 @@ impl<'a> GpuPainter<'a> {
             bounds,
             opacity,
             texture,
+            through_clip,
         });
     }
 
@@ -1869,12 +2495,20 @@ impl<'a> GpuPainter<'a> {
             .expect("a native layer has a list of its own");
         drop(painters);
         self.composition.render_list(&mut list);
+        // The layer goes through the clip that it was pushed under, which the save stack holds again.
+        let placement = match layer.through_clip.then(|| self.native_placement()) {
+            Some(Ok(placement)) => Placement {
+                scissor: placement.scissor.intersected(layer.bounds),
+                clip: placement.clip,
+            },
+            _ => Placement::rect(layer.bounds),
+        };
         let mut painters = self.composition.painters.borrow_mut();
         let parent = painters[self.depth].current();
         if !layer.bounds.is_empty() && layer.opacity > 0.0 {
             let rect = to_gpu_rect(layer.bounds.to_float());
             parent.push(
-                layer.bounds,
+                &placement,
                 ListedDraw::Texture(Box::new(TextureDraw {
                     texture: layer.texture.clone(),
                     source: rect,
@@ -2082,7 +2716,7 @@ impl<'a> GpuPainter<'a> {
         let mut painters = self.composition.painters.borrow_mut();
         let list = painters[self.depth].current();
         list.push(
-            drawn_on_target,
+            &Placement::rect(drawn_on_target),
             ListedDraw::Texture(Box::new(TextureDraw {
                 texture: scratch.cut_texture.clone(),
                 source: rect,
@@ -2216,6 +2850,32 @@ fn map_projective(matrix: &FloatMatrix4x4, rect: FloatRect) -> Option<[f32; 4]> 
         ];
     }
     Some(edges)
+}
+
+/// What the check against Skia compares for a native draw.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativeCheck {
+    Clipped,
+    GlyphRun,
+    Images,
+    Shapes,
+    /// Fills of whole pixels, which are checked only under a clip of the renderer.
+    PlainFills,
+}
+
+/// Where the draws of a shape command that the cutout takes away from land.
+fn cut_placement(placement: &Placement, cutout: &NativeElement) -> Placement {
+    let clip = match &placement.clip {
+        Some(clip) => clip.with(cutout.clone()),
+        None => NativeClip {
+            elements: vec![cutout.clone()],
+            bounds: placement.scissor,
+        },
+    };
+    Placement {
+        scissor: placement.scissor,
+        clip: Some(Rc::new(clip)),
+    }
 }
 
 /// The pixels that a rect covers under a matrix that only scales and translates, where every edge lands on a whole

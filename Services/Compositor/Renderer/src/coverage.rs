@@ -63,6 +63,18 @@ impl Coverage {
         self.quads().next().is_none()
     }
 
+    /// Moves the clip rect, and the coverage with it, so that it starts at (x, y). A path moved by whole pixels has the
+    /// same coverage at the new place.
+    pub fn set_position(&mut self, x: i32, y: i32) {
+        self.clip.x = x;
+        self.clip.y = y;
+    }
+
+    /// The bytes that the strips and the alphas take.
+    pub fn memory_bytes(&self) -> usize {
+        self.strips.len() * size_of::<Strip>() + self.alphas.len()
+    }
+
     /// The rects to draw, in the order of the strips. They do not overlap.
     pub fn quads(&self) -> impl Iterator<Item = CoverageQuad> + '_ {
         let width = self.clip.width.max(0) as u16;

@@ -23,6 +23,18 @@
 //! the same matrix and clip, and the GPU draws its image draws on a transparent texture. A pixel more than one pixel
 //! inside the area that a draw fills is an interior pixel, where only the filter and the rounding of the blend can
 //! differ. The other pixels are edge pixels, where the coverage of an antialiased edge can differ too.
+//!
+//! Each shape command that the GPU draws, and each native draw under a clip of the renderer, is also checked alone, in
+//! the same way: Skia draws the command under the clips that the draw is under, and the GPU draws its draws under the
+//! clip that it gave the renderer. The pixels are split by masks of the shapes and of the clip, which the rasterizer of
+//! paths makes: an edge pixel has a pixel around it, or is one, where a mask is neither empty nor full or where masks
+//! differ. The other pixels are inside the shape and the clip, or outside one of them. Inside, the two may differ by
+//! the rounding of the blend; outside, not at all. Where every mask is empty or full in every pixel, the draw is at
+//! whole pixels, and its edges may differ as its inside may.
+//!
+//! Where the painter answers a query from the bounds of a clip that only Skia knows exactly, the answer can be wider
+//! than Skia's by a pixel. Those answers are counted apart, and the pixels that only the wider bounds hold are checked:
+//! nothing that the replay draws for such an answer should show there.
 
 use crate::raster_host::PaintingResources;
 use crate::surfaces::canvas_state::Edges;
@@ -30,9 +42,14 @@ use crate::surfaces::glyph_masks::PlacedMask;
 use crate::surfaces::gpu_composition::{GpuComposition, GpuSide, rect_of_size};
 use crate::surfaces::gpu_painter::{PainterCounters, Scratch};
 use crate::surfaces::image_draws::ImageDraw;
-use crate::surfaces::painter_calls::{self, Call, row_name};
+use crate::surfaces::native_clips::{NativeClip, NativeShape, affine_of};
+use crate::surfaces::painter_calls::{self, CALL_ROW_COUNT, Call, row_name};
 use crate::surfaces::painting_surface::PaintingSurface;
-use compositor_renderer::{Color as GpuColor, Draw, Texture, Transform};
+use crate::surfaces::shape_draws::{ShapeDraw, rounded_rect_path};
+use compositor_renderer::{
+    AffineTransform, ClipMode, Color as GpuColor, CornerRadii, Coverage, Draw, FillRule, PathElement, PathRasterizer,
+    Point, Rect, Texture, Transform,
+};
 use libcompositing_rust::display_list::commands::DrawGlyphRun;
 use libcompositing_rust::host::FfiRasterPainter;
 use libgfx_rust::{FloatMatrix4x4, IntRect};
@@ -47,6 +64,10 @@ const LOGGED_GLYPH_RUN_COUNT: u64 = 40;
 const LOGGED_IMAGE_COMMAND_COUNT: u64 = 40;
 /// How many answers that differ from Skia's are logged.
 const LOGGED_ANSWER_COUNT: u64 = 40;
+/// How many native draws that differ from Skia beyond what their pixels allow are logged, inside or outside, and how
+/// many whose edges differ by more than any before for their command.
+const LOGGED_NATIVE_DRAW_COUNT: u64 = 100;
+const LOGGED_NATIVE_EDGE_COUNT: u64 = 60;
 
 /// What of the save stack of the GPU painter can differ from Skia.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +132,43 @@ pub struct DifferentialCounters {
     answers_compared: u64,
     answers_differing: [u64; AnswerKind::ALL.len()],
     answers_logged: u64,
+    /// Answers from the bounds of a clip, of would_be_fully_clipped and of device_clip_bounds: equal to Skia's, wider,
+    /// and narrower.
+    shape_bounds_answers: [[u64; 3]; 2],
+    shape_bounds_answers_logged: u64,
+    /// Layers whose bounds from the bounds of a clip contain Skia's and are larger.
+    wider_layer_bounds: u64,
+    /// The pixels that only the wider bounds hold, in the paints with such answers, and those that differ by more than
+    /// one level, and the most they differ.
+    wider_bounds_pixels: u64,
+    wider_bounds_pixels_beyond_one_level: u64,
+    wider_bounds_largest_difference: u8,
+    /// By the row of the call, then by whether it was under a clip of the renderer.
+    native_draws: Vec<NativeDrawCounters>,
+    native_draws_logged: u64,
+    native_edges_logged: u64,
+}
+
+/// What the check of native draws alone found for the commands of one row.
+/// A pixel that differs, for the log: x, y, the difference, and the pixels of the GPU and of Skia.
+type WorstPixel = (i32, i32, u8, [u8; 4], [u8; 4]);
+
+#[derive(Clone, Copy, Default)]
+struct NativeDrawCounters {
+    commands: u64,
+    /// Commands whose masks are all empty or full in every pixel.
+    whole_pixel_commands: u64,
+    interior_pixels: u64,
+    interior_beyond_one_level: u64,
+    largest_interior: u8,
+    exterior_pixels: u64,
+    exterior_differing: u64,
+    largest_exterior: u8,
+    edge_pixels: u64,
+    /// By how much they differ: 0, 1, 2 to 3, 4 to 7, 8 to 15, 16 to 31, 32 to 63, 64 to 127, and more levels.
+    edges_by_difference: [u64; 9],
+    whole_pixel_edges_beyond_one_level: u64,
+    largest_edge: u8,
 }
 
 /// What the check of image commands alone found.
@@ -174,11 +232,59 @@ impl DifferentialCounters {
         self.answers_logged <= LOGGED_ANSWER_COUNT
     }
 
-    /// Counts the bounds of a layer that Skia opened, which `ours` gives where they are the same.
-    pub fn count_layer_bounds(&mut self, ours: Edges, skia: Edges) {
+    /// Counts the bounds of a layer that Skia opened, which `ours` gives where they are the same. Bounds from those of a
+    /// clip can be wider.
+    pub fn count_layer_bounds(&mut self, ours: Edges, skia: Edges, wider: bool) {
+        if wider {
+            self.wider_layer_bounds += 1;
+            return;
+        }
         if self.count_answer(Some(AnswerKind::LayerBounds)) {
             ak::warnln!("Compositor: wgpu paint check: a layer has the pixels {ours:?} where Skia has {skia:?}");
         }
+    }
+
+    /// Counts an answer from the bounds of a clip: 0 where it equals Skia's, 1 where it is wider, 2 where it is
+    /// narrower. Answers whether to log it.
+    pub fn count_shape_bounds_answer(&mut self, kind: AnswerKind, outcome: usize) -> bool {
+        let index = usize::from(kind == AnswerKind::DeviceClipBounds);
+        self.shape_bounds_answers[index][outcome] += 1;
+        let logs = outcome == 2 || (outcome == 1 && self.shape_bounds_answers[index][1] <= 5);
+        if logs {
+            self.shape_bounds_answers_logged += 1;
+        }
+        logs && self.shape_bounds_answers_logged <= LOGGED_ANSWER_COUNT
+    }
+
+    fn native_draws_json(&self) -> String {
+        let mut rows = Vec::new();
+        for (index, counters) in self.native_draws.iter().enumerate() {
+            if counters.commands == 0 {
+                continue;
+            }
+            let (row, clipped) = (index / 2, index % 2 == 1);
+            rows.push(format!(
+                "\"{}{}\":{{\"commands\":{},\"whole_pixel_commands\":{},\"interior_pixels\":{},\
+                 \"interior_beyond_one_level\":{},\"largest_interior\":{},\"exterior_pixels\":{},\
+                 \"exterior_differing\":{},\"largest_exterior\":{},\"edge_pixels\":{},\"edges_by_difference\":{:?},\
+                 \"whole_pixel_edges_beyond_one_level\":{},\"largest_edge\":{}}}",
+                row_name(row),
+                if clipped { "/clipped" } else { "" },
+                counters.commands,
+                counters.whole_pixel_commands,
+                counters.interior_pixels,
+                counters.interior_beyond_one_level,
+                counters.largest_interior,
+                counters.exterior_pixels,
+                counters.exterior_differing,
+                counters.largest_exterior,
+                counters.edge_pixels,
+                counters.edges_by_difference,
+                counters.whole_pixel_edges_beyond_one_level,
+                counters.largest_edge,
+            ));
+        }
+        format!("{{{}}}", rows.join(","))
     }
 
     pub fn to_json(&self) -> String {
@@ -201,7 +307,10 @@ impl DifferentialCounters {
              \"interior_differing\":{},\"interior_beyond_one_level\":{},\"largest_interior_difference\":{},\
              \"edge_pixels\":{},\"edges_by_difference\":{:?},\"whole_pixel_edges_differing\":{},\
              \"whole_pixel_edges_beyond_one_level\":{},\"largest_edge_by_geometry\":{:?}}},\
-             \"answers_compared\":{},\"answers_differing\":{{{}}}}}",
+             \"answers_compared\":{},\"answers_differing\":{{{}}},\"shape_bounds_answers\":{{\
+             \"would_be_fully_clipped\":{:?},\"device_clip_bounds\":{:?}}},\"wider_layer_bounds\":{},\
+             \"wider_bounds_pixels\":{},\"wider_bounds_pixels_beyond_one_level\":{},\
+             \"wider_bounds_largest_difference\":{},\"native_draws\":{}}}",
             self.compared,
             self.identical,
             self.within_one_level,
@@ -235,6 +344,13 @@ impl DifferentialCounters {
             self.images.largest_edge_by_geometry,
             self.answers_compared,
             answers.join(","),
+            self.shape_bounds_answers[0],
+            self.shape_bounds_answers[1],
+            self.wider_layer_bounds,
+            self.wider_bounds_pixels,
+            self.wider_bounds_pixels_beyond_one_level,
+            self.wider_bounds_largest_difference,
+            self.native_draws_json(),
         )
     }
 }
@@ -252,6 +368,10 @@ pub struct Reference {
     run_surface: Option<Rc<PaintingSurface>>,
     /// Where the GPU draws each image command alone, made at the first.
     image_texture: Option<Texture>,
+    /// Bounds of clips from which the painter answered, with Skia's bounds where they were wider.
+    wider_bounds: Vec<(IntRect, IntRect)>,
+    /// Makes the masks of the check of native draws.
+    rasterizer: Option<PathRasterizer>,
 }
 
 impl Reference {
@@ -294,6 +414,8 @@ impl Reference {
             glyph_runs_at: Vec::new(),
             run_surface: None,
             image_texture: None,
+            wider_bounds: Vec::new(),
+            rasterizer: None,
         })
     }
 
@@ -303,6 +425,13 @@ impl Reference {
 
     pub fn note(&mut self, kind: &'static str, row: usize, rect: IntRect) {
         self.notes.push((kind, row, rect));
+    }
+
+    /// Notes an answer from bounds of a clip that are wider than Skia's.
+    pub fn note_wider_bounds(&mut self, ours: IntRect, skia: IntRect) {
+        if !self.wider_bounds.contains(&(ours, skia)) {
+            self.wider_bounds.push((ours, skia));
+        }
     }
 
     /// Compares the masks of a glyph run that the GPU drew with the coverage that Skia draws for the run alone, within
@@ -674,6 +803,254 @@ impl Reference {
         );
     }
 
+    /// The masks of shapes over the region and a border of one pixel around it, see the module comment.
+    pub fn masks(&mut self, region: IntRect, sources: &[(MaskRole, MaskSource<'_>)]) -> Vec<CheckMask> {
+        let rasterizer = self.rasterizer.get_or_insert_with(PathRasterizer::new);
+        let outer = region.inflated(4, 4);
+        let size = outer.width.max(0) as usize * outer.height.max(0) as usize;
+        let clip = compositor_renderer::IntRect::new(outer.x, outer.y, outer.width, outer.height);
+        sources
+            .iter()
+            .map(|(role, source)| {
+                let mut values = vec![0u8; size];
+                let mut coverage = Coverage::new();
+                let write = |coverage: &Coverage, values: &mut Vec<u8>| copy_coverage(coverage, outer, values);
+                match source {
+                    MaskSource::RoundedRect { rect, radii, transform } => {
+                        match affine_of(&libgfx_rust::FloatMatrix4x4 {
+                            elements: transform.elements,
+                        }) {
+                            Some(affine) => {
+                                if rasterizer
+                                    .fill(
+                                        rounded_rect_path(*rect, *radii),
+                                        &affine,
+                                        FillRule::NonZero,
+                                        clip,
+                                        &mut coverage,
+                                    )
+                                    .is_ok()
+                                {
+                                    write(&coverage, &mut values);
+                                } else {
+                                    values.fill(128);
+                                }
+                            }
+                            // The masks are not made under perspective, so every pixel counts as an edge pixel.
+                            None => values.fill(128),
+                        }
+                    }
+                    MaskSource::Coverage(source) => write(source, &mut values),
+                    MaskSource::Polygon(points) => {
+                        let mut elements: Vec<PathElement> =
+                            points.iter().map(|point| PathElement::LineTo(*point)).collect();
+                        if let Some(first) = points.first() {
+                            elements.insert(0, PathElement::MoveTo(*first));
+                        }
+                        if rasterizer
+                            .fill(
+                                elements,
+                                &AffineTransform::IDENTITY,
+                                FillRule::NonZero,
+                                clip,
+                                &mut coverage,
+                            )
+                            .is_ok()
+                        {
+                            write(&coverage, &mut values);
+                        }
+                    }
+                    MaskSource::Bytes { rect, bytes } => {
+                        for y in rect.y.max(outer.y)..rect.bottom().min(outer.bottom()) {
+                            for x in rect.x.max(outer.x)..rect.right().min(outer.right()) {
+                                values[((y - outer.y) * outer.width + x - outer.x) as usize] =
+                                    bytes[((y - rect.y) * rect.width + x - rect.x) as usize];
+                            }
+                        }
+                    }
+                }
+                CheckMask { role: *role, values }
+            })
+            .collect()
+    }
+
+    /// Compares what the GPU draws for a native draw alone with what Skia draws for its call alone, within the region,
+    /// see the module comment. `replay` makes the calls of the clips and the call on a Skia painter. `gpu` are the draws
+    /// of the renderer, which set their scissor rect and clips themselves. `masks` come from `masks()` for the region.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_native_draws(
+        &mut self,
+        composition: &Rc<GpuComposition>,
+        like: &Rc<PaintingSurface>,
+        context_id: u64,
+        resources: PaintingResources,
+        row: usize,
+        clipped: bool,
+        region: IntRect,
+        replay: &dyn Fn(&FfiRasterPainter),
+        gpu: &[Draw<'_>],
+        masks: &[CheckMask],
+        describe: &dyn Fn() -> String,
+    ) {
+        let size = like.size();
+        let region = region.intersected(rect_of_size(size));
+        if region.is_empty() {
+            return;
+        }
+        let Some(surface) = self.transparent_surface(composition, like) else {
+            return;
+        };
+        if self.image_texture.is_none() {
+            self.image_texture = Some(composition.take_layer_texture(size));
+        }
+        let Some(texture) = self.image_texture.clone() else {
+            return;
+        };
+        let host = composition.host();
+        // SAFETY: The host outlives this, and the surface is live.
+        let save_count = unsafe {
+            let save_count = (host.surface_save)(Rc::as_ptr(&surface));
+            (host.surface_clip_rect)(Rc::as_ptr(&surface), region);
+            save_count
+        };
+        let painter = composition.begin_painting(context_id, &surface, resources, false);
+        replay(&painter);
+        composition.end_painting();
+        // SAFETY: The host outlives this, and the surface is live.
+        unsafe { (host.surface_restore_to_count)(Rc::as_ptr(&surface), save_count) };
+
+        let mut gpu_draws = Vec::with_capacity(gpu.len() + 1);
+        gpu_draws.push(Draw::Clear(GpuColor::default()));
+        gpu_draws.extend_from_slice(gpu);
+        composition.render(&texture, &gpu_draws);
+        let row_size = region.width as usize * 4;
+        let mut gpu_pixels = vec![0u8; row_size * region.height as usize];
+        composition.read_back_pixels(&texture, region, &mut gpu_pixels, row_size);
+
+        // The classes of the pixels: 0 outside, 1 inside, 2 edge.
+        let outer_width = (region.width + 4) as usize;
+        let whole_pixels = masks
+            .iter()
+            .all(|mask| mask.values.iter().all(|value| *value == 0 || *value == 255));
+        let class_of = |x: usize, y: usize| -> u8 {
+            // (x, y) is in the region; the masks start two pixels up and left.
+            let mut shape = masks
+                .iter()
+                .all(|mask| !matches!(mask.role, MaskRole::Shape | MaskRole::CutShape));
+            let (mut cut_shape, mut in_cutout) = (false, false);
+            let mut inside_clip = true;
+            for mask in masks {
+                let center = mask.values[(y + 2) * outer_width + x + 2];
+                for dy in 1..=3 {
+                    for dx in 1..=3 {
+                        if mask.values[(y + dy) * outer_width + x + dx] != center {
+                            return 2;
+                        }
+                    }
+                }
+                if center != 0 && center != 255 {
+                    return 2;
+                }
+                match mask.role {
+                    MaskRole::Shape => shape |= center == 255,
+                    MaskRole::CutShape => cut_shape |= center == 255,
+                    MaskRole::Cutout => in_cutout |= center == 255,
+                    MaskRole::Intersect => inside_clip &= center == 255,
+                    MaskRole::Difference => inside_clip &= center == 0,
+                }
+            }
+            u8::from((shape || (cut_shape && !in_cutout)) && inside_clip)
+        };
+
+        let Some((pixels, stride)) = composition.memory_pixels(&surface, true) else {
+            return;
+        };
+        let mut totals = composition.differential_counters();
+        if totals.native_draws.is_empty() {
+            totals.native_draws = vec![NativeDrawCounters::default(); CALL_ROW_COUNT * 2];
+        }
+        let counters = &mut totals.native_draws[row * 2 + usize::from(clipped)];
+        counters.commands += 1;
+        counters.whole_pixel_commands += u64::from(whole_pixels);
+        let largest_edge_before = counters.largest_edge;
+        let mut worst: [Option<WorstPixel>; 3] = [None; 3];
+        for y in 0..region.height as usize {
+            let skia_row = &mut pixels[(region.y as usize + y) * stride + region.x as usize * 4..][..row_size];
+            let gpu_row = &gpu_pixels[y * row_size..][..row_size];
+            for x in 0..region.width as usize {
+                let (a, b) = (&gpu_row[x * 4..][..4], &skia_row[x * 4..][..4]);
+                let difference = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+                let class = class_of(x, y);
+                match class {
+                    0 => {
+                        counters.exterior_pixels += 1;
+                        counters.exterior_differing += u64::from(difference != 0);
+                        counters.largest_exterior = counters.largest_exterior.max(difference);
+                    }
+                    1 => {
+                        counters.interior_pixels += 1;
+                        counters.interior_beyond_one_level += u64::from(difference > 1);
+                        counters.largest_interior = counters.largest_interior.max(difference);
+                    }
+                    _ => {
+                        counters.edge_pixels += 1;
+                        let bucket = if difference == 0 {
+                            0
+                        } else {
+                            (difference.ilog2() as usize + 1).min(8)
+                        };
+                        counters.edges_by_difference[bucket] += 1;
+                        if whole_pixels {
+                            counters.whole_pixel_edges_beyond_one_level += u64::from(difference > 1);
+                        }
+                        counters.largest_edge = counters.largest_edge.max(difference);
+                    }
+                }
+                let worst_of_class = &mut worst[usize::from(class)];
+                if difference > worst_of_class.map_or(0, |(_, _, d, _, _)| d) {
+                    *worst_of_class = Some((
+                        region.x + x as i32,
+                        region.y + y as i32,
+                        difference,
+                        [a[0], a[1], a[2], a[3]],
+                        [b[0], b[1], b[2], b[3]],
+                    ));
+                }
+            }
+            skia_row.fill(0);
+        }
+        let bad_inside = worst[1].is_some_and(|(_, _, d, _, _)| d > 1) || worst[0].is_some_and(|(_, _, d, _, _)| d > 0);
+        let bad_edge = worst[2].is_some_and(|(_, _, d, _, _)| d > 1 && (whole_pixels || d > largest_edge_before));
+        let logs = if bad_inside {
+            totals.native_draws_logged += 1;
+            totals.native_draws_logged <= LOGGED_NATIVE_DRAW_COUNT
+        } else if bad_edge {
+            totals.native_edges_logged += 1;
+            totals.native_edges_logged <= LOGGED_NATIVE_EDGE_COUNT
+        } else {
+            false
+        };
+        drop(totals);
+        if logs {
+            let class_names = ["outside", "inside", "edge"];
+            let worst: Vec<String> = worst
+                .iter()
+                .zip(class_names)
+                .filter_map(|(worst, name)| {
+                    worst.map(|(x, y, d, gpu, skia)| format!("{name} ({x}, {y}) by {d}: GPU {gpu:?} Skia {skia:?}"))
+                })
+                .collect();
+            ak::warnln!(
+                "Compositor: wgpu paint check: native {}{} differs from Skia{}: {}; region {region:?}; {}",
+                row_name(row),
+                if clipped { " under a clip" } else { "" },
+                if whole_pixels { " at whole pixels" } else { "" },
+                worst.join("; "),
+                describe()
+            );
+        }
+    }
+
     /// Ends the Skia painting, which began after the painting of the shadow.
     pub fn end(self, composition: &GpuComposition) -> Self {
         composition.end_painting();
@@ -703,6 +1080,7 @@ impl Reference {
         let Some((skia, stride)) = composition.memory_pixels(&self.surface, false) else {
             return;
         };
+        let skia_pixels: &[u8] = skia;
         let mut largest = 0u8;
         let mut differing = 0u64;
         let mut first = None;
@@ -779,9 +1157,41 @@ impl Reference {
             }
         }
 
+        // The pixels that only wider bounds of clips hold, where nothing that the replay drew for them should show.
+        let mut wider_pixels = (0u64, 0u64, 0u8);
+        let mut wider_pixel_seen = vec![false; 0];
+        if !self.wider_bounds.is_empty() {
+            wider_pixel_seen = vec![false; size.width as usize * size.height as usize];
+        }
+        for (ours, skia) in &self.wider_bounds {
+            let ours = ours.intersected(rect);
+            for y in ours.y..ours.bottom() {
+                for x in ours.x..ours.right() {
+                    if skia.contains_rect(IntRect::new(x, y, 1, 1)) {
+                        continue;
+                    }
+                    let index = y as usize * size.width as usize + x as usize;
+                    if std::mem::replace(&mut wider_pixel_seen[index], true) {
+                        continue;
+                    }
+                    let (a, b) = (
+                        &gpu[y as usize * row_size + x as usize * 4..][..4],
+                        &skia_pixels_of(skia_pixels, stride, x, y),
+                    );
+                    let difference = a.iter().zip(b.iter()).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+                    wider_pixels.0 += 1;
+                    wider_pixels.1 += u64::from(difference > 1);
+                    wider_pixels.2 = wider_pixels.2.max(difference);
+                }
+            }
+        }
+
         let mut totals = composition.differential_counters();
         totals.compared += 1;
         totals.scratch_left_with_pixels += u64::from(scratch_left_with_pixels);
+        totals.wider_bounds_pixels += wider_pixels.0;
+        totals.wider_bounds_pixels_beyond_one_level += wider_pixels.1;
+        totals.wider_bounds_largest_difference = totals.wider_bounds_largest_difference.max(wider_pixels.2);
         if !self.glyph_runs_at.is_empty() {
             totals.paints_with_native_text += 1;
             totals.paints_with_native_text_beyond_one_level += u64::from(largest > 1);
@@ -866,6 +1276,107 @@ impl Reference {
             there,
             counters.to_json()
         );
+    }
+}
+
+fn skia_pixels_of(pixels: &[u8], stride: usize, x: i32, y: i32) -> [u8; 4] {
+    let start = y as usize * stride + x as usize * 4;
+    [pixels[start], pixels[start + 1], pixels[start + 2], pixels[start + 3]]
+}
+
+/// What a mask of the check of native draws stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaskRole {
+    /// A shape that the draws fill. A pixel is inside where one shape covers it.
+    Shape,
+    /// A shape that a draw fills under the cutout, which covers a pixel only where the cutout does not.
+    CutShape,
+    Cutout,
+    /// A shape of the clip that intersects.
+    Intersect,
+    /// A shape of the clip that subtracts.
+    Difference,
+}
+
+/// Where a mask comes from.
+pub enum MaskSource<'a> {
+    RoundedRect {
+        rect: Rect,
+        radii: CornerRadii,
+        transform: Transform,
+    },
+    Coverage(&'a Coverage),
+    Polygon(&'a [Point]),
+    /// One byte per pixel of the rect.
+    Bytes {
+        rect: IntRect,
+        bytes: Vec<u8>,
+    },
+}
+
+impl<'a> MaskSource<'a> {
+    /// The masks of the shapes of a clip.
+    pub fn of_clip(clip: &'a NativeClip, out: &mut Vec<(MaskRole, MaskSource<'a>)>) {
+        for element in &clip.elements {
+            let role = match element.mode {
+                ClipMode::Intersect => MaskRole::Intersect,
+                ClipMode::Difference => MaskRole::Difference,
+            };
+            let source = match &element.shape {
+                NativeShape::RoundedRect { rect, radii, transform } => MaskSource::RoundedRect {
+                    rect: *rect,
+                    radii: *radii,
+                    transform: *transform,
+                },
+                NativeShape::Coverage(coverage) => MaskSource::Coverage(coverage),
+                NativeShape::Polygon(points) => MaskSource::Polygon(points),
+            };
+            out.push((role, source));
+        }
+    }
+
+    /// The mask of the shape that a shape draw fills.
+    pub fn of_shape(draw: &'a ShapeDraw) -> Self {
+        match draw {
+            ShapeDraw::FillRect { rect, transform, .. } => MaskSource::RoundedRect {
+                rect: *rect,
+                radii: CornerRadii::default(),
+                transform: *transform,
+            },
+            ShapeDraw::FillRoundedRect {
+                rect, radii, transform, ..
+            } => MaskSource::RoundedRect {
+                rect: *rect,
+                radii: *radii,
+                transform: *transform,
+            },
+            ShapeDraw::FillCoverage { coverage, .. } => MaskSource::Coverage(coverage),
+        }
+    }
+}
+
+/// A mask over the region of a check and a border of two pixels around it.
+pub struct CheckMask {
+    role: MaskRole,
+    values: Vec<u8>,
+}
+
+/// Copies the coverage into a mask of the pixels of `outer`.
+fn copy_coverage(coverage: &Coverage, outer: IntRect, values: &mut [u8]) {
+    let clip = coverage.clip();
+    let (width, height) = (clip.width.max(0) as usize, clip.height.max(0) as usize);
+    if width == 0 || height == 0 {
+        return;
+    }
+    let mut all = vec![0u8; width * height];
+    coverage.write_mask(&mut all, width);
+    let rect = IntRect::new(clip.x, clip.y, clip.width, clip.height);
+    let overlap = rect.intersected(outer);
+    for y in overlap.y..overlap.bottom() {
+        for x in overlap.x..overlap.right() {
+            values[((y - outer.y) * outer.width + x - outer.x) as usize] =
+                all[((y - rect.y) as usize) * width + (x - rect.x) as usize];
+        }
     }
 }
 

@@ -49,15 +49,17 @@ use crate::surfaces::gpu_painter::{
     DrawList, GpuPainter, PainterCounters, PainterLists, Scratch, WholeSkiaPaint, target_texture_is_current,
 };
 use crate::surfaces::image_textures::{IMAGE_TEXTURE_BUDGET_BYTES, ImageCounters, ImageFallback, ImageTextures};
+use crate::surfaces::native_clips::NativeClip;
 use crate::surfaces::painter_calls;
 use crate::surfaces::painter_differential::{DifferentialCounters, Reference};
 use crate::surfaces::painting_surface::PaintingSurface;
+use crate::surfaces::path_coverage::{CoverageCounters, PathCoverages};
 use crate::surfaces::shared_texture::{SharedTexture, SharedTextures};
 use compositor_renderer::device::GpuDevice;
-use compositor_renderer::{BlendMode, Draw, Filter, Rect, Renderer, Texture, Transform, wgpu};
+use compositor_renderer::{BlendMode, Clip, ClipElement, Draw, Filter, Rect, Renderer, Texture, Transform, wgpu};
 use libcompositing_rust::host::FfiRasterPainter;
 use libgfx_rust::{Color, IntRect, IntSize};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::ffi::c_void;
 use std::fmt::Write;
 use std::rc::Rc;
@@ -191,6 +193,11 @@ struct Counters {
     painter: PainterCounters,
     glyphs: GlyphCounters,
     images: ImageCounters,
+    coverages: CoverageCounters,
+    /// Of the renders: the clips that their lists set, those of them with a mask, and the bytes of the pages of masks.
+    clips: u64,
+    clip_masks: u64,
+    clip_mask_bytes: u64,
     skia_clears: u64,
     /// Draws of a surface into another that Skia does in place of the GPU.
     skia_draws: u64,
@@ -230,6 +237,10 @@ impl Counters {
         self.painter.add(&other.painter);
         self.glyphs.add(&other.glyphs);
         self.images.add(&other.images);
+        self.coverages.add(&other.coverages);
+        self.clips += other.clips;
+        self.clip_masks += other.clip_masks;
+        self.clip_mask_bytes += other.clip_mask_bytes;
         self.skia_clears += other.skia_clears;
         self.skia_draws += other.skia_draws;
         self.uploads += other.uploads;
@@ -291,6 +302,9 @@ impl Counters {
             ("take_backs", self.take_backs),
             ("hand_off_us", microseconds(self.hand_off)),
             ("alternations", self.alternations()),
+            ("clips", self.clips),
+            ("clip_masks", self.clip_masks),
+            ("clip_mask_bytes", self.clip_mask_bytes),
         ];
         fields.extend(Activity::ALL.map(|activity| (activity.readbacks_name(), self.readbacks[activity as usize])));
         fields.extend(Fallback::ALL.map(|reason| (reason.name(), self.fallbacks[reason as usize])));
@@ -302,8 +316,33 @@ impl Counters {
         let _ = write!(json, ",\"painter\":{}", self.painter.to_json());
         let _ = write!(json, ",\"glyphs\":{}", self.glyphs.to_json());
         let _ = write!(json, ",\"images\":{}", self.images.to_json());
+        let _ = write!(json, ",\"path_coverages\":{}", self.coverages.to_json());
         json.push('}');
         json
+    }
+}
+
+/// What a render of one draw list holds besides its draws: the bytes of path coverage, the texels of the masks of clips,
+/// and the texels of the data of clips. A painter renders its lists before one would hold more than the budget, which
+/// keeps well within what the renderer takes, see renderer.rs.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ListBudget {
+    pub coverage_bytes: usize,
+    pub mask_texels: u64,
+    pub clip_data_texels: usize,
+}
+
+impl ListBudget {
+    pub fn add_clip(&mut self, clip: &NativeClip) {
+        self.coverage_bytes += clip.coverage_bytes();
+        self.mask_texels += clip.mask_texels();
+        self.clip_data_texels += clip.data_texels();
+    }
+
+    pub fn fits(&self, budget: &Self) -> bool {
+        self.coverage_bytes <= budget.coverage_bytes
+            && self.mask_texels <= budget.mask_texels
+            && self.clip_data_texels <= budget.clip_data_texels
     }
 }
 
@@ -345,6 +384,10 @@ pub struct GpuComposition {
     glyphs: RefCell<GlyphCache>,
     /// The textures of the image frames that native image draws read.
     images: RefCell<ImageTextures>,
+    /// The coverage of the paths that native draws fill and clip to.
+    coverages: RefCell<PathCoverages>,
+    /// What one render of a draw list holds, see `ListBudget`.
+    list_budget: ListBudget,
     /// A developer mode that paints each painting with Skia too and compares the pixels, see painter_differential.rs.
     checks_paints_against_skia: bool,
     /// In that mode, whether the Skia painter of each GPU painter starts with the paint, to compare every answer.
@@ -366,11 +409,21 @@ impl GpuComposition {
         let check = std::env::var_os("LADYBIRD_WGPU_PAINTING_CHECK_AGAINST_SKIA");
         let checks_paints_against_skia = check.is_some();
         let checks_answers = check.is_some_and(|value| value != "lazy");
+        // The renderer holds 4 textures of 2048 coverage bytes per row, with at most 4096 rows, and 16 Mi texels of masks
+        // of clips. A list takes at most half of each.
+        let max_side = device.device.limits().max_texture_dimension_2d.min(4096);
+        let list_budget = ListBudget {
+            coverage_bytes: 4 * 2048 * max_side as usize / 2,
+            mask_texels: 8 << 20,
+            clip_data_texels: 1 << 16,
+        };
         Self {
             device: device.device.clone(),
             queue: device.queue.clone(),
             glyphs: RefCell::new(GlyphCache::new(&renderer, checks_paints_against_skia)),
             images: RefCell::default(),
+            coverages: RefCell::default(),
+            list_budget,
             renderer: RefCell::new(renderer),
             shares_textures: Cell::new(shared_textures.is_some()),
             shared_textures,
@@ -648,7 +701,15 @@ impl GpuComposition {
             return;
         }
         let glyphs = self.glyphs.borrow();
-        self.render(&list.target, &list.draws(glyphs.atlas()));
+        let elements: Vec<Vec<ClipElement<'_>>> = list
+            .clips
+            .iter()
+            .map(|clip| clip.elements.iter().map(|element| element.as_element()).collect())
+            .collect();
+        let clips: Vec<Clip<'_>> = elements.iter().map(|elements| Clip { elements }).collect();
+        self.render(&list.target, &list.draws(glyphs.atlas(), &clips));
+        drop(clips);
+        drop(elements);
         drop(glyphs);
         let released = list.did_render();
         let mut spares = self.spare_layer_textures.borrow_mut();
@@ -672,6 +733,24 @@ impl GpuComposition {
         self.glyphs
             .borrow_mut()
             .place(&self.renderer.borrow(), &self.host, request, run, placed)
+    }
+
+    /// The coverage of paths, and its cache.
+    pub(super) fn coverages(&self) -> &RefCell<PathCoverages> {
+        &self.coverages
+    }
+
+    pub(super) fn list_budget(&self) -> ListBudget {
+        self.list_budget
+    }
+
+    /// The longest side of a texture of the device.
+    pub(super) fn max_texture_side(&self) -> u32 {
+        self.device.limits().max_texture_dimension_2d
+    }
+
+    pub(super) fn glyphs(&self) -> Ref<'_, GlyphCache> {
+        self.glyphs.borrow()
     }
 
     /// Drops the masks of the fonts that the context no longer draws: the fonts of its page other than these, or all of
@@ -912,14 +991,18 @@ impl GpuComposition {
         frame.glyphs.add(&glyphs);
         let images = self.images.borrow_mut().end_frame();
         frame.images.add(&images);
+        let coverages = self.coverages.borrow_mut().take_counters();
+        frame.coverages.add(&coverages);
         let mut total = self.total.borrow_mut();
         total.add(&frame);
         let json = format!(
-            "{{\"ended_by\":\"{ended_by}\",\"frame\":{},\"total\":{},\"glyph_atlas\":{},\"image_textures\":{}}}",
+            "{{\"ended_by\":\"{ended_by}\",\"frame\":{},\"total\":{},\"glyph_atlas\":{},\"image_textures\":{},\
+             \"path_coverage_cache\":{}}}",
             frame.to_json(),
             total.to_json(),
             self.glyph_atlas_json(),
-            self.image_textures_json()
+            self.image_textures_json(),
+            self.coverage_cache_json()
         );
         drop(total);
         // SAFETY: The host outlives this, and reads the name and the data during the call.
@@ -947,6 +1030,11 @@ impl GpuComposition {
         format!("{{\"pages\":{pages},\"page_bytes\":{page_bytes},\"mask_bytes\":{mask_bytes},\"masks\":{masks}}}")
     }
 
+    fn coverage_cache_json(&self) -> String {
+        let (entries, bytes) = self.coverages.borrow().usage();
+        format!("{{\"entries\":{entries},\"bytes\":{bytes}}}")
+    }
+
     fn image_textures_json(&self) -> String {
         let (textures, bytes) = self.images.borrow().usage();
         format!("{{\"textures\":{textures},\"bytes\":{bytes},\"budget\":{IMAGE_TEXTURE_BUDGET_BYTES}}}")
@@ -957,6 +1045,7 @@ impl GpuComposition {
         ak::warnln!("Compositor: wgpu composition so far: {}", self.total.borrow().to_json());
         ak::warnln!("Compositor: wgpu glyph atlas: {}", self.glyph_atlas_json());
         ak::warnln!("Compositor: wgpu image textures: {}", self.image_textures_json());
+        ak::warnln!("Compositor: wgpu path coverage cache: {}", self.coverage_cache_json());
         if self.checks_paints_against_skia {
             ak::warnln!(
                 "Compositor: wgpu paints checked against Skia so far: {}",
@@ -1211,11 +1300,14 @@ impl GpuComposition {
         let start = Instant::now();
         let mut renderer = self.renderer.borrow_mut();
         renderer.render(target, draws);
-        let mip_levels_made = renderer.last_render_stats().mip_levels_made;
+        let stats = renderer.last_render_stats();
         drop(renderer);
         let mut frame = self.frame.borrow_mut();
         frame.render += start.elapsed();
-        frame.images.mip_levels_made += u64::from(mip_levels_made);
+        frame.images.mip_levels_made += u64::from(stats.mip_levels_made);
+        frame.clips += u64::from(stats.clips);
+        frame.clip_masks += u64::from(stats.clip_masks);
+        frame.clip_mask_bytes += stats.clip_mask_bytes;
     }
 
     fn count_fallback(&self, reason: Fallback) {
