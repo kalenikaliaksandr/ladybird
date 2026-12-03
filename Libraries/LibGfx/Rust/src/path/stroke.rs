@@ -11,6 +11,16 @@
 //! Every line of a polyline adds the band between the normals of the path at its ends, every corner of the
 //! path the piece that its join adds, and every open end its cap. All pieces wind the same way, so the
 //! nonzero fill of them all is the area that they cover together.
+//!
+//! On the inner side of a corner, the bands of the two lines cover the same area. A rasterizer that adds the
+//! coverage of each piece covers the pixels at the edge of that area twice. For such a rasterizer,
+//! `stroke_to_fill_for_rasterizer()` makes pieces that only touch: where the inner edges of the two bands
+//! cross within the halves of the lines that meet at the corner, each band ends at the line from the corner
+//! to that crossing instead, and a round cap is the half of the circle beyond the end of its band. It also
+//! makes no miter where the path turns back to within 1.27 degrees of its direction, whatever the limit, as
+//! the painter draws such a join. The union of its pieces is the same area otherwise. Where pieces would
+//! still overlap, as where the lines at a corner are too short for the bands to meet within them, a round
+//! join is a whole circle, or the caps of dashes reach each other, it makes nothing.
 
 use super::curves::{Curve, Point};
 use super::geometry::{PathElement, PathGeometry};
@@ -21,6 +31,11 @@ use crate::paint_enums::{CapStyle, JoinStyle, WindingRule};
 /// The smallest cosine of half a turn that one conic covers as a round join. A turn that comes closer to a
 /// reversal gets a whole circle.
 const SMALLEST_HALF_TURN_COSINE_OF_A_SECTOR: f64 = 0.1;
+
+/// For `stroke_to_fill_for_rasterizer()`, the smallest cosine of half a turn that a miter join extends,
+/// whatever the limit: a turn that comes within 1.27 degrees of a reversal is a bevel, as the painter draws it.
+/// There, 1 + the cosine of the turn is 1/4096.
+const SMALLEST_HALF_TURN_COSINE_OF_A_MITER: f64 = 0.011_048_543_456_039_806;
 
 pub struct StrokeStyle<'a> {
     pub thickness: f32,
@@ -46,17 +61,37 @@ struct Polyline {
 }
 
 pub fn stroke_to_fill(geometry: &PathGeometry, style: &StrokeStyle) -> PathGeometry {
+    stroke(geometry, style, false).0
+}
+
+/// The area that stroking the path covers, in pieces that only touch, see the module comment. None where some
+/// pieces would still overlap.
+pub fn stroke_to_fill_for_rasterizer(geometry: &PathGeometry, style: &StrokeStyle) -> Option<PathGeometry> {
+    let (output, overlaps) = stroke(geometry, style, true);
+    (!overlaps).then_some(output)
+}
+
+fn stroke(geometry: &PathGeometry, style: &StrokeStyle, for_rasterizer: bool) -> (PathGeometry, bool) {
     let mut output = PathGeometry::new();
     let half_thickness = f64::from(style.thickness) / 2.0;
     if !geometry.has_geometry() || !half_thickness.is_finite() || half_thickness <= 0.0 {
-        return output;
+        return (output, false);
     }
     let mut stroker = Stroker {
         output: &mut output,
         half_thickness,
         style,
+        for_rasterizer,
+        overlaps: false,
     };
     let dash_pattern = dash_pattern(style);
+    // The caps of two dashes reach each other across a gap shorter than the stroke is wide.
+    if let Some(pattern) = &dash_pattern
+        && style.cap_style != CapStyle::Butt
+        && pattern.iter().skip(1).step_by(2).any(|gap| *gap < 2.0 * half_thickness)
+    {
+        stroker.overlaps = true;
+    }
     for subpath in subpaths_of(geometry) {
         match &dash_pattern {
             Some(pattern) => {
@@ -67,9 +102,10 @@ pub fn stroke_to_fill(geometry: &PathGeometry, style: &StrokeStyle) -> PathGeome
             None => stroker.stroke(&subpath),
         }
     }
+    let overlaps = stroker.overlaps;
     output.set_fill_rule(WindingRule::Nonzero);
     output.update_state_from_contours();
-    output
+    (output, overlaps)
 }
 
 fn unit(vector: Point) -> Point {
@@ -256,6 +292,10 @@ struct Stroker<'a> {
     output: &'a mut PathGeometry,
     half_thickness: f64,
     style: &'a StrokeStyle<'a>,
+    /// Whether the pieces only touch, see the module comment.
+    for_rasterizer: bool,
+    /// Whether some pieces overlap, which only `for_rasterizer` notes.
+    overlaps: bool,
 }
 
 impl Stroker<'_> {
@@ -274,8 +314,43 @@ impl Stroker<'_> {
             return;
         }
 
-        for pair in points.windows(2) {
-            self.add_band(pair[0], pair[1]);
+        // Where the bands of the lines at each point meet on the inner side of a corner.
+        let count = points.len();
+        let corner = |index: usize| -> Option<(PolylinePoint, PolylinePoint, PolylinePoint)> {
+            match index {
+                _ if index > 0 && index + 1 < count => Some((points[index - 1], points[index], points[index + 1])),
+                0 if polyline.closed && count > 2 => {
+                    let joined = PolylinePoint {
+                        incoming: points[count - 1].incoming,
+                        ..points[0]
+                    };
+                    Some((points[count - 2], joined, points[1]))
+                }
+                _ => None,
+            }
+        };
+        let mut meetings: Vec<Option<Point>> = Vec::with_capacity(count);
+        for index in 0..count {
+            let meeting = corner(index)
+                .filter(|_| self.for_rasterizer)
+                .and_then(|(before, point, after)| {
+                    let meeting = self.inner_meeting(before, point, after);
+                    // A corner whose bands do not meet within the halves of their lines leaves them overlapping,
+                    // unless it turns so little that the overlap is less wide than 1/256 of a unit.
+                    let (incoming, outgoing) = (point.incoming, point.outgoing);
+                    let cross = incoming.x * outgoing.y - incoming.y * outgoing.x;
+                    let nearly_straight = self.half_thickness * cross.abs() <= 1.0 / 256.0
+                        && incoming.x * outgoing.x + incoming.y * outgoing.y > 0.0;
+                    self.overlaps |= meeting.is_none() && !nearly_straight;
+                    meeting
+                });
+            meetings.push(meeting);
+        }
+        if polyline.closed && count > 2 {
+            meetings[count - 1] = meetings[0];
+        }
+        for (index, pair) in points.windows(2).enumerate() {
+            self.add_band(pair[0], pair[1], meetings[index], meetings[index + 1]);
         }
         for point in &points[1..points.len() - 1] {
             self.add_join(point.point, point.incoming, point.outgoing);
@@ -289,9 +364,40 @@ impl Stroker<'_> {
         }
     }
 
+    /// Where the inner edges of the bands of the lines before and after a corner cross, if they cross within
+    /// the halves of both lines that meet at the corner.
+    fn inner_meeting(&self, before: PolylinePoint, point: PolylinePoint, after: PolylinePoint) -> Option<Point> {
+        let (incoming, outgoing) = (point.incoming, point.outgoing);
+        let cross = incoming.x * outgoing.y - incoming.y * outgoing.x;
+        if cross == 0.0 {
+            return None;
+        }
+        // The inner side is the one that the path turns to.
+        let inner = if cross > 0.0 { 1.0 } else { -1.0 };
+        let edge_point = |at: Point, direction: Point| at.plus(normal(direction).scaled(inner * self.half_thickness));
+        let (a0, a1) = (
+            edge_point(before.point, before.outgoing),
+            edge_point(point.point, incoming),
+        );
+        let (b0, b1) = (
+            edge_point(point.point, outgoing),
+            edge_point(after.point, after.incoming),
+        );
+        let (a, b) = (a1.minus(a0), b1.minus(b0));
+        let denominator = a.x * b.y - a.y * b.x;
+        if denominator == 0.0 || !denominator.is_finite() {
+            return None;
+        }
+        let offset = b0.minus(a0);
+        let s = (offset.x * b.y - offset.y * b.x) / denominator;
+        let t = (offset.x * a.y - offset.y * a.x) / denominator;
+        ((0.5..=1.0).contains(&s) && (0.0..=0.5).contains(&t)).then(|| a0.plus(a.scaled(s)))
+    }
+
     /// The band that a line of the polyline sweeps, between the normals of the path where the line starts
-    /// and where it ends.
-    fn add_band(&mut self, from: PolylinePoint, to: PolylinePoint) {
+    /// and where it ends. At a corner where the inner edges meet, see `inner_meeting()`, the band ends at the
+    /// line from the corner to that meeting on its inner side.
+    fn add_band(&mut self, from: PolylinePoint, to: PolylinePoint, start: Option<Point>, end: Option<Point>) {
         let from_offset = normal(from.outgoing).scaled(self.half_thickness);
         let to_offset = normal(to.incoming).scaled(self.half_thickness);
         let corners = [
@@ -300,6 +406,41 @@ impl Stroker<'_> {
             to.point.minus(to_offset),
             from.point.minus(from_offset),
         ];
+        if (start.is_some() || end.is_some()) && is_convex(&corners) {
+            // The inner corner of the band at a meeting is the one nearer to it.
+            let nearer = |meeting: Point, a: usize, b: usize| {
+                if meeting.distance_to(corners[a]) <= meeting.distance_to(corners[b]) {
+                    a
+                } else {
+                    b
+                }
+            };
+            let mut outline: Vec<Point> = Vec::with_capacity(6);
+            let start_corner = start.map(|meeting| nearer(meeting, 0, 3));
+            let end_corner = end.map(|meeting| nearer(meeting, 1, 2));
+            for (index, corner) in corners.iter().enumerate() {
+                if start_corner == Some(index) {
+                    let meeting = start.expect("a corner that is cut has a meeting");
+                    // Going around the band, the start corner comes after the end corners when it is the last.
+                    if index == 3 {
+                        outline.extend([meeting, from.point]);
+                    } else {
+                        outline.extend([from.point, meeting]);
+                    }
+                } else if end_corner == Some(index) {
+                    let meeting = end.expect("a corner that is cut has a meeting");
+                    if index == 1 {
+                        outline.extend([meeting, to.point]);
+                    } else {
+                        outline.extend([to.point, meeting]);
+                    }
+                } else {
+                    outline.push(*corner);
+                }
+            }
+            self.add_convex_polygon(&outline);
+            return;
+        }
         if is_convex(&corners) {
             self.add_convex_polygon(&corners);
             return;
@@ -334,6 +475,7 @@ impl Stroker<'_> {
         };
         match self.style.join_style {
             JoinStyle::Round if half_turn_cosine < SMALLEST_HALF_TURN_COSINE_OF_A_SECTOR => {
+                self.overlaps |= self.for_rasterizer;
                 self.add_circle(point, self.half_thickness);
             }
             JoinStyle::Round => {
@@ -350,7 +492,9 @@ impl Stroker<'_> {
             // The miter is as long as the stroke is wide times one over the cosine of half the turn. One longer
             // than the limit is a bevel.
             JoinStyle::Miter
-                if half_turn_cosine > 0.0 && 1.0 / half_turn_cosine <= f64::from(self.style.miter_limit) =>
+                if (!self.for_rasterizer || half_turn_cosine > SMALLEST_HALF_TURN_COSINE_OF_A_MITER)
+                    && half_turn_cosine > 0.0
+                    && 1.0 / half_turn_cosine <= f64::from(self.style.miter_limit) =>
             {
                 self.add_convex_polygon(&[point, incoming_offset, miter_tip(), outgoing_offset]);
             }
@@ -364,6 +508,7 @@ impl Stroker<'_> {
     fn add_cap(&mut self, end: Point, direction: Point) {
         match self.style.cap_style {
             CapStyle::Butt => {}
+            CapStyle::Round if self.for_rasterizer => self.add_half_circle(end, direction),
             CapStyle::Round => self.add_circle(end, self.half_thickness),
             CapStyle::Square => {
                 let along = direction.scaled(self.half_thickness);
@@ -428,6 +573,30 @@ impl Stroker<'_> {
         self.output.contour_move_to(center.to_float());
         self.output.contour_line_to(from.to_float());
         self.output.contour_conic_to(control.to_float(), to.to_float(), weight);
+        self.output.contour_close();
+    }
+
+    /// Adds the half of the circle around the center that lies in the direction, as two quarter circles,
+    /// winding the same way as the polygons.
+    fn add_half_circle(&mut self, center: Point, direction: Point) {
+        let (along, across) = (
+            direction.scaled(self.half_thickness),
+            normal(direction).scaled(self.half_thickness),
+        );
+        // The ends of the half circle, in the order that winds the same way as the polygons.
+        let (first, last) = if direction.x * across.y - direction.y * across.x > 0.0 {
+            (center.minus(across), center.plus(across))
+        } else {
+            (center.plus(across), center.minus(across))
+        };
+        let weight = std::f32::consts::FRAC_1_SQRT_2;
+        let tip = center.plus(along);
+        self.output.contour_move_to(center.to_float());
+        self.output.contour_line_to(first.to_float());
+        self.output
+            .contour_conic_to(first.plus(along).to_float(), tip.to_float(), weight);
+        self.output
+            .contour_conic_to(last.plus(along).to_float(), last.to_float(), weight);
         self.output.contour_close();
     }
 

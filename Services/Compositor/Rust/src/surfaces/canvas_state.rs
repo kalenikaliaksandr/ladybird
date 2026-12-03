@@ -30,11 +30,17 @@
 //!   maps to an empty or an infinite one.
 //!
 //! Where the answer depends on pixels that only Skia's rasterizer knows, as on a rounded corner, a path, a turned rect
-//! or an edge too close to a whole pixel to tell, the clip is `Coverage::Unknown`, and the painter asks Skia.
+//! or an edge too close to a whole pixel to tell, the clip is `Coverage::Unknown`. Each level also has bounds of its own:
+//! the pixels outside of which the clip leaves nothing, as the renderer draws it, see `Level::bounds()`. Where the clip
+//! is `Coverage::Unknown`, the answers come from these bounds. They contain every pixel that Skia's clip covers, and
+//! they can be larger by a pixel, where Skia leaves out a pixel that the shape covers by too little. The replay then
+//! draws a little more than with Skia, which the clip hides. Only where these bounds are not known either, as for a
+//! shape behind the viewer, the painter asks Skia.
 
 use crate::raster_host::FfiCanvasState;
 use crate::surfaces::painter_calls::Call;
 use libcompositing_rust::display_list::commands::{ClipMode, ReplayClip, ReplayLayer};
+use libgfx_rust::path::Path;
 use libgfx_rust::path::ffi::PathGeometryData;
 use libgfx_rust::{AffineTransform, FloatMatrix4x4, FloatPoint, FloatVector3, IntRect, IntSize, WindingRule};
 use std::rc::Rc;
@@ -90,7 +96,7 @@ impl Edges {
     }
 
     /// The intersection, which is `EMPTY` where it is empty.
-    fn intersected(self, other: Self) -> Self {
+    pub fn intersected(self, other: Self) -> Self {
         let edges = Self {
             left: self.left.max(other.left),
             top: self.top.max(other.top),
@@ -109,7 +115,7 @@ impl Edges {
         }
     }
 
-    fn contains(self, other: Self) -> bool {
+    pub fn contains(self, other: Self) -> bool {
         self.left <= other.left && self.top <= other.top && self.right >= other.right && self.bottom >= other.bottom
     }
 }
@@ -200,9 +206,39 @@ pub enum ClipPath {
     },
     Serialized {
         bytes: Vec<u8>,
+        /// The path that the bytes describe, which is empty where they describe none, as for Skia.
+        path: Path,
         winding_rule: WindingRule,
         mode: ClipMode,
     },
+}
+
+impl ClipPath {
+    pub fn mode(&self) -> ClipMode {
+        match self {
+            Self::Geometry { .. } => ClipMode::Intersect,
+            Self::Serialized { mode, .. } => *mode,
+        }
+    }
+
+    /// The bounds of the points of the path, as (left, top, right, bottom). None for a path without points.
+    pub fn local_bounds(&self) -> Option<[f32; 4]> {
+        let bounds = |points: &[FloatPoint]| {
+            let first = points.first()?;
+            Some(points.iter().fold([first.x, first.y, first.x, first.y], |rect, point| {
+                [
+                    rect[0].min(point.x),
+                    rect[1].min(point.y),
+                    rect[2].max(point.x),
+                    rect[3].max(point.y),
+                ]
+            }))
+        };
+        match self {
+            Self::Geometry { points, .. } => bounds(points),
+            Self::Serialized { path, .. } => bounds(path.points()),
+        }
+    }
 }
 
 /// The call that opened a level, kept so that the Skia painter of the GPU painter can make the same call when it starts.
@@ -250,6 +286,7 @@ impl Opener {
                     bytes,
                     winding_rule,
                     mode,
+                    ..
                 } => f(Call::PushClipPathBytes {
                     bytes,
                     winding_rule: *winding_rule,
@@ -274,6 +311,7 @@ pub struct Level {
     coverage: Coverage,
     /// Where the pixels of the innermost layer start, in pixels of the target. Skia clips in those pixels.
     origin: (i32, i32),
+    bounds: Option<Edges>,
 }
 
 impl Level {
@@ -284,6 +322,17 @@ impl Level {
             _ => None,
         }
     }
+
+    /// The pixels outside of which the clip of the level leaves nothing: those of the coverage where it is known, else
+    /// the bounds of the shapes of the clips rounded out to whole pixels and intersected, where a shape that subtracts
+    /// changes nothing. None where they are not known.
+    pub fn bounds(&self) -> Option<Edges> {
+        self.bounds
+    }
+
+    pub fn coverage(&self) -> Coverage {
+        self.coverage
+    }
 }
 
 /// What Skia does with a layer that only has an opacity.
@@ -291,8 +340,6 @@ impl Level {
 pub enum LayerBounds {
     /// It makes a layer with these bounds, or empties the clip where they are empty.
     Known(Edges),
-    /// The clip around it is not one rect.
-    ClipNotRect,
     /// Only Skia knows.
     Unknown,
 }
@@ -331,6 +378,7 @@ impl CanvasState {
                 matrix,
                 coverage: Coverage::rect(surface.intersected(Edges::of(target.device_clip))),
                 origin: (0, 0),
+                bounds: Some(surface.intersected(Edges::of(target.device_clip))),
             }],
             changes: 1,
             antialiases: size.width <= LARGEST_ANTIALIASED_SIDE && size.height <= LARGEST_ANTIALIASED_SIDE,
@@ -377,17 +425,33 @@ impl CanvasState {
         self.top().coverage
     }
 
-    /// The clips that the next draw is clipped to, from the bounds of the innermost layer on, as plain data.
-    pub fn clip_elements(&self) -> impl Iterator<Item = &ClipElement> {
-        let first = self
-            .levels
+    /// See `Level::bounds()`.
+    pub fn bounds(&self) -> Option<Edges> {
+        self.top().bounds
+    }
+
+    /// Whether Skia antialiases clips on the surface.
+    pub fn antialiases(&self) -> bool {
+        self.antialiases
+    }
+
+    /// The index of the level of the innermost layer, or of the base. The clips that the next draw is clipped to are
+    /// those of this level and of the levels above it.
+    pub fn innermost_layer(&self) -> usize {
+        self.levels
             .iter()
             .rposition(|level| matches!(level.opener, Opener::Layer(_)))
-            .unwrap_or(0);
-        self.levels[first..].iter().filter_map(|level| match &level.opener {
-            Opener::Clip(element) => Some(element),
-            _ => None,
-        })
+            .unwrap_or(0)
+    }
+
+    /// The clips that the next draw is clipped to, from the bounds of the innermost layer on, as plain data.
+    pub fn clip_elements(&self) -> impl Iterator<Item = &ClipElement> {
+        self.levels[self.innermost_layer()..]
+            .iter()
+            .filter_map(|level| match &level.opener {
+                Opener::Clip(element) => Some(element),
+                _ => None,
+            })
     }
 
     /// Takes a state call: `set_matrix`, or a call that pushes a clip or a transform.
@@ -451,6 +515,7 @@ impl CanvasState {
             } => {
                 let path = ClipPath::Serialized {
                     bytes: bytes.to_vec(),
+                    path: Path::from_serialized_bytes(bytes),
                     winding_rule,
                     mode,
                 };
@@ -494,6 +559,7 @@ impl CanvasState {
             matrix,
             coverage: Coverage::rect(bounds),
             origin,
+            bounds: Some(if bounds.is_empty() { Edges::EMPTY } else { bounds }),
         });
     }
 
@@ -508,6 +574,10 @@ impl CanvasState {
 
     fn push(&mut self, opener: Opener, matrix: FloatMatrix4x4, coverage: Coverage) {
         let origin = self.top().origin;
+        let bounds = match coverage.bounds() {
+            Some(bounds) => Some(bounds),
+            None => self.shape_bounds(&opener),
+        };
         let serial = self.serial();
         self.levels.push(Level {
             serial,
@@ -516,7 +586,52 @@ impl CanvasState {
             matrix,
             coverage,
             origin,
+            bounds,
         });
+    }
+
+    /// The bounds of the clip after the opener, from the bounds before it and the shape of a clip, see `Level::bounds()`.
+    fn shape_bounds(&self, opener: &Opener) -> Option<Edges> {
+        let before = self.top().bounds;
+        let (shape, intersects) = match opener {
+            Opener::Clip(ClipElement::Rect { clip, matrix }) => {
+                let rect = sorted(make_xywh(clip.rect.x, clip.rect.y, clip.rect.width, clip.rect.height));
+                // NB: Skia ignores a rect that is not finite.
+                let shape = is_finite(&rect).then(|| map_rect_4x4(matrix, rect));
+                (shape, clip.mode == ClipMode::Intersect)
+            }
+            Opener::Clip(ClipElement::Path { path, matrix }) => (
+                path.local_bounds().map(|rect| map_rect_4x4(matrix, rect)),
+                path.mode() == ClipMode::Intersect,
+            ),
+            Opener::Clip(ClipElement::Polygon(vertices)) => {
+                let mut rect = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+                for vertex in vertices.iter() {
+                    rect = [
+                        rect[0].min(vertex.x),
+                        rect[1].min(vertex.y),
+                        rect[2].max(vertex.x),
+                        rect[3].max(vertex.y),
+                    ];
+                }
+                (Some(rect), true)
+            }
+            Opener::Base | Opener::Transform(_) | Opener::Layer(_) => (None, false),
+        };
+        let Some(shape) = shape.filter(|_| intersects) else {
+            return before;
+        };
+        // NaN edges, as from a rect that maps to nothing in front of the viewer, leave nothing.
+        let shape = if shape.iter().any(|edge| edge.is_nan()) {
+            Edges::EMPTY
+        } else {
+            round_out(shape)
+        };
+        let shape = if shape.is_empty() { Edges::EMPTY } else { shape };
+        Some(match before {
+            Some(before) => before.intersected(shape),
+            None => shape,
+        })
     }
 
     /// The clip after a path or a polygon: still empty where it was empty, else only Skia knows.
@@ -661,14 +776,25 @@ impl CanvasState {
         intersect_antialiased(edges, partial, mapped).unwrap_or(Coverage::Unknown)
     }
 
-    /// The bounds of the clip, as `device_clip_bounds` answers them. None where only Skia knows.
-    pub fn device_clip_bounds(&self) -> Option<IntRect> {
-        self.coverage().bounds().map(Edges::to_int_rect)
+    /// The bounds that the answers take: those of the coverage where Skia's are known, else the bounds of the level.
+    /// None where neither is known.
+    fn answer_bounds(&self) -> Option<Edges> {
+        self.coverage().bounds().or(self.top().bounds)
     }
 
-    /// Whether Skia's quickReject() rejects the rect. None where only Skia knows.
+    /// Whether the answers come from the bounds of the level, which can be larger than Skia's by a pixel.
+    pub fn answers_from_shape_bounds(&self) -> bool {
+        self.coverage() == Coverage::Unknown && self.top().bounds.is_some()
+    }
+
+    /// The bounds of the clip, as `device_clip_bounds` answers them. None where they are not known.
+    pub fn device_clip_bounds(&self) -> Option<IntRect> {
+        self.answer_bounds().map(Edges::to_int_rect)
+    }
+
+    /// Whether Skia's quickReject() rejects the rect, with the bounds of the answers. None where they are not known.
     pub fn would_be_fully_clipped(&self, rect: IntRect) -> Option<bool> {
-        let bounds = self.coverage().bounds()?;
+        let bounds = self.answer_bounds()?;
         let source = make_xywh(rect.x as f32, rect.y as f32, rect.width as f32, rect.height as f32);
         let mapped = map_rect_4x4(&self.matrix(), source);
         if !is_finite(&mapped) {
@@ -694,10 +820,11 @@ impl CanvasState {
         Some(!(left < right && top < bottom))
     }
 
-    /// The matrix and the clip as the host reads them from a Skia canvas. None where only Skia knows the clip.
+    /// The matrix and the clip as the host reads them from a Skia canvas, with the bounds of the answers. None where they
+    /// are not known.
     pub fn draw_state(&self, draws_lcd_text: bool) -> Option<FfiCanvasState> {
         let coverage = self.coverage();
-        let bounds = coverage.bounds()?;
+        let bounds = self.answer_bounds()?;
         let matrix = self.matrix();
         let m = &matrix.elements;
         Some(FfiCanvasState {
@@ -712,12 +839,12 @@ impl CanvasState {
         })
     }
 
-    /// What Skia does with a layer that only has an opacity, see SkCanvas::saveLayer().
+    /// What Skia does with a layer that only has an opacity, see SkCanvas::saveLayer(). Under a clip that is not one rect,
+    /// the bounds of the clip take the place of the rect, which Skia's are where it knows them. Else they can be larger
+    /// by a pixel, as in `Level::bounds()`.
     pub fn layer_bounds(&self, layer: &ReplayLayer) -> LayerBounds {
-        let clip = match self.coverage() {
-            Coverage::Rect(edges) => edges,
-            Coverage::Antialiased { .. } => return LayerBounds::ClipNotRect,
-            Coverage::Unknown => return LayerBounds::Unknown,
+        let Some(clip) = self.answer_bounds() else {
+            return LayerBounds::Unknown;
         };
         // The paint has nothing to draw where its alpha rounds to 0.
         if layer.opacity < 1.0 && round_to_int(layer.opacity.clamp(0.0, 1.0) * 255.0) == 0 {
@@ -946,7 +1073,7 @@ fn pre_scale(matrix: &mut FloatMatrix4x4, x: f32, y: f32) {
 }
 
 /// See SkM44::normalizePerspective().
-fn normalized_perspective(matrix: &FloatMatrix4x4) -> FloatMatrix4x4 {
+pub fn normalized_perspective(matrix: &FloatMatrix4x4) -> FloatMatrix4x4 {
     let mut result = *matrix;
     let m = &mut result.elements;
     let w = m[3][3];
@@ -960,7 +1087,7 @@ fn normalized_perspective(matrix: &FloatMatrix4x4) -> FloatMatrix4x4 {
 }
 
 /// Whether the 3x3 matrix that Skia makes of the 4x4 one only scales and translates, see SkMatrix::getType().
-fn is_scale_translate(matrix: &FloatMatrix4x4) -> bool {
+pub fn is_scale_translate(matrix: &FloatMatrix4x4) -> bool {
     let m = &matrix.elements;
     m[3][0] == 0.0 && m[3][1] == 0.0 && m[3][3] == 1.0 && m[0][1] == 0.0 && m[1][0] == 0.0
 }
@@ -1010,11 +1137,11 @@ fn is_invertible(matrix: &FloatMatrix4x4) -> bool {
 }
 
 /// SkRect::MakeXYWH().
-fn make_xywh(x: f32, y: f32, width: f32, height: f32) -> [f32; 4] {
+pub fn make_xywh(x: f32, y: f32, width: f32, height: f32) -> [f32; 4] {
     [x, y, x + width, y + height]
 }
 
-fn sorted(rect: [f32; 4]) -> [f32; 4] {
+pub fn sorted(rect: [f32; 4]) -> [f32; 4] {
     [
         rect[0].min(rect[2]),
         rect[1].min(rect[3]),
@@ -1023,12 +1150,12 @@ fn sorted(rect: [f32; 4]) -> [f32; 4] {
     ]
 }
 
-fn is_finite(rect: &[f32; 4]) -> bool {
+pub fn is_finite(rect: &[f32; 4]) -> bool {
     rect.iter().all(|value| value.is_finite())
 }
 
 /// See SkMatrix::mapRect() for a matrix that only scales and translates.
-fn map_rect_scale_translate(matrix: &FloatMatrix4x4, rect: [f32; 4]) -> [f32; 4] {
+pub fn map_rect_scale_translate(matrix: &FloatMatrix4x4, rect: [f32; 4]) -> [f32; 4] {
     let m = &matrix.elements;
     let (scale_x, scale_y, translate_x, translate_y) = (m[0][0], m[1][1], m[0][3], m[1][3]);
     let (left, top) = (rect[0] * scale_x + translate_x, rect[1] * scale_y + translate_y);
@@ -1043,7 +1170,7 @@ fn map_rect_scale_translate(matrix: &FloatMatrix4x4, rect: [f32; 4]) -> [f32; 4]
 }
 
 /// See SkMatrixPriv::MapRect() for a 4x4 matrix, which clips to w > 0 under perspective.
-fn map_rect_4x4(matrix: &FloatMatrix4x4, rect: [f32; 4]) -> [f32; 4] {
+pub fn map_rect_4x4(matrix: &FloatMatrix4x4, rect: [f32; 4]) -> [f32; 4] {
     let m = &matrix.elements;
     let has_perspective = m[3][0] != 0.0 || m[3][1] != 0.0 || m[3][2] != 0.0 || m[3][3] != 1.0;
     // Skia's min() of vectors, lane by lane.
@@ -1100,7 +1227,7 @@ fn map_rect_4x4(matrix: &FloatMatrix4x4, rect: [f32; 4]) -> [f32; 4] {
 }
 
 /// Skia's nearly_integral(): within 1/8 of a pixel of a whole pixel, which its antialiasing does not tell apart.
-fn is_nearly_whole(value: f32) -> bool {
+pub fn is_nearly_whole(value: f32) -> bool {
     let value = value + 0.125;
     value - value.floor() < 0.25
 }
@@ -1114,7 +1241,7 @@ fn saturate_to_int(value: f32) -> i32 {
 }
 
 /// sk_float_round2int(), which rounds halves up in doubles.
-fn round_to_int(value: f32) -> i32 {
+pub fn round_to_int(value: f32) -> i32 {
     saturate_to_int((f64::from(value) + 0.5).floor() as f32)
 }
 
@@ -1127,7 +1254,7 @@ fn ceil_to_int(value: f32) -> i32 {
 }
 
 /// SkRect::roundOut().
-fn round_out(rect: [f32; 4]) -> Edges {
+pub fn round_out(rect: [f32; 4]) -> Edges {
     Edges {
         left: floor_to_int(rect[0]),
         top: floor_to_int(rect[1]),

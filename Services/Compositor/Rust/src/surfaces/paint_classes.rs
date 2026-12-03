@@ -7,7 +7,7 @@
 //! The class of each call of the GPU painter. gpu_painter.rs tells what the painter does with each class:
 //!
 //! 1. State: the matrix, the clip and queries. The painter keeps the save stack itself, see canvas_state.rs.
-//! 2. Native leaf: a draw that the GPU does exactly as Skia does.
+//! 2. Native leaf: a draw that the GPU does as Skia does, up to the antialiasing of edges that are not on whole pixels.
 //! 3. Self-contained fallback: Skia draws it into the transparent scratch, and the scratch is cut into the target later.
 //! 4. Destination-reading fallback: Skia draws it over the pixels of the target, which are read back first.
 //! 5. Native layer: a layer that only has an opacity. The GPU draws its content into a texture of its own.
@@ -80,30 +80,18 @@ pub fn class_of(call: &Call<'_>) -> Class {
 
         Call::FillRect(fill) => {
             let bound = Bound::Local(fill.rect.to_float());
-            match fill.compositing_and_blending_operator {
-                CompositingAndBlendingOperator::Normal | CompositingAndBlendingOperator::SourceOver => {
-                    Class::NativeLeaf(Fallback::SelfContained(bound))
-                }
-                // Skia replaces what lies below, so where Skia draws it, it reads the destination.
-                CompositingAndBlendingOperator::Copy => Class::NativeLeaf(Fallback::ReadsDestination {
+            if is_source_over(fill.compositing_and_blending_operator) {
+                Class::NativeLeaf(Fallback::SelfContained(bound))
+            } else {
+                // Skia blends with what lies below, so where Skia draws it, it reads the destination.
+                Class::NativeLeaf(Fallback::ReadsDestination {
                     writes: bound,
                     reads_around: false,
-                }),
-                _ => Class::Fallback(Fallback::ReadsDestination {
-                    writes: bound,
-                    reads_around: false,
-                }),
+                })
             }
         }
-        // The GPU covers the pixels on a curved edge other than Skia does, by up to a tenth of a pixel, so only a
-        // rect without rounded corners is native.
         Call::FillRectWithRoundedCorners(fill) => {
-            let bound = Fallback::SelfContained(Bound::Local(fill.rect.to_float()));
-            if fill.corner_radii.has_any_radius() {
-                Class::Fallback(bound)
-            } else {
-                Class::NativeLeaf(bound)
-            }
+            Class::NativeLeaf(Fallback::SelfContained(Bound::Local(fill.rect.to_float())))
         }
         Call::DrawSurface(draw) => {
             Class::NativeLeaf(Fallback::SelfContained(Bound::Local(draw.target_rect.to_float())))
@@ -185,20 +173,23 @@ fn class_of_command(call: &Call<'_>, command_type: DisplayListCommandType) -> Cl
         // Without LCD text, which a painting on the GPU does not draw, glyph runs draw with source-over.
         T::PaintCaret | T::DrawGlyphRun => Class::NativeLeaf(Fallback::SelfContained(bound)),
         // These draw with source-over.
-        T::DrawCanvas | T::DrawTiledDecodedImageFrame => Class::NativeLeaf(Fallback::SelfContained(bound)),
+        T::DrawCanvas
+        | T::DrawTiledDecodedImageFrame
+        | T::FillRoundedRectRing
+        | T::StrokePath
+        | T::DrawEllipse
+        | T::DrawLine
+        | T::DrawRect => Class::NativeLeaf(Fallback::SelfContained(bound)),
         // Without LCD text, these draw with source-over too.
         T::PaintOuterBoxShadow
         | T::PaintInnerBoxShadow
         | T::PaintPathBoxShadow
         | T::PaintTextShadow
-        | T::FillRoundedRectRing
-        | T::StrokePath
-        | T::DrawEllipse
-        | T::DrawLine
-        | T::DrawRect
         | T::DrawVideoFrame
         | T::BackdropFilterRegion => self_contained,
-        T::FillPath => by_operator(call.command::<FillPath>().map(|c| c.compositing_and_blending_operator)),
+        T::FillPath => native(by_operator(
+            call.command::<FillPath>().map(|c| c.compositing_and_blending_operator),
+        )),
         T::PaintLinearGradient => by_operator(
             call.command::<PaintLinearGradient>()
                 .map(|c| c.compositing_and_blending_operator),
