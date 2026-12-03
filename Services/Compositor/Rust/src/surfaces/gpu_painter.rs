@@ -147,6 +147,7 @@ impl DrawList {
                         y: mask.y,
                         color: *color,
                         opacity: 1.0,
+                        blend_mode: BlendMode::SourceOver,
                     }));
                 }
                 ListedDraw::Images(range) => draws.extend(self.images[range.clone()].iter().map(ImageDraw::as_draw)),

@@ -84,14 +84,20 @@ fn vertex_main(@builtin(vertex_index) vertex: u32, instance: InstanceInput) -> V
     );
 }
 
-@fragment
-fn fill_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
+// The premultiplied color that a draw paints at its pixel, and the coverage of the pixel.
+struct Painted {
+    color: vec4<f32>,
+    coverage: f32,
+}
+
+// Discards the pixels that the fill does not cover.
+fn fill_painted(varyings: Varyings) -> Painted {
     let clip = clip_coverage(varyings.draw_clip, varyings.position.xy);
     if clip <= 0.0 {
         discard;
     }
     if varyings.flags == 0u {
-        return varyings.color * clip;
+        return Painted(varyings.color, clip);
     }
     let to_local_rows = array<vec3<f32>, 3>(varyings.to_local_x, varyings.to_local_y, varyings.to_local_w);
     var color = varyings.color;
@@ -101,14 +107,20 @@ fn fill_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
         color = gradient_color(paint - 1u, local.xy / local.z, varyings.position.xy, color);
     }
     if (varyings.flags & 1u) == 0u {
-        return color * clip;
+        return Painted(color, clip);
     }
     let shape = Shape(to_local_rows, varyings.rect, varyings.radii_x, varyings.radii_y);
     let coverage = fill_coverage(shape, varyings.position.xy) * clip;
     if coverage <= 0.0 {
         discard;
     }
-    return color * coverage;
+    return Painted(color, coverage);
+}
+
+@fragment
+fn fill_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
+    let painted = fill_painted(varyings);
+    return painted.color * painted.coverage;
 }
 
 // Returns the texel of `texture` at the point `texel` in texels, read from the texels of `source` (left, top, right,

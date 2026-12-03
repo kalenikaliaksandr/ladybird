@@ -97,6 +97,13 @@ impl Instance {
         self
     }
 
+    /// The same texture draw, with its texels scaled by the opacity, without the blending of Skia's blitter for
+    /// source-over, which only that blending gives.
+    pub(crate) fn without_blitter_opacity(mut self) -> Self {
+        self.flags &= !OPACITY_BELOW_ONE;
+        self
+    }
+
     /// The same texture draw, from a mask in the premultiplied color.
     pub(crate) fn with_mask_color(mut self, color: [f32; 4]) -> Self {
         self.color = color;
