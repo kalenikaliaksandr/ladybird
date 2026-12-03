@@ -347,6 +347,8 @@ pub struct GpuComposition {
     images: RefCell<ImageTextures>,
     /// A developer mode that paints each painting with Skia too and compares the pixels, see painter_differential.rs.
     checks_paints_against_skia: bool,
+    /// In that mode, whether the Skia painter of each GPU painter starts with the paint, to compare every answer.
+    checks_answers: bool,
     differential: RefCell<DifferentialCounters>,
 }
 
@@ -361,7 +363,9 @@ const CHECKED_TOTALS_LOG_INTERVAL: Duration = Duration::from_secs(1);
 impl GpuComposition {
     pub fn new(device: &GpuDevice, shared_textures: Option<SharedTextures>, host: FfiRasterHost) -> Self {
         let renderer = Renderer::new(&device.device, &device.queue);
-        let checks_paints_against_skia = std::env::var_os("LADYBIRD_WGPU_PAINTING_CHECK_AGAINST_SKIA").is_some();
+        let check = std::env::var_os("LADYBIRD_WGPU_PAINTING_CHECK_AGAINST_SKIA");
+        let checks_paints_against_skia = check.is_some();
+        let checks_answers = check.is_some_and(|value| value != "lazy");
         Self {
             device: device.device.clone(),
             queue: device.queue.clone(),
@@ -380,6 +384,7 @@ impl GpuComposition {
             spare_scratches: RefCell::default(),
             spare_layer_textures: RefCell::default(),
             checks_paints_against_skia,
+            checks_answers,
             differential: RefCell::default(),
         }
     }
@@ -469,13 +474,10 @@ impl GpuComposition {
         self.paint_depth.set(depth + 1);
         let work_before = self.frame.borrow().gpu_work();
         let start = Instant::now();
-        let scratch = match self.reason_to_paint_with_skia(surface, allows_lcd_text) {
-            Some(reason) => Err(reason),
-            None => self.take_scratch(surface).ok_or(WholeSkiaPaint::NoScratch),
-        };
-        let on_gpu = scratch.is_ok();
-        match scratch {
-            Ok(scratch) => self.paint_on_gpu(context_id, surface, scratch, resources, allows_lcd_text, paint),
+        let target_state = self.state_to_paint_on_gpu(surface, allows_lcd_text);
+        let on_gpu = target_state.is_ok();
+        match target_state {
+            Ok(state) => self.paint_on_gpu(context_id, surface, state, resources, allows_lcd_text, paint),
             Err(reason) => {
                 self.frame.borrow_mut().painter.whole_skia_paints[reason as usize] += 1;
                 paint_through_host(
@@ -506,26 +508,28 @@ impl GpuComposition {
         }
     }
 
-    fn reason_to_paint_with_skia(
+    /// The matrix and the clip of the canvas of the surface, where a painter of the GPU can paint into it.
+    fn state_to_paint_on_gpu(
         self: &Rc<Self>,
         surface: &Rc<PaintingSurface>,
         allows_lcd_text: bool,
-    ) -> Option<WholeSkiaPaint> {
+    ) -> Result<FfiCanvasState, WholeSkiaPaint> {
         let state = self.canvas_state(surface);
         if allows_lcd_text && state.draws_lcd_text {
-            return Some(WholeSkiaPaint::LcdText);
+            return Err(WholeSkiaPaint::LcdText);
         }
         if !state.is_scale_translate || !state.clip_is_rect {
-            return Some(WholeSkiaPaint::TargetState);
+            return Err(WholeSkiaPaint::TargetState);
         }
-        self.ensure_texture(surface).err().map(|_| WholeSkiaPaint::NoTexture)
+        self.ensure_texture(surface).map_err(|_| WholeSkiaPaint::NoTexture)?;
+        Ok(state)
     }
 
     fn paint_on_gpu(
         self: &Rc<Self>,
         context_id: u64,
         target: &Rc<PaintingSurface>,
-        scratch: Scratch,
+        target_state: FfiCanvasState,
         resources: PaintingResources,
         allows_lcd_text: bool,
         paint: impl FnOnce(&mut FfiRasterPainter),
@@ -534,25 +538,32 @@ impl GpuComposition {
         self.flush_painters();
         self.make_texture_current(target, true, false);
         target_texture_is_current(target);
-        let mut painter = GpuPainter::begin(self, target, scratch, context_id, resources, allows_lcd_text);
+        let mut painter = GpuPainter::begin(self, target, target_state, context_id, resources, allows_lcd_text);
         if self.checks_paints_against_skia {
             painter.reference = Reference::begin(self, target, context_id, resources, allows_lcd_text);
         }
         paint(&mut painter_calls::painter_for(&mut painter));
         let (scratch, counters, reference) = painter.finish();
         if let Some(reference) = reference {
-            reference.compare(self, target, &scratch, &counters);
+            reference.compare(self, target, scratch.as_ref(), &counters);
         }
         self.frame.borrow_mut().painter.add(&counters);
-        let mut spares = self.spare_scratches.borrow_mut();
-        spares.push(scratch);
-        if spares.len() > SPARE_SCRATCH_COUNT {
-            spares.remove(0);
+        if let Some(scratch) = scratch {
+            let mut spares = self.spare_scratches.borrow_mut();
+            spares.push(scratch);
+            if spares.len() > SPARE_SCRATCH_COUNT {
+                spares.remove(0);
+            }
         }
     }
 
+    /// In the check against Skia, whether each answer of a GPU painter is compared with Skia's.
+    pub(super) fn checks_answers(&self) -> bool {
+        self.checks_answers
+    }
+
     /// A transparent scratch surface of the size of the target, made like it.
-    fn take_scratch(&self, target: &Rc<PaintingSurface>) -> Option<Scratch> {
+    pub(super) fn take_scratch(&self, target: &Rc<PaintingSurface>) -> Option<Scratch> {
         let size = target.size();
         let mut spares = self.spare_scratches.borrow_mut();
         if let Some(index) = spares.iter().position(|scratch| scratch.surface.size() == size) {

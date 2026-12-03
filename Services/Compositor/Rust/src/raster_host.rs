@@ -243,7 +243,7 @@ pub struct FfiLayerPixels {
 
 /// The matrix and the clip of the Skia canvas of a surface, as the host writes them.
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct FfiCanvasState {
     /// Whether the matrix only scales and translates, by the values below.
     pub is_scale_translate: bool,
@@ -271,7 +271,8 @@ pub struct FfiGlyphRun {
     /// The scale of the canvas matrix, which only scales and translates, by positive factors.
     pub matrix_scale_x: f32,
     pub matrix_scale_y: f32,
-    /// The surface that the run is drawn into. Its text contrast and gamma change the masks.
+    /// A surface with the text settings of the one that the run is drawn into. Its text contrast and gamma change the
+    /// masks.
     pub surface: *const PaintingSurface,
 }
 

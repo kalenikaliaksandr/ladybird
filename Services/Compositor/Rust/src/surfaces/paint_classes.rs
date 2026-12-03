@@ -6,7 +6,7 @@
 
 //! The class of each call of the GPU painter. gpu_painter.rs tells what the painter does with each class:
 //!
-//! 1. State: the matrix, the clip and queries. The shadow, a Skia painter, always takes them.
+//! 1. State: the matrix, the clip and queries. The painter keeps the save stack itself, see canvas_state.rs.
 //! 2. Native leaf: a draw that the GPU does exactly as Skia does.
 //! 3. Self-contained fallback: Skia draws it into the transparent scratch, and the scratch is cut into the target later.
 //! 4. Destination-reading fallback: Skia draws it over the pixels of the target, which are read back first.
