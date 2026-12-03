@@ -250,8 +250,8 @@ fn fragment_main(varyings: Varyings) -> @location(0) vec4<f32> {
     return image_color(varyings) * coverage;
 }
 
-// The premultiplied color of the image at the pixel.
-fn image_color(varyings: Varyings) -> vec4<f32> {
+// The filtered texels of the image at the pixel, as the texture holds them.
+fn filtered_color(varyings: Varyings) -> vec4<f32> {
     let flags = varyings.flags;
     let to_local_rows = array<vec3<f32>, 3>(varyings.to_local_x, varyings.to_local_y, varyings.to_local_w);
     let local = to_local(to_local_rows, varyings.position.xy);
@@ -267,6 +267,13 @@ fn image_color(varyings: Varyings) -> vec4<f32> {
     if weight > 0.0 {
         color = mix(color, sample_level(varyings, point, level + 1u), weight);
     }
+    return color;
+}
+
+// The premultiplied color of the image at the pixel.
+fn image_color(varyings: Varyings) -> vec4<f32> {
+    let flags = varyings.flags;
+    var color = filtered_color(varyings);
     let unpremultiplied = ((flags >> ALPHA_SHIFT) & 3u) == UNPREMULTIPLIED;
     if (flags & ROUNDED) != 0u {
         // As in Skia, the filtered color is rounded to 8 bits, and premultiplied as 8-bit colors are. The products are

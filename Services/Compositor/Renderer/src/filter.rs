@@ -1689,7 +1689,8 @@ impl<'a> Runner<'_, 'a> {
         filter: Filter,
         bounds: Edges,
     ) -> Result<Option<Image<'a>>, DoesNotFit> {
-        if source.is_empty_or_invalid() || destination.is_empty_or_invalid() {
+        // A texture in another color space than sRGB draws nothing here, see `Renderer::create_image()`.
+        if source.is_empty_or_invalid() || destination.is_empty_or_invalid() || texture.is_converted() {
             return Ok(None);
         }
         let [left, top, right, bottom] = source.edges().map(f64::from);

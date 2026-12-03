@@ -1,0 +1,525 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! Video frames whose planes are in memory: the upload of the planes, and the render pass that converts them into a
+//! texture of the format of targets, which draws then read as an opaque image.
+//!
+//! The pass gives the pixels that the player gives when it converts a frame in memory: each chroma sample covers the
+//! pixels of its block (no interpolation), the matrix of ITU-T H.273 converts Y'CbCr to R'G'B' in floats, and the
+//! target rounds the result to 8 bits. Draws filter that texture and convert its color space to sRGB after the filter,
+//! as Skia filters the RGB image of the frame. A frame with a tone map leaves the pass in sRGB: the pass rounds R'G'B'
+//! to 8 bits, as the RGB image of the player holds it, decodes it to linear light, maps the light into SDR and encodes
+//! it.
+//!
+//! The planes go into textures of integer formats: R8Uint and Rg8Uint, or R16Uint and Rg16Uint for samples of more than
+//! 8 bits. Every device loads texels from these formats without features; the formats of 16-bit normalized samples need
+//! a feature. A pool keeps the textures of the planes, so that the frames of a video that plays take no new textures:
+//! the textures of one frame go back to the pool when its pass is recorded, and the next frame of the same layout and
+//! size takes them. The texture of a frame stays its own, so that it can be drawn many times, in many tiles and while
+//! the video pauses, and `Renderer::update_video_frame()` puts the next frame into it.
+
+use crate::source_color::{self, ColorSpace, ParametricCurve, TransferFunction};
+use ak::math::exp2;
+
+/// A frame of video whose planes are in memory.
+#[derive(Clone, Copy, Debug)]
+pub struct VideoFrame<'a> {
+    pub width: u32,
+    pub height: u32,
+    /// The bits of each sample, from 8 to 16. A sample of more than 8 bits takes two bytes in native byte order.
+    pub bit_depth: u32,
+    /// Whether the chroma planes have half the luma samples along x and along y: 4:2:0 subsamples both, 4:2:2 only x,
+    /// 4:4:0 only y. A chroma plane is (luma size + 1) / 2 samples along a subsampled axis.
+    pub subsampling_x: bool,
+    pub subsampling_y: bool,
+    pub planes: VideoPlanes<'a>,
+    pub matrix: YuvMatrix,
+    /// Full range uses all values of the samples. Limited range ("studio swing") puts black at 16 and white at 235 for
+    /// luma, and the chroma between 16 and 240, at 8 bits, and at those values times 2^(bit depth - 8) for more bits.
+    pub full_range: bool,
+    /// The color space of the R'G'B' values. Draws convert it to sRGB, unless the frame has a tone map.
+    pub color_space: &'a ColorSpace,
+    /// A frame of high dynamic range, such as PQ and HLG, maps its light into SDR, see `ToneMap`.
+    pub tone_map: Option<ToneMap>,
+}
+
+/// The planes of a frame.
+#[derive(Clone, Copy, Debug)]
+pub enum VideoPlanes<'a> {
+    /// A plane of Y, of U and of V. Samples of more than 8 bits are in the low bits of their two bytes.
+    Planar { y: Plane<'a>, u: Plane<'a>, v: Plane<'a> },
+    /// A plane of Y and a plane of U and V that alternate, as NV12 and P010 hold them. Samples of more than 8 bits are
+    /// in the high bits of their two bytes.
+    Biplanar { y: Plane<'a>, uv: Plane<'a> },
+}
+
+/// The samples of a plane: row r starts at `data[r * stride]`.
+#[derive(Clone, Copy, Debug)]
+pub struct Plane<'a> {
+    pub data: &'a [u8],
+    pub stride: usize,
+}
+
+/// How the samples of a frame map to R'G'B', ITU-T H.273, section 8.3.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum YuvMatrix {
+    /// Y'CbCr with the luma coefficients KR and KB of ITU-T H.273, table 4, such as KR = 0.2126 and KB = 0.0722 of
+    /// BT.709.
+    Coefficients { kr: f32, kb: f32 },
+    /// MatrixCoefficients 0: the planes hold G, B and R. As the player does, full range takes the top 8 bits of each
+    /// sample, and limited range clamps it to the range and scales it with rounding.
+    Identity,
+}
+
+/// The map of the light of a frame of high dynamic range into SDR, after the one that the player makes for frames
+/// without a tone map of their own: the light of the brightest channel of a pixel in the BT.2020 primaries sets one
+/// gain for all channels. Up to the reference white, the gain is constant; above it, a curve takes the light to the
+/// peak of the content, which maps to SDR white; brighter light also maps to SDR white. The gain and the end points
+/// follow the player; the curve between them is an approximation of the curve of the player, see `roll_off()`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ToneMap {
+    /// log2 of the luminance of the peak of the content over that of its reference white, the light that the transfer
+    /// function of the frame maps to 1. At 0 or less, the light passes as it is.
+    pub headroom: f32,
+    /// The curve from encoded values to linear light, which encodes the mapped light. The result counts as sRGB.
+    pub encoding: ParametricCurve,
+}
+
+/// Why a frame cannot be converted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FrameError {
+    Invalid,
+    TooLarge,
+}
+
+/// The textures of planes in the pool that wait for the next frame. More free sets go, the oldest first.
+const MAX_FREE_SETS: usize = 2;
+
+/// The texels of the parameters of a pass, see video.wgsl.
+const PARAMETER_TEXELS: u32 = 16;
+/// The first texel of the data of the conversion of the color space to linear BT.2020, for a tone map.
+const CONVERSION_TEXEL: usize = 8;
+
+// The flags of a pass, as in video.wgsl.
+const BIPLANAR: u32 = 1;
+const IDENTITY: u32 = 1 << 1;
+const FULL_RANGE: u32 = 1 << 2;
+const TONE_MAP: u32 = 1 << 3;
+const ROLL_OFF: u32 = 1 << 4;
+
+// The pass reads three planes and the parameters from one bind group.
+const _: () = {
+    let limits = wgpu::Limits::downlevel_webgl2_defaults();
+    assert!(4 <= limits.max_sampled_textures_per_shader_stage);
+    assert!(1 <= limits.max_bind_groups);
+    assert!(PARAMETER_TEXELS <= limits.max_texture_dimension_2d);
+    assert!(CONVERSION_TEXEL + source_color::CONVERSION_TEXELS <= PARAMETER_TEXELS as usize);
+};
+
+/// What sets the textures of the planes apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlaneLayout {
+    biplanar: bool,
+    /// Two bytes per sample.
+    wide: bool,
+    luma: (u32, u32),
+    chroma: (u32, u32),
+}
+
+impl PlaneLayout {
+    fn sample_bytes(self) -> usize {
+        if self.wide { 2 } else { 1 }
+    }
+}
+
+/// The textures of the planes of one layout and size, the texture of the parameters of the pass, and the bind group of
+/// all of them.
+struct PlaneSet {
+    layout: PlaneLayout,
+    planes: Vec<wgpu::Texture>,
+    parameters: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+}
+
+impl PlaneSet {
+    fn bytes(&self) -> u64 {
+        self.planes
+            .iter()
+            .map(|texture| {
+                let texel = texture.format().block_copy_size(None).unwrap_or(1);
+                u64::from(texture.width()) * u64::from(texture.height()) * u64::from(texel)
+            })
+            .sum::<u64>()
+            + u64::from(PARAMETER_TEXELS) * 16
+    }
+}
+
+/// The pipeline of the pass, which the renderer makes on first use, and the pool of the textures of planes.
+pub(crate) struct VideoConverter {
+    bind_group_layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+    free: Vec<PlaneSet>,
+}
+
+impl VideoConverter {
+    pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let entry = |binding, sample_type| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("compositor_renderer video planes"),
+            entries: &[
+                entry(0, wgpu::TextureSampleType::Uint),
+                entry(1, wgpu::TextureSampleType::Uint),
+                entry(2, wgpu::TextureSampleType::Uint),
+                entry(3, wgpu::TextureSampleType::Float { filterable: false }),
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("compositor_renderer video"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("compositor_renderer video"),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(include_str!("source_color.wgsl"), include_str!("video.wgsl")).into(),
+            ),
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("video"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vertex_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fragment_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self {
+            bind_group_layout,
+            pipeline,
+            free: Vec::new(),
+        }
+    }
+
+    /// Uploads the planes of the frame and records the pass that converts them into `target`, which has the size of
+    /// the frame. The frame was checked with `output_conversion()`.
+    pub(crate) fn convert(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &VideoFrame<'_>,
+        target: &wgpu::TextureView,
+    ) -> Result<(), FrameError> {
+        let layout = plane_layout(frame)?;
+        let parameters = parameters(frame)?;
+        let set = match self.free.iter().position(|set| set.layout == layout) {
+            Some(index) => self.free.remove(index),
+            None => self.create_set(device, layout),
+        };
+        let planes = match &frame.planes {
+            VideoPlanes::Planar { y, u, v } => [Some(y), Some(u), Some(v)],
+            VideoPlanes::Biplanar { y, uv } => [Some(y), Some(uv), None],
+        };
+        for (texture, plane) in set.planes.iter().zip(planes.into_iter().flatten()) {
+            queue.write_texture(
+                texture.as_image_copy(),
+                plane.data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(plane.stride as u32),
+                    rows_per_image: None,
+                },
+                texture.size(),
+            );
+        }
+        queue.write_texture(
+            set.parameters.as_image_copy(),
+            bytemuck::cast_slice(&parameters),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(PARAMETER_TEXELS * 16),
+                rows_per_image: None,
+            },
+            set.parameters.size(),
+        );
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("compositor_renderer video"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &set.bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        // The writes and the pass of the next frame that takes these textures come after this pass on the queue.
+        self.free.push(set);
+        if self.free.len() > MAX_FREE_SETS {
+            self.free.remove(0);
+        }
+        Ok(())
+    }
+
+    fn create_set(&self, device: &wgpu::Device, layout: PlaneLayout) -> PlaneSet {
+        let create = |label, (width, height), format| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        };
+        let (single, double) = if layout.wide {
+            (wgpu::TextureFormat::R16Uint, wgpu::TextureFormat::Rg16Uint)
+        } else {
+            (wgpu::TextureFormat::R8Uint, wgpu::TextureFormat::Rg8Uint)
+        };
+        let mut planes = vec![create("compositor_renderer video luma", layout.luma, single)];
+        if layout.biplanar {
+            planes.push(create("compositor_renderer video chroma", layout.chroma, double));
+        } else {
+            planes.push(create("compositor_renderer video chroma", layout.chroma, single));
+            planes.push(create("compositor_renderer video chroma", layout.chroma, single));
+        }
+        let parameters = create(
+            "compositor_renderer video parameters",
+            (PARAMETER_TEXELS, 1),
+            wgpu::TextureFormat::Rgba32Float,
+        );
+        let views: Vec<wgpu::TextureView> = planes
+            .iter()
+            .chain([&parameters])
+            .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()))
+            .collect();
+        // A frame of two planes reads its second plane at the binding of the third as well.
+        let view_of_binding = [0, 1, if layout.biplanar { 1 } else { 2 }, views.len() - 1];
+        let entries: Vec<wgpu::BindGroupEntry<'_>> = view_of_binding
+            .iter()
+            .enumerate()
+            .map(|(binding, view)| wgpu::BindGroupEntry {
+                binding: binding as u32,
+                resource: wgpu::BindingResource::TextureView(&views[*view]),
+            })
+            .collect();
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("compositor_renderer video planes"),
+            layout: &self.bind_group_layout,
+            entries: &entries,
+        });
+        PlaneSet {
+            layout,
+            planes,
+            parameters,
+            bind_group,
+        }
+    }
+
+    /// The bytes of the textures of planes that the pool holds.
+    pub(crate) fn pool_bytes(&self) -> u64 {
+        self.free.iter().map(PlaneSet::bytes).sum()
+    }
+}
+
+/// The data of the conversion of the texels that the pass writes to sRGB, which draws apply: that of the color space of
+/// the frame, or None for a frame in sRGB or with a tone map, whose pass writes sRGB.
+pub(crate) fn output_conversion(frame: &VideoFrame<'_>, max_side: u32) -> Result<Option<Vec<[f32; 4]>>, FrameError> {
+    plane_layout(frame)?;
+    if frame.width > max_side || frame.height > max_side {
+        return Err(FrameError::TooLarge);
+    }
+    if frame.tone_map.is_some() {
+        return Ok(None);
+    }
+    source_color::conversion_to_srgb(frame.color_space).map_err(|_| FrameError::Invalid)
+}
+
+/// The layout and the sizes of the planes of the frame, which must fit the memory of each plane.
+fn plane_layout(frame: &VideoFrame<'_>) -> Result<PlaneLayout, FrameError> {
+    if frame.width == 0 || frame.height == 0 || !(8..=16).contains(&frame.bit_depth) {
+        return Err(FrameError::Invalid);
+    }
+    let subsampled = |size: u32, subsampled: bool| (size + u32::from(subsampled)) >> u32::from(subsampled);
+    let layout = PlaneLayout {
+        biplanar: matches!(frame.planes, VideoPlanes::Biplanar { .. }),
+        wide: frame.bit_depth > 8,
+        luma: (frame.width, frame.height),
+        chroma: (
+            subsampled(frame.width, frame.subsampling_x),
+            subsampled(frame.height, frame.subsampling_y),
+        ),
+    };
+    let sample = layout.sample_bytes();
+    let fits = |plane: &Plane<'_>, (width, height): (u32, u32), samples_per_texel: usize| {
+        let row = width as usize * samples_per_texel * sample;
+        plane.stride >= row
+            && u32::try_from(plane.stride).is_ok()
+            && plane
+                .stride
+                .checked_mul(height as usize - 1)
+                .and_then(|rows| rows.checked_add(row))
+                .is_some_and(|needed| plane.data.len() >= needed)
+    };
+    let all_fit = match &frame.planes {
+        VideoPlanes::Planar { y, u, v } => {
+            fits(y, layout.luma, 1) && fits(u, layout.chroma, 1) && fits(v, layout.chroma, 1)
+        }
+        VideoPlanes::Biplanar { y, uv } => fits(y, layout.luma, 1) && fits(uv, layout.chroma, 2),
+    };
+    if !all_fit {
+        return Err(FrameError::Invalid);
+    }
+    Ok(layout)
+}
+
+/// The texels of the parameters of the pass, see video.wgsl.
+fn parameters(frame: &VideoFrame<'_>) -> Result<[[f32; 4]; PARAMETER_TEXELS as usize], FrameError> {
+    let mut flags = 0;
+    if matches!(frame.planes, VideoPlanes::Biplanar { .. }) {
+        flags |= BIPLANAR;
+    }
+    let (kr, kb) = match frame.matrix {
+        YuvMatrix::Coefficients { kr, kb } => (kr, kb),
+        YuvMatrix::Identity => {
+            flags |= IDENTITY;
+            (0.0, 0.0)
+        }
+    };
+    if !(kr.is_finite() && kb.is_finite() && kr + kb < 1.0) {
+        return Err(FrameError::Invalid);
+    }
+    if frame.full_range {
+        flags |= FULL_RANGE;
+    }
+    // Samples in the high bits move down to the low bits.
+    let sample_shift = match frame.planes {
+        VideoPlanes::Biplanar { .. } if frame.bit_depth > 8 => 16 - frame.bit_depth,
+        _ => 0,
+    };
+    let mut texels = [[0.0; 4]; PARAMETER_TEXELS as usize];
+    texels[1] = [kr, kb, sample_shift as f32, 0.0];
+    if let Some(tone_map) = frame.tone_map {
+        flags |= TONE_MAP;
+        let ColorSpace::Rgb { to_xyz_d50, transfer } = frame.color_space else {
+            return Err(FrameError::Invalid);
+        };
+        // The texels of a table do not fit the parameters.
+        if matches!(transfer, TransferFunction::Table(_)) {
+            return Err(FrameError::Invalid);
+        }
+        let to_rec2020 = source_color::conversion_texels(to_xyz_d50, transfer, &source_color::rec2020_to_xyz_d50())
+            .ok_or(FrameError::Invalid)?;
+        texels[CONVERSION_TEXEL..CONVERSION_TEXEL + to_rec2020.len()].copy_from_slice(&to_rec2020);
+        if let Some(curve) = roll_off(tone_map.headroom) {
+            flags |= ROLL_OFF;
+            texels[2] = curve;
+        }
+        let rec2020_to_srgb = source_color::invert(&source_color::srgb_to_xyz_d50())
+            .map(|inverse| source_color::multiply(&inverse, &source_color::rec2020_to_xyz_d50()))
+            .ok_or(FrameError::Invalid)?;
+        for (row, values) in rec2020_to_srgb.iter().enumerate() {
+            texels[3 + row] = [values[0] as f32, values[1] as f32, values[2] as f32, 0.0];
+        }
+        let encoding = tone_map.encoding.inverse().ok_or(FrameError::Invalid)?;
+        texels[6] = [encoding.g, encoding.a, encoding.b, encoding.c];
+        texels[7] = [encoding.d, encoding.e, encoding.f, 0.0];
+    }
+    texels[0] = [
+        flags as f32,
+        frame.bit_depth as f32,
+        f32::from(u8::from(frame.subsampling_x)),
+        f32::from(u8::from(frame.subsampling_y)),
+    ];
+    Ok(texels)
+}
+
+/// The headroom of the content, and the slope at its peak of the curve that maps its light into SDR, times the peak.
+/// These come from black-box measurements of the tone map of the player: between them, the slope follows a line, and
+/// past the last, it stays.
+const PEAK_SLOPES: [(f64, f64); 9] = [
+    (0.0, 0.135),
+    (1.0, 0.186),
+    (2.0, 0.242),
+    (2.3, 0.262),
+    (3.0, 0.216),
+    (4.0, 0.176),
+    (5.0, 0.128),
+    (6.0, 0.032),
+    (7.0, 0.0),
+];
+
+/// The curve that maps the light above the reference white into SDR, for a headroom above 0: the gain below the
+/// reference white, the light of the peak, and the control point of the quadratic Bezier curve from (1, gain) to
+/// (peak, 1), whose tangents there are the line of the gain and the slope of `PEAK_SLOPES`.
+fn roll_off(headroom: f32) -> Option<[f32; 4]> {
+    let headroom = f64::from(headroom);
+    // A headroom that is not a number maps nothing either.
+    if headroom.is_nan() || headroom <= 0.0 {
+        return None;
+    }
+    // The player halves the light at the reference white for a headroom of 2.3 stops and more, and scales it less for
+    // less headroom.
+    let gain = (1.0 - headroom / 4.6).max(0.5);
+    let peak = exp2(headroom.min(16.0));
+    let slope_times_peak = PEAK_SLOPES
+        .windows(2)
+        .find(|pair| headroom <= pair[1].0)
+        .map_or(0.0, |pair| {
+            let ((h0, s0), (h1, s1)) = (pair[0], pair[1]);
+            s0 + (s1 - s0) * (headroom - h0) / (h1 - h0)
+        });
+    let slope = slope_times_peak / peak;
+    // The tangents meet where gain * x = 1 + slope * (x - peak).
+    let mut control_x = (1.0 - slope * peak) / (gain - slope);
+    if !(control_x > 1.0 && control_x < peak) {
+        control_x = (1.0 + peak) / 2.0;
+    }
+    let control_y = (gain * control_x).min(1.0);
+    Some([gain, peak, control_x, control_y].map(|value| value as f32))
+}

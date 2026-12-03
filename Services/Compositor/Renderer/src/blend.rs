@@ -114,6 +114,8 @@ pub(crate) enum Program {
     Quads,
     /// `ImageInstance`s.
     Image,
+    /// `ImageInstance`s of textures in another color space than sRGB, see source_color.rs.
+    ConvertedImage,
 }
 
 impl Program {
@@ -126,6 +128,8 @@ impl Program {
             (Self::Texture, true) => "texture_destination_fragment",
             (Self::Quads | Self::Image, false) => "fragment_main",
             (Self::Quads | Self::Image, true) => "destination_fragment",
+            (Self::ConvertedImage, false) => "converted_fragment",
+            (Self::ConvertedImage, true) => "converted_destination_fragment",
         }
     }
 }
@@ -137,6 +141,7 @@ impl Program {
             Self::Fill | Self::Texture => 0,
             Self::Quads => 1,
             Self::Image => 2,
+            Self::ConvertedImage => 3,
         }
     }
 }
@@ -171,6 +176,16 @@ fn create_destination_module(device: &wgpu::Device, program: Program) -> wgpu::S
             include_str!("images.wgsl"),
             include_str!("images_destination.wgsl")
         ),
+        Program::ConvertedImage => concat!(
+            include_str!("coverage.wgsl"),
+            include_str!("clip.wgsl"),
+            include_str!("blend.wgsl"),
+            include_str!("destination.wgsl"),
+            include_str!("images.wgsl"),
+            include_str!("source_color.wgsl"),
+            include_str!("images_converted.wgsl"),
+            include_str!("images_converted_destination.wgsl")
+        ),
     };
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("compositor_renderer destination reads"),
@@ -192,9 +207,11 @@ pub(crate) struct RarePipelines {
     primitives_module: wgpu::ShaderModule,
     quad_module: wgpu::ShaderModule,
     image_module: wgpu::ShaderModule,
+    /// The module of the draws of images in another color space than sRGB, made on first use.
+    converted_image_module: Option<wgpu::ShaderModule>,
     /// The modules with the entry points of the draws that read the destination, made on first use, as the pipelines.
     /// By `Program::destination_module()`.
-    destination_modules: [Option<wgpu::ShaderModule>; 3],
+    destination_modules: [Option<wgpu::ShaderModule>; 4],
     fill_layout: wgpu::PipelineLayout,
     texture_layout: wgpu::PipelineLayout,
     quad_layout: wgpu::PipelineLayout,
@@ -210,7 +227,8 @@ impl RarePipelines {
             primitives_module,
             quad_module,
             image_module,
-            destination_modules: [None, None, None],
+            converted_image_module: None,
+            destination_modules: [None, None, None, None],
             fill_layout,
             texture_layout,
             quad_layout,
@@ -237,6 +255,24 @@ impl RarePipelines {
                 Program::Fill | Program::Texture => self.primitives_module.clone(),
                 Program::Quads => self.quad_module.clone(),
                 Program::Image => self.image_module.clone(),
+                Program::ConvertedImage => self
+                    .converted_image_module
+                    .get_or_insert_with(|| {
+                        device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                            label: Some("compositor_renderer converted images"),
+                            source: wgpu::ShaderSource::Wgsl(
+                                concat!(
+                                    include_str!("coverage.wgsl"),
+                                    include_str!("clip.wgsl"),
+                                    include_str!("images.wgsl"),
+                                    include_str!("source_color.wgsl"),
+                                    include_str!("images_converted.wgsl")
+                                )
+                                .into(),
+                            ),
+                        })
+                    })
+                    .clone(),
             }
         };
         let pipeline = match key.program {
@@ -261,7 +297,7 @@ impl RarePipelines {
                 blend,
                 key.clipped,
             ),
-            Program::Image => {
+            Program::Image | Program::ConvertedImage => {
                 crate::renderer::create_image_pipeline(device, &module, &self.image_layout, entry, blend, key.clipped)
             }
         };
