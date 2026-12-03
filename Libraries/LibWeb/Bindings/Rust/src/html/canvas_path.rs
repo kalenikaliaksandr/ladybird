@@ -12,6 +12,7 @@
 //! they become points.
 
 use ak::math;
+use libcompositing_rust::display_list::canvas_2d_shape::{EllipseOutline, Shape};
 use libgfx_rust::{FloatPoint, FloatSize};
 
 use crate::ak_format::ak_formatted;
@@ -73,6 +74,9 @@ pub(crate) trait PathSink {
     );
     fn arc_to(&mut self, point: FloatPoint, radius: f32, large_arc: bool, sweep: bool);
     fn close(&mut self);
+    /// Tells the path that the call that runs added exactly this shape to it and nothing else, so that a path that
+    /// had nothing before the call is this shape.
+    fn added_whole_shape(&mut self, _shape: Shape) {}
 }
 
 impl PathSink for libgfx_rust::path::Path {
@@ -352,46 +356,15 @@ pub(crate) fn ellipse(
     )]
     let (start_angle, end_angle) = ((start_angle as f32) % tau, (end_angle as f32) % tau);
 
-    // Then, figure out where the ends of the arc are.
-    // To do so, we can pretend that the center of this ellipse is at (0, 0), and the whole coordinate system is
-    // rotated `rotation` radians around the x axis, centered on `center`. The sign of the resulting relative
-    // positions is just whether our angle is on one of the left quadrants.
-    // NB: The C++ took the sine and the cosine of the rotation with the x87 instruction, in extended precision. Taken
-    //     in double precision, they round to the same floats but in rare cases.
-    let (sin_rotation, cos_rotation) = math::sincos(f64::from(rotation));
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "the C++ kept the sine and the cosine in floats"
-    )]
-    let (sin_rotation, cos_rotation) = (sin_rotation as f32, cos_rotation as f32);
-
-    let resolve_point_with_angle = |angle: f32| {
-        let tan_relative = math::tan(angle);
-        let tan2 = tan_relative * tan_relative;
-
-        let ab = radius_x * radius_y;
-        let a2 = radius_x * radius_x;
-        let b2 = radius_y * radius_y;
-        let sqrt = (b2 + a2 * tan2).sqrt();
-
-        let mut relative_x_position = ab / sqrt;
-        let mut relative_y_position = ab * tan_relative / sqrt;
-
-        // Make sure to set the correct sign
-        // -1 if 0 ≤ θ < 90° or 270°< θ ≤ 360°
-        //  1 if 90° < θ< 270°
-        let sn = if math::cos(angle) >= 0.0 { 1.0 } else { -1.0 };
-        relative_x_position *= sn;
-        relative_y_position *= sn;
-
-        // Now rotate it (back) around the center point by 'rotation' radians, then move it back to our actual origin.
-        let relative_rotated_x_position = relative_x_position * cos_rotation - relative_y_position * sin_rotation;
-        let relative_rotated_y_position = relative_x_position * sin_rotation + relative_y_position * cos_rotation;
-        point(relative_rotated_x_position + x, relative_rotated_y_position + y)
+    let radii = FloatSize {
+        width: radius_x,
+        height: radius_y,
     };
 
-    let start_point = resolve_point_with_angle(start_angle);
-    let end_point = resolve_point_with_angle(end_angle);
+    // Then, figure out where the ends of the arc are.
+    let outline = EllipseOutline::new(point(x, y), radii, rotation);
+    let start_point = outline.point_at(start_angle);
+    let end_point = outline.point_at(end_angle);
 
     let mut delta_theta = if counterclockwise {
         start_angle - end_angle
@@ -407,11 +380,6 @@ pub(crate) fn ellipse(
     //    start point of the arc.
     add_line_to_start_point(path, start_point);
 
-    let radii = FloatSize {
-        width: radius_x,
-        height: radius_y,
-    };
-
     // NB: The whole circumference starts and ends at the start point, so it is added as two halves.
     if is_whole_circumference {
         let half_turn = if counterclockwise {
@@ -419,9 +387,16 @@ pub(crate) fn ellipse(
         } else {
             core::f32::consts::PI
         };
-        let opposite_point = resolve_point_with_angle(start_angle + half_turn);
+        let opposite_point = outline.point_at(start_angle + half_turn);
         path.elliptical_arc_to(opposite_point, radii, rotation, false, !counterclockwise);
         path.elliptical_arc_to(start_point, radii, rotation, false, !counterclockwise);
+        path.added_whole_shape(Shape::Ellipse {
+            center: point(x, y),
+            radii,
+            rotation,
+            start_angle,
+            counterclockwise,
+        });
         return Ok(());
     }
 
@@ -545,6 +520,14 @@ pub(crate) fn rect(path: &mut impl PathSink, x: f64, y: f64, w: f64, h: f64) {
 
     // 4. Create a new subpath with the point (x, y) as the only point in the subpath.
     path.move_to(point_from_doubles(x, y));
+
+    let (corner, opposite_corner) = (point_from_doubles(x, y), point_from_doubles(x + w, y + h));
+    path.added_whole_shape(Shape::Rect {
+        x0: corner.x,
+        y0: corner.y,
+        x1: opposite_corner.x,
+        y1: opposite_corner.y,
+    });
 }
 
 /// A radius of roundRect(): both of a DOMPointInit, or a number twice. `CanvasRoundRectRadius` of
@@ -730,6 +713,15 @@ pub(crate) fn round_rect(
 
     // 14. Create a new subpath with the point (x, y) as the only point in the subpath.
     path.move_to(point_from_doubles(x, y));
+
+    let (corner, opposite_corner) = (point_from_doubles(x, y), point_from_doubles(x + w, y + h));
+    path.added_whole_shape(Shape::RoundRect {
+        x0: corner.x,
+        y0: corner.y,
+        x1: opposite_corner.x,
+        y1: opposite_corner.y,
+        radii: [upper_left, upper_right, lower_right, lower_left].map(radii_of),
+    });
     Ok(())
 }
 
