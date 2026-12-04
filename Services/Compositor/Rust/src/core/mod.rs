@@ -22,6 +22,7 @@ use crate::overlays::UIOverlays;
 use crate::presenting::ContextPresenting;
 use crate::raster_host::{FfiDrawnResources, RasterHost};
 use crate::remote_layers::RemoteLayers;
+use crate::surfaces::gpu_composition;
 use crate::surfaces::painting_surface::PaintingSurface;
 use crate::surfaces::shared_texture::SharedTextures;
 use crate::wheel_gesture_routing::WheelGestureIdAllocator;
@@ -827,6 +828,11 @@ impl CompositorCore {
             Some(Timer::Context(context_id, timer)) => self.context_timer_fired(context_id, timer, now),
             Some(Timer::SynchronizedResizeHold) => self.synchronized_resize_hold_timed_out(),
             Some(Timer::ReleaseContentWindowServerLetGoOf) => self.release_content_window_server_let_go_of(),
+            Some(Timer::RendererIdle) => {
+                if let Some(composition) = gpu_composition::main_composition() {
+                    composition.release_idle();
+                }
+            }
             None => {}
         }
         self.finish_entry(now);

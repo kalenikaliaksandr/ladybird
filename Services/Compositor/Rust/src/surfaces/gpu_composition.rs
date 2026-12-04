@@ -697,6 +697,8 @@ pub struct GpuComposition {
     /// The number of the next sweep of rule 11, and when the last one ran.
     next_memory_sweep: Cell<u64>,
     memory_swept_at: Cell<Instant>,
+    /// The submissions of the renderer at the last `submitted_since_idle_check()`.
+    submissions_at_idle_check: Cell<u64>,
     /// The masks of glyphs that native glyph runs draw.
     glyphs: RefCell<GlyphCache>,
     /// The textures of the image frames that native image draws read.
@@ -759,7 +761,7 @@ impl ContentsForSkia {
 }
 
 /// How many spare textures are kept, and the most bytes that they take. Spares that no paint took for
-/// `SPARE_KEEP_TIME` are dropped.
+/// `SPARE_KEEP_TIME` are dropped, and all of them once the renderer is idle, see `GpuComposition::release_idle()`.
 const SPARE_TEXTURE_COUNT: usize = 32;
 const SPARE_TEXTURE_BYTES: u64 = 64 << 20;
 const SPARE_KEEP_TIME: Duration = Duration::from_secs(5);
@@ -845,10 +847,33 @@ impl GpuComposition {
             memory_holders: RefCell::default(),
             next_memory_sweep: Cell::new(0),
             memory_swept_at: Cell::new(Instant::now()),
+            submissions_at_idle_check: Cell::new(0),
             contents_for_skia: RefCell::default(),
             paint_check: PaintCheck::from_environment(),
             work_since_submission: Cell::new((0, 0, 0)),
             canvas_draw_lists: RefCell::default(),
+        }
+    }
+
+    /// Whether the renderer submitted work since the last call, which then starts the timer of `release_idle()` again.
+    pub fn submitted_since_idle_check(&self) -> bool {
+        let Ok(renderer) = self.renderer.try_borrow() else {
+            return false;
+        };
+        let submissions = renderer.frame_counters().submissions;
+        self.submissions_at_idle_check.replace(submissions) != submissions
+    }
+
+    /// Gives back the memory of the renderer that frames make again cheaply, see `Renderer::release_idle()`, and the
+    /// spare textures, once the renderer submitted no work for a while. Where work is pending, the renderer gives back
+    /// nothing and submits nothing.
+    pub fn release_idle(&self) {
+        if let Ok(mut renderer) = self.renderer.try_borrow_mut() {
+            renderer.release_idle();
+        }
+        // The end of a frame drops the spares that no paint took for SPARE_KEEP_TIME, so without frames they stay.
+        if let Ok(mut spares) = self.spare_textures.try_borrow_mut() {
+            spares.clear();
         }
     }
 

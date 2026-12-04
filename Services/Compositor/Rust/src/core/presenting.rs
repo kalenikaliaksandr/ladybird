@@ -9,11 +9,12 @@
 use super::CompositorCore;
 use crate::backing_stores::{StorePublication, StoreResizeOutcome};
 use crate::context_state::ContextState;
-use crate::host::{PendingFrame, PresentScheduling};
+use crate::host::{PendingFrame, PresentScheduling, Timer};
 use crate::presenting::pacing::PacedTickRequest;
 use crate::presenting::{ContextPresenting, NestedContexts, PresentingEnvironment};
 use crate::raster_host::{FrameHandOff, RasterHost};
 use crate::remote_layers::{RemoteLayer, ResizeNotice};
+use crate::surfaces::gpu_composition;
 use crate::surfaces::painting_surface::PaintingSurface;
 use crate::window_server::{Frame, FrameSublayer};
 use libcompositing_rust::display_list::commands::CompositorContextId;
@@ -24,11 +25,15 @@ use libcompositing_rust::ipc_types::{
     compositor_web_content_client,
 };
 use libcompositing_rust::scrolling::wheel_gesture_identity::TouchpadGestureEnd;
-use libcompositing_rust::time::MonotonicTime;
+use libcompositing_rust::time::{Duration, MonotonicTime};
 use libgfx_rust::{FloatMatrix4x4, FloatRect, IntPoint, IntRect, IntSize};
 use std::cell::RefCell;
 use std::io::Write;
 use std::rc::Rc;
+
+/// How long the renderer of wgpu submits no work before it gives back the memory that frames make again cheaply, and
+/// the spare textures.
+const RENDERER_IDLE_TIME: Duration = Duration::from_milliseconds(1000);
 
 /// A frame submitted to the GPU, which is delivered once its work is done, or once it is scheduled where the window
 /// server waits for it.
@@ -246,6 +251,13 @@ impl CompositorCore {
                     PresentScheduling::WithDisplayTickInProgress => presenting.borrow_mut().queue_present_frame(frame),
                 }
             }
+        }
+        // Each call in which the renderer of wgpu submitted work starts the timer of its idle memory again, so that it
+        // fires once the frames stop, as the cleanup of Skia does a second after its last flush.
+        if let Some(composition) = gpu_composition::main_composition()
+            && composition.submitted_since_idle_check()
+        {
+            self.host.schedule(Timer::RendererIdle, RENDERER_IDLE_TIME);
         }
     }
 

@@ -45,6 +45,9 @@ pub enum Timer {
     SynchronizedResizeHold,
     /// Lets go of what remote layers stopped showing once the window server can no longer be reading it.
     ReleaseContentWindowServerLetGoOf,
+    /// Gives back the memory that the renderer of wgpu makes again cheaply, and the spare textures, once it submitted no
+    /// work for a while, see `GpuComposition::release_idle()`.
+    RendererIdle,
 }
 
 // The host knows a timer by a number of its own, which stays the same for as long as the timer exists.
