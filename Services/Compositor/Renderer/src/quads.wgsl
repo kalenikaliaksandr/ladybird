@@ -40,6 +40,8 @@ struct Varyings {
     @location(2) @interpolate(flat) kind: u32,
     @location(3) @interpolate(flat) color: vec4<f32>,
     @location(4) @interpolate(flat) draw_clip: u32,
+    @location(5) @interpolate(flat) clip_rows: vec4<f32>,
+    @location(6) @interpolate(flat) clip_columns: vec4<f32>,
 }
 
 @vertex
@@ -49,7 +51,8 @@ fn vertex_main(@builtin(vertex_index) vertex: u32, quad: QuadInput) -> Varyings 
     var bottom = array<bool, 6>(false, false, true, true, false, true);
     let rect = quad.clip_rect;
     let position = vec4<f32>(select(rect.x, rect.z, right[vertex]), select(rect.y, rect.w, bottom[vertex]), 0.0, 1.0);
-    return Varyings(position, quad.origin, quad.source, quad.kind, quad.color, quad.draw_clip);
+    let boxes = clip_boxes(quad.draw_clip);
+    return Varyings(position, quad.origin, quad.source, quad.kind, quad.color, quad.draw_clip, boxes.rows, boxes.columns);
 }
 
 // The coverage of the pixel by a quad that is not solid, from its alpha texture or its mask.
@@ -71,7 +74,8 @@ fn fragment_main(input: Varyings) -> @location(0) vec4<f32> {
 // The premultiplied color times the coverage that a quad blends at its pixel. The position of the varyings is in pixels
 // of the larger target.
 fn quad_fragment_color(varyings: Varyings) -> vec4<f32> {
-    var color = varyings.color * clip_coverage(varyings.draw_clip, varyings.position.xy);
+    let boxes = ClipBoxes(varyings.clip_rows, varyings.clip_columns);
+    var color = varyings.color * boxed_clip_coverage(varyings.draw_clip, boxes, varyings.position.xy);
     let paint = varyings.kind >> PAINT_SHIFT;
     if paint != 0u {
         // The local space of quads is the space of target pixels.

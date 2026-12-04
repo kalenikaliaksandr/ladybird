@@ -839,6 +839,7 @@ impl FilterPipelines {
                         concat!(
                             include_str!("blend.wgsl"),
                             include_str!("source_color.wgsl"),
+                            include_str!("nearest.wgsl"),
                             include_str!("filter.wgsl")
                         )
                         .into(),

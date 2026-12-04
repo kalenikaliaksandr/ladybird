@@ -15,6 +15,10 @@ fn fill_destination_fragment(input: Varyings) -> @location(0) vec4<f32> {
     let draw = destination_draw(varyings.draw_clip);
     var own = varyings;
     own.draw_clip = draw.clip;
+    // The vertex stage read the boxes of the header of the draw, which is not a clip.
+    let boxes = clip_boxes(draw.clip);
+    own.clip_rows = boxes.rows;
+    own.clip_columns = boxes.columns;
     let painted = fill_painted(own);
     let destination = destination_pixel(draw, varyings.position.xy);
     return composite(painted.color, 1.0, painted.coverage, destination, draw.mode);

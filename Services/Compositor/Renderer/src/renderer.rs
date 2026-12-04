@@ -19,7 +19,7 @@ use crate::draw::{
 use crate::filter::{self, FilterGraph, FilterInstance, FilterPass, FilterPipelines, FilterTextures, Geometry};
 use crate::frame::{FrameCounters, PendingFrame};
 use crate::gradient::{Gradient, Prepared};
-use crate::image::{self, ImageInstance, SourceTexture};
+use crate::image::{self, ImageInstance, ImageVariant, SourceTexture};
 use crate::instance::{self, Fitted, Instance, QuadInstance, QuadKind, Target};
 use crate::mipmap::{self, MipGenerator, MipJob, TextureState};
 use crate::pipelines::{Key, Layouts, Pipelines};
@@ -39,6 +39,11 @@ mod canvas;
 /// The format of every texture: BGRA, 8 bits per channel, premultiplied alpha. The renderer does not use an sRGB
 /// format, so it blends the stored values as they are.
 pub const TEXTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
+
+/// The fewest target pixels of a simple image draw, see `ImageInstance::variant()`, that start a step of their own after
+/// a step of the general variant. A change of pipeline costs about 1 to 8 us of GPU time, and a pixel of a simple draw
+/// about 0.05 ns less with its variant, on radv at the idle clock.
+const MIN_SIMPLE_STEP_PIXELS: f32 = 32768.0;
 
 /// The number of instances in one instance buffer. A longer draw list fills several buffers.
 const INSTANCES_PER_BUFFER: usize = 4096;
@@ -516,11 +521,13 @@ enum Step<'a> {
         clipped: bool,
         instances: Range<u32>,
     },
-    /// A range of image instances that read the textures of one bind group.
+    /// A range of image instances that read the textures of one bind group. `variant` is the variant of the pipeline
+    /// that draws all of them, see `ImageInstance::variant()`.
     Images {
         pipeline: ImagePipeline,
         bind_group: wgpu::BindGroup,
         clipped: bool,
+        variant: ImageVariant,
         instances: Range<u32>,
     },
     /// A range of shadow instances. Each reads the page of its region and the page of its clip, see `ShadowPages`.
@@ -990,6 +997,8 @@ impl Renderer {
         // and the origin of the part of the target, see `TargetOrigins`.
         let mut clip_entries: Vec<wgpu::BindGroupLayoutEntry> =
             (0..2 + MAX_CLIP_PAGES as u32).map(load_entry).collect();
+        // The vertex stages read the boxes of analytic clips from the data texture, see clip_boxes() in clip.wgsl.
+        clip_entries[0].visibility = wgpu::ShaderStages::VERTEX_FRAGMENT;
         clip_entries.push(wgpu::BindGroupLayoutEntry {
             binding: ORIGIN_BINDING,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -3195,9 +3204,10 @@ impl Renderer {
                     pipeline,
                     bind_group,
                     clipped,
+                    variant,
                     instances,
                 } => {
-                    let key = Key::Image(*pipeline, *clipped);
+                    let key = Key::Image(*pipeline, *clipped, *variant);
                     if current_pipeline != Some(Bound::Pipeline(key)) {
                         let Some(pipeline) = self.pipelines.get(key) else {
                             continue;
@@ -3375,7 +3385,12 @@ impl Renderer {
                     ..
                 } => make(Key::Draw(*pipeline, *clipped, *rings)),
                 Step::MaskedTextures { clipped, .. } => make(Key::Draw(Pipeline::MaskedTexture, *clipped, false)),
-                Step::Images { pipeline, clipped, .. } => make(Key::Image(*pipeline, *clipped)),
+                Step::Images {
+                    pipeline,
+                    clipped,
+                    variant,
+                    ..
+                } => make(Key::Image(*pipeline, *clipped, *variant)),
                 Step::Shadows { clipped, .. } => make(Key::Shadow(*clipped)),
                 Step::Scissor(_) | Step::Rare { .. } | Step::CopyDestination(_) | Step::Backdrop(_) => {}
             }
@@ -4426,6 +4441,11 @@ impl<'a> Batches<'a> {
                 } else {
                     rect
                 };
+                // A rect on whole pixels covers each pixel fully or not at all, with antialiasing or without it.
+                let antialias = antialias && clip::whole_pixel_rect(rect, &transform).is_none();
+                if antialias && self.push_fill_parts(((rect, None), &transform), (color, paint), blend_mode) {
+                    return;
+                }
                 if let Some(fitted) = instance::fill(rect, None, &transform, color, paint, antialias, &target) {
                     let bounds = || shadow::pixel_bounds(rect, &transform, space);
                     self.push_fill(&fitted, blend_mode, (antialias, false), bounds);
@@ -4450,9 +4470,13 @@ impl<'a> Batches<'a> {
                     rect = self.widened_under_clip(rect, &transform, None);
                     radii = None;
                 }
-                if let Some(fitted) = instance::fill(rect, radii, &transform, color, paint, true, &target) {
+                let antialias = radii.is_some() || clip::whole_pixel_rect(rect, &transform).is_none();
+                if antialias && self.push_fill_parts(((rect, radii), &transform), (color, paint), blend_mode) {
+                    return;
+                }
+                if let Some(fitted) = instance::fill(rect, radii, &transform, color, paint, antialias, &target) {
                     let bounds = || shadow::pixel_bounds(rect, &transform, space);
-                    self.push_fill(&fitted, blend_mode, (true, false), bounds);
+                    self.push_fill(&fitted, blend_mode, (antialias, false), bounds);
                 }
             }
             Draw::FillRoundedRectRing(ring) => self.add_ring(ring),
@@ -4573,6 +4597,20 @@ impl<'a> Batches<'a> {
                         fitted.instance = instance;
                     }
                     let bounds = || shadow::pixel_bounds(destination, &transform, space);
+                    // Only source-over draws the parts of a large antialiased image, as for fills. The parts that need
+                    // no antialiasing come first, so that they form a step of simple draws.
+                    if blend_mode == BlendMode::SourceOver
+                        && let Some(parts) = fitted.instance.parts(&transform, &self.draw_target)
+                    {
+                        for instance in parts.into_iter().rev().flatten() {
+                            let part = Fitted {
+                                instance,
+                                needs_scissor: fitted.needs_scissor,
+                            };
+                            self.push_image(texture, &part, blend_mode, || None);
+                        }
+                        return;
+                    }
                     self.push_image(texture, &fitted, blend_mode, bounds);
                 }
             }
@@ -4976,8 +5014,8 @@ impl<'a> Batches<'a> {
         }
     }
 
-    /// Adds the instance to the last step if that step is a step of images with the same pipeline and bind group, and
-    /// if the instance goes into the same instance buffer.
+    /// Adds the instance to the last step if that step is a step of images with the same pipeline and bind group, if
+    /// the instance goes into the same instance buffer, and if it does not need the general variant after simple draws.
     fn push_image_instance(
         &mut self,
         pipeline: ImagePipeline,
@@ -4986,6 +5024,7 @@ impl<'a> Batches<'a> {
         needs_scissor: bool,
     ) {
         self.emit_state(needs_scissor);
+        let instance_variant = instance.variant();
         let clip = instance.draw_clip();
         let index = self.images.len() as u32;
         self.images.push(*instance);
@@ -4995,13 +5034,22 @@ impl<'a> Batches<'a> {
                 pipeline: last_pipeline,
                 bind_group: last_bind_group,
                 clipped,
+                variant,
                 instances,
             }) = self.steps.last_mut()
             && *last_pipeline == pipeline
             && last_bind_group == bind_group
             && instances.end == index
+            // The pixels of simple draws cost less with their variant than with the general one, so a draw that needs
+            // the general one starts a step of its own after simple draws, and so does a large simple draw after it.
+            && match (*variant, instance_variant) {
+                (ImageVariant::General, ImageVariant::General) => true,
+                (ImageVariant::General, _) => instance.pixel_area(&self.draw_target) < MIN_SIMPLE_STEP_PIXELS,
+                (_, other) => other != ImageVariant::General,
+            }
         {
             *clipped |= clip != 0;
+            *variant = (*variant).max(instance_variant);
             instances.end = index + 1;
             return;
         }
@@ -5009,6 +5057,7 @@ impl<'a> Batches<'a> {
             pipeline,
             bind_group: bind_group.clone(),
             clipped: clip != 0,
+            variant: instance_variant,
             instances: index..index + 1,
         });
     }
@@ -5562,6 +5611,44 @@ impl<'a> Batches<'a> {
                 }
             }
         }
+    }
+
+    /// Adds an antialiased fill with source-over in parts, see `instance::fill_parts()`, if its transform only scales and
+    /// translates and its rect covers at least `instance::MIN_PARTS_PIXELS`. Returns false if it did not. Not inlined,
+    /// so that the loop of plan(), into which add() is inlined, stays small.
+    #[inline(never)]
+    fn push_fill_parts(
+        &mut self,
+        ((rect, radii), transform): (shadow::ClampedRoundedRect, &Transform),
+        (color, paint): ([f32; 4], u32),
+        blend_mode: BlendMode,
+    ) -> bool {
+        let m = &transform.elements;
+        let scales = m[0][1] == 0.0 && m[1][0] == 0.0 && m[3] == [0.0, 0.0, 0.0, 1.0];
+        let pixels = (rect.width * m[0][0] * rect.height * m[1][1]).abs();
+        if blend_mode != BlendMode::SourceOver
+            || paint & instance::PATTERN_PAINT != 0
+            || !scales
+            || pixels.is_nan()
+            || pixels < instance::MIN_PARTS_PIXELS
+        {
+            return false;
+        }
+        let (radii_x, radii_y) = radii.unwrap_or_default();
+        let Some(holes) = clip::covered_pixels(rect, radii_x, radii_y, transform) else {
+            return false;
+        };
+        if !instance::holes_worth_parts(&holes) {
+            return false;
+        }
+        let target = self.draw_target;
+        for part in instance::fill_parts(rect, radii, transform, (color, paint), holes, &target)
+            .iter()
+            .flatten()
+        {
+            self.push_fill(part, blend_mode, (true, false), || None);
+        }
+        true
     }
 
     /// Adds a ring: the outer rounded rect under the current clip with the inner rounded rect as one more shape that
@@ -7066,7 +7153,7 @@ fn clamp_to_space(rect: Option<IntRect>, space: Edges) -> Edges {
 
 /// The options of the fragment stage of a pipeline that draws: without a clip, the shaders hold no code of clips. See
 /// CLIPPED in clip.wgsl.
-fn fragment_options(clipped: bool) -> wgpu::PipelineCompilationOptions<'static> {
+pub(crate) fn fragment_options(clipped: bool) -> wgpu::PipelineCompilationOptions<'static> {
     const WITHOUT_CLIP: &[(&str, f64)] = &[("CLIPPED", 0.0)];
     wgpu::PipelineCompilationOptions {
         constants: if clipped { &[] } else { WITHOUT_CLIP },
@@ -7131,7 +7218,7 @@ pub(crate) fn create_image_pipeline(
     layout: &wgpu::PipelineLayout,
     fragment_entry: &str,
     blend: Option<wgpu::BlendState>,
-    clipped: bool,
+    options: wgpu::PipelineCompilationOptions<'static>,
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("images"),
@@ -7148,7 +7235,7 @@ pub(crate) fn create_image_pipeline(
         fragment: Some(wgpu::FragmentState {
             module,
             entry_point: Some(fragment_entry),
-            compilation_options: fragment_options(clipped),
+            compilation_options: options,
             targets: &[Some(wgpu::ColorTargetState {
                 format: TEXTURE_FORMAT,
                 blend,

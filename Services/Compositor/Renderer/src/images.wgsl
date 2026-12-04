@@ -4,8 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-// Image draws. The renderer puts coverage.wgsl and clip.wgsl before this file. One draw is read from a vertex buffer
-// that steps once per instance. The locations must match ImageInstance in image.rs.
+// Image draws. The renderer puts coverage.wgsl, clip.wgsl and nearest.wgsl before this file. One draw is read from a
+// vertex buffer that steps once per instance. The locations must match ImageInstance in image.rs.
 //
 // The texels are read with loads, and filtered here: a bilinear filter mixes the four texels around the point with
 // weights in floats, as Skia's CPU raster backend does, and each tap can wrap, repeat the edge or be transparent.
@@ -50,6 +50,12 @@ const CLIP: u32 = 32u;
 const MODE_SHIFT: u32 = 6u;
 const ERASE: u32 = 1024u;
 const ROUNDED: u32 = 2048u;
+// The bits of the flags above this hold the first texel of the data of the conversion in the data texture, plus 1, see
+// images_converted.wgsl. image.rs has the same value.
+const CONVERSION_SHIFT: u32 = 12u;
+// Set by the vertex stage in the flags of the varyings of a draw that simple_color() reads: with CLAMP on both axes,
+// under a map without perspective. Such a draw has no conversion, so the bit is free.
+const SIMPLE: u32 = 0x80000000u;
 
 // The modes of an axis. CLAMP positions are in texels of the texture, the other positions in texels of the copy at
 // the tile.
@@ -70,15 +76,20 @@ struct Varyings {
     @location(0) @interpolate(flat) to_local_x: vec3<f32>,
     @location(1) @interpolate(flat) to_local_y: vec3<f32>,
     @location(2) @interpolate(flat) to_local_w: vec3<f32>,
-    @location(3) @interpolate(flat) to_texel: vec4<f32>,
-    @location(4) @interpolate(flat) shape: vec4<f32>,
-    @location(5) @interpolate(flat) source: vec4<f32>,
-    @location(6) @interpolate(flat) clip: vec4<f32>,
-    @location(7) @interpolate(flat) clip_radii_x: vec4<f32>,
-    @location(8) @interpolate(flat) clip_radii_y: vec4<f32>,
-    @location(9) @interpolate(flat) sampling: vec4<f32>,
-    @location(10) @interpolate(flat) flags: u32,
-    @location(11) @interpolate(flat) draw_clip: u32,
+    @location(3) @interpolate(flat) shape: vec4<f32>,
+    @location(4) @interpolate(flat) source: vec4<f32>,
+    @location(5) @interpolate(flat) clip: vec4<f32>,
+    @location(6) @interpolate(flat) clip_radii_x: vec4<f32>,
+    @location(7) @interpolate(flat) clip_radii_y: vec4<f32>,
+    @location(8) @interpolate(flat) sampling: vec4<f32>,
+    @location(9) @interpolate(flat) flags: u32,
+    @location(10) @interpolate(flat) draw_clip: u32,
+    // Rows of the map from a target pixel position (x, y, 1) to a point in texel space in homogeneous form, with
+    // to_local_w. Under a map without perspective, the third row is (0, 0, 1).
+    @location(11) @interpolate(flat) texel_x: vec3<f32>,
+    @location(12) @interpolate(flat) texel_y: vec3<f32>,
+    @location(13) @interpolate(flat) clip_rows: vec4<f32>,
+    @location(14) @interpolate(flat) clip_columns: vec4<f32>,
 }
 
 @vertex
@@ -93,21 +104,29 @@ fn vertex_main(@builtin(vertex_index) vertex: u32, instance: ImageInput) -> Vary
         dot(instance.to_clip_y, point),
         dot(instance.to_clip_w, point),
     );
+    let flags = instance.flags;
+    let simple = all(instance.to_local_w == vec3<f32>(0.0, 0.0, 1.0))
+        && ((flags >> MODE_SHIFT) & 15u) == CLAMP
+        && (flags >> CONVERSION_SHIFT) == 0u;
+    let boxes = clip_boxes(instance.draw_clip);
     // With a depth of zero, the rasterizer clips away the parts where w < 0. They are behind the viewer.
     return Varyings(
         vec4<f32>(clip.x, clip.y, 0.0, clip.z),
         instance.to_local_x,
         instance.to_local_y,
         instance.to_local_w,
-        instance.to_texel,
         instance.shape,
         instance.source,
         instance.clip,
         instance.clip_radii_x,
         instance.clip_radii_y,
         instance.sampling,
-        instance.flags,
+        flags | select(0u, SIMPLE, simple),
         instance.draw_clip,
+        instance.to_texel.x * instance.to_local_x + instance.to_texel.z * instance.to_local_w,
+        instance.to_texel.y * instance.to_local_y + instance.to_texel.w * instance.to_local_w,
+        boxes.rows,
+        boxes.columns,
     );
 }
 
@@ -139,10 +158,6 @@ fn copy_tap(index: i32, mode: u32, start: i32, size: i32, period: f32) -> vec2<i
     return vec2<i32>(start, 0);
 }
 
-// How far past the place where two texels meet a point can lie and still take the texel before it, in texels, where
-// the image is not filtered.
-const NEAREST_TIE_MARGIN: f32 = 1.0 / 1024.0;
-
 // `position` is in texels of the level. `start` and `size` give the texels of the source in the level, and `period`
 // the distance from one copy to the next.
 fn axis_taps(position: f32, mode: u32, start: i32, size: i32, period: f32, bilinear: bool) -> AxisTaps {
@@ -160,9 +175,8 @@ fn axis_taps(position: f32, mode: u32, start: i32, size: i32, period: f32, bilin
         taps.first = i32(first);
         taps.fraction = shifted - first;
     } else {
-        // A point where two texels meet takes the texel before it, as in Skia. The GPU interpolates the point, so a
-        // point that is less than the margin past that place counts as on it.
-        taps.first = i32(ceil(point - NEAREST_TIE_MARGIN)) - 1;
+        // A point where two texels meet takes the texel before it, see nearest.wgsl.
+        taps.first = nearest_index(point);
     }
     taps.second = taps.first + 1;
     if mode == CLAMP {
@@ -227,12 +241,37 @@ fn sample_level(varyings: Varyings, point: vec2<f32>, level: u32) -> vec4<f32> {
     return mix(mix(top_left, top_right, x.fraction), mix(bottom_left, bottom_right, x.fraction), y.fraction);
 }
 
+// True in the variants of the image pipelines for steps whose draws are all SIMPLE, without a rounded rect of their own
+// or ERASE, and antialiased only under a map that keeps the axes, see is_simple() in image.rs. The driver then leaves
+// out the code of the other draws, which takes more registers and steps.
+override SIMPLE_ONLY: bool = false;
+// False in the variant of SIMPLE_ONLY for steps without draws that read mip levels, which then holds no code for them.
+override SIMPLE_MIPMAPS: bool = true;
+
 // The coverage of the pixel by the draw, with the clip whose value is `draw_clip`. Discards the pixels that it does not
 // cover.
 fn image_coverage(varyings: Varyings, draw_clip: u32) -> f32 {
     let flags = varyings.flags;
     let to_local_rows = array<vec3<f32>, 3>(varyings.to_local_x, varyings.to_local_y, varyings.to_local_w);
-    var coverage = clip_coverage(draw_clip, varyings.position.xy);
+    // The vertex stage read the boxes of `draw_clip` only where it is the clip of the varyings.
+    var coverage: f32;
+    if draw_clip == varyings.draw_clip {
+        let boxes = ClipBoxes(varyings.clip_rows, varyings.clip_columns);
+        coverage = boxed_clip_coverage(draw_clip, boxes, varyings.position.xy);
+    } else {
+        coverage = clip_coverage(draw_clip, varyings.position.xy);
+    }
+    if SIMPLE_ONLY {
+        // The map keeps the axes, so aligned_coverage() gives the value that fill_coverage() gives.
+        if (flags & ANTIALIAS) != 0u {
+            let shape = Shape(to_local_rows, varyings.shape, vec4<f32>(0.0), vec4<f32>(0.0));
+            coverage *= aligned_coverage(shape, varyings.position.xy);
+        }
+        if coverage <= 0.0 {
+            discard;
+        }
+        return coverage;
+    }
     if (flags & ANTIALIAS) != 0u {
         let shape = Shape(to_local_rows, varyings.shape, vec4<f32>(0.0), vec4<f32>(0.0));
         coverage *= fill_coverage(shape, varyings.position.xy);
@@ -252,7 +291,7 @@ fn fragment_main(input: Varyings) -> @location(0) vec4<f32> {
     var varyings = input;
     varyings.position = in_target(input.position);
     let coverage = image_coverage(varyings, varyings.draw_clip);
-    if (varyings.flags & ERASE) != 0u {
+    if !SIMPLE_ONLY && (varyings.flags & ERASE) != 0u {
         return vec4<f32>(coverage);
     }
     return image_color(varyings) * coverage;
@@ -261,9 +300,8 @@ fn fragment_main(input: Varyings) -> @location(0) vec4<f32> {
 // The filtered texels of the image at the pixel, as the texture holds them.
 fn filtered_color(varyings: Varyings) -> vec4<f32> {
     let flags = varyings.flags;
-    let to_local_rows = array<vec3<f32>, 3>(varyings.to_local_x, varyings.to_local_y, varyings.to_local_w);
-    let local = to_local(to_local_rows, varyings.position.xy);
-    let point = local.xy / local.z * varyings.to_texel.xy + varyings.to_texel.zw;
+    let pixel = vec3<f32>(varyings.position.xy, 1.0);
+    let point = vec2<f32>(dot(varyings.texel_x, pixel), dot(varyings.texel_y, pixel)) / dot(varyings.to_local_w, pixel);
     var level = 0u;
     var weight = 0.0;
     if (flags & MIPMAPS) != 0u {
@@ -300,7 +338,84 @@ fn with_opacity(color: vec4<f32>, varyings: Varyings) -> vec4<f32> {
 
 // The premultiplied color of the image at the pixel.
 fn image_color(varyings: Varyings) -> vec4<f32> {
+    if SIMPLE_ONLY || (varyings.flags & SIMPLE) != 0u {
+        return with_opacity(simple_color(varyings), varyings);
+    }
     return with_opacity(image_color_without_opacity(varyings), varyings);
+}
+
+// The color of a SIMPLE draw before its opacity, as image_color_without_opacity() gives it, with fewer steps: the taps
+// of CLAMP lie in the source or in the level.
+fn simple_color(varyings: Varyings) -> vec4<f32> {
+    let pixel = vec3<f32>(varyings.position.xy, 1.0);
+    let point = vec2<f32>(dot(varyings.texel_x, pixel), dot(varyings.texel_y, pixel));
+    let first = vec2<i32>(varyings.source.xy);
+    let last = vec2<i32>(varyings.source.zw) - 1;
+    let flags = varyings.flags;
+    var color: vec4<f32>;
+    if (flags & BILINEAR) == 0u {
+        // A point where two texels meet takes the texel before it, see nearest.wgsl.
+        color = textureLoad(base_level, clamp(nearest_indices(point), first, last), 0);
+    } else if !SIMPLE_MIPMAPS || (flags & MIPMAPS) == 0u {
+        color = clamped_bilinear(0u, point, first, last);
+    } else {
+        // As filtered_color() mixes the levels.
+        let level = u32(varyings.sampling.z) % OPACITY_STEP;
+        let weight = varyings.sampling.w;
+        color = simple_level(level, point, first, last);
+        if weight > 0.0 {
+            color = mix(color, simple_level(level + 1u, point, first, last), weight);
+        }
+    }
+    let alpha = (flags >> ALPHA_SHIFT) & 3u;
+    if alpha == OPAQUE {
+        color.a = 1.0;
+    }
+    if (flags & ROUNDED) != 0u {
+        // As image_color_without_opacity() rounds it.
+        color = round(color * 255.0);
+        if alpha == UNPREMULTIPLIED {
+            color = vec4<f32>(floor((color.rgb * color.a + 127.0) / 255.0), color.a);
+        }
+        return color / 255.0;
+    }
+    if alpha == UNPREMULTIPLIED {
+        color = vec4<f32>(color.rgb * color.a, color.a);
+    }
+    return color;
+}
+
+// The bilinear filter of a level at `point`, as sample_level() gives it in CLAMP mode: the source in the base level, the
+// whole level below it.
+fn simple_level(level: u32, point: vec2<f32>, first: vec2<i32>, last: vec2<i32>) -> vec4<f32> {
+    if level == 0u {
+        return clamped_bilinear(0u, point, first, last);
+    }
+    let size = vec2<i32>(textureDimensions(mip_levels, level - 1u));
+    let ratio = vec2<f32>(size) / vec2<f32>(textureDimensions(base_level));
+    return clamped_bilinear(level, point * ratio, vec2<i32>(0), size - 1);
+}
+
+// The bilinear filter of a level at `point` in its texels, with the taps limited to the texels from `first` to `last`.
+fn clamped_bilinear(level: u32, point: vec2<f32>, first: vec2<i32>, last: vec2<i32>) -> vec4<f32> {
+    // Texel centers are at half-integers, so the first tap is the texel center at or before the point.
+    let shifted = point - 0.5;
+    let corner = floor(shifted);
+    let fraction = shifted - corner;
+    let low = clamp(vec2<i32>(corner), first, last);
+    let high = clamp(vec2<i32>(corner) + 1, first, last);
+    let top_left = level_texel(level, low);
+    let top_right = level_texel(level, vec2<i32>(high.x, low.y));
+    let bottom_left = level_texel(level, vec2<i32>(low.x, high.y));
+    let bottom_right = level_texel(level, high);
+    return mix(mix(top_left, top_right, fraction.x), mix(bottom_left, bottom_right, fraction.x), fraction.y);
+}
+
+fn level_texel(level: u32, texel: vec2<i32>) -> vec4<f32> {
+    if level == 0u {
+        return textureLoad(base_level, texel, 0);
+    }
+    return textureLoad(mip_levels, texel, level - 1u);
 }
 
 fn image_color_without_opacity(varyings: Varyings) -> vec4<f32> {
