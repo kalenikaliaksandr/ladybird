@@ -12,6 +12,14 @@
 class SkFont;
 class SkSurfaceProps;
 
+#if defined(USE_FONTCONFIG)
+namespace Gfx {
+
+struct FontRenderingOptions;
+
+}
+#endif
+
 namespace Compositor {
 
 enum class FontRasterizer {
@@ -25,6 +33,12 @@ void set_font_rasterizer(FontRasterizer);
 
 // Keep the font rendering settings used by the test baselines.
 void use_test_font_rendering();
+bool uses_test_font_rendering();
+
+#if defined(USE_FONTCONFIG)
+// How glyphs of the font are hinted at the scale: as fontconfig says, or with the fixed settings of tests.
+Gfx::FontRenderingOptions font_rendering_options(Gfx::Font const&, float scale);
+#endif
 
 SkSurfaceProps skia_text_surface_properties(u32 flags, bool allows_lcd_text);
 

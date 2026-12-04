@@ -14,6 +14,20 @@
 #include <LibGfx/Font/Font.h>
 #include <LibGfx/Rect.h>
 
+#if defined(AK_OS_LINUX) && defined(USE_FONTCONFIG)
+#    include <AK/ByteString.h>
+#    include <AK/HashMap.h>
+#    include <AK/NeverDestroyed.h>
+#    include <AK/StringBuilder.h>
+#    include <AK/Time.h>
+#    include <Compositor/FontSkia.h>
+#    include <Compositor/GlyphMasksFreeType.h>
+#    include <LibCore/Environment.h>
+#    include <LibCore/File.h>
+#    include <LibCore/Timer.h>
+#    include <LibGfx/Font/GlobalFontConfig.h>
+#endif
+
 #include <core/SkCanvas.h>
 #include <core/SkColorSpace.h>
 #include <core/SkFont.h>
@@ -40,6 +54,10 @@ static bool typeface_has_color_glyphs(SkTypeface const& typeface)
     }
     return false;
 }
+
+#if defined(AK_OS_LINUX) && defined(USE_FONTCONFIG)
+static bool freetype_masks_differ_from_skia(Gfx::Font const&);
+#endif
 
 RustFFI::FfiGlyphRunFont describe_glyph_run_font(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, SkSurfaceProps const& properties)
 {
@@ -95,6 +113,9 @@ RustFFI::FfiGlyphRunFont describe_glyph_run_font(Gfx::Font const& font, RustFFI:
 #else
     result.masks_follow_luminance = true;
 #endif
+#if defined(AK_OS_LINUX) && defined(USE_FONTCONFIG)
+    result.masks_differ_from_skia = freetype_masks_differ_from_skia(font);
+#endif
     auto flags = static_cast<u32>(sk_font->getEdging())
         | static_cast<u32>(sk_font->getHinting()) << 2
         | static_cast<u32>(sk_font->isEmbolden()) << 4
@@ -125,7 +146,7 @@ RustFFI::FfiGlyphRunFont describe_glyph_run_font(Gfx::Font const& font, RustFFI:
     return result;
 }
 
-void make_glyph_masks(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, SkSurfaceProps const& properties, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, void* receiver, GlyphMaskReceiver receive)
+static void make_glyph_masks_with_skia(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, SkSurfaceProps const& properties, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, void* receiver, GlyphMaskReceiver receive)
 {
     auto const no_mask = Gfx::IntRect { 0, 0, -1, -1 };
     auto sk_font = glyph_run_skia_font(font, run.scale, run.font_smoothing, false);
@@ -215,6 +236,442 @@ void make_glyph_masks(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, Sk
         else
             receive(receiver, i, made, mask.span());
     }
+}
+
+#if defined(AK_OS_LINUX) && defined(USE_FONTCONFIG)
+// Masks come from FreeType. Where LADYBIRD_GLYPH_MASKS is "skia", they come from Skia; where it is "differential", both
+// make each mask, the masks of FreeType are drawn, and how they differ is logged. Where LADYBIRD_GLYPH_MASKS_LCD_DUMP_DIR
+// names a directory, FreeType also makes masks of three channels for LCD text, which are compared with those of one
+// channel, and the first of them are written to the directory.
+
+namespace {
+
+enum class MaskProducer : u8 {
+    FreeType,
+    Skia,
+    Differential,
+};
+
+MaskProducer mask_producer()
+{
+    static auto const producer = [] {
+        auto value = Core::Environment::get("LADYBIRD_GLYPH_MASKS"sv);
+        if (value == "skia"sv)
+            return MaskProducer::Skia;
+        if (value == "differential"sv)
+            return MaskProducer::Differential;
+        return MaskProducer::FreeType;
+    }();
+    return producer;
+}
+
+// How the masks of the two producers differ.
+struct MaskDifferences {
+    u64 compared { 0 };
+    u64 identical { 0 };
+    // Masks that cover other pixels, or of which only one could be made.
+    u64 placement_differs { 0 };
+    u64 pixels { 0 };
+    u64 pixels_differing { 0 };
+    u64 sum_of_differences { 0 };
+    u8 largest { 0 };
+
+    void add(MaskDifferences const& other)
+    {
+        compared += other.compared;
+        identical += other.identical;
+        placement_differs += other.placement_differs;
+        pixels += other.pixels;
+        pixels_differing += other.pixels_differing;
+        sum_of_differences += other.sum_of_differences;
+        largest = max(largest, other.largest);
+    }
+
+    void append_json(StringBuilder& builder) const
+    {
+        auto mean = pixels == 0 ? 0.0 : static_cast<double>(sum_of_differences) / static_cast<double>(pixels);
+        builder.appendff("{{\"compared\":{},\"identical\":{},\"placement_differs\":{},\"pixels\":{},\"pixels_differing\":{},\"sum_abs\":{},\"largest\":{},\"mean_abs\":{:.5}}}",
+            compared, identical, placement_differs, pixels, pixels_differing, sum_of_differences, largest, mean);
+    }
+};
+
+struct LcdCheck {
+    u64 masks { 0 };
+    u64 pixels { 0 };
+    u64 sum_of_differences { 0 };
+    u64 one_channel_ink { 0 };
+    u64 three_channel_ink { 0 };
+    u64 dumped { 0 };
+};
+
+struct GlyphMaskTotals {
+    u64 runs { 0 };
+    u64 masks_from_freetype { 0 };
+    u64 masks_left_to_skia[to_underlying(FreeTypeMaskFallback::Count)] {};
+    // Runs whose surface has other text settings than those that the coverage of FreeType is adjusted for.
+    u64 runs_with_other_text_settings { 0 };
+    // In the differential mode, the time that each producer took for the masks of runs that FreeType made whole.
+    AK::Duration freetype_time;
+    AK::Duration skia_time;
+    u64 timed_masks { 0 };
+    MaskDifferences by_luminance_class[8];
+    OrderedHashMap<ByteString, MaskDifferences> by_settings;
+    LcdCheck lcd;
+    u64 changes { 0 };
+    u64 changes_logged { 0 };
+    MonotonicTime logged_at { MonotonicTime::now_coarse() };
+};
+
+GlyphMaskTotals& totals()
+{
+    static NeverDestroyed<GlyphMaskTotals> totals;
+    return *totals;
+}
+
+void log_totals()
+{
+    auto& totals = ::Compositor::totals();
+    totals.changes_logged = totals.changes;
+    totals.logged_at = MonotonicTime::now_coarse();
+    StringBuilder builder;
+    builder.appendff("{{\"runs\":{},\"masks_from_freetype\":{},\"masks_left_to_skia\":{{\"no_font_data\":{},\"face_not_loaded\":{},\"not_scalable\":{},\"glyph_not_loaded\":{}}},\"runs_with_other_text_settings\":{}",
+        totals.runs, totals.masks_from_freetype,
+        totals.masks_left_to_skia[to_underlying(FreeTypeMaskFallback::NoFontData)],
+        totals.masks_left_to_skia[to_underlying(FreeTypeMaskFallback::FaceNotLoaded)],
+        totals.masks_left_to_skia[to_underlying(FreeTypeMaskFallback::NotScalable)],
+        totals.masks_left_to_skia[to_underlying(FreeTypeMaskFallback::GlyphNotLoaded)],
+        totals.runs_with_other_text_settings);
+    if (totals.timed_masks > 0) {
+        builder.appendff(",\"timed_masks\":{},\"freetype_us_per_mask\":{:.3},\"skia_us_per_mask\":{:.3}", totals.timed_masks,
+            static_cast<double>(totals.freetype_time.to_nanoseconds()) / 1000.0 / static_cast<double>(totals.timed_masks),
+            static_cast<double>(totals.skia_time.to_nanoseconds()) / 1000.0 / static_cast<double>(totals.timed_masks));
+    }
+    MaskDifferences all;
+    for (auto const& differences : totals.by_luminance_class)
+        all.add(differences);
+    if (all.compared > 0) {
+        builder.append(",\"differences\":"sv);
+        all.append_json(builder);
+        builder.append(",\"by_luminance_class\":["sv);
+        for (size_t i = 0; i < 8; ++i) {
+            if (i > 0)
+                builder.append(',');
+            totals.by_luminance_class[i].append_json(builder);
+        }
+        builder.append("],\"by_settings\":{"sv);
+        bool first = true;
+        for (auto const& [settings, differences] : totals.by_settings) {
+            builder.appendff("{}\"{}\":", first ? ""sv : ","sv, settings);
+            differences.append_json(builder);
+            first = false;
+        }
+        builder.append('}');
+    }
+    if (totals.lcd.masks > 0) {
+        builder.appendff(",\"lcd_check\":{{\"masks\":{},\"pixels\":{},\"mean_abs_of_channel_mean\":{:.4},\"ink_ratio\":{:.5},\"dumped\":{}}}", totals.lcd.masks, totals.lcd.pixels,
+            totals.lcd.pixels == 0 ? 0.0 : static_cast<double>(totals.lcd.sum_of_differences) / static_cast<double>(totals.lcd.pixels),
+            totals.lcd.one_channel_ink == 0 ? 0.0 : static_cast<double>(totals.lcd.three_channel_ink) / static_cast<double>(totals.lcd.one_channel_ink),
+            totals.lcd.dumped);
+    }
+    builder.append('}');
+    warnln("Compositor: glyph masks: {}", builder.string_view());
+}
+
+Optional<StringView> lcd_dump_directory()
+{
+    static auto const directory = Core::Environment::get("LADYBIRD_GLYPH_MASKS_LCD_DUMP_DIR"sv);
+    return directory;
+}
+
+// Whether a check of the masks runs, whose totals are logged.
+bool checks_masks()
+{
+    return mask_producer() == MaskProducer::Differential || lcd_dump_directory().has_value();
+}
+
+// With a check of the masks, logs the totals a while after they change: every quarter of a second while they change,
+// as the processes of tests live for a short time, and once after the last change.
+void log_totals_if_due()
+{
+    if (!checks_masks())
+        return;
+    auto& totals = ::Compositor::totals();
+    ++totals.changes;
+    auto interval = AK::Duration::from_milliseconds(250);
+    static RefPtr<Core::Timer> timer;
+    if (!timer) {
+        timer = Core::Timer::create_single_shot(interval, [] {
+            if (::Compositor::totals().changes != ::Compositor::totals().changes_logged)
+                log_totals();
+        });
+    }
+    if (MonotonicTime::now_coarse() - totals.logged_at >= interval)
+        log_totals();
+    else if (!timer->is_active())
+        timer->start();
+}
+
+struct CapturedMask {
+    bool received { false };
+    Gfx::IntRect rect;
+    Vector<u8> bytes;
+};
+
+void capture_mask(void* receiver, size_t index, Gfx::IntRect rect, ReadonlyBytes bytes)
+{
+    auto& masks = *static_cast<Vector<CapturedMask>*>(receiver);
+    if (index >= masks.size())
+        return;
+    masks[index] = { true, rect, Vector<u8> { bytes } };
+}
+
+// Hands masks made for some of the requests to the receiver of all requests.
+struct RequestSubset {
+    ReadonlySpan<size_t> indices;
+    void* receiver;
+    GlyphMaskReceiver receive;
+};
+
+void receive_for_subset(void* receiver, size_t index, Gfx::IntRect rect, ReadonlyBytes bytes)
+{
+    auto& subset = *static_cast<RequestSubset*>(receiver);
+    if (index < subset.indices.size())
+        subset.receive(subset.receiver, subset.indices[index], rect, bytes);
+}
+
+ByteString settings_label(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, FreeTypeMaskSettings settings)
+{
+    StringBuilder builder;
+    switch (settings.hinting_style) {
+    case Gfx::FontHintingStyle::None:
+        builder.append("none"sv);
+        break;
+    case Gfx::FontHintingStyle::Slight:
+        builder.append("slight"sv);
+        break;
+    case Gfx::FontHintingStyle::Normal:
+        builder.append("normal"sv);
+        break;
+    case Gfx::FontHintingStyle::Full:
+        builder.append("full"sv);
+        break;
+    }
+    if (settings.force_autohinting)
+        builder.append("+autohint"sv);
+    if (font.synthesis().bold)
+        builder.append("+bold"sv);
+    if (font.synthesis().oblique_angle != 0)
+        builder.append("+oblique"sv);
+    if (run.matrix_skew_x != 0 || run.matrix_skew_y != 0 || run.matrix_scale_x <= 0 || run.matrix_scale_y <= 0)
+        builder.append("+transformed"sv);
+    return builder.to_byte_string();
+}
+
+// Compares two masks of a glyph, and answers the largest difference of a pixel, or 255 where only one could be made.
+u8 compare_masks(CapturedMask const& skia, CapturedMask const& ours, MaskDifferences& by_class, MaskDifferences& by_settings)
+{
+    MaskDifferences differences;
+    differences.compared = 1;
+    // A rect with a negative width tells that no mask could be made.
+    bool skia_made = skia.rect.width() >= 0;
+    bool ours_made = ours.rect.width() >= 0;
+    if (!skia_made || !ours_made) {
+        if (skia_made == ours_made)
+            differences.identical = 1;
+        else
+            differences.placement_differs = 1;
+    } else {
+        bool same_rect = skia.rect == ours.rect || (skia.rect.is_empty() && ours.rect.is_empty());
+        if (!same_rect)
+            differences.placement_differs = 1;
+        auto area = skia.rect.is_empty() ? ours.rect : (ours.rect.is_empty() ? skia.rect : skia.rect.united(ours.rect));
+        auto value_at = [](CapturedMask const& mask, int x, int y) -> int {
+            if (!mask.rect.contains(x, y))
+                return 0;
+            return mask.bytes[(y - mask.rect.y()) * mask.rect.width() + (x - mask.rect.x())];
+        };
+        for (int y = area.y(); y < area.bottom(); ++y) {
+            for (int x = area.x(); x < area.right(); ++x) {
+                auto difference = static_cast<u8>(abs(value_at(skia, x, y) - value_at(ours, x, y)));
+                if (difference == 0)
+                    continue;
+                ++differences.pixels_differing;
+                differences.sum_of_differences += difference;
+                differences.largest = max(differences.largest, difference);
+            }
+        }
+        differences.pixels = static_cast<u64>(area.width()) * static_cast<u64>(area.height());
+        if (same_rect && differences.pixels_differing == 0)
+            differences.identical = 1;
+    }
+    by_class.add(differences);
+    by_settings.add(differences);
+    return skia.rect.width() >= 0 && ours.rect.width() >= 0 ? differences.largest : 255;
+}
+
+// Makes the masks of three channels of the requests too, compares the mean of their channels with the masks of one
+// channel, and writes the first ones to the directory.
+void check_lcd_masks(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, FreeTypeMaskSettings settings, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, StringView directory)
+{
+    static constexpr u64 most_dumped = 200;
+    auto order = Gfx::GlobalFontConfig::the().subpixel_order();
+    if (order == Gfx::FontSubpixelOrder::None)
+        order = Gfx::FontSubpixelOrder::RGB;
+    Vector<CapturedMask> one_channel;
+    Vector<CapturedMask> three_channels;
+    one_channel.resize(requests.size());
+    three_channels.resize(requests.size());
+    Vector<FreeTypeLeftOver> left_over;
+    make_glyph_masks_with_freetype(font, run, settings, color, requests, &one_channel, capture_mask, left_over);
+    make_lcd_glyph_masks_with_freetype(font, run, settings, order, color, requests, &three_channels, capture_mask, left_over);
+    auto& check = totals().lcd;
+    for (size_t i = 0; i < requests.size(); ++i) {
+        auto const& grey = one_channel[i];
+        auto const& lcd = three_channels[i];
+        if (!grey.received || !lcd.received || grey.rect.width() < 0 || lcd.rect.width() < 0)
+            continue;
+        ++check.masks;
+        auto area = grey.rect.is_empty() ? lcd.rect : (lcd.rect.is_empty() ? grey.rect : grey.rect.united(lcd.rect));
+        for (int y = area.y(); y < area.bottom(); ++y) {
+            for (int x = area.x(); x < area.right(); ++x) {
+                int grey_value = grey.rect.contains(x, y) ? grey.bytes[(y - grey.rect.y()) * grey.rect.width() + (x - grey.rect.x())] : 0;
+                int sum = 0;
+                if (lcd.rect.contains(x, y)) {
+                    auto offset = ((y - lcd.rect.y()) * lcd.rect.width() + (x - lcd.rect.x())) * 3;
+                    sum = lcd.bytes[offset] + lcd.bytes[offset + 1] + lcd.bytes[offset + 2];
+                }
+                ++check.pixels;
+                check.sum_of_differences += abs((sum + 1) / 3 - grey_value);
+                check.one_channel_ink += grey_value * 3;
+                check.three_channel_ink += sum;
+            }
+        }
+        if (check.dumped >= most_dumped || grey.rect.is_empty() || lcd.rect.is_empty())
+            continue;
+        auto write = [&](StringView kind, CapturedMask const& mask, bool is_color) {
+            auto path = ByteString::formatted("{}/{:04}-glyph{}-q{}{}-{}.{}", directory, check.dumped, requests[i].glyph_id, requests[i].subpixel_x, requests[i].subpixel_y, kind, is_color ? "ppm"sv : "pgm"sv);
+            auto file = Core::File::open(path, Core::File::OpenMode::Write);
+            if (file.is_error())
+                return;
+            auto header = ByteString::formatted("{}\n{} {}\n255\n", is_color ? "P6"sv : "P5"sv, mask.rect.width(), mask.rect.height());
+            (void)file.value()->write_until_depleted(header.bytes());
+            (void)file.value()->write_until_depleted(mask.bytes.span());
+        };
+        write("grey"sv, grey, false);
+        write("lcd"sv, lcd, true);
+        ++check.dumped;
+    }
+}
+
+}
+
+// FreeType makes the masks of a synthetic bold in its own way.
+static bool freetype_masks_differ_from_skia(Gfx::Font const& font)
+{
+    return mask_producer() != MaskProducer::Skia && font.synthesis().bold;
+}
+
+// Makes the masks with FreeType, and those that FreeType leaves over with Skia. Answers false where Skia makes all.
+static bool make_glyph_masks_from_freetype(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, SkSurfaceProps const& properties, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, void* receiver, GlyphMaskReceiver receive)
+{
+    auto producer = mask_producer();
+    if (producer == MaskProducer::Skia)
+        return false;
+    auto& totals = ::Compositor::totals();
+    // The coverage of FreeType is adjusted for the text settings that the surfaces of Linux have.
+    auto expected = skia_text_surface_properties(SkSurfaceProps::kDefault_Flag, false);
+    if (properties.textContrast() != expected.textContrast() || properties.textGamma() != expected.textGamma()) {
+        ++totals.runs_with_other_text_settings;
+        log_totals_if_due();
+        return false;
+    }
+    auto options = font_rendering_options(font, run.scale);
+    FreeTypeMaskSettings settings {
+        .hinting_style = options.hinting_style,
+        .force_autohinting = options.force_autohinting,
+        .for_tests = uses_test_font_rendering(),
+    };
+    ++totals.runs;
+
+    Vector<FreeTypeLeftOver> left_over;
+    if (producer == MaskProducer::FreeType) {
+        make_glyph_masks_with_freetype(font, run, settings, color, requests, receiver, receive, left_over);
+        if (!left_over.is_empty()) {
+            Vector<RustFFI::FfiGlyphMaskRequest> subset;
+            Vector<size_t> indices;
+            for (auto const& left : left_over) {
+                subset.append(requests[left.request_index]);
+                indices.append(left.request_index);
+            }
+            RequestSubset remap { indices.span(), receiver, receive };
+            make_glyph_masks_with_skia(font, run, properties, color, subset.span(), &remap, receive_for_subset);
+        }
+    } else {
+        Vector<CapturedMask> ours;
+        Vector<CapturedMask> skias;
+        ours.resize(requests.size());
+        skias.resize(requests.size());
+        auto start = MonotonicTime::now();
+        make_glyph_masks_with_freetype(font, run, settings, color, requests, &ours, capture_mask, left_over);
+        auto middle = MonotonicTime::now();
+        make_glyph_masks_with_skia(font, run, properties, color, requests, &skias, capture_mask);
+        auto end = MonotonicTime::now();
+        if (left_over.is_empty()) {
+            totals.freetype_time += middle - start;
+            totals.skia_time += end - middle;
+            totals.timed_masks += requests.size();
+        }
+        auto& by_class = totals.by_luminance_class[luminance_class_of(color)];
+        auto& by_settings = totals.by_settings.ensure(settings_label(font, run, settings));
+        for (size_t i = 0; i < requests.size(); ++i) {
+            auto const& mask = ours[i].received ? ours[i] : skias[i];
+            if (ours[i].received && skias[i].received) {
+                // The first masks that differ by much are logged with what they were made with, apart from those of a
+                // synthetic bold, which FreeType makes in its own way.
+                static constexpr u8 logged_difference = 64;
+                static constexpr u64 most_logged = 20;
+                static u64 logged = 0;
+                auto largest = compare_masks(skias[i], ours[i], by_class, by_settings);
+                if (largest > logged_difference && !font.synthesis().bold && logged < most_logged) {
+                    ++logged;
+                    warnln("Compositor: glyph masks: the mask of glyph {} at quarters ({}, {}) of '{}' at {}px x {} under [{} {} {} {}] ({}, class {}) differs by {}; FreeType {} Skia {}",
+                        requests[i].glyph_id, requests[i].subpixel_x, requests[i].subpixel_y, font.family(), font.pixel_size(), run.scale,
+                        run.matrix_scale_x, run.matrix_skew_x, run.matrix_skew_y, run.matrix_scale_y, settings_label(font, run, settings),
+                        luminance_class_of(color), largest, ours[i].rect, skias[i].rect);
+                }
+            }
+            if (mask.received)
+                receive(receiver, i, mask.rect, mask.bytes.span());
+            else
+                receive(receiver, i, { 0, 0, -1, -1 }, {});
+        }
+    }
+    for (auto const& left : left_over)
+        ++totals.masks_left_to_skia[to_underlying(left.reason)];
+    totals.masks_from_freetype += requests.size() - left_over.size();
+
+    if (auto directory = lcd_dump_directory(); directory.has_value())
+        check_lcd_masks(font, run, settings, color, requests, *directory);
+    log_totals_if_due();
+    return true;
+}
+#endif
+
+void log_glyph_mask_totals_before_exit()
+{
+#if defined(AK_OS_LINUX) && defined(USE_FONTCONFIG)
+    if (checks_masks() && totals().changes != totals().changes_logged)
+        log_totals();
+#endif
+}
+
+void make_glyph_masks(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, SkSurfaceProps const& properties, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, void* receiver, GlyphMaskReceiver receive)
+{
+#if defined(AK_OS_LINUX) && defined(USE_FONTCONFIG)
+    if (make_glyph_masks_from_freetype(font, run, properties, color, requests, receiver, receive))
+        return;
+#endif
+    make_glyph_masks_with_skia(font, run, properties, color, requests, receiver, receive);
 }
 
 }

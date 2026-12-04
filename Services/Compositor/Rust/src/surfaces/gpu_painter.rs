@@ -1358,8 +1358,9 @@ pub struct GpuPainter<'a> {
     range: Option<Range>,
     /// The part of the scratch that Skia can have drawn into since the last cut.
     dirty: IntRect,
-    /// The masks of the glyph run that is drawn now.
+    /// The masks of the glyph run that is drawn now, and whether they can differ from the coverage that Skia draws.
     glyph_masks: Vec<PlacedMask>,
+    glyph_masks_differ_from_skia: bool,
     /// The draws of the image command that is drawn now.
     image_draws: Vec<ImageDraw>,
     /// The draws of the shape command that is drawn now.
@@ -1412,6 +1413,7 @@ impl<'a> GpuPainter<'a> {
             range: None,
             dirty: IntRect::default(),
             glyph_masks: Vec::new(),
+            glyph_masks_differ_from_skia: false,
             image_draws: Vec::new(),
             shapes: Shapes::default(),
             shadow_draws: Vec::new(),
@@ -3176,10 +3178,11 @@ impl<'a> GpuPainter<'a> {
             matrix,
         };
         self.glyph_masks.clear();
-        let draws = self
+        let placed = self
             .composition
-            .place_glyph_run(&request, &to_place, &mut self.glyph_masks)
-            .map_err(LeafFallback::from_run_fallback)?;
+            .place_glyph_run(&request, &to_place, &mut self.glyph_masks);
+        self.glyph_masks_differ_from_skia = self.composition.glyphs().last_run_masks_differ_from_skia();
+        let draws = placed.map_err(LeafFallback::from_run_fallback)?;
         if !draws || self.glyph_masks.is_empty() {
             return Ok(None);
         }
@@ -3211,6 +3214,7 @@ impl<'a> GpuPainter<'a> {
                 bound,
                 clip,
                 &self.glyph_masks,
+                self.glyph_masks_differ_from_skia,
             );
         }
     }

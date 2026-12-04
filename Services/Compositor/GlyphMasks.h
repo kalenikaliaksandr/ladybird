@@ -20,9 +20,13 @@ RustFFI::FfiGlyphRunFont describe_glyph_run_font(Gfx::Font const&, RustFFI::FfiG
 
 using GlyphMaskReceiver = void (*)(void*, size_t, Gfx::IntRect, ReadonlyBytes);
 
-// Makes the masks of the glyphs of such a run that Skia draws from masks. Skia draws each glyph alone, in the color,
-// which is opaque, at a whole pixel plus the quarters of a pixel that the request asks for. The coverage that it leaves
-// goes to the receiver, see `make_glyph_masks` of `FfiRasterHost`.
+// Makes the masks of the glyphs of such a run that Skia draws from masks: the coverage of each glyph alone, in the
+// color, which is opaque, at a whole pixel plus the quarters of a pixel that the request asks for. On Linux, FreeType
+// makes them, see GlyphMasksFreeType.h; elsewhere, Skia draws each glyph alone. The coverage goes to the receiver, see
+// `make_glyph_masks` of `FfiRasterHost`.
 void make_glyph_masks(Gfx::Font const&, RustFFI::FfiGlyphRun const&, SkSurfaceProps const&, Gfx::Color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest>, void* receiver, GlyphMaskReceiver);
+
+// Logs the totals of the masks made since they were last logged, before the process ends.
+void log_glyph_mask_totals_before_exit();
 
 }

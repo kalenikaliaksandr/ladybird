@@ -71,6 +71,13 @@ if (HAS_FONTCONFIG)
     target_link_libraries(Compositor PRIVATE Fontconfig::Fontconfig)
 endif()
 
+# On Linux, FreeType makes the glyph masks that the GPU painter draws.
+if (LINUX AND HAS_FONTCONFIG)
+    find_package(Freetype REQUIRED)
+    target_sources(compositorservice PRIVATE GlyphMasksFreeType.cpp)
+    target_link_libraries(compositorservice PRIVATE Freetype::Freetype)
+endif()
+
 if (HAS_VULKAN)
     target_sources(compositorservice PRIVATE SkiaVulkanMemoryAllocator.cpp)
     target_link_libraries(compositorservice PRIVATE Vulkan::Vulkan GPUOpen::VulkanMemoryAllocator)
