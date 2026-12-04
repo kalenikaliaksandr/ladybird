@@ -35,8 +35,9 @@
 //! clip that it gave the renderer. The pixels are split by masks of the shapes and of the clip, which the rasterizer of
 //! paths makes: an edge pixel has a pixel around it, or is one, where a mask is neither empty nor full or where masks
 //! differ. The other pixels are inside the shape and the clip, or outside one of them. Inside, the two may differ by
-//! the rounding of the blend; outside, not at all. Where every mask is empty or full in every pixel, the draw is at
-//! whole pixels, and its edges may differ as its inside may.
+//! the rounding of the blend; outside, not at all. A draw that differs beyond that is logged. Edge pixels are only
+//! counted, by how much they differ, also where every mask is empty or full in every pixel and the draw is at whole
+//! pixels: the GPU draws the area that an edge covers, which Skia's edges miss by several levels on average.
 //!
 //! Gradients and shadows are checked alone in the same way, with other classes of pixels. The inside of a gradient is
 //! split into smooth pixels, which may differ by the rounding of the blend, and pixels next to a jump of the colors, as
@@ -79,10 +80,8 @@ const LOGGED_GLYPH_RUN_COUNT: u64 = 40;
 const LOGGED_IMAGE_COMMAND_COUNT: u64 = 40;
 /// How many answers that differ from Skia's are logged.
 const LOGGED_ANSWER_COUNT: u64 = 40;
-/// How many native draws that differ from Skia beyond what their pixels allow are logged, inside or outside, and how
-/// many whose edges differ by more than any before for their command.
+/// How many native draws that differ from Skia beyond what their pixels allow are logged, inside or outside.
 const LOGGED_NATIVE_DRAW_COUNT: u64 = 100;
-const LOGGED_NATIVE_EDGE_COUNT: u64 = 60;
 
 /// A pixel next to one that differs by more than this in a channel is next to a jump of the colors.
 const JUMP_LEVELS: u8 = 16;
@@ -209,7 +208,6 @@ pub struct DifferentialCounters {
     /// By the row of the call, then by whether it was under a clip of the renderer.
     native_draws: Vec<NativeDrawCounters>,
     native_draws_logged: u64,
-    native_edges_logged: u64,
     /// By the row of the call.
     gradient_draws: Vec<GradientDrawCounters>,
     gradient_draws_logged: u64,
@@ -1465,7 +1463,6 @@ impl Reference {
                     totals.native_draws = vec![NativeDrawCounters::default(); CALL_ROW_COUNT * 2];
                 }
                 let counters = &mut totals.native_draws[row * 2 + usize::from(clipped)];
-                let largest_edge_before = counters.largest_edge;
                 counters.commands += 1;
                 counters.whole_pixel_commands += u64::from(whole_pixels);
                 let mut worst: [Option<WorstPixel>; 3] = [None; 3];
@@ -1496,16 +1493,12 @@ impl Reference {
                         note_worst(&mut worst[usize::from(class)], x, y, difference);
                     }
                 }
+                // Edges are counted, not logged: the coverage of an antialiased edge may differ from Skia's, whose own
+                // edges are several levels off the exact area on average.
                 let bad_inside = worst[1].is_some_and(|(_, _, d)| d > 1) || worst[0].is_some_and(|(_, _, d)| d > 0);
-                let bad_edge = worst[2].is_some_and(|(_, _, d)| d > 1 && (whole_pixels || d > largest_edge_before));
-                let logs = if bad_inside {
+                let logs = bad_inside && {
                     totals.native_draws_logged += 1;
                     totals.native_draws_logged <= LOGGED_NATIVE_DRAW_COUNT
-                } else if bad_edge {
-                    totals.native_edges_logged += 1;
-                    totals.native_edges_logged <= LOGGED_NATIVE_EDGE_COUNT
-                } else {
-                    false
                 };
                 logs.then(|| (worst.to_vec(), vec!["outside", "inside", "edge"], false))
             }

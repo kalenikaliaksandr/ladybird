@@ -31,8 +31,7 @@
 //!
 //! The renderer blurs the shapes of all shadows of a draw list in a few passes before the list, and shapes that are
 //! alike share one region, see `Draw::Shadow`. A rect without radii that is large enough for its blur needs no region.
-//! A blur wider than any that was measured against Skia's is drawn by Skia, see `LARGEST_MEASURED_SIGMA` and
-//! `LARGEST_MEASURED_RING_SIGMA`.
+//! A blur wider than the renderer draws is drawn by Skia, see `LARGEST_SIGMA`.
 
 use crate::raster_host::FfiCanvasState;
 use crate::surfaces::gpu_painter::LeafFallback;
@@ -48,7 +47,7 @@ use libcompositing_rust::display_list::commands::{
     DisplayListDataSpan, PaintInnerBoxShadow, PaintOuterBoxShadow, PaintPathBoxShadow, PaintTextShadow, TextShadowLayer,
 };
 use libgfx_rust::path::Path;
-use libgfx_rust::{Color, FloatMatrix4x4, FloatPoint, GlyphRunOrientation, IntRect, WindingRule};
+use libgfx_rust::{Color, FloatMatrix4x4, FloatPoint, IntPoint, IntRect, WindingRule};
 use std::rc::Rc;
 
 /// The longest side of a region of a blur that the renderer makes, see `MAX_POOL_SIDE` in blur.rs of the renderer. A
@@ -336,20 +335,14 @@ fn to_rect(rect: IntRect) -> Rect {
 /// shadows.
 pub const CACHED_SHADOW_DATA_TEXELS: usize = 6;
 
-/// The largest sigma in pixels whose blur was measured against Skia's: from 2 up to it, a blurred rounded rect stays
-/// within 2 levels of Skia away from the edges of its clip.
-const LARGEST_MEASURED_SIGMA: f32 = 100.0;
-
-/// The largest sigma in pixels for a ring: up to it, the blurred inside of a ring stays within 2 levels of Skia's.
-/// Above it, Skia's leaves the exact blur, by up to 45 levels at a sigma of 100.
-const LARGEST_MEASURED_RING_SIGMA: f32 = 50.0;
+/// The largest sigma in pixels that the renderer blurs with, see `MAX_SIGMA` in blur.rs of the renderer, which takes a
+/// larger one as this one. A blurred rounded rect stays within 2 levels of Skia away from the edges of its clip from a
+/// sigma of 2 up to 100, and the blurred inside of a ring up to 50. Above that, Skia's ring leaves the exact blur, by up
+/// to 45 levels at a sigma of 100, and the renderer's does not.
+const LARGEST_SIGMA: f32 = 500.0;
 
 fn checked(draw: ShadowDraw, context: &ShapeContext<'_>, out: &mut Vec<ShadowDraw>) -> Result<(), LeafFallback> {
-    let largest = match draw.shape {
-        ShadowDrawShape::Ring { .. } => LARGEST_MEASURED_RING_SIGMA,
-        _ => LARGEST_MEASURED_SIGMA,
-    };
-    if draw.device_sigma.is_nan() || draw.device_sigma > largest {
+    if draw.device_sigma.is_nan() || draw.device_sigma > LARGEST_SIGMA {
         return Err(LeafFallback::ShadowLargeBlur);
     }
     if !draw.fits(context.scissor) {
@@ -633,10 +626,10 @@ pub(super) fn path_box_shadow(
     checked(draw, context, out)
 }
 
-/// What a text shadow needs of the painter: the masks of the glyphs of the run at a translation, in a color, that
-/// reach into a rect of pixels. None where the run draws nothing.
+/// What a text shadow needs of the painter: the masks of the glyphs of the run at a translation, with the rect of a
+/// vertical run moved by whole pixels, in a color, that reach into a rect of pixels. None where the run draws nothing.
 pub(super) type PlaceGlyphs<'a> =
-    dyn FnMut(FloatPoint, Color, IntRect) -> Result<Option<Vec<MaskPlacement>>, LeafFallback> + 'a;
+    dyn FnMut(FloatPoint, IntPoint, Color, IntRect) -> Result<Option<Vec<MaskPlacement>>, LeafFallback> + 'a;
 
 pub(super) fn text_shadow(
     command: &PaintTextShadow,
@@ -645,9 +638,6 @@ pub(super) fn text_shadow(
     place: &mut PlaceGlyphs<'_>,
     out: &mut Vec<ShadowDraw>,
 ) -> Result<(), LeafFallback> {
-    if command.orientation != GlyphRunOrientation::Horizontal {
-        return Err(LeafFallback::TextVertical);
-    }
     if !(state.is_scale_translate && state.scale_x > 0.0 && state.scale_y > 0.0) {
         return Err(LeafFallback::Matrix);
     }
@@ -661,7 +651,7 @@ pub(super) fn text_shadow(
         }
         let sigma = sigma_of(layer.blur_radius);
         let device_sigma = sigma * state.scale_x;
-        if device_sigma.is_nan() || device_sigma > LARGEST_MEASURED_SIGMA {
+        if device_sigma.is_nan() || device_sigma > LARGEST_SIGMA {
             return Err(LeafFallback::ShadowLargeBlur);
         }
         let reach = blur_reach(device_sigma);
@@ -671,6 +661,7 @@ pub(super) fn text_shadow(
         };
         let Some(masks) = place(
             translation,
+            layer.rounded_offset,
             layer.color.with_alpha(255),
             state.device_clip.inflated(reach, reach),
         )?

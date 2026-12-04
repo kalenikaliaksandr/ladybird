@@ -98,8 +98,18 @@ pub struct PathFill<'a> {
 pub enum CoverageFailure {
     /// The rasterizer refused the path.
     Refused,
-    /// The caller had no path to give, as for a stroke whose pieces overlap.
+    /// The caller had no path to give, as for a path with a point behind the viewer.
     NoPath,
+}
+
+/// How the coverage of a path takes the area of each pixel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sampling {
+    /// The area that the edges cut off, which is exact where the winding numbers in a pixel are 0 and one of 1 and -1.
+    Area,
+    /// The mean of 4 by 4 samples of that area, for a path whose parts can overlap, see
+    /// `PathRasterizer::fill_supersampled()`.
+    Supersampled,
 }
 
 pub struct PathCoverages {
@@ -132,6 +142,16 @@ impl PathCoverages {
         &mut self,
         fill: &PathFill<'_>,
         elements: impl FnOnce() -> Option<I>,
+    ) -> Result<Rc<Coverage>, CoverageFailure> {
+        self.sampled_coverage(fill, || Some((elements()?, Sampling::Area)))
+    }
+
+    /// As `coverage()`, where the path also tells how its coverage takes the area of each pixel. The same key must
+    /// always give the same sampling.
+    pub fn sampled_coverage<I: IntoIterator<Item = PathElement>>(
+        &mut self,
+        fill: &PathFill<'_>,
+        path: impl FnOnce() -> Option<(I, Sampling)>,
     ) -> Result<Rc<Coverage>, CoverageFailure> {
         let transform = fill.transform;
         // The whole pixels of the translation, where they fit.
@@ -176,7 +196,7 @@ impl PathCoverages {
         }
         self.counters.misses += 1;
         let start = Instant::now();
-        let coverage = self.make(fill, fraction, relative, elements);
+        let coverage = self.make(fill, fraction, relative, path);
         self.counters.rasterizing += start.elapsed();
         if matches!(coverage, Err(CoverageFailure::Refused)) {
             self.counters.refusals += 1;
@@ -208,13 +228,20 @@ impl PathCoverages {
         fill: &PathFill<'_>,
         fraction: AffineTransform,
         relative: IntRect,
-        elements: impl FnOnce() -> Option<I>,
+        path: impl FnOnce() -> Option<(I, Sampling)>,
     ) -> Result<Rc<Coverage>, CoverageFailure> {
-        let elements = elements().ok_or(CoverageFailure::NoPath)?;
+        let (elements, sampling) = path().ok_or(CoverageFailure::NoPath)?;
         let mut coverage = Coverage::new();
-        self.rasterizer
-            .fill(elements, &fraction, fill.fill_rule, relative, &mut coverage)
-            .map_err(|_| CoverageFailure::Refused)?;
+        match sampling {
+            Sampling::Area => self
+                .rasterizer
+                .fill(elements, &fraction, fill.fill_rule, relative, &mut coverage),
+            Sampling::Supersampled => {
+                self.rasterizer
+                    .fill_supersampled(elements, &fraction, fill.fill_rule, relative, &mut coverage)
+            }
+        }
+        .map_err(|_| CoverageFailure::Refused)?;
         coverage.set_position(fill.region.x, fill.region.y);
         Ok(Rc::new(coverage))
     }

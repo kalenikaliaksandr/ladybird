@@ -156,7 +156,8 @@ fn axis_taps(position: f32, mode: u32, start: i32, size: i32, period: f32, bilin
         taps.first = i32(first);
         taps.fraction = shifted - first;
     } else {
-        taps.first = i32(floor(point));
+        // A point where two texels meet takes the texel before it, as in Skia.
+        taps.first = i32(ceil(point)) - 1;
     }
     taps.second = taps.first + 1;
     if mode == CLAMP {

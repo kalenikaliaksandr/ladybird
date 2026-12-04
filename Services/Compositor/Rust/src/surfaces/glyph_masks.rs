@@ -46,7 +46,7 @@ use crate::raster_host::{
 };
 use ak::FastHasher;
 use compositor_renderer::{Atlas, AtlasFormat, AtlasLocation, AtlasRegion, Renderer};
-use libgfx_rust::{Color, FloatPoint, IntRect};
+use libgfx_rust::{Color, FloatPoint, GlyphRunOrientation, IntRect};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::ffi::c_void;
@@ -106,6 +106,45 @@ pub struct RunMatrix {
 }
 
 impl RunMatrix {
+    /// The quarter turn that sets a run laid out as horizontal text along a vertical line, about the top-left corner of
+    /// its rect, as the player turns it. None for a horizontal run.
+    pub fn of_orientation(rect: IntRect, orientation: GlyphRunOrientation) -> Option<Self> {
+        let (x, y) = (rect.x as f32, rect.y as f32);
+        match orientation {
+            GlyphRunOrientation::Horizontal => None,
+            // The run starts at the bottom-left corner and runs up, with the tops of its glyphs to the left.
+            GlyphRunOrientation::VerticalCounterclockwise => Some(Self {
+                a: 0.0,
+                b: -1.0,
+                c: 1.0,
+                d: 0.0,
+                e: x - y,
+                f: y + x + rect.height as f32,
+            }),
+            // The run starts at the top-right corner and runs down, with the tops of its glyphs to the right.
+            GlyphRunOrientation::Vertical => Some(Self {
+                a: 0.0,
+                b: 1.0,
+                c: -1.0,
+                d: 0.0,
+                e: x + y + rect.width as f32,
+                f: y - x,
+            }),
+        }
+    }
+
+    /// The matrix that maps a point through `first`, then through this one.
+    pub fn after(&self, first: &Self) -> Self {
+        Self {
+            a: self.a * first.a + self.c * first.b,
+            b: self.b * first.a + self.d * first.b,
+            c: self.a * first.c + self.c * first.d,
+            d: self.b * first.c + self.d * first.d,
+            e: self.a * first.e + self.c * first.f + self.e,
+            f: self.b * first.e + self.d * first.f + self.f,
+        }
+    }
+
     /// Which axes get quarters of a pixel, see rule 6.
     fn subpixel_axes(&self) -> (bool, bool) {
         if self.b == 0.0 && self.c == 0.0 {

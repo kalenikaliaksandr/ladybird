@@ -30,6 +30,10 @@ pub use crate::flatten::DEFAULT_TOLERANCE;
 /// pixel positions as u16 and needs room for one more tile.
 pub const MAX_CLIP_SIZE: i32 = 16384;
 
+/// How many samples each side of a pixel takes in `PathRasterizer::fill_supersampled()`: one pixel is one tile of the
+/// strip generator at this scale.
+const SAMPLES_PER_SIDE: i32 = 4;
+
 /// The default for `PathRasterizer::set_max_lines()`.
 pub const DEFAULT_MAX_LINES: usize = 1 << 18;
 
@@ -133,6 +137,8 @@ pub struct PathRasterizer {
     max_lines: usize,
     /// For each row of tiles, the change in the number of lines left of the clip rect that reach it.
     line_count_changes: Vec<i32>,
+    /// The coverage of the samples of `fill_supersampled()`.
+    samples: Coverage,
 }
 
 impl Default for PathRasterizer {
@@ -153,6 +159,7 @@ impl PathRasterizer {
             tiles: Tiles::new(level, 0, 0),
             max_lines: DEFAULT_MAX_LINES,
             line_count_changes: Vec::new(),
+            samples: Coverage::new(),
         }
     }
 
@@ -233,6 +240,53 @@ impl PathRasterizer {
             &self.lines,
         );
         Ok(())
+    }
+
+    /// As `fill()`, but each pixel takes the mean of 4 by 4 samples, which are the pixels of a fill under the transform
+    /// scaled by 4. A pixel where the winding numbers mix more than 0 and one of 1 and -1, as where subpaths of a nonzero
+    /// fill overlap, then gets about the exact area instead of the sum of the areas, within 1/16 of the pixel for each
+    /// edge in it. This takes about 4 times the time of `fill()`. The clip rect is cut to `MAX_CLIP_SIZE / 4` pixels on
+    /// each side. Where its corner is too far away to scale, this is `fill()`.
+    pub fn fill_supersampled(
+        &mut self,
+        path: impl IntoIterator<Item = PathElement>,
+        transform: &AffineTransform,
+        fill_rule: FillRule,
+        clip: IntRect,
+        out: &mut Coverage,
+    ) -> Result<(), FillRefusal> {
+        let n = SAMPLES_PER_SIDE;
+        let clip = IntRect {
+            width: clip.width.min(MAX_CLIP_SIZE / n),
+            height: clip.height.min(MAX_CLIP_SIZE / n),
+            ..clip
+        };
+        let (Some(x), Some(y)) = (clip.x.checked_mul(n), clip.y.checked_mul(n)) else {
+            return self.fill(path, transform, fill_rule, clip, out);
+        };
+        let scale = n as f32;
+        let scaled = AffineTransform {
+            a: transform.a * scale,
+            b: transform.b * scale,
+            c: transform.c * scale,
+            d: transform.d * scale,
+            e: transform.e * scale,
+            f: transform.f * scale,
+        };
+        let sample_clip = IntRect {
+            x,
+            y,
+            width: clip.width.max(0) * n,
+            height: clip.height.max(0) * n,
+        };
+        let mut samples = std::mem::take(&mut self.samples);
+        let result = self.fill(path, &scaled, fill_rule, sample_clip, &mut samples);
+        out.reset(clip);
+        if result.is_ok() {
+            out.take_means_of_samples(&samples);
+        }
+        self.samples = samples;
+        result
     }
 
     /// Counts, for each row of tiles, the lines with a part left of the clip rect that reach the row. A line adds to

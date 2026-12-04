@@ -18,9 +18,10 @@
 //! cross within the halves of the lines that meet at the corner, each band ends at the line from the corner
 //! to that crossing instead, and a round cap is the half of the circle beyond the end of its band. It also
 //! makes no miter where the path turns back to within 1.27 degrees of its direction, whatever the limit, as
-//! the painter draws such a join. The union of its pieces is the same area otherwise. Where pieces would
-//! still overlap, as where the lines at a corner are too short for the bands to meet within them, a round
-//! join is a whole circle, or the caps of dashes reach each other, it makes nothing.
+//! the painter draws such a join. The union of its pieces is the same area otherwise. Some pieces can still
+//! overlap, as where the lines at a corner are too short for the bands to meet within them, a round join is a
+//! whole circle, or the caps of dashes reach each other. There, the bands are not cut, and it tells that some
+//! pieces overlap.
 
 use super::curves::{Curve, Point};
 use super::geometry::{PathElement, PathGeometry};
@@ -64,11 +65,10 @@ pub fn stroke_to_fill(geometry: &PathGeometry, style: &StrokeStyle) -> PathGeome
     stroke(geometry, style, false).0
 }
 
-/// The area that stroking the path covers, in pieces that only touch, see the module comment. None where some
-/// pieces would still overlap.
-pub fn stroke_to_fill_for_rasterizer(geometry: &PathGeometry, style: &StrokeStyle) -> Option<PathGeometry> {
-    let (output, overlaps) = stroke(geometry, style, true);
-    (!overlaps).then_some(output)
+/// The area that stroking the path covers, in pieces that only touch where the stroker can cut them so, see the
+/// module comment, and whether some pieces still overlap.
+pub fn stroke_to_fill_for_rasterizer(geometry: &PathGeometry, style: &StrokeStyle) -> (PathGeometry, bool) {
+    stroke(geometry, style, true)
 }
 
 fn stroke(geometry: &PathGeometry, style: &StrokeStyle, for_rasterizer: bool) -> (PathGeometry, bool) {
