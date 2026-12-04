@@ -6,13 +6,11 @@
 
 //! A painter that draws a paint through wgpu, or gives the paint up so that Skia paints all of the target.
 //!
-//! The painter keeps the matrix, the clips and the layers of the save stack itself, as Skia's raster canvas keeps them,
-//! see canvas_state.rs. It answers the queries of the replay from them, and takes the matrix and the clip of each GPU
-//! draw from them. paint_classes.rs gives each call one of these classes:
+//! The painter keeps the matrix, the clips and the layers of the save stack itself, see canvas_state.rs, and takes the
+//! matrix and the clip of each GPU draw from them. The replay asks it nothing of them. paint_classes.rs gives each call
+//! one of these classes:
 //!
-//! 1. A call of the state changes the save stack of the painter, which answers the queries. Where only Skia knows the
-//!    clip exactly, as on a rounded corner or a path, the answers come from the bounds of the shapes of the clip, see
-//!    canvas_state.rs.
+//! 1. A call of the state changes the save stack of the painter.
 //! 2. A native leaf goes to the list of GPU draws of the target, with the matrix and the clip of the painter. A clip
 //!    that is not one rect goes to the renderer as its shapes, see native_clips.rs.
 //! 3. A native layer gets a texture of its own that holds the pixels of its bounds, see `Renderer::render_part()`. The
@@ -26,11 +24,10 @@
 //! 4. A call that goes on with a mask, a group or the raster of a tile that an earlier call opened.
 //! 5. A call that the GPU does not draw.
 //!
-//! At the first call that the GPU cannot draw, or a query that only Skia can answer, the painter gives the paint up,
-//! see `GpuPainter::give_up()`. It drops the draws and the layers of the paint, and answers the calls that come after
-//! with answers that make the replay skip what it can. The target keeps the pixels that it had before the paint: a
-//! render into the target before the paint ends first copies them, and the copy goes back into the target. The
-//! composition then has Skia paint the whole target, see `GpuComposition::paint()`.
+//! At the first call that the GPU cannot draw, the painter gives the paint up, see `GpuPainter::give_up()`. It drops the
+//! draws and the layers of the paint, and takes no tile raster or vector image after it. The target keeps the pixels
+//! that it had before the paint: a render into the target before the paint ends first copies them, and the copy goes
+//! back into the target. The composition then has Skia paint the whole target, see `GpuComposition::paint()`.
 //!
 //! The records of a tile go into a raster of their own, which a painter of the GPU on a surface of its own paints, see
 //! tile_rasters.rs. Where that painter gives its paint up, the painter of the target gives up its paint too.
@@ -43,9 +40,7 @@
 //! where there is such a background.
 
 use crate::raster_host::{FfiCanvasState, FfiGlyphRun, GlyphMaskFormat, GlyphRunDrawing, PaintingResources};
-use crate::surfaces::canvas_state::{
-    self, CanvasState, Coverage, Edges, LayerBounds, MatrixClass, normalized_perspective,
-};
+use crate::surfaces::canvas_state::{self, CanvasState, Edges, LayerBounds, MatrixClass, normalized_perspective};
 use crate::surfaces::filter_graphs::{self, FilterSpace, OwnedGraph};
 use crate::surfaces::glyph_masks::{
     GLYPH_RECORD_SIZE, GlyphCache, MOST_GLYPHS_OF_A_RUN, PlacedMask, RunFallback, RunMatrix, RunToPlace,
@@ -670,14 +665,12 @@ pub enum GiveUp {
     Layer(LayerFallback),
     /// The GPU does not draw such a call.
     NotNative,
-    /// Only Skia can answer the query, as for a clip behind the viewer.
-    Query,
     /// The call goes on with a mask, a group or the raster of a tile that no earlier call opened.
     Unexpected,
 }
 
 impl GiveUp {
-    const OTHER_NAMES: [&str; 3] = ["not_native", "query", "unexpected"];
+    const OTHER_NAMES: [&str; 2] = ["not_native", "unexpected"];
 }
 
 /// Why the GPU could not draw a call that it can draw in other states.
@@ -767,12 +760,10 @@ pub enum LeafFallback {
     VideoColorSpace,
     /// No raster of a tile was made for the command.
     TileRasterInSkia,
-    /// Only Skia knows the clip, as for a shape behind the viewer.
-    ClipUnknown,
 }
 
 impl LeafFallback {
-    const ALL: [Self; 42] = [
+    const ALL: [Self; 41] = [
         Self::ClipNotRect,
         Self::Matrix,
         Self::Perspective,
@@ -814,7 +805,6 @@ impl LeafFallback {
         Self::VideoFormat,
         Self::VideoColorSpace,
         Self::TileRasterInSkia,
-        Self::ClipUnknown,
     ];
 
     fn name(self) -> &'static str {
@@ -860,7 +850,6 @@ impl LeafFallback {
             Self::VideoFormat => "video_format",
             Self::VideoColorSpace => "video_color_space",
             Self::TileRasterInSkia => "tile_raster_in_skia",
-            Self::ClipUnknown => "clip_unknown",
         }
     }
 
@@ -995,8 +984,6 @@ pub struct PainterCounters {
     pub shadow_draws: u64,
     /// Renders of the lists of a painter that ran early, as a list held what one render can hold.
     pub early_renders: u64,
-    /// Answers that came from the bounds of a clip that only Skia knows exactly.
-    pub answers_from_shape_bounds: u64,
     /// Rasters of tiles that the GPU painted, and those that came from the cache instead.
     pub tile_rasters: u64,
     pub tile_raster_hits: u64,
@@ -1028,7 +1015,6 @@ impl Default for PainterCounters {
             rings: 0,
             shadow_draws: 0,
             early_renders: 0,
-            answers_from_shape_bounds: 0,
             tile_rasters: 0,
             tile_raster_hits: 0,
         }
@@ -1061,7 +1047,6 @@ impl PainterCounters {
         self.rings += other.rings;
         self.shadow_draws += other.shadow_draws;
         self.early_renders += other.early_renders;
-        self.answers_from_shape_bounds += other.answers_from_shape_bounds;
         self.tile_rasters += other.tile_rasters;
         self.tile_raster_hits += other.tile_raster_hits;
     }
@@ -1073,8 +1058,7 @@ impl PainterCounters {
             GiveUp::Leaf(reason) => self.leaf_fallbacks[reason as usize] += 1,
             GiveUp::Layer(reason) => self.layer_fallbacks[reason as usize] += 1,
             GiveUp::NotNative => self.other_give_ups[0] += 1,
-            GiveUp::Query => self.other_give_ups[1] += 1,
-            GiveUp::Unexpected => self.other_give_ups[2] += 1,
+            GiveUp::Unexpected => self.other_give_ups[1] += 1,
         }
         self.given_up_by_row[row] += 1;
         self.given_up_time += time;
@@ -1087,7 +1071,7 @@ impl PainterCounters {
             "{{\"paints\":{},\"paints_given_up\":{},\"given_up_us\":{},\"target_backups\":{},\"native_layers\":{},\
              \"native_backdrops\":{},\"native_filters\":{},\"native_masks\":{},\"empty_layers\":{},\
              \"draws_by_clip\":{:?},\"layers_through_clips\":{},\"cutouts\":{},\"rings\":{},\"shadow_draws\":{},\
-             \"early_renders\":{},\"answers_from_shape_bounds\":{},\"tile_rasters\":{},\"tile_raster_hits\":{}",
+             \"early_renders\":{},\"tile_rasters\":{},\"tile_raster_hits\":{}",
             self.paints,
             self.paints_given_up,
             self.given_up_time.as_micros(),
@@ -1103,7 +1087,6 @@ impl PainterCounters {
             self.rings,
             self.shadow_draws,
             self.early_renders,
-            self.answers_from_shape_bounds,
             self.tile_rasters,
             self.tile_raster_hits,
         );
@@ -1259,6 +1242,14 @@ impl<'a> GpuPainter<'a> {
         }
     }
 
+    /// The canvas of the target as the paint begins.
+    pub fn canvas_at_start(&self) -> CanvasAtStart {
+        CanvasAtStart {
+            matrix: self.state.matrix(),
+            clip_bounds: self.state.bounds().to_int_rect(),
+        }
+    }
+
     /// Closes what the replay left open and runs the GPU draws, or ends a paint that was given up. Answers the counters
     /// of the paint, and why it was given up, with the row of the first call that the GPU could not draw.
     pub fn finish(mut self) -> (PainterCounters, Option<(GiveUp, usize)>) {
@@ -1323,45 +1314,23 @@ impl<'a> GpuPainter<'a> {
         }
     }
 
-    /// What the painter answers after the paint was given up: answers that make the replay skip what it can.
+    /// What the painter answers after the paint was given up: it takes no tile raster and no vector image.
     fn answer_after_giving_up(&self, call: Call<'_>) -> Answer {
         match call {
-            Call::CanvasMatrix => Answer::Matrix(self.state.matrix()),
-            Call::WouldBeFullyClippedByPainter(_) => Answer::Bool(true),
-            Call::DeviceClipBounds => Answer::Rect(IntRect::default()),
             Call::BeginTileRaster(_) => Answer::Bool(false),
             Call::BeginVectorImage { .. } => Answer::VectorImage(VectorImageReplay::Skipped),
             _ => Answer::Nothing,
         }
     }
 
-    /// The matrix and the clip bounds of the target as the paint begins, which the replay starts from.
-    pub fn canvas_at_start(&self) -> CanvasAtStart {
-        CanvasAtStart {
-            matrix: self.state.matrix(),
-            clip_bounds: self.target_state.device_clip,
-        }
-    }
-
-    /// The matrix and the clip that a draw has now. Fails where only Skia knows the clip.
-    fn canvas_state(&self) -> Result<FfiCanvasState, LeafFallback> {
-        self.state
-            .draw_state(self.target_state.draws_lcd_text)
-            .ok_or(LeafFallback::ClipUnknown)
+    /// The matrix and the clip that a draw has now.
+    fn canvas_state(&self) -> FfiCanvasState {
+        self.state.draw_state(self.target_state.draws_lcd_text)
     }
 
     fn handle_state(&mut self, call: Call<'_>) -> Answer {
         self.counters.calls_by_class[0] += 1;
         match call {
-            Call::CanvasMatrix => self.answer(call, Some(Answer::Matrix(self.state.matrix()))),
-            Call::WouldBeFullyClippedByPainter(rect) => {
-                let answer = self.state.would_be_fully_clipped(rect).map(Answer::Bool);
-                self.answer(call, answer)
-            }
-            Call::DeviceClipBounds => {
-                let answer = self.state.device_clip_bounds().map(Answer::Rect);
-                self.answer(call, answer)
-            }
             Call::Pop => {
                 self.pop_level();
                 Answer::Nothing
@@ -1391,8 +1360,7 @@ impl<'a> GpuPainter<'a> {
             placement.recorded_size.width as f32,
             placement.recorded_size.height as f32,
         );
-        let bounds = libgfx_rust::enclosing_int_rect(rect);
-        if rect.is_empty() || self.state.would_be_fully_clipped(bounds) == Some(true) {
+        if rect.is_empty() {
             return Answer::VectorImage(VectorImageReplay::Skipped);
         }
         self.vector_images.push(self.state.levels().len());
@@ -1444,17 +1412,6 @@ impl<'a> GpuPainter<'a> {
         Answer::VectorImage(VectorImageReplay::Directly)
     }
 
-    /// Answers a query from the save stack where it tells. Else only Skia can answer, and the paint is given up.
-    fn answer(&mut self, call: Call<'_>, answer: Option<Answer>) -> Answer {
-        let Some(answer) = answer else {
-            self.give_up(GiveUp::Query, call.row());
-            return self.answer_after_giving_up(call);
-        };
-        let from_shape_bounds = self.state.answers_from_shape_bounds() && !matches!(call, Call::CanvasMatrix);
-        self.counters.answers_from_shape_bounds += u64::from(from_shape_bounds);
-        answer
-    }
-
     fn draw_leaf(&mut self, call: Call<'_>) -> Answer {
         let (placement, draw) = match self.native_draw(call) {
             Ok(Some(draw)) => draw,
@@ -1475,7 +1432,7 @@ impl<'a> GpuPainter<'a> {
         self.make_room(&placement, cut.as_ref(), &draw);
         let kind = if placement.clip.is_some() {
             2
-        } else if matches!(self.state.coverage(), Coverage::Rect(_)) {
+        } else if self.state.is_whole() {
             0
         } else {
             1
@@ -1574,7 +1531,7 @@ impl<'a> GpuPainter<'a> {
         {
             return Ok(None);
         }
-        let state = self.canvas_state()?;
+        let state = self.canvas_state();
         let placement = self.placement(&state)?;
         // The draws below take the scissor rect as the clip. The shapes of the clip apply to them where it has any.
         let state = FfiCanvasState {
@@ -2881,7 +2838,7 @@ impl<'a> GpuPainter<'a> {
         };
         // Under a clip that is not one rect, the layer is composited through the clip, which the renderer must take.
         let mut through_clip = false;
-        if !bounds.is_empty() && !matches!(self.state.coverage(), Coverage::Rect(_)) {
+        if !bounds.is_empty() && !self.state.is_whole() {
             match self.native_placement() {
                 Ok(placement) => through_clip = placement.clip.is_some(),
                 Err(reason) => {
@@ -2897,11 +2854,11 @@ impl<'a> GpuPainter<'a> {
         let without_source = filter.as_ref().is_some_and(|graph| {
             graph.draws_without_source() && graph.skia_source_rect([0, 0, 1, 1]).is_none() && layer.opacity > 0.0
         });
-        let texture_bounds = match self.state.bounds() {
-            Some(clip) if bounds.is_empty() && without_source && !clip.is_empty() => {
-                IntRect::new(clip.left, clip.top, 1, 1)
-            }
-            _ => bounds.to_int_rect(),
+        let clip = self.state.bounds();
+        let texture_bounds = if bounds.is_empty() && without_source && !clip.is_empty() {
+            IntRect::new(clip.left, clip.top, 1, 1)
+        } else {
+            bounds.to_int_rect()
         };
         let part = if texture_bounds.is_empty() {
             None
@@ -3028,7 +2985,7 @@ impl<'a> GpuPainter<'a> {
         let graph = self.backdrop_graph(layer)?;
         // Inside a native layer, Skia reads the backdrop from the pixels of the layer alone.
         let backdrop = self.layers.last().map(|native| native.layer_bounds);
-        let state = self.canvas_state().map_err(|_| LayerFallback::LayerBounds)?;
+        let state = self.canvas_state();
         let placement = self.placement(&state).map_err(|_| LayerFallback::ClipNotRect)?;
         if placement.scissor.is_empty() {
             return Ok(());

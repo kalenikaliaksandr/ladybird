@@ -23,7 +23,7 @@
 //! the renderer cannot take leaves the draws under it to Skia, with a reason, see `ClipFallback`.
 
 use crate::surfaces::canvas_state::{
-    CanvasState, ClipElement, ClipPath, Coverage, Edges, Level, Opener, is_finite, is_nearly_whole, is_scale_translate,
+    CanvasState, ClipElement, ClipPath, Edges, Level, Opener, is_finite, is_nearly_whole, is_scale_translate,
     make_xywh, map_rect_4x4, map_rect_scale_translate, normalized_perspective, round_out, round_to_int, sorted,
 };
 use crate::surfaces::path_coverage::{
@@ -56,18 +56,15 @@ pub enum ClipFallback {
     PolygonNotConvex,
     /// The mask of the clip would be too large.
     MaskTooLarge,
-    /// The bounds of the clip are not known, as for a shape behind the viewer.
-    BoundsUnknown,
 }
 
 impl ClipFallback {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::PathPerspective,
         Self::PathRefused,
         Self::NotAntialiased,
         Self::PolygonNotConvex,
         Self::MaskTooLarge,
-        Self::BoundsUnknown,
     ];
 
     pub fn name(self) -> &'static str {
@@ -77,7 +74,6 @@ impl ClipFallback {
             Self::NotAntialiased => "not_antialiased",
             Self::PolygonNotConvex => "polygon_not_convex",
             Self::MaskTooLarge => "mask_too_large",
-            Self::BoundsUnknown => "bounds_unknown",
         }
     }
 }
@@ -235,13 +231,12 @@ impl NativeClips {
         coverages: &mut PathCoverages,
         max_texture_side: u32,
     ) -> Result<Placement, ClipFallback> {
-        if let Coverage::Rect(edges) = state.coverage() {
-            return Ok(Placement::rect(edges.to_int_rect()));
+        if state.is_whole() {
+            return Ok(Placement::rect(state.bounds().to_int_rect()));
         }
-        let bounds = state.bounds().ok_or(ClipFallback::BoundsUnknown)?;
         let levels = state.levels();
         self.levels.resize(levels.len(), None);
-        let mut scissor = bounds;
+        let mut scissor = state.bounds();
         let mut elements = Vec::new();
         for index in state.innermost_layer() + 1..levels.len() {
             let level = &levels[index];
@@ -256,7 +251,11 @@ impl NativeClips {
                 Some(clip) => clip,
                 None => {
                     let below = &levels[index - 1];
-                    let clip = level_clip(element, below, state.antialiases(), coverages);
+                    let clip = if level.is_whole() {
+                        Ok(LevelClip::Scissor(level.bounds()))
+                    } else {
+                        level_clip(element, below, state.antialiases(), coverages)
+                    };
                     self.levels[index] = Some((level.serial, clip.clone()));
                     clip
                 }
@@ -304,7 +303,7 @@ fn level_clip(
             let device = normalized_perspective(matrix);
             // Skia keeps a clip of whole pixels as long as each rect that clips it is within 1/8 of a pixel of whole
             // pixels. Once it holds coverage values, it antialiases every rect.
-            let below_is_whole = matches!(below.coverage(), Coverage::Rect(_));
+            let below_is_whole = below.is_whole();
             if !clip.corner_radii.has_any_radius() && is_scale_translate(&device) && below_is_whole {
                 let mapped = map_rect_scale_translate(&device, rect);
                 if !antialiases || mapped.iter().all(|edge| is_nearly_whole(*edge)) {
@@ -387,10 +386,7 @@ fn level_clip(
                 right: shape.right.saturating_add(1),
                 bottom: shape.bottom.saturating_add(1),
             };
-            let region = match before {
-                Some(before) => before.intersected(shape),
-                None => shape,
-            };
+            let region = before.intersected(shape);
             if region.is_empty() {
                 // A path that intersects leaves nothing there, and one that subtracts takes nothing away.
                 return Ok(match mode {

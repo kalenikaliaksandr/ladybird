@@ -884,8 +884,8 @@ impl GpuComposition {
             .as_ref()
             .and_then(|check| check.copy_target(self, target));
         let mut painter = GpuPainter::begin(self, target, target_state, context_id, resources, allows_lcd_text, true);
-        let canvas_at_start = painter.canvas_at_start();
-        paint(&mut painter_calls::painter_for(&mut painter, canvas_at_start));
+        let canvas = painter.canvas_at_start();
+        paint(&mut painter_calls::painter_for(&mut painter, canvas));
         let (mut counters, given_up) = painter.finish();
         if let Some((give_up, row)) = given_up {
             counters.count_give_up(give_up, row, start.elapsed());
