@@ -449,8 +449,8 @@ fn image_texel(point: vec2<f32>, rect: vec4<f32>, bilinear: bool) -> vec4<f32> {
     if bilinear {
         return image_level(point, rect, 0u);
     }
-    // As image draws do, a point where two texels meet takes the texel before it.
-    return textureLoad(input0, vec2<i32>(clamp(ceil(point) - 1.0, rect.xy, rect.zw - 1.0)), 0);
+    // As image draws do, a point where two texels meet takes the texel before it, see nearest.wgsl.
+    return textureLoad(input0, clamp(nearest_indices(point), vec2<i32>(rect.xy), vec2<i32>(rect.zw) - 1), 0);
 }
 
 // The bilinear filter of a level of the texture of an image node at `point`, in texels of the base level, whose texels

@@ -10,10 +10,6 @@
 // As Skia does, the texels are filtered as the texture holds them, and the filtered color is converted in floats: it is
 // not rounded to 8 bits.
 
-// The bits of the flags above this hold the first texel of the data of the conversion in the data texture, plus 1.
-// image.rs has the same value.
-const CONVERSION_SHIFT: u32 = 12u;
-
 fn conversion_texel(index: u32) -> vec4<f32> {
     return clip_texel(index);
 }

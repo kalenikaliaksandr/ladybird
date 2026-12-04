@@ -72,6 +72,19 @@ const OPACITY_STEP: f32 = 16.0;
 /// a color by an opacity in another way than its other code, see `ImageInstance::with_opacity()`.
 const UNSCALED: f32 = OPACITY_STEP * 256.0;
 
+/// The variants of the image pipelines, see SIMPLE_ONLY and SIMPLE_MIPMAPS in images.wgsl. A variant draws the draws of
+/// those before it too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ImageVariant {
+    Simple,
+    SimpleMipmaps,
+    General,
+}
+
+impl ImageVariant {
+    pub(crate) const ALL: [Self; 3] = [Self::Simple, Self::SimpleMipmaps, Self::General];
+}
+
 /// How an axis of an image draw reads texels past the edge of its source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AxisMode {
@@ -151,6 +164,91 @@ impl ImageInstance {
         self.shape = widen(Rect::new(left, top, right - left, bottom - top)).edges();
     }
 
+    /// The variant of the image pipelines that can draw it: a simple one, see SIMPLE_ONLY in images.wgsl, for a draw
+    /// read with the clamp mode on both axes, without a conversion, under a map without perspective, without a rounded
+    /// rect of its own, not erasing, and antialiased only under a map that keeps the axes; the one of them that also
+    /// reads mip levels for a draw that does; else the general one.
+    pub(crate) fn variant(&self) -> ImageVariant {
+        let modes = (self.flags >> MODE_SHIFT) & 15;
+        let [x, y, w] = self.to_local;
+        let keeps_axes = x[0] * x[1] == 0.0 && y[0] * y[1] == 0.0;
+        let simple = w == [0.0, 0.0, 1.0]
+            && modes == AxisMode::Clamp as u32
+            && self.flags & (CLIP | ERASE) == 0
+            && (self.flags & ANTIALIAS == 0 || keeps_axes)
+            && self.flags >> CONVERSION_SHIFT == 0;
+        match (simple, self.flags & MIPMAPS != 0) {
+            (false, _) => ImageVariant::General,
+            (true, false) => ImageVariant::Simple,
+            (true, true) => ImageVariant::SimpleMipmaps,
+        }
+    }
+
+    /// The same draw in the parts of its quad that `instance::parts_of_fill()` makes, under a transform that only
+    /// scales and translates: without antialiasing and without its rounded rect in the parts over the pixels that its
+    /// destination and that rounded rect cover fully, where both give a coverage of 1. None for a draw without either,
+    /// for one whose quad covers fewer than `instance::MIN_PARTS_PIXELS`, or where the quad stays whole.
+    pub(crate) fn parts(&self, transform: &Transform, target: &Target) -> Option<[Option<Self>; 11]> {
+        let pixels = self.pixel_area(target);
+        if self.flags & (ANTIALIAS | CLIP) == 0 || pixels.is_nan() || pixels < instance::MIN_PARTS_PIXELS {
+            return None;
+        }
+        let rect = |[left, top, right, bottom]: [f32; 4]| Rect::new(left, top, right - left, bottom - top);
+        let mut holes = if self.flags & CLIP != 0 {
+            crate::clip::covered_pixels(rect(self.clip), self.clip_radii_x, self.clip_radii_y, transform)?
+        } else {
+            let all = [i64::MIN, i64::MIN, i64::MAX, i64::MAX];
+            [all, all]
+        };
+        if self.flags & ANTIALIAS != 0 {
+            let [inside, _] = crate::clip::covered_pixels(rect(self.shape), [0.0; 4], [0.0; 4], transform)?;
+            for hole in &mut holes {
+                *hole = [
+                    hole[0].max(inside[0]),
+                    hole[1].max(inside[1]),
+                    hole[2].min(inside[2]),
+                    hole[3].min(inside[3]),
+                ];
+            }
+        }
+        if !instance::holes_worth_parts(&holes) {
+            return None;
+        }
+        let projection = Projection::new(transform)?;
+        let (around, plain) = instance::parts_of_fill(&projection, self.quad, holes);
+        if plain[0][0] >= plain[0][2] {
+            return None;
+        }
+        let plain_draw = Self {
+            flags: self.flags & !(ANTIALIAS | CLIP),
+            ..*self
+        };
+        let mut parts = [None; 11];
+        let quads = around
+            .into_iter()
+            .map(|quad| (quad, self))
+            .chain(plain.into_iter().map(|quad| (quad, &plain_draw)));
+        for (part, (quad, draw)) in parts.iter_mut().zip(quads) {
+            if quad[0] < quad[2] && quad[1] < quad[3] {
+                *part = Some(Self { quad, ..*draw });
+            }
+        }
+        Some(parts)
+    }
+
+    /// About how many target pixels the quad covers: exact under a transform without perspective, and infinite under
+    /// one with perspective, as `Instance::pixel_area()` gives it.
+    pub(crate) fn pixel_area(&self, target: &Target) -> f32 {
+        let [x, y, w] = self.to_clip;
+        if w != [0.0, 0.0, 1.0] {
+            return f32::INFINITY;
+        }
+        let quad = self.quad;
+        let clip_area = (quad[2] - quad[0]) * (quad[3] - quad[1]) * (x[0] * y[1] - x[1] * y[0]);
+        let [scale_x, scale_y] = target.pixel_to_clip;
+        clip_area.abs() / (scale_x * scale_y) as f32
+    }
+
     /// True if the draw has edges with partial coverage: antialiasing or a clip.
     pub(crate) fn has_partial_coverage(&self) -> bool {
         self.flags & (ANTIALIAS | CLIP) != 0
@@ -164,7 +262,7 @@ impl ImageInstance {
 }
 
 // The attributes must cover the struct exactly, the struct must fit the vertex limits of every device, and the
-// locations must stay below the one of the clip. The shader passes 12 values on to the fragment stage.
+// locations must stay below the one of the clip. The shader passes 15 values on to the fragment stage.
 const _: () = {
     let limits = wgpu::Limits::downlevel_webgl2_defaults();
     assert!(ImageInstance::ATTRIBUTES[15].offset == std::mem::offset_of!(ImageInstance, draw_clip) as u64);
@@ -172,7 +270,7 @@ const _: () = {
     assert!(size_of::<ImageInstance>() as u32 <= limits.max_vertex_buffer_array_stride);
     assert!(ImageInstance::ATTRIBUTES.len() as u32 <= limits.max_vertex_attributes);
     assert!(ImageInstance::ATTRIBUTES.len() as u32 - 1 <= instance::CLIP_LOCATION);
-    assert!(12 <= limits.max_inter_stage_shader_variables);
+    assert!(15 <= limits.max_inter_stage_shader_variables);
     // The mip levels of the largest texture stay below OPACITY_STEP.
     assert!(limits.max_texture_dimension_2d.ilog2() < OPACITY_STEP as u32);
 };
@@ -373,11 +471,15 @@ fn build(
         clip_radii = clamped_radii(rounded.radii, rounded.rect).unwrap_or_default();
         flags |= CLIP;
     }
-    if common.antialias {
+    // Edges on whole pixels cover each pixel fully or not at all, with antialiasing or without it.
+    let shape = edges.map(|value| value as f32);
+    let shape_rect = Rect::new(shape[0], shape[1], shape[2] - shape[0], shape[3] - shape[1]);
+    let antialias = common.antialias && crate::clip::whole_pixel_rect(shape_rect, common.transform).is_none();
+    if antialias {
         flags |= ANTIALIAS;
     }
     let mut quad = quad.map(|value| value as f32);
-    if common.antialias || common.clip.is_some() {
+    if antialias || common.clip.is_some() {
         let (outset_x, outset_y) = projection.antialias_outset(quad)?;
         quad = [
             quad[0] - outset_x,
@@ -386,7 +488,7 @@ fn build(
             quad[3] + outset_y,
         ];
         // Without antialiasing, the pixels whose centers are inside the destination are drawn.
-        if !common.antialias {
+        if !antialias {
             let edges = edges.map(|value| value as f32);
             quad = [
                 quad[0].max(edges[0]),
@@ -403,7 +505,14 @@ fn build(
     // A draw is opaque unless `ImageInstance::with_opacity()` says otherwise.
     let mut sampling = [period[0] as f32, period[1] as f32, OPACITY_STEP * 255.0, 0.0];
     let rounded = if texture.converted { 0 } else { ROUNDED };
-    match common.filter {
+    // A map that puts each pixel center on a texel center makes every filter read that texel alone: the weights of the
+    // other taps are 0, and a texel rounds to itself. The nearest filter reads it with one load.
+    let filter = if modes == (AxisMode::Clamp, AxisMode::Clamp) && on_texel_centers(&target_to_texel) {
+        Filter::Nearest
+    } else {
+        common.filter
+    };
+    match filter {
         Filter::Nearest => flags |= rounded,
         Filter::Bilinear => flags |= BILINEAR | rounded,
         Filter::BilinearMipmap => {
@@ -429,7 +538,7 @@ fn build(
         ]
         .map(|value| value as f32),
         quad,
-        shape: edges.map(|value| value as f32),
+        shape,
         source: [readable[0], readable[1], readable[2], readable[3]].map(|value| value as f32),
         clip,
         clip_radii_x: clip_radii.0,
@@ -442,6 +551,17 @@ fn build(
         instance,
         needs_scissor,
     })
+}
+
+/// True if the map from target pixels to texels puts each pixel center on a texel center: it moves by whole texels and
+/// turns or mirrors at most, along the axes, and the f32 values of the shaders keep that exactly.
+fn on_texel_centers(target_to_texel: &Matrix3) -> bool {
+    let [x, y, w] = target_to_texel;
+    let unit = |value: f64| value.abs() == 1.0;
+    let whole = |value: f64| value.fract() == 0.0 && value.abs() < f64::from(1u32 << 23);
+    let along_axes = (unit(x[0]) && x[1] == 0.0 && y[0] == 0.0 && unit(y[1]))
+        || (x[0] == 0.0 && unit(x[1]) && unit(y[0]) && y[1] == 0.0);
+    *w == [0.0, 0.0, 1.0] && along_axes && whole(x[2]) && whole(y[2])
 }
 
 /// The number of mip levels below the base level of a texture: the base level halves, rounded down, until its longer

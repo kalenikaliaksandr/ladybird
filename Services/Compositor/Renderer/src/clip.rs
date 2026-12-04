@@ -286,19 +286,23 @@ pub(crate) fn covered_pixels(
 
 /// The edges in target pixels of a rect whose transform only scales and translates it, if they lie on whole pixels.
 /// Such a rect covers each pixel fully or not at all, as the scissor rect does.
-fn whole_pixel_rect(rect: Rect, transform: &Transform) -> Option<Edges> {
-    let m = transform.elements.map(|row| row.map(f64::from));
+pub(crate) fn whole_pixel_rect(rect: Rect, transform: &Transform) -> Option<Edges> {
+    let m = &transform.elements;
     if m[0][1] != 0.0 || m[1][0] != 0.0 || m[3][0] != 0.0 || m[3][1] != 0.0 || m[3][3] != 1.0 {
         return None;
     }
+    let (scale_x, offset_x) = (f64::from(m[0][0]), f64::from(m[0][3]));
+    let (scale_y, offset_y) = (f64::from(m[1][1]), f64::from(m[1][3]));
     let [left, top, right, bottom] = rect.edges().map(f64::from);
-    let (x0, x1) = (m[0][0] * left + m[0][3], m[0][0] * right + m[0][3]);
-    let (y0, y1) = (m[1][1] * top + m[1][3], m[1][1] * bottom + m[1][3]);
+    let (x0, x1) = (scale_x * left + offset_x, scale_x * right + offset_x);
+    let (y0, y1) = (scale_y * top + offset_y, scale_y * bottom + offset_y);
     let edges = [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)];
-    // Values beyond 2^52 are whole numbers, but would not fit the cast. Such a rect is not on whole pixels of a target.
+    // Values from 2^52 on are whole numbers, but would not fit the cast. Such a rect is not on whole pixels of a target.
+    // Below it, adding 2^52 rounds a value to a whole number, which is the value itself if it is one; NaN fails both.
+    const WHOLE_FROM: f64 = (1u64 << 52) as f64;
     let whole = edges
         .iter()
-        .all(|edge| edge.fract() == 0.0 && edge.abs() < (1u64 << 52) as f64);
+        .all(|edge| edge.abs() < WHOLE_FROM && (edge.abs() + WHOLE_FROM) - WHOLE_FROM == edge.abs());
     whole.then(|| edges.map(|edge| edge as i64))
 }
 

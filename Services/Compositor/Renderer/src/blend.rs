@@ -290,6 +290,7 @@ fn create_destination_module(device: &wgpu::Device, program: Program) -> wgpu::S
             include_str!("clip.wgsl"),
             include_str!("blend.wgsl"),
             include_str!("destination.wgsl"),
+            include_str!("nearest.wgsl"),
             include_str!("images.wgsl"),
             include_str!("images_destination.wgsl")
         ),
@@ -298,6 +299,7 @@ fn create_destination_module(device: &wgpu::Device, program: Program) -> wgpu::S
             include_str!("clip.wgsl"),
             include_str!("blend.wgsl"),
             include_str!("destination.wgsl"),
+            include_str!("nearest.wgsl"),
             include_str!("images.wgsl"),
             include_str!("source_color.wgsl"),
             include_str!("images_converted.wgsl"),
@@ -428,6 +430,7 @@ impl RarePipelines {
                                 concat!(
                                     include_str!("coverage.wgsl"),
                                     include_str!("clip.wgsl"),
+                                    include_str!("nearest.wgsl"),
                                     include_str!("images.wgsl"),
                                     include_str!("source_color.wgsl"),
                                     include_str!("images_converted.wgsl")
@@ -461,9 +464,14 @@ impl RarePipelines {
                 blend,
                 key.clipped,
             ),
-            Program::Image | Program::ConvertedImage => {
-                crate::renderer::create_image_pipeline(device, &module, &layouts.images, entry, blend, key.clipped)
-            }
+            Program::Image | Program::ConvertedImage => crate::renderer::create_image_pipeline(
+                device,
+                &module,
+                &layouts.images,
+                entry,
+                blend,
+                crate::renderer::fragment_options(key.clipped),
+            ),
         };
         self.pipelines.insert(key, pipeline);
         true

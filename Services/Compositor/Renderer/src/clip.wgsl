@@ -84,6 +84,22 @@ fn clip_shapes(header: u32, pixel: vec2<f32>) -> f32 {
     return select(0.0, min(coverage, 1.0), coverage > 0.0);
 }
 
+// The two boxes of target pixels that the shapes of an analytic clip cover fully, which follow its header, see
+// clip_coverage(). The vertex stage of a draw reads them once, for boxed_clip_coverage(). A draw without a clip, or with
+// a clip of another kind, gets boxes that hold no pixel.
+struct ClipBoxes {
+    rows: vec4<f32>,
+    columns: vec4<f32>,
+}
+
+fn clip_boxes(clip: u32) -> ClipBoxes {
+    let none = vec4<f32>(1.0, 1.0, 0.0, 0.0);
+    if clip == 0u || u32(clip_texel(clip - 1u).x) != CLIP_ANALYTIC {
+        return ClipBoxes(none, none);
+    }
+    return ClipBoxes(clip_texel(clip), clip_texel(clip + 1u));
+}
+
 // False in the variants of the pipelines for draws without a clip. The driver then leaves out the code below, so that
 // those draws cost what they cost before clips.
 override CLIPPED: bool = true;
@@ -123,4 +139,18 @@ fn clip_coverage(clip: u32, pixel: vec2<f32>) -> f32 {
     }
     // A clip whose mask did not fit leaves nothing.
     return 0.0;
+}
+
+// The value of clip_coverage(), for a draw whose vertex stage gave the boxes of clip_boxes(): a pixel inside them needs
+// no load.
+fn boxed_clip_coverage(clip: u32, boxes: ClipBoxes, pixel: vec2<f32>) -> f32 {
+    if !CLIPPED || clip == 0u {
+        return 1.0;
+    }
+    let rows = boxes.rows;
+    let columns = boxes.columns;
+    if (all(pixel >= rows.xy) && all(pixel <= rows.zw)) || (all(pixel >= columns.xy) && all(pixel <= columns.zw)) {
+        return 1.0;
+    }
+    return clip_coverage(clip, pixel);
 }

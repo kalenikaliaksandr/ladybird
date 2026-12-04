@@ -190,13 +190,104 @@ fn box_coverage(
     return result;
 }
 
+// Returns true if the pixel box, whose center maps to `local`, lies inside the shape by a margin: inside the rect, and
+// outside the box of each rounded corner. box_coverage() then gives exactly 1. The margin is far larger than the
+// rounding errors of either test.
+fn is_inside(shape: Shape, local: vec2<f32>, gradient_x: vec2<f32>, gradient_y: vec2<f32>) -> bool {
+    let reach = (0.5 * 1.0001) * vec2<f32>(abs(gradient_x.x) + abs(gradient_x.y), abs(gradient_y.x) + abs(gradient_y.y));
+    let rect = shape.rect;
+    if any(local - rect.xy < reach) || any(rect.zw - local < reach) {
+        return false;
+    }
+    // How far the point lies past the center of each corner toward the corner, in the order top-left, top-right,
+    // bottom-right, bottom-left.
+    let rx = shape.radii_x;
+    let ry = shape.radii_y;
+    let past_x = vec4<f32>(rect.x - local.x, local.x - rect.z, local.x - rect.z, rect.x - local.x) + rx;
+    let past_y = vec4<f32>(rect.y - local.y, rect.y - local.y, local.y - rect.w, local.y - rect.w) + ry;
+    let near = ones_where(rx > vec4<f32>(0.0)) * ones_where(past_x > vec4<f32>(-reach.x))
+        * ones_where(past_y > vec4<f32>(-reach.y));
+    return all(near == vec4<f32>(0.0));
+}
+
+// 1 where the condition holds, else 0. Products of these stand for the logical and of conditions, which some shading
+// languages do not take for vectors of booleans.
+fn ones_where(condition: vec4<bool>) -> vec4<f32> {
+    return select(vec4<f32>(0.0), vec4<f32>(1.0), condition);
+}
+
+// The coverage of the pixel by the shape under a map that only scales, moves and turns by quarter turns, which maps the
+// pixel box to a box in local space, or -1 where this cannot give the value of box_coverage(). Where that box reaches
+// into no rounded corner, the coverage is the product of how much of it each pair of sides keeps. Where it reaches only
+// into corners that are circles on the target of at least SMALLEST_ARC_RADIUS pixels, the arcs limit that product. This
+// is what box_coverage() computes for such a box, with fewer steps.
+fn aligned_coverage(shape: Shape, pixel: vec2<f32>) -> f32 {
+    let m = shape.to_local;
+    if any(m[2] != vec3<f32>(0.0, 0.0, 1.0)) || m[0].x * m[0].y != 0.0 || m[1].x * m[1].y != 0.0 {
+        return -1.0;
+    }
+    let local = vec2<f32>(dot(m[0].xy, pixel) + m[0].z, dot(m[1].xy, pixel) + m[1].z);
+    // The lengths of the gradients of the local x and y, see box_coverage(), and half of each.
+    let unit = vec2<f32>(abs(m[0].x) + abs(m[0].y), abs(m[1].x) + abs(m[1].y));
+    let half = 0.5 * unit;
+    let rect = shape.rect;
+    let rx = shape.radii_x;
+    let ry = shape.radii_y;
+    let kept = clamp((min(local + half, rect.zw) - max(local - half, rect.xy)) / unit, vec2<f32>(0.0), vec2<f32>(1.0));
+    var value = kept.x * kept.y;
+    // The arcs only take coverage away, so a box outside the rect needs no more steps.
+    if value <= 0.0 {
+        return 0.0;
+    }
+    // How far the center lies past the center of each corner toward the corner, in the order top-left, top-right,
+    // bottom-right, bottom-left. The box reaches into the box of a corner where both are above -half.
+    let past_x = vec4<f32>(rect.x - local.x, local.x - rect.z, local.x - rect.z, rect.x - local.x) + rx;
+    let past_y = vec4<f32>(rect.y - local.y, rect.y - local.y, local.y - rect.w, local.y - rect.w) + ry;
+    let rounded = ones_where(rx > vec4<f32>(0.0));
+    let reached = rounded * ones_where(past_x > vec4<f32>(-half.x)) * ones_where(past_y > vec4<f32>(-half.y));
+    if all(reached == vec4<f32>(0.0)) {
+        return value;
+    }
+    let keeps_circles = abs(unit.x - unit.y) <= 1e-4 * unit.x;
+    let arcs = ones_where(rx == ry) * ones_where(rx / unit.x >= vec4<f32>(SMALLEST_ARC_RADIUS));
+    if !keeps_circles || any(reached > arcs) {
+        return -1.0;
+    }
+    let inside = rounded * ones_where(past_x > vec4<f32>(0.0)) * ones_where(past_y > vec4<f32>(0.0));
+    for (var corner = 0u; corner < 4u; corner++) {
+        if inside[corner] == 0.0 {
+            continue;
+        }
+        let right = corner == 1u || corner == 2u;
+        let bottom = corner >= 2u;
+        let inward = vec2<f32>(select(1.0, -1.0, right), select(1.0, -1.0, bottom));
+        let radius = rx[corner];
+        let offset = local - (vec2<f32>(select(rect.x, rect.z, right), select(rect.y, rect.w, bottom)) + inward * radius);
+        let distance = (radius - length(offset)) / unit.x;
+        let outward = m[0].xy * offset.x + m[1].xy * offset.y;
+        let outward_length = length(outward);
+        if outward_length > 0.0 {
+            value = min(value, arc_coverage(distance, outward / outward_length, radius / unit.x));
+        }
+    }
+    return value;
+}
+
 // Returns the part of the pixel area that is inside the shape.
 fn fill_coverage(shape: Shape, pixel: vec2<f32>) -> f32 {
+    let aligned = aligned_coverage(shape, pixel);
+    if aligned >= 0.0 {
+        return aligned;
+    }
     let m = shape.to_local;
     let q = to_local(m, pixel);
     // The gradients of the local x and y with respect to the pixel position.
     let gradient_x = (m[0].xy * q.z - q.x * m[2].xy) / (q.z * q.z);
     let gradient_y = (m[1].xy * q.z - q.y * m[2].xy) / (q.z * q.z);
+    // Most pixels of a large shape lie well inside it.
+    if is_inside(shape, q.xy / q.z, gradient_x, gradient_y) {
+        return 1.0;
+    }
     let whole = box_coverage(shape, q.xy / q.z, gradient_x, gradient_y, 1.0);
     if whole.split == 1u {
         return whole.value;

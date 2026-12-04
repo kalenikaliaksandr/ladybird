@@ -11,6 +11,7 @@
 //! see `Pipelines::new()`. So a renderer pays for no pipeline that it never uses.
 
 use crate::blend::SourceOverAlpha;
+use crate::image::ImageVariant;
 use crate::renderer::{
     ImagePipeline, MaskQuads, Pipeline, TEXTURE_FORMAT, create_image_pipeline, create_pipeline, create_quad_pipeline,
     create_shadow_pipeline, primitives_options,
@@ -22,7 +23,7 @@ pub(crate) enum Key {
     /// Fills, which also draw path coverage and masks, and texture draws. The second bool tells if it is the variant of
     /// fills for batches with rings, see primitives.wgsl. Texture draws have no rings.
     Draw(Pipeline, bool, bool),
-    Image(ImagePipeline, bool),
+    Image(ImagePipeline, bool, ImageVariant),
     Shadow(bool),
     /// Fills into pages of one byte per texel, drawn over what the page holds, or with true subtracted from it.
     MaskFill(bool),
@@ -63,6 +64,7 @@ impl Module {
             Self::Images => concat!(
                 include_str!("coverage.wgsl"),
                 include_str!("clip.wgsl"),
+                include_str!("nearest.wgsl"),
                 include_str!("images.wgsl")
             ),
             Self::Shadows => concat!(
@@ -136,7 +138,8 @@ pub(crate) struct Pipelines {
     /// By the variant: for draws with a clip, and for the draw pipelines, for batches with rings, see `variant()`. Then
     /// by `Pipeline` or `ImagePipeline`.
     draws: [[Option<wgpu::RenderPipeline>; Pipeline::ALL.len()]; 4],
-    images: [[Option<wgpu::RenderPipeline>; ImagePipeline::ALL.len()]; 2],
+    /// By whether the pipeline is for draws with a clip, and by `ImageVariant`.
+    images: [[[Option<wgpu::RenderPipeline>; ImagePipeline::ALL.len()]; ImageVariant::ALL.len()]; 2],
     shadows: [Option<wgpu::RenderPipeline>; 2],
     /// By whether the fill subtracts.
     mask_fills: [Option<wgpu::RenderPipeline>; 2],
@@ -147,12 +150,13 @@ pub(crate) struct Pipelines {
 impl Pipelines {
     /// The pipelines without clips that a first frame draws with: fills (rects, rounded rects, path coverage, glyph
     /// masks, and clears that do not cover the whole target), the composites of tiles and layers, and images.
-    const FIRST_FRAME: [Key; 5] = [
+    const FIRST_FRAME: [Key; 6] = [
         Key::Draw(Pipeline::FillSourceOver, false, false),
         Key::Draw(Pipeline::FillReplace, false, false),
         Key::Draw(Pipeline::TextureSourceOver, false, false),
         Key::Draw(Pipeline::TextureReplace, false, false),
-        Key::Image(ImagePipeline::SourceOver, false),
+        Key::Image(ImagePipeline::SourceOver, false, ImageVariant::General),
+        Key::Image(ImagePipeline::SourceOver, false, ImageVariant::Simple),
     ];
 
     /// Makes the pipelines of a first frame, so that it does not wait for them.
@@ -200,7 +204,7 @@ impl Pipelines {
                     options,
                 )
             }
-            Key::Image(pipeline, clipped) => {
+            Key::Image(pipeline, clipped, image_variant) => {
                 let module = modules.get(device, Module::Images);
                 create_image_pipeline(
                     device,
@@ -208,7 +212,7 @@ impl Pipelines {
                     &layouts.images,
                     "fragment_main",
                     pipeline.blend(alpha),
-                    clipped,
+                    image_options(clipped, image_variant),
                 )
             }
             Key::Shadow(clipped) => {
@@ -249,7 +253,11 @@ impl Pipelines {
 
     /// The pipelines that `make()` made.
     pub(crate) fn count(&self) -> usize {
-        let draws = self.draws.iter().flatten().chain(self.images.iter().flatten());
+        let draws = self
+            .draws
+            .iter()
+            .flatten()
+            .chain(self.images.iter().flatten().flatten());
         let others = self.shadows.iter().chain(&self.mask_fills).chain(&self.mask_quads);
         draws.chain(others).filter(|pipeline| pipeline.is_some()).count()
     }
@@ -258,7 +266,9 @@ impl Pipelines {
     pub(crate) fn get(&self, key: Key) -> Option<&wgpu::RenderPipeline> {
         match key {
             Key::Draw(pipeline, clipped, rings) => self.draws[variant(clipped, rings)][pipeline as usize].as_ref(),
-            Key::Image(pipeline, clipped) => self.images[usize::from(clipped)][pipeline as usize].as_ref(),
+            Key::Image(pipeline, clipped, image_variant) => {
+                self.images[usize::from(clipped)][image_variant as usize][pipeline as usize].as_ref()
+            }
             Key::Shadow(clipped) => self.shadows[usize::from(clipped)].as_ref(),
             Key::MaskFill(subtract) => self.mask_fills[usize::from(subtract)].as_ref(),
             Key::MaskQuads(pipeline) => self.mask_quads[pipeline as usize].as_ref(),
@@ -268,7 +278,9 @@ impl Pipelines {
     fn slot(&mut self, key: Key) -> &mut Option<wgpu::RenderPipeline> {
         match key {
             Key::Draw(pipeline, clipped, rings) => &mut self.draws[variant(clipped, rings)][pipeline as usize],
-            Key::Image(pipeline, clipped) => &mut self.images[usize::from(clipped)][pipeline as usize],
+            Key::Image(pipeline, clipped, image_variant) => {
+                &mut self.images[usize::from(clipped)][image_variant as usize][pipeline as usize]
+            }
             Key::Shadow(clipped) => &mut self.shadows[usize::from(clipped)],
             Key::MaskFill(subtract) => &mut self.mask_fills[usize::from(subtract)],
             Key::MaskQuads(pipeline) => &mut self.mask_quads[pipeline as usize],
@@ -279,4 +291,24 @@ impl Pipelines {
 /// The index of the variant of a draw pipeline.
 fn variant(clipped: bool, rings: bool) -> usize {
     usize::from(clipped) | usize::from(rings) << 1
+}
+
+/// The options of the fragment stage of an image pipeline, see CLIPPED in clip.wgsl, and SIMPLE_ONLY and SIMPLE_MIPMAPS
+/// in images.wgsl.
+fn image_options(clipped: bool, image_variant: ImageVariant) -> wgpu::PipelineCompilationOptions<'static> {
+    const WITHOUT_CLIP: [&[(&str, f64)]; 3] = [
+        &[("CLIPPED", 0.0), ("SIMPLE_ONLY", 1.0), ("SIMPLE_MIPMAPS", 0.0)],
+        &[("CLIPPED", 0.0), ("SIMPLE_ONLY", 1.0)],
+        &[("CLIPPED", 0.0)],
+    ];
+    const WITH_CLIP: [&[(&str, f64)]; 3] = [
+        &[("SIMPLE_ONLY", 1.0), ("SIMPLE_MIPMAPS", 0.0)],
+        &[("SIMPLE_ONLY", 1.0)],
+        &[],
+    ];
+    let constants = if clipped { WITH_CLIP } else { WITHOUT_CLIP };
+    wgpu::PipelineCompilationOptions {
+        constants: constants[image_variant as usize],
+        ..Default::default()
+    }
 }

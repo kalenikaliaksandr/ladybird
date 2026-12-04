@@ -18,7 +18,7 @@ struct PatternFill {
 // fill_painted() here.
 fn pattern_fill(varyings: Varyings) -> PatternFill {
     let header = pattern_header(varyings.flags >> PAINT_SHIFT);
-    let clip = clip_coverage(varyings.draw_clip, varyings.position.xy);
+    let clip = draw_clip_coverage(varyings);
     if clip <= 0.0 {
         discard;
     }
@@ -51,6 +51,10 @@ fn pattern_destination_fragment(input: Varyings) -> @location(0) vec4<f32> {
     varyings.position = in_target(input.position);
     let draw = destination_draw(varyings.draw_clip);
     varyings.draw_clip = draw.clip;
+    // The vertex stage read the boxes of the header of the draw, which is not a clip.
+    let boxes = clip_boxes(draw.clip);
+    varyings.clip_rows = boxes.rows;
+    varyings.clip_columns = boxes.columns;
     let fill = pattern_fill(varyings);
     let destination = destination_pixel(draw, varyings.position.xy);
     return composite(fill.color, 1.0, fill.coverage, destination, draw.mode);

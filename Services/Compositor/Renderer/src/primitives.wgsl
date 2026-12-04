@@ -92,6 +92,8 @@ struct Varyings {
     @location(6) @interpolate(flat) color: vec4<f32>,
     @location(7) @interpolate(flat) flags: u32,
     @location(8) @interpolate(flat) draw_clip: u32,
+    @location(9) @interpolate(flat) clip_rows: vec4<f32>,
+    @location(10) @interpolate(flat) clip_columns: vec4<f32>,
 }
 
 @vertex
@@ -106,6 +108,7 @@ fn vertex_main(@builtin(vertex_index) vertex: u32, instance: InstanceInput) -> V
         dot(instance.to_clip_y, point),
         dot(instance.to_clip_w, point),
     );
+    let boxes = clip_boxes(instance.draw_clip);
     // With a depth of zero, the rasterizer clips away the parts where w < 0. They are behind the viewer.
     return Varyings(
         vec4<f32>(clip.x, clip.y, 0.0, clip.z),
@@ -118,7 +121,15 @@ fn vertex_main(@builtin(vertex_index) vertex: u32, instance: InstanceInput) -> V
         instance.color,
         instance.flags,
         instance.draw_clip,
+        boxes.rows,
+        boxes.columns,
     );
+}
+
+// The coverage of the clip of the draw at its pixel.
+fn draw_clip_coverage(varyings: Varyings) -> f32 {
+    let boxes = ClipBoxes(varyings.clip_rows, varyings.clip_columns);
+    return boxed_clip_coverage(varyings.draw_clip, boxes, varyings.position.xy);
 }
 
 // The premultiplied color that a draw paints at its pixel, and the coverage of the pixel.
@@ -144,7 +155,7 @@ fn ring_inner(inner: u32, to_local_rows: array<vec3<f32>, 3>, pixel: vec2<f32>) 
 // minus it for a clip outside it, under the value of its region, see shadow_value(). So the three share the code of
 // fill_coverage(), which takes the most registers.
 fn fill_painted(varyings: Varyings) -> Painted {
-    var clip = clip_coverage(varyings.draw_clip, varyings.position.xy);
+    var clip = draw_clip_coverage(varyings);
     let to_local_rows = array<vec3<f32>, 3>(varyings.to_local_x, varyings.to_local_y, varyings.to_local_w);
     var paint = varyings.flags >> PAINT_SHIFT;
     var outside = false;
@@ -252,7 +263,7 @@ fn shadow_value(data: u32, pixel: vec2<f32>) -> ShadowValue {
 
 // The color of a fill of a quad of whole pixels, with the computation of fragment_main of quads.wgsl.
 fn quad_color(varyings: Varyings, kind: u32) -> vec4<f32> {
-    var color = varyings.color * clip_coverage(varyings.draw_clip, varyings.position.xy);
+    var color = varyings.color * draw_clip_coverage(varyings);
     let paint = varyings.flags >> PAINT_SHIFT;
     if paint != 0u {
         // The local space of quads is the space of target pixels.
@@ -311,7 +322,7 @@ fn texture_color(varyings: Varyings, color: vec4<f32>) -> vec4<f32> {
 fn texture_fragment(input: Varyings) -> @location(0) vec4<f32> {
     var varyings = input;
     varyings.position = in_target(input.position);
-    let clip = clip_coverage(varyings.draw_clip, varyings.position.xy);
+    let clip = draw_clip_coverage(varyings);
     let color = sample_source(source_texture, source_texel(varyings), varyings.rect, (varyings.flags & 1u) != 0u);
     if (varyings.flags & 4u) != 0u {
         return varyings.color * color.r * clip;
@@ -326,7 +337,7 @@ fn texture_fragment(input: Varyings) -> @location(0) vec4<f32> {
 fn masked_texture_fragment(input: Varyings) -> @location(0) vec4<f32> {
     var varyings = input;
     varyings.position = in_target(input.position);
-    let clip = clip_coverage(varyings.draw_clip, varyings.position.xy);
+    let clip = draw_clip_coverage(varyings);
     let bilinear = (varyings.flags & 1u) != 0u;
     let texel = source_texel(varyings);
     let color = sample_source(source_texture, texel, varyings.rect, bilinear);

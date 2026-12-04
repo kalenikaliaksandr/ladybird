@@ -251,8 +251,8 @@ const _: () = {
     assert!(size_of::<Instance>() == std::mem::offset_of!(Instance, draw_clip) + size_of::<u32>());
     assert!(size_of::<Instance>() as u32 <= limits.max_vertex_buffer_array_stride);
     assert!(Instance::ATTRIBUTES.len() as u32 - 1 <= CLIP_LOCATION);
-    // The shaders pass 9 values on to the fragment stage.
-    assert!(9 <= limits.max_inter_stage_shader_variables);
+    // The shaders pass 11 values on to the fragment stage.
+    assert!(11 <= limits.max_inter_stage_shader_variables);
 };
 
 /// What a `QuadInstance` draws.
@@ -445,6 +445,27 @@ impl Projection {
             outset = Some((max_x.max(units_x), max_y.max(units_y)));
         }
         outset.map(|(x, y)| (x as f32, y as f32))
+    }
+
+    /// The rect of whole target pixels that holds a rect in local space, as (left, top, right, bottom), under a
+    /// transform that only scales and translates. None for other transforms, or for edges far outside any target.
+    fn target_bounds(&self, rect: [f32; 4]) -> Option<Edges> {
+        let [x, y, w] = &self.local_to_target;
+        if x[1] != 0.0 || y[0] != 0.0 || w[0] != 0.0 || w[1] != 0.0 || w[2] != 1.0 {
+            return None;
+        }
+        let (x0, x1) = (x[0] * f64::from(rect[0]) + x[2], x[0] * f64::from(rect[2]) + x[2]);
+        let (y0, y1) = (y[1] * f64::from(rect[1]) + y[2], y[1] * f64::from(rect[3]) + y[2]);
+        let bounds = [
+            floor(x0.min(x1)),
+            floor(y0.min(y1)),
+            -floor(-x0.max(x1)),
+            -floor(-y0.max(y1)),
+        ];
+        bounds
+            .iter()
+            .all(|edge| edge.abs() < 1e9)
+            .then(|| bounds.map(|edge| edge as i64))
     }
 
     /// Maps a rect of target pixels into local space, under a transform that only scales and translates, and cuts it to
@@ -649,8 +670,10 @@ pub(crate) fn fill(
 /// the rounded rect of its clip in local space, if it has one, with radii that `clamped_radii()` gave. The fill of that
 /// rounded rect, antialiased, is then the shape of the instances. The data of the shadow starts at texel `data` of the
 /// data texture, see primitives.wgsl. A shadow outside its clip draws nothing at the pixels that the clip covers
-/// fully: `holes` are those of `clip::covered_pixels()`, around which the quad is cut into parts, as for `ring()`.
-/// Returns the instances that have pixels inside the scissor rect.
+/// fully: `holes` are those of `clip::covered_pixels()`, around which the quad is cut into parts, as for `ring()`. Such
+/// a shadow is also cut at the pixels 1 pixel past the bounds of its clip: past them, the clip leaves each pixel
+/// whole, so the parts there take no coverage of the clip, which costs the most. Returns the instances that have pixels
+/// inside the scissor rect.
 pub(crate) fn shadow(
     quad: [f32; 4],
     (clip, holes): (Option<ClampedRoundedRect>, Option<[Edges; 2]>),
@@ -658,8 +681,8 @@ pub(crate) fn shadow(
     color: [f32; 4],
     data: u32,
     target: &Target,
-) -> [Option<Fitted<Instance>>; 8] {
-    let mut parts = [None; 8];
+) -> [Option<Fitted<Instance>>; 12] {
+    let mut parts = [None; 12];
     let Some(projection) = Projection::new(transform) else {
         return parts;
     };
@@ -677,7 +700,33 @@ pub(crate) fn shadow(
         flags: SHADOW | data << PAINT_SHIFT | if clip.is_some() { FILTERED_OR_ANTIALIASED } else { 0 },
         draw_clip: target.clip,
     };
-    for (part, quad) in parts.iter_mut().zip(parts_around(&projection, quad, holes)) {
+    let empty = [0.0; 4];
+    // The box of whole pixels 1 pixel past the bounds of the clip, for a clip outside a rounded rect.
+    let near = holes
+        .and_then(|_| projection.target_bounds(rect))
+        .map(|bounds| [bounds[0] - 1, bounds[1] - 1, bounds[2] + 1, bounds[3] + 1]);
+    let (near, far) = match near.map(|near| projection.local_hole(near, quad)) {
+        Some(Some(near)) => (
+            near,
+            [
+                [quad[0], quad[1], quad[2], near[1]],
+                [quad[0], near[3], quad[2], quad[3]],
+                [quad[0], near[1], near[0], near[3]],
+                [near[2], near[1], quad[2], near[3]],
+            ],
+        ),
+        Some(None) => (empty, [quad, empty, empty, empty]),
+        None => (quad, [empty; 4]),
+    };
+    let far_instance = Instance {
+        flags: instance.flags & !FILTERED_OR_ANTIALIASED,
+        ..instance
+    };
+    let quads = parts_around(&projection, near, holes)
+        .into_iter()
+        .map(|quad| (quad, instance))
+        .chain(far.into_iter().map(|quad| (quad, far_instance)));
+    for (part, (quad, instance)) in parts.iter_mut().zip(quads) {
         if quad[0] < quad[2] && quad[1] < quad[3] {
             *part = projection.cut(quad, target).map(|(quad, needs_scissor)| Fitted {
                 instance: Instance { quad, ..instance },
@@ -793,19 +842,159 @@ pub(crate) fn ring(
     parts
 }
 
+/// The GPU time of one more quad of an antialiased fill is about that of its shader on this many pixels, and a pixel
+/// that a fill draws without antialiasing costs about this share of one that it draws with it, on radv. See
+/// `fill_parts()`.
+const FILL_PART_COST: f32 = 32.0;
+const PLAIN_PIXEL_SHARE: f32 = 0.4;
+
+/// The fewest target pixels of the quad of an antialiased fill that `fill_parts()` cuts into parts. Smaller fills keep
+/// one quad, which costs less on the CPU.
+pub(crate) const MIN_PARTS_PIXELS: f32 = 4096.0;
+
+/// Makes the instances of an antialiased fill in parts. `holes` are the two rects of target pixels of
+/// `clip::covered_pixels()` of its shape, whose pixels the shape covers fully. The parts around the holes are
+/// antialiased, and the holes are drawn without antialiasing, which gives the same pixels at a lower cost: there, the
+/// shader gives a coverage of exactly 1. See `cheapest_fill_holes()` for which holes it takes. The quads cover the same
+/// pixel centers as the quad of `fill()`, as those of `ring()` do. `radii` must be clamped already. Returns the
+/// instances that have pixels inside the scissor rect.
+pub(crate) fn fill_parts(
+    rect: Rect,
+    radii: Option<([f32; 4], [f32; 4])>,
+    transform: &Transform,
+    (color, paint): ([f32; 4], u32),
+    holes: [Edges; 2],
+    target: &Target,
+) -> [Option<Fitted<Instance>>; 11] {
+    let mut parts = [None; 11];
+    if rect.is_empty_or_invalid() {
+        return parts;
+    }
+    let Some(projection) = Projection::new(transform) else {
+        return parts;
+    };
+    let edges = rect.edges();
+    let Some((outset_x, outset_y)) = projection.antialias_outset(edges) else {
+        return parts;
+    };
+    let quad = [
+        edges[0] - outset_x,
+        edges[1] - outset_y,
+        edges[2] + outset_x,
+        edges[3] + outset_y,
+    ];
+    let (radii_x, radii_y) = radii.unwrap_or_default();
+    let instance = Instance {
+        to_clip: projection.to_clip(target),
+        to_local: rows_to_f32(&projection.target_to_local),
+        quad,
+        rect: edges,
+        radii_x,
+        radii_y,
+        color,
+        flags: FILTERED_OR_ANTIALIASED | paint << PAINT_SHIFT,
+        draw_clip: target.clip,
+    };
+    let (around, plain) = parts_of_fill(&projection, quad, holes);
+    let plain_instance = Instance {
+        flags: instance.flags & !FILTERED_OR_ANTIALIASED,
+        ..instance
+    };
+    let quads = around
+        .into_iter()
+        .map(|quad| (quad, instance))
+        .chain(plain.into_iter().map(|quad| (quad, plain_instance)));
+    for (part, (quad, instance)) in parts.iter_mut().zip(quads) {
+        if quad[0] < quad[2] && quad[1] < quad[3] {
+            *part = projection.cut(quad, target).map(|(quad, needs_scissor)| Fitted {
+                instance: Instance { quad, ..instance },
+                needs_scissor,
+            });
+        }
+    }
+    parts
+}
+
+/// The parts of the quad of an antialiased fill or image draw, in local space, that `fill_parts()` makes: up to eight
+/// around the holes, which keep antialiasing, and up to three that cover the holes, which do not need it. `holes` are
+/// the rects of target pixels of `clip::covered_pixels()`. A part that is empty has its right edge at its left one.
+pub(crate) fn parts_of_fill(
+    projection: &Projection,
+    quad: [f32; 4],
+    holes: [Edges; 2],
+) -> ([[f32; 4]; 8], [[f32; 4]; 3]) {
+    let [rows, columns] = holes;
+    let holes = [projection.local_hole(rows, quad), projection.local_hole(columns, quad)];
+    let [x, y, _] = &projection.local_to_target;
+    let holes = cheapest_fill_holes(holes, quad, (x[0] * y[1]).abs() as f32);
+    let empty = [0.0; 4];
+    // The holes themselves, which cover what parts_around_holes() leaves out.
+    let plain = match holes {
+        [Some(r), Some(c)] => [r, [c[0], c[1], c[2], r[1]], [c[0], r[3], c[2], c[3]]],
+        [Some(h), None] | [None, Some(h)] => [h, empty, empty],
+        [None, None] => [empty; 3],
+    };
+    (parts_around_holes(quad, holes), plain)
+}
+
+/// True if the larger of the holes of `clip::covered_pixels()` saves more than the quads that a cut around it adds cost,
+/// see `cheapest_fill_holes()`, which then may cut there. A cheap test before the cut, in target pixels.
+pub(crate) fn holes_worth_parts(holes: &[Edges; 2]) -> bool {
+    let area = |hole: &Edges| ((hole[2] - hole[0]).max(0) as f32) * ((hole[3] - hole[1]).max(0) as f32);
+    (1.0 - PLAIN_PIXEL_SHARE) * area(&holes[0]).max(area(&holes[1])) > 4.0 * FILL_PART_COST
+}
+
+/// Picks the holes of a fill that `fill_parts()` draws without antialiasing: none, the larger one, or both, whichever
+/// costs the least, at the cost of the antialiased pixels, `PLAIN_PIXEL_SHARE` of that for each pixel of the holes,
+/// and `FILL_PART_COST` pixels per quad. `holes` and `quad` are in local space, where a unit of area covers
+/// `pixels_per_unit` target pixels.
+fn cheapest_fill_holes(holes: [Option<[f32; 4]>; 2], quad: [f32; 4], pixels_per_unit: f32) -> [Option<[f32; 4]>; 2] {
+    let area = |rect: Option<[f32; 4]>| rect.map_or(0.0, |r| (r[2] - r[0]) * (r[3] - r[1]) * pixels_per_unit);
+    let overlap = match holes {
+        [Some(a), Some(b)] => area(Some([a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])])),
+        _ => 0.0,
+    };
+    let (first, second) = (area(holes[0]), area(holes[1]));
+    let larger = if first >= second {
+        [holes[0], None]
+    } else {
+        [None, holes[1]]
+    };
+    let saved = 1.0 - PLAIN_PIXEL_SHARE;
+    let pixels = area(Some(quad));
+    let choices = [
+        (pixels + FILL_PART_COST, [None, None]),
+        (pixels - saved * first.max(second) + 5.0 * FILL_PART_COST, larger),
+        (
+            pixels - saved * (first + second - overlap) + 11.0 * FILL_PART_COST,
+            holes,
+        ),
+    ];
+    choices
+        .iter()
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map_or([None, None], |choice| choice.1)
+}
+
 /// The quads of `quad` around the holes, rects of target pixels, as `ring()` takes them: up to eight, or the quad
 /// alone. A quad that is empty has its right edge at its left one.
 fn parts_around(projection: &Projection, quad: [f32; 4], holes: Option<[Edges; 2]>) -> [[f32; 4]; 8] {
     let holes = holes.map(|[rows, columns]| [projection.local_hole(rows, quad), projection.local_hole(columns, quad)]);
     let [x, y, _] = &projection.local_to_target;
     let pixels_per_unit = (x[0] * y[1]).abs() as f32;
-    let holes = holes.map(|holes| cheapest_holes(holes, quad, pixels_per_unit));
+    let holes = holes.map_or([None, None], |holes| cheapest_holes(holes, quad, pixels_per_unit));
+    parts_around_holes(quad, holes)
+}
+
+/// The quads of `quad` around holes in local space: up to eight, or the quad alone. Where both holes are there, the
+/// first one holds the rows and the second the columns, which reach further up and down.
+fn parts_around_holes(quad: [f32; 4], holes: [Option<[f32; 4]>; 2]) -> [[f32; 4]; 8] {
     let empty = [0.0; 4];
     match holes {
         // The holes cross: the rows reach further left and right, and the columns further up and down. The parts are
         // above and below the columns, and left and right of the holes in three bands: beside the columns above the
         // rows, beside the rows, and beside the columns below the rows.
-        Some([Some(r), Some(c)]) => [
+        [Some(r), Some(c)] => [
             [quad[0], quad[1], quad[2], c[1]],
             [quad[0], c[3], quad[2], quad[3]],
             [quad[0], c[1], c[0], r[1]],
@@ -816,7 +1005,7 @@ fn parts_around(projection: &Projection, quad: [f32; 4], holes: Option<[Edges; 2
             [c[2], r[3], quad[2], c[3]],
         ],
         // One hole: the parts above and below it, and those left and right of it.
-        Some([Some(h), None] | [None, Some(h)]) => [
+        [Some(h), None] | [None, Some(h)] => [
             [quad[0], quad[1], quad[2], h[1]],
             [quad[0], h[3], quad[2], quad[3]],
             [quad[0], h[1], h[0], h[3]],
@@ -826,7 +1015,7 @@ fn parts_around(projection: &Projection, quad: [f32; 4], holes: Option<[Edges; 2
             empty,
             empty,
         ],
-        _ => [quad, empty, empty, empty, empty, empty, empty, empty],
+        [None, None] => [quad, empty, empty, empty, empty, empty, empty, empty],
     }
 }
 
@@ -1001,6 +1190,7 @@ fn apply(m: &Matrix3, v: [f64; 3]) -> [f64; 3] {
     std::array::from_fn(|row| m[row][0] * v[0] + m[row][1] * v[1] + m[row][2] * v[2])
 }
 
+#[inline]
 pub(crate) fn multiply(a: &Matrix3, b: &Matrix3) -> Matrix3 {
     std::array::from_fn(|row| std::array::from_fn(|column| (0..3).map(|i| a[row][i] * b[i][column]).sum()))
 }
