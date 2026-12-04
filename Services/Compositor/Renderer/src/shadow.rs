@@ -17,7 +17,7 @@ use crate::atlas::{Atlas, AtlasFormat};
 use crate::blur::{self, KernelRef, KernelStyle, KernelTable};
 use crate::coverage::Coverage;
 use crate::draw::{IntRect, MaskPlacement, Rect, RoundedRect, Shadow, ShadowClip, ShadowShape, Transform};
-use crate::instance::{self, Projection, clamped_radii, rows_to_f32};
+use crate::instance::{self, Projection, Target, clamped_radii, rows_to_f32};
 use crate::shadow_cache::CacheKey;
 use ak::math::hypot;
 use bytemuck::{Pod, Zeroable};
@@ -407,18 +407,17 @@ pub(crate) fn then_scale_and_translate(transform: &Transform, scale: f32, offset
 pub(crate) struct Limits {
     /// The scissor rect, as edges.
     pub(crate) scissor: Edges,
-    pub(crate) target_size: (u32, u32),
+    /// The space of the draws of the list, which maps target pixels to clip space.
+    pub(crate) target: Target,
     /// The largest side of a region at its level.
     pub(crate) max_region_side: u32,
 }
 
 impl Limits {
-    pub(crate) fn new(scissor: (u32, u32, u32, u32), target_size: (u32, u32), max_region_side: u32) -> Self {
-        let (x, y, width, height) = scissor;
-        let (x, y) = (i64::from(x), i64::from(y));
+    pub(crate) fn new(scissor: Edges, space: Edges, max_region_side: u32) -> Self {
         Self {
-            scissor: [x, y, x + i64::from(width), y + i64::from(height)],
-            target_size,
+            scissor,
+            target: Target::of_space(space),
             max_region_side,
         }
     }
@@ -549,9 +548,8 @@ pub(crate) fn plan<'a>(
         }
     }
     let drawn_rect = to_int_rect(drawn);
-    let (width, height) = (f64::from(limits.target_size.0), f64::from(limits.target_size.1));
-    let clip_x = |x: i64| (2.0 * x as f64 / width - 1.0) as f32;
-    let clip_y = |y: i64| (1.0 - 2.0 * y as f64 / height) as f32;
+    let clip_x = |x: i64| limits.target.clip_x(x as f64) as f32;
+    let clip_y = |y: i64| limits.target.clip_y(y as f64) as f32;
     instance.clip_rect = [clip_x(drawn[0]), clip_y(drawn[1]), clip_x(drawn[2]), clip_y(drawn[3])];
     instance.origin = [drawn_rect.x, drawn_rect.y];
 

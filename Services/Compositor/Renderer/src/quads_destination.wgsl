@@ -15,7 +15,7 @@ fn destination_fragment(input: Varyings) -> @location(0) vec4<f32> {
     let draw = destination_draw(varyings.draw_clip);
     let kind = varyings.kind & ((1u << PAINT_SHIFT) - 1u);
     var coverage = clip_coverage(draw.clip, varyings.position.xy);
-    if kind != SOLID {
+    if kind != SOLID && kind != COLOR_MASK {
         coverage *= quad_coverage(varyings, kind);
     }
     if coverage <= 0.0 {
@@ -25,6 +25,9 @@ fn destination_fragment(input: Varyings) -> @location(0) vec4<f32> {
     let paint = varyings.kind >> PAINT_SHIFT;
     if paint != 0u {
         color = gradient_color(paint - 1u, varyings.position.xy, varyings.position.xy, color);
+    }
+    if kind == COLOR_MASK {
+        color = quad_texel(varyings) * color.a;
     }
     let destination = destination_pixel(draw, varyings.position.xy);
     return composite(color, 1.0, coverage, destination, draw.mode);

@@ -413,7 +413,7 @@ fn build(
     }
 
     let instance = ImageInstance {
-        to_clip: projection.to_clip(common.target.size),
+        to_clip: projection.to_clip(&common.target),
         to_local: rows_to_f32(&projection.target_to_local),
         to_texel: [
             local_to_texel[0][0],

@@ -73,10 +73,11 @@ impl GpuDevice {
         let adapter = adapter.ok_or("No GPU adapter fits")?;
 
         // A 2D renderer needs no compute and no storage buffers, so it asks for what WebGL 2 has. Only its textures
-        // can be as large as the adapter allows.
+        // can be as large as the adapter allows. Dual-source blending, where the adapter has it, lets the renderer
+        // draw LCD masks, see `Renderer::supports_lcd_masks()`.
         let descriptor = wgpu::DeviceDescriptor {
             label: Some("Compositor"),
-            required_features: wgpu::Features::empty(),
+            required_features: adapter.features() & wgpu::Features::DUAL_SOURCE_BLENDING,
             required_limits: wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
             // The Compositor holds few resources, and a weak GPU has little memory. So the allocator takes blocks of
             // 16 MiB, rather than the 128 MiB blocks that it takes for speed, or the blocks that grow to 64 MiB with

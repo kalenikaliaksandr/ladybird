@@ -16,27 +16,52 @@ pub(crate) const CLIP_LOCATION: u32 = 15;
 
 const _: () = assert!(CLIP_LOCATION < wgpu::Limits::downlevel_webgl2_defaults().max_vertex_attributes);
 
-/// The target of a draw: its size, the scissor rect that the renderer cuts the quad of the draw to, as edges inside the
-/// target, and the clip of the draw, see clip.wgsl. The scissor rect is None where the scissor rect of the GPU is the
-/// one of the draw, which needs no cut then.
+/// The target of a draw: the space of the draws, the scissor rect that the renderer cuts the quad of the draw to, as
+/// edges inside the space, and the clip of the draw, see clip.wgsl. The scissor rect is None where the scissor rect of
+/// the GPU is the one of the draw, which needs no cut then.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Target {
-    pub(crate) size: (u32, u32),
-    /// 2 / width and 2 / height, which map target pixels to clip space.
+    /// 2 / width and 2 / height of the space of the draws, which clip space spans, and the clip x and the clip y of
+    /// target pixel (0, 0): clip x is x * pixel_to_clip[0] + clip_origin[0], clip y is clip_origin[1] - y *
+    /// pixel_to_clip[1]. For a list into a part of a larger target, see `Renderer::render_part()`, the space is the
+    /// larger target with the part.
     pub(crate) pixel_to_clip: [f64; 2],
+    pub(crate) clip_origin: [f64; 2],
     pub(crate) scissor: Option<Edges>,
     pub(crate) clip: u32,
 }
 
 impl Target {
-    /// The target without a cut and without a clip.
+    /// The target of a texture of the size, without a cut and without a clip.
     pub(crate) fn whole(size: (u32, u32)) -> Self {
+        Self::of_space([0, 0, i64::from(size.0), i64::from(size.1)])
+    }
+
+    /// The target of a space, (left, top, right, bottom), without a cut and without a clip.
+    pub(crate) fn of_space(space: Edges) -> Self {
+        let pixel_to_clip = [2.0 / (space[2] - space[0]) as f64, 2.0 / (space[3] - space[1]) as f64];
         Self {
-            size,
-            pixel_to_clip: [2.0 / f64::from(size.0), 2.0 / f64::from(size.1)],
+            pixel_to_clip,
+            // -1 and 1 for a space from (0, 0), as for a whole target.
+            clip_origin: [
+                -1.0 - space[0] as f64 * pixel_to_clip[0],
+                1.0 + space[1] as f64 * pixel_to_clip[1],
+            ],
             scissor: None,
             clip: 0,
         }
+    }
+
+    /// Clip x of a target pixel position x.
+    #[inline(always)]
+    pub(crate) fn clip_x(&self, x: f64) -> f64 {
+        x * self.pixel_to_clip[0] + self.clip_origin[0]
+    }
+
+    /// Clip y of a target pixel position y.
+    #[inline(always)]
+    pub(crate) fn clip_y(&self, y: f64) -> f64 {
+        self.clip_origin[1] - y * self.pixel_to_clip[1]
     }
 }
 
@@ -112,8 +137,14 @@ pub(crate) const PATTERN_PAINT: u32 = 1 << (31 - PAINT_SHIFT);
 const _: () = assert!(PATTERN_PAINT == 0x400_0000);
 
 /// Bits 1 and 2 of the flags of a fill: 0 for a fill of a shape, or the `QuadKind` of a quad of whole pixels plus 1,
-/// see primitives.wgsl.
+/// see primitives.wgsl. `QuadKind::LcdMask` and `QuadKind::ColorMask` have the value of `QuadKind::Mask` there, with
+/// `LCD_QUAD` or `COLOR_QUAD`.
 const QUAD_SHIFT: u32 = 1;
+
+/// Bit 0 of the flags of a fill of a quad: the quad is of an LCD mask, see lcd_fills.wgsl.
+const LCD_QUAD: u32 = 1;
+/// Bit 3 of the flags of a fill of a quad: the quad is of a color mask, see primitives.wgsl. Quads are never rings.
+const COLOR_QUAD: u32 = 8;
 
 impl Instance {
     /// The attributes in field order. Their shader locations must match `InstanceInput` in primitives.wgsl.
@@ -150,6 +181,19 @@ impl Instance {
     /// True for a fill whose paint is a pattern, see `PATTERN_PAINT`.
     pub(crate) fn has_pattern(&self) -> bool {
         self.flags & (RING | SHADOW) == 0 && (self.flags >> PAINT_SHIFT) & PATTERN_PAINT != 0
+    }
+
+    /// About how many target pixels the quad of the instance covers on the target: exact under a transform without
+    /// perspective, and infinite under one with perspective.
+    pub(crate) fn pixel_area(&self, target: &Target) -> f32 {
+        let [x, y, w] = self.to_clip;
+        if w != [0.0, 0.0, 1.0] {
+            return f32::INFINITY;
+        }
+        let quad = self.quad;
+        let clip_area = (quad[2] - quad[0]) * (quad[3] - quad[1]) * (x[0] * y[1] - x[1] * y[0]);
+        let [scale_x, scale_y] = target.pixel_to_clip;
+        clip_area.abs() / (scale_x * scale_y) as f32
     }
 
     /// The same quad drawn in opaque white, without a gradient. Its alpha output is the coverage of each pixel.
@@ -222,6 +266,12 @@ pub(crate) enum QuadKind {
     /// The coverage of pixel (x + i, y + j) is texel (source_x + i, source_y + j) of the mask texture, where source_x
     /// is the low and source_y the high 16 bits of the source.
     Mask = 2,
+    /// As `Mask`, with a coverage for each color channel, from the page of an LCD mask atlas. Only the pipelines of LCD
+    /// masks draw it, see lcd.wgsl.
+    LcdMask = 3,
+    /// Pixel (x + i, y + j) gets the premultiplied texel (source_x + i, source_y + j) of the page of a color atlas times
+    /// the alpha of the color: a color glyph.
+    ColorMask = 4,
 }
 
 /// One quad of whole target pixels for the quad pipeline, which draws path coverage and mask regions. The shaders
@@ -262,7 +312,9 @@ impl QuadInstance {
 
     /// `rect` is in target pixels. `paint` is 0, or the first texel of a gradient in the gradient texture plus 1. The
     /// quad covers the pixels of `rect` inside the scissor rect, or None if there are none. The caller tells with
-    /// `inside` that `rect` lies inside the scissor rect, where the quad needs no cut.
+    /// `inside` that `rect` lies inside the scissor rect, where the quad needs no cut. Always inlined into the loop of
+    /// glyph masks: as a call, it took about 38 more instructions per glyph mask.
+    #[inline(always)]
     pub(crate) fn new(
         rect: IntRect,
         kind: QuadKind,
@@ -273,9 +325,8 @@ impl QuadInstance {
         inside: bool,
     ) -> Option<Self> {
         let drawn = cut_quad(rect, target, inside)?;
-        let [scale_x, scale_y] = target.pixel_to_clip;
-        let clip_x = |x: i64| (x as f64 * scale_x - 1.0) as f32;
-        let clip_y = |y: i64| (1.0 - y as f64 * scale_y) as f32;
+        let clip_x = |x: i64| target.clip_x(x as f64) as f32;
+        let clip_y = |y: i64| target.clip_y(y as f64) as f32;
         Some(Self {
             clip_rect: [clip_x(drawn[0]), clip_y(drawn[1]), clip_x(drawn[2]), clip_y(drawn[3])],
             origin: [rect.x, rect.y],
@@ -288,6 +339,13 @@ impl QuadInstance {
 
     pub(crate) fn set_draw_clip(&mut self, clip: u32) {
         self.draw_clip = clip;
+    }
+
+    /// The target pixels that the quad covers on the target.
+    pub(crate) fn pixel_area(&self, target: &Target) -> f32 {
+        let [left, top, right, bottom] = self.clip_rect;
+        let [scale_x, scale_y] = target.pixel_to_clip;
+        ((right - left) * (top - bottom)).abs() / (scale_x * scale_y) as f32
     }
 }
 
@@ -327,13 +385,13 @@ impl Projection {
         })
     }
 
-    pub(crate) fn to_clip(&self, target_size: (u32, u32)) -> [[f32; 3]; 3] {
+    pub(crate) fn to_clip(&self, target: &Target) -> [[f32; 3]; 3] {
         let [x, y, w] = self.local_to_target;
-        let width = f64::from(target_size.0);
-        let height = f64::from(target_size.1);
-        // Clip x is 2 * x / width - 1 and clip y is 1 - 2 * y / height, both multiplied by w.
-        let clip_x: [f64; 3] = std::array::from_fn(|i| 2.0 / width * x[i] - w[i]);
-        let clip_y: [f64; 3] = std::array::from_fn(|i| w[i] - 2.0 / height * y[i]);
+        let [scale_x, scale_y] = target.pixel_to_clip;
+        let [origin_x, origin_y] = target.clip_origin;
+        // Clip x and clip y as `Target::clip_x()` and `Target::clip_y()` give them, both multiplied by w.
+        let clip_x: [f64; 3] = std::array::from_fn(|i| scale_x * x[i] + origin_x * w[i]);
+        let clip_y: [f64; 3] = std::array::from_fn(|i| origin_y * w[i] - scale_y * y[i]);
         rows_to_f32(&[clip_x, clip_y, w])
     }
 
@@ -551,7 +609,7 @@ pub(crate) fn fill(
     let (radii_x, radii_y) = radii.unwrap_or_default();
     let antialias_flag = if antialias { FILTERED_OR_ANTIALIASED } else { 0 };
     let instance = Instance {
-        to_clip: projection.to_clip(target.size),
+        to_clip: projection.to_clip(target),
         to_local: rows_to_f32(&projection.target_to_local),
         quad,
         rect: edges,
@@ -589,7 +647,7 @@ pub(crate) fn shadow(
         (rect.edges(), radii.unwrap_or_default())
     });
     let instance = Instance {
-        to_clip: projection.to_clip(target.size),
+        to_clip: projection.to_clip(target),
         to_local: rows_to_f32(&projection.target_to_local),
         quad,
         rect,
@@ -643,7 +701,7 @@ pub(crate) fn fill_over(
     let (radii_x, radii_y) = radii.unwrap_or_default();
     let antialias_flag = if antialias { FILTERED_OR_ANTIALIASED } else { 0 };
     Some(Instance {
-        to_clip: projection.to_clip(target.size),
+        to_clip: projection.to_clip(target),
         to_local: rows_to_f32(&projection.target_to_local),
         quad: quad.map(|value| value as f32),
         rect: rect.edges(),
@@ -694,7 +752,7 @@ pub(crate) fn ring(
     ];
     let (radii_x, radii_y) = radii.unwrap_or_default();
     let instance = Instance {
-        to_clip: projection.to_clip(target.size),
+        to_clip: projection.to_clip(target),
         to_local: rows_to_f32(&projection.target_to_local),
         quad,
         rect: edges,
@@ -796,14 +854,19 @@ pub(crate) fn quad(
 ) -> Option<Instance> {
     let drawn = cut_quad(rect, target, inside)?;
     let source = match kind {
-        QuadKind::Mask => [source & 0xffff, source >> 16],
+        QuadKind::Mask | QuadKind::LcdMask | QuadKind::ColorMask => [source & 0xffff, source >> 16],
         QuadKind::Solid | QuadKind::AlphaColumns => [source, 0],
+    };
+    let quad_flags = match kind {
+        QuadKind::LcdMask => (QuadKind::Mask as u32 + 1) << QUAD_SHIFT | LCD_QUAD,
+        QuadKind::ColorMask => (QuadKind::Mask as u32 + 1) << QUAD_SHIFT | COLOR_QUAD,
+        _ => (kind as u32 + 1) << QUAD_SHIFT,
     };
     let [scale_x, scale_y] = target.pixel_to_clip;
     Some(Instance {
         to_clip: [
-            [scale_x as f32, 0.0, -1.0],
-            [0.0, -scale_y as f32, 1.0],
+            [scale_x as f32, 0.0, target.clip_x(0.0) as f32],
+            [0.0, -scale_y as f32, target.clip_y(0.0) as f32],
             [0.0, 0.0, 1.0],
         ],
         to_local: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
@@ -812,7 +875,7 @@ pub(crate) fn quad(
         radii_x: [0.0; 4],
         radii_y: [0.0; 4],
         color,
-        flags: (kind as u32 + 1) << QUAD_SHIFT | paint << PAINT_SHIFT,
+        flags: quad_flags | paint << PAINT_SHIFT,
         draw_clip: target.clip,
     })
 }
@@ -857,7 +920,7 @@ pub(crate) fn texture(
     let opacity_255 = (opacity * 255.0 + 0.5).floor();
     let scales_like_skia = opacity_255 < 255.0;
     let instance = Instance {
-        to_clip: projection.to_clip(target.size),
+        to_clip: projection.to_clip(target),
         to_local: rows_to_f32(&target_to_texel),
         quad,
         rect: source.edges(),

@@ -134,11 +134,12 @@ impl IntRect {
 }
 
 /// Where a target texture lies in the space of the draws, see `Renderer::render_part()`: the texture holds the pixels
-/// of a rect of a larger target, whose top-left pixel is (x, y).
+/// of a rect whose top-left pixel is (x, y), of a larger target of the size, whose top-left pixel is (0, 0). The rect
+/// can reach past the larger target on any side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TargetPart {
-    pub x: u32,
-    pub y: u32,
+    pub x: i32,
+    pub y: i32,
     /// The size of the larger target.
     pub width: u32,
     pub height: u32,
@@ -439,9 +440,25 @@ pub struct BackdropFilter<'a> {
     pub graph: &'a FilterGraph<'a>,
     /// The color that the backdrop is read over.
     pub base_color: Color,
-    /// The pixels of the target that hold the backdrop, as the pixels of a layer of Skia: past their edges, the
-    /// backdrop repeats its edge pixels. None for the whole target.
+    /// The pixels that hold the backdrop, in target pixels, as the pixels of a layer of Skia: past their edges, the
+    /// backdrop repeats its edge pixels. None for the whole target, or for the rect of the texture of `source`.
     pub backdrop: Option<IntRect>,
+    /// Where the backdrop comes from. None: the target of the list, as the list drew it up to this draw, for which the
+    /// list breaks. A texture: its pixels at its place, transparent outside it, which the graph reads in passes before
+    /// the list, as for `Draw::DrawFiltered`, so the list does not break. Nothing is drawn if the texture is the target
+    /// of the list or does not hold pixels of the format of targets.
+    pub source: Option<BackdropTexture<'a>>,
+}
+
+/// A texture that holds the backdrop of a backdrop filter in place of the target of the list, see
+/// `BackdropFilter::source`: a layer whose backdrop is its parent, drawn into a texture of its own because it has an
+/// opacity, a blend mode or a filter, starts with the filtered pixels of the parent, drawn before.
+#[derive(Clone, Copy, Debug)]
+pub struct BackdropTexture<'a> {
+    pub texture: &'a Texture,
+    /// Where texel (0, 0) of the texture lies, in target pixels.
+    pub x: i32,
+    pub y: i32,
 }
 
 /// One step of a draw list. The renderer runs the steps in order, so later draws paint over earlier ones.
@@ -508,9 +525,17 @@ pub enum Draw<'a> {
         opacity: f32,
         blend_mode: BlendMode,
     },
-    /// Draws a region of a mask atlas at a whole-pixel position: target pixel (x + i, y + j) gets the color with texel
-    /// (i, j) of the region as its coverage. `opacity` multiplies the color. Nothing is drawn if the atlas is not a mask
-    /// atlas or the location is not inside one of its pages.
+    /// Draws a region of an atlas at a whole-pixel position, as a glyph: target pixel (x + i, y + j) gets texel (i, j)
+    /// of the region. `opacity` multiplies the color. Nothing is drawn if the location is not inside one of the pages
+    /// of the atlas.
+    /// - `AtlasFormat::Mask`: the color, with the texel as its coverage.
+    /// - `AtlasFormat::LcdMask`: the color, with a coverage for each channel, see there. Only with
+    ///   `BlendMode::SourceOver`, and only where `Renderer::supports_lcd_masks()`.
+    /// - `AtlasFormat::Color`: the premultiplied texel times the alpha of the color, as a color glyph. The red, green
+    ///   and blue of the color play no role.
+    ///
+    /// Masks of all three formats with source-over join the batches of the fills around them, so a run of glyphs costs
+    /// a draw call for each change of page, and no change of pipeline after the first LCD mask of a list.
     DrawMask {
         atlas: &'a Atlas,
         location: AtlasLocation,
@@ -521,7 +546,8 @@ pub enum Draw<'a> {
         blend_mode: BlendMode,
     },
     /// Draws a region of a mask atlas into `destination` under a transform, as `DrawTexture` draws a texture. The
-    /// color is drawn with the filtered texel as its coverage. `opacity` multiplies the color.
+    /// color is drawn with the filtered texel as its coverage. `opacity` multiplies the color. Nothing is drawn for an
+    /// atlas of another format: a color glyph under a transform is a `DrawImage` of the page of its atlas.
     DrawMaskTransformed {
         atlas: &'a Atlas,
         location: AtlasLocation,
@@ -625,6 +651,7 @@ pub enum Draw<'a> {
     /// Filters the pixels that the list drew before it, as the `backdrop-filter` property does: the list breaks, the
     /// renderer reads the backdrop over the base color, runs the graph on it, and draws the result over the pixels
     /// inside the region with source-over, under the scissor rect and the clip. Past the edges of the target, the
-    /// backdrop repeats its edge pixels, as Skia reads it. The layer content that follows draws over it.
+    /// backdrop repeats its edge pixels, as Skia reads it. The layer content that follows draws over it. With a
+    /// texture as `BackdropFilter::source`, the backdrop is that texture, and the list does not break.
     BackdropFilter(&'a BackdropFilter<'a>),
 }

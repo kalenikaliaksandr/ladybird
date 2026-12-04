@@ -1235,8 +1235,9 @@ impl<'a> Runner<'_, 'a> {
             blur::prepare_params(edge, alpha_only, scale),
             base,
         );
-        // The target of a list can hold only a part of the larger target, whose other pixels are transparent.
-        if matches!(image.input, Input::Target) {
+        // The target of a list can hold only a part of the larger target, whose other pixels are transparent, as are
+        // those around a texture.
+        if matches!(image.input, Input::Target | Input::Texture(_)) {
             instance = instance.with_texels(image.texel_rect());
         }
         let draw = FilterDraw::BlurPrepare {
@@ -1656,7 +1657,15 @@ impl<'a> Runner<'_, 'a> {
             // Nothing of the blur lands inside the bounds.
             return self.begin(bounds, BlurFormat::Color, [0.0; 4]).map(Some);
         };
+        // The texels of a coarser level start at multiples of its scale in filter space, so that the blur gives the same
+        // values wherever the bounds begin: in a part of a target, they begin at another place than in the target.
         let read = outset(written, reach_x, reach_y);
+        let read = [
+            read[0] - read[0].rem_euclid(i64::from(scale.0)),
+            read[1] - read[1].rem_euclid(i64::from(scale.1)),
+            read[2],
+            read[3],
+        ];
         let level_side = |length: i64, scale: u32| (length + i64::from(scale) - 1) / i64::from(scale);
         let level = [
             read[0],

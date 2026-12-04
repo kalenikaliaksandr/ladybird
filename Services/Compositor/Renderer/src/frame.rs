@@ -31,7 +31,6 @@
 //! 7. The caller can put command buffers of its own first and last in the next submission, such as barriers that hand
 //!    a texture between queue families.
 
-use crate::draw::TargetPart;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -236,10 +235,9 @@ enum Pass {
         view: wgpu::TextureView,
         color: wgpu::Color,
     },
-    /// A pass that is still open, which a draw list into the same part of the same target can continue.
+    /// A pass that is still open, which a draw list into the same target, also into another part of it, can continue.
     Open {
         target: wgpu::Texture,
-        part: TargetPart,
         pass: Box<wgpu::RenderPass<'static>>,
     },
 }
@@ -350,11 +348,10 @@ impl PendingFrame {
         self.encoder = Some(encoder);
     }
 
-    /// Keeps the pass of a draw list into `target` open for the next list into the same part of it.
-    pub(crate) fn keep_open(&mut self, target: &wgpu::Texture, part: TargetPart, pass: wgpu::RenderPass<'static>) {
+    /// Keeps the pass of a draw list into `target` open for the next list into it.
+    pub(crate) fn keep_open(&mut self, target: &wgpu::Texture, pass: wgpu::RenderPass<'static>) {
         self.pass = Pass::Open {
             target: target.clone(),
-            part,
             pass: Box::new(pass),
         };
     }
@@ -379,24 +376,21 @@ impl PendingFrame {
         };
     }
 
-    /// The pass of a draw list into `part` of `target`: the open pass where the list `continues` it and it draws into
-    /// the same part of the target, or else a new pass, which loads the target, or clears it with `load` or with the
-    /// clear that waits for it. Answers whether the list continues the open pass. The caller holds the pass, and gives
-    /// it back with `keep_open()` before any other call to the frame.
+    /// The pass of a draw list into `target`: the open pass where the list `continues` it and it draws into the same
+    /// texture, also into another part of it, or else a new pass, which loads the target, or clears it with `load` or
+    /// with the clear that waits for it. Answers whether the list continues the open pass, which then has the viewport
+    /// and the scissor rect of the list before. The caller holds the pass, and gives it back with `keep_open()` before
+    /// any other call to the frame.
     pub(crate) fn pass_for_list(
         &mut self,
         device: &wgpu::Device,
-        (target, part): (&wgpu::Texture, TargetPart),
+        target: &wgpu::Texture,
         view: &wgpu::TextureView,
         load: wgpu::LoadOp<wgpu::Color>,
         continues: bool,
     ) -> (wgpu::RenderPass<'static>, bool) {
         let open_on_target = match &self.pass {
-            Pass::Open {
-                target: open,
-                part: open_part,
-                ..
-            } => open == target && *open_part == part,
+            Pass::Open { target: open, .. } => open == target,
             _ => false,
         };
         if continues && open_on_target && matches!(load, wgpu::LoadOp::Load) {

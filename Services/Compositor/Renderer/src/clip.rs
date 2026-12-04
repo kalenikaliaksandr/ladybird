@@ -108,12 +108,9 @@ pub(crate) struct PlannedClip<'a> {
     pub(crate) coverages: Vec<(&'a Coverage, ClipMode)>,
 }
 
-/// Plans how a list applies a clip with the elements on a target of the size.
-pub(crate) fn plan<'a>(
-    elements: impl IntoIterator<Item = ClipElement<'a>>,
-    target_size: (u32, u32),
-) -> PlannedClip<'a> {
-    let mut bounds = Some([0, 0, i64::from(target_size.0), i64::from(target_size.1)]);
+/// Plans how a list applies a clip with the elements in the space of the draws of a list, (left, top, right, bottom).
+pub(crate) fn plan<'a>(elements: impl IntoIterator<Item = ClipElement<'a>>, space: Edges) -> PlannedClip<'a> {
+    let mut bounds = Some(space);
     // The header, and two boxes of pixels where each shape gives a coverage of 1.
     let mut texels = vec![[0.0; 4]; 3];
     // Those boxes. None where they are not known, as for a shape that subtracts.

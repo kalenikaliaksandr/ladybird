@@ -132,8 +132,9 @@ fn spread_position(t: f32, spread: u32) -> f32 {
 // value has the bits of x ^ y and of x in turn, from the top bit down to the lowest: bit 5 is bit 0 of x ^ y, bit 4
 // is bit 0 of x, bit 3 is bit 1 of x ^ y, and so on. A color of whole levels keeps its levels.
 fn dither(color: vec4<f32>, pixel: vec2<f32>) -> vec4<f32> {
-    let x = u32(pixel.x) & 7u;
-    let s = (u32(pixel.y) & 7u) ^ x;
+    // The pattern goes on at pixels left of and above the origin, which parts that reach past the larger target hold.
+    let x = u32(i32(floor(pixel.x)) & 7i);
+    let s = u32(i32(floor(pixel.y)) & 7i) ^ x;
     let m = ((s & 1u) << 5u) | ((x & 1u) << 4u) | ((s & 2u) << 2u) | ((x & 2u) << 1u) | ((s & 4u) >> 1u)
         | ((x & 4u) >> 2u);
     let offset = (f32(m) - 31.5) / (64.0 * 255.0);

@@ -14,6 +14,10 @@ const SOLID: u32 = 0u;
 const ALPHA_COLUMNS: u32 = 1u;
 // The coverage of pixel (x + i, y + j) is texel (source_x + i, source_y + j) of the mask texture.
 const MASK: u32 = 2u;
+// Kind 3 is an LCD mask, see lcd_quads.wgsl.
+// Pixel (x + i, y + j) gets the premultiplied texel (source_x + i, source_y + j) of the mask texture times the alpha of
+// the color: a color glyph.
+const COLOR_MASK: u32 = 4u;
 
 // The alpha texture is 2^11 = 2048 texels wide, as ALPHA_TEXTURE_WIDTH in renderer.rs.
 const ALPHA_WIDTH_BITS: u32 = 11u;

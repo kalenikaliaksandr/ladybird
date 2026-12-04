@@ -152,9 +152,9 @@ impl<'a> Batches<'a> {
     /// Makes every pixel inside the scissor rect and the clip transparent: what a layer without content leaves with
     /// the blend modes of `Draw::Layered`.
     fn erase_region(&mut self) {
-        let (width, height) = self.target_size;
+        let [left, top, right, bottom] = self.space.map(|edge| edge as f32);
         self.add(&Draw::FillRect {
-            rect: Rect::new(0.0, 0.0, width as f32, height as f32),
+            rect: Rect::new(left, top, right - left, bottom - top),
             transform: Transform::IDENTITY,
             paint: Paint::Color(Color::default()),
             blend_mode: BlendMode::Clear,
