@@ -241,6 +241,8 @@ pub struct FfiLayerPixels {
     pub stride: usize,
     /// Where the pixels of the layer lie, in pixels of the surface.
     pub rect: IntRect,
+    /// Whether each pixel holds red first, not blue first. Skia on macOS gives the layers of filters this order.
+    pub red_first: bool,
 }
 
 /// The matrix and the clip of the Skia canvas of a surface, as the host writes them.

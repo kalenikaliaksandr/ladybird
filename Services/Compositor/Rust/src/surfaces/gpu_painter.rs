@@ -1574,11 +1574,11 @@ impl<'a> GpuPainter<'a> {
             } else if let Opener::Layer(layer) = &level.opener {
                 // The shadow opens the same layer as the painter, which must have the same pixels.
                 let pixels_before = composition.top_layer_pixels(&shadow.scratch.surface);
-                let pixels_before = pixels_before.map(|(pixels, _, rect)| (pixels.as_ptr(), rect));
+                let pixels_before = pixels_before.map(|(pixels, _, rect, _)| (pixels.as_ptr(), rect));
                 painter_calls::forward(&shadow.painter, Call::PushLayer(layer));
                 let pixels_after = composition.top_layer_pixels(&shadow.scratch.surface);
                 let opened = pixels_after
-                    .map(|(pixels, _, rect)| (pixels.as_ptr(), rect))
+                    .map(|(pixels, _, rect, _)| (pixels.as_ptr(), rect))
                     .filter(|after| Some(*after) != pixels_before)
                     .map(|(_, rect)| Edges::of(rect))
                     .unwrap_or(Edges::EMPTY);
@@ -3626,12 +3626,12 @@ impl<'a> GpuPainter<'a> {
         self.cut();
         // The shadow opens the same layer, so that Skia draws what falls back inside the layer into pixels of the
         // layer, as it does without the GPU. A cut takes them from there.
-        let pixels_before = self.top_layer_pixels().map(|(pixels, _, _)| pixels.as_ptr());
+        let pixels_before = self.top_layer_pixels().map(|(pixels, ..)| pixels.as_ptr());
         self.forward_draw(call);
         let layer_pixels = self
             .top_layer_pixels()
-            .filter(|(pixels, _, _)| Some(pixels.as_ptr()) != pixels_before)
-            .map(|(_, _, rect)| rect);
+            .filter(|(pixels, ..)| Some(pixels.as_ptr()) != pixels_before)
+            .map(|(_, _, rect, _)| rect);
         let Some(bounds) = layer_pixels else {
             // Skia made no layer with pixels, as for an empty clip. Every call up to the pop goes to the shadow.
             self.counters.layer_fallbacks[LayerFallback::NoLayerPixels as usize] += 1;
@@ -4210,7 +4210,7 @@ impl<'a> GpuPainter<'a> {
     }
 
     /// The pixels that Skia draws into now: those of the innermost layer open on the shadow, or of the scratch.
-    fn top_layer_pixels(&mut self) -> Option<(&mut [u8], usize, IntRect)> {
+    fn top_layer_pixels(&mut self) -> Option<(&mut [u8], usize, IntRect, bool)> {
         self.counters.scratch_host_calls += 1;
         self.composition.top_layer_pixels(&self.shadow().scratch.surface)
     }
@@ -4223,7 +4223,7 @@ impl<'a> GpuPainter<'a> {
         }
         self.counters.scratch_host_calls += 1;
         let scratch = &self.shadow().scratch;
-        let Some((pixels, stride, layer)) = self.composition.top_layer_pixels(&scratch.surface) else {
+        let Some((pixels, stride, layer, red_first)) = self.composition.top_layer_pixels(&scratch.surface) else {
             unreachable!("the shadow draws into pixels in memory");
         };
         let dirty = dirty.intersected(layer).translated(-layer.x, -layer.y);
@@ -4231,6 +4231,10 @@ impl<'a> GpuPainter<'a> {
             return;
         };
         let drawn_on_target = drawn.translated(layer.x, layer.y);
+        // The pixels are cleared after the upload, so the order can change in place.
+        if red_first {
+            swap_red_and_blue(pixels, stride, drawn);
+        }
         let cut_texture = &scratch.cut_texture;
         let cut_texture_rect = IntRect::new(0, 0, cut_texture.width() as i32, cut_texture.height() as i32);
         if !cut_texture_rect.contains_rect(drawn_on_target) {
@@ -4316,7 +4320,7 @@ impl<'a> GpuPainter<'a> {
         let (target, held) = self.current_target_texture();
         self.counters.scratch_host_calls += 1;
         let scratch = &self.shadow().scratch;
-        let Some((pixels, stride, layer)) = self.composition.top_layer_pixels(&scratch.surface) else {
+        let Some((pixels, stride, layer, red_first)) = self.composition.top_layer_pixels(&scratch.surface) else {
             unreachable!("the shadow draws into pixels in memory");
         };
         let writes = writes.intersected(layer).intersected(held);
@@ -4328,6 +4332,9 @@ impl<'a> GpuPainter<'a> {
             &mut pixels[offset_of(local, stride)..],
             stride,
         );
+        if red_first {
+            swap_red_and_blue(pixels, stride, local);
+        }
         self.counters.destination_reads += 1;
         self.counters.destination_read_bytes += byte_count(reads);
         if let Some(reference) = &mut self.reference {
@@ -4347,10 +4354,14 @@ impl<'a> GpuPainter<'a> {
         let (target, held) = self.current_target_texture();
         self.counters.scratch_host_calls += 1;
         let scratch = &self.shadow().scratch;
-        let Some((pixels, stride, layer)) = self.composition.top_layer_pixels(&scratch.surface) else {
+        let Some((pixels, stride, layer, red_first)) = self.composition.top_layer_pixels(&scratch.surface) else {
             unreachable!("the shadow draws into pixels in memory");
         };
         let writes = read.writes.translated(-layer.x, -layer.y);
+        // The pixels are cleared after the upload, so the order can change in place.
+        if red_first {
+            swap_red_and_blue(pixels, stride, writes);
+        }
         self.composition.upload_pixels(
             &target,
             read.writes.translated(-held.x, -held.y),
@@ -4523,6 +4534,16 @@ fn clear_pixels(pixels: &mut [u8], stride: usize, rect: IntRect) {
     for y in rect.y..rect.bottom() {
         let start = y as usize * stride + rect.x as usize * 4;
         pixels[start..start + rect.width as usize * 4].fill(0);
+    }
+}
+
+/// Swaps the first and the third byte of each pixel of the rect, from red first to blue first or back.
+fn swap_red_and_blue(pixels: &mut [u8], stride: usize, rect: IntRect) {
+    for y in rect.y..rect.bottom() {
+        let start = y as usize * stride + rect.x as usize * 4;
+        for pixel in pixels[start..start + rect.width as usize * 4].as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
     }
 }
 
