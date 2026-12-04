@@ -104,55 +104,6 @@ impl ImageDraw {
             },
         }
     }
-
-    /// The rect that the draw fills, in local space, before the clip. A source that reaches past the texture is cut to
-    /// it, and the destination with it, as the renderer and Skia do.
-    pub fn local_rect(&self) -> Option<Rect> {
-        let (source, destination) = match self.shape {
-            ImageShape::Rect {
-                source, destination, ..
-            } => (source, destination),
-            ImageShape::Repeated { area, .. } => return Some(area),
-        };
-        let edges = |rect: Rect| [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height].map(f64::from);
-        let [left, top, right, bottom] = edges(source);
-        let (width, height) = (f64::from(self.texture.width()), f64::from(self.texture.height()));
-        let cut = [left.max(0.0), top.max(0.0), right.min(width), bottom.min(height)];
-        if !(cut[0] < cut[2] && cut[1] < cut[3]) || !(right > left && bottom > top) {
-            return None;
-        }
-        let [x, y, ..] = edges(destination);
-        let scale_x = f64::from(destination.width) / (right - left);
-        let scale_y = f64::from(destination.height) / (bottom - top);
-        Some(Rect::new(
-            (x + (cut[0] - left) * scale_x) as f32,
-            (y + (cut[1] - top) * scale_y) as f32,
-            ((cut[2] - cut[0]) * scale_x) as f32,
-            ((cut[3] - cut[1]) * scale_y) as f32,
-        ))
-    }
-
-    /// What the check against Skia logs of the draw.
-    pub fn describe(&self) -> String {
-        let shape = match self.shape {
-            ImageShape::Rect {
-                source,
-                destination,
-                constraint,
-            } => format!("rect {source:?} to {destination:?} {constraint:?}"),
-            ImageShape::Repeated { source, tiling, area } => format!("repeated {source:?} {tiling:?} in {area:?}"),
-        };
-        format!(
-            "[{shape} of a {}x{} {:?} texture, {:?}, antialias {}, {:?}, matrix {:?}]",
-            self.texture.width(),
-            self.texture.height(),
-            self.texture.alpha_type(),
-            self.filter,
-            self.antialias,
-            self.blend_mode,
-            self.transform.elements,
-        )
-    }
 }
 
 /// The filter of the renderer that samples as Skia samples for the scaling mode, see `to_skia_sampling_options()`.

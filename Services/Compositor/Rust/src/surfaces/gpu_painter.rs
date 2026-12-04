@@ -4,66 +4,47 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! A painter that draws what it can through wgpu and has Skia draw the rest, with the pixels that Skia alone makes.
+//! A painter that draws a paint through wgpu, or gives the paint up so that Skia paints all of the target.
 //!
 //! The painter keeps the matrix, the clips and the layers of the save stack itself, as Skia's raster canvas keeps them,
 //! see canvas_state.rs. It answers the queries of the replay from them, and takes the matrix and the clip of each GPU
-//! draw from them. For what Skia draws, it keeps a shadow: a Skia painter on a scratch surface in memory, of the size of
-//! the target, which is transparent where nothing is pending in it. The shadow starts at the first call that needs Skia,
-//! see `GpuPainter::ensure_shadow()`, so a paint that the GPU draws entirely makes no call into Skia. paint_classes.rs
-//! gives each call one of five classes:
+//! draw from them. paint_classes.rs gives each call one of these classes:
 //!
 //! 1. A call of the state changes the save stack of the painter, which answers the queries. Where only Skia knows the
 //!    clip exactly, as on a rounded corner or a path, the answers come from the bounds of the shapes of the clip, see
-//!    canvas_state.rs, and only where those are not known either, the shadow answers. Before the shadow takes any call,
-//!    it is brought in step: it pops the levels that the painter popped since, and makes the calls that opened the
-//!    levels it does not hold yet.
-//! 2. A native leaf does not go to the shadow. It goes to the list of GPU draws of the target, with the matrix and the
-//!    clip of the painter. A clip that is not one rect goes to the renderer as its shapes, see native_clips.rs.
-//! 3. A self-contained fallback goes to the shadow, which draws it into the scratch. Before the next GPU draw, before a
-//!    native layer opens or closes, and at the end of the paint, the scratch is cut: the part that holds pixels is
-//!    uploaded and drawn over the target with source-over, and set back to transparent in memory. Skia drew into a
-//!    transparent scratch what it would draw over the target, so source-over of the scratch gives the same pixels.
-//! 4. A destination-reading fallback needs the true pixels below it. The scratch is cut, the GPU draws run, and the
-//!    pixels of the target are read back into the scratch. Skia then draws over them, the result replaces those pixels
-//!    of the target, and the scratch is set back to transparent.
-//! 5. A native layer gets a texture of its own that holds the pixels of its bounds, see `Renderer::render_part()`. The
+//!    canvas_state.rs.
+//! 2. A native leaf goes to the list of GPU draws of the target, with the matrix and the clip of the painter. A clip
+//!    that is not one rect goes to the renderer as its shapes, see native_clips.rs.
+//! 3. A native layer gets a texture of its own that holds the pixels of its bounds, see `Renderer::render_part()`. The
 //!    GPU draws inside go to it, and it is drawn into its parent when the layer closes, through the clip that it was
 //!    pushed under: with the opacity and the blend mode, through the filter graph of its filter, see filter_graphs.rs,
 //!    or multiplied by the texture of a mask layer that closed over it first. A mask and an isolated group open the
 //!    same levels as Skia: a clip, the layer of the content, and later the layer of the mask. A backdrop filter on a
 //!    layer without other effects is drawn in place, and a plain level stands for the layer; with other effects, the
 //!    texture of the layer starts with the backdrop filter of the texture of its parent. The texture of the layer of a
-//!    filter holds what the filter reads, also past the edges of the target. Where the shadow is brought in step inside
-//!    a layer, it opens the same layer, without a backdrop filter, so that Skia draws what falls back inside it at the
-//!    same pixels as without the GPU. Cuts and destination reads then take the pixels of that layer, and the layer is
-//!    transparent when it closes, so it leaves the scratch below as it was. A filter whose result is transparent where
-//!    its source is keeps it so. A filter that draws where its source is transparent, as a flood, is followed in the
-//!    layer of the shadow by a color matrix that makes every pixel transparent.
+//!    filter holds what the filter reads, also past the edges of the target.
+//! 4. A call that goes on with a mask, a group or the raster of a tile that an earlier call opened.
+//! 5. A call that the GPU does not draw.
+//!
+//! At the first call that the GPU cannot draw, or a query that only Skia can answer, the painter gives the paint up,
+//! see `GpuPainter::give_up()`. It drops the draws and the layers of the paint, and answers the calls that come after
+//! with answers that make the replay skip what it can. The target keeps the pixels that it had before the paint: a
+//! render into the target before the paint ends first copies them, and the copy goes back into the target. The
+//! composition then has Skia paint the whole target, see `GpuComposition::paint()`.
 //!
 //! The records of a tile go into a raster of their own, which a painter of the GPU on a surface of its own paints, see
-//! tile_rasters.rs. Where the command that draws the raster falls back, Skia first takes the raster from that surface.
-//!
-//! A fallback that opens something, such as a layer, makes a range: every call goes to the shadow until the call that
-//! closes it, and the save stack of the painter does not change. A self-contained range that draws in place, such as a
-//! vector image, can hold a call that reads the destination. The range then reads the target back at that call, and
-//! replaces the pixels of its bound at its end.
-//!
-//! Ranges are not cut, so the only Skia layers open at a cut are those of native layers, and the cut takes the
-//! innermost one, which is where Skia draws. Skia only draws after the shadow is brought in step, and every native
-//! layer cuts when it opens or closes, so the scratch holds pending pixels only while the innermost layer of the shadow
-//! is that of the painter.
+//! tile_rasters.rs. Where that painter gives its paint up, the painter of the target gives up its paint too.
 //!
 //! Where the painting allows LCD text, the painter follows the rule of the Skia player: an opaque fill of normal blend
 //! at the base of the save stack under a matrix that only translates makes its pixels, rounded inwards, the opaque text
 //! background, and a later such fill replaces it where it contains it. A glyph run under such a matrix, horizontal,
 //! without a stroke and with no layer open, whose bounds grown by 2 pixels lie inside that background, draws LCD masks,
 //! see `run_draws_lcd_text()`; other runs draw gray masks. A layer that can draw directly for LCD text is a plain level
-//! where there is such a background. The shadow draws gray text only, as it draws over transparent pixels.
+//! where there is such a background.
 
 use crate::raster_host::{FfiCanvasState, FfiGlyphRun, GlyphMaskFormat, GlyphRunDrawing, PaintingResources};
 use crate::surfaces::canvas_state::{
-    self, CanvasState, ClipElement, Coverage, Edges, LayerBounds, MatrixClass, Opener, normalized_perspective,
+    self, CanvasState, Coverage, Edges, LayerBounds, MatrixClass, normalized_perspective,
 };
 use crate::surfaces::filter_graphs::{self, FilterSpace, OwnedGraph};
 use crate::surfaces::glyph_masks::{
@@ -73,14 +54,11 @@ use crate::surfaces::gpu_composition::{self, Fallback as SurfaceFallback, GpuCom
 use crate::surfaces::gradient_draws::{self, Fill};
 use crate::surfaces::image_draws::{self, ImageDraw, ImageShape};
 use crate::surfaces::image_textures::ImageFallback;
-use crate::surfaces::native_clips::{
-    self, ClipFallback, NativeClip, NativeClips, NativeElement, NativeShape, Placement,
-};
-use crate::surfaces::paint_classes::{Bound, Class, Fallback, class_of};
-use crate::surfaces::painter_calls::{self, Answer, CALL_ROW_COUNT, Call, CallHandler, Isolation, row_name};
-use crate::surfaces::painter_differential::{AnswerKind, CheckKind, MaskRole, MaskSource, Reference};
+use crate::surfaces::native_clips::{self, ClipFallback, NativeClip, NativeClips, NativeElement, Placement};
+use crate::surfaces::paint_classes::{Class, class_of};
+use crate::surfaces::painter_calls::{Answer, CALL_ROW_COUNT, Call, CallHandler, row_name};
 use crate::surfaces::painting_surface::PaintingSurface;
-use crate::surfaces::shadow_draws::{self, ShadowDraw, ShadowDrawClip, ShadowDrawShape};
+use crate::surfaces::shadow_draws::{self, ShadowDraw};
 use crate::surfaces::shape_draws::{self, ShapeContext, ShapeDraw, Shapes};
 use crate::surfaces::tile_rasters::TileRasterKey;
 use crate::surfaces::video_textures::VideoFallback;
@@ -97,8 +75,7 @@ use libcompositing_rust::display_list::commands::{
     ReplayLayer, StrokePath, TextShadowLayer,
 };
 use libcompositing_rust::host::{
-    CompositedContextDraw, FfiRasterPainter, ResolvedFillRect, SurfaceDraw, TileRaster, VectorImagePlacement,
-    VectorImageReplay,
+    CompositedContextDraw, ResolvedFillRect, SurfaceDraw, TileRaster, VectorImagePlacement, VectorImageReplay,
 };
 use libgfx_rust::filter::Filter as GfxFilter;
 use libgfx_rust::{
@@ -107,16 +84,7 @@ use libgfx_rust::{
 };
 use std::fmt::Write;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
-
-/// How far antialiasing and the rounding of glyphs can reach past the bounds of a draw, in pixels of the target.
-const BOUND_MARGIN: i32 = 3;
-
-/// A surface in memory that the shadow paints into, and the texture that cuts of it are uploaded to.
-pub struct Scratch {
-    pub surface: Rc<PaintingSurface>,
-    pub cut_texture: Texture,
-}
+use std::time::Duration;
 
 /// The draws of one target that wait for the next render.
 pub struct DrawList {
@@ -129,8 +97,6 @@ pub struct DrawList {
     /// The clips that the draws set, by their index, and the one that the last draw set.
     pub clips: Vec<Rc<NativeClip>>,
     clip: Option<usize>,
-    /// The rects of the cut texture that the draws read.
-    cut_regions: Vec<IntRect>,
     /// The masks that the glyph runs of the list draw.
     glyph_masks: Vec<PlacedMask>,
     /// The image draws of the list.
@@ -168,7 +134,6 @@ impl DrawList {
             scissor: None,
             clips: Vec::new(),
             clip: None,
-            cut_regions: Vec::new(),
             glyph_masks: Vec::new(),
             images: Vec::new(),
             shapes: Vec::new(),
@@ -402,7 +367,6 @@ impl DrawList {
         self.scissor = None;
         self.clips.clear();
         self.clip = None;
-        self.cut_regions.clear();
         self.glyph_masks.clear();
         self.images.clear();
         self.shapes.clear();
@@ -594,6 +558,11 @@ enum NativeDraw {
 pub struct PainterLists {
     pub target: Rc<PaintingSurface>,
     pub lists: Vec<DrawList>,
+    /// Whether the target keeps the pixels that it had before the paint, as long as the paint can be given up. A render
+    /// into the target before the paint ends then first copies those pixels into `backup`, see
+    /// `GpuComposition::flush_painter()`.
+    pub keeps_target_pixels: bool,
+    pub backup: Option<Texture>,
 }
 
 impl PainterLists {
@@ -621,9 +590,6 @@ struct NativeLayer {
     origin: (i32, i32),
     /// Whether it is composited through the clip that it was pushed under, which is not one rect.
     through_clip: bool,
-    /// The bytes of the filter of the layer that the shadow opens for it, where they are not those of the replay, see
-    /// `shadow_filter()`. The level of the layer points to them.
-    _shadow_filter: Option<Box<[u8]>>,
 }
 
 /// What a native layer is for.
@@ -663,9 +629,6 @@ enum MaskOpener {
 struct NativeTile {
     surface: Rc<PaintingSurface>,
     texture: Texture,
-    /// The size of the tile and the raster scale, as the replay gave them.
-    size: IntSize,
-    raster_scale: i32,
 }
 
 /// The raster of a tile that a painter of the GPU paints now.
@@ -676,98 +639,6 @@ struct TilePaint<'a> {
     key: Option<TileRasterKey>,
 }
 
-/// The Skia painter on a scratch surface, which draws what the GPU does not.
-struct Shadow {
-    painter: FfiRasterPainter,
-    scratch: Scratch,
-    save_count_of_scratch: i32,
-    /// The calls of the save stack that the shadow holds, outermost first, see `GpuPainter::bring_shadow_in_step()`.
-    holds: Vec<Held>,
-    /// Whether the shadow was brought in step since it started.
-    was_brought_in_step: bool,
-    /// The version of the save stack that the shadow was last brought in step with.
-    in_step_with: Option<u64>,
-    /// Whether the shadow began painting after the reference of the check against Skia, so that it ends first.
-    began_after_reference: bool,
-}
-
-/// A call of the save stack that the shadow holds: the call that opened a level, or the last set_matrix in it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Held {
-    serial: u64,
-    opens: bool,
-}
-
-/// Why the shadow of a paint started: the first call that needed Skia.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShadowStart {
-    /// A leaf that the GPU does not draw.
-    Leaf,
-    /// A layer, a mask or a group that the GPU does not draw.
-    Range,
-    /// A call that Skia draws over the pixels of the target.
-    DestinationRead,
-    /// Only Skia knows whether it replays the records of a tile.
-    TileRaster,
-    /// Only Skia knows the clip, as for a rounded corner or a path.
-    Clip,
-    /// Only Skia knows the bounds of a layer, as under perspective.
-    LayerBounds,
-    /// The check against Skia compares every answer from the start.
-    Check,
-}
-
-impl ShadowStart {
-    const ALL: [Self; 7] = [
-        Self::Leaf,
-        Self::Range,
-        Self::DestinationRead,
-        Self::TileRaster,
-        Self::Clip,
-        Self::LayerBounds,
-        Self::Check,
-    ];
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Leaf => "leaf",
-            Self::Range => "range",
-            Self::DestinationRead => "destination_read",
-            Self::TileRaster => "tile_raster",
-            Self::Clip => "clip",
-            Self::LayerBounds => "layer_bounds",
-            Self::Check => "check",
-        }
-    }
-
-    fn of_fallback(call: &Call<'_>, fallback: Fallback) -> Self {
-        match (fallback, call) {
-            (Fallback::ReadsDestination { .. }, _) => Self::DestinationRead,
-            (_, Call::BeginTileRaster(_)) => Self::TileRaster,
-            (_, Call::PushLayer(_) | Call::PushMask { .. } | Call::BeginIsolatedGroup(_)) => Self::Range,
-            _ => Self::Leaf,
-        }
-    }
-}
-
-/// Calls that all go to the shadow, from the call that opened something to the call that closes it.
-struct Range {
-    /// What the calls in the range opened and did not close yet, outermost first.
-    open: Vec<Isolation>,
-    /// The pixels the range can draw into.
-    bound: IntRect,
-    /// Set once the shadow draws over the pixels of the target.
-    destination: Option<DestinationRead>,
-}
-
-#[derive(Clone, Copy)]
-struct DestinationRead {
-    /// What the shadow can change, which replaces those pixels of the target at the end.
-    writes: IntRect,
-    /// What was read back into the scratch, which is set back to transparent at the end.
-    reads: IntRect,
-}
-
 /// Why a paint went to Skia whole, without a painter of the GPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WholeSkiaPaint {
@@ -775,22 +646,42 @@ pub enum WholeSkiaPaint {
     TargetState,
     /// The target cannot have a texture.
     NoTexture,
+    /// The GPU gave up the last paint of the same content, see `GpuComposition::paint()`.
+    Remembered,
 }
 
 impl WholeSkiaPaint {
-    pub const ALL: [Self; 2] = [Self::TargetState, Self::NoTexture];
+    pub const ALL: [Self; 3] = [Self::TargetState, Self::NoTexture, Self::Remembered];
 
     fn name(self) -> &'static str {
         match self {
             Self::TargetState => "target_state",
             Self::NoTexture => "no_texture",
+            Self::Remembered => "remembered",
         }
     }
 }
 
-/// Why a call that the GPU can draw went to the shadow.
+/// Why the painter gave a paint up: the first call that the GPU could not draw.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LeafFallback {
+pub enum GiveUp {
+    Leaf(LeafFallback),
+    Layer(LayerFallback),
+    /// The GPU does not draw such a call.
+    NotNative,
+    /// Only Skia can answer the query, as for a clip behind the viewer.
+    Query,
+    /// The call goes on with a mask, a group or the raster of a tile that no earlier call opened.
+    Unexpected,
+}
+
+impl GiveUp {
+    const OTHER_NAMES: [&str; 3] = ["not_native", "query", "unexpected"];
+}
+
+/// Why the GPU could not draw a call that it can draw in other states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeafFallback {
     /// The renderer does not take the clip, for a reason of `ClipFallback`.
     ClipNotRect,
     /// The matrix does more than scale and translate.
@@ -873,12 +764,14 @@ pub(super) enum LeafFallback {
     VideoFormat,
     /// The renderer cannot convert from the color space of the frame of the video as Skia does.
     VideoColorSpace,
-    /// Skia made the raster of the tile that the command draws.
+    /// No raster of a tile was made for the command.
     TileRasterInSkia,
+    /// Only Skia knows the clip, as for a shape behind the viewer.
+    ClipUnknown,
 }
 
 impl LeafFallback {
-    const ALL: [Self; 41] = [
+    const ALL: [Self; 42] = [
         Self::ClipNotRect,
         Self::Matrix,
         Self::Perspective,
@@ -920,6 +813,7 @@ impl LeafFallback {
         Self::VideoFormat,
         Self::VideoColorSpace,
         Self::TileRasterInSkia,
+        Self::ClipUnknown,
     ];
 
     fn name(self) -> &'static str {
@@ -965,6 +859,7 @@ impl LeafFallback {
             Self::VideoFormat => "video_format",
             Self::VideoColorSpace => "video_color_space",
             Self::TileRasterInSkia => "tile_raster_in_skia",
+            Self::ClipUnknown => "clip_unknown",
         }
     }
 
@@ -1015,62 +910,47 @@ impl LeafFallback {
 
 /// Why a layer, a backdrop filter, a mask or a group was not native.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LayerFallback {
+pub enum LayerFallback {
     /// The bytes of a filter hold a graph that the renderer does not draw as Skia does, as one with an image that has
     /// no texture.
     FilterGraph,
-    /// The filter can draw where its source is transparent, as a flood does, and the shadow has no filter for it that
-    /// draws nothing, as for a graph nested too deep.
-    FilterWithoutSource,
     /// A blur of the filter is wider than any that was measured against Skia.
     FilterLargeBlur,
     /// The matrix does more than scale by positive factors and translate, where the parameters of a filter map, and the
     /// filter does more than change each pixel alone.
     FilterMatrix,
-    /// Only Skia knows the bounds of the layer, as under perspective.
+    /// Only Skia knows the bounds of the layer or the clip around it, as under perspective.
     LayerBounds,
     /// No texture can hold what the layer holds, as for the layer of a wide filter.
     LayerTooLarge,
     /// A backdrop filter whose blur mirrors at an edge outside the target.
     BackdropEdge,
     ClipNotRect,
-    /// Skia made no layer with pixels in memory, as for an empty clip.
-    NoLayerPixels,
 }
 
 impl LayerFallback {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 7] = [
         Self::FilterGraph,
-        Self::FilterWithoutSource,
         Self::FilterLargeBlur,
         Self::FilterMatrix,
         Self::LayerBounds,
         Self::LayerTooLarge,
         Self::BackdropEdge,
         Self::ClipNotRect,
-        Self::NoLayerPixels,
     ];
 
     fn name(self) -> &'static str {
         match self {
             Self::FilterGraph => "filter_graph",
-            Self::FilterWithoutSource => "filter_without_source",
             Self::FilterLargeBlur => "filter_large_blur",
             Self::FilterMatrix => "filter_matrix",
             Self::LayerBounds => "layer_bounds",
             Self::LayerTooLarge => "layer_too_large",
             Self::BackdropEdge => "backdrop_edge",
             Self::ClipNotRect => "clip_not_rect",
-            Self::NoLayerPixels => "no_layer_pixels",
         }
     }
 }
-
-/// Columns of `PainterCounters::calls_by_row`.
-const NATIVE: usize = 0;
-const SELF_CONTAINED: usize = 1;
-const READS_DESTINATION: usize = 2;
-const INSIDE_RANGE: usize = 3;
 
 /// What GPU painters did.
 #[derive(Clone, Copy)]
@@ -1078,17 +958,20 @@ pub struct PainterCounters {
     pub paints: u64,
     /// By `WholeSkiaPaint::ALL`.
     pub whole_skia_paints: [u64; WholeSkiaPaint::ALL.len()],
-    /// Calls outside ranges by class: state, native leaf, self-contained, reads destination, native layer. Then the
-    /// calls inside ranges.
-    pub calls_by_class: [u64; 6],
-    /// Per row of `Call::row()`: native, self-contained, reads destination, inside a range.
-    pub calls_by_row: [[u64; 4]; CALL_ROW_COUNT],
-    pub cuts: u64,
-    pub cut_bytes: u64,
-    pub destination_reads: u64,
-    pub destination_read_bytes: u64,
-    /// Self-contained ranges that met a call that reads the destination.
-    pub promotions: u64,
+    /// Paints that the GPU gave up, after which Skia painted the whole target. By the first call that the GPU could not
+    /// draw: by `LeafFallback::ALL`, by `LayerFallback::ALL`, by `GiveUp::OTHER_NAMES`, and by its row of `Call::row()`.
+    pub paints_given_up: u64,
+    pub leaf_fallbacks: [u64; LeafFallback::ALL.len()],
+    pub layer_fallbacks: [u64; LayerFallback::ALL.len()],
+    pub other_give_ups: [u64; GiveUp::OTHER_NAMES.len()],
+    pub given_up_by_row: [u64; CALL_ROW_COUNT],
+    /// The time of the painters of the paints that the GPU gave up, without the Skia paints after them.
+    pub given_up_time: Duration,
+    /// Copies of the pixels of a target, made where a paint that can still be given up renders into it.
+    pub target_backups: u64,
+    /// Calls by class: state, native leaf, native layer. Native calls by their row of `Call::row()`.
+    pub calls_by_class: [u64; 3],
+    pub calls_by_row: [u64; CALL_ROW_COUNT],
     pub native_layers: u64,
     /// Backdrop filters that the GPU drew in place.
     pub native_backdrops: u64,
@@ -1096,35 +979,6 @@ pub struct PainterCounters {
     pub native_filters: u64,
     /// Native layers that a mask multiplied.
     pub native_masks: u64,
-    /// By `LayerFallback::ALL`.
-    pub layer_fallbacks: [u64; LayerFallback::ALL.len()],
-    /// Calls that the GPU can draw that went to the shadow, by `LeafFallback::ALL`.
-    pub leaf_fallbacks: [u64; LeafFallback::ALL.len()],
-    /// Of those, the calls under a matrix that does more than scale and translate.
-    pub transformed_leaf_fallbacks: [u64; LeafFallback::ALL.len()],
-    /// Calls that the GPU can draw, per row of `Call::row()` and by `MatrixClass::ALL` of their matrix: native, and gone
-    /// to the shadow.
-    pub leaves_by_matrix: [[[u64; 2]; MatrixClass::ALL.len()]; CALL_ROW_COUNT],
-    /// Time in the shadow for what it draws.
-    pub shadow: Duration,
-    /// Paints that never started their shadow.
-    pub paints_without_shadow: u64,
-    /// Paints that started their shadow, by `ShadowStart::ALL` of the first call that needed Skia, and by its row.
-    pub shadow_starts: [u64; ShadowStart::ALL.len()],
-    pub shadow_starts_by_row: [u64; CALL_ROW_COUNT],
-    /// Shadows that could not start, after which Skia drew nothing in the paint.
-    pub shadow_start_failures: u64,
-    /// Calls of the state made to the shadow when it was first brought in step, and later to keep it in step.
-    pub state_calls_replayed: u64,
-    pub state_calls_forwarded: u64,
-    /// Calls into the C++ painter of the shadow, with those that begin and end its painting.
-    pub shadow_painter_calls: u64,
-    /// Calls into the host for the canvas and the pixels of the scratch.
-    pub scratch_host_calls: u64,
-    /// Queries, draws and layers that the shadow answered, as only Skia knew the clip or the bounds of a layer.
-    pub answers_from_skia: u64,
-    /// Layers that Skia sized other than the painter, which should not happen.
-    pub layer_bounds_differed: u64,
     /// Layers that empty the clip, inside which nothing draws.
     pub empty_layers: u64,
     /// Native draws and layers whose clip the renderer did not take, by `ClipFallback::ALL`.
@@ -1142,11 +996,9 @@ pub struct PainterCounters {
     pub early_renders: u64,
     /// Answers that came from the bounds of a clip that only Skia knows exactly.
     pub answers_from_shape_bounds: u64,
-    /// Rasters of tiles that the GPU painted, those that came from the cache instead, and those that Skia took from the
-    /// GPU, as the command that draws them fell back.
+    /// Rasters of tiles that the GPU painted, and those that came from the cache instead.
     pub tile_rasters: u64,
     pub tile_raster_hits: u64,
-    pub tiles_given_to_skia: u64,
 }
 
 impl Default for PainterCounters {
@@ -1154,32 +1006,19 @@ impl Default for PainterCounters {
         Self {
             paints: 0,
             whole_skia_paints: [0; WholeSkiaPaint::ALL.len()],
-            calls_by_class: [0; 6],
-            calls_by_row: [[0; 4]; CALL_ROW_COUNT],
-            cuts: 0,
-            cut_bytes: 0,
-            destination_reads: 0,
-            destination_read_bytes: 0,
-            promotions: 0,
+            paints_given_up: 0,
+            leaf_fallbacks: [0; LeafFallback::ALL.len()],
+            layer_fallbacks: [0; LayerFallback::ALL.len()],
+            other_give_ups: [0; GiveUp::OTHER_NAMES.len()],
+            given_up_by_row: [0; CALL_ROW_COUNT],
+            given_up_time: Duration::ZERO,
+            target_backups: 0,
+            calls_by_class: [0; 3],
+            calls_by_row: [0; CALL_ROW_COUNT],
             native_layers: 0,
             native_backdrops: 0,
             native_filters: 0,
             native_masks: 0,
-            layer_fallbacks: [0; LayerFallback::ALL.len()],
-            leaf_fallbacks: [0; LeafFallback::ALL.len()],
-            transformed_leaf_fallbacks: [0; LeafFallback::ALL.len()],
-            leaves_by_matrix: [[[0; 2]; MatrixClass::ALL.len()]; CALL_ROW_COUNT],
-            shadow: Duration::ZERO,
-            paints_without_shadow: 0,
-            shadow_starts: [0; ShadowStart::ALL.len()],
-            shadow_starts_by_row: [0; CALL_ROW_COUNT],
-            shadow_start_failures: 0,
-            state_calls_replayed: 0,
-            state_calls_forwarded: 0,
-            shadow_painter_calls: 0,
-            scratch_host_calls: 0,
-            answers_from_skia: 0,
-            layer_bounds_differed: 0,
             empty_layers: 0,
             clip_fallbacks: [0; ClipFallback::ALL.len()],
             draws_by_clip: [0; 3],
@@ -1191,7 +1030,6 @@ impl Default for PainterCounters {
             answers_from_shape_bounds: 0,
             tile_rasters: 0,
             tile_raster_hits: 0,
-            tiles_given_to_skia: 0,
         }
     }
 }
@@ -1201,38 +1039,19 @@ impl PainterCounters {
         let add = |a: &mut [u64], b: &[u64]| a.iter_mut().zip(b).for_each(|(a, b)| *a += b);
         self.paints += other.paints;
         add(&mut self.whole_skia_paints, &other.whole_skia_paints);
+        self.paints_given_up += other.paints_given_up;
+        add(&mut self.leaf_fallbacks, &other.leaf_fallbacks);
+        add(&mut self.layer_fallbacks, &other.layer_fallbacks);
+        add(&mut self.other_give_ups, &other.other_give_ups);
+        add(&mut self.given_up_by_row, &other.given_up_by_row);
+        self.given_up_time += other.given_up_time;
+        self.target_backups += other.target_backups;
         add(&mut self.calls_by_class, &other.calls_by_class);
-        for (row, other_row) in self.calls_by_row.iter_mut().zip(&other.calls_by_row) {
-            add(row, other_row);
-        }
-        self.cuts += other.cuts;
-        self.cut_bytes += other.cut_bytes;
-        self.destination_reads += other.destination_reads;
-        self.destination_read_bytes += other.destination_read_bytes;
-        self.promotions += other.promotions;
+        add(&mut self.calls_by_row, &other.calls_by_row);
         self.native_layers += other.native_layers;
         self.native_backdrops += other.native_backdrops;
         self.native_filters += other.native_filters;
         self.native_masks += other.native_masks;
-        add(&mut self.layer_fallbacks, &other.layer_fallbacks);
-        add(&mut self.leaf_fallbacks, &other.leaf_fallbacks);
-        add(&mut self.transformed_leaf_fallbacks, &other.transformed_leaf_fallbacks);
-        for (row, other_row) in self.leaves_by_matrix.iter_mut().zip(&other.leaves_by_matrix) {
-            for (class, other_class) in row.iter_mut().zip(other_row) {
-                add(class, other_class);
-            }
-        }
-        self.shadow += other.shadow;
-        self.paints_without_shadow += other.paints_without_shadow;
-        add(&mut self.shadow_starts, &other.shadow_starts);
-        add(&mut self.shadow_starts_by_row, &other.shadow_starts_by_row);
-        self.shadow_start_failures += other.shadow_start_failures;
-        self.state_calls_replayed += other.state_calls_replayed;
-        self.state_calls_forwarded += other.state_calls_forwarded;
-        self.shadow_painter_calls += other.shadow_painter_calls;
-        self.scratch_host_calls += other.scratch_host_calls;
-        self.answers_from_skia += other.answers_from_skia;
-        self.layer_bounds_differed += other.layer_bounds_differed;
         self.empty_layers += other.empty_layers;
         add(&mut self.clip_fallbacks, &other.clip_fallbacks);
         add(&mut self.draws_by_clip, &other.draws_by_clip);
@@ -1244,41 +1063,39 @@ impl PainterCounters {
         self.answers_from_shape_bounds += other.answers_from_shape_bounds;
         self.tile_rasters += other.tile_rasters;
         self.tile_raster_hits += other.tile_raster_hits;
-        self.tiles_given_to_skia += other.tiles_given_to_skia;
     }
 
-    /// A JSON object. `calls_by_row` lists the rows that are not all zero, as [native, self-contained, reads
-    /// destination, inside a range].
+    /// Counts a paint that the GPU gave up, and why.
+    pub fn count_give_up(&mut self, give_up: GiveUp, row: usize, time: Duration) {
+        self.paints_given_up += 1;
+        match give_up {
+            GiveUp::Leaf(reason) => self.leaf_fallbacks[reason as usize] += 1,
+            GiveUp::Layer(reason) => self.layer_fallbacks[reason as usize] += 1,
+            GiveUp::NotNative => self.other_give_ups[0] += 1,
+            GiveUp::Query => self.other_give_ups[1] += 1,
+            GiveUp::Unexpected => self.other_give_ups[2] += 1,
+        }
+        self.given_up_by_row[row] += 1;
+        self.given_up_time += time;
+    }
+
+    /// A JSON object. The reasons of the paints that were given up are in `native_capable_fell_back`,
+    /// `layers_not_native` and `other_give_ups`, and their first calls in `given_up_by_row`.
     pub fn to_json(&self) -> String {
         let mut json = format!(
-            "{{\"paints\":{},\"shadow_us\":{},\"cuts\":{},\"cut_bytes\":{},\"destination_reads\":{},\
-             \"destination_read_bytes\":{},\"promotions\":{},\"native_layers\":{},\"native_backdrops\":{},\
-             \"native_filters\":{},\"native_masks\":{},\"empty_layers\":{},\
-             \"paints_without_shadow\":{},\"shadow_start_failures\":{},\"state_calls_replayed\":{},\
-             \"state_calls_forwarded\":{},\"shadow_painter_calls\":{},\"scratch_host_calls\":{},\
-             \"answers_from_skia\":{},\"layer_bounds_differed\":{},\"draws_by_clip\":{:?},\
-             \"layers_through_clips\":{},\"cutouts\":{},\"rings\":{},\"shadow_draws\":{},\"early_renders\":{},\
-             \"answers_from_shape_bounds\":{},\"tile_rasters\":{},\"tile_raster_hits\":{},\"tiles_given_to_skia\":{}",
+            "{{\"paints\":{},\"paints_given_up\":{},\"given_up_us\":{},\"target_backups\":{},\"native_layers\":{},\
+             \"native_backdrops\":{},\"native_filters\":{},\"native_masks\":{},\"empty_layers\":{},\
+             \"draws_by_clip\":{:?},\"layers_through_clips\":{},\"cutouts\":{},\"rings\":{},\"shadow_draws\":{},\
+             \"early_renders\":{},\"answers_from_shape_bounds\":{},\"tile_rasters\":{},\"tile_raster_hits\":{}",
             self.paints,
-            self.shadow.as_micros(),
-            self.cuts,
-            self.cut_bytes,
-            self.destination_reads,
-            self.destination_read_bytes,
-            self.promotions,
+            self.paints_given_up,
+            self.given_up_time.as_micros(),
+            self.target_backups,
             self.native_layers,
             self.native_backdrops,
             self.native_filters,
             self.native_masks,
             self.empty_layers,
-            self.paints_without_shadow,
-            self.shadow_start_failures,
-            self.state_calls_replayed,
-            self.state_calls_forwarded,
-            self.shadow_painter_calls,
-            self.scratch_host_calls,
-            self.answers_from_skia,
-            self.layer_bounds_differed,
             self.draws_by_clip,
             self.layers_through_clips,
             self.cutouts,
@@ -1288,107 +1105,60 @@ impl PainterCounters {
             self.answers_from_shape_bounds,
             self.tile_rasters,
             self.tile_raster_hits,
-            self.tiles_given_to_skia,
         );
-        let classes = [
-            "state",
-            "native_leaf",
-            "self_contained",
-            "reads_destination",
-            "native_layer",
-            "inside_ranges",
-        ];
-        let mut object = |name: &str, fields: &mut dyn Iterator<Item = (String, String)>| {
+        let mut object = |name: &str, fields: &mut dyn Iterator<Item = (String, u64)>| {
             let _ = write!(json, ",\"{name}\":{{");
             for (index, (key, value)) in fields.enumerate() {
                 let _ = write!(json, "{}\"{key}\":{value}", if index == 0 { "" } else { "," });
             }
             json.push('}');
         };
-        object(
-            "whole_skia_paints",
-            &mut WholeSkiaPaint::ALL
+        let named = |names: &[&str], counts: &[u64]| -> Vec<(String, u64)> {
+            names
                 .iter()
-                .zip(self.whole_skia_paints)
-                .map(|(reason, count)| (reason.name().to_string(), count.to_string())),
-        );
-        object(
-            "calls_by_class",
-            &mut classes
-                .iter()
-                .zip(self.calls_by_class)
-                .map(|(name, count)| (name.to_string(), count.to_string())),
-        );
-        object(
-            "layers_not_native",
-            &mut LayerFallback::ALL
-                .iter()
-                .zip(self.layer_fallbacks)
-                .map(|(reason, count)| (reason.name().to_string(), count.to_string())),
-        );
-        object(
-            "native_capable_fell_back",
-            &mut LeafFallback::ALL
-                .iter()
-                .zip(self.leaf_fallbacks)
-                .map(|(reason, count)| (reason.name().to_string(), count.to_string())),
-        );
-        object(
-            "transformed_fell_back",
-            &mut LeafFallback::ALL
-                .iter()
-                .zip(self.transformed_leaf_fallbacks)
-                .filter(|(_, count)| *count != 0)
-                .map(|(reason, count)| (reason.name().to_string(), count.to_string())),
-        );
-        object(
-            "leaves_by_matrix",
-            &mut self
-                .leaves_by_matrix
-                .iter()
-                .enumerate()
-                .filter(|(_, classes)| classes.iter().flatten().any(|count| *count != 0))
-                .map(|(row, classes)| {
-                    let classes: Vec<String> = MatrixClass::ALL
-                        .iter()
-                        .zip(classes)
-                        .map(|(class, counts)| format!("\"{}\":{counts:?}", class.name()))
-                        .collect();
-                    (row_name(row), format!("{{{}}}", classes.join(",")))
-                }),
-        );
-        object(
-            "clips_not_taken",
-            &mut ClipFallback::ALL
-                .iter()
-                .zip(self.clip_fallbacks)
-                .map(|(reason, count)| (reason.name().to_string(), count.to_string())),
-        );
-        object(
-            "shadow_starts",
-            &mut ShadowStart::ALL
-                .iter()
-                .zip(self.shadow_starts)
-                .map(|(reason, count)| (reason.name().to_string(), count.to_string())),
-        );
-        object(
-            "shadow_starts_by_row",
-            &mut self
-                .shadow_starts_by_row
+                .map(|name| name.to_string())
+                .zip(counts.iter().copied())
+                .collect()
+        };
+        let by_row = |counts: &[u64]| -> Vec<(String, u64)> {
+            counts
                 .iter()
                 .enumerate()
                 .filter(|(_, count)| **count != 0)
-                .map(|(row, count)| (row_name(row), count.to_string())),
+                .map(|(row, count)| (row_name(row), *count))
+                .collect()
+        };
+        let whole_skia_names = WholeSkiaPaint::ALL.map(WholeSkiaPaint::name);
+        object(
+            "whole_skia_paints",
+            &mut named(&whole_skia_names, &self.whole_skia_paints).into_iter(),
+        );
+        let class_names = ["state", "native_leaf", "native_layer"];
+        object(
+            "calls_by_class",
+            &mut named(&class_names, &self.calls_by_class).into_iter(),
+        );
+        let leaf_names = LeafFallback::ALL.map(LeafFallback::name);
+        object(
+            "native_capable_fell_back",
+            &mut named(&leaf_names, &self.leaf_fallbacks).into_iter(),
+        );
+        let layer_names = LayerFallback::ALL.map(LayerFallback::name);
+        object(
+            "layers_not_native",
+            &mut named(&layer_names, &self.layer_fallbacks).into_iter(),
         );
         object(
-            "calls_by_row",
-            &mut self
-                .calls_by_row
-                .iter()
-                .enumerate()
-                .filter(|(_, counts)| counts.iter().any(|count| *count != 0))
-                .map(|(row, counts)| (row_name(row), format!("{counts:?}"))),
+            "other_give_ups",
+            &mut named(&GiveUp::OTHER_NAMES, &self.other_give_ups).into_iter(),
         );
+        object("given_up_by_row", &mut by_row(&self.given_up_by_row).into_iter());
+        let clip_names = ClipFallback::ALL.map(ClipFallback::name);
+        object(
+            "clips_not_taken",
+            &mut named(&clip_names, &self.clip_fallbacks).into_iter(),
+        );
+        object("calls_by_row", &mut by_row(&self.calls_by_row).into_iter());
         json.push('}');
         json
     }
@@ -1406,24 +1176,16 @@ pub struct GpuPainter<'a> {
     resources: PaintingResources,
     allows_lcd_text: bool,
     state: CanvasState,
-    /// Starts at the first call that needs Skia.
-    shadow: Option<Shadow>,
-    /// Set where the shadow could not start, after which Skia draws nothing in the paint.
-    shadow_failed: bool,
     /// The native layers that are open, innermost last.
     layers: Vec<NativeLayer>,
     /// The masks and groups that the GPU draws that are open, innermost last.
     masks: Vec<OpenMask>,
-    range: Option<Range>,
     /// For each vector image that is replayed in place, the count of levels of the save stack before it began.
     vector_images: Vec<usize>,
-    /// The part of the scratch that Skia can have drawn into since the last cut.
-    dirty: IntRect,
     /// The pixels where Skia knows the target to be opaque below text, see the docs at the top. Empty where none are.
     opaque_text_background: IntRect,
-    /// The masks of the glyph run that is drawn now, and whether they can differ from the coverage that Skia draws.
+    /// The masks of the glyph run that is drawn now.
     glyph_masks: Vec<PlacedMask>,
-    glyph_masks_differ_from_skia: bool,
     /// The draws of the image command that is drawn now.
     image_draws: Vec<ImageDraw>,
     /// The draws of the shape command that is drawn now.
@@ -1436,14 +1198,15 @@ pub struct GpuPainter<'a> {
     tile: Option<Box<TilePaint<'a>>>,
     /// The raster of a tile that the GPU painted, which the next command draws.
     next_tile: Option<NativeTile>,
+    /// Set once the paint is given up, with the row of the first call that the GPU could not draw.
+    given_up: Option<(GiveUp, usize)>,
     pub counters: PainterCounters,
-    /// A developer mode, see painter_differential.rs.
-    pub reference: Option<Reference>,
 }
 
 impl<'a> GpuPainter<'a> {
     /// Opens a painter on the target, whose texture holds its current pixels, and whose canvas has `target_state`: a
-    /// matrix that only scales and translates, and a clip of one rect.
+    /// matrix that only scales and translates, and a clip of one rect. With `keeps_target_pixels`, the target keeps
+    /// the pixels that it has now where the paint is given up.
     pub fn begin(
         composition: &'a Rc<GpuComposition>,
         target: &Rc<PaintingSurface>,
@@ -1451,6 +1214,7 @@ impl<'a> GpuPainter<'a> {
         context_id: u64,
         resources: PaintingResources,
         allows_lcd_text: bool,
+        keeps_target_pixels: bool,
     ) -> Self {
         let target_texture = match &*target.gpu_side().borrow() {
             GpuSide::Texture(side) => side.texture().clone(),
@@ -1461,9 +1225,11 @@ impl<'a> GpuPainter<'a> {
         painters.push(PainterLists {
             target: target.clone(),
             lists: vec![DrawList::new(target_texture)],
+            keeps_target_pixels,
+            backup: None,
         });
         drop(painters);
-        let mut painter = Self {
+        Self {
             composition,
             depth,
             target: target.clone(),
@@ -1473,296 +1239,106 @@ impl<'a> GpuPainter<'a> {
             resources,
             allows_lcd_text,
             state: CanvasState::new(&target_state, target.size()),
-            shadow: None,
-            shadow_failed: false,
             layers: Vec::new(),
             masks: Vec::new(),
-            range: None,
             vector_images: Vec::new(),
-            dirty: IntRect::default(),
             opaque_text_background: IntRect::default(),
             glyph_masks: Vec::new(),
-            glyph_masks_differ_from_skia: false,
             image_draws: Vec::new(),
             shapes: Shapes::default(),
             shadow_draws: Vec::new(),
             native_clips: NativeClips::default(),
             tile: None,
             next_tile: None,
+            given_up: None,
             counters: PainterCounters {
                 paints: 1,
                 ..Default::default()
             },
-            reference: None,
-        };
-        if composition.checks_answers() {
-            painter.ensure_shadow(ShadowStart::Check, painter_calls::Entry::SetMatrix as usize);
         }
-        painter
     }
 
-    /// Closes what the replay left open, cuts the scratch, and runs the GPU draws. Answers the scratch where the shadow
-    /// started, which is transparent again, the counters of the paint, and the reference of the developer mode.
-    pub fn finish(mut self) -> (Option<Scratch>, PainterCounters, Option<Reference>) {
-        if self.tile.is_some() {
-            self.end_tile_raster();
+    /// Closes what the replay left open and runs the GPU draws, or ends a paint that was given up. Answers the counters
+    /// of the paint, and why it was given up, with the row of the first call that the GPU could not draw.
+    pub fn finish(mut self) -> (PainterCounters, Option<(GiveUp, usize)>) {
+        if self.given_up.is_none() {
+            if self.tile.is_some() {
+                self.end_tile_raster();
+            }
+            while let Some(layer) = self.layers.pop() {
+                while self.state.top_serial() != layer.serial && self.state.pop().is_some() {}
+                self.close_native_layer(layer);
+            }
+            // The paint is done, so the target need not keep its pixels.
+            self.composition.painters.borrow_mut()[self.depth].keeps_target_pixels = false;
+            self.composition.flush_painter(self.depth);
         }
-        if let Some(read) = self.range.take().and_then(|range| range.destination) {
-            self.end_destination_read(read);
-        }
-        while let Some(layer) = self.layers.pop() {
-            while self.state.top_serial() != layer.serial && self.state.pop().is_some() {}
-            self.close_native_layer(layer);
-        }
-        self.cut();
-        self.composition.flush_painter(self.depth);
         let mut painters = self.composition.painters.borrow_mut();
         assert_eq!(
             painters.len(),
             self.depth + 1,
             "painters close in the order they opened"
         );
-        painters.pop();
+        let lists = painters.pop().expect("the painter has lists");
         drop(painters);
-        // The paintings end in the reverse order they began.
-        let shadow = self.shadow.take();
-        let mut reference = self.reference.take();
-        if !shadow.as_ref().is_some_and(|shadow| shadow.began_after_reference) {
-            reference = reference.map(|reference| reference.end(self.composition));
+        if let Some(backup) = lists.backup {
+            self.composition.spare_texture(backup);
         }
-        let scratch = shadow.map(|shadow| {
-            self.composition.end_painting();
-            let restore_to_count = self.composition.host().surface_restore_to_count;
-            // SAFETY: The host outlives this, and the scratch is live.
-            unsafe { restore_to_count(Rc::as_ptr(&shadow.scratch.surface), shadow.save_count_of_scratch) };
-            self.counters.shadow_painter_calls += 1;
-            self.counters.scratch_host_calls += 1;
-            if shadow.began_after_reference {
-                reference = reference.take().map(|reference| reference.end(self.composition));
-            }
-            shadow.scratch
-        });
-        if scratch.is_none() {
-            self.counters.paints_without_shadow += 1;
-        }
-        (scratch, self.counters, reference)
+        (self.counters, self.given_up)
     }
 
-    /// The rule for when the shadow starts: at the first call that needs Skia, which `reason` and `row` name. Brings the
-    /// shadow in step with the save stack. Answers false where no shadow could start.
-    fn ensure_shadow(&mut self, reason: ShadowStart, row: usize) -> bool {
-        if self.shadow.is_none() && !self.start_shadow(reason, row) {
-            return false;
-        }
-        self.bring_shadow_in_step();
-        true
-    }
-
-    /// Starts a Skia painter on a transparent scratch surface, with the matrix and the clip that the paint began with.
-    fn start_shadow(&mut self, reason: ShadowStart, row: usize) -> bool {
-        if self.shadow_failed {
-            return false;
-        }
-        let Some(scratch) = self.composition.take_scratch(&self.target) else {
-            ak::warnln!("Compositor: No scratch surface could be made, so Skia draws nothing in this paint");
-            self.shadow_failed = true;
-            self.counters.shadow_start_failures += 1;
-            return false;
-        };
-        let host = self.composition.host();
-        let state = &self.target_state;
-        let scratch_surface = Rc::as_ptr(&scratch.surface);
-        // SAFETY: The host outlives this, and the scratch is live. The canvas of the scratch has no matrix and no clip
-        //         while no painter uses it.
-        let save_count_of_scratch = unsafe {
-            let save_count = (host.surface_save)(scratch_surface);
-            (host.surface_clip_rect)(scratch_surface, state.device_clip);
-            (host.surface_translate)(scratch_surface, state.translate_x, state.translate_y);
-            (host.surface_scale)(scratch_surface, state.scale_x, state.scale_y);
-            save_count
-        };
-        // NB: Skia draws LCD text only over opaque pixels, which the scratch does not hold.
-        let painter = self
-            .composition
-            .begin_painting(self.context_id, &scratch.surface, self.resources, false);
-        self.shadow = Some(Shadow {
-            painter,
-            scratch,
-            save_count_of_scratch,
-            holds: Vec::new(),
-            was_brought_in_step: false,
-            in_step_with: None,
-            began_after_reference: self.reference.is_some(),
-        });
-        self.counters.shadow_starts[reason as usize] += 1;
-        self.counters.shadow_starts_by_row[row] += 1;
-        self.counters.shadow_painter_calls += 1;
-        self.counters.scratch_host_calls += 4;
-        true
-    }
-
-    /// Makes the save stack of the shadow that of the painter. Each level of the painter was opened by one call, and can
-    /// hold the last set_matrix made in it. The shadow pops the levels that it holds and the painter popped since, then
-    /// makes the calls of the levels that it does not hold yet, in order.
-    fn bring_shadow_in_step(&mut self) {
-        let composition = self.composition;
-        let Some(shadow) = self.shadow.as_mut() else {
-            return;
-        };
-        if shadow.in_step_with == Some(self.state.version()) {
+    /// Gives the paint up at a call that the GPU cannot draw, see the docs at the top. Drops the draws, the layers and
+    /// the raster of a tile of the paint, and puts the pixels that the target had before the paint back.
+    fn give_up(&mut self, give_up: GiveUp, row: usize) {
+        if self.given_up.is_some() {
             return;
         }
-        let levels = self.state.levels();
-        let common = shadow
-            .holds
-            .iter()
-            .zip(self.state.calls())
-            .take_while(|(held, (_, opens, serial))| held.serial == *serial && held.opens == *opens)
-            .count();
-        let mut calls = 0;
-        for held in shadow.holds.drain(common..).rev() {
-            if held.opens {
-                painter_calls::forward(&shadow.painter, Call::Pop);
-                calls += 1;
-            }
+        self.given_up = Some((give_up, row));
+        if let Some(tile) = self.tile.take() {
+            tile.painter.finish();
         }
-        for (index, opens, serial) in self.state.calls().skip(common) {
-            let level = &levels[index];
-            if !opens {
-                let (_, matrix) = level.set_matrix.expect("the level holds a set_matrix");
-                painter_calls::forward(&shadow.painter, Call::SetMatrix(&matrix));
-            } else if let Opener::Layer(layer) = &level.opener {
-                // The shadow opens the same layer as the painter, which must have the same pixels.
-                let pixels_before = composition.top_layer_pixels(&shadow.scratch.surface);
-                let pixels_before = pixels_before.map(|(pixels, _, rect, _)| (pixels.as_ptr(), rect));
-                painter_calls::forward(&shadow.painter, Call::PushLayer(layer));
-                let pixels_after = composition.top_layer_pixels(&shadow.scratch.surface);
-                let opened = pixels_after
-                    .map(|(pixels, _, rect, _)| (pixels.as_ptr(), rect))
-                    .filter(|after| Some(*after) != pixels_before)
-                    .map(|(_, rect)| Edges::of(rect))
-                    .unwrap_or(Edges::EMPTY);
-                self.counters.scratch_host_calls += 2;
-                let mut bounds = level.layer_bounds().unwrap_or(Edges::EMPTY);
-                // Skia makes the pixels of the layer of a filter one pixel larger than its clip on each side.
-                if layer.filter_bytes_size != 0 && !bounds.is_empty() {
-                    bounds = Edges::of(bounds.to_int_rect().inflated(2, 2));
-                }
-                if opened != bounds {
-                    // Under a clip that only Skia knows exactly, the bounds come from those of the clip, which can be
-                    // larger.
-                    let wider = levels[index - 1].coverage() == Coverage::Unknown
-                        && (opened.is_empty() || bounds.contains(opened));
-                    self.counters.layer_bounds_differed += u64::from(!wider);
-                    composition
-                        .differential_counters()
-                        .count_layer_bounds(bounds, opened, wider);
-                }
-            } else {
-                level
-                    .opener
-                    .with_call(|call| painter_calls::forward(&shadow.painter, call));
-            }
-            shadow.holds.push(Held { serial, opens });
-            calls += 1;
+        self.next_tile = None;
+        self.masks.clear();
+        let mut textures = Vec::new();
+        for layer in self.layers.drain(..) {
+            textures.push(layer.texture);
+            textures.extend(layer.mask.map(|mask| mask.texture));
         }
-        if shadow.was_brought_in_step {
-            self.counters.state_calls_forwarded += calls;
-        } else {
-            self.counters.state_calls_replayed += calls;
+        let mut painters = self.composition.painters.borrow_mut();
+        let lists = &mut painters[self.depth];
+        for list in &mut lists.lists {
+            textures.extend(list.did_render());
         }
-        self.counters.shadow_painter_calls += calls;
-        shadow.was_brought_in_step = true;
-        shadow.in_step_with = Some(self.state.version());
-    }
-
-    /// Pops the levels that the shadow holds and the painter popped since, as when a native layer closes.
-    fn pop_shadow_to_state(&mut self) {
-        let Some(shadow) = self.shadow.as_mut() else {
-            return;
-        };
-        let common = shadow
-            .holds
-            .iter()
-            .zip(self.state.calls())
-            .take_while(|(held, (_, opens, serial))| held.serial == *serial && held.opens == *opens)
-            .count();
-        for held in shadow.holds.drain(common..).rev() {
-            if held.opens {
-                painter_calls::forward(&shadow.painter, Call::Pop);
-                self.counters.state_calls_forwarded += 1;
-                self.counters.shadow_painter_calls += 1;
-            }
+        lists.lists.clear();
+        let backup = lists.backup.take();
+        drop(painters);
+        if let Some(backup) = backup {
+            let target = GpuComposition::texture_of(&self.target).expect("a painter of the GPU paints into a texture");
+            self.composition.restore_target(&target, &backup);
+            textures.push(backup);
+        }
+        for texture in textures {
+            self.composition.spare_texture(texture);
         }
     }
 
-    fn shadow(&self) -> &Shadow {
-        self.shadow.as_ref().expect("the shadow runs")
-    }
-
-    /// The matrix and the clip of the canvas of the shadow, which must be in step.
-    fn shadow_canvas_state(&mut self) -> FfiCanvasState {
-        self.counters.scratch_host_calls += 1;
-        self.composition.canvas_state(&self.shadow().scratch.surface)
-    }
-
-    /// The matrix and the clip that a draw has now: from the save stack of the painter, or from the shadow where only
-    /// Skia knows the clip. None where no shadow could start. In the check against Skia, compares both.
-    fn canvas_state(&mut self, row: usize) -> Option<FfiCanvasState> {
-        let state = self.current_canvas_state(row);
-        if let Some(state) = &state
-            && self.composition.checks_answers()
-        {
-            self.check_draw_state(state, row);
-        }
-        state
-    }
-
-    fn current_canvas_state(&mut self, row: usize) -> Option<FfiCanvasState> {
-        if let Some(state) = self.state.draw_state(self.target_state.draws_lcd_text) {
-            return Some(state);
-        }
-        self.counters.answers_from_skia += 1;
-        if !self.ensure_shadow(ShadowStart::Clip, row) {
-            return None;
-        }
-        Some(self.shadow_canvas_state())
-    }
-
-    /// Hands the call to the shadow.
-    fn forward(&mut self, call: Call<'_>) -> Answer {
-        self.counters.shadow_painter_calls += 1;
-        painter_calls::forward(&self.shadow().painter, call)
-    }
-
-    /// Hands a call that draws to the shadow, and counts the time it takes.
-    fn forward_draw(&mut self, call: Call<'_>) -> Answer {
-        let start = Instant::now();
-        let answer = self.forward(call);
-        self.counters.shadow += start.elapsed();
-        answer
-    }
-
-    /// What Skia answers to a call that it does not take, as when no shadow could start.
-    fn answer_without_skia(&self, call: Call<'_>) -> Answer {
+    /// What the painter answers after the paint was given up: answers that make the replay skip what it can.
+    fn answer_after_giving_up(&self, call: Call<'_>) -> Answer {
         match call {
             Call::CanvasMatrix => Answer::Matrix(self.state.matrix()),
-            Call::WouldBeFullyClippedByPainter(_) | Call::BeginTileRaster(_) => Answer::Bool(false),
-            Call::DeviceClipBounds => Answer::Rect(self.target_state.device_clip),
+            Call::WouldBeFullyClippedByPainter(_) => Answer::Bool(true),
+            Call::DeviceClipBounds => Answer::Rect(IntRect::default()),
+            Call::BeginTileRaster(_) => Answer::Bool(false),
             Call::BeginVectorImage { .. } => Answer::VectorImage(VectorImageReplay::Skipped),
             _ => Answer::Nothing,
         }
     }
 
-    fn count(&mut self, call: &Call<'_>, column: usize) {
-        self.counters.calls_by_row[call.row()][column] += 1;
-        let class = match column {
-            NATIVE => 1,
-            SELF_CONTAINED => 2,
-            READS_DESTINATION => 3,
-            _ => 5,
-        };
-        self.counters.calls_by_class[class] += 1;
+    /// The matrix and the clip that a draw has now. Fails where only Skia knows the clip.
+    fn canvas_state(&self) -> Result<FfiCanvasState, LeafFallback> {
+        self.state
+            .draw_state(self.target_state.draws_lcd_text)
+            .ok_or(LeafFallback::ClipUnknown)
     }
 
     fn handle_state(&mut self, call: Call<'_>) -> Answer {
@@ -1799,7 +1375,7 @@ impl<'a> GpuPainter<'a> {
     /// Replays the records of a vector image in place, as the player does without a raster: clipped to its rect, and
     /// with a matrix that maps its recorded size into the rect. Where the matrix only scales by positive factors and
     /// translates, the rect is first rounded to whole pixels, and the matrix maps into the rounded rect. The levels
-    /// are those of the save stack, so the shadow opens them too where a call inside falls back.
+    /// are those of the save stack, so a call inside that the GPU cannot draw gives up the paint of the target.
     fn begin_vector_image(&mut self, placement: &VectorImagePlacement) -> Answer {
         let rect = placement.rect;
         let (recorded_width, recorded_height) = (
@@ -1859,265 +1435,66 @@ impl<'a> GpuPainter<'a> {
         Answer::VectorImage(VectorImageReplay::Directly)
     }
 
-    /// Answers a query from the save stack where it tells, and in the check against Skia compares that answer with
-    /// Skia's. Else the shadow answers.
+    /// Answers a query from the save stack where it tells. Else only Skia can answer, and the paint is given up.
     fn answer(&mut self, call: Call<'_>, answer: Option<Answer>) -> Answer {
-        if let Some(answer) = answer {
-            let from_shape_bounds = self.state.answers_from_shape_bounds() && !matches!(call, Call::CanvasMatrix);
-            self.counters.answers_from_shape_bounds += u64::from(from_shape_bounds);
-            if self.composition.checks_answers() {
-                if from_shape_bounds {
-                    self.check_answer_from_shape_bounds(call, answer);
-                } else {
-                    self.check_answer(call, answer);
-                }
-            }
-            return answer;
-        }
-        self.counters.answers_from_skia += 1;
-        if !self.ensure_shadow(ShadowStart::Clip, call.row()) {
-            return self.answer_without_skia(call);
-        }
-        self.forward(call)
-    }
-
-    /// In the check against Skia, compares an answer of the save stack with that of the shadow.
-    fn check_answer(&mut self, call: Call<'_>, answer: Answer) {
-        if !self.ensure_shadow(ShadowStart::Check, call.row()) {
-            return;
-        }
-        let skia = self.forward(call);
-        let kind = match (answer, skia) {
-            (Answer::Matrix(ours), Answer::Matrix(skia)) => {
-                let same = ours
-                    .elements
-                    .iter()
-                    .flatten()
-                    .zip(skia.elements.iter().flatten())
-                    .all(|(a, b)| a == b || (a.is_nan() && b.is_nan()));
-                (!same).then_some(AnswerKind::CanvasMatrix)
-            }
-            (Answer::Bool(ours), Answer::Bool(skia)) => (ours != skia).then_some(AnswerKind::WouldBeFullyClipped),
-            (Answer::Rect(ours), Answer::Rect(skia)) => (ours != skia).then_some(AnswerKind::DeviceClipBounds),
-            _ => unreachable!("both painters answer a query alike"),
+        let Some(answer) = answer else {
+            self.give_up(GiveUp::Query, call.row());
+            return self.answer_after_giving_up(call);
         };
-        self.note_answer(kind, call.row(), || format!("{answer:?} where Skia answers {skia:?}"));
+        let from_shape_bounds = self.state.answers_from_shape_bounds() && !matches!(call, Call::CanvasMatrix);
+        self.counters.answers_from_shape_bounds += u64::from(from_shape_bounds);
+        answer
     }
 
-    /// In the check against Skia, compares an answer from the bounds of the clip with Skia's. These bounds contain Skia's
-    /// and can be larger, which the check counts apart. Where they are larger, the paint is checked for pixels that
-    /// differ in the pixels that only they hold.
-    fn check_answer_from_shape_bounds(&mut self, call: Call<'_>, answer: Answer) {
-        if !self.ensure_shadow(ShadowStart::Check, call.row()) {
-            return;
-        }
-        let skia = self.forward(call);
-        let Answer::Rect(skia_bounds) = self.forward(Call::DeviceClipBounds) else {
-            unreachable!("Skia answers device_clip_bounds with a rect")
-        };
-        let ours_bounds = self.state.device_clip_bounds().unwrap_or_default();
-        // Equal, ours wider (ours contains Skia's, or ours draws where Skia culls), or ours narrower.
-        let (outcome, kind) = match (answer, skia) {
-            (Answer::Bool(ours), Answer::Bool(skia)) if ours == skia => (0, AnswerKind::WouldBeFullyClipped),
-            (Answer::Bool(false), Answer::Bool(true)) => (1, AnswerKind::WouldBeFullyClipped),
-            (Answer::Bool(_), Answer::Bool(_)) => (2, AnswerKind::WouldBeFullyClipped),
-            (Answer::Rect(ours), Answer::Rect(skia)) if ours == skia => (0, AnswerKind::DeviceClipBounds),
-            (Answer::Rect(ours), Answer::Rect(skia)) if skia.is_empty() || ours.contains_rect(skia) => {
-                (1, AnswerKind::DeviceClipBounds)
-            }
-            (Answer::Rect(_), Answer::Rect(_)) => (2, AnswerKind::DeviceClipBounds),
-            _ => unreachable!("both painters answer a query alike"),
-        };
-        let logs = self
-            .composition
-            .differential_counters()
-            .count_shape_bounds_answer(kind, outcome);
-        if outcome != 0
-            && let Some(reference) = &mut self.reference
-        {
-            reference.note_wider_bounds(ours_bounds, skia_bounds);
-        }
-        if logs {
-            let elements: Vec<String> = self
-                .state
-                .clip_elements()
-                .map(|element| format!("{element:?}"))
-                .collect();
-            ak::warnln!(
-                "Compositor: wgpu paint check: {kind:?} from the bounds of the clip {} Skia's: {answer:?} where Skia \
-                 answers {skia:?}; bounds {ours_bounds:?} where Skia has {skia_bounds:?}; clips {}",
-                if outcome == 1 {
-                    "is wider than"
-                } else {
-                    "is narrower than"
-                },
-                elements.join("; ")
-            );
-        }
-    }
-
-    /// In the check against Skia, compares the matrix and the clip of a draw with those of the shadow, where the
-    /// painter knows the clip.
-    fn check_draw_state(&mut self, state: &FfiCanvasState, row: usize) {
-        if self.state.coverage() == Coverage::Unknown || !self.ensure_shadow(ShadowStart::Check, row) {
-            return;
-        }
-        let skia = self.shadow_canvas_state();
-        let kind = if state.clip_is_rect != skia.clip_is_rect || state.device_clip != skia.device_clip {
-            Some(AnswerKind::DrawClip)
-        } else if state.is_scale_translate != skia.is_scale_translate
-            || state.scale_x != skia.scale_x
-            || state.scale_y != skia.scale_y
-            || state.translate_x != skia.translate_x
-            || state.translate_y != skia.translate_y
-        {
-            Some(AnswerKind::DrawMatrix)
-        } else {
-            None
-        };
-        self.note_answer(kind, row, || format!("{state:?} where Skia has {skia:?}"));
-    }
-
-    fn note_answer(&mut self, mismatch: Option<AnswerKind>, row: usize, describe: impl FnOnce() -> String) {
-        let logs = self.composition.differential_counters().count_answer(mismatch);
-        if let (Some(kind), true) = (mismatch, logs) {
-            let elements: Vec<String> = self
-                .state
-                .clip_elements()
-                .map(|element| format!("{element:?}"))
-                .collect();
-            ak::warnln!(
-                "Compositor: wgpu paint check: {kind:?} of {} differs: {}; clip {:?}, matrix {:?}, clips {}",
-                row_name(row),
-                describe(),
-                self.state.coverage(),
-                self.state.matrix().elements,
-                elements.join("; ")
-            );
-        }
-    }
-
-    fn draw_leaf(&mut self, call: Call<'_>, fallback: Fallback) -> Answer {
-        let matrix_class = MatrixClass::of(&self.state.matrix());
-        let native = self.native_draw(call);
-        self.counters.leaves_by_matrix[call.row()][matrix_class as usize][usize::from(native.is_err())] += 1;
-        match native {
-            Ok(draw) => {
-                self.count(&call, NATIVE);
-                if let Some((placement, draw)) = draw {
-                    self.cut();
-                    let cut = match (&draw, &self.shapes.cutout) {
-                        (NativeDraw::Shapes, Some(cutout)) => Some(cut_placement(&placement, cutout)),
-                        _ => None,
-                    };
-                    self.make_room(&placement, cut.as_ref(), &draw);
-                    let kind = if placement.clip.is_some() {
-                        2
-                    } else if matches!(self.state.coverage(), Coverage::Rect(_)) {
-                        0
-                    } else {
-                        1
-                    };
-                    self.counters.draws_by_clip[kind] += 1;
-                    let mut painters = self.composition.painters.borrow_mut();
-                    let list = painters[self.depth].current();
-                    let mut checked_texture = None;
-                    let check = match draw {
-                        NativeDraw::Draw(draw) => {
-                            if let (ListedDraw::Texture(texture), true) = (&draw, self.reference.is_some()) {
-                                checked_texture = Some((**texture).clone());
-                            }
-                            list.push(&placement, draw);
-                            NativeCheck::Clipped
-                        }
-                        NativeDraw::Glyphs(color) => {
-                            list.push_glyphs(&placement, color, &self.glyph_masks);
-                            NativeCheck::GlyphRun
-                        }
-                        NativeDraw::Images => {
-                            list.push_images(&placement, &self.image_draws);
-                            NativeCheck::Images
-                        }
-                        NativeDraw::Shapes => {
-                            let has_rings = list.push_shapes(&placement, cut.as_ref(), &self.shapes);
-                            self.counters.rings += u64::from(has_rings);
-                            self.counters.cutouts += u64::from(cut.is_some() && !has_rings);
-                            // Fills of whole pixels without a clip were native before shapes, and the check of the
-                            // whole paint covers them.
-                            let plain_fills = placement.clip.is_none()
-                                && self.shapes.draws.iter().all(|(draw, _)| {
-                                    matches!(
-                                        draw,
-                                        ShapeDraw::FillRect {
-                                            antialias: false,
-                                            paint: shape_draws::ShapePaint::Color(_),
-                                            ..
-                                        }
-                                    )
-                                });
-                            if self.shapes.has_gradient() {
-                                NativeCheck::Gradient
-                            } else if plain_fills {
-                                NativeCheck::PlainFills
-                            } else {
-                                NativeCheck::Shapes
-                            }
-                        }
-                        NativeDraw::Shadows => {
-                            list.push_shadows(&placement, &self.shadow_draws);
-                            self.counters.shadow_draws += self.shadow_draws.len() as u64;
-                            NativeCheck::Shadows
-                        }
-                    };
-                    drop(painters);
-                    if let Some(reference) = &mut self.reference {
-                        reference.note("native", call.row(), placement.scissor);
-                        // NB: Skia draws a repeated tile or a pattern alone from no raster, so the check of the whole
-                        //     paint covers them.
-                        let draws_tile = matches!(
-                            call,
-                            Call::PlayCommand {
-                                command_type: DisplayListCommandType::DrawRepeatedTile,
-                                ..
-                            }
-                        ) || self.shapes.has_pattern();
-                        match check {
-                            NativeCheck::GlyphRun => self.check_glyph_run(call),
-                            NativeCheck::Images if !draws_tile => self.check_image_draws(call, placement.scissor),
-                            _ => {}
-                        }
-                        if !draws_tile
-                            && (matches!(
-                                check,
-                                NativeCheck::Shapes | NativeCheck::Gradient | NativeCheck::Shadows
-                            ) || (placement.clip.is_some() && check != NativeCheck::PlainFills))
-                        {
-                            self.check_native_draws(call, &placement, cut.as_ref(), check, checked_texture.as_ref());
-                        }
-                    }
-                }
-                Answer::Nothing
+    fn draw_leaf(&mut self, call: Call<'_>) -> Answer {
+        let (placement, draw) = match self.native_draw(call) {
+            Ok(Some(draw)) => draw,
+            Ok(None) => {
+                self.count_native(&call, 1);
+                return Answer::Nothing;
             }
             Err(reason) => {
-                self.counters.leaf_fallbacks[reason as usize] += 1;
-                if matrix_class != MatrixClass::ScaleTranslate {
-                    self.counters.transformed_leaf_fallbacks[reason as usize] += 1;
-                }
-                // Skia draws the command from a raster of its own, which it takes from the pixels of the GPU.
-                if let Some(tile) = self.next_tile.take() {
-                    self.give_tile_to_shadow(tile, call.row());
-                }
-                let fallback = match (reason, fallback) {
-                    // Skia reads the pixels of the target, which only its texture and the scratch hold.
-                    (LeafFallback::SourceIsTarget, Fallback::SelfContained(bound)) => Fallback::ReadsDestination {
-                        writes: bound,
-                        reads_around: false,
-                    },
-                    _ => fallback,
-                };
-                self.fall_back(call, fallback)
+                self.give_up(GiveUp::Leaf(reason), call.row());
+                return Answer::Nothing;
+            }
+        };
+        self.count_native(&call, 1);
+        let cut = match (&draw, &self.shapes.cutout) {
+            (NativeDraw::Shapes, Some(cutout)) => Some(cut_placement(&placement, cutout)),
+            _ => None,
+        };
+        self.make_room(&placement, cut.as_ref(), &draw);
+        let kind = if placement.clip.is_some() {
+            2
+        } else if matches!(self.state.coverage(), Coverage::Rect(_)) {
+            0
+        } else {
+            1
+        };
+        self.counters.draws_by_clip[kind] += 1;
+        let mut painters = self.composition.painters.borrow_mut();
+        let list = painters[self.depth].current();
+        match draw {
+            NativeDraw::Draw(draw) => list.push(&placement, draw),
+            NativeDraw::Glyphs(color) => list.push_glyphs(&placement, color, &self.glyph_masks),
+            NativeDraw::Images => list.push_images(&placement, &self.image_draws),
+            NativeDraw::Shapes => {
+                let has_rings = list.push_shapes(&placement, cut.as_ref(), &self.shapes);
+                self.counters.rings += u64::from(has_rings);
+                self.counters.cutouts += u64::from(cut.is_some() && !has_rings);
+            }
+            NativeDraw::Shadows => {
+                list.push_shadows(&placement, &self.shadow_draws);
+                self.counters.shadow_draws += self.shadow_draws.len() as u64;
             }
         }
+        Answer::Nothing
+    }
+
+    /// Counts a call that the GPU takes, of a class of `PainterCounters::calls_by_class`.
+    fn count_native(&mut self, call: &Call<'_>, class: usize) {
+        self.counters.calls_by_class[class] += 1;
+        self.counters.calls_by_row[call.row()] += 1;
     }
 
     /// Renders the lists of the painter before a draw that the current list cannot hold besides its draws.
@@ -2188,9 +1565,7 @@ impl<'a> GpuPainter<'a> {
         {
             return Ok(None);
         }
-        let Some(state) = self.canvas_state(call.row()) else {
-            return Ok(None);
-        };
+        let state = self.canvas_state()?;
         let placement = self.placement(&state)?;
         // The draws below take the scissor rect as the clip. The shapes of the clip apply to them where it has any.
         let state = FfiCanvasState {
@@ -2549,7 +1924,7 @@ impl<'a> GpuPainter<'a> {
             .map(|turn| canvas.after(&turn))
         };
         let strike = matrix_of_layer(IntPoint { x: 0, y: 0 }).unwrap_or(canvas);
-        // NB: The text settings of the target are those of the scratch, which is made like it. Text shadows are gray.
+        // NB: Text shadows are gray.
         let request = FfiGlyphRun {
             context_id: self.context_id,
             resources: self.resources,
@@ -3006,324 +2381,6 @@ impl<'a> GpuPainter<'a> {
         Ok(Some((clip, NativeDraw::Images)))
     }
 
-    /// In the check against Skia, compares the native draws of a call that were just made with what Skia draws for the
-    /// call alone under the same clips, see painter_differential.rs.
-    fn check_native_draws(
-        &mut self,
-        call: Call<'_>,
-        placement: &Placement,
-        cut: Option<&Placement>,
-        check: NativeCheck,
-        texture: Option<&TextureDraw>,
-    ) {
-        let matrix = self.state.matrix();
-        let bound = match class_of(&call) {
-            Class::NativeLeaf(Fallback::SelfContained(bound) | Fallback::ReadsDestination { writes: bound, .. }) => {
-                bound
-            }
-            _ => Bound::Clip,
-        };
-        let region = self.device_rect(bound).intersected(placement.scissor);
-        if region.is_empty() {
-            return;
-        }
-        let Some(reference) = self.reference.as_mut() else {
-            return;
-        };
-        // The clips of the draw for Skia: those since the innermost layer, each under the matrix of its push. The scissor
-        // rect holds the bounds of that layer.
-        let levels = &self.state.levels()[self.state.innermost_layer() + 1..];
-        let replay = |painter: &FfiRasterPainter| {
-            for level in levels {
-                let Opener::Clip(element) = &level.opener else {
-                    continue;
-                };
-                let clip_matrix = match element {
-                    ClipElement::Rect { matrix, .. } | ClipElement::Path { matrix, .. } => *matrix,
-                    ClipElement::Polygon(_) => FloatMatrix4x4::identity(),
-                };
-                painter_calls::forward(painter, Call::SetMatrix(&clip_matrix));
-                level.opener.with_call(|call| painter_calls::forward(painter, call));
-            }
-            painter_calls::forward(painter, Call::SetMatrix(&matrix));
-            painter_calls::forward(painter, call);
-        };
-
-        // The draws of the renderer and the masks of their shapes.
-        let cut = cut.and_then(|cut| cut.clip.as_deref());
-        let clips: Vec<&NativeClip> = placement.clip.iter().map(|clip| &**clip).chain(cut).collect();
-        let elements: Vec<Vec<compositor_renderer::ClipElement<'_>>> = clips
-            .iter()
-            .map(|clip| clip.elements.iter().map(|element| element.as_element()).collect())
-            .collect();
-        let renderer_clips: Vec<Clip<'_>> = elements.iter().map(|elements| Clip { elements }).collect();
-        let base_clip = placement.clip.as_ref().map(|_| &renderer_clips[0]);
-        let cut_clip = cut.map(|_| &renderer_clips[renderer_clips.len() - 1]);
-        let mut draws = vec![
-            Draw::SetScissor(Some(to_gpu_int_rect(placement.scissor))),
-            Draw::SetClip(base_clip),
-        ];
-        let mut sources = Vec::new();
-        if let Some(clip) = &placement.clip {
-            MaskSource::of_clip(clip, &mut sources);
-        }
-        let glyphs = self.composition.glyphs();
-        let shadows: Vec<RendererShadow<'_>> = match check {
-            NativeCheck::Shadows => self
-                .shadow_draws
-                .iter()
-                .map(|shadow| shadow.as_shadow(glyphs.atlas()))
-                .collect(),
-            _ => Vec::new(),
-        };
-        let mut kind = CheckKind::Shapes;
-        match check {
-            NativeCheck::Shadows => {
-                let mut sigma = 0.0f32;
-                for (shadow, draw) in shadows.iter().zip(&self.shadow_draws) {
-                    draw.push_draws(shadow, glyphs.atlas(), &mut draws);
-                    sigma = sigma.max(draw.device_sigma);
-                    let rounded = |role, rounded: &compositor_renderer::RoundedRect| {
-                        (
-                            role,
-                            MaskSource::RoundedRect {
-                                rect: rounded.rect,
-                                radii: rounded.radii,
-                                transform: draw.transform,
-                            },
-                        )
-                    };
-                    match &draw.clip {
-                        ShadowDrawClip::InsideRoundedRect(clip) => sources.push(rounded(MaskRole::Intersect, clip)),
-                        ShadowDrawClip::OutsideRoundedRect(clip) => sources.push(rounded(MaskRole::Difference, clip)),
-                        ShadowDrawClip::InsideCoverage(clip) => {
-                            sources.push((MaskRole::Intersect, MaskSource::Coverage(clip)));
-                        }
-                        ShadowDrawClip::OutsideCoverage(clip) => {
-                            sources.push((MaskRole::Difference, MaskSource::Coverage(clip)));
-                        }
-                        ShadowDrawClip::None => {}
-                    }
-                    // A blur below sigma 8 does not hide the edges of the shape, see painter_differential.rs.
-                    if draw.device_sigma < 8.0 {
-                        let shape = |rounded: &compositor_renderer::RoundedRect| MaskSource::RoundedRect {
-                            rect: rounded.rect,
-                            radii: rounded.radii,
-                            transform: draw.transform,
-                        };
-                        match &draw.shape {
-                            ShadowDrawShape::RoundedRect(rounded) => {
-                                sources.push((MaskRole::ShadowShape, shape(rounded)));
-                            }
-                            ShadowDrawShape::Ring { outer, inner } => {
-                                sources.push((MaskRole::ShadowShape, shape(outer)));
-                                sources.push((MaskRole::ShadowShape, shape(inner)));
-                            }
-                            ShadowDrawShape::Coverage(coverage) => {
-                                sources.push((MaskRole::ShadowShape, MaskSource::Coverage(coverage)));
-                            }
-                            ShadowDrawShape::Masks(masks) => {
-                                if let Some((rect, bytes)) = glyph_mask_bytes(self.composition, masks) {
-                                    sources.push((MaskRole::ShadowShape, MaskSource::Bytes { rect, bytes }));
-                                }
-                            }
-                        }
-                    }
-                }
-                kind = CheckKind::Shadow { sigma };
-            }
-            NativeCheck::Shapes | NativeCheck::Gradient => {
-                if check == NativeCheck::Gradient {
-                    kind = CheckKind::Gradient;
-                }
-                for (draw, is_cut) in &self.shapes.draws {
-                    draws.push(Draw::SetClip(if *is_cut { cut_clip } else { base_clip }));
-                    draws.push(draw.as_draw(None));
-                    let role = if *is_cut { MaskRole::CutShape } else { MaskRole::Shape };
-                    sources.push((role, MaskSource::of_shape(draw)));
-                }
-                if let Some(NativeElement {
-                    shape: NativeShape::RoundedRect { rect, radii, transform },
-                    ..
-                }) = &self.shapes.cutout
-                {
-                    sources.push((
-                        MaskRole::Cutout,
-                        MaskSource::RoundedRect {
-                            rect: *rect,
-                            radii: *radii,
-                            transform: *transform,
-                        },
-                    ));
-                }
-            }
-            NativeCheck::GlyphRun => {
-                let color = match call.command::<DrawGlyphRun>() {
-                    Some(run) => GpuColor::from_argb(run.color.0),
-                    None => return,
-                };
-                let mut bounds: Option<IntRect> = None;
-                for mask in &self.glyph_masks {
-                    draws.push(Draw::DrawMask {
-                        atlas: glyphs.atlas(),
-                        location: mask.location,
-                        x: mask.x,
-                        y: mask.y,
-                        color,
-                        opacity: 1.0,
-                        blend_mode: BlendMode::SourceOver,
-                    });
-                    let rect = IntRect::new(mask.x, mask.y, mask.location.rect.width, mask.location.rect.height);
-                    bounds = Some(bounds.map_or(rect, |bounds| bounds.united(rect)));
-                }
-                let Some(bounds) = bounds else {
-                    return;
-                };
-                let mut bytes = vec![0u8; bounds.width as usize * bounds.height as usize];
-                for mask in &self.glyph_masks {
-                    let Some(coverage) = self.composition.glyph_coverage(mask) else {
-                        continue;
-                    };
-                    let (width, height) = (mask.location.rect.width, mask.location.rect.height);
-                    for y in 0..height {
-                        for x in 0..width {
-                            let index = ((mask.y + y - bounds.y) * bounds.width + mask.x + x - bounds.x) as usize;
-                            bytes[index] = bytes[index].max(coverage[(y * width + x) as usize]);
-                        }
-                    }
-                }
-                sources.push((MaskRole::Shape, MaskSource::Bytes { rect: bounds, bytes }));
-            }
-            NativeCheck::Images => {
-                for image in &self.image_draws {
-                    draws.push(image.as_draw());
-                    if let Some(rect) = image.local_rect() {
-                        sources.push((
-                            MaskRole::Shape,
-                            MaskSource::RoundedRect {
-                                rect,
-                                radii: compositor_renderer::CornerRadii::default(),
-                                transform: image.transform,
-                            },
-                        ));
-                    }
-                }
-            }
-            NativeCheck::PlainFills => {
-                for (draw, _) in &self.shapes.draws {
-                    draws.push(draw.as_draw(None));
-                    sources.push((MaskRole::Shape, MaskSource::of_shape(draw)));
-                }
-            }
-            NativeCheck::Clipped => {
-                let Some(texture) = texture else {
-                    return;
-                };
-                draws.push(Draw::DrawTexture {
-                    texture: &texture.texture,
-                    source: texture.source,
-                    destination: texture.destination,
-                    transform: texture.transform,
-                    filter: texture.filter,
-                    opacity: texture.opacity,
-                    blend_mode: BlendMode::SourceOver,
-                });
-                sources.push((
-                    MaskRole::Shape,
-                    MaskSource::RoundedRect {
-                        rect: texture.destination,
-                        radii: compositor_renderer::CornerRadii::default(),
-                        transform: texture.transform,
-                    },
-                ));
-            }
-        }
-        let masks = reference.masks(region, &sources);
-        let describe = || {
-            let clip: Vec<String> = clips
-                .iter()
-                .flat_map(|clip| {
-                    clip.elements
-                        .iter()
-                        .map(|element| format!("{:?} {:?}", element.mode, element.shape))
-                })
-                .map(|text| text.chars().take(240).collect())
-                .collect();
-            let shapes: Vec<String> = self
-                .shapes
-                .draws
-                .iter()
-                .take(4)
-                .map(|(draw, cut)| match draw {
-                    ShapeDraw::FillCoverage {
-                        coverage,
-                        paint,
-                        opacity,
-                        blend_mode,
-                    } => format!(
-                        "coverage of {:?} with {} bytes in {paint:?} at {opacity} {blend_mode:?} cut {cut}",
-                        coverage.clip(),
-                        coverage.alphas().len()
-                    ),
-                    _ => format!("{draw:?} cut {cut}"),
-                })
-                .collect();
-            let command = match call {
-                Call::PlayCommand {
-                    command_type,
-                    command,
-                    payload,
-                } => shape_draws::describe_path_command(command_type, command, payload),
-                _ => String::new(),
-            };
-            let shadows: Vec<String> = self
-                .shadow_draws
-                .iter()
-                .take(4)
-                .map(|shadow| {
-                    let shape = match &shadow.shape {
-                        ShadowDrawShape::Masks(masks) => format!("{} masks", masks.len()),
-                        shape => format!("{shape:?}").chars().take(300).collect(),
-                    };
-                    format!(
-                        "{shape}, sigma {} ({} in pixels), {:?}, clip {}",
-                        shadow.sigma,
-                        shadow.device_sigma,
-                        shadow.color,
-                        format!("{:?}", shadow.clip).chars().take(200).collect::<String>()
-                    )
-                })
-                .collect();
-            format!(
-                "matrix {:?}, scissor {:?}, dither origin {:?}, clip [{}], {command}, draws [{}]",
-                matrix.elements,
-                placement.scissor,
-                self.layers.last().map(|layer| (layer.bounds.x, layer.bounds.y)),
-                clip.join("; "),
-                match check {
-                    NativeCheck::Shapes | NativeCheck::Gradient => shapes.join("; "),
-                    NativeCheck::Shadows => shadows.join("; "),
-                    _ => String::new(),
-                }
-            )
-        };
-        let target = self.target.clone();
-        reference.check_native_draws(
-            self.composition,
-            &target,
-            self.context_id,
-            self.resources,
-            call.row(),
-            placement.clip.is_some(),
-            region,
-            &replay,
-            &draws,
-            &masks,
-            kind,
-            &describe,
-        );
-    }
-
     /// The texture of an image frame of the page that is painted.
     fn image_frame_texture(&self, frame_id: u64) -> Result<Texture, LeafFallback> {
         if self.resources != PaintingResources::Page {
@@ -3332,35 +2389,6 @@ impl<'a> GpuPainter<'a> {
         self.composition
             .image_frame_texture(self.context_id, frame_id)
             .map_err(LeafFallback::from_image_fallback)
-    }
-
-    /// In the check against Skia, compares the image draws that were just made with what Skia draws for the command.
-    fn check_image_draws(&mut self, call: Call<'_>, scissor: IntRect) {
-        let matrix = self.state.matrix();
-        let Some(clip) = self.current_canvas_state(call.row()).map(|state| state.device_clip) else {
-            return;
-        };
-        let bound = match class_of(&call) {
-            Class::NativeLeaf(Fallback::SelfContained(bound) | Fallback::ReadsDestination { writes: bound, .. }) => {
-                self.device_rect(bound)
-            }
-            _ => clip,
-        };
-        let target = self.target.clone();
-        if let Some(reference) = &mut self.reference {
-            reference.check_image_draws(
-                self.composition,
-                &target,
-                self.context_id,
-                self.resources,
-                call,
-                &matrix,
-                bound,
-                clip,
-                scissor,
-                &self.image_draws,
-            );
-        }
     }
 
     /// Notes the pixels of an opaque fill as the opaque text background, by the rule in the docs at the top.
@@ -3457,7 +2485,6 @@ impl<'a> GpuPainter<'a> {
         if glyphs.len() / GLYPH_RECORD_SIZE > MOST_GLYPHS_OF_A_RUN {
             return Err(LeafFallback::TextGlyphCount);
         }
-        // NB: The text settings of the target are those of the scratch, which is made like it.
         let request = FfiGlyphRun {
             context_id: self.context_id,
             resources: self.resources,
@@ -3484,7 +2511,6 @@ impl<'a> GpuPainter<'a> {
         let placed = self
             .composition
             .place_glyph_run(&request, &to_place, &mut self.glyph_masks);
-        self.glyph_masks_differ_from_skia = self.composition.glyphs().last_run_masks_differ_from_skia();
         if let (Err(RunFallback::Drawing(GlyphRunDrawing::ColorGlyphs)), Some(matrix)) = (&placed, matrix) {
             return self.native_turned_color_run(state, &to_place, &request, matrix);
         }
@@ -3698,37 +2724,10 @@ impl<'a> GpuPainter<'a> {
         Ok(turn.map_or(canvas, |turn| canvas.after(&turn)))
     }
 
-    /// In the check against Skia, compares the masks of the glyph run that was just drawn with what Skia draws for it.
-    fn check_glyph_run(&mut self, call: Call<'_>) {
-        let matrix = self.state.matrix();
-        let Some(clip) = self.current_canvas_state(call.row()).map(|state| state.device_clip) else {
-            return;
-        };
-        let bound = match class_of(&call) {
-            Class::NativeLeaf(Fallback::SelfContained(bound)) => self.device_rect(bound),
-            _ => clip,
-        };
-        let target = self.target.clone();
-        if let Some(reference) = &mut self.reference {
-            reference.check_glyph_run(
-                self.composition,
-                &target,
-                self.context_id,
-                self.resources,
-                call,
-                &matrix,
-                bound,
-                clip,
-                &self.glyph_masks,
-                self.glyph_masks_differ_from_skia,
-            );
-        }
-    }
-
     /// Takes the raster of a tile, see tile_rasters.rs: from the cache, or through a painter of the GPU on a surface of
-    /// its own, which takes the records of the tile up to `end_tile_raster`. Skia rasters a tile that no texture can
-    /// hold.
-    fn begin_tile_raster(&mut self, call: Call<'_>, tile: &TileRaster, fallback: Fallback) -> Answer {
+    /// its own, which takes the records of the tile up to `end_tile_raster`. A tile that no texture can hold gives up
+    /// the paint.
+    fn begin_tile_raster(&mut self, call: Call<'_>, tile: &TileRaster) -> Answer {
         let scale = tile.raster_scale.max(1);
         let raster = IntSize {
             width: tile.size.width.saturating_mul(scale),
@@ -3736,15 +2735,9 @@ impl<'a> GpuPainter<'a> {
         };
         let native_tile = |surface: Rc<PaintingSurface>| {
             let texture = GpuComposition::texture_of(&surface)?;
-            Some(NativeTile {
-                surface,
-                texture,
-                size: tile.size,
-                raster_scale: scale,
-            })
+            Some(NativeTile { surface, texture })
         };
-        // NB: In the check against Skia, Skia rasters every tile, and so does the painter.
-        let key = (tile.cacheable && !self.composition.checks_paints()).then_some(TileRasterKey {
+        let key = tile.cacheable.then_some(TileRasterKey {
             context_id: self.context_id,
             resources: self.resources,
             key: tile.key,
@@ -3755,8 +2748,7 @@ impl<'a> GpuPainter<'a> {
             && let Some(cached) = self.composition.tile_rasters().borrow_mut().get(key)
             && let Some(cached) = native_tile(cached)
         {
-            self.counters.calls_by_row[call.row()][NATIVE] += 1;
-            self.counters.calls_by_class[4] += 1;
+            self.count_native(&call, 2);
             self.counters.tile_raster_hits += 1;
             self.next_tile = Some(cached);
             return Answer::Bool(false);
@@ -3768,7 +2760,8 @@ impl<'a> GpuPainter<'a> {
             .flatten()
             .and_then(native_tile);
         let Some(native) = native else {
-            return self.fall_back(call, fallback);
+            self.give_up(GiveUp::Leaf(LeafFallback::TileRasterInSkia), call.row());
+            return self.answer_after_giving_up(call);
         };
         let target_state = FfiCanvasState {
             is_scale_translate: true,
@@ -3788,13 +2781,13 @@ impl<'a> GpuPainter<'a> {
             self.context_id,
             self.resources,
             false,
+            false,
         );
         self.composition.painters.borrow_mut()[painter.depth]
             .current()
             .draws
             .push(ListedDraw::Clear);
-        self.counters.calls_by_row[call.row()][NATIVE] += 1;
-        self.counters.calls_by_class[4] += 1;
+        self.count_native(&call, 2);
         self.tile = Some(Box::new(TilePaint {
             painter,
             tile: native,
@@ -3806,10 +2799,7 @@ impl<'a> GpuPainter<'a> {
     /// Finishes the raster of a tile that a painter of the GPU paints, which the next command draws.
     fn end_tile_raster(&mut self) {
         let TilePaint { painter, tile, key } = *self.tile.take().expect("a raster of a tile is open");
-        let (scratch, counters, _) = painter.finish();
-        if let Some(scratch) = scratch {
-            self.composition.spare_scratch(scratch);
-        }
+        let (counters, _) = painter.finish();
         self.counters.add(&counters);
         self.counters.tile_rasters += 1;
         target_texture_is_current(&tile.surface);
@@ -3822,33 +2812,7 @@ impl<'a> GpuPainter<'a> {
         self.next_tile = Some(tile);
     }
 
-    /// Has Skia raster a tile from the pixels that the GPU painted, for a command that Skia draws.
-    fn give_tile_to_shadow(&mut self, tile: NativeTile, row: usize) {
-        if !self.ensure_shadow(ShadowStart::TileRaster, row) {
-            return;
-        }
-        self.counters.tiles_given_to_skia += 1;
-        let raster = TileRaster {
-            key: 0,
-            size: tile.size,
-            raster_scale: tile.raster_scale,
-            cacheable: false,
-        };
-        if !matches!(self.forward(Call::BeginTileRaster(&raster)), Answer::Bool(true)) {
-            return;
-        }
-        let pixels = tile.surface.size();
-        let draw = SurfaceDraw {
-            surface: Rc::as_ptr(&tile.surface).cast_mut().cast(),
-            source_rect: IntRect::new(0, 0, pixels.width, pixels.height),
-            target_rect: IntRect::new(0, 0, tile.size.width, tile.size.height),
-            filtered: false,
-        };
-        self.forward_draw(Call::DrawSurface(&draw));
-        self.forward(Call::EndTileRaster);
-    }
-
-    fn push_layer(&mut self, call: Call<'_>, fallback: Fallback) -> Answer {
+    fn push_layer(&mut self, call: Call<'_>) -> Answer {
         let Call::PushLayer(layer) = call else {
             unreachable!("only push_layer opens a native layer");
         };
@@ -3856,37 +2820,25 @@ impl<'a> GpuPainter<'a> {
         if layer.can_draw_directly_for_lcd_text && !self.opaque_text_background.is_empty() {
             self.counters.calls_by_class[0] += 1;
             self.state.apply(Call::PushTransform(&AffineTransform::identity()));
-            if self.composition.checks_answers() {
-                self.ensure_shadow(ShadowStart::Check, call.row());
-            }
             return Answer::Nothing;
         }
-        if layer.backdrop_filter_bytes_size != 0 {
-            return self.push_backdrop(call, layer, fallback);
-        }
-        let filter = match self.layer_filter(layer) {
-            Ok(filter) => filter,
-            Err(reason) => {
-                self.counters.layer_fallbacks[reason as usize] += 1;
-                return self.fall_back(call, fallback);
-            }
+        let opened = if layer.backdrop_filter_bytes_size != 0 {
+            self.push_backdrop(layer)
+        } else {
+            self.layer_filter(layer)
+                .and_then(|filter| self.open_layer(layer, filter, LayerRole::Content))
         };
-        let has_filter = filter.is_some();
-        match self.open_layer(call.row(), layer, filter, LayerRole::Content) {
-            Ok(()) => Answer::Nothing,
-            Err(LayerFallback::LayerBounds) if !has_filter => self.push_layer_that_skia_sizes(call, layer, fallback),
-            Err(reason) => {
-                self.counters.layer_fallbacks[reason as usize] += 1;
-                self.fall_back(call, fallback)
-            }
+        match opened {
+            Ok(()) => self.count_native(&call, 2),
+            Err(reason) => self.give_up(GiveUp::Layer(reason), call.row()),
         }
+        Answer::Nothing
     }
 
     /// Opens a native layer of the role on the save stack, where the painter knows its bounds and the renderer takes
     /// the clip that it is drawn through. Changes nothing where it fails.
     fn open_layer(
         &mut self,
-        row: usize,
         layer: &ReplayLayer,
         filter: Option<OwnedGraph>,
         role: LayerRole,
@@ -3913,9 +2865,6 @@ impl<'a> GpuPainter<'a> {
         let LayerBounds::Known(bounds) = bounds else {
             return Err(LayerFallback::LayerBounds);
         };
-        if self.composition.checks_answers() {
-            let _ = self.canvas_state(row);
-        }
         // Under a clip that is not one rect, the layer is composited through the clip, which the renderer must take.
         let mut through_clip = false;
         if !bounds.is_empty() && !matches!(self.state.coverage(), Coverage::Rect(_)) {
@@ -3948,32 +2897,11 @@ impl<'a> GpuPainter<'a> {
                     .ok_or(LayerFallback::LayerTooLarge)?,
             )
         };
-        // A filter that draws without a source would draw when the layer of the shadow closes.
-        let shadow_filter = filter
-            .as_ref()
-            .filter(|graph| part.is_some() && graph.draws_without_source())
-            .and_then(|_| Self::shadow_filter(layer));
-        let shadow_layer = shadow_filter.as_ref().map_or(*layer, |bytes| ReplayLayer {
-            filter_bytes: bytes.as_ptr(),
-            filter_bytes_size: bytes.len(),
-            ..*layer
-        });
-        // What Skia drew before the layer goes below it.
-        self.cut();
-        self.counters.calls_by_class[4] += 1;
-        self.state.push_layer(&shadow_layer, bounds);
+        self.state.push_layer(bounds);
         match part {
-            Some(part) => {
-                self.open_native_layer(texture_bounds, part, layer, through_clip, filter, role);
-                let native = self.layers.last_mut().expect("the native layer was just opened");
-                native._shadow_filter = shadow_filter;
-            }
+            Some(part) => self.open_native_layer(texture_bounds, part, layer, through_clip, filter, role),
             // Skia makes no layer, and empties the clip, so nothing inside draws.
             None => self.counters.empty_layers += 1,
-        }
-        if self.composition.checks_answers() {
-            // Brings the shadow in step, which checks the bounds of the layer.
-            self.ensure_shadow(ShadowStart::Check, row);
         }
         Ok(())
     }
@@ -3982,7 +2910,7 @@ impl<'a> GpuPainter<'a> {
     /// inside the region, through the clip, and the content of the layer draws over that as without a layer. So the GPU
     /// draws the backdrop filter in place, and a plain level of the save stack stands for the layer. With effects, see
     /// `open_backdrop_layer()`.
-    fn push_backdrop(&mut self, call: Call<'_>, layer: &ReplayLayer, fallback: Fallback) -> Answer {
+    fn push_backdrop(&mut self, layer: &ReplayLayer) -> Result<(), LayerFallback> {
         // NB: Skia takes an opacity that is not below 1, or that is not a number, as no opacity.
         let has_effects = layer.opacity < 1.0
             || !matches!(
@@ -3991,33 +2919,19 @@ impl<'a> GpuPainter<'a> {
             )
             || layer.filter_bytes_size != 0;
         if has_effects {
-            return match self.open_backdrop_layer(call.row(), layer) {
-                Ok(()) => Answer::Nothing,
-                Err(reason) => {
-                    self.counters.layer_fallbacks[reason as usize] += 1;
-                    self.fall_back(call, fallback)
-                }
-            };
+            return self.open_backdrop_layer(layer);
         }
-        let drawn = self.draw_backdrop(call, layer);
-        if let Err(reason) = drawn {
-            self.counters.layer_fallbacks[reason as usize] += 1;
-            return self.fall_back(call, fallback);
-        }
-        self.counters.calls_by_class[4] += 1;
+        self.draw_backdrop(layer)?;
         self.counters.native_backdrops += 1;
         self.state.apply(Call::PushTransform(&AffineTransform::identity()));
-        if self.composition.checks_answers() {
-            self.ensure_shadow(ShadowStart::Check, call.row());
-        }
-        Answer::Nothing
+        Ok(())
     }
 
     /// Takes a layer with a backdrop filter and an opacity, a blend mode or a filter. Skia starts the pixels of such a
     /// layer with the filtered backdrop inside the region, and draws the layer into its parent with its effects. The
     /// GPU opens a native layer, whose texture starts with the backdrop filter of the texture of the parent, see
     /// `BackdropFilter::source`.
-    fn open_backdrop_layer(&mut self, row: usize, layer: &ReplayLayer) -> Result<(), LayerFallback> {
+    fn open_backdrop_layer(&mut self, layer: &ReplayLayer) -> Result<(), LayerFallback> {
         let graph = self.backdrop_graph(layer)?;
         let filter = self.layer_filter(layer)?;
         let (rect, radii, _) = native_clips::mapped_rounded_rect(
@@ -4027,8 +2941,7 @@ impl<'a> GpuPainter<'a> {
         );
         // Inside a native layer, Skia reads the backdrop from the pixels of the layer alone.
         let backdrop = self.layers.last().map(|native| native.layer_bounds);
-        // NB: Skia sizes such a layer by the clip, without content bounds. The shadow opens it without the backdrop
-        //     filter, so that its pixels start transparent.
+        // NB: Skia sizes such a layer by the clip, without content bounds.
         let plain = ReplayLayer {
             backdrop_filter_bytes: std::ptr::null(),
             backdrop_filter_bytes_size: 0,
@@ -4036,10 +2949,9 @@ impl<'a> GpuPainter<'a> {
             ..*layer
         };
         // The backdrop is what the parent holds up to here.
-        self.cut();
         self.composition.flush_painter(self.depth);
         let (parent, parent_rect) = self.current_target_texture();
-        self.open_layer(row, &plain, filter, LayerRole::Content)?;
+        self.open_layer(&plain, filter, LayerRole::Content)?;
         let top = self.state.top_serial();
         let Some(native) = self.layers.last().filter(|native| native.serial == top) else {
             // The layer empties the clip, and nothing inside draws.
@@ -4061,9 +2973,6 @@ impl<'a> GpuPainter<'a> {
         );
         drop(painters);
         self.counters.native_backdrops += 1;
-        if let Some(reference) = &mut self.reference {
-            reference.note("native backdrop layer", row, held);
-        }
         Ok(())
     }
 
@@ -4101,13 +3010,11 @@ impl<'a> GpuPainter<'a> {
     }
 
     /// Draws the backdrop filter of a layer in place, see `push_backdrop()`.
-    fn draw_backdrop(&mut self, call: Call<'_>, layer: &ReplayLayer) -> Result<(), LayerFallback> {
+    fn draw_backdrop(&mut self, layer: &ReplayLayer) -> Result<(), LayerFallback> {
         let graph = self.backdrop_graph(layer)?;
         // Inside a native layer, Skia reads the backdrop from the pixels of the layer alone.
         let backdrop = self.layers.last().map(|native| native.layer_bounds);
-        let Some(state) = self.canvas_state(call.row()) else {
-            return Ok(());
-        };
+        let state = self.canvas_state().map_err(|_| LayerFallback::LayerBounds)?;
         let placement = self.placement(&state).map_err(|_| LayerFallback::ClipNotRect)?;
         if placement.scissor.is_empty() {
             return Ok(());
@@ -4118,7 +3025,6 @@ impl<'a> GpuPainter<'a> {
             to_gpu_rect(region.to_float()),
             native_clips::radii_of(layer.backdrop_corner_radii),
         );
-        self.cut();
         self.make_room(&placement, None, &NativeDraw::Images);
         let mut painters = self.composition.painters.borrow_mut();
         painters[self.depth].current().push_filter(
@@ -4134,9 +3040,6 @@ impl<'a> GpuPainter<'a> {
             },
         );
         drop(painters);
-        if let Some(reference) = &mut self.reference {
-            reference.note("native backdrop", call.row(), placement.scissor);
-        }
         Ok(())
     }
 
@@ -4155,9 +3058,6 @@ impl<'a> GpuPainter<'a> {
             if graph.largest_sigma().is_nan() || graph.largest_sigma() > filter_graphs::LARGEST_MEASURED_SIGMA {
                 return Err(LayerFallback::FilterLargeBlur);
             }
-            if graph.draws_without_source() && Self::shadow_filter(layer).is_none() {
-                return Err(LayerFallback::FilterWithoutSource);
-            }
             return Ok(Some(graph));
         }
         let Some(space) = self.filter_space() else {
@@ -4172,30 +3072,7 @@ impl<'a> GpuPainter<'a> {
         if graph.largest_sigma().is_nan() || graph.largest_sigma() > filter_graphs::LARGEST_MEASURED_SIGMA {
             return Err(LayerFallback::FilterLargeBlur);
         }
-        // Skia draws such a filter wherever the clip lets it, so the layer of the shadow takes a filter that draws
-        // nothing, see `shadow_filter()`.
-        if graph.draws_without_source() && Self::shadow_filter(layer).is_none() {
-            return Err(LayerFallback::FilterWithoutSource);
-        }
         Ok(Some(graph))
-    }
-
-    /// The filter of the layer that the shadow opens for a native layer whose filter draws where its source is
-    /// transparent, as a flood does: the same filter, followed by a color matrix that makes every pixel transparent.
-    /// The layer then has the same bounds in Skia, and leaves the pixels below it as they were when it closes, as other
-    /// layers of the shadow do. None where the filter has no such bytes.
-    fn shadow_filter(layer: &ReplayLayer) -> Option<Box<[u8]>> {
-        // SAFETY: The replay keeps the bytes of the filter alive during the paint.
-        let bytes = unsafe { ak::slice_from_raw_parts(layer.filter_bytes, layer.filter_bytes_size) };
-        let filter = GfxFilter::deserialize(bytes)?;
-        let transparent = GfxFilter::Compose {
-            outer: Box::new(GfxFilter::ColorMatrix {
-                matrix: [0.0; 20],
-                input: None,
-            }),
-            inner: Box::new(filter),
-        };
-        Some(transparent.serialize_within_maximum_depth()?.into_boxed_slice())
     }
 
     /// How the parameters of a filter map into pixels of the target now, where the matrix only scales by positive
@@ -4256,67 +3133,6 @@ impl<'a> GpuPainter<'a> {
         let right_angle = (axes[0] * axes[2] + axes[1] * axes[3]).abs() <= tolerance;
         let alike = (scale_x - scale_y).abs() <= scale_x * tolerance;
         (right_angle && alike).then(|| space(axes, scale_x))
-    }
-
-    /// Opens a native layer where only Skia knows its bounds, or the clip around it.
-    fn push_layer_that_skia_sizes(&mut self, call: Call<'_>, layer: &ReplayLayer, fallback: Fallback) -> Answer {
-        let reason = if self.state.coverage() == Coverage::Unknown {
-            ShadowStart::Clip
-        } else {
-            ShadowStart::LayerBounds
-        };
-        self.counters.answers_from_skia += 1;
-        if !self.ensure_shadow(reason, call.row()) {
-            // Nothing inside draws, as Skia draws nothing without a shadow.
-            self.state.push_layer(layer, Edges::EMPTY);
-            return Answer::Nothing;
-        }
-        // Under a clip that is not one rect, the layer is composited through the clip, which the renderer must take.
-        let mut through_clip = false;
-        if !self.shadow_canvas_state().clip_is_rect {
-            match self.native_placement() {
-                Ok(placement) => through_clip = placement.clip.is_some(),
-                Err(reason) => {
-                    self.counters.clip_fallbacks[reason as usize] += 1;
-                    self.counters.layer_fallbacks[LayerFallback::ClipNotRect as usize] += 1;
-                    return self.fall_back(call, fallback);
-                }
-            }
-        }
-        self.cut();
-        // The shadow opens the same layer, so that Skia draws what falls back inside the layer into pixels of the
-        // layer, as it does without the GPU. A cut takes them from there.
-        let pixels_before = self.top_layer_pixels().map(|(pixels, ..)| pixels.as_ptr());
-        self.forward_draw(call);
-        let layer_pixels = self
-            .top_layer_pixels()
-            .filter(|(pixels, ..)| Some(pixels.as_ptr()) != pixels_before)
-            .map(|(_, _, rect, _)| rect);
-        let Some(bounds) = layer_pixels else {
-            // Skia made no layer with pixels, as for an empty clip. Every call up to the pop goes to the shadow.
-            self.counters.layer_fallbacks[LayerFallback::NoLayerPixels as usize] += 1;
-            self.count(&call, SELF_CONTAINED);
-            let clip = self.shadow_canvas_state().device_clip;
-            self.dirty = self.dirty.united(clip);
-            self.range = Some(Range {
-                open: vec![Isolation::Layer],
-                bound: clip,
-                destination: None,
-            });
-            return Answer::Nothing;
-        };
-        self.counters.calls_by_class[4] += 1;
-        let content = self.state.layer_content_bounds(layer);
-        self.state.push_layer(layer, Edges::of(bounds));
-        let serial = self.state.top_serial();
-        let shadow = self.shadow.as_mut().expect("the shadow runs");
-        shadow.holds.push(Held { serial, opens: true });
-        // NB: Skia sizes such a layer within the clip, which lies within the target, and a texture holds that.
-        let part = self
-            .layer_part(bounds, content, layer)
-            .expect("a texture holds the pixels of the target");
-        self.open_native_layer(bounds, part, layer, through_clip, None, LayerRole::Content);
-        Answer::Nothing
     }
 
     /// The pixels of a layer of these bounds that its texture holds, the texture, and where it lies, or None where a
@@ -4383,17 +3199,12 @@ impl<'a> GpuPainter<'a> {
             texture,
             origin: (part.x, part.y),
             through_clip,
-            _shadow_filter: None,
         });
     }
 
     /// Closes the native layer of the top level of the save stack.
     fn close_native_layer(&mut self, mut layer: NativeLayer) {
-        // What Skia drew inside the layer goes into it. The layer of the shadow is then transparent, so closing it
-        // leaves the pixels below as they are.
-        self.cut();
         self.state.pop();
-        self.pop_shadow_to_state();
         let mut painters = self.composition.painters.borrow_mut();
         let mut list = painters[self.depth]
             .lists
@@ -4443,14 +3254,6 @@ impl<'a> GpuPainter<'a> {
                 }
                 parent.textures_to_release.push(layer.texture);
                 parent.textures_to_release.push(mask.texture);
-                drop(painters);
-                if let Some(reference) = &mut self.reference {
-                    reference.note(
-                        "native masked layer",
-                        painter_calls::Entry::PushMask as usize,
-                        layer.bounds,
-                    );
-                }
                 return;
             }
             // The masked pixels go into a texture of their own, which goes into the parent with the effects.
@@ -4499,13 +3302,6 @@ impl<'a> GpuPainter<'a> {
             parent.textures_to_release.push(layer.texture);
             drop(painters);
             self.counters.native_filters += 1;
-            if let Some(reference) = &mut self.reference {
-                reference.note(
-                    "native filter layer",
-                    painter_calls::Entry::PushLayer as usize,
-                    placement.scissor,
-                );
-            }
             return;
         }
         let placement = self.layer_placement(&layer);
@@ -4526,10 +3322,6 @@ impl<'a> GpuPainter<'a> {
             );
         }
         parent.textures_to_release.push(layer.texture);
-        drop(painters);
-        if let Some(reference) = &mut self.reference {
-            reference.note("native layer", painter_calls::Entry::PushLayer as usize, layer.bounds);
-        }
     }
 
     /// Where a layer without a filter goes into its parent: within its bounds, through the clip that it was pushed
@@ -4556,32 +3348,24 @@ impl<'a> GpuPainter<'a> {
     /// Takes a mask. Without a backdrop, Skia clips to the rect of the mask with antialiasing, and opens a plain layer
     /// for the content, into which the mask layer of `begin_mask_content` is multiplied when the mask closes. The GPU
     /// opens the same levels, with a native layer for the content.
-    fn push_mask(&mut self, call: Call<'_>, fallback: Fallback) -> Answer {
+    fn push_mask(&mut self, call: Call<'_>) -> Answer {
         let Call::PushMask { mask, backdrop } = call else {
             unreachable!("only push_mask opens a mask");
         };
         let opened = match backdrop.filter(|backdrop| backdrop.backdrop_filter_bytes_size != 0) {
-            Some(backdrop) => self.open_mask_with_backdrop(call.row(), mask.rect.to_float(), backdrop),
-            None => self.open_mask(
-                call.row(),
-                mask.rect.to_float(),
-                &plain_layer(),
-                None,
-                MaskOpener::PushMask,
-            ),
+            Some(backdrop) => self.open_mask_with_backdrop(mask.rect.to_float(), backdrop),
+            None => self.open_mask(mask.rect.to_float(), &plain_layer(), None, MaskOpener::PushMask),
         };
         match opened {
-            Ok(()) => Answer::Nothing,
-            Err(reason) => {
-                self.counters.layer_fallbacks[reason as usize] += 1;
-                self.fall_back(call, fallback)
-            }
+            Ok(()) => self.count_native(&call, 2),
+            Err(reason) => self.give_up(GiveUp::Layer(reason), call.row()),
         }
+        Answer::Nothing
     }
 
     /// Takes an isolated group: Skia clips to its rect with antialiasing, and opens a layer with its opacity, its
     /// blend mode and its filter, which a mask layer can multiply before it closes.
-    fn begin_group(&mut self, call: Call<'_>, fallback: Fallback) -> Answer {
+    fn begin_group(&mut self, call: Call<'_>) -> Answer {
         let Call::BeginIsolatedGroup(group) = call else {
             unreachable!("only begin_isolated_group opens a group");
         };
@@ -4594,20 +3378,17 @@ impl<'a> GpuPainter<'a> {
         };
         let opened = self
             .layer_filter(&layer)
-            .and_then(|filter| self.open_mask(call.row(), group.clip_rect, &layer, filter, MaskOpener::Group));
+            .and_then(|filter| self.open_mask(group.clip_rect, &layer, filter, MaskOpener::Group));
         match opened {
-            Ok(()) => Answer::Nothing,
-            Err(reason) => {
-                self.counters.layer_fallbacks[reason as usize] += 1;
-                self.fall_back(call, fallback)
-            }
+            Ok(()) => self.count_native(&call, 2),
+            Err(reason) => self.give_up(GiveUp::Layer(reason), call.row()),
         }
+        Answer::Nothing
     }
 
     /// Pushes the clip of a mask or a group, and the layer of its content. Changes nothing where it fails.
     fn open_mask(
         &mut self,
-        row: usize,
         rect: FloatRect,
         layer: &ReplayLayer,
         filter: Option<OwnedGraph>,
@@ -4619,7 +3400,7 @@ impl<'a> GpuPainter<'a> {
             mode: ClipMode::Intersect,
         };
         self.state.apply(Call::PushClip(&clip));
-        if let Err(reason) = self.open_layer(row, layer, filter, LayerRole::Content) {
+        if let Err(reason) = self.open_layer(layer, filter, LayerRole::Content) {
             self.state.pop();
             return Err(reason);
         }
@@ -4634,12 +3415,7 @@ impl<'a> GpuPainter<'a> {
     /// Pushes the clip of a mask whose content starts with a filtered backdrop, and the layer of its content. Skia
     /// starts that layer with the backdrop filter of the layer, within its region, and composites it with its opacity
     /// and its blend mode, but without its filter, see `open_backdrop_layer()`. Changes nothing where it fails.
-    fn open_mask_with_backdrop(
-        &mut self,
-        row: usize,
-        rect: FloatRect,
-        backdrop: &ReplayLayer,
-    ) -> Result<(), LayerFallback> {
+    fn open_mask_with_backdrop(&mut self, rect: FloatRect, backdrop: &ReplayLayer) -> Result<(), LayerFallback> {
         let clip = ReplayClip {
             rect,
             corner_radii: Default::default(),
@@ -4651,7 +3427,7 @@ impl<'a> GpuPainter<'a> {
             filter_bytes_size: 0,
             ..*backdrop
         };
-        if let Err(reason) = self.open_backdrop_layer(row, &layer) {
+        if let Err(reason) = self.open_backdrop_layer(&layer) {
             self.state.pop();
             return Err(reason);
         }
@@ -4664,7 +3440,7 @@ impl<'a> GpuPainter<'a> {
     }
 
     /// Takes a call that goes on with a mask or a group that the GPU draws. None for a call that does not, which is
-    /// then not expected outside a range.
+    /// not expected.
     fn handle_native_mask_call(&mut self, call: Call<'_>) -> Option<Answer> {
         let open = *self.masks.last()?;
         let top = self.state.top_serial();
@@ -4695,7 +3471,7 @@ impl<'a> GpuPainter<'a> {
             }
             _ => return None,
         }
-        self.counters.calls_by_class[4] += 1;
+        self.count_native(&call, 2);
         Some(Answer::Nothing)
     }
 
@@ -4706,13 +3482,9 @@ impl<'a> GpuPainter<'a> {
             libgfx_rust::MaskKind::Alpha => MaskKind::Alpha,
             libgfx_rust::MaskKind::Luminance => MaskKind::Luminance,
         };
-        let row = painter_calls::Entry::BeginMaskContent as usize;
-        if self
-            .open_layer(row, &plain_layer(), None, LayerRole::Mask(kind))
-            .is_err()
-        {
+        if self.open_layer(&plain_layer(), None, LayerRole::Mask(kind)).is_err() {
             // The bounds of the layer of the content are known, so this does not happen. An empty layer stands for it.
-            self.state.push_layer(&plain_layer(), Edges::EMPTY);
+            self.state.push_layer(Edges::EMPTY);
         }
         let layer_serial = self.state.top_serial();
         if let Some(rect) = rect {
@@ -4774,318 +3546,6 @@ impl<'a> GpuPainter<'a> {
         }
     }
 
-    fn fall_back(&mut self, call: Call<'_>, fallback: Fallback) -> Answer {
-        if !self.ensure_shadow(ShadowStart::of_fallback(&call, fallback), call.row()) {
-            return self.skip(call);
-        }
-        match fallback {
-            Fallback::SelfContained(bound) => {
-                self.count(&call, SELF_CONTAINED);
-                // The clip that the call sets lies within the clip before it. Inside a layer with an image filter, the
-                // canvas of the shadow does not tell that clip in pixels of the target, so the clip before it bounds it.
-                let bound = self.device_rect(if bound == Bound::ClipAfterCall {
-                    Bound::Clip
-                } else {
-                    bound
-                });
-                let answer = self.forward_draw(call);
-                self.dirty = self.dirty.united(bound);
-                if let Some(isolation) = call.opens(answer) {
-                    self.range = Some(Range {
-                        open: vec![isolation],
-                        bound,
-                        destination: None,
-                    });
-                }
-                answer
-            }
-            Fallback::ReadsDestination { writes, reads_around } => {
-                self.count(&call, READS_DESTINATION);
-                let writes = self.device_rect(writes);
-                if writes.is_empty() {
-                    // Skia draws nothing then, and a backdrop filter reads nothing.
-                    let answer = self.forward_draw(call);
-                    if let Some(isolation) = call.opens(answer) {
-                        self.range = Some(Range {
-                            open: vec![isolation],
-                            bound: writes,
-                            destination: None,
-                        });
-                    }
-                    return answer;
-                }
-                let read = self.begin_destination_read(writes, reads_around);
-                let answer = self.forward_draw(call);
-                if let Some(isolation) = call.opens(answer) {
-                    self.range = Some(Range {
-                        open: vec![isolation],
-                        bound: writes,
-                        destination: Some(read),
-                    });
-                } else {
-                    self.end_destination_read(read);
-                }
-                answer
-            }
-        }
-    }
-
-    /// Takes a call for Skia where no shadow could start: Skia draws nothing, and the calls up to the one that closes
-    /// what the call opens are taken in a range that also draws nothing.
-    fn skip(&mut self, call: Call<'_>) -> Answer {
-        let answer = self.answer_without_skia(call);
-        if let Some(isolation) = call.opens(answer) {
-            self.range = Some(Range {
-                open: vec![isolation],
-                bound: IntRect::default(),
-                destination: None,
-            });
-        }
-        answer
-    }
-
-    fn handle_in_range(&mut self, call: Call<'_>, class: Class) -> Answer {
-        if self.shadow.is_none() {
-            let answer = self.answer_without_skia(call);
-            let range = self.range.as_mut().expect("the call is in a range");
-            if let Some(isolation) = call.opens(answer) {
-                range.open.push(isolation);
-            } else if call.closes() {
-                range.open.pop();
-                if range.open.is_empty() {
-                    self.range = None;
-                }
-            }
-            return answer;
-        }
-        let range = self.range.as_ref().expect("the call is in a range");
-        let draws_in_place = range.open.iter().all(|isolation| *isolation == Isolation::None);
-        if range.destination.is_none() && draws_in_place {
-            let reads_destination = match class {
-                Class::NativeLeaf(fallback) | Class::Fallback(fallback) => match fallback {
-                    Fallback::ReadsDestination { reads_around, .. } => Some(reads_around),
-                    Fallback::SelfContained(_) => None,
-                },
-                _ => None,
-            };
-            if let Some(reads_around) = reads_destination {
-                // What the range drew so far goes to the target, which is read back below what the range draws next.
-                self.counters.promotions += 1;
-                let bound = range.bound;
-                let read = self.begin_destination_read(bound, reads_around);
-                self.range.as_mut().expect("the call is in a range").destination = Some(read);
-            }
-        }
-        self.counters.calls_by_row[call.row()][INSIDE_RANGE] += 1;
-        self.counters.calls_by_class[5] += 1;
-        let answer = self.forward_draw(call);
-        let range = self.range.as_mut().expect("the call is in a range");
-        if let Some(isolation) = call.opens(answer) {
-            range.open.push(isolation);
-        } else if call.closes() {
-            range.open.pop();
-            if range.open.is_empty() {
-                let range = self.range.take().expect("the call is in a range");
-                if let Some(read) = range.destination {
-                    self.end_destination_read(read);
-                }
-            }
-        }
-        answer
-    }
-
-    /// The pixels of the target that a bound covers now, within the clip.
-    fn device_rect(&mut self, bound: Bound) -> IntRect {
-        let Some(state) = self.current_canvas_state(painter_calls::Entry::PlayCommand as usize) else {
-            return IntRect::default();
-        };
-        let clip = state.device_clip;
-        let rect = match bound {
-            Bound::Nothing => return IntRect::default(),
-            Bound::Clip | Bound::ClipAfterCall => return clip,
-            Bound::Local(rect) => rect,
-        };
-        let mapped = if state.is_scale_translate {
-            Some(map_scale_translate(&state, rect))
-        } else {
-            map_projective(&self.state.matrix(), rect)
-        };
-        let Some([left, top, right, bottom]) = mapped.filter(|edges| edges.iter().all(|edge| edge.is_finite())) else {
-            return clip;
-        };
-        let edge = |value: f32| value.clamp(-1e9, 1e9) as i64;
-        let margin = i64::from(BOUND_MARGIN);
-        let left = edge(left.floor()) - margin;
-        let top = edge(top.floor()) - margin;
-        let right = edge(right.ceil()) + margin;
-        let bottom = edge(bottom.ceil()) + margin;
-        let clamp = |value: i64| value.clamp(i64::from(i32::MIN / 4), i64::from(i32::MAX / 4)) as i32;
-        let (left, top, right, bottom) = (clamp(left), clamp(top), clamp(right), clamp(bottom));
-        IntRect::new(left, top, right - left, bottom - top).intersected(clip)
-    }
-
-    /// The pixels that Skia draws into now: those of the innermost layer open on the shadow, or of the scratch.
-    fn top_layer_pixels(&mut self) -> Option<(&mut [u8], usize, IntRect, bool)> {
-        self.counters.scratch_host_calls += 1;
-        self.composition.top_layer_pixels(&self.shadow().scratch.surface)
-    }
-
-    /// Puts what Skia drew since the last cut over the current target, and makes those pixels transparent again.
-    fn cut(&mut self) {
-        let dirty = std::mem::take(&mut self.dirty);
-        if dirty.is_empty() {
-            return;
-        }
-        self.counters.scratch_host_calls += 1;
-        let scratch = &self.shadow().scratch;
-        let Some((pixels, stride, layer, red_first)) = self.composition.top_layer_pixels(&scratch.surface) else {
-            unreachable!("the shadow draws into pixels in memory");
-        };
-        let dirty = dirty.intersected(layer).translated(-layer.x, -layer.y);
-        let Some(drawn) = bounds_of_drawn_pixels(pixels, stride, dirty) else {
-            return;
-        };
-        let drawn_on_target = drawn.translated(layer.x, layer.y);
-        // The pixels are cleared after the upload, so the order can change in place.
-        if red_first {
-            swap_red_and_blue(pixels, stride, drawn);
-        }
-        let cut_texture = &scratch.cut_texture;
-        let cut_texture_rect = IntRect::new(0, 0, cut_texture.width() as i32, cut_texture.height() as i32);
-        if !cut_texture_rect.contains_rect(drawn_on_target) {
-            // Skia drew into pixels of a layer past the target, which go through a texture of their own.
-            let texture = self.composition.take_layer_texture(IntSize {
-                width: drawn.width,
-                height: drawn.height,
-            });
-            let local = IntRect::new(0, 0, drawn.width, drawn.height);
-            self.composition
-                .upload_pixels(&texture, local, &pixels[offset_of(drawn, stride)..], stride);
-            clear_pixels(pixels, stride, drawn);
-            let mut painters = self.composition.painters.borrow_mut();
-            let list = painters[self.depth].current();
-            list.push(
-                &Placement::rect(drawn_on_target),
-                ListedDraw::Texture(Box::new(TextureDraw {
-                    texture: texture.clone(),
-                    source: to_gpu_rect(local.to_float()),
-                    destination: to_gpu_rect(drawn_on_target.to_float()),
-                    transform: Transform::IDENTITY,
-                    filter: Filter::Nearest,
-                    opacity: 1.0,
-                    blend_mode: BlendMode::SourceOver,
-                })),
-            );
-            list.textures_to_release.push(texture);
-            drop(painters);
-            self.counters.cuts += 1;
-            self.counters.cut_bytes += byte_count(drawn);
-            if let Some(reference) = &mut self.reference {
-                reference.note("cut", 0, drawn_on_target);
-            }
-            return;
-        }
-        let painters = self.composition.painters.borrow();
-        let overlaps_pending_cut = painters[self.depth].lists.iter().any(|list| {
-            list.cut_regions
-                .iter()
-                .any(|region| !region.intersected(drawn_on_target).is_empty())
-        });
-        drop(painters);
-        // The texture gets the upload before the next render, so a draw that still waits must not read that part.
-        if overlaps_pending_cut {
-            self.composition.flush_painter(self.depth);
-        }
-        self.composition.upload_pixels(
-            &scratch.cut_texture,
-            drawn_on_target,
-            &pixels[offset_of(drawn, stride)..],
-            stride,
-        );
-        clear_pixels(pixels, stride, drawn);
-        let rect = to_gpu_rect(drawn_on_target.to_float());
-        let mut painters = self.composition.painters.borrow_mut();
-        let list = painters[self.depth].current();
-        list.push(
-            &Placement::rect(drawn_on_target),
-            ListedDraw::Texture(Box::new(TextureDraw {
-                texture: scratch.cut_texture.clone(),
-                source: rect,
-                destination: rect,
-                transform: Transform::IDENTITY,
-                filter: Filter::Nearest,
-                opacity: 1.0,
-                blend_mode: BlendMode::SourceOver,
-            })),
-        );
-        list.cut_regions.push(drawn_on_target);
-        drop(painters);
-        self.counters.cuts += 1;
-        self.counters.cut_bytes += byte_count(drawn);
-        if let Some(reference) = &mut self.reference {
-            reference.note("cut", 0, drawn_on_target);
-        }
-    }
-
-    /// Cuts, runs the GPU draws, and reads the pixels of the current target back into the pixels that Skia draws into
-    /// now: all of them where `reads_around` is set, else those of `writes`.
-    fn begin_destination_read(&mut self, writes: IntRect, reads_around: bool) -> DestinationRead {
-        self.cut();
-        self.composition.flush_painters();
-        let (target, held) = self.current_target_texture();
-        self.counters.scratch_host_calls += 1;
-        let scratch = &self.shadow().scratch;
-        let Some((pixels, stride, layer, red_first)) = self.composition.top_layer_pixels(&scratch.surface) else {
-            unreachable!("the shadow draws into pixels in memory");
-        };
-        let writes = writes.intersected(layer).intersected(held);
-        let reads = if reads_around { layer.intersected(held) } else { writes };
-        let local = reads.translated(-layer.x, -layer.y);
-        self.composition.read_back_pixels(
-            &target,
-            reads.translated(-held.x, -held.y),
-            &mut pixels[offset_of(local, stride)..],
-            stride,
-        );
-        if red_first {
-            swap_red_and_blue(pixels, stride, local);
-        }
-        self.counters.destination_reads += 1;
-        self.counters.destination_read_bytes += byte_count(reads);
-        if let Some(reference) = &mut self.reference {
-            reference.note("destination read", 0, writes);
-        }
-        DestinationRead { writes, reads }
-    }
-
-    /// Replaces the pixels of the current target that Skia could change, and makes the pixels it drew into transparent.
-    fn end_destination_read(&mut self, read: DestinationRead) {
-        // The upload lands before the next render, so no draw of this painter may wait.
-        let lists_are_empty = self.composition.painters.borrow()[self.depth]
-            .lists
-            .iter()
-            .all(DrawList::is_empty);
-        assert!(lists_are_empty, "no GPU draw waits during a destination read");
-        let (target, held) = self.current_target_texture();
-        self.counters.scratch_host_calls += 1;
-        let scratch = &self.shadow().scratch;
-        let Some((pixels, stride, layer, red_first)) = self.composition.top_layer_pixels(&scratch.surface) else {
-            unreachable!("the shadow draws into pixels in memory");
-        };
-        let writes = read.writes.translated(-layer.x, -layer.y);
-        // The pixels are cleared after the upload, so the order can change in place.
-        if red_first {
-            swap_red_and_blue(pixels, stride, writes);
-        }
-        self.composition.upload_pixels(
-            &target,
-            read.writes.translated(-held.x, -held.y),
-            &pixels[offset_of(writes, stride)..],
-            stride,
-        );
-        clear_pixels(pixels, stride, read.reads.translated(-layer.x, -layer.y));
-    }
-
     /// The texture that the draws go to now, and the pixels of the target of the painter that it holds.
     fn current_target_texture(&self) -> (Texture, IntRect) {
         let painters = self.composition.painters.borrow();
@@ -5099,22 +3559,20 @@ impl<'a> GpuPainter<'a> {
 
 impl CallHandler for GpuPainter<'_> {
     fn handle(&mut self, call: Call<'_>) -> Answer {
-        if let Some(reference) = &mut self.reference {
-            match call {
-                // Skia rasters every tile for the reference, as the painter does not answer from the cache of Skia.
-                Call::BeginTileRaster(tile) => reference.forward(Call::BeginTileRaster(&TileRaster {
-                    cacheable: false,
-                    ..*tile
-                })),
-                _ => reference.forward(call),
-            }
+        if self.given_up.is_some() {
+            return self.answer_after_giving_up(call);
         }
         if let Some(tile) = &mut self.tile {
             if matches!(call, Call::EndTileRaster) && tile.painter.tile.is_none() {
                 self.end_tile_raster();
                 return Answer::Nothing;
             }
-            return tile.painter.handle(call);
+            let answer = tile.painter.handle(call);
+            // A call that the painter of the raster cannot draw gives up the paint of the target too.
+            if let Some((give_up, row)) = tile.painter.given_up {
+                self.give_up(give_up, row);
+            }
+            return answer;
         }
         // The raster of a tile is for the command right after it.
         let next_tile_draws = matches!(
@@ -5129,38 +3587,26 @@ impl CallHandler for GpuPainter<'_> {
         if !next_tile_draws {
             self.next_tile = None;
         }
-        let class = class_of(&call);
-        if self.range.is_some() {
-            if let Some(tile) = self.next_tile.take() {
-                self.give_tile_to_shadow(tile, call.row());
-            }
-            return self.handle_in_range(call, class);
-        }
         if let Call::FillRect(fill) = call {
             self.note_opaque_text_background(fill);
         }
-        let answer = match class {
+        let answer = match class_of(&call) {
             Class::State => self.handle_state(call),
-            Class::NativeLeaf(fallback) => self.draw_leaf(call, fallback),
-            Class::NativeLayer(fallback) => match call {
-                Call::PushMask { .. } => self.push_mask(call, fallback),
-                Call::BeginIsolatedGroup(_) => self.begin_group(call, fallback),
-                Call::BeginTileRaster(tile) => self.begin_tile_raster(call, tile, fallback),
-                _ => self.push_layer(call, fallback),
+            Class::NativeLeaf => self.draw_leaf(call),
+            Class::NativeLayer => match call {
+                Call::PushMask { .. } => self.push_mask(call),
+                Call::BeginIsolatedGroup(_) => self.begin_group(call),
+                Call::BeginTileRaster(tile) => self.begin_tile_raster(call, tile),
+                _ => self.push_layer(call),
             },
-            Class::Fallback(fallback) => self.fall_back(call, fallback),
-            // Such a call outside a range goes on with a mask or a group that the GPU draws. Else it is not expected,
-            // and reading the destination is right for any call.
-            Class::InsideRange => match self.handle_native_mask_call(call) {
-                Some(answer) => answer,
-                None => self.fall_back(
-                    call,
-                    Fallback::ReadsDestination {
-                        writes: Bound::Clip,
-                        reads_around: false,
-                    },
-                ),
-            },
+            Class::GoesOn => self.handle_native_mask_call(call).unwrap_or_else(|| {
+                self.give_up(GiveUp::Unexpected, call.row());
+                self.answer_after_giving_up(call)
+            }),
+            Class::NotNative => {
+                self.give_up(GiveUp::NotNative, call.row());
+                self.answer_after_giving_up(call)
+            }
         };
         if next_tile_draws {
             self.next_tile = None;
@@ -5176,43 +3622,6 @@ fn map_scale_translate(state: &FfiCanvasState, rect: FloatRect) -> [f32; 4] {
     let y0 = rect.y * state.scale_y + state.translate_y;
     let y1 = (rect.y + rect.height) * state.scale_y + state.translate_y;
     [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]
-}
-
-/// The edges of the bounds of a rect mapped through a 4x4 matrix, or None where a corner is not in front.
-fn map_projective(matrix: &FloatMatrix4x4, rect: FloatRect) -> Option<[f32; 4]> {
-    let mut edges = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
-    for (x, y) in [
-        (rect.x, rect.y),
-        (rect.x + rect.width, rect.y),
-        (rect.x, rect.y + rect.height),
-        (rect.x + rect.width, rect.y + rect.height),
-    ] {
-        let [x, y, _, w] = matrix.map_vector4([x, y, 0.0, 1.0]);
-        if w.is_nan() || w <= 1e-6 || !x.is_finite() || !y.is_finite() {
-            return None;
-        }
-        edges = [
-            edges[0].min(x / w),
-            edges[1].min(y / w),
-            edges[2].max(x / w),
-            edges[3].max(y / w),
-        ];
-    }
-    Some(edges)
-}
-
-/// What the check against Skia compares for a native draw.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum NativeCheck {
-    Clipped,
-    GlyphRun,
-    Images,
-    Shapes,
-    /// Shapes of which one paints with a gradient.
-    Gradient,
-    Shadows,
-    /// Fills of whole pixels, which are checked only under a clip of the renderer.
-    PlainFills,
 }
 
 /// Where the draws of a shape command that the cutout takes away from land.
@@ -5254,51 +3663,6 @@ fn whole_rect(rect: FloatRect) -> Option<IntRect> {
         .iter()
         .all(|edge| fits(*edge))
         .then(|| IntRect::new(rect.x as i32, rect.y as i32, rect.width as i32, rect.height as i32))
-}
-
-/// The bounds of the pixels within `rect` that are not transparent, or None where all are.
-fn bounds_of_drawn_pixels(pixels: &[u8], stride: usize, rect: IntRect) -> Option<IntRect> {
-    let mut bounds: Option<IntRect> = None;
-    for y in rect.y..rect.bottom() {
-        let start = y as usize * stride + rect.x as usize * 4;
-        let row = &pixels[start..start + rect.width as usize * 4];
-        // NB: An OR over the whole row runs fast, as it has no early exit.
-        if row.iter().fold(0, |any, byte| any | byte) == 0 {
-            continue;
-        }
-        let texels = row.as_chunks::<4>().0;
-        let first = texels.iter().position(|texel| *texel != [0; 4]).unwrap_or(0) as i32;
-        let last = texels.iter().rposition(|texel| *texel != [0; 4]).unwrap_or(0) as i32;
-        let row_bounds = IntRect::new(rect.x + first, y, last - first + 1, 1);
-        bounds = Some(bounds.map_or(row_bounds, |bounds| bounds.united(row_bounds)));
-    }
-    bounds
-}
-
-/// Where the first pixel of the rect is in memory.
-fn offset_of(rect: IntRect, stride: usize) -> usize {
-    rect.y as usize * stride + rect.x as usize * 4
-}
-
-fn clear_pixels(pixels: &mut [u8], stride: usize, rect: IntRect) {
-    for y in rect.y..rect.bottom() {
-        let start = y as usize * stride + rect.x as usize * 4;
-        pixels[start..start + rect.width as usize * 4].fill(0);
-    }
-}
-
-/// Swaps the first and the third byte of each pixel of the rect, from red first to blue first or back.
-fn swap_red_and_blue(pixels: &mut [u8], stride: usize, rect: IntRect) {
-    for y in rect.y..rect.bottom() {
-        let start = y as usize * stride + rect.x as usize * 4;
-        for pixel in pixels[start..start + rect.width as usize * 4].as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
-        }
-    }
-}
-
-fn byte_count(rect: IntRect) -> u64 {
-    rect.width.max(0) as u64 * rect.height.max(0) as u64 * 4
 }
 
 fn to_gpu_rect(rect: FloatRect) -> Rect {
@@ -5348,33 +3712,6 @@ fn keeps_destination_under_transparent(blend_mode: BlendMode) -> bool {
 /// Marks the pixels in the texture of the target as current after the paint.
 pub fn target_texture_is_current(target: &PaintingSurface) {
     gpu_composition::texture_alone_is_current(target);
-}
-
-/// The masks of glyphs laid over each other, from the copies that the check against Skia keeps.
-fn glyph_mask_bytes(composition: &GpuComposition, masks: &[MaskPlacement]) -> Option<(IntRect, Vec<u8>)> {
-    let rect_of =
-        |mask: &MaskPlacement| IntRect::new(mask.x, mask.y, mask.location.rect.width, mask.location.rect.height);
-    let bounds = masks.iter().map(rect_of).reduce(|a, b| a.united(b))?;
-    let mut bytes = vec![0u8; bounds.width as usize * bounds.height as usize];
-    for mask in masks {
-        let placed = PlacedMask {
-            location: mask.location,
-            x: mask.x,
-            y: mask.y,
-            format: GlyphMaskFormat::Coverage,
-        };
-        let Some(coverage) = composition.glyph_coverage(&placed) else {
-            continue;
-        };
-        let rect = rect_of(mask);
-        for y in 0..rect.height {
-            for x in 0..rect.width {
-                let index = ((rect.y + y - bounds.y) * bounds.width + rect.x + x - bounds.x) as usize;
-                bytes[index] = bytes[index].max(coverage[(y * rect.width + x) as usize]);
-            }
-        }
-    }
-    Some((bounds, bytes))
 }
 
 /// How much a synthetic bold grows a glyph of this size in local units, in all: 1/24 of the size at 9 units, falling to

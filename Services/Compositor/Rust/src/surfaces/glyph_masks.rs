@@ -197,7 +197,6 @@ struct RunFont {
     mask_format: GlyphMaskFormat,
     ascent: f32,
     mask_color_key: GlyphMaskColorKey,
-    masks_differ_from_skia: bool,
     strike: u32,
     /// For a strike of a matrix that turns, skews or flips: the frame in which a run last drew with it.
     last_frame: Option<u64>,
@@ -358,13 +357,9 @@ pub struct GlyphCache {
     strikes: HashMap<[u32; STRIKE_WORDS], Strike, BuildHasherDefault<FastHasher>>,
     next_strike: u32,
     glyphs: FastMap<u64, GlyphSlot>,
-    /// For the check against Skia: a copy of each mask, by its place in its atlas.
-    coverage: Option<FastMap<u64, Vec<u8>>>,
     counters: GlyphCounters,
     /// How many times all masks were dropped, which makes the masks placed before invalid.
     evictions: u64,
-    /// Whether the masks of the run placed last can differ from the coverage that Skia draws for it.
-    last_run_masks_differ_from_skia: bool,
     /// The number of the frame, and the masks of strikes of matrices that turn, skew or flip made in it, see rule 6.
     frame: u64,
     transformed_masks_in_frame: u32,
@@ -377,8 +372,7 @@ pub struct GlyphCache {
 }
 
 impl GlyphCache {
-    /// With `keeps_coverage`, the cache keeps a copy of each mask in memory, see `coverage_of()`.
-    pub fn new(renderer: &Renderer, keeps_coverage: bool) -> Self {
+    pub fn new(renderer: &Renderer) -> Self {
         Self {
             atlas: renderer.create_atlas(AtlasFormat::Mask),
             lcd_atlas: renderer.create_atlas(AtlasFormat::LcdMask),
@@ -387,10 +381,8 @@ impl GlyphCache {
             strikes: HashMap::default(),
             next_strike: 0,
             glyphs: FastMap::default(),
-            coverage: keeps_coverage.then(FastMap::default),
             counters: GlyphCounters::default(),
             evictions: 0,
-            last_run_masks_differ_from_skia: false,
             frame: 0,
             transformed_masks_in_frame: 0,
             run_glyphs: Vec::new(),
@@ -451,9 +443,6 @@ impl GlyphCache {
         self.lcd_atlas = renderer.create_atlas(AtlasFormat::LcdMask);
         self.color_atlas = renderer.create_atlas(AtlasFormat::Color);
         self.glyphs.clear();
-        if let Some(coverage) = &mut self.coverage {
-            coverage.clear();
-        }
         if self.next_strike >= STRIKE_COUNT {
             self.run_fonts.clear();
             self.strikes.clear();
@@ -468,11 +457,6 @@ impl GlyphCache {
         self.evictions
     }
 
-    /// Whether the masks of the run placed last can differ from the coverage that Skia draws for it.
-    pub fn last_run_masks_differ_from_skia(&self) -> bool {
-        self.last_run_masks_differ_from_skia
-    }
-
     /// Places the masks of the glyphs of a run, and has the host make those that are missing. Writes the masks that
     /// fall within the clip in part to `placed`. Answers false where the run draws nothing. A run that asks for LCD
     /// masks gets them where the font draws LCD text.
@@ -485,7 +469,6 @@ impl GlyphCache {
         placed: &mut Vec<PlacedMask>,
     ) -> Result<bool, RunFallback> {
         let font = self.run_font(host, request, run.state.draws_lcd_text);
-        self.last_run_masks_differ_from_skia = font.masks_differ_from_skia;
         match font.drawing {
             GlyphRunDrawing::Masks => {}
             GlyphRunDrawing::Nothing => return Ok(false),
@@ -573,7 +556,6 @@ impl GlyphCache {
             mask_format: answer.mask_format,
             ascent: answer.ascent,
             mask_color_key: answer.mask_color_key,
-            masks_differ_from_skia: answer.masks_differ_from_skia,
             strike: 0,
             last_frame: (!upright).then_some(self.frame),
         };
@@ -798,9 +780,6 @@ impl GlyphCache {
                                 top: rect.y,
                                 format: stored,
                             };
-                            if let Some(coverage) = &mut self.coverage {
-                                coverage.insert(location_key(mask.location, stored), bytes.to_vec());
-                            }
                             (GlyphSlot::Mask { mask, region }, Some(mask))
                         }
                         None => (GlyphSlot::Unusable, None),
@@ -826,15 +805,6 @@ impl GlyphCache {
                 self.glyphs.remove(&key);
             }
         }
-    }
-
-    /// The copy of the mask at a place in its atlas, where the cache keeps copies, with the bytes per pixel of its
-    /// format.
-    pub fn coverage_of(&self, location: AtlasLocation, format: GlyphMaskFormat) -> Option<&[u8]> {
-        self.coverage
-            .as_ref()?
-            .get(&location_key(location, format))
-            .map(Vec::as_slice)
     }
 
     /// Drops what the fonts of the context that it no longer draws were drawn with: the fonts of its page other than
@@ -908,9 +878,6 @@ impl GlyphCache {
                 return true;
             }
             if let GlyphSlot::Mask { mask, region } = std::mem::replace(slot, GlyphSlot::Empty) {
-                if let Some(coverage) = &mut self.coverage {
-                    coverage.remove(&location_key(mask.location, mask.format));
-                }
                 match mask.format {
                     GlyphMaskFormat::Coverage => self.atlas.free(region),
                     GlyphMaskFormat::Lcd => self.lcd_atlas.free(region),
@@ -1013,11 +980,6 @@ fn mask_color(color: Color, font: &RunFont) -> Color {
             }
         }
     }
-}
-
-fn location_key(location: AtlasLocation, format: GlyphMaskFormat) -> u64 {
-    // Pages are at most 4096 texels wide and high, and an atlas has fewer than 2^30 pages.
-    (format as u64) << 62 | u64::from(location.page) << 32 | (location.rect.x as u64) << 16 | location.rect.y as u64
 }
 
 /// The bytes of the pages of an atlas, and of the masks in them.

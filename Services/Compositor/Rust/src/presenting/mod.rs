@@ -32,6 +32,7 @@ use libcompositing_rust::display_list::replay::{
     CompositedContexts, CompositedInto, CompositingInsideEffects, NoCompositedContexts, ReplayFrame, ReplaySelection,
     ResolvedCompositedContext, composite_inside_effects, replay_display_list,
 };
+use libcompositing_rust::display_list::tile_keys::ContentHash;
 use libcompositing_rust::host::FfiRasterPainter;
 use libcompositing_rust::ipc_types::Compositing_CompositorLayersDescription as CompositorLayersDescription;
 use libcompositing_rust::scrolling::DisplayList;
@@ -1268,18 +1269,30 @@ impl ContextPresenting {
     ) {
         // Overlays that cover nothing draw nothing, and a paint costs even when it draws nothing.
         if !frame_inputs.overlays.bounds.is_empty() {
-            env.raster
-                .paint(env.context_id, target, PaintingResources::Overlays, false, |painter| {
+            env.raster.paint(
+                env.context_id,
+                target,
+                PaintingResources::Overlays,
+                false,
+                None,
+                |painter| {
                     frame_inputs.overlays.paint(painter);
-                });
+                },
+            );
         }
         let Some(layer_overlay_frame) = self.layer_overlay.latest_frame() else {
             return;
         };
-        env.raster
-            .paint(env.context_id, target, PaintingResources::Overlays, false, |painter| {
+        env.raster.paint(
+            env.context_id,
+            target,
+            PaintingResources::Overlays,
+            false,
+            None,
+            |painter| {
                 layer_overlay_frame.records.paint(painter);
-            });
+            },
+        );
     }
 
     /// Until when the compositor layers overlay needs frames without anything else changing.
@@ -1345,6 +1358,30 @@ pub(crate) fn apply_raster_to_frame(
     );
 }
 
+/// What a paint of a frame draws, as `RasterHost::paint()` takes it.
+#[derive(Clone, Copy)]
+pub(crate) enum PaintedContent {
+    /// The content hash of what is painted: of a tile, of the tiles of one raster folded into one, or of the records of
+    /// a surface of its own.
+    Hashed(ContentHash),
+    /// Records of the list of the frame that are painted straight into the frame.
+    Straight,
+    /// What the frame composites into its surface.
+    Composite,
+}
+
+impl PaintedContent {
+    /// The name of the content: a content hash, or the list of the frame with what is painted of it.
+    fn name(self, frame: &FrameToPaint<'_>) -> u128 {
+        let of_list = |kind: u128| u128::from(frame.display_list.id()) << 64 | kind;
+        match self {
+            Self::Hashed(content_hash) => content_hash,
+            Self::Straight => of_list(1),
+            Self::Composite => of_list(2),
+        }
+    }
+}
+
 pub(crate) fn replay_into(
     env: &PresentingEnvironment<'_>,
     target: &Rc<PaintingSurface>,
@@ -1352,7 +1389,7 @@ pub(crate) fn replay_into(
     selection: ReplaySelection<'_>,
 ) {
     let scroll_offsets = frame.frame_inputs.presented_scroll_state_snapshot.device_offsets();
-    replay_with_scroll_offsets(env, target, frame, selection, scroll_offsets);
+    replay_with_scroll_offsets(env, target, frame, selection, scroll_offsets, PaintedContent::Straight);
 }
 
 pub(crate) fn replay_with_scroll_offsets(
@@ -1361,6 +1398,7 @@ pub(crate) fn replay_with_scroll_offsets(
     frame: &FrameToPaint<'_>,
     selection: ReplaySelection<'_>,
     scroll_offsets: &[FloatPoint],
+    content: PaintedContent,
 ) {
     let frame_inputs = frame.frame_inputs;
     let display_list = frame.display_list;
@@ -1373,6 +1411,7 @@ pub(crate) fn replay_with_scroll_offsets(
         target,
         PaintingResources::Page,
         selection.allows_lcd_text,
+        Some(content.name(frame)),
         |painter| {
             let replay_frame = ReplayFrame {
                 scroll_offsets,
@@ -1395,18 +1434,25 @@ pub(crate) fn replay_with_scroll_offsets(
 }
 
 /// Composites rasters of the frame into the target, which is what `composited_into` says, through `composite`, which
-/// enters the effects the compositor applies to them as a replay of the frame's list enters them.
+/// enters the effects the compositor applies to them as a replay of the frame's list enters them. `composite` can run
+/// more than once, see `RasterHost::paint()`.
 pub(crate) fn composite_inside_effects_of_frame(
     env: &PresentingEnvironment<'_>,
     target: &Rc<PaintingSurface>,
     frame: &FrameToPaint<'_>,
     composited_into: CompositedInto,
-    composite: impl FnOnce(&mut CompositingInsideEffects<'_, '_, FfiRasterPainter>),
+    mut composite: impl FnMut(&mut CompositingInsideEffects<'_, '_, FfiRasterPainter>),
 ) {
     let frame_inputs = frame.frame_inputs;
     let display_list = frame.display_list;
-    env.raster
-        .paint(env.context_id, target, PaintingResources::Page, false, |painter| {
+    let content = PaintedContent::Composite.name(frame);
+    env.raster.paint(
+        env.context_id,
+        target,
+        PaintingResources::Page,
+        false,
+        Some(content),
+        |painter| {
             let replay_frame = ReplayFrame {
                 scroll_offsets: frame_inputs.presented_scroll_state_snapshot.device_offsets(),
                 scrollbars: &frame_inputs.scrollbars,
@@ -1422,9 +1468,10 @@ pub(crate) fn composite_inside_effects_of_frame(
                 &replay_frame,
                 composited_into,
                 painter,
-                composite,
+                &mut composite,
             );
-        });
+        },
+    );
 }
 
 #[cfg(test)]
