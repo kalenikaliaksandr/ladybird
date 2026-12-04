@@ -15,17 +15,18 @@
 //! Another process reads the image, or a display scans it out, so the image is handed over at the end of each frame,
 //! and taken back before the GPU uses it again, as Skia does it:
 //!
-//! - The hand-off has wgpu put the image in a state whose layout is the general one, and then releases the image from
-//!   the queue family of the renderer to the queue family that the presentation takes it over from: the external one
-//!   where the presentation uses the same device and driver, or else the foreign one. Vulkan needs this transfer before
-//!   another instance or device uses memory that is shared. It also makes the driver write out what it keeps in a form
-//!   that only it knows, such as compressed pixels.
+//! - The hand-off has wgpu put the image in a state whose layout is the general one, at the end of the command buffer
+//!   of the frame, and then releases the image from the queue family of the renderer to the queue family that the
+//!   presentation takes it over from: the external one where the presentation uses the same device and driver, or else
+//!   the foreign one. Vulkan needs this transfer before another instance or device uses memory that is shared. It also
+//!   makes the driver write out what it keeps in a form that only it knows, such as compressed pixels.
 //! - The take-back acquires the image from that queue family, in the general layout, before any other GPU work on it.
 //!
 //! wgpu knows nothing of the release and the acquire. Neither changes the layout, so the state that wgpu tracks stays
-//! true. Each goes in a command buffer of its own: a barrier orders all work that comes before it in submission order
-//! on the queue against all work that comes after it. The renderer puts the acquire first and the release last in the
-//! next submission of its pending frame, see frame.rs of the renderer.
+//! true. Each goes in a command buffer of its own, as wgpu does not let one command encoder record both its own
+//! commands and commands of the driver. That is correct: a barrier orders all work that comes before it in submission
+//! order on the queue against all work that comes after it. The renderer puts the acquire first and the release last
+//! in the next submission of its pending frame, see frame.rs of the renderer.
 //!
 //! Where the device can export sync files, the submission of a frame also signals a semaphore, whose signal goes to C++
 //! as a sync file, see `FrameSignal`. The event loop of C++ waits for the file to become readable, so the main thread
@@ -325,30 +326,22 @@ mod vulkan {
             ))
         }
 
-        /// The command buffers that hand the image to the presentation, after the GPU work submitted before them.
+        /// Hands the image to the presentation: puts the change into the general layout at the end of the pending frame
+        /// of the renderer, and answers the command buffers that go after the frame in its submission.
         pub fn hand_off(
             &self,
             device: &wgpu::Device,
+            renderer: &mut Renderer,
             texture: &Texture,
             shared: &mut SharedTexture,
         ) -> Vec<wgpu::CommandBuffer> {
             if shared.is_handed_off {
                 return Vec::new();
             }
-            let mut to_general_layout = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Hand-off of a shared store"),
-            });
-            to_general_layout.transition_resources(
-                std::iter::empty(),
-                std::iter::once(wgpu::TextureTransition {
-                    texture: texture.wgpu_texture(),
-                    selector: None,
-                    state: GENERAL_LAYOUT_STATE,
-                }),
-            );
+            renderer.transition(texture, GENERAL_LAYOUT_STATE);
             let release = self.transfer(device, shared.image, self.queue_family, self.receiving_queue_family);
             shared.is_handed_off = true;
-            vec![to_general_layout.finish(), release]
+            vec![release]
         }
 
         /// The command buffer that takes the image back from the presentation, which must come before any other GPU
@@ -630,7 +623,13 @@ mod metal {
 
         /// Hands the texture to the presentation. Metal needs no command for it: the caller submits the GPU work that
         /// waits, and whoever shows the store waits until the GPU is done with it.
-        pub fn hand_off(&self, _: &wgpu::Device, _: &Texture, shared: &mut SharedTexture) -> Vec<wgpu::CommandBuffer> {
+        pub fn hand_off(
+            &self,
+            _: &wgpu::Device,
+            _: &mut Renderer,
+            _: &Texture,
+            shared: &mut SharedTexture,
+        ) -> Vec<wgpu::CommandBuffer> {
             shared.is_handed_off = true;
             Vec::new()
         }
@@ -709,7 +708,13 @@ mod unsupported {
             match *self {}
         }
 
-        pub fn hand_off(&self, _: &wgpu::Device, _: &Texture, _: &mut SharedTexture) -> Vec<wgpu::CommandBuffer> {
+        pub fn hand_off(
+            &self,
+            _: &wgpu::Device,
+            _: &mut Renderer,
+            _: &Texture,
+            _: &mut SharedTexture,
+        ) -> Vec<wgpu::CommandBuffer> {
             match *self {}
         }
 

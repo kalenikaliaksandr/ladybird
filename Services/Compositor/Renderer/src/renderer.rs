@@ -1895,6 +1895,21 @@ impl Renderer {
         self.frame.put_first(command_buffer);
     }
 
+    /// Records a change of the texture into the state, after the work that the calls before recorded, in the command
+    /// buffer of the pending frame. A caller that hands the texture to others at the end of a frame uses this instead
+    /// of a command buffer of its own. Later work changes the state again where it needs to.
+    pub fn transition(&mut self, texture: &Texture, state: wgpu::TextureUses) {
+        self.frame.record_clear_of(&self.device, &texture.texture);
+        self.frame.encoder(&self.device).transition_resources(
+            std::iter::empty(),
+            std::iter::once(wgpu::TextureTransition {
+                texture: &texture.texture,
+                selector: None,
+                state,
+            }),
+        );
+    }
+
     pub(crate) fn queue_atlas_page(&mut self, page: Arc<Mutex<PageTexels>>) {
         self.atlas_pages.push(page);
     }

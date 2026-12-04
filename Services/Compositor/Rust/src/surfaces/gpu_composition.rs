@@ -1445,7 +1445,7 @@ impl GpuComposition {
             return None;
         }
         let start = Instant::now();
-        let release = shared_textures.hand_off(&self.device, &side.texture, shared);
+        let release = shared_textures.hand_off(&self.device, &mut self.renderer.borrow_mut(), &side.texture, shared);
         let submit = || {
             self.renderer.borrow_mut().flush_with(release);
         };
