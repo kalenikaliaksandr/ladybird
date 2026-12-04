@@ -321,6 +321,19 @@ pub enum GlyphMaskFormat {
     Color,
 }
 
+/// What of the color of a run the masks of its glyphs depend on, apart from LCD masks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GlyphMaskColorKey {
+    /// The red, the green and the blue of the color.
+    #[default]
+    Rgb,
+    /// The luminance class of the color, see `luminance_class()` of the glyph masks.
+    Luminance,
+    /// The top 2 bits of each of the red, the green and the blue.
+    TopTwoBitsOfChannels,
+}
+
 /// How the pixels of an image frame are stored, for the GPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -359,8 +372,8 @@ pub struct FfiGlyphRunFont {
     pub drawing: GlyphRunDrawing,
     /// The ascent of the font, which the run adds to the y of each glyph.
     pub ascent: f32,
-    /// Whether the masks depend on the color only through its luminance class. Else they depend on its RGB.
-    pub masks_follow_luminance: bool,
+    /// What of the color the masks depend on.
+    pub mask_color_key: GlyphMaskColorKey,
     /// Whether the masks can differ from the coverage that Skia draws for the run, as those that FreeType makes for a
     /// synthetic bold do.
     pub masks_differ_from_skia: bool,
