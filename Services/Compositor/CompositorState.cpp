@@ -1141,7 +1141,11 @@ u64 CompositorState::lend_image_frame_pixels(Web::CompositorContextId context_id
     auto* context = presented_context_if_present(context_id);
     if (!context || !context->raster_targets.image_frames().contains(id))
         return 0;
-    auto const& frame = context->raster_targets.image_frames().image_frame(id).frame();
+    return lend_pixels_of_image_frame(context->raster_targets.image_frames().image_frame(id).frame(), held_pixels_id, receiver, receive);
+}
+
+u64 CompositorState::lend_pixels_of_image_frame(Gfx::DecodedImageFrame const& frame, u64 held_pixels_id, void* receiver, void (*receive)(void*, RustFFI::FfiImageFramePixels const*))
+{
     if (frame.id() == held_pixels_id)
         return frame.id();
     auto format = [&] {
@@ -1306,6 +1310,19 @@ void CompositorState::begin_canvas_2d_painting(WebContentClientId client_id, Com
     painter = {
         .player = &player,
         .play_command = [](void* player, Compositing::DisplayListCommandType command_type, ReadonlyBytes payload) { static_cast<Canvas2DCommandPlayer*>(player)->play_command(command_type, payload); },
+        .surface = player.surface().ptr(),
+        .bounds_of_command = [](void* player, Compositing::DisplayListCommandType command_type, ReadonlyBytes payload, Gfx::FloatRect* bounds) {
+            auto known_bounds = static_cast<Canvas2DCommandPlayer*>(player)->bounds_of_command(command_type, payload);
+            if (!known_bounds.has_value())
+                return false;
+            *bounds = *known_bounds;
+            return true; },
+        .canvas_surface = [](void* player, u64 canvas_id) { return static_cast<Canvas2DCommandPlayer*>(player)->resolved_canvas_surface(canvas_id); },
+        .lend_image_frame_pixels = [](void* player, u64 frame_id, u64 held_pixels_id, void* receiver, void (*receive)(void*, RustFFI::FfiImageFramePixels const*)) -> u64 {
+            auto const* frame = static_cast<Canvas2DCommandPlayer*>(player)->resolved_image_frame(frame_id);
+            if (!frame)
+                return 0;
+            return lend_pixels_of_image_frame(*frame, held_pixels_id, receiver, receive); },
     };
 }
 

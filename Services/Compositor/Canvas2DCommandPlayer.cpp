@@ -641,31 +641,33 @@ void Canvas2DCommandPlayer::draw_image(SkImage const& image, Gfx::FloatRect cons
     });
 }
 
+// NB: The commands that change the state of the canvas touch no pixels, so they use the canvas that does not make the
+//     pixels in memory current first.
 void Canvas2DCommandPlayer::play_command(Canvas2DSetTransform const& command)
 {
-    m_surface->canvas().setMatrix(Gfx::to_skia_matrix(command.transform));
+    m_surface->untracked_canvas().setMatrix(Gfx::to_skia_matrix(command.transform));
 }
 
 void Canvas2DCommandPlayer::play_command(Canvas2DSave const&)
 {
-    m_surface->canvas().save();
+    m_surface->untracked_canvas().save();
 }
 
 void Canvas2DCommandPlayer::play_command(Canvas2DRestore const&)
 {
-    m_surface->canvas().restore();
+    m_surface->untracked_canvas().restore();
 }
 
 void Canvas2DCommandPlayer::play_command(Canvas2DClipPath const& command)
 {
     auto path = path_from(command.path_data);
     path.setFillType(Gfx::to_skia_path_fill_type(command.winding_rule));
-    m_surface->canvas().clipPath(path, SkClipOp::kIntersect, true);
+    m_surface->untracked_canvas().clipPath(path, SkClipOp::kIntersect, true);
 }
 
 void Canvas2DCommandPlayer::play_command(Canvas2DReset const&)
 {
-    auto& canvas = m_surface->canvas();
+    auto& canvas = m_surface->untracked_canvas();
     canvas.restoreToCount(m_initial_save_count);
     canvas.save();
 }
@@ -704,6 +706,65 @@ void Canvas2DCommandPlayer::play_command(Canvas2DPutImageFrame const& command)
     if (!frame)
         return;
     m_surface->write_from_bitmap(*frame->bitmap_sharing_pixels(), command.position, frame->color_space());
+}
+
+Optional<Gfx::FloatRect> Canvas2DCommandPlayer::bounds_of_command(DisplayListCommandType command_type, ReadonlyBytes payload) const
+{
+    if (command_type == DisplayListCommandType::Canvas2DPutImageFrame) {
+        auto command = read_display_list_object<Canvas2DPutImageFrame>(payload);
+        auto const* frame = m_resolvers.image_frame(command.frame_id.value());
+        if (!frame)
+            return Gfx::FloatRect {};
+        return Gfx::IntRect { command.position, frame->size() }.to_type<float>();
+    }
+    if (command_type != DisplayListCommandType::Canvas2DDrawGlyphRuns || !m_resolvers.font)
+        return {};
+    auto command = read_display_list_object<Canvas2DDrawGlyphRuns>(payload);
+    auto tape_glyphs = inline_objects<DisplayListGlyph>(payload.slice(command.glyphs.offset, command.glyphs.size));
+    auto tape_runs = inline_objects<Canvas2DGlyphRun>(payload.slice(command.runs.offset, command.runs.size));
+    auto bounds = SkRect::MakeEmpty();
+    Vector<SkGlyphID, 32> glyph_ids;
+    Vector<SkRect, 32> bounds_of_glyphs;
+    size_t first_glyph = 0;
+    for (auto const& run : tape_runs) {
+        auto run_glyphs = tape_glyphs.span().slice(first_glyph, run.glyph_count);
+        first_glyph += run.glyph_count;
+        auto const* font = m_resolvers.font(run.font_id.value());
+        if (!font || run_glyphs.is_empty() || font->is_invisible())
+            continue;
+        auto sk_font = skia_font(*font, 1);
+        if (!sk_font.has_value())
+            return {};
+        // NB: As play_command() sets up the font of a run.
+        sk_font->setHinting(SkFontHinting::kNone);
+        sk_font->setForceAutoHinting(false);
+        sk_font->setBaselineSnap(false);
+        sk_font->setScaleX(sk_font->getScaleX() * command.horizontal_scale);
+        glyph_ids.clear_with_capacity();
+        for (auto const& glyph : run_glyphs)
+            glyph_ids.append(static_cast<SkGlyphID>(glyph.glyph_id));
+        bounds_of_glyphs.resize(glyph_ids.size());
+        sk_font->getBounds({ glyph_ids.data(), glyph_ids.size() }, { bounds_of_glyphs.data(), bounds_of_glyphs.size() }, nullptr);
+        auto font_ascent = font->pixel_metrics().ascent;
+        for (size_t i = 0; i < glyph_ids.size(); ++i)
+            bounds.join(bounds_of_glyphs[i].makeOffset(run_glyphs[i].position.x() * command.horizontal_scale, run_glyphs[i].position.y() + font_ascent));
+    }
+    if (!bounds.isFinite())
+        return {};
+    bounds.offset(Gfx::to_skia_point(command.translation));
+    return Gfx::FloatRect { bounds.x(), bounds.y(), bounds.width(), bounds.height() };
+}
+
+Gfx::PaintingSurface const* Canvas2DCommandPlayer::resolved_canvas_surface(u64 canvas_id) const
+{
+    if (!m_resolvers.canvas_surface)
+        return nullptr;
+    return m_resolvers.canvas_surface(canvas_id);
+}
+
+Gfx::DecodedImageFrame const* Canvas2DCommandPlayer::resolved_image_frame(u64 frame_id) const
+{
+    return m_resolvers.image_frame(frame_id);
 }
 
 }

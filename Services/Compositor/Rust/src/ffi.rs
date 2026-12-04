@@ -517,7 +517,7 @@ pub extern "C" fn compositor_core_timer_fired(core: &CompositorCore, timer_numbe
 #[unsafe(no_mangle)]
 pub extern "C" fn compositor_core_forget_web_content_client(core: &CompositorCore, web_content_client_id: u64) {
     let client = WebContentClientId(web_content_client_id);
-    core.canvas_2d_contexts().forget_client(client);
+    core.canvas_2d_contexts().forget_client(client, core.raster());
     core.webgl_contexts().forget_client(client);
 }
 

@@ -139,6 +139,10 @@ fn copy_tap(index: i32, mode: u32, start: i32, size: i32, period: f32) -> vec2<i
     return vec2<i32>(start, 0);
 }
 
+// How far past the place where two texels meet a point can lie and still take the texel before it, in texels, where
+// the image is not filtered.
+const NEAREST_TIE_MARGIN: f32 = 1.0 / 1024.0;
+
 // `position` is in texels of the level. `start` and `size` give the texels of the source in the level, and `period`
 // the distance from one copy to the next.
 fn axis_taps(position: f32, mode: u32, start: i32, size: i32, period: f32, bilinear: bool) -> AxisTaps {
@@ -156,8 +160,9 @@ fn axis_taps(position: f32, mode: u32, start: i32, size: i32, period: f32, bilin
         taps.first = i32(first);
         taps.fraction = shifted - first;
     } else {
-        // A point where two texels meet takes the texel before it, as in Skia.
-        taps.first = i32(ceil(point)) - 1;
+        // A point where two texels meet takes the texel before it, as in Skia. The GPU interpolates the point, so a
+        // point that is less than the margin past that place counts as on it.
+        taps.first = i32(ceil(point - NEAREST_TIE_MARGIN)) - 1;
     }
     taps.second = taps.first + 1;
     if mode == CLAMP {

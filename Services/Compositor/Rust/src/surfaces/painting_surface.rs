@@ -160,6 +160,23 @@ pub extern "C" fn compositor_painting_surface_skia_surface_for_writing(surface: 
     surface.skia_surface.as_ptr()
 }
 
+/// Copies the pixels of the source into the target of the same size on the GPU, where the Compositor paints through
+/// wgpu and both can have a texture. Answers false where it copied nothing, and C++ copies the pixels in memory then.
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_painting_surface_copy_on_gpu(target: &PaintingSurface, source: &PaintingSurface) -> bool {
+    let Some(composition) = gpu_composition::main_composition() else {
+        return false;
+    };
+    // SAFETY: Every surface is the value of an Rc, and C++ passes live ones.
+    let (target, source) = unsafe {
+        (
+            PaintingSurface::retained_from_ffi(target),
+            PaintingSurface::retained_from_ffi(source),
+        )
+    };
+    composition.copy_surface(&target, &source)
+}
+
 /// NB: A C++ function returns Gfx::IntSize in memory rather than in a register on Windows, so the size is written.
 #[unsafe(no_mangle)]
 pub extern "C" fn compositor_painting_surface_size(surface: &PaintingSurface, size: &mut IntSize) {

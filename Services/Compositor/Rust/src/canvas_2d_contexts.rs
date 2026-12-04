@@ -6,6 +6,7 @@
 
 use crate::host::WebContentClientId;
 use crate::raster_host::RasterHost;
+use crate::surfaces::canvas_player::{CanvasChoice, CanvasCounters, CanvasPlayer, PlayerMode};
 use libcompositing_rust::display_list::canvas_2d::for_each_canvas_2d_command;
 use libcompositing_rust::display_list::canvas_2d_shape::payload_with_path_of_shape;
 use libcompositing_rust::display_list::commands::CanvasId;
@@ -20,12 +21,30 @@ const RESERVED_CANVAS_ID_COUNT: u64 = 1 << 20;
 #[derive(Default)]
 pub struct Canvas2DContexts {
     clients: HashMap<WebContentClientId, ClientContexts>,
+    /// How canvases draw with wgpu painting, see canvas_player.rs.
+    mode: Option<PlayerMode>,
 }
 
 #[derive(Default)]
 struct ClientContexts {
     reserved_ids: Range<u64>,
-    drew_since_presenting: HashMap<CanvasId, bool>,
+    contexts: HashMap<CanvasId, Context>,
+}
+
+struct Context {
+    drew_since_presenting: bool,
+    alpha: bool,
+    will_read_frequently: bool,
+    color_space: Web_Bindings_PredefinedColorSpace,
+    /// Which player draws the commands, once the first commands came with wgpu painting.
+    player: Player,
+}
+
+enum Player {
+    Undecided,
+    /// The Skia player draws every command.
+    Skia,
+    Native(Box<CanvasPlayer>),
 }
 
 pub struct ContextCreation {
@@ -68,7 +87,16 @@ impl Canvas2DContexts {
             creation.will_read_frequently,
             creation.color_space,
         ) {
-            contexts.drew_since_presenting.insert(creation.canvas_id, false);
+            contexts.contexts.insert(
+                creation.canvas_id,
+                Context {
+                    drew_since_presenting: false,
+                    alpha: creation.alpha,
+                    will_read_frequently: creation.will_read_frequently,
+                    color_space: creation.color_space,
+                    player: Player::Undecided,
+                },
+            );
         }
         Ok(())
     }
@@ -77,7 +105,7 @@ impl Canvas2DContexts {
         let Some(contexts) = self.clients.get_mut(&client) else {
             return;
         };
-        if contexts.drew_since_presenting.remove(&canvas_id).is_some() {
+        if contexts.contexts.remove(&canvas_id).is_some() {
             raster.destroy_canvas_2d_context(client.0, canvas_id);
         }
     }
@@ -94,6 +122,7 @@ impl Canvas2DContexts {
         {
             return Err("WebContent sent a canvas 2D stream that does not validate");
         }
+        let mode = *self.mode.get_or_insert_with(PlayerMode::from_environment);
         let Some(contexts) = self.clients.get_mut(&client) else {
             return Ok(());
         };
@@ -102,27 +131,62 @@ impl Canvas2DContexts {
         for segment in segments {
             // The canvas may have been destroyed while this segment was pending in
             // WebContent, so a missing context is not a protocol violation.
-            let Some(drew_since_presenting) = contexts.drew_since_presenting.get_mut(&segment.canvas_id) else {
+            let Some(context) = contexts.contexts.get_mut(&segment.canvas_id) else {
                 continue;
             };
             if !segment.tape.is_empty() {
                 let painting = raster.begin_canvas_2d_painting(client.0, segment.canvas_id);
-                for_each_canvas_2d_command(&segment.tape, |command_type, payload| {
-                    let payload = payload_with_path_of_shape(command_type, payload, &mut payload_with_path);
-                    painting.play_command(command_type, payload);
-                });
+                if let Some(composition) = raster.composition() {
+                    if matches!(context.player, Player::Undecided) {
+                        let choice = choose_player(context, mode, &painting, composition);
+                        let mut counters = CanvasCounters::default();
+                        counters.count_canvas(choice);
+                        composition.count_canvas(&counters);
+                        context.player = match (choice, painting.surface()) {
+                            (CanvasChoice::Native, Some(surface)) => Player::Native(Box::new(CanvasPlayer::new(
+                                composition,
+                                surface,
+                                client.0,
+                                segment.canvas_id.0,
+                                mode,
+                            ))),
+                            _ => Player::Skia,
+                        };
+                    }
+                    if let Player::Native(player) = &mut context.player {
+                        player.play(composition, &painting, &segment.tape);
+                    } else {
+                        let mut count = 0;
+                        for_each_canvas_2d_command(&segment.tape, |command_type, payload| {
+                            let payload = payload_with_path_of_shape(command_type, payload, &mut payload_with_path);
+                            painting.play_command(command_type, payload);
+                            count += 1;
+                        });
+                        let mut counters = CanvasCounters::default();
+                        counters.count_skia_canvas_commands(count);
+                        composition.count_canvas(&counters);
+                    }
+                } else {
+                    for_each_canvas_2d_command(&segment.tape, |command_type, payload| {
+                        let payload = payload_with_path_of_shape(command_type, payload, &mut payload_with_path);
+                        painting.play_command(command_type, payload);
+                    });
+                }
                 if painting.end_reporting_whether_video_frames_were_sampled_on_the_gpu()
                     && !contexts_that_sampled_video_frames.contains(&segment.canvas_id)
                 {
                     contexts_that_sampled_video_frames.push(segment.canvas_id);
                 }
-                *drew_since_presenting = true;
+                context.drew_since_presenting = true;
             }
             if segment.present
-                && *drew_since_presenting
+                && context.drew_since_presenting
                 && raster.try_present_canvas_2d_context(client.0, segment.canvas_id)
             {
-                *drew_since_presenting = false;
+                context.drew_since_presenting = false;
+                if let Player::Native(player) = &mut context.player {
+                    player.presented();
+                }
             }
         }
         // The frames stay held only until WebContent releases them, which follows this stream, so the GPU has to have
@@ -133,7 +197,35 @@ impl Canvas2DContexts {
         Ok(())
     }
 
-    pub fn forget_client(&mut self, client: WebContentClientId) {
+    pub fn forget_client(&mut self, client: WebContentClientId, raster: &RasterHost) {
         self.clients.remove(&client);
+        if let Some(composition) = raster.composition() {
+            composition.forget_canvas_images(client.0);
+        }
+    }
+}
+
+/// Which player draws a canvas, with wgpu painting.
+fn choose_player(
+    context: &Context,
+    mode: PlayerMode,
+    painting: &crate::raster_host::Canvas2DPainting<'_>,
+    composition: &std::rc::Rc<crate::surfaces::gpu_composition::GpuComposition>,
+) -> CanvasChoice {
+    if mode == PlayerMode::Skia {
+        return CanvasChoice::SkiaMode;
+    }
+    if context.will_read_frequently {
+        return CanvasChoice::WillReadFrequently;
+    }
+    if context.color_space != Web_Bindings_PredefinedColorSpace::Srgb {
+        return CanvasChoice::ColorSpace;
+    }
+    if !context.alpha {
+        return CanvasChoice::Opaque;
+    }
+    match painting.surface() {
+        Some(surface) if composition.canvas_texture(&surface).is_ok() => CanvasChoice::Native,
+        _ => CanvasChoice::NoTexture,
     }
 }

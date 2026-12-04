@@ -151,6 +151,7 @@ private:
     bool context_holds_fonts(Web::CompositorContextId, ReadonlySpan<u64> font_ids);
     // See `lend_image_frame_pixels`, `lend_video_frame_planes` and `canvas_surface` of `FfiRasterHost`.
     u64 lend_image_frame_pixels(Web::CompositorContextId, Compositing::ImageFrameResourceId, u64 held_pixels_id, void* receiver, void (*receive)(void*, RustFFI::FfiImageFramePixels const*));
+    static u64 lend_pixels_of_image_frame(Gfx::DecodedImageFrame const&, u64 held_pixels_id, void* receiver, void (*receive)(void*, RustFFI::FfiImageFramePixels const*));
     u64 lend_video_frame_planes(Web::CompositorContextId, Media::VideoSinkHandle, u64 held_frame_id, void* receiver, void (*receive)(void*, RustFFI::FfiVideoFramePlanes const*));
     Gfx::PaintingSurface const* canvas_surface(Web::CompositorContextId, Compositing::CanvasId);
     struct StagedRasterization;
