@@ -346,6 +346,10 @@ void PaintingSurface::copy_from_surface(PaintingSurface& source)
 {
     source.flush();
 
+    // NB: With wgpu painting, the GPU copies the pixels between the textures of the two surfaces.
+    if (Compositor::RustFFI::compositor_painting_surface_copy_on_gpu(this, &source))
+        return;
+
     // OPTIMIZATION: Pixels in memory are written straight into this surface, which for a surface on the GPU is one
     //               upload. A snapshot of them would copy them first, and the GPU would upload the copy into a texture
     //               of its own before drawing it here.

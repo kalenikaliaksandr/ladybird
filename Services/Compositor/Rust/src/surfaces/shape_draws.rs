@@ -456,7 +456,7 @@ pub(super) fn fill_rounded_rect(
 }
 
 /// An antialiased rounded rect with the blend mode, or an antialiased rect without radii.
-fn fill_shape(
+pub(super) fn fill_shape(
     context: &mut ShapeContext<'_>,
     rect: Rect,
     radii: CornerRadii,
@@ -1006,21 +1006,25 @@ fn outline_of_stroke(path: &Path, style: &StrokeStyle, scale: f32) -> (Path, boo
 }
 
 /// A stroke of a path, through `stroke_to_fill_for_rasterizer()`.
-struct Stroke<'a> {
-    path: Path,
-    style: StrokeStyle,
-    fill: Fill,
+pub(super) struct Stroke<'a> {
+    pub path: Path,
+    pub style: StrokeStyle,
+    pub fill: Fill,
     /// What the key of the coverage starts with, which tells the stroke from others.
-    key: &'a [u8],
+    pub key: &'a [u8],
+    pub blend_mode: BlendMode,
+    /// Whether pixels where the edges of two pieces that overlap cross get the area of the union, from samples of each
+    /// pixel. Else they get the sum of the areas, which costs less.
+    pub samples_overlaps: bool,
 }
 
-fn stroke(context: &mut ShapeContext<'_>, stroke: Stroke<'_>, out: &mut Shapes) -> Result<(), LeafFallback> {
+pub(super) fn stroke(context: &mut ShapeContext<'_>, stroke: Stroke<'_>, out: &mut Shapes) -> Result<(), LeafFallback> {
     let style = &stroke.style;
     // Skia draws a stroke without a width as a hairline.
     if !style.thickness.is_finite() || style.thickness <= 0.0 {
         return Err(LeafFallback::Hairline);
     }
-    if stroke.fill.draws_nothing(BlendMode::SourceOver) {
+    if stroke.fill.draws_nothing(stroke.blend_mode) {
         return Ok(());
     }
     let Some(bounds) = path_bounds(&stroke.path) else {
@@ -1061,7 +1065,7 @@ fn stroke(context: &mut ShapeContext<'_>, stroke: Stroke<'_>, out: &mut Shapes) 
     // lie get the area of their union rather than the sum of their areas.
     let Some(coverage) = sampled_path_coverage(context, &key, FillRule::NonZero, local, 0, || {
         let (outline, pieces_overlap) = outline_of_stroke(&stroke.path, &stroke.style, scale);
-        let sampling = if pieces_overlap || subpaths_overlap(&stroke.path, reach) {
+        let sampling = if stroke.samples_overlaps && (pieces_overlap || subpaths_overlap(&stroke.path, reach)) {
             Sampling::Supersampled
         } else {
             Sampling::Area
@@ -1079,7 +1083,7 @@ fn stroke(context: &mut ShapeContext<'_>, stroke: Stroke<'_>, out: &mut Shapes) 
         coverage,
         paint,
         opacity: stroke.fill.opacity(),
-        blend_mode: BlendMode::SourceOver,
+        blend_mode: stroke.blend_mode,
     });
     Ok(())
 }
@@ -1127,6 +1131,8 @@ pub(super) fn stroke_path(
             },
             fill,
             key: &key,
+            blend_mode: BlendMode::SourceOver,
+            samples_overlaps: true,
         },
         out,
     )
@@ -1156,6 +1162,8 @@ pub(super) fn stroke_glyphs(
             },
             fill: Fill::Color(color),
             key,
+            blend_mode: BlendMode::SourceOver,
+            samples_overlaps: true,
         },
         out,
     )
@@ -1228,6 +1236,8 @@ pub(super) fn line(context: &mut ShapeContext<'_>, command: &DrawLine, out: &mut
             },
             fill: Fill::Color(command.color),
             key: &key,
+            blend_mode: BlendMode::SourceOver,
+            samples_overlaps: true,
         },
         out,
     )
@@ -1270,6 +1280,8 @@ pub(super) fn ellipse(
             },
             fill: Fill::Color(command.color),
             key: &key,
+            blend_mode: BlendMode::SourceOver,
+            samples_overlaps: true,
         },
         out,
     )

@@ -62,6 +62,13 @@ public:
 
     void play_command(Compositing::DisplayListCommandType, ReadonlyBytes payload);
 
+    // The bounds of what a command draws where only this player knows them: the glyphs of glyph runs, in the
+    // coordinates of the canvas before its matrix, and the pixels that an image frame is put into, in pixels of the
+    // canvas.
+    Optional<Gfx::FloatRect> bounds_of_command(Compositing::DisplayListCommandType, ReadonlyBytes payload) const;
+    Gfx::PaintingSurface const* resolved_canvas_surface(u64 canvas_id) const;
+    Gfx::DecodedImageFrame const* resolved_image_frame(u64 frame_id) const;
+
 private:
 #define DECLARE_PLAY_COMMAND(command_type) \
     void play_command(Compositing::command_type const&);
