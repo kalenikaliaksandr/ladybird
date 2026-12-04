@@ -32,9 +32,11 @@
 //!    pushed under: with the opacity and the blend mode, through the filter graph of its filter, see filter_graphs.rs,
 //!    or multiplied by the texture of a mask layer that closed over it first. A mask and an isolated group open the
 //!    same levels as Skia: a clip, the layer of the content, and later the layer of the mask. A backdrop filter on a
-//!    layer without other effects is drawn in place, and a plain level stands for the layer. Where the shadow is
-//!    brought in step inside a layer, it opens the same layer, so that Skia draws what falls back inside it at the same
-//!    pixels as without the GPU. Cuts and destination reads then take the pixels of that layer, and the layer is
+//!    layer without other effects is drawn in place, and a plain level stands for the layer; with other effects, the
+//!    texture of the layer starts with the backdrop filter of the texture of its parent. The texture of the layer of a
+//!    filter holds what the filter reads, also past the edges of the target. Where the shadow is brought in step inside
+//!    a layer, it opens the same layer, without a backdrop filter, so that Skia draws what falls back inside it at the
+//!    same pixels as without the GPU. Cuts and destination reads then take the pixels of that layer, and the layer is
 //!    transparent when it closes, so it leaves the scratch below as it was. A filter whose result is transparent where
 //!    its source is keeps it so.
 //!
@@ -47,14 +49,21 @@
 //! innermost one, which is where Skia draws. Skia only draws after the shadow is brought in step, and every native
 //! layer cuts when it opens or closes, so the scratch holds pending pixels only while the innermost layer of the shadow
 //! is that of the painter.
+//!
+//! Where the painting allows LCD text, the painter follows the rule of the Skia player: an opaque fill of normal blend
+//! at the base of the save stack under a matrix that only translates makes its pixels, rounded inwards, the opaque text
+//! background, and a later such fill replaces it where it contains it. A glyph run under such a matrix, horizontal,
+//! without a stroke and with no layer open, whose bounds grown by 2 pixels lie inside that background, draws LCD masks,
+//! see `run_draws_lcd_text()`; other runs draw gray masks. A layer that can draw directly for LCD text is a plain level
+//! where there is such a background. The shadow draws gray text only, as it draws over transparent pixels.
 
-use crate::raster_host::{FfiCanvasState, FfiGlyphRun, GlyphRunDrawing, PaintingResources};
+use crate::raster_host::{FfiCanvasState, FfiGlyphRun, GlyphMaskFormat, GlyphRunDrawing, PaintingResources};
 use crate::surfaces::canvas_state::{
     self, CanvasState, ClipElement, Coverage, Edges, LayerBounds, MatrixClass, Opener, normalized_perspective,
 };
 use crate::surfaces::filter_graphs::{self, FilterSpace, OwnedGraph};
 use crate::surfaces::glyph_masks::{
-    GLYPH_RECORD_SIZE, MOST_GLYPHS_OF_A_RUN, PlacedMask, RunFallback, RunMatrix, RunToPlace,
+    GLYPH_RECORD_SIZE, GlyphCache, MOST_GLYPHS_OF_A_RUN, PlacedMask, RunFallback, RunMatrix, RunToPlace,
 };
 use crate::surfaces::gpu_composition::{self, Fallback as SurfaceFallback, GpuComposition, GpuSide, ListBudget};
 use crate::surfaces::gradient_draws::{self, Fill};
@@ -70,9 +79,9 @@ use crate::surfaces::painting_surface::PaintingSurface;
 use crate::surfaces::shadow_draws::{self, ShadowDraw, ShadowDrawClip, ShadowDrawShape};
 use crate::surfaces::shape_draws::{self, ShapeContext, ShapeDraw, Shapes};
 use compositor_renderer::{
-    Atlas, BackdropFilter, BlendMode, Clip, Color as GpuColor, Draw, Filter, FilterGraph, FilteredTexture, MaskKind,
-    MaskPlacement, Rect, RoundedRect, RoundedRectRing, Shadow as RendererShadow, SourceConstraint, TargetPart, Texture,
-    Tiling, Transform,
+    Atlas, BackdropFilter, BackdropTexture, BlendMode, Clip, Color as GpuColor, Draw, Filter, FilterGraph,
+    FilteredTexture, MaskKind, MaskPlacement, Rect, RoundedRect, RoundedRectRing, Shadow as RendererShadow,
+    SourceConstraint, TargetPart, Texture, Tiling, Transform,
 };
 use libcompositing_rust::display_list::commands::{
     ClipMode, DisplayListCommandType, DisplayListDataSpan, DrawCanvas, DrawEllipse, DrawGlyphRun, DrawLine, DrawRect,
@@ -80,7 +89,9 @@ use libcompositing_rust::display_list::commands::{
     FillRoundedRectRing, PaintCaret, PaintConicGradient, PaintInnerBoxShadow, PaintLinearGradient, PaintOuterBoxShadow,
     PaintPathBoxShadow, PaintRadialGradient, PaintTextShadow, ReplayClip, ReplayLayer, StrokePath, TextShadowLayer,
 };
-use libcompositing_rust::host::{CompositedContextDraw, FfiRasterPainter, SurfaceDraw, VectorImageReplay};
+use libcompositing_rust::host::{
+    CompositedContextDraw, FfiRasterPainter, ResolvedFillRect, SurfaceDraw, VectorImageReplay,
+};
 use libgfx_rust::filter::Filter as GfxFilter;
 use libgfx_rust::{
     AffineTransform, CompositingAndBlendingOperator, FloatMatrix4x4, FloatRect, GlyphRunOrientation, IntRect, IntSize,
@@ -320,11 +331,11 @@ impl DrawList {
             .collect()
     }
 
-    /// The draws for the renderer, which borrow the textures of the list, the atlas of glyph masks, the clips that
+    /// The draws for the renderer, which borrow the textures of the list, the atlases of glyph masks, the clips that
     /// `clips()` lent, the shadows that `renderer_shadows()` lent and the filters that `renderer_filters()` lent.
     pub fn draws<'a>(
         &'a self,
-        glyph_atlas: &'a Atlas,
+        glyphs: &'a GlyphCache,
         clips: &'a [Clip<'a>],
         shadows: &'a [RendererShadow<'a>],
         filters: &'a [RendererFilter<'a>],
@@ -335,7 +346,7 @@ impl DrawList {
                 ListedDraw::Clip(index) => draws.push(Draw::SetClip(index.map(|index| &clips[index]))),
                 ListedDraw::Shadows(range) => {
                     for (draw, shadow) in self.shadow_draws[range.clone()].iter().zip(&shadows[range.clone()]) {
-                        draw.push_draws(shadow, glyph_atlas, &mut draws);
+                        draw.push_draws(shadow, glyphs.atlas(), &mut draws);
                     }
                 }
                 ListedDraw::Shapes(range) => draws.extend(self.shapes[range.clone()].iter().map(ShapeDraw::as_draw)),
@@ -344,7 +355,7 @@ impl DrawList {
                 }
                 ListedDraw::Glyphs { color, masks } => {
                     draws.extend(self.glyph_masks[masks.clone()].iter().map(|mask| Draw::DrawMask {
-                        atlas: glyph_atlas,
+                        atlas: glyphs.atlas_of(mask.format),
                         location: mask.location,
                         x: mask.x,
                         y: mask.y,
@@ -445,6 +456,9 @@ enum FilterDrawKind {
         base_color: GpuColor,
         /// The pixels that hold the backdrop, where it is a layer.
         backdrop: Option<IntRect>,
+        /// The texture that holds the backdrop, and the pixel of the target that its top-left texel holds, where it is
+        /// not the target of the list.
+        source: Option<(Texture, i32, i32)>,
     },
     /// A texture through the graph, see `Draw::DrawFiltered`.
     Filtered {
@@ -470,12 +484,15 @@ impl FilterDraw {
                 region,
                 base_color,
                 backdrop,
+                source,
             } => RendererFilter::Backdrop(BackdropFilter {
                 region: *region,
                 graph,
                 base_color: *base_color,
                 backdrop: backdrop.map(to_gpu_int_rect),
-                source: None,
+                source: source
+                    .as_ref()
+                    .map(|(texture, x, y)| BackdropTexture { texture, x: *x, y: *y }),
             }),
             FilterDrawKind::Filtered {
                 texture,
@@ -716,8 +733,6 @@ struct DestinationRead {
 /// Why a paint went to Skia whole, without a painter of the GPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WholeSkiaPaint {
-    /// Skia can draw LCD text, which takes the colors below it into account.
-    LcdText,
     /// The matrix of the target does more than scale and translate, or its clip is not one rect.
     TargetState,
     /// The target cannot have a texture.
@@ -725,11 +740,10 @@ pub enum WholeSkiaPaint {
 }
 
 impl WholeSkiaPaint {
-    pub const ALL: [Self; 3] = [Self::LcdText, Self::TargetState, Self::NoTexture];
+    pub const ALL: [Self; 2] = [Self::TargetState, Self::NoTexture];
 
     fn name(self) -> &'static str {
         match self {
-            Self::LcdText => "lcd_text",
             Self::TargetState => "target_state",
             Self::NoTexture => "no_texture",
         }
@@ -788,9 +802,9 @@ pub(super) enum LeafFallback {
     TextStroke,
     /// The run is vertical, which Skia draws under a rotation.
     TextVertical,
-    /// Skia draws the glyphs with LCD antialiasing.
-    TextLcd,
-    /// The font has glyphs in color.
+    /// The font asks for LCD antialiasing where the GPU does not draw it, as a font smoothing of macOS does.
+    TextSubpixelSmoothing,
+    /// The font has glyphs in color, and the run is under a matrix that turns, skews or flips, or casts a text shadow.
     TextColorGlyphs,
     /// The glyphs are so large that Skia draws them as paths.
     TextPaths,
@@ -855,7 +869,7 @@ impl LeafFallback {
         Self::SourceIsTarget,
         Self::TextStroke,
         Self::TextVertical,
-        Self::TextLcd,
+        Self::TextSubpixelSmoothing,
         Self::TextColorGlyphs,
         Self::TextPaths,
         Self::TextFont,
@@ -902,7 +916,7 @@ impl LeafFallback {
             Self::SourceIsTarget => "source_is_target",
             Self::TextStroke => "text_stroke",
             Self::TextVertical => "text_vertical",
-            Self::TextLcd => "text_lcd",
+            Self::TextSubpixelSmoothing => "text_subpixel_smoothing",
             Self::TextColorGlyphs => "text_color_glyphs",
             Self::TextPaths => "text_paths",
             Self::TextFont => "text_font",
@@ -938,7 +952,7 @@ impl LeafFallback {
         match fallback {
             RunFallback::Drawing(GlyphRunDrawing::ColorGlyphs) => Self::TextColorGlyphs,
             RunFallback::Drawing(GlyphRunDrawing::Paths) => Self::TextPaths,
-            RunFallback::Drawing(GlyphRunDrawing::SubpixelAntialiasing) => Self::TextLcd,
+            RunFallback::Drawing(GlyphRunDrawing::SubpixelAntialiasing) => Self::TextSubpixelSmoothing,
             RunFallback::Drawing(GlyphRunDrawing::UnmeasuredPlacement) => Self::TextPlacement,
             RunFallback::Drawing(_) => Self::TextFont,
             RunFallback::Mask => Self::TextMask,
@@ -973,10 +987,8 @@ enum LayerFallback {
     FilterMatrix,
     /// Only Skia knows the bounds of the layer, as under perspective.
     LayerBounds,
-    /// What the layer of a filter holds reaches past the target.
-    FilterOutsideTarget,
-    /// A backdrop filter on a layer with an opacity, a blend mode or a filter.
-    BackdropEffects,
+    /// No texture can hold what the layer holds, as for the layer of a wide filter.
+    LayerTooLarge,
     /// A backdrop filter whose blur mirrors at an edge outside the target.
     BackdropEdge,
     /// A mask that starts with a filtered backdrop.
@@ -989,14 +1001,13 @@ enum LayerFallback {
 }
 
 impl LayerFallback {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 11] = [
         Self::FilterGraph,
         Self::FilterWithoutSource,
         Self::FilterLargeBlur,
         Self::FilterMatrix,
         Self::LayerBounds,
-        Self::FilterOutsideTarget,
-        Self::BackdropEffects,
+        Self::LayerTooLarge,
         Self::BackdropEdge,
         Self::MaskBackdrop,
         Self::MaskRect,
@@ -1011,8 +1022,7 @@ impl LayerFallback {
             Self::FilterLargeBlur => "filter_large_blur",
             Self::FilterMatrix => "filter_matrix",
             Self::LayerBounds => "layer_bounds",
-            Self::FilterOutsideTarget => "filter_outside_target",
-            Self::BackdropEffects => "backdrop_effects",
+            Self::LayerTooLarge => "layer_too_large",
             Self::BackdropEdge => "backdrop_edge",
             Self::MaskBackdrop => "mask_backdrop",
             Self::MaskRect => "mask_rect",
@@ -1359,6 +1369,8 @@ pub struct GpuPainter<'a> {
     range: Option<Range>,
     /// The part of the scratch that Skia can have drawn into since the last cut.
     dirty: IntRect,
+    /// The pixels where Skia knows the target to be opaque below text, see the docs at the top. Empty where none are.
+    opaque_text_background: IntRect,
     /// The masks of the glyph run that is drawn now, and whether they can differ from the coverage that Skia draws.
     glyph_masks: Vec<PlacedMask>,
     glyph_masks_differ_from_skia: bool,
@@ -1413,6 +1425,7 @@ impl<'a> GpuPainter<'a> {
             masks: Vec::new(),
             range: None,
             dirty: IntRect::default(),
+            opaque_text_background: IntRect::default(),
             glyph_masks: Vec::new(),
             glyph_masks_differ_from_skia: false,
             image_draws: Vec::new(),
@@ -1508,9 +1521,10 @@ impl<'a> GpuPainter<'a> {
             (host.surface_scale)(scratch_surface, state.scale_x, state.scale_y);
             save_count
         };
-        let painter =
-            self.composition
-                .begin_painting(self.context_id, &scratch.surface, self.resources, self.allows_lcd_text);
+        // NB: Skia draws LCD text only over opaque pixels, which the scratch does not hold.
+        let painter = self
+            .composition
+            .begin_painting(self.context_id, &scratch.surface, self.resources, false);
         self.shadow = Some(Shadow {
             painter,
             scratch,
@@ -2346,10 +2360,6 @@ impl<'a> GpuPainter<'a> {
         payload: &[u8],
         state: &FfiCanvasState,
     ) -> Result<(), LeafFallback> {
-        // NB: A painting with LCD text goes to Skia whole, see GpuComposition::paint().
-        if self.allows_lcd_text && state.draws_lcd_text {
-            return Err(LeafFallback::TextLcd);
-        }
         let span = |span: DisplayListDataSpan| {
             let start = span.offset as usize;
             payload
@@ -2372,7 +2382,7 @@ impl<'a> GpuPainter<'a> {
             .iter()
             .map(|layer| libcompositing_rust::display_list::builder::read_command::<TextShadowLayer>(layer))
             .collect();
-        // NB: The text settings of the target are those of the scratch, which is made like it.
+        // NB: The text settings of the target are those of the scratch, which is made like it. Text shadows are gray.
         let request = FfiGlyphRun {
             context_id: self.context_id,
             resources: self.resources,
@@ -2384,6 +2394,7 @@ impl<'a> GpuPainter<'a> {
             matrix_skew_x: 0.0,
             matrix_skew_y: 0.0,
             surface: Rc::as_ptr(&self.target),
+            lcd: false,
         };
         let composition = self.composition;
         let mut place = |translation, color, clip| {
@@ -2403,6 +2414,10 @@ impl<'a> GpuPainter<'a> {
             let draws = composition
                 .place_glyph_run(&request, &run, &mut placed)
                 .map_err(LeafFallback::from_run_fallback)?;
+            // NB: A shadow blurs coverage, which masks in color do not hold.
+            if placed.iter().any(|mask| mask.format != GlyphMaskFormat::Coverage) {
+                return Err(LeafFallback::TextColorGlyphs);
+            }
             Ok(draws.then(|| {
                 placed
                     .iter()
@@ -2433,10 +2448,12 @@ impl<'a> GpuPainter<'a> {
         let composition = self.composition;
         let mut coverages = composition.coverages().borrow_mut();
         let mut gradients = composition.gradients().borrow_mut();
+        // NB: The texture of a layer can hold pixels past the target.
+        let target = gpu_composition::rect_of_size(self.size);
         let mut context = ShapeContext {
             matrix: self.state.matrix(),
             scissor: placement.scissor,
-            target: gpu_composition::rect_of_size(self.size),
+            target: self.layers.last().map_or(target, |layer| target.united(layer.bounds)),
             coverages: &mut coverages,
             gradients: &mut gradients,
             dither_origin: self
@@ -3107,6 +3124,67 @@ impl<'a> GpuPainter<'a> {
         }
     }
 
+    /// Notes the pixels of an opaque fill as the opaque text background, by the rule in the docs at the top.
+    fn note_opaque_text_background(&mut self, fill: &ResolvedFillRect) {
+        let matrix = self.state.matrix();
+        let fills_opaque_pixels = self.allows_lcd_text
+            && self.target_state.draws_lcd_text
+            && fill.color.alpha() == 255
+            && fill.compositing_and_blending_operator == CompositingAndBlendingOperator::Normal
+            && self.state.levels().len() == 1
+            && is_translate(&matrix);
+        if !fills_opaque_pixels {
+            return;
+        }
+        let (x, y) = (matrix.elements[0][3], matrix.elements[1][3]);
+        let rect = fill.rect;
+        let left = (rect.x as f32 + x).ceil();
+        let top = (rect.y as f32 + y).ceil();
+        let right = ((rect.x + rect.width) as f32 + x).floor();
+        let bottom = ((rect.y + rect.height) as f32 + y).floor();
+        let edge = |value: f32| value.clamp(-1e9, 1e9) as i64;
+        let (left, top, right, bottom) = (edge(left), edge(top), edge(right), edge(bottom));
+        let clamp = |value: i64| value.clamp(i64::from(i32::MIN / 4), i64::from(i32::MAX / 4)) as i32;
+        let filled = IntRect::new(
+            clamp(left),
+            clamp(top),
+            clamp(right - left.min(right)),
+            clamp(bottom - top.min(bottom)),
+        );
+        let background = self.opaque_text_background;
+        if background.is_empty() || (!filled.is_empty() && filled.contains_rect(background)) {
+            self.opaque_text_background = filled;
+        }
+    }
+
+    /// Whether a glyph run draws LCD masks, by the rule in the docs at the top, where the renderer draws them.
+    fn run_draws_lcd_text(&self, run: &DrawGlyphRun, state: &FfiCanvasState) -> bool {
+        let background = self.opaque_text_background;
+        let matrix = self.state.matrix();
+        if background.is_empty()
+            || !self.layers.is_empty()
+            || run.stroke_width != 0.0
+            || run.orientation != GlyphRunOrientation::Horizontal
+            || !state.draws_lcd_text
+            || !is_translate(&matrix)
+            || !self.composition.supports_lcd_masks()
+        {
+            return false;
+        }
+        let (x, y) = (matrix.elements[0][3], matrix.elements[1][3]);
+        let bounds = run.glyph_bounding_rect;
+        let left = (bounds.x - 2) as f32 + x;
+        let top = (bounds.y - 2) as f32 + y;
+        let right = (bounds.x + bounds.width + 2) as f32 + x;
+        let bottom = (bounds.y + bounds.height + 2) as f32 + y;
+        left < right
+            && top < bottom
+            && background.x as f32 <= left
+            && background.y as f32 <= top
+            && background.right() as f32 >= right
+            && background.bottom() as f32 >= bottom
+    }
+
     /// The masks of a glyph run, which Skia blends with the color of the run at whole pixels where it fills the glyphs
     /// of a horizontal run under a matrix without perspective, see glyph_masks.rs.
     fn native_glyph_run(
@@ -3142,10 +3220,7 @@ impl<'a> GpuPainter<'a> {
         };
         let (scale_x, scale_y) = matrix.map_or((state.scale_x, state.scale_y), |m| (m.a, m.d));
         let (skew_x, skew_y) = matrix.map_or((0.0, 0.0), |m| (m.c, m.b));
-        // NB: A painting with LCD text goes to Skia whole, see GpuComposition::paint().
-        if self.allows_lcd_text && state.draws_lcd_text {
-            return Err(LeafFallback::TextLcd);
-        }
+        let lcd = self.run_draws_lcd_text(run, state);
         let start = run.glyphs.offset as usize;
         let glyphs = payload
             .get(start..start + run.glyphs.size as usize)
@@ -3169,6 +3244,7 @@ impl<'a> GpuPainter<'a> {
             matrix_skew_x: skew_x,
             matrix_skew_y: skew_y,
             surface: Rc::as_ptr(&self.target),
+            lcd,
         };
         let to_place = RunToPlace {
             glyphs,
@@ -3224,6 +3300,15 @@ impl<'a> GpuPainter<'a> {
         let Call::PushLayer(layer) = call else {
             unreachable!("only push_layer opens a native layer");
         };
+        // As Skia does, such a layer draws over the opaque text background, so LCD text inside sees opaque pixels.
+        if layer.can_draw_directly_for_lcd_text && !self.opaque_text_background.is_empty() {
+            self.counters.calls_by_class[0] += 1;
+            self.state.apply(Call::PushTransform(&AffineTransform::identity()));
+            if self.composition.checks_answers() {
+                self.ensure_shadow(ShadowStart::Check, call.row());
+            }
+            return Answer::Nothing;
+        }
         if layer.backdrop_filter_bytes_size != 0 {
             return self.push_backdrop(call, layer, fallback);
         }
@@ -3276,11 +3361,6 @@ impl<'a> GpuPainter<'a> {
         let LayerBounds::Known(bounds) = bounds else {
             return Err(LayerFallback::LayerBounds);
         };
-        // What the layer of a filter holds must lie within the target, as the texture of the layer does.
-        let target = Edges::of(gpu_composition::rect_of_size(self.size));
-        if filter.is_some() && !bounds.is_empty() && !target.contains(bounds) {
-            return Err(LayerFallback::FilterOutsideTarget);
-        }
         if self.composition.checks_answers() {
             let _ = self.canvas_state(row);
         }
@@ -3295,16 +3375,24 @@ impl<'a> GpuPainter<'a> {
                 }
             }
         }
+        // The texture of the layer holds its bounds, which can reach past the target, as those of a filter do.
+        let content = self.state.layer_content_bounds(layer);
+        let part = if bounds.is_empty() {
+            None
+        } else {
+            Some(
+                self.layer_part(bounds.to_int_rect(), content, layer)
+                    .ok_or(LayerFallback::LayerTooLarge)?,
+            )
+        };
         // What Skia drew before the layer goes below it.
         self.cut();
         self.counters.calls_by_class[4] += 1;
-        let content = self.state.layer_content_bounds(layer);
         self.state.push_layer(layer, bounds);
-        if bounds.is_empty() {
+        match part {
+            Some(part) => self.open_native_layer(bounds.to_int_rect(), part, layer, through_clip, filter, role),
             // Skia makes no layer, and empties the clip, so nothing inside draws.
-            self.counters.empty_layers += 1;
-        } else {
-            self.open_native_layer(bounds.to_int_rect(), content, layer, through_clip, filter, role);
+            None => self.counters.empty_layers += 1,
         }
         if self.composition.checks_answers() {
             // Brings the shadow in step, which checks the bounds of the layer.
@@ -3315,7 +3403,8 @@ impl<'a> GpuPainter<'a> {
 
     /// Takes a layer with a backdrop filter. Without other effects, Skia draws the filtered backdrop over the backdrop
     /// inside the region, through the clip, and the content of the layer draws over that as without a layer. So the GPU
-    /// draws the backdrop filter in place, and a plain level of the save stack stands for the layer.
+    /// draws the backdrop filter in place, and a plain level of the save stack stands for the layer. With effects, see
+    /// `open_backdrop_layer()`.
     fn push_backdrop(&mut self, call: Call<'_>, layer: &ReplayLayer, fallback: Fallback) -> Answer {
         // NB: Skia takes an opacity that is not below 1, or that is not a number, as no opacity.
         let has_effects = layer.opacity < 1.0
@@ -3324,11 +3413,16 @@ impl<'a> GpuPainter<'a> {
                 CompositingAndBlendingOperator::Normal | CompositingAndBlendingOperator::SourceOver
             )
             || layer.filter_bytes_size != 0;
-        let drawn = if has_effects {
-            Err(LayerFallback::BackdropEffects)
-        } else {
-            self.draw_backdrop(call, layer)
-        };
+        if has_effects {
+            return match self.open_backdrop_layer(call.row(), layer) {
+                Ok(()) => Answer::Nothing,
+                Err(reason) => {
+                    self.counters.layer_fallbacks[reason as usize] += 1;
+                    self.fall_back(call, fallback)
+                }
+            };
+        }
+        let drawn = self.draw_backdrop(call, layer);
         if let Err(reason) = drawn {
             self.counters.layer_fallbacks[reason as usize] += 1;
             return self.fall_back(call, fallback);
@@ -3342,8 +3436,62 @@ impl<'a> GpuPainter<'a> {
         Answer::Nothing
     }
 
-    /// Draws the backdrop filter of a layer in place, see `push_backdrop()`.
-    fn draw_backdrop(&mut self, call: Call<'_>, layer: &ReplayLayer) -> Result<(), LayerFallback> {
+    /// Takes a layer with a backdrop filter and an opacity, a blend mode or a filter. Skia starts the pixels of such a
+    /// layer with the filtered backdrop inside the region, and draws the layer into its parent with its effects. The
+    /// GPU opens a native layer, whose texture starts with the backdrop filter of the texture of the parent, see
+    /// `BackdropFilter::source`.
+    fn open_backdrop_layer(&mut self, row: usize, layer: &ReplayLayer) -> Result<(), LayerFallback> {
+        let graph = self.backdrop_graph(layer)?;
+        let filter = self.layer_filter(layer)?;
+        let (rect, radii, _) = native_clips::mapped_rounded_rect(
+            &self.state.matrix(),
+            to_gpu_rect(layer.backdrop_region.to_float()),
+            native_clips::radii_of(layer.backdrop_corner_radii),
+        );
+        // Inside a native layer, Skia reads the backdrop from the pixels of the layer alone.
+        let backdrop = self.layers.last().map(|native| native.layer_bounds);
+        // NB: Skia sizes such a layer by the clip, without content bounds. The shadow opens it without the backdrop
+        //     filter, so that its pixels start transparent.
+        let plain = ReplayLayer {
+            backdrop_filter_bytes: std::ptr::null(),
+            backdrop_filter_bytes_size: 0,
+            content_bounds: Default::default(),
+            ..*layer
+        };
+        // The backdrop is what the parent holds up to here.
+        self.cut();
+        self.composition.flush_painter(self.depth);
+        let (parent, parent_rect) = self.current_target_texture();
+        self.open_layer(row, &plain, filter, LayerRole::Content)?;
+        let top = self.state.top_serial();
+        let Some(native) = self.layers.last().filter(|native| native.serial == top) else {
+            // The layer empties the clip, and nothing inside draws.
+            return Ok(());
+        };
+        let held = native.bounds;
+        let mut painters = self.composition.painters.borrow_mut();
+        painters[self.depth].current().push_filter(
+            &Placement::rect(held),
+            FilterDraw {
+                graph,
+                kind: FilterDrawKind::Backdrop {
+                    region: RoundedRect { rect, radii },
+                    base_color: GpuColor::from_argb(layer.backdrop_base_color.0),
+                    backdrop,
+                    source: Some((parent, parent_rect.x, parent_rect.y)),
+                },
+            },
+        );
+        drop(painters);
+        self.counters.native_backdrops += 1;
+        if let Some(reference) = &mut self.reference {
+            reference.note("native backdrop layer", row, held);
+        }
+        Ok(())
+    }
+
+    /// The graph of the backdrop filter of a layer, in pixels of the target.
+    fn backdrop_graph(&self, layer: &ReplayLayer) -> Result<OwnedGraph, LayerFallback> {
         let space = self.filter_space().ok_or(LayerFallback::FilterMatrix)?;
         // SAFETY: The replay keeps the bytes of the filter alive during the call.
         let bytes = unsafe { ak::slice_from_raw_parts(layer.backdrop_filter_bytes, layer.backdrop_filter_bytes_size) };
@@ -3371,6 +3519,12 @@ impl<'a> GpuPainter<'a> {
         if graph.largest_sigma().is_nan() || graph.largest_sigma() > filter_graphs::LARGEST_MEASURED_SIGMA {
             return Err(LayerFallback::FilterLargeBlur);
         }
+        Ok(graph)
+    }
+
+    /// Draws the backdrop filter of a layer in place, see `push_backdrop()`.
+    fn draw_backdrop(&mut self, call: Call<'_>, layer: &ReplayLayer) -> Result<(), LayerFallback> {
+        let graph = self.backdrop_graph(layer)?;
         // Inside a native layer, Skia reads the backdrop from the pixels of the layer alone.
         let backdrop = self.layers.last().map(|native| native.layer_bounds);
         let Some(state) = self.canvas_state(call.row()) else {
@@ -3397,6 +3551,7 @@ impl<'a> GpuPainter<'a> {
                     region: RoundedRect { rect, radii },
                     base_color: GpuColor::from_argb(layer.backdrop_base_color.0),
                     backdrop,
+                    source: None,
                 },
             },
         );
@@ -3496,23 +3651,23 @@ impl<'a> GpuPainter<'a> {
         let serial = self.state.top_serial();
         let shadow = self.shadow.as_mut().expect("the shadow runs");
         shadow.holds.push(Held { serial, opens: true });
-        self.open_native_layer(bounds, content, layer, through_clip, None, LayerRole::Content);
+        // NB: Skia sizes such a layer within the clip, which lies within the target, and a texture holds that.
+        let part = self
+            .layer_part(bounds, content, layer)
+            .expect("a texture holds the pixels of the target");
+        self.open_native_layer(bounds, part, layer, through_clip, None, LayerRole::Content);
         Answer::Nothing
     }
 
-    /// Gives the layer of the top level of the save stack a texture that holds its bounds, which the GPU draws inside go
-    /// to. Where the layer draws nothing outside its content bounds, the texture holds only those.
-    fn open_native_layer(
-        &mut self,
+    /// The pixels of a layer of these bounds that its texture holds, the texture, and where it lies, or None where a
+    /// texture cannot hold them. Where the layer draws nothing outside its content bounds, the texture holds only
+    /// those.
+    fn layer_part(
+        &self,
         bounds: IntRect,
         content: Option<Edges>,
         layer: &ReplayLayer,
-        through_clip: bool,
-        filter: Option<OwnedGraph>,
-        role: LayerRole,
-    ) {
-        self.counters.native_layers += 1;
-        self.counters.layers_through_clips += u64::from(through_clip);
+    ) -> Option<(IntRect, Texture, TargetPart)> {
         let blend_mode = shape_draws::blend_mode_of_operator(layer.blend_mode);
         // Skia blends the whole layer, which is transparent outside the content bounds. These blend modes leave the
         // pixels below such pixels as they are.
@@ -3523,11 +3678,24 @@ impl<'a> GpuPainter<'a> {
             _ => None,
         }
         .unwrap_or(bounds);
-        // The layer of a filter can reach past the target, which a texture cannot.
-        let held = Some(held.intersected(gpu_composition::rect_of_size(self.size)))
-            .filter(|held| !held.is_empty())
-            .unwrap_or(bounds);
-        let (texture, part) = self.composition.take_layer_part(held, self.size);
+        let (texture, part) = self.composition.take_layer_part(held, self.size)?;
+        Some((held, texture, part))
+    }
+
+    /// Gives the layer of the top level of the save stack the texture of `layer_part()`, which the GPU draws inside go
+    /// to.
+    fn open_native_layer(
+        &mut self,
+        bounds: IntRect,
+        (held, texture, part): (IntRect, Texture, TargetPart),
+        layer: &ReplayLayer,
+        through_clip: bool,
+        filter: Option<OwnedGraph>,
+        role: LayerRole,
+    ) {
+        self.counters.native_layers += 1;
+        self.counters.layers_through_clips += u64::from(through_clip);
+        let blend_mode = shape_draws::blend_mode_of_operator(layer.blend_mode);
         let mut list = DrawList::of_part(texture.clone(), part);
         list.draws.push(ListedDraw::Clear);
         self.composition.painters.borrow_mut()[self.depth].lists.push(list);
@@ -3625,7 +3793,10 @@ impl<'a> GpuPainter<'a> {
                 return;
             }
             // The masked pixels go into a texture of their own, which goes into the parent with the effects.
-            let (texture, part) = self.composition.take_layer_part(layer.bounds, self.size);
+            let (texture, part) = self
+                .composition
+                .take_layer_part(layer.bounds, self.size)
+                .expect("a texture holds the bounds that the texture of the layer holds");
             let mut list = DrawList::of_part(texture.clone(), part);
             list.draws.push(ListedDraw::Clear);
             list.push(
@@ -4060,6 +4231,41 @@ impl<'a> GpuPainter<'a> {
             return;
         };
         let drawn_on_target = drawn.translated(layer.x, layer.y);
+        let cut_texture = &scratch.cut_texture;
+        let cut_texture_rect = IntRect::new(0, 0, cut_texture.width() as i32, cut_texture.height() as i32);
+        if !cut_texture_rect.contains_rect(drawn_on_target) {
+            // Skia drew into pixels of a layer past the target, which go through a texture of their own.
+            let texture = self.composition.take_layer_texture(IntSize {
+                width: drawn.width,
+                height: drawn.height,
+            });
+            let local = IntRect::new(0, 0, drawn.width, drawn.height);
+            self.composition
+                .upload_pixels(&texture, local, &pixels[offset_of(drawn, stride)..], stride);
+            clear_pixels(pixels, stride, drawn);
+            let mut painters = self.composition.painters.borrow_mut();
+            let list = painters[self.depth].current();
+            list.push(
+                &Placement::rect(drawn_on_target),
+                ListedDraw::Texture(Box::new(TextureDraw {
+                    texture: texture.clone(),
+                    source: to_gpu_rect(local.to_float()),
+                    destination: to_gpu_rect(drawn_on_target.to_float()),
+                    transform: Transform::IDENTITY,
+                    filter: Filter::Nearest,
+                    opacity: 1.0,
+                    blend_mode: BlendMode::SourceOver,
+                })),
+            );
+            list.textures_to_release.push(texture);
+            drop(painters);
+            self.counters.cuts += 1;
+            self.counters.cut_bytes += byte_count(drawn);
+            if let Some(reference) = &mut self.reference {
+                reference.note("cut", 0, drawn_on_target);
+            }
+            return;
+        }
         let painters = self.composition.painters.borrow();
         let overlaps_pending_cut = painters[self.depth].lists.iter().any(|list| {
             list.cut_regions
@@ -4174,6 +4380,9 @@ impl CallHandler for GpuPainter<'_> {
         if self.range.is_some() {
             return self.handle_in_range(call, class);
         }
+        if let Call::FillRect(fill) = call {
+            self.note_opaque_text_background(fill);
+        }
         match class {
             Class::State => self.handle_state(call),
             Class::NativeLeaf(fallback) => self.draw_leaf(call, fallback),
@@ -4258,6 +4467,11 @@ fn cut_placement(placement: &Placement, cutout: &NativeElement) -> Placement {
         scissor: placement.scissor,
         clip: Some(Rc::new(clip)),
     }
+}
+
+/// Whether the 3x3 matrix that Skia makes of the 4x4 one only translates, see SkMatrix::isTranslate().
+fn is_translate(matrix: &FloatMatrix4x4) -> bool {
+    canvas_state::is_scale_translate(matrix) && matrix.elements[0][0] == 1.0 && matrix.elements[1][1] == 1.0
 }
 
 /// The pixels that a rect covers under a matrix that only scales and translates, where every edge lands on a whole
@@ -4376,6 +4590,7 @@ fn glyph_mask_bytes(composition: &GpuComposition, masks: &[MaskPlacement]) -> Op
             location: mask.location,
             x: mask.x,
             y: mask.y,
+            format: GlyphMaskFormat::Coverage,
         };
         let Some(coverage) = composition.glyph_coverage(&placed) else {
             continue;

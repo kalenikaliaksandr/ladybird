@@ -174,9 +174,9 @@ fn class_of_command(call: &Call<'_>, command_type: DisplayListCommandType) -> Cl
         class => class,
     };
     match command_type {
-        // Without LCD text, which a painting on the GPU does not draw, glyph runs draw with source-over.
+        // Where Skia draws them, glyph runs are gray, as the shadow draws no LCD text, so they draw with source-over.
         T::PaintCaret | T::DrawGlyphRun => Class::NativeLeaf(Fallback::SelfContained(bound)),
-        // These draw with source-over. Without LCD text, so do the shadows.
+        // These draw with source-over, and so do text shadows, which are gray.
         T::DrawCanvas
         | T::DrawTiledDecodedImageFrame
         | T::FillRoundedRectRing

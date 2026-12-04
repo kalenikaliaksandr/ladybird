@@ -51,9 +51,10 @@ unsigned luminance_class_of(Gfx::Color);
 void make_glyph_masks_with_freetype(Gfx::Font const&, RustFFI::FfiGlyphRun const&, FreeTypeMaskSettings, Gfx::Color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest>, void* receiver, GlyphMaskReceiver, Vector<FreeTypeLeftOver>& left_over);
 
 // As make_glyph_masks_with_freetype(), but each mask has three bytes per pixel: the coverage of the red, the green and
-// the blue part of the pixel, for parts in the order given. The coverage of each part is adjusted as that of a mask
-// of one channel. FreeType filters the coverage with the LCD filter of fontconfig where its build has LCD filters;
-// otherwise it renders each part from the outline at its place.
+// the blue part of the pixel, for parts in the order given. The coverage of each part is adjusted by the top 3 bits of
+// the channel of the color, and kept to the steps of LCD text for the alpha of the color. FreeType filters the coverage
+// with the LCD filter of fontconfig where its build has LCD filters; otherwise it renders each part from the outline at
+// its place.
 void make_lcd_glyph_masks_with_freetype(Gfx::Font const&, RustFFI::FfiGlyphRun const&, FreeTypeMaskSettings, Gfx::FontSubpixelOrder, Gfx::Color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest>, void* receiver, GlyphMaskReceiver, Vector<FreeTypeLeftOver>& left_over);
 
 }

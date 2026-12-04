@@ -249,7 +249,23 @@ struct RunRaster {
     // The strength of a synthetic bold, in 26.6 pixels, or 0.
     FT_Pos embolden { 0 };
     u8 const* coverage { nullptr };
+    // For LCD masks: the coverage of the red, the green and the blue part, see lcd_part_coverage().
+    u8 part_coverage[3][256] {};
 };
+
+// The coverage of a part of a pixel of LCD text, as the LCD text of Skia was measured to be: the coverage of a mask of
+// one channel for the top 3 bits of the channel of the color of the part, kept to 5 bits, in 32 steps that skip the
+// 16th, and times the alpha of the color in whole steps, rounded down. The renderer multiplies the coverage by the
+// alpha again, so the mask holds the coverage divided by it.
+void fill_lcd_part_coverage(u8 (&part)[256], u8 const* coverage, u8 alpha)
+{
+    for (size_t raw = 0; raw < 256; ++raw) {
+        unsigned steps = coverage[raw] >> 3;
+        steps += steps >> 4;
+        steps = (steps * (alpha + 1u)) >> 8;
+        part[raw] = alpha == 0 ? 0 : static_cast<u8>(min(255u, (steps * 255u * 255u + 16u * alpha) / (32u * alpha)));
+    }
+}
 
 // NB: This cuts the fraction off toward zero, as the text drawn before did: rounding moves the glyphs of a synthetic
 //     oblique by a few levels of coverage.
@@ -322,7 +338,11 @@ Optional<RunRaster> run_raster(Gfx::Font const& font, RustFFI::FfiGlyphRun const
 
     if (synthesis.bold)
         raster.embolden = static_cast<FT_Pos>(AK::round(synthetic_bold_strength(size * y_scale) * 64));
-    raster.coverage = (settings.for_tests ? test_coverage : linux_coverage)[luminance_class_of(color)];
+    auto const& tables = settings.for_tests ? test_coverage : linux_coverage;
+    raster.coverage = tables[luminance_class_of(color)];
+    fill_lcd_part_coverage(raster.part_coverage[0], tables[color.red() >> 5], color.alpha());
+    fill_lcd_part_coverage(raster.part_coverage[1], tables[color.green() >> 5], color.alpha());
+    fill_lcd_part_coverage(raster.part_coverage[2], tables[color.blue() >> 5], color.alpha());
     return raster;
 }
 
@@ -417,8 +437,10 @@ void receive_rendered_glyph(FT_GlyphSlot slot, RunRaster const& raster, Channels
     size_t offset = 0;
     for (unsigned y = top; y < bottom; ++y) {
         for (unsigned x = left; x < right; ++x) {
-            for (unsigned part = 0; part < parts; ++part)
-                mask[offset++] = raster.coverage[part_at(x, y, swaps_parts ? parts - 1 - part : part)];
+            for (unsigned part = 0; part < parts; ++part) {
+                auto const* coverage = parts == 1 ? raster.coverage : raster.part_coverage[part];
+                mask[offset++] = coverage[part_at(x, y, swaps_parts ? parts - 1 - part : part)];
+            }
         }
     }
     Gfx::IntRect rect { slot->bitmap_left + static_cast<int>(left), -slot->bitmap_top + static_cast<int>(top), static_cast<int>(mask_width), static_cast<int>(mask_height) };
@@ -438,6 +460,10 @@ void make_masks(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, FreeType
             receive(receiver, i, {}, {});
         return;
     }
+    // NB: A synthetic bold of LCD text was measured to keep the weight of the text drawn before with a strength that is
+    //     a tenth larger.
+    if (channels != Channels::One)
+        raster->embolden = static_cast<FT_Pos>(AK::round(static_cast<double>(raster->embolden) * 1.1));
     auto reason = FreeTypeMaskFallback::FaceNotLoaded;
     auto* face = FaceCache::the().face_at_size(font, raster->width, raster->height, reason);
     if (!face) {

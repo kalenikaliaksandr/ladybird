@@ -279,6 +279,9 @@ pub struct FfiGlyphRun {
     /// A surface with the text settings of the one that the run is drawn into. Its text contrast and gamma change the
     /// masks.
     pub surface: *const PaintingSurface,
+    /// For `glyph_run_font`: whether the run asks for LCD masks, which the host gives where the font draws LCD text
+    /// into the surface. For `make_glyph_masks`: whether the font answered LCD masks.
+    pub lcd: bool,
 }
 
 /// How Skia draws the glyphs of a run.
@@ -292,7 +295,7 @@ pub enum GlyphRunDrawing {
     Nothing,
     /// The host does not hold the font.
     UnknownFont,
-    /// The font has glyphs in color.
+    /// The font has glyphs in color, and the matrix turns, skews or flips, where masks in color are not drawn.
     ColorGlyphs,
     /// As paths, as the glyphs are too large for masks.
     Paths,
@@ -300,6 +303,20 @@ pub enum GlyphRunDrawing {
     SubpixelAntialiasing,
     /// At places that were not measured, such as without subpixel positions.
     UnmeasuredPlacement,
+}
+
+/// What the masks of the glyphs of a run hold.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GlyphMaskFormat {
+    /// One byte of coverage per pixel.
+    #[default]
+    Coverage,
+    /// Three bytes of coverage per pixel, for the red, the green and the blue part of the pixel in this order, for LCD
+    /// text.
+    Lcd,
+    /// Four bytes per pixel: the glyph in its own colors, premultiplied BGRA, as for emoji.
+    Color,
 }
 
 /// How the pixels of an image frame are stored, for the GPU.
@@ -345,6 +362,8 @@ pub struct FfiGlyphRunFont {
     /// Whether the masks can differ from the coverage that Skia draws for the run, as those that FreeType makes for a
     /// synthetic bold do.
     pub masks_differ_from_skia: bool,
+    /// What the masks hold. LCD masks depend on the color through the top 3 bits of each channel.
+    pub mask_format: GlyphMaskFormat,
     /// Everything else that the masks depend on: the typeface, the size and style of the font, the linear part of the
     /// matrix, and the text settings of the surface. Equal words name the same masks.
     pub strike: [u32; STRIKE_WORDS],
@@ -417,10 +436,12 @@ pub struct FfiRasterHost {
     pub end_painting: unsafe extern "C" fn(*mut c_void),
     /// Writes how Skia draws the glyphs of the run.
     pub glyph_run_font: unsafe extern "C" fn(*mut c_void, *const FfiGlyphRun, *mut FfiGlyphRunFont),
-    /// Makes the masks of glyphs of a run that Skia draws from masks, as Skia draws each glyph alone in the color, which
-    /// is opaque: with FreeType on Linux, and with Skia elsewhere. Hands each mask to the receiver with the index of its
-    /// request, the rect it covers next to the pixel that the glyph is placed at, and its coverage, one byte per pixel,
-    /// row after row. A rect with a negative width tells that no mask could be made.
+    /// Makes the masks of glyphs of a run that Skia draws from masks, as Skia draws each glyph alone in the color,
+    /// which is opaque except for LCD masks: with FreeType on Linux, and with Skia elsewhere and for glyphs in color.
+    /// Hands each mask to the receiver with the index of its request, the rect it covers next to the pixel that the
+    /// glyph is placed at, and its pixels row after row, with the bytes per pixel of the format that `glyph_run_font`
+    /// answered. A mask of one byte per pixel can also stand for an LCD mask, as gray coverage. A rect with a negative
+    /// width tells that no mask could be made.
     pub make_glyph_masks: unsafe extern "C" fn(
         *mut c_void,
         *const FfiGlyphRun,

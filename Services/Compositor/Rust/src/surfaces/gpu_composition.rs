@@ -692,7 +692,7 @@ impl GpuComposition {
         self.paint_depth.set(depth + 1);
         let work_before = self.frame.borrow().gpu_work();
         let start = Instant::now();
-        let target_state = self.state_to_paint_on_gpu(surface, allows_lcd_text);
+        let target_state = self.state_to_paint_on_gpu(surface);
         let on_gpu = target_state.is_ok();
         match target_state {
             Ok(state) => self.paint_on_gpu(context_id, surface, state, resources, allows_lcd_text, paint),
@@ -727,15 +727,8 @@ impl GpuComposition {
     }
 
     /// The matrix and the clip of the canvas of the surface, where a painter of the GPU can paint into it.
-    fn state_to_paint_on_gpu(
-        self: &Rc<Self>,
-        surface: &Rc<PaintingSurface>,
-        allows_lcd_text: bool,
-    ) -> Result<FfiCanvasState, WholeSkiaPaint> {
+    fn state_to_paint_on_gpu(self: &Rc<Self>, surface: &Rc<PaintingSurface>) -> Result<FfiCanvasState, WholeSkiaPaint> {
         let state = self.canvas_state(surface);
-        if allows_lcd_text && state.draws_lcd_text {
-            return Err(WholeSkiaPaint::LcdText);
-        }
         if !state.is_scale_translate || !state.clip_is_rect {
             return Err(WholeSkiaPaint::TargetState);
         }
@@ -835,9 +828,14 @@ impl GpuComposition {
     /// lies in that target, see `Renderer::render_part()`. It starts at a multiple of `LAYER_TEXTURE_STEP` where it fits,
     /// so that the parts of a frame have few origins. A spare texture that is a little larger is taken where there is
     /// one, as layers whose bounds change in each frame, as in an animation, would make a texture in each frame. Else the
-    /// sides of a new texture are multiples of the step where the target is large enough.
-    pub(super) fn take_layer_part(&self, bounds: IntRect, size: IntSize) -> (Texture, TargetPart) {
+    /// sides of a new texture are multiples of the step where the target is large enough. Bounds that reach past the
+    /// target, as those of the layer of a filter, get a part that holds them whole, past the edges of the target. None
+    /// where a texture cannot hold them.
+    pub(super) fn take_layer_part(&self, bounds: IntRect, size: IntSize) -> Option<(Texture, TargetPart)> {
         let (whole_width, whole_height) = (size.width.max(1) as u32, size.height.max(1) as u32);
+        if !bounds.is_empty() && !rect_of_size(size).contains_rect(bounds) {
+            return self.take_part_past_target(bounds, whole_width, whole_height);
+        }
         // The first pixel and the pixel past the end of the bounds on an axis, and where a texture starts at the step.
         let axis = |start: i32, length: i32, whole: u32| {
             let start = start.clamp(0, whole as i32 - 1) as u32;
@@ -851,6 +849,48 @@ impl GpuComposition {
             side(aligned_x, end_x, whole_width),
             side(aligned_y, end_y, whole_height),
         );
+        let texture = self.take_spare_layer_texture(width, height, whole_width, whole_height);
+        // A texture that does not fit past the start lies against the far edge of the target, and still holds the
+        // bounds.
+        let part = TargetPart {
+            x: aligned_x.min(whole_width - texture.width()) as i32,
+            y: aligned_y.min(whole_height - texture.height()) as i32,
+            width: whole_width,
+            height: whole_height,
+        };
+        Some((texture, part))
+    }
+
+    /// A part for bounds that reach past the target, which starts at a multiple of `LAYER_TEXTURE_STEP` before them.
+    fn take_part_past_target(
+        &self,
+        bounds: IntRect,
+        whole_width: u32,
+        whole_height: u32,
+    ) -> Option<(Texture, TargetPart)> {
+        let max_side = self.max_texture_side();
+        let step = i64::from(LAYER_TEXTURE_STEP);
+        let axis = |start: i32, length: i32| {
+            let aligned = i64::from(start).div_euclid(step) * step;
+            let side = ((i64::from(start) + i64::from(length) - aligned).max(1) as u64).next_multiple_of(step as u64);
+            (side <= u64::from(max_side)).then_some((aligned as i32, side as u32))
+        };
+        let (x, width) = axis(bounds.x, bounds.width)?;
+        let (y, height) = axis(bounds.y, bounds.height)?;
+        let texture = self.take_spare_layer_texture(width, height, max_side, max_side);
+        Some((
+            texture,
+            TargetPart {
+                x,
+                y,
+                width: whole_width,
+                height: whole_height,
+            },
+        ))
+    }
+
+    /// A spare texture of at least the size and at most twice its texels, within the largest sides given, or a new one.
+    fn take_spare_layer_texture(&self, width: u32, height: u32, max_width: u32, max_height: u32) -> Texture {
         let texels = |width: u32, height: u32| u64::from(width) * u64::from(height);
         let mut spares = self.spare_textures.borrow_mut();
         let fitting = spares
@@ -860,28 +900,19 @@ impl GpuComposition {
                 let (spare_width, spare_height) = (texture.width(), texture.height());
                 spare_width >= width
                     && spare_height >= height
-                    && spare_width <= whole_width
-                    && spare_height <= whole_height
+                    && spare_width <= max_width
+                    && spare_height <= max_height
                     && texels(spare_width, spare_height) <= 2 * texels(width, height)
             })
             .min_by_key(|(_, (texture, _))| texels(texture.width(), texture.height()))
             .map(|(index, _)| index);
-        let texture = match fitting {
+        match fitting {
             Some(index) => spares.swap_remove(index).0,
             None => {
                 drop(spares);
                 self.renderer.borrow().create_texture(width, height)
             }
-        };
-        // A texture that does not fit past the start lies against the far edge of the target, and still holds the
-        // bounds.
-        let part = TargetPart {
-            x: aligned_x.min(whole_width - texture.width()) as i32,
-            y: aligned_y.min(whole_height - texture.height()) as i32,
-            width: whole_width,
-            height: whole_height,
-        };
-        (texture, part)
+        }
     }
 
     /// A spare texture of the size, or a new one.
@@ -980,7 +1011,7 @@ impl GpuComposition {
         self.render_part(
             &list.target,
             list.part,
-            &list.draws(glyphs.atlas(), &clips, &shadows, &filters),
+            &list.draws(&glyphs, &clips, &shadows, &filters),
         );
         drop(filters);
         drop(graphs);
@@ -1018,6 +1049,11 @@ impl GpuComposition {
     /// The cache of gradients.
     pub(super) fn gradients(&self) -> &RefCell<GradientCache> {
         &self.gradients
+    }
+
+    /// Whether the renderer draws LCD masks, see `Renderer::supports_lcd_masks()`.
+    pub(super) fn supports_lcd_masks(&self) -> bool {
+        self.renderer.borrow().supports_lcd_masks()
     }
 
     pub(super) fn list_budget(&self) -> ListBudget {
@@ -1106,7 +1142,10 @@ impl GpuComposition {
 
     /// The copy of a mask that native glyph runs draw, which the check against Skia keeps.
     pub(super) fn glyph_coverage(&self, mask: &PlacedMask) -> Option<Vec<u8>> {
-        self.glyphs.borrow().coverage_of(mask.location).map(<[u8]>::to_vec)
+        self.glyphs
+            .borrow()
+            .coverage_of(mask.location, mask.format)
+            .map(<[u8]>::to_vec)
     }
 
     pub(super) fn differential_counters(&self) -> std::cell::RefMut<'_, DifferentialCounters> {

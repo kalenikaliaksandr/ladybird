@@ -11,10 +11,14 @@
 //!
 //! Each glyph run that the GPU draws is also checked alone: Skia draws the run in its color made opaque on a
 //! transparent surface, under the same matrix, so that the alpha it leaves is its coverage. That coverage is compared
-//! with the masks that the GPU drew, laid over each other. Where Skia covers a pixel fully or not at all, the masks
-//! must agree exactly, or a mask or its place is wrong. Elsewhere, glyphs that overlap can round differently. Runs whose
-//! masks the host tells can differ from Skia's coverage, as those that FreeType makes for a synthetic bold, are counted
-//! apart and not logged, and the pixels in their bounds are counted apart from the other pixels of the paint.
+//! with the masks that the GPU drew, laid over each other, where the alpha of a mask in color is its coverage. Where
+//! Skia covers a pixel fully or not at all, the masks must agree exactly, or a mask or its place is wrong. Elsewhere,
+//! glyphs that overlap can round differently. Runs whose masks the host tells can differ from Skia's coverage, as those
+//! that FreeType makes for a synthetic bold, are counted apart and not logged, and the pixels in their bounds are
+//! counted apart from the other pixels of the paint. A run of LCD masks is drawn by Skia as LCD text in its own color
+//! over black and over white instead, and each part of a pixel has the coverage 255 less the difference of the two;
+//! that is compared with the LCD masks times the alpha of the color, part by part. Its pixels in the paint are compared
+//! with the LCD text of Skia.
 //!
 //! The painter answers the queries of the replay from its own save stack. Unless the variable is set to "lazy", its
 //! Skia painter starts with the paint, and each answer, the matrix and the clip of each GPU draw, and the bounds of each
@@ -47,7 +51,7 @@
 //! than Skia's by a pixel. Those answers are counted apart, and the pixels that only the wider bounds hold are checked:
 //! nothing that the replay draws for such an answer should show there.
 
-use crate::raster_host::PaintingResources;
+use crate::raster_host::{GlyphMaskFormat, PaintingResources};
 use crate::surfaces::canvas_state::{Edges, MatrixClass, normalized_perspective};
 use crate::surfaces::glyph_masks::PlacedMask;
 use crate::surfaces::gpu_composition::{GpuComposition, GpuSide, rect_of_size};
@@ -61,9 +65,9 @@ use compositor_renderer::{
     AffineTransform, ClipMode, Color as GpuColor, CornerRadii, Coverage, Draw, FillRule, PathElement, PathRasterizer,
     Point, Rect, Texture, Transform,
 };
-use libcompositing_rust::display_list::commands::DrawGlyphRun;
-use libcompositing_rust::host::FfiRasterPainter;
-use libgfx_rust::{FloatMatrix4x4, IntRect};
+use libcompositing_rust::display_list::commands::{DisplayListCommandType, DrawGlyphRun};
+use libcompositing_rust::host::{FfiRasterPainter, ResolvedFillRect};
+use libgfx_rust::{Color, CompositingAndBlendingOperator, FloatMatrix4x4, IntRect};
 use std::rc::Rc;
 
 /// How many differing paints are logged.
@@ -175,6 +179,8 @@ pub struct DifferentialCounters {
     /// Glyph runs under a matrix that only scales by positive factors and translates, and under other matrices.
     glyph_runs: GlyphRunCounters,
     transformed_glyph_runs: GlyphRunCounters,
+    /// Glyph runs of LCD masks, whose pixels count each part of a pixel apart.
+    lcd_glyph_runs: GlyphRunCounters,
     /// Glyph runs whose masks can differ from Skia's coverage. Pixels in their bounds are not compared with the other
     /// pixels of a paint, but counted here: the paints with such pixels that differ by more than one level, those
     /// pixels, and the largest difference.
@@ -522,7 +528,7 @@ impl DifferentialCounters {
              \"scratch_left_with_pixels\":{},\"paints_with_native_text\":{},\
              \"paints_with_native_text_beyond_one_level\":{},\"text_pixels_beyond_one_level\":{},\
              \"text_pixels_beyond_one_level_under_several_runs\":{},\"text_pixels_beyond_one_level_in_native_layers\":{},\
-             \"text_pixels_by_difference\":{:?},\"glyph_runs\":{},\"transformed_glyph_runs\":{},\
+             \"text_pixels_by_difference\":{:?},\"glyph_runs\":{},\"transformed_glyph_runs\":{},\"lcd_glyph_runs\":{},\
              \"glyph_runs_with_other_masks\":{},\"paints_beyond_one_level_under_other_masks\":{},\
              \"pixels_under_other_masks_differing\":{},\"largest_under_other_masks\":{},\"image_draws\":{},\
              \"image_draws_by_call\":{{{}}},\"answers_compared\":{},\"answers_differing\":{{{}}},\
@@ -543,6 +549,7 @@ impl DifferentialCounters {
             self.text_pixels_by_difference,
             self.glyph_runs.to_json(),
             self.transformed_glyph_runs.to_json(),
+            self.lcd_glyph_runs.to_json(),
             self.glyph_runs_with_other_masks.to_json(),
             self.paints_beyond_one_level_under_other_masks,
             self.pixels_under_other_masks_differing,
@@ -687,6 +694,19 @@ impl Reference {
         let Some(surface) = self.transparent_surface(composition, like) else {
             return;
         };
+        if masks.iter().any(|mask| mask.format == GlyphMaskFormat::Lcd) {
+            let run = LcdRunToCheck {
+                command_type,
+                command: &run,
+                payload,
+                matrix,
+                region,
+                masks,
+                masks_differ_from_skia,
+            };
+            self.check_lcd_glyph_run(composition, &surface, context_id, resources, &run);
+            return;
+        }
 
         // Only the region is compared and set back to transparent, so Skia draws nothing outside it.
         let host = composition.host();
@@ -722,11 +742,17 @@ impl Reference {
             let Some(bytes) = composition.glyph_coverage(mask) else {
                 continue;
             };
+            // NB: The alpha of a mask in color is its coverage.
+            let (bytes_per_pixel, offset) = match mask.format {
+                GlyphMaskFormat::Color => (4, 3),
+                _ => (1, 0),
+            };
             let rect = rect_of(mask);
             let overlap = rect.intersected(region);
             for y in overlap.y..overlap.bottom() {
                 for x in overlap.x..overlap.right() {
-                    let value = u32::from(bytes[((y - rect.y) * rect.width + x - rect.x) as usize]);
+                    let pixel = ((y - rect.y) * rect.width + x - rect.x) as usize;
+                    let value = u32::from(bytes[pixel * bytes_per_pixel + offset]);
                     let index = (y - region.y) as usize * width + (x - region.x) as usize;
                     let below = u32::from(coverage[index]);
                     coverage[index] = ((value * 255 + below * (255 - value) + 127) / 255) as u8;
@@ -825,6 +851,153 @@ impl Reference {
                 matrix.elements[1][1],
                 matrix.elements[0][3],
                 matrix.elements[1][3],
+            );
+        }
+    }
+
+    /// Compares the LCD masks of a glyph run with the coverage of each part of a pixel that Skia draws for the run
+    /// alone, see the docs at the top. Skia draws LCD text over the background of a fill of the whole surface, which
+    /// the clip of the region limits.
+    fn check_lcd_glyph_run(
+        &mut self,
+        composition: &Rc<GpuComposition>,
+        surface: &Rc<PaintingSurface>,
+        context_id: u64,
+        resources: PaintingResources,
+        run: &LcdRunToCheck<'_>,
+    ) {
+        let host = composition.host();
+        let region = run.region;
+        let size = surface.size();
+        let (width, height) = (region.width as usize, region.height as usize);
+        // Per part of each pixel of the region, in the order blue, green, red: over black, then over white.
+        let mut drawn = [vec![0u8; width * height * 3], vec![0u8; width * height * 3]];
+        for (background, out) in [Color::from_rgb(0, 0, 0), Color::from_rgb(255, 255, 255)]
+            .into_iter()
+            .zip(&mut drawn)
+        {
+            // SAFETY: The host outlives this, and the surface is live.
+            let save_count = unsafe {
+                let save_count = (host.surface_save)(Rc::as_ptr(surface));
+                (host.surface_clip_rect)(Rc::as_ptr(surface), region);
+                save_count
+            };
+            let painter = composition.begin_painting(context_id, surface, resources, true);
+            let fill = ResolvedFillRect {
+                rect: rect_of_size(size),
+                color: background,
+                compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+            };
+            painter_calls::forward(&painter, Call::FillRect(&fill));
+            painter_calls::forward(&painter, Call::SetMatrix(run.matrix));
+            painter_calls::forward(
+                &painter,
+                Call::PlayCommand {
+                    command_type: run.command_type,
+                    command: (&raw const *run.command).cast(),
+                    payload: run.payload,
+                },
+            );
+            composition.end_painting();
+            // SAFETY: The host outlives this, and the surface is live.
+            unsafe { (host.surface_restore_to_count)(Rc::as_ptr(surface), save_count) };
+            let Some((pixels, stride)) = composition.memory_pixels(surface, true) else {
+                return;
+            };
+            for y in 0..height {
+                let row = (region.y as usize + y) * stride + region.x as usize * 4;
+                for x in 0..width {
+                    out[(y * width + x) * 3..][..3].copy_from_slice(&pixels[row + x * 4..][..3]);
+                }
+                pixels[row..row + width * 4].fill(0);
+            }
+        }
+
+        // The masks laid over each other, part by part, in the order red, green, blue, times the alpha.
+        let alpha = u32::from(run.command.color.alpha());
+        let mut coverage = vec![0u8; width * height * 3];
+        for mask in run.masks {
+            let Some(bytes) = composition.glyph_coverage(mask) else {
+                continue;
+            };
+            let rect = IntRect::new(mask.x, mask.y, mask.location.rect.width, mask.location.rect.height);
+            let overlap = rect.intersected(region);
+            for y in overlap.y..overlap.bottom() {
+                for x in overlap.x..overlap.right() {
+                    let source = ((y - rect.y) * rect.width + x - rect.x) as usize * 3;
+                    let index = ((y - region.y) as usize * width + (x - region.x) as usize) * 3;
+                    for part in 0..3 {
+                        let value = (u32::from(bytes[source + part]) * alpha + 127) / 255;
+                        let below = u32::from(coverage[index + part]);
+                        coverage[index + part] = ((value * 255 + below * (255 - value) + 127) / 255) as u8;
+                    }
+                }
+            }
+        }
+
+        if self.glyph_runs_at.is_empty() {
+            self.glyph_runs_at = vec![0; size.width as usize * size.height as usize];
+        }
+        if run.masks_differ_from_skia {
+            if self.other_masks_at.is_empty() {
+                self.other_masks_at = vec![false; size.width as usize * size.height as usize];
+            }
+            for y in region.y..region.bottom() {
+                let row = y as usize * size.width as usize;
+                self.other_masks_at[row + region.x as usize..row + region.right() as usize].fill(true);
+            }
+        }
+        let mut totals = composition.differential_counters();
+        let counters = if run.masks_differ_from_skia {
+            &mut totals.glyph_runs_with_other_masks
+        } else {
+            &mut totals.lcd_glyph_runs
+        };
+        counters.runs += 1;
+        counters.pixels += (width * height) as u64;
+        let mut differing = 0;
+        let mut first_bad_difference = None;
+        for y in 0..height {
+            for x in 0..width {
+                let index = (y * width + x) * 3;
+                let ours = [coverage[index], coverage[index + 1], coverage[index + 2]];
+                let (black, white) = (&drawn[0][index..][..3], &drawn[1][index..][..3]);
+                // In memory, the parts are blue, green, red.
+                let skia = [2, 1, 0].map(|part| 255 - white[part].saturating_sub(black[part]));
+                let covered = ours.iter().chain(&skia).any(|value| *value != 0);
+                let runs =
+                    &mut self.glyph_runs_at[(region.y as usize + y) * size.width as usize + region.x as usize + x];
+                *runs = runs.saturating_add(u8::from(covered));
+                let difference = skia.iter().zip(&ours).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+                if difference == 0 {
+                    continue;
+                }
+                differing += 1;
+                counters.largest_difference = counters.largest_difference.max(difference);
+                counters.pixels_beyond_one_level += u64::from(difference > 1);
+                let at_full_or_no_coverage = skia.iter().any(|value| *value == 0 || *value == 255);
+                if at_full_or_no_coverage && difference > 1 {
+                    counters.pixels_differing_at_full_or_no_coverage += 1;
+                }
+                if difference > 2 && first_bad_difference.is_none() {
+                    first_bad_difference = Some((region.x + x as i32, region.y + y as i32, skia, ours));
+                }
+            }
+        }
+        counters.pixels_differing += differing;
+        counters.runs_differing += u64::from(differing != 0);
+        let logs = first_bad_difference.is_some()
+            && !run.masks_differ_from_skia
+            && counters.runs_logged < LOGGED_GLYPH_RUN_COUNT;
+        counters.runs_logged += u64::from(logs);
+        drop(totals);
+        if logs && let Some((x, y, skia, ours)) = first_bad_difference {
+            ak::warnln!(
+                "Compositor: wgpu paint check: LCD glyph run of font {} of context {context_id} with {} masks in \
+                 {region:?} differs from Skia in {differing} pixels; at ({x}, {y}) Skia covers the parts {skia:?} and \
+                 the masks {ours:?}",
+                run.command.font_id.0,
+                run.masks.len(),
             );
         }
     }
@@ -1528,6 +1701,7 @@ impl Reference {
         let mut differing_under_other_masks = 0u64;
         let other_masks_at = &self.other_masks_at;
         let mut first = None;
+        let mut worst = None;
         let mut bounds = IntRect::default();
         for y in 0..size.height as usize {
             let gpu_row = &gpu[y * row_size..][..row_size];
@@ -1550,6 +1724,9 @@ impl Reference {
                     continue;
                 }
                 differing += 1;
+                if difference > largest {
+                    worst = Some((x, y, [a[0], a[1], a[2], a[3]], [b[0], b[1], b[2], b[3]]));
+                }
                 largest = largest.max(difference);
                 let point = IntRect::new(x as i32, y as i32, 1, 1);
                 bounds = bounds.united(point);
@@ -1720,7 +1897,7 @@ impl Reference {
         }
         ak::warnln!(
             "Compositor: wgpu paint check: {}x{} paint differs in {} pixels by up to {} within {:?}; first beyond one \
-             level at ({}, {}): GPU {:?} Skia {:?} (BGRA); the GPU drew there, last first:{}; paint: {}",
+             level at ({}, {}): GPU {:?} Skia {:?} (BGRA); the GPU drew there, last first:{}; most at {:?}; paint: {}",
             size.width,
             size.height,
             differing,
@@ -1731,6 +1908,7 @@ impl Reference {
             gpu_pixel,
             skia_pixel,
             there,
+            worst,
             counters.to_json()
         );
     }
@@ -1739,6 +1917,17 @@ impl Reference {
 fn skia_pixels_of(pixels: &[u8], stride: usize, x: i32, y: i32) -> [u8; 4] {
     let start = y as usize * stride + x as usize * 4;
     [pixels[start], pixels[start + 1], pixels[start + 2], pixels[start + 3]]
+}
+
+/// A glyph run of LCD masks to check, see `Reference::check_lcd_glyph_run()`.
+struct LcdRunToCheck<'a> {
+    command_type: DisplayListCommandType,
+    command: &'a DrawGlyphRun,
+    payload: &'a [u8],
+    matrix: &'a FloatMatrix4x4,
+    region: IntRect,
+    masks: &'a [PlacedMask],
+    masks_differ_from_skia: bool,
 }
 
 /// What a mask of the check of native draws stands for.

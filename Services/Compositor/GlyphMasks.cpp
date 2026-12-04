@@ -57,19 +57,29 @@ static bool typeface_has_color_glyphs(SkTypeface const& typeface)
 
 #if defined(AK_OS_LINUX) && defined(USE_FONTCONFIG)
 static bool freetype_masks_differ_from_skia(Gfx::Font const&);
+static bool freetype_makes_lcd_masks(SkSurfaceProps const&);
 #endif
 
 RustFFI::FfiGlyphRunFont describe_glyph_run_font(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, SkSurfaceProps const& properties)
 {
     RustFFI::FfiGlyphRunFont result {};
     result.ascent = font.pixel_metrics().ascent;
-    // NB: A painter of the GPU never draws LCD text, see GpuComposition::paint().
     auto sk_font = glyph_run_skia_font(font, run.scale, run.font_smoothing, false);
     if (!sk_font.has_value()) {
         result.drawing = RustFFI::GlyphRunDrawing::Nothing;
         return result;
     }
-    if (sk_font->getEdging() == SkFont::Edging::kSubpixelAntiAlias) {
+    bool has_color_glyphs = typeface_has_color_glyphs(*sk_font->getTypeface());
+    // NB: Only FreeType makes LCD masks, and not for fonts with glyphs in color. Where it does not, the run draws gray
+    //     coverage.
+    bool asks_for_lcd_text = false;
+#if defined(AK_OS_LINUX) && defined(USE_FONTCONFIG)
+    asks_for_lcd_text = run.lcd && !has_color_glyphs && freetype_makes_lcd_masks(properties);
+#endif
+    if (asks_for_lcd_text)
+        sk_font = glyph_run_skia_font(font, run.scale, run.font_smoothing, true);
+    bool draws_lcd_text = sk_font->getEdging() == SkFont::Edging::kSubpixelAntiAlias;
+    if (draws_lcd_text && !asks_for_lcd_text) {
         result.drawing = RustFFI::GlyphRunDrawing::SubpixelAntialiasing;
         return result;
     }
@@ -79,11 +89,12 @@ RustFFI::FfiGlyphRunFont describe_glyph_run_font(Gfx::Font const& font, RustFFI:
         return result;
     }
     auto const& typeface = *sk_font->getTypeface();
-    if (typeface_has_color_glyphs(typeface)) {
+    bool is_upright = run.matrix_skew_x == 0 && run.matrix_skew_y == 0 && run.matrix_scale_x > 0 && run.matrix_scale_y > 0;
+    // NB: Masks in color are drawn at whole pixels of an upright matrix only.
+    if (has_color_glyphs && !is_upright) {
         result.drawing = RustFFI::GlyphRunDrawing::ColorGlyphs;
         return result;
     }
-    bool is_upright = run.matrix_skew_x == 0 && run.matrix_skew_y == 0 && run.matrix_scale_x > 0 && run.matrix_scale_y > 0;
 #if defined(AK_OS_MACOS) || defined(AK_OS_WINDOWS)
     // NB: How Skia places glyphs under a matrix that turns, skews or flips was only measured with FreeType.
     if (!is_upright) {
@@ -107,6 +118,8 @@ RustFFI::FfiGlyphRunFont describe_glyph_run_font(Gfx::Font const& font, RustFFI:
         return result;
     }
     result.drawing = RustFFI::GlyphRunDrawing::Masks;
+    if (draws_lcd_text)
+        result.mask_format = RustFFI::GlyphMaskFormat::Lcd;
 #if defined(AK_OS_MACOS) || defined(AK_OS_WINDOWS)
     // NB: Only the masks of FreeType were measured to depend on the luminance class of the color alone.
     result.masks_follow_luminance = false;
@@ -116,6 +129,13 @@ RustFFI::FfiGlyphRunFont describe_glyph_run_font(Gfx::Font const& font, RustFFI:
 #if defined(AK_OS_LINUX) && defined(USE_FONTCONFIG)
     result.masks_differ_from_skia = freetype_masks_differ_from_skia(font);
 #endif
+    // Skia draws the masks in color, see make_glyph_masks(). The glyphs that are not in color take the color of the
+    // run.
+    if (has_color_glyphs) {
+        result.mask_format = RustFFI::GlyphMaskFormat::Color;
+        result.masks_follow_luminance = false;
+        result.masks_differ_from_skia = false;
+    }
     auto flags = static_cast<u32>(sk_font->getEdging())
         | static_cast<u32>(sk_font->getHinting()) << 2
         | static_cast<u32>(sk_font->isEmbolden()) << 4
@@ -146,7 +166,8 @@ RustFFI::FfiGlyphRunFont describe_glyph_run_font(Gfx::Font const& font, RustFFI:
     return result;
 }
 
-static void make_glyph_masks_with_skia(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, SkSurfaceProps const& properties, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, void* receiver, GlyphMaskReceiver receive)
+// Makes masks of coverage, or with `in_color`, masks of premultiplied BGRA for glyphs in color.
+static void make_glyph_masks_with_skia(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, SkSurfaceProps const& properties, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, void* receiver, GlyphMaskReceiver receive, bool in_color = false)
 {
     auto const no_mask = Gfx::IntRect { 0, 0, -1, -1 };
     auto sk_font = glyph_run_skia_font(font, run.scale, run.font_smoothing, false);
@@ -224,10 +245,17 @@ static void make_glyph_masks_with_skia(Gfx::Font const& font, RustFFI::FfiGlyphR
             if (left == 0 || top == 0 || right == width - 1 || bottom == height - 1)
                 continue;
             made = { left - origin_x, top - origin_y, right - left + 1, bottom - top + 1 };
-            mask.resize(static_cast<size_t>(made.width()) * made.height());
+            size_t bytes_per_pixel = in_color ? 4 : 1;
+            mask.resize(static_cast<size_t>(made.width()) * made.height() * bytes_per_pixel);
             for (int y = 0; y < made.height(); ++y) {
-                for (int x = 0; x < made.width(); ++x)
-                    mask[y * made.width() + x] = pixels[(top + y) * width + left + x] >> 24;
+                for (int x = 0; x < made.width(); ++x) {
+                    auto pixel = pixels[(top + y) * width + left + x];
+                    auto* out = &mask[(static_cast<size_t>(y) * made.width() + x) * bytes_per_pixel];
+                    if (in_color)
+                        __builtin_memcpy(out, &pixel, 4);
+                    else
+                        *out = pixel >> 24;
+                }
             }
             break;
         }
@@ -571,6 +599,65 @@ static bool freetype_masks_differ_from_skia(Gfx::Font const& font)
     return mask_producer() != MaskProducer::Skia && font.synthesis().bold;
 }
 
+// The coverage of FreeType is adjusted for the text settings that the surfaces of Linux have.
+static bool has_text_settings_of_linux(SkSurfaceProps const& properties)
+{
+    auto expected = skia_text_surface_properties(SkSurfaceProps::kDefault_Flag, false);
+    return properties.textContrast() == expected.textContrast() && properties.textGamma() == expected.textGamma();
+}
+
+// Only FreeType makes LCD masks, for surfaces with a subpixel order and the text settings of Linux.
+static bool freetype_makes_lcd_masks(SkSurfaceProps const& properties)
+{
+    return mask_producer() != MaskProducer::Skia && properties.pixelGeometry() != kUnknown_SkPixelGeometry && has_text_settings_of_linux(properties);
+}
+
+static Gfx::FontSubpixelOrder subpixel_order_of(SkPixelGeometry geometry)
+{
+    switch (geometry) {
+    case kBGR_H_SkPixelGeometry:
+        return Gfx::FontSubpixelOrder::BGR;
+    case kRGB_V_SkPixelGeometry:
+        return Gfx::FontSubpixelOrder::VerticalRGB;
+    case kBGR_V_SkPixelGeometry:
+        return Gfx::FontSubpixelOrder::VerticalBGR;
+    default:
+        return Gfx::FontSubpixelOrder::RGB;
+    }
+}
+
+// Makes LCD masks with FreeType, and has Skia make gray coverage for the glyphs that FreeType leaves over. Answers
+// false where FreeType does not make LCD masks for the surface.
+static bool make_lcd_glyph_masks_from_freetype(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, SkSurfaceProps const& properties, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, void* receiver, GlyphMaskReceiver receive)
+{
+    if (!freetype_makes_lcd_masks(properties))
+        return false;
+    auto options = font_rendering_options(font, run.scale);
+    FreeTypeMaskSettings settings {
+        .hinting_style = options.hinting_style,
+        .force_autohinting = options.force_autohinting,
+        .for_tests = uses_test_font_rendering(),
+    };
+    auto& totals = ::Compositor::totals();
+    ++totals.runs;
+    Vector<FreeTypeLeftOver> left_over;
+    make_lcd_glyph_masks_with_freetype(font, run, settings, subpixel_order_of(properties.pixelGeometry()), color, requests, receiver, receive, left_over);
+    if (!left_over.is_empty()) {
+        Vector<RustFFI::FfiGlyphMaskRequest> subset;
+        Vector<size_t> indices;
+        for (auto const& left : left_over) {
+            subset.append(requests[left.request_index]);
+            indices.append(left.request_index);
+            ++totals.masks_left_to_skia[to_underlying(left.reason)];
+        }
+        RequestSubset remap { indices.span(), receiver, receive };
+        make_glyph_masks_with_skia(font, run, properties, color, subset.span(), &remap, receive_for_subset);
+    }
+    totals.masks_from_freetype += requests.size() - left_over.size();
+    log_totals_if_due();
+    return true;
+}
+
 // Makes the masks with FreeType, and those that FreeType leaves over with Skia. Answers false where Skia makes all.
 static bool make_glyph_masks_from_freetype(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, SkSurfaceProps const& properties, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, void* receiver, GlyphMaskReceiver receive)
 {
@@ -578,9 +665,7 @@ static bool make_glyph_masks_from_freetype(Gfx::Font const& font, RustFFI::FfiGl
     if (producer == MaskProducer::Skia)
         return false;
     auto& totals = ::Compositor::totals();
-    // The coverage of FreeType is adjusted for the text settings that the surfaces of Linux have.
-    auto expected = skia_text_surface_properties(SkSurfaceProps::kDefault_Flag, false);
-    if (properties.textContrast() != expected.textContrast() || properties.textGamma() != expected.textGamma()) {
+    if (!has_text_settings_of_linux(properties)) {
         ++totals.runs_with_other_text_settings;
         log_totals_if_due();
         return false;
@@ -667,7 +752,14 @@ void log_glyph_mask_totals_before_exit()
 
 void make_glyph_masks(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, SkSurfaceProps const& properties, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, void* receiver, GlyphMaskReceiver receive)
 {
+    // Skia draws each glyph of a font with glyphs in color alone, and the mask keeps its pixels.
+    if (auto sk_font = glyph_run_skia_font(font, run.scale, run.font_smoothing, false); sk_font.has_value() && typeface_has_color_glyphs(*sk_font->getTypeface())) {
+        make_glyph_masks_with_skia(font, run, properties, color, requests, receiver, receive, true);
+        return;
+    }
 #if defined(AK_OS_LINUX) && defined(USE_FONTCONFIG)
+    if (run.lcd && make_lcd_glyph_masks_from_freetype(font, run, properties, color, requests, receiver, receive))
+        return;
     if (make_glyph_masks_from_freetype(font, run, properties, color, requests, receiver, receive))
         return;
 #endif
