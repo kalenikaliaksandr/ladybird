@@ -11,20 +11,17 @@ use libcompositing_rust::display_list::commands::{
     ClipMode, DisplayListCommand, DisplayListCommandType, ReplayClip, ReplayLayer, ReplayMask,
 };
 use libcompositing_rust::host::{
-    CompositedContextDraw, FfiRasterPainter, IsolatedGroup, PresentedScrollbar, ResolvedFillRect,
+    CanvasAtStart, CompositedContextDraw, FfiRasterPainter, IsolatedGroup, PresentedScrollbar, ResolvedFillRect,
     ResolvedFillRectWithRoundedCorners, SurfaceDraw, TileRaster, VectorImagePlacement, VectorImageReplay,
 };
 use libgfx_rust::path::ffi::PathGeometryData;
-use libgfx_rust::{AffineTransform, FloatMatrix4x4, FloatVector3, IntRect, MaskKind, WindingRule};
+use libgfx_rust::{AffineTransform, FloatMatrix4x4, FloatVector3, MaskKind, WindingRule};
 use std::ffi::c_void;
 
 /// One call of the raster painter, with what it was given.
 #[derive(Clone, Copy)]
 pub enum Call<'a> {
-    CanvasMatrix,
     SetMatrix(&'a FloatMatrix4x4),
-    WouldBeFullyClippedByPainter(IntRect),
-    DeviceClipBounds,
     PushClip(&'a ReplayClip),
     PushClipPath {
         path: &'a PathGeometryData,
@@ -71,23 +68,18 @@ pub enum Call<'a> {
     DrawSurface(&'a SurfaceDraw),
 }
 
-/// What a painter answers to a call. Most calls get no answer.
+/// What a painter answers to a call. Only the calls that begin a tile raster or a vector image get an answer.
 #[derive(Clone, Copy, Debug)]
 pub enum Answer {
     Nothing,
-    Matrix(FloatMatrix4x4),
     Bool(bool),
-    Rect(IntRect),
     VectorImage(VectorImageReplay),
 }
 
 /// The entry points of the raster painter, in the order of `Entry::ALL`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Entry {
-    CanvasMatrix,
     SetMatrix,
-    WouldBeFullyClippedByPainter,
-    DeviceClipBounds,
     PushClip,
     PushClipPath,
     PushLayer,
@@ -119,10 +111,7 @@ impl Entry {
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::CanvasMatrix => "canvas_matrix",
             Self::SetMatrix => "set_matrix",
-            Self::WouldBeFullyClippedByPainter => "would_be_fully_clipped_by_painter",
-            Self::DeviceClipBounds => "device_clip_bounds",
             Self::PushClip => "push_clip",
             Self::PushClipPath => "push_clip_path",
             Self::PushLayer => "push_layer",
@@ -169,10 +158,7 @@ pub fn row_name(row: usize) -> String {
 
 impl Entry {
     const ALL: [Self; Self::COUNT] = [
-        Self::CanvasMatrix,
         Self::SetMatrix,
-        Self::WouldBeFullyClippedByPainter,
-        Self::DeviceClipBounds,
         Self::PushClip,
         Self::PushClipPath,
         Self::PushLayer,
@@ -203,10 +189,7 @@ impl Entry {
 impl Call<'_> {
     pub fn entry(&self) -> Entry {
         match self {
-            Self::CanvasMatrix => Entry::CanvasMatrix,
             Self::SetMatrix(_) => Entry::SetMatrix,
-            Self::WouldBeFullyClippedByPainter(_) => Entry::WouldBeFullyClippedByPainter,
-            Self::DeviceClipBounds => Entry::DeviceClipBounds,
             Self::PushClip(_) => Entry::PushClip,
             Self::PushClipPath { .. } => Entry::PushClipPath,
             Self::PushLayer(_) => Entry::PushLayer,
@@ -263,14 +246,13 @@ pub trait CallHandler {
     fn handle(&mut self, call: Call<'_>) -> Answer;
 }
 
-/// A painter whose every call goes to `handler`, which must outlive the painter and not move while it is used.
-pub fn painter_for<H: CallHandler>(handler: &mut H) -> FfiRasterPainter {
+/// A painter whose every call goes to `handler`, which must outlive the painter and not move while it is used, on a
+/// target whose canvas has `start` as the paint begins.
+pub fn painter_for<H: CallHandler>(handler: &mut H, start: CanvasAtStart) -> FfiRasterPainter {
     FfiRasterPainter {
         context: std::ptr::from_mut(handler).cast(),
-        canvas_matrix: canvas_matrix::<H>,
+        start,
         set_matrix: set_matrix::<H>,
-        would_be_fully_clipped_by_painter: would_be_fully_clipped_by_painter::<H>,
-        device_clip_bounds: device_clip_bounds::<H>,
         push_clip: push_clip::<H>,
         push_clip_path: push_clip_path::<H>,
         push_layer: push_layer::<H>,
@@ -308,33 +290,9 @@ unsafe fn handle<H: CallHandler>(context: *mut c_void, call: Call<'_>) -> Answer
 
 // The entry points. The replay calls them with valid pointers that stay valid during the call.
 
-unsafe extern "C" fn canvas_matrix<H: CallHandler>(context: *mut c_void) -> FloatMatrix4x4 {
-    // SAFETY: See above.
-    match unsafe { handle::<H>(context, Call::CanvasMatrix) } {
-        Answer::Matrix(matrix) => matrix,
-        _ => unreachable!("a painter answers canvas_matrix with a matrix"),
-    }
-}
-
 unsafe extern "C" fn set_matrix<H: CallHandler>(context: *mut c_void, matrix: *const FloatMatrix4x4) {
     // SAFETY: See above.
     unsafe { handle::<H>(context, Call::SetMatrix(&*matrix)) };
-}
-
-unsafe extern "C" fn would_be_fully_clipped_by_painter<H: CallHandler>(context: *mut c_void, rect: IntRect) -> bool {
-    // SAFETY: See above.
-    match unsafe { handle::<H>(context, Call::WouldBeFullyClippedByPainter(rect)) } {
-        Answer::Bool(clipped) => clipped,
-        _ => unreachable!("a painter answers would_be_fully_clipped_by_painter with a bool"),
-    }
-}
-
-unsafe extern "C" fn device_clip_bounds<H: CallHandler>(context: *mut c_void) -> IntRect {
-    // SAFETY: See above.
-    match unsafe { handle::<H>(context, Call::DeviceClipBounds) } {
-        Answer::Rect(rect) => rect,
-        _ => unreachable!("a painter answers device_clip_bounds with a rect"),
-    }
 }
 
 unsafe extern "C" fn push_clip<H: CallHandler>(context: *mut c_void, clip: *const ReplayClip) {

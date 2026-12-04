@@ -6,7 +6,7 @@
 
 //! The class of each call of the GPU painter. gpu_painter.rs tells what the painter does with each class:
 //!
-//! 1. State: the matrix, the clip and queries. The painter keeps the save stack itself, see canvas_state.rs.
+//! 1. State: the matrix and the clip. The painter keeps the save stack itself, see canvas_state.rs.
 //! 2. Native leaf: a draw that the GPU does as Skia does, up to the antialiasing of edges that are not on whole pixels.
 //! 3. Native layer: a layer, a mask or an isolated group, with an opacity, a blend mode, a filter or a backdrop filter.
 //!    The GPU draws its content into a texture of its own, or draws the backdrop filter in place. The raster of a tile
@@ -37,10 +37,7 @@ pub enum Class {
 /// The table. A call that it does not name is not native.
 pub fn class_of(call: &Call<'_>) -> Class {
     match *call {
-        Call::CanvasMatrix
-        | Call::SetMatrix(_)
-        | Call::WouldBeFullyClippedByPainter(_)
-        | Call::DeviceClipBounds
+        Call::SetMatrix(_)
         | Call::PushClip(_)
         | Call::PushClipPath { .. }
         | Call::PushClipPathBytes { .. }
