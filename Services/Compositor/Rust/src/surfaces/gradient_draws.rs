@@ -585,11 +585,23 @@ pub(super) fn radial(
     if rect.width <= 0 || rect.height <= 0 {
         return Ok(());
     }
-    // Skia's gradient of a radius of 0, and the stretch of the player for a height of 0, were not measured.
-    if command.size.width <= 0 || command.size.height <= 0 {
-        return Err(LeafFallback::GradientDegenerate);
-    }
+    // Skia was measured to fill the rect with the last color where the circle has no radius, as for a height of 0 with
+    // any width. Where only the width is 0, the player stretches the circle along x by 0, and Skia fills the rect with
+    // opaque black, the color of a paint without a shader. A repeating gradient without a radius was not measured.
     let stops = stops_of(payload, command.color_stops)?;
+    if command.size.width <= 0 || command.size.height <= 0 {
+        let color = if command.size.height <= 0 {
+            if command.color_stops.repeating {
+                return Err(LeafFallback::GradientDegenerate);
+            }
+            let last = stops[stops.len() - 1].color;
+            Color::from_rgba(last.red, last.green, last.blue, last.alpha)
+        } else {
+            Color::from_rgba(0, 0, 0, 255)
+        };
+        let blend_mode = blend_mode_of_operator(command.compositing_and_blending_operator);
+        return fill_rect(context, to_float_rect(rect), &Fill::Color(color), blend_mode, true, out);
+    }
     let interpolation = css_interpolation(command.interpolation_method)?;
     let center = ((command.center.x + rect.x) as f32, (command.center.y + rect.y) as f32);
     let (width, height) = (command.size.width as f32, command.size.height as f32);
@@ -682,6 +694,15 @@ pub(super) fn fill_of_paint_style(
         }
     };
     let gradient_style = &style.gradient;
+    // NB: Skia makes no shader of a gradient without stops, and the player then fills with the paint alone: opaque
+    //     black at the opacity.
+    if gradient_style.color_stops.colors.size == 0 && gradient_style.color_stops.positions.size == 0 {
+        if opacity.is_nan() {
+            return Err(LeafFallback::Shape);
+        }
+        let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
+        return Ok(Fill::Color(Color(alpha << 24)));
+    }
     let spread = match gradient_style.spread_method {
         DisplayListGradientSpreadMethod::Pad => Spread::Pad,
         DisplayListGradientSpreadMethod::Repeat => Spread::Repeat,
@@ -723,13 +744,19 @@ pub(super) fn fill_of_pattern(
     opacity: f32,
     raster: Option<&Texture>,
 ) -> Result<Fill, LeafFallback> {
-    let raster = raster.ok_or(LeafFallback::TileRasterInSkia)?;
     let tile = style.pattern_tile_rect;
     let scale = style.pattern_content_scale;
     let (width, height) = ((tile.width * scale.width).ceil(), (tile.height * scale.height).ceil());
-    if !(width >= 1.0 && height >= 1.0) || opacity.is_nan() {
+    if opacity.is_nan() {
         return Err(LeafFallback::Shape);
     }
+    // NB: The player gives Skia a paint without a shader for a tile without pixels, which fills with opaque black at the
+    //     opacity.
+    if !(width >= 1.0 && height >= 1.0) {
+        let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
+        return Ok(Fill::Color(Color(alpha << 24)));
+    }
+    let raster = raster.ok_or(LeafFallback::TileRasterInSkia)?;
     let texels_to_tile = [
         f64::from(tile.width / width),
         0.0,

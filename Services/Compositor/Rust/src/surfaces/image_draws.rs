@@ -38,7 +38,7 @@ use crate::raster_host::FfiCanvasState;
 use crate::surfaces::gpu_painter::LeafFallback;
 use compositor_renderer::{BlendMode, Draw, Filter, Rect, SourceConstraint, Texture, Tiling, Transform};
 use libcompositing_rust::display_list::commands::DrawTiledDecodedImageFrame;
-use libgfx_rust::{CompositingAndBlendingOperator, FloatMatrix4x4, FloatRect, IntRect, ScalingMode};
+use libgfx_rust::{FloatMatrix4x4, FloatRect, IntRect, ScalingMode};
 
 /// The most copies that one tiled image draws on the GPU. Above that, Skia draws it.
 const MOST_TILE_COPIES: i64 = 1024;
@@ -112,17 +112,6 @@ pub fn filter_of(scaling_mode: ScalingMode) -> Filter {
         ScalingMode::None | ScalingMode::NearestNeighbor => Filter::Nearest,
         ScalingMode::Bilinear => Filter::Bilinear,
         ScalingMode::BilinearMipmap => Filter::BilinearMipmap,
-    }
-}
-
-/// The blend mode of the renderer that blends as the operator of an image command does in Skia.
-pub(super) fn blend_mode_of(operator: CompositingAndBlendingOperator) -> Result<BlendMode, LeafFallback> {
-    match operator {
-        CompositingAndBlendingOperator::Normal | CompositingAndBlendingOperator::SourceOver => {
-            Ok(BlendMode::SourceOver)
-        }
-        CompositingAndBlendingOperator::Copy => Ok(BlendMode::Source),
-        _ => Err(LeafFallback::ImageOperator),
     }
 }
 

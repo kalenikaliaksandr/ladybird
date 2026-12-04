@@ -15,9 +15,12 @@
 //!   rounded rect that holds all of the bounds. A rect within 1/8 of a pixel of whole pixels counts as one, with its
 //!   edges rounded, halves up, as Skia clips it. Once a clip is not whole, Skia antialiases every rect, and so does this.
 //! - A layer starts with a whole clip of its own bounds: the bounds of the clip around it, cut to its content bounds
-//!   mapped and rounded out with a tolerance of 1/1000 of a pixel. Under perspective, only Skia knows them. A layer that
-//!   draws nothing, as one whose opacity rounds to 0, one under an empty clip or one under a matrix that cannot be
-//!   inverted, empties the clip instead.
+//!   mapped and rounded out with a tolerance of 1/1000 of a pixel. Under perspective, only Skia knows the content
+//!   bounds, and the layer takes the bounds of the clip where its blend mode keeps the pixels below its transparent
+//!   pixels. A layer that draws nothing, as one whose opacity rounds to 0, one under an empty clip or one under a matrix
+//!   that cannot be inverted, empties the clip instead.
+//! - A layer can have pixels in a space of its own, see `push_layer_in_space()`. Above it, the matrix and the bounds are
+//!   in pixels of that space, and a matrix that the replay sets in pixels of the target is mapped there.
 
 use crate::raster_host::FfiCanvasState;
 use crate::surfaces::painter_calls::Call;
@@ -168,6 +171,9 @@ pub struct Level {
     matrix: FloatMatrix4x4,
     bounds: Edges,
     whole: bool,
+    /// Maps pixels of the target to pixels of the innermost layer below that has a space of its own. None where no
+    /// such layer is open.
+    to_space: Option<FloatMatrix4x4>,
 }
 
 impl Level {
@@ -229,6 +235,7 @@ impl CanvasState {
                 matrix,
                 bounds: surface.intersected(Edges::of(target.device_clip)),
                 whole: true,
+                to_space: None,
             }],
             changes: 1,
             antialiases: size.width <= LARGEST_ANTIALIASED_SIDE && size.height <= LARGEST_ANTIALIASED_SIDE,
@@ -292,7 +299,11 @@ impl CanvasState {
         match call {
             Call::SetMatrix(matrix) => {
                 self.changes += 1;
-                self.levels.last_mut().expect("the save stack has its base").matrix = *matrix;
+                let top = self.levels.last_mut().expect("the save stack has its base");
+                top.matrix = match &top.to_space {
+                    Some(to_space) => in_space(to_space, matrix),
+                    None => *matrix,
+                };
             }
             Call::PushTransform(transform) => {
                 let mut matrix = matrix;
@@ -350,8 +361,23 @@ impl CanvasState {
                 self.push(Opener::Clip(ClipElement::Path { path, matrix }), matrix, bounds, false);
             }
             Call::PushDeviceSpacePlaneClip(vertices) => {
+                let to_space = self.top().to_space;
+                let vertices: Rc<[FloatVector3]> = match &to_space {
+                    Some(to_space) => {
+                        let m = &to_space.elements;
+                        vertices
+                            .iter()
+                            .map(|vertex| FloatVector3 {
+                                x: m[0][0] * vertex.x + m[0][1] * vertex.y + m[0][3],
+                                y: m[1][0] * vertex.x + m[1][1] * vertex.y + m[1][3],
+                                z: vertex.z,
+                            })
+                            .collect()
+                    }
+                    None => vertices.into(),
+                };
                 let mut rect = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
-                for vertex in vertices {
+                for vertex in vertices.iter() {
                     rect = [
                         rect[0].min(vertex.x),
                         rect[1].min(vertex.y),
@@ -361,8 +387,8 @@ impl CanvasState {
                 }
                 // NB: Skia sets the identity matrix to clip in pixels, which stays until the level is popped.
                 self.push(
-                    Opener::Clip(ClipElement::Polygon(vertices.into())),
-                    FloatMatrix4x4::identity(),
+                    Opener::Clip(ClipElement::Polygon(vertices)),
+                    to_space.unwrap_or_else(FloatMatrix4x4::identity),
                     shape_bounds(bounds, Some(rect)),
                     false,
                 );
@@ -371,10 +397,28 @@ impl CanvasState {
         }
     }
 
+    /// Sets the matrix of the top level, in pixels of its space, which is that of the target where no layer with a space
+    /// of its own is open.
+    pub fn set_matrix_in_space(&mut self, matrix: FloatMatrix4x4) {
+        self.changes += 1;
+        self.levels.last_mut().expect("the save stack has its base").matrix = matrix;
+    }
+
     /// Pushes a layer, with the bounds that `layer_bounds()` gave. Empty bounds empty the clip.
     pub fn push_layer(&mut self, bounds: Edges) {
         let matrix = self.top().matrix;
         self.push(Opener::Layer, matrix, bounds, true);
+    }
+
+    /// Pushes a layer whose pixels are in a space of their own: `to_space` maps pixels of the level below into it,
+    /// and the matrix of the layer, in pixels of the space, is `matrix`. The bounds are in pixels of the space.
+    pub fn push_layer_in_space(&mut self, bounds: Edges, to_space: &FloatMatrix4x4, matrix: FloatMatrix4x4) {
+        let total = match &self.top().to_space {
+            Some(below) => concat(to_space, below),
+            None => *to_space,
+        };
+        self.push(Opener::Layer, matrix, bounds, true);
+        self.levels.last_mut().expect("the level was pushed").to_space = Some(total);
     }
 
     /// Pops the top level, and answers it. The base stays.
@@ -389,12 +433,14 @@ impl CanvasState {
     fn push(&mut self, opener: Opener, matrix: FloatMatrix4x4, bounds: Edges, whole: bool) {
         let bounds = if bounds.is_empty() { Edges::EMPTY } else { bounds };
         let serial = self.serial();
+        let to_space = self.top().to_space;
         self.levels.push(Level {
             serial,
             opener,
             matrix,
             bounds,
             whole: whole || bounds.is_empty(),
+            to_space,
         });
     }
 
@@ -468,7 +514,32 @@ impl CanvasState {
     /// result within the clip around it, which `reads` answers in pixels of the target, or None where the filter reads
     /// none.
     pub fn layer_bounds_reading(&self, layer: &ReplayLayer, reads: impl FnOnce(Edges) -> Option<Edges>) -> LayerBounds {
-        let clip = self.bounds();
+        let device = normalized_perspective(&self.top().matrix);
+        self.bounds_of_layer(layer, self.bounds(), &device, reads)
+    }
+
+    /// As `layer_bounds_reading()`, for a layer whose pixels are in a space of their own, see `push_layer_in_space()`:
+    /// `clip` holds the clip around the layer in pixels of that space, and `matrix` is the matrix of the layer there.
+    pub fn layer_bounds_in_space(
+        &self,
+        layer: &ReplayLayer,
+        clip: Edges,
+        matrix: &FloatMatrix4x4,
+        reads: impl FnOnce(Edges) -> Option<Edges>,
+    ) -> LayerBounds {
+        if self.bounds().is_empty() {
+            return LayerBounds::Known(Edges::EMPTY);
+        }
+        self.bounds_of_layer(layer, clip, matrix, reads)
+    }
+
+    fn bounds_of_layer(
+        &self,
+        layer: &ReplayLayer,
+        clip: Edges,
+        device: &FloatMatrix4x4,
+        reads: impl FnOnce(Edges) -> Option<Edges>,
+    ) -> LayerBounds {
         // The paint has nothing to draw where its alpha rounds to 0.
         if layer.opacity < 1.0 && round_to_int(layer.opacity.clamp(0.0, 1.0) * 255.0) == 0 {
             return LayerBounds::Known(Edges::EMPTY);
@@ -476,8 +547,7 @@ impl CanvasState {
         if clip.is_empty() {
             return LayerBounds::Known(Edges::EMPTY);
         }
-        let device = normalized_perspective(&self.top().matrix);
-        if !device.elements.iter().flatten().all(|value| value.is_finite()) || !is_invertible(&device) {
+        if !device.elements.iter().flatten().all(|value| value.is_finite()) || !is_invertible(device) {
             return LayerBounds::Known(Edges::EMPTY);
         }
         let Some(mut bounds) = reads(clip).filter(|read| !read.is_empty()) else {
@@ -486,12 +556,18 @@ impl CanvasState {
         // NB: Skia takes the content bounds of a layer as no bounds where a runtime blender blends it, as for the
         //     plus-lighter and plus-darker operators.
         if layer.content_bounds.has_value && !has_runtime_blender(layer.blend_mode) {
-            let Some(known) = self.content_bounds_in_pixels(layer) else {
-                return LayerBounds::Unknown;
-            };
-            bounds = bounds.intersected(known);
-            if bounds.is_empty() {
-                return LayerBounds::Known(Edges::EMPTY);
+            match content_bounds_under(device, layer) {
+                Some(known) => {
+                    bounds = bounds.intersected(known);
+                    if bounds.is_empty() {
+                        return LayerBounds::Known(Edges::EMPTY);
+                    }
+                }
+                // Under perspective, the content draws nothing outside the bounds without the content bounds either,
+                // so these bounds give the same pixels where the blend mode leaves the pixels below transparent pixels
+                // of the layer as they are.
+                None if keeps_destination_under_transparent(layer.blend_mode) => {}
+                None => return LayerBounds::Unknown,
             }
         }
         LayerBounds::Known(bounds)
@@ -501,36 +577,38 @@ impl CanvasState {
     /// of the target. None where they are not known, as under perspective. Every pixel that the layer draws inside lies
     /// within them.
     pub fn layer_content_bounds(&self, layer: &ReplayLayer) -> Option<Edges> {
+        let device = normalized_perspective(&self.top().matrix);
         layer
             .content_bounds
             .has_value
-            .then(|| self.content_bounds_in_pixels(layer))
+            .then(|| content_bounds_under(&device, layer))
             .flatten()
     }
+}
 
-    fn content_bounds_in_pixels(&self, layer: &ReplayLayer) -> Option<Edges> {
-        let device = normalized_perspective(&self.top().matrix);
-        let content = layer.content_bounds.value;
-        let content = make_xywh(content.x, content.y, content.width, content.height);
-        let mapped = if !(content[0] < content[2] && content[1] < content[3]) {
-            [0.0; 4]
-        } else if is_scale_translate(&device) {
-            map_rect_scale_translate(&device, content)
-        } else if MatrixClass::of(&device) == MatrixClass::Affine {
-            map_rect_4x4(&device, content)
-        } else {
-            // Under perspective, Skia's bounds were measured a pixel narrower than the rect mapped and rounded out.
-            return None;
-        };
-        // Skia rounds out with a tolerance of 1/1000 of a pixel.
-        const TOLERANCE: f32 = 1e-3;
-        Some(Edges {
-            left: floor_to_int(mapped[0] + TOLERANCE),
-            top: floor_to_int(mapped[1] + TOLERANCE),
-            right: ceil_to_int(mapped[2] - TOLERANCE),
-            bottom: ceil_to_int(mapped[3] - TOLERANCE),
-        })
-    }
+/// The content bounds of a layer under the matrix, mapped and rounded out as Skia rounds the bounds of a layer. None
+/// where they are not known, as under perspective.
+pub fn content_bounds_under(device: &FloatMatrix4x4, layer: &ReplayLayer) -> Option<Edges> {
+    let content = layer.content_bounds.value;
+    let content = make_xywh(content.x, content.y, content.width, content.height);
+    let mapped = if !(content[0] < content[2] && content[1] < content[3]) {
+        [0.0; 4]
+    } else if is_scale_translate(device) {
+        map_rect_scale_translate(device, content)
+    } else if MatrixClass::of(device) == MatrixClass::Affine {
+        map_rect_4x4(device, content)
+    } else {
+        // Under perspective, Skia's bounds were measured a pixel narrower than the rect mapped and rounded out.
+        return None;
+    };
+    // Skia rounds out with a tolerance of 1/1000 of a pixel.
+    const TOLERANCE: f32 = 1e-3;
+    Some(Edges {
+        left: floor_to_int(mapped[0] + TOLERANCE),
+        top: floor_to_int(mapped[1] + TOLERANCE),
+        right: ceil_to_int(mapped[2] - TOLERANCE),
+        bottom: ceil_to_int(mapped[3] - TOLERANCE),
+    })
 }
 
 /// Copies a path that the replay lends.
@@ -550,6 +628,20 @@ unsafe fn copy_path(path: &PathGeometryData, identity: u64, winding_rule: Windin
             winding_rule,
         }
     }
+}
+
+/// Whether a layer that is drawn with the operator leaves the pixels below its transparent pixels as they are.
+fn keeps_destination_under_transparent(operator: CompositingAndBlendingOperator) -> bool {
+    use CompositingAndBlendingOperator as Operator;
+    !matches!(
+        operator,
+        Operator::Copy
+            | Operator::Clear
+            | Operator::SourceIn
+            | Operator::DestinationIn
+            | Operator::SourceOut
+            | Operator::DestinationATop
+    )
 }
 
 /// Whether the player gives Skia a blender of its own for the operator, see to_skia_blender().
@@ -612,6 +704,21 @@ fn concat(a: &FloatMatrix4x4, b: &FloatMatrix4x4) -> FloatMatrix4x4 {
         }
     }
     FloatMatrix4x4 { elements: result }
+}
+
+/// A matrix in pixels of the target mapped into a space of a layer: `to_space * matrix`. The space only scales where the
+/// matrix of the layer did, so terms that come out within float error of 0 are 0, which keeps such a matrix one that
+/// only scales and translates.
+fn in_space(to_space: &FloatMatrix4x4, matrix: &FloatMatrix4x4) -> FloatMatrix4x4 {
+    let mut result = concat(to_space, matrix);
+    let m = &mut result.elements;
+    let largest = m[0][0].abs().max(m[1][1].abs()).max(m[0][1].abs()).max(m[1][0].abs());
+    for (row, column) in [(0, 1), (1, 0), (0, 0), (1, 1)] {
+        if m[row][column].abs() <= largest * 1e-6 {
+            m[row][column] = 0.0;
+        }
+    }
+    result
 }
 
 /// See SkM44::preTranslate().

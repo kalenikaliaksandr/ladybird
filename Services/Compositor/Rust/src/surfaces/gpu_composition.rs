@@ -82,8 +82,9 @@
 
 use crate::backing_stores::RendererImage;
 use crate::raster_host::{
-    ColorSpaceKind, FfiCanvasState, FfiColorSpace, FfiGlyphRun, FfiImageFramePixels, FfiRasterHost, FfiSurfacePixels,
-    FfiVideoFramePlanes, PaintingResources, SurfaceBlend, SurfaceSampling, paint_through_host,
+    ColorSpaceKind, FfiCanvasState, FfiColorSpace, FfiGlyphRun, FfiGlyphRunFont, FfiImageFramePixels, FfiRasterHost,
+    FfiSurfacePixels, FfiVideoFramePlanes, GlyphRunDrawing, PaintingResources, SurfaceBlend, SurfaceSampling,
+    paint_through_host,
 };
 use crate::surfaces::canvas_player::{CanvasCounters, CanvasDrawList, render_canvas_draw_list};
 use crate::surfaces::glyph_masks::{GlyphCache, GlyphCounters, PlacedMask, RunFallback, RunToPlace};
@@ -1552,6 +1553,14 @@ impl GpuComposition {
         let font = unsafe { (self.host.glyph_run_gfx_font)(self.host.host, run) };
         // SAFETY: The host lends a live font, of which the handle takes a reference of its own.
         (!font.is_null()).then(|| unsafe { libgfx_rust::font::FontHandle::intern(font) })
+    }
+
+    /// How the host draws the glyphs of the run.
+    pub(super) fn glyph_run_drawing(&self, run: &FfiGlyphRun) -> GlyphRunDrawing {
+        let mut answer = FfiGlyphRunFont::default();
+        // SAFETY: The host outlives this, reads the run during the call, and writes the answer.
+        unsafe { (self.host.glyph_run_font)(self.host.host, run, &raw mut answer) };
+        answer.drawing
     }
 
     /// Whether the surface is the target of a painter of the GPU that is open.

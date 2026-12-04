@@ -34,7 +34,8 @@
 //!
 //! Rects and rounded rects under a matrix that scales by positive factors and translates are mapped to pixels as Skia
 //! maps them, as the clips of native_clips.rs are, so that a fill, a ring and a clip of the same shape cover the same
-//! pixels. A shape with a part behind the viewer is left to Skia, which cuts it at the plane of the viewer.
+//! pixels. A shape with a part behind the viewer is left to Skia, which cuts it at the plane of the viewer, except a
+//! rect of a color, which is cut there as Skia cuts it, see `fill_rect_behind_viewer()`.
 
 use crate::surfaces::canvas_state::{
     is_scale_translate, map_rect_4x4, map_rect_scale_translate, normalized_perspective, round_to_int,
@@ -49,8 +50,8 @@ use crate::surfaces::path_coverage::{
 use crate::surfaces::rounded_rect_paths::rounded_rects_of_contours;
 use compositor_renderer::{
     AffineTransform, BlendMode, ClipMode, Color as GpuColor, CornerRadii, CornerRadius, Coverage, Draw, FillRule,
-    Filter, Gradient, IntRect as GpuIntRect, Paint, PathElement, Pattern, Rect, RoundedRect, RoundedRectRing, Texture,
-    Transform,
+    Filter, Gradient, IntRect as GpuIntRect, Paint, PathElement, Pattern, Point, Rect, RoundedRect, RoundedRectRing,
+    Texture, Transform,
 };
 use libcompositing_rust::display_list::commands::{
     DisplayListDataSpan, DisplayListPaintStyle, DisplayListPaintStyleType, DrawEllipse, DrawLine, DrawRect, FillPath,
@@ -389,7 +390,13 @@ pub(super) fn fill_rect(
         return Ok(());
     }
     let rect = Rect::new(rect.x, rect.y, rect.width, rect.height);
-    let draw = match placing(&context.matrix, rect)? {
+    let placed = match placing(&context.matrix, rect) {
+        Err(LeafFallback::Perspective) if antialias && matches!(fill, Fill::Color(_)) => {
+            return fill_rect_behind_viewer(context, rect, fill, blend_mode, out);
+        }
+        placed => placed?,
+    };
+    let draw = match placed {
         Placing::Pixels { matrix } => {
             let (pixels, whole) = pixels_of(&matrix, rect);
             let paint = fill.paint(context.gradients, context.dither_origin, Some(&matrix))?;
@@ -431,6 +438,100 @@ pub(super) fn fill_rect(
         },
     };
     out.push(draw);
+    Ok(())
+}
+
+/// Where Skia cuts a shape under perspective in front of the viewer: at w = 1/16384, as SkMatrixPriv::MapRect() cuts.
+const NEAREST_W: f64 = 1.0 / 16384.0;
+
+/// An antialiased rect of a color under perspective, with a part behind the viewer. Skia was measured to fill the part
+/// in front of the plane where w is `NEAREST_W`, mapped to pixels, which is a convex polygon.
+fn fill_rect_behind_viewer(
+    context: &mut ShapeContext<'_>,
+    rect: Rect,
+    fill: &Fill,
+    blend_mode: BlendMode,
+    out: &mut Shapes,
+) -> Result<(), LeafFallback> {
+    let m = context.matrix.elements.map(|row| row.map(f64::from));
+    let corners = [
+        (rect.x, rect.y),
+        (rect.x + rect.width, rect.y),
+        (rect.x + rect.width, rect.y + rect.height),
+        (rect.x, rect.y + rect.height),
+    ]
+    .map(|(x, y)| {
+        let (x, y) = (f64::from(x), f64::from(y));
+        [
+            m[0][0] * x + m[0][1] * y + m[0][3],
+            m[1][0] * x + m[1][1] * y + m[1][3],
+            m[3][0] * x + m[3][1] * y + m[3][3],
+        ]
+    });
+    if !corners.iter().flatten().all(|value| value.is_finite()) {
+        return Err(LeafFallback::Perspective);
+    }
+    // The polygon cut at the plane, edge by edge.
+    let mut kept: Vec<[f64; 3]> = Vec::with_capacity(8);
+    for index in 0..corners.len() {
+        let (from, to) = (corners[index], corners[(index + 1) % corners.len()]);
+        let (from_in, to_in) = (from[2] >= NEAREST_W, to[2] >= NEAREST_W);
+        if from_in {
+            kept.push(from);
+        }
+        if from_in != to_in {
+            let t = (NEAREST_W - from[2]) / (to[2] - from[2]);
+            kept.push([
+                from[0] + t * (to[0] - from[0]),
+                from[1] + t * (to[1] - from[1]),
+                NEAREST_W,
+            ]);
+        }
+    }
+    if kept.len() < 3 {
+        return Ok(());
+    }
+    let points: Vec<Point> = kept
+        .iter()
+        .map(|point| Point::new((point[0] / point[2]) as f32, (point[1] / point[2]) as f32))
+        .collect();
+    if !points.iter().all(|point| point.x.is_finite() && point.y.is_finite()) {
+        return Err(LeafFallback::Perspective);
+    }
+    let bounds = points.iter().fold(
+        [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY],
+        |bounds, point| {
+            [
+                bounds[0].min(point.x),
+                bounds[1].min(point.y),
+                bounds[2].max(point.x),
+                bounds[3].max(point.y),
+            ]
+        },
+    );
+    let mut key = vec![b'w'];
+    push_floats_key(&mut key, &[rect.x, rect.y, rect.width, rect.height]);
+    push_floats_key(&mut key, context.matrix.elements.as_flattened());
+    let elements = || {
+        let mut elements = vec![PathElement::MoveTo(points[0])];
+        elements.extend(points[1..].iter().map(|point| PathElement::LineTo(*point)));
+        elements.push(PathElement::Close);
+        Some(elements)
+    };
+    // The polygon is in pixels already.
+    let matrix = std::mem::replace(&mut context.matrix, FloatMatrix4x4::identity());
+    let coverage = path_coverage(context, &key, FillRule::NonZero, bounds, 0, elements);
+    context.matrix = matrix;
+    let Some(coverage) = coverage? else {
+        return Ok(());
+    };
+    let paint = fill.paint(context.gradients, context.dither_origin, None)?;
+    out.push(ShapeDraw::FillCoverage {
+        coverage,
+        paint,
+        opacity: fill.opacity(),
+        blend_mode,
+    });
     Ok(())
 }
 
@@ -1287,6 +1388,40 @@ pub(super) fn stroke_glyphs(
         },
         out,
     )
+}
+
+/// The outlines of glyphs filled with antialiasing and the nonzero rule, as Skia fills glyphs that it draws as paths.
+pub(super) fn fill_glyphs(
+    context: &mut ShapeContext<'_>,
+    outlines: Path,
+    color: Color,
+    key: &[u8],
+    out: &mut Shapes,
+) -> Result<(), LeafFallback> {
+    let Some(bounds) = path_bounds(&outlines) else {
+        return Ok(());
+    };
+    let mut key = key.to_vec();
+    key.push(b'f');
+    let coverage = path_coverage(context, &key, FillRule::NonZero, bounds, 0, || {
+        Some(path_elements(
+            outlines.verbs().iter().copied(),
+            outlines.points(),
+            outlines.conic_weights(),
+        ))
+    })?;
+    let Some(coverage) = coverage else {
+        return Ok(());
+    };
+    let fill = Fill::Color(color);
+    let paint = fill.paint(context.gradients, context.dither_origin, Some(&context.matrix))?;
+    out.push(ShapeDraw::FillCoverage {
+        coverage,
+        paint,
+        opacity: 1.0,
+        blend_mode: BlendMode::SourceOver,
+    });
+    Ok(())
 }
 
 pub(super) fn line(context: &mut ShapeContext<'_>, command: &DrawLine, out: &mut Shapes) -> Result<(), LeafFallback> {

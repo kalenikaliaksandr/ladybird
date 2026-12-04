@@ -21,7 +21,8 @@
 //!   layer, made in the color of the layer without its alpha, blurred as Skia's blur image filter blurs them, in the
 //!   color of the layer. A glyph in color casts the shadow of its alpha, as the player tints the shadow. Several layers
 //!   that the player draws in one Skia layer give the same pixels this way, as each is the same raster at a shift by
-//!   whole pixels.
+//!   whole pixels. Under a matrix that scales x and y apart, turns or skews, the painter draws each layer through a
+//!   filter, as the player does, see `GpuPainter::text_shadow_through_filters()`.
 //!
 //! A box shadow without a blur is a fill of its shape without the clipped part, as a ring is drawn, see
 //! `shape_draws::ring()`, so that it costs no passes and meets fills of the same shapes exactly. A text shadow without
@@ -265,7 +266,7 @@ pub fn blur_reach(device_sigma: f32) -> i32 {
 }
 
 /// The sigma of a blur radius, as the player computes it.
-fn sigma_of(blur_radius: i32) -> f32 {
+pub(super) fn sigma_of(blur_radius: i32) -> f32 {
     (blur_radius / 2) as f32
 }
 
@@ -344,7 +345,7 @@ pub const CACHED_SHADOW_DATA_TEXELS: usize = 6;
 /// larger one as this one. A blurred rounded rect stays within 2 levels of Skia away from the edges of its clip from a
 /// sigma of 2 up to 100, and the blurred inside of a ring up to 50. Above that, Skia's ring leaves the exact blur, by up
 /// to 45 levels at a sigma of 100, and the renderer's does not.
-const LARGEST_SIGMA: f32 = 500.0;
+pub(super) const LARGEST_SIGMA: f32 = 500.0;
 
 fn checked(draw: ShadowDraw, context: &ShapeContext<'_>, out: &mut Vec<ShadowDraw>) -> Result<(), LeafFallback> {
     renderer_draws(&draw, context.scissor)?;
@@ -748,12 +749,10 @@ pub(super) fn text_shadow(
     place: &mut PlaceGlyphs<'_>,
     out: &mut Vec<ShadowDraw>,
 ) -> Result<(), LeafFallback> {
-    if !(state.is_scale_translate && state.scale_x > 0.0 && state.scale_y > 0.0) {
+    // NB: Skia's blur image filter blurs each axis by its own scale. Under other matrices, the painter draws the text
+    //     shadow through filters, see `GpuPainter::text_shadow_through_filters()`.
+    if !(state.is_scale_translate && state.scale_x > 0.0 && state.scale_x == state.scale_y) {
         return Err(LeafFallback::Matrix);
-    }
-    // Skia's blur image filter blurs each axis by its own scale, which the renderer does not.
-    if state.scale_x != state.scale_y {
-        return Err(LeafFallback::ShadowScale);
     }
     for layer in layers {
         if layer.color.alpha() == 0 {

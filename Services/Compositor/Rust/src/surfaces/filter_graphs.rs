@@ -384,6 +384,70 @@ impl OwnedGraph {
         source
     }
 
+    /// The graph of the shadow of its source alone, as Skia's drop shadow image filter without its input gives it, in
+    /// place: the alpha of the source blurred by the sigmas, in the color.
+    pub fn shadow_only(sigma_x: f32, sigma_y: f32, color: GpuColor) -> Self {
+        Self {
+            nodes: vec![OwnedNode::Plain(FilterNode::DropShadowOnly {
+                input: FilterInput::Source,
+                dx: 0.0,
+                dy: 0.0,
+                sigma_x,
+                sigma_y,
+                color,
+            })],
+        }
+    }
+
+    /// The graph of the color filter that force dark gives images.
+    pub fn force_dark() -> Self {
+        Self {
+            nodes: vec![OwnedNode::Plain(FilterNode::ForceDark {
+                input: FilterInput::Source,
+            })],
+        }
+    }
+
+    /// How far, in pixels along x and y, the result can reach from the pixels of the source that are not transparent:
+    /// the sum of what the nodes move or spread, which is never less than any path through the graph does.
+    pub fn largest_reach(&self) -> (i64, i64) {
+        let moved = |offset: f32| {
+            let offset = f64::from(offset).abs().ceil();
+            if offset.is_finite() {
+                offset.min(1e6) as i64
+            } else {
+                1_000_000
+            }
+        };
+        self.graph().nodes.iter().fold((0, 0), |(x, y), node| {
+            let (more_x, more_y) = match *node {
+                FilterNode::Offset { dx, dy, .. } => (moved(dx), moved(dy)),
+                FilterNode::Blur { sigma_x, sigma_y, .. } => (shadow_reach(sigma_x), shadow_reach(sigma_y)),
+                FilterNode::DropShadow {
+                    dx,
+                    dy,
+                    sigma_x,
+                    sigma_y,
+                    ..
+                }
+                | FilterNode::DropShadowOnly {
+                    dx,
+                    dy,
+                    sigma_x,
+                    sigma_y,
+                    ..
+                } => (moved(dx) + shadow_reach(sigma_x), moved(dy) + shadow_reach(sigma_y)),
+                FilterNode::Morphology { radius_x, radius_y, .. } => (whole(radius_x), whole(radius_y)),
+                FilterNode::DisplacementMap { scale, .. } => {
+                    let reach = moved(scale / 2.0);
+                    (reach, reach)
+                }
+                _ => (0, 0),
+            };
+            ((x + more_x).min(1_000_000), (y + more_y).min(1_000_000))
+        })
+    }
+
     fn push(&mut self, node: OwnedNode) -> Option<FilterInput> {
         if self.nodes.len() >= MAX_NODES {
             return None;
