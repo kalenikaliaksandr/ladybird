@@ -43,7 +43,8 @@ use crate::surfaces::gpu_painter::LeafFallback;
 use crate::surfaces::gradient_draws::{self, Fill, GradientCache};
 use crate::surfaces::native_clips::{NativeElement, NativeShape, affine_of, mapped_rounded_rect, radii_of};
 use crate::surfaces::path_coverage::{
-    CoverageFailure, PathCoverages, PathFill, Sampling, fill_rule_of, path_elements, projected_path, push_floats_key,
+    CoverageFailure, Fills, PathCoverages, PathFill, Sampling, fill_rule_of, path_elements, projected_path,
+    push_floats_key,
 };
 use crate::surfaces::rounded_rect_paths::rounded_rects_of_contours;
 use compositor_renderer::{
@@ -689,6 +690,35 @@ fn sampled_path_coverage<I: IntoIterator<Item = PathElement>>(
     })
 }
 
+/// As `path_coverage()`, where `make` makes the coverage from fills of paths in the local space, see `Fills`. Only
+/// under a matrix without perspective.
+pub(super) fn made_path_coverage(
+    context: &mut ShapeContext<'_>,
+    key: &[u8],
+    local: [f32; 4],
+    margin: i32,
+    make: impl FnOnce(&mut Fills<'_>) -> Result<Coverage, CoverageFailure>,
+) -> Result<Option<Rc<Coverage>>, LeafFallback> {
+    let transform = affine_of(&context.matrix).ok_or(LeafFallback::Perspective)?;
+    let Some(region) = coverage_region(context, local, margin) else {
+        return Ok(None);
+    };
+    let fill = PathFill {
+        key,
+        transform,
+        fill_rule: FillRule::NonZero,
+        region,
+    };
+    context
+        .coverages
+        .made_coverage(&fill, make)
+        .map(Some)
+        .map_err(|failure| match failure {
+            CoverageFailure::Refused => LeafFallback::PathRefused,
+            CoverageFailure::NoPath => LeafFallback::Perspective,
+        })
+}
+
 /// The pixels that the coverage of a path within the local bounds holds: its bounds in pixels and a pixel around them,
 /// within the target where that is not too large, else within the scissor rect, each grown by the margin. None where
 /// it holds none.
@@ -783,9 +813,7 @@ pub(super) fn fill_path(
     payload: &[u8],
     out: &mut Shapes,
 ) -> Result<(), LeafFallback> {
-    if command.should_anti_alias == ShouldAntiAlias::No {
-        return Err(LeafFallback::ShapeNotAntialiased);
-    }
+    let antialias = command.should_anti_alias != ShouldAntiAlias::No;
     let fill = fill_of_path(
         context,
         command.paint_kind,
@@ -803,7 +831,8 @@ pub(super) fn fill_path(
     let path = Path::from_serialized_bytes(bytes);
     // A path of rounded rects that lie apart in pixels fills each of them alone, with the same pixels. A fill with an
     // opacity takes the coverage, which takes the opacity.
-    if fill.opacity() == 1.0
+    if antialias
+        && fill.opacity() == 1.0
         && let Some(rects) = rounded_rects_of_contours(path.verbs(), path.points(), path.conic_weights())
         && lie_apart(&context.matrix, &rects)
     {
@@ -815,13 +844,18 @@ pub(super) fn fill_path(
     let Some(local) = path_bounds(&path) else {
         return Ok(());
     };
-    let mut key = vec![b'f'];
+    let (kind, sampling) = if antialias {
+        (b'f', Sampling::Area)
+    } else {
+        (b'a', Sampling::Aliased)
+    };
+    let mut key = vec![kind];
     key.extend_from_slice(bytes);
-    let Some(coverage) = path_coverage(context, &key, fill_rule_of(command.winding_rule), local, 0, || {
-        Some(path_elements(
-            path.verbs().iter().copied(),
-            path.points(),
-            path.conic_weights(),
+    let rule = fill_rule_of(command.winding_rule);
+    let Some(coverage) = sampled_path_coverage(context, &key, rule, local, 0, || {
+        Some((
+            path_elements(path.verbs().iter().copied(), path.points(), path.conic_weights()),
+            sampling,
         ))
     })?
     else {
@@ -972,7 +1006,7 @@ fn subpaths_overlap(path: &Path, reach: f32) -> bool {
 }
 
 /// How much the matrix scales the path at most, about, and at least 1.
-fn outline_scale(matrix: &FloatMatrix4x4) -> f32 {
+pub(super) fn outline_scale(matrix: &FloatMatrix4x4) -> f32 {
     let [[a, c, ..], [b, d, ..], ..] = matrix.elements;
     let scale = ((a * a + b * b + c * c + d * d) / 2.0).sqrt();
     if scale.is_finite() {
@@ -1005,6 +1039,19 @@ fn outline_of_stroke(path: &Path, style: &StrokeStyle, scale: f32) -> (Path, boo
     )
 }
 
+/// The outline of the stroke, see `outline_of_stroke()`, and how its coverage takes the area of each pixel: from
+/// samples where pieces of the outline can overlap, so that pixels where the edges of two pieces lie get the area of
+/// their union rather than the sum of their areas. `reach` is how far the stroke reaches past the path.
+pub(super) fn sampled_outline_of_stroke(path: &Path, style: &StrokeStyle, scale: f32, reach: f32) -> (Path, Sampling) {
+    let (outline, pieces_overlap) = outline_of_stroke(path, style, scale);
+    let sampling = if pieces_overlap || subpaths_overlap(path, reach) {
+        Sampling::Supersampled
+    } else {
+        Sampling::Area
+    };
+    (outline, sampling)
+}
+
 /// A stroke of a path, through `stroke_to_fill_for_rasterizer()`.
 pub(super) struct Stroke<'a> {
     pub path: Path,
@@ -1019,6 +1066,16 @@ pub(super) struct Stroke<'a> {
 }
 
 pub(super) fn stroke(context: &mut ShapeContext<'_>, stroke: Stroke<'_>, out: &mut Shapes) -> Result<(), LeafFallback> {
+    stroke_with_antialiasing(context, stroke, true, out)
+}
+
+/// As `stroke()`. Without antialiasing, the coverage holds the pixels whose centers the outline of the stroke holds.
+fn stroke_with_antialiasing(
+    context: &mut ShapeContext<'_>,
+    stroke: Stroke<'_>,
+    antialias: bool,
+    out: &mut Shapes,
+) -> Result<(), LeafFallback> {
     let style = &stroke.style;
     // Skia draws a stroke without a width as a hairline.
     if !style.thickness.is_finite() || style.thickness <= 0.0 {
@@ -1058,17 +1115,15 @@ pub(super) fn stroke(context: &mut ShapeContext<'_>, stroke: Stroke<'_>, out: &m
             style.dash_array.len() as f32,
         ],
     );
-    key.extend_from_slice(&[style.cap_style as u8, style.join_style as u8]);
+    key.extend_from_slice(&[style.cap_style as u8, style.join_style as u8, u8::from(antialias)]);
     push_floats_key(&mut key, &style.dash_array);
     let scale = outline_scale(&context.matrix);
-    // Where pieces of the outline can overlap, the coverage takes samples, so that pixels where the edges of two pieces
-    // lie get the area of their union rather than the sum of their areas.
     let Some(coverage) = sampled_path_coverage(context, &key, FillRule::NonZero, local, 0, || {
-        let (outline, pieces_overlap) = outline_of_stroke(&stroke.path, &stroke.style, scale);
-        let sampling = if stroke.samples_overlaps && (pieces_overlap || subpaths_overlap(&stroke.path, reach)) {
-            Sampling::Supersampled
+        let (outline, sampling) = if antialias && stroke.samples_overlaps {
+            sampled_outline_of_stroke(&stroke.path, &stroke.style, scale, reach)
         } else {
-            Sampling::Area
+            let sampling = if antialias { Sampling::Area } else { Sampling::Aliased };
+            (outline_of_stroke(&stroke.path, &stroke.style, scale).0, sampling)
         };
         let elements = path_elements(outline.verbs().to_vec(), outline.points(), outline.conic_weights());
         Some((elements.collect::<Vec<_>>(), sampling))
@@ -1094,9 +1149,6 @@ pub(super) fn stroke_path(
     payload: &[u8],
     out: &mut Shapes,
 ) -> Result<(), LeafFallback> {
-    if command.should_anti_alias == ShouldAntiAlias::No {
-        return Err(LeafFallback::ShapeNotAntialiased);
-    }
     let fill = fill_of_path(
         context,
         command.paint_kind,
@@ -1117,7 +1169,7 @@ pub(super) fn stroke_path(
     let mut key = vec![b's'];
     key.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
     key.extend_from_slice(bytes);
-    stroke(
+    stroke_with_antialiasing(
         context,
         Stroke {
             path: Path::from_serialized_bytes(bytes),
@@ -1134,6 +1186,7 @@ pub(super) fn stroke_path(
             blend_mode: BlendMode::SourceOver,
             samples_overlaps: true,
         },
+        command.should_anti_alias != ShouldAntiAlias::No,
         out,
     )
 }

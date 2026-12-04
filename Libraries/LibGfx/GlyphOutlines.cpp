@@ -108,9 +108,11 @@ hb_draw_funcs_t* glyph_outline_draw_funcs()
 }
 
 #ifdef AK_OS_MACOS
-void append_core_text_glyph_outline(FFI::PathGeometry* outline, CTFontRef font, u32 glyph_id)
+// A synthetic oblique moves each point along the line by the slant times its height, as HarfBuzz draws the outlines.
+void append_core_text_glyph_outline(FFI::PathGeometry* outline, CTFontRef font, u32 glyph_id, float slant)
 {
-    auto path = CTFontCreatePathForGlyph(font, static_cast<CGGlyph>(glyph_id), nullptr);
+    auto skew = CGAffineTransformMake(1, 0, slant, 1, 0, 0);
+    auto path = CTFontCreatePathForGlyph(font, static_cast<CGGlyph>(glyph_id), &skew);
     if (!path)
         return;
     ScopeGuard release_path = [&] { CGPathRelease(path); };
@@ -168,7 +170,7 @@ public:
     {
 #ifdef AK_OS_MACOS
         if (m_core_text_font) {
-            append_core_text_glyph_outline(outline, m_core_text_font, glyph_id);
+            append_core_text_glyph_outline(outline, m_core_text_font, glyph_id, hb_font_get_synthetic_slant(m_font.harfbuzz_font()));
             return;
         }
 #endif

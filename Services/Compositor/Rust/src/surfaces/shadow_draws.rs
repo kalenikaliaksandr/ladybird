@@ -14,12 +14,14 @@
 //! - PaintPathBoxShadow: the shape of the shadow moved by the offset, blurred, outside the shape of the box. For an
 //!   inner shadow: a rect that reaches past the blur around the shape, without the moved shape of the shadow, blurred,
 //!   inside the shape of the box. A path that outlines a rounded rect is that rounded rect, as for a fill of the path,
-//!   so that the shadow of a box shaped as a rounded rect is the one of a box with border-radius. A spread that the
-//!   command does not give as a path is drawn by Skia, which grows or shrinks the shape with path operations.
+//!   so that the shadow of a box shaped as a rounded rect is the one of a box with border-radius. Where the command
+//!   gives a spread but no path for it, the player grows or shrinks the shape by the outline of a stroke along it with
+//!   path operations; here, the coverages of the shape and of that outline are joined, see `spread_fills()`.
 //! - PaintTextShadow: for each layer, from the bottom one up, the masks of the glyphs of the run at the offset of the
 //!   layer, made in the color of the layer without its alpha, blurred as Skia's blur image filter blurs them, in the
-//!   color of the layer. Several layers that the player draws in one Skia layer give the same pixels this way, as each
-//!   is the same raster at a shift by whole pixels.
+//!   color of the layer. A glyph in color casts the shadow of its alpha, as the player tints the shadow. Several layers
+//!   that the player draws in one Skia layer give the same pixels this way, as each is the same raster at a shift by
+//!   whole pixels.
 //!
 //! A box shadow without a blur is a fill of its shape without the clipped part, as a ring is drawn, see
 //! `shape_draws::ring()`, so that it costs no passes and meets fills of the same shapes exactly. A text shadow without
@@ -36,18 +38,21 @@
 use crate::raster_host::FfiCanvasState;
 use crate::surfaces::gpu_painter::LeafFallback;
 use crate::surfaces::native_clips::{affine_of, mapped_rounded_rect, radii_of};
-use crate::surfaces::path_coverage::fill_rule_of;
+use crate::surfaces::path_coverage::{CoverageFailure, Fills, Sampling, fill_rule_of};
 use crate::surfaces::rounded_rect_paths::rounded_rect_of_path;
-use crate::surfaces::shape_draws::{Placing, ShapeContext, Shapes, outlined, path_bounds, path_coverage, placing};
+use crate::surfaces::shape_draws::{
+    Placing, ShapeContext, Shapes, made_path_coverage, outline_scale, outlined, path_bounds, path_coverage, placing,
+    sampled_outline_of_stroke,
+};
 use compositor_renderer::{
-    Atlas, BlendMode, Color as GpuColor, CornerRadii, Coverage, Draw, FillRule, MaskPlacement, PathElement, Point,
-    Rect, RoundedRect, Shadow, ShadowClip, ShadowShape, Transform,
+    Atlas, BlendMode, Color as GpuColor, CornerRadii, Coverage, CoverageOp, Draw, FillRule, MaskPlacement, PathElement,
+    Point, Rect, RoundedRect, Shadow, ShadowClip, ShadowShape, Transform,
 };
 use libcompositing_rust::display_list::commands::{
     DisplayListDataSpan, PaintInnerBoxShadow, PaintOuterBoxShadow, PaintPathBoxShadow, PaintTextShadow, TextShadowLayer,
 };
-use libgfx_rust::path::Path;
-use libgfx_rust::{Color, FloatMatrix4x4, FloatPoint, IntPoint, IntRect, WindingRule};
+use libgfx_rust::path::{Path, StrokeStyle};
+use libgfx_rust::{CapStyle, Color, FloatMatrix4x4, FloatPoint, IntPoint, IntRect, JoinStyle, WindingRule};
 use std::rc::Rc;
 
 /// The longest side of a region of a blur that the renderer makes, see `MAX_POOL_SIDE` in blur.rs of the renderer. A
@@ -455,6 +460,51 @@ fn moved_elements(path: &Path, dx: f32, dy: f32) -> Vec<PathElement> {
         .collect()
 }
 
+/// The miter limit of the outline that grows or shrinks the shape of a shadow by its spread, which is that of Skia's
+/// strokes, as the player does not set one.
+const SPREAD_MITER_LIMIT: f32 = 4.0;
+
+/// The key of the coverage of the shape of a shadow with a spread that the command does not give as a path.
+fn spread_key(kind: u8, bounds: &[f32], dx: f32, dy: f32, spread: Option<(f32, CoverageOp)>, path: &[u8]) -> Vec<u8> {
+    let mut key = vec![kind];
+    let (width, op) = spread.unwrap_or((0.0, CoverageOp::Union));
+    for value in bounds.iter().chain(&[dx, dy, width]) {
+        key.extend_from_slice(&value.to_bits().to_le_bytes());
+    }
+    key.push(u8::from(op == CoverageOp::Union));
+    key.extend_from_slice(path);
+    key
+}
+
+/// The coverage of the shape moved by the offset, grown or shrunk by the spread as the player does it: joined with the
+/// outline of a stroke along the shape with miter joins, twice as wide as the spread. `scale` is that of the matrix,
+/// see `outline_scale()`.
+fn spread_fills(
+    fills: &mut Fills<'_>,
+    shape: &Path,
+    rule: FillRule,
+    dx: f32,
+    dy: f32,
+    spread: Option<(f32, CoverageOp)>,
+    scale: f32,
+) -> Result<Coverage, CoverageFailure> {
+    let fill = fills.fill(moved_elements(shape, dx, dy), rule, Sampling::Area)?;
+    let Some((spread, op)) = spread else {
+        return Ok(fill);
+    };
+    let style = StrokeStyle {
+        thickness: 2.0 * spread,
+        cap_style: CapStyle::Butt,
+        join_style: JoinStyle::Miter,
+        miter_limit: SPREAD_MITER_LIMIT,
+        dash_array: Vec::new(),
+        dash_offset: 0.0,
+    };
+    let (outline, sampling) = sampled_outline_of_stroke(shape, &style, scale, spread * SPREAD_MITER_LIMIT);
+    let outline = fills.fill(moved_elements(&outline, dx, dy), FillRule::NonZero, sampling)?;
+    fills.combine(&fill, &outline, op)
+}
+
 fn winding_of(path: &Path) -> WindingRule {
     if path.geometry_data().fill_rule == WindingRule::EvenOdd as u8 {
         WindingRule::EvenOdd
@@ -477,18 +527,37 @@ pub(super) fn path_box_shadow(
         return Err(LeafFallback::ShadowPerspective);
     }
     let shape_bytes = span_bytes(payload, command.shape_path_data)?;
-    let shadow_bytes = if !command.spread_shadow_shape_path_data.is_empty() {
-        span_bytes(payload, command.spread_shadow_shape_path_data)?
+    let (shadow_bytes, spread) = if !command.spread_shadow_shape_path_data.is_empty() {
+        (span_bytes(payload, command.spread_shadow_shape_path_data)?, None)
     } else if command.spread_distance != 0.0 {
-        return Err(LeafFallback::ShadowSpread);
+        if !command.spread_distance.is_finite() {
+            return Err(LeafFallback::Shape);
+        }
+        let grows = (command.spread_distance > 0.0) != command.inner;
+        let op = if grows {
+            CoverageOp::Union
+        } else {
+            CoverageOp::Difference
+        };
+        (shape_bytes, Some((command.spread_distance.abs(), op)))
     } else {
-        shape_bytes
+        (shape_bytes, None)
     };
     let shape = Path::from_serialized_bytes(shape_bytes);
     let shadow = Path::from_serialized_bytes(shadow_bytes);
-    let (Some(shape_bounds), Some(shadow_bounds)) = (path_bounds(&shape), path_bounds(&shadow)) else {
+    let (Some(shape_bounds), Some(mut shadow_bounds)) = (path_bounds(&shape), path_bounds(&shadow)) else {
         return Ok(());
     };
+    // A spread that grows the shape grows its bounds by as far as the miters of the outline reach.
+    if let Some((spread, CoverageOp::Union)) = spread {
+        let reach = spread * SPREAD_MITER_LIMIT;
+        shadow_bounds = [
+            shadow_bounds[0] - reach,
+            shadow_bounds[1] - reach,
+            shadow_bounds[2] + reach,
+            shadow_bounds[3] + reach,
+        ];
+    }
     let sigma = if command.blur_radius > 0 {
         sigma_of(command.blur_radius)
     } else {
@@ -501,8 +570,9 @@ pub(super) fn path_box_shadow(
     // So a box with the shape of a rounded rect casts the shadow that a box with border-radius casts.
     let rounded = |path: &Path| rounded_rect_of_path(path.verbs(), path.points(), path.conic_weights());
     let shape_rect = rounded(&shape);
-    let shadow_rect =
-        rounded(&shadow).map(|(rect, radii)| (Rect::new(rect.x + dx, rect.y + dy, rect.width, rect.height), radii));
+    let shadow_rect = rounded(&shadow)
+        .filter(|_| spread.is_none())
+        .map(|(rect, radii)| (Rect::new(rect.x + dx, rect.y + dy, rect.width, rect.height), radii));
     let placing = match (shape_rect, shadow_rect) {
         (None, None) => None,
         (Some((rect, _)), _) | (None, Some((rect, _))) => Some(BoxPlacing::new(context, rect)?),
@@ -559,6 +629,25 @@ pub(super) fn path_box_shadow(
                 outer: placing.rounded_rect(Rect::new(left, top, right - left, bottom - top), CornerRadii::default()),
                 inner: placing.rounded_rect(rect, radii),
             }),
+            _ if spread.is_some() => {
+                let bounds = [left, top, right, bottom];
+                let key = spread_key(b'I', &bounds, dx, dy, spread, shadow_bytes);
+                let rule = fill_rule_of(winding_of(&shadow));
+                let scale = outline_scale(&context.matrix);
+                made_path_coverage(context, &key, bounds, margin, |fills| {
+                    let rect = vec![
+                        PathElement::MoveTo(Point::new(left, top)),
+                        PathElement::LineTo(Point::new(right, top)),
+                        PathElement::LineTo(Point::new(right, bottom)),
+                        PathElement::LineTo(Point::new(left, bottom)),
+                        PathElement::Close,
+                    ];
+                    let rect = fills.fill(rect, FillRule::NonZero, Sampling::Area)?;
+                    let spread_shape = spread_fills(fills, &shadow, rule, dx, dy, spread, scale)?;
+                    fills.combine(&rect, &spread_shape, CoverageOp::Difference)
+                })?
+                .map(ShadowDrawShape::Coverage)
+            }
             _ => {
                 let mut key = vec![b'i'];
                 for value in [left, top, right, bottom, dx, dy] {
@@ -585,6 +674,21 @@ pub(super) fn path_box_shadow(
         match (shadow_rect, &placing) {
             (Some((rect, radii)), Some(placing)) => {
                 Some(ShadowDrawShape::RoundedRect(placing.rounded_rect(rect, radii)))
+            }
+            _ if spread.is_some() => {
+                let bounds = [
+                    shadow_bounds[0] + dx,
+                    shadow_bounds[1] + dy,
+                    shadow_bounds[2] + dx,
+                    shadow_bounds[3] + dy,
+                ];
+                let key = spread_key(b'O', &[], dx, dy, spread, shadow_bytes);
+                let rule = fill_rule_of(winding_of(&shadow));
+                let scale = outline_scale(&context.matrix);
+                made_path_coverage(context, &key, bounds, margin, |fills| {
+                    spread_fills(fills, &shadow, rule, dx, dy, spread, scale)
+                })?
+                .map(ShadowDrawShape::Coverage)
             }
             _ => {
                 let mut key = vec![b'o'];

@@ -810,8 +810,6 @@ pub(super) enum LeafFallback {
     GradientPerspective,
     /// The data of the gradient is larger than what one render holds.
     GradientTooLarge,
-    /// The spread of a shadow of a path, which Skia makes with path operations.
-    ShadowSpread,
     /// A shadow of a path under a matrix with perspective.
     ShadowPerspective,
     /// A text shadow under a matrix that scales x and y apart, which Skia blurs apart.
@@ -820,8 +818,6 @@ pub(super) enum LeafFallback {
     ShadowTooLarge,
     /// The sigma of the blur is larger than the renderer blurs with.
     ShadowLargeBlur,
-    /// Skia fills or strokes the path without antialiasing.
-    ShapeNotAntialiased,
     /// The rasterizer of paths refused the path, or its coverage is larger than one render holds.
     PathRefused,
     /// The draw is not at whole pixels, or not at the size of its source, where Skia rounds or filters otherwise.
@@ -836,7 +832,8 @@ pub(super) enum LeafFallback {
     TextStroke,
     /// The font asks for LCD antialiasing where the GPU does not draw it, as a font smoothing of macOS does.
     TextSubpixelSmoothing,
-    /// The font has glyphs in color, and the run is under a matrix that turns, skews or flips, or casts a text shadow.
+    /// The font has glyphs in color, and the run is under a matrix that turns, skews or flips, with a color that is not
+    /// opaque.
     TextColorGlyphs,
     /// The glyphs are so large that Skia draws them as paths.
     TextPaths,
@@ -881,7 +878,7 @@ pub(super) enum LeafFallback {
 }
 
 impl LeafFallback {
-    const ALL: [Self; 43] = [
+    const ALL: [Self; 41] = [
         Self::ClipNotRect,
         Self::Matrix,
         Self::Perspective,
@@ -891,12 +888,10 @@ impl LeafFallback {
         Self::GradientDegenerate,
         Self::GradientPerspective,
         Self::GradientTooLarge,
-        Self::ShadowSpread,
         Self::ShadowPerspective,
         Self::ShadowScale,
         Self::ShadowTooLarge,
         Self::ShadowLargeBlur,
-        Self::ShapeNotAntialiased,
         Self::PathRefused,
         Self::Geometry,
         Self::Shape,
@@ -938,12 +933,10 @@ impl LeafFallback {
             Self::GradientDegenerate => "gradient_degenerate",
             Self::GradientPerspective => "gradient_perspective",
             Self::GradientTooLarge => "gradient_too_large",
-            Self::ShadowSpread => "shadow_spread",
             Self::ShadowPerspective => "shadow_perspective",
             Self::ShadowScale => "shadow_scale",
             Self::ShadowTooLarge => "shadow_too_large",
             Self::ShadowLargeBlur => "shadow_large_blur",
-            Self::ShapeNotAntialiased => "shape_not_antialiased",
             Self::PathRefused => "path_refused",
             Self::Geometry => "geometry",
             Self::Shape => "shape",
@@ -1023,15 +1016,16 @@ impl LeafFallback {
 /// Why a layer, a backdrop filter, a mask or a group was not native.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LayerFallback {
-    /// The bytes of a filter hold a graph that the renderer does not draw as Skia does, as one with an image or with
-    /// noise.
+    /// The bytes of a filter hold a graph that the renderer does not draw as Skia does, as one with an image that has
+    /// no texture.
     FilterGraph,
     /// The filter can draw where its source is transparent, as a flood does, and the shadow has no filter for it that
     /// draws nothing, as for a graph nested too deep.
     FilterWithoutSource,
     /// A blur of the filter is wider than any that was measured against Skia.
     FilterLargeBlur,
-    /// The matrix does more than scale by positive factors and translate, where the parameters of a filter map.
+    /// The matrix does more than scale by positive factors and translate, where the parameters of a filter map, and the
+    /// filter does more than change each pixel alone.
     FilterMatrix,
     /// Only Skia knows the bounds of the layer, as under perspective.
     LayerBounds,
@@ -2582,15 +2576,12 @@ impl<'a> GpuPainter<'a> {
                 color,
                 state: &state,
                 matrix: matrix_of_layer(rounded_offset),
+                alpha_of_color: true,
             };
             let mut placed = Vec::new();
             let draws = composition
                 .place_glyph_run(&request, &run, &mut placed)
                 .map_err(LeafFallback::from_run_fallback)?;
-            // NB: A shadow blurs coverage, which masks in color do not hold.
-            if placed.iter().any(|mask| mask.format != GlyphMaskFormat::Coverage) {
-                return Err(LeafFallback::TextColorGlyphs);
-            }
             Ok(draws.then(|| {
                 placed
                     .iter()
@@ -3487,12 +3478,16 @@ impl<'a> GpuPainter<'a> {
             color: run.color,
             state,
             matrix,
+            alpha_of_color: false,
         };
         self.glyph_masks.clear();
         let placed = self
             .composition
             .place_glyph_run(&request, &to_place, &mut self.glyph_masks);
         self.glyph_masks_differ_from_skia = self.composition.glyphs().last_run_masks_differ_from_skia();
+        if let (Err(RunFallback::Drawing(GlyphRunDrawing::ColorGlyphs)), Some(matrix)) = (&placed, matrix) {
+            return self.native_turned_color_run(state, &to_place, &request, matrix);
+        }
         let draws = placed.map_err(LeafFallback::from_run_fallback)?;
         if !draws || self.glyph_masks.is_empty() {
             return Ok(None);
@@ -3503,9 +3498,103 @@ impl<'a> GpuPainter<'a> {
         )))
     }
 
+    /// A run of a font with glyphs in color under a matrix that turns, skews or flips, for which the host makes no
+    /// masks: the masks of the glyphs upright, at the scales of the matrix along the axes of the run, drawn as images
+    /// under the rest of the matrix.
+    fn native_turned_color_run(
+        &mut self,
+        state: &FfiCanvasState,
+        run: &RunToPlace<'_>,
+        request: &FfiGlyphRun,
+        matrix: RunMatrix,
+    ) -> Result<Option<(IntRect, NativeDraw)>, LeafFallback> {
+        // The renderer draws images without the alpha of a color.
+        if run.color.alpha() != 255 {
+            return Err(LeafFallback::TextColorGlyphs);
+        }
+        let scale_x = ak::math::hypot(matrix.a, matrix.b);
+        let mut scale_y = ak::math::hypot(matrix.c, matrix.d);
+        // NB: Glyphs in color take one scale for both axes, which a turn keeps up to the rounding of floats.
+        if (scale_x - scale_y).abs() <= scale_x * 1e-6 {
+            scale_y = scale_x;
+        }
+        if !(scale_x > 0.0 && scale_y > 0.0 && scale_x.is_finite() && scale_y.is_finite()) {
+            return Err(LeafFallback::TextColorGlyphs);
+        }
+        let upright_request = FfiGlyphRun {
+            matrix_scale_x: scale_x,
+            matrix_scale_y: scale_y,
+            matrix_skew_x: 0.0,
+            matrix_skew_y: 0.0,
+            lcd: false,
+            ..*request
+        };
+        // The masks are placed in a space that only scales, where every mask lies within the clip.
+        let upright_state = FfiCanvasState {
+            is_scale_translate: true,
+            scale_x,
+            scale_y,
+            translate_x: 0.0,
+            translate_y: 0.0,
+            device_clip: IntRect::new(i32::MIN / 4, i32::MIN / 4, i32::MAX / 2, i32::MAX / 2),
+            ..*state
+        };
+        let upright_run = RunToPlace {
+            state: &upright_state,
+            matrix: None,
+            ..*run
+        };
+        let mut placed = Vec::new();
+        let draws = self
+            .composition
+            .place_glyph_run(&upright_request, &upright_run, &mut placed)
+            .map_err(LeafFallback::from_run_fallback)?;
+        if !draws || placed.is_empty() {
+            return Ok(None);
+        }
+        // The space of the upright masks maps to the target through the matrix without its scales.
+        let transform = Transform {
+            elements: [
+                [matrix.a / scale_x, matrix.c / scale_y, 0.0, matrix.e],
+                [matrix.b / scale_x, matrix.d / scale_y, 0.0, matrix.f],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        };
+        let glyphs = self.composition.glyphs();
+        let atlas = glyphs.atlas_of(GlyphMaskFormat::Color);
+        self.image_draws.clear();
+        for mask in &placed {
+            let texture = match mask.format {
+                GlyphMaskFormat::Color => atlas.texture(mask.location.page as usize),
+                _ => None,
+            };
+            let Some(texture) = texture else {
+                self.image_draws.clear();
+                return Err(LeafFallback::TextColorGlyphs);
+            };
+            let rect = mask.location.rect;
+            let (width, height) = (rect.width as f32, rect.height as f32);
+            self.image_draws.push(ImageDraw {
+                texture: texture.clone(),
+                shape: ImageShape::Rect {
+                    source: Rect::new(rect.x as f32, rect.y as f32, width, height),
+                    destination: Rect::new(mask.x as f32, mask.y as f32, width, height),
+                    constraint: SourceConstraint::Strict,
+                },
+                transform,
+                filter: Filter::Bilinear,
+                antialias: true,
+                blend_mode: BlendMode::SourceOver,
+            });
+        }
+        Ok(Some((state.device_clip, NativeDraw::Images)))
+    }
+
     /// The stroke of the outlines of the glyphs of a run with a stroke width, as Skia strokes them, see
     /// `shape_draws::stroke_glyphs()`. LibGfx gives the outlines, as for SVG text on a path, which are placed as the
-    /// player places the glyphs, and slanted where the font has a synthetic oblique.
+    /// player places the glyphs. The outlines of a font with a synthetic oblique are slanted already, as HarfBuzz draws
+    /// them.
     fn native_text_stroke(
         &mut self,
         run: &DrawGlyphRun,
@@ -3541,11 +3630,13 @@ impl<'a> GpuPainter<'a> {
             .glyph_run_font(&request)
             .ok_or(LeafFallback::TextFont)?;
         let facts = font.facts();
-        // Skia makes a synthetic bold by growing the outlines, which these outlines do not.
-        if facts.has_synthetic_bold {
-            return Err(LeafFallback::TextStroke);
-        }
-        let (scale, slant, ascent) = (run.scale, facts.synthetic_slant, facts.ascent);
+        let (scale, ascent) = (run.scale, facts.ascent);
+        // Skia strokes the outlines of a synthetic bold with a stroke that is wider by how much the bold grows them.
+        let thickness = if facts.has_synthetic_bold {
+            run.stroke_width + synthetic_bold_growth(facts.pixel_size * scale)
+        } else {
+            run.stroke_width
+        };
         let turn = RunMatrix::of_orientation(run.rect, run.orientation);
         let mapped: Vec<(u16, AffineTransform)> = glyphs
             .as_chunks::<GLYPH_RECORD_SIZE>()
@@ -3560,7 +3651,7 @@ impl<'a> GpuPainter<'a> {
                 let glyph = RunMatrix {
                     a: scale,
                     b: 0.0,
-                    c: -slant * scale,
+                    c: 0.0,
                     d: scale,
                     e: x * scale + run.translation.x,
                     f: (y + ascent) * scale + run.translation.y,
@@ -3583,7 +3674,7 @@ impl<'a> GpuPainter<'a> {
         for (glyph_id, _) in &mapped {
             key.extend_from_slice(&glyph_id.to_le_bytes());
         }
-        let (thickness, color) = (run.stroke_width, run.color);
+        let color = run.color;
         self.native_shapes(placement, |context, out| {
             shape_draws::stroke_glyphs(context, outlines, thickness, color, &key, out)
         })
@@ -4001,7 +4092,8 @@ impl<'a> GpuPainter<'a> {
         } else {
             None
         };
-        let graph = filter_graphs::graph_of(&filter, space, edge).ok_or(LayerFallback::FilterGraph)?;
+        let image = |frame_id| self.image_frame_texture(frame_id).ok();
+        let graph = filter_graphs::graph_of(&filter, space, edge, &image).ok_or(LayerFallback::FilterGraph)?;
         if graph.largest_sigma().is_nan() || graph.largest_sigma() > filter_graphs::LARGEST_MEASURED_SIGMA {
             return Err(LayerFallback::FilterLargeBlur);
         }
@@ -4054,11 +4146,29 @@ impl<'a> GpuPainter<'a> {
         if layer.filter_bytes_size == 0 {
             return Ok(None);
         }
-        let space = self.filter_space().ok_or(LayerFallback::FilterMatrix)?;
         // SAFETY: The replay keeps the bytes of the filter alive during the paint.
         let bytes = unsafe { ak::slice_from_raw_parts(layer.filter_bytes, layer.filter_bytes_size) };
         let filter = GfxFilter::deserialize(bytes).ok_or(LayerFallback::FilterGraph)?;
-        let graph = filter_graphs::graph_of(&filter, space, None).ok_or(LayerFallback::FilterGraph)?;
+        let image = |frame_id| self.image_frame_texture(frame_id).ok();
+        if let Some(space) = self.turned_filter_space() {
+            let graph = filter_graphs::graph_of(&filter, space, None, &image).ok_or(LayerFallback::FilterMatrix)?;
+            if graph.largest_sigma().is_nan() || graph.largest_sigma() > filter_graphs::LARGEST_MEASURED_SIGMA {
+                return Err(LayerFallback::FilterLargeBlur);
+            }
+            if graph.draws_without_source() && Self::shadow_filter(layer).is_none() {
+                return Err(LayerFallback::FilterWithoutSource);
+            }
+            return Ok(Some(graph));
+        }
+        let Some(space) = self.filter_space() else {
+            // A graph that changes each pixel by itself alone gives the same pixels in any space, so it filters the
+            // pixels of the target under any matrix.
+            let graph = filter_graphs::graph_of(&filter, FilterSpace::PIXELS, None, &image)
+                .filter(OwnedGraph::is_pointwise)
+                .ok_or(LayerFallback::FilterMatrix)?;
+            return Ok(Some(graph));
+        };
+        let graph = filter_graphs::graph_of(&filter, space, None, &image).ok_or(LayerFallback::FilterGraph)?;
         if graph.largest_sigma().is_nan() || graph.largest_sigma() > filter_graphs::LARGEST_MEASURED_SIGMA {
             return Err(LayerFallback::FilterLargeBlur);
         }
@@ -4097,10 +4207,55 @@ impl<'a> GpuPainter<'a> {
             FilterSpace {
                 scale_x: m[0][0],
                 scale_y: m[1][1],
+                axes: [1.0, 0.0, 0.0, 1.0],
                 translate_x: m[0][3],
                 translate_y: m[1][3],
             }
         })
+    }
+
+    /// How the parameters of a filter map into pixels of the target now, where the matrix flips an axis or turns, and
+    /// scales by positive factors, and translates, see `FilterSpace`. A filter whose parameters map so has the same
+    /// pixels as one that Skia draws in a space that only scales, and flips or turns after it.
+    fn turned_filter_space(&self) -> Option<FilterSpace> {
+        let matrix = normalized_perspective(&self.state.matrix());
+        if MatrixClass::of(&matrix) == MatrixClass::Perspective {
+            return None;
+        }
+        let m = &matrix.elements;
+        let (a, b, c, d) = (m[0][0], m[1][0], m[0][1], m[1][1]);
+        let (scale_x, scale_y) = (ak::math::hypot(a, b), ak::math::hypot(c, d));
+        if !(scale_x > 0.0 && scale_y > 0.0 && scale_x.is_finite() && scale_y.is_finite()) {
+            return None;
+        }
+        // NB: The sine and the cosine of a quarter turn are not exact in floats, so values this close to 0 are 0.
+        let snapped = |value: f32| if value.abs() <= 1e-6 { 0.0 } else { value };
+        let axes = [
+            snapped(a / scale_x),
+            snapped(b / scale_x),
+            snapped(c / scale_y),
+            snapped(d / scale_y),
+        ];
+        let space = |axes: [f32; 4], scale_y| FilterSpace {
+            scale_x,
+            scale_y,
+            axes,
+            translate_x: m[0][3],
+            translate_y: m[1][3],
+        };
+        // Axes that stay on those of the target: each scales apart. Without a flip, this is `filter_space()`.
+        if axes[1] == 0.0 && axes[2] == 0.0 {
+            let axes = [axes[0].signum(), 0.0, 0.0, axes[3].signum()];
+            return (axes != [1.0, 0.0, 0.0, 1.0]).then(|| space(axes, scale_y));
+        }
+        if axes[0] == 0.0 && axes[3] == 0.0 {
+            return Some(space([0.0, axes[1].signum(), axes[2].signum(), 0.0], scale_y));
+        }
+        // Any other turn, which keeps a right angle and scales both axes alike.
+        let tolerance = 1e-6;
+        let right_angle = (axes[0] * axes[2] + axes[1] * axes[3]).abs() <= tolerance;
+        let alike = (scale_x - scale_y).abs() <= scale_x * tolerance;
+        (right_angle && alike).then(|| space(axes, scale_x))
     }
 
     /// Opens a native layer where only Skia knows its bounds, or the clip around it.
@@ -5220,4 +5375,17 @@ fn glyph_mask_bytes(composition: &GpuComposition, masks: &[MaskPlacement]) -> Op
         }
     }
     Some((bounds, bytes))
+}
+
+/// How much a synthetic bold grows a glyph of this size in local units, in all: 1/24 of the size at 9 units, falling to
+/// 1/32 at 5 units and at 36 units and above, as synthetic_bold_strength() of GlyphMasksFreeType.cpp grows the masks.
+/// Skia was measured to stroke the outlines of a synthetic bold with a stroke that much wider, within 0.02 units.
+fn synthetic_bold_growth(size: f32) -> f32 {
+    let mix = |a: f32, b: f32, t: f32| a + (b - a) * t.clamp(0.0, 1.0);
+    let share = if size < 9.0 {
+        mix(1.0 / 32.0, 1.0 / 24.0, (size - 5.0) / 4.0)
+    } else {
+        mix(1.0 / 24.0, 1.0 / 32.0, (size - 9.0) / 27.0)
+    };
+    size * share
 }

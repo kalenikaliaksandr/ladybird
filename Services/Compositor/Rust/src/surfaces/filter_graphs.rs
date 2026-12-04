@@ -9,27 +9,134 @@
 //! The replay gives a filter as the bytes of a `Filter` of LibGfx, of which the Skia player makes an image filter, see
 //! to_skia_image_filter(). This module makes the same graph for the renderer. The renderer filters in pixels of the
 //! target, so the parameters of the graph are mapped there: under a matrix that scales by positive factors and
-//! translates, offsets, sigmas and radii scale, and rects map as the matrix maps them. A graph that this module cannot
-//! make, as one with an image or with noise, stays with Skia.
+//! translates, offsets, sigmas and radii scale, and rects map as the matrix maps them. The noise of a turbulence takes
+//! the map from pixels of the target back to the space of the filter. A graph that this module cannot make stays with
+//! Skia.
 
+use crate::surfaces::image_draws;
 use compositor_renderer::{
-    Color as GpuColor, ColorChannel, CropEdge, CssColorFunction, FilterGraph, FilterInput, FilterNode, Rect,
-    css_color_matrix,
+    AffineTransform, Color as GpuColor, ColorChannel, CropEdge, CssColorFunction, Filter as ImageFilter, FilterGraph,
+    FilterInput, FilterNode, Rect, Texture, css_color_matrix,
 };
-use libgfx_rust::filter::{ChannelSelector, Filter};
+use libgfx_rust::filter::{ChannelSelector, Filter, TurbulenceType};
 use libgfx_rust::{ColorFilterType, FloatRect, InterpolationColorSpace};
 
 /// How the parameters of a filter map into pixels of the target: the matrix of the canvas, which scales by positive
-/// factors and translates.
+/// factors, then turns or flips the axes, and translates. A space that turns by an angle that is not a multiple of a
+/// quarter turn scales both axes alike.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FilterSpace {
     pub scale_x: f32,
     pub scale_y: f32,
+    /// Where the axes go after the scales, as x' = a x + c y and y' = b x + d y in the order [a, b, c, d]: unit vectors
+    /// at a right angle, which are [1, 0, 0, 1] where the space does not turn or flip.
+    pub axes: [f32; 4],
     pub translate_x: f32,
     pub translate_y: f32,
 }
 
 impl FilterSpace {
+    /// The space of pixels of the target.
+    pub const PIXELS: Self = Self {
+        scale_x: 1.0,
+        scale_y: 1.0,
+        axes: [1.0, 0.0, 0.0, 1.0],
+        translate_x: 0.0,
+        translate_y: 0.0,
+    };
+
+    fn turns(&self) -> bool {
+        self.axes != [1.0, 0.0, 0.0, 1.0]
+    }
+
+    /// Whether the axes stay on the axes of the target, as for a quarter turn or a flip, which keeps rects as rects.
+    fn keeps_axes(&self) -> bool {
+        self.axes[0] == 0.0 || self.axes[1] == 0.0
+    }
+
+    /// The map from the space of the filter to pixels of the target, as x' = a x + c y + e and y' = b x + d y + f.
+    fn map(&self) -> AffineTransform {
+        let [a, b, c, d] = self.axes;
+        AffineTransform {
+            a: a * self.scale_x,
+            b: b * self.scale_x,
+            c: c * self.scale_y,
+            d: d * self.scale_y,
+            e: self.translate_x,
+            f: self.translate_y,
+        }
+    }
+
+    /// The map from pixels of the target to the space of the filter.
+    fn map_from_pixels(&self) -> AffineTransform {
+        if !self.turns() {
+            return AffineTransform {
+                a: 1.0 / self.scale_x,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0 / self.scale_y,
+                e: -self.translate_x / self.scale_x,
+                f: -self.translate_y / self.scale_y,
+            };
+        }
+        let AffineTransform { a, b, c, d, e, f } = self.map();
+        let determinant = a * d - b * c;
+        AffineTransform {
+            a: d / determinant,
+            b: -b / determinant,
+            c: -c / determinant,
+            d: a / determinant,
+            e: (c * f - d * e) / determinant,
+            f: (b * e - a * f) / determinant,
+        }
+    }
+
+    /// Maps an offset of the space of the filter to pixels of the target.
+    fn map_offset(&self, dx: f32, dy: f32) -> (f32, f32) {
+        if !self.turns() {
+            return (dx * self.scale_x, dy * self.scale_y);
+        }
+        let AffineTransform { a, b, c, d, .. } = self.map();
+        (a * dx + c * dy, b * dx + d * dy)
+    }
+
+    /// Maps lengths along the axes of the space of the filter, as of a blur or a morphology, to lengths along the axes
+    /// of the target. None where the axes leave those of the target, and the lengths differ.
+    fn map_lengths(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+        if !self.turns() || (self.keeps_axes() && self.axes[0] != 0.0) {
+            return Some((x * self.scale_x, y * self.scale_y));
+        }
+        // The axes swap.
+        if self.keeps_axes() {
+            return Some((y * self.scale_y, x * self.scale_x));
+        }
+        (x == y).then_some((x * self.scale_x, y * self.scale_y))
+    }
+
+    /// Maps a rect to the rect that it covers in pixels of the target, edge by edge as Skia maps it. None where the axes
+    /// leave those of the target.
+    fn map_rect_in_turns(&self, rect: FloatRect) -> Option<Rect> {
+        if !self.turns() {
+            return Some(self.map_rect(rect));
+        }
+        if !self.keeps_axes() {
+            return None;
+        }
+        let map = self.map();
+        let corners = [
+            (rect.x, rect.y),
+            (rect.x + rect.width, rect.y),
+            (rect.x, rect.y + rect.height),
+            (rect.x + rect.width, rect.y + rect.height),
+        ]
+        .map(|(x, y)| (map.a * x + map.c * y + map.e, map.b * x + map.d * y + map.f));
+        let left = corners.iter().map(|corner| corner.0).fold(f32::INFINITY, f32::min);
+        let top = corners.iter().map(|corner| corner.1).fold(f32::INFINITY, f32::min);
+        let right = corners.iter().map(|corner| corner.0).fold(f32::NEG_INFINITY, f32::max);
+        let bottom = corners.iter().map(|corner| corner.1).fold(f32::NEG_INFINITY, f32::max);
+        Some(Rect::new(left, top, right - left, bottom - top))
+    }
+
     /// Maps a rect as Skia maps it, edge by edge.
     pub fn map_rect(&self, rect: FloatRect) -> Rect {
         let left = rect.x * self.scale_x + self.translate_x;
@@ -61,6 +168,12 @@ enum OwnedNode {
         alpha: Option<Box<[u8; 256]>>,
     },
     Merge(Vec<FilterInput>),
+    Image {
+        texture: Texture,
+        source: Rect,
+        destination: Rect,
+        filter: ImageFilter,
+    },
 }
 
 /// A filter graph of the renderer that owns its data.
@@ -92,6 +205,17 @@ impl OwnedGraph {
                         alpha: alpha.as_deref(),
                     },
                     OwnedNode::Merge(inputs) => FilterNode::Merge { inputs },
+                    OwnedNode::Image {
+                        texture,
+                        source,
+                        destination,
+                        filter,
+                    } => FilterNode::Image {
+                        texture,
+                        source: *source,
+                        destination: *destination,
+                        filter: *filter,
+                    },
                 })
                 .collect(),
         }
@@ -109,6 +233,23 @@ impl OwnedGraph {
                 _ => 0.0,
             })
             .fold(0.0, f32::max)
+    }
+
+    /// Whether each pixel of the result depends on the same pixel of the source alone, and is transparent where it is,
+    /// as for a graph of color matrices.
+    pub fn is_pointwise(&self) -> bool {
+        !self.draws_without_source()
+            && self.graph().nodes.iter().all(|node| match *node {
+                FilterNode::ColorMatrix { .. }
+                | FilterNode::ColorTable { .. }
+                | FilterNode::LinearLight { .. }
+                | FilterNode::ForceDark { .. }
+                | FilterNode::Merge { .. }
+                | FilterNode::Blend { .. }
+                | FilterNode::Arithmetic { .. } => true,
+                FilterNode::Offset { dx, dy, .. } => dx == 0.0 && dy == 0.0,
+                _ => false,
+            })
     }
 
     /// Whether the result can hold pixels that are not transparent where the source is transparent, as a flood does.
@@ -257,8 +398,14 @@ impl OwnedGraph {
 }
 
 /// The graph of a filter in the space, with the source of the graph as its source. `blur_edge` is where a blur() of a
-/// backdrop mirrors, in pixels of the target. None where the renderer cannot draw the filter as Skia does.
-pub fn graph_of(filter: &Filter, space: FilterSpace, blur_edge: Option<Rect>) -> Option<OwnedGraph> {
+/// backdrop mirrors, in pixels of the target. `image` gives the texture of an image frame by its id. None where the
+/// renderer cannot draw the filter as Skia does.
+pub fn graph_of(
+    filter: &Filter,
+    space: FilterSpace,
+    blur_edge: Option<Rect>,
+    image: &dyn Fn(u64) -> Option<Texture>,
+) -> Option<OwnedGraph> {
     if !(space.scale_x > 0.0 && space.scale_y > 0.0) {
         return None;
     }
@@ -266,6 +413,7 @@ pub fn graph_of(filter: &Filter, space: FilterSpace, blur_edge: Option<Rect>) ->
         graph: OwnedGraph::default(),
         space,
         blur_edge,
+        image,
     };
     let result = builder.node(filter, FilterInput::Source)?;
     let last = builder.graph.nodes.len().checked_sub(1);
@@ -285,13 +433,14 @@ pub fn graph_of(filter: &Filter, space: FilterSpace, blur_edge: Option<Rect>) ->
     Some(builder.graph)
 }
 
-struct Builder {
+struct Builder<'a> {
     graph: OwnedGraph,
     space: FilterSpace,
     blur_edge: Option<Rect>,
+    image: &'a dyn Fn(u64) -> Option<Texture>,
 }
 
-impl Builder {
+impl Builder<'_> {
     /// Adds the nodes of a filter whose absent inputs read `source`, and answers what its result is.
     fn node(&mut self, filter: &Filter, source: FilterInput) -> Option<FilterInput> {
         let space = self.space;
@@ -344,8 +493,8 @@ impl Builder {
                 x_channel_selector,
                 y_channel_selector,
             } => {
-                // The scale of the map has one value for both axes.
-                if space.scale_x != space.scale_y || !finite(&[*scale]) {
+                // The scale of the map has one value for both axes, along the axes of the target.
+                if space.scale_x != space.scale_y || space.turns() || !finite(&[*scale]) {
                     return None;
                 }
                 let color = self.input(color.as_deref(), source)?;
@@ -369,12 +518,14 @@ impl Builder {
                     return None;
                 }
                 let input = self.input(input.as_deref(), source)?;
+                let (dx, dy) = space.map_offset(*offset_x, *offset_y);
+                let (sigma_x, sigma_y) = space.map_lengths(*radius, *radius)?;
                 self.graph.plain(FilterNode::DropShadow {
                     input,
-                    dx: offset_x * space.scale_x,
-                    dy: offset_y * space.scale_y,
-                    sigma_x: radius * space.scale_x,
-                    sigma_y: radius * space.scale_y,
+                    dx,
+                    dy,
+                    sigma_x,
+                    sigma_y,
                     color: GpuColor::from_argb(color.0),
                 })
             }
@@ -395,10 +546,11 @@ impl Builder {
                         edge: CropEdge::Mirror,
                     })?;
                 }
+                let (sigma_x, sigma_y) = space.map_lengths(*radius_x, *radius_y)?;
                 self.graph.plain(FilterNode::Blur {
                     input,
-                    sigma_x: radius_x * space.scale_x,
-                    sigma_y: radius_y * space.scale_y,
+                    sigma_x,
+                    sigma_y,
                 })
             }
             Filter::ColorFilter { kind, amount, input } => {
@@ -452,11 +604,8 @@ impl Builder {
                     return None;
                 }
                 let input = self.input(input.as_deref(), source)?;
-                self.graph.plain(FilterNode::Offset {
-                    input,
-                    dx: dx * space.scale_x,
-                    dy: dy * space.scale_y,
-                })
+                let (dx, dy) = space.map_offset(*dx, *dy);
+                self.graph.plain(FilterNode::Offset { input, dx, dy })
             }
             Filter::Erode {
                 radius_x,
@@ -468,14 +617,16 @@ impl Builder {
                 radius_y,
                 input,
             } => {
-                if !finite(&[*radius_x, *radius_y]) {
+                // The square of the kernel would turn with the space.
+                if !finite(&[*radius_x, *radius_y]) || !space.keeps_axes() {
                     return None;
                 }
                 let input = self.input(input.as_deref(), source)?;
+                let (radius_x, radius_y) = space.map_lengths(*radius_x, *radius_y)?;
                 self.graph.plain(FilterNode::Morphology {
                     input,
-                    radius_x: radius_x * space.scale_x,
-                    radius_y: radius_y * space.scale_y,
+                    radius_x,
+                    radius_y,
                     dilate: matches!(filter, Filter::Dilate { .. }),
                 })
             }
@@ -500,11 +651,58 @@ impl Builder {
                 let input = self.input(input.as_deref(), source)?;
                 self.graph.plain(FilterNode::Crop {
                     input,
-                    rect: space.map_rect(*rect),
+                    rect: space.map_rect_in_turns(*rect)?,
                     edge: CropEdge::Transparent,
                 })
             }
-            Filter::Image { .. } | Filter::Turbulence { .. } => None,
+            Filter::Image {
+                frame_id,
+                src_rect,
+                dest_rect,
+                scaling_mode,
+            } => {
+                // The image would turn with the space.
+                if space.turns() || !finite(&[dest_rect.x, dest_rect.y, dest_rect.width, dest_rect.height]) {
+                    return None;
+                }
+                let texture = (self.image)(*frame_id)?;
+                self.graph.push(OwnedNode::Image {
+                    texture,
+                    source: Rect::new(
+                        src_rect.x as f32,
+                        src_rect.y as f32,
+                        src_rect.width as f32,
+                        src_rect.height as f32,
+                    ),
+                    destination: space.map_rect(*dest_rect),
+                    filter: image_draws::filter_of(*scaling_mode),
+                })
+            }
+            Filter::Turbulence {
+                kind,
+                base_frequency_x,
+                base_frequency_y,
+                num_octaves,
+                seed,
+                tile_stitch_size,
+            } => {
+                if !finite(&[*base_frequency_x, *base_frequency_y, *seed]) {
+                    return None;
+                }
+                // NB: The player gives Skia the size of the tile, which starts at the origin, and an empty size where
+                //     the noise does not stitch.
+                let stitch_tile = (tile_stitch_size.width > 0 && tile_stitch_size.height > 0)
+                    .then(|| Rect::new(0.0, 0.0, tile_stitch_size.width as f32, tile_stitch_size.height as f32));
+                self.graph.plain(FilterNode::Turbulence {
+                    fractal_noise: *kind == TurbulenceType::FractalNoise,
+                    base_frequency_x: *base_frequency_x,
+                    base_frequency_y: *base_frequency_y,
+                    octaves: *num_octaves,
+                    seed: *seed,
+                    stitch_tile,
+                    to_noise_space: space.map_from_pixels(),
+                })
+            }
         }
     }
 

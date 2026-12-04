@@ -16,6 +16,9 @@
 //! For LCD text, the host makes masks of three coverages per pixel, one for each part of the pixel, which a second
 //! atlas holds, see `AtlasFormat::LcdMask`. For fonts with glyphs in color, as emoji, CoreGraphics on macOS and Skia
 //! elsewhere draw each glyph alone, and a third atlas holds its pixels in premultiplied BGRA, see `AtlasFormat::Color`.
+//! The host makes such masks upright only: under a matrix that turns, skews or flips, the painter draws the masks of the
+//! scales of the matrix along the axes of the run as images under the rest of the matrix. A text shadow of such glyphs
+//! takes the alpha of their masks, which the atlas of coverage holds.
 //!
 //! These rules were found by drawing single glyphs with Skia and comparing the pixels:
 //!
@@ -72,12 +75,14 @@ pub const GLYPH_RECORD_SIZE: usize = 12;
 pub const MOST_GLYPHS_OF_A_RUN: usize = 1 << 21;
 
 /// The key of a glyph holds, from bit 0 up: the glyph id in 16 bits, the quarter of a pixel along x and along y in 2
-/// bits each, the color key in 24 bits, and the index of its strike.
+/// bits each, the color key in 24 bits, the index of its strike in 19 bits, and in the top bit whether the mask is the
+/// alpha of a mask in color.
 const QUARTER_X_SHIFT: u32 = 16;
 const QUARTER_Y_SHIFT: u32 = 18;
 const COLOR_SHIFT: u32 = 20;
 const STRIKE_SHIFT: u32 = 44;
-const STRIKE_COUNT: u32 = 1 << (64 - STRIKE_SHIFT);
+const STRIKE_COUNT: u32 = 1 << (63 - STRIKE_SHIFT);
+const ALPHA_OF_COLOR: u64 = 1 << 63;
 
 /// The most masks of strikes of matrices that turn, skew or flip that the cache makes in one frame, see rule 6. Runs that
 /// need more fall back to Skia.
@@ -171,6 +176,8 @@ pub struct RunToPlace<'a> {
     pub state: &'a FfiCanvasState,
     /// The matrix where it turns, skews or flips, which takes the place of that of `state`.
     pub matrix: Option<RunMatrix>,
+    /// For a shadow, which blurs coverage: a glyph in color has a mask of its alpha in the atlas of coverage.
+    pub alpha_of_color: bool,
 }
 
 /// A mask to draw at a pixel of the target.
@@ -488,7 +495,8 @@ impl GlyphCache {
         self.counters.lcd_runs += u64::from(font.mask_format == GlyphMaskFormat::Lcd);
         let transformed = run.matrix.is_some();
         self.counters.transformed_runs += u64::from(transformed);
-        let result = self.look_up(run, font).and_then(|()| {
+        let alpha_of_color = run.alpha_of_color && font.mask_format == GlyphMaskFormat::Color;
+        let result = self.look_up(run, font, alpha_of_color).and_then(|()| {
             if transformed {
                 let masks = self.transformed_masks_in_frame + self.requests.len() as u32;
                 if masks > MOST_TRANSFORMED_MASKS_PER_FRAME {
@@ -498,7 +506,7 @@ impl GlyphCache {
                 self.transformed_masks_in_frame = masks;
                 self.counters.transformed_misses += self.requests.len() as u64;
             }
-            self.make_requested(renderer, host, request, run.color, font)
+            self.make_requested(renderer, host, request, run.color, font, alpha_of_color)
         });
         if let Err(fallback) = result {
             self.abandon_requests();
@@ -592,7 +600,7 @@ impl GlyphCache {
     }
 
     /// Finds the pixel and the mask of each glyph of the run, and requests the masks that are missing.
-    fn look_up(&mut self, run: &RunToPlace<'_>, font: RunFont) -> Result<(), RunFallback> {
+    fn look_up(&mut self, run: &RunToPlace<'_>, font: RunFont, alpha_of_color: bool) -> Result<(), RunFallback> {
         self.run_glyphs.clear();
         self.requests.clear();
         self.request_keys.clear();
@@ -622,7 +630,10 @@ impl GlyphCache {
         };
         let shift = |subpixel: bool| if subpixel { 0.125 } else { 0.5 };
         let color = color_key(run.color, &font);
-        let base_key = u64::from(font.strike) << STRIKE_SHIFT | u64::from(color) << COLOR_SHIFT;
+        let mut base_key = u64::from(font.strike) << STRIKE_SHIFT | u64::from(color) << COLOR_SHIFT;
+        if alpha_of_color {
+            base_key |= ALPHA_OF_COLOR;
+        }
         for record in run.glyphs.as_chunks::<GLYPH_RECORD_SIZE>().0 {
             let (words, _) = record.as_chunks::<4>();
             let x = f32::from_ne_bytes(words[0]);
@@ -697,7 +708,8 @@ impl GlyphCache {
         Ok(())
     }
 
-    /// Has the host make the masks that the run requested, and puts them into the atlas.
+    /// Has the host make the masks that the run requested, and puts them into the atlas. With `alpha_of_color`, the
+    /// alpha of masks in color goes into the atlas of coverage.
     fn make_requested(
         &mut self,
         renderer: &mut Renderer,
@@ -705,6 +717,7 @@ impl GlyphCache {
         request: &FfiGlyphRun,
         color: Color,
         font: RunFont,
+        alpha_of_color: bool,
     ) -> Result<(), RunFallback> {
         self.made_masks.clear();
         if self.requests.is_empty() {
@@ -721,7 +734,12 @@ impl GlyphCache {
         self.counters.misses += self.requests.len() as u64;
         let start = Instant::now();
         let mut result = Ok(());
-        let atlas = match format {
+        let stored = if alpha_of_color {
+            GlyphMaskFormat::Coverage
+        } else {
+            format
+        };
+        let atlas = match stored {
             GlyphMaskFormat::Coverage => &mut self.atlas,
             GlyphMaskFormat::Lcd => &mut self.lcd_atlas,
             GlyphMaskFormat::Color => &mut self.color_atlas,
@@ -736,6 +754,14 @@ impl GlyphCache {
                 Some((rect, bytes)) if rect.width <= LARGEST_MASK_SIDE && rect.height <= LARGEST_MASK_SIDE => {
                     let pixels = rect.width as usize * rect.height as usize;
                     let bytes = match (format, bytes.len() / pixels) {
+                        // Masks in color hold premultiplied BGRA.
+                        (GlyphMaskFormat::Color, 4) if alpha_of_color => {
+                            self.made.widened.clear();
+                            self.made
+                                .widened
+                                .extend(self.made.bytes[bytes].as_chunks::<4>().0.iter().map(|pixel| pixel[3]));
+                            &self.made.widened
+                        }
                         (GlyphMaskFormat::Coverage, 1) | (GlyphMaskFormat::Lcd, 3) | (GlyphMaskFormat::Color, 4) => {
                             &self.made.bytes[bytes]
                         }
@@ -770,10 +796,10 @@ impl GlyphCache {
                                 location: region.location(),
                                 left: rect.x,
                                 top: rect.y,
-                                format,
+                                format: stored,
                             };
                             if let Some(coverage) = &mut self.coverage {
-                                coverage.insert(location_key(mask.location, format), bytes.to_vec());
+                                coverage.insert(location_key(mask.location, stored), bytes.to_vec());
                             }
                             (GlyphSlot::Mask { mask, region }, Some(mask))
                         }
@@ -878,7 +904,7 @@ impl GlyphCache {
         self.counters.forgotten_strikes += forgotten.len() as u64;
         let mut freed = 0;
         self.glyphs.retain(|key, slot| {
-            if !forgotten.contains(&((key >> STRIKE_SHIFT) as u32)) {
+            if !forgotten.contains(&((key >> STRIKE_SHIFT) as u32 & (STRIKE_COUNT - 1))) {
                 return true;
             }
             if let GlyphSlot::Mask { mask, region } = std::mem::replace(slot, GlyphSlot::Empty) {
