@@ -876,8 +876,8 @@ impl GpuComposition {
         // A texture that does not fit past the start lies against the far edge of the target, and still holds the
         // bounds.
         let part = TargetPart {
-            x: aligned_x.min(whole_width - texture.width()),
-            y: aligned_y.min(whole_height - texture.height()),
+            x: aligned_x.min(whole_width - texture.width()) as i32,
+            y: aligned_y.min(whole_height - texture.height()) as i32,
             width: whole_width,
             height: whole_height,
         };

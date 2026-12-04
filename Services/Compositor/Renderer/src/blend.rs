@@ -115,6 +115,20 @@ pub(crate) fn source_over(alpha: SourceOverAlpha) -> wgpu::BlendState {
     }
 }
 
+/// The blending of the pipelines of LCD masks, see lcd.wgsl: each color channel gets source + destination * (1 - the
+/// channel of the second source), and the alpha the factors of source-over of `alpha`. A device without
+/// `wgpu::Features::DUAL_SOURCE_BLENDING` cannot make such pipelines.
+pub(crate) fn lcd(alpha: SourceOverAlpha) -> wgpu::BlendState {
+    wgpu::BlendState {
+        color: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::OneMinusSrc1,
+            operation: wgpu::BlendOperation::Add,
+        },
+        alpha: source_over(alpha).alpha,
+    }
+}
+
 /// How a pipeline that the renderer makes on first use writes its output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Output {
@@ -133,6 +147,8 @@ pub(crate) enum Output {
     LayerSourceOut,
     LayerDestinationIn,
     LayerDestinationAtop,
+    /// Quads of LCD masks, and the quads with source-over that join their batches, see lcd.wgsl.
+    Lcd,
 }
 
 impl Output {
@@ -145,6 +161,7 @@ impl Output {
         };
         let (source, destination) = match self {
             Self::SourceOver => return Some(source_over(alpha)),
+            Self::Lcd => return Some(lcd(alpha)),
             Self::DestinationOver => (OneMinusDstAlpha, One),
             Self::DestinationOut => (Zero, OneMinusSrcAlpha),
             Self::SourceAtop => (DstAlpha, OneMinusSrcAlpha),
@@ -199,6 +216,9 @@ pub(crate) enum Program {
 
 impl Program {
     pub(crate) fn fragment_entry(self, output: Output) -> &'static str {
+        if output == Output::Lcd {
+            return "lcd_quad_fragment";
+        }
         let reads = output == Output::ReadsDestination;
         match (self, reads) {
             (Self::Fill, false) => "fill_fragment",
@@ -384,7 +404,9 @@ impl RarePipelines {
         let entry = key.program.fragment_entry(key.output);
         let blend = key.output.blend(self.source_over_alpha);
         let format = crate::renderer::TEXTURE_FORMAT;
-        let module = if key.output == Output::ReadsDestination || key.program.has_one_module() {
+        let module = if key.output == Output::Lcd {
+            modules.get(device, Module::LcdQuads).clone()
+        } else if key.output == Output::ReadsDestination || key.program.has_one_module() {
             let index = key.program.destination_module();
             self.destination_modules[index]
                 .get_or_insert_with(|| create_destination_module(device, key.program))

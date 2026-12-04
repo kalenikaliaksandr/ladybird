@@ -27,9 +27,29 @@ const PLOT_SIDE: u32 = 512;
 pub enum AtlasFormat {
     /// One byte of coverage per texel. `Draw::DrawMask` and `Draw::DrawMaskTransformed` draw it with a color.
     Mask,
-    /// Premultiplied BGRA, 4 bytes per texel, as `Renderer::upload()` takes it. `Draw::DrawTexture` draws it from
-    /// `Atlas::texture()`.
+    /// Premultiplied BGRA, 4 bytes per texel, as `Renderer::upload()` takes it. `Draw::DrawTexture` and
+    /// `Draw::DrawImage` draw it from `Atlas::texture()`.
     Color,
+    /// Three bytes of coverage per texel, for the red, green and blue channels of the target in this order: subpixel
+    /// (LCD) glyph masks, as FreeType's LCD mode and ClearType give them, already in the order of the subpixels of the
+    /// display, with their contrast and gamma. Only `Draw::DrawMask` with `BlendMode::SourceOver` draws it, and only
+    /// where `Renderer::supports_lcd_masks()`. A page holds 4 bytes per texel: the three coverages and the largest.
+    ///
+    /// For a premultiplied color C with alpha a and the coverages m, times the coverage of the clip, a pixel gets
+    /// destination * (1 - a * m) + C * m in each color channel, and a * max(m) + destination alpha * (1 - a * max(m)) as
+    /// its alpha. Over an opaque destination, the alpha stays 1. Over another one, no channel exceeds the alpha.
+    LcdMask,
+}
+
+impl AtlasFormat {
+    /// The bytes per texel that `Renderer::upload_to_atlas()` takes.
+    pub fn bytes_per_texel(self) -> usize {
+        match self {
+            Self::Mask => 1,
+            Self::Color => 4,
+            Self::LcdMask => 3,
+        }
+    }
 }
 
 /// Where a region is: the page and the rect of texels in it.
@@ -77,6 +97,8 @@ struct Page {
 pub(crate) struct PageTexels {
     texture: wgpu::Texture,
     bytes_per_texel: usize,
+    /// True for the page of an LCD mask atlas, whose uploads have 3 bytes per texel, see `write()`.
+    lcd: bool,
     texels: Vec<u8>,
     /// By part, row by row: the rect that holds the changes whose top-left corner lies in the part.
     changed: Vec<Option<IntRect>>,
@@ -85,11 +107,12 @@ pub(crate) struct PageTexels {
 }
 
 impl PageTexels {
-    fn new(texture: &Texture) -> Self {
+    fn new(texture: &Texture, format: AtlasFormat) -> Self {
         let parts = texture.width().div_ceil(PLOT_SIDE) * texture.height().div_ceil(PLOT_SIDE);
         Self {
             texture: texture.wgpu_texture().clone(),
             bytes_per_texel: texture.bytes_per_texel(),
+            lcd: format == AtlasFormat::LcdMask,
             texels: vec![0; texture.width() as usize * texture.height() as usize * texture.bytes_per_texel()],
             changed: vec![None; parts as usize],
             queued: false,
@@ -104,13 +127,21 @@ impl PageTexels {
         &self.texture
     }
 
-    /// Writes rows of texels into a rect, which lies inside the page.
+    /// Writes rows of texels into a rect, which lies inside the page. The rows of an LCD mask have 3 bytes per texel,
+    /// and the page gets the largest of the three as the fourth byte.
     fn write(&mut self, rect: IntRect, pixels: &[u8], stride: usize) {
         let (row_size, rect_row_size) = (self.row_size(), rect.width as usize * self.bytes_per_texel);
         let start = rect.y as usize * row_size + rect.x as usize * self.bytes_per_texel;
         for row in 0..rect.height as usize {
-            self.texels[start + row * row_size..][..rect_row_size]
-                .copy_from_slice(&pixels[row * stride..][..rect_row_size]);
+            let texels = &mut self.texels[start + row * row_size..][..rect_row_size];
+            if self.lcd {
+                let source = pixels[row * stride..][..rect.width as usize * 3].as_chunks::<3>().0;
+                for (texel, &[red, green, blue]) in texels.as_chunks_mut::<4>().0.iter_mut().zip(source) {
+                    *texel = [red, green, blue, red.max(green).max(blue)];
+                }
+            } else {
+                texels.copy_from_slice(&pixels[row * stride..][..rect_row_size]);
+            }
         }
         let parts_per_row = self.texture.width().div_ceil(PLOT_SIDE) as usize;
         let part = (rect.y as u32 / PLOT_SIDE) as usize * parts_per_row + (rect.x as u32 / PLOT_SIDE) as usize;
@@ -160,11 +191,11 @@ impl Atlas {
         })
     }
 
-    /// The texture of a page of a color atlas, for `Draw::DrawTexture`. None for a mask atlas.
+    /// The texture of a page of a color atlas, for `Draw::DrawTexture` and `Draw::DrawImage`. None for a mask atlas.
     pub fn texture(&self, page: usize) -> Option<&Texture> {
         match self.format {
             AtlasFormat::Color => self.pages.get(page).map(|page| &page.texture),
-            AtlasFormat::Mask => None,
+            AtlasFormat::Mask | AtlasFormat::LcdMask => None,
         }
     }
 
@@ -279,7 +310,7 @@ impl Renderer {
         let side = side.min(atlas.max_page_size);
         let texture = self.create_atlas_texture(atlas.format, side, side);
         atlas.pages.push(Page {
-            texels: Arc::new(Mutex::new(PageTexels::new(&texture))),
+            texels: Arc::new(Mutex::new(PageTexels::new(&texture, atlas.format))),
             texture,
             allocator: AtlasAllocator::new(size2(side as i32, side as i32)),
             used_texels: 0,
@@ -288,9 +319,9 @@ impl Renderer {
         allocate_in_page(atlas, atlas.pages.len() - 1, width, height)
     }
 
-    /// Writes the texels of a region. Row y of the region starts at `pixels[y * stride]`, with 1 byte per texel for a
-    /// mask atlas and 4 for a color atlas. Returns false, and writes nothing, if the region is not valid for the atlas
-    /// or the memory is too small.
+    /// Writes the texels of a region. Row y of the region starts at `pixels[y * stride]`, with the bytes per texel of
+    /// `AtlasFormat::bytes_per_texel()`. Returns false, and writes nothing, if the region is not valid for the atlas or
+    /// the memory is too small.
     ///
     /// The texels go into the copy of the page in memory at once, and into the texture before the next work that can
     /// read the page, see rule 6 of frame.rs.
@@ -300,7 +331,7 @@ impl Renderer {
         }
         let page = &atlas.pages[region.location.page as usize];
         let rect = region.location.rect;
-        let row_size = rect.width as usize * page.texture.bytes_per_texel();
+        let row_size = rect.width as usize * atlas.format.bytes_per_texel();
         if stride < row_size || pixels.len() < stride * (rect.height as usize - 1) + row_size {
             return false;
         }
@@ -345,7 +376,7 @@ impl Renderer {
         self.record_atlas_uploads();
         self.copy_texture(&atlas.pages[index].texture, &texture);
         let page = &mut atlas.pages[index];
-        let mut texels = PageTexels::new(&texture);
+        let mut texels = PageTexels::new(&texture, atlas.format);
         let old = page.texels.lock().unwrap_or_else(PoisonError::into_inner);
         let (old_row_size, row_size) = (old.row_size(), texels.row_size());
         for (row, old_row) in old.texels.chunks(old_row_size).enumerate() {

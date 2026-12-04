@@ -43,6 +43,8 @@ const QUAD_SHIFT: u32 = 1u;
 // A fill of a ring: its shape is the outer rounded rect, and the bits from PAINT_SHIFT up hold the first texel of the
 // inner rounded rect in the data texture plus 1. Its paint is the color.
 const RING: u32 = 8u;
+// Bit 3 of a fill of a quad of kind MASK, which is never a ring: the mask is a color mask, see COLOR_MASK.
+const COLOR_QUAD: u32 = 8u;
 // A shadow from the cache of shadows, see shadow_cache.rs and plan_cached() in shadow.rs. Its shape is the rounded rect
 // of its clip, if it has one, which bit 0 then tells. The bits from PAINT_SHIFT up hold the first texel of its data in
 // the data texture:
@@ -187,6 +189,12 @@ fn fill_painted(varyings: Varyings) -> Painted {
 fn fill_fragment(input: Varyings) -> @location(0) vec4<f32> {
     var varyings = input;
     varyings.position = in_target(input.position);
+    return fill_color(varyings);
+}
+
+// The premultiplied color times the coverage that a fill blends at its pixel. The position of the varyings is in pixels
+// of the larger target.
+fn fill_color(varyings: Varyings) -> vec4<f32> {
     let quad = (varyings.flags >> QUAD_SHIFT) & 3u;
     if quad != 0u {
         return quad_color(varyings, quad - 1u);
@@ -255,6 +263,9 @@ fn quad_color(varyings: Varyings, kind: u32) -> vec4<f32> {
     }
     // Pixel centers are at half-integers, so this is the position of the pixel in the quad.
     let offset = vec2<u32>(vec2<i32>(floor(varyings.position.xy)) - vec2<i32>(varyings.rect.xy));
+    if (varyings.flags & COLOR_QUAD) != 0u {
+        return textureLoad(mask_texture, vec2<u32>(varyings.rect.zw) + offset, 0) * color.a;
+    }
     return color * whole_pixel_coverage(kind, offset, vec2<u32>(varyings.rect.zw));
 }
 

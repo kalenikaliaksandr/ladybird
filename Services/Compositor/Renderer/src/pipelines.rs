@@ -38,6 +38,9 @@ pub(crate) enum Module {
     Quads,
     Images,
     Shadows,
+    /// Fills and quads of the pipelines of LCD masks, see lcd.wgsl. Only a device with dual-source blending makes them.
+    LcdFills,
+    LcdQuads,
 }
 
 impl Module {
@@ -68,6 +71,24 @@ impl Module {
                 include_str!("region.wgsl"),
                 include_str!("shadow.wgsl")
             ),
+            Self::LcdFills => concat!(
+                include_str!("lcd.wgsl"),
+                include_str!("coverage.wgsl"),
+                include_str!("clip.wgsl"),
+                include_str!("primitives.wgsl"),
+                include_str!("quad_coverage.wgsl"),
+                include_str!("gradient.wgsl"),
+                include_str!("lcd_fills.wgsl")
+            ),
+            Self::LcdQuads => concat!(
+                include_str!("lcd.wgsl"),
+                include_str!("coverage.wgsl"),
+                include_str!("clip.wgsl"),
+                include_str!("quads.wgsl"),
+                include_str!("quad_coverage.wgsl"),
+                include_str!("gradient.wgsl"),
+                include_str!("lcd_quads.wgsl")
+            ),
         }
     }
 }
@@ -76,7 +97,7 @@ impl Module {
 #[derive(Default)]
 pub(crate) struct Modules {
     /// By `Module`.
-    modules: [Option<wgpu::ShaderModule>; 4],
+    modules: [Option<wgpu::ShaderModule>; 6],
 }
 
 impl Modules {
@@ -161,12 +182,13 @@ impl Pipelines {
         let Self { modules, layouts, .. } = self;
         let pipeline = match key {
             Key::Draw(pipeline, clipped, rings) => {
-                let (layout, entry) = match pipeline {
-                    Pipeline::MaskedTexture => (&layouts.masked_texture, "masked_texture_fragment"),
-                    _ if pipeline.samples_texture() => (&layouts.texture, "texture_fragment"),
-                    _ => (&layouts.fill, "fill_fragment"),
+                let (layout, entry, module) = match pipeline {
+                    Pipeline::MaskedTexture => (&layouts.masked_texture, "masked_texture_fragment", Module::Primitives),
+                    Pipeline::FillLcd => (&layouts.fill, "lcd_fill_fragment", Module::LcdFills),
+                    _ if pipeline.samples_texture() => (&layouts.texture, "texture_fragment", Module::Primitives),
+                    _ => (&layouts.fill, "fill_fragment", Module::Primitives),
                 };
-                let module = modules.get(device, Module::Primitives);
+                let module = modules.get(device, module);
                 let options = primitives_options(clipped, rings);
                 create_pipeline(
                     device,

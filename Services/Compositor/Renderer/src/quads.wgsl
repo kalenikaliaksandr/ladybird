@@ -65,6 +65,12 @@ fn quad_coverage(varyings: Varyings, kind: u32) -> f32 {
 fn fragment_main(input: Varyings) -> @location(0) vec4<f32> {
     var varyings = input;
     varyings.position = in_target(input.position);
+    return quad_fragment_color(varyings);
+}
+
+// The premultiplied color times the coverage that a quad blends at its pixel. The position of the varyings is in pixels
+// of the larger target.
+fn quad_fragment_color(varyings: Varyings) -> vec4<f32> {
     var color = varyings.color * clip_coverage(varyings.draw_clip, varyings.position.xy);
     let paint = varyings.kind >> PAINT_SHIFT;
     if paint != 0u {
@@ -75,7 +81,17 @@ fn fragment_main(input: Varyings) -> @location(0) vec4<f32> {
     if kind == SOLID {
         return color;
     }
+    if kind == COLOR_MASK {
+        return quad_texel(varyings) * color.a;
+    }
     return color * quad_coverage(varyings, kind);
+}
+
+// The texel of the mask texture at the pixel of a quad of a mask.
+fn quad_texel(varyings: Varyings) -> vec4<f32> {
+    let offset = vec2<u32>(vec2<i32>(floor(varyings.position.xy)) - varyings.origin);
+    let source = vec2<u32>(varyings.source & 0xffffu, varyings.source >> 16u);
+    return textureLoad(mask_texture, source + offset, 0);
 }
 
 // Draws the shapes of a clip into its region of a mask. The quad covers the region in the page of the mask, and the

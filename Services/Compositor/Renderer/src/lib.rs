@@ -35,9 +35,9 @@ pub use blur::BlurEdge;
 pub use clip::{Clip, ClipElement, ClipMode, ClipShape};
 pub use coverage::{Coverage, CoverageQuad};
 pub use draw::{
-    AlphaType, BackdropFilter, BlendMode, Color, CornerRadii, CornerRadius, Draw, Filter, FilteredTexture, IntRect,
-    MaskKind, MaskPlacement, Paint, Pattern, Rect, RoundedRect, RoundedRectRing, Shadow, ShadowClip, ShadowShape,
-    SourceConstraint, TargetPart, Tiling, Transform,
+    AlphaType, BackdropFilter, BackdropTexture, BlendMode, Color, CornerRadii, CornerRadius, Draw, Filter,
+    FilteredTexture, IntRect, MaskKind, MaskPlacement, Paint, Pattern, Rect, RoundedRect, RoundedRectRing, Shadow,
+    ShadowClip, ShadowShape, SourceConstraint, TargetPart, Tiling, Transform,
 };
 pub use filter::{ColorChannel, CropEdge, CssColorFunction, FilterGraph, FilterInput, FilterNode, css_color_matrix};
 pub use frame::FrameCounters;

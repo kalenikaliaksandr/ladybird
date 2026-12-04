@@ -167,8 +167,8 @@ impl DrawList {
     /// The pixels of the target of the painter that the texture holds.
     fn texture_rect(&self) -> IntRect {
         IntRect::new(
-            self.part.x as i32,
-            self.part.y as i32,
+            self.part.x,
+            self.part.y,
             self.target.width() as i32,
             self.target.height() as i32,
         )
@@ -475,6 +475,7 @@ impl FilterDraw {
                 graph,
                 base_color: *base_color,
                 backdrop: backdrop.map(to_gpu_int_rect),
+                source: None,
             }),
             FilterDrawKind::Filtered {
                 texture,
@@ -3552,7 +3553,7 @@ impl<'a> GpuPainter<'a> {
             role,
             mask: None,
             texture,
-            origin: (part.x as i32, part.y as i32),
+            origin: (part.x, part.y),
             through_clip,
         });
     }
@@ -3635,7 +3636,7 @@ impl<'a> GpuPainter<'a> {
                 .push(std::mem::replace(&mut layer.texture, texture));
             list.textures_to_release.push(mask.texture);
             self.composition.render_list(&mut list);
-            layer.origin = (part.x as i32, part.y as i32);
+            layer.origin = (part.x, part.y);
         }
         let (x, y) = layer.origin;
         let source = layer.bounds.translated(-x, -y);
