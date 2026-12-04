@@ -145,6 +145,12 @@ impl ImageInstance {
         (self, levels as u32)
     }
 
+    /// Changes the edges that get antialiasing, in local space. The quad stays as it is.
+    pub(crate) fn widen_shape(&mut self, widen: impl FnOnce(Rect) -> Rect) {
+        let [left, top, right, bottom] = self.shape;
+        self.shape = widen(Rect::new(left, top, right - left, bottom - top)).edges();
+    }
+
     /// True if the draw has edges with partial coverage: antialiasing or a clip.
     pub(crate) fn has_partial_coverage(&self) -> bool {
         self.flags & (ANTIALIAS | CLIP) != 0

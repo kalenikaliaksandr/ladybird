@@ -442,11 +442,15 @@ impl PendingFrame {
     }
 }
 
-/// Whether the GPU of the device is one of AMD, by its PCI vendor id, which wgpu gives with every backend. Two faults
-/// of a Radeon 780M have remedies that cost time, so only these devices get them, see `SourceOverAlpha` and
-/// `PageWrites`.
+/// Whether the GPU of the device is one of AMD, by its PCI vendor id, which wgpu gives with every backend, and its
+/// driver is not one of Windows. Two faults of a Radeon 780M with the drivers of Mesa have remedies that cost time, so
+/// only these devices get them, see `SourceOverAlpha` and `PageWrites`.
+///
+/// With the drivers of Windows, on Direct3D 12 and on Vulkan, 30,000 repeats of the lists that show the faults gave
+/// none without the remedies, on a Radeon RX 9070 XT and on integrated graphics, and the copies of `PageWrites` took up
+/// to 42% more GPU time for a frame with many new shadows.
 pub(crate) fn is_amd(device: &wgpu::Device) -> bool {
-    device.adapter_info().vendor == 0x1002
+    cfg!(not(target_os = "windows")) && device.adapter_info().vendor == 0x1002
 }
 
 /// Whether the device needs each clear in a render pass of its own, see `begin_render_pass()`: radv does.

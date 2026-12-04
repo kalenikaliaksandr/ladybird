@@ -131,35 +131,35 @@ struct Painted {
 // code, which takes more registers, so that the other fills run as many at once as they did before rings.
 override RINGS: bool = true;
 
-// The clip of a ring at a pixel: the clip of the draw times 1 minus the coverage of the inner rounded rect, whose data
-// starts at texel `inner`. This is the value that clip_shapes() gives for the clip of the draw with the inner rounded
-// rect as one more shape that subtracts, with the same operations in the same order.
-fn ring_clip(clip: f32, inner: u32, to_local_rows: array<vec3<f32>, 3>, pixel: vec2<f32>) -> f32 {
+// The coverage of the inner rounded rect of a ring at a pixel. Its data starts at texel `inner`.
+fn ring_inner(inner: u32, to_local_rows: array<vec3<f32>, 3>, pixel: vec2<f32>) -> f32 {
     let shape = Shape(to_local_rows, clip_texel(inner), clip_texel(inner + 1u), clip_texel(inner + 2u));
     // A pixel that maps behind the viewer is not inside the inner rounded rect.
-    let value = select(0.0, fill_coverage(shape, pixel), to_local(to_local_rows, pixel).z > 0.0);
-    let coverage = clip * (1.0 - value);
-    return select(0.0, min(coverage, 1.0), coverage > 0.0);
+    return select(0.0, fill_coverage(shape, pixel), to_local(to_local_rows, pixel).z > 0.0);
 }
 
-// Discards the pixels that the fill does not cover. A ring is the fill of its outer rounded rect under ring_clip(). A
-// shadow is the fill of the rounded rect of its clip, or of 1 minus it for a clip outside it, under the value of its
-// region, see shadow_value(). So the three share the code of fill_coverage(), which takes the most registers.
+// Discards the pixels that the fill does not cover. A ring is the fill of its outer rounded rect, less the coverage of
+// its inner rounded rect: where the inner one lies inside the outer one, as for a border, this is the area of the ring
+// in the pixel, also where both edges cross the pixel. A shadow is the fill of the rounded rect of its clip, or of 1
+// minus it for a clip outside it, under the value of its region, see shadow_value(). So the three share the code of
+// fill_coverage(), which takes the most registers.
 fn fill_painted(varyings: Varyings) -> Painted {
     var clip = clip_coverage(varyings.draw_clip, varyings.position.xy);
     let to_local_rows = array<vec3<f32>, 3>(varyings.to_local_x, varyings.to_local_y, varyings.to_local_w);
     var paint = varyings.flags >> PAINT_SHIFT;
     var outside = false;
+    // The coverage that the inner rounded rect of a ring takes away.
+    var inner = 0.0;
     if RINGS && (varyings.flags & SHADOW) != 0u {
         let shadow = shadow_value(paint, varyings.position.xy);
         clip *= shadow.value;
         outside = shadow.outside;
         paint = 0u;
     } else if RINGS && (varyings.flags & RING) != 0u {
-        clip = ring_clip(clip, paint - 1u, to_local_rows, varyings.position.xy);
+        inner = ring_inner(paint - 1u, to_local_rows, varyings.position.xy);
         paint = 0u;
     }
-    if clip <= 0.0 {
+    if clip <= 0.0 || inner >= 1.0 {
         discard;
     }
     if varyings.flags == 0u {
@@ -178,7 +178,7 @@ fn fill_painted(varyings: Varyings) -> Painted {
     if outside {
         coverage = 1.0 - coverage;
     }
-    coverage *= clip;
+    coverage = max(coverage - inner, 0.0) * clip;
     if coverage <= 0.0 {
         discard;
     }

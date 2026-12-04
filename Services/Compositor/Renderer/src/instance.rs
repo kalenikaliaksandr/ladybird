@@ -363,6 +363,26 @@ const _: () = {
 
 pub(crate) type Matrix3 = [[f64; 3]; 3];
 
+/// The smallest and the largest length in target pixels that the transform gives a local unit, in any direction, or
+/// None for a transform with perspective or without area.
+pub(crate) fn singular_values(transform: &Transform) -> Option<(f64, f64)> {
+    let m = transform.elements.map(|row| row.map(f64::from));
+    if m[3][0] != 0.0 || m[3][1] != 0.0 || m[3][3] != 1.0 {
+        return None;
+    }
+    let (a, b, c, d) = (m[0][0], m[1][0], m[0][1], m[1][1]);
+    // Most transforms of a page only scale and translate.
+    if b == 0.0 && c == 0.0 {
+        let (smallest, largest) = (a.abs().min(d.abs()), a.abs().max(d.abs()));
+        return (smallest > 0.0 && largest.is_finite()).then_some((smallest, largest));
+    }
+    let sum = a * a + b * b + c * c + d * d;
+    let determinant = a * d - b * c;
+    let spread = (sum * sum - 4.0 * determinant * determinant).max(0.0).sqrt();
+    let (smallest, largest) = (((sum - spread) * 0.5).sqrt(), ((sum + spread) * 0.5).sqrt());
+    (smallest > 0.0 && largest.is_finite()).then_some((smallest, largest))
+}
+
 /// The 2D projective map that a 4x4 transform applies to points with z = 0.
 pub(crate) struct Projection {
     local_to_target: Matrix3,

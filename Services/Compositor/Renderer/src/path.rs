@@ -156,9 +156,11 @@ impl PathRasterizer {
         }
     }
 
-    /// Sets the largest distance in pixels between a curve and the lines that replace it. A smaller tolerance gives
-    /// more lines. Lines inside a convex curve make its shape smaller by about 2/3 of the tolerance, so a curved edge
-    /// gets about that much less coverage per pixel. Values below 0.001 count as 0.001, and NaN as the default.
+    /// Sets the largest distance in pixels between a curve and the chords of the lines that replace it, see
+    /// `DEFAULT_TOLERANCE`. The points between the chords move out so that the lines keep the area of the curve, and
+    /// then lie within about 0.7 of the tolerance on both sides of it. The error of the coverage of a pixel on a curved
+    /// edge is about 200 levels times the tolerance at most. A smaller tolerance gives more lines: their number grows
+    /// with 1 over the square root of the tolerance. Values below 0.001 count as 0.001, and NaN as the default.
     pub fn set_tolerance(&mut self, tolerance: f64) {
         self.path.tolerance = if tolerance.is_nan() {
             DEFAULT_TOLERANCE
