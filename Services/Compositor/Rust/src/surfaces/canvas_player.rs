@@ -24,7 +24,9 @@
 //! that changes pixels outside the shape takes the whole clip, and a draw of the canvas onto itself reads all of it.
 //!
 //! A canvas whose frames make the GPU wait for read backs `READ_BACKS_PER_FRAME` times or more draws everything with
-//! Skia for the next `SKIA_PRESENTS` presents, and then tries again.
+//! Skia for the next `SKIA_PRESENTS` presents, and then tries again, twice as late each time that the first frame of
+//! the try makes it go back to Skia. For a canvas that scripts read often, a read that
+//! waits for the GPU counts too: a script that reads after each of many small draws makes the GPU finish each one.
 //!
 //! The native draws follow the Skia player:
 //! - clearRect(): the pixels whose centers are inside the rect under the matrix get the color.
@@ -35,13 +37,17 @@
 //!   that each go from one point to another are turned rects in a layer, see `CanvasPlayer::stroke_lines_in_layer()`.
 //! - The coverage of a path takes 4 by 4 samples of each pixel only where edges of the path lie on each other, see
 //!   `shape_draws::has_coinciding_edges()`.
-//! - Gradients and patterns, as the Skia player makes its shaders, see `gradient_draws::canvas_fill()`.
+//! - A stroke leaves out the subpaths without length, as the Skia player prunes them, see `pruned_for_stroking()`.
+//! - Gradients and patterns, as the Skia player makes its shaders, see `gradient_draws::canvas_fill()`. The image of a
+//!   pattern in another color space than that of the canvas is converted into a copy first.
 //! - Text in a color under a matrix that scales by positive factors and translates: the glyph masks of the glyph
 //!   cache, which places the glyphs of canvas text at quarters of a pixel along y as along x, see glyph_masks.rs.
 //! - Shadows of fills and strokes whose paint has one alpha, and of text, with source-over, see
-//!   `CanvasPlayer::shadow_of_path()`.
-//! - drawImage() of an image frame or of a canvas: an image rect with the strict constraint and without antialiasing,
-//!   with the global alpha in 8 bits. A canvas drawn onto itself is copied first.
+//!   `CanvasPlayer::shadow_of_path()`. Other shadows, and filters, go through a layer that holds the draw, see
+//!   `CanvasPlayer::draw_through_layer()`.
+//! - drawImage() of an image frame, of a canvas or of a frame of a video: an image rect with the strict constraint and
+//!   without antialiasing, with the global alpha in 8 bits. A canvas drawn onto itself is copied first. With the
+//!   operators that change the pixels outside the shape other than copy, the image is the pattern of its rect.
 //! - putImageData(): the pixels go into the texture as Skia premultiplies them. getImageData() reads the asked rect
 //!   straight from the texture where only the texture holds the current pixels.
 //! - Every operator of the canvas: those that change the pixels outside the shape as a layer, see `Draw::Layered`, and
@@ -50,6 +56,11 @@
 //! The textures of canvases take at most a budget, past which the canvases that played least recently go back to
 //! memory, see `GpuComposition::keep_canvas_textures_within_budget()`.
 //!
+//! A canvas without alpha, or in a color space whose transfer function is that of sRGB, as display-p3, plays natively
+//! too: its texture holds the bytes that Skia keeps in memory, and its readers follow `CanvasPixels`. The colors of the
+//! commands are in the color space of the canvas already. A canvas that scripts read often keeps a copy of its pixels
+//! in memory, see `CanvasPlayer::mirrors`.
+//!
 //! With `LADYBIRD_CANVAS_2D_PLAYER=skia`, every canvas draws with Skia. With `LADYBIRD_CANVAS_2D_PLAYER=differential`,
 //! Skia also draws each command that the native player draws, and the pixels of both are compared, see `Differential`.
 
@@ -57,8 +68,11 @@ use crate::raster_host::{
     Canvas2DPainting, ColorSpaceKind, FfiCanvasState, FfiGlyphRun, FfiImageFramePixels, GlyphMaskFormat,
     ImageFramePixelFormat, PaintingResources,
 };
+use crate::surfaces::filter_graphs::{self, FilterSpace, OwnedGraph};
 use crate::surfaces::glyph_masks::{GLYPH_RECORD_SIZE, MOST_GLYPHS_OF_A_RUN, PlacedMask, RunToPlace};
-use crate::surfaces::gpu_composition::{CurrentPixels, GpuComposition, ListBudget, rect_of_size};
+use crate::surfaces::gpu_composition::{
+    CanvasPixels, CurrentPixels, GpuComposition, ListBudget, color_space_into, has_srgb_curve, rect_of_size,
+};
 use crate::surfaces::gpu_painter::LeafFallback;
 use crate::surfaces::gradient_draws::{self, Fill};
 use crate::surfaces::image_textures::ImageFallback;
@@ -68,15 +82,17 @@ use crate::surfaces::path_coverage::{PathFill, fill_rule_of, path_elements};
 use crate::surfaces::shadow_draws::{self, ShadowDraw, ShadowDrawClip, ShadowDrawShape};
 use crate::surfaces::shape_draws::{self, OverlapSampling, RING_DATA_TEXELS, ShapeContext, ShapeDraw, Shapes};
 use compositor_renderer::{
-    BlendMode, Clip, ClipElement, ClipMode, Color as GpuColor, CornerRadii, CornerRadius, Draw, Filter,
-    IntRect as GpuIntRect, MaskPlacement, Paint, Rect, RoundedRect, RoundedRectRing, SourceConstraint, Texture,
-    Transform, premultiply_rgba_to_bgra, unpremultiply_bgra_to_rgba,
+    BlendMode, Clip, ClipElement, ClipMode, Color as GpuColor, CornerRadii, CornerRadius, Draw, Filter, FilterGraph,
+    FilterInput, FilterNode, FilteredTexture, IntRect as GpuIntRect, MaskPlacement, Paint, Rect, RoundedRect,
+    RoundedRectRing, SourceConstraint, Texture, Transform, premultiply_rgba_to_bgra, unpremultiply_bgra_to_rgba,
 };
 use libcompositing_rust::display_list::builder::read_command;
 use libcompositing_rust::display_list::canvas_2d::for_each_canvas_2d_command;
+use libcompositing_rust::display_list::canvas_2d_recorder::MAX_PENDING_COMMANDS;
 use libcompositing_rust::display_list::canvas_2d_shape::{Shape, ShapeOfPath, payload_with_path_of_shape};
 use libcompositing_rust::display_list::commands::*;
 use libcompositing_rust::display_list::nested_records::span_bytes;
+use libgfx_rust::filter::Filter as GfxFilter;
 use libgfx_rust::path::{Path, PathVerb, StrokeStyle};
 use libgfx_rust::{
     AffineTransform, CapStyle, Color, CompositingAndBlendingOperator, FloatMatrix4x4, FloatPoint, FloatRect, IntRect,
@@ -92,6 +108,7 @@ use std::time::{Duration, Instant};
 const SPLIT_RUN: usize = 32;
 const READ_BACKS_PER_FRAME: u32 = 3;
 const SKIA_PRESENTS: u32 = 60;
+const MOST_REGIME_DOUBLINGS: u32 = 5;
 
 thread_local! {
     /// The plays of all canvases so far, see `CanvasDrawList::last_play`.
@@ -151,10 +168,11 @@ pub enum NativeKind {
     WithShadow,
     /// Strokes of separate lines, through a layer.
     StrokeLines,
+    DrawVideo,
 }
 
 impl NativeKind {
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 22] = [
         Self::ClearRect,
         Self::ClearCanvas,
         Self::FillRect,
@@ -176,6 +194,7 @@ impl NativeKind {
         Self::PutImageData,
         Self::WithShadow,
         Self::StrokeLines,
+        Self::DrawVideo,
     ];
 
     fn name(self) -> &'static str {
@@ -201,6 +220,7 @@ impl NativeKind {
             Self::PutImageData => "put_image_data",
             Self::WithShadow => "with_shadow",
             Self::StrokeLines => "stroke_lines",
+            Self::DrawVideo => "draw_video",
         }
     }
 }
@@ -217,7 +237,6 @@ pub enum Reason {
     OperatorLayered,
     /// The blend modes that read the destination, as multiply.
     OperatorReadsDestination,
-    OperatorOther,
     Video,
     PutImageData,
     /// The renderer does not take the clip, as a mask too large.
@@ -241,7 +260,7 @@ pub enum Reason {
 }
 
 impl Reason {
-    const ALL: [Self; 19] = [
+    const ALL: [Self; 18] = [
         Self::Text,
         Self::Gradient,
         Self::Pattern,
@@ -249,7 +268,6 @@ impl Reason {
         Self::Filter,
         Self::OperatorLayered,
         Self::OperatorReadsDestination,
-        Self::OperatorOther,
         Self::Video,
         Self::PutImageData,
         Self::Clip,
@@ -272,7 +290,6 @@ impl Reason {
             Self::Filter => "filter",
             Self::OperatorLayered => "operator_layered",
             Self::OperatorReadsDestination => "operator_reads_destination",
-            Self::OperatorOther => "operator_other",
             Self::Video => "video",
             Self::PutImageData => "put_image_data",
             Self::Clip => "clip",
@@ -296,41 +313,53 @@ impl Reason {
     }
 }
 
-/// Why a canvas draws with Skia alone, or that it draws natively.
+/// Why a canvas draws with Skia alone, or how it draws natively.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CanvasChoice {
     Native,
+    /// Natively, with a copy of the pixels in memory, as scripts read the canvas often, see `CanvasPlayer::mirrors`.
+    NativeReadFrequently,
+    /// Natively, without alpha, see `CanvasPixels::opaque`.
+    NativeOpaque,
+    /// Natively, in another color space whose transfer function is that of sRGB, as display-p3.
+    NativeColorSpace,
     /// `LADYBIRD_CANVAS_2D_PLAYER=skia`.
     SkiaMode,
-    /// The canvas will be read frequently, so Skia draws it in memory.
-    WillReadFrequently,
-    /// The pixels are in another color space than sRGB.
+    /// The pixels are in a color space that the native player does not take, as one with linear light, or the canvas
+    /// has no alpha and is in another color space than sRGB.
     ColorSpace,
-    /// The canvas has no alpha, so its pixels have a format that the renderer does not take.
-    Opaque,
     /// The surface cannot have a texture, as one larger than a texture can be.
     NoTexture,
 }
 
 impl CanvasChoice {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Native,
+        Self::NativeReadFrequently,
+        Self::NativeOpaque,
+        Self::NativeColorSpace,
         Self::SkiaMode,
-        Self::WillReadFrequently,
         Self::ColorSpace,
-        Self::Opaque,
         Self::NoTexture,
     ];
 
     fn name(self) -> &'static str {
         match self {
             Self::Native => "native",
+            Self::NativeReadFrequently => "native_read_frequently",
+            Self::NativeOpaque => "native_opaque",
+            Self::NativeColorSpace => "native_color_space",
             Self::SkiaMode => "skia_mode",
-            Self::WillReadFrequently => "will_read_frequently",
             Self::ColorSpace => "color_space",
-            Self::Opaque => "opaque",
             Self::NoTexture => "no_texture",
         }
+    }
+
+    pub fn is_native(self) -> bool {
+        matches!(
+            self,
+            Self::Native | Self::NativeReadFrequently | Self::NativeOpaque | Self::NativeColorSpace
+        )
     }
 }
 
@@ -382,11 +411,19 @@ pub struct CanvasCounters {
     renders: u64,
     /// Canvases that went back to memory, as the textures of canvases took more than their budget.
     texture_evictions: u64,
+    /// Draws with a filter or a shadow that went through a layer, see `CanvasPlayer::draw_through_layer()`.
+    through_layers: u64,
     /// Rects that script read straight from the texture, and their bytes.
     rect_reads: u64,
     rect_read_bytes: u64,
     /// Canvases that went to draw with Skia for a while.
     skia_regimes: u64,
+    /// Read backs that canvases that scripts read often started after their draws, and their bytes; of those, the
+    /// ones whose pixels went into memory, and of those, the ones that waited for the GPU.
+    read_backs_started: u64,
+    read_back_started_bytes: u64,
+    read_backs_finished: u64,
+    read_back_waits: u64,
     /// Time in the native player, without the GPU work and the transfers.
     playing: Duration,
     /// In the order of `NativeKind::ALL`, in the differential mode.
@@ -416,8 +453,13 @@ impl CanvasCounters {
         self.renders += other.renders;
         self.texture_evictions += other.texture_evictions;
         self.rect_reads += other.rect_reads;
+        self.through_layers += other.through_layers;
         self.rect_read_bytes += other.rect_read_bytes;
         self.skia_regimes += other.skia_regimes;
+        self.read_backs_started += other.read_backs_started;
+        self.read_back_started_bytes += other.read_back_started_bytes;
+        self.read_backs_finished += other.read_backs_finished;
+        self.read_back_waits += other.read_back_waits;
         self.playing += other.playing;
     }
 
@@ -441,7 +483,8 @@ impl CanvasCounters {
             json,
             "}},\"state_commands\":{},\"skia_canvas_commands\":{},\"stretches\":{},\"overlays\":{},\"read_backs\":{},\
              \"read_back_bytes\":{},\"renders\":{},\"rect_reads\":{},\"rect_read_bytes\":{},\"texture_evictions\":{},\"skia_regimes\":{},\
-             \"playing_us\":{}",
+             \"read_backs_started\":{},\"read_back_started_bytes\":{},\"read_backs_finished\":{},\"read_back_waits\":{},\
+             \"through_layers\":{},\"playing_us\":{}",
             self.state_commands,
             self.skia_canvas_commands,
             self.stretches,
@@ -453,6 +496,11 @@ impl CanvasCounters {
             self.rect_read_bytes,
             self.texture_evictions,
             self.skia_regimes,
+            self.read_backs_started,
+            self.read_back_started_bytes,
+            self.read_backs_finished,
+            self.read_back_waits,
+            self.through_layers,
             self.playing.as_micros()
         );
         if self.compared.iter().any(|comparison| comparison.commands > 0) {
@@ -492,6 +540,18 @@ impl CanvasCounters {
     /// Counts the commands of a canvas that Skia draws alone.
     pub fn count_skia_canvas_commands(&mut self, count: u64) {
         self.skia_canvas_commands += count;
+    }
+
+    /// Counts a read back that a canvas that scripts read often started, see `GpuComposition::start_canvas_read_back()`.
+    pub fn count_read_back_started(&mut self, bytes: u64) {
+        self.read_backs_started += 1;
+        self.read_back_started_bytes += bytes;
+    }
+
+    /// Counts a read back whose pixels went into memory, and whether it waited for the GPU.
+    pub fn count_read_back_finished(&mut self, waited: bool) {
+        self.read_backs_finished += 1;
+        self.read_back_waits += u64::from(waited);
     }
 }
 
@@ -571,6 +631,35 @@ enum Leaf {
         color: GpuColor,
         blend_mode: BlendMode,
     },
+    /// A layer that holds a draw, through a filter graph, see `CanvasPlayer::draw_through_layer()`. The layer goes back
+    /// to the spares of the composition after the render, with `spares_layer`.
+    Filtered {
+        layer: Texture,
+        region: IntRect,
+        graph: LayerGraph,
+        blend_mode: BlendMode,
+        spares_layer: bool,
+    },
+}
+
+/// The graph of a `Leaf::Filtered`.
+enum LayerGraph {
+    /// The filter of the context.
+    Filter(OwnedGraph),
+    /// The shadow of the draw alone.
+    Shadow(FilterNode<'static>),
+    /// The layer as it is, which composites with an operator that changes the pixels outside the shape.
+    Layer,
+}
+
+impl LayerGraph {
+    fn graph(&self) -> FilterGraph<'_> {
+        match self {
+            Self::Filter(graph) => graph.graph(),
+            Self::Shadow(node) => FilterGraph { nodes: vec![*node] },
+            Self::Layer => FilterGraph { nodes: Vec::new() },
+        }
+    }
 }
 
 struct PendingDraw {
@@ -594,6 +683,12 @@ pub struct CanvasPlayer {
     canvas_id: u64,
     size: IntSize,
     mode: PlayerMode,
+    /// How the pixels of the canvas differ from those of other surfaces.
+    pixels: CanvasPixels,
+    /// Whether memory keeps a copy of the pixels, as scripts read the canvas often: after each batch, the pixels that
+    /// the native draws changed are read back without a wait, reads come from memory, and putImageData() writes into
+    /// memory, which the texture gets once before the canvas presents.
+    mirrors: bool,
     state: DrawState,
     saved: Vec<DrawState>,
     /// The native draws that wait for their render, which the composition also renders before anything reads the
@@ -601,9 +696,14 @@ pub struct CanvasPlayer {
     list: Rc<RefCell<CanvasDrawList>>,
     /// A copy of the texture, for a draw of the canvas onto itself.
     copy_of_itself: Option<Texture>,
+    /// Image textures in another color space than that of the canvas, with their copies converted to it, which patterns
+    /// draw, the most recently used last, see `pattern_copy_of()`.
+    pattern_copies: RefCell<Vec<(Texture, Texture)>>,
     /// See the module comment.
     read_backs_since_present: u32,
     skia_presents_left: u32,
+    /// The draws with Skia for a while that followed each other, each after one frame of native draws.
+    regimes_in_a_row: u32,
     counters: CanvasCounters,
     /// Lines that the differential mode logged.
     logged_differences: u32,
@@ -619,6 +719,8 @@ impl CanvasPlayer {
         client: u64,
         canvas_id: u64,
         mode: PlayerMode,
+        pixels: CanvasPixels,
+        mirrors: bool,
     ) -> Self {
         let size = surface.size();
         let list = Rc::new(RefCell::new(CanvasDrawList {
@@ -630,6 +732,7 @@ impl CanvasPlayer {
             renders: 0,
             pushes: 0,
             last_play: 0,
+            layer_target: None,
         }));
         composition.add_canvas_draw_list(&list);
         Self {
@@ -638,12 +741,16 @@ impl CanvasPlayer {
             canvas_id,
             size,
             mode,
+            pixels,
+            mirrors,
             state: DrawState::new(size),
             saved: Vec::new(),
             list,
             copy_of_itself: None,
+            pattern_copies: RefCell::new(Vec::new()),
             read_backs_since_present: 0,
             skia_presents_left: 0,
+            regimes_in_a_row: 0,
             counters: CanvasCounters::default(),
             logged_differences: 0,
         }
@@ -662,7 +769,7 @@ impl CanvasPlayer {
             plays.get()
         });
         self.counters.texture_evictions += composition.keep_canvas_textures_within_budget(&self.surface);
-        composition.ensure_canvas_texture(&self.surface);
+        composition.ensure_canvas_texture(&self.surface, self.pixels);
         let mut planned = self.plan(composition, painting, &commands);
         let stretches = stretches_of(&mut planned, self.skia_presents_left > 0);
         let mut storage = Vec::new();
@@ -715,8 +822,13 @@ impl CanvasPlayer {
         }
         // The draws that wait render when something needs the pixels: a present, a read, another canvas that draws this
         // one, the next paint of a page, or a full list. So the batches of a frame share their render.
-        if self.mode == PlayerMode::Differential {
+        if self.mode == PlayerMode::Differential || self.mirrors {
             self.render_pending(composition);
+        }
+        // A batch of the most commands that WebContent sends at once is followed by more draws, which would make the
+        // read back stale before anything reads it.
+        if self.mirrors && commands.len() < MAX_PENDING_COMMANDS {
+            composition.start_canvas_read_back(&self.surface);
         }
         self.counters.renders += std::mem::take(&mut self.list.borrow_mut().renders);
         let work = composition.gpu_work_time().saturating_sub(work_before);
@@ -725,14 +837,21 @@ impl CanvasPlayer {
         composition.submit_piled_up_work();
     }
 
-    /// Ends the frame of the canvas at a present: decides whether its next frames draw with Skia alone.
+    /// Ends the frame of the canvas at a present: decides whether its next frames draw with Skia alone. A read of a
+    /// canvas that scripts read often counts where it waited for the GPU.
     pub fn presented(&mut self) {
+        self.read_backs_since_present += GpuComposition::take_canvas_read_back_waits(&self.surface);
         if self.read_backs_since_present >= READ_BACKS_PER_FRAME {
             if self.skia_presents_left == 0 {
                 self.counters.skia_regimes += 1;
+                // A canvas that goes back to Skia at once after it tried again stays with Skia twice as long.
+                self.regimes_in_a_row = (self.regimes_in_a_row + 1).min(MOST_REGIME_DOUBLINGS);
             }
-            self.skia_presents_left = SKIA_PRESENTS;
+            self.skia_presents_left = SKIA_PRESENTS << self.regimes_in_a_row.saturating_sub(1);
         } else {
+            if self.skia_presents_left == 0 {
+                self.regimes_in_a_row = 0;
+            }
             self.skia_presents_left = self.skia_presents_left.saturating_sub(1);
         }
         self.read_backs_since_present = 0;
@@ -873,12 +992,284 @@ impl CanvasPlayer {
             crate::surfaces::gpu_composition::before_memory_is_read(&self.surface);
         }
         let pushes_before = self.list.borrow().pushes;
-        let kind = self.native_leaves(composition, painting, command)?;
+        let kind = match compositing_of(command.command_type, command.payload) {
+            Some(compositing) if compositing.has_filter => {
+                self.draw_through_layer(composition, painting, command, &compositing)?
+            }
+            Some(compositing)
+                if compositing.has_shadow && shadow_fallback(command.command_type, command.payload).is_some() =>
+            {
+                self.draw_through_layer(composition, painting, command, &compositing)?
+            }
+            // Where the direct draws do not take an operator that changes the pixels outside the shape, as for text or
+            // a shape of several draws, the draw goes through a layer, as the Skia player draws it.
+            Some(compositing) if changes_pixels_outside_shape(compositing.compositing_and_blending_operator) => {
+                match self.native_leaves(composition, painting, command) {
+                    Err(Reason::OperatorLayered) => {
+                        self.draw_through_layer(composition, painting, command, &compositing)?
+                    }
+                    other => other?,
+                }
+            }
+            _ => self.native_leaves(composition, painting, command)?,
+        };
         self.counters.native[kind as usize] += 1;
         if differential && self.list.borrow().pushes > pushes_before {
             self.compare_with_skia(composition, painting, command, kind);
         }
         Ok(())
+    }
+
+    /// Draws a draw with a filter, with a shadow that `shadow_of_path()` and `shadow_of_glyphs()` do not make, or with
+    /// an operator that changes the pixels outside the shape that the direct draws do not take, as the Skia player
+    /// draws it: the draw alone, with its global alpha, goes into a layer of the size of the canvas, in the pixels that
+    /// it can touch. A filter then composites the layer through the graph of the filter, in pixels of the canvas where
+    /// the filter takes them so, else under the matrix, which must scale by positive factors and translate. A shadow
+    /// composites the shadow of the layer alone, see `FilterNode::DropShadowOnly`, and then the draw goes into the
+    /// canvas as without a shadow. Else the layer composites as it is. Each composites with the operator of the draw,
+    /// which for those that change the pixels outside the shape changes every pixel of the clip, as Skia's layer does.
+    fn draw_through_layer(
+        &mut self,
+        composition: &Rc<GpuComposition>,
+        painting: &Canvas2DPainting<'_>,
+        command: &Planned<'_>,
+        compositing: &Canvas2DCompositing,
+    ) -> Result<NativeKind, Reason> {
+        let blend_mode = native_blend_mode(compositing.compositing_and_blending_operator);
+        let graph = if compositing.has_filter {
+            if compositing.has_shadow {
+                return Err(Reason::Filter);
+            }
+            LayerGraph::Filter(self.filter_graph(composition, painting, command.payload, compositing)?)
+        } else if !compositing.has_shadow {
+            LayerGraph::Layer
+        } else {
+            let shadow = compositing.shadow;
+            let sigma = shadow.blur / 2.0;
+            if !(shadow.offset_x.is_finite() && shadow.offset_y.is_finite() && sigma.is_finite() && sigma >= 0.0)
+                || sigma > filter_graphs::LARGEST_MEASURED_SIGMA
+            {
+                return Err(Reason::Shadow);
+            }
+            // The renderer moves the shadow by whole pixels, where Skia moves it by the fraction too, which a blur of
+            // less than a pixel leaves visible.
+            let whole_offset = shadow.offset_x == shadow.offset_x.round() && shadow.offset_y == shadow.offset_y.round();
+            if !whole_offset && sigma < 1.0 {
+                return Err(Reason::Shadow);
+            }
+            LayerGraph::Shadow(FilterNode::DropShadowOnly {
+                input: FilterInput::Source,
+                dx: shadow.offset_x,
+                dy: shadow.offset_y,
+                sigma_x: sigma,
+                sigma_y: sigma,
+                color: GpuColor::from_argb(shadow.color.0),
+            })
+        };
+        let region = command
+            .bounds
+            .intersected(self.state.scissor)
+            .intersected(rect_of_size(self.size));
+        // The layer of Skia holds what the filter or the shadow reads, past the clip and the canvas too, so a draw that
+        // the clip cuts goes to Skia.
+        if !matches!(graph, LayerGraph::Layer) {
+            let whole_draw = self.unclipped_bounds(command, painting);
+            if self.state.has_shapes || !self.state.scissor.contains_rect(whole_draw) {
+                return Err(if compositing.has_filter {
+                    Reason::Filter
+                } else {
+                    Reason::Shadow
+                });
+            }
+        }
+        // The draw alone, which the layer holds.
+        let alone = payload_with_compositing(command.command_type, command.payload, |alone| {
+            alone.has_filter = false;
+            alone.has_shadow = false;
+            alone.compositing_and_blending_operator = CompositingAndBlendingOperator::SourceOver;
+        })
+        .ok_or(Reason::Geometry)?;
+        let inner = Planned {
+            payload: &alone,
+            ..*command
+        };
+        // The bounds of the draw without its shadow or filter.
+        let inner_bounds = bounds_of_draw(
+            command.command_type,
+            &alone,
+            &self.state,
+            self.size,
+            self.canvas_id,
+            painting,
+        )
+        .0;
+        let inner = Planned {
+            bounds: inner_bounds,
+            ..inner
+        };
+        if region.is_empty() {
+            let skips_draw = !matches!(graph, LayerGraph::Shadow(_));
+            return self.native_leaves_without_shadow(composition, painting, command, skips_draw);
+        }
+        self.render_pending(composition);
+        let layer = composition.take_layer_texture(self.size);
+        composition.render(
+            &layer,
+            &[
+                Draw::SetScissor(Some(GpuIntRect::new(region.x, region.y, region.width, region.height))),
+                Draw::Clear(GpuColor::default()),
+            ],
+        );
+        self.list.borrow_mut().layer_target = Some(layer.clone());
+        let drawn = self.native_leaves(composition, painting, &inner);
+        match drawn {
+            Ok(_) => self.render_pending(composition),
+            Err(_) => {
+                // Nothing of the draw goes anywhere.
+                let dropped = std::mem::take(&mut self.list.borrow_mut().draws);
+                for draw in dropped {
+                    if let Leaf::Image {
+                        texture,
+                        is_layer: true,
+                        ..
+                    } = draw.leaf
+                    {
+                        composition.spare_texture(texture);
+                    }
+                }
+                let mut list = self.list.borrow_mut();
+                list.bounds = IntRect::default();
+                list.budget = ListBudget::default();
+                list.budget_clip = None;
+            }
+        }
+        self.list.borrow_mut().layer_target = None;
+        let kind = match drawn {
+            Ok(kind) => kind,
+            Err(reason) => {
+                composition.spare_texture(layer);
+                return Err(reason);
+            }
+        };
+        let is_filter = !matches!(graph, LayerGraph::Shadow(_));
+        let draw = PendingDraw {
+            leaf: Leaf::Filtered {
+                layer,
+                region,
+                graph,
+                blend_mode,
+                spares_layer: true,
+            },
+            scissor: self.state.scissor,
+            clip: self.state.clip.clone(),
+            layered: false,
+        };
+        self.push(composition, draw, region);
+        if is_filter {
+            self.counters.through_layers += 1;
+            return Ok(kind);
+        }
+        self.native_leaves_without_shadow(composition, painting, command, false)?;
+        self.counters.through_layers += 1;
+        Ok(NativeKind::WithShadow)
+    }
+
+    /// The pixels that a draw can change, whatever the clip and the size of the canvas, see `bounds_of_draw()`.
+    fn unclipped_bounds(&self, command: &Planned<'_>, painting: &Canvas2DPainting<'_>) -> IntRect {
+        // The bounds of the draw moved by a margin into a large canvas without clip, and moved back.
+        const MARGIN: i32 = 1 << 20;
+        let alone = payload_with_compositing(command.command_type, command.payload, |alone| {
+            alone.has_filter = false;
+            alone.has_shadow = false;
+            alone.compositing_and_blending_operator = CompositingAndBlendingOperator::SourceOver;
+        });
+        let payload = alone.as_deref().unwrap_or(command.payload);
+        let size = IntSize {
+            width: self.size.width.saturating_add(2 * MARGIN),
+            height: self.size.height.saturating_add(2 * MARGIN),
+        };
+        let moved = DrawState {
+            matrix: multiply(
+                AffineTransform::new(1.0, 0.0, 0.0, 1.0, MARGIN as f32, MARGIN as f32),
+                self.state.matrix,
+            ),
+            scissor: rect_of_size(size),
+            clip: None,
+            has_shapes: false,
+            clip_fallback: None,
+        };
+        let (bounds, _, reads_all) =
+            bounds_of_draw(command.command_type, payload, &moved, size, self.canvas_id, painting);
+        if reads_all || bounds.x <= 0 || bounds.y <= 0 || bounds.right() >= size.width || bounds.bottom() >= size.height
+        {
+            // The draw reaches too far to say.
+            return IntRect::new(i32::MIN / 4, i32::MIN / 4, i32::MAX / 2, i32::MAX / 2);
+        }
+        IntRect::new(bounds.x - MARGIN, bounds.y - MARGIN, bounds.width, bounds.height)
+    }
+
+    /// Draws a draw without its shadow, as `native_leaves()` does. With `skips_draw`, draws nothing: a draw through a
+    /// layer, see `draw_through_layer()`, whose clip leaves no pixel.
+    fn native_leaves_without_shadow(
+        &mut self,
+        composition: &Rc<GpuComposition>,
+        painting: &Canvas2DPainting<'_>,
+        command: &Planned<'_>,
+        skips_draw: bool,
+    ) -> Result<NativeKind, Reason> {
+        if skips_draw {
+            return Ok(NativeKind::WithShadow);
+        }
+        let without_shadow = payload_with_compositing(command.command_type, command.payload, |without| {
+            without.has_shadow = false;
+        })
+        .ok_or(Reason::Geometry)?;
+        let inner = Planned {
+            payload: &without_shadow,
+            ..*command
+        };
+        self.native_leaves(composition, painting, &inner)
+    }
+
+    /// The graph of the filter of a draw, see `draw_through_layer()`.
+    fn filter_graph(
+        &self,
+        composition: &Rc<GpuComposition>,
+        painting: &Canvas2DPainting<'_>,
+        payload: &[u8],
+        compositing: &Canvas2DCompositing,
+    ) -> Result<OwnedGraph, Reason> {
+        let filter = GfxFilter::deserialize(span_bytes(payload, compositing.filter)).ok_or(Reason::Filter)?;
+        let space = if compositing.filter_in_bitmap_space {
+            FilterSpace::PIXELS
+        } else {
+            let matrix = self.state.matrix;
+            if !is_scale_translate(matrix) || !(matrix.a() > 0.0 && matrix.d() > 0.0) {
+                return Err(Reason::Filter);
+            }
+            FilterSpace {
+                scale_x: matrix.a(),
+                scale_y: matrix.d(),
+                axes: [1.0, 0.0, 0.0, 1.0],
+                translate_x: matrix.e(),
+                translate_y: matrix.f(),
+            }
+        };
+        let target = self.pixels.to_xyz_d50;
+        let image = |frame_id: u64| {
+            composition
+                .canvas_image_texture(self.client, frame_id, target, |held, receiver, receive| {
+                    // SAFETY: The cache hands over the receiver that `receive` takes.
+                    unsafe { painting.lend_image_frame_pixels(frame_id, held, receiver, receive) }
+                })
+                .ok()
+        };
+        let graph = filter_graphs::graph_of(&filter, space, None, &image).ok_or(Reason::Filter)?;
+        let sigma = graph.largest_sigma();
+        if sigma.is_nan() || sigma > filter_graphs::LARGEST_MEASURED_SIGMA {
+            return Err(Reason::Filter);
+        }
+        Ok(graph)
     }
 
     /// Makes the native draws of a command.
@@ -930,16 +1321,47 @@ impl CanvasPlayer {
             DisplayListCommandType::Canvas2DStrokePath => self.stroke_path(composition, painting, command),
             DisplayListCommandType::Canvas2DDrawImageFrame => {
                 let draw = read_command::<Canvas2DDrawImageFrame>(payload);
-                let blend_mode = image_blend_mode(draw.compositing.compositing_and_blending_operator)?;
-                let texture =
-                    match composition.canvas_image_texture(self.client, draw.frame_id.0, |held, receiver, receive| {
+                let blend_mode = native_blend_mode(draw.compositing.compositing_and_blending_operator);
+                let target = self.pixels.to_xyz_d50;
+                let texture = match composition.canvas_image_texture(
+                    self.client,
+                    draw.frame_id.0,
+                    target,
+                    |held, receiver, receive| {
                         // SAFETY: The cache hands over the receiver that `receive` takes.
                         unsafe { painting.lend_image_frame_pixels(draw.frame_id.0, held, receiver, receive) }
-                    }) {
-                        Ok(texture) => texture,
+                    },
+                ) {
+                    Ok(texture) => texture,
+                    // The Skia player draws nothing without the frame.
+                    Err(ImageFallback::Missing) => return Ok(NativeKind::DrawImage),
+                    Err(_) => return Err(Reason::Image),
+                };
+                self.push_image(
+                    composition,
+                    texture,
+                    draw.src_rect,
+                    draw.dst_rect,
+                    draw.scaling_mode,
+                    draw.compositing.global_alpha,
+                    blend_mode,
+                    command.bounds,
+                )?;
+                Ok(NativeKind::DrawImage)
+            }
+            DisplayListCommandType::Canvas2DDrawVideoFrame => {
+                let draw = read_command::<Canvas2DDrawVideoFrame>(payload);
+                let blend_mode = native_blend_mode(draw.compositing.compositing_and_blending_operator);
+                // The frames convert to sRGB alone.
+                if self.pixels.to_xyz_d50.is_some() {
+                    return Err(Reason::Video);
+                }
+                let texture =
+                    match composition.canvas_video_texture(self.client, draw.video_sink_handle, draw.generation) {
+                        Ok(Some(texture)) => texture,
                         // The Skia player draws nothing without the frame.
-                        Err(ImageFallback::Missing) => return Ok(NativeKind::DrawImage),
-                        Err(_) => return Err(Reason::Image),
+                        Ok(None) => return Ok(NativeKind::DrawVideo),
+                        Err(_) => return Err(Reason::Video),
                     };
                 self.push_image(
                     composition,
@@ -950,12 +1372,15 @@ impl CanvasPlayer {
                     draw.compositing.global_alpha,
                     blend_mode,
                     command.bounds,
-                );
-                Ok(NativeKind::DrawImage)
+                )?;
+                // The texture of the sink takes the next frame that a canvas draws, so the draw renders now.
+                self.render_pending(composition);
+                Ok(NativeKind::DrawVideo)
             }
             DisplayListCommandType::Canvas2DDrawCanvas => {
                 let draw = read_command::<Canvas2DDrawCanvas>(payload);
-                let blend_mode = image_blend_mode(draw.compositing.compositing_and_blending_operator)?;
+                let blend_mode = native_blend_mode(draw.compositing.compositing_and_blending_operator);
+                let mut source_is_opaque = self.pixels.opaque;
                 let (texture, kind) = if draw.source_canvas_id.0 == self.canvas_id {
                     // The renderer draws nothing from the target of a list, so the canvas is copied first, with the
                     // draws before this one.
@@ -969,10 +1394,11 @@ impl CanvasPlayer {
                     if Rc::ptr_eq(&source, &self.surface) {
                         return Err(Reason::SourceCanvas);
                     }
-                    let texture = composition
-                        .current_texture_of(&source)
+                    let (texture, pixels) = composition
+                        .current_canvas_texture_of(&source)
                         .map_err(|_| Reason::SourceCanvas)?;
-                    (texture, NativeKind::DrawCanvas)
+                    source_is_opaque = pixels.opaque;
+                    (self.texture_in_own_pixels(texture, pixels)?, NativeKind::DrawCanvas)
                 };
                 self.push_image(
                     composition,
@@ -983,7 +1409,19 @@ impl CanvasPlayer {
                     draw.compositing.global_alpha,
                     blend_mode,
                     command.bounds,
-                );
+                )?;
+                // Skia draws a canvas without alpha with source-over and no global alpha as a copy of its bytes, whatever
+                // alpha they hold, see `CanvasPixels::opaque`.
+                if source_is_opaque
+                    && blend_mode == BlendMode::SourceOver
+                    && draw.compositing.global_alpha >= 1.0
+                    && let Some(PendingDraw {
+                        leaf: Leaf::Image { blend_mode, .. },
+                        ..
+                    }) = self.list.borrow_mut().draws.last_mut()
+                {
+                    *blend_mode = BlendMode::Source;
+                }
                 // The other canvas can draw again before this list would render, so the draw renders now, with the
                 // pixels that the other canvas has at this point of the stream.
                 if kind == NativeKind::DrawCanvas {
@@ -1006,6 +1444,8 @@ impl CanvasPlayer {
     ) -> Result<NativeKind, Reason> {
         let put = read_command::<Canvas2DPutImageFrame>(command.payload);
         struct Receiver {
+            to_xyz_d50: Option<[[f32; 3]; 3]>,
+            opaque: bool,
             pixels: Vec<u8>,
             size: IntSize,
             usable: bool,
@@ -1013,8 +1453,23 @@ impl CanvasPlayer {
         unsafe extern "C" fn receive(receiver: *mut c_void, pixels: *const FfiImageFramePixels) {
             // SAFETY: The receiver is the one below, and the host lends the pixels for the call.
             let (receiver, pixels) = unsafe { (&mut *receiver.cast::<Receiver>(), &*pixels) };
+            // The pixels go in as they are where they are in the color space of the canvas.
+            let same_color_space = match receiver.to_xyz_d50 {
+                None => pixels.color_space.kind == ColorSpaceKind::Srgb,
+                Some(to_xyz_d50) => {
+                    pixels.color_space.kind == ColorSpaceKind::Parametric
+                        && has_srgb_curve(&pixels.color_space.transfer)
+                        && pixels
+                            .color_space
+                            .to_xyz_d50
+                            .iter()
+                            .flatten()
+                            .zip(to_xyz_d50.iter().flatten())
+                            .all(|(a, b)| (a - b).abs() < 1e-4)
+                }
+            };
             if pixels.format != ImageFramePixelFormat::Rgba8888Unpremultiplied
-                || pixels.color_space.kind != ColorSpaceKind::Srgb
+                || !same_color_space
                 || pixels.size.width <= 0
                 || pixels.size.height <= 0
             {
@@ -1028,12 +1483,21 @@ impl CanvasPlayer {
             for (y, row) in receiver.pixels.chunks_exact_mut(row_size).enumerate() {
                 // SAFETY: The frame holds `stride` bytes for each of its rows.
                 let source = unsafe { ak::slice_from_raw_parts(pixels.data.add(y * pixels.stride), row_size) };
-                premultiply_rgba_to_bgra(source, row);
+                if receiver.opaque {
+                    // Skia writes the pixels into a canvas without alpha as they are, see `CanvasPixels::opaque`.
+                    for (into, from) in row.as_chunks_mut::<4>().0.iter_mut().zip(source.as_chunks::<4>().0) {
+                        *into = [from[2], from[1], from[0], from[3]];
+                    }
+                } else {
+                    premultiply_rgba_to_bgra(source, row);
+                }
             }
             receiver.size = pixels.size;
             receiver.usable = true;
         }
         let mut receiver = Receiver {
+            to_xyz_d50: self.pixels.to_xyz_d50,
+            opaque: self.pixels.opaque,
             pixels: Vec::new(),
             size: IntSize::default(),
             usable: false,
@@ -1056,11 +1520,30 @@ impl CanvasPlayer {
         }
         // The draws before it land first.
         self.render_pending(composition);
+        let row_size = size.width as usize * 4;
+        let first = (rect.y - put.position.y) as usize * row_size + (rect.x - put.position.x) as usize * 4;
+        if self.mirrors {
+            // Memory takes the pixels, which replace those of the rect, and the texture gets them before a GPU draw
+            // reads it.
+            let draws = composition.begin_canvas_skia_draws(&self.surface, rect, rect, false, false);
+            if let Some((memory, stride, _)) = composition.memory_pixels_of_any_kind(&self.surface, true) {
+                for (row, source) in receiver.pixels[first..]
+                    .chunks(row_size)
+                    .take(rect.height as usize)
+                    .enumerate()
+                {
+                    let start = (rect.y as usize + row) * stride + rect.x as usize * 4;
+                    memory[start..start + rect.width as usize * 4].copy_from_slice(&source[..rect.width as usize * 4]);
+                }
+            }
+            if composition.end_canvas_skia_draws(&self.surface, &draws).is_some() {
+                unreachable!("a stretch that is not an overlay has no overlay");
+            }
+            return Ok(NativeKind::PutImageData);
+        }
         let texture = composition
             .canvas_texture(&self.surface)
             .map_err(|_| Reason::PutImageData)?;
-        let row_size = size.width as usize * 4;
-        let first = (rect.y - put.position.y) as usize * row_size + (rect.x - put.position.x) as usize * 4;
         composition.upload_pixels(&texture, rect, &receiver.pixels[first..], row_size);
         GpuComposition::canvas_texture_written(&self.surface, rect);
         Ok(NativeKind::PutImageData)
@@ -1069,6 +1552,9 @@ impl CanvasPlayer {
     /// Reads a rect of the canvas straight from its texture, where only the texture holds the current pixels: as
     /// premultiplied BGRA, or as RGBA without premultiplication, as getImageData() takes them, see pixels.rs. Memory
     /// stays as it is. None where the host reads the pixels, from memory, which holds the current pixels.
+    ///
+    /// The pixels of a canvas without alpha are read as Skia reads them: as they are, see `CanvasPixels::opaque`. A
+    /// canvas whose memory keeps a copy of its pixels is read from memory.
     pub fn read_back(
         &mut self,
         composition: &Rc<GpuComposition>,
@@ -1076,7 +1562,7 @@ impl CanvasPlayer {
         unpremultiplied: bool,
         pixels: &mut [u8],
     ) -> Option<IntSize> {
-        if self.mode != PlayerMode::Native || !GpuComposition::only_texture_is_current(&self.surface) {
+        if self.mode != PlayerMode::Native || self.mirrors || !GpuComposition::only_texture_is_current(&self.surface) {
             return None;
         }
         let rect = rect.intersected(rect_of_size(self.size));
@@ -1087,7 +1573,14 @@ impl CanvasPlayer {
         self.render_pending(composition);
         let texture = composition.canvas_texture(&self.surface).ok()?;
         let pixels = &mut pixels[..row_size * rect.height as usize];
-        if unpremultiplied {
+        if self.pixels.opaque {
+            composition.read_back_pixels(&texture, rect, pixels, row_size);
+            if unpremultiplied {
+                for pixel in pixels.as_chunks_mut::<4>().0 {
+                    pixel.swap(0, 2);
+                }
+            }
+        } else if unpremultiplied {
             let mut premultiplied = vec![0u8; pixels.len()];
             composition.read_back_pixels(&texture, rect, &mut premultiplied, row_size);
             unpremultiply_bgra_to_rgba(&premultiplied, pixels);
@@ -1108,7 +1601,7 @@ impl CanvasPlayer {
     /// glyph_masks.rs. The Skia player draws each run with its font, and blends each glyph alone.
     fn glyph_runs(&mut self, composition: &Rc<GpuComposition>, command: &Planned<'_>) -> Result<NativeKind, Reason> {
         let draw = read_command::<Canvas2DDrawGlyphRuns>(command.payload);
-        let blend_mode = native_blend_mode(draw.compositing.compositing_and_blending_operator)?;
+        let blend_mode = native_blend_mode(draw.compositing.compositing_and_blending_operator);
         // The glyphs would composite as one layer.
         if is_layered(blend_mode) {
             return Err(Reason::OperatorLayered);
@@ -1179,7 +1672,11 @@ impl CanvasPlayer {
                 glyphs: run_glyphs,
                 scale: 1.0,
                 translation: draw.translation,
-                color,
+                // The masks depend on the color as Skia sees it, in sRGB.
+                color: match self.pixels.to_xyz_d50 {
+                    Some(to_xyz_d50) => color_in_srgb(color, to_xyz_d50),
+                    None => color,
+                },
                 state: &state,
                 matrix: None,
                 alpha_of_color: false,
@@ -1223,12 +1720,13 @@ impl CanvasPlayer {
             Canvas2DPaintKind::Color => return Ok(Some(Fill::Color(color_with_alpha(paint.color, global_alpha)))),
             Canvas2DPaintKind::Pattern if paint.pattern_has_image => {
                 let frame_id = paint.pattern_image_id.0;
-                match composition.canvas_image_texture(self.client, frame_id, |held, receiver, receive| {
+                let target = self.pixels.to_xyz_d50;
+                match composition.canvas_image_texture(self.client, frame_id, target, |held, receiver, receive| {
                     // SAFETY: The cache hands over the receiver that `receive` takes.
                     unsafe { painting.lend_image_frame_pixels(frame_id, held, receiver, receive) }
                 }) {
-                    // A pattern draws the texels of sRGB alone.
-                    Ok(texture) if texture.is_converted() => return Err(Reason::Pattern),
+                    // A pattern draws the texels of the color space of the canvas alone.
+                    Ok(texture) if texture.is_converted() => Some(self.pattern_copy_of(composition, texture)),
                     Ok(texture) => Some(texture),
                     Err(ImageFallback::Missing) => return Ok(None),
                     Err(_) => return Err(Reason::Image),
@@ -1242,6 +1740,48 @@ impl CanvasPlayer {
             .map_err(Reason::of_leaf_fallback)
     }
 
+    /// A copy of an image texture in another color space than that of the canvas, converted to it, which a pattern
+    /// draws. The copies of the last few such images are kept.
+    fn pattern_copy_of(&self, composition: &Rc<GpuComposition>, texture: Texture) -> Texture {
+        let mut copies = self.pattern_copies.borrow_mut();
+        if let Some(index) = copies
+            .iter()
+            .position(|(image, _)| image.wgpu_texture() == texture.wgpu_texture())
+        {
+            let entry = copies.remove(index);
+            let copy = entry.1.clone();
+            copies.push(entry);
+            return copy;
+        }
+        let (width, height) = (texture.width(), texture.height());
+        let copy = composition.take_layer_texture(IntSize {
+            width: width as i32,
+            height: height as i32,
+        });
+        let whole = Rect::new(0.0, 0.0, width as f32, height as f32);
+        composition.render(
+            &copy,
+            &[Draw::DrawImage {
+                texture: &texture,
+                source: whole,
+                destination: whole,
+                transform: Transform::IDENTITY,
+                filter: Filter::Nearest,
+                constraint: SourceConstraint::Strict,
+                antialias: false,
+                clip: None,
+                opacity: 1.0,
+                blend_mode: BlendMode::Source,
+            }],
+        );
+        // A draw that waits keeps the copy that it fills with.
+        if copies.len() >= MOST_PATTERN_COPIES {
+            copies.remove(0);
+        }
+        copies.push((texture, copy.clone()));
+        copy
+    }
+
     fn fill_path(
         &mut self,
         composition: &Rc<GpuComposition>,
@@ -1249,7 +1789,7 @@ impl CanvasPlayer {
         command: &Planned<'_>,
     ) -> Result<NativeKind, Reason> {
         let fill_command = read_command::<Canvas2DFillPath>(command.payload);
-        let blend_mode = native_blend_mode(fill_command.compositing.compositing_and_blending_operator)?;
+        let blend_mode = native_blend_mode(fill_command.compositing.compositing_and_blending_operator);
         let paint_kind = match fill_command.paint.kind {
             Canvas2DPaintKind::Color => None,
             Canvas2DPaintKind::Pattern => Some(NativeKind::FillPattern),
@@ -1382,7 +1922,7 @@ impl CanvasPlayer {
         command: &Planned<'_>,
     ) -> Result<NativeKind, Reason> {
         let stroke = read_command::<Canvas2DStrokePath>(command.payload);
-        let blend_mode = native_blend_mode(stroke.compositing.compositing_and_blending_operator)?;
+        let blend_mode = native_blend_mode(stroke.compositing.compositing_and_blending_operator);
         let thickness = stroke.thickness;
         if thickness.is_nan() {
             return Err(Reason::StrokeGeometry);
@@ -1446,10 +1986,15 @@ impl CanvasPlayer {
             self.stroke_lines_in_layer(composition, &lines, &stroke, color, command)?;
             return Ok(NativeKind::StrokeLines);
         }
-        // With butt caps, both draw nothing for such a subpath.
-        if stroke.cap_style != CapStyle::Butt && has_subpath_without_length(&path) {
-            return Err(Reason::StrokeDegenerate);
-        }
+        // A subpath without length is left out of the stroke, as the Skia player prunes it: LibGfx would cap it. With
+        // butt caps, both draw nothing for it.
+        let pruned;
+        let (path, bytes) = if stroke.cap_style != CapStyle::Butt && has_subpath_without_length(&path) {
+            pruned = pruned_for_stroking(&path).ok_or(Reason::StrokeDegenerate)?;
+            (Path::from_serialized_bytes(&pruned), &pruned[..])
+        } else {
+            (path, bytes)
+        };
         let mut key = vec![b'S'];
         key.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
         key.extend_from_slice(bytes);
@@ -1757,6 +2302,10 @@ impl CanvasPlayer {
         Ok(())
     }
 
+    /// Pushes an image draw. With source-in, source-out, destination-in and destination-atop, which the renderer does
+    /// not take for an image, the image is the pattern of the rect that it covers, which the layer of the operator
+    /// takes, see `Draw::Layered`. The pattern filters linearly: an image without smoothing goes so only where it maps
+    /// texel for pixel.
     #[allow(clippy::too_many_arguments)]
     fn push_image(
         &mut self,
@@ -1768,9 +2317,21 @@ impl CanvasPlayer {
         global_alpha: f32,
         blend_mode: BlendMode,
         bounds: IntRect,
-    ) {
+    ) -> Result<(), Reason> {
         // As the Skia player sets the alpha of the paint, which drops the fraction.
         let opacity = f32::from((global_alpha * 255.0) as u8) / 255.0;
+        if is_layered(blend_mode) && blend_mode != BlendMode::Source {
+            return self.push_image_as_pattern(
+                composition,
+                &texture,
+                source,
+                destination,
+                scaling_mode,
+                opacity,
+                blend_mode,
+                bounds,
+            );
+        }
         let draw = PendingDraw {
             leaf: Leaf::Image {
                 texture,
@@ -1787,6 +2348,116 @@ impl CanvasPlayer {
             layered: is_layered(blend_mode),
         };
         self.push(composition, draw, bounds);
+        Ok(())
+    }
+
+    /// See `push_image()`.
+    #[allow(clippy::too_many_arguments)]
+    fn push_image_as_pattern(
+        &mut self,
+        composition: &Rc<GpuComposition>,
+        texture: &Texture,
+        source: FloatRect,
+        destination: FloatRect,
+        scaling_mode: libgfx_rust::ScalingMode,
+        opacity: f32,
+        blend_mode: BlendMode,
+        bounds: IntRect,
+    ) -> Result<(), Reason> {
+        let matrix = self.state.matrix;
+        let [left, top, right, bottom] = map_rect(
+            matrix,
+            [destination.x, destination.y, destination.right(), destination.bottom()],
+        );
+        let whole_pixels = is_scale_translate(matrix)
+            && [left, top, right, bottom]
+                .iter()
+                .all(|edge| edge.is_finite() && *edge == edge.floor());
+        let texel_for_pixel = whole_pixels && right - left == source.width.abs() && bottom - top == source.height.abs();
+        let smooth = !matches!(
+            scaling_mode,
+            libgfx_rust::ScalingMode::None | libgfx_rust::ScalingMode::NearestNeighbor
+        );
+        // A rect of whole pixels has the same pixels with antialiasing and without, so its coverage can carry the
+        // opacity of the image.
+        if (!smooth && !texel_for_pixel) || (opacity < 1.0 && !whole_pixels) || texture.is_converted() {
+            return Err(Reason::OperatorLayered);
+        }
+        let destination = sorted_rect(destination.x, destination.y, destination.right(), destination.bottom());
+        let fill = gradient_draws::image_fill(texture, source, destination, opacity).ok_or(Reason::Geometry)?;
+        let mut shapes = Shapes::default();
+        if opacity >= 1.0 {
+            self.with_shape_context(composition, matrix, |context| {
+                shape_draws::fill_rect(context, destination, &fill, blend_mode, false, &mut shapes)
+            })
+            .map_err(Reason::of_leaf_fallback)?;
+        } else {
+            let mut path = Path::new();
+            path.move_to(FloatPoint {
+                x: destination.x,
+                y: destination.y,
+            });
+            path.line_to(FloatPoint {
+                x: destination.right(),
+                y: destination.y,
+            });
+            path.line_to(FloatPoint {
+                x: destination.right(),
+                y: destination.bottom(),
+            });
+            path.line_to(FloatPoint {
+                x: destination.x,
+                y: destination.bottom(),
+            });
+            path.close();
+            let Some(local) = shape_draws::path_bounds(&path) else {
+                return Ok(());
+            };
+            let mut key = vec![b'f'];
+            key.extend_from_slice(&path.serialize_to_bytes());
+            let coverage = self
+                .with_shape_context(composition, matrix, |context| {
+                    shape_draws::path_coverage_sampled_where_edges_coincide(
+                        context,
+                        &key,
+                        compositor_renderer::FillRule::NonZero,
+                        local,
+                        &path,
+                    )
+                })
+                .map_err(Reason::of_leaf_fallback)?;
+            if let Some(coverage) = coverage {
+                let paint = fill
+                    .paint(
+                        &mut composition.gradients().borrow_mut(),
+                        [0, 0],
+                        Some(&matrix_4x4(matrix)),
+                    )
+                    .map_err(Reason::of_leaf_fallback)?;
+                shapes.draws.push((
+                    ShapeDraw::FillCoverage {
+                        coverage,
+                        paint,
+                        opacity,
+                        blend_mode,
+                    },
+                    false,
+                ));
+            }
+        }
+        self.push_layered_shapes(composition, shapes, bounds)
+    }
+
+    /// The texture of a canvas whose pixels are `pixels` as an image draw into this canvas reads it: a canvas in another
+    /// color space than this one through a handle that converts to this one. A canvas without alpha draws as any other,
+    /// see `CanvasPixels::opaque`.
+    fn texture_in_own_pixels(&self, texture: Texture, pixels: CanvasPixels) -> Result<Texture, Reason> {
+        if pixels.to_xyz_d50 == self.pixels.to_xyz_d50 {
+            return Ok(texture);
+        }
+        let color_space =
+            color_space_into(pixels.to_xyz_d50, None, self.pixels.to_xyz_d50).ok_or(Reason::SourceCanvas)?;
+        texture.with_color_space(&color_space).map_err(|_| Reason::SourceCanvas)
     }
 
     /// A copy of the texture of the canvas, with what was drawn so far.
@@ -1915,6 +2586,15 @@ impl CanvasPlayer {
         } else {
             let stroke = read_command::<Canvas2DStrokePath>(payload);
             let bytes = span_bytes(payload, stroke.path_data);
+            let pruned;
+            let bytes = if stroke.cap_style != CapStyle::Butt
+                && has_subpath_without_length(&Path::from_serialized_bytes(bytes))
+            {
+                pruned = pruned_for_stroking(&Path::from_serialized_bytes(bytes)).ok_or(Reason::StrokeDegenerate)?;
+                &pruned[..]
+            } else {
+                bytes
+            };
             let dash_array: Vec<f32> = span_bytes(payload, stroke.dash_array)
                 .as_chunks::<4>()
                 .0
@@ -2087,7 +2767,7 @@ impl CanvasPlayer {
         let row_size = region.width as usize * 4;
         let mut native = vec![0u8; row_size * region.height as usize];
         composition.read_back_pixels(&texture, region, &mut native, row_size);
-        let Some((memory, stride)) = composition.memory_pixels(&self.surface, true) else {
+        let Some((memory, stride, _)) = composition.memory_pixels_of_any_kind(&self.surface, true) else {
             GpuComposition::set_residency(&self.surface, CurrentPixels::InTexture, whole);
             return;
         };
@@ -2174,10 +2854,16 @@ pub struct CanvasDrawList {
     /// The number of the play of a canvas in which the player last played, by which the canvases that played least
     /// recently go back to memory first.
     last_play: u64,
+    /// Where the draws render while the player draws into a layer, see `CanvasPlayer::draw_through_layer()`, in place
+    /// of the texture of the canvas.
+    layer_target: Option<Texture>,
 }
 
 /// The most draws that a list of a canvas holds before it renders.
 const MOST_WAITING_DRAWS: usize = 4096;
+
+/// The most copies of images in another color space that a player keeps for patterns.
+const MOST_PATTERN_COPIES: usize = 4;
 
 /// The most layers that a list of a canvas holds before it renders, see `CanvasPlayer::stroke_lines_in_layer()`.
 const MOST_WAITING_LAYERS: usize = 4;
@@ -2210,6 +2896,9 @@ impl CanvasDrawList {
                     cost.shadow_texels = shadow.region_texels(draw.scissor);
                 }
                 Leaf::Image { .. } | Leaf::Clear(_) | Leaf::Masks { .. } => {}
+                Leaf::Filtered { region, .. } => {
+                    cost.shadow_texels = u64::from(region.width.max(0) as u32) * u64::from(region.height.max(0) as u32);
+                }
             }
             if let Some(clip) = &draw.clip
                 && !counted_clip.as_ref().is_some_and(|counted| Rc::ptr_eq(counted, clip))
@@ -2227,7 +2916,13 @@ impl CanvasDrawList {
             // The draws so far render without this one, which starts the next list.
             let waiting = std::mem::take(&mut self.draws);
             let bounds_so_far = std::mem::take(&mut self.bounds);
-            render_draws(composition, &self.surface, &waiting, bounds_so_far);
+            render_draws(
+                composition,
+                &self.surface,
+                self.layer_target.as_ref(),
+                &waiting,
+                bounds_so_far,
+            );
             self.renders += 1;
             self.budget = ListBudget::default();
             self.budget_clip = None;
@@ -2258,14 +2953,26 @@ pub fn render_canvas_draw_list(list: &RefCell<CanvasDrawList>, composition: &Gpu
     list_now.budget_clip = None;
     list_now.renders += 1;
     let surface = list_now.surface.clone();
+    let layer_target = list_now.layer_target.clone();
     drop(list_now);
-    render_draws(composition, &surface, &draws, bounds);
+    render_draws(composition, &surface, layer_target.as_ref(), &draws, bounds);
 }
 
-/// Renders native draws of a canvas into the texture of its surface, which changes the pixels within `bounds`.
-fn render_draws(composition: &GpuComposition, surface: &PaintingSurface, pending: &[PendingDraw], bounds: IntRect) {
-    let Some(texture) = composition.texture_for_canvas_draws(surface) else {
-        return;
+/// Renders native draws of a canvas into the texture of its surface, which changes the pixels within `bounds`, or into
+/// a layer of the player.
+fn render_draws(
+    composition: &GpuComposition,
+    surface: &PaintingSurface,
+    layer: Option<&Texture>,
+    pending: &[PendingDraw],
+    bounds: IntRect,
+) {
+    let texture = match layer {
+        Some(layer) => layer.clone(),
+        None => match composition.texture_for_canvas_draws(surface) {
+            Some(texture) => texture,
+            None => return,
+        },
     };
     // The clips of the list, each once, in the order of their first draw.
     let mut clips: Vec<Rc<NativeClip>> = Vec::new();
@@ -2297,6 +3004,37 @@ fn render_draws(composition: &GpuComposition, surface: &PaintingSurface, pending
             _ => None,
         })
         .collect();
+    let graphs: Vec<_> = pending
+        .iter()
+        .map(|draw| match &draw.leaf {
+            Leaf::Filtered { graph, .. } => Some(graph.graph()),
+            _ => None,
+        })
+        .collect();
+    let filtered: Vec<_> = pending
+        .iter()
+        .zip(&graphs)
+        .map(|(draw, graph)| match (&draw.leaf, graph) {
+            (
+                Leaf::Filtered {
+                    layer,
+                    region,
+                    blend_mode,
+                    ..
+                },
+                Some(graph),
+            ) => Some(FilteredTexture {
+                texture: layer,
+                source: GpuIntRect::new(region.x, region.y, region.width, region.height),
+                x: region.x,
+                y: region.y,
+                graph,
+                opacity: 1.0,
+                blend_mode: *blend_mode,
+            }),
+            _ => None,
+        })
+        .collect();
     // The draws that composite as layers, which the layered draws borrow.
     let inner: Vec<Option<Draw<'_>>> = pending
         .iter()
@@ -2306,7 +3044,9 @@ fn render_draws(composition: &GpuComposition, surface: &PaintingSurface, pending
     let mut draws = Vec::with_capacity(pending.len() * 2);
     let mut scissor = None;
     let mut clip_index = None;
-    for (((draw, pattern), inner), shadow) in pending.iter().zip(&patterns).zip(&inner).zip(&shadows) {
+    for ((((draw, pattern), inner), shadow), filtered) in
+        pending.iter().zip(&patterns).zip(&inner).zip(&shadows).zip(&filtered)
+    {
         let draw_scissor = GpuIntRect::new(draw.scissor.x, draw.scissor.y, draw.scissor.width, draw.scissor.height);
         if scissor != Some(draw_scissor) {
             draws.push(Draw::SetScissor(Some(draw_scissor)));
@@ -2322,6 +3062,10 @@ fn render_draws(composition: &GpuComposition, surface: &PaintingSurface, pending
         }
         if let (Leaf::Shadow(leaf), Some(shadow)) = (&draw.leaf, shadow) {
             leaf.push_draws(shadow, glyphs.atlas(), &mut draws);
+            continue;
+        }
+        if let Some(filtered) = filtered {
+            draws.push(Draw::DrawFiltered(filtered));
             continue;
         }
         if let Leaf::Masks {
@@ -2348,18 +3092,27 @@ fn render_draws(composition: &GpuComposition, surface: &PaintingSurface, pending
     }
     composition.render(&texture, &draws);
     drop(draws);
+    drop(filtered);
+    drop(graphs);
     drop(glyphs);
     for draw in pending {
-        if let Leaf::Image {
-            texture,
-            is_layer: true,
-            ..
-        } = &draw.leaf
-        {
-            composition.spare_texture(texture.clone());
+        match &draw.leaf {
+            Leaf::Image {
+                texture,
+                is_layer: true,
+                ..
+            }
+            | Leaf::Filtered {
+                layer: texture,
+                spares_layer: true,
+                ..
+            } => composition.spare_texture(texture.clone()),
+            _ => {}
         }
     }
-    GpuComposition::canvas_texture_written(surface, bounds);
+    if layer.is_none() {
+        GpuComposition::canvas_texture_written(surface, bounds);
+    }
 }
 
 /// The draw of the renderer for a leaf other than masks.
@@ -2389,7 +3142,9 @@ fn leaf_draw<'a>(leaf: &'a Leaf, pattern: Option<&'a compositor_renderer::Patter
             blend_mode: *blend_mode,
         },
         Leaf::Clear(color) => Draw::Clear(*color),
-        Leaf::Masks { .. } | Leaf::Shadow(_) => unreachable!("masks and shadows are drawn apart"),
+        Leaf::Masks { .. } | Leaf::Shadow(_) | Leaf::Filtered { .. } => {
+            unreachable!("masks, shadows and filtered layers are drawn apart")
+        }
     }
 }
 
@@ -2610,17 +3365,9 @@ fn plan_draw(command_type: DisplayListCommandType, payload: &[u8], state: &DrawS
     let compositing = match command_type {
         DisplayListCommandType::Canvas2DFillPath => read_command::<Canvas2DFillPath>(payload).compositing,
         DisplayListCommandType::Canvas2DStrokePath => read_command::<Canvas2DStrokePath>(payload).compositing,
-        DisplayListCommandType::Canvas2DDrawImageFrame | DisplayListCommandType::Canvas2DDrawCanvas => {
-            let compositing = if command_type == DisplayListCommandType::Canvas2DDrawImageFrame {
-                read_command::<Canvas2DDrawImageFrame>(payload).compositing
-            } else {
-                read_command::<Canvas2DDrawCanvas>(payload).compositing
-            };
-            if let Err(reason) = image_blend_mode(compositing.compositing_and_blending_operator) {
-                return Some(reason);
-            }
-            compositing
-        }
+        DisplayListCommandType::Canvas2DDrawImageFrame => read_command::<Canvas2DDrawImageFrame>(payload).compositing,
+        DisplayListCommandType::Canvas2DDrawCanvas => read_command::<Canvas2DDrawCanvas>(payload).compositing,
+        DisplayListCommandType::Canvas2DDrawVideoFrame => read_command::<Canvas2DDrawVideoFrame>(payload).compositing,
         DisplayListCommandType::Canvas2DDrawGlyphRuns => {
             let draw = read_command::<Canvas2DDrawGlyphRuns>(payload);
             if let Some(reason) = text_fallback(&draw, state) {
@@ -2628,24 +3375,68 @@ fn plan_draw(command_type: DisplayListCommandType, payload: &[u8], state: &DrawS
             }
             draw.compositing
         }
-        DisplayListCommandType::Canvas2DDrawVideoFrame => return Some(Reason::Video),
         DisplayListCommandType::Canvas2DPutImageFrame => return None,
         DisplayListCommandType::Canvas2DClearRect => return state.clip_fallback,
         DisplayListCommandType::Canvas2DClearCanvas => return None,
         _ => return Some(Reason::Geometry),
     };
-    if compositing.has_filter {
+    // A filter and a shadow together stay with Skia; either alone draws through a layer where the direct draws do not
+    // take it, see `CanvasPlayer::draw_through_layer()`.
+    if compositing.has_filter && compositing.has_shadow {
         return Some(Reason::Filter);
     }
-    if compositing.has_shadow
-        && let Some(reason) = shadow_fallback(command_type, payload)
-    {
-        return Some(reason);
-    }
-    if let Err(reason) = native_blend_mode(compositing.compositing_and_blending_operator) {
-        return Some(reason);
-    }
     state.clip_fallback
+}
+
+/// The compositing of a draw that has one.
+fn compositing_of(command_type: DisplayListCommandType, payload: &[u8]) -> Option<Canvas2DCompositing> {
+    Some(match command_type {
+        DisplayListCommandType::Canvas2DFillPath => read_command::<Canvas2DFillPath>(payload).compositing,
+        DisplayListCommandType::Canvas2DStrokePath => read_command::<Canvas2DStrokePath>(payload).compositing,
+        DisplayListCommandType::Canvas2DDrawGlyphRuns => read_command::<Canvas2DDrawGlyphRuns>(payload).compositing,
+        DisplayListCommandType::Canvas2DDrawImageFrame => read_command::<Canvas2DDrawImageFrame>(payload).compositing,
+        DisplayListCommandType::Canvas2DDrawCanvas => read_command::<Canvas2DDrawCanvas>(payload).compositing,
+        DisplayListCommandType::Canvas2DDrawVideoFrame => read_command::<Canvas2DDrawVideoFrame>(payload).compositing,
+        _ => return None,
+    })
+}
+
+/// A copy of the payload of a draw whose compositing `change` changes. The data that the payload holds stays at its
+/// place, as a payload is a copy of its command followed by that data.
+fn payload_with_compositing(
+    command_type: DisplayListCommandType,
+    payload: &[u8],
+    change: impl FnOnce(&mut Canvas2DCompositing),
+) -> Option<Vec<u8>> {
+    fn changed<C: Copy>(payload: &[u8], change: impl FnOnce(&mut C)) -> Vec<u8> {
+        let mut command = read_command::<C>(payload);
+        change(&mut command);
+        let mut copy = payload.to_vec();
+        // SAFETY: The copy holds at least one command, as `read_command()` checked, and the command is `Copy`.
+        unsafe { std::ptr::write_unaligned(copy.as_mut_ptr().cast::<C>(), command) };
+        copy
+    }
+    Some(match command_type {
+        DisplayListCommandType::Canvas2DFillPath => {
+            changed::<Canvas2DFillPath>(payload, |command| change(&mut command.compositing))
+        }
+        DisplayListCommandType::Canvas2DStrokePath => {
+            changed::<Canvas2DStrokePath>(payload, |command| change(&mut command.compositing))
+        }
+        DisplayListCommandType::Canvas2DDrawGlyphRuns => {
+            changed::<Canvas2DDrawGlyphRuns>(payload, |command| change(&mut command.compositing))
+        }
+        DisplayListCommandType::Canvas2DDrawImageFrame => {
+            changed::<Canvas2DDrawImageFrame>(payload, |command| change(&mut command.compositing))
+        }
+        DisplayListCommandType::Canvas2DDrawCanvas => {
+            changed::<Canvas2DDrawCanvas>(payload, |command| change(&mut command.compositing))
+        }
+        DisplayListCommandType::Canvas2DDrawVideoFrame => {
+            changed::<Canvas2DDrawVideoFrame>(payload, |command| change(&mut command.compositing))
+        }
+        _ => return None,
+    })
 }
 
 /// Why the shadow of a draw cannot be drawn natively: only fills and strokes with source-over and a paint of one
@@ -2703,23 +3494,12 @@ fn text_fallback(draw: &Canvas2DDrawGlyphRuns, state: &DrawState) -> Option<Reas
 }
 
 /// The blend mode of the renderer for an operator of the canvas, see the module comment. The operators that change
-/// the pixels outside the shape draw as a layer, see `is_layered()`.
-fn native_blend_mode(operator: CompositingAndBlendingOperator) -> Result<BlendMode, Reason> {
-    use CompositingAndBlendingOperator as Operator;
-    match operator {
-        Operator::Clear | Operator::PlusDarker | Operator::PlusLighter => Err(Reason::OperatorOther),
-        operator => Ok(shape_draws::blend_mode_of_operator(operator)),
-    }
-}
-
-/// The blend mode of an image draw: as `native_blend_mode()`, where the renderer draws an image as a layer only with
-/// copy.
-fn image_blend_mode(operator: CompositingAndBlendingOperator) -> Result<BlendMode, Reason> {
-    let blend_mode = native_blend_mode(operator)?;
-    if is_layered(blend_mode) && blend_mode != BlendMode::Source {
-        return Err(Reason::OperatorLayered);
-    }
-    Ok(blend_mode)
+/// the pixels outside the shape draw as a layer, see `is_layered()`. The renderer blends clear, plus-lighter and
+/// plus-darker as the blenders that the Skia player makes of them. An image draws as a layer only with copy, so the other
+/// operators that change the pixels outside the shape draw an image as the pattern of a rect, see
+/// `CanvasPlayer::push_image()`.
+fn native_blend_mode(operator: CompositingAndBlendingOperator) -> BlendMode {
+    shape_draws::blend_mode_of_operator(operator)
 }
 
 /// Whether a draw with the blend mode changes the pixels outside its shape: copy, source-in, source-out,
@@ -3077,6 +3857,75 @@ fn has_subpath_without_length(path: &Path) -> bool {
     subpath.0 && !subpath.1
 }
 
+/// The bytes of the path without its segments that have no length, and without the subpaths that are left with no
+/// segment, as the Skia player prunes a path before it strokes it, see Canvas2DCommandPlayer.cpp. None where the path
+/// has more points or weights than its verbs take.
+fn pruned_for_stroking(path: &Path) -> Option<Vec<u8>> {
+    let (verbs, points, weights) = (path.verbs(), path.points(), path.conic_weights());
+    let mut kept_verbs = Vec::with_capacity(verbs.len());
+    let mut kept_points = Vec::with_capacity(points.len());
+    let mut kept_weights = Vec::new();
+    let (mut next_point, mut next_weight) = (0, 0);
+    let mut current = FloatPoint { x: 0.0, y: 0.0 };
+    let mut subpath_has_segments = false;
+    for &verb in verbs {
+        let count = verb.stored_point_count();
+        let stored = points.get(next_point..next_point + count)?;
+        next_point += count;
+        let weight = if verb == PathVerb::Conic {
+            next_weight += 1;
+            Some(*weights.get(next_weight - 1)?)
+        } else {
+            None
+        };
+        match verb {
+            PathVerb::Move => {
+                current = stored[0];
+                subpath_has_segments = false;
+            }
+            PathVerb::Close => {
+                if subpath_has_segments {
+                    kept_verbs.push(PathVerb::Close);
+                }
+                subpath_has_segments = false;
+            }
+            _ => {
+                let start = current;
+                current = stored[count - 1];
+                if stored.iter().all(|point| *point == start) {
+                    continue;
+                }
+                if !subpath_has_segments {
+                    kept_verbs.push(PathVerb::Move);
+                    kept_points.push(start);
+                    subpath_has_segments = true;
+                }
+                kept_verbs.push(verb);
+                kept_points.extend_from_slice(stored);
+                kept_weights.extend(weight);
+            }
+        }
+    }
+    // The bytes of libgfx_rust::path::encoding: a version, the fill rule, two zero bytes, the counts, the verbs padded to
+    // four bytes, the points and the weights, all little-endian.
+    let serialized = path.serialize_to_bytes();
+    let mut bytes = Vec::with_capacity(16 + kept_verbs.len().next_multiple_of(4) + kept_points.len() * 8);
+    bytes.extend_from_slice(serialized.get(..4)?);
+    for count in [kept_verbs.len(), kept_points.len(), kept_weights.len()] {
+        bytes.extend_from_slice(&u32::try_from(count).ok()?.to_le_bytes());
+    }
+    bytes.extend(kept_verbs.iter().map(|verb| *verb as u8));
+    bytes.resize(16 + kept_verbs.len().next_multiple_of(4), 0);
+    for point in &kept_points {
+        bytes.extend_from_slice(&point.x.to_le_bytes());
+        bytes.extend_from_slice(&point.y.to_le_bytes());
+    }
+    for weight in &kept_weights {
+        bytes.extend_from_slice(&weight.to_le_bytes());
+    }
+    Some(bytes)
+}
+
 /// Splits the draws of a batch into stretches that go to Skia, see the module comment, and plans the draws inside them
 /// for Skia. Answers the first and the last command of each stretch.
 fn stretches_of(planned: &mut [Planned<'_>], skia_alone: bool) -> Vec<(usize, usize)> {
@@ -3241,6 +4090,36 @@ fn elliptical_corners(horizontal: f32, vertical: f32) -> CornerRadii {
         bottom_right: corner,
         bottom_left: corner,
     }
+}
+
+/// The color in sRGB of a color in the color space whose map to XYZ D50 is `to_xyz_d50` and whose curve is that of
+/// sRGB, cut to the gamut of sRGB.
+fn color_in_srgb(color: Color, to_xyz_d50: [[f32; 3]; 3]) -> Color {
+    let decode = |channel: u8| {
+        let value = f64::from(channel) / 255.0;
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ak::math::pow((value + 0.055) / 1.055, 2.4)
+        }
+    };
+    let encode = |value: f64| {
+        let value = value.clamp(0.0, 1.0);
+        let encoded = if value <= 0.003_130_8 {
+            value * 12.92
+        } else {
+            1.055 * ak::math::pow(value, 1.0 / 2.4) - 0.055
+        };
+        (encoded * 255.0).round().clamp(0.0, 255.0) as u8
+    };
+    let linear = [decode(color.red()), decode(color.green()), decode(color.blue())];
+    let xyz: [f64; 3] = std::array::from_fn(|row| (0..3).map(|k| f64::from(to_xyz_d50[row][k]) * linear[k]).sum());
+    let srgb = compositor_renderer::srgb_to_xyz_d50();
+    let Some(inverse) = crate::surfaces::gpu_composition::invert3(&srgb) else {
+        return color;
+    };
+    let rgb: [f64; 3] = std::array::from_fn(|row| (0..3).map(|k| inverse[row][k] * xyz[k]).sum());
+    Color::from_rgba(encode(rgb[0]), encode(rgb[1]), encode(rgb[2]), color.alpha())
 }
 
 /// The color with the global alpha, as the Skia player multiplies the alpha of the paint by it.

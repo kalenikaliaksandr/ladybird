@@ -1272,6 +1272,23 @@ u64 CompositorState::lend_video_frame_planes(Web::CompositorContextId context_id
     auto frame = current_video_frame(context->web_content_client, handle);
     if (!frame)
         return 0;
+    return lend_planes_of_video_frame(context->web_content_client, handle, *frame, held_frame_id, receiver, receive);
+}
+
+u64 CompositorState::lend_held_video_frame_planes(WebContentClientId client_id, Media::VideoSinkHandle handle, u64 generation, u64 held_frame_id, void* receiver, void (*receive)(void*, RustFFI::FfiVideoFramePlanes const*))
+{
+    auto* client = web_content_client_if_present(client_id);
+    if (!client)
+        return 0;
+    auto frame = client->canvas_host().held_video_frame(handle, generation);
+    if (!frame)
+        return 0;
+    return lend_planes_of_video_frame(*client, handle, *frame, held_frame_id, receiver, receive);
+}
+
+u64 CompositorState::lend_planes_of_video_frame(ConnectionFromWebContent& client, Media::VideoSinkHandle handle, Media::VideoFrame const& frame_to_lend, u64 held_frame_id, void* receiver, void (*receive)(void*, RustFFI::FfiVideoFramePlanes const*))
+{
+    auto const* frame = &frame_to_lend;
     if (frame->id() == held_frame_id)
         return frame->id();
     auto const& cicp = frame->cicp();
@@ -1311,9 +1328,12 @@ u64 CompositorState::lend_video_frame_planes(Web::CompositorContextId context_id
     }
 #ifdef AK_OS_MACOS
     if (auto surface = frame->surface()) {
-        if (auto* sink_state = video_sink_state(context->web_content_client, handle))
+        if (auto* sink_state = video_sink_state(client, handle))
             lend_planes_of_video_surface(sink_state->surface_textures, *frame, *surface, planes.surface_planes);
     }
+#else
+    (void)client;
+    (void)handle;
 #endif
     receive(receiver, &planes);
     return frame->id();
@@ -1944,7 +1964,9 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
             return true; },
         .flush_surface = [](Gfx::PaintingSurface const* surface) { DisplayListPlayerSkia::flush(mutable_surface(surface)); },
         .surface_pixels = [](Gfx::PaintingSurface const* surface, bool will_write, RustFFI::FfiSurfacePixels* pixels) {
-            pixels->data = surface->pixels_for_gpu_copy(will_write, pixels->stride);
+            SkColorSpace const* color_space = nullptr;
+            pixels->data = surface->pixels_for_gpu_copy(will_write, pixels->stride, pixels->opaque, color_space);
+            pixels->color_space = ffi_color_space_of(color_space);
             return pixels->data != nullptr; },
         .surface_canvas_state = [](Gfx::PaintingSurface const* surface, RustFFI::FfiCanvasState* state) {
             auto& canvas = canvas_of(surface);
@@ -2058,6 +2080,7 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
         .context_holds_fonts = [](void* host, u64 context_id, ReadonlySpan<u64> font_ids) { return state_of(host).context_holds_fonts(Context { context_id }, font_ids); },
         .lend_image_frame_pixels = [](void* host, u64 context_id, u64 image_frame_id, u64 held_pixels_id, void* receiver, void (*receive)(void*, RustFFI::FfiImageFramePixels const*)) { return state_of(host).lend_image_frame_pixels(Context { context_id }, Compositing::ImageFrameResourceId { image_frame_id }, held_pixels_id, receiver, receive); },
         .lend_video_frame_planes = [](void* host, u64 context_id, u64 sink, u64 held_frame_id, void* receiver, void (*receive)(void*, RustFFI::FfiVideoFramePlanes const*)) { return state_of(host).lend_video_frame_planes(Context { context_id }, Media::VideoSinkHandle { sink }, held_frame_id, receiver, receive); },
+        .lend_held_video_frame_planes = [](void* host, u64 client, u64 sink, u64 generation, u64 held_frame_id, void* receiver, void (*receive)(void*, RustFFI::FfiVideoFramePlanes const*)) { return state_of(host).lend_held_video_frame_planes(WebContentClientId { client }, Media::VideoSinkHandle { sink }, generation, held_frame_id, receiver, receive); },
         .canvas_surface = [](void* host, u64 context_id, u64 canvas_id) { return state_of(host).canvas_surface(Context { context_id }, Compositing::CanvasId { canvas_id }); },
         .staged_rasterization_has_resources = [](void* host, u64 client, u64 token, ReadonlySpan<u64> font_ids, ReadonlySpan<u64> image_frame_ids) { return state_of(host).staged_rasterization_has_resources(WebContentClientId { client }, token, font_ids, image_frame_ids); },
         .begin_staged_rasterization = [](void* host, u64 client, u64 token, Compositing::RustFFI::FfiRasterPainter* painter) { return state_of(host).begin_staged_rasterization(WebContentClientId { client }, token, *painter); },

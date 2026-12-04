@@ -166,10 +166,12 @@ private:
     bool take_registered_image_frames(Web::CompositorContextId, ReadonlySpan<u64> image_frame_ids);
     void set_drawn_resources(Web::CompositorContextId, RustFFI::FfiDrawnResources const&);
     bool context_holds_fonts(Web::CompositorContextId, ReadonlySpan<u64> font_ids);
-    // See `lend_image_frame_pixels`, `lend_video_frame_planes` and `canvas_surface` of `FfiRasterHost`.
+    // See `lend_image_frame_pixels`, `lend_video_frame_planes`, `lend_held_video_frame_planes` and `canvas_surface` of
+    // `FfiRasterHost`.
     u64 lend_image_frame_pixels(Web::CompositorContextId, Compositing::ImageFrameResourceId, u64 held_pixels_id, void* receiver, void (*receive)(void*, RustFFI::FfiImageFramePixels const*));
     static u64 lend_pixels_of_image_frame(Gfx::DecodedImageFrame const&, u64 held_pixels_id, void* receiver, void (*receive)(void*, RustFFI::FfiImageFramePixels const*));
     u64 lend_video_frame_planes(Web::CompositorContextId, Media::VideoSinkHandle, u64 held_frame_id, void* receiver, void (*receive)(void*, RustFFI::FfiVideoFramePlanes const*));
+    u64 lend_held_video_frame_planes(WebContentClientId, Media::VideoSinkHandle, u64 generation, u64 held_frame_id, void* receiver, void (*receive)(void*, RustFFI::FfiVideoFramePlanes const*));
     Gfx::PaintingSurface const* canvas_surface(Web::CompositorContextId, Compositing::CanvasId);
     struct StagedRasterization;
     StagedRasterization* staged_rasterization(WebContentClientId, u64 token);
@@ -312,6 +314,7 @@ private:
     // The frame that a video sink of the client shows now, which is null for a sink that the client does not have or
     // that shows none.
     RefPtr<Media::VideoFrame> current_video_frame(ConnectionFromWebContent&, Media::VideoSinkHandle);
+    u64 lend_planes_of_video_frame(ConnectionFromWebContent&, Media::VideoSinkHandle, Media::VideoFrame const&, u64 held_frame_id, void* receiver, void (*receive)(void*, RustFFI::FfiVideoFramePlanes const*));
     static bool video_sink_updates_are_needed(VideoSinkState const&);
     bool video_sink_is_painted_by_any_context(ConnectionFromWebContent*, Media::VideoSinkHandle) const;
     void update_unpainted_video_update_scheduling();

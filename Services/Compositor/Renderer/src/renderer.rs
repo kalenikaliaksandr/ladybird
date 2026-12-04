@@ -247,6 +247,15 @@ impl Texture {
         self.state.conversion.is_some()
     }
 
+    /// Another handle to the texels, which image draws read as pixels in the color space and convert to sRGB, as for
+    /// `Renderer::create_image()`. The texture must not be a target of the lists that draw the handle.
+    pub fn with_color_space(&self, color_space: &ColorSpace) -> Result<Texture, ImageError> {
+        let conversion = source_color::conversion_to_srgb(color_space).map_err(|_| ImageError::Invalid)?;
+        Ok(self
+            .clone()
+            .with_source(self.state.alpha, conversion.map(Vec::into_boxed_slice)))
+    }
+
     /// The texture in the layout that the quad and fill pipelines load texels through: for the page of a mask atlas,
     /// and for the image of a pattern from the first list that fills with it on, see `Batches::pattern_paint()`.
     fn texel_bind_group(&self) -> Option<&wgpu::BindGroup> {
@@ -428,6 +437,17 @@ pub enum ImageError {
 /// The GPU did not finish a read back, for example because the device was lost.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadbackError;
+
+/// A read back that `Renderer::start_read_back()` started, whose texels the GPU copies into a buffer while the caller
+/// does other work.
+pub struct PendingReadBack {
+    buffer: wgpu::Buffer,
+    copy: TexelCopy,
+    row_size: usize,
+    padded_row_size: usize,
+    submission: wgpu::SubmissionIndex,
+    mapped: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Pipeline {
@@ -2001,6 +2021,90 @@ impl Renderer {
             self.readback_buffer = None;
         }
         result
+    }
+
+    /// Starts a read back of `rect` of the texture after the work so far: records the copy into a buffer of its own,
+    /// submits the pending frame, and maps the buffer once the GPU is done, without waiting for it. None for an empty
+    /// rect, or one larger than a buffer can hold. Panics if the rect is not inside the texture.
+    pub fn start_read_back(&mut self, texture: &Texture, rect: IntRect) -> Option<PendingReadBack> {
+        let row_size = usize::try_from(rect.width).ok()? * texture.bytes_per_texel();
+        let copy = TexelCopy::new(texture, rect, row_size * usize::try_from(rect.height).ok()?, row_size)?;
+        let padded_row_size = row_size.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
+        let size = padded_row_size as u64 * u64::from(copy.height);
+        if size > self.device.limits().max_buffer_size {
+            return None;
+        }
+        self.frame.counters.buffers_made += 1;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("compositor_renderer read back"),
+            size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        self.record_atlas_uploads();
+        self.frame.settle(&self.device);
+        self.frame.encoder(&self.device).copy_texture_to_buffer(
+            copy.texture_info(&texture.texture),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row_size as u32),
+                    rows_per_image: None,
+                },
+            },
+            copy.extent(),
+        );
+        let submission = self.flush()?;
+        let (sender, mapped) = std::sync::mpsc::channel();
+        buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+            // The receiver goes away where the read back is dropped unfinished.
+            let _ = sender.send(result);
+        });
+        Some(PendingReadBack {
+            buffer,
+            copy,
+            row_size,
+            padded_row_size,
+            submission,
+            mapped,
+        })
+    }
+
+    /// Writes the texels of a read back that `start_read_back()` started, waiting for the GPU where it is not done
+    /// yet. Row y of the rect goes to `pixels[y * stride]`. Answers whether it waited.
+    pub fn finish_read_back(
+        &self,
+        pending: PendingReadBack,
+        pixels: &mut [u8],
+        stride: usize,
+    ) -> Result<bool, ReadbackError> {
+        let height = pending.copy.height as usize;
+        assert!(
+            stride >= pending.row_size && pixels.len() >= stride * (height - 1) + pending.row_size,
+            "pixel memory is too small"
+        );
+        let mut waited = false;
+        let result = match pending.mapped.try_recv() {
+            Ok(result) => result,
+            Err(_) => {
+                waited = true;
+                self.device
+                    .poll(wgpu::PollType::Wait {
+                        submission_index: Some(pending.submission),
+                        timeout: None,
+                    })
+                    .map_err(|_| ReadbackError)?;
+                // The wait above runs the map callback.
+                pending.mapped.try_recv().map_err(|_| ReadbackError)?
+            }
+        };
+        result.map_err(|_| ReadbackError)?;
+        let mapped = pending.buffer.slice(..).get_mapped_range().map_err(|_| ReadbackError)?;
+        for (row, source) in mapped.chunks(pending.padded_row_size).take(height).enumerate() {
+            pixels[row * stride..][..pending.row_size].copy_from_slice(&source[..pending.row_size]);
+        }
+        Ok(waited)
     }
 
     /// Copies a band of rows into the start of the buffer, submits the frame, and maps that part of the buffer once the

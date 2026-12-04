@@ -248,6 +248,9 @@ pub struct FfiSurfacePixels {
     pub data: *mut u8,
     /// Bytes per row.
     pub stride: usize,
+    /// Whether the surface has no alpha, as a 2D canvas without alpha. Skia then reads the alpha of each pixel as 1.
+    pub opaque: bool,
+    pub color_space: FfiColorSpace,
 }
 
 /// The matrix and the clip of the Skia canvas of a surface, as the host writes them.
@@ -644,6 +647,18 @@ pub struct FfiRasterHost {
     /// returns.
     pub lend_video_frame_planes: unsafe extern "C" fn(
         *mut c_void,
+        u64,
+        u64,
+        u64,
+        *mut c_void,
+        unsafe extern "C" fn(*mut c_void, *const FfiVideoFramePlanes),
+    ) -> u64,
+    /// Arguments: the client, a video sink, the generation of the frame of the sink that the 2D canvases of the client
+    /// hold, the identity of the frame that the caller holds, or 0, and a receiver. As `lend_video_frame_planes`, for
+    /// that frame.
+    pub lend_held_video_frame_planes: unsafe extern "C" fn(
+        *mut c_void,
+        u64,
         u64,
         u64,
         u64,
