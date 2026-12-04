@@ -122,18 +122,15 @@ pub fn class_of(call: &Call<'_>) -> Class {
         Call::BeginIsolatedGroup(_) => Class::NativeLayer(READS_DESTINATION_IN_CLIP),
         // The records of the tile go into a raster of its own. The command that comes next draws that raster.
         Call::BeginTileRaster(_) => Class::Fallback(Fallback::SelfContained(Bound::Nothing)),
-        // Skia draws the image from a raster, or replays its records in place, clipped to its rect.
-        Call::BeginVectorImage { placement, .. } => {
-            Class::Fallback(Fallback::SelfContained(Bound::Local(placement.rect)))
-        }
+        // The painter replays the records of the image in place, clipped to its rect, as levels of its save stack.
+        Call::BeginVectorImage { .. } | Call::EndVectorImage => Class::State,
 
         Call::BeginMaskContent(_)
         | Call::PopMask
         | Call::BeginIsolatedGroupMask(_)
         | Call::EndIsolatedGroupMask
         | Call::EndIsolatedGroup
-        | Call::EndTileRaster
-        | Call::EndVectorImage => Class::InsideRange,
+        | Call::EndTileRaster => Class::InsideRange,
     }
 }
 

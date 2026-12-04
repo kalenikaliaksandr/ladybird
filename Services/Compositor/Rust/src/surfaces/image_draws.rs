@@ -20,8 +20,8 @@
 //! The painter draws the surfaces of the Compositor as images too, where the matrix does more than scale by positive
 //! factors and translate, see `draw_tile_image_rect()` and `draw_composited_context()` in the Skia player:
 //!
-//! - draw_surface, with filtering: Skia fills the pixels whose centers lie inside the target rect, without
-//!   antialiasing, and filters bilinearly from any texel of the surface (the fast constraint). The tiles of one layer
+//! - draw_surface: Skia fills the pixels whose centers lie inside the target rect, without antialiasing, and filters
+//!   bilinearly from any texel of the surface (the fast constraint), or takes the nearest texel of the source rect. The tiles of one layer
 //!   share their edges, so each pixel along a seam belongs to one tile, and the filter of a tile reads the texels past
 //!   its source rect from the border of its surface, which holds the pixels of the next tile.
 //! - draw_composited_context: Skia draws an image rect with antialiasing and the strict constraint, as for DrawCanvas.
@@ -31,8 +31,8 @@
 //! rotation, and reads the base level under perspective, as the renderer does.
 //!
 //! Skia and the GPU find the place that a pixel samples in floats, which round apart. A filter hides that, but a draw
-//! without filtering can pick another texel where two texels meet. So such a draw is only made where each pixel samples
-//! the center of a texel.
+//! without filtering can pick the other texel where a pixel samples the place where two texels meet. Both are the
+//! nearest texel, so such a draw takes the GPU's.
 
 use crate::raster_host::FfiCanvasState;
 use crate::surfaces::gpu_painter::LeafFallback;
@@ -132,28 +132,6 @@ impl ImageDraw {
         ))
     }
 
-    /// Whether every pixel samples the center of a texel, as a draw of whole texels at their own size at whole pixels
-    /// of the target does. Skia picks the texel to the left of a place where two texels meet, and the floats of Skia
-    /// and of the GPU can put a place on either side of it, so a draw without filtering only matches Skia there.
-    pub fn samples_texel_centers(&self) -> bool {
-        let whole = |rect: Rect| {
-            [rect.x, rect.y, rect.width, rect.height]
-                .iter()
-                .all(|value| value.fract() == 0.0)
-        };
-        let (source, destination) = match self.shape {
-            ImageShape::Rect {
-                source, destination, ..
-            } => (source, destination),
-            ImageShape::Repeated { source, tiling, .. } => (source, tiling.tile),
-        };
-        self.transform == Transform::IDENTITY
-            && whole(source)
-            && whole(destination)
-            && source.width == destination.width
-            && source.height == destination.height
-    }
-
     /// What the check against Skia logs of the draw.
     pub fn describe(&self) -> String {
         let shape = match self.shape {
@@ -197,13 +175,14 @@ pub(super) fn blend_mode_of(operator: CompositingAndBlendingOperator) -> Result<
     }
 }
 
-/// The draw of `source_rect` of a surface into `target_rect`, with filtering, under the transform, as
+/// The draw of `source_rect` of a surface into `target_rect`, with the filter, under the transform, as
 /// `draw_tile_image_rect()` draws it, see the module comment.
-pub fn filtered_surface(
+pub fn surface_draw(
     texture: Texture,
     source_rect: IntRect,
     target_rect: IntRect,
     transform: Transform,
+    filter: Filter,
 ) -> ImageDraw {
     let rect = |rect: IntRect| Rect::new(rect.x as f32, rect.y as f32, rect.width as f32, rect.height as f32);
     ImageDraw {
@@ -211,10 +190,14 @@ pub fn filtered_surface(
         shape: ImageShape::Rect {
             source: rect(source_rect),
             destination: rect(target_rect),
-            constraint: SourceConstraint::Fast,
+            constraint: if filter == Filter::Nearest {
+                SourceConstraint::Strict
+            } else {
+                SourceConstraint::Fast
+            },
         },
         transform,
-        filter: Filter::Bilinear,
+        filter,
         antialias: false,
         blend_mode: BlendMode::SourceOver,
     }

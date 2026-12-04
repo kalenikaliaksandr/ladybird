@@ -329,10 +329,10 @@ impl Path {
         ))
     }
 
-    /// The same area as `stroke_to_fill()`, in pieces that only touch, for a rasterizer that adds the coverage of each
-    /// piece. None where some pieces would still overlap. See the stroke module.
-    pub fn stroke_to_fill_for_rasterizer(&self, style: &StrokeStyle) -> Option<Path> {
-        stroke::stroke_to_fill_for_rasterizer(
+    /// The same area as `stroke_to_fill()`, in pieces that only touch where the stroker can cut them so, for a
+    /// rasterizer that adds the coverage of each piece, and whether some pieces still overlap. See the stroke module.
+    pub fn stroke_to_fill_for_rasterizer(&self, style: &StrokeStyle) -> (Path, bool) {
+        let (geometry, overlaps) = stroke::stroke_to_fill_for_rasterizer(
             &self.geometry,
             &stroke::StrokeStyle {
                 thickness: style.thickness,
@@ -342,8 +342,8 @@ impl Path {
                 dash_array: &style.dash_array,
                 dash_offset: style.dash_offset,
             },
-        )
-        .map(Self::from_geometry)
+        );
+        (Self::from_geometry(geometry), overlaps)
     }
 
     pub fn copy_transformed(&self, affine_values: [f32; 6]) -> Path {

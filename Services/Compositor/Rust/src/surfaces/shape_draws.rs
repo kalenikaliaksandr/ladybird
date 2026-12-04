@@ -12,20 +12,19 @@
 //! - fill_rect_with_rounded_corners: an antialiased rounded rect, or a rect without radii.
 //! - FillRoundedRectRing: the outer rounded rect without the inner one, whose radii are the outer radii less the widths
 //!   of the edges beside them. A ring without radii under a translation by whole pixels is four bands of whole pixels.
-//!   Otherwise the outer shape is drawn under a clip that takes the inner shape away, the cutout. So a ring covers the
-//!   same pixels at its outer edge as a fill of the outer shape, and at its inner edge, the pixels that a fill of the
-//!   inner shape does not cover. Where an edge has no width, the two outlines lie on each other, and both coverages
-//!   would leave a faint line there, so the ring is the coverage of a path with both outlines instead. The renderer
-//!   draws an antialiased fill with a color under a cutout as one ring of its own, see `ShapeDraw::as_ring()`, which
-//!   gives the same pixels without a clip for each ring.
+//!   Otherwise the outer shape is drawn under a clip that takes the inner shape away, the cutout. The renderer draws an
+//!   antialiased fill with a color under a cutout as one ring of its own, see `ShapeDraw::as_ring()`, whose coverage is
+//!   the outer coverage less the inner one: the exact area of the ring, also where both edges cross a pixel, and
+//!   nothing where an edge without width puts the inner outline on the outer one.
 //! - FillPath with a color: the coverage of the path, with its winding rule and compositing operator. A path of rounded
 //!   rects that lie apart, see rounded_rect_paths.rs, is a fill of each rounded rect. With a gradient paint style, it
 //!   is the same coverage with the gradient, see gradient_draws.rs.
 //! - StrokePath with a color or a gradient: the coverage of the outline that `stroke_to_fill_for_rasterizer()` makes of
-//!   the stroke, in pieces that only touch. The rasterizer adds the coverage of the pieces, so where the strokes of two
-//!   subpaths can overlap, or pieces of one stroke still overlap, as where the path turns back on itself or its lines
-//!   are shorter than the stroke is wide, Skia draws it. Skia draws a stroke without width as a hairline, which is not
-//!   drawn here either.
+//!   the stroke, in pieces that only touch where the stroker can cut them so. The rasterizer adds the coverage of the
+//!   pieces, so where the strokes of two subpaths can overlap, or pieces of one stroke still overlap, as where the path
+//!   turns back on itself or its lines are shorter than the stroke is wide, the coverage takes 4 by 4 samples of each
+//!   pixel instead, which gives the area of the union of the pieces. Skia draws a stroke without width as a hairline,
+//!   which is not drawn here.
 //! - DrawLine: a stroke of the line with butt caps; dotted lines are dashes of no length with round caps, and dashed lines
 //!   dashes as long as their gaps, with the ends moved as the player moves them.
 //! - DrawRect: a stroke of one pixel, which is the rect grown by half a pixel without the rect shrunk by half a pixel.
@@ -44,7 +43,7 @@ use crate::surfaces::gpu_painter::LeafFallback;
 use crate::surfaces::gradient_draws::{self, Fill, GradientCache};
 use crate::surfaces::native_clips::{NativeElement, NativeShape, affine_of, mapped_rounded_rect, radii_of};
 use crate::surfaces::path_coverage::{
-    CoverageFailure, PathCoverages, PathFill, fill_rule_of, path_elements, projected_path, push_floats_key,
+    CoverageFailure, PathCoverages, PathFill, Sampling, fill_rule_of, path_elements, projected_path, push_floats_key,
 };
 use crate::surfaces::rounded_rect_paths::rounded_rects_of_contours;
 use compositor_renderer::{
@@ -176,7 +175,8 @@ impl ShapeDraw {
         }
     }
 
-    /// The ring of the renderer that gives the pixels of this draw under a clip that takes the cutout away too. The
+    /// The ring of the renderer that stands for this draw under a clip that takes the cutout away too. Where one edge
+    /// crosses a pixel, it gives the same pixels as the clip; where both do, it gives the exact area of the ring. The
     /// renderer has one for an antialiased rect or rounded rect with a color, where the cutout is a rounded rect under
     /// the same transform.
     pub fn as_ring(&self, cutout: &NativeElement) -> Option<RoundedRectRing<'static>> {
@@ -530,11 +530,6 @@ pub(super) fn ring(
         bottom_left: inner_corner(corners.bottom_left, left, bottom),
     };
     let inner = to_gpu_rect(inner);
-    // An edge without width has the inner outline on the outer one, where a fill under a cutout would leave pixels
-    // that both cover partly. The coverage of the path with both outlines has none there.
-    if [top, right, bottom, left].contains(&0) {
-        return ring_as_path(context, outer, radii, inner, inner_radii, command.color, out);
-    }
     let start = out.draws.len();
     fill_rounded_rect(context, outer, radii, command.color, out)?;
     for (_, cut) in &mut out.draws[start..] {
@@ -547,84 +542,6 @@ pub(super) fn ring(
         mode: ClipMode::Difference,
     });
     Ok(())
-}
-
-/// A ring as the coverage of the path with the outer shape and the inner shape the other way around, filled with the
-/// nonzero rule. Where the two outlines lie on each other, their edges go opposite ways and cancel, so the rasterizer
-/// leaves those pixels as the outer shape alone leaves them.
-fn ring_as_path(
-    context: &mut ShapeContext<'_>,
-    outer: Rect,
-    radii: CornerRadii,
-    inner: Rect,
-    inner_radii: CornerRadii,
-    color: Color,
-    out: &mut Shapes,
-) -> Result<(), LeafFallback> {
-    let mut key = vec![b'r'];
-    push_floats_key(&mut key, &rect_and_radii_floats(outer, radii));
-    push_floats_key(&mut key, &rect_and_radii_floats(inner, inner_radii));
-    let local = [outer.x, outer.y, outer.x + outer.width, outer.y + outer.height];
-    let Some(coverage) = path_coverage(context, &key, FillRule::NonZero, local, 0, || {
-        let mut elements = rounded_rect_path(outer, radii);
-        elements.extend(reversed_contour(&rounded_rect_path(inner, inner_radii)));
-        Some(elements)
-    })?
-    else {
-        return Ok(());
-    };
-    out.push(ShapeDraw::FillCoverage {
-        coverage,
-        paint: ShapePaint::Color(gpu_color(color)),
-        opacity: 1.0,
-        blend_mode: BlendMode::SourceOver,
-    });
-    Ok(())
-}
-
-fn rect_and_radii_floats(rect: Rect, radii: CornerRadii) -> [f32; 12] {
-    [
-        rect.x,
-        rect.y,
-        rect.width,
-        rect.height,
-        radii.top_left.horizontal,
-        radii.top_left.vertical,
-        radii.top_right.horizontal,
-        radii.top_right.vertical,
-        radii.bottom_right.horizontal,
-        radii.bottom_right.vertical,
-        radii.bottom_left.horizontal,
-        radii.bottom_left.vertical,
-    ]
-}
-
-/// The same closed contour, the other way around.
-fn reversed_contour(contour: &[PathElement]) -> Vec<PathElement> {
-    let mut starts = Vec::with_capacity(contour.len());
-    let mut current = Point::default();
-    for element in contour {
-        starts.push(current);
-        current = match *element {
-            PathElement::MoveTo(point) | PathElement::LineTo(point) => point,
-            PathElement::QuadTo(_, point) | PathElement::ConicTo(_, point, _) | PathElement::CubicTo(_, _, point) => {
-                point
-            }
-            PathElement::Close => current,
-        };
-    }
-    let mut reversed = vec![PathElement::MoveTo(current)];
-    for (element, start) in contour.iter().zip(starts).rev() {
-        match *element {
-            PathElement::LineTo(_) => reversed.push(PathElement::LineTo(start)),
-            PathElement::QuadTo(control, _) => reversed.push(PathElement::QuadTo(control, start)),
-            PathElement::ConicTo(control, _, weight) => reversed.push(PathElement::ConicTo(control, start, weight)),
-            PathElement::CubicTo(first, second, _) => reversed.push(PathElement::CubicTo(second, first, start)),
-            PathElement::MoveTo(_) | PathElement::Close => {}
-        }
-    }
-    reversed.push(PathElement::Close);
-    reversed
 }
 
 /// The path of a rounded rect, clockwise from the end of the top-left corner, with radii that a side cannot hold
@@ -677,6 +594,20 @@ pub(super) fn path_coverage<I: IntoIterator<Item = PathElement>>(
     margin: i32,
     elements: impl FnOnce() -> Option<I>,
 ) -> Result<Option<Rc<Coverage>>, LeafFallback> {
+    sampled_path_coverage(context, key, fill_rule, local, margin, || {
+        Some((elements()?, Sampling::Area))
+    })
+}
+
+/// As `path_coverage()`, where the path also tells how its coverage takes the area of each pixel.
+fn sampled_path_coverage<I: IntoIterator<Item = PathElement>>(
+    context: &mut ShapeContext<'_>,
+    key: &[u8],
+    fill_rule: FillRule,
+    local: [f32; 4],
+    margin: i32,
+    path: impl FnOnce() -> Option<(I, Sampling)>,
+) -> Result<Option<Rc<Coverage>>, LeafFallback> {
     let Some(region) = coverage_region(context, local, margin) else {
         return Ok(None);
     };
@@ -688,7 +619,7 @@ pub(super) fn path_coverage<I: IntoIterator<Item = PathElement>>(
                 fill_rule,
                 region,
             };
-            context.coverages.coverage(&fill, elements)
+            context.coverages.sampled_coverage(&fill, path)
         }
         None => {
             // Every point of the path lies within the local bounds, so where their corners are in front of the
@@ -709,14 +640,15 @@ pub(super) fn path_coverage<I: IntoIterator<Item = PathElement>>(
                 region,
             };
             let matrix = context.matrix;
-            context
-                .coverages
-                .coverage(&fill, || projected_path(elements()?, &matrix))
+            context.coverages.sampled_coverage(&fill, || {
+                let (elements, sampling) = path()?;
+                Some((projected_path(elements, &matrix)?, sampling))
+            })
         }
     };
     coverage.map(Some).map_err(|failure| match failure {
         CoverageFailure::Refused => LeafFallback::PathRefused,
-        CoverageFailure::NoPath => LeafFallback::StrokePiecesOverlap,
+        CoverageFailure::NoPath => LeafFallback::Perspective,
     })
 }
 
@@ -945,8 +877,7 @@ pub(super) fn describe_path_command(
 const MOST_SUBPATHS_TO_COMPARE: usize = 256;
 
 /// Whether the strokes of two subpaths can cover the same pixels: the bounds of their points, grown by how far the
-/// stroke reaches, meet. The rasterizer adds the coverage of the pieces of the outline, so where the strokes of
-/// two subpaths overlap, it covers the pixels at their edges twice.
+/// stroke reaches, meet.
 fn subpaths_overlap(path: &Path, reach: f32) -> bool {
     use libgfx_rust::path::PathVerb;
     let points = path.points();
@@ -1010,10 +941,11 @@ fn outline_scale(matrix: &FloatMatrix4x4) -> f32 {
     }
 }
 
-/// The outline of the stroke, see `stroke_to_fill_for_rasterizer()`. The stroker follows curves with lines as close as
-/// it measures in units of the path. Where the matrix makes the path larger, the stroke of the path made larger by the
-/// same scale, made smaller again, follows them as closely in pixels instead.
-fn outline_of_stroke(path: &Path, style: &StrokeStyle, scale: f32) -> Option<Path> {
+/// The outline of the stroke, and whether some of its pieces overlap, see `stroke_to_fill_for_rasterizer()`. The
+/// stroker follows curves with lines as close as it measures in units of the path. Where the matrix makes the path
+/// larger, the stroke of the path made larger by the same scale, made smaller again, follows them as closely in pixels
+/// instead.
+fn outline_of_stroke(path: &Path, style: &StrokeStyle, scale: f32) -> (Path, bool) {
     if scale == 1.0 {
         return path.stroke_to_fill_for_rasterizer(style);
     }
@@ -1023,10 +955,13 @@ fn outline_of_stroke(path: &Path, style: &StrokeStyle, scale: f32) -> Option<Pat
         dash_offset: style.dash_offset * scale,
         ..style.clone()
     };
-    let outline = path
+    let (outline, overlaps) = path
         .copy_transformed([scale, 0.0, 0.0, scale, 0.0, 0.0])
-        .stroke_to_fill_for_rasterizer(&scaled_style)?;
-    Some(outline.copy_transformed([1.0 / scale, 0.0, 0.0, 1.0 / scale, 0.0, 0.0]))
+        .stroke_to_fill_for_rasterizer(&scaled_style);
+    (
+        outline.copy_transformed([1.0 / scale, 0.0, 0.0, 1.0 / scale, 0.0, 0.0]),
+        overlaps,
+    )
 }
 
 /// A stroke of a path, through `stroke_to_fill_for_rasterizer()`.
@@ -1062,9 +997,6 @@ fn stroke(context: &mut ShapeContext<'_>, stroke: Stroke<'_>, out: &mut Shapes) 
     if !reach.is_finite() {
         return Err(LeafFallback::Shape);
     }
-    if subpaths_overlap(&stroke.path, reach) {
-        return Err(LeafFallback::StrokeOverlap);
-    }
     let local = [
         bounds[0] - reach,
         bounds[1] - reach,
@@ -1084,9 +1016,17 @@ fn stroke(context: &mut ShapeContext<'_>, stroke: Stroke<'_>, out: &mut Shapes) 
     key.extend_from_slice(&[style.cap_style as u8, style.join_style as u8]);
     push_floats_key(&mut key, &style.dash_array);
     let scale = outline_scale(&context.matrix);
-    let Some(coverage) = path_coverage(context, &key, FillRule::NonZero, local, 0, || {
-        let outline = outline_of_stroke(&stroke.path, &stroke.style, scale)?;
-        Some(path_elements(outline.verbs().to_vec(), outline.points(), outline.conic_weights()).collect::<Vec<_>>())
+    // Where pieces of the outline can overlap, the coverage takes samples, so that pixels where the edges of two pieces
+    // lie get the area of their union rather than the sum of their areas.
+    let Some(coverage) = sampled_path_coverage(context, &key, FillRule::NonZero, local, 0, || {
+        let (outline, pieces_overlap) = outline_of_stroke(&stroke.path, &stroke.style, scale);
+        let sampling = if pieces_overlap || subpaths_overlap(&stroke.path, reach) {
+            Sampling::Supersampled
+        } else {
+            Sampling::Area
+        };
+        let elements = path_elements(outline.verbs().to_vec(), outline.points(), outline.conic_weights());
+        Some((elements.collect::<Vec<_>>(), sampling))
     })?
     else {
         return Ok(());
