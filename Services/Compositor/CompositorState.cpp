@@ -1141,6 +1141,14 @@ u64 CompositorState::lend_image_frame_pixels(Web::CompositorContextId context_id
     return lend_pixels_of_image_frame(context->raster_targets.image_frames().image_frame(id).frame(), held_pixels_id, receiver, receive);
 }
 
+bool CompositorState::image_frame_should_force_dark(Web::CompositorContextId context_id, Compositing::ImageFrameResourceId id)
+{
+    auto* context = presented_context_if_present(context_id);
+    if (!context || !context->raster_targets.image_frames().contains(id))
+        return false;
+    return context->raster_targets.image_frames().image_frame(id).should_force_dark();
+}
+
 u64 CompositorState::lend_pixels_of_image_frame(Gfx::DecodedImageFrame const& frame, u64 held_pixels_id, void* receiver, void (*receive)(void*, RustFFI::FfiImageFramePixels const*))
 {
     if (frame.id() == held_pixels_id)
@@ -2044,6 +2052,7 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
         .set_drawn_resources = [](void* host, u64 context_id, RustFFI::FfiDrawnResources const* resources) { state_of(host).set_drawn_resources(Context { context_id }, *resources); },
         .context_holds_fonts = [](void* host, u64 context_id, ReadonlySpan<u64> font_ids) { return state_of(host).context_holds_fonts(Context { context_id }, font_ids); },
         .lend_image_frame_pixels = [](void* host, u64 context_id, u64 image_frame_id, u64 held_pixels_id, void* receiver, void (*receive)(void*, RustFFI::FfiImageFramePixels const*)) { return state_of(host).lend_image_frame_pixels(Context { context_id }, Compositing::ImageFrameResourceId { image_frame_id }, held_pixels_id, receiver, receive); },
+        .image_frame_should_force_dark = [](void* host, u64 context_id, u64 image_frame_id) { return state_of(host).image_frame_should_force_dark(Context { context_id }, Compositing::ImageFrameResourceId { image_frame_id }); },
         .lend_video_frame_planes = [](void* host, u64 context_id, u64 sink, u64 held_frame_id, void* receiver, void (*receive)(void*, RustFFI::FfiVideoFramePlanes const*)) { return state_of(host).lend_video_frame_planes(Context { context_id }, Media::VideoSinkHandle { sink }, held_frame_id, receiver, receive); },
         .lend_held_video_frame_planes = [](void* host, u64 client, u64 sink, u64 generation, u64 held_frame_id, void* receiver, void (*receive)(void*, RustFFI::FfiVideoFramePlanes const*)) { return state_of(host).lend_held_video_frame_planes(WebContentClientId { client }, Media::VideoSinkHandle { sink }, generation, held_frame_id, receiver, receive); },
         .canvas_surface = [](void* host, u64 context_id, u64 canvas_id) { return state_of(host).canvas_surface(Context { context_id }, Compositing::CanvasId { canvas_id }); },

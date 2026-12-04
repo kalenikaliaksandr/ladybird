@@ -622,6 +622,9 @@ pub struct FfiRasterHost {
         *mut c_void,
         unsafe extern "C" fn(*mut c_void, *const FfiImageFramePixels),
     ) -> u64,
+    /// Arguments: the context and an image frame that its page draws. Answers whether force dark filters the image, as
+    /// the Skia player asks the frame.
+    pub image_frame_should_force_dark: unsafe extern "C" fn(*mut c_void, u64, u64) -> bool,
     /// Arguments: the context, a video sink that its page draws, the identity of the frame that the caller holds, or 0,
     /// and a receiver. Answers the identity of the frame that the sink shows now, or 0 where it shows none. Where that
     /// identity differs from the one given, hands the receiver the frame, which stays valid only until the receiver
