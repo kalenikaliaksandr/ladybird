@@ -5762,7 +5762,11 @@ impl<'a> Batches<'a> {
                         run_layer(&mut runner, job.graph, &job.geometry, source.as_ref(), covered)
                     }
                     FilterKind::Backdrop { draw } => {
-                        let edges = (target, self.part);
+                        let backdrop = draw.backdrop.map_or(target, |rect| {
+                            let (x, y) = (i64::from(rect.x), i64::from(rect.y));
+                            [x, y, x + i64::from(rect.width), y + i64::from(rect.height)]
+                        });
+                        let edges = (backdrop, self.part);
                         run_backdrop(&mut runner, job.graph, &job.geometry, edges, draw.base_color)
                     }
                 };
@@ -6577,14 +6581,14 @@ fn run_layer<'a>(
 }
 
 /// Runs the graph of a backdrop filter: a pass reads the target over the base color, then the graph runs on it. Past the
-/// edges of the target, the backdrop repeats its edge pixels, as Skia reads the backdrop of a layer with its default
-/// tile mode, clamp. The texture of the target holds the pixels of `part` of the target, and the other pixels are
-/// transparent.
+/// edges of the backdrop, the target or a part of it, the backdrop repeats its edge pixels, as Skia reads the backdrop
+/// of a layer with its default tile mode, clamp. The texture of the target holds the pixels of `part` of the target, and
+/// the other pixels are transparent.
 fn run_backdrop<'a>(
     runner: &mut filter::Runner<'_, 'a>,
     graph: &FilterGraph<'a>,
     geometry: &Geometry,
-    (target, part): (Edges, Edges),
+    (backdrop_edges, part): (Edges, Edges),
     base_color: Color,
 ) -> Result<Option<filter::Image<'a>>, filter::DoesNotFit> {
     let Some(read) = geometry.source_required else {
@@ -6592,7 +6596,7 @@ fn run_backdrop<'a>(
     };
     let source = runner.begin(read, BlurFormat::Color, [0.0; 4])?;
     let backdrop = filter::placed(filter::Input::Target, part, (part[0], part[1]));
-    let edge = (target, BlurEdge::Clamp);
+    let edge = (backdrop_edges, BlurEdge::Clamp);
     runner.prepare(
         &backdrop,
         edge,
