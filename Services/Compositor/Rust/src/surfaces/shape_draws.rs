@@ -48,11 +48,12 @@ use crate::surfaces::path_coverage::{
 use crate::surfaces::rounded_rect_paths::rounded_rects_of_contours;
 use compositor_renderer::{
     AffineTransform, BlendMode, ClipMode, Color as GpuColor, CornerRadii, CornerRadius, Coverage, Draw, FillRule,
-    Gradient, IntRect as GpuIntRect, Paint, PathElement, Point, Rect, RoundedRect, RoundedRectRing, Transform,
+    Filter, Gradient, IntRect as GpuIntRect, Paint, PathElement, Pattern, Point, Rect, RoundedRect, RoundedRectRing,
+    Texture, Transform,
 };
 use libcompositing_rust::display_list::commands::{
-    DisplayListCommandType, DisplayListDataSpan, DisplayListPaintStyle, DrawEllipse, DrawLine, DrawRect, FillPath,
-    FillRoundedRectRing, PathPaintKind, StrokePath,
+    DisplayListCommandType, DisplayListDataSpan, DisplayListPaintStyle, DisplayListPaintStyleType, DrawEllipse,
+    DrawLine, DrawRect, FillPath, FillRoundedRectRing, PathPaintKind, StrokePath,
 };
 use libcompositing_rust::host::PresentedScrollbar;
 use libgfx_rust::path::{Path, StrokeStyle};
@@ -72,13 +73,26 @@ pub enum ShapePaint {
     Color(GpuColor),
     /// A gradient whose space maps to the local space of the draw.
     Gradient(Rc<Gradient>),
+    /// The raster of the tile of a pattern, repeated.
+    Pattern(Rc<PatternPaint>),
+}
+
+/// The raster of the tile of a pattern, and the map from its texels to the local space of the draw. Skia repeats it on
+/// both axes and filters it bilinearly.
+#[derive(Debug)]
+pub struct PatternPaint {
+    pub texture: Texture,
+    pub transform: AffineTransform,
 }
 
 impl ShapePaint {
-    fn as_paint(&self) -> Paint<'_> {
-        match self {
-            Self::Color(color) => Paint::Color(*color),
-            Self::Gradient(gradient) => Paint::Gradient(gradient),
+    /// The paint of the renderer, with the pattern that `ShapeDraw::pattern()` gave for a pattern.
+    fn as_paint<'a>(&'a self, pattern: Option<&'a Pattern<'a>>) -> Paint<'a> {
+        match (self, pattern) {
+            (Self::Color(color), _) => Paint::Color(*color),
+            (Self::Gradient(gradient), _) => Paint::Gradient(gradient),
+            (Self::Pattern(_), Some(pattern)) => Paint::Pattern(pattern),
+            (Self::Pattern(_), None) => Paint::Color(GpuColor::default()),
         }
     }
 }
@@ -109,7 +123,8 @@ pub enum ShapeDraw {
 }
 
 impl ShapeDraw {
-    pub fn as_draw(&self) -> Draw<'_> {
+    /// The draw of the renderer, with the pattern that `pattern()` gave where it paints with one.
+    pub fn as_draw<'a>(&'a self, pattern: Option<&'a Pattern<'a>>) -> Draw<'a> {
         match self {
             Self::FillRect {
                 rect,
@@ -120,7 +135,7 @@ impl ShapeDraw {
             } => Draw::FillRect {
                 rect: *rect,
                 transform: *transform,
-                paint: paint.as_paint(),
+                paint: paint.as_paint(pattern),
                 blend_mode: *blend_mode,
                 antialias: *antialias,
             },
@@ -134,7 +149,7 @@ impl ShapeDraw {
                 rect: *rect,
                 radii: *radii,
                 transform: *transform,
-                paint: paint.as_paint(),
+                paint: paint.as_paint(pattern),
                 blend_mode: *blend_mode,
             },
             Self::FillCoverage {
@@ -144,11 +159,25 @@ impl ShapeDraw {
                 blend_mode,
             } => Draw::FillCoverage {
                 coverage,
-                paint: paint.as_paint(),
+                paint: paint.as_paint(pattern),
                 opacity: *opacity,
                 blend_mode: *blend_mode,
             },
         }
+    }
+
+    /// The pattern of the renderer that the draw paints with, which `as_draw()` takes.
+    pub fn pattern(&self) -> Option<Pattern<'_>> {
+        let ShapePaint::Pattern(pattern) = self.paint() else {
+            return None;
+        };
+        Some(Pattern {
+            texture: &pattern.texture,
+            transform: pattern.transform,
+            repeat_x: true,
+            repeat_y: true,
+            filter: Filter::Bilinear,
+        })
     }
 
     pub fn paint(&self) -> &ShapePaint {
@@ -170,7 +199,7 @@ impl ShapeDraw {
     /// The texels of the data of its gradient that the draw puts into the data texture of a list.
     pub fn gradient_texels(&self) -> usize {
         match self.paint() {
-            ShapePaint::Color(_) => 0,
+            ShapePaint::Color(_) | ShapePaint::Pattern(_) => 0,
             ShapePaint::Gradient(gradient) => gradient_draws::data_texels(gradient),
         }
     }
@@ -253,6 +282,12 @@ impl Shapes {
             .iter()
             .any(|(draw, _)| matches!(draw.paint(), ShapePaint::Gradient(_)))
     }
+
+    pub fn has_pattern(&self) -> bool {
+        self.draws
+            .iter()
+            .any(|(draw, _)| matches!(draw.paint(), ShapePaint::Pattern(_)))
+    }
 }
 
 /// What the shape draws of a command take from the painter.
@@ -266,6 +301,8 @@ pub struct ShapeContext<'a> {
     pub gradients: &'a mut GradientCache,
     /// The corner of the innermost layer, where Skia starts the pattern of the dither of gradients.
     pub dither_origin: [i32; 2],
+    /// The raster of the tile of the pattern that the command paints with, where the GPU painted it.
+    pub pattern: Option<Texture>,
 }
 
 /// The blend mode of the renderer that composites as the operator does in Skia, see `to_skia_blender()`.
@@ -728,7 +765,11 @@ fn fill_of_path(
     if paint_kind == PathPaintKind::Color {
         return Ok(Fill::Color(color));
     }
-    let fill = gradient_draws::fill_of_paint_style(context.gradients, style, bounds, opacity, payload)?;
+    let fill = if style.paint_style_type == DisplayListPaintStyleType::Pattern {
+        gradient_draws::fill_of_pattern(style, opacity, context.pattern.as_ref())?
+    } else {
+        gradient_draws::fill_of_paint_style(context.gradients, style, bounds, opacity, payload)?
+    };
     // The coverage is in pixels of the target, where a gradient takes no perspective.
     if affine_of(&context.matrix).is_none() {
         return Err(LeafFallback::GradientPerspective);
@@ -1086,6 +1127,35 @@ pub(super) fn stroke_path(
             },
             fill,
             key: &key,
+        },
+        out,
+    )
+}
+
+/// The stroke of the outlines of the glyphs of a run, as Skia strokes text: with miter joins of limit 4 and butt caps.
+/// `key` tells the outlines apart from others.
+pub(super) fn stroke_glyphs(
+    context: &mut ShapeContext<'_>,
+    outlines: Path,
+    thickness: f32,
+    color: Color,
+    key: &[u8],
+    out: &mut Shapes,
+) -> Result<(), LeafFallback> {
+    stroke(
+        context,
+        Stroke {
+            path: outlines,
+            style: StrokeStyle {
+                thickness,
+                cap_style: CapStyle::Butt,
+                join_style: JoinStyle::Miter,
+                miter_limit: 4.0,
+                dash_array: Vec::new(),
+                dash_offset: 0.0,
+            },
+            fill: Fill::Color(color),
+            key,
         },
         out,
     )

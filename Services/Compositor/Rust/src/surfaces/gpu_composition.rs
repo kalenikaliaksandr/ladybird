@@ -72,7 +72,7 @@
 use crate::backing_stores::RendererImage;
 use crate::raster_host::{
     FfiCanvasState, FfiGlyphRun, FfiImageFramePixels, FfiLayerPixels, FfiRasterHost, FfiSurfacePixels,
-    PaintingResources, SurfaceBlend, SurfaceSampling, paint_through_host,
+    FfiVideoFramePlanes, PaintingResources, SurfaceBlend, SurfaceSampling, paint_through_host,
 };
 use crate::surfaces::glyph_masks::{GlyphCache, GlyphCounters, PlacedMask, RunFallback, RunToPlace};
 use crate::surfaces::gpu_painter::{
@@ -86,6 +86,8 @@ use crate::surfaces::painter_differential::{DifferentialCounters, Reference};
 use crate::surfaces::painting_surface::PaintingSurface;
 use crate::surfaces::path_coverage::{CoverageCounters, PathCoverages};
 use crate::surfaces::shared_texture::{FrameSignal, SharedTexture, SharedTextures, WorkDoneFile};
+use crate::surfaces::tile_rasters::TileRasters;
+use crate::surfaces::video_textures::{VideoCounters, VideoFallback, VideoTextures};
 use compositor_renderer::device::GpuDevice;
 use compositor_renderer::{
     BlendMode, Clip, ClipElement, Draw, Filter, FrameCounters, Rect, Renderer, TargetPart, Texture, Transform, wgpu,
@@ -231,6 +233,7 @@ struct Counters {
     painter: PainterCounters,
     glyphs: GlyphCounters,
     images: ImageCounters,
+    videos: VideoCounters,
     coverages: CoverageCounters,
     gradients: GradientCounters,
     /// Of the renders: the clips that their lists set, those of them with a mask, and the bytes of the pages of masks.
@@ -300,6 +303,7 @@ impl Counters {
         self.painter.add(&other.painter);
         self.glyphs.add(&other.glyphs);
         self.images.add(&other.images);
+        self.videos.add(&other.videos);
         self.coverages.add(&other.coverages);
         self.gradients.add(&other.gradients);
         self.clips += other.clips;
@@ -421,6 +425,7 @@ impl Counters {
         let _ = write!(json, ",\"painter\":{}", self.painter.to_json());
         let _ = write!(json, ",\"glyphs\":{}", self.glyphs.to_json());
         let _ = write!(json, ",\"images\":{}", self.images.to_json());
+        let _ = write!(json, ",\"videos\":{}", self.videos.to_json());
         let _ = write!(json, ",\"path_coverages\":{}", self.coverages.to_json());
         let _ = write!(json, ",\"gradients\":{}", self.gradients.to_json());
         json.push('}');
@@ -513,6 +518,10 @@ pub struct GpuComposition {
     glyphs: RefCell<GlyphCache>,
     /// The textures of the image frames that native image draws read.
     images: RefCell<ImageTextures>,
+    /// The textures of the frames of videos that native video draws read.
+    videos: RefCell<VideoTextures>,
+    /// The rasters of tiles that painters of the GPU made.
+    tile_rasters: RefCell<TileRasters>,
     /// The coverage of the paths that native draws fill and clip to.
     coverages: RefCell<PathCoverages>,
     /// The gradients that native draws fill with.
@@ -581,6 +590,8 @@ impl GpuComposition {
             queue: device.queue.clone(),
             glyphs: RefCell::new(GlyphCache::new(&renderer, checks_paints_against_skia)),
             images: RefCell::default(),
+            videos: RefCell::default(),
+            tile_rasters: RefCell::default(),
             coverages: RefCell::default(),
             gradients: RefCell::default(),
             list_budget,
@@ -759,23 +770,68 @@ impl GpuComposition {
             reference.compare(self, target, scratch.as_ref(), &counters);
         }
         self.frame.borrow_mut().painter.add(&counters);
-        if let Some(Scratch { surface, cut_texture }) = scratch {
-            self.spare_texture(cut_texture);
-            let mut spares = self.spare_scratches.borrow_mut();
-            spares.push(SpareScratch {
-                surface,
-                spared_at: Instant::now(),
-                memory_given_back: false,
-            });
-            if spares.len() > SPARE_SCRATCH_COUNT {
-                spares.remove(0);
-            }
+        if let Some(scratch) = scratch {
+            self.spare_scratch(scratch);
+        }
+    }
+
+    /// Keeps the scratch of a painter that finished for a later paint.
+    pub(super) fn spare_scratch(&self, Scratch { surface, cut_texture }: Scratch) {
+        self.spare_texture(cut_texture);
+        let mut spares = self.spare_scratches.borrow_mut();
+        spares.push(SpareScratch {
+            surface,
+            spared_at: Instant::now(),
+            memory_given_back: false,
+        });
+        if spares.len() > SPARE_SCRATCH_COUNT {
+            spares.remove(0);
+        }
+    }
+
+    /// A new transparent surface of the size, made like `like`, whose texture holds the current pixels, for a painter
+    /// of the GPU that rasters a tile. None where it cannot be made, or cannot have a texture.
+    pub(super) fn create_tile_surface(
+        self: &Rc<Self>,
+        size: IntSize,
+        like: &Rc<PaintingSurface>,
+    ) -> Option<Rc<PaintingSurface>> {
+        // SAFETY: The host outlives this, `like` is live, and the host hands over a new surface or null.
+        let surface = unsafe {
+            PaintingSurface::adopted_from_ffi((self.host.create_surface)(
+                self.host.host,
+                size,
+                Rc::as_ptr(like),
+                false,
+            ))
+        }?;
+        self.ensure_texture(&surface).ok()?;
+        // The painter clears the whole texture first.
+        self.make_texture_current(&surface, true, true);
+        target_texture_is_current(&surface);
+        Some(surface)
+    }
+
+    pub(super) fn tile_rasters(&self) -> &RefCell<TileRasters> {
+        &self.tile_rasters
+    }
+
+    /// The texture of a surface whose texture alone holds its current pixels, as that of the raster of a tile.
+    pub(super) fn texture_of(surface: &PaintingSurface) -> Option<Texture> {
+        match &*surface.gpu_side().borrow() {
+            GpuSide::Texture(side) => Some(side.texture.clone()),
+            _ => None,
         }
     }
 
     /// In the check against Skia, whether each answer of a GPU painter is compared with Skia's.
     pub(super) fn checks_answers(&self) -> bool {
         self.checks_answers
+    }
+
+    /// Whether each painting is checked against Skia, see painter_differential.rs.
+    pub(super) fn checks_paints(&self) -> bool {
+        self.checks_paints_against_skia
     }
 
     /// A transparent scratch surface of the size of the target, made like it, with a texture for its cuts that is at
@@ -1008,11 +1064,13 @@ impl GpuComposition {
         let shadows = list.renderer_shadows(glyphs.atlas());
         let graphs = list.renderer_filter_graphs();
         let filters = list.renderer_filters(&graphs);
+        let patterns = list.renderer_patterns();
         self.render_part(
             &list.target,
             list.part,
-            &list.draws(&glyphs, &clips, &shadows, &filters),
+            &list.draws(&glyphs, &clips, &shadows, &filters, &patterns),
         );
+        drop(patterns);
         drop(filters);
         drop(graphs);
         drop(shadows);
@@ -1132,12 +1190,84 @@ impl GpuComposition {
         self.images.borrow_mut().keep_only(context_id, page_image_frame_ids);
     }
 
+    /// The texture of the frame that a video sink that the page of the context draws shows now, see video_textures.rs,
+    /// or None where it shows none.
+    pub(super) fn video_frame_texture(&self, context_id: u64, sink: u64) -> Result<Option<Texture>, VideoFallback> {
+        struct Receiver<'a> {
+            composition: &'a GpuComposition,
+            context_id: u64,
+            sink: u64,
+            texture: Option<Result<Texture, VideoFallback>>,
+        }
+        unsafe extern "C" fn receive(receiver: *mut c_void, frame: *const FfiVideoFramePlanes) {
+            // SAFETY: The receiver is the one below, and the host lends the frame for the call.
+            let (receiver, frame) = unsafe { (&mut *receiver.cast::<Receiver<'_>>(), &*frame) };
+            let composition = receiver.composition;
+            receiver.texture = Some(composition.videos.borrow_mut().draw_lent(
+                &composition.renderer,
+                &composition.device,
+                receiver.context_id,
+                receiver.sink,
+                frame,
+                &|| composition.flush_painters(),
+            ));
+        }
+        let held = self.videos.borrow().held_frame_id(context_id, sink);
+        let mut receiver = Receiver {
+            composition: self,
+            context_id,
+            sink,
+            texture: None,
+        };
+        // SAFETY: The host outlives this, and calls the receiver only before it returns.
+        let frame_id = unsafe {
+            (self.host.lend_video_frame_planes)(
+                self.host.host,
+                context_id,
+                sink,
+                held,
+                (&raw mut receiver).cast(),
+                receive,
+            )
+        };
+        if frame_id == 0 {
+            return Ok(None);
+        }
+        match receiver.texture {
+            Some(texture) => texture.map(Some),
+            None => self
+                .videos
+                .borrow_mut()
+                .draw_held(context_id, sink)
+                .map_or(Ok(None), |texture| texture.map(Some)),
+        }
+    }
+
+    /// Drops the textures of the video sinks that the context no longer draws: those of its page other than these, or
+    /// all of them.
+    pub fn keep_only_video_sinks(&self, context_id: u64, page_sinks: Option<&[u64]>) {
+        self.videos.borrow_mut().keep_only(context_id, page_sinks);
+    }
+
+    /// Drops the rasters of tiles of the context, which is gone.
+    pub fn forget_tile_rasters(&self, context_id: u64) {
+        self.tile_rasters.borrow_mut().forget_context(context_id);
+    }
+
     /// The surface of a canvas that the page of the context draws.
     pub(super) fn canvas_surface(&self, context_id: u64, canvas_id: u64) -> Option<Rc<PaintingSurface>> {
         // SAFETY: The host outlives this.
         let surface = unsafe { (self.host.canvas_surface)(self.host.host, context_id, canvas_id) };
         // SAFETY: The host lends a live surface, or null.
         (!surface.is_null()).then(|| unsafe { PaintingSurface::retained_from_ffi(surface) })
+    }
+
+    /// The font that a glyph run draws with, or None where the host holds none.
+    pub(super) fn glyph_run_font(&self, run: &FfiGlyphRun) -> Option<libgfx_rust::font::FontHandle> {
+        // SAFETY: The host outlives this, and reads the run during the call.
+        let font = unsafe { (self.host.glyph_run_gfx_font)(self.host.host, run) };
+        // SAFETY: The host lends a live font, of which the handle takes a reference of its own.
+        (!font.is_null()).then(|| unsafe { libgfx_rust::font::FontHandle::intern(font) })
     }
 
     /// The copy of a mask that native glyph runs draw, which the check against Skia keeps.
@@ -1360,6 +1490,8 @@ impl GpuComposition {
         frame.glyphs.add(&glyphs);
         let images = self.images.borrow_mut().end_frame();
         frame.images.add(&images);
+        let videos = self.videos.borrow_mut().end_frame();
+        frame.videos.add(&videos);
         let coverages = self.coverages.borrow_mut().take_counters();
         frame.coverages.add(&coverages);
         let gradients = self.gradients.borrow_mut().take_counters();
@@ -1485,7 +1617,12 @@ impl GpuComposition {
 
     fn image_textures_json(&self) -> String {
         let (textures, bytes) = self.images.borrow().usage();
-        format!("{{\"textures\":{textures},\"bytes\":{bytes},\"budget\":{IMAGE_TEXTURE_BUDGET_BYTES}}}")
+        let (videos, video_bytes) = self.videos.borrow().usage();
+        let (tiles, tile_bytes) = self.tile_rasters.borrow().usage();
+        format!(
+            "{{\"textures\":{textures},\"bytes\":{bytes},\"budget\":{IMAGE_TEXTURE_BUDGET_BYTES},\"videos\":{videos},\
+             \"video_bytes\":{video_bytes},\"tile_rasters\":{tiles},\"tile_raster_bytes\":{tile_bytes}}}"
+        )
     }
 
     /// Writes the totals so far to the standard error, which helper processes log.

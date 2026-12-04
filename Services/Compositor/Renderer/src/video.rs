@@ -7,12 +7,12 @@
 //! Video frames whose planes are in memory: the upload of the planes, and the render pass that converts them into a
 //! texture of the format of targets, which draws then read as an opaque image.
 //!
-//! The pass gives the pixels that the player gives when it converts a frame in memory: each chroma sample covers the
-//! pixels of its block (no interpolation), the matrix of ITU-T H.273 converts Y'CbCr to R'G'B' in floats, and the
-//! target rounds the result to 8 bits. Draws filter that texture and convert its color space to sRGB after the filter,
-//! as Skia filters the RGB image of the frame. A frame with a tone map leaves the pass in sRGB: the pass rounds R'G'B'
-//! to 8 bits, as the RGB image of the player holds it, decodes it to linear light, maps the light into SDR and encodes
-//! it.
+//! The pass interpolates a subsampled chroma plane linearly between its samples, which lie at the centers of their
+//! blocks, as Skia does where it converts a frame on the GPU. The matrix of ITU-T H.273 converts Y'CbCr to R'G'B' in
+//! floats, and the target rounds the result to 8 bits. Draws filter that texture and convert its color space to sRGB
+//! after the filter, as Skia filters the RGB image of the frame. A frame with a tone map leaves the pass in sRGB: the
+//! pass rounds R'G'B' to 8 bits, as the RGB image of the player holds it, decodes it to linear light, maps the light
+//! into SDR and encodes it.
 //!
 //! The planes go into textures of integer formats: R8Uint and Rg8Uint, or R16Uint and Rg16Uint for samples of more than
 //! 8 bits. Every device loads texels from these formats without features; the formats of 16-bit normalized samples need

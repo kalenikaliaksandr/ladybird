@@ -11,7 +11,8 @@
 //! 3. Self-contained fallback: Skia draws it into the transparent scratch, and the scratch is cut into the target later.
 //! 4. Destination-reading fallback: Skia draws it over the pixels of the target, which are read back first.
 //! 5. Native layer: a layer, a mask or an isolated group, with an opacity, a blend mode, a filter or a backdrop filter.
-//!    The GPU draws its content into a texture of its own, or draws the backdrop filter in place.
+//!    The GPU draws its content into a texture of its own, or draws the backdrop filter in place. The raster of a tile
+//!    is of this class too: a painter of the GPU paints it into a surface of its own.
 //!
 //! A call that can be native falls back to class 3 or 4 where the state of the canvas does not let the GPU draw it.
 //! To make a draw native, give it `Class::NativeLeaf` here and draw it in `GpuPainter::native_draw()`.
@@ -120,8 +121,9 @@ pub fn class_of(call: &Call<'_>) -> Class {
             Class::NativeLayer(Fallback::SelfContained(Bound::ClipAfterCall))
         }
         Call::BeginIsolatedGroup(_) => Class::NativeLayer(READS_DESTINATION_IN_CLIP),
-        // The records of the tile go into a raster of its own. The command that comes next draws that raster.
-        Call::BeginTileRaster(_) => Class::Fallback(Fallback::SelfContained(Bound::Nothing)),
+        // The records of the tile go into a raster of its own, which a painter of the GPU paints, see tile_rasters.rs.
+        // The command that comes next draws that raster.
+        Call::BeginTileRaster(_) => Class::NativeLayer(Fallback::SelfContained(Bound::Nothing)),
         // The painter replays the records of the image in place, clipped to its rect, as levels of its save stack.
         Call::BeginVectorImage { .. } | Call::EndVectorImage => Class::State,
 
@@ -184,10 +186,10 @@ fn class_of_command(call: &Call<'_>, command_type: DisplayListCommandType) -> Cl
         | T::PaintOuterBoxShadow
         | T::PaintInnerBoxShadow
         | T::PaintPathBoxShadow
-        | T::PaintTextShadow => Class::NativeLeaf(Fallback::SelfContained(bound)),
+        | T::PaintTextShadow
+        | T::DrawVideoFrame => Class::NativeLeaf(Fallback::SelfContained(bound)),
         // The layer of the effect draws the backdrop filter. The command draws nothing.
         T::BackdropFilterRegion => Class::NativeLeaf(Fallback::SelfContained(Bound::Nothing)),
-        T::DrawVideoFrame => self_contained,
         T::FillPath => native(by_operator(
             call.command::<FillPath>().map(|c| c.compositing_and_blending_operator),
         )),
@@ -203,10 +205,10 @@ fn class_of_command(call: &Call<'_>, command_type: DisplayListCommandType) -> Cl
             call.command::<PaintConicGradient>()
                 .map(|c| c.compositing_and_blending_operator),
         )),
-        T::DrawRepeatedTile => by_operator(
+        T::DrawRepeatedTile => native(by_operator(
             call.command::<DrawRepeatedTile>()
                 .map(|c| c.compositing_and_blending_operator),
-        ),
+        )),
         // With a backdrop color, the image is blended with that color, and the result is drawn with source-over.
         T::DrawScaledDecodedImageFrame => native(by_operator(call.command::<DrawScaledDecodedImageFrame>().map(|c| {
             if c.isolated_backdrop_color.has_value {

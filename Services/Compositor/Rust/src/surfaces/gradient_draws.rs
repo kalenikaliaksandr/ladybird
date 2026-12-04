@@ -28,10 +28,10 @@
 
 use crate::surfaces::gpu_painter::LeafFallback;
 use crate::surfaces::native_clips::affine_of;
-use crate::surfaces::shape_draws::{ShapeContext, ShapePaint, Shapes, blend_mode_of_operator, fill_rect};
+use crate::surfaces::shape_draws::{PatternPaint, ShapeContext, ShapePaint, Shapes, blend_mode_of_operator, fill_rect};
 use compositor_renderer::{
     AffineTransform, Color as GpuColor, ColorStop, Gradient, GradientDescription, GradientShape, HueInterpolation,
-    Interpolation, InterpolationColorSpace, Point, Spread,
+    Interpolation, InterpolationColorSpace, Point, Spread, Texture,
 };
 use libcompositing_rust::display_list::commands::{
     DisplayListDataSpan, DisplayListGradientColorStops, DisplayListGradientSpreadMethod, DisplayListPaintStyle,
@@ -93,6 +93,14 @@ fn rotation(degrees: f32, x: f32, y: f32) -> Affine {
 pub enum Fill {
     Color(Color),
     Gradient(GradientFill),
+    Pattern(PatternFill),
+}
+
+/// The raster of the tile of a pattern, and where its texels lie in the local space of a command.
+pub struct PatternFill {
+    texture: Texture,
+    to_local: Affine,
+    opacity: f32,
 }
 
 /// A gradient that the cache made with the identity transform, and where it lies in the local space of a command.
@@ -108,6 +116,7 @@ impl Fill {
         match self {
             Self::Color(_) => 1.0,
             Self::Gradient(gradient) => gradient.opacity,
+            Self::Pattern(pattern) => pattern.opacity,
         }
     }
 
@@ -117,6 +126,7 @@ impl Fill {
         match self {
             Self::Color(color) => color.alpha() == 0 && source_over,
             Self::Gradient(gradient) => (gradient.opacity.is_nan() || gradient.opacity <= 0.0) && source_over,
+            Self::Pattern(pattern) => (pattern.opacity.is_nan() || pattern.opacity <= 0.0) && source_over,
         }
     }
 
@@ -132,6 +142,20 @@ impl Fill {
         let fill = match self {
             Self::Color(color) => return Ok(ShapePaint::Color(GpuColor::from_argb(color.0))),
             Self::Gradient(fill) => fill,
+            Self::Pattern(pattern) => {
+                let to_draw = match matrix {
+                    None => pattern.to_local,
+                    Some(matrix) => {
+                        let m = affine_of(matrix).ok_or(LeafFallback::Perspective)?;
+                        concat([m.a, m.b, m.c, m.d, m.e, m.f].map(f64::from), pattern.to_local)
+                    }
+                };
+                let [a, b, c, d, e, f] = to_draw.map(|value| value as f32);
+                return Ok(ShapePaint::Pattern(Rc::new(PatternPaint {
+                    texture: pattern.texture.clone(),
+                    transform: AffineTransform { a, b, c, d, e, f },
+                })));
+            }
         };
         let to_draw = match matrix {
             None => fill.to_local,
@@ -649,6 +673,43 @@ pub(super) fn fill_of_paint_style(
         gradient,
         to_local,
         opacity,
+    }))
+}
+
+/// The fill of a pattern, as the Skia player paints it: the raster of the tile maps onto the rect of the tile, under
+/// the transform of the pattern, and repeats. `raster` is the raster of the tile that the GPU painted, which the replay
+/// made just before the command.
+pub(super) fn fill_of_pattern(
+    style: &DisplayListPaintStyle,
+    opacity: f32,
+    raster: Option<&Texture>,
+) -> Result<Fill, LeafFallback> {
+    let raster = raster.ok_or(LeafFallback::TileRasterInSkia)?;
+    let tile = style.pattern_tile_rect;
+    let scale = style.pattern_content_scale;
+    let (width, height) = ((tile.width * scale.width).ceil(), (tile.height * scale.height).ceil());
+    if !(width >= 1.0 && height >= 1.0) || opacity.is_nan() {
+        return Err(LeafFallback::Shape);
+    }
+    let texels_to_tile = [
+        f64::from(tile.width / width),
+        0.0,
+        0.0,
+        f64::from(tile.height / height),
+        f64::from(tile.x),
+        f64::from(tile.y),
+    ];
+    let to_local = match style.pattern_transform.get() {
+        Some(transform) => concat(transform.values.map(f64::from), texels_to_tile),
+        None => texels_to_tile,
+    };
+    if !to_local.iter().all(|value| value.is_finite()) {
+        return Err(LeafFallback::Shape);
+    }
+    Ok(Fill::Pattern(PatternFill {
+        texture: raster.clone(),
+        to_local,
+        opacity: opacity.clamp(0.0, 1.0),
     }))
 }
 

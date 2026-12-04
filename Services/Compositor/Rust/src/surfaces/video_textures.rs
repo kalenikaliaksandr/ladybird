@@ -1,0 +1,294 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The textures that the GPU painter draws the frames of videos from.
+//!
+//! The cache keeps one texture for each video sink that the page of a context draws, by the context and the handle of
+//! the sink, with the identity of the frame that the texture holds. At each draw, the host answers the identity of the
+//! frame that the sink shows now. Where it differs, the host lends the planes of the new frame for the call. The
+//! renderer uploads them and converts them into the texture on the GPU, see video.rs of the renderer. A frame of the
+//! same size and color space goes into the same texture, so a video that plays makes no new textures.
+//!
+//! The conversion follows the Skia player, which converts the samples to R'G'B' and draws the result as an image: the
+//! matrix of the code point, BT.709 for a matrix that the player does not know, and the color space that Skia gives the
+//! code points of the primaries and of the transfer characteristics, which draws convert to sRGB after the filter. A
+//! subsampled chroma plane is interpolated, see video.rs of the renderer. A frame of PQ or HLG maps its light into SDR
+//! first, see `ToneMap` of the renderer.
+//!
+//! A frame in a surface of a hardware decoder has no planes in memory here, and Skia draws it.
+//!
+//! A texture goes when the context no longer draws its sink, and when the context ends.
+
+use crate::raster_host::{ColorSpaceKind, FfiVideoFramePlanes, FfiVideoPlane};
+use crate::surfaces::image_textures::renderer_color_space;
+use ak::FastHasher;
+use compositor_renderer::{
+    ColorSpace, ImageError, ParametricCurve, Plane, Renderer, Texture, ToneMap, TransferFunction, VideoFrame,
+    VideoPlanes, YuvMatrix, wgpu,
+};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
+
+/// Why the GPU does not draw the frame of a video.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoFallback {
+    /// The frame is in a surface of a hardware decoder, not in memory.
+    Surface,
+    /// The planes do not hold the frame, or the renderer does not take its layout.
+    Format,
+    /// The renderer cannot convert from the color space of the frame as Skia does.
+    ColorSpace,
+    /// A side is longer than a texture can be.
+    TooLarge,
+    TextureCreationFailed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct VideoKey {
+    context_id: u64,
+    sink: u64,
+}
+
+struct VideoEntry {
+    /// The identity of the frame that the texture holds, or that could not go into a texture.
+    frame_id: u64,
+    texture: Result<Texture, VideoFallback>,
+}
+
+/// What the cache did, since the counters were last taken.
+#[derive(Clone, Copy, Default)]
+pub struct VideoCounters {
+    /// Draws that got a texture.
+    pub draws: u64,
+    /// Frames converted into textures, of which into new textures, with the bytes of their planes and the time that
+    /// the uploads and the conversions took to record.
+    pub frames: u64,
+    pub new_textures: u64,
+    pub plane_bytes: u64,
+    pub converting: Duration,
+}
+
+impl VideoCounters {
+    pub fn add(&mut self, other: &Self) {
+        self.draws += other.draws;
+        self.frames += other.frames;
+        self.new_textures += other.new_textures;
+        self.plane_bytes += other.plane_bytes;
+        self.converting += other.converting;
+    }
+
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"draws\":{},\"frames\":{},\"new_textures\":{},\"plane_bytes\":{},\"converting_us\":{}}}",
+            self.draws,
+            self.frames,
+            self.new_textures,
+            self.plane_bytes,
+            self.converting.as_micros(),
+        )
+    }
+}
+
+#[derive(Default)]
+pub struct VideoTextures {
+    entries: HashMap<VideoKey, VideoEntry, BuildHasherDefault<FastHasher>>,
+    counters: VideoCounters,
+}
+
+impl VideoTextures {
+    /// The identity of the frame that the cache holds for the sink, or 0.
+    pub fn held_frame_id(&self, context_id: u64, sink: u64) -> u64 {
+        self.entries
+            .get(&VideoKey { context_id, sink })
+            .map_or(0, |entry| entry.frame_id)
+    }
+
+    /// The texture of the sink, whose frame the host answered is the one that the cache holds.
+    pub fn draw_held(&mut self, context_id: u64, sink: u64) -> Option<Result<Texture, VideoFallback>> {
+        let texture = self.entries.get(&VideoKey { context_id, sink })?.texture.clone();
+        self.counters.draws += u64::from(texture.is_ok());
+        Some(texture)
+    }
+
+    /// Converts a frame that the host lent into the texture of the sink, and answers the texture. `run_waiting_draws`
+    /// runs the draws that wait in painters, which borrows the renderer.
+    pub fn draw_lent(
+        &mut self,
+        renderer: &RefCell<Renderer>,
+        device: &wgpu::Device,
+        context_id: u64,
+        sink: u64,
+        frame: &FfiVideoFramePlanes,
+        run_waiting_draws: &dyn Fn(),
+    ) -> Result<Texture, VideoFallback> {
+        let key = VideoKey { context_id, sink };
+        let texture = self.fill(renderer, device, key, frame, run_waiting_draws);
+        self.counters.draws += u64::from(texture.is_ok());
+        self.entries.insert(
+            key,
+            VideoEntry {
+                frame_id: frame.frame_id,
+                texture: texture.clone(),
+            },
+        );
+        texture
+    }
+
+    fn fill(
+        &mut self,
+        renderer: &RefCell<Renderer>,
+        device: &wgpu::Device,
+        key: VideoKey,
+        frame: &FfiVideoFramePlanes,
+        run_waiting_draws: &dyn Fn(),
+    ) -> Result<Texture, VideoFallback> {
+        if !frame.in_memory {
+            return Err(VideoFallback::Surface);
+        }
+        let (Ok(width), Ok(height)) = (u32::try_from(frame.size.width), u32::try_from(frame.size.height)) else {
+            return Err(VideoFallback::Format);
+        };
+        if frame.planes.iter().any(|plane| plane.data.is_null()) {
+            return Err(VideoFallback::Format);
+        }
+        let (color_space, tone_map) = color_of(frame).ok_or(VideoFallback::ColorSpace)?;
+        // SAFETY: The host lends the planes, with their sizes, until this call returns, and the copies for the GPU
+        //         below are made before that.
+        let plane = |plane: &FfiVideoPlane| Plane {
+            data: unsafe { ak::slice_from_raw_parts(plane.data, plane.size) },
+            stride: plane.stride,
+        };
+        let video_frame = VideoFrame {
+            width,
+            height,
+            bit_depth: u32::from(frame.bit_depth),
+            subsampling_x: frame.subsampling_x,
+            subsampling_y: frame.subsampling_y,
+            planes: VideoPlanes::Planar {
+                y: plane(&frame.planes[0]),
+                u: plane(&frame.planes[1]),
+                v: plane(&frame.planes[2]),
+            },
+            matrix: matrix_of(frame.matrix_coefficients),
+            full_range: frame.full_range,
+            color_space: &color_space,
+            tone_map,
+        };
+        let start = Instant::now();
+        let held = self
+            .entries
+            .get(&key)
+            .and_then(|entry| entry.texture.as_ref().ok())
+            .filter(|texture| texture.width() == width && texture.height() == height)
+            .cloned();
+        // The new frame lands before the next render, so the draws that read the frame before run first.
+        run_waiting_draws();
+        let updated = held.filter(|texture| renderer.borrow_mut().update_video_frame(texture, &video_frame).is_ok());
+        let texture = match updated {
+            Some(texture) => texture,
+            None => {
+                self.entries.remove(&key);
+                let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+                let texture = renderer.borrow_mut().create_video_frame(&video_frame);
+                // A native backend answers at once.
+                let created = matches!(
+                    std::pin::pin!(scope.pop()).poll(&mut Context::from_waker(Waker::noop())),
+                    Poll::Ready(None)
+                );
+                let texture = match texture {
+                    Ok(texture) if created => texture,
+                    Err(ImageError::TooLarge) => return Err(VideoFallback::TooLarge),
+                    Err(ImageError::Invalid) => return Err(VideoFallback::Format),
+                    Ok(_) => return Err(VideoFallback::TextureCreationFailed),
+                };
+                self.counters.new_textures += 1;
+                texture
+            }
+        };
+        self.counters.frames += 1;
+        let sample = if frame.bit_depth > 8 { 2 } else { 1 };
+        let chroma = |size: i32, subsampled: bool| (size as u64 + u64::from(subsampled)) >> u64::from(subsampled);
+        let chroma_samples =
+            chroma(frame.size.width, frame.subsampling_x) * chroma(frame.size.height, frame.subsampling_y);
+        self.counters.plane_bytes += (u64::from(width) * u64::from(height) + 2 * chroma_samples) * sample;
+        self.counters.converting += start.elapsed();
+        Ok(texture)
+    }
+
+    /// Drops the textures of the sinks that the context no longer draws: those of its page other than these, or all.
+    pub fn keep_only(&mut self, context_id: u64, sinks: Option<&[u64]>) {
+        self.entries
+            .retain(|key, _| key.context_id != context_id || sinks.is_some_and(|sinks| sinks.contains(&key.sink)));
+    }
+
+    pub fn end_frame(&mut self) -> VideoCounters {
+        std::mem::take(&mut self.counters)
+    }
+
+    /// The textures and the bytes of GPU memory that they take.
+    pub fn usage(&self) -> (usize, u64) {
+        self.entries
+            .values()
+            .filter_map(|entry| entry.texture.as_ref().ok())
+            .fold((0, 0), |(count, bytes), texture| {
+                (count + 1, bytes + texture.memory_bytes())
+            })
+    }
+}
+
+/// The matrix of the MatrixCoefficients of ITU-T H.273, as the player takes it: BT.709 for one that it does not know.
+fn matrix_of(code: u8) -> YuvMatrix {
+    let (kr, kb) = match code {
+        0 => return YuvMatrix::Identity,
+        4 => (0.30, 0.11),
+        5 | 6 => (0.299, 0.114),
+        7 => (0.212, 0.087),
+        9 | 10 => (0.2627, 0.0593),
+        _ => (0.2126, 0.0722),
+    };
+    YuvMatrix::Coefficients { kr, kb }
+}
+
+/// The color space of the R'G'B' values of the frame, and the tone map of a frame of PQ or HLG, as the player converts
+/// them. None where the renderer has no such color space.
+fn color_of(frame: &FfiVideoFramePlanes) -> Option<(ColorSpace, Option<ToneMap>)> {
+    let space = &frame.color_space;
+    // The light of the brightest pixel of the content, which the player takes as 1000 cd/m² where the frame does not
+    // tell it.
+    let peak = if frame.peak_luminance > 0.0 {
+        frame.peak_luminance
+    } else {
+        1000.0
+    };
+    match space.kind {
+        ColorSpaceKind::Pq => {
+            // The player puts SDR white at 100 cd/m², and encodes the mapped light as SDR video is encoded.
+            const WHITE: f32 = 100.0;
+            let color_space = ColorSpace::Rgb {
+                to_xyz_d50: space.to_xyz_d50,
+                transfer: TransferFunction::Pq { white: WHITE },
+            };
+            let tone_map = ToneMap {
+                headroom: ak::math::log2(peak / WHITE),
+                encoding: ParametricCurve::gamma(2.4),
+            };
+            Some((color_space, Some(tone_map)))
+        }
+        ColorSpaceKind::Hlg => {
+            let color_space = renderer_color_space(space)?;
+            let white = space.transfer[1];
+            let tone_map = ToneMap {
+                headroom: ak::math::log2(peak / white),
+                encoding: ParametricCurve::SRGB,
+            };
+            Some((color_space, Some(tone_map)))
+        }
+        _ => Some((renderer_color_space(space)?, None)),
+    }
+}

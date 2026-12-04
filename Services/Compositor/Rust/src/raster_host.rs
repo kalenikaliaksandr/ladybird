@@ -344,6 +344,12 @@ pub enum ImageFramePixelFormat {
     Bgra8888Unpremultiplied,
     /// 8-bit BGR, and a fourth byte that does not count: every pixel is opaque.
     Bgrx8888,
+    /// 8-bit RGBA with premultiplied alpha.
+    Rgba8888Premultiplied,
+    /// 8-bit RGBA with alpha apart from color.
+    Rgba8888Unpremultiplied,
+    /// 8-bit RGB, and a fourth byte that does not count: every pixel is opaque.
+    Rgbx8888,
     /// Any other layout, which the GPU does not take.
     Other,
 }
@@ -358,8 +364,71 @@ pub struct FfiImageFramePixels {
     pub stride: usize,
     pub size: IntSize,
     pub format: ImageFramePixelFormat,
-    /// Whether Skia draws the pixels into an sRGB surface as they are, without a change of color space.
-    pub is_srgb: bool,
+    /// The color space that Skia converts the pixels from when it draws them into an sRGB surface.
+    pub color_space: FfiColorSpace,
+}
+
+/// The kind of transfer function of a color space, as Skia takes it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ColorSpaceKind {
+    /// Skia draws the pixels into an sRGB surface as they are.
+    #[default]
+    Srgb,
+    /// The parametric curve of ICC.1, section 10.18.
+    Parametric,
+    /// SMPTE ST 2084.
+    Pq,
+    /// ARIB STD-B67.
+    Hlg,
+    /// A color space that has no description here.
+    Other,
+}
+
+/// A color space as Skia converts it to sRGB: a transfer function, and the map from linear light to XYZ D50.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+pub struct FfiColorSpace {
+    pub kind: ColorSpaceKind,
+    /// Rows of the map from linear light to XYZ D50.
+    pub to_xyz_d50: [[f32; 3]; 3],
+    /// g, a, b, c, d, e and f of the parametric curve. For PQ, a is the luminance in cd/m² that maps to 1. For HLG, a
+    /// is that luminance, b is the luminance of the peak, and c is the system gamma.
+    pub transfer: [f32; 7],
+}
+
+/// A plane of a video frame in memory: row r starts at `data + r * stride`.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct FfiVideoPlane {
+    pub data: *const u8,
+    /// Bytes per row.
+    pub stride: usize,
+    /// Bytes of the plane.
+    pub size: usize,
+}
+
+/// A frame that a video sink shows, which the host lends for one call.
+#[repr(C)]
+pub struct FfiVideoFramePlanes {
+    /// The identity of the frame. No other frame ever has it, and it is never 0.
+    pub frame_id: u64,
+    pub size: IntSize,
+    pub bit_depth: u8,
+    /// Whether the chroma planes have half the samples along x, and along y.
+    pub subsampling_x: bool,
+    pub subsampling_y: bool,
+    /// Whether the planes are in memory. Where a decoder holds the frame in a surface of its own, they are not.
+    pub in_memory: bool,
+    /// The planes of Y, U and V. A sample of more than 8 bits takes two bytes, with the value in the low bits.
+    pub planes: [FfiVideoPlane; 3],
+    /// The MatrixCoefficients of ITU-T H.273.
+    pub matrix_coefficients: u8,
+    pub full_range: bool,
+    /// The color space of the R'G'B' values, as Skia converts them.
+    pub color_space: FfiColorSpace,
+    /// For PQ and HLG, the luminance of the brightest light of the content in cd/m² that the frame tells, or 0.
+    pub peak_luminance: f32,
 }
 
 /// The number of words that tell strikes apart.
@@ -451,6 +520,8 @@ pub struct FfiRasterHost {
     pub end_painting: unsafe extern "C" fn(*mut c_void),
     /// Writes how Skia draws the glyphs of the run.
     pub glyph_run_font: unsafe extern "C" fn(*mut c_void, *const FfiGlyphRun, *mut FfiGlyphRunFont),
+    /// Answers the `Gfx::Font` that the run draws with, lent for the call, or null where the host holds none.
+    pub glyph_run_gfx_font: unsafe extern "C" fn(*mut c_void, *const FfiGlyphRun) -> *const c_void,
     /// Makes the masks of glyphs of a run that Skia draws from masks, as Skia draws each glyph alone in the color,
     /// which is opaque except for LCD masks: with FreeType on Linux, and with Skia elsewhere and for glyphs in color.
     /// Hands each mask to the receiver with the index of its request, the rect it covers next to the pixel that the
@@ -559,6 +630,18 @@ pub struct FfiRasterHost {
         u64,
         *mut c_void,
         unsafe extern "C" fn(*mut c_void, *const FfiImageFramePixels),
+    ) -> u64,
+    /// Arguments: the context, a video sink that its page draws, the identity of the frame that the caller holds, or 0,
+    /// and a receiver. Answers the identity of the frame that the sink shows now, or 0 where it shows none. Where that
+    /// identity differs from the one given, hands the receiver the frame, which stays valid only until the receiver
+    /// returns.
+    pub lend_video_frame_planes: unsafe extern "C" fn(
+        *mut c_void,
+        u64,
+        u64,
+        u64,
+        *mut c_void,
+        unsafe extern "C" fn(*mut c_void, *const FfiVideoFramePlanes),
     ) -> u64,
     /// Arguments: the context and a canvas. Answers the surface of the canvas that the page of the context draws, lent
     /// for the call, or null where there is none.
@@ -1192,6 +1275,7 @@ impl RasterHost {
         if let Some(composition) = &self.1 {
             composition.keep_only_glyphs_of_fonts(context_id.0, Some(resources.font_ids.as_slice()));
             composition.keep_only_image_frames(context_id.0, Some(resources.image_frame_ids.as_slice()));
+            composition.keep_only_video_sinks(context_id.0, Some(resources.video_sink_handles.as_slice()));
         }
         // SAFETY: The host outlives this, and reads the IDs during the call.
         unsafe { (self.0.set_drawn_resources)(self.host(), context_id.0, resources) };
@@ -1202,6 +1286,8 @@ impl RasterHost {
         if let Some(composition) = &self.1 {
             composition.keep_only_glyphs_of_fonts(context_id.0, None);
             composition.keep_only_image_frames(context_id.0, None);
+            composition.keep_only_video_sinks(context_id.0, None);
+            composition.forget_tile_rasters(context_id.0);
         }
     }
 
