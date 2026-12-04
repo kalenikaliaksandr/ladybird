@@ -33,7 +33,7 @@ mod video;
 pub use atlas::{Atlas, AtlasFormat, AtlasLocation, AtlasRegion, PageUsage};
 pub use blur::BlurEdge;
 pub use clip::{Clip, ClipElement, ClipMode, ClipShape};
-pub use coverage::{Coverage, CoverageQuad};
+pub use coverage::{Coverage, CoverageOp, CoverageQuad};
 pub use draw::{
     AlphaType, BackdropFilter, BackdropTexture, BlendMode, Color, CornerRadii, CornerRadius, Draw, Filter,
     FilteredTexture, IntRect, MaskKind, MaskPlacement, Paint, Pattern, Rect, RoundedRect, RoundedRectRing, Shadow,
@@ -55,5 +55,5 @@ pub use renderer::{
 };
 pub use shadow_cache::ShadowCacheCounters;
 pub use source_color::{ColorSpace, MAX_TABLE_SAMPLES, ParametricCurve, TransferFunction};
-pub use video::{Plane, ToneMap, VideoFrame, VideoPlanes, YuvMatrix};
+pub use video::{ChromaPosition, ChromaSiting, Plane, ToneMap, VideoFrame, VideoPlanes, YuvMatrix};
 pub use wgpu;

@@ -5,17 +5,24 @@
  */
 
 // Converts the planes of a video frame into R'G'B', see video.rs. The renderer puts source_color.wgsl before this file.
-// One triangle covers the target, which has the size of the frame, and each pixel reads the samples of its texel. A
-// subsampled chroma plane is interpolated linearly between its samples, which lie at the centers of their blocks.
+// One triangle covers the target, which has the size of the frame. Each pixel loads its luma sample, and gathers the
+// four chroma samples around its place in the chroma planes, between which it interpolates linearly.
+//
+// The planes hold the bytes of the samples as channels of 8-bit normalized texels: the low and the high byte of a
+// sample of two bytes add up with the weights of texel 14.
 //
 // The texels of the parameters:
-//   0: the flags, the bit depth, and whether the chroma is subsampled along x and along y
-//   1: KR, KB, and the shift that moves samples from the high bits of 16 to the low bits
+//   0: the flags and the bit depth
+//   1: the place of a pixel center p in texels of the chroma planes is p * xy + zw
 //   with a tone map:
 //   2: the curve above the reference white: the gain below it, the peak, and the control point of the curve
 //   3 to 5: the rows of the matrix from linear BT.2020 to linear sRGB
 //   6 and 7: the parametric curve that encodes linear light
-//   8 on: the data of the conversion of the color space of the frame to linear BT.2020, see source_color.wgsl
+//   8 to 13: the data of the conversion of the color space of the frame to linear BT.2020, see source_color.wgsl
+//   14: the weights of the first and the second channel of a sample
+//   15: the scale and the offset of luma
+//   16 to 18: the rows of R', G' and B': the weights of Cb and Cr, and the offset
+//   19: 1 over the width and the height of the chroma planes
 
 // The flags, as in video.rs.
 const BIPLANAR: u32 = 1u;
@@ -23,17 +30,27 @@ const IDENTITY: u32 = 2u;
 const FULL_RANGE: u32 = 4u;
 const TONE_MAP: u32 = 8u;
 const ROLL_OFF: u32 = 16u;
+const WIDE: u32 = 32u;
+const PARAMETER_TEXELS: u32 = 20u;
 const CONVERSION_TEXEL: u32 = 8u;
+const SAMPLE_TEXEL: u32 = 14u;
+const LUMA_TEXEL: u32 = 15u;
+const RED_TEXEL: u32 = 16u;
+const GREEN_TEXEL: u32 = 17u;
+const BLUE_TEXEL: u32 = 18u;
+const CHROMA_SIZE_TEXEL: u32 = 19u;
 
-@group(0) @binding(0) var luma_plane: texture_2d<u32>;
+@group(0) @binding(0) var luma_plane: texture_2d<f32>;
 // The plane of U, or of U and V.
-@group(0) @binding(1) var chroma_plane: texture_2d<u32>;
+@group(0) @binding(1) var chroma_plane: texture_2d<f32>;
 // The plane of V. A frame of two planes binds the plane of U and V here as well.
-@group(0) @binding(2) var v_plane: texture_2d<u32>;
-@group(0) @binding(3) var parameters: texture_2d<f32>;
+@group(0) @binding(2) var v_plane: texture_2d<f32>;
+// Nearest, with the edges of the planes clamped.
+@group(0) @binding(3) var edge_sampler: sampler;
+@group(0) @binding(4) var<uniform> parameters: array<vec4<f32>, PARAMETER_TEXELS>;
 
 fn parameter(index: u32) -> vec4<f32> {
-    return textureLoad(parameters, vec2<u32>(index, 0u), 0);
+    return parameters[index];
 }
 
 fn conversion_texel(index: u32) -> vec4<f32> {
@@ -61,24 +78,16 @@ fn identity_sample(sample: u32, bit_depth: u32, full_range: bool) -> f32 {
     return f32(level) / 255.0;
 }
 
-// ITU-T H.273, equations 23 to 31: Y'CbCr samples to R'G'B'. As the player does, luma below black counts as black in
-// limited range.
-fn ycbcr_to_rgb(values: vec3<f32>, bit_depth: u32, full_range: bool, kr: f32, kb: f32) -> vec3<f32> {
-    let scale = f32(1u << (bit_depth - 8u));
-    var luma: f32;
-    var chroma: vec2<f32>;
-    if full_range {
-        let maximum = f32((1u << bit_depth) - 1u);
-        luma = values.x / maximum;
-        chroma = (values.yz - 128.0 * scale) / maximum;
-    } else {
-        luma = max(values.x - 16.0 * scale, 0.0) / (219.0 * scale);
-        chroma = (values.yz - 128.0 * scale) / (224.0 * scale);
-    }
-    let red = luma + 2.0 * (1.0 - kr) * chroma.y;
-    let blue = luma + 2.0 * (1.0 - kb) * chroma.x;
-    let green = (luma - kr * red - kb * blue) / (1.0 - kr - kb);
-    return vec3<f32>(red, green, blue);
+// ITU-T H.273, equations 23 to 31: the luma sample and the chroma samples to R'G'B', with the scales and the offsets of
+// the range and the matrix in the parameters. As the player does, luma below black counts as black in limited range.
+fn ycbcr_to_rgb(luma_sample: f32, chroma: vec2<f32>) -> vec3<f32> {
+    let luma_map = parameter(LUMA_TEXEL);
+    let luma = max(luma_sample * luma_map.x + luma_map.y, 0.0);
+    let red = parameter(RED_TEXEL);
+    let green = parameter(GREEN_TEXEL);
+    let blue = parameter(BLUE_TEXEL);
+    let row = vec3<f32>(dot(red.xy, chroma), dot(green.xy, chroma), dot(blue.xy, chroma));
+    return luma + row + vec3<f32>(red.z, green.z, blue.z);
 }
 
 // The light of the curve above the reference white at light `x`, which is between 1 and the peak: the quadratic Bezier
@@ -109,56 +118,59 @@ fn tone_map(light: vec3<f32>, flags: u32) -> vec3<f32> {
     return light * gain;
 }
 
-// The U and V samples at a texel of the chroma planes, clamped to the planes.
-fn chroma_samples(texel: vec2<i32>, biplanar: bool, shift: u32) -> vec2<f32> {
-    let last = vec2<i32>(textureDimensions(chroma_plane)) - 1;
-    let place = vec2<u32>(clamp(texel, vec2<i32>(0), last));
-    if biplanar {
-        return vec2<f32>(textureLoad(chroma_plane, place, 0).xy >> vec2<u32>(shift));
+// The U and V samples at a pixel center, interpolated linearly between the four samples around it. The samples of the
+// edges of the planes repeat past them.
+fn chroma_at(pixel: vec2<f32>, flags: u32, weights: vec2<f32>) -> vec2<f32> {
+    let placement = parameter(1u);
+    let place = pixel * placement.xy + placement.zw - 0.5;
+    let first = floor(place);
+    let fraction = place - first;
+    // A gather at the corner that the four texels share takes these four, whatever the precision of the hardware.
+    let corner = (first + 1.0) * parameter(CHROMA_SIZE_TEXEL).xy;
+    // The four samples in the order of a gather: (left, bottom), (right, bottom), (right, top), (left, top).
+    var u: vec4<f32>;
+    var v: vec4<f32>;
+    if (flags & BIPLANAR) == 0u {
+        u = textureGather(0, chroma_plane, edge_sampler, corner) * weights.x;
+        v = textureGather(0, v_plane, edge_sampler, corner) * weights.x;
+        if (flags & WIDE) != 0u {
+            u += textureGather(1, chroma_plane, edge_sampler, corner) * weights.y;
+            v += textureGather(1, v_plane, edge_sampler, corner) * weights.y;
+        }
+    } else if (flags & WIDE) == 0u {
+        u = textureGather(0, chroma_plane, edge_sampler, corner) * weights.x;
+        v = textureGather(1, chroma_plane, edge_sampler, corner) * weights.x;
+    } else {
+        u = textureGather(0, chroma_plane, edge_sampler, corner) * weights.x
+            + textureGather(1, chroma_plane, edge_sampler, corner) * weights.y;
+        v = textureGather(2, chroma_plane, edge_sampler, corner) * weights.x
+            + textureGather(3, chroma_plane, edge_sampler, corner) * weights.y;
     }
-    let u = textureLoad(chroma_plane, place, 0).x;
-    let v = textureLoad(v_plane, place, 0).x;
-    return vec2<f32>(vec2<u32>(u, v) >> vec2<u32>(shift));
+    let top = mix(vec2<f32>(u.w, v.w), vec2<f32>(u.z, v.z), fraction.x);
+    let bottom = mix(vec2<f32>(u.x, v.x), vec2<f32>(u.y, v.y), fraction.x);
+    return mix(top, bottom, fraction.y);
 }
 
 @fragment
 fn fragment_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let head = parameter(0u);
     let flags = u32(head.x);
-    let bit_depth = u32(head.y);
-    let pixel = vec2<u32>(position.xy);
-    let coefficients = parameter(1u);
-    let shift = u32(coefficients.z);
-    let luma = textureLoad(luma_plane, pixel, 0).x >> shift;
-    // The place of the center of the pixel in texels of the chroma planes, from the center of the first texel.
-    let subsampled = head.zw;
-    let place = (position.xy * (1.0 - 0.5 * subsampled)) - 0.5;
-    let first = vec2<i32>(floor(place));
-    let weight = place - floor(place);
-    let biplanar = (flags & BIPLANAR) != 0u;
-    let top = mix(
-        chroma_samples(first, biplanar, shift),
-        chroma_samples(first + vec2<i32>(1, 0), biplanar, shift),
-        weight.x,
-    );
-    let bottom = mix(
-        chroma_samples(first + vec2<i32>(0, 1), biplanar, shift),
-        chroma_samples(first + vec2<i32>(1, 1), biplanar, shift),
-        weight.x,
-    );
-    let chroma = mix(top, bottom, weight.y);
-    let full_range = (flags & FULL_RANGE) != 0u;
+    let weights = parameter(SAMPLE_TEXEL).xy;
+    let luma = dot(textureLoad(luma_plane, vec2<u32>(position.xy), 0).xy, weights);
+    let chroma = chroma_at(position.xy, flags, weights);
     var rgb: vec3<f32>;
     if (flags & IDENTITY) != 0u {
-        // The planes hold G, B and R, without subsampling.
-        let samples = vec2<u32>(round(chroma));
+        // The planes hold G, B and R.
+        let bit_depth = u32(head.y);
+        let full_range = (flags & FULL_RANGE) != 0u;
+        let samples = vec3<u32>(floor(vec3<f32>(chroma.y, luma, chroma.x) + 0.5));
         rgb = vec3<f32>(
-            identity_sample(samples.y, bit_depth, full_range),
-            identity_sample(luma, bit_depth, full_range),
             identity_sample(samples.x, bit_depth, full_range),
+            identity_sample(samples.y, bit_depth, full_range),
+            identity_sample(samples.z, bit_depth, full_range),
         );
     } else {
-        rgb = ycbcr_to_rgb(vec3<f32>(f32(luma), chroma), bit_depth, full_range, coefficients.x, coefficients.y);
+        rgb = ycbcr_to_rgb(luma, chroma);
     }
     if (flags & TONE_MAP) != 0u {
         // The player maps the RGB image of the frame, which holds 8 bits per channel.

@@ -462,12 +462,17 @@ fn mip_level(target_to_texel: &Matrix3, texture: SourceTexture) -> Option<(u32, 
     let w = m[2][2];
     let span_x = hypot(m[0][0] / w, m[1][0] / w);
     let span_y = hypot(m[0][1] / w, m[1][1] / w);
-    let level = log2(span_x.max(span_y)) - 0.5;
+    mip_level_of_span(span_x.max(span_y), texture.width, texture.height)
+}
+
+/// As `mip_level()`, from the longer of the two distances in texels that one pixel spans, for a texture of the size.
+pub(crate) fn mip_level_of_span(span: f64, width: u32, height: u32) -> Option<(u32, f32)> {
+    let level = log2(span) - 0.5;
     if level.is_nan() || level <= 0.0 || level.is_infinite() {
         return None;
     }
     let first = level.floor();
-    let count = f64::from(mip_level_count(texture.width, texture.height));
+    let count = f64::from(mip_level_count(width, height));
     if first > count {
         // Skia has no level this coarse, and reads the base level.
         return None;

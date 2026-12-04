@@ -13,7 +13,7 @@
 //! and one of 1 and -1. Where a pixel holds other mixes of winding numbers, for example where two edges lie on top of
 //! each other, it is an approximation.
 
-use crate::coverage::Coverage;
+use crate::coverage::{Coverage, TILE_BYTES, TileRun};
 use crate::draw::IntRect;
 use crate::flatten::DevicePath;
 use vello_common::fearless_simd::Level;
@@ -139,6 +139,28 @@ pub struct PathRasterizer {
     line_count_changes: Vec<i32>,
     /// The coverage of the samples of `fill_supersampled()`.
     samples: Coverage,
+    /// The edges, the crossings of a scanline and the coverage of a row of strips of `fill_aliased()`.
+    edges: Vec<CenterEdge>,
+    active: Vec<usize>,
+    crossings: Vec<(f64, i32)>,
+    row_values: Vec<u8>,
+    /// For each row of pixels of a row of strips, the covered pixels, as first and last.
+    spans: [Vec<(usize, usize)>; 4],
+    /// The tiles that the spans reach, those that all rows cover wholly, and the runs of tiles that come of them.
+    reached: Vec<(usize, usize)>,
+    full: Vec<(usize, usize)>,
+    runs: Vec<TileRun>,
+}
+
+/// An edge of `PathRasterizer::fill_aliased()`: from its top to its bottom, x at its top and the change of x per pixel
+/// down, and +1 for an edge that goes down, -1 for one that goes up.
+#[derive(Clone, Copy, Debug)]
+struct CenterEdge {
+    top: f64,
+    bottom: f64,
+    x: f64,
+    slope: f64,
+    direction: i32,
 }
 
 impl Default for PathRasterizer {
@@ -160,6 +182,14 @@ impl PathRasterizer {
             max_lines: DEFAULT_MAX_LINES,
             line_count_changes: Vec::new(),
             samples: Coverage::new(),
+            edges: Vec::new(),
+            active: Vec::new(),
+            crossings: Vec::new(),
+            row_values: Vec::new(),
+            spans: Default::default(),
+            reached: Vec::new(),
+            full: Vec::new(),
+            runs: Vec::new(),
         }
     }
 
@@ -287,6 +317,221 @@ impl PathRasterizer {
         }
         self.samples = samples;
         result
+    }
+
+    /// As `fill()`, without antialiasing: a pixel has a coverage of 255 where its center is inside the path, and of 0
+    /// elsewhere, as a fill without antialiasing is drawn for `shape-rendering: crispEdges`. A center that lies exactly
+    /// on an edge is inside at an edge on the right or the bottom of the shape, and outside at an edge on its left or
+    /// top, as for `Draw::FillRect` without antialiasing. The curves become lines as for `fill()`. The fill is refused
+    /// only for too many lines, see `set_max_lines()`. Tiles that all their rows cover are runs of the strips, as in
+    /// `fill()`. It takes 1.1 to 1.8 times the time of `fill()` for the same paths.
+    pub fn fill_aliased(
+        &mut self,
+        path: impl IntoIterator<Item = PathElement>,
+        transform: &AffineTransform,
+        fill_rule: FillRule,
+        clip: IntRect,
+        out: &mut Coverage,
+    ) -> Result<(), FillRefusal> {
+        let clip = IntRect {
+            width: clip.width.min(MAX_CLIP_SIZE),
+            height: clip.height.min(MAX_CLIP_SIZE),
+            ..clip
+        };
+        out.reset(clip);
+        if clip.width <= 0 || clip.height <= 0 || !self.path.build(path, transform, clip) {
+            return Ok(());
+        }
+        let (width, height) = (clip.width as usize, clip.height as usize);
+        // The flattener drops the lines that lie wholly above, below or right of the clip rect, which change no center
+        // inside it, and keeps those on the left, which change the winding.
+        flatten::fill(
+            self.level,
+            self.path.elements.iter().copied(),
+            Affine::IDENTITY,
+            &mut self.lines,
+            &mut self.flatten_context,
+            RectU16::new(0, 0, width as u16, height as u16),
+        );
+        if self.lines.len() > self.max_lines {
+            return Err(FillRefusal::TooManyLines {
+                lines: self.lines.len(),
+                limit: self.max_lines,
+            });
+        }
+        self.edges.clear();
+        for line in &self.lines {
+            let (p0, p1) = (line.p0, line.p1);
+            if p0.y == p1.y {
+                continue;
+            }
+            let (top, bottom, direction) = if p0.y < p1.y { (p0, p1, 1) } else { (p1, p0, -1) };
+            let (x0, y0, x1, y1) = (
+                f64::from(top.x),
+                f64::from(top.y),
+                f64::from(bottom.x),
+                f64::from(bottom.y),
+            );
+            self.edges.push(CenterEdge {
+                top: y0,
+                bottom: y1,
+                x: x0,
+                slope: (x1 - x0) / (y1 - y0),
+                direction,
+            });
+        }
+        self.edges.sort_by(|a, b| a.top.total_cmp(&b.top));
+        let row_height = usize::from(Tile::HEIGHT);
+        let tiles = width.div_ceil(row_height);
+        // The coverage of the rows of pixels of a row of strips, one row after the other, with room for whole tiles.
+        let stride = tiles * row_height;
+        self.row_values.clear();
+        self.row_values.resize(stride * row_height, 0);
+        self.active.clear();
+        let mut next = 0;
+        let inside = |winding: i32| match fill_rule {
+            FillRule::NonZero => winding != 0,
+            FillRule::EvenOdd => winding & 1 != 0,
+        };
+        for strip_row in 0..height.div_ceil(row_height) {
+            let rows = row_height.min(height - strip_row * row_height);
+            for row in 0..rows {
+                // The centers of the pixels of the row: an edge counts for them if top < y <= bottom.
+                let y = (strip_row * row_height + row) as f64 + 0.5;
+                while next < self.edges.len() && self.edges[next].top < y {
+                    self.active.push(next);
+                    next += 1;
+                }
+                let edges = &self.edges;
+                self.active.retain(|&index| edges[index].bottom >= y);
+                self.crossings.clear();
+                self.crossings.extend(self.active.iter().map(|&index| {
+                    let edge = &edges[index];
+                    (edge.x + (y - edge.top) * edge.slope, edge.direction)
+                }));
+                self.crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let pixels = &mut self.row_values[row * stride..(row + 1) * stride];
+                let spans = &mut self.spans[row];
+                spans.clear();
+                let mut fill = |from: f64, to: f64| {
+                    // The pixels whose centers p + 0.5 lie in (from, to].
+                    let first = if from.is_finite() {
+                        (from - 0.5).floor() + 1.0
+                    } else {
+                        0.0
+                    };
+                    let last = (to - 0.5).floor().min(width as f64 - 1.0);
+                    let first = first.max(0.0);
+                    if last < first {
+                        return;
+                    }
+                    let (first, last) = (first as usize, last as usize);
+                    pixels[first..=last].fill(255);
+                    match spans.last_mut() {
+                        Some(span) if first <= span.1 + 1 => span.1 = span.1.max(last),
+                        _ => spans.push((first, last)),
+                    }
+                };
+                // A center at x is past the crossings left of it: it is inside if the winding after them is.
+                let mut winding = 0;
+                let mut start = f64::NEG_INFINITY;
+                for &(x, direction) in &self.crossings {
+                    if inside(winding) {
+                        fill(start, x);
+                    }
+                    winding += direction;
+                    start = x;
+                }
+                // Lines wholly right of the clip rect were dropped, so the winding there need not come back to 0.
+                if inside(winding) {
+                    fill(start, f64::INFINITY);
+                }
+            }
+            self.push_runs_of_spans(strip_row, rows, stride, out);
+        }
+        out.push_sentinel(height);
+        Ok(())
+    }
+
+    /// Writes the strips of a row of strips of `fill_aliased()` from the spans of its rows of pixels, whose bytes are in
+    /// `row_values`, and clears those bytes. Tiles that every row covers wholly are runs of full tiles, which cost the
+    /// same at any length; the others that a span reaches are partial.
+    fn push_runs_of_spans(&mut self, strip_row: usize, rows: usize, stride: usize, out: &mut Coverage) {
+        let row_height = usize::from(Tile::HEIGHT);
+        // The tiles that a span reaches, merged.
+        self.reached.clear();
+        for spans in &self.spans[..rows] {
+            self.reached.extend(
+                spans
+                    .iter()
+                    .map(|&(first, last)| (first / row_height, last / row_height + 1)),
+            );
+        }
+        if self.reached.is_empty() {
+            return;
+        }
+        self.reached.sort_unstable();
+        let mut merged = 0;
+        for index in 1..self.reached.len() {
+            let (start, end) = self.reached[index];
+            if start <= self.reached[merged].1 {
+                self.reached[merged].1 = self.reached[merged].1.max(end);
+            } else {
+                merged += 1;
+                self.reached[merged] = (start, end);
+            }
+        }
+        self.reached.truncate(merged + 1);
+        // The tiles that every row covers wholly: none in a row of strips with fewer rows of pixels.
+        self.full.clear();
+        if rows == row_height {
+            let whole = |&(first, last): &(usize, usize)| (first.div_ceil(row_height), (last + 1) / row_height);
+            self.full
+                .extend(self.spans[0].iter().map(whole).filter(|(start, end)| start < end));
+            for spans in &self.spans[1..rows] {
+                let (mut kept, mut index) = (Vec::new(), 0);
+                for (start, end) in spans.iter().map(whole).filter(|(start, end)| start < end) {
+                    while index < self.full.len() && self.full[index].1 <= start {
+                        index += 1;
+                    }
+                    let mut other = index;
+                    while other < self.full.len() && self.full[other].0 < end {
+                        let (low, high) = (self.full[other].0.max(start), self.full[other].1.min(end));
+                        if low < high {
+                            kept.push((low, high));
+                        }
+                        other += 1;
+                    }
+                }
+                self.full = kept;
+            }
+        }
+        // The runs, in order: the full tiles of each reached range, and the partial tiles between them.
+        self.runs.clear();
+        let mut full = self.full.iter().peekable();
+        for &(start, end) in &self.reached {
+            let mut tile = start;
+            while let Some(&(full_start, full_end)) = full.next_if(|(full_start, _)| *full_start < end) {
+                self.runs.extend((tile..full_start).map(TileRun::Partial));
+                self.runs.push(TileRun::Full(full_start, full_end));
+                tile = full_end;
+            }
+            self.runs.extend((tile..end).map(TileRun::Partial));
+        }
+        let values = &self.row_values;
+        out.push_row_of_runs(strip_row, &self.runs, |tile| {
+            // From rows of pixels to the order of the alphas of strips, by column.
+            let mut bytes = [0u8; TILE_BYTES];
+            for (index, byte) in bytes.iter_mut().enumerate() {
+                let (column, row) = (index / row_height, index % row_height);
+                *byte = values[row * stride + tile * row_height + column];
+            }
+            bytes
+        });
+        let (first, end) = (self.reached[0].0, self.reached[self.reached.len() - 1].1);
+        for row in 0..rows {
+            self.row_values[row * stride + first * row_height..row * stride + end * row_height].fill(0);
+        }
     }
 
     /// Counts, for each row of tiles, the lines with a part left of the clip rect that reach the row. A line adds to

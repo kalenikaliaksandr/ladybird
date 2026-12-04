@@ -251,6 +251,13 @@ pub(crate) fn image_bind_group(
     mips.bind_group.clone()
 }
 
+/// The texture of the levels below the base level of a texture, whose levels from the top are made or will be made
+/// by the jobs of the list, see `image_bind_group()`, or None where the texture has none.
+pub(crate) fn levels_texture(state: &TextureState) -> Option<wgpu::Texture> {
+    let mips = state.mips.lock().unwrap_or_else(PoisonError::into_inner);
+    mips.levels.as_ref().map(|levels| levels.texture.clone())
+}
+
 /// The bind group of image draws from a texture, with a view of its levels below the base level, or of its base level
 /// where it has none.
 pub(crate) fn create_image_bind_group(
