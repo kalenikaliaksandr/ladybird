@@ -289,6 +289,9 @@ pub struct FfiGlyphRun {
     /// For `glyph_run_font`: whether the run asks for LCD masks, which the host gives where the font draws LCD text
     /// into the surface. For `make_glyph_masks`: whether the font answered LCD masks.
     pub lcd: bool,
+    /// Whether the run is text of a 2D canvas, which is drawn without hinting and without a snap to the baseline, at
+    /// a scale of 1. The context is then the WebContent of the canvas, whose canvas host holds the font.
+    pub canvas_text: bool,
 }
 
 /// How Skia draws the glyphs of a run.

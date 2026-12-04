@@ -11,8 +11,10 @@ use libcompositing_rust::display_list::canvas_2d::for_each_canvas_2d_command;
 use libcompositing_rust::display_list::canvas_2d_shape::payload_with_path_of_shape;
 use libcompositing_rust::display_list::commands::CanvasId;
 use libcompositing_rust::display_list::validate::validate_canvas_2d_tape;
-use libcompositing_rust::ipc_types::{Compositing_Canvas2DCommandStreamSegment, Web_Bindings_PredefinedColorSpace};
-use libgfx_rust::IntSize;
+use libcompositing_rust::ipc_types::{
+    Compositing_Canvas2DCommandStreamSegment, Gfx_AlphaType, Web_Bindings_PredefinedColorSpace,
+};
+use libgfx_rust::{IntRect, IntSize};
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -195,6 +197,30 @@ impl Canvas2DContexts {
             raster.flush_canvas_2d_contexts(client.0, &contexts_that_sampled_video_frames);
         }
         Ok(())
+    }
+
+    /// Reads pixels of a 2D canvas that the native player draws straight from its texture, see
+    /// `CanvasPlayer::read_back()`. None where the host reads them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_back(
+        &mut self,
+        client: WebContentClientId,
+        raster: &RasterHost,
+        canvas_id: CanvasId,
+        rect: IntRect,
+        alpha_type: Gfx_AlphaType,
+        color_space: Web_Bindings_PredefinedColorSpace,
+        pixels: &mut [u8],
+    ) -> Option<IntSize> {
+        let composition = raster.composition()?;
+        let context = self.clients.get_mut(&client)?.contexts.get_mut(&canvas_id)?;
+        let Player::Native(player) = &mut context.player else {
+            return None;
+        };
+        if color_space != Web_Bindings_PredefinedColorSpace::Srgb {
+            return None;
+        }
+        player.read_back(composition, rect, alpha_type == Gfx_AlphaType::Unpremultiplied, pixels)
     }
 
     pub fn forget_client(&mut self, client: WebContentClientId, raster: &RasterHost) {

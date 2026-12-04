@@ -45,6 +45,8 @@
 //! 7. Skia places the glyphs of LCD text as those of gray text. Its LCD masks depend on the color through the top 3
 //!    bits of each channel, each of which sets the coverage of its part of the pixel, and through the alpha, which
 //!    Skia applies to the coverage in whole steps of 1/32.
+//! 8. The text of a 2D canvas is not snapped to the baseline: under an upright matrix, Skia adds 1/8 along y as along x,
+//!    and a mask depends on the quarter of a pixel along both axes. So a glyph can need four times as many masks.
 
 use crate::raster_host::{
     FfiCanvasState, FfiGlyphMaskRequest, FfiGlyphRun, FfiGlyphRunFont, FfiRasterHost, GlyphMaskColorKey,
@@ -178,6 +180,9 @@ pub struct RunToPlace<'a> {
     pub matrix: Option<RunMatrix>,
     /// For a shadow, which blurs coverage: a glyph in color has a mask of its alpha in the atlas of coverage.
     pub alpha_of_color: bool,
+    /// Whether the glyphs of an upright run are placed at whole pixels along y, as the baseline of the text of pages
+    /// is. Else they take quarters of a pixel along y as along x, as the text of a 2D canvas does.
+    pub snaps_baseline: bool,
 }
 
 /// A mask to draw at a pixel of the target.
@@ -217,6 +222,7 @@ struct RunFontKey {
     matrix_skew_y: u32,
     draws_lcd_text: bool,
     asks_for_lcd_masks: bool,
+    canvas_text: bool,
 }
 
 struct Strike {
@@ -537,6 +543,7 @@ impl GlyphCache {
             matrix_skew_y: request.matrix_skew_y.to_bits(),
             draws_lcd_text,
             asks_for_lcd_masks: request.lcd,
+            canvas_text: request.canvas_text,
         };
         if let Some(font) = self.run_fonts.get_mut(&key) {
             if font.last_frame.is_some() {
@@ -607,7 +614,7 @@ impl GlyphCache {
             ),
         };
         let (subpixel_x, subpixel_y) = match run.matrix {
-            None => (true, false),
+            None => (true, !run.snaps_baseline),
             Some(m) => m.subpixel_axes(),
         };
         let shift = |subpixel: bool| if subpixel { 0.125 } else { 0.5 };

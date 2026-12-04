@@ -1946,6 +1946,7 @@ impl<'a> GpuPainter<'a> {
             matrix_skew_y: strike.b,
             surface: Rc::as_ptr(&self.target),
             lcd: false,
+            canvas_text: false,
         };
         let composition = self.composition;
         let mut place = |translation, rounded_offset, color, clip| {
@@ -1961,6 +1962,7 @@ impl<'a> GpuPainter<'a> {
                 state: &state,
                 matrix: matrix_of_layer(rounded_offset),
                 alpha_of_color: true,
+                snaps_baseline: true,
             };
             let mut placed = Vec::new();
             let draws = composition
@@ -2506,6 +2508,7 @@ impl<'a> GpuPainter<'a> {
             matrix_skew_y: skew_y,
             surface: Rc::as_ptr(&self.target),
             lcd,
+            canvas_text: false,
         };
         let to_place = RunToPlace {
             glyphs,
@@ -2515,6 +2518,7 @@ impl<'a> GpuPainter<'a> {
             state,
             matrix,
             alpha_of_color: false,
+            snaps_baseline: true,
         };
         self.glyph_masks.clear();
         let placed = self
@@ -2659,6 +2663,7 @@ impl<'a> GpuPainter<'a> {
             matrix_skew_y: 0.0,
             surface: Rc::as_ptr(&self.target),
             lcd: false,
+            canvas_text: false,
         };
         let font = self
             .composition

@@ -34,8 +34,9 @@ use compositor_renderer::{
     Interpolation, InterpolationColorSpace, Point, Spread, Texture,
 };
 use libcompositing_rust::display_list::commands::{
-    DisplayListDataSpan, DisplayListGradientColorStops, DisplayListGradientSpreadMethod, DisplayListPaintStyle,
-    DisplayListPaintStyleType, PaintConicGradient, PaintLinearGradient, PaintRadialGradient,
+    Canvas2DPaint, Canvas2DPaintKind, DisplayListDataSpan, DisplayListGradientColorStops,
+    DisplayListGradientSpreadMethod, DisplayListPaintStyle, DisplayListPaintStyleType, PaintConicGradient,
+    PaintLinearGradient, PaintRadialGradient,
 };
 use libgfx_rust::{
     Color, FloatMatrix4x4, FloatRect, GradientInterpolationMethod, GradientInterpolationType, HueInterpolationMethod,
@@ -101,6 +102,9 @@ pub struct PatternFill {
     texture: Texture,
     to_local: Affine,
     opacity: f32,
+    /// Whether the copies of the raster repeat along x and along y. Without a repeat, there is one copy on that axis.
+    repeat_x: bool,
+    repeat_y: bool,
 }
 
 /// A gradient that the cache made with the identity transform, and where it lies in the local space of a command.
@@ -130,6 +134,39 @@ impl Fill {
         }
     }
 
+    /// The same fill for a draw whose local space `local_to_command` maps to the space of the command. None where that
+    /// map cannot be inverted.
+    pub fn in_local_space(&self, local_to_command: libgfx_rust::AffineTransform) -> Option<Self> {
+        let inverse = || {
+            let [a, b, c, d, e, f] = local_to_command.values.map(f64::from);
+            let determinant = a * d - b * c;
+            let inverse = [
+                d / determinant,
+                -b / determinant,
+                -c / determinant,
+                a / determinant,
+                (c * f - d * e) / determinant,
+                (b * e - a * f) / determinant,
+            ];
+            (determinant != 0.0 && inverse.iter().all(|value| value.is_finite())).then_some(inverse)
+        };
+        Some(match self {
+            Self::Color(color) => Self::Color(*color),
+            Self::Gradient(fill) => Self::Gradient(GradientFill {
+                gradient: fill.gradient.clone(),
+                to_local: concat(inverse()?, fill.to_local),
+                opacity: fill.opacity,
+            }),
+            Self::Pattern(fill) => Self::Pattern(PatternFill {
+                texture: fill.texture.clone(),
+                to_local: concat(inverse()?, fill.to_local),
+                opacity: fill.opacity,
+                repeat_x: fill.repeat_x,
+                repeat_y: fill.repeat_y,
+            }),
+        })
+    }
+
     /// The paint of a draw whose local space is that of the command, or pixels of the target where `matrix` maps the
     /// command to them. A gradient takes no perspective. A dither starts at `dither_origin`, see
     /// `Gradient::with_transform()`.
@@ -154,6 +191,8 @@ impl Fill {
                 return Ok(ShapePaint::Pattern(Rc::new(PatternPaint {
                     texture: pattern.texture.clone(),
                     transform: AffineTransform { a, b, c, d, e, f },
+                    repeat_x: pattern.repeat_x,
+                    repeat_y: pattern.repeat_y,
                 })));
             }
         };
@@ -710,8 +749,113 @@ pub(super) fn fill_of_pattern(
         texture: raster.clone(),
         to_local,
         opacity: opacity.clamp(0.0, 1.0),
+        repeat_x: true,
+        repeat_y: true,
     }))
 }
+
+/// The fill of the paint of a 2D canvas draw that is a gradient or a pattern, as the Skia player paints it, in the
+/// coordinates of the draw, with the global alpha as its opacity:
+/// - A gradient pads its end colors, mixes the colors without premultiplication in sRGB, and does not dither. A linear
+///   gradient whose points are the same, a radial gradient whose circles are the same, and a gradient without stops
+///   paint nothing. A conic gradient is a sweep from 0 to 360 degrees, turned to its start angle as Skia's setRotate()
+///   turns it.
+/// - A pattern repeats or not on each axis, filters linearly, and maps its texels through its transform. `pattern` is
+///   the texture of its image, None where it has none, which paints the default color of a paint: opaque black.
+pub(super) fn canvas_fill(
+    gradients: &mut GradientCache,
+    paint: &Canvas2DPaint,
+    payload: &[u8],
+    global_alpha: f32,
+    pattern: Option<&Texture>,
+) -> Result<Fill, LeafFallback> {
+    if global_alpha.is_nan() {
+        return Err(LeafFallback::Shape);
+    }
+    let opacity = global_alpha.clamp(0.0, 1.0);
+    let transparent = Fill::Color(Color(0));
+    let point = |point: libgfx_rust::FloatPoint| Point::new(point.x, point.y);
+    let (shape, to_local) = match paint.kind {
+        Canvas2DPaintKind::Color => return Err(LeafFallback::Shape),
+        Canvas2DPaintKind::Pattern => {
+            let Some(texture) = pattern else {
+                let alpha = (opacity * 255.0).round() as u32;
+                return Ok(Fill::Color(Color(alpha << 24)));
+            };
+            let to_local = paint
+                .pattern_transform
+                .get()
+                .map_or(IDENTITY, |transform| transform.values.map(f64::from));
+            if !to_local.iter().all(|value| value.is_finite()) {
+                return Err(LeafFallback::Shape);
+            }
+            use libcompositing_rust::display_list::commands::Canvas2DPatternRepetition as Repetition;
+            let repetition = paint.pattern_repetition;
+            return Ok(Fill::Pattern(PatternFill {
+                texture: texture.clone(),
+                to_local,
+                opacity,
+                repeat_x: matches!(repetition, Repetition::Repeat | Repetition::RepeatX),
+                repeat_y: matches!(repetition, Repetition::Repeat | Repetition::RepeatY),
+            }));
+        }
+        Canvas2DPaintKind::LinearGradient => {
+            if paint.start_point == paint.end_point {
+                return Ok(transparent);
+            }
+            let shape = GradientShape::Linear {
+                start: point(paint.start_point),
+                end: point(paint.end_point),
+            };
+            (shape, IDENTITY)
+        }
+        Canvas2DPaintKind::RadialGradient => {
+            if paint.start_point == paint.end_point && paint.start_radius == paint.end_radius {
+                return Ok(transparent);
+            }
+            let shape = GradientShape::TwoPointConical {
+                start_center: point(paint.start_point),
+                start_radius: paint.start_radius,
+                end_center: point(paint.end_point),
+                end_radius: paint.end_radius,
+            };
+            (shape, IDENTITY)
+        }
+        Canvas2DPaintKind::ConicGradient => {
+            let center = paint.start_point;
+            let shape = GradientShape::Conic {
+                center: point(center),
+                start_angle: 0.0,
+                end_angle: 360.0,
+            };
+            let degrees = paint.start_angle * (180.0 / std::f32::consts::PI);
+            (shape, rotation(degrees, center.x, center.y))
+        }
+    };
+    if paint.color_stops.colors.size == 0 {
+        return Ok(transparent);
+    }
+    let stops = stops_of(payload, paint.color_stops)?;
+    let gradient = gradients.gradient(&Spec {
+        shape,
+        spread: Spread::Pad,
+        stops,
+        interpolation: Interpolation {
+            color_space: InterpolationColorSpace::Srgb,
+            hue: HueInterpolation::Shorter,
+            premultiplied: false,
+        },
+        linear_light: false,
+        dither: false,
+    });
+    Ok(Fill::Gradient(GradientFill {
+        gradient,
+        to_local,
+        opacity,
+    }))
+}
+
+const IDENTITY: Affine = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
 fn to_float_rect(rect: IntRect) -> FloatRect {
     FloatRect {
