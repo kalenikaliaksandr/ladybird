@@ -9,8 +9,9 @@
 //! The replay rasters the records of a tile just before the command that draws the raster: a repeated tile of a
 //! background, or the tile of a pattern that a fill or a stroke paints with. A painter of the GPU paints those records
 //! into a surface of their own, through a painter of the GPU on that surface, see `GpuPainter::begin_tile_raster()`.
-//! That painter starts with the matrix of the raster scale and a clip of the whole raster, and has a save stack, layers
-//! and a Skia shadow of its own, as for any target. The command that comes next draws the texture of the surface.
+//! That painter starts with the matrix of the raster scale and a clip of the whole raster, and has a save stack and
+//! layers of its own, as for any target. Where it gives its paint up, the painter of the target gives up its paint too,
+//! and Skia paints the whole target with the tile. The command that comes next draws the texture of the surface.
 //!
 //! A raster with a key goes into this cache, by the context, the resources, the key and the size of the raster, so that
 //! later frames draw it without its records. As in the Skia player, the cache holds at most `BUDGET_BYTES`. Where a new

@@ -49,12 +49,12 @@ use crate::surfaces::path_coverage::{
 use crate::surfaces::rounded_rect_paths::rounded_rects_of_contours;
 use compositor_renderer::{
     AffineTransform, BlendMode, ClipMode, Color as GpuColor, CornerRadii, CornerRadius, Coverage, Draw, FillRule,
-    Filter, Gradient, IntRect as GpuIntRect, Paint, PathElement, Pattern, Point, Rect, RoundedRect, RoundedRectRing,
-    Texture, Transform,
+    Filter, Gradient, IntRect as GpuIntRect, Paint, PathElement, Pattern, Rect, RoundedRect, RoundedRectRing, Texture,
+    Transform,
 };
 use libcompositing_rust::display_list::commands::{
-    DisplayListCommandType, DisplayListDataSpan, DisplayListPaintStyle, DisplayListPaintStyleType, DrawEllipse,
-    DrawLine, DrawRect, FillPath, FillRoundedRectRing, PathPaintKind, StrokePath,
+    DisplayListDataSpan, DisplayListPaintStyle, DisplayListPaintStyleType, DrawEllipse, DrawLine, DrawRect, FillPath,
+    FillRoundedRectRing, PathPaintKind, StrokePath,
 };
 use libcompositing_rust::host::PresentedScrollbar;
 use libgfx_rust::path::{Path, StrokeStyle};
@@ -275,19 +275,6 @@ impl Shapes {
 
     fn push(&mut self, draw: ShapeDraw) {
         self.draws.push((draw, false));
-    }
-
-    /// Whether a draw paints with a gradient.
-    pub fn has_gradient(&self) -> bool {
-        self.draws
-            .iter()
-            .any(|(draw, _)| matches!(draw.paint(), ShapePaint::Gradient(_)))
-    }
-
-    pub fn has_pattern(&self) -> bool {
-        self.draws
-            .iter()
-            .any(|(draw, _)| matches!(draw.paint(), ShapePaint::Pattern(_)))
     }
 }
 
@@ -582,44 +569,6 @@ pub(super) fn ring(
     Ok(())
 }
 
-/// The path of a rounded rect, clockwise from the end of the top-left corner, with radii that a side cannot hold
-/// scaled down as CSS says. A corner with a radius of zero is square.
-pub fn rounded_rect_path(rect: Rect, radii: CornerRadii) -> Vec<compositor_renderer::PathElement> {
-    let square = |corner: CornerRadius| {
-        if corner.horizontal > 0.0 && corner.vertical > 0.0 {
-            corner
-        } else {
-            CornerRadius::default()
-        }
-    };
-    let radii = clamped_radii(
-        CornerRadii {
-            top_left: square(radii.top_left),
-            top_right: square(radii.top_right),
-            bottom_right: square(radii.bottom_right),
-            bottom_left: square(radii.bottom_left),
-        },
-        rect,
-    );
-    let r = [radii.top_left, radii.top_right, radii.bottom_right, radii.bottom_left]
-        .map(|corner| (corner.horizontal, corner.vertical));
-    let (left, top, right, bottom) = (rect.x, rect.y, rect.x + rect.width, rect.y + rect.height);
-    let weight = std::f32::consts::FRAC_1_SQRT_2;
-    let p = Point::new;
-    vec![
-        PathElement::MoveTo(p(left + r[0].0, top)),
-        PathElement::LineTo(p(right - r[1].0, top)),
-        PathElement::ConicTo(p(right, top), p(right, top + r[1].1), weight),
-        PathElement::LineTo(p(right, bottom - r[2].1)),
-        PathElement::ConicTo(p(right, bottom), p(right - r[2].0, bottom), weight),
-        PathElement::LineTo(p(left + r[3].0, bottom)),
-        PathElement::ConicTo(p(left, bottom), p(left, bottom - r[3].1), weight),
-        PathElement::LineTo(p(left, top + r[0].1)),
-        PathElement::ConicTo(p(left, top), p(left + r[0].0, top), weight),
-        PathElement::Close,
-    ]
-}
-
 /// The coverage of a path in its own space, within the local bounds, under the matrix of the context. Under an affine
 /// matrix, the rasterizer maps the path, and the cache reuses the coverage at other whole pixels. Under perspective,
 /// the path is mapped to pixels first, see `projected_path()`. None where the coverage holds no pixel of the target.
@@ -908,44 +857,6 @@ fn lie_apart(matrix: &FloatMatrix4x4, rects: &[(Rect, CornerRadii)]) -> bool {
         }
     }
     true
-}
-
-/// What the check against Skia logs of a path command: its path, and how it is stroked.
-pub(super) fn describe_path_command(
-    command_type: DisplayListCommandType,
-    command: *const u8,
-    payload: &[u8],
-) -> String {
-    let call = crate::surfaces::painter_calls::Call::PlayCommand {
-        command_type,
-        command,
-        payload,
-    };
-    let path_text = |span: DisplayListDataSpan| {
-        span_bytes(payload, span)
-            .map(|bytes| Path::from_serialized_bytes(bytes).to_svg_string())
-            .unwrap_or_default()
-            .chars()
-            .take(400)
-            .collect::<String>()
-    };
-    if let Some(stroke) = call.command::<StrokePath>() {
-        let dashes = span_bytes(payload, stroke.dash_array).map(<[u8]>::len).unwrap_or(0) / 4;
-        return format!(
-            "stroke {} cap {:?} join {:?} miter {} dashes {} offset {} path {}",
-            stroke.thickness,
-            stroke.cap_style,
-            stroke.join_style,
-            stroke.miter_limit,
-            dashes,
-            stroke.dash_offset,
-            path_text(stroke.path_data)
-        );
-    }
-    if let Some(fill) = call.command::<FillPath>() {
-        return format!("fill {:?} path {}", fill.winding_rule, path_text(fill.path_data));
-    }
-    String::new()
 }
 
 /// The most subpaths of a stroke whose bounds are compared.

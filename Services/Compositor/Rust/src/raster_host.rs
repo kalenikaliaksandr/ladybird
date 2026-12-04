@@ -250,19 +250,6 @@ pub struct FfiSurfacePixels {
     pub stride: usize,
 }
 
-/// Where the pixels of the innermost layer open on the Skia canvas of a surface are in memory, as the host writes it.
-/// Without a layer open, these are the pixels of the surface.
-#[repr(C)]
-pub struct FfiLayerPixels {
-    pub data: *mut u8,
-    /// Bytes per row.
-    pub stride: usize,
-    /// Where the pixels of the layer lie, in pixels of the surface.
-    pub rect: IntRect,
-    /// Whether each pixel holds red first, not blue first. Skia on macOS gives the layers of filters this order.
-    pub red_first: bool,
-}
-
 /// The matrix and the clip of the Skia canvas of a surface, as the host writes them.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -461,9 +448,6 @@ pub struct FfiGlyphRunFont {
     pub ascent: f32,
     /// What of the color the masks depend on.
     pub mask_color_key: GlyphMaskColorKey,
-    /// Whether the masks can differ from the coverage that Skia draws for the run, as those that FreeType makes for a
-    /// synthetic bold do.
-    pub masks_differ_from_skia: bool,
     /// What the masks hold. LCD masks depend on the color through the top 3 bits of each channel.
     pub mask_format: GlyphMaskFormat,
     /// Everything else that the masks depend on: the typeface, the size and style of the font, the linear part of the
@@ -517,9 +501,6 @@ pub struct FfiRasterHost {
     pub surface_pixels: unsafe extern "C" fn(*const PaintingSurface, bool, *mut FfiSurfacePixels) -> bool,
     /// Writes the matrix and the clip that draws into the surface go through.
     pub surface_canvas_state: unsafe extern "C" fn(*const PaintingSurface, *mut FfiCanvasState),
-    /// Writes where the pixels of the innermost layer open on the canvas of the surface are, and answers false where
-    /// they are not in memory, in 8-bit BGRA with premultiplied alpha, at whole pixels of the surface.
-    pub surface_top_layer_pixels: unsafe extern "C" fn(*const PaintingSurface, *mut FfiLayerPixels) -> bool,
     /// Gives the memory of the pixels of a surface made with discardable pixels back to the system, after which they
     /// read as transparent. Answers false, and does nothing, for other surfaces.
     pub discard_surface_pixels: unsafe extern "C" fn(*const PaintingSurface) -> bool,
@@ -946,7 +927,8 @@ impl RasterHost {
         }
     }
 
-    /// Paints into the surface through a painter, which `paint` drives.
+    /// Paints into the surface through a painter, which `paint` drives. `content` names what the paint draws, where
+    /// the caller has a name for it, see `GpuComposition::paint()`. `paint` can run more than once.
     pub fn paint(
         &self,
         context_id: CompositorContextId,
@@ -954,12 +936,19 @@ impl RasterHost {
         resources: PaintingResources,
         allows_lcd_text: bool,
         gain_map_headroom: Option<f32>,
-        paint: impl FnOnce(&mut FfiRasterPainter),
+        content: Option<u128>,
+        paint: impl FnMut(&mut FfiRasterPainter),
     ) {
         match &self.1 {
-            Some(composition) => {
-                composition.paint(context_id.0, surface, resources, allows_lcd_text, gain_map_headroom, paint)
-            }
+            Some(composition) => composition.paint(
+                context_id.0,
+                surface,
+                resources,
+                allows_lcd_text,
+                gain_map_headroom,
+                content,
+                paint,
+            ),
             None => paint_through_host(
                 &self.0,
                 context_id.0,
@@ -1311,7 +1300,7 @@ impl RasterHost {
             composition.keep_only_glyphs_of_fonts(context_id.0, None);
             composition.keep_only_image_frames(context_id.0, None);
             composition.keep_only_video_sinks(context_id.0, None);
-            composition.forget_tile_rasters(context_id.0);
+            composition.forget_context(context_id.0);
         }
     }
 

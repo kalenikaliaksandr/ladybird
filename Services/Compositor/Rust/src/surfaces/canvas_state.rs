@@ -6,7 +6,7 @@
 
 //! The save stack of a GPU painter: the matrix, the clips and the layers that the replay pushed, kept as Skia's raster
 //! canvas keeps them. The painter answers the queries of the replay from it, and takes the matrix and the clip of each
-//! GPU draw from it, so that a paint that the GPU draws entirely needs no Skia painter.
+//! GPU draw from it.
 //!
 //! The replay culls and sizes what it draws with these answers, so they must be those of Skia. The arithmetic below
 //! follows Skia's raster canvas step by step, with the same float operations in the same order:
@@ -36,7 +36,7 @@
 //! is `Coverage::Unknown`, the answers come from these bounds. They contain every pixel that Skia's clip covers, and
 //! they can be larger by a pixel, where Skia leaves out a pixel that the shape covers by too little. The replay then
 //! draws a little more than with Skia, which the clip hides. Only where these bounds are not known either, as for a
-//! shape behind the viewer, the painter asks Skia.
+//! shape behind the viewer, the painter gives the paint up, and Skia paints the whole target.
 
 use crate::raster_host::FfiCanvasState;
 use crate::surfaces::painter_calls::Call;
@@ -245,73 +245,22 @@ impl ClipPath {
     }
 }
 
-/// The call that opened a level, kept so that the Skia painter of the GPU painter can make the same call when it starts.
+/// What opened a level.
 #[derive(Clone, Debug)]
 pub enum Opener {
     /// The state that the paint began with.
     Base,
     Clip(ClipElement),
     Transform(AffineTransform),
-    /// A layer that the GPU draws, or that empties the clip. The bytes of its filters live in what the replay holds
-    /// for the whole paint.
-    Layer(ReplayLayer),
-}
-
-impl Opener {
-    /// Hands the call that opened the level to `f`. None for the base.
-    pub fn with_call<R>(&self, f: impl FnOnce(Call<'_>) -> R) -> Option<R> {
-        Some(match self {
-            Self::Base => return None,
-            Self::Clip(ClipElement::Rect { clip, .. }) => f(Call::PushClip(clip)),
-            Self::Clip(ClipElement::Path { path, .. }) => match &**path {
-                ClipPath::Geometry {
-                    verbs,
-                    points,
-                    conic_weights,
-                    fill_rule,
-                    identity,
-                    winding_rule,
-                } => {
-                    let data = PathGeometryData {
-                        verbs: verbs.as_ptr(),
-                        verb_count: verbs.len(),
-                        points: points.as_ptr(),
-                        point_count: points.len(),
-                        conic_weights: conic_weights.as_ptr(),
-                        conic_weight_count: conic_weights.len(),
-                        fill_rule: *fill_rule,
-                    };
-                    f(Call::PushClipPath {
-                        path: &data,
-                        identity: *identity,
-                        winding_rule: *winding_rule,
-                    })
-                }
-                ClipPath::Serialized {
-                    bytes,
-                    winding_rule,
-                    mode,
-                    ..
-                } => f(Call::PushClipPathBytes {
-                    bytes,
-                    winding_rule: *winding_rule,
-                    mode: *mode,
-                }),
-            },
-            Self::Clip(ClipElement::Polygon(vertices)) => f(Call::PushDeviceSpacePlaneClip(vertices)),
-            Self::Transform(transform) => f(Call::PushTransform(transform)),
-            Self::Layer(layer) => f(Call::PushLayer(layer)),
-        })
-    }
+    /// A layer that the GPU draws, or that empties the clip.
+    Layer,
 }
 
 /// A level of the save stack.
 pub struct Level {
-    /// Tells levels apart, so that the Skia painter knows which levels it holds.
+    /// Tells levels apart, so that the painter knows which level opened a native layer or a mask.
     pub serial: u64,
     pub opener: Opener,
-    /// The last matrix that the replay set at this level, with a serial of its own.
-    pub set_matrix: Option<(u64, FloatMatrix4x4)>,
     matrix: FloatMatrix4x4,
     coverage: Coverage,
     /// Where the pixels of the innermost layer start, in pixels of the target. Skia clips in those pixels.
@@ -323,7 +272,7 @@ impl Level {
     /// The bounds of the layer that opened the level, which are empty where it empties the clip.
     pub fn layer_bounds(&self) -> Option<Edges> {
         match self.opener {
-            Opener::Layer(_) => self.coverage.bounds(),
+            Opener::Layer => self.coverage.bounds(),
             _ => None,
         }
     }
@@ -351,7 +300,7 @@ pub enum LayerBounds {
 
 pub struct CanvasState {
     levels: Vec<Level>,
-    /// Counts the changes of the save stack. A new level and a set_matrix take the count as their serial.
+    /// Counts the changes of the save stack. A new level takes the count as its serial.
     changes: u64,
     /// Skia does not antialias clips on a surface this large, see SkScan::PathRequiresTiling().
     antialiases: bool,
@@ -359,7 +308,7 @@ pub struct CanvasState {
 
 impl CanvasState {
     /// The state of a painter on a surface of `size` whose canvas has the clip and the matrix of the target, made as
-    /// `GpuPainter::start_shadow()` makes it for Skia: clipped to the clip of the target, translated, then scaled.
+    /// the canvas of the target is made for Skia: clipped to the clip of the target, translated, then scaled.
     pub fn new(target: &FfiCanvasState, size: IntSize) -> Self {
         let mut matrix = FloatMatrix4x4::identity();
         if target.translate_x != 0.0 || target.translate_y != 0.0 {
@@ -379,7 +328,6 @@ impl CanvasState {
             levels: vec![Level {
                 serial: 0,
                 opener: Opener::Base,
-                set_matrix: None,
                 matrix,
                 coverage: Coverage::rect(surface.intersected(Edges::of(target.device_clip))),
                 origin: (0, 0),
@@ -392,16 +340,6 @@ impl CanvasState {
 
     pub fn levels(&self) -> &[Level] {
         &self.levels
-    }
-
-    /// The calls that make this save stack from the base, in order, by the index of their level, whether they open it,
-    /// and their serial: for each level, the call that opened it, then the last set_matrix made in it.
-    pub fn calls(&self) -> impl Iterator<Item = (usize, bool, u64)> {
-        self.levels.iter().enumerate().flat_map(|(index, level)| {
-            let opens = (!matches!(level.opener, Opener::Base)).then_some((index, true, level.serial));
-            let sets_matrix = level.set_matrix.map(|(serial, _)| (index, false, serial));
-            opens.into_iter().chain(sets_matrix)
-        })
     }
 
     pub fn top_serial(&self) -> u64 {
@@ -445,28 +383,16 @@ impl CanvasState {
     pub fn innermost_layer(&self) -> usize {
         self.levels
             .iter()
-            .rposition(|level| matches!(level.opener, Opener::Layer(_)))
+            .rposition(|level| matches!(level.opener, Opener::Layer))
             .unwrap_or(0)
-    }
-
-    /// The clips that the next draw is clipped to, from the bounds of the innermost layer on, as plain data.
-    pub fn clip_elements(&self) -> impl Iterator<Item = &ClipElement> {
-        self.levels[self.innermost_layer()..]
-            .iter()
-            .filter_map(|level| match &level.opener {
-                Opener::Clip(element) => Some(element),
-                _ => None,
-            })
     }
 
     /// Takes a state call: `set_matrix`, or a call that pushes a clip or a transform.
     pub fn apply(&mut self, call: Call<'_>) {
         match call {
             Call::SetMatrix(matrix) => {
-                let serial = self.serial();
-                let top = self.levels.last_mut().expect("the save stack has its base");
-                top.matrix = *matrix;
-                top.set_matrix = Some((serial, *matrix));
+                self.changes += 1;
+                self.levels.last_mut().expect("the save stack has its base").matrix = *matrix;
             }
             Call::PushTransform(transform) => {
                 let mut matrix = self.top().matrix;
@@ -548,8 +474,8 @@ impl CanvasState {
         }
     }
 
-    /// Pushes a layer, with the bounds that `layer_bounds()` or Skia gave. Empty bounds empty the clip.
-    pub fn push_layer(&mut self, layer: &ReplayLayer, bounds: Edges) {
+    /// Pushes a layer, with the bounds that `layer_bounds()` gave. Empty bounds empty the clip.
+    pub fn push_layer(&mut self, bounds: Edges) {
         let matrix = self.top().matrix;
         let origin = if bounds.is_empty() {
             self.top().origin
@@ -559,8 +485,7 @@ impl CanvasState {
         let serial = self.serial();
         self.levels.push(Level {
             serial,
-            opener: Opener::Layer(*layer),
-            set_matrix: None,
+            opener: Opener::Layer,
             matrix,
             coverage: Coverage::rect(bounds),
             origin,
@@ -587,7 +512,6 @@ impl CanvasState {
         self.levels.push(Level {
             serial,
             opener,
-            set_matrix: None,
             matrix,
             coverage,
             origin,
@@ -621,7 +545,7 @@ impl CanvasState {
                 }
                 (Some(rect), true)
             }
-            Opener::Base | Opener::Transform(_) | Opener::Layer(_) => (None, false),
+            Opener::Base | Opener::Transform(_) | Opener::Layer => (None, false),
         };
         let Some(shape) = shape.filter(|_| intersects) else {
             return before;

@@ -62,10 +62,7 @@ static bool typeface_has_color_glyphs(SkTypeface const& typeface)
 }
 
 #if defined(AK_OS_LINUX) && defined(USE_FONTCONFIG)
-static bool freetype_masks_differ_from_skia(Gfx::Font const&);
 static bool freetype_makes_lcd_masks(SkSurfaceProps const&);
-#elif defined(AK_OS_MACOS)
-static bool core_text_masks_differ_from_skia(Gfx::Font const&);
 #endif
 
 RustFFI::FfiGlyphRunFont describe_glyph_run_font(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, SkSurfaceProps const& properties)
@@ -135,21 +132,16 @@ RustFFI::FfiGlyphRunFont describe_glyph_run_font(Gfx::Font const& font, RustFFI:
         result.mask_color_key = core_text_smooths_glyphs(run.font_smoothing) ? RustFFI::GlyphMaskColorKey::TopTwoBitsOfChannels : RustFFI::GlyphMaskColorKey::Luminance;
     else
         result.mask_color_key = RustFFI::GlyphMaskColorKey::Rgb;
-    result.masks_differ_from_skia = core_text_masks_differ_from_skia(font);
 #elif defined(AK_OS_WINDOWS)
     // NB: Only the masks of FreeType and CoreText were measured to depend on a class of the color alone.
     result.mask_color_key = RustFFI::GlyphMaskColorKey::Rgb;
 #else
     result.mask_color_key = RustFFI::GlyphMaskColorKey::Luminance;
 #endif
-#if defined(AK_OS_LINUX) && defined(USE_FONTCONFIG)
-    result.masks_differ_from_skia = freetype_masks_differ_from_skia(font);
-#endif
     // The masks are in color, see make_glyph_masks(). The glyphs that are not in color take the color of the run.
     if (has_color_glyphs) {
         result.mask_format = RustFFI::GlyphMaskFormat::Color;
         result.mask_color_key = RustFFI::GlyphMaskColorKey::Rgb;
-        result.masks_differ_from_skia = false;
     }
     auto flags = static_cast<u32>(sk_font->getEdging())
         | static_cast<u32>(sk_font->getHinting()) << 2
@@ -629,12 +621,6 @@ void check_lcd_masks(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, Fre
 
 #    if defined(AK_OS_LINUX)
 
-// FreeType makes the masks of a synthetic bold in its own way.
-static bool freetype_masks_differ_from_skia(Gfx::Font const& font)
-{
-    return mask_producer() != MaskProducer::Skia && font.synthesis().bold;
-}
-
 // The coverage of FreeType is adjusted for the text settings that the surfaces of Linux have.
 static bool has_text_settings_of_linux(SkSurfaceProps const& properties)
 {
@@ -781,12 +767,6 @@ static bool make_glyph_masks_from_freetype(Gfx::Font const& font, RustFFI::FfiGl
 static bool core_text_makes_masks()
 {
     return mask_producer() != MaskProducer::Skia && font_rasterizer() == FontRasterizer::Platform;
-}
-
-// CoreText makes the masks of a synthetic bold in its own way.
-static bool core_text_masks_differ_from_skia(Gfx::Font const& font)
-{
-    return core_text_makes_masks() && font.synthesis().bold;
 }
 
 static ByteString core_text_settings_label(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, bool in_color)

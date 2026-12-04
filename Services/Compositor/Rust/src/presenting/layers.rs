@@ -22,7 +22,7 @@ use super::tiles::{
 };
 use super::window_server::{WhyMediaIsReplayed, WindowServerLayers};
 use super::{
-    ContextPresenting, FrameToPaint, NestedContexts, PresentingEnvironment, apply_raster_to_frame,
+    ContextPresenting, FrameToPaint, NestedContexts, PaintedContent, PresentingEnvironment, apply_raster_to_frame,
     apply_raster_transform, composite_inside_effects_of_frame, inflated, replay_into, replay_with_scroll_offsets,
 };
 use crate::context_scene::ReceivedLayerPlan;
@@ -1885,8 +1885,11 @@ impl ContextPresenting {
                     .expect("a band with a layer the frame shows has tile keys")
             };
             // Replays the records within `record_spans`, or the whole list, into a target whose origin is that of the
-            // layer's space.
-            let replay = |target: &Rc<PaintingSurface>, record_spans: Option<&[ListSpan]>, gain_map_headroom| {
+            // layer's space. `content_hash` is that of what the records draw there.
+            let replay = |target: &Rc<PaintingSurface>,
+                          record_spans: Option<&[ListSpan]>,
+                          gain_map_headroom,
+                          content_hash| {
                 let geometry = &band_tile_keys().geometry;
                 let selection = ReplaySelection {
                     record_spans,
@@ -1901,7 +1904,14 @@ impl ContextPresenting {
                     ..ReplaySelection::default()
                 };
                 apply_raster_transform(raster, target, raster_scale, raster_translation);
-                replay_with_scroll_offsets(env, target, frame, selection, &geometry.raster_scroll_offsets);
+                replay_with_scroll_offsets(
+                    env,
+                    target,
+                    frame,
+                    selection,
+                    &geometry.raster_scroll_offsets,
+                    PaintedContent::Hashed(content_hash),
+                );
             };
             if let LayerContent::OwnSurface { record_span } = layer.content {
                 if compositing.presentation == LayerPresentation::ShownByWindowServer {
@@ -1916,7 +1926,12 @@ impl ContextPresenting {
                         self.layers
                             .tiles
                             .paint_own_surface(env, like, compositing.identity, painting, |target| {
-                                replay(target, Some(std::slice::from_ref(&record_span)), None);
+                                replay(
+                                    target,
+                                    Some(std::slice::from_ref(&record_span)),
+                                    None,
+                                    painting.content_hash,
+                                );
                             });
                     layer_update.work_counts.tiles_rastered += u64::from(painted);
                 }
@@ -1932,7 +1947,10 @@ impl ContextPresenting {
                                 .map(|tile| tile_keys.tile(tile.coord, layer_index).expect("a shown tile is keyed")),
                         )
                     });
-                    replay(target, record_spans.as_deref(), gain_map_headroom);
+                    let content_hash = tiles_replayed
+                        .iter()
+                        .fold(0, |folded: ContentHash, tile| folded.rotate_left(5) ^ tile.content_hash);
+                    replay(target, record_spans.as_deref(), gain_map_headroom, content_hash);
                 };
             let rastered = self.layers.tiles.raster_layer(
                 env,
@@ -2147,7 +2165,7 @@ impl ContextPresenting {
             (compositing, bands_entered)
         });
         composite_inside_effects_of_frame(env, surface, frame, composited_into, |compositing_session| {
-            walk_composition(layers_with_bands_entered, |step| {
+            walk_composition(layers_with_bands_entered.clone(), |step| {
                 let compositing = match step {
                     CompositionStep::EnterBandOfCompositedEffect(band_index) => {
                         let effect = stack.nodes[stack.bands[band_index.0].placement_node_index.0]

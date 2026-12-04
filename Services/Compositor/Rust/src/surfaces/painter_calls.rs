@@ -5,14 +5,13 @@
  */
 
 //! The calls of the raster painter as values. The GPU painter takes each call as one value, so that it can classify
-//! the call in one place and hand it on to a Skia painter unchanged.
+//! the call in one place.
 
 use libcompositing_rust::display_list::commands::{
-    ClipMode, CommandStructVisitor, DisplayListCommand, DisplayListCommandType, ReplayClip, ReplayLayer, ReplayMask,
-    visit_command_struct,
+    ClipMode, DisplayListCommand, DisplayListCommandType, ReplayClip, ReplayLayer, ReplayMask,
 };
 use libcompositing_rust::host::{
-    CompositedContextDraw, FfiRasterPainter, IsolatedGroup, PresentedScrollbar, ResolvedFillRect,
+    CanvasAtStart, CompositedContextDraw, FfiRasterPainter, IsolatedGroup, PresentedScrollbar, ResolvedFillRect,
     ResolvedFillRectWithRoundedCorners, SurfaceDraw, TileRaster, VectorImagePlacement, VectorImageReplay,
 };
 use libgfx_rust::path::ffi::PathGeometryData;
@@ -243,36 +242,6 @@ impl Call<'_> {
         }
     }
 
-    /// Where the call opens something that a later call closes: whether that is a layer of its own, or another surface,
-    /// so that what is drawn inside does not reach what lies below. None for a call that opens nothing.
-    pub fn opens(&self, answer: Answer) -> Option<Isolation> {
-        match (self, answer) {
-            (
-                Self::PushClip(_)
-                | Self::PushClipPath { .. }
-                | Self::PushClipPathBytes { .. }
-                | Self::PushDeviceSpacePlaneClip(_)
-                | Self::PushTransform(_),
-                _,
-            ) => Some(Isolation::None),
-            (Self::PushLayer(_) | Self::PushMask { .. } | Self::BeginIsolatedGroup(_), _) => Some(Isolation::Layer),
-            (Self::BeginTileRaster(_), Answer::Bool(true)) => Some(Isolation::Layer),
-            (Self::BeginVectorImage { .. }, Answer::VectorImage(VectorImageReplay::IntoRaster)) => {
-                Some(Isolation::Layer)
-            }
-            (Self::BeginVectorImage { .. }, Answer::VectorImage(VectorImageReplay::Directly)) => Some(Isolation::None),
-            _ => None,
-        }
-    }
-
-    /// Whether the call closes what the innermost call that opened something opened.
-    pub fn closes(&self) -> bool {
-        matches!(
-            self,
-            Self::Pop | Self::PopMask | Self::EndIsolatedGroup | Self::EndTileRaster | Self::EndVectorImage
-        )
-    }
-
     /// The command struct of a `play_command` call, where it is of type `C`.
     pub fn command<C: DisplayListCommand>(&self) -> Option<C> {
         let Self::PlayCommand {
@@ -287,159 +256,6 @@ impl Call<'_> {
         // SAFETY: The painter reads a whole command struct of the type from the pointer, so it holds one.
         Some(unsafe { std::ptr::read_unaligned(command.cast::<C>()) })
     }
-
-    /// The bytes of the command struct of a `play_command` call.
-    pub fn command_bytes(&self) -> Option<&[u8]> {
-        struct SizeOf;
-        impl CommandStructVisitor for SizeOf {
-            type Output = usize;
-            fn visit<C: DisplayListCommand>(self) -> usize {
-                size_of::<C>()
-            }
-        }
-        let Self::PlayCommand {
-            command_type, command, ..
-        } = *self
-        else {
-            return None;
-        };
-        // SAFETY: The painter reads a whole command struct of the type from the pointer, so it holds one.
-        Some(unsafe { ak::slice_from_raw_parts(command, visit_command_struct(command_type, SizeOf)) })
-    }
-}
-
-/// Whether what is drawn inside something that a call opened reaches what lies below.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Isolation {
-    /// A clip, a transform, or a vector image drawn in place: draws inside land on what lies below.
-    None,
-    /// A layer, or a raster of its own: draws inside land there first.
-    Layer,
-}
-
-/// Hands the call to a C++ painter and returns its answer.
-pub fn forward(painter: &FfiRasterPainter, call: Call<'_>) -> Answer {
-    let context = painter.context;
-    // SAFETY: The C++ painter answers synchronously, and reads what it is given during the call. The replay keeps the
-    //         paths, filters and surfaces that the arguments point to alive.
-    unsafe {
-        match call {
-            Call::CanvasMatrix => Answer::Matrix((painter.canvas_matrix)(context)),
-            Call::SetMatrix(matrix) => {
-                (painter.set_matrix)(context, matrix);
-                Answer::Nothing
-            }
-            Call::WouldBeFullyClippedByPainter(rect) => {
-                Answer::Bool((painter.would_be_fully_clipped_by_painter)(context, rect))
-            }
-            Call::DeviceClipBounds => Answer::Rect((painter.device_clip_bounds)(context)),
-            Call::PushClip(clip) => {
-                (painter.push_clip)(context, clip);
-                Answer::Nothing
-            }
-            Call::PushClipPath {
-                path,
-                identity,
-                winding_rule,
-            } => {
-                (painter.push_clip_path)(context, path, identity, winding_rule);
-                Answer::Nothing
-            }
-            Call::PushLayer(layer) => {
-                (painter.push_layer)(context, layer);
-                Answer::Nothing
-            }
-            Call::PushMask { mask, backdrop } => {
-                (painter.push_mask)(context, mask, backdrop.map_or(std::ptr::null(), std::ptr::from_ref));
-                Answer::Nothing
-            }
-            Call::BeginMaskContent(mask) => {
-                (painter.begin_mask_content)(context, mask);
-                Answer::Nothing
-            }
-            Call::PopMask => {
-                (painter.pop_mask)(context);
-                Answer::Nothing
-            }
-            Call::Pop => {
-                (painter.pop)(context);
-                Answer::Nothing
-            }
-            Call::PushDeviceSpacePlaneClip(vertices) => {
-                (painter.push_device_space_plane_clip)(context, vertices.as_ptr(), vertices.len());
-                Answer::Nothing
-            }
-            Call::PushTransform(transform) => {
-                (painter.push_transform)(context, transform);
-                Answer::Nothing
-            }
-            Call::PushClipPathBytes {
-                bytes,
-                winding_rule,
-                mode,
-            } => {
-                (painter.push_clip_path_bytes)(context, bytes.as_ptr(), bytes.len(), winding_rule, mode);
-                Answer::Nothing
-            }
-            Call::PlayCommand {
-                command_type,
-                command,
-                payload,
-            } => {
-                (painter.play_command)(context, command_type, command, payload.as_ptr(), payload.len());
-                Answer::Nothing
-            }
-            Call::FillRect(fill) => {
-                (painter.fill_rect)(context, fill);
-                Answer::Nothing
-            }
-            Call::FillRectWithRoundedCorners(fill) => {
-                (painter.fill_rect_with_rounded_corners)(context, fill);
-                Answer::Nothing
-            }
-            Call::PaintScrollbar(scrollbar) => {
-                (painter.paint_scrollbar)(context, scrollbar);
-                Answer::Nothing
-            }
-            Call::DrawCompositedContext(draw) => {
-                (painter.draw_composited_context)(context, draw);
-                Answer::Nothing
-            }
-            Call::BeginIsolatedGroup(group) => {
-                (painter.begin_isolated_group)(context, group);
-                Answer::Nothing
-            }
-            Call::BeginIsolatedGroupMask(kind) => {
-                (painter.begin_isolated_group_mask)(context, kind);
-                Answer::Nothing
-            }
-            Call::EndIsolatedGroupMask => {
-                (painter.end_isolated_group_mask)(context);
-                Answer::Nothing
-            }
-            Call::EndIsolatedGroup => {
-                (painter.end_isolated_group)(context);
-                Answer::Nothing
-            }
-            Call::BeginTileRaster(tile) => Answer::Bool((painter.begin_tile_raster)(context, tile)),
-            Call::EndTileRaster => {
-                (painter.end_tile_raster)(context);
-                Answer::Nothing
-            }
-            Call::BeginVectorImage {
-                placement,
-                requires_direct_replay,
-            } => Answer::VectorImage((painter.begin_vector_image)(context, placement, requires_direct_replay)),
-            Call::EndVectorImage => {
-                (painter.end_vector_image)(context);
-                Answer::Nothing
-            }
-            Call::DrawSurface(draw) => {
-                (painter.draw_surface)(context, draw);
-                Answer::Nothing
-            }
-        }
-    }
 }
 
 /// What takes the calls of a painter that `painter_for()` made.
@@ -447,14 +263,13 @@ pub trait CallHandler {
     fn handle(&mut self, call: Call<'_>) -> Answer;
 }
 
-/// A painter whose every call goes to `handler`, which must outlive the painter and not move while it is used.
-pub fn painter_for<H: CallHandler>(handler: &mut H) -> FfiRasterPainter {
+/// A painter whose every call goes to `handler`, which must outlive the painter and not move while it is used. The
+/// replay starts from `start`, the matrix and the clip bounds of the target as the paint begins.
+pub fn painter_for<H: CallHandler>(handler: &mut H, start: CanvasAtStart) -> FfiRasterPainter {
     FfiRasterPainter {
         context: std::ptr::from_mut(handler).cast(),
-        canvas_matrix: canvas_matrix::<H>,
+        start,
         set_matrix: set_matrix::<H>,
-        would_be_fully_clipped_by_painter: would_be_fully_clipped_by_painter::<H>,
-        device_clip_bounds: device_clip_bounds::<H>,
         push_clip: push_clip::<H>,
         push_clip_path: push_clip_path::<H>,
         push_layer: push_layer::<H>,
@@ -492,33 +307,9 @@ unsafe fn handle<H: CallHandler>(context: *mut c_void, call: Call<'_>) -> Answer
 
 // The entry points. The replay calls them with valid pointers that stay valid during the call.
 
-unsafe extern "C" fn canvas_matrix<H: CallHandler>(context: *mut c_void) -> FloatMatrix4x4 {
-    // SAFETY: See above.
-    match unsafe { handle::<H>(context, Call::CanvasMatrix) } {
-        Answer::Matrix(matrix) => matrix,
-        _ => unreachable!("a painter answers canvas_matrix with a matrix"),
-    }
-}
-
 unsafe extern "C" fn set_matrix<H: CallHandler>(context: *mut c_void, matrix: *const FloatMatrix4x4) {
     // SAFETY: See above.
     unsafe { handle::<H>(context, Call::SetMatrix(&*matrix)) };
-}
-
-unsafe extern "C" fn would_be_fully_clipped_by_painter<H: CallHandler>(context: *mut c_void, rect: IntRect) -> bool {
-    // SAFETY: See above.
-    match unsafe { handle::<H>(context, Call::WouldBeFullyClippedByPainter(rect)) } {
-        Answer::Bool(clipped) => clipped,
-        _ => unreachable!("a painter answers would_be_fully_clipped_by_painter with a bool"),
-    }
-}
-
-unsafe extern "C" fn device_clip_bounds<H: CallHandler>(context: *mut c_void) -> IntRect {
-    // SAFETY: See above.
-    match unsafe { handle::<H>(context, Call::DeviceClipBounds) } {
-        Answer::Rect(rect) => rect,
-        _ => unreachable!("a painter answers device_clip_bounds with a rect"),
-    }
 }
 
 unsafe extern "C" fn push_clip<H: CallHandler>(context: *mut c_void, clip: *const ReplayClip) {

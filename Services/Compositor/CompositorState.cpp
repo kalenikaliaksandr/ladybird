@@ -1862,20 +1862,6 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
             auto clip = canvas.getDeviceClipBounds();
             state->device_clip = { clip.x(), clip.y(), clip.width(), clip.height() };
             state->draws_lcd_text = canvas.getBaseProps().pixelGeometry() != kUnknown_SkPixelGeometry; },
-        .surface_top_layer_pixels = [](Gfx::PaintingSurface const* surface, RustFFI::FfiLayerPixels* pixels) {
-            SkImageInfo info;
-            size_t row_bytes = 0;
-            SkIPoint origin;
-            auto* data = canvas_of(surface).accessTopLayerPixels(&info, &row_bytes, &origin);
-            // NB: Skia makes the layer of a filter in its native order, which is red first on macOS.
-            auto red_first = info.colorType() == kRGBA_8888_SkColorType;
-            if (!data || (info.colorType() != kBGRA_8888_SkColorType && !red_first) || info.alphaType() != kPremul_SkAlphaType)
-                return false;
-            pixels->data = static_cast<u8*>(data);
-            pixels->stride = row_bytes;
-            pixels->rect = { origin.x(), origin.y(), info.width(), info.height() };
-            pixels->red_first = red_first;
-            return true; },
         .discard_surface_pixels = [](Gfx::PaintingSurface const* surface) { return mutable_surface(surface).discard_pixels(); },
         .begin_painting = [](void* host, u64 context_id, Gfx::PaintingSurface const* surface, RustFFI::PaintingResources resources, bool allows_lcd_text, float gain_map_headroom, Compositing::RustFFI::FfiRasterPainter* painter) { *painter = state_of(host).begin_painting(Context { context_id }, mutable_surface(surface), resources, allows_lcd_text, gain_map_headroom); },
         .end_painting = [](void* host) { state_of(host).end_painting(); },
