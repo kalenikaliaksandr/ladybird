@@ -7,9 +7,10 @@
 //! The glyph masks that the GPU painter draws glyph runs with.
 //!
 //! Skia draws a glyph of a run from a mask: one byte of coverage per pixel, which it blends with the color of the run at
-//! whole pixels. The host makes the masks here with Skia itself: Skia draws one glyph alone into a small surface, as it
-//! draws it in a run. So the GPU blends the same coverage at the same pixels. One atlas of the renderer holds the masks
-//! of the whole Compositor.
+//! whole pixels. The host makes the masks here. On Linux, FreeType renders the outline of each glyph, and the host adjusts
+//! its coverage by the luminance class of the color, which gives the masks that Skia draws, except for a synthetic bold.
+//! Elsewhere, Skia draws one glyph alone into a small surface, as it draws it in a run. So the GPU blends the same
+//! coverage at the same pixels. One atlas of the renderer holds the masks of the whole Compositor.
 //!
 //! These rules were found by drawing single glyphs with Skia and comparing the pixels:
 //!
@@ -137,6 +138,7 @@ struct RunFont {
     drawing: GlyphRunDrawing,
     ascent: f32,
     masks_follow_luminance: bool,
+    masks_differ_from_skia: bool,
     strike: u32,
     /// For a strike of a matrix that turns, skews or flips: the frame in which a run last drew with it.
     last_frame: Option<u64>,
@@ -289,6 +291,8 @@ pub struct GlyphCache {
     counters: GlyphCounters,
     /// How many times all masks were dropped, which makes the masks placed before invalid.
     evictions: u64,
+    /// Whether the masks of the run placed last can differ from the coverage that Skia draws for it.
+    last_run_masks_differ_from_skia: bool,
     /// The number of the frame, and the masks of strikes of matrices that turn, skew or flip made in it, see rule 6.
     frame: u64,
     transformed_masks_in_frame: u32,
@@ -312,6 +316,7 @@ impl GlyphCache {
             coverage: keeps_coverage.then(FastMap::default),
             counters: GlyphCounters::default(),
             evictions: 0,
+            last_run_masks_differ_from_skia: false,
             frame: 0,
             transformed_masks_in_frame: 0,
             run_glyphs: Vec::new(),
@@ -370,6 +375,11 @@ impl GlyphCache {
         self.evictions
     }
 
+    /// Whether the masks of the run placed last can differ from the coverage that Skia draws for it.
+    pub fn last_run_masks_differ_from_skia(&self) -> bool {
+        self.last_run_masks_differ_from_skia
+    }
+
     /// Places the masks of the glyphs of a run, and has the host make those that are missing. Writes the masks that
     /// fall within the clip in part to `placed`. Answers false where the run draws nothing.
     pub fn place(
@@ -381,6 +391,7 @@ impl GlyphCache {
         placed: &mut Vec<PlacedMask>,
     ) -> Result<bool, RunFallback> {
         let font = self.run_font(host, request, run.state.draws_lcd_text);
+        self.last_run_masks_differ_from_skia = font.masks_differ_from_skia;
         match font.drawing {
             GlyphRunDrawing::Masks => {}
             GlyphRunDrawing::Nothing => return Ok(false),
@@ -463,6 +474,7 @@ impl GlyphCache {
             drawing: answer.drawing,
             ascent: answer.ascent,
             masks_follow_luminance: answer.masks_follow_luminance,
+            masks_differ_from_skia: answer.masks_differ_from_skia,
             strike: 0,
             last_frame: (!upright).then_some(self.frame),
         };

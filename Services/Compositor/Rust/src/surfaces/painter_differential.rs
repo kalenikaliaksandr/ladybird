@@ -12,7 +12,9 @@
 //! Each glyph run that the GPU draws is also checked alone: Skia draws the run in its color made opaque on a
 //! transparent surface, under the same matrix, so that the alpha it leaves is its coverage. That coverage is compared
 //! with the masks that the GPU drew, laid over each other. Where Skia covers a pixel fully or not at all, the masks
-//! must agree exactly, or a mask or its place is wrong. Elsewhere, glyphs that overlap can round differently.
+//! must agree exactly, or a mask or its place is wrong. Elsewhere, glyphs that overlap can round differently. Runs whose
+//! masks the host tells can differ from Skia's coverage, as those that FreeType makes for a synthetic bold, are counted
+//! apart and not logged, and the pixels in their bounds are counted apart from the other pixels of the paint.
 //!
 //! The painter answers the queries of the replay from its own save stack. Unless the variable is set to "lazy", its
 //! Skia painter starts with the paint, and each answer, the matrix and the clip of each GPU draw, and the bounds of each
@@ -173,6 +175,13 @@ pub struct DifferentialCounters {
     /// Glyph runs under a matrix that only scales by positive factors and translates, and under other matrices.
     glyph_runs: GlyphRunCounters,
     transformed_glyph_runs: GlyphRunCounters,
+    /// Glyph runs whose masks can differ from Skia's coverage. Pixels in their bounds are not compared with the other
+    /// pixels of a paint, but counted here: the paints with such pixels that differ by more than one level, those
+    /// pixels, and the largest difference.
+    glyph_runs_with_other_masks: GlyphRunCounters,
+    paints_beyond_one_level_under_other_masks: u64,
+    pixels_under_other_masks_differing: u64,
+    largest_under_other_masks: u8,
     images: ImageDrawCounters,
     /// The same counts by the call, image commands, draw_surface and draw_composited_context, and by `MatrixClass::ALL`.
     images_by_call: [[ImageDrawCounters; MatrixClass::ALL.len()]; 3],
@@ -513,7 +522,9 @@ impl DifferentialCounters {
              \"scratch_left_with_pixels\":{},\"paints_with_native_text\":{},\
              \"paints_with_native_text_beyond_one_level\":{},\"text_pixels_beyond_one_level\":{},\
              \"text_pixels_beyond_one_level_under_several_runs\":{},\"text_pixels_beyond_one_level_in_native_layers\":{},\
-             \"text_pixels_by_difference\":{:?},\"glyph_runs\":{},\"transformed_glyph_runs\":{},\"image_draws\":{},\
+             \"text_pixels_by_difference\":{:?},\"glyph_runs\":{},\"transformed_glyph_runs\":{},\
+             \"glyph_runs_with_other_masks\":{},\"paints_beyond_one_level_under_other_masks\":{},\
+             \"pixels_under_other_masks_differing\":{},\"largest_under_other_masks\":{},\"image_draws\":{},\
              \"image_draws_by_call\":{{{}}},\"answers_compared\":{},\"answers_differing\":{{{}}},\
              \"shape_bounds_answers\":{{\"would_be_fully_clipped\":{:?},\"device_clip_bounds\":{:?}}},\
              \"wider_layer_bounds\":{},\"wider_bounds_pixels\":{},\"wider_bounds_pixels_beyond_one_level\":{},\
@@ -532,6 +543,10 @@ impl DifferentialCounters {
             self.text_pixels_by_difference,
             self.glyph_runs.to_json(),
             self.transformed_glyph_runs.to_json(),
+            self.glyph_runs_with_other_masks.to_json(),
+            self.paints_beyond_one_level_under_other_masks,
+            self.pixels_under_other_masks_differing,
+            self.largest_under_other_masks,
             self.images.to_json(),
             images_by_call.join(","),
             self.answers_compared,
@@ -559,6 +574,9 @@ pub struct Reference {
     notes: Vec<(&'static str, usize, IntRect)>,
     /// For each pixel of the target, how many glyph runs that the GPU drew cover it, made at the first run.
     glyph_runs_at: Vec<u8>,
+    /// For each pixel of the target, whether the bound of a glyph run whose masks can differ from Skia's coverage holds
+    /// it, made at the first such run.
+    other_masks_at: Vec<bool>,
     /// Where Skia draws each such run, and each image command that the GPU drew, alone, made at the first.
     run_surface: Option<Rc<PaintingSurface>>,
     /// Where the GPU draws each image command alone, made at the first.
@@ -607,6 +625,7 @@ impl Reference {
             save_count,
             notes: Vec::new(),
             glyph_runs_at: Vec::new(),
+            other_masks_at: Vec::new(),
             run_surface: None,
             image_texture: None,
             wider_bounds: Vec::new(),
@@ -631,7 +650,7 @@ impl Reference {
 
     /// Compares the masks of a glyph run that the GPU drew with the coverage that Skia draws for the run alone, within
     /// the bound of the run and the masks, and the clip. `like` is the scratch of the GPU painter, whose text settings
-    /// Skia draws with.
+    /// Skia draws with. `masks_differ_from_skia` tells that the masks can differ from that coverage.
     #[allow(clippy::too_many_arguments)]
     pub fn check_glyph_run(
         &mut self,
@@ -644,6 +663,7 @@ impl Reference {
         bound: IntRect,
         clip: IntRect,
         masks: &[PlacedMask],
+        masks_differ_from_skia: bool,
     ) {
         let (
             Some(run),
@@ -721,6 +741,15 @@ impl Reference {
         if self.glyph_runs_at.is_empty() {
             self.glyph_runs_at = vec![0; size.width as usize * size.height as usize];
         }
+        if masks_differ_from_skia {
+            if self.other_masks_at.is_empty() {
+                self.other_masks_at = vec![false; size.width as usize * size.height as usize];
+            }
+            for y in region.y..region.bottom() {
+                let row = y as usize * size.width as usize;
+                self.other_masks_at[row + region.x as usize..row + region.right() as usize].fill(true);
+            }
+        }
         for y in 0..height {
             let row = (region.y as usize + y) * size.width as usize + region.x as usize;
             for (runs, covered) in self.glyph_runs_at[row..row + width]
@@ -733,7 +762,9 @@ impl Reference {
         let mut totals = composition.differential_counters();
         let m = &normalized_perspective(matrix).elements;
         let upright = MatrixClass::of(matrix) == MatrixClass::ScaleTranslate && m[0][0] > 0.0 && m[1][1] > 0.0;
-        let counters = if upright {
+        let counters = if masks_differ_from_skia {
+            &mut totals.glyph_runs_with_other_masks
+        } else if upright {
             &mut totals.glyph_runs
         } else {
             &mut totals.transformed_glyph_runs
@@ -770,7 +801,8 @@ impl Reference {
         }
         counters.pixels_differing += differing;
         counters.runs_differing += u64::from(differing != 0);
-        let logs = first_bad_difference.is_some() && counters.runs_logged < LOGGED_GLYPH_RUN_COUNT;
+        let logs =
+            first_bad_difference.is_some() && !masks_differ_from_skia && counters.runs_logged < LOGGED_GLYPH_RUN_COUNT;
         counters.runs_logged += u64::from(logs);
         drop(totals);
         if logs && let Some((x, y, skia, ours)) = first_bad_difference {
@@ -1491,6 +1523,10 @@ impl Reference {
         let skia_pixels: &[u8] = skia;
         let mut largest = 0u8;
         let mut differing = 0u64;
+        // The pixels under glyph runs whose masks can differ from Skia's coverage, which are counted apart.
+        let mut largest_under_other_masks = 0u8;
+        let mut differing_under_other_masks = 0u64;
+        let other_masks_at = &self.other_masks_at;
         let mut first = None;
         let mut bounds = IntRect::default();
         for y in 0..size.height as usize {
@@ -1503,6 +1539,14 @@ impl Reference {
                 let (a, b) = (&gpu_row[x * 4..][..4], &skia_row[x * 4..][..4]);
                 let difference = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
                 if difference == 0 {
+                    continue;
+                }
+                if other_masks_at
+                    .get(y * size.width as usize + x)
+                    .is_some_and(|other| *other)
+                {
+                    differing_under_other_masks += 1;
+                    largest_under_other_masks = largest_under_other_masks.max(difference);
                     continue;
                 }
                 differing += 1;
@@ -1538,7 +1582,7 @@ impl Reference {
             for y in 0..size.height as usize {
                 for x in 0..width {
                     let runs = runs_at[y * width + x];
-                    if runs == 0 {
+                    if runs == 0 || other_masks_at.get(y * width + x).is_some_and(|other| *other) {
                         continue;
                     }
                     let (a, b) = (&gpu[y * row_size + x * 4..][..4], &skia[y * stride + x * 4..][..4]);
@@ -1597,6 +1641,11 @@ impl Reference {
         let mut totals = composition.differential_counters();
         totals.compared += 1;
         totals.scratch_left_with_pixels += u64::from(scratch_left_with_pixels);
+        if largest_under_other_masks > 1 {
+            totals.paints_beyond_one_level_under_other_masks += 1;
+            totals.pixels_under_other_masks_differing += differing_under_other_masks;
+            totals.largest_under_other_masks = totals.largest_under_other_masks.max(largest_under_other_masks);
+        }
         totals.wider_bounds_pixels += wider_pixels.0;
         totals.wider_bounds_pixels_beyond_one_level += wider_pixels.1;
         totals.wider_bounds_largest_difference = totals.wider_bounds_largest_difference.max(wider_pixels.2);

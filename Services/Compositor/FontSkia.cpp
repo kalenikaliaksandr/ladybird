@@ -209,6 +209,9 @@ Gfx::FontRasterizerData& font_data(Gfx::Font const& font)
 #if defined(USE_FONTCONFIG)
 Gfx::FontRenderingOptions rendering_options(Gfx::Font const& font, float scale, Gfx::FontRasterizerData& data)
 {
+    if (s_use_test_font_rendering)
+        return { .hinting_style = Gfx::FontHintingStyle::Normal, .force_autohinting = false, .allows_lcd_text = false };
+
     auto& memo = data.rendering_options_memo;
     auto value = memo.load(AK::MemoryOrder::memory_order_relaxed);
     if ((value & rendering_options_memo_holds_answer) != 0 && bit_cast<float>(static_cast<u32>(value >> 32)) == scale) {
@@ -293,18 +296,26 @@ Optional<SkFont> skia_font(Gfx::Font const& font, float scale, [[maybe_unused]] 
         sk_font.setSkewX(-AK::tan(AK::to_radians(synthesis.oblique_angle)));
 
 #if defined(USE_FONTCONFIG)
-    if (s_use_test_font_rendering) {
-        sk_font.setHinting(SkFontHinting::kNormal);
-    } else {
-        auto options = rendering_options(font, scale, data);
-        sk_font.setHinting(to_skia_hinting(options.hinting_style));
-        sk_font.setForceAutoHinting(options.force_autohinting);
-        if (requests_lcd_text && options.allows_lcd_text)
-            sk_font.setEdging(SkFont::Edging::kSubpixelAntiAlias);
-    }
+    auto options = rendering_options(font, scale, data);
+    sk_font.setHinting(to_skia_hinting(options.hinting_style));
+    sk_font.setForceAutoHinting(options.force_autohinting);
+    if (requests_lcd_text && options.allows_lcd_text)
+        sk_font.setEdging(SkFont::Edging::kSubpixelAntiAlias);
 #endif
 
     return sk_font;
 }
+
+bool uses_test_font_rendering()
+{
+    return s_use_test_font_rendering;
+}
+
+#if defined(USE_FONTCONFIG)
+Gfx::FontRenderingOptions font_rendering_options(Gfx::Font const& font, float scale)
+{
+    return rendering_options(font, scale, font_data(font));
+}
+#endif
 
 }

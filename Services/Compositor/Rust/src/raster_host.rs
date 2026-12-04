@@ -342,6 +342,9 @@ pub struct FfiGlyphRunFont {
     pub ascent: f32,
     /// Whether the masks depend on the color only through its luminance class. Else they depend on its RGB.
     pub masks_follow_luminance: bool,
+    /// Whether the masks can differ from the coverage that Skia draws for the run, as those that FreeType makes for a
+    /// synthetic bold do.
+    pub masks_differ_from_skia: bool,
     /// Everything else that the masks depend on: the typeface, the size and style of the font, the linear part of the
     /// matrix, and the text settings of the surface. Equal words name the same masks.
     pub strike: [u32; STRIKE_WORDS],
@@ -415,9 +418,9 @@ pub struct FfiRasterHost {
     /// Writes how Skia draws the glyphs of the run.
     pub glyph_run_font: unsafe extern "C" fn(*mut c_void, *const FfiGlyphRun, *mut FfiGlyphRunFont),
     /// Makes the masks of glyphs of a run that Skia draws from masks, as Skia draws each glyph alone in the color, which
-    /// is opaque. Hands each mask to the receiver with the index of its request, the rect it covers next to the pixel
-    /// that the glyph is placed at, and its coverage, one byte per pixel, row after row. A rect with a negative width
-    /// tells that no mask could be made.
+    /// is opaque: with FreeType on Linux, and with Skia elsewhere. Hands each mask to the receiver with the index of its
+    /// request, the rect it covers next to the pixel that the glyph is placed at, and its coverage, one byte per pixel,
+    /// row after row. A rect with a negative width tells that no mask could be made.
     pub make_glyph_masks: unsafe extern "C" fn(
         *mut c_void,
         *const FfiGlyphRun,

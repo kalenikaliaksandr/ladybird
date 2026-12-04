@@ -33,6 +33,14 @@ enum class FontSubpixelOrder {
     VerticalBGR,
 };
 
+// How LCD text is filtered against color fringes.
+enum class FontLcdFilter {
+    None,
+    Default,
+    Light,
+    Legacy,
+};
+
 struct FontRenderingOptions {
     FontHintingStyle hinting_style { FontHintingStyle::Normal };
     bool force_autohinting { false };
@@ -49,6 +57,7 @@ public:
 
     FontRenderingOptions rendering_options_for_font(Utf16FlyString const& family, float pixel_size, u16 weight, u8 slope);
     FontSubpixelOrder subpixel_order() const;
+    FontLcdFilter lcd_filter() const;
 
 private:
     friend class AK::NeverDestroyed<GlobalFontConfig>;

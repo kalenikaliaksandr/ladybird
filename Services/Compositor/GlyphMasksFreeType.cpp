@@ -1,0 +1,502 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#include <AK/Math.h>
+#include <AK/NeverDestroyed.h>
+#include <AK/NonnullOwnPtr.h>
+#include <Compositor/GlyphMasksFreeType.h>
+#include <LibGfx/Font/Font.h>
+#include <LibGfx/Font/Typeface.h>
+#include <LibGfx/Rect.h>
+
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#include FT_LCD_FILTER_H
+#include FT_MULTIPLE_MASTERS_H
+#include FT_OUTLINE_H
+#include FT_SIZES_H
+
+namespace Compositor {
+
+// The coverage of a mask for each coverage that FreeType renders, by the luminance class of the color of the text.
+// Dark text gets thinner and light text gets thicker, so that text keeps its weight where it is blended with its
+// background in sRGB. The tables were measured against the masks that the Compositor drew before: with the text
+// contrast 0.2 and the text gamma 1.2 of Linux, and with the fixed text settings of tests.
+static constexpr u8 linux_coverage[8][256] = {
+    { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 238, 239, 240, 241, 242, 243, 245, 246, 247, 249, 250, 251, 253, 255 },
+    { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255 },
+    { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 218, 219, 220, 221, 222, 223, 224, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255 },
+    { 0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 219, 220, 221, 222, 223, 224, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 249, 250, 251, 252, 253, 254, 255 },
+    { 0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199, 200, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 227, 228, 229, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 250, 251, 252, 253, 254, 255 },
+    { 0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 223, 224, 225, 226, 227, 228, 229, 230, 231, 232, 233, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 251, 252, 253, 254, 255 },
+    { 0, 1, 3, 4, 5, 6, 8, 9, 10, 11, 12, 14, 15, 16, 17, 18, 20, 21, 22, 23, 24, 26, 27, 28, 29, 30, 31, 33, 34, 35, 36, 37, 38, 39, 41, 42, 43, 44, 45, 46, 47, 48, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 220, 221, 222, 223, 224, 225, 226, 227, 228, 229, 229, 230, 231, 232, 233, 234, 235, 236, 237, 237, 238, 239, 240, 241, 242, 243, 244, 244, 245, 246, 247, 248, 249, 250, 251, 252, 252, 253, 254, 255 },
+    { 0, 2, 4, 6, 8, 9, 11, 12, 14, 15, 17, 18, 19, 21, 22, 23, 25, 26, 27, 29, 30, 31, 32, 34, 35, 36, 37, 38, 40, 41, 42, 43, 44, 46, 47, 48, 49, 50, 51, 52, 54, 55, 56, 57, 58, 59, 60, 61, 62, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 188, 189, 190, 191, 192, 193, 194, 195, 196, 196, 197, 198, 199, 200, 201, 202, 203, 203, 204, 205, 206, 207, 208, 209, 210, 210, 211, 212, 213, 214, 215, 216, 217, 217, 218, 219, 220, 221, 222, 223, 223, 224, 225, 226, 227, 228, 229, 229, 230, 231, 232, 233, 234, 235, 235, 236, 237, 238, 239, 240, 241, 241, 242, 243, 244, 245, 246, 247, 247, 248, 249, 250, 251, 252, 252, 253, 254, 255 },
+};
+
+static constexpr u8 test_coverage[8][256] = {
+    { 0, 1, 1, 2, 3, 3, 4, 5, 5, 6, 7, 7, 8, 9, 9, 10, 11, 11, 12, 13, 13, 14, 15, 15, 16, 17, 17, 18, 19, 19, 20, 21, 21, 22, 23, 23, 24, 25, 26, 26, 27, 28, 28, 29, 30, 30, 31, 32, 32, 33, 34, 34, 35, 36, 37, 37, 38, 39, 39, 40, 41, 41, 42, 43, 44, 44, 45, 46, 46, 47, 48, 48, 49, 50, 51, 51, 52, 53, 53, 54, 55, 56, 56, 57, 58, 59, 59, 60, 61, 61, 62, 63, 64, 64, 65, 66, 67, 67, 68, 69, 69, 70, 71, 72, 72, 73, 74, 75, 75, 76, 77, 78, 78, 79, 80, 81, 81, 82, 83, 84, 85, 85, 86, 87, 88, 88, 89, 90, 91, 92, 92, 93, 94, 95, 95, 96, 97, 98, 99, 99, 100, 101, 102, 103, 103, 104, 105, 106, 107, 108, 108, 109, 110, 111, 112, 113, 113, 114, 115, 116, 117, 118, 118, 119, 120, 121, 122, 123, 124, 125, 125, 126, 127, 128, 129, 130, 131, 132, 133, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 166, 167, 168, 169, 170, 171, 173, 174, 175, 176, 177, 179, 180, 181, 183, 184, 185, 187, 188, 190, 191, 192, 194, 196, 197, 199, 200, 202, 204, 206, 208, 210, 212, 214, 216, 218, 221, 224, 226, 230, 233, 237, 242, 249, 255 },
+    { 0, 1, 1, 2, 3, 4, 4, 5, 6, 6, 7, 8, 8, 9, 10, 11, 11, 12, 13, 13, 14, 15, 16, 16, 17, 18, 18, 19, 20, 21, 21, 22, 23, 24, 24, 25, 26, 26, 27, 28, 29, 29, 30, 31, 32, 32, 33, 34, 35, 35, 36, 37, 38, 38, 39, 40, 40, 41, 42, 43, 43, 44, 45, 46, 46, 47, 48, 49, 50, 50, 51, 52, 53, 53, 54, 55, 56, 56, 57, 58, 59, 60, 60, 61, 62, 63, 63, 64, 65, 66, 67, 67, 68, 69, 70, 71, 71, 72, 73, 74, 75, 75, 76, 77, 78, 79, 79, 80, 81, 82, 83, 83, 84, 85, 86, 87, 88, 88, 89, 90, 91, 92, 93, 93, 94, 95, 96, 97, 98, 98, 99, 100, 101, 102, 103, 104, 105, 105, 106, 107, 108, 109, 110, 111, 112, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 163, 164, 165, 166, 167, 168, 169, 170, 172, 173, 174, 175, 176, 178, 179, 180, 181, 183, 184, 185, 186, 188, 189, 190, 192, 193, 194, 196, 197, 198, 200, 201, 203, 204, 206, 207, 209, 210, 212, 214, 215, 217, 219, 220, 222, 224, 226, 228, 229, 231, 233, 236, 238, 240, 242, 245, 247, 250, 252, 255 },
+    { 0, 1, 2, 2, 3, 4, 5, 6, 6, 7, 8, 9, 10, 10, 11, 12, 13, 14, 14, 15, 16, 17, 18, 18, 19, 20, 21, 22, 23, 23, 24, 25, 26, 27, 27, 28, 29, 30, 31, 32, 32, 33, 34, 35, 36, 37, 37, 38, 39, 40, 41, 42, 42, 43, 44, 45, 46, 47, 47, 48, 49, 50, 51, 52, 53, 53, 54, 55, 56, 57, 58, 58, 59, 60, 61, 62, 63, 64, 65, 65, 66, 67, 68, 69, 70, 71, 72, 72, 73, 74, 75, 76, 77, 78, 79, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 175, 176, 177, 178, 179, 180, 181, 182, 183, 185, 186, 187, 188, 189, 190, 192, 193, 194, 195, 196, 197, 199, 200, 201, 202, 204, 205, 206, 207, 208, 210, 211, 212, 213, 215, 216, 217, 219, 220, 221, 222, 224, 225, 226, 228, 229, 231, 232, 233, 235, 236, 237, 239, 240, 242, 243, 245, 246, 247, 249, 250, 252, 253, 255 },
+    { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255 },
+    { 0, 1, 3, 4, 5, 7, 8, 9, 10, 12, 13, 14, 15, 17, 18, 19, 21, 22, 23, 24, 26, 27, 28, 29, 31, 32, 33, 34, 35, 37, 38, 39, 40, 41, 43, 44, 45, 46, 47, 49, 50, 51, 52, 53, 55, 56, 57, 58, 59, 60, 62, 63, 64, 65, 66, 67, 68, 70, 71, 72, 73, 74, 75, 76, 77, 79, 80, 81, 82, 83, 84, 85, 86, 87, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195, 195, 196, 197, 198, 199, 200, 201, 202, 202, 203, 204, 205, 206, 207, 208, 208, 209, 210, 211, 212, 213, 214, 214, 215, 216, 217, 218, 219, 219, 220, 221, 222, 223, 224, 224, 225, 226, 227, 228, 229, 229, 230, 231, 232, 233, 234, 234, 235, 236, 237, 238, 238, 239, 240, 241, 242, 242, 243, 244, 245, 246, 246, 247, 248, 249, 250, 250, 251, 252, 253, 253, 254, 255 },
+    { 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 19, 21, 23, 25, 26, 28, 30, 32, 33, 35, 37, 38, 40, 41, 43, 45, 46, 48, 49, 51, 52, 54, 55, 57, 58, 59, 61, 62, 64, 65, 67, 68, 69, 71, 72, 73, 75, 76, 77, 79, 80, 81, 82, 84, 85, 86, 87, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 101, 102, 103, 104, 105, 106, 107, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 157, 158, 159, 160, 161, 162, 163, 164, 165, 165, 166, 167, 168, 169, 170, 171, 171, 172, 173, 174, 175, 176, 176, 177, 178, 179, 180, 181, 181, 182, 183, 184, 185, 185, 186, 187, 188, 189, 189, 190, 191, 192, 193, 193, 194, 195, 196, 196, 197, 198, 199, 200, 200, 201, 202, 203, 203, 204, 205, 206, 206, 207, 208, 208, 209, 210, 211, 211, 212, 213, 214, 214, 215, 216, 216, 217, 218, 219, 219, 220, 221, 221, 222, 223, 223, 224, 225, 226, 226, 227, 228, 228, 229, 230, 230, 231, 232, 232, 233, 234, 234, 235, 236, 236, 237, 238, 238, 239, 240, 240, 241, 242, 242, 243, 244, 244, 245, 246, 246, 247, 247, 248, 249, 249, 250, 251, 251, 252, 253, 253, 254, 254, 255 },
+    { 0, 4, 8, 12, 16, 19, 22, 25, 28, 31, 33, 36, 38, 41, 43, 45, 47, 50, 52, 54, 56, 58, 60, 61, 63, 65, 67, 69, 70, 72, 74, 75, 77, 78, 80, 82, 83, 85, 86, 87, 89, 90, 92, 93, 94, 96, 97, 98, 100, 101, 102, 104, 105, 106, 107, 108, 110, 111, 112, 113, 114, 115, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 130, 131, 132, 133, 134, 135, 136, 137, 138, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 151, 152, 153, 154, 155, 156, 157, 158, 158, 159, 160, 161, 162, 163, 163, 164, 165, 166, 167, 167, 168, 169, 170, 171, 171, 172, 173, 174, 175, 175, 176, 177, 178, 178, 179, 180, 181, 181, 182, 183, 184, 184, 185, 186, 186, 187, 188, 189, 189, 190, 191, 191, 192, 193, 194, 194, 195, 196, 196, 197, 198, 198, 199, 200, 200, 201, 202, 202, 203, 204, 204, 205, 206, 206, 207, 208, 208, 209, 209, 210, 211, 211, 212, 213, 213, 214, 215, 215, 216, 216, 217, 218, 218, 219, 219, 220, 221, 221, 222, 222, 223, 224, 224, 225, 225, 226, 227, 227, 228, 228, 229, 229, 230, 231, 231, 232, 232, 233, 233, 234, 235, 235, 236, 236, 237, 237, 238, 239, 239, 240, 240, 241, 241, 242, 242, 243, 243, 244, 245, 245, 246, 246, 247, 247, 248, 248, 249, 249, 250, 250, 251, 251, 252, 252, 253, 253, 254, 254, 255 },
+    { 0, 13, 22, 28, 34, 38, 42, 46, 50, 53, 56, 59, 61, 64, 66, 69, 71, 73, 75, 77, 79, 81, 83, 85, 86, 88, 90, 92, 93, 95, 96, 98, 99, 101, 102, 104, 105, 106, 108, 109, 110, 112, 113, 114, 115, 117, 118, 119, 120, 121, 122, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 148, 149, 150, 151, 152, 153, 154, 155, 155, 156, 157, 158, 159, 159, 160, 161, 162, 163, 163, 164, 165, 166, 167, 167, 168, 169, 170, 170, 171, 172, 173, 173, 174, 175, 175, 176, 177, 178, 178, 179, 180, 180, 181, 182, 182, 183, 184, 185, 185, 186, 187, 187, 188, 189, 189, 190, 190, 191, 192, 192, 193, 194, 194, 195, 196, 196, 197, 197, 198, 199, 199, 200, 200, 201, 202, 202, 203, 203, 204, 205, 205, 206, 206, 207, 208, 208, 209, 209, 210, 210, 211, 212, 212, 213, 213, 214, 214, 215, 215, 216, 216, 217, 218, 218, 219, 219, 220, 220, 221, 221, 222, 222, 223, 223, 224, 224, 225, 226, 226, 227, 227, 228, 228, 229, 229, 230, 230, 231, 231, 232, 232, 233, 233, 234, 234, 235, 235, 236, 236, 237, 237, 238, 238, 238, 239, 239, 240, 240, 241, 241, 242, 242, 243, 243, 244, 244, 245, 245, 246, 246, 246, 247, 247, 248, 248, 249, 249, 250, 250, 251, 251, 251, 252, 252, 253, 253, 254, 254, 255, 255 },
+};
+
+// A mask that is larger than this on a side is not made.
+static constexpr unsigned largest_mask_side = 2048;
+
+// The faces that are kept open, and the sizes that are kept for each face.
+static constexpr size_t most_faces = 32;
+static constexpr size_t most_sizes_per_face = 8;
+
+namespace {
+
+struct CachedSize {
+    FT_F26Dot6 width { 0 };
+    FT_F26Dot6 height { 0 };
+    FT_Size size { nullptr };
+    u64 last_use { 0 };
+};
+
+// A face of font data with variations. The face holds the data, so the entry keeps it alive.
+struct CachedFace {
+    AK_MAKE_NONCOPYABLE(CachedFace);
+    AK_MAKE_NONMOVABLE(CachedFace);
+    AK_ALLOC_WITH_KMALLOC;
+
+public:
+    CachedFace() = default;
+    ~CachedFace()
+    {
+        // NB: This also frees the sizes of the face.
+        if (face)
+            FT_Done_Face(face);
+    }
+
+    RefPtr<Gfx::Typeface::FontDataBacking> backing;
+    u32 collection_index { 0 };
+    Vector<Gfx::FontVariationAxis> axes;
+    FT_Face face { nullptr };
+    // Why the face cannot be drawn with, where it cannot.
+    Optional<FreeTypeMaskFallback> failure;
+    Vector<CachedSize, most_sizes_per_face> sizes;
+    u64 last_use { 0 };
+};
+
+class FaceCache {
+public:
+    static FaceCache& the()
+    {
+        static NeverDestroyed<FaceCache> cache;
+        return *cache;
+    }
+
+    FT_Library library() const { return m_library; }
+
+    // The face of the font with its size active, or null with the reason that there is none.
+    FT_Face face_at_size(Gfx::Font const& font, FT_F26Dot6 width, FT_F26Dot6 height, FreeTypeMaskFallback& reason)
+    {
+        auto* found = face_of(font, reason);
+        if (!found)
+            return nullptr;
+        auto& entry = *found;
+        ++m_clock;
+        entry.last_use = m_clock;
+        for (auto& size : entry.sizes) {
+            if (size.width == width && size.height == height) {
+                size.last_use = m_clock;
+                FT_Activate_Size(size.size);
+                return entry.face;
+            }
+        }
+        CachedSize* size = nullptr;
+        if (entry.sizes.size() < most_sizes_per_face) {
+            FT_Size new_size = nullptr;
+            if (FT_New_Size(entry.face, &new_size) != 0) {
+                reason = FreeTypeMaskFallback::FaceNotLoaded;
+                return nullptr;
+            }
+            entry.sizes.append({ .size = new_size });
+            size = &entry.sizes.last();
+        } else {
+            size = &entry.sizes[0];
+            for (auto& candidate : entry.sizes) {
+                if (candidate.last_use < size->last_use)
+                    size = &candidate;
+            }
+        }
+        FT_Activate_Size(size->size);
+        if (FT_Set_Char_Size(entry.face, width, height, 72, 72) != 0) {
+            // The size object holds no usable size now.
+            size->width = 0;
+            size->height = 0;
+            reason = FreeTypeMaskFallback::FaceNotLoaded;
+            return nullptr;
+        }
+        size->width = width;
+        size->height = height;
+        size->last_use = m_clock;
+        return entry.face;
+    }
+
+private:
+    friend class AK::NeverDestroyed<FaceCache>;
+
+    FaceCache()
+    {
+        if (FT_Init_FreeType(&m_library) != 0)
+            m_library = nullptr;
+    }
+
+    CachedFace* face_of(Gfx::Font const& font, FreeTypeMaskFallback& reason)
+    {
+        auto const& typeface = font.typeface();
+        auto backing = typeface.font_data_backing();
+        if (!backing) {
+            reason = FreeTypeMaskFallback::NoFontData;
+            return nullptr;
+        }
+        auto axes = font.variation_settings().to_sorted_list();
+        for (auto& entry : m_faces) {
+            if (entry->backing.ptr() != backing.ptr() || entry->collection_index != typeface.collection_index() || entry->axes != axes)
+                continue;
+            if (entry->failure.has_value()) {
+                reason = *entry->failure;
+                return nullptr;
+            }
+            return entry.ptr();
+        }
+
+        auto entry = make<CachedFace>();
+        entry->backing = backing;
+        entry->collection_index = typeface.collection_index();
+        entry->axes = move(axes);
+        entry->failure = open_face(*entry);
+        if (m_faces.size() == most_faces) {
+            size_t oldest = 0;
+            for (size_t i = 1; i < m_faces.size(); ++i) {
+                if (m_faces[i]->last_use < m_faces[oldest]->last_use)
+                    oldest = i;
+            }
+            m_faces.remove(oldest);
+        }
+        m_faces.append(move(entry));
+        auto& added = *m_faces.last();
+        if (added.failure.has_value()) {
+            reason = *added.failure;
+            return nullptr;
+        }
+        return &added;
+    }
+
+    Optional<FreeTypeMaskFallback> open_face(CachedFace& entry)
+    {
+        if (!m_library)
+            return FreeTypeMaskFallback::FaceNotLoaded;
+        auto bytes = entry.backing->bytes();
+        if (FT_New_Memory_Face(m_library, bytes.data(), static_cast<FT_Long>(bytes.size()), static_cast<FT_Long>(entry.collection_index), &entry.face) != 0) {
+            entry.face = nullptr;
+            return FreeTypeMaskFallback::FaceNotLoaded;
+        }
+        if (!FT_IS_SCALABLE(entry.face))
+            return FreeTypeMaskFallback::NotScalable;
+        if (entry.axes.is_empty() || !FT_HAS_MULTIPLE_MASTERS(entry.face))
+            return {};
+
+        // Axes that the font asks for take the values given, and the others keep those of the face.
+        FT_MM_Var* variations = nullptr;
+        if (FT_Get_MM_Var(entry.face, &variations) != 0)
+            return FreeTypeMaskFallback::FaceNotLoaded;
+        Vector<FT_Fixed> coordinates;
+        coordinates.resize(variations->num_axis);
+        if (FT_Get_Var_Design_Coordinates(entry.face, variations->num_axis, coordinates.data()) != 0) {
+            for (FT_UInt i = 0; i < variations->num_axis; ++i)
+                coordinates[i] = variations->axis[i].def;
+        }
+        for (FT_UInt i = 0; i < variations->num_axis; ++i) {
+            auto const& axis = variations->axis[i];
+            for (auto const& asked : entry.axes) {
+                if (asked.tag.to_u32() != axis.tag)
+                    continue;
+                auto value = static_cast<FT_Fixed>(AK::round(static_cast<double>(asked.value) * 65536.0));
+                coordinates[i] = clamp(value, axis.minimum, axis.maximum);
+            }
+        }
+        auto error = FT_Set_Var_Design_Coordinates(entry.face, variations->num_axis, coordinates.data());
+        FT_Done_MM_Var(m_library, variations);
+        if (error != 0)
+            return FreeTypeMaskFallback::FaceNotLoaded;
+        return {};
+    }
+
+    FT_Library m_library { nullptr };
+    Vector<NonnullOwnPtr<CachedFace>> m_faces;
+    u64 m_clock { 0 };
+};
+
+// How the glyphs of a run are loaded and moved before they are rendered.
+struct RunRaster {
+    FT_F26Dot6 width { 0 };
+    FT_F26Dot6 height { 0 };
+    FT_Int32 load_flags { 0 };
+    FT_Matrix matrix {};
+    bool transforms { false };
+    // The strength of a synthetic bold, in 26.6 pixels, or 0.
+    FT_Pos embolden { 0 };
+    u8 const* coverage { nullptr };
+};
+
+// NB: This cuts the fraction off toward zero, as the text drawn before did: rounding moves the glyphs of a synthetic
+//     oblique by a few levels of coverage.
+FT_Fixed to_fixed(double value)
+{
+    return static_cast<FT_Fixed>(value * 65536.0);
+}
+
+// How much a synthetic bold grows a glyph of this size in pixels, in all: 1/24 of the size at 9 pixels, falling to 1/32
+// at 5 pixels and at 36 pixels and above. The share was measured to keep the weight of the bold that was drawn before.
+double synthetic_bold_strength(double size)
+{
+    auto share = size < 9
+        ? mix(1.0 / 32, 1.0 / 24, clamp((size - 5) / 4, 0.0, 1.0))
+        : mix(1.0 / 24, 1.0 / 32, clamp((size - 9) / 27, 0.0, 1.0));
+    return size * share;
+}
+
+Optional<RunRaster> run_raster(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, FreeTypeMaskSettings settings, Gfx::Color color)
+{
+    auto size = static_cast<double>(font.pixel_size() * run.scale);
+    auto synthesis = font.synthesis();
+    // NB: The y axis runs down, so a slant that tips the tops of the glyphs toward the end of the line is a negative
+    //     skew, as for Skia's fonts.
+    double skew = synthesis.oblique_angle != 0 ? -AK::tan(AK::to_radians(synthesis.oblique_angle)) : 0;
+
+    // The linear part of the matrix of the run, after the skew of the font: x' = l00 x + l01 y and y' = l10 x + l11 y.
+    double a = run.matrix_scale_x;
+    double b = run.matrix_skew_y;
+    double c = run.matrix_skew_x;
+    double d = run.matrix_scale_y;
+    double l00 = a;
+    double l01 = a * skew + c;
+    double l10 = b;
+    double l11 = b * skew + d;
+
+    // FreeType scales the glyph by the lengths that the matrix gives the axes, and hints it at that size. The rest of
+    // the matrix moves the hinted outline.
+    auto x_scale = AK::sqrt(a * a + b * b);
+    auto y_scale = AK::sqrt(c * c + d * d);
+    if (!(x_scale > 0) || !(y_scale > 0))
+        return {};
+    RunRaster raster;
+    raster.width = static_cast<FT_F26Dot6>(AK::round(size * x_scale * 64));
+    raster.height = static_cast<FT_F26Dot6>(AK::round(size * y_scale * 64));
+    if (raster.width <= 0 || raster.height <= 0)
+        return {};
+    // NB: FreeType's y axis runs up.
+    raster.matrix = {
+        .xx = to_fixed(l00 / x_scale),
+        .xy = to_fixed(-l01 / y_scale),
+        .yx = to_fixed(-l10 / x_scale),
+        .yy = to_fixed(l11 / y_scale),
+    };
+    raster.transforms = raster.matrix.xx != 0x10000 || raster.matrix.xy != 0 || raster.matrix.yx != 0 || raster.matrix.yy != 0x10000;
+
+    // Hinting only applies where the axes of the glyph stay on the axes of the device.
+    bool keeps_axes = (l01 == 0 && l10 == 0) || (l00 == 0 && l11 == 0);
+    raster.load_flags = FT_LOAD_NO_BITMAP;
+#ifdef FT_LOAD_NO_SVG
+    raster.load_flags |= FT_LOAD_NO_SVG;
+#endif
+    if (!keeps_axes || settings.hinting_style == Gfx::FontHintingStyle::None) {
+        raster.load_flags |= FT_LOAD_NO_HINTING;
+    } else {
+        raster.load_flags |= settings.hinting_style == Gfx::FontHintingStyle::Slight ? FT_LOAD_TARGET_LIGHT : FT_LOAD_TARGET_NORMAL;
+        if (settings.force_autohinting)
+            raster.load_flags |= FT_LOAD_FORCE_AUTOHINT;
+    }
+
+    if (synthesis.bold)
+        raster.embolden = static_cast<FT_Pos>(AK::round(synthetic_bold_strength(size * y_scale) * 64));
+    raster.coverage = (settings.for_tests ? test_coverage : linux_coverage)[luminance_class_of(color)];
+    return raster;
+}
+
+// The scratch that masks are built in, which is lent to the receiver.
+Vector<u8>& mask_scratch()
+{
+    static NeverDestroyed<Vector<u8>> scratch;
+    return *scratch;
+}
+
+enum class Channels : u8 {
+    One,
+    Horizontal,
+    Vertical,
+};
+
+// Loads the glyph, synthesizes, moves and renders it in the slot of the face. False where FreeType cannot.
+bool render_glyph(FT_Face face, RunRaster const& raster, RustFFI::FfiGlyphMaskRequest request, Channels channels)
+{
+    if (FT_Load_Glyph(face, request.glyph_id, raster.load_flags) != 0)
+        return false;
+    auto* slot = face->glyph;
+    if (slot->format != FT_GLYPH_FORMAT_OUTLINE)
+        return false;
+    auto* outline = &slot->outline;
+    if (raster.embolden != 0) {
+        // FreeType grows the outline to the right and up, so it is moved back by half of the growth to grow on all sides.
+        FT_Outline_EmboldenXY(outline, raster.embolden, raster.embolden);
+        FT_Outline_Translate(outline, -raster.embolden / 2, -raster.embolden / 2);
+    }
+    if (raster.transforms)
+        FT_Outline_Transform(outline, &raster.matrix);
+    // A quarter of a pixel is 16 in 26.6.
+    FT_Outline_Translate(outline, request.subpixel_x * 16, -request.subpixel_y * 16);
+    // FreeType renders glyphs whose contours overlap, as those of variable fonts often do, at 4 times the resolution on
+    // each axis. The text drawn before rendered them at the resolution of the mask, which also takes less time.
+#ifdef FT_OUTLINE_OVERLAP
+    outline->flags &= ~FT_OUTLINE_OVERLAP;
+#endif
+    auto mode = FT_RENDER_MODE_NORMAL;
+    if (channels == Channels::Horizontal)
+        mode = FT_RENDER_MODE_LCD;
+    else if (channels == Channels::Vertical)
+        mode = FT_RENDER_MODE_LCD_V;
+    return FT_Render_Glyph(slot, mode) == 0;
+}
+
+// Hands the rendered glyph of the slot to the receiver, as coverage adjusted by the table, cut to the pixels that it
+// covers. With LCD channels, the parts are in the order of the bitmap, and `swaps_parts` reverses them.
+void receive_rendered_glyph(FT_GlyphSlot slot, RunRaster const& raster, Channels channels, bool swaps_parts, size_t index, void* receiver, GlyphMaskReceiver receive)
+{
+    auto const& bitmap = slot->bitmap;
+    unsigned columns_per_pixel = channels == Channels::Horizontal ? 3 : 1;
+    unsigned rows_per_pixel = channels == Channels::Vertical ? 3 : 1;
+    unsigned width = bitmap.width / columns_per_pixel;
+    unsigned height = bitmap.rows / rows_per_pixel;
+    unsigned parts = channels == Channels::One ? 1 : 3;
+    auto part_at = [&](unsigned x, unsigned y, unsigned part) -> u8 {
+        auto column = x * columns_per_pixel + (channels == Channels::Horizontal ? part : 0);
+        auto row = y * rows_per_pixel + (channels == Channels::Vertical ? part : 0);
+        return bitmap.buffer[static_cast<ptrdiff_t>(row) * bitmap.pitch + column];
+    };
+
+    // The pixels with coverage.
+    unsigned left = width, top = height, right = 0, bottom = 0;
+    for (unsigned y = 0; y < height; ++y) {
+        for (unsigned x = 0; x < width; ++x) {
+            bool covered = false;
+            for (unsigned part = 0; part < parts && !covered; ++part)
+                covered = part_at(x, y, part) != 0;
+            if (!covered)
+                continue;
+            left = min(left, x);
+            top = min(top, y);
+            right = max(right, x + 1);
+            bottom = max(bottom, y + 1);
+        }
+    }
+    if (right <= left || bottom <= top) {
+        receive(receiver, index, {}, {});
+        return;
+    }
+    auto mask_width = right - left;
+    auto mask_height = bottom - top;
+    if (mask_width > largest_mask_side || mask_height > largest_mask_side) {
+        receive(receiver, index, { 0, 0, -1, -1 }, {});
+        return;
+    }
+
+    auto& mask = mask_scratch();
+    mask.resize(static_cast<size_t>(mask_width) * mask_height * parts);
+    size_t offset = 0;
+    for (unsigned y = top; y < bottom; ++y) {
+        for (unsigned x = left; x < right; ++x) {
+            for (unsigned part = 0; part < parts; ++part)
+                mask[offset++] = raster.coverage[part_at(x, y, swaps_parts ? parts - 1 - part : part)];
+        }
+    }
+    Gfx::IntRect rect { slot->bitmap_left + static_cast<int>(left), -slot->bitmap_top + static_cast<int>(top), static_cast<int>(mask_width), static_cast<int>(mask_height) };
+    receive(receiver, index, rect, mask.span());
+}
+
+void make_masks(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, FreeTypeMaskSettings settings, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, Channels channels, bool swaps_parts, void* receiver, GlyphMaskReceiver receive, Vector<FreeTypeLeftOver>& left_over)
+{
+    auto leave_all = [&](FreeTypeMaskFallback reason) {
+        for (size_t i = 0; i < requests.size(); ++i)
+            left_over.append({ i, reason });
+    };
+    auto raster = run_raster(font, run, settings, color);
+    if (!raster.has_value()) {
+        // Nothing of the glyphs of a run under a matrix that collapses an axis shows.
+        for (size_t i = 0; i < requests.size(); ++i)
+            receive(receiver, i, {}, {});
+        return;
+    }
+    auto reason = FreeTypeMaskFallback::FaceNotLoaded;
+    auto* face = FaceCache::the().face_at_size(font, raster->width, raster->height, reason);
+    if (!face) {
+        leave_all(reason);
+        return;
+    }
+    for (size_t i = 0; i < requests.size(); ++i) {
+        if (!render_glyph(face, *raster, requests[i], channels)) {
+            left_over.append({ i, FreeTypeMaskFallback::GlyphNotLoaded });
+            continue;
+        }
+        receive_rendered_glyph(face->glyph, *raster, channels, swaps_parts, i, receiver, receive);
+    }
+}
+
+FT_LcdFilter to_freetype_lcd_filter(Gfx::FontLcdFilter filter)
+{
+    switch (filter) {
+    case Gfx::FontLcdFilter::None:
+        return FT_LCD_FILTER_NONE;
+    case Gfx::FontLcdFilter::Default:
+        return FT_LCD_FILTER_DEFAULT;
+    case Gfx::FontLcdFilter::Light:
+        return FT_LCD_FILTER_LIGHT;
+    case Gfx::FontLcdFilter::Legacy:
+        return FT_LCD_FILTER_LEGACY;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+}
+
+unsigned luminance_class_of(Gfx::Color color)
+{
+    auto widened = [](u8 channel) {
+        unsigned top = channel >> 5;
+        return top << 5 | top << 2 | top >> 1;
+    };
+    return ((54 * widened(color.red()) + 183 * widened(color.green()) + 19 * widened(color.blue())) >> 8) >> 5;
+}
+
+void make_glyph_masks_with_freetype(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, FreeTypeMaskSettings settings, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, void* receiver, GlyphMaskReceiver receive, Vector<FreeTypeLeftOver>& left_over)
+{
+    make_masks(font, run, settings, color, requests, Channels::One, false, receiver, receive, left_over);
+}
+
+void make_lcd_glyph_masks_with_freetype(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, FreeTypeMaskSettings settings, Gfx::FontSubpixelOrder order, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, void* receiver, GlyphMaskReceiver receive, Vector<FreeTypeLeftOver>& left_over)
+{
+    // NB: A build of FreeType without LCD filters answers an error here, and renders each part from the outline at the
+    //     place of the part instead.
+    static bool filter_is_set = false;
+    if (!filter_is_set) {
+        filter_is_set = true;
+        if (auto library = FaceCache::the().library())
+            (void)FT_Library_SetLcdFilter(library, to_freetype_lcd_filter(Gfx::GlobalFontConfig::the().lcd_filter()));
+    }
+    bool is_vertical = order == Gfx::FontSubpixelOrder::VerticalRGB || order == Gfx::FontSubpixelOrder::VerticalBGR;
+    bool swaps_parts = order == Gfx::FontSubpixelOrder::BGR || order == Gfx::FontSubpixelOrder::VerticalBGR;
+    make_masks(font, run, settings, color, requests, is_vertical ? Channels::Vertical : Channels::Horizontal, swaps_parts, receiver, receive, left_over);
+}
+
+}

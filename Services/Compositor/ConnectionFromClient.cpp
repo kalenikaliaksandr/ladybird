@@ -8,6 +8,7 @@
 #include <Compositor/ConnectionFromClient.h>
 #include <Compositor/ConnectionFromPresentation.h>
 #include <Compositor/ConnectionFromWebContent.h>
+#include <Compositor/GlyphMasks.h>
 #include <LibCompositing/FontServiceClient.h>
 #include <LibCore/Process.h>
 #include <LibIPC/Transport.h>
@@ -26,6 +27,7 @@ void ConnectionFromClient::die()
 {
     for (auto& [id, connection] : m_web_content_connections)
         connection->notify_compositor_lost();
+    log_glyph_mask_totals_before_exit();
     Core::Process::terminate_immediately(0);
 }
 
