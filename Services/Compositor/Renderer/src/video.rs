@@ -30,6 +30,7 @@
 
 use crate::source_color::{self, ColorSpace, ParametricCurve, TransferFunction};
 use ak::math::exp2;
+use std::time::{Duration, Instant};
 
 /// A frame of video.
 #[derive(Clone, Copy, Debug)]
@@ -267,6 +268,8 @@ pub(crate) struct VideoConverter {
     free: Vec<PlaneSet>,
     /// The buffers of the parameters of sets over textures of the caller, with the parameters that each holds.
     free_parameters: Vec<(PlaneLayout, wgpu::Buffer, Box<Parameters>)>,
+    /// When a frame last took a set, see `drop_idle()`.
+    used_at: Instant,
 }
 
 impl VideoConverter {
@@ -351,6 +354,7 @@ impl VideoConverter {
             sampler,
             free: Vec::new(),
             free_parameters: Vec::new(),
+            used_at: Instant::now(),
         }
     }
 
@@ -364,6 +368,7 @@ impl VideoConverter {
     ) -> Result<(PlaneSet, Vec<Upload<'f>>), FrameError> {
         let layout = plane_layout(frame)?;
         let parameters = parameters(frame, layout)?;
+        self.used_at = Instant::now();
         let mut set = match frame.planes {
             VideoPlanes::BiplanarTextures { y, uv } => self.create_set_of_caller(device, layout, [y, uv]),
             _ => match self.free.iter().position(|set| set.layout == layout) {
@@ -562,6 +567,14 @@ impl VideoConverter {
     pub(crate) fn trim(&mut self) {
         self.free.clear();
         self.free_parameters.clear();
+    }
+
+    /// Drops the textures of planes and the buffers of parameters that the pool holds where no frame took a set for
+    /// `keep`.
+    pub(crate) fn drop_idle(&mut self, keep: Duration) {
+        if self.used_at.elapsed() >= keep {
+            self.trim();
+        }
     }
 }
 

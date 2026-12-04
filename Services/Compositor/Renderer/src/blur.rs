@@ -33,6 +33,7 @@ use ak::math::exp;
 use bytemuck::{Pod, Zeroable};
 use std::collections::HashMap;
 use std::f64::consts::PI;
+use std::time::{Duration, Instant};
 
 /// Skia's blur image filter samples a Gaussian below this sigma, and applies three box blurs from it on.
 const BOX_SIGMA: f64 = 2.0;
@@ -595,12 +596,14 @@ impl PooledTexture {
 ///
 /// The sides are multiples of POOL_SIDE_STEP up to MAX_POOL_SIDE, and a need takes a free texture that is at most
 /// twice as large, so that similar needs share textures. A free texture that POOL_KEEP_ROUNDS draw lists and blurs in a
-/// row did not use is dropped, and the free textures take at most POOL_FREE_BUDGET bytes, the oldest going first. The
+/// row did not use is dropped, and so is one that no frame took for a time, see `drop_idle()`. The free textures take
+/// at most POOL_FREE_BUDGET bytes, the oldest going first. The
 /// textures in use have limits of their own: a draw list takes at most MAX_SHADOW_PAGES pages of two textures each,
 /// with at most MAX_SHADOW_TEXELS texels of regions, and a blur two textures for the texels that it reads.
 #[derive(Default)]
 pub(crate) struct TexturePool {
-    free: Vec<(PooledTexture, u64)>,
+    /// The free textures, with the round and the time at which they were given back.
+    free: Vec<(PooledTexture, u64, Instant)>,
     round: u64,
     /// The bytes of the textures given out and not yet given back, and the most at once since the last round.
     in_use_bytes: u64,
@@ -625,12 +628,12 @@ impl TexturePool {
             .free
             .iter()
             .enumerate()
-            .filter(|(_, (texture, _))| {
+            .filter(|(_, (texture, _, _))| {
                 let (free_width, free_height) = texture.size();
                 let free_area = u64::from(free_width) * u64::from(free_height);
                 texture.format == format && free_width >= width && free_height >= height && free_area <= 2 * area
             })
-            .min_by_key(|(_, (texture, _))| texture.bytes())
+            .min_by_key(|(_, (texture, _, _))| texture.bytes())
             .map(|(index, _)| index);
         let texture = match found {
             Some(index) => self.free.swap_remove(index).0,
@@ -643,17 +646,17 @@ impl TexturePool {
 
     pub(crate) fn release(&mut self, texture: PooledTexture) {
         self.in_use_bytes -= texture.bytes();
-        self.free.push((texture, self.round));
+        self.free.push((texture, self.round, Instant::now()));
     }
 
     /// Ends a draw list or a blur: drops the free textures that are too old or over the budget. Returns the most bytes
     /// in use at once during the round.
     pub(crate) fn end_round(&mut self) -> u64 {
         let round = self.round;
-        self.free.retain(|(_, last_use)| round - last_use < POOL_KEEP_ROUNDS);
-        self.free.sort_by_key(|(_, last_use)| std::cmp::Reverse(*last_use));
+        self.free.retain(|(_, last_use, _)| round - last_use < POOL_KEEP_ROUNDS);
+        self.free.sort_by_key(|(_, last_use, _)| std::cmp::Reverse(*last_use));
         let mut bytes = 0;
-        self.free.retain(|(texture, _)| {
+        self.free.retain(|(texture, _, _)| {
             bytes += texture.bytes();
             bytes <= POOL_FREE_BUDGET
         });
@@ -669,7 +672,7 @@ impl TexturePool {
     }
 
     pub(crate) fn free_bytes(&self) -> u64 {
-        self.free.iter().map(|(texture, _)| texture.bytes()).sum()
+        self.free.iter().map(|(texture, _, _)| texture.bytes()).sum()
     }
 
     pub(crate) fn in_use_bytes(&self) -> u64 {
@@ -679,6 +682,12 @@ impl TexturePool {
     /// Drops the free textures.
     pub(crate) fn trim(&mut self) {
         self.free.clear();
+    }
+
+    /// Drops the free textures that were given back `keep` ago or earlier: a frame takes them again within a frame,
+    /// and an idle renderer runs no rounds, see `end_round()`.
+    pub(crate) fn drop_idle(&mut self, keep: Duration) {
+        self.free.retain(|(_, _, given_back)| given_back.elapsed() < keep);
     }
 }
 

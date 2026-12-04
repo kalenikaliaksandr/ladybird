@@ -17,10 +17,16 @@
 //! A region holds what the job of the shadow in shadow.rs makes, so a shadow from the cache gives the pixels of a
 //! shadow whose list makes its own region. Its key holds all that its texels depend on, see shadow.rs.
 //!
-//! The page and the scratch textures are made on first use and kept until `trim()`. When a new region does not fit
-//! into the page, the regions that no list of the pending frame reads go, the least recently used first. The new
-//! regions of a frame fit one scratch texture; a shadow whose region does not fit any more, or does not fit the page,
-//! has its region made by its list, as without the cache.
+//! The page is made on first use with a side of FIRST_PAGE_SIDE, and kept until `trim()`. When a new region does not
+//! fit into the page, the regions that no list of the pending frame reads go, the least recently used first. Where
+//! the regions of the last RECENT_FRAMES frames take more than half of the page, the page also doubles its side, up to
+//! PAGE_SIDE, before the first list of the next frame that reads it: the flush copies the old page into the new one
+//! before it makes new regions, and the regions keep their places. A shadow whose region does not fit, as when the
+//! regions of one frame take more than the page, has its region made by its list in that frame, as without the
+//! cache.
+//! The scratch textures are made by the first flush that makes new regions, and go once no frame made new regions for
+//! SCRATCH_KEEP_TIME, or at `trim()` and `Renderer::release_idle()`. The new regions of a frame fit one scratch
+//! texture.
 
 use crate::blur::{self, BlurFormat, BlurInstance, PooledTexture};
 use crate::draw::IntRect;
@@ -29,12 +35,23 @@ use guillotiere::{AllocId, AtlasAllocator, size2};
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
+use std::time::{Duration, Instant};
 
-/// The side of the page, at most. 4 MiB of texels.
+/// The side of the page, at most, 4 MiB of texels, and its first side, 256 KiB of texels. A page of 512 holds the
+/// regions of about ten cards of 200 by 80 pixels with a blur of 12 pixels.
 const PAGE_SIDE: u32 = 2048;
+const FIRST_PAGE_SIDE: u32 = 512;
 
 /// The side of each scratch texture, at most: the texels of new regions that one frame makes. 1 MiB of texels each.
 const SCRATCH_SIDE: u32 = 1024;
+
+/// A page grows where the regions that this many frames read take more than half of it, see `ShadowCache::allocate()`.
+/// Regions that come back every few frames, as those of shapes at a few sub-pixel places in a resize, then stay: with 2
+/// frames, the cards of the frame bench made their regions again each frame and took 21% more GPU time.
+const RECENT_FRAMES: u64 = 16;
+
+/// The scratch textures go once no frame made new regions for this long, see `ShadowCache::end_frame()`.
+const SCRATCH_KEEP_TIME: Duration = Duration::from_secs(2);
 
 /// The key of a region: the kind of its shape and what the texels depend on, as numbers, see shadow.rs.
 pub(crate) type CacheKey = [u64; 8];
@@ -129,6 +146,19 @@ pub(crate) enum PageWrites {
     Copies,
 }
 
+impl Maker {
+    fn make(&self, side: u32, usage: wgpu::TextureUsages) -> PooledTexture {
+        blur::create_pooled_texture(
+            &self.device,
+            &self.layout,
+            &self.sampler,
+            BlurFormat::Mask,
+            (side, side),
+            usage,
+        )
+    }
+}
+
 impl PageWrites {
     /// The choice for a device, which the renderer makes once: copies on a GPU of AMD.
     pub(crate) fn for_device(device: &wgpu::Device) -> Self {
@@ -140,16 +170,30 @@ impl PageWrites {
     }
 }
 
-/// The page and the scratch textures.
-struct Textures {
-    page: PooledTexture,
-    scratch: [PooledTexture; 2],
+/// What the cache needs to make its textures.
+struct Maker {
+    device: wgpu::Device,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
 }
 
 pub(crate) struct ShadowCache {
     pub(crate) enabled: bool,
     pub(crate) page_writes: PageWrites,
-    textures: Option<Textures>,
+    maker: Maker,
+    /// The largest side of the page and the side of the scratch textures, for the limits of the device.
+    max_page_side: u32,
+    scratch_side: u32,
+    page: Option<PooledTexture>,
+    scratch: Option<[PooledTexture; 2]>,
+    /// The page before it grew, which the next flush copies into the new page first.
+    old_page: Option<PooledTexture>,
+    /// Set when a new region did not fit a page that can grow, see `make_page()`.
+    grows: bool,
+    /// Whether a list of the pending frame reads the page or placed a region in it, which keeps the page as it is.
+    read_in_frame: bool,
+    /// When a flush last made new regions.
+    scratch_used_at: Instant,
     allocator: AtlasAllocator,
     entries: HashMap<CacheKey, Entry>,
     /// The number of the pending frame, which grows at each flush. The regions that it reads are not evicted.
@@ -163,11 +207,28 @@ pub(crate) struct ShadowCache {
 }
 
 impl ShadowCache {
-    pub(crate) fn new(page_writes: PageWrites) -> Self {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        max_side: u32,
+    ) -> Self {
         Self {
             enabled: true,
-            page_writes,
-            textures: None,
+            page_writes: PageWrites::for_device(device),
+            maker: Maker {
+                device: device.clone(),
+                layout: layout.clone(),
+                sampler: sampler.clone(),
+            },
+            max_page_side: PAGE_SIDE.min(max_side),
+            scratch_side: SCRATCH_SIDE.min(max_side),
+            page: None,
+            scratch: None,
+            old_page: None,
+            grows: false,
+            read_in_frame: false,
+            scratch_used_at: Instant::now(),
             allocator: AtlasAllocator::new(size2(1, 1)),
             entries: HashMap::new(),
             frame: 0,
@@ -178,51 +239,76 @@ impl ShadowCache {
         }
     }
 
-    /// Makes the page and the scratch textures if they do not exist yet, at most `max_side` texels on a side. Returns
-    /// true if it made them.
-    pub(crate) fn make_textures(
-        &mut self,
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        sampler: &wgpu::Sampler,
-        max_side: u32,
-    ) -> bool {
-        if self.textures.is_some() {
-            return false;
+    /// Makes the page if it does not exist yet, or a larger page where the last one was too small and no list of the
+    /// pending frame reads it yet. Returns true if the page changed, which the bind groups that hold it must follow.
+    pub(crate) fn make_page(&mut self) -> bool {
+        let side = match &self.page {
+            None => FIRST_PAGE_SIDE.min(self.max_page_side),
+            Some(page) if self.grows && !self.read_in_frame && self.old_page.is_none() => {
+                (page.size().0 * 2).min(self.max_page_side)
+            }
+            Some(_) => return false,
+        };
+        self.grows = false;
+        // The passes draw into the page, or it only takes copies from the scratch textures. A page that grows is copied
+        // into the next one.
+        let usage = match self.page_writes {
+            PageWrites::Draws => blur::POOL_USAGES | wgpu::TextureUsages::COPY_SRC,
+            PageWrites::Copies => {
+                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC
+            }
+        };
+        let page = self.maker.make(side, usage);
+        match self.page.replace(page) {
+            Some(old) => {
+                self.allocator.grow(size2(side as i32, side as i32));
+                self.old_page = Some(old);
+            }
+            None => {
+                self.allocator = AtlasAllocator::new(size2(side as i32, side as i32));
+                self.new = NewRegions::new(self.scratch_side);
+            }
         }
-        use wgpu::TextureUsages as Usages;
-        let make = |side: u32, usage| {
-            blur::create_pooled_texture(device, layout, sampler, BlurFormat::Mask, (side, side), usage)
-        };
-        let (page_side, scratch_side) = (PAGE_SIDE.min(max_side), SCRATCH_SIDE.min(max_side));
-        // The passes draw into the scratch textures. They draw into the page too, or it only takes copies from them.
-        let (page, scratch) = match self.page_writes {
-            PageWrites::Draws => (blur::POOL_USAGES, blur::POOL_USAGES),
-            PageWrites::Copies => (
-                Usages::TEXTURE_BINDING | Usages::COPY_DST,
-                blur::POOL_USAGES | Usages::COPY_SRC,
-            ),
-        };
-        self.textures = Some(Textures {
-            page: make(page_side, page),
-            scratch: [make(scratch_side, scratch), make(scratch_side, scratch)],
-        });
-        self.allocator = AtlasAllocator::new(size2(page_side as i32, page_side as i32));
-        self.new = NewRegions::new(scratch_side);
         true
     }
 
     pub(crate) fn page(&self) -> Option<&PooledTexture> {
-        self.textures.as_ref().map(|textures| &textures.page)
+        self.page.as_ref()
     }
 
-    pub(crate) fn scratch(&self) -> Option<&[PooledTexture; 2]> {
-        self.textures.as_ref().map(|textures| &textures.scratch)
+    /// The page and the scratch textures, for the passes of the new regions of a flush. Makes the scratch textures if
+    /// they do not exist. None without a page.
+    pub(crate) fn region_textures(&mut self) -> Option<(&PooledTexture, &[PooledTexture; 2])> {
+        self.scratch_used_at = Instant::now();
+        let usage = match self.page_writes {
+            PageWrites::Draws => blur::POOL_USAGES,
+            PageWrites::Copies => blur::POOL_USAGES | wgpu::TextureUsages::COPY_SRC,
+        };
+        let (maker, side) = (&self.maker, self.scratch_side);
+        let scratch = self
+            .scratch
+            .get_or_insert_with(|| [maker.make(side, usage), maker.make(side, usage)]);
+        Some((self.page.as_ref()?, scratch))
+    }
+
+    /// The size of each scratch texture.
+    pub(crate) fn scratch_size(&self) -> (u32, u32) {
+        (self.scratch_side, self.scratch_side)
+    }
+
+    /// Whether the next flush has work of the cache: new regions, or the copy of the page before it grew.
+    pub(crate) fn has_work(&self) -> bool {
+        !self.new.is_empty() || self.old_page.is_some()
+    }
+
+    /// Takes the page before the page grew, which the flush copies into the new page.
+    pub(crate) fn take_old_page(&mut self) -> Option<PooledTexture> {
+        self.old_page.take()
     }
 
     /// The largest side of a region at its level, and of a shape at full resolution: the side of a scratch texture.
     pub(crate) fn max_region_side(&self) -> u32 {
-        self.scratch().map_or(0, |scratch| scratch[0].size().0)
+        self.scratch_side
     }
 
     /// A hasher of the texels of shapes, for their keys.
@@ -233,6 +319,7 @@ impl ShadowCache {
     /// The place of the region of the key if the cache holds it, which the pending frame then reads.
     pub(crate) fn find(&mut self, key: &CacheKey) -> Option<IntRect> {
         let frame = self.frame;
+        self.read_in_frame = true;
         let entry = self.entries.get_mut(key)?;
         entry.last_use = frame;
         self.counters.hits += 1;
@@ -242,6 +329,7 @@ impl ShadowCache {
     /// Places a new region of `size` texels, and the shape at full resolution of `staging` texels if it has one. Makes
     /// room in the page where needed. Returns None if the region does not fit the page or the scratch textures.
     pub(crate) fn place(&mut self, key: CacheKey, size: (u32, u32), staging: Option<(u32, u32)>) -> Option<NewPlace> {
+        self.read_in_frame = true;
         let placed = self.try_place(size, staging);
         match placed {
             Some((place, allocation)) => {
@@ -307,6 +395,19 @@ impl ShadowCache {
         if let Some(allocation) = self.allocator.allocate(size) {
             return Some(allocation);
         }
+        // A page that can grow, and whose regions that the last RECENT_FRAMES frames read take more than half of it,
+        // grows before the next frame reads it. Regions that this frame does not read go now, so that this frame
+        // draws its shadows from the cache where they fit.
+        let page = self.allocator.size();
+        if page.width < self.max_page_side as i32 {
+            let recent: i64 = self
+                .entries
+                .values()
+                .filter(|entry| entry.last_use + RECENT_FRAMES >= self.frame)
+                .map(|entry| i64::from(entry.place.width) * i64::from(entry.place.height))
+                .sum();
+            self.grows |= recent * 2 > i64::from(page.width) * i64::from(page.height);
+        }
         let mut evictable: Vec<(u64, CacheKey)> = self
             .entries
             .iter()
@@ -314,7 +415,6 @@ impl ShadowCache {
             .map(|(key, entry)| (entry.last_use, *key))
             .collect();
         evictable.sort_unstable_by_key(|(last_use, _)| *last_use);
-        let page = self.allocator.size();
         let quarter = i64::from(page.width) * i64::from(page.height) / 4;
         let mut freed = 0;
         for (_, key) in evictable {
@@ -350,9 +450,13 @@ impl ShadowCache {
     }
 
     /// Ends the pending frame, after the flush. Drops all regions where the room of the page is in pieces, see
-    /// `allocate()`.
+    /// `allocate()`, and the scratch textures where no frame made new regions for SCRATCH_KEEP_TIME.
     pub(crate) fn end_frame(&mut self) {
         self.frame += 1;
+        self.read_in_frame = false;
+        if self.scratch_used_at.elapsed() >= SCRATCH_KEEP_TIME {
+            self.scratch = None;
+        }
         if self.start_over {
             self.start_over = false;
             self.counters.evictions += self.entries.len() as u64;
@@ -361,16 +465,27 @@ impl ShadowCache {
         }
     }
 
-    /// The bytes of the page and of the scratch textures.
-    pub(crate) fn bytes(&self) -> u64 {
-        self.textures.as_ref().map_or(0, |textures| {
-            textures.page.bytes() + textures.scratch.iter().map(PooledTexture::bytes).sum::<u64>()
-        })
+    /// The bytes of the page, and of the page before it grew until the flush copies it.
+    pub(crate) fn page_bytes(&self) -> u64 {
+        self.page.iter().chain(&self.old_page).map(PooledTexture::bytes).sum()
+    }
+
+    /// The bytes of the scratch textures.
+    pub(crate) fn scratch_bytes(&self) -> u64 {
+        self.scratch.iter().flatten().map(PooledTexture::bytes).sum()
+    }
+
+    /// Drops the scratch textures. The pending frame must have no new regions.
+    pub(crate) fn drop_scratch(&mut self) {
+        self.scratch = None;
     }
 
     /// Drops the textures and all regions. The pending frame must have no new regions.
     pub(crate) fn trim(&mut self) {
-        self.textures = None;
+        self.page = None;
+        self.scratch = None;
+        self.old_page = None;
+        self.grows = false;
         self.entries.clear();
         self.allocator = AtlasAllocator::new(size2(1, 1));
         self.new = NewRegions::new(1);
