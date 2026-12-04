@@ -129,6 +129,21 @@ pub(crate) fn lcd(alpha: SourceOverAlpha) -> wgpu::BlendState {
     }
 }
 
+/// The blending of texture draws with Multiply through dual-source blending, see texture_multiply.wgsl: each color
+/// channel gets source * (1 - destination alpha) + destination * the channel of the second source, and the alpha the
+/// factors of source-over of `alpha`, which read the destination. A device without
+/// `wgpu::Features::DUAL_SOURCE_BLENDING` cannot make such pipelines.
+pub(crate) fn multiply(alpha: SourceOverAlpha) -> wgpu::BlendState {
+    wgpu::BlendState {
+        color: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
+            dst_factor: wgpu::BlendFactor::Src1,
+            operation: wgpu::BlendOperation::Add,
+        },
+        alpha: source_over(alpha).alpha,
+    }
+}
+
 /// How a pipeline that the renderer makes on first use writes its output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Output {
@@ -149,6 +164,8 @@ pub(crate) enum Output {
     LayerDestinationAtop,
     /// Quads of LCD masks, and the quads with source-over that join their batches, see lcd.wgsl.
     Lcd,
+    /// Texture draws with Multiply on a device with dual-source blending, see texture_multiply.wgsl.
+    Multiply,
 }
 
 impl Output {
@@ -162,6 +179,7 @@ impl Output {
         let (source, destination) = match self {
             Self::SourceOver => return Some(source_over(alpha)),
             Self::Lcd => return Some(lcd(alpha)),
+            Self::Multiply => return Some(multiply(alpha)),
             Self::DestinationOver => (OneMinusDstAlpha, One),
             Self::DestinationOut => (Zero, OneMinusSrcAlpha),
             Self::SourceAtop => (DstAlpha, OneMinusSrcAlpha),
@@ -218,6 +236,9 @@ impl Program {
     pub(crate) fn fragment_entry(self, output: Output) -> &'static str {
         if output == Output::Lcd {
             return "lcd_quad_fragment";
+        }
+        if output == Output::Multiply {
+            return "texture_multiply_fragment";
         }
         let reads = output == Output::ReadsDestination;
         match (self, reads) {
@@ -408,6 +429,8 @@ impl RarePipelines {
         let format = crate::renderer::TEXTURE_FORMAT;
         let module = if key.output == Output::Lcd {
             modules.get(device, Module::LcdQuads).clone()
+        } else if key.output == Output::Multiply {
+            modules.get(device, Module::LcdFills).clone()
         } else if key.output == Output::ReadsDestination || key.program.has_one_module() {
             let index = key.program.destination_module();
             self.destination_modules[index]

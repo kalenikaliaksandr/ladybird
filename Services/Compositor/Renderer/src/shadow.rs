@@ -118,6 +118,91 @@ impl ShadowInstance {
     pub(crate) fn hide(&mut self) {
         self.color = [0.0; 4];
     }
+
+    /// Takes the places of the regions, and the color, of the instance of which this one is a part.
+    pub(crate) fn follow(&mut self, main: &ShadowInstance) {
+        self.mask_rect = main.mask_rect;
+        self.clip = main.clip;
+        self.params[2] = main.params[2];
+        self.params[3] = main.params[3];
+        self.color = main.color;
+    }
+
+    /// The same instance over the target pixels of `edges`, which lie inside its quad. Without `clipped`, it leaves out
+    /// its clip, which must give 1 at those pixels.
+    fn part(&self, edges: Edges, target: &Target, clipped: bool) -> Self {
+        let clip_x = |x: i64| target.clip_x(x as f64) as f32;
+        let clip_y = |y: i64| target.clip_y(y as f64) as f32;
+        let mut part = *self;
+        part.clip_rect = [clip_x(edges[0]), clip_y(edges[1]), clip_x(edges[2]), clip_y(edges[3])];
+        if !clipped {
+            part.params[0] &= (1 << CLIP_SHIFT) - 1;
+        }
+        part
+    }
+}
+
+/// The most parts of a shadow outside a rounded rect, see `parts_outside()`.
+pub(crate) const MAX_PARTS: usize = 16;
+
+/// The parts of a shadow outside a rounded rect: rects of target pixels, and for each whether it takes the coverage of
+/// the clip. A shadow whose quad is `drawn` draws nothing where the rounded rect covers pixels fully, `holes` of
+/// `clip::covered_pixels()`, so the parts leave those out. Past `near`, the pixels of the rounded rect with 1 pixel
+/// around them, the clip leaves each pixel whole, so the parts there take no coverage of the clip, which costs the
+/// most. The rects do not overlap and hold all other pixels of `drawn`.
+fn parts_outside(drawn: Edges, near: Edges, holes: [Edges; 2]) -> ([Option<(Edges, bool)>; MAX_PARTS], usize) {
+    let mut parts = [None; MAX_PARTS];
+    let mut count = 0;
+    let mut add = |edges: Edges, clipped: bool| {
+        if let Some(edges) = intersect(edges, drawn)
+            && count < MAX_PARTS
+        {
+            parts[count] = Some((edges, clipped));
+            count += 1;
+        }
+    };
+    // The bands of `drawn` around `near`.
+    add([drawn[0], drawn[1], drawn[2], near[1]], false);
+    add([drawn[0], near[3], drawn[2], drawn[3]], false);
+    add([drawn[0], near[1], near[0], near[3]], false);
+    add([near[2], near[1], drawn[2], near[3]], false);
+    // `near` without the holes, in rows between the edges of the holes, each row in spans between them.
+    let Some(near) = intersect(near, drawn) else {
+        return (parts, count);
+    };
+    let holes = holes.map(|hole| intersect(hole, near));
+    let mut rows = [near[1], near[3], near[3], near[3], near[3], near[3]];
+    for (index, hole) in holes.iter().enumerate() {
+        if let Some(hole) = hole {
+            rows[2 + 2 * index] = hole[1];
+            rows[3 + 2 * index] = hole[3];
+        }
+    }
+    rows.sort_unstable();
+    for row in rows.windows(2) {
+        let (top, bottom) = (row[0], row[1]);
+        if top == bottom {
+            continue;
+        }
+        let mut covered = holes.map(|hole| {
+            hole.filter(|hole| hole[1] <= top && hole[3] >= bottom)
+                .map(|hole| [hole[0], hole[2]])
+        });
+        if covered[1] < covered[0] {
+            covered.swap(0, 1);
+        }
+        let mut left = near[0];
+        for [start, end] in covered.into_iter().flatten() {
+            if start > left {
+                add([left, top, start, bottom], true);
+            }
+            left = left.max(end);
+        }
+        if left < near[2] {
+            add([left, top, near[2], bottom], true);
+        }
+    }
+    (parts, count)
 }
 
 // The attributes must cover the struct exactly, the struct must fit the vertex limits of every device, and the
@@ -238,10 +323,42 @@ impl ShadowJob<'_> {
     }
 }
 
-/// The instance of a shadow, and the jobs whose regions it reads, if any.
+/// The instance of a shadow, and the jobs whose regions it reads, if any. A shadow outside a rounded rect can be drawn
+/// in parts, see `Outside::parts()`: the first part takes the place of the instance, and the others follow it, see
+/// `ShadowInstance::follow()`.
 pub(crate) struct Planned<'a> {
     pub(crate) instance: ShadowInstance,
     pub(crate) jobs: [Option<ShadowJob<'a>>; 2],
+    pub(crate) outside: Option<Outside>,
+}
+
+/// The pixels of a shadow outside a rounded rect: those that it draws, those of the rounded rect with 1 pixel around
+/// them, and those that the rounded rect covers fully.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Outside {
+    drawn: Edges,
+    near: Edges,
+    holes: [Edges; 2],
+}
+
+impl Outside {
+    /// The parts of the last instance of `instances`, see `parts_outside()`: the first in its place, and the others
+    /// after it. Returns the number of others.
+    pub(crate) fn parts(&self, instances: &mut Vec<ShadowInstance>, target: &Target) -> usize {
+        let (rects, count) = parts_outside(self.drawn, self.near, self.holes);
+        let Some(&main) = instances.last() else {
+            return 0;
+        };
+        for (index, (edges, clipped)) in rects[..count].iter().flatten().enumerate() {
+            let part = main.part(*edges, target, *clipped);
+            if index == 0 {
+                *instances.last_mut().expect("the instance") = part;
+            } else {
+                instances.push(part);
+            }
+        }
+        count.saturating_sub(1)
+    }
 }
 
 /// A shadow that does not fit: its kernel or its region is too large.
@@ -500,6 +617,8 @@ pub(crate) fn plan<'a>(
     instance.color = color;
     let mut clip_kind = 0;
     let mut clip_coverage = None;
+    // For a clip outside a rounded rect: the pixels around it, and those that it covers fully.
+    let mut outside = None;
     match shadow.clip {
         ShadowClip::None => {}
         ShadowClip::InsideRoundedRect(rounded) | ShadowClip::OutsideRoundedRect(rounded) => {
@@ -524,6 +643,11 @@ pub(crate) fn plan<'a>(
                 let (radii_x, radii_y) = clamped_radii(rounded.radii, rounded.rect).unwrap_or_default();
                 instance.clip_radii_x = radii_x;
                 instance.clip_radii_y = radii_y;
+                if !inside {
+                    outside = device_bounds(rounded.rect, &shadow.transform, NO_LIMIT).zip(
+                        crate::clip::covered_pixels(rounded.rect, radii_x, radii_y, &shadow.transform),
+                    );
+                }
             } else if inside {
                 return Ok(None);
             }
@@ -570,6 +694,7 @@ pub(crate) fn plan<'a>(
         });
     }
 
+    let outside = outside.map(|(near, holes)| Outside { drawn, near, holes });
     if let Some(rect) = closed_form {
         instance.shape = rect.map(|value| value as f32);
         instance.params = [
@@ -578,7 +703,11 @@ pub(crate) fn plan<'a>(
             instance.params[2],
             instance.params[3],
         ];
-        return Ok(Some(Planned { instance, jobs }));
+        return Ok(Some(Planned {
+            instance,
+            jobs,
+            outside,
+        }));
     }
 
     // The job blurs the shape where it can reach the drawn pixels, and keeps the result for the drawn pixels. A shape
@@ -641,7 +770,11 @@ pub(crate) fn plan<'a>(
         instance.params[3],
     ];
     jobs[0] = Some(job);
-    Ok(Some(Planned { instance, jobs }))
+    Ok(Some(Planned {
+        instance,
+        jobs,
+        outside,
+    }))
 }
 
 // The shadows that the cache of regions serves, see shadow_cache.rs.

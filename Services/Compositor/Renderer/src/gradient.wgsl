@@ -13,6 +13,7 @@
 //   texel 2: the parameters of the field, the last of which also holds where the pattern of the dither starts
 //   then the knot positions, 4 to a texel, in order
 //   then the knot colors, one to a texel
+//   then, with RAMP, the colors of the ramp, one to a texel
 // The texels store whole numbers as floats, which hold them exactly.
 
 // The texture is 2^10 = 1024 texels wide, as GRADIENT_TEXTURE_WIDTH in renderer.rs. A gradient continues from the
@@ -33,6 +34,10 @@ const DITHER: u32 = 32u;
 // The mixed color is rounded to 8 bits per channel and premultiplied as 8-bit colors are, as solid colors are. Only
 // with unpremultiplied knots.
 const EIGHT_BIT: u32 = 64u;
+// The knot colors are followed by a ramp: the colors of the knots at evenly spaced positions from 0 to 1, which are
+// mixed linearly in place of a search of the knots. The bits from RAMP_SHIFT up hold the number of its texels.
+const RAMP: u32 = 128u;
+const RAMP_SHIFT: u32 = 8u;
 
 const TURNS_PER_RADIAN: f32 = 0.15915494309189535;
 
@@ -71,12 +76,14 @@ fn conical_position(point: vec2<f32>, params: vec4<f32>) -> FieldPosition {
         larger = c / (2.0 * b);
         smaller = larger;
     } else {
+        // At a double root, as at the tip of a cone, rounding can make the discriminant a little negative, which is
+        // taken as zero.
         let discriminant = b * b - a * c;
-        if discriminant < 0.0 {
+        if discriminant < -1e-5 * max(b * b, abs(a * c)) {
             return FieldPosition(0.0, false);
         }
         // q is b plus the root of the same sign, so that no digits cancel. The roots are then q / a and c / q.
-        let q = b + select(-1.0, 1.0, b >= 0.0) * sqrt(discriminant);
+        let q = b + select(-1.0, 1.0, b >= 0.0) * sqrt(max(discriminant, 0.0));
         if q == 0.0 {
             larger = 0.0;
             smaller = 0.0;
@@ -156,9 +163,24 @@ fn gradient_color(header: u32, point: vec2<f32>, pixel: vec2<f32>, opacity: vec4
     }
     let t = spread_position(position.t, (flags >> 2u) & 3u);
 
-    // Find the number of knots at or before t. Of several knots at one position, the last one is at or before it.
     let first_position = header + 3u;
     let first_color = first_position + (count + 3u) / 4u;
+    var color: vec4<f32>;
+    if (flags & RAMP) != 0u {
+        let length = flags >> RAMP_SHIFT;
+        let x = clamp(t, 0.0, 1.0) * f32(length - 1u);
+        let index = min(u32(x), length - 2u);
+        let first = first_color + count + index;
+        color = mix(gradient_texel(first), gradient_texel(first + 1u), x - f32(index));
+    } else {
+        color = knot_search(first_position, first_color, count, t);
+    }
+    return finished_color(color, flags, params, pixel, opacity);
+}
+
+// The mix of the knots at t. Of several knots at one position, the last one is at or before it.
+fn knot_search(first_position: u32, first_color: u32, count: u32, t: f32) -> vec4<f32> {
+    // Find the number of knots at or before t.
     var low = 0u;
     var high = count;
     while low < high {
@@ -169,17 +191,22 @@ fn gradient_color(header: u32, point: vec2<f32>, pixel: vec2<f32>, opacity: vec4
             low = middle + 1u;
         }
     }
-    var color: vec4<f32>;
     if low == 0u {
-        color = gradient_texel(first_color);
-    } else if low == count {
-        color = gradient_texel(first_color + count - 1u);
-    } else {
-        let start = knot_position(first_position, low - 1u);
-        let end = knot_position(first_position, low);
-        let fraction = (t - start) / (end - start);
-        color = mix(gradient_texel(first_color + low - 1u), gradient_texel(first_color + low), fraction);
+        return gradient_texel(first_color);
     }
+    if low == count {
+        return gradient_texel(first_color + count - 1u);
+    }
+    let start = knot_position(first_position, low - 1u);
+    let end = knot_position(first_position, low);
+    let fraction = (t - start) / (end - start);
+    return mix(gradient_texel(first_color + low - 1u), gradient_texel(first_color + low), fraction);
+}
+
+// The color of a gradient from the mix of its knots: rounded, premultiplied, times the opacity, and dithered, as the
+// flags say.
+fn finished_color(mixed: vec4<f32>, flags: u32, params: vec4<f32>, pixel: vec2<f32>, opacity: vec4<f32>) -> vec4<f32> {
+    var color = mixed;
     if (flags & EIGHT_BIT) != 0u {
         // The products are whole numbers below 2^16, which f32 holds exactly, so floor() rounds them exactly.
         let levels = floor(color * 255.0 + 0.5);

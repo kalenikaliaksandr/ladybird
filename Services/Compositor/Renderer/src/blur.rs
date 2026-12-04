@@ -13,15 +13,19 @@
 //! and one centered box of d + 1 texels. Below sigma 2, Skia's mask filter applies a kernel that is a little narrower
 //! than a Gaussian. The renderer applies the sampled Gaussian there too.
 //!
-//! A blur pass applies the kernel of one axis. It loads each tap and weights it with the kernel, which the renderer
-//! computes on the CPU and puts into a texture of floats. A pass over a region reads transparent texels outside it.
+//! A blur pass applies the kernel of one axis, whose weights the renderer computes on the CPU and puts into a texture of
+//! floats. It loads the center texel, and takes each two taps next to each other with one bilinear sample between
+//! them, at the point where the filter gives each tap its weight. A pass over a region reads transparent texels outside
+//! it.
 //!
-//! The number of taps grows with sigma. So from sigma 2 * LEVEL_SIGMA on, a blur runs at a coarser level, where each
-//! texel is the average of `scale` texels along the axis, and where sigma is still at least LEVEL_SIGMA texels. Each
-//! axis has its own scale. The result is read back with bilinear filtering. The averaging and the filtering blur too,
-//! so the kernel of the level has the variance of Skia's kernel minus theirs. It is three boxes of a width that need not
-//! be a whole number, so that it keeps the shape of Skia's kernel. Against Skia's kernel at full resolution, a blur at a
-//! level stays within 1 level of 8 bits for impulses, steps and boxes (see primitives-check).
+//! The number of taps grows with sigma. So from sigma 2 * LEVEL_SIGMA on, a blur of a shadow runs at a coarser level,
+//! where each texel is the average of `scale` texels along the axis, and where sigma is still at least LEVEL_SIGMA
+//! texels; a blur of a filter does so from 2 * FILTER_LEVEL_SIGMA on. Each axis has its own scale. The result is read
+//! back with bilinear filtering. The averaging and the filtering blur too, so the kernel of the level has the variance
+//! of Skia's kernel minus theirs. It is three boxes of a width that need not be a whole number, so that it keeps the
+//! shape of Skia's kernel. Against Skia's kernel at full resolution, a blur at a level stays within 1 level of 8 bits
+//! for impulses, steps and boxes from LEVEL_SIGMA texels on, and within 2 from FILTER_LEVEL_SIGMA (see
+//! primitives-check).
 
 use crate::draw::IntRect;
 use crate::renderer::TEXTURE_FORMAT;
@@ -33,8 +37,14 @@ use std::f64::consts::PI;
 /// Skia's blur image filter samples a Gaussian below this sigma, and applies three box blurs from it on.
 const BOX_SIGMA: f64 = 2.0;
 
-/// A blur runs at the coarsest level where sigma is still at least this many texels of the level.
+/// A blur of a shadow runs at the coarsest level where sigma is still at least this many texels of the level.
 const LEVEL_SIGMA: f64 = 6.0;
+
+/// The same for the blurs of filters and of `Renderer::blur()`. A shadow keeps finer levels: each draw of a shadow reads
+/// its region again, also in later frames from the cache, and a region at a level costs a filtered read, while the
+/// passes of a filter run each time that it draws. At a sigma of 8 and of 20, this level takes 0.32 and 0.56 of the time
+/// of the filter on a Radeon 780M.
+const FILTER_LEVEL_SIGMA: f64 = 4.0;
 
 /// A larger sigma counts as this one. Its kernel reaches about 1410 texels.
 pub(crate) const MAX_SIGMA: f64 = 500.0;
@@ -92,8 +102,17 @@ pub(crate) fn applied_sigma(sigma: f64, style: KernelStyle) -> f64 {
 /// The factor by which the level of a blur is coarser than full resolution along an axis, a power of two. An axis
 /// without a blur stays at full resolution.
 pub(crate) fn level_scale(sigma: f64) -> u32 {
+    scale_for(sigma, LEVEL_SIGMA)
+}
+
+/// As `level_scale()`, for the blurs of filters, see FILTER_LEVEL_SIGMA.
+pub(crate) fn filter_level_scale(sigma: f64) -> u32 {
+    scale_for(sigma, FILTER_LEVEL_SIGMA)
+}
+
+fn scale_for(sigma: f64, level_sigma: f64) -> u32 {
     let mut scale = 1;
-    while sigma / f64::from(scale * 2) >= LEVEL_SIGMA {
+    while sigma / f64::from(scale * 2) >= level_sigma {
         scale *= 2;
     }
     scale
@@ -220,8 +239,11 @@ pub(crate) struct KernelRef {
     pub(crate) radius: u32,
 }
 
-/// The kernels of one draw list or blur, in the layout of the texture of kernel weights: the weights at the offsets 0
-/// to radius, four to a texel, each kernel from the start of a texel.
+/// The kernels of one draw list or blur, in the layout of the texture of kernel weights. Each kernel starts at a texel,
+/// which holds the weight at offset 0 in its first value. The texels after it hold the weights at the offsets 1 to
+/// radius in pairs of offsets next to each other, 2k + 1 and 2k + 2, two pairs to a texel: the sum of the two weights,
+/// and the part of the sum that goes to the second offset, in steps of 1/256. A blur pass reads each pair with one
+/// bilinear sample.
 #[derive(Default)]
 pub(crate) struct KernelTable {
     pub(crate) texels: Vec<[f32; 4]>,
@@ -245,7 +267,18 @@ impl KernelTable {
             return None;
         }
         let half = &kernel[radius..];
-        let texels = half.len().div_ceil(4);
+        // The part of each pair that goes to its far tap is a whole number of 1/256 texel, the steps with which the
+        // sampler mixes two texels, so that the sample points of the passes lie on such steps, see blur.wgsl.
+        let pairs: Vec<[f64; 2]> = half[1..]
+            .chunks(2)
+            .map(|pair| {
+                let sum = pair.iter().sum::<f64>();
+                let second = pair.get(1).copied().unwrap_or(0.0);
+                let part = if sum > 0.0 { second / sum } else { 0.0 };
+                [sum, (part * 256.0).round() / 256.0]
+            })
+            .collect();
+        let texels = 1 + pairs.len().div_ceil(2);
         let capacity = (KERNEL_TEXTURE_WIDTH * MAX_KERNEL_TEXTURE_ROWS) as usize;
         if self.texels.len() + texels > capacity {
             return None;
@@ -254,12 +287,11 @@ impl KernelTable {
             first_texel: self.texels.len() as u32,
             radius: radius as u32,
         };
-        for chunk in half.chunks(4) {
-            let mut texel = [0.0; 4];
-            for (lane, weight) in chunk.iter().enumerate() {
-                texel[lane] = *weight as f32;
-            }
-            self.texels.push(texel);
+        self.texels.push([half[0] as f32, 0.0, 0.0, 0.0]);
+        for two in pairs.chunks(2) {
+            let second = two.get(1).copied().unwrap_or([0.0; 2]);
+            self.texels
+                .push([two[0][0], two[0][1], second[0], second[1]].map(|value| value as f32));
         }
         self.known.insert((sigma.to_bits(), scale), reference);
         Some(reference)

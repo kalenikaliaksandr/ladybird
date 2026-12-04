@@ -206,6 +206,12 @@ impl Instance {
         self
     }
 
+    /// The same draw over the quad `edges` in local space, which must lie inside its quad.
+    pub(crate) fn with_quad(mut self, edges: [f32; 4]) -> Self {
+        self.quad = edges;
+        self
+    }
+
     /// The same texture draw, with its texels scaled by the opacity, without the blending of Skia's blitter for
     /// source-over, which only that blending gives.
     pub(crate) fn without_blitter_opacity(mut self) -> Self {

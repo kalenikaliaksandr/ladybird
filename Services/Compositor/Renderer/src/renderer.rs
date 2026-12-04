@@ -238,7 +238,7 @@ impl Texture {
     }
 
     /// True if the texels are in another color space than sRGB. Only image draws read such a texture.
-    pub(crate) fn is_converted(&self) -> bool {
+    pub fn is_converted(&self) -> bool {
         self.state.conversion.is_some()
     }
 
@@ -1689,6 +1689,23 @@ impl Renderer {
         }
     }
 
+    /// Copies all texels of `source` into `destination`, as the next GPU work, where both have the same size and format
+    /// and allow the copy. Answers false, and copies nothing, otherwise.
+    pub fn copy_texels(&mut self, source: &Texture, destination: &Texture) -> bool {
+        let (from, to) = (&source.texture, &destination.texture);
+        if from == to
+            || from.size() != to.size()
+            || from.format() != to.format()
+            || !from.usage().contains(wgpu::TextureUsages::COPY_SRC)
+            || !to.usage().contains(wgpu::TextureUsages::COPY_DST)
+        {
+            return false;
+        }
+        destination.texels_change();
+        self.copy_texture(source, destination);
+        true
+    }
+
     /// Copies all texels of `source` to the top-left corner of `destination`, which must be at least as large.
     pub(crate) fn copy_texture(&mut self, source: &Texture, destination: &Texture) {
         self.record_atlas_uploads();
@@ -2111,6 +2128,7 @@ impl Renderer {
             mip_jobs: Vec::new(),
             shadow_instances: std::mem::take(&mut self.shadow_instances),
             shadow_jobs: Vec::new(),
+            shadow_parts: Vec::new(),
             shadow_cache: self.shadow_cache.take(),
             cached_shadows: 0,
             cache_regions_placed: 0,
@@ -2267,7 +2285,9 @@ impl Renderer {
             gradients: batches.gradient_headers.len() as u32,
             dropped_draws: batches.dropped_draws,
             image_instances: (batches.images.len() - marks.images) as u32,
-            shadows: (batches.shadow_instances.len() - marks.shadows) as u32 + batches.cached_shadows,
+            shadows: (batches.shadow_instances.len() - marks.shadows - shadow_part_instances(&batches.shadow_parts))
+                as u32
+                + batches.cached_shadows,
             shadow_regions: shadow_passes.regions,
             cached_shadows: batches.cached_shadows,
             cache_regions_placed: batches.cache_regions_placed,
@@ -3483,7 +3503,7 @@ impl Renderer {
         ];
         let sigma_x = blur::applied_sigma(f64::from(request.sigma_x), KernelStyle::Image);
         let sigma_y = blur::applied_sigma(f64::from(request.sigma_y), KernelStyle::Image);
-        let scale = (blur::level_scale(sigma_x), blur::level_scale(sigma_y));
+        let scale = (blur::filter_level_scale(sigma_x), blur::filter_level_scale(sigma_y));
         let mut kernels = self.blur_kernels((sigma_x, sigma_y), scale);
         // The kernels of earlier lists and blurs can fill the table of the frame. A new frame has room.
         if kernels.is_err() && !self.frame_data_is_empty() {
@@ -4237,6 +4257,8 @@ struct Batches<'a> {
     /// The instances that draw the shadows of the list, and the jobs that make the regions that they read.
     shadow_instances: Vec<ShadowInstance>,
     shadow_jobs: Vec<ShadowJob<'a>>,
+    /// The instances of shadows that have parts, see `shadow::Planned`, and the instances of their other parts.
+    shadow_parts: Vec<(u32, std::ops::Range<u32>)>,
     /// The cache of shadows of the renderer while it plans the list, see `add_cached_shadow()`. The shadows of the list
     /// that the fill pipelines draw from it, and the regions that the list placed in it.
     shadow_cache: Option<ShadowCache>,
@@ -4522,7 +4544,14 @@ impl<'a> Batches<'a> {
                     }
                     (mode, _) => {
                         let bounds = || shadow::pixel_bounds(destination, &transform, space);
-                        if let Some((output, header)) = self.rare_output(mode, bounds) {
+                        // Multiply blends on the GPU where it has dual-source blending, without a copy of the
+                        // destination, see texture_multiply.wgsl.
+                        let route = if mode == BlendMode::Multiply && self.lcd_masks {
+                            Some((Output::Multiply, None))
+                        } else {
+                            self.rare_output(mode, bounds)
+                        };
+                        if let Some((output, header)) = route {
                             let instance = RareInstance::Shape(&instance.without_blitter_opacity());
                             let source = RareSource::Texture(texture);
                             self.push_rare(Program::Texture, output, source, header, instance, needs_scissor);
@@ -4694,15 +4723,27 @@ impl<'a> Batches<'a> {
                 match shadow::plan(shadow, &limits, &mut self.kernels) {
                     Ok(None) => {}
                     Err(shadow::Dropped) => self.dropped_draws += 1,
-                    Ok(Some(Planned { mut instance, jobs })) => {
+                    Ok(Some(Planned {
+                        mut instance,
+                        jobs,
+                        outside,
+                    })) => {
                         let index = self.shadow_instances.len() as u32;
                         instance.set_draw_clip(self.clip_value());
                         self.shadow_instances.push(instance);
+                        let count = outside.map_or(0, |outside| {
+                            outside.parts(&mut self.shadow_instances, &limits.target) as u32
+                        });
                         for mut job in jobs.into_iter().flatten() {
                             job.instance = index;
                             self.shadow_jobs.push(job);
                         }
-                        self.push_shadow(index);
+                        for part in index..=index + count {
+                            self.push_shadow(part);
+                        }
+                        if count > 0 {
+                            self.shadow_parts.push((index, index + 1..index + 1 + count));
+                        }
                     }
                 }
             }
@@ -6205,17 +6246,40 @@ impl<'a> Batches<'a> {
             let Some(result) = &job.result else {
                 continue;
             };
-            let [left, top, right, bottom] = result.texel_rect().map(|value| value as f32);
-            let texels = Rect::new(left, top, right - left, bottom - top);
-            let rect = result.rect.map(|edge| edge as f32);
-            let destination = Rect::new(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]);
+            let to_rect = |edges: [f32; 4]| Rect::new(edges[0], edges[1], edges[2] - edges[0], edges[3] - edges[1]);
+            // A blur at a level is read with filtering over the pixels that its texels cover, as the output pass of
+            // blurs reads it, and drawn over the pixels of the image only.
+            let (texels, destination, filter, drawn) = match result.level {
+                Some(level) => {
+                    let place = level.place;
+                    let texels = Rect::new(0.0, 0.0, place.width as f32, place.height as f32);
+                    let filter = if level.scale == (1, 1) {
+                        crate::draw::Filter::Nearest
+                    } else {
+                        crate::draw::Filter::Bilinear
+                    };
+                    let drawn = result.rect.map(|edge| edge as f32);
+                    (
+                        texels,
+                        to_rect(level.covered().map(|edge| edge as f32)),
+                        filter,
+                        Some(drawn),
+                    )
+                }
+                None => (
+                    to_rect(result.texel_rect().map(|value| value as f32)),
+                    to_rect(result.rect.map(|edge| edge as f32)),
+                    crate::draw::Filter::Nearest,
+                    None,
+                ),
+            };
             match job.kind {
                 FilterKind::Layer { draw, .. } => {
                     let instance = instance::texture(
                         texels,
                         destination,
                         &Transform::IDENTITY,
-                        crate::draw::Filter::Nearest,
+                        filter,
                         draw.opacity,
                         &Target::of_space(self.space),
                     );
@@ -6226,6 +6290,9 @@ impl<'a> Batches<'a> {
                         Some(fitted) => fitted.instance,
                         None => Instance::zeroed(),
                     };
+                    if let Some(drawn) = drawn {
+                        instance = instance.with_quad(drawn);
+                    }
                     // The instance that the list added keeps the clip of the draw.
                     let index = job.instance as usize;
                     instance.set_draw_clip(self.instances[index].draw_clip());
@@ -6245,7 +6312,7 @@ impl<'a> Batches<'a> {
                     };
                     let common = image::Common {
                         transform: &Transform::IDENTITY,
-                        filter: crate::draw::Filter::Nearest,
+                        filter,
                         antialias: false,
                         clip: Some(&draw.region),
                         target: Target::of_space(self.space),
@@ -6691,6 +6758,17 @@ impl<'a> Batches<'a> {
                 ));
             }
         }
+        // The other parts of a shadow read the regions of its instance.
+        for (main, parts) in &self.shadow_parts {
+            let (main_instance, main_pages) = (
+                self.shadow_instances[*main as usize],
+                passes.instance_pages[*main as usize],
+            );
+            for part in parts.clone() {
+                self.shadow_instances[part as usize].follow(&main_instance);
+                passes.instance_pages[part as usize] = main_pages;
+            }
+        }
 
         // The shapes. Within a page, the regions do not overlap, so the draws of all jobs can be batched: first what is
         // added, then what is subtracted. A job whose shape reaches past its region gets a scissor rect.
@@ -7004,8 +7082,8 @@ fn run_layer<'a>(
     runner.filled(result, covered).map(Some)
 }
 
-/// Runs the graph of a backdrop filter: a pass reads the backdrop over the base color, then the graph runs on it. Past
-/// the edges of the backdrop, the backdrop repeats its edge pixels, as Skia reads the backdrop of a layer with its
+/// Runs the graph of a backdrop filter on the backdrop over the base color, which the first pass that reads it applies.
+/// Past the edges of the backdrop, the backdrop repeats its edge pixels, as Skia reads the backdrop of a layer with its
 /// default tile mode, clamp. `backdrop` is the image of the target, whose texture holds the pixels of a part of the
 /// target, or of a texture: its other pixels are transparent.
 fn run_backdrop<'a>(
@@ -7019,19 +7097,16 @@ fn run_backdrop<'a>(
     let Some(read) = geometry.source_required else {
         return runner.run(graph, geometry, None);
     };
-    let source = runner.begin(read, BlurFormat::Color, [0.0; 4])?;
-    let edge = (backdrop_edges, BlurEdge::Clamp);
-    runner.prepare(
-        &backdrop,
-        edge,
-        read,
-        BlurFormat::Color,
-        (1, 1),
-        base_color.premultiplied(),
-    );
+    // The first pass that reads the backdrop applies the edges and the base color, see `filter::Image::clamp`.
+    let source = filter::backdrop(backdrop, backdrop_edges, base_color.premultiplied(), read);
     let result = runner.run(graph, geometry, Some(&source));
     runner.done_with(&source);
     result
+}
+
+/// The instances of the parts of shadows that follow the instance of their shadow.
+fn shadow_part_instances(parts: &[(u32, std::ops::Range<u32>)]) -> usize {
+    parts.iter().map(|(_, range)| range.len()).sum()
 }
 
 /// The quads of a coverage with coverage bytes that have pixels in the region (left, top, right, bottom).
