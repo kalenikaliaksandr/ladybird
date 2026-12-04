@@ -163,6 +163,8 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
             Compositor::draw_stores_on_renderer_device(renderer_metal_device);
             warnln("Compositor: Frames are presented from IOSurfaces that the wgpu device draws into");
         }
+        if (renderer_gpu_device && Compositor::RustFFI::compositor_renderer_gpu_device_metal_device_of_video_frames(renderer_gpu_device, &renderer_metal_device))
+            Compositor::sample_video_surfaces_on_renderer_device(renderer_metal_device);
 #    endif
 #else
         warnln("Compositor: Painting through wgpu is not done on this platform yet, so the Compositor paints without it");

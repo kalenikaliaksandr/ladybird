@@ -437,6 +437,11 @@ pub struct FfiVideoFramePlanes {
     pub color_space: FfiColorSpace,
     /// For PQ and HLG, the luminance of the brightest light of the content in cd/m² that the frame tells, or 0.
     pub peak_luminance: f32,
+    /// For a frame in a surface of a hardware decoder: textures over its planes on the device of the renderer, as
+    /// `VideoPlanes::BiplanarTextures` of the renderer takes them, for samples of `bit_depth` bits. Each holds the
+    /// frame, so that the decoder does not decode into the surface again, until it is given up. The receiver takes both
+    /// over. Null where the host has none.
+    pub surface_planes: [FfiRendererImage; 2],
 }
 
 /// The number of words that tell strikes apart.

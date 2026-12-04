@@ -158,6 +158,21 @@ pub extern "C" fn compositor_renderer_gpu_device_metal_device(
     true
 }
 
+/// Writes the objects that C++ makes textures over the IOSurfaces of video frames with, which the renderer reads
+/// whether or not the stores are textures of the device. Answers false where the device is not a Metal device.
+#[cfg(target_os = "macos")]
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_renderer_gpu_device_metal_device_of_video_frames(
+    device: &RendererGpuDevice,
+    metal_device: &mut FfiRendererMetalDevice,
+) -> bool {
+    let Some(written) = crate::surfaces::shared_texture::metal_device_of(&device.device) else {
+        return false;
+    };
+    *metal_device = written;
+    true
+}
+
 /// Has `callback` called with `argument` from a later `compositor_renderer_gpu_device_poll()`, once the GPU is done with
 /// the work submitted to the device so far.
 ///

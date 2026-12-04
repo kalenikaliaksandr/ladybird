@@ -57,6 +57,23 @@ Gfx::MetalContext* metal_context_of_renderer_device()
     return renderer_metal_context().ptr();
 }
 
+static RefPtr<Gfx::MetalContext>& video_surface_metal_context()
+{
+    static NeverDestroyed<RefPtr<Gfx::MetalContext>> context;
+    return *context;
+}
+
+void sample_video_surfaces_on_renderer_device(RustFFI::FfiRendererMetalDevice const& device)
+{
+    VERIFY(!video_surface_metal_context());
+    video_surface_metal_context() = Gfx::create_metal_context_over(device.device, device.queue);
+}
+
+Gfx::MetalContext* metal_context_for_video_surfaces()
+{
+    return video_surface_metal_context().ptr();
+}
+
 ErrorOr<NonnullRefPtr<PresentableSurface>> create_presentable_surface_on_renderer_device(Gfx::IntSize size, OwnPtr<Gfx::MetalTexture>& renderer_texture)
 {
     auto buffer = make<Gfx::SharedImageBuffer>(TRY(Gfx::SharedImageBuffer::try_create(size)));

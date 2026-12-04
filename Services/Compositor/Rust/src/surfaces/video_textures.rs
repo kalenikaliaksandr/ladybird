@@ -18,10 +18,14 @@
 //! subsampled chroma plane is interpolated between its samples, which lie where `ChromaSiting::VIDEO` puts them, see
 //! video.rs of the renderer. A frame of PQ or HLG maps its light into SDR first, see `ToneMap` of the renderer.
 //!
-//! A frame in a surface of a hardware decoder has no planes in memory here, and Skia draws it.
+//! A frame in a surface of a hardware decoder has no planes in memory here. On macOS, the host makes textures over the
+//! planes of the surface on the device of the renderer, which the renderer converts from with no copy. Each texture
+//! holds the frame, so that the decoder does not decode into the surface again, until wgpu destroys the texture, which
+//! it does once the GPU is done with the conversion. Where the host makes no such textures, Skia draws the frame.
 //!
 //! A texture goes when the context no longer draws its sink, and when the context ends.
 
+use crate::backing_stores::{FfiRendererImage, RendererImage};
 use crate::raster_host::{ColorSpaceKind, FfiVideoFramePlanes, FfiVideoPlane};
 use crate::surfaces::image_textures::renderer_color_space;
 use ak::FastHasher;
@@ -66,10 +70,11 @@ struct VideoEntry {
 pub struct VideoCounters {
     /// Draws that got a texture.
     pub draws: u64,
-    /// Frames converted into textures, of which into new textures, with the bytes of their planes and the time that
-    /// the uploads and the conversions took to record.
+    /// Frames converted into textures, of which into new textures and from the planes of surfaces, with the bytes of
+    /// the planes that went up and the time that the uploads and the conversions took to record.
     pub frames: u64,
     pub new_textures: u64,
+    pub surface_frames: u64,
     pub plane_bytes: u64,
     pub converting: Duration,
 }
@@ -79,16 +84,18 @@ impl VideoCounters {
         self.draws += other.draws;
         self.frames += other.frames;
         self.new_textures += other.new_textures;
+        self.surface_frames += other.surface_frames;
         self.plane_bytes += other.plane_bytes;
         self.converting += other.converting;
     }
 
     pub fn to_json(&self) -> String {
         format!(
-            "{{\"draws\":{},\"frames\":{},\"new_textures\":{},\"plane_bytes\":{},\"converting_us\":{}}}",
+            "{{\"draws\":{},\"frames\":{},\"new_textures\":{},\"surface_frames\":{},\"plane_bytes\":{},\"converting_us\":{}}}",
             self.draws,
             self.frames,
             self.new_textures,
+            self.surface_frames,
             self.plane_bytes,
             self.converting.as_micros(),
         )
@@ -127,8 +134,10 @@ impl VideoTextures {
         frame: &FfiVideoFramePlanes,
         run_waiting_draws: &dyn Fn(),
     ) -> Result<Texture, VideoFallback> {
+        // SAFETY: The host hands the textures over the planes of a surface over with the frame.
+        let surface_planes = unsafe { adopt_surface_planes(frame) };
         let key = VideoKey { context_id, sink };
-        let texture = self.fill(renderer, device, key, frame, run_waiting_draws);
+        let texture = self.fill(renderer, device, key, frame, surface_planes, run_waiting_draws);
         self.counters.draws += u64::from(texture.is_ok());
         self.entries.insert(
             key,
@@ -146,23 +155,38 @@ impl VideoTextures {
         device: &wgpu::Device,
         key: VideoKey,
         frame: &FfiVideoFramePlanes,
+        surface_planes: Option<[RendererImage; 2]>,
         run_waiting_draws: &dyn Fn(),
     ) -> Result<Texture, VideoFallback> {
-        if !frame.in_memory {
+        let surface_planes = surface_planes.filter(|_| !frame.in_memory);
+        if !frame.in_memory && surface_planes.is_none() {
             return Err(VideoFallback::Surface);
         }
         let (Ok(width), Ok(height)) = (u32::try_from(frame.size.width), u32::try_from(frame.size.height)) else {
             return Err(VideoFallback::Format);
         };
-        if frame.planes.iter().any(|plane| plane.data.is_null()) {
+        if frame.in_memory && frame.planes.iter().any(|plane| plane.data.is_null()) {
             return Err(VideoFallback::Format);
         }
         let (color_space, tone_map) = color_of(frame).ok_or(VideoFallback::ColorSpace)?;
+        let start = Instant::now();
         // SAFETY: The host lends the planes, with their sizes, until this call returns, and the copies for the GPU
         //         below are made before that.
         let plane = |plane: &FfiVideoPlane| Plane {
             data: unsafe { ak::slice_from_raw_parts(plane.data, plane.size) },
             stride: plane.stride,
+        };
+        let surface_textures = match surface_planes {
+            Some(images) => Some(wrap_surface_planes(device, images, frame, width, height)?),
+            None => None,
+        };
+        let planes = match &surface_textures {
+            Some([y, uv]) => VideoPlanes::BiplanarTextures { y, uv },
+            None => VideoPlanes::Planar {
+                y: plane(&frame.planes[0]),
+                u: plane(&frame.planes[1]),
+                v: plane(&frame.planes[2]),
+            },
         };
         let video_frame = VideoFrame {
             width,
@@ -173,17 +197,12 @@ impl VideoTextures {
             // The host does not tell where the chroma samples lie, so they lie where H.264 and H.265 put them when a
             // stream does not say: co-sited along x and centered along y.
             chroma_siting: ChromaSiting::VIDEO,
-            planes: VideoPlanes::Planar {
-                y: plane(&frame.planes[0]),
-                u: plane(&frame.planes[1]),
-                v: plane(&frame.planes[2]),
-            },
+            planes,
             matrix: matrix_of(frame.matrix_coefficients),
             full_range: frame.full_range,
             color_space: &color_space,
             tone_map,
         };
-        let start = Instant::now();
         let held = self
             .entries
             .get(&key)
@@ -214,7 +233,14 @@ impl VideoTextures {
                 texture
             }
         };
+        // The textures over the planes of a surface go now, and wgpu lets go of them once the GPU is done with them.
+        drop(surface_textures);
         self.counters.frames += 1;
+        if !frame.in_memory {
+            self.counters.surface_frames += 1;
+            self.counters.converting += start.elapsed();
+            return Ok(texture);
+        }
         let sample = if frame.bit_depth > 8 { 2 } else { 1 };
         let chroma = |size: i32, subsampled: bool| (size as u64 + u64::from(subsampled)) >> u64::from(subsampled);
         let chroma_samples =
@@ -243,6 +269,67 @@ impl VideoTextures {
                 (count + 1, bytes + texture.memory_bytes())
             })
     }
+}
+
+/// Takes over the textures that the host made over the planes of a surface, both or none.
+///
+/// # Safety
+///
+/// The images of the frame must be handed over with their release functions, or null.
+unsafe fn adopt_surface_planes(frame: &FfiVideoFramePlanes) -> Option<[RendererImage; 2]> {
+    let [y, uv] = frame.surface_planes.each_ref().map(|image| {
+        let image = FfiRendererImage {
+            image: image.image,
+            owner: image.owner,
+            release: image.release,
+        };
+        // SAFETY: As the caller says.
+        unsafe { RendererImage::adopt(image) }
+    });
+    Some([y?, uv?])
+}
+
+/// Wraps the textures that the host made over the plane of Y and the plane of U and V of a surface, as the renderer
+/// takes them: a byte of a sample in each channel.
+#[cfg(target_os = "macos")]
+fn wrap_surface_planes(
+    device: &wgpu::Device,
+    [y, uv]: [RendererImage; 2],
+    frame: &FfiVideoFramePlanes,
+    width: u32,
+    height: u32,
+) -> Result<[wgpu::Texture; 2], VideoFallback> {
+    use crate::surfaces::shared_texture::wrap_video_plane;
+    let (luma_format, chroma_format) = if frame.bit_depth > 8 {
+        (wgpu::TextureFormat::Rg8Unorm, wgpu::TextureFormat::Rgba8Unorm)
+    } else {
+        (wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rg8Unorm)
+    };
+    let chroma = |size: u32, subsampled: bool| (size + u32::from(subsampled)) >> u32::from(subsampled);
+    let failed = |_| VideoFallback::TextureCreationFailed;
+    Ok([
+        wrap_video_plane(device, y, luma_format, width, height).map_err(failed)?,
+        wrap_video_plane(
+            device,
+            uv,
+            chroma_format,
+            chroma(width, frame.subsampling_x),
+            chroma(height, frame.subsampling_y),
+        )
+        .map_err(failed)?,
+    ])
+}
+
+/// The host makes no textures over the surfaces of hardware decoders on other platforms yet.
+#[cfg(not(target_os = "macos"))]
+fn wrap_surface_planes(
+    _: &wgpu::Device,
+    _: [RendererImage; 2],
+    _: &FfiVideoFramePlanes,
+    _: u32,
+    _: u32,
+) -> Result<[wgpu::Texture; 2], VideoFallback> {
+    Err(VideoFallback::Surface)
 }
 
 /// The matrix of the MatrixCoefficients of ITU-T H.273, as the player takes it: BT.709 for one that it does not know.

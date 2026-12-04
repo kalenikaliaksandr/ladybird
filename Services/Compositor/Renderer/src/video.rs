@@ -4,8 +4,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Video frames whose planes are in memory: the upload of the planes, and the render pass that converts them into a
-//! texture of the format of targets, which draws then read as an opaque image.
+//! Video frames: the upload of planes in memory, and the render pass that converts the planes into a texture of the
+//! format of targets, which draws then read as an opaque image. Planes in textures that the caller made, as those over
+//! the memory of a hardware decoder, are read where they are, see `VideoPlanes::BiplanarTextures`.
 //!
 //! The pass interpolates a subsampled chroma plane linearly between its samples, at the places that `ChromaSiting`
 //! gives them, and repeats the samples at the edges of the plane. The matrix of ITU-T H.273 converts Y'CbCr to R'G'B'
@@ -30,7 +31,7 @@
 use crate::source_color::{self, ColorSpace, ParametricCurve, TransferFunction};
 use ak::math::exp2;
 
-/// A frame of video whose planes are in memory.
+/// A frame of video.
 #[derive(Clone, Copy, Debug)]
 pub struct VideoFrame<'a> {
     pub width: u32,
@@ -62,6 +63,14 @@ pub enum VideoPlanes<'a> {
     /// A plane of Y and a plane of U and V that alternate, as NV12 and P010 hold them. Samples of more than 8 bits are
     /// in the high bits of their two bytes.
     Biplanar { y: Plane<'a>, uv: Plane<'a> },
+    /// The planes of `Biplanar` in textures that the caller made, such as textures over the memory of a hardware
+    /// decoder. The pass reads them where they are, with no copy. Each byte of a sample is a channel: `R8Unorm` for Y
+    /// and `Rg8Unorm` for U and V with samples of 8 bits, else `Rg8Unorm` and `Rgba8Unorm`. Each texture has the size
+    /// of its plane and `TEXTURE_BINDING`. wgpu keeps them until the GPU is done with the pass.
+    BiplanarTextures {
+        y: &'a wgpu::Texture,
+        uv: &'a wgpu::Texture,
+    },
 }
 
 /// The samples of a plane: row r starts at `data[r * stride]`.
@@ -232,6 +241,8 @@ pub(crate) struct PlaneSet {
     parameters: wgpu::Buffer,
     written: Option<Box<Parameters>>,
     bind_group: wgpu::BindGroup,
+    /// The set binds textures of the caller for one pass. Only its buffer of the parameters goes back to the pool.
+    of_caller: bool,
 }
 
 impl PlaneSet {
@@ -254,6 +265,8 @@ pub(crate) struct VideoConverter {
     /// Nearest, with clamped edges: the gathers read the samples at the edge of a plane past it.
     sampler: wgpu::Sampler,
     free: Vec<PlaneSet>,
+    /// The buffers of the parameters of sets over textures of the caller, with the parameters that each holds.
+    free_parameters: Vec<(PlaneLayout, wgpu::Buffer, Box<Parameters>)>,
 }
 
 impl VideoConverter {
@@ -337,6 +350,7 @@ impl VideoConverter {
             pipeline,
             sampler,
             free: Vec::new(),
+            free_parameters: Vec::new(),
         }
     }
 
@@ -350,13 +364,17 @@ impl VideoConverter {
     ) -> Result<(PlaneSet, Vec<Upload<'f>>), FrameError> {
         let layout = plane_layout(frame)?;
         let parameters = parameters(frame, layout)?;
-        let mut set = match self.free.iter().position(|set| set.layout == layout) {
-            Some(index) => self.free.remove(index),
-            None => self.create_set(device, layout),
+        let mut set = match frame.planes {
+            VideoPlanes::BiplanarTextures { y, uv } => self.create_set_of_caller(device, layout, [y, uv]),
+            _ => match self.free.iter().position(|set| set.layout == layout) {
+                Some(index) => self.free.remove(index),
+                None => self.create_set(device, layout),
+            },
         };
         let planes = match &frame.planes {
             VideoPlanes::Planar { y, u, v } => [Some(*y), Some(*u), Some(*v)],
             VideoPlanes::Biplanar { y, uv } => [Some(*y), Some(*uv), None],
+            VideoPlanes::BiplanarTextures { .. } => [None, None, None],
         };
         let mut uploads: Vec<Upload<'f>> = set
             .planes
@@ -401,6 +419,17 @@ impl VideoConverter {
             pass.set_bind_group(0, &set.bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
+        // wgpu keeps the textures of the caller until the GPU is done with the pass, and lets go of them after. The
+        // buffer of the parameters goes back to the pool.
+        if set.of_caller {
+            if let Some(written) = set.written {
+                self.free_parameters.push((set.layout, set.parameters, written));
+                if self.free_parameters.len() > MAX_FREE_SETS {
+                    self.free_parameters.remove(0);
+                }
+            }
+            return;
+        }
         // The uploads and the pass of the next frame that takes these textures come after this pass in the frame.
         self.free.push(set);
         if self.free.len() > MAX_FREE_SETS {
@@ -425,13 +454,7 @@ impl VideoConverter {
                 view_formats: &[],
             })
         };
-        // The bytes of a sample are the channels of a texel: one or two for a plane of one sample per texel, two or four
-        // for a plane of U and V.
-        let (single, double) = if layout.wide {
-            (wgpu::TextureFormat::Rg8Unorm, wgpu::TextureFormat::Rgba8Unorm)
-        } else {
-            (wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rg8Unorm)
-        };
+        let (single, double) = plane_formats(layout.wide);
         let mut planes = vec![create("compositor_renderer video luma", layout.luma, single)];
         if layout.biplanar {
             planes.push(create("compositor_renderer video chroma", layout.chroma, double));
@@ -445,12 +468,63 @@ impl VideoConverter {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let bind_group = self.bind_group(device, &planes, &parameters);
+        PlaneSet {
+            layout,
+            planes,
+            parameters,
+            written: None,
+            bind_group,
+            of_caller: false,
+        }
+    }
+
+    /// A set for one pass over the textures of the caller, with a buffer of the parameters from the pool, or a new one.
+    fn create_set_of_caller(
+        &mut self,
+        device: &wgpu::Device,
+        layout: PlaneLayout,
+        planes: [&wgpu::Texture; 2],
+    ) -> PlaneSet {
+        let (buffer, written) = match self.free_parameters.iter().position(|(free, ..)| *free == layout) {
+            Some(index) => {
+                let (_, buffer, written) = self.free_parameters.remove(index);
+                (buffer, Some(written))
+            }
+            None => {
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("compositor_renderer video parameters"),
+                    size: (PARAMETER_TEXELS * 16) as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                (buffer, None)
+            }
+        };
+        let bind_group = self.bind_group(device, &planes.map(Clone::clone), &buffer);
+        PlaneSet {
+            layout,
+            planes: Vec::new(),
+            parameters: buffer,
+            written,
+            bind_group,
+            of_caller: true,
+        }
+    }
+
+    /// The bind group of the textures of the planes, of the sampler and of the parameters.
+    fn bind_group(
+        &self,
+        device: &wgpu::Device,
+        planes: &[wgpu::Texture],
+        parameters: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
         let views: Vec<wgpu::TextureView> = planes
             .iter()
             .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()))
             .collect();
         // A frame of two planes reads its second plane at the binding of the third as well.
-        let view_of_binding = [0, 1, if layout.biplanar { 1 } else { 2 }];
+        let view_of_binding = [0, 1, views.len() - 1];
         let mut entries: Vec<wgpu::BindGroupEntry<'_>> = view_of_binding
             .iter()
             .enumerate()
@@ -467,28 +541,27 @@ impl VideoConverter {
             binding: 4,
             resource: parameters.as_entire_binding(),
         });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("compositor_renderer video planes"),
             layout: &self.bind_group_layout,
             entries: &entries,
-        });
-        PlaneSet {
-            layout,
-            planes,
-            parameters,
-            written: None,
-            bind_group,
-        }
+        })
     }
 
     /// The bytes of the textures of planes that the pool holds.
     pub(crate) fn pool_bytes(&self) -> u64 {
-        self.free.iter().map(PlaneSet::bytes).sum()
+        self.free.iter().map(PlaneSet::bytes).sum::<u64>()
+            + self
+                .free_parameters
+                .iter()
+                .map(|(_, buffer, _)| buffer.size())
+                .sum::<u64>()
     }
 
     /// Drops the textures of planes that the pool holds.
     pub(crate) fn trim(&mut self) {
         self.free.clear();
+        self.free_parameters.clear();
     }
 }
 
@@ -512,7 +585,7 @@ fn plane_layout(frame: &VideoFrame<'_>) -> Result<PlaneLayout, FrameError> {
     }
     let subsampled = |size: u32, subsampled: bool| (size + u32::from(subsampled)) >> u32::from(subsampled);
     let layout = PlaneLayout {
-        biplanar: matches!(frame.planes, VideoPlanes::Biplanar { .. }),
+        biplanar: !matches!(frame.planes, VideoPlanes::Planar { .. }),
         wide: frame.bit_depth > 8,
         luma: (frame.width, frame.height),
         chroma: (
@@ -536,11 +609,32 @@ fn plane_layout(frame: &VideoFrame<'_>) -> Result<PlaneLayout, FrameError> {
             fits(y, layout.luma, 1) && fits(u, layout.chroma, 1) && fits(v, layout.chroma, 1)
         }
         VideoPlanes::Biplanar { y, uv } => fits(y, layout.luma, 1) && fits(uv, layout.chroma, 2),
+        VideoPlanes::BiplanarTextures { y, uv } => {
+            let (single, double) = plane_formats(layout.wide);
+            let holds = |texture: &wgpu::Texture, format, (width, height)| {
+                texture.format() == format
+                    && (texture.width(), texture.height()) == (width, height)
+                    && texture.dimension() == wgpu::TextureDimension::D2
+                    && texture.sample_count() == 1
+                    && texture.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING)
+            };
+            holds(y, single, layout.luma) && holds(uv, double, layout.chroma)
+        }
     };
     if !all_fit {
         return Err(FrameError::Invalid);
     }
     Ok(layout)
+}
+
+/// The formats of the textures of a plane of one sample per texel and of a plane of U and V: the bytes of a sample are
+/// the channels of a texel.
+fn plane_formats(wide: bool) -> (wgpu::TextureFormat, wgpu::TextureFormat) {
+    if wide {
+        (wgpu::TextureFormat::Rg8Unorm, wgpu::TextureFormat::Rgba8Unorm)
+    } else {
+        (wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rg8Unorm)
+    }
 }
 
 /// The texels of the parameters of the pass, see video.wgsl.
