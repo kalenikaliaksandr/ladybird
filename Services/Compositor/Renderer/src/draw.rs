@@ -323,9 +323,13 @@ pub struct RoundedRect {
 }
 
 /// The part of `outer` that is outside `inner`: a border, see `Draw::FillRoundedRectRing`. Both rounded rects are in
-/// local space under the transform. It gives the pixels of `Draw::FillRoundedRect` of `outer` under the current clip
-/// with one more element, `inner` with `ClipMode::Difference` and the same transform, bit for bit. An `inner` without
-/// area takes nothing away. Always antialiased.
+/// local space under the transform. Each pixel gets the coverage of `outer` less that of `inner`, which is the area of
+/// the ring in the pixel where `inner` lies inside `outer`, as the inner edge of a border does, also where both edges
+/// cross the pixel. Where only one edge crosses a pixel, this is the coverage of `Draw::FillRoundedRect` of `outer`
+/// under the current clip with one more element, `inner` with `ClipMode::Difference` and the same transform. Where both
+/// do, that clip gives the product of the two coverages, which is larger. An `inner` without area takes nothing away.
+/// Always antialiased. With a gradient that needs texels in the data texture or with a pattern, the ring is drawn as
+/// that fill under that clip.
 #[derive(Clone, Copy, Debug)]
 pub struct RoundedRectRing<'a> {
     pub outer: RoundedRect,
@@ -475,8 +479,11 @@ pub enum Draw<'a> {
     /// Limits the following draws to a rect of target pixels. `None` removes the limit.
     SetScissor(Option<IntRect>),
     /// Limits the following draws to a clip, see clip.rs, in addition to the scissor rect. `None` removes the clip.
-    /// Each draw multiplies its coverage by that of the clip. Under a clip, a draw with `BlendMode::Source` and a clear
-    /// give out = source * clip coverage + destination * (1 - clip coverage).
+    /// Each draw multiplies its coverage by that of the clip. Where a side of an antialiased rect or image lies on the
+    /// same side of a rounded rect that the clip intersects with, under the same transform, or past it, the edge of the
+    /// clip alone gives the coverage there, so that two edges on each other do not square it. A rounded rect fill that
+    /// such a rounded rect of the clip repeats takes its coverage from the clip alone. Under a clip, a draw with
+    /// `BlendMode::Source` and a clear give out = source * clip coverage + destination * (1 - clip coverage).
     SetClip(Option<&'a Clip<'a>>),
     FillRect {
         rect: Rect,

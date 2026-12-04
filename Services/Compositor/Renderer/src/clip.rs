@@ -8,8 +8,9 @@
 //!
 //! A clip is a list of elements, each fixed in target pixels, so the transform of a later draw does not move it. The
 //! coverage of a clip at a pixel is the product of the coverages of its elements: c for an element that intersects,
-//! and 1 - c for one that subtracts. A draw multiplies its own coverage by it, and draws nothing where it is 0. The
-//! scissor rect still applies.
+//! and 1 - c for one that subtracts. A draw multiplies its own coverage by it, and draws nothing where it is 0, except
+//! where its edge lies on that of a rounded rect that the clip intersects with, see `Draw::SetClip`. The scissor rect
+//! still applies.
 //!
 //! A list applies a clip in one of three ways, chosen by this rule:
 //! 1. A rect that intersects, has square corners and has its edges on whole target pixels becomes part of the scissor
@@ -99,8 +100,6 @@ pub(crate) struct PlannedClip<'a> {
     /// coverage at all.
     pub(crate) bounds: Option<Edges>,
     pub(crate) mechanism: Mechanism,
-    /// The rounded rects and polygons in the data.
-    pub(crate) shapes: usize,
     /// The data of the clip for the data texture: a header, then the rounded rects and polygons. Empty for
     /// `Mechanism::Scissor`.
     pub(crate) texels: Vec<[f32; 4]>,
@@ -215,7 +214,6 @@ pub(crate) fn plan<'a>(elements: impl IntoIterator<Item = ClipElement<'a>>, spac
     PlannedClip {
         bounds,
         mechanism,
-        shapes,
         texels,
         coverages,
     }

@@ -350,10 +350,15 @@ fn turbulence_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
     var ratio = 1.0;
     for (var octave = 0u; octave < octaves; octave++) {
         let vector = point * frequency;
-        for (var channel_index = 0u; channel_index < 4u; channel_index++) {
-            let value = noise2(channel_index, vector, stitching, stitch, first);
-            sum[channel_index] += select(abs(value), value, fractal) / ratio;
-        }
+        // One call per channel, without a loop: FXC cannot compile a loop that writes a component of a vector at an
+        // index that the loop counts.
+        let value = vec4<f32>(
+            noise2(0u, vector, stitching, stitch, first),
+            noise2(1u, vector, stitching, stitch, first),
+            noise2(2u, vector, stitching, stitch, first),
+            noise2(3u, vector, stitching, stitch, first),
+        );
+        sum += select(abs(value), value, fractal) / ratio;
         frequency *= 2.0;
         ratio *= 2.0;
         if stitching {

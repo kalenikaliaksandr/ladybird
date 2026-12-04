@@ -19,15 +19,30 @@
 //!   so its chord takes its place.
 //!
 //! The strip generator only gets lines. Its own flattener has a fixed tolerance of 0.25 pixel, and for cubic curves it
-//! can be much further off than that. So curves are flattened here: a conic or cubic curve becomes quadratic curves
-//! within a quarter of the tolerance, and each quadratic curve becomes lines within the rest of it.
+//! can be much further off than that. So curves are flattened here:
+//! - A conic or cubic curve becomes a chain of quadratic curves within `QUAD_SHARE` of the tolerance.
+//! - The points of the lines are spread over the whole chain, so that each line is about as far from the chain as the
+//!   others, by the method of the integral of the square root of the curvature of a parabola. A chain of many quadratic
+//!   curves thus costs no more lines than one curve of the same shape.
+//! - A chord lies inside the curve that it replaces, so chords alone make a convex shape smaller and a concave one
+//!   larger, by 2/3 of the tolerance on average. Each point between two chords moves out by the area between the curve
+//!   and those chords, divided by their lengths. The lines then cut the curve, and on average they keep its area. The
+//!   ends of a curve stay where they are, because the elements before and after it share them.
 
 use crate::draw::IntRect;
 use crate::path::{AffineTransform, PathElement, Point};
-use vello_common::kurbo::{self, CubicBez, PathEl};
+use vello_common::kurbo::{self, CubicBez, PathEl, Vec2};
 
-/// The default largest distance in pixels between a curve and the lines that replace it.
-pub const DEFAULT_TOLERANCE: f64 = 0.1;
+/// The default tolerance: the largest distance in pixels between a curve and the chords of its lines, before they move.
+/// The lines then lie within about 0.7 of it on both sides of the curve. At this value, a curved edge of a path is
+/// within about 3 levels of the exact area in each pixel, and has no bias. Paths of curves need 1.5 to 2.1 times the
+/// lines that they needed at the tolerance of 0.1 pixel that the renderer had before, and their coverage takes 50% to
+/// 65% more time.
+pub const DEFAULT_TOLERANCE: f64 = 0.015;
+
+/// The part of the tolerance by which the quadratic curves of a chain can differ from a conic or a cubic curve. Their
+/// number does not change the number of lines, so a small part costs little.
+const QUAD_SHARE: f64 = 0.1;
 
 /// The distance in pixels from the clip rect to the sides of the guard box. An f32 value of this size has a precision
 /// better than 1/1000 pixel.
@@ -46,10 +61,25 @@ struct Piece {
     splits: u32,
 }
 
+/// A quadratic curve of the chain that becomes lines next, with its parameters of subdivision.
+#[derive(Clone, Copy, Debug)]
+struct ChainQuad {
+    points: [DevicePoint; 3],
+    subdivision: Subdivision,
+}
+
+/// A point of the lines of a chain: the quadratic curve of the chain that holds it, its parameter there, and the point.
+#[derive(Clone, Copy, Debug)]
+struct Mark {
+    quad: usize,
+    t: f64,
+    point: DevicePoint,
+}
+
 #[derive(Debug)]
 pub(crate) struct DevicePath {
     pub elements: Vec<PathEl>,
-    /// The largest distance in pixels between a curve and the lines that replace it.
+    /// The largest distance in pixels between a curve and the chords of its lines, see `DEFAULT_TOLERANCE`.
     pub tolerance: f64,
     /// The guard box.
     left: f64,
@@ -58,6 +88,11 @@ pub(crate) struct DevicePath {
     bottom: f64,
     /// The parts of curves that are not done yet.
     pieces: Vec<Piece>,
+    /// The quadratic curves of the curve that becomes lines next, and the points of those lines.
+    chain: Vec<ChainQuad>,
+    marks: Vec<Mark>,
+    /// The displacement of each point of `marks`.
+    moves: Vec<Vec2>,
 }
 
 impl Default for DevicePath {
@@ -70,6 +105,9 @@ impl Default for DevicePath {
             right: 0.0,
             bottom: 0.0,
             pieces: Vec::new(),
+            chain: Vec::new(),
+            marks: Vec::new(),
+            moves: Vec::new(),
         }
     }
 }
@@ -84,6 +122,7 @@ impl DevicePath {
     ) -> bool {
         self.elements.clear();
         self.pieces.clear();
+        self.chain.clear();
         self.left = -GUARD;
         self.top = -GUARD;
         self.right = f64::from(clip.width) + GUARD;
@@ -120,7 +159,8 @@ impl DevicePath {
                     let (Some(control), Some(point)) = (map(control), map(point)) else {
                         return false;
                     };
-                    self.curve([current, control, point, point], false, self.tolerance);
+                    self.curve([current, control, point, point], false);
+                    self.flush_chain();
                     current = point;
                 }
                 PathElement::ConicTo(control, point, weight) => {
@@ -128,6 +168,7 @@ impl DevicePath {
                         return false;
                     };
                     self.conic([current, control, point], f64::from(weight));
+                    self.flush_chain();
                     current = point;
                 }
                 PathElement::CubicTo(control1, control2, point) => {
@@ -135,7 +176,8 @@ impl DevicePath {
                     else {
                         return false;
                     };
-                    self.curve([current, control1, control2, point], true, self.tolerance);
+                    self.curve([current, control1, control2, point], true);
+                    self.flush_chain();
                     current = point;
                 }
                 PathElement::Close => {
@@ -167,8 +209,9 @@ impl DevicePath {
             || points.iter().all(|point| point.y >= self.bottom)
     }
 
-    /// Adds a line from the end of the last element.
+    /// Adds a line from the end of the last element, after the lines of the chain.
     fn line(&mut self, from: DevicePoint, to: DevicePoint) {
+        self.flush_chain();
         if from == to {
             return;
         }
@@ -199,9 +242,9 @@ impl DevicePath {
         self.elements.push(PathEl::LineTo(self.clamp(to)));
     }
 
-    /// Adds lines for a quadratic curve (`points[2]` is the end, `points[3]` is not used) or a cubic curve from the end
-    /// of the last element. The lines are at most `tolerance` pixels away from the curve.
-    fn curve(&mut self, points: [DevicePoint; 4], is_cubic: bool, tolerance: f64) {
+    /// Adds a quadratic curve (`points[2]` is the end, `points[3]` is not used) or a cubic curve from the end of the last
+    /// element to the chain, or lines for its parts outside the guard box.
+    fn curve(&mut self, points: [DevicePoint; 4], is_cubic: bool) {
         let count = if is_cubic { 4 } else { 3 };
         let base = self.pieces.len();
         self.pieces.push(Piece {
@@ -218,13 +261,14 @@ impl DevicePath {
                 if is_cubic {
                     // The quadratic curve with the control point (3 (p1 + p2) - p0 - p3) / 4 differs from the cubic
                     // curve by (p3 - 3 p2 + 3 p1 - p0) (t^3 - 3/2 t^2 + 1/2 t), which is at most sqrt(3) / 36 times
-                    // as long as that vector. Cutting the cubic curve into n equal parts divides it by n^3.
+                    // as long as that vector. Cutting the cubic curve into n equal parts divides it by n^3. The
+                    // difference has opposite signs in the two halves of each part, so the area stays about the same.
                     let cubic = CubicBez::new(p0, p1, p2, p3);
-                    for (_, _, quad) in cubic.to_quads(tolerance * 0.25) {
-                        self.flatten_quad(quad.p0, quad.p1, quad.p2, tolerance * 0.75);
+                    for (_, _, quad) in cubic.to_quads(self.tolerance * QUAD_SHARE) {
+                        self.push_quad([quad.p0, quad.p1, quad.p2]);
                     }
                 } else {
-                    self.flatten_quad(p0, p1, p2, tolerance);
+                    self.push_quad([p0, p1, p2]);
                 }
                 continue;
             }
@@ -248,27 +292,111 @@ impl DevicePath {
         }
     }
 
-    /// Adds lines for a quadratic curve from the end of the last element. The flattener maps the curve onto a
-    /// parabola and spaces the points evenly in the integral of the square root of its curvature, which gives close to
-    /// the fewest lines for the tolerance. The last line ends exactly at the end of the curve.
-    fn flatten_quad(&mut self, p0: DevicePoint, p1: DevicePoint, p2: DevicePoint, tolerance: f64) {
-        let elements = &mut self.elements;
-        kurbo::flatten([PathEl::MoveTo(p0), PathEl::QuadTo(p1, p2)], tolerance, |element| {
-            if let PathEl::LineTo(point) = element {
-                elements.push(PathEl::LineTo(point));
-            }
+    fn push_quad(&mut self, points: [DevicePoint; 3]) {
+        let sqrt_tolerance = (self.tolerance * (1.0 - QUAD_SHARE)).sqrt();
+        self.chain.push(ChainQuad {
+            points,
+            subdivision: Subdivision::of(points, sqrt_tolerance),
         });
     }
 
-    /// Adds lines for a conic from the end of the last element.
+    /// Adds the lines of the chain from the end of the last element, and empties the chain. The points are spread
+    /// evenly over the sum of the subdivision values of the curves, which gives close to the fewest lines for the
+    /// tolerance, and each point between two lines moves out as the module comment says. The last line ends exactly at
+    /// the end of the chain.
+    fn flush_chain(&mut self) {
+        let Some(last) = self.chain.last() else {
+            return;
+        };
+        let end = last.points[2];
+        let tolerance = self.tolerance * (1.0 - QUAD_SHARE);
+        let total: f64 = self.chain.iter().map(|quad| quad.subdivision.value).sum();
+        let lines = (0.5 * total / tolerance.sqrt()).ceil();
+        if !(lines >= 2.0 && lines.is_finite()) {
+            self.chain.clear();
+            self.elements.push(PathEl::LineTo(end));
+            return;
+        }
+        let lines = lines as usize;
+        let chain = &self.chain;
+        let marks = &mut self.marks;
+        marks.clear();
+        marks.push(Mark {
+            quad: 0,
+            t: 0.0,
+            point: chain[0].points[0],
+        });
+        let step = total / lines as f64;
+        let (mut quad, mut before) = (0, 0.0);
+        for line in 1..lines {
+            let target = step * line as f64;
+            while quad + 1 < chain.len() && before + chain[quad].subdivision.value <= target {
+                before += chain[quad].subdivision.value;
+                quad += 1;
+            }
+            let value = chain[quad].subdivision.value;
+            let part = if value > 0.0 {
+                ((target - before) / value).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let t = chain[quad].subdivision.parameter(part);
+            marks.push(Mark {
+                quad,
+                t,
+                point: evaluate(chain[quad].points, t),
+            });
+        }
+        marks.push(Mark {
+            quad: chain.len() - 1,
+            t: 1.0,
+            point: end,
+        });
+
+        // Each chord moves toward the curve by its mean distance from the curve, the area between them over its length.
+        // A point between two chords moves by the mean of their moves. That move is at most about 2/3 of the tolerance;
+        // the limit only guards against larger values.
+        let moves = &mut self.moves;
+        moves.clear();
+        moves.resize(marks.len(), Vec2::ZERO);
+        for index in 0..marks.len() - 1 {
+            let (from, to) = (marks[index], marks[index + 1]);
+            let chord = to.point - from.point;
+            let length_squared = chord.hypot2();
+            if length_squared == 0.0 {
+                continue;
+            }
+            let shift = Vec2::new(-chord.y, chord.x) * (area_beside_chord(chain, from, to) / length_squared);
+            moves[index] += shift * 0.5;
+            moves[index + 1] += shift * 0.5;
+        }
+        for index in 1..marks.len() - 1 {
+            let mut shift = moves[index];
+            let length_squared = shift.hypot2();
+            if length_squared > tolerance * tolerance {
+                shift *= tolerance / length_squared.sqrt();
+            }
+            let point = marks[index].point + shift;
+            let point = DevicePoint::new(
+                point.x.clamp(self.left, self.right),
+                point.y.clamp(self.top, self.bottom),
+            );
+            self.elements.push(PathEl::LineTo(point));
+        }
+        self.elements.push(PathEl::LineTo(end));
+        self.chain.clear();
+    }
+
+    /// Adds a conic from the end of the last element to the chain, as quadratic curves, or lines for its parts outside
+    /// the guard box.
     ///
     /// For the quadratic curve Q with the same points, the conic is
     /// C(t) = Q(t) + (w - 1) B(t) (p1 - Q(t)) / (1 + (w - 1) B(t)), where B(t) = 2t (1 - t) is at most 1/2. Q(t) lies
     /// in the triangle of the points, so |p1 - Q(t)| is at most max(|p1 - p0|, |p1 - p2|). So the distance between
     /// C and Q is at most |w - 1| max(|p1 - p0|, |p1 - p2|) / min(2, 1 + w). The conic is cut in halves until this
-    /// bound is within a quarter of the tolerance. Each half has a weight closer to 1 and shorter sides, so this takes
-    /// few cuts: with a tolerance of 0.1 pixel, a quarter of a circle with a radius of 256 pixels becomes 16 quadratic
-    /// curves.
+    /// bound is within `QUAD_SHARE` of the tolerance. Each half has a weight closer to 1 and shorter sides, so this
+    /// takes few cuts: with the default tolerance, a quarter of a circle with a radius of 256 pixels becomes 32
+    /// quadratic curves. For an ellipse, Q lies outside C, so the share is small: it is not balanced as lines are.
     fn conic(&mut self, [p0, p1, p2]: [DevicePoint; 3], weight: f64) {
         if weight <= 0.0 {
             self.line(p0, p2);
@@ -289,8 +417,8 @@ impl DevicePath {
                 continue;
             }
             let error = (w - 1.0).abs() * (p1 - p0).hypot().max((p1 - p2).hypot()) / (1.0 + w).min(2.0);
-            if error <= self.tolerance * 0.25 || piece.splits >= MAX_SPLITS {
-                self.curve([p0, p1, p2, p2], false, self.tolerance * 0.75);
+            if error <= self.tolerance * QUAD_SHARE || piece.splits >= MAX_SPLITS {
+                self.curve([p0, p1, p2, p2], false);
                 continue;
             }
             // In homogeneous coordinates the conic is the quadratic curve with the points (p0, 1), (w p1, w) and
@@ -332,4 +460,100 @@ fn split_cubic([p0, p1, p2, p3]: [DevicePoint; 4]) -> [[DevicePoint; 4]; 2] {
     let p123 = p12.midpoint(p23);
     let middle = p012.midpoint(p123);
     [[p0, p01, p012, middle], [middle, p123, p23, p3]]
+}
+
+fn evaluate([p0, p1, p2]: [DevicePoint; 3], t: f64) -> DevicePoint {
+    let u = 1.0 - t;
+    (p0.to_vec2() * (u * u) + p1.to_vec2() * (2.0 * u * t) + p2.to_vec2() * (t * t)).to_point()
+}
+
+/// The signed area between the chain from `from` to `to` and the chord between them: positive where the chain lies on
+/// the side of the chord that the vector (-y, x) of the chord points to. A part of a quadratic curve and its chord
+/// bound 2/3 of the area of the triangle of its end points and its control point.
+fn area_beside_chord(chain: &[ChainQuad], from: Mark, to: Mark) -> f64 {
+    let origin = from.point;
+    let mut area = 0.0;
+    for (quad, piece) in chain.iter().enumerate().take(to.quad + 1).skip(from.quad) {
+        let [p0, p1, p2] = piece.points;
+        let start = if quad == from.quad { from.t } else { 0.0 };
+        let finish = if quad == to.quad { to.t } else { 1.0 };
+        if finish <= start {
+            continue;
+        }
+        let a = if quad == from.quad { from.point } else { p0 };
+        let b = if quad == to.quad { to.point } else { p2 };
+        let control = a + ((p1 - p0) * (1.0 - start) + (p2 - p1) * start) * (finish - start);
+        area -= (control - a).cross(b - a) / 3.0;
+        area -= 0.5 * (a - origin).cross(b - origin);
+    }
+    area
+}
+
+/// The values that spread the points of lines over a quadratic curve, from the curve mapped onto the parabola y = x^2:
+/// the points sit at even steps of the integral of the square root of the curvature, which `parabola_integral()`
+/// approximates. `value` is twice the square root of the tolerance times the number of lines that the curve needs.
+#[derive(Clone, Copy, Debug)]
+struct Subdivision {
+    a0: f64,
+    a2: f64,
+    u0: f64,
+    u_scale: f64,
+    value: f64,
+}
+
+impl Subdivision {
+    fn of([p0, p1, p2]: [DevicePoint; 3], sqrt_tolerance: f64) -> Self {
+        let d01 = p1 - p0;
+        let d12 = p2 - p1;
+        let dd = d01 - d12;
+        let cross = (p2 - p0).cross(dd);
+        // The ends of the curve on the parabola, and the scale of the map.
+        let x0 = d01.dot(dd) / cross;
+        let x2 = d12.dot(dd) / cross;
+        let scale = (cross / (dd.hypot2().sqrt() * (x2 - x0))).abs();
+        let a0 = parabola_integral(x0);
+        let a2 = parabola_integral(x2);
+        let value = if scale.is_finite() {
+            let span = (a2 - a0).abs();
+            let sqrt_scale = scale.sqrt();
+            if x0.signum() == x2.signum() {
+                span * sqrt_scale
+            } else {
+                // The curve holds the vertex of the parabola, where the curvature is largest: a cusp, when the scale is
+                // large. Near the vertex, the points need not be closer than the tolerance allows.
+                let x_min = sqrt_tolerance / sqrt_scale;
+                sqrt_tolerance * span / parabola_integral(x_min)
+            }
+        } else {
+            0.0
+        };
+        let u0 = inverse_parabola_integral(a0);
+        let u2 = inverse_parabola_integral(a2);
+        Self {
+            a0,
+            a2,
+            u0,
+            u_scale: 1.0 / (u2 - u0),
+            value,
+        }
+    }
+
+    /// The parameter of the curve at the part `x` of the way, from 0 to 1, along the integral.
+    fn parameter(&self, x: f64) -> f64 {
+        let a = self.a0 + (self.a2 - self.a0) * x;
+        let t = (inverse_parabola_integral(a) - self.u0) * self.u_scale;
+        if t.is_nan() { x } else { t.clamp(0.0, 1.0) }
+    }
+}
+
+/// About the integral of (1 + 4 x^2)^-1/4, as the method needs it.
+fn parabola_integral(x: f64) -> f64 {
+    const D: f64 = 0.67;
+    x / (1.0 - D + (D * D * D * D + 0.25 * x * x).sqrt().sqrt())
+}
+
+/// About the inverse of `parabola_integral()`.
+fn inverse_parabola_integral(x: f64) -> f64 {
+    const B: f64 = 0.39;
+    x * (1.0 - B + (B * B + 0.25 * x * x).sqrt())
 }

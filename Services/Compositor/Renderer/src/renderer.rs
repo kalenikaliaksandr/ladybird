@@ -677,6 +677,58 @@ struct ListClip<'a> {
     /// For a mask: the pixels that the draws under the clip can touch, and the page of its region once it is placed.
     used: Option<Edges>,
     page: Option<usize>,
+    /// Its rounded rects that it intersects with, in the sides of the list, see `widened_under_clip()`. Empty for a
+    /// clip that is only a scissor rect.
+    sides: Range<u32>,
+}
+
+/// A rounded rect that a clip intersects with: past its sides the clip leaves nothing. Its transform, its edges and
+/// clamped radii in local space, and 1/512 and 2 pixels in its local units.
+#[derive(Clone, Copy, Debug)]
+struct ClipSide {
+    transform: Transform,
+    edges: [f32; 4],
+    radii: ([f32; 4], [f32; 4]),
+    near: f32,
+    margin: f32,
+}
+
+impl ClipSide {
+    /// The side of an element of a clip, or None for an element that subtracts, is not a rounded rect, has no area,
+    /// or has a transform with perspective.
+    fn of(element: &ClipElement) -> Option<Self> {
+        let ClipShape::RoundedRect { rect, radii, transform } = element.shape else {
+            return None;
+        };
+        if element.mode != ClipMode::Intersect || rect.is_empty_or_invalid() {
+            return None;
+        }
+        let (smallest, largest) = instance::singular_values(&transform)?;
+        Some(Self {
+            transform,
+            edges: rect.edges(),
+            radii: instance::clamped_radii(radii, rect).unwrap_or_default(),
+            near: (1.0 / 512.0 / largest) as f32,
+            margin: (2.0 / smallest) as f32,
+        })
+    }
+
+    /// Moves out each side of `edges` that lies at or past the same side of this rounded rect, by 2 pixels.
+    fn widen(&self, edges: &mut [f32; 4]) {
+        let side = self.edges;
+        if edges[0] <= side[0] + self.near {
+            edges[0] = edges[0].min(side[0] - self.margin);
+        }
+        if edges[1] <= side[1] + self.near {
+            edges[1] = edges[1].min(side[1] - self.margin);
+        }
+        if edges[2] >= side[2] - self.near {
+            edges[2] = edges[2].max(side[2] + self.margin);
+        }
+        if edges[3] >= side[3] - self.near {
+            edges[3] = edges[3].max(side[3] + self.margin);
+        }
+    }
 }
 
 /// A texture of the pool that holds regions of shadows at one level, and another one for the pass between the two
@@ -1755,8 +1807,9 @@ impl Renderer {
             buffer.unmap();
             Ok(())
         });
-        // A buffer for a large read back is not kept.
-        if buffer.size() > MAX_KEPT_READBACK_BYTES {
+        // A buffer for a large read back is not kept, nor one whose read back failed: it can still be mapped, or have
+        // a map pending, and each later copy into it would fail.
+        if buffer.size() > MAX_KEPT_READBACK_BYTES || result.is_err() {
             self.readback_buffer = None;
         }
         result
@@ -2027,6 +2080,8 @@ impl Renderer {
             clips: Vec::new(),
             clip_indices: HashMap::new(),
             clip: None,
+            clip_sides: Vec::new(),
+            clip_has_sides: false,
             state_changed: false,
             dropped_draws: 0,
             destination: DestinationReads::default(),
@@ -4154,6 +4209,11 @@ struct Batches<'a> {
     clips: Vec<ListClip<'a>>,
     clip_indices: HashMap<usize, usize>,
     clip: Option<usize>,
+    /// The rounded rects that the clips of the list intersect with, see `ListClip::sides`.
+    clip_sides: Vec<ClipSide>,
+    /// True if the current clip has a coverage below 1 at some pixels and intersects with a rounded rect, see
+    /// `widened_under_clip()`.
+    clip_has_sides: bool,
     dropped_draws: u32,
     /// The copies of the destination that draws with blend modes read, and whether the target can be copied.
     destination: DestinationReads,
@@ -4315,6 +4375,11 @@ impl<'a> Batches<'a> {
                     return;
                 };
                 let target = self.draw_target;
+                let rect = if antialias && self.clip_has_sides {
+                    self.widened_under_clip(rect, &transform, None)
+                } else {
+                    rect
+                };
                 if let Some(fitted) = instance::fill(rect, None, &transform, color, paint, antialias, &target) {
                     let bounds = || shadow::pixel_bounds(rect, &transform, space);
                     self.push_fill(&fitted, blend_mode, (antialias, false), bounds);
@@ -4327,11 +4392,18 @@ impl<'a> Batches<'a> {
                 paint,
                 blend_mode,
             } => {
-                let radii = instance::clamped_radii(radii, rect);
+                let mut radii = instance::clamped_radii(radii, rect);
                 let Some((color, paint)) = self.paint(paint, 1.0) else {
                     return;
                 };
                 let target = self.draw_target;
+                // A rounded rect that an element of the clip repeats is the clip's own shape there: a rect around it
+                // gives the same pixels, with the edges of the clip alone.
+                let mut rect = rect;
+                if self.clip_has_sides && self.clip_repeats(rect, radii, &transform) {
+                    rect = self.widened_under_clip(rect, &transform, None);
+                    radii = None;
+                }
                 if let Some(fitted) = instance::fill(rect, radii, &transform, color, paint, true, &target) {
                     let bounds = || shadow::pixel_bounds(rect, &transform, space);
                     self.push_fill(&fitted, blend_mode, (true, false), bounds);
@@ -4439,6 +4511,11 @@ impl<'a> Batches<'a> {
                     target: self.draw_target,
                 };
                 if let Some(mut fitted) = image::image(source_texture, source, destination, constraint, &common) {
+                    if antialias && (self.clip_has_sides || clip.is_some()) {
+                        fitted
+                            .instance
+                            .widen_shape(|edges| self.widened_under_clip(edges, &transform, clip));
+                    }
                     // Only a draw with an opacity below 1 scales its color. The others, as all images of a page, keep
                     // the instance of an opaque draw, which `image::image()` made.
                     if opacity < 1.0 || opacity.is_nan() {
@@ -4474,7 +4551,12 @@ impl<'a> Batches<'a> {
                     clip,
                     target: self.draw_target,
                 };
-                if let Some(fitted) = image::repeated(source_texture, source, &tiling, area, &common) {
+                if let Some(mut fitted) = image::repeated(source_texture, source, &tiling, area, &common) {
+                    if antialias && (self.clip_has_sides || clip.is_some()) {
+                        fitted
+                            .instance
+                            .widen_shape(|edges| self.widened_under_clip(edges, &transform, clip));
+                    }
                     let bounds = || shadow::pixel_bounds(area, &transform, space);
                     self.push_image(texture, &fitted, blend_mode, bounds);
                 }
@@ -5462,20 +5544,14 @@ impl<'a> Batches<'a> {
             self.add(&fill);
             return;
         }
-        let clip_shapes = self.clip.map_or(0, |index| {
-            let planned = &self.clips[index].planned;
-            match planned.mechanism {
-                Mechanism::Scissor => 0,
-                Mechanism::Analytic => planned.shapes,
-                Mechanism::Mask => usize::MAX,
-            }
-        });
+        // The fill of a ring takes the place of the paint data for the inner rounded rect. A paint that needs data of its
+        // own is drawn under a clip that takes the inner rounded rect away instead.
         let solid = match paint {
             Paint::Color(_) => true,
             Paint::Gradient(gradient) => !matches!(gradient.prepared(), Prepared::Texels(_)),
             Paint::Pattern(_) => false,
         };
-        if clip_shapes >= clip::MAX_ANALYTIC_ELEMENTS || !solid {
+        if !solid {
             self.add_under_cutout(&fill, inner, transform);
             return;
         }
@@ -5504,6 +5580,60 @@ impl<'a> Batches<'a> {
             let bounds = || shadow::pixel_bounds(outer.rect, &transform, space);
             self.push_fill(fitted, blend_mode, (true, true), bounds);
         }
+    }
+
+    /// Moves out each side of a rect of an antialiased draw that lies at or past the same side of a rounded rect that
+    /// the clip intersects with under the same transform, or of `own`, a rounded rect that limits the draw itself, by 2
+    /// pixels. Past that side the clip leaves nothing, so the draw covers the same pixels, but where the two edges lie
+    /// on each other, only the edge of the clip gives coverage: the coverages of the draw and of the clip multiply,
+    /// which would give c squared for a pixel of coverage c that both edges cross. A side up to 1/512 of a pixel inside
+    /// counts as on the side. Not under a transform with perspective.
+    #[inline(never)]
+    fn widened_under_clip(&self, rect: Rect, transform: &Transform, own: Option<&RoundedRect>) -> Rect {
+        let mut edges = rect.edges();
+        if let Some(index) = self.clip {
+            let sides = &self.clips[index].sides;
+            for side in &self.clip_sides[sides.start as usize..sides.end as usize] {
+                if side.transform == *transform {
+                    side.widen(&mut edges);
+                }
+            }
+        }
+        let own = own.and_then(|rounded| {
+            ClipSide::of(&ClipElement {
+                shape: ClipShape::RoundedRect {
+                    rect: rounded.rect,
+                    radii: rounded.radii,
+                    transform: *transform,
+                },
+                mode: ClipMode::Intersect,
+            })
+        });
+        if let Some(side) = own {
+            side.widen(&mut edges);
+        }
+        Rect::new(edges[0], edges[1], edges[2] - edges[0], edges[3] - edges[1])
+    }
+
+    /// Returns true if a rounded rect that the current clip intersects with is this rounded rect, under the same
+    /// transform.
+    #[inline(never)]
+    fn clip_repeats(&self, rect: Rect, radii: Option<([f32; 4], [f32; 4])>, transform: &Transform) -> bool {
+        let Some(index) = self.clip else {
+            return false;
+        };
+        let edges = rect.edges();
+        let (radii_x, radii_y) = radii.unwrap_or_default();
+        let sides = &self.clips[index].sides;
+        self.clip_sides[sides.start as usize..sides.end as usize]
+            .iter()
+            .any(|side| {
+                let close = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| (a - b).abs() <= side.near);
+                side.transform == *transform
+                    && close(&edges, &side.edges)
+                    && close(&radii_x, &side.radii.0)
+                    && close(&radii_y, &side.radii.1)
+            })
     }
 
     /// Adds the draw under the current clip with the inner rounded rect of a ring as one more element that subtracts.
@@ -5569,6 +5699,7 @@ impl<'a> Batches<'a> {
             self.clip_indices.insert(key, index);
             index
         });
+        self.clip_has_sides = self.clip.is_some_and(|index| !self.clips[index].sides.is_empty());
         self.update_scissor();
     }
 
@@ -5588,6 +5719,11 @@ impl<'a> Batches<'a> {
                 self.dropped_draws += 1;
             }
         }
+        let first = self.clip_sides.len() as u32;
+        if planned.mechanism != Mechanism::Scissor {
+            self.clip_sides.extend(elements.iter().filter_map(ClipSide::of));
+        }
+        let sides = first..self.clip_sides.len() as u32;
         self.clips.push(ListClip {
             elements,
             planned,
@@ -5595,6 +5731,7 @@ impl<'a> Batches<'a> {
             value,
             used: None,
             page: None,
+            sides,
         });
         self.clips.len() - 1
     }
