@@ -8,13 +8,14 @@
 //!
 //! Skia draws a glyph of a run from a mask: one byte of coverage per pixel, which it blends with the color of the run at
 //! whole pixels. The host makes the masks here. On Linux, FreeType renders the outline of each glyph, and the host adjusts
-//! its coverage by the luminance class of the color, which gives the masks that Skia draws, except for a synthetic bold.
+//! its coverage by the luminance class of the color. On macOS, CoreGraphics draws each glyph alone in black, and the host
+//! adjusts its coverage by a class of the color. These give the masks that Skia draws, except for a synthetic bold.
 //! Elsewhere, Skia draws one glyph alone into a small surface, as it draws it in a run. So the GPU blends the same
 //! coverage at the same pixels. One atlas of the renderer holds the masks of the whole Compositor.
 //!
 //! For LCD text, the host makes masks of three coverages per pixel, one for each part of the pixel, which a second
-//! atlas holds, see `AtlasFormat::LcdMask`. For fonts with glyphs in color, as emoji, Skia draws each glyph alone, and
-//! a third atlas holds its pixels in premultiplied BGRA, see `AtlasFormat::Color`.
+//! atlas holds, see `AtlasFormat::LcdMask`. For fonts with glyphs in color, as emoji, CoreGraphics on macOS and Skia
+//! elsewhere draw each glyph alone, and a third atlas holds its pixels in premultiplied BGRA, see `AtlasFormat::Color`.
 //!
 //! These rules were found by drawing single glyphs with Skia and comparing the pixels:
 //!
@@ -26,7 +27,9 @@
 //! 3. A mask depends on the strike (the typeface, the size and style of the font, the scale of the matrix, and the
 //!    text contrast and gamma of the surface), on the glyph, on the quarter of a pixel, and on the color. With
 //!    FreeType, it depends on the color only through a luminance class: Skia keeps the top 3 bits of each channel, and
-//!    the class is the top 3 bits of the luminance of those. The alpha of the color does not change it.
+//!    the class is the top 3 bits of the luminance of those. With CoreText, it depends on the color through that class
+//!    where the glyphs are not smoothed, and else through the top 2 bits of each channel, which give one of 4 classes.
+//!    The alpha of the color does not change it.
 //! 4. Skia draws the glyphs of text that is larger than 256 pixels on the device as paths, which no mask stands for.
 //! 5. Skia draws nothing of a run of more than 2^21 glyphs.
 //! 6. Under a matrix that turns, skews or flips, without perspective, Skia maps the position of a glyph through the whole
@@ -41,8 +44,8 @@
 //!    Skia applies to the coverage in whole steps of 1/32.
 
 use crate::raster_host::{
-    FfiCanvasState, FfiGlyphMaskRequest, FfiGlyphRun, FfiGlyphRunFont, FfiRasterHost, GlyphMaskFormat, GlyphRunDrawing,
-    PaintingResources, STRIKE_WORDS,
+    FfiCanvasState, FfiGlyphMaskRequest, FfiGlyphRun, FfiGlyphRunFont, FfiRasterHost, GlyphMaskColorKey,
+    GlyphMaskFormat, GlyphRunDrawing, PaintingResources, STRIKE_WORDS,
 };
 use ak::FastHasher;
 use compositor_renderer::{Atlas, AtlasFormat, AtlasLocation, AtlasRegion, Renderer};
@@ -186,7 +189,7 @@ struct RunFont {
     drawing: GlyphRunDrawing,
     mask_format: GlyphMaskFormat,
     ascent: f32,
-    masks_follow_luminance: bool,
+    mask_color_key: GlyphMaskColorKey,
     masks_differ_from_skia: bool,
     strike: u32,
     /// For a strike of a matrix that turns, skews or flips: the frame in which a run last drew with it.
@@ -561,7 +564,7 @@ impl GlyphCache {
             drawing: answer.drawing,
             mask_format: answer.mask_format,
             ascent: answer.ascent,
-            masks_follow_luminance: answer.masks_follow_luminance,
+            mask_color_key: answer.mask_color_key,
             masks_differ_from_skia: answer.masks_differ_from_skia,
             strike: 0,
             last_frame: (!upright).then_some(self.frame),
@@ -946,16 +949,19 @@ fn luminance_class(color: Color) -> u32 {
 }
 
 /// The part of the color that the masks of the font depend on: the top 3 bits of each channel and the alpha for LCD
-/// masks, see rule 7, else its luminance class or its RGB.
+/// masks, see rule 7, else what the host answered, see rule 3.
 fn color_key(color: Color, font: &RunFont) -> u32 {
     if font.mask_format == GlyphMaskFormat::Lcd {
         let classes =
             u32::from(color.red() >> 5) << 6 | u32::from(color.green() >> 5) << 3 | u32::from(color.blue() >> 5);
-        u32::from(color.alpha()) << 9 | classes
-    } else if font.masks_follow_luminance {
-        luminance_class(color)
-    } else {
-        color.0 & 0x00ff_ffff
+        return u32::from(color.alpha()) << 9 | classes;
+    }
+    match font.mask_color_key {
+        GlyphMaskColorKey::Rgb => color.0 & 0x00ff_ffff,
+        GlyphMaskColorKey::Luminance => luminance_class(color),
+        GlyphMaskColorKey::TopTwoBitsOfChannels => {
+            u32::from(color.red() >> 6) << 4 | u32::from(color.green() >> 6) << 2 | u32::from(color.blue() >> 6)
+        }
     }
 }
 
@@ -968,12 +974,18 @@ fn mask_color(color: Color, font: &RunFont) -> Color {
             color.blue() & 0xe0,
             color.alpha(),
         )
-    } else if font.masks_follow_luminance {
-        // A gray has the luminance of its channels, so this gray has the class.
-        let gray = (luminance_class(color) * 32) as u8;
-        Color::from_rgb(gray, gray, gray)
     } else {
-        color.with_alpha(255)
+        match font.mask_color_key {
+            GlyphMaskColorKey::Rgb => color.with_alpha(255),
+            GlyphMaskColorKey::Luminance => {
+                // A gray has the luminance of its channels, so this gray has the class.
+                let gray = (luminance_class(color) * 32) as u8;
+                Color::from_rgb(gray, gray, gray)
+            }
+            GlyphMaskColorKey::TopTwoBitsOfChannels => {
+                Color::from_rgb(color.red() & 0xc0, color.green() & 0xc0, color.blue() & 0xc0)
+            }
+        }
     }
 }
 
