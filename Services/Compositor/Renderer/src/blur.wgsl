@@ -69,19 +69,70 @@ fn kernel_weights(index: u32) -> vec4<f32> {
     return textureLoad(kernel_texture, vec2<u32>(index & width_mask, index >> KERNEL_WIDTH_BITS), 0);
 }
 
-// Applies the kernel along one axis. Taps outside the source rect read transparent texels.
+// True in the variant of the passes for regions of one byte per texel, which blurs the first channel alone.
+override MASK: bool = false;
+
+// What a pass along one axis reads: the texel centers at the ends of the source rect along the axis, the coordinate
+// of the row or column across it, and the size of a texel along it, in coordinates of the sampler.
+struct Axis {
+    low: f32,
+    high: f32,
+    across: f32,
+    texel: f32,
+    vertical: bool,
+}
+
+// The sampler takes the part of a texel between two texel centers with a few bits, and a point exactly on a step of
+// those bits can fall to the step below by the rounding of the coordinate. The points of the passes lie on steps of
+// 1/256 texel, which the kernel table and the texel centers give exactly, so they all move by a quarter of a step: the
+// filter then takes the same step at every place of a texture, with rounding to the nearest step or toward zero.
+const SAMPLE_NUDGE: f32 = 1.0 / 1024.0;
+
+// Two taps of the kernel next to each other, as one bilinear sample at `point` along the axis, where the filter gives
+// each tap its part of `weight`. Past the ends of the source rect, the taps read transparent texels: a sample point
+// that lies past the center of the end texel moves to that center, and keeps only the part of the weight that goes to
+// the end texel.
+fn pair_value(point: f32, weight: f32, axis: Axis) -> vec4<f32> {
+    let inside = clamp(point, axis.low, axis.high);
+    let kept = weight * saturate(1.0 - abs(point - inside));
+    let coordinate = (inside + SAMPLE_NUDGE) * axis.texel;
+    let uv = select(vec2<f32>(coordinate, axis.across), vec2<f32>(axis.across, coordinate), axis.vertical);
+    return textureSampleLevel(source, bilinear_sampler, uv, 0.0) * kept;
+}
+
+// Applies the kernel along one axis. Taps outside the source rect read transparent texels. The first texel of the
+// kernel holds the weight of the center. Each texel after it holds two pairs of taps, see KernelTable in blur.rs: the
+// weight of the pair, and the part of it that goes to its far tap, which is where the sample lies between the two.
 @fragment
 fn blur_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
     let center = source_position(varyings);
-    let step = select(vec2<i32>(1, 0), vec2<i32>(0, 1), varyings.params.z != 0u);
-    let radius = i32(varyings.params.y);
-    let rect = varyings.source_rect;
-    var sum = load_in_region(source, center, rect) * kernel_weights(varyings.params.x).x;
-    for (var distance = 1; distance <= radius; distance++) {
-        let weight = kernel_weights(varyings.params.x + u32(distance >> 2u))[distance & 3];
-        let taps = load_in_region(source, center + step * distance, rect) +
-            load_in_region(source, center - step * distance, rect);
-        sum += weight * taps;
+    let vertical = varyings.params.z != 0u;
+    let rect = vec4<f32>(varyings.source_rect);
+    let size = vec2<f32>(textureDimensions(source));
+    let point = vec2<f32>(center) + 0.5;
+    let axis = Axis(
+        select(rect.x, rect.y, vertical) + 0.5,
+        select(rect.z, rect.w, vertical) - 0.5,
+        (select(point.y, point.x, vertical) + SAMPLE_NUDGE) / select(size.y, size.x, vertical),
+        1.0 / select(size.x, size.y, vertical),
+        vertical,
+    );
+    let along = select(point.x, point.y, vertical);
+    let kernel = varyings.params.x;
+    let pairs = (i32(varyings.params.y) + 1) / 2;
+    var sum = load_in_region(source, center, varyings.source_rect) * kernel_weights(kernel).x;
+    for (var pair = 0; pair < pairs; pair += 2) {
+        let weights = kernel_weights(kernel + 1u + u32(pair / 2));
+        let offsets = vec2<f32>(f32(2 * pair + 1), f32(2 * pair + 3)) + weights.yw;
+        var value = pair_value(along + offsets.x, weights.x, axis) + pair_value(along - offsets.x, weights.x, axis);
+        if pair + 1 < pairs {
+            value += pair_value(along + offsets.y, weights.z, axis) + pair_value(along - offsets.y, weights.z, axis);
+        }
+        if MASK {
+            sum.x += value.x;
+        } else {
+            sum += value;
+        }
     }
     return sum;
 }

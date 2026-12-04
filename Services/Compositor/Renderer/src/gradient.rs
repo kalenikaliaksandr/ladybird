@@ -33,6 +33,18 @@ const MAX_KNOTS: usize = 1 << 18;
 /// The texels before the knot positions, see gradient.wgsl.
 pub(crate) const HEADER_TEXELS: usize = 3;
 
+/// A ramp of the knots has from this many texels on, see `ramp_texels()`.
+const MIN_RAMP_TEXELS: usize = 16;
+
+/// A ramp of the knots has at most this many texels, which a draw list uploads with the gradient. A gradient that needs
+/// more keeps the search of its knots.
+const MAX_RAMP_TEXELS: usize = 256;
+
+/// The most that a ramp can differ from the knots, in levels of 8 bits of the premultiplied color. The difference is
+/// largest at a knot where the mix turns, and falls off linearly within a texel of the ramp on either side, so the color
+/// stays smooth.
+const RAMP_TOLERANCE: f64 = 1.0;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ColorStop {
     pub position: f32,
@@ -314,12 +326,17 @@ fn prepare(description: &GradientDescription<'_>) -> Option<(Prepared, Option<Af
     // Unpremultiplied sRGB colors without a dither are mixed, then rounded to 8 bits and premultiplied as the colors of
     // solid fills are, so that the drawn levels are the ones that the Compositor drew until now.
     let eight_bit = !ramp.premultiplied && ramp.is_linear() && !description.dither;
+    let samples = ramp_texels(&knots, !ramp.premultiplied);
     let flags = field.kind as u32
         | (description.spread as u32) << 2
         | u32::from(!ramp.premultiplied) << 4
         | u32::from(description.dither) << 5
-        | u32::from(eight_bit) << 6;
-    let mut texels = Vec::with_capacity(HEADER_TEXELS + knots.len().div_ceil(4) + knots.len());
+        | u32::from(eight_bit) << 6
+        | samples
+            .as_ref()
+            .map_or(0, |samples| RAMP | (samples.len() as u32) << RAMP_SHIFT);
+    let ramp_length = samples.as_ref().map_or(0, Vec::len);
+    let mut texels = Vec::with_capacity(HEADER_TEXELS + knots.len().div_ceil(4) + knots.len() + ramp_length);
     let row = |row: [f64; 3], last: f32| [row[0] as f32, row[1] as f32, row[2] as f32, last];
     texels.push(row(map[0], flags as f32));
     texels.push(row(map[1], knots.len() as f32));
@@ -329,7 +346,70 @@ fn prepare(description: &GradientDescription<'_>) -> Option<(Prepared, Option<Af
         texels.push(std::array::from_fn(|i| chunk.get(i).map_or(last, |knot| knot.position)));
     }
     texels.extend(knots.iter().map(|knot| knot.color));
+    texels.extend(samples.into_iter().flatten());
     Some((Prepared::Texels(texels), Some(field.map)))
+}
+
+/// The flag of a gradient whose knots have a ramp after their colors, see gradient.wgsl, and where the flags hold the
+/// number of its texels.
+const RAMP: u32 = 128;
+const RAMP_SHIFT: u32 = 8;
+
+/// The color of the knots at position t, as the search of gradient.wgsl mixes them: before the first knot its color,
+/// after the last knot its color, and between two knots their mix. Of several knots at one position, the last one is
+/// at or before it.
+fn knot_color(knots: &[Knot], t: f64) -> [f64; 4] {
+    let low = knots.partition_point(|knot| f64::from(knot.position) <= t);
+    let color = |knot: &Knot| knot.color.map(f64::from);
+    if low == 0 {
+        return color(&knots[0]);
+    }
+    if low == knots.len() {
+        return color(&knots[low - 1]);
+    }
+    let (start, end) = (&knots[low - 1], &knots[low]);
+    let fraction = (t - f64::from(start.position)) / (f64::from(end.position) - f64::from(start.position));
+    let (from, to) = (color(start), color(end));
+    std::array::from_fn(|i| from[i] + (to[i] - from[i]) * fraction)
+}
+
+/// The colors of the knots at evenly spaced positions from 0 to 1, which the shaders mix linearly in place of a search
+/// of the knots: one load of the ramp in place of a chain of loads for each pixel. Between two texels of the ramp, the
+/// mix of the knots can turn at a knot, which the ramp cuts short; so the ramp has the fewest texels, from
+/// MIN_RAMP_TEXELS on, with which it stays within RAMP_TOLERANCE of the color of every knot at its position, where the
+/// difference is largest. None if no ramp of at most MAX_RAMP_TEXELS does, as where the color jumps at a position of
+/// two knots.
+fn ramp_texels(knots: &[Knot], unpremultiplied: bool) -> Option<Vec<[f32; 4]>> {
+    let premultiplied = |color: [f64; 4]| {
+        if unpremultiplied {
+            [color[0] * color[3], color[1] * color[3], color[2] * color[3], color[3]]
+        } else {
+            color
+        }
+    };
+    let mut length = MIN_RAMP_TEXELS;
+    while length <= MAX_RAMP_TEXELS {
+        let step = 1.0 / (length - 1) as f64;
+        let samples: Vec<[f64; 4]> = (0..length)
+            .map(|index| knot_color(knots, index as f64 * step))
+            .collect();
+        let within = knots.iter().all(|knot| {
+            let t = f64::from(knot.position).clamp(0.0, 1.0);
+            let x = t / step;
+            let index = (x.floor() as usize).min(length - 2);
+            let fraction = x - index as f64;
+            let (from, to) = (samples[index], samples[index + 1]);
+            let mixed: [f64; 4] = std::array::from_fn(|i| from[i] + (to[i] - from[i]) * fraction);
+            // The color of the knot itself, which differs from the mix at its position where the color jumps there.
+            let (exact, mixed) = (premultiplied(knot.color.map(f64::from)), premultiplied(mixed));
+            (0..4).all(|i| (exact[i] - mixed[i]).abs() * 255.0 <= RAMP_TOLERANCE)
+        });
+        if within {
+            return Some(samples.iter().map(|color| color.map(|value| value as f32)).collect());
+        }
+        length *= 2;
+    }
+    None
 }
 
 /// Positions become no smaller than the one before (or 0) and no larger than 1. NaN takes the position before.

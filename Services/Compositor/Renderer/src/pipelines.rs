@@ -80,7 +80,8 @@ impl Module {
                 include_str!("primitives.wgsl"),
                 include_str!("quad_coverage.wgsl"),
                 include_str!("gradient.wgsl"),
-                include_str!("lcd_fills.wgsl")
+                include_str!("lcd_fills.wgsl"),
+                include_str!("texture_multiply.wgsl")
             ),
             Self::LcdQuads => concat!(
                 include_str!("lcd.wgsl"),

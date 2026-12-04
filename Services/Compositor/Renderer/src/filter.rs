@@ -452,7 +452,7 @@ fn blur_reach(sigma: f32, kernels: &mut KernelTable) -> Option<i64> {
     if sigma <= 0.0 {
         return Some(0);
     }
-    let scale = blur::level_scale(sigma);
+    let scale = blur::filter_level_scale(sigma);
     let kernel = kernels.kernel(sigma, scale)?;
     Some(i64::from(blur::reach(kernel, scale)))
 }
@@ -987,6 +987,38 @@ pub(crate) struct Image<'a> {
     /// The color operations that wait, and the rect where the image can be visible once they apply.
     colors: Vec<ColorOperation>,
     bounds: Edges,
+    /// For the result of a blur at a level that no pass has drawn at full resolution yet: the level, which a pass
+    /// reads with filtering, as the output pass of blurs does. `rect` is then where the image is not transparent, and
+    /// `origin` has no use.
+    pub(crate) level: Option<Level>,
+    /// For the backdrop of a backdrop filter that no pass has read yet: the texels of `rect` repeat their edges past
+    /// this rect of filter space, and the image is read over the color, premultiplied. A blur reads it so in the pass
+    /// that it reads its input with, also through a mirror inside the rect.
+    clamp: Option<(Edges, [f32; 4])>,
+}
+
+/// The texels of a blur at a level, see `Image::level`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Level {
+    /// The texels of the texture that hold the level, from (0, 0).
+    pub(crate) place: IntRect,
+    /// The pixels of filter space for each texel of the level, along x and y.
+    pub(crate) scale: (u32, u32),
+    /// The point of filter space at the top-left corner of texel (0, 0).
+    pub(crate) corner: (i64, i64),
+}
+
+impl Level {
+    /// The rect of filter space that the texels of the level cover.
+    pub(crate) fn covered(&self) -> Edges {
+        let (x, y) = self.corner;
+        [
+            x,
+            y,
+            x + i64::from(self.place.width) * i64::from(self.scale.0),
+            y + i64::from(self.place.height) * i64::from(self.scale.1),
+        ]
+    }
 }
 
 impl Image<'_> {
@@ -1001,7 +1033,7 @@ impl Image<'_> {
     }
 
     fn is_plain(&self) -> bool {
-        self.colors.is_empty() && self.mirror.is_none()
+        self.colors.is_empty() && self.mirror.is_none() && self.level.is_none() && self.clamp.is_none()
     }
 }
 
@@ -1019,6 +1051,18 @@ pub(crate) fn placed(input: Input<'_>, rect: Edges, origin: (i64, i64)) -> Image
         mirror: None,
         colors: Vec::new(),
         bounds: rect,
+        level: None,
+        clamp: None,
+    }
+}
+
+/// The backdrop of a backdrop filter: the texels of `image` over `color`, which repeat their edges past `edges`. The
+/// graph reads it over `read`, see `Image::clamp`.
+pub(crate) fn backdrop(image: Image<'_>, edges: Edges, color: [f32; 4], read: Edges) -> Image<'_> {
+    Image {
+        clamp: Some((edges, color)),
+        bounds: read,
+        ..image
     }
 }
 
@@ -1200,6 +1244,28 @@ impl<'a> Runner<'_, 'a> {
             return Ok(None);
         };
         let mut image = image;
+        // A backdrop is read in one pass, through the mirror inside its clamp rect if it has one.
+        if let Some((edges, color)) = image.clamp.take() {
+            let target = self.begin(rect, BlurFormat::Color, [0.0; 4])?;
+            let edge = match image.mirror.take() {
+                Some(mirror) => (mirror, BlurEdge::Mirror),
+                None => (edges, BlurEdge::Clamp),
+            };
+            self.prepare(&image, edge, rect, BlurFormat::Color, (1, 1), color);
+            self.done_with(&image);
+            image = Image {
+                colors: image.colors,
+                bounds: image.bounds,
+                ..target
+            };
+        }
+        if image.level.is_some() {
+            let colors = std::mem::take(&mut image.colors);
+            let Some(drawn) = self.full_resolution(image, rect)? else {
+                return Ok(None);
+            };
+            image = Image { colors, ..drawn };
+        }
         if let Some(mirror) = image.mirror {
             let target = self.begin(rect, BlurFormat::Color, [0.0; 4])?;
             self.prepare(
@@ -1280,6 +1346,10 @@ impl<'a> Runner<'_, 'a> {
         if image.rect == rect {
             return Ok(image);
         }
+        if image.level.is_some() {
+            let drawn = self.full_resolution(image, rect)?;
+            return drawn.map_or_else(|| self.begin(rect, BlurFormat::Color, [0.0; 4]), Ok);
+        }
         let target = self.begin(rect, BlurFormat::Color, [0.0; 4])?;
         self.draw(
             FilterPipeline::Copy,
@@ -1293,6 +1363,35 @@ impl<'a> Runner<'_, 'a> {
         Ok(target)
     }
 
+    /// Draws a blur at a level into a texture at full resolution over `rect`, as the output pass of blurs, transparent
+    /// outside the rect of the image. Takes the image. None if the image is transparent there.
+    fn full_resolution(&mut self, image: Image<'a>, rect: Edges) -> Result<Option<Image<'a>>, DoesNotFit> {
+        let Some(level) = image.level else {
+            return Ok(Some(image));
+        };
+        let target = self.begin(rect, BlurFormat::Color, [0.0; 4])?;
+        if let Some(output) = intersect(image.rect, rect) {
+            let instance = BlurInstance::new(
+                to_int_rect(shift(output, -rect[0], -rect[1])),
+                self.pass_size(),
+                [(output[0] - level.corner.0) as i32, (output[1] - level.corner.1) as i32],
+                level.place,
+                blur::output_params(level.scale, false),
+                [0.0; 4],
+            );
+            let draw = FilterDraw::BlurOutput {
+                input: image.input,
+                instance: self.push_blur_instance(instance),
+            };
+            self.push_draw(draw);
+        }
+        self.done_with(&image);
+        Ok(Some(Image {
+            bounds: image.bounds,
+            ..target
+        }))
+    }
+
     /// Runs a graph whose source is `source`, with the rects of `geometry`. Returns the image of the result, or None if
     /// it is transparent. The run takes a use of the texture of the source for each node that reads it, and leaves the
     /// use of the caller as it is.
@@ -1304,7 +1403,11 @@ impl<'a> Runner<'_, 'a> {
     ) -> Result<Option<Image<'a>>, DoesNotFit> {
         let count = graph.nodes.len();
         if count == 0 {
-            return Ok(source.map(|source| self.share(source)));
+            let Some(source) = source.map(|source| self.share(source)) else {
+                return Ok(None);
+            };
+            let needed = geometry.output().unwrap_or(source.bounds);
+            return self.resolve(graph, source, needed);
         }
         // How many nodes read each node, so that the last read takes its image.
         let mut reads = vec![0usize; count];
@@ -1356,6 +1459,10 @@ impl<'a> Runner<'_, 'a> {
             self.done_with(image);
         }
         match result {
+            // The draw of the list reads a blur at a level itself, see `Image::level`.
+            Some(image) if image.level.is_some() && image.colors.is_empty() && image.mirror.is_none() => {
+                Ok(Some(image))
+            }
             Some(image) => {
                 let needed = geometry.output().unwrap_or(image.bounds);
                 self.resolve(graph, image, needed)
@@ -1398,6 +1505,10 @@ impl<'a> Runner<'_, 'a> {
                 image.bounds = shift(image.bounds, dx, dy);
                 image.origin = (image.origin.0 + dx, image.origin.1 + dy);
                 image.mirror = image.mirror.map(|mirror| shift(mirror, dx, dy));
+                if let Some(level) = &mut image.level {
+                    level.corner = (level.corner.0 + dx, level.corner.1 + dy);
+                }
+                image.clamp = image.clamp.map(|(edges, color)| (shift(edges, dx, dy), color));
                 image
             })),
             FilterNode::Crop { rect, edge, .. } => {
@@ -1416,6 +1527,7 @@ impl<'a> Runner<'_, 'a> {
                 // wait, and apply in one pass with those after it.
                 if edge == CropEdge::Transparent
                     && image.mirror.is_none()
+                    && image.clamp.is_none()
                     && !matches!(image.input, Input::None)
                     && !image
                         .colors
@@ -1429,6 +1541,16 @@ impl<'a> Runner<'_, 'a> {
                     let mut image = image;
                     image.rect = inside;
                     image.bounds = inside;
+                    return Ok(Some(image));
+                }
+                // A mirror inside the clamp rect of a backdrop waits for the pass that reads the backdrop.
+                if let (CropEdge::Mirror, Some((edges, _)), None, true) =
+                    (edge, image.clamp, image.mirror, image.colors.is_empty())
+                    && intersect(crop, edges) == Some(crop)
+                {
+                    let mut image = image;
+                    image.mirror = Some(crop);
+                    image.bounds = bounds;
                     return Ok(Some(image));
                 }
                 // Color operations and a mirror before the crop apply first.
@@ -1660,7 +1782,7 @@ impl<'a> Runner<'_, 'a> {
         let (offset, tint) = shadow.map_or(((0, 0), None), |(offset, color)| (offset, Some(color)));
         let sigma_x = blur::applied_sigma(f64::from(sigma.0), KernelStyle::Image);
         let sigma_y = blur::applied_sigma(f64::from(sigma.1), KernelStyle::Image);
-        let scale = (blur::level_scale(sigma_x), blur::level_scale(sigma_y));
+        let scale = (blur::filter_level_scale(sigma_x), blur::filter_level_scale(sigma_y));
         let mut kernel_for = |sigma: f64, scale: u32| {
             if sigma > 0.0 {
                 self.kernels.kernel(sigma, scale).map(Some).ok_or(DoesNotFit)
@@ -1681,7 +1803,7 @@ impl<'a> Runner<'_, 'a> {
         );
         // A mirror waits for the prepare pass, which applies it; color operations apply first.
         let image = match written {
-            Some(written) if !image.colors.is_empty() => {
+            Some(written) if !image.colors.is_empty() || image.level.is_some() => {
                 self.resolve(graph, image, outset(written, reach_x, reach_y))?
             }
             Some(_) => Some(image),
@@ -1715,12 +1837,15 @@ impl<'a> Runner<'_, 'a> {
         } else {
             BlurFormat::Color
         };
-        let (source, edge) = match image.mirror {
-            Some(mirror) => (mirror, BlurEdge::Mirror),
-            None => (image.rect, BlurEdge::Transparent),
+        // A backdrop is read over its color, past its clamp rect, or through the mirror inside it.
+        let (source, edge) = match (image.mirror, image.clamp) {
+            (Some(mirror), _) => (mirror, BlurEdge::Mirror),
+            (None, Some((edges, _))) => (edges, BlurEdge::Clamp),
+            (None, None) => (image.rect, BlurEdge::Transparent),
         };
+        let base = image.clamp.map_or([0.0; 4], |(_, color)| color);
         let mut current = self.begin(level, format, [0.0; 4])?;
-        self.prepare(&image, (source, edge), read, format, scale, [0.0; 4]);
+        self.prepare(&image, (source, edge), read, format, scale, base);
         self.done_with(&image);
         let place = to_int_rect(shift(level, -level[0], -level[1]));
         for (kernel, vertical) in [(kernel_x, false), (kernel_y, true)] {
@@ -1744,6 +1869,24 @@ impl<'a> Runner<'_, 'a> {
             self.push_draw(draw);
             self.done_with(&current);
             current = next;
+        }
+        // A blur that is not a shadow leaves its level for the pass or the draw that reads it, see `Image::level`.
+        if tint.is_none() && offset == (0, 0) {
+            let Some(output) = intersect(written, bounds) else {
+                self.done_with(&current);
+                return Ok(None);
+            };
+            return Ok(Some(Image {
+                rect: output,
+                origin: (read[0], read[1]),
+                bounds,
+                level: Some(Level {
+                    place,
+                    scale,
+                    corner: (read[0], read[1]),
+                }),
+                ..current
+            }));
         }
         let result = self.begin(bounds, BlurFormat::Color, [0.0; 4])?;
         // The written texels, moved by the shadow, in texels of the result.
@@ -2153,12 +2296,22 @@ impl Recording<'_> {
                 b: blue,
                 a: alpha,
             });
+            // Only draws that blend read what the clear wrote, see `frame::begin_render_pass()`.
+            let blends = pass.draws.iter().any(|draw| {
+                matches!(
+                    draw,
+                    FilterDraw::Filter {
+                        pipeline: FilterPipeline::CopyOver,
+                        ..
+                    }
+                )
+            });
             let mut render_pass = crate::frame::begin_render_pass(
                 encoder,
                 "compositor_renderer filter",
                 &target.view,
                 clear,
-                self.clear_alone,
+                self.clear_alone && blends,
             );
             for draw in &pass.draws {
                 let instance = match *draw {
