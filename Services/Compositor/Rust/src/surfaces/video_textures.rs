@@ -15,8 +15,8 @@
 //! The conversion follows the Skia player, which converts the samples to R'G'B' and draws the result as an image: the
 //! matrix of the code point, BT.709 for a matrix that the player does not know, and the color space that Skia gives the
 //! code points of the primaries and of the transfer characteristics, which draws convert to sRGB after the filter. A
-//! subsampled chroma plane is interpolated, see video.rs of the renderer. A frame of PQ or HLG maps its light into SDR
-//! first, see `ToneMap` of the renderer.
+//! subsampled chroma plane is interpolated between its samples, which lie where `ChromaSiting::VIDEO` puts them, see
+//! video.rs of the renderer. A frame of PQ or HLG maps its light into SDR first, see `ToneMap` of the renderer.
 //!
 //! A frame in a surface of a hardware decoder has no planes in memory here, and Skia draws it.
 //!
@@ -26,8 +26,8 @@ use crate::raster_host::{ColorSpaceKind, FfiVideoFramePlanes, FfiVideoPlane};
 use crate::surfaces::image_textures::renderer_color_space;
 use ak::FastHasher;
 use compositor_renderer::{
-    ColorSpace, ImageError, ParametricCurve, Plane, Renderer, Texture, ToneMap, TransferFunction, VideoFrame,
-    VideoPlanes, YuvMatrix, wgpu,
+    ChromaSiting, ColorSpace, ImageError, ParametricCurve, Plane, Renderer, Texture, ToneMap, TransferFunction,
+    VideoFrame, VideoPlanes, YuvMatrix, wgpu,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -170,6 +170,9 @@ impl VideoTextures {
             bit_depth: u32::from(frame.bit_depth),
             subsampling_x: frame.subsampling_x,
             subsampling_y: frame.subsampling_y,
+            // The host does not tell where the chroma samples lie, so they lie where H.264 and H.265 put them when a
+            // stream does not say: co-sited along x and centered along y.
+            chroma_siting: ChromaSiting::VIDEO,
             planes: VideoPlanes::Planar {
                 y: plane(&frame.planes[0]),
                 u: plane(&frame.planes[1]),

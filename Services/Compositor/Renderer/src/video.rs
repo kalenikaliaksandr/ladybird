@@ -7,19 +7,24 @@
 //! Video frames whose planes are in memory: the upload of the planes, and the render pass that converts them into a
 //! texture of the format of targets, which draws then read as an opaque image.
 //!
-//! The pass interpolates a subsampled chroma plane linearly between its samples, which lie at the centers of their
-//! blocks, as Skia does where it converts a frame on the GPU. The matrix of ITU-T H.273 converts Y'CbCr to R'G'B' in
-//! floats, and the target rounds the result to 8 bits. Draws filter that texture and convert its color space to sRGB
+//! The pass interpolates a subsampled chroma plane linearly between its samples, at the places that `ChromaSiting`
+//! gives them, and repeats the samples at the edges of the plane. The matrix of ITU-T H.273 converts Y'CbCr to R'G'B'
+//! in floats, and the target rounds the result to 8 bits. Draws filter that texture and convert its color space to sRGB
 //! after the filter, as Skia filters the RGB image of the frame. A frame with a tone map leaves the pass in sRGB: the
 //! pass rounds R'G'B' to 8 bits, as the RGB image of the player holds it, decodes it to linear light, maps the light
 //! into SDR and encodes it.
 //!
-//! The planes go into textures of integer formats: R8Uint and Rg8Uint, or R16Uint and Rg16Uint for samples of more than
-//! 8 bits. Every device loads texels from these formats without features; the formats of 16-bit normalized samples need
-//! a feature. A pool keeps the textures of the planes, so that the frames of a video that plays take no new textures:
-//! the textures of one frame go back to the pool when its pass is recorded, and the next frame of the same layout and
-//! size takes them. The uploads into them and the pass go into the pending frame in order, see frame.rs. The texture
-//! of a frame stays its own, so that it can be drawn many times, in many tiles and while the video pauses, and
+//! The planes go into textures of 8-bit normalized formats with the bytes of the rows as they are: a sample of 8 bits
+//! is one channel, and a sample of two bytes takes two channels, which the pass adds up. Every device filters and
+//! gathers from these formats without features, and the uploads copy the rows without a change. Each pixel loads its
+//! luma sample and gathers the four chroma samples around its place from each chroma plane. The parameters of the pass
+//! are in a uniform buffer.
+//!
+//! A pool keeps the textures of the planes, so that the frames of a video that plays take no new textures: the
+//! textures of one frame go back to the pool when its pass is recorded, and the next frame of the same layout and size
+//! takes them. The uploads into them and the pass go into the pending frame in order, see frame.rs. A set of the pool
+//! keeps the parameters that it holds, so the next frame of the same video writes none. The texture of a frame stays
+//! its own, so that it can be drawn many times, in many tiles and while the video pauses, and
 //! `Renderer::update_video_frame()` puts the next frame into it.
 
 use crate::source_color::{self, ColorSpace, ParametricCurve, TransferFunction};
@@ -36,6 +41,8 @@ pub struct VideoFrame<'a> {
     /// 4:4:0 only y. A chroma plane is (luma size + 1) / 2 samples along a subsampled axis.
     pub subsampling_x: bool,
     pub subsampling_y: bool,
+    /// Where the chroma samples of a subsampled axis lie.
+    pub chroma_siting: ChromaSiting,
     pub planes: VideoPlanes<'a>,
     pub matrix: YuvMatrix,
     /// Full range uses all values of the samples. Limited range ("studio swing") puts black at 16 and white at 235 for
@@ -62,6 +69,67 @@ pub enum VideoPlanes<'a> {
 pub struct Plane<'a> {
     pub data: &'a [u8],
     pub stride: usize,
+}
+
+/// Where the chroma samples of a subsampled axis lie relative to the two luma samples that each one covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChromaPosition {
+    /// On the first of the two luma samples.
+    CoSited,
+    /// Halfway between the two luma samples.
+    Centered,
+}
+
+/// Where the chroma samples of a frame lie, along x and along y. An axis without subsampling has its chroma samples on
+/// the luma samples, whatever its position says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChromaSiting {
+    pub x: ChromaPosition,
+    pub y: ChromaPosition,
+}
+
+impl ChromaSiting {
+    /// Chroma420SampleLocType 0 of ITU-T H.273, section 8.7: co-sited along x and centered along y. H.264 and H.265
+    /// take this location where a stream does not give one, and it is the usual location of video of standard and
+    /// high definition. For 4:2:2, H.264 puts the chroma samples on the luma samples of even columns, which is
+    /// co-sited along x too.
+    pub const VIDEO: Self = Self {
+        x: ChromaPosition::CoSited,
+        y: ChromaPosition::Centered,
+    };
+
+    /// Chroma420SampleLocType 1: centered along both axes, as JPEG and MPEG-1 put the chroma samples.
+    pub const CENTERED: Self = Self {
+        x: ChromaPosition::Centered,
+        y: ChromaPosition::Centered,
+    };
+
+    /// Chroma420SampleLocType 2: co-sited along both axes, as ITU-R BT.2020 and BT.2100 put the chroma samples of
+    /// 4:2:0.
+    pub const CO_SITED: Self = Self {
+        x: ChromaPosition::CoSited,
+        y: ChromaPosition::CoSited,
+    };
+
+    /// The siting of Chroma420SampleLocType of ITU-T H.273, table 8, from 0 to 3. Types 4 and 5 put the chroma samples
+    /// on the second luma row, which this type cannot hold, so they give None, as other values do.
+    pub const fn from_h273(location_type: u8) -> Option<Self> {
+        let (x, y) = match location_type {
+            0 => (ChromaPosition::CoSited, ChromaPosition::Centered),
+            1 => (ChromaPosition::Centered, ChromaPosition::Centered),
+            2 => (ChromaPosition::CoSited, ChromaPosition::CoSited),
+            3 => (ChromaPosition::Centered, ChromaPosition::CoSited),
+            _ => return None,
+        };
+        Some(Self { x, y })
+    }
+}
+
+impl Default for ChromaSiting {
+    /// `ChromaSiting::VIDEO`.
+    fn default() -> Self {
+        Self::VIDEO
+    }
 }
 
 /// How the samples of a frame map to R'G'B', ITU-T H.273, section 8.3.
@@ -100,9 +168,18 @@ pub(crate) enum FrameError {
 const MAX_FREE_SETS: usize = 2;
 
 /// The texels of the parameters of a pass, see video.wgsl.
-const PARAMETER_TEXELS: u32 = 16;
+const PARAMETER_TEXELS: usize = 20;
 /// The first texel of the data of the conversion of the color space to linear BT.2020, for a tone map.
 const CONVERSION_TEXEL: usize = 8;
+/// The texels of the map from the bytes of a sample to its value, of luma, and of the rows of the matrix.
+const SAMPLE_TEXEL: usize = 14;
+const LUMA_TEXEL: usize = 15;
+const RED_TEXEL: usize = 16;
+const GREEN_TEXEL: usize = 17;
+const BLUE_TEXEL: usize = 18;
+const CHROMA_SIZE_TEXEL: usize = 19;
+
+type Parameters = [[f32; 4]; PARAMETER_TEXELS];
 
 // The flags of a pass, as in video.wgsl.
 const BIPLANAR: u32 = 1;
@@ -110,14 +187,18 @@ const IDENTITY: u32 = 1 << 1;
 const FULL_RANGE: u32 = 1 << 2;
 const TONE_MAP: u32 = 1 << 3;
 const ROLL_OFF: u32 = 1 << 4;
+const WIDE: u32 = 1 << 5;
 
-// The pass reads three planes and the parameters from one bind group.
+// The pass reads three planes, a sampler and the parameters from one bind group.
 const _: () = {
     let limits = wgpu::Limits::downlevel_webgl2_defaults();
-    assert!(4 <= limits.max_sampled_textures_per_shader_stage);
+    assert!(3 <= limits.max_sampled_textures_per_shader_stage);
+    assert!(1 <= limits.max_samplers_per_shader_stage);
+    assert!(1 <= limits.max_uniform_buffers_per_shader_stage);
     assert!(1 <= limits.max_bind_groups);
-    assert!(PARAMETER_TEXELS <= limits.max_texture_dimension_2d);
-    assert!(CONVERSION_TEXEL + source_color::CONVERSION_TEXELS <= PARAMETER_TEXELS as usize);
+    assert!((PARAMETER_TEXELS * 16) as u64 <= limits.max_uniform_buffer_binding_size);
+    assert!(CONVERSION_TEXEL + source_color::CONVERSION_TEXELS <= SAMPLE_TEXEL);
+    assert!(CHROMA_SIZE_TEXEL < PARAMETER_TEXELS);
 };
 
 /// What sets the textures of the planes apart.
@@ -136,18 +217,20 @@ impl PlaneLayout {
     }
 }
 
-/// What an upload of a video frame writes into a texture of a `PlaneSet`.
+/// What an upload of a video frame writes: the samples of a plane into a texture of a `PlaneSet`, or the parameters
+/// into its buffer.
 pub(crate) enum Upload<'f> {
-    Plane(Plane<'f>),
-    Parameters(Box<[[f32; 4]; PARAMETER_TEXELS as usize]>),
+    Plane(wgpu::Texture, Plane<'f>),
+    Parameters(wgpu::Buffer, Box<Parameters>),
 }
 
-/// The textures of the planes of one layout and size, the texture of the parameters of the pass, and the bind group of
-/// all of them.
+/// The textures of the planes of one layout and size, the buffer of the parameters of the pass with the parameters that
+/// it holds, and the bind group of all of them.
 pub(crate) struct PlaneSet {
     layout: PlaneLayout,
     planes: Vec<wgpu::Texture>,
-    parameters: wgpu::Texture,
+    parameters: wgpu::Buffer,
+    written: Option<Box<Parameters>>,
     bind_group: wgpu::BindGroup,
 }
 
@@ -160,7 +243,7 @@ impl PlaneSet {
                 u64::from(texture.width()) * u64::from(texture.height()) * u64::from(texel)
             })
             .sum::<u64>()
-            + u64::from(PARAMETER_TEXELS) * 16
+            + self.parameters.size()
     }
 }
 
@@ -168,16 +251,18 @@ impl PlaneSet {
 pub(crate) struct VideoConverter {
     bind_group_layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
+    /// Nearest, with clamped edges: the gathers read the samples at the edge of a plane past it.
+    sampler: wgpu::Sampler,
     free: Vec<PlaneSet>,
 }
 
 impl VideoConverter {
     pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
-        let entry = |binding, sample_type| wgpu::BindGroupLayoutEntry {
+        let texture = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
             ty: wgpu::BindingType::Texture {
-                sample_type,
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
                 view_dimension: wgpu::TextureViewDimension::D2,
                 multisampled: false,
             },
@@ -186,10 +271,25 @@ impl VideoConverter {
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("compositor_renderer video planes"),
             entries: &[
-                entry(0, wgpu::TextureSampleType::Uint),
-                entry(1, wgpu::TextureSampleType::Uint),
-                entry(2, wgpu::TextureSampleType::Uint),
-                entry(3, wgpu::TextureSampleType::Float { filterable: false }),
+                texture(0),
+                texture(1),
+                texture(2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new((PARAMETER_TEXELS * 16) as u64),
+                    },
+                    count: None,
+                },
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -228,24 +328,29 @@ impl VideoConverter {
             multiview_mask: None,
             cache: None,
         });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("compositor_renderer video planes"),
+            ..Default::default()
+        });
         Self {
             bind_group_layout,
             pipeline,
+            sampler,
             free: Vec::new(),
         }
     }
 
     /// Takes the textures of the planes of the frame's layout and size from the pool, or makes them. Returns them with
-    /// what goes into each, the samples of a plane or the parameters of the pass. The frame was checked with
-    /// `output_conversion()`.
+    /// the uploads that the frame needs: the samples of each plane, and the parameters of the pass where the set does
+    /// not hold them yet. The frame was checked with `output_conversion()`.
     pub(crate) fn take_set<'f>(
         &mut self,
         device: &wgpu::Device,
         frame: &VideoFrame<'f>,
-    ) -> Result<(PlaneSet, Vec<(wgpu::Texture, Upload<'f>)>), FrameError> {
+    ) -> Result<(PlaneSet, Vec<Upload<'f>>), FrameError> {
         let layout = plane_layout(frame)?;
-        let parameters = parameters(frame)?;
-        let set = match self.free.iter().position(|set| set.layout == layout) {
+        let parameters = parameters(frame, layout)?;
+        let mut set = match self.free.iter().position(|set| set.layout == layout) {
             Some(index) => self.free.remove(index),
             None => self.create_set(device, layout),
         };
@@ -253,13 +358,17 @@ impl VideoConverter {
             VideoPlanes::Planar { y, u, v } => [Some(*y), Some(*u), Some(*v)],
             VideoPlanes::Biplanar { y, uv } => [Some(*y), Some(*uv), None],
         };
-        let mut uploads: Vec<(wgpu::Texture, Upload<'f>)> = set
+        let mut uploads: Vec<Upload<'f>> = set
             .planes
             .iter()
             .zip(planes.into_iter().flatten())
-            .map(|(texture, plane)| (texture.clone(), Upload::Plane(plane)))
+            .map(|(texture, plane)| Upload::Plane(texture.clone(), plane))
             .collect();
-        uploads.push((set.parameters.clone(), Upload::Parameters(Box::new(parameters))));
+        if set.written.as_deref() != Some(&parameters) {
+            let parameters = Box::new(parameters);
+            uploads.push(Upload::Parameters(set.parameters.clone(), parameters.clone()));
+            set.written = Some(parameters);
+        }
         Ok((set, uploads))
     }
 
@@ -316,10 +425,12 @@ impl VideoConverter {
                 view_formats: &[],
             })
         };
+        // The bytes of a sample are the channels of a texel: one or two for a plane of one sample per texel, two or four
+        // for a plane of U and V.
         let (single, double) = if layout.wide {
-            (wgpu::TextureFormat::R16Uint, wgpu::TextureFormat::Rg16Uint)
+            (wgpu::TextureFormat::Rg8Unorm, wgpu::TextureFormat::Rgba8Unorm)
         } else {
-            (wgpu::TextureFormat::R8Uint, wgpu::TextureFormat::Rg8Uint)
+            (wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rg8Unorm)
         };
         let mut planes = vec![create("compositor_renderer video luma", layout.luma, single)];
         if layout.biplanar {
@@ -328,19 +439,19 @@ impl VideoConverter {
             planes.push(create("compositor_renderer video chroma", layout.chroma, single));
             planes.push(create("compositor_renderer video chroma", layout.chroma, single));
         }
-        let parameters = create(
-            "compositor_renderer video parameters",
-            (PARAMETER_TEXELS, 1),
-            wgpu::TextureFormat::Rgba32Float,
-        );
+        let parameters = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("compositor_renderer video parameters"),
+            size: (PARAMETER_TEXELS * 16) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let views: Vec<wgpu::TextureView> = planes
             .iter()
-            .chain([&parameters])
             .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()))
             .collect();
         // A frame of two planes reads its second plane at the binding of the third as well.
-        let view_of_binding = [0, 1, if layout.biplanar { 1 } else { 2 }, views.len() - 1];
-        let entries: Vec<wgpu::BindGroupEntry<'_>> = view_of_binding
+        let view_of_binding = [0, 1, if layout.biplanar { 1 } else { 2 }];
+        let mut entries: Vec<wgpu::BindGroupEntry<'_>> = view_of_binding
             .iter()
             .enumerate()
             .map(|(binding, view)| wgpu::BindGroupEntry {
@@ -348,6 +459,14 @@ impl VideoConverter {
                 resource: wgpu::BindingResource::TextureView(&views[*view]),
             })
             .collect();
+        entries.push(wgpu::BindGroupEntry {
+            binding: 3,
+            resource: wgpu::BindingResource::Sampler(&self.sampler),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 4,
+            resource: parameters.as_entire_binding(),
+        });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("compositor_renderer video planes"),
             layout: &self.bind_group_layout,
@@ -357,6 +476,7 @@ impl VideoConverter {
             layout,
             planes,
             parameters,
+            written: None,
             bind_group,
         }
     }
@@ -424,10 +544,13 @@ fn plane_layout(frame: &VideoFrame<'_>) -> Result<PlaneLayout, FrameError> {
 }
 
 /// The texels of the parameters of the pass, see video.wgsl.
-fn parameters(frame: &VideoFrame<'_>) -> Result<[[f32; 4]; PARAMETER_TEXELS as usize], FrameError> {
+fn parameters(frame: &VideoFrame<'_>, layout: PlaneLayout) -> Result<Parameters, FrameError> {
     let mut flags = 0;
-    if matches!(frame.planes, VideoPlanes::Biplanar { .. }) {
+    if layout.biplanar {
         flags |= BIPLANAR;
+    }
+    if layout.wide {
+        flags |= WIDE;
     }
     let (kr, kb) = match frame.matrix {
         YuvMatrix::Coefficients { kr, kb } => (kr, kb),
@@ -442,13 +565,7 @@ fn parameters(frame: &VideoFrame<'_>) -> Result<[[f32; 4]; PARAMETER_TEXELS as u
     if frame.full_range {
         flags |= FULL_RANGE;
     }
-    // Samples in the high bits move down to the low bits.
-    let sample_shift = match frame.planes {
-        VideoPlanes::Biplanar { .. } if frame.bit_depth > 8 => 16 - frame.bit_depth,
-        _ => 0,
-    };
-    let mut texels = [[0.0; 4]; PARAMETER_TEXELS as usize];
-    texels[1] = [kr, kb, sample_shift as f32, 0.0];
+    let mut texels = [[0.0; 4]; PARAMETER_TEXELS];
     if let Some(tone_map) = frame.tone_map {
         flags |= TONE_MAP;
         let ColorSpace::Rgb { to_xyz_d50, transfer } = frame.color_space else {
@@ -475,12 +592,54 @@ fn parameters(frame: &VideoFrame<'_>) -> Result<[[f32; 4]; PARAMETER_TEXELS as u
         texels[6] = [encoding.g, encoding.a, encoding.b, encoding.c];
         texels[7] = [encoding.d, encoding.e, encoding.f, 0.0];
     }
-    texels[0] = [
-        flags as f32,
-        frame.bit_depth as f32,
-        f32::from(u8::from(frame.subsampling_x)),
-        f32::from(u8::from(frame.subsampling_y)),
-    ];
+    texels[0] = [flags as f32, frame.bit_depth as f32, 0.0, 0.0];
+    // The place of a pixel center p in texels of the chroma planes is p * scale + bias. Along a subsampled axis, chroma
+    // sample i lies at luma sample 2i, or halfway to the next, and texel centers are at i + 0.5.
+    let placement = |subsampled: bool, position: ChromaPosition| match (subsampled, position) {
+        (false, _) => (1.0, 0.0),
+        (true, ChromaPosition::Centered) => (0.5, 0.0),
+        (true, ChromaPosition::CoSited) => (0.5, 0.25),
+    };
+    let (scale_x, bias_x) = placement(frame.subsampling_x, frame.chroma_siting.x);
+    let (scale_y, bias_y) = placement(frame.subsampling_y, frame.chroma_siting.y);
+    texels[1] = [scale_x, scale_y, bias_x, bias_y];
+    texels[CHROMA_SIZE_TEXEL] = [1.0 / layout.chroma.0 as f32, 1.0 / layout.chroma.1 as f32, 0.0, 0.0];
+    // A normalized channel holds byte / 255. Samples of two bytes are in native byte order, and those of a plane of U
+    // and V in the high bits of their two bytes.
+    let shift = if layout.biplanar && layout.wide {
+        16 - frame.bit_depth
+    } else {
+        0
+    };
+    let divisor = f64::from(1u32 << shift);
+    let (low, high) = if !layout.wide {
+        (255.0, 0.0)
+    } else if cfg!(target_endian = "little") {
+        (255.0 / divisor, 255.0 * 256.0 / divisor)
+    } else {
+        (255.0 * 256.0 / divisor, 255.0 / divisor)
+    };
+    texels[SAMPLE_TEXEL] = [low as f32, high as f32, 0.0, 0.0];
+    // ITU-T H.273, equations 23 to 31, as luma = max(Y * scale + offset, 0) and each of R', G' and B' as luma plus a
+    // row times (Cb, Cr, 1). As the player does, luma below black counts as black in limited range.
+    let scale = f64::from(1u32 << (frame.bit_depth - 8));
+    let maximum = f64::from((1u32 << frame.bit_depth) - 1);
+    let (luma_scale, luma_offset, chroma_span) = if frame.full_range {
+        (1.0 / maximum, 0.0, maximum)
+    } else {
+        (1.0 / (219.0 * scale), -16.0 / 219.0, 224.0 * scale)
+    };
+    texels[LUMA_TEXEL] = [luma_scale as f32, luma_offset as f32, 0.0, 0.0];
+    let (kr, kb) = (f64::from(kr), f64::from(kb));
+    let middle = 128.0 * scale;
+    let to_red = 2.0 * (1.0 - kr) / chroma_span;
+    let to_blue = 2.0 * (1.0 - kb) / chroma_span;
+    let green_of_red = -kr * to_red / (1.0 - kr - kb);
+    let green_of_blue = -kb * to_blue / (1.0 - kr - kb);
+    let row = |cb: f64, cr: f64| [cb as f32, cr as f32, (-(cb + cr) * middle) as f32, 0.0];
+    texels[RED_TEXEL] = row(0.0, to_red);
+    texels[GREEN_TEXEL] = row(green_of_blue, green_of_red);
+    texels[BLUE_TEXEL] = row(to_blue, 0.0);
     Ok(texels)
 }
 

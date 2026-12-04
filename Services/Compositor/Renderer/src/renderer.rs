@@ -223,6 +223,11 @@ impl Texture {
     }
 
     /// The texture with the bilinear sampler, in the layout of the bind groups of the texture pipelines.
+    /// What the clones of the texture share: its alpha type, its conversion and its mip levels.
+    pub(crate) fn state(&self) -> &TextureState {
+        &self.state
+    }
+
     pub(crate) fn bind_group(&self) -> &wgpu::BindGroup {
         &self.bind_group
     }
@@ -810,8 +815,9 @@ fn must_bind<T: PartialEq>(bound: Option<Option<T>>, wanted: Option<T>) -> bool 
 /// `Draw::DrawMaskTransformed`, `Draw::DrawMaskedTexture`, and the shadows and blurs that run at a coarser level. The
 /// renderer draws into textures of `TEXTURE_FORMAT`, and the passes of shadows, blurs and clips also into textures of
 /// `R8Unorm`, which every device can draw into, blend and filter. The pass of video frames reads the planes from
-/// textures of `R8Uint`, `Rg8Uint`, `R16Uint` or `Rg16Uint` and its parameters from one of `Rgba32Float`, all with
-/// loads, from one bind group. The renderer makes most of its pipelines on first use, see pipelines.rs.
+/// textures of `R8Unorm`, `Rg8Unorm` or `Rgba8Unorm`, with a load for luma and gathers for chroma, and its parameters
+/// from a uniform buffer, all from one bind group. The renderer makes most of its pipelines on first use, see
+/// pipelines.rs.
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -1389,18 +1395,19 @@ impl Renderer {
             .get_or_insert_with(|| VideoConverter::new(&self.device, TEXTURE_FORMAT));
         let (set, uploads) = video.take_set(&self.device, frame).map_err(image_error)?;
         self.frame.record_clear_of(&self.device, &texture.texture);
-        for (plane_texture, upload) in uploads {
-            let copy = TexelCopy {
-                x: 0,
-                y: 0,
-                width: plane_texture.width(),
-                height: plane_texture.height(),
-            };
+        for upload in uploads {
             match upload {
-                video::Upload::Plane(plane) => self.write_texels(&plane_texture, copy, plane.data, plane.stride),
-                video::Upload::Parameters(parameters) => {
-                    let bytes: &[u8] = bytemuck::cast_slice(parameters.as_slice());
-                    self.write_texels(&plane_texture, copy, bytes, bytes.len());
+                video::Upload::Plane(plane_texture, plane) => {
+                    let copy = TexelCopy {
+                        x: 0,
+                        y: 0,
+                        width: plane_texture.width(),
+                        height: plane_texture.height(),
+                    };
+                    self.write_texels(&plane_texture, copy, plane.data, plane.stride);
+                }
+                video::Upload::Parameters(buffer, parameters) => {
+                    self.write_buffer(&buffer, bytemuck::cast_slice(parameters.as_slice()));
                 }
             }
         }
@@ -1410,6 +1417,23 @@ impl Renderer {
         }
         texture.state.texels_change();
         Ok(())
+    }
+
+    /// Records a copy of the bytes into the start of the buffer, through a staging buffer, at the place of the call.
+    fn write_buffer(&mut self, buffer: &wgpu::Buffer, bytes: &[u8]) {
+        let frame = &mut self.frame;
+        let size = bytes.len();
+        let staged = frame
+            .staging
+            .write(&self.device, &mut frame.counters, size as u64, |mut staging| {
+                staging.slice(..size).copy_from_slice(bytes);
+            });
+        if let Some((staging, offset)) = staged {
+            frame.counters.copies += 1;
+            frame
+                .encoder(&self.device)
+                .copy_buffer_to_buffer(&staging, offset, buffer, 0, size as u64);
+        }
     }
 
     /// The bytes of the textures of planes of video frames that the pool holds.
@@ -1729,6 +1753,12 @@ impl Renderer {
             let staged = frame
                 .staging
                 .write(&self.device, &mut frame.counters, size as u64, |mut staging| {
+                    // Rows that already have the padded size go in one copy.
+                    if stride == padded_row_size {
+                        let length = size - padded_row_size + row_size;
+                        staging.slice(..length).copy_from_slice(&rows[..length]);
+                        return;
+                    }
                     for row in 0..band.height as usize {
                         let start = row * padded_row_size;
                         staging
@@ -4316,6 +4346,7 @@ impl ListBindings<'_, '_> {
                 .textures
                 .get(index)
                 .map(|texture| &texture.bind_group),
+            filter::Input::Bound(index) => self.filter_textures.bind_groups.get(index),
             filter::Input::None | filter::Input::Target => None,
         }
     }
@@ -6035,6 +6066,8 @@ impl<'a> Batches<'a> {
                     data: &mut self.gradient_texels,
                     data_capacity: self.gradient_capacity,
                     max_side: self.max_region_side,
+                    image_layout: &self.image_bind_group_layout,
+                    mip_jobs: &mut self.mip_jobs,
                 };
                 let result = match job.kind {
                     FilterKind::Layer { draw, source, covered } => {

@@ -28,6 +28,8 @@
 
 use crate::blur::{self, BlurEdge, BlurFormat, BlurInstance, KernelStyle, KernelTable, PooledTexture, TexturePool};
 use crate::draw::{AlphaType, BlendMode, Color, Filter, IntRect, Rect};
+use crate::mipmap::{self, MipJob};
+use crate::path::AffineTransform;
 use crate::renderer::{TEXTURE_FORMAT, Texture};
 use crate::shadow::{Edges, intersect};
 use ak::math::sincos;
@@ -153,9 +155,13 @@ pub enum FilterNode<'a> {
         x_channel: ColorChannel,
         y_channel: ColorChannel,
     },
-    /// The noise of feTurbulence, from the reference code of section 15.12.21. Skia evaluates the noise of the pixel
-    /// (x, y) of filter space at the point (x + 1, y + 1), and the renderer does the same. The seed is truncated to a
-    /// whole number, as the specification says. With a tile, the noise stitches at its edges.
+    /// The noise of feTurbulence, from the reference code of section 15.12.21, in the space of the noise: the user
+    /// space of the filter, where the base frequencies and the stitch tile are. `to_noise_space` maps a point of filter
+    /// space, in target pixels, to that space, so that the noise moves and scales with the element. The noise of the
+    /// pixel whose center is p is that of the point `to_noise_space(p) + (0.5, 0.5)`, as Skia evaluates it under the
+    /// matrix of a canvas that scales and translates: under the identity map, the pixel (x, y) takes the point
+    /// (x + 1, y + 1). The seed is truncated to a whole number, as the specification says. With a tile, the noise
+    /// stitches at its edges. A map with a value that is not finite draws nothing.
     Turbulence {
         fractal_noise: bool,
         base_frequency_x: f32,
@@ -163,9 +169,14 @@ pub enum FilterNode<'a> {
         octaves: i32,
         seed: f32,
         stitch_tile: Option<Rect>,
+        to_noise_space: AffineTransform,
     },
-    /// The texels of `source` drawn into `destination`, as an image draw with antialiased edges: the texture filtered as
-    /// its alpha type says, with `Filter::Nearest` or else bilinear.
+    /// The texels of `source` drawn into `destination`, both in filter space, as `Draw::DrawImage` draws them with
+    /// antialiased edges: the texture filtered as its alpha type says, and the texels of another color space than sRGB
+    /// converted to sRGB after the filter. `Filter::BilinearMipmap` reads the mip levels of the texture where `source`
+    /// is the whole texture, as an image draw with `SourceConstraint::Fast` does, and filters as `Filter::Bilinear`
+    /// otherwise, as one with `SourceConstraint::Strict` does. The filter reads only the texels that `source` touches,
+    /// and repeats them past its edges.
     Image {
         texture: &'a Texture,
         source: Rect,
@@ -825,7 +836,12 @@ impl FilterPipelines {
                 device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("compositor_renderer filters"),
                     source: wgpu::ShaderSource::Wgsl(
-                        concat!(include_str!("blend.wgsl"), include_str!("filter.wgsl")).into(),
+                        concat!(
+                            include_str!("blend.wgsl"),
+                            include_str!("source_color.wgsl"),
+                            include_str!("filter.wgsl")
+                        )
+                        .into(),
                     ),
                 })
             })
@@ -875,6 +891,8 @@ pub(crate) enum Input<'a> {
     Texture(&'a Texture),
     /// A texture of the filters of the list, by its index in `FilterTextures`.
     Pooled(usize),
+    /// A bind group of `FilterTextures::bind_groups`, by its index.
+    Bound(usize),
 }
 
 /// One draw of a pass of a filter.
@@ -916,6 +934,9 @@ pub(crate) struct FilterPass<'a> {
 pub(crate) struct FilterTextures {
     pub(crate) textures: Vec<PooledTexture>,
     uses: Vec<usize>,
+    /// Bind groups in the layout of `Texture::bind_group` that passes read, such as the mip levels of the texture of an
+    /// image node.
+    pub(crate) bind_groups: Vec<wgpu::BindGroup>,
 }
 
 impl FilterTextures {
@@ -1016,6 +1037,10 @@ pub(crate) struct Runner<'r, 'a> {
     pub(crate) data_capacity: usize,
     /// The largest side of a texture of the pool.
     pub(crate) max_side: u32,
+    /// The layout of the bind groups of image draws, and the mip levels that the list makes before its passes, for
+    /// image nodes that read mip levels.
+    pub(crate) image_layout: &'r wgpu::BindGroupLayout,
+    pub(crate) mip_jobs: &'r mut Vec<MipJob>,
 }
 
 /// The run of a graph did not fit the data texture, a kernel table or the largest texture.
@@ -1545,7 +1570,12 @@ impl<'a> Runner<'_, 'a> {
                 octaves,
                 seed,
                 stitch_tile,
+                to_noise_space: map,
             } => {
+                let AffineTransform { a, b, c, d, e, f } = map;
+                if ![a, b, c, d, e, f].iter().all(|value| value.is_finite()) {
+                    return self.begin(bounds, BlurFormat::Color, [0.0; 4]).map(Some);
+                }
                 let first_texel = self.data.len() as u32;
                 let noise = Noise::new(base_frequency_x, base_frequency_y, seed, stitch_tile);
                 noise.write_lattice(self.data);
@@ -1560,8 +1590,14 @@ impl<'a> Runner<'_, 'a> {
                     u32::from(fractal_noise),
                     u32::from(noise.stitch.is_some()),
                 ];
-                let values = [noise.frequency.0, noise.frequency.1, bounds[0] as f32, bounds[1] as f32];
-                let mut instance = self.instance(bounds, [None, None], params, values, [0.0; 4]);
+                // The point of the noise of the texel t of the result is M t + o: the map, applied to the center of
+                // the pixel of filter space, plus half a unit.
+                let [a, b, c, d, e, f] = [a, b, c, d, e, f].map(f64::from);
+                let (x, y) = (bounds[0] as f64 + 0.5, bounds[1] as f64 + 0.5);
+                let offset = [a * x + c * y + e + 0.5, b * x + d * y + f + 0.5].map(|value| value as f32);
+                let values = [noise.frequency.0, noise.frequency.1, offset[0], offset[1]];
+                let matrix = [a, b, c, d].map(|value| value as f32);
+                let mut instance = self.instance(bounds, [None, None], params, values, matrix);
                 // The stitch values go in place of the rect of the first input.
                 instance.rect0 = noise.stitch.unwrap_or_default();
                 self.push(FilterPipeline::Turbulence, [Input::None, Input::None], instance);
@@ -1779,8 +1815,7 @@ impl<'a> Runner<'_, 'a> {
         filter: Filter,
         bounds: Edges,
     ) -> Result<Option<Image<'a>>, DoesNotFit> {
-        // A texture in another color space than sRGB draws nothing here, see `Renderer::create_image()`.
-        if source.is_empty_or_invalid() || destination.is_empty_or_invalid() || texture.is_converted() {
+        if source.is_empty_or_invalid() || destination.is_empty_or_invalid() {
             return Ok(None);
         }
         let [left, top, right, bottom] = source.edges().map(f64::from);
@@ -1794,21 +1829,90 @@ impl<'a> Runner<'_, 'a> {
         if readable[0] >= readable[2] || readable[1] >= readable[3] {
             return Ok(None);
         }
+        // Texels in another color space than sRGB are converted after the filter, as image draws convert them, with the
+        // data of the conversion in the data texture.
+        let conversion = match texture.state().conversion.as_deref() {
+            Some(conversion) => {
+                let header = self.data.len() as u32;
+                self.data.extend_from_slice(conversion);
+                if self.data.len() > self.data_capacity {
+                    return Err(DoesNotFit);
+                }
+                header + 1
+            }
+            None => 0,
+        };
         let target = self.begin(bounds, BlurFormat::Color, [0.0; 4])?;
         let scale = (source.width / destination.width, source.height / destination.height);
-        // From a texel of the target, whose origin is the corner of `bounds`, to a point of the texture.
-        let values = [
-            scale.0,
-            scale.1,
-            source.x + (bounds[0] as f32 - destination.x) * scale.0,
-            source.y + (bounds[1] as f32 - destination.y) * scale.1,
-        ];
+        // As image draws do, a draw of the whole texture with mip levels reads one level, or mixes two, by the longer
+        // distance in texels that one pixel spans.
+        let whole = readable == [0, 0, i64::from(texture.width()), i64::from(texture.height())];
+        let span = f64::from(scale.0.abs().max(scale.1.abs()));
+        let level = (filter == Filter::BilinearMipmap && whole)
+            .then(|| crate::image::mip_level_of_span(span, texture.width(), texture.height()))
+            .flatten();
+        let mut second = None;
+        if let Some((first, weight)) = level {
+            let deepest = first + u32::from(weight > 0.0);
+            mipmap::image_bind_group(
+                self.device,
+                self.image_layout,
+                texture.wgpu_texture(),
+                texture.state(),
+                deepest,
+                self.mip_jobs,
+            );
+            if let Some(levels) = mipmap::levels_texture(texture.state()) {
+                let view = levels.create_view(&wgpu::TextureViewDescriptor {
+                    mip_level_count: Some(deepest),
+                    ..Default::default()
+                });
+                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("compositor_renderer filter mip levels"),
+                    layout: self.texture_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(self.sampler),
+                        },
+                    ],
+                });
+                self.textures.bind_groups.push(bind_group);
+                second = Some((self.textures.bind_groups.len() - 1, first, weight));
+            }
+        }
+        // From a point of filter space to a point of the texture, as image draws map it, so that both take the same
+        // texel where a point lies between two.
+        let to_texel = |source: f32, destination: f32, source_length: f32, destination_length: f32| {
+            let scale = f64::from(source_length) / f64::from(destination_length);
+            (
+                scale as f32,
+                (f64::from(source) - f64::from(destination) * scale) as f32,
+            )
+        };
+        let (scale_x, offset_x) = to_texel(source.x, destination.x, source.width, destination.width);
+        let (scale_y, offset_y) = to_texel(source.y, destination.y, source.height, destination.height);
+        let values = [scale_x, scale_y, offset_x, offset_y];
         let alpha = match texture.alpha_type() {
             AlphaType::Premultiplied => 0,
             AlphaType::Unpremultiplied => 1,
             AlphaType::Opaque => 2,
         };
-        let params = [u32::from(filter != Filter::Nearest), alpha, 0, 0];
+        // params.z is the first level to read plus 1, or 0 for the base level alone; params.w the weight of the next.
+        let (levels_input, first, weight) = match second {
+            Some((index, first, weight)) => (Input::Bound(index), first + 1, weight),
+            None => (Input::None, 0, 0.0f32),
+        };
+        let params = [
+            u32::from(filter != Filter::Nearest),
+            alpha | conversion << 2,
+            first,
+            weight.to_bits(),
+        ];
         let edges = [
             destination.x - bounds[0] as f32,
             destination.y - bounds[1] as f32,
@@ -1816,10 +1920,11 @@ impl<'a> Runner<'_, 'a> {
             destination.y + destination.height - bounds[1] as f32,
         ];
         let input = placed(Input::Texture(texture), readable, (0, 0));
+        let levels = placed(levels_input, readable, (0, 0));
         self.draw(
             FilterPipeline::Image,
             bounds,
-            [Some(&input), None],
+            [Some(&input), second.is_some().then_some(&levels)],
             params,
             values,
             edges,
@@ -2029,6 +2134,7 @@ impl Recording<'_> {
                 .textures
                 .get(*index)
                 .map_or(self.empty, |texture| &texture.bind_group),
+            Input::Bound(index) => self.textures.bind_groups.get(*index).unwrap_or(self.empty),
         }
     }
 
