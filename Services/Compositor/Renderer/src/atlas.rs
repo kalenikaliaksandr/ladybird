@@ -14,6 +14,7 @@
 use crate::draw::IntRect;
 use crate::renderer::{Renderer, TexelCopy, Texture};
 use guillotiere::{AllocId, AtlasAllocator, size2};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// The size of a new page. A page grows by doubling its smaller side, up to `MAX_PAGE_SIZE` or the device limit.
@@ -90,6 +91,43 @@ struct Page {
     regions: u32,
     /// Shared with the renderer while the page has changes that are not recorded.
     texels: Arc<Mutex<PageTexels>>,
+    bytes: PageBytes,
+}
+
+/// The bytes of the pages of all atlases of a renderer: their textures, and the copies of their texels in memory. See
+/// `Renderer::memory_report()`.
+#[derive(Default)]
+pub(crate) struct AtlasBytes {
+    pub(crate) textures: AtomicU64,
+    pub(crate) copies: AtomicU64,
+}
+
+/// The bytes of one page in `AtlasBytes`, which it takes back when the page goes.
+struct PageBytes {
+    totals: Arc<AtlasBytes>,
+    texture: u64,
+    copy: u64,
+}
+
+impl PageBytes {
+    fn new(totals: &Arc<AtlasBytes>, texture: &Texture, texels: &Mutex<PageTexels>) -> Self {
+        let texture = texture.memory_bytes();
+        let copy = texels.lock().unwrap_or_else(PoisonError::into_inner).texels.len() as u64;
+        totals.textures.fetch_add(texture, Ordering::Relaxed);
+        totals.copies.fetch_add(copy, Ordering::Relaxed);
+        Self {
+            totals: totals.clone(),
+            texture,
+            copy,
+        }
+    }
+}
+
+impl Drop for PageBytes {
+    fn drop(&mut self) {
+        self.totals.textures.fetch_sub(self.texture, Ordering::Relaxed);
+        self.totals.copies.fetch_sub(self.copy, Ordering::Relaxed);
+    }
 }
 
 /// The texels of a page in memory, and the rects of each part of the page that changed since the renderer last
@@ -309,8 +347,10 @@ impl Renderer {
             .max(height.next_power_of_two());
         let side = side.min(atlas.max_page_size);
         let texture = self.create_atlas_texture(atlas.format, side, side);
+        let texels = Arc::new(Mutex::new(PageTexels::new(&texture, atlas.format)));
         atlas.pages.push(Page {
-            texels: Arc::new(Mutex::new(PageTexels::new(&texture, atlas.format))),
+            bytes: PageBytes::new(self.atlas_bytes(), &texture, &texels),
+            texels,
             texture,
             allocator: AtlasAllocator::new(size2(side as i32, side as i32)),
             used_texels: 0,
@@ -384,6 +424,7 @@ impl Renderer {
         }
         drop(old);
         page.texels = Arc::new(Mutex::new(texels));
+        page.bytes = PageBytes::new(self.atlas_bytes(), &texture, &page.texels);
         page.texture = texture;
         page.allocator.grow(size2(width as i32, height as i32));
     }

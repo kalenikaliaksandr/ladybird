@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use crate::atlas::{Atlas, AtlasFormat, PageTexels};
+use crate::atlas::{Atlas, AtlasBytes, AtlasFormat, PageTexels};
 use crate::blend::{self, DestinationReads, Output, Program, RareKey, RarePipelines, Route, SourceOverAlpha};
 use crate::blur::{
     self, BlurEdge, BlurFormat, BlurInstance, BlurPass, BlurPipelines, KERNEL_TEXTURE_WIDTH, KernelRef, KernelStyle,
@@ -24,7 +24,7 @@ use crate::instance::{self, Fitted, Instance, QuadInstance, QuadKind, Target};
 use crate::mipmap::{self, MipGenerator, MipJob, TextureState};
 use crate::pipelines::{Key, Layouts, Pipelines};
 use crate::shadow::{self, CacheRequest, Edges, JobShape, Planned, ShadowInstance, ShadowJob};
-use crate::shadow_cache::{PageWrites, ShadowCache, ShadowCacheCounters};
+use crate::shadow_cache::{NewRegions, PageWrites, ShadowCache, ShadowCacheCounters};
 use crate::source_color::{self, ColorSpace};
 use crate::video::{self, VideoConverter, VideoFrame};
 use bytemuck::Zeroable;
@@ -53,6 +53,10 @@ const QUADS_PER_BUFFER: usize = 8192;
 const IMAGES_PER_BUFFER: usize = 4096;
 /// The number of instances in one buffer of shadow instances.
 const SHADOWS_PER_BUFFER: usize = 4096;
+
+/// The first buffer of each kind of instances holds this many at first, and grows in powers of two up to the number of
+/// one buffer: 40 KiB of instances, where a full buffer takes 640 KiB.
+const FIRST_INSTANCE_ENTRIES: usize = 256;
 
 /// A run of draws of quads with source-over (glyph masks, path coverage), with only changes of the clip or the scissor
 /// rect between them, goes to the quad pipeline if it has at least this many quads. A shorter run goes to the fill
@@ -103,7 +107,8 @@ const MAX_KEPT_READBACK_BYTES: u64 = 32 << 20;
 /// the buffers of the instances of blurs and filters, and the arrays of the frame in CPU memory. So one frame with much
 /// data does not keep its memory for good, and the next frame that needs them makes them again at its size. A time, as
 /// for the staging buffers, see frame.rs. Data textures and buffers of their first size, and arrays of at most
-/// KEPT_ARRAY_BYTES, stay.
+/// KEPT_ARRAY_BYTES, stay. The free textures of the pool, the planes of video frames and the buffer of read backs that
+/// no frame used for this long go too. The flush drops them, see `Renderer::release_idle()` for an idle renderer.
 const FRAME_DATA_KEEP_TIME: Duration = Duration::from_secs(2);
 const KEPT_ARRAY_BYTES: u64 = 1 << 20;
 
@@ -309,7 +314,8 @@ pub struct RenderStats {
 }
 
 /// The bytes of memory that the renderer holds, by kind, see `Renderer::memory_report()`, or that `Renderer::trim()`
-/// gave back.
+/// and `Renderer::release_idle()` gave back. The textures that the caller made are not in it; the pages of its atlases
+/// are.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemoryReport {
     /// Staging buffers: those that hold uploads in flight, and the free ones that wait for the next uploads.
@@ -327,8 +333,12 @@ pub struct MemoryReport {
     pub instance_buffers: u64,
     /// The textures of planes of video frames that the pool keeps for the next frames.
     pub video_planes: u64,
-    /// The page of the cache of shadows and its scratch textures.
+    /// The page of the cache of shadows, and the two scratch textures that make its new regions.
     pub shadow_cache: u64,
+    pub shadow_scratch: u64,
+    /// The textures of the pages of the atlases that the renderer made, and the copies of their texels in CPU memory.
+    pub atlas_pages: u64,
+    pub atlas_copies: u64,
     /// CPU memory: the arrays of the data of the frame, which keep their capacity from frame to frame.
     pub cpu_arrays: u64,
     /// The pipelines that the renderer made, a count.
@@ -336,7 +346,8 @@ pub struct MemoryReport {
 }
 
 impl MemoryReport {
-    /// The bytes of GPU memory, without the CPU arrays.
+    /// The bytes of GPU memory. The allocator of wgpu takes blocks of device memory that can hold more than this, see
+    /// device.rs.
     pub fn gpu_bytes(&self) -> u64 {
         self.staging
             + self.readback
@@ -346,6 +357,13 @@ impl MemoryReport {
             + self.instance_buffers
             + self.video_planes
             + self.shadow_cache
+            + self.shadow_scratch
+            + self.atlas_pages
+    }
+
+    /// The bytes of CPU memory: the arrays of the frame and the copies of the pages of atlases.
+    pub fn cpu_bytes(&self) -> u64 {
+        self.cpu_arrays + self.atlas_copies
     }
 
     fn minus(&self, other: &Self) -> Self {
@@ -358,6 +376,9 @@ impl MemoryReport {
             instance_buffers: self.instance_buffers.saturating_sub(other.instance_buffers),
             video_planes: self.video_planes.saturating_sub(other.video_planes),
             shadow_cache: self.shadow_cache.saturating_sub(other.shadow_cache),
+            shadow_scratch: self.shadow_scratch.saturating_sub(other.shadow_scratch),
+            atlas_pages: self.atlas_pages.saturating_sub(other.atlas_pages),
+            atlas_copies: self.atlas_copies.saturating_sub(other.atlas_copies),
             cpu_arrays: self.cpu_arrays.saturating_sub(other.cpu_arrays),
             pipelines: self.pipelines.saturating_sub(other.pipelines),
         }
@@ -849,13 +870,15 @@ pub struct Renderer {
     replaced: Vec<Replaced>,
     /// The pages of atlases with changes that are not recorded yet, see rule 6 of frame.rs.
     atlas_pages: Vec<Arc<Mutex<PageTexels>>>,
-    /// Each holds IMAGES_PER_BUFFER image instances.
+    /// Each holds IMAGES_PER_BUFFER image instances, the first at least FIRST_INSTANCE_ENTRIES, see
+    /// `reserve_frame_resources()`.
     image_buffers: Vec<wgpu::Buffer>,
     images: Vec<ImageInstance>,
-    /// Each holds INSTANCES_PER_BUFFER instances. The renderer keeps the ones that the last frame used.
+    /// Each holds INSTANCES_PER_BUFFER instances, the first at least FIRST_INSTANCE_ENTRIES. The renderer keeps the ones
+    /// that the last frame used.
     instance_buffers: Vec<wgpu::Buffer>,
     instances: Vec<Instance>,
-    /// Each holds QUADS_PER_BUFFER quad instances.
+    /// Each holds QUADS_PER_BUFFER quad instances, the first at least FIRST_INSTANCE_ENTRIES.
     quad_buffers: Vec<wgpu::Buffer>,
     quads: Vec<QuadInstance>,
     /// The textures of coverage bytes, their bytes, and how many of them the frame fills so far.
@@ -881,7 +904,7 @@ pub struct Renderer {
     /// The instances of the passes of blurs, and the buffer that holds them.
     blur_instances: Vec<BlurInstance>,
     blur_buffer: Option<wgpu::Buffer>,
-    /// Each holds SHADOWS_PER_BUFFER shadow instances.
+    /// Each holds SHADOWS_PER_BUFFER shadow instances, the first at least FIRST_INSTANCE_ENTRIES.
     shadow_buffers: Vec<wgpu::Buffer>,
     shadow_instances: Vec<ShadowInstance>,
     /// The cache of the regions of shadows, see shadow_cache.rs. A list that is planned holds it.
@@ -901,8 +924,9 @@ pub struct Renderer {
     filter_buffer: Option<wgpu::Buffer>,
     /// The pass that converts video frames and the pool of the textures of their planes, made on first use.
     video: Option<VideoConverter>,
-    /// The buffer that the last read back used, which the next one uses again where it is large enough.
+    /// The buffer that the last read back used, which the next one uses again where it is large enough, and when.
     readback_buffer: Option<wgpu::Buffer>,
+    readback_used_at: Instant,
     /// When a frame last needed each kind of frame data, see FRAME_DATA_KEEP_TIME.
     data_needed: DataNeeded,
     /// The origins of the parts of targets that the lists of the frame draw into, see `render_part()`.
@@ -910,17 +934,29 @@ pub struct Renderer {
     /// Whether the device can blend LCD masks, see `supports_lcd_masks()`.
     lcd_masks: bool,
     next_atlas_id: AtomicU32,
+    /// The bytes of the pages of the atlases that the renderer made, see `MemoryReport`.
+    atlas_bytes: Arc<AtlasBytes>,
     last_stats: RenderStats,
 }
 
 /// A buffer or texture of the data of the pending frame that a larger one replaced. The passes recorded before still
 /// read it, so the flush writes the data that fits into it too.
 enum Replaced {
+    /// The first buffer of a kind of instances: 0 instances, 1 quads, 2 images, 3 shadows.
+    Instances(usize, wgpu::Buffer),
     Blurs(wgpu::Buffer),
     Filters(wgpu::Buffer),
     Gradients(wgpu::Texture),
     Kernels(wgpu::Texture),
     Alphas(usize, wgpu::Texture),
+}
+
+/// The work of the cache of shadows that a flush records, see `Renderer::take_shadow_regions()`: the page before it
+/// grew, which the flush copies into the new page, and the new regions of the frame with the ranges of the blur
+/// instances of their passes: the averages, the blurs along x and the blurs along y.
+struct RegionWork {
+    old_page: Option<PooledTexture>,
+    new: Option<(NewRegions, [std::ops::Range<u32>; 3])>,
 }
 
 /// The lengths of the arrays of the frame's data when a draw list began, so that its statistics count its own data.
@@ -1160,6 +1196,13 @@ impl Renderer {
             source_over_alpha,
         );
 
+        let shadow_cache = ShadowCache::new(
+            device,
+            &texture_bind_group_layout,
+            &bilinear_sampler,
+            device.limits().max_texture_dimension_2d,
+        );
+
         Self {
             device: device.clone(),
             queue: queue.clone(),
@@ -1196,7 +1239,7 @@ impl Renderer {
             blur_buffer: None,
             shadow_buffers: Vec::new(),
             shadow_instances: Vec::new(),
-            shadow_cache: Some(ShadowCache::new(PageWrites::for_device(device))),
+            shadow_cache: Some(shadow_cache),
             clip_bind_group_layout,
             clip_bind_group,
             empty_gradient_texture,
@@ -1211,10 +1254,12 @@ impl Renderer {
             filter_buffer: None,
             video: None,
             readback_buffer: None,
+            readback_used_at: Instant::now(),
             data_needed: DataNeeded::new(),
             origins,
             lcd_masks: device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING),
             next_atlas_id: AtomicU32::new(0),
+            atlas_bytes: Arc::default(),
             last_stats: RenderStats::default(),
         }
     }
@@ -1258,6 +1303,10 @@ impl Renderer {
 
     pub(crate) fn next_atlas_id(&self) -> u32 {
         self.next_atlas_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn atlas_bytes(&self) -> &Arc<AtlasBytes> {
+        &self.atlas_bytes
     }
 
     /// Each side must be from 1 to `max_texture_dimension_2d` of the device limits.
@@ -1456,7 +1505,7 @@ impl Renderer {
     pub fn memory_report(&self) -> MemoryReport {
         let buffer_bytes = |buffers: &[wgpu::Buffer]| buffers.iter().map(wgpu::Buffer::size).sum::<u64>();
         let replaced = self.replaced.iter().map(|replaced| match replaced {
-            Replaced::Blurs(buffer) | Replaced::Filters(buffer) => (0, buffer.size()),
+            Replaced::Instances(_, buffer) | Replaced::Blurs(buffer) | Replaced::Filters(buffer) => (0, buffer.size()),
             Replaced::Gradients(texture) | Replaced::Kernels(texture) | Replaced::Alphas(_, texture) => {
                 (mipmap::texture_bytes(texture), 0)
             }
@@ -1487,7 +1536,10 @@ impl Renderer {
                 + replaced_buffers
                 + self.origins.buffer.size(),
             video_planes: self.video_pool_bytes(),
-            shadow_cache: self.shadow_cache.as_ref().map_or(0, ShadowCache::bytes),
+            shadow_cache: self.shadow_cache.as_ref().map_or(0, ShadowCache::page_bytes),
+            shadow_scratch: self.shadow_cache.as_ref().map_or(0, ShadowCache::scratch_bytes),
+            atlas_pages: self.atlas_bytes.textures.load(Ordering::Relaxed),
+            atlas_copies: self.atlas_bytes.copies.load(Ordering::Relaxed),
             cpu_arrays: self.array_bytes().1,
             pipelines: (self.pipelines.count()
                 + self.rare_pipelines.count()
@@ -1502,12 +1554,40 @@ impl Renderer {
     /// the free textures of the pool, the data textures and the buffers of instances, the textures of planes of video
     /// frames, the page and the scratch textures of the cache of shadows with all its regions, and the arrays of the
     /// frame in CPU memory. Submits the pending frame first, so that none of them holds its data. The pipelines stay,
-    /// and so do the bind groups that the textures of the caller hold. For an idle timer, and for a tab that goes to
-    /// the background.
+    /// and so do the bind groups that the textures of the caller hold. For a tab that goes to the background, and when
+    /// the system is low on memory.
     ///
     /// Returns the memory before, and what it gave back by kind. The GPU frees the memory once it is done with the work
     /// that reads it.
     pub fn trim(&mut self) -> (MemoryReport, MemoryReport) {
+        self.release(true)
+    }
+
+    /// Gives back what `trim()` gives back, but the page of the cache of shadows and its regions, which take GPU time
+    /// to make again. For a caller whose frames stopped: call it once no frame came for about a second, from a timer
+    /// that each flush starts again. The first frame after it makes the buffers and textures that it needs again.
+    /// Unlike `trim()`, it submits nothing: where work is pending, which the next flush submits with the command buffers
+    /// of the caller, it gives back nothing.
+    ///
+    /// While frames come, the flush drops each of these that no frame needed for FRAME_DATA_KEEP_TIME. An idle renderer
+    /// does not flush, so without this call it keeps them.
+    pub fn release_idle(&mut self) -> (MemoryReport, MemoryReport) {
+        if self.has_pending_work() {
+            return (self.memory_report(), MemoryReport::default());
+        }
+        self.release(false)
+    }
+
+    /// Whether the pending frame holds work or data that the next flush submits.
+    fn has_pending_work(&self) -> bool {
+        !self.frame.is_empty()
+            || !self.atlas_pages.is_empty()
+            || !self.frame_data_is_empty()
+            || !self.replaced.is_empty()
+            || self.shadow_cache.as_ref().is_some_and(ShadowCache::has_work)
+    }
+
+    fn release(&mut self, with_cache: bool) -> (MemoryReport, MemoryReport) {
         self.flush();
         let before = self.memory_report();
         self.frame.staging.trim();
@@ -1526,7 +1606,11 @@ impl Renderer {
             video.trim();
         }
         if let Some(cache) = &mut self.shadow_cache {
-            cache.trim();
+            if with_cache {
+                cache.trim();
+            } else {
+                cache.drop_scratch();
+            }
         }
         // Group 0 of lists without masks held the data texture and the page of the cache.
         self.update_clip_bind_group();
@@ -1654,9 +1738,56 @@ impl Renderer {
         if !keeps(&mut self.data_needed.filters, filters) {
             self.filter_buffer = None;
         }
+        let instance_buffers = [
+            (
+                &self.instance_buffers,
+                size_of_val(self.instances.as_slice()),
+                size_of::<Instance>(),
+            ),
+            (
+                &self.quad_buffers,
+                size_of_val(self.quads.as_slice()),
+                size_of::<QuadInstance>(),
+            ),
+            (
+                &self.image_buffers,
+                size_of_val(self.images.as_slice()),
+                size_of::<ImageInstance>(),
+            ),
+            (
+                &self.shadow_buffers,
+                size_of_val(self.shadow_instances.as_slice()),
+                size_of::<ShadowInstance>(),
+            ),
+        ];
+        let instances = instance_buffers
+            .iter()
+            .filter(|(buffers, ..)| !buffers.is_empty())
+            .fold((0, 0, 0), |sums, (buffers, used, size)| {
+                let held: u64 = buffers.iter().map(wgpu::Buffer::size).sum();
+                (
+                    sums.0 + *used as u64,
+                    sums.1 + held,
+                    sums.2 + (FIRST_INSTANCE_ENTRIES * size) as u64,
+                )
+            });
+        if !keeps(&mut self.data_needed.instances, instances) {
+            self.instance_buffers.clear();
+            self.quad_buffers.clear();
+            self.image_buffers.clear();
+            self.shadow_buffers.clear();
+        }
         let (used, held) = self.array_bytes();
         if !keeps(&mut self.data_needed.arrays, (used, held, KEPT_ARRAY_BYTES)) {
             self.drop_arrays();
+        }
+        // An idle renderer runs no rounds of the pool, so free textures also go by time.
+        self.pool.drop_idle(FRAME_DATA_KEEP_TIME);
+        if let Some(video) = &mut self.video {
+            video.drop_idle(FRAME_DATA_KEEP_TIME);
+        }
+        if now.duration_since(self.readback_used_at) >= FRAME_DATA_KEEP_TIME {
+            self.readback_buffer = None;
         }
     }
 
@@ -1831,6 +1962,7 @@ impl Renderer {
         let max_rows = (max_buffer_size / padded_row_size as u64).max(1);
         let band_height = copy.height.min(u32::try_from(max_rows).unwrap_or(u32::MAX));
         let size = (padded_row_size * band_height as usize) as u64;
+        self.readback_used_at = Instant::now();
         let buffer = match &self.readback_buffer {
             Some(buffer) if buffer.size() >= size => buffer.clone(),
             _ => {
@@ -1925,11 +2057,14 @@ impl Renderer {
     /// even where no work is pending.
     pub fn flush_with(&mut self, last: impl IntoIterator<Item = wgpu::CommandBuffer>) -> Option<wgpu::SubmissionIndex> {
         self.record_atlas_uploads();
-        let regions = self.record_shadow_regions();
-        let data = self.write_frame_data();
+        // The passes of the new regions of the cache of shadows read the data of the frame, and go into the command
+        // buffer of the data after it: each command buffer takes a pool of command buffers of wgpu while the GPU runs
+        // it, which keeps the command buffers of the driver that it made.
+        let regions = self.take_shadow_regions();
+        let data = self.write_frame_data(regions.is_some());
+        let data = self.record_shadow_regions(data, regions);
         let (first, work) = self.frame.finish(&self.device);
-        let mut command_buffers: Vec<wgpu::CommandBuffer> =
-            first.into_iter().chain(data).chain(regions).chain(work).collect();
+        let mut command_buffers: Vec<wgpu::CommandBuffer> = first.into_iter().chain(data).chain(work).collect();
         command_buffers.extend(last);
         if command_buffers.is_empty() {
             return None;
@@ -2093,16 +2228,11 @@ impl Renderer {
         draws: &[Draw<'a>],
         (skipped, first_clear): (Option<usize>, Option<wgpu::Color>),
     ) -> PlannedList<'a> {
-        // The cache of shadows makes its textures before the first list that draws a shadow.
-        let max_texture_size = self.max_texture_size();
+        // The cache of shadows makes its page before the first list that draws a shadow, and a larger one before the
+        // first such list of a frame after its page was too small.
         if let Some(cache) = self.shadow_cache.as_mut().filter(|cache| cache.enabled)
             && draws.iter().any(|draw| matches!(draw, Draw::Shadow(_)))
-            && cache.make_textures(
-                &self.device,
-                &self.texture_bind_group_layout,
-                &self.bilinear_sampler,
-                max_texture_size,
-            )
+            && cache.make_page()
         {
             self.update_clip_bind_group();
         }
@@ -2570,7 +2700,7 @@ impl Renderer {
         let max_alpha_rows = self.max_alpha_texture_rows();
         let device = &self.device;
         let counters = &mut self.frame.counters;
-        for (buffers, count, per_buffer, size, label) in [
+        for (kind, (buffers, count, per_buffer, size, label)) in [
             (
                 &mut self.instance_buffers,
                 self.instances.len(),
@@ -2599,15 +2729,34 @@ impl Renderer {
                 size_of::<ShadowInstance>(),
                 "compositor_renderer shadows",
             ),
-        ] {
-            while buffers.len() < count.div_ceil(per_buffer) {
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut create = |entries: usize| {
                 counters.buffers_made += 1;
-                buffers.push(device.create_buffer(&wgpu::BufferDescriptor {
+                device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some(label),
-                    size: (per_buffer * size) as u64,
+                    size: (entries * size) as u64,
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
-                }));
+                })
+            };
+            // The first buffer holds as many as the frame needs, in powers of two, the others `per_buffer` each.
+            let first_entries = count
+                .min(per_buffer)
+                .next_power_of_two()
+                .clamp(FIRST_INSTANCE_ENTRIES, per_buffer);
+            if count > 0
+                && let Some(first) = buffers.first_mut()
+                && (first.size() as usize) < count.min(per_buffer) * size
+            {
+                let old = std::mem::replace(first, create(first_entries));
+                self.replaced.push(Replaced::Instances(kind, old));
+            }
+            while buffers.len() < count.div_ceil(per_buffer) {
+                let entries = if buffers.is_empty() { first_entries } else { per_buffer };
+                buffers.push(create(entries));
             }
         }
         let blur_bytes = size_of_val(self.blur_instances.as_slice()) as u64;
@@ -2703,10 +2852,11 @@ impl Renderer {
         }
     }
 
-    /// Records the copies of the frame's data into the buffers and textures that its passes read, into a command buffer
-    /// of its own that goes before the work of the frame. Returns None where the frame has no data.
-    fn write_frame_data(&mut self) -> Option<wgpu::CommandBuffer> {
-        if self.frame_data_is_empty() && self.replaced.is_empty() {
+    /// Records the copies of the frame's data into the buffers and textures that its passes read, into an encoder of
+    /// its own whose command buffer goes before the work of the frame. Returns None where the frame has no data, unless
+    /// `always`.
+    fn write_frame_data(&mut self, always: bool) -> Option<wgpu::CommandEncoder> {
+        if self.frame_data_is_empty() && self.replaced.is_empty() && !always {
             return None;
         }
         self.reserve_frame_resources();
@@ -2717,25 +2867,31 @@ impl Renderer {
                 label: Some("compositor_renderer frame data"),
             }),
         };
+        let instance_data: [&[u8]; 4] = [
+            bytemuck::cast_slice(&self.instances),
+            bytemuck::cast_slice(&self.quads),
+            bytemuck::cast_slice(&self.images),
+            bytemuck::cast_slice(&self.shadow_instances),
+        ];
         for (buffers, data, per_buffer) in [
             (
                 &self.instance_buffers,
-                bytemuck::cast_slice(&self.instances),
+                instance_data[0],
                 INSTANCES_PER_BUFFER * size_of::<Instance>(),
             ),
             (
                 &self.quad_buffers,
-                bytemuck::cast_slice(&self.quads),
+                instance_data[1],
                 QUADS_PER_BUFFER * size_of::<QuadInstance>(),
             ),
             (
                 &self.image_buffers,
-                bytemuck::cast_slice(&self.images),
+                instance_data[2],
                 IMAGES_PER_BUFFER * size_of::<ImageInstance>(),
             ),
             (
                 &self.shadow_buffers,
-                bytemuck::cast_slice(&self.shadow_instances),
+                instance_data[3],
                 SHADOWS_PER_BUFFER * size_of::<ShadowInstance>(),
             ),
         ] {
@@ -2773,6 +2929,8 @@ impl Renderer {
         }
         for replaced in &self.replaced {
             match replaced {
+                // The bytes that fit, which are those of the passes recorded with it.
+                Replaced::Instances(kind, buffer) => writer.buffer(buffer, instance_data[*kind]),
                 Replaced::Blurs(buffer) => writer.buffer(buffer, blur_instances),
                 Replaced::Filters(buffer) => writer.buffer(buffer, filter_instances),
                 Replaced::Gradients(texture) => writer.texel_rows(texture, gradient_row, gradient_texels),
@@ -2784,7 +2942,7 @@ impl Renderer {
                 }
             }
         }
-        Some(writer.encoder.finish())
+        Some(writer.encoder)
     }
 
     /// Empties the arrays of the frame's data after a flush, and drops the buffers of instances that a larger frame
@@ -2816,25 +2974,18 @@ impl Renderer {
         self.origins.used.clear();
     }
 
-    /// Records the passes that make the new regions of the cache of shadows of the pending frame, see shadow_cache.rs,
-    /// into a command buffer that the flush puts after the data of the frame and before its work: the shapes at full
-    /// resolution into the second scratch texture, the shapes at their level and the averages of the first ones into the
-    /// first scratch texture, then the blurs along x into the second texture and along y into the page. Where the page
-    /// takes only copies, see `PageWrites`, the blurs along y go back into the first texture, and the copies of the
-    /// regions follow. The regions depend on the data of the frame only, so the lists of the frame read them after
-    /// these passes.
-    fn record_shadow_regions(&mut self) -> Option<wgpu::CommandBuffer> {
-        let mut cache = self.shadow_cache.take()?;
-        let command_buffer = self.encode_shadow_regions(&mut cache);
-        self.shadow_cache = Some(cache);
-        command_buffer
-    }
-
-    fn encode_shadow_regions(&mut self, cache: &mut ShadowCache) -> Option<wgpu::CommandBuffer> {
-        if cache.new.is_empty() {
+    /// Takes the work of the cache of shadows for the flush: the copy of the page before it grew, and the new regions of
+    /// the pending frame, whose blur instances go with the data of the frame. None where there is none.
+    fn take_shadow_regions(&mut self) -> Option<RegionWork> {
+        let cache = self.shadow_cache.as_mut()?;
+        let old_page = cache.take_old_page();
+        let new = (!cache.new.is_empty()).then(|| cache.take_new());
+        if old_page.is_none() && new.is_none() {
             return None;
         }
-        let new = cache.take_new();
+        let Some(new) = new else {
+            return Some(RegionWork { old_page, new: None });
+        };
         let device = &self.device;
         let zeros = new.zeros.iter().chain(&new.staged_zeros);
         for step in new.shapes.iter().chain(&new.staged_shapes).chain(zeros) {
@@ -2855,16 +3006,56 @@ impl Renderer {
         let vertical = horizontal.end..horizontal.end + new.vertical.len() as u32;
         let instances = new.prepares.iter().chain(&new.horizontal).chain(&new.vertical);
         self.blur_instances.extend(instances.copied());
-        self.reserve_frame_resources();
-        let (page, [first, second]) = (cache.page()?, cache.scratch()?);
-        let blur_buffer = self.blur_buffer.as_ref()?;
+        Some(RegionWork {
+            old_page,
+            new: Some((new, [prepares, horizontal, vertical])),
+        })
+    }
+
+    /// Records the work of the cache of shadows into the encoder of the data of the frame, after the data: the copy of
+    /// the page before it grew into the new page, then the passes that make the new regions, see shadow_cache.rs: the
+    /// shapes at full resolution into the second scratch texture, the shapes at their level and the averages of the first
+    /// ones into the first scratch texture, then the blurs along x into the second texture and along y into the page.
+    /// Where the page takes only copies, see `PageWrites`, the blurs along y go back into the first texture, and the
+    /// copies of the regions follow. The regions depend on the data of the frame only, so the lists of the frame read
+    /// them after these passes. Returns the command buffer of the data.
+    fn record_shadow_regions(
+        &mut self,
+        encoder: Option<wgpu::CommandEncoder>,
+        work: Option<RegionWork>,
+    ) -> Option<wgpu::CommandBuffer> {
+        let mut encoder = encoder?;
+        if let Some(work) = work
+            && let Some(mut cache) = self.shadow_cache.take()
+        {
+            self.encode_shadow_regions(&mut encoder, &mut cache, work);
+            self.shadow_cache = Some(cache);
+        }
+        Some(encoder.finish())
+    }
+
+    fn encode_shadow_regions(&mut self, encoder: &mut wgpu::CommandEncoder, cache: &mut ShadowCache, work: RegionWork) {
+        if let (Some(old_page), Some(page)) = (&work.old_page, cache.page()) {
+            encoder.copy_texture_to_texture(
+                old_page.texture.as_image_copy(),
+                page.texture.as_image_copy(),
+                old_page.texture.size(),
+            );
+        }
+        let Some((new, [prepares, horizontal, vertical])) = work.new else {
+            return;
+        };
+        let copies = cache.page_writes == PageWrites::Copies;
+        let Some((page, [first, second])) = cache.region_textures() else {
+            return;
+        };
+        let Some(blur_buffer) = self.blur_buffer.as_ref() else {
+            return;
+        };
         let kernels = self
             .kernel_texture
             .as_ref()
             .map_or(&self.empty_gradient_bind_group, |texture| &texture.bind_group);
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("compositor_renderer shadow regions"),
-        });
         // The shapes blend with what their texture holds, and the scratch textures hold the shapes of the frame
         // before. So a pass that clears one and then draws shapes clears it in a pass of its own where the device needs
         // that, see frame::begin_render_pass(). The averages and the blurs do not blend, so a pass that draws only
@@ -2873,7 +3064,7 @@ impl Renderer {
         let mut passes = 0;
         if !new.staged_shapes.is_empty() {
             let mut pass = blur::begin_pass(
-                &mut encoder,
+                encoder,
                 "compositor_renderer shadow shapes",
                 &second.view,
                 (true, clear_alone),
@@ -2884,7 +3075,7 @@ impl Renderer {
         }
         {
             let mut pass = blur::begin_pass(
-                &mut encoder,
+                encoder,
                 "compositor_renderer shadow shapes",
                 &first.view,
                 (true, clear_alone && !new.shapes.is_empty()),
@@ -2904,16 +3095,10 @@ impl Renderer {
         }
         // Along x from the first scratch texture into the second. Then along y into the page, whose other regions stay,
         // or back into the first scratch texture, whose shapes the blur along x has read.
-        let copies = cache.page_writes == PageWrites::Copies;
         let last = if copies { first } else { page };
         for (source, target, instances, clear) in [(first, second, horizontal, true), (second, last, vertical, copies)]
         {
-            let mut pass = blur::begin_pass(
-                &mut encoder,
-                "compositor_renderer shadow blur",
-                &target.view,
-                (clear, false),
-            );
+            let mut pass = blur::begin_pass(encoder, "compositor_renderer shadow blur", &target.view, (clear, false));
             passes += 1;
             let Some(pipeline) = self.blur_pipelines.get(BlurPass::Blur(BlurFormat::Mask)) else {
                 continue;
@@ -2945,7 +3130,6 @@ impl Renderer {
         }
         self.frame.counters.render_passes += passes;
         self.frame.counters.shadow_region_passes += passes;
-        Some(encoder.finish())
     }
 
     /// Records the passes that make the regions of the shadows of a list: the shapes, the averages of the shapes that
@@ -3710,6 +3894,7 @@ impl Renderer {
 /// When a frame last needed more than a quarter of each kind of frame data that the renderer holds, or held it at its
 /// first size, see FRAME_DATA_KEEP_TIME.
 struct DataNeeded {
+    instances: Instant,
     gradients: Instant,
     alphas: Instant,
     kernels: Instant,
@@ -3722,6 +3907,7 @@ impl DataNeeded {
     fn new() -> Self {
         let now = Instant::now();
         Self {
+            instances: now,
             gradients: now,
             alphas: now,
             kernels: now,
@@ -6429,7 +6615,7 @@ impl<'a> Batches<'a> {
             .then_some((job.region.width as u32, job.region.height as u32));
         let place = cache.place(request.key, job.level_size(), staging)?;
         let page_size = cache.page()?.size();
-        let [first, second] = cache.scratch()?.each_ref().map(PooledTexture::size);
+        let (first, second) = (cache.scratch_size(), cache.scratch_size());
         // A shape at full resolution goes into the second texture, which a pass averages into the first.
         let (target, scale) = match place.staging {
             Some(staging) => (staging, 1),

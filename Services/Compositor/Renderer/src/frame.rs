@@ -429,6 +429,11 @@ impl PendingFrame {
         begin_render_pass(self.encoder(device), LIST_LABEL, view, load, clear_alone).forget_lifetime()
     }
 
+    /// Whether the frame holds no work: no encoder, no pass or clear that waits, and no command buffer of the caller.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.encoder.is_none() && matches!(self.pass, Pass::None) && self.first.is_empty()
+    }
+
     /// Puts a command buffer of the caller first in the next submission.
     pub(crate) fn put_first(&mut self, command_buffer: wgpu::CommandBuffer) {
         self.first.push(command_buffer);
