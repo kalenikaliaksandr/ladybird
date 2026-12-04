@@ -401,12 +401,14 @@ SkCanvas& PaintingSurface::untracked_canvas() const
     return *impl().surface->getCanvas();
 }
 
-u8* PaintingSurface::pixels_for_gpu_copy(bool will_write, size_t& stride) const
+u8* PaintingSurface::pixels_for_gpu_copy(bool will_write, size_t& stride, bool& opaque, SkColorSpace const*& color_space) const
 {
     auto& surface = *impl().surface;
     auto const& info = surface.imageInfo();
-    if (info.colorType() != kBGRA_8888_SkColorType || info.alphaType() != kPremul_SkAlphaType || !info.colorSpace() || !info.colorSpace()->isSRGB())
+    if (info.colorType() != kBGRA_8888_SkColorType || (info.alphaType() != kPremul_SkAlphaType && info.alphaType() != kOpaque_SkAlphaType) || !info.colorSpace())
         return nullptr;
+    opaque = info.alphaType() == kOpaque_SkAlphaType;
+    color_space = info.colorSpace();
     // NB: A snapshot of the surface can hold a copy of the pixels, which Skia then drops.
     if (will_write)
         surface.notifyContentWillChange(SkSurface::kRetain_ContentChangeMode);

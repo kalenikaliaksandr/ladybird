@@ -51,9 +51,10 @@ pub use path::{
 };
 pub use pixels::{premultiply_rgba_to_bgra, unpremultiply_bgra_to_rgba};
 pub use renderer::{
-    BlurError, BlurRequest, ImageError, MemoryReport, ReadbackError, RenderStats, Renderer, TEXTURE_FORMAT, Texture,
+    BlurError, BlurRequest, ImageError, MemoryReport, PendingReadBack, ReadbackError, RenderStats, Renderer,
+    TEXTURE_FORMAT, Texture,
 };
 pub use shadow_cache::ShadowCacheCounters;
-pub use source_color::{ColorSpace, MAX_TABLE_SAMPLES, ParametricCurve, TransferFunction};
+pub use source_color::{ColorSpace, MAX_TABLE_SAMPLES, ParametricCurve, TransferFunction, srgb_to_xyz_d50};
 pub use video::{ChromaPosition, ChromaSiting, Plane, ToneMap, VideoFrame, VideoPlanes, YuvMatrix};
 pub use wgpu;

@@ -855,6 +855,33 @@ pub(super) fn canvas_fill(
     }))
 }
 
+/// The fill of an image draw of `source` of the texture into `destination` with the opacity, as a pattern without
+/// repeat, for the draws that only a shape takes. None where a side of the source has no length.
+pub(super) fn image_fill(texture: &Texture, source: FloatRect, destination: FloatRect, opacity: f32) -> Option<Fill> {
+    if !(source.width > 0.0 && source.height > 0.0) {
+        return None;
+    }
+    let scale_x = f64::from(destination.width) / f64::from(source.width);
+    let scale_y = f64::from(destination.height) / f64::from(source.height);
+    let to_local = [
+        scale_x,
+        0.0,
+        0.0,
+        scale_y,
+        f64::from(destination.x) - f64::from(source.x) * scale_x,
+        f64::from(destination.y) - f64::from(source.y) * scale_y,
+    ];
+    to_local.iter().all(|value| value.is_finite()).then(|| {
+        Fill::Pattern(PatternFill {
+            texture: texture.clone(),
+            to_local,
+            opacity,
+            repeat_x: false,
+            repeat_y: false,
+        })
+    })
+}
+
 const IDENTITY: Affine = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
 fn to_float_rect(rect: IntRect) -> FloatRect {

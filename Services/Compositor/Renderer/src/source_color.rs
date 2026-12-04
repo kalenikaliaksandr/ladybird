@@ -239,7 +239,8 @@ const BRADFORD: Matrix = [
     [0.0389, -0.0685, 1.0296],
 ];
 
-pub(crate) fn srgb_to_xyz_d50() -> Matrix {
+/// The map from linear light of sRGB to XYZ D50, rows first.
+pub fn srgb_to_xyz_d50() -> [[f64; 3]; 3] {
     to_xyz_d50_of(&SRGB_CHROMATICITIES)
 }
 

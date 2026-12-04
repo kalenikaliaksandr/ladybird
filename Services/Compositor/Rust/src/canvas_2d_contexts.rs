@@ -7,6 +7,7 @@
 use crate::host::WebContentClientId;
 use crate::raster_host::RasterHost;
 use crate::surfaces::canvas_player::{CanvasChoice, CanvasCounters, CanvasPlayer, PlayerMode};
+use crate::surfaces::gpu_composition::{CanvasPixels, GpuComposition};
 use libcompositing_rust::display_list::canvas_2d::for_each_canvas_2d_command;
 use libcompositing_rust::display_list::canvas_2d_shape::payload_with_path_of_shape;
 use libcompositing_rust::display_list::commands::CanvasId;
@@ -140,17 +141,19 @@ impl Canvas2DContexts {
                 let painting = raster.begin_canvas_2d_painting(client.0, segment.canvas_id);
                 if let Some(composition) = raster.composition() {
                     if matches!(context.player, Player::Undecided) {
-                        let choice = choose_player(context, mode, &painting, composition);
+                        let (choice, pixels) = choose_player(context, mode, &painting, composition);
                         let mut counters = CanvasCounters::default();
                         counters.count_canvas(choice);
                         composition.count_canvas(&counters);
-                        context.player = match (choice, painting.surface()) {
-                            (CanvasChoice::Native, Some(surface)) => Player::Native(Box::new(CanvasPlayer::new(
+                        context.player = match (choice.is_native(), painting.surface()) {
+                            (true, Some(surface)) => Player::Native(Box::new(CanvasPlayer::new(
                                 composition,
                                 surface,
                                 client.0,
                                 segment.canvas_id.0,
                                 mode,
+                                pixels,
+                                choice == CanvasChoice::NativeReadFrequently,
                             ))),
                             _ => Player::Skia,
                         };
@@ -217,7 +220,8 @@ impl Canvas2DContexts {
         let Player::Native(player) = &mut context.player else {
             return None;
         };
-        if color_space != Web_Bindings_PredefinedColorSpace::Srgb {
+        // Pixels in another color space than that of the canvas are converted by the host.
+        if color_space != context.color_space {
             return None;
         }
         player.read_back(composition, rect, alpha_type == Gfx_AlphaType::Unpremultiplied, pixels)
@@ -231,27 +235,42 @@ impl Canvas2DContexts {
     }
 }
 
-/// Which player draws a canvas, with wgpu painting.
+/// Which player draws a canvas, with wgpu painting, and how its pixels differ from those of other surfaces.
 fn choose_player(
     context: &Context,
     mode: PlayerMode,
     painting: &crate::raster_host::Canvas2DPainting<'_>,
-    composition: &std::rc::Rc<crate::surfaces::gpu_composition::GpuComposition>,
-) -> CanvasChoice {
+    composition: &std::rc::Rc<GpuComposition>,
+) -> (CanvasChoice, CanvasPixels) {
+    let none = CanvasPixels::default();
     if mode == PlayerMode::Skia {
-        return CanvasChoice::SkiaMode;
+        return (CanvasChoice::SkiaMode, none);
     }
-    if context.will_read_frequently {
-        return CanvasChoice::WillReadFrequently;
+    let Some(surface) = painting.surface() else {
+        return (CanvasChoice::NoTexture, none);
+    };
+    // The color space of the surface, as the host describes it. Only one whose transfer function is that of sRGB is
+    // taken, and only for a canvas with alpha.
+    let pixels = match composition.canvas_pixels_of(&surface) {
+        Some(pixels) if pixels.to_xyz_d50.is_none() || !pixels.opaque => pixels,
+        _ => return (CanvasChoice::ColorSpace, none),
+    };
+    if pixels.opaque != !context.alpha
+        || (pixels.to_xyz_d50.is_none() != (context.color_space == Web_Bindings_PredefinedColorSpace::Srgb))
+    {
+        return (CanvasChoice::ColorSpace, none);
     }
-    if context.color_space != Web_Bindings_PredefinedColorSpace::Srgb {
-        return CanvasChoice::ColorSpace;
+    if composition.canvas_texture_for(&surface, pixels).is_err() {
+        return (CanvasChoice::NoTexture, none);
     }
-    if !context.alpha {
-        return CanvasChoice::Opaque;
-    }
-    match painting.surface() {
-        Some(surface) if composition.canvas_texture(&surface).is_ok() => CanvasChoice::Native,
-        _ => CanvasChoice::NoTexture,
-    }
+    let choice = if context.will_read_frequently {
+        CanvasChoice::NativeReadFrequently
+    } else if pixels.opaque {
+        CanvasChoice::NativeOpaque
+    } else if pixels.to_xyz_d50.is_some() {
+        CanvasChoice::NativeColorSpace
+    } else {
+        CanvasChoice::Native
+    };
+    (choice, pixels)
 }
