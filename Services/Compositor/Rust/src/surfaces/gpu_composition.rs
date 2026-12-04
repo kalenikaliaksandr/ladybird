@@ -1714,13 +1714,17 @@ impl GpuComposition {
     }
 
     /// The pixels in memory of the innermost layer open on the canvas of the surface, or of the surface where none is,
-    /// with the bytes per row and where they lie on the surface.
+    /// with the bytes per row, where they lie on the surface, and whether red comes first in each pixel.
     #[allow(clippy::mut_from_ref)]
-    pub(super) fn top_layer_pixels<'a>(&self, surface: &'a PaintingSurface) -> Option<(&'a mut [u8], usize, IntRect)> {
+    pub(super) fn top_layer_pixels<'a>(
+        &self,
+        surface: &'a PaintingSurface,
+    ) -> Option<(&'a mut [u8], usize, IntRect, bool)> {
         let mut pixels = FfiLayerPixels {
             data: std::ptr::null_mut(),
             stride: 0,
             rect: IntRect::default(),
+            red_first: false,
         };
         // SAFETY: The surface is live, and the host writes where the pixels are where it answers true.
         if !unsafe { (self.host.surface_top_layer_pixels)(surface, &raw mut pixels) } || pixels.rect.is_empty() {
@@ -1732,6 +1736,7 @@ impl GpuComposition {
             unsafe { ak::slice_from_raw_parts_mut(pixels.data, length) },
             pixels.stride,
             pixels.rect,
+            pixels.red_first,
         ))
     }
 
