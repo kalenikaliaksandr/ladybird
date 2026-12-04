@@ -5,7 +5,8 @@
  */
 
 // Converts the planes of a video frame into R'G'B', see video.rs. The renderer puts source_color.wgsl before this file.
-// One triangle covers the target, which has the size of the frame, and each pixel reads the samples of its texel.
+// One triangle covers the target, which has the size of the frame, and each pixel reads the samples of its texel. A
+// subsampled chroma plane is interpolated linearly between its samples, which lie at the centers of their blocks.
 //
 // The texels of the parameters:
 //   0: the flags, the bit depth, and whether the chroma is subsampled along x and along y
@@ -62,9 +63,8 @@ fn identity_sample(sample: u32, bit_depth: u32, full_range: bool) -> f32 {
 
 // ITU-T H.273, equations 23 to 31: Y'CbCr samples to R'G'B'. As the player does, luma below black counts as black in
 // limited range.
-fn ycbcr_to_rgb(samples: vec3<u32>, bit_depth: u32, full_range: bool, kr: f32, kb: f32) -> vec3<f32> {
+fn ycbcr_to_rgb(values: vec3<f32>, bit_depth: u32, full_range: bool, kr: f32, kb: f32) -> vec3<f32> {
     let scale = f32(1u << (bit_depth - 8u));
-    let values = vec3<f32>(samples);
     var luma: f32;
     var chroma: vec2<f32>;
     if full_range {
@@ -109,36 +109,56 @@ fn tone_map(light: vec3<f32>, flags: u32) -> vec3<f32> {
     return light * gain;
 }
 
+// The U and V samples at a texel of the chroma planes, clamped to the planes.
+fn chroma_samples(texel: vec2<i32>, biplanar: bool, shift: u32) -> vec2<f32> {
+    let last = vec2<i32>(textureDimensions(chroma_plane)) - 1;
+    let place = vec2<u32>(clamp(texel, vec2<i32>(0), last));
+    if biplanar {
+        return vec2<f32>(textureLoad(chroma_plane, place, 0).xy >> vec2<u32>(shift));
+    }
+    let u = textureLoad(chroma_plane, place, 0).x;
+    let v = textureLoad(v_plane, place, 0).x;
+    return vec2<f32>(vec2<u32>(u, v) >> vec2<u32>(shift));
+}
+
 @fragment
 fn fragment_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let head = parameter(0u);
     let flags = u32(head.x);
     let bit_depth = u32(head.y);
     let pixel = vec2<u32>(position.xy);
-    // As the player converts a frame in memory, each chroma sample covers the pixels of its block.
-    let chroma_pixel = pixel >> vec2<u32>(head.zw);
     let coefficients = parameter(1u);
     let shift = u32(coefficients.z);
     let luma = textureLoad(luma_plane, pixel, 0).x >> shift;
-    var chroma: vec2<u32>;
-    if (flags & BIPLANAR) != 0u {
-        chroma = textureLoad(chroma_plane, chroma_pixel, 0).xy >> vec2<u32>(shift);
-    } else {
-        let u = textureLoad(chroma_plane, chroma_pixel, 0).x;
-        let v = textureLoad(v_plane, chroma_pixel, 0).x;
-        chroma = vec2<u32>(u, v) >> vec2<u32>(shift);
-    }
+    // The place of the center of the pixel in texels of the chroma planes, from the center of the first texel.
+    let subsampled = head.zw;
+    let place = (position.xy * (1.0 - 0.5 * subsampled)) - 0.5;
+    let first = vec2<i32>(floor(place));
+    let weight = place - floor(place);
+    let biplanar = (flags & BIPLANAR) != 0u;
+    let top = mix(
+        chroma_samples(first, biplanar, shift),
+        chroma_samples(first + vec2<i32>(1, 0), biplanar, shift),
+        weight.x,
+    );
+    let bottom = mix(
+        chroma_samples(first + vec2<i32>(0, 1), biplanar, shift),
+        chroma_samples(first + vec2<i32>(1, 1), biplanar, shift),
+        weight.x,
+    );
+    let chroma = mix(top, bottom, weight.y);
     let full_range = (flags & FULL_RANGE) != 0u;
     var rgb: vec3<f32>;
     if (flags & IDENTITY) != 0u {
-        // The planes hold G, B and R.
+        // The planes hold G, B and R, without subsampling.
+        let samples = vec2<u32>(round(chroma));
         rgb = vec3<f32>(
-            identity_sample(chroma.y, bit_depth, full_range),
+            identity_sample(samples.y, bit_depth, full_range),
             identity_sample(luma, bit_depth, full_range),
-            identity_sample(chroma.x, bit_depth, full_range),
+            identity_sample(samples.x, bit_depth, full_range),
         );
     } else {
-        rgb = ycbcr_to_rgb(vec3<u32>(luma, chroma), bit_depth, full_range, coefficients.x, coefficients.y);
+        rgb = ycbcr_to_rgb(vec3<f32>(f32(luma), chroma), bit_depth, full_range, coefficients.x, coefficients.y);
     }
     if (flags & TONE_MAP) != 0u {
         // The player maps the RGB image of the frame, which holds 8 bits per channel.

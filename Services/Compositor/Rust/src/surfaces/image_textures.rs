@@ -23,9 +23,11 @@
 //! The decoded pixels of a frame stay in memory for as long as the context holds the frame, so the textures take GPU
 //! memory on top of them: 4 bytes per pixel, and a third more where a draw reads mip levels.
 
-use crate::raster_host::{FfiImageFramePixels, ImageFramePixelFormat};
+use crate::raster_host::{ColorSpaceKind, FfiColorSpace, FfiImageFramePixels, ImageFramePixelFormat};
 use ak::FastHasher;
-use compositor_renderer::{AlphaType, ColorSpace, ImageError, Renderer, Texture, wgpu};
+use compositor_renderer::{
+    AlphaType, ColorSpace, ImageError, ParametricCurve, Renderer, Texture, TransferFunction, wgpu,
+};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
@@ -44,9 +46,9 @@ const LARGEST_IMAGE_BYTES: u64 = IMAGE_TEXTURE_BUDGET_BYTES / 4;
 pub enum ImageFallback {
     /// The context holds no such frame, or the painting draws with no image frames.
     Missing,
-    /// The pixels are not 8-bit BGRA or BGRx.
+    /// The pixels are not 8 bits per channel with four channels.
     Format,
-    /// Skia changes the color space of the pixels.
+    /// The renderer cannot convert from the color space of the pixels as Skia does.
     ColorSpace,
     /// A side is longer than a texture can be, or the texture would take too much of the budget.
     TooLarge,
@@ -63,6 +65,8 @@ struct ImageEntry {
     /// The identity of the pixels that the texture holds, or that could not go into a texture.
     pixels_id: u64,
     texture: Result<Texture, ImageFallback>,
+    /// The color space that the texture converts from.
+    color_space: ColorSpace,
     /// The value of the clock at the last draw.
     last_drawn: u64,
 }
@@ -168,6 +172,7 @@ impl ImageTextures {
             ImageEntry {
                 pixels_id: pixels.id,
                 texture: texture.clone(),
+                color_space: renderer_color_space(&pixels.color_space).unwrap_or_default(),
                 last_drawn: self.clock,
             },
         );
@@ -182,16 +187,18 @@ impl ImageTextures {
         pixels: &FfiImageFramePixels,
         run_waiting_draws: &dyn Fn(),
     ) -> Result<Texture, ImageFallback> {
-        let alpha = match pixels.format {
-            ImageFramePixelFormat::Bgra8888Premultiplied => AlphaType::Premultiplied,
-            ImageFramePixelFormat::Bgra8888Unpremultiplied => AlphaType::Unpremultiplied,
+        use ImageFramePixelFormat as F;
+        let (alpha, red_first) = match pixels.format {
+            F::Bgra8888Premultiplied => (AlphaType::Premultiplied, false),
+            F::Bgra8888Unpremultiplied => (AlphaType::Unpremultiplied, false),
             // NB: The decoders of the page write 255 into the fourth byte, which Skia then copies as alpha.
-            ImageFramePixelFormat::Bgrx8888 => AlphaType::Opaque,
-            ImageFramePixelFormat::Other => return Err(ImageFallback::Format),
+            F::Bgrx8888 => (AlphaType::Opaque, false),
+            F::Rgba8888Premultiplied => (AlphaType::Premultiplied, true),
+            F::Rgba8888Unpremultiplied => (AlphaType::Unpremultiplied, true),
+            F::Rgbx8888 => (AlphaType::Opaque, true),
+            F::Other => return Err(ImageFallback::Format),
         };
-        if !pixels.is_srgb {
-            return Err(ImageFallback::ColorSpace);
-        }
+        let color_space = renderer_color_space(&pixels.color_space).ok_or(ImageFallback::ColorSpace)?;
         let (Ok(width), Ok(height)) = (u32::try_from(pixels.size.width), u32::try_from(pixels.size.height)) else {
             return Err(ImageFallback::Missing);
         };
@@ -206,7 +213,15 @@ impl ImageTextures {
         let length = pixels.stride * (height as usize - 1) + width as usize * 4;
         // SAFETY: The host lends the pixels of the frame, every row of them, until this call returns, and the copy for
         //         the GPU below is made before that.
-        let data = unsafe { ak::slice_from_raw_parts(pixels.data, length) };
+        let lent = unsafe { ak::slice_from_raw_parts(pixels.data, length) };
+        // The renderer takes blue first, so pixels with red first are copied with the two swapped.
+        let swapped;
+        let (data, stride) = if red_first {
+            swapped = blue_first_copy(lent, pixels.stride, width as usize, height as usize);
+            (&swapped[..], width as usize * 4)
+        } else {
+            (lent, pixels.stride)
+        };
 
         let start = Instant::now();
         let same_texture = self.entries.get(&key).and_then(|entry| {
@@ -215,7 +230,10 @@ impl ImageTextures {
                 .as_ref()
                 .ok()
                 .filter(|texture| {
-                    texture.width() == width && texture.height() == height && texture.alpha_type() == alpha
+                    texture.width() == width
+                        && texture.height() == height
+                        && texture.alpha_type() == alpha
+                        && entry.color_space == color_space
                 })
                 .cloned()
         });
@@ -225,7 +243,7 @@ impl ImageTextures {
                 run_waiting_draws();
                 renderer
                     .borrow_mut()
-                    .update_image(&texture, data, pixels.stride)
+                    .update_image(&texture, data, stride)
                     .map_err(|_| ImageFallback::Missing)?;
                 self.counters.updates += 1;
                 texture
@@ -234,10 +252,9 @@ impl ImageTextures {
                 self.entries.remove(&key);
                 self.make_room(bytes, run_waiting_draws);
                 let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-                let texture =
-                    renderer
-                        .borrow_mut()
-                        .create_image(width, height, alpha, &ColorSpace::Srgb, data, pixels.stride);
+                let texture = renderer
+                    .borrow_mut()
+                    .create_image(width, height, alpha, &color_space, data, stride);
                 // A native backend answers at once.
                 let created = matches!(
                     std::pin::pin!(scope.pop()).poll(&mut Context::from_waker(Waker::noop())),
@@ -314,4 +331,37 @@ impl ImageTextures {
                 (count + 1, bytes + texture.memory_bytes())
             })
     }
+}
+
+/// The color space of the renderer that converts to sRGB as Skia converts from the color space that the host describes,
+/// or None where the renderer has no such color space.
+pub fn renderer_color_space(color_space: &FfiColorSpace) -> Option<ColorSpace> {
+    let [g, a, b, c, d, e, f] = color_space.transfer;
+    let transfer = match color_space.kind {
+        ColorSpaceKind::Srgb => return Some(ColorSpace::Srgb),
+        ColorSpaceKind::Parametric => TransferFunction::Parametric(ParametricCurve { g, a, b, c, d, e, f }),
+        ColorSpaceKind::Pq => TransferFunction::Pq { white: a },
+        ColorSpaceKind::Hlg => TransferFunction::Hlg {
+            white: a,
+            peak: b,
+            system_gamma: c,
+        },
+        ColorSpaceKind::Other => return None,
+    };
+    Some(ColorSpace::Rgb {
+        to_xyz_d50: color_space.to_xyz_d50,
+        transfer,
+    })
+}
+
+/// A copy of the rows of pixels with the first and the third byte of each pixel swapped, without padding.
+fn blue_first_copy(pixels: &[u8], stride: usize, width: usize, height: usize) -> Vec<u8> {
+    let mut copy = Vec::with_capacity(width * height * 4);
+    for row in 0..height {
+        let start = row * stride;
+        for pixel in pixels[start..start + width * 4].as_chunks::<4>().0 {
+            copy.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+        }
+    }
+    copy
 }

@@ -375,6 +375,26 @@ impl Path {
         Self::from_geometry(geometry)
     }
 
+    /// The outlines of glyphs of the font, as one path. Each outline is in pixels, with its origin on the baseline, and
+    /// is mapped by the transform that comes with its glyph id.
+    pub fn from_mapped_glyphs(font: &crate::font::FontHandle, glyphs: &[(u16, AffineTransform)]) -> Path {
+        let mut geometry = PathGeometry::new();
+        if !font.is_invisible() {
+            let (draw_glyphs, transforms): (Vec<_>, Vec<_>) = glyphs
+                .iter()
+                .map(|(glyph_id, transform)| {
+                    (
+                        crate::text_layout::DrawGlyph::new(0.0, u32::from(*glyph_id), 1, true),
+                        *transform,
+                    )
+                })
+                .unzip();
+            append_glyph_outlines(&mut geometry, font, &draw_glyphs, &transforms);
+        }
+        geometry.update_state_from_contours();
+        Self::from_geometry(geometry)
+    }
+
     /// The outlines of the given glyphs, laid along the first subpath of this path that has length, as SVG lays out
     /// text on a path: Each glyph is centered on the point at the distance of the middle of its advance (its x position
     /// plus the offset, plus half its advance), turned to the direction of the path there, and moved off the path, at

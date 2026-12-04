@@ -312,6 +312,24 @@ pub fn first_copy_from_origin(tile: Rect, repeat_x: bool, repeat_y: bool) -> Rec
     )
 }
 
+/// The copy of a tile repeated every `step_x` and `step_y` that is nearest to the origin of the target, on each axis
+/// that repeats, see `first_copy_from_origin()`.
+pub fn first_copy_from_origin_with_step(tile: Rect, step_x: f32, step_y: f32, repeat_x: bool, repeat_y: bool) -> Rect {
+    let first = |start: f32, step: f32, repeats: bool| {
+        let (start, step) = (f64::from(start), f64::from(step));
+        if !repeats || step <= 0.0 || !step.is_finite() {
+            return start as f32;
+        }
+        (start - (start / step).floor() * step) as f32
+    };
+    Rect::new(
+        first(tile.x, step_x, repeat_x),
+        first(tile.y, step_y, repeat_y),
+        tile.width,
+        tile.height,
+    )
+}
+
 /// Where the copies of a tiled image land on the target, all on whole pixels.
 pub struct TileCopies {
     /// The pixels that the copies are drawn within: the pattern of the command on the target, and the clip.

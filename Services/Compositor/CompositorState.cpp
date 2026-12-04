@@ -31,6 +31,7 @@
 #include <LibCore/System.h>
 #include <LibCore/Timer.h>
 #include <LibGfx/Bitmap.h>
+#include <LibGfx/ColorSpace.h>
 #include <LibGfx/ExportFormat.h>
 #include <LibIPC/Message.h>
 #include <LibIPC/RawAttachment.h>
@@ -1086,6 +1087,41 @@ void CompositorState::set_drawn_resources(Web::CompositorContextId context_id, R
     raster_targets.raster_cache().keep_only_layer_filters(resources.layer_filter_cache_keys);
 }
 
+// How Skia converts pixels of the color space into sRGB, for the renderer that draws through wgpu.
+static RustFFI::FfiColorSpace ffi_color_space_of(SkColorSpace const* color_space)
+{
+    RustFFI::FfiColorSpace result {};
+    if (!color_space || color_space->isSRGB())
+        return result;
+    skcms_Matrix3x3 to_xyz_d50;
+    skcms_TransferFunction transfer;
+    result.kind = RustFFI::ColorSpaceKind::Other;
+    if (!color_space->toXYZD50(&to_xyz_d50))
+        return result;
+    color_space->transferFn(&transfer);
+    switch (skcms_TransferFunction_getType(&transfer)) {
+    case skcms_TFType_sRGBish:
+        result.kind = RustFFI::ColorSpaceKind::Parametric;
+        break;
+    case skcms_TFType_PQ:
+        result.kind = RustFFI::ColorSpaceKind::Pq;
+        break;
+    case skcms_TFType_HLG:
+        result.kind = RustFFI::ColorSpaceKind::Hlg;
+        break;
+    default:
+        return result;
+    }
+    for (size_t row = 0; row < 3; ++row) {
+        for (size_t column = 0; column < 3; ++column)
+            result.to_xyz_d50[row][column] = to_xyz_d50.vals[row][column];
+    }
+    float const values[] = { transfer.g, transfer.a, transfer.b, transfer.c, transfer.d, transfer.e, transfer.f };
+    for (size_t index = 0; index < 7; ++index)
+        result.transfer[index] = values[index];
+    return result;
+}
+
 u64 CompositorState::lend_image_frame_pixels(Web::CompositorContextId context_id, Compositing::ImageFrameResourceId id, u64 held_pixels_id, void* receiver, void (*receive)(void*, RustFFI::FfiImageFramePixels const*))
 {
     auto* context = presented_context_if_present(context_id);
@@ -1095,27 +1131,78 @@ u64 CompositorState::lend_image_frame_pixels(Web::CompositorContextId context_id
     if (frame.id() == held_pixels_id)
         return frame.id();
     auto format = [&] {
+        auto premultiplied = frame.alpha_type() == Gfx::AlphaType::Premultiplied;
         switch (frame.format()) {
         case Gfx::BitmapFormat::BGRA8888:
-            return frame.alpha_type() == Gfx::AlphaType::Premultiplied ? RustFFI::ImageFramePixelFormat::Bgra8888Premultiplied : RustFFI::ImageFramePixelFormat::Bgra8888Unpremultiplied;
+            return premultiplied ? RustFFI::ImageFramePixelFormat::Bgra8888Premultiplied : RustFFI::ImageFramePixelFormat::Bgra8888Unpremultiplied;
         case Gfx::BitmapFormat::BGRx8888:
             return RustFFI::ImageFramePixelFormat::Bgrx8888;
+        case Gfx::BitmapFormat::RGBA8888:
+            return premultiplied ? RustFFI::ImageFramePixelFormat::Rgba8888Premultiplied : RustFFI::ImageFramePixelFormat::Rgba8888Unpremultiplied;
+        case Gfx::BitmapFormat::RGBx8888:
+            return RustFFI::ImageFramePixelFormat::Rgbx8888;
         default:
             return RustFFI::ImageFramePixelFormat::Other;
         }
     }();
-    // Skia draws a frame into an sRGB surface as it is where the frame has no color space, or one that is sRGB.
-    auto skia_color_space = Gfx::to_skia_color_space(frame.color_space());
     RustFFI::FfiImageFramePixels pixels {
         .id = frame.id(),
         .data = frame.pixels().data(),
         .stride = frame.pitch(),
         .size = frame.size(),
         .format = format,
-        .is_srgb = !skia_color_space || skia_color_space->isSRGB(),
+        .color_space = ffi_color_space_of(Gfx::to_skia_color_space(frame.color_space()).get()),
     };
     receive(receiver, &pixels);
     return frame.id();
+}
+
+u64 CompositorState::lend_video_frame_planes(Web::CompositorContextId context_id, Media::VideoSinkHandle handle, u64 held_frame_id, void* receiver, void (*receive)(void*, RustFFI::FfiVideoFramePlanes const*))
+{
+    auto* context = presented_context_if_present(context_id);
+    if (!context)
+        return 0;
+    auto frame = current_video_frame(context->web_content_client, handle);
+    if (!frame)
+        return 0;
+    if (frame->id() == held_frame_id)
+        return frame->id();
+    auto const& cicp = frame->cicp();
+    // As the Skia player converts a frame: in the color space of its code points, or in sRGB where they have none.
+    auto color_space = Gfx::ColorSpace::from_cicp(cicp);
+    RustFFI::FfiVideoFramePlanes planes {
+        .frame_id = frame->id(),
+        .size = frame->size().to_type<int>(),
+        .bit_depth = frame->bit_depth(),
+        .subsampling_x = frame->subsampling().x(),
+        .subsampling_y = frame->subsampling().y(),
+        .in_memory = false,
+        .planes = {},
+        .matrix_coefficients = to_underlying(cicp.matrix_coefficients()),
+        .full_range = cicp.video_full_range_flag() == Media::VideoFullRangeFlag::Full,
+        .color_space = ffi_color_space_of(color_space.is_error() ? nullptr : Gfx::to_skia_color_space(color_space.value()).get()),
+        .peak_luminance = 0,
+    };
+    // NB: The tone map of Skia reads only the peak of the content, and the peak of the scene takes its place.
+    auto const& color_metadata = frame->color_metadata();
+    if (color_metadata.maximum_scene_luminance.has_value())
+        planes.peak_luminance = *color_metadata.maximum_scene_luminance;
+    else if (auto const& information = color_metadata.content_light_level_information; information.has_value())
+        planes.peak_luminance = information->maximum_content_light_level;
+    auto yuv_data = frame->surface() ? Optional<Gfx::YUVData> {} : frame->yuv_data();
+    if (yuv_data.has_value()) {
+        size_t sample_size = yuv_data->bit_depth() > 8 ? 2 : 1;
+        auto chroma_size = yuv_data->subsampling().subsampled_size(yuv_data->size());
+        auto plane = [](ReadonlyBytes data, size_t stride) {
+            return RustFFI::FfiVideoPlane { .data = data.data(), .stride = stride, .size = data.size() };
+        };
+        planes.in_memory = true;
+        planes.planes[0] = plane(yuv_data->y_data(), static_cast<size_t>(yuv_data->size().width()) * sample_size);
+        planes.planes[1] = plane(yuv_data->u_data(), static_cast<size_t>(chroma_size.width()) * sample_size);
+        planes.planes[2] = plane(yuv_data->v_data(), static_cast<size_t>(chroma_size.width()) * sample_size);
+    }
+    receive(receiver, &planes);
+    return frame->id();
 }
 
 Gfx::PaintingSurface const* CompositorState::canvas_surface(Web::CompositorContextId context_id, Compositing::CanvasId canvas_id)
@@ -1753,6 +1840,7 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
                 return;
             }
             *font = describe_glyph_run_font(*drawn_font, *run, canvas_of(run->surface).getTopProps()); },
+        .glyph_run_gfx_font = [](void* host, RustFFI::FfiGlyphRun const* run) -> void const* { return state_of(host).font_of_glyph_run(*run); },
         .make_glyph_masks = [](void* host, RustFFI::FfiGlyphRun const* run, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, void* receiver, GlyphMaskReceiver receive) {
             auto const* font = state_of(host).font_of_glyph_run(*run);
             if (!font) {
@@ -1835,6 +1923,7 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
         .set_drawn_resources = [](void* host, u64 context_id, RustFFI::FfiDrawnResources const* resources) { state_of(host).set_drawn_resources(Context { context_id }, *resources); },
         .context_holds_fonts = [](void* host, u64 context_id, ReadonlySpan<u64> font_ids) { return state_of(host).context_holds_fonts(Context { context_id }, font_ids); },
         .lend_image_frame_pixels = [](void* host, u64 context_id, u64 image_frame_id, u64 held_pixels_id, void* receiver, void (*receive)(void*, RustFFI::FfiImageFramePixels const*)) { return state_of(host).lend_image_frame_pixels(Context { context_id }, Compositing::ImageFrameResourceId { image_frame_id }, held_pixels_id, receiver, receive); },
+        .lend_video_frame_planes = [](void* host, u64 context_id, u64 sink, u64 held_frame_id, void* receiver, void (*receive)(void*, RustFFI::FfiVideoFramePlanes const*)) { return state_of(host).lend_video_frame_planes(Context { context_id }, Media::VideoSinkHandle { sink }, held_frame_id, receiver, receive); },
         .canvas_surface = [](void* host, u64 context_id, u64 canvas_id) { return state_of(host).canvas_surface(Context { context_id }, Compositing::CanvasId { canvas_id }); },
         .staged_rasterization_has_resources = [](void* host, u64 client, u64 token, ReadonlySpan<u64> font_ids, ReadonlySpan<u64> image_frame_ids) { return state_of(host).staged_rasterization_has_resources(WebContentClientId { client }, token, font_ids, image_frame_ids); },
         .begin_staged_rasterization = [](void* host, u64 client, u64 token, Compositing::RustFFI::FfiRasterPainter* painter) { return state_of(host).begin_staged_rasterization(WebContentClientId { client }, token, *painter); },
