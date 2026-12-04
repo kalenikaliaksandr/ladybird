@@ -88,7 +88,7 @@ use crate::surfaces::path_coverage::{CoverageCounters, PathCoverages};
 use crate::surfaces::shared_texture::{FrameSignal, SharedTexture, SharedTextures, WorkDoneFile};
 use compositor_renderer::device::GpuDevice;
 use compositor_renderer::{
-    BlendMode, Clip, ClipElement, Draw, Filter, FrameCounters, Rect, Renderer, Texture, Transform, wgpu,
+    BlendMode, Clip, ClipElement, Draw, Filter, FrameCounters, Rect, Renderer, TargetPart, Texture, Transform, wgpu,
 };
 use libcompositing_rust::host::FfiRasterPainter;
 use libgfx_rust::{Color, IntRect, IntSize};
@@ -538,13 +538,16 @@ struct SpareScratch {
 /// no paint took for `SPARE_KEEP_TIME` are dropped. A spare scratch has the size of a target, and the tiles of a frame
 /// can have many sizes. Its memory takes no pages once a sweep gave it back, so many are kept.
 const SPARE_SCRATCH_COUNT: usize = 16;
-const SPARE_TEXTURE_COUNT: usize = 8;
+const SPARE_TEXTURE_COUNT: usize = 32;
 const SPARE_TEXTURE_BYTES: u64 = 64 << 20;
 const SPARE_KEEP_TIME: Duration = Duration::from_secs(5);
 
 /// The sides of the textures of cuts are multiples of this, so that sizes that differ a little, as while a window is
 /// resized, share spares.
 const SPARE_TEXTURE_SIDE_STEP: u32 = 256;
+
+/// The sides and the origins of the textures of native layers are multiples of this, see `take_layer_part()`.
+const LAYER_TEXTURE_STEP: u32 = 64;
 
 /// How often the sweep of rule 11 runs at most.
 const MEMORY_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
@@ -814,10 +817,62 @@ impl GpuComposition {
         })
     }
 
-    /// A texture of the size, whose pixels can be anything. A native layer has the size of its target, as the renderer
-    /// places draws and clamps regions of blurs by the size of the target.
+    /// A texture of the size, whose pixels can be anything.
     pub(super) fn take_layer_texture(&self, size: IntSize) -> Texture {
         self.take_texture(size.width.max(1) as u32, size.height.max(1) as u32)
+    }
+
+    /// A texture that holds the pixels of `bounds` of a target of `size`, whose pixels can be anything, and where it
+    /// lies in that target, see `Renderer::render_part()`. It starts at a multiple of `LAYER_TEXTURE_STEP` where it fits,
+    /// so that the parts of a frame have few origins. A spare texture that is a little larger is taken where there is
+    /// one, as layers whose bounds change in each frame, as in an animation, would make a texture in each frame. Else the
+    /// sides of a new texture are multiples of the step where the target is large enough.
+    pub(super) fn take_layer_part(&self, bounds: IntRect, size: IntSize) -> (Texture, TargetPart) {
+        let (whole_width, whole_height) = (size.width.max(1) as u32, size.height.max(1) as u32);
+        // The first pixel and the pixel past the end of the bounds on an axis, and where a texture starts at the step.
+        let axis = |start: i32, length: i32, whole: u32| {
+            let start = start.clamp(0, whole as i32 - 1) as u32;
+            let end = (i64::from(start) + i64::from(length)).clamp(i64::from(start) + 1, i64::from(whole)) as u32;
+            (start - start % LAYER_TEXTURE_STEP, end)
+        };
+        let (aligned_x, end_x) = axis(bounds.x, bounds.width, whole_width);
+        let (aligned_y, end_y) = axis(bounds.y, bounds.height, whole_height);
+        let side = |aligned: u32, end: u32, whole: u32| (end - aligned).next_multiple_of(LAYER_TEXTURE_STEP).min(whole);
+        let (width, height) = (
+            side(aligned_x, end_x, whole_width),
+            side(aligned_y, end_y, whole_height),
+        );
+        let texels = |width: u32, height: u32| u64::from(width) * u64::from(height);
+        let mut spares = self.spare_textures.borrow_mut();
+        let fitting = spares
+            .iter()
+            .enumerate()
+            .filter(|(_, (texture, _))| {
+                let (spare_width, spare_height) = (texture.width(), texture.height());
+                spare_width >= width
+                    && spare_height >= height
+                    && spare_width <= whole_width
+                    && spare_height <= whole_height
+                    && texels(spare_width, spare_height) <= 2 * texels(width, height)
+            })
+            .min_by_key(|(_, (texture, _))| texels(texture.width(), texture.height()))
+            .map(|(index, _)| index);
+        let texture = match fitting {
+            Some(index) => spares.swap_remove(index).0,
+            None => {
+                drop(spares);
+                self.renderer.borrow().create_texture(width, height)
+            }
+        };
+        // A texture that does not fit past the start lies against the far edge of the target, and still holds the
+        // bounds.
+        let part = TargetPart {
+            x: aligned_x.min(whole_width - texture.width()),
+            y: aligned_y.min(whole_height - texture.height()),
+            width: whole_width,
+            height: whole_height,
+        };
+        (texture, part)
     }
 
     /// A spare texture of the size, or a new one.
@@ -911,7 +966,15 @@ impl GpuComposition {
             .collect();
         let clips: Vec<Clip<'_>> = elements.iter().map(|elements| Clip { elements }).collect();
         let shadows = list.renderer_shadows(glyphs.atlas());
-        self.render(&list.target, &list.draws(glyphs.atlas(), &clips, &shadows));
+        let graphs = list.renderer_filter_graphs();
+        let filters = list.renderer_filters(&graphs);
+        self.render_part(
+            &list.target,
+            list.part,
+            &list.draws(glyphs.atlas(), &clips, &shadows, &filters),
+        );
+        drop(filters);
+        drop(graphs);
         drop(shadows);
         drop(clips);
         drop(elements);
@@ -1641,9 +1704,20 @@ impl GpuComposition {
     }
 
     pub(super) fn render(&self, target: &Texture, draws: &[Draw<'_>]) {
+        let whole = TargetPart {
+            x: 0,
+            y: 0,
+            width: target.width(),
+            height: target.height(),
+        };
+        self.render_part(target, whole, draws);
+    }
+
+    /// Renders draws into a texture that holds `part` of a larger target, see `Renderer::render_part()`.
+    pub(super) fn render_part(&self, target: &Texture, part: TargetPart, draws: &[Draw<'_>]) {
         let start = Instant::now();
         let mut renderer = self.renderer.borrow_mut();
-        renderer.render(target, draws);
+        renderer.render_part(target, part, draws);
         let stats = renderer.last_render_stats();
         drop(renderer);
         let mut frame = self.frame.borrow_mut();

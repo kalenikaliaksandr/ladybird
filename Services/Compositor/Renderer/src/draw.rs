@@ -439,6 +439,9 @@ pub struct BackdropFilter<'a> {
     pub graph: &'a FilterGraph<'a>,
     /// The color that the backdrop is read over.
     pub base_color: Color,
+    /// The pixels of the target that hold the backdrop, as the pixels of a layer of Skia: past their edges, the
+    /// backdrop repeats its edge pixels. None for the whole target.
+    pub backdrop: Option<IntRect>,
 }
 
 /// One step of a draw list. The renderer runs the steps in order, so later draws paint over earlier ones.

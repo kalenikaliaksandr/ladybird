@@ -5,6 +5,7 @@
  */
 
 pub mod canvas_state;
+pub mod filter_graphs;
 pub mod glyph_masks;
 pub mod gpu_composition;
 pub mod gpu_painter;

@@ -463,6 +463,15 @@ fn matrix_shows_transparent(matrix: &[f32; 20]) -> bool {
     matrix[19] > 0.0
 }
 
+/// Returns true if the color operation makes a transparent pixel visible.
+fn shows_transparent(node: &FilterNode<'_>) -> bool {
+    match node {
+        FilterNode::ColorMatrix { matrix, .. } => matrix_shows_transparent(matrix),
+        FilterNode::ColorTable { alpha, .. } => alpha.is_some_and(|table| table[0] > 0),
+        _ => false,
+    }
+}
+
 /// Plans the rects of a graph for `region`, with the source holding pixels in `source`. Returns None if a blur does
 /// not fit its kernel table.
 pub(crate) fn geometry(
@@ -1376,6 +1385,25 @@ impl<'a> Runner<'_, 'a> {
                     self.done_with(&image);
                     return Ok(None);
                 };
+                // Color operations that keep transparent pixels transparent give the same pixels after the crop, so they
+                // wait, and apply in one pass with those after it.
+                if edge == CropEdge::Transparent
+                    && image.mirror.is_none()
+                    && !matches!(image.input, Input::None)
+                    && !image
+                        .colors
+                        .iter()
+                        .any(|operation| shows_transparent(&graph.nodes[operation.0]))
+                {
+                    let Some(inside) = intersect(image.rect, crop) else {
+                        self.done_with(&image);
+                        return Ok(None);
+                    };
+                    let mut image = image;
+                    image.rect = inside;
+                    image.bounds = inside;
+                    return Ok(Some(image));
+                }
                 // Color operations and a mirror before the crop apply first.
                 let Some(mut image) = self.resolve(graph, image, wanted)? else {
                     return Ok(None);

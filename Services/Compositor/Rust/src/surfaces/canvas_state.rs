@@ -43,7 +43,10 @@ use crate::surfaces::painter_calls::Call;
 use libcompositing_rust::display_list::commands::{ClipMode, ReplayClip, ReplayLayer};
 use libgfx_rust::path::Path;
 use libgfx_rust::path::ffi::PathGeometryData;
-use libgfx_rust::{AffineTransform, FloatMatrix4x4, FloatPoint, FloatVector3, IntRect, IntSize, WindingRule};
+use libgfx_rust::{
+    AffineTransform, CompositingAndBlendingOperator, FloatMatrix4x4, FloatPoint, FloatVector3, IntRect, IntSize,
+    WindingRule,
+};
 use std::rc::Rc;
 
 /// A rect of whole pixels by its edges, as Skia keeps one.
@@ -249,7 +252,8 @@ pub enum Opener {
     Base,
     Clip(ClipElement),
     Transform(AffineTransform),
-    /// A layer that the GPU draws, or that empties the clip. Its filters are empty, so the pointers to them are unused.
+    /// A layer that the GPU draws, or that empties the clip. The bytes of its filters live in what the replay holds
+    /// for the whole paint.
     Layer(ReplayLayer),
 }
 
@@ -844,6 +848,13 @@ impl CanvasState {
     /// the bounds of the clip take the place of the rect, which Skia's are where it knows them. Else they can be larger
     /// by a pixel, as in `Level::bounds()`.
     pub fn layer_bounds(&self, layer: &ReplayLayer) -> LayerBounds {
+        self.layer_bounds_reading(layer, Some)
+    }
+
+    /// As `layer_bounds()`, for a layer with a filter: its clip holds the pixels that the filter reads to give its
+    /// result within the clip around it, which `reads` answers in pixels of the target, or None where the filter reads
+    /// none.
+    pub fn layer_bounds_reading(&self, layer: &ReplayLayer, reads: impl FnOnce(Edges) -> Option<Edges>) -> LayerBounds {
         let Some(clip) = self.answer_bounds() else {
             return LayerBounds::Unknown;
         };
@@ -858,28 +869,16 @@ impl CanvasState {
         if !device.elements.iter().flatten().all(|value| value.is_finite()) || !is_invertible(&device) {
             return LayerBounds::Known(Edges::EMPTY);
         }
+        let Some(clip) = reads(clip).filter(|read| !read.is_empty()) else {
+            return LayerBounds::Known(Edges::EMPTY);
+        };
         let (origin_x, origin_y) = self.top().origin;
         let mut bounds = clip.translated(origin_x.wrapping_neg(), origin_y.wrapping_neg());
-        if layer.content_bounds.has_value {
-            let content = layer.content_bounds.value;
-            let content = make_xywh(content.x, content.y, content.width, content.height);
-            let mapped = if !(content[0] < content[2] && content[1] < content[3]) {
-                [0.0; 4]
-            } else if is_scale_translate(&device) {
-                map_rect_scale_translate(&device, content)
-            } else if MatrixClass::of(&device) == MatrixClass::Affine {
-                map_rect_4x4(&device, content)
-            } else {
-                // Under perspective, Skia's bounds were measured a pixel narrower than the rect mapped and rounded out.
+        // NB: Skia takes the content bounds of a layer as no bounds where a runtime blender blends it, as for the
+        //     plus-lighter and plus-darker operators.
+        if layer.content_bounds.has_value && !has_runtime_blender(layer.blend_mode) {
+            let Some(known) = self.content_bounds_in_layer_pixels(layer) else {
                 return LayerBounds::Unknown;
-            };
-            // Skia rounds out with a tolerance of 1/1000 of a pixel.
-            const TOLERANCE: f32 = 1e-3;
-            let known = Edges {
-                left: floor_to_int(mapped[0] + TOLERANCE),
-                top: floor_to_int(mapped[1] + TOLERANCE),
-                right: ceil_to_int(mapped[2] - TOLERANCE),
-                bottom: ceil_to_int(mapped[3] - TOLERANCE),
             };
             bounds = bounds.intersected(known);
             if bounds.is_empty() {
@@ -887,6 +886,43 @@ impl CanvasState {
             }
         }
         LayerBounds::Known(bounds.translated(origin_x, origin_y))
+    }
+
+    /// The content bounds of a layer pushed now, mapped and rounded out as Skia rounds the bounds of a layer, in pixels
+    /// of the target. None where they are not known, as under perspective. Every pixel that the layer draws inside lies
+    /// within them.
+    pub fn layer_content_bounds(&self, layer: &ReplayLayer) -> Option<Edges> {
+        if !layer.content_bounds.has_value {
+            return None;
+        }
+        let (origin_x, origin_y) = self.top().origin;
+        self.content_bounds_in_layer_pixels(layer)
+            .map(|bounds| bounds.translated(origin_x, origin_y))
+    }
+
+    /// The content bounds of the layer, in pixels of the innermost layer.
+    fn content_bounds_in_layer_pixels(&self, layer: &ReplayLayer) -> Option<Edges> {
+        let device = self.device_matrix();
+        let content = layer.content_bounds.value;
+        let content = make_xywh(content.x, content.y, content.width, content.height);
+        let mapped = if !(content[0] < content[2] && content[1] < content[3]) {
+            [0.0; 4]
+        } else if is_scale_translate(&device) {
+            map_rect_scale_translate(&device, content)
+        } else if MatrixClass::of(&device) == MatrixClass::Affine {
+            map_rect_4x4(&device, content)
+        } else {
+            // Under perspective, Skia's bounds were measured a pixel narrower than the rect mapped and rounded out.
+            return None;
+        };
+        // Skia rounds out with a tolerance of 1/1000 of a pixel.
+        const TOLERANCE: f32 = 1e-3;
+        Some(Edges {
+            left: floor_to_int(mapped[0] + TOLERANCE),
+            top: floor_to_int(mapped[1] + TOLERANCE),
+            right: ceil_to_int(mapped[2] - TOLERANCE),
+            bottom: ceil_to_int(mapped[3] - TOLERANCE),
+        })
     }
 }
 
@@ -907,6 +943,14 @@ unsafe fn copy_path(path: &PathGeometryData, identity: u64, winding_rule: Windin
             winding_rule,
         }
     }
+}
+
+/// Whether the player gives Skia a blender of its own for the operator, see to_skia_blender().
+fn has_runtime_blender(operator: CompositingAndBlendingOperator) -> bool {
+    matches!(
+        operator,
+        CompositingAndBlendingOperator::PlusLighter | CompositingAndBlendingOperator::PlusDarker
+    )
 }
 
 /// The clip that Skia keeps as coverage values, in the pixels of the layer. It is one rect only where every pixel is

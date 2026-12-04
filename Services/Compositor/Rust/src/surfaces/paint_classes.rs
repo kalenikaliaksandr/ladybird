@@ -10,7 +10,8 @@
 //! 2. Native leaf: a draw that the GPU does as Skia does, up to the antialiasing of edges that are not on whole pixels.
 //! 3. Self-contained fallback: Skia draws it into the transparent scratch, and the scratch is cut into the target later.
 //! 4. Destination-reading fallback: Skia draws it over the pixels of the target, which are read back first.
-//! 5. Native layer: a layer that only has an opacity. The GPU draws its content into a texture of its own.
+//! 5. Native layer: a layer, a mask or an isolated group, with an opacity, a blend mode, a filter or a backdrop filter.
+//!    The GPU draws its content into a texture of its own, or draws the backdrop filter in place.
 //!
 //! A call that can be native falls back to class 3 or 4 where the state of the canvas does not let the GPU draw it.
 //! To make a draw native, give it `Class::NativeLeaf` here and draw it in `GpuPainter::native_draw()`.
@@ -18,7 +19,7 @@
 use crate::surfaces::painter_calls::Call;
 use libcompositing_rust::display_list::commands::{
     DisplayListCommandType, DrawGlyphRun, DrawRepeatedDecodedImageFrame, DrawRepeatedTile, DrawScaledDecodedImageFrame,
-    FillPath, PaintConicGradient, PaintLinearGradient, PaintRadialGradient,
+    FillPath, PaintConicGradient, PaintLinearGradient, PaintRadialGradient, ReplayLayer,
     command_bounding_rect_computed_from_payload,
 };
 use libgfx_rust::{CompositingAndBlendingOperator, FloatRect};
@@ -29,11 +30,12 @@ pub enum Class {
     State,
     /// Class 2 where the canvas lets the GPU draw it, else the fallback.
     NativeLeaf(Fallback),
-    /// Class 5 where the canvas lets the GPU draw it, else a self-contained range.
-    NativeLayer,
+    /// Class 5 where the canvas and the effects of the layer let the GPU draw it, else a range of the fallback.
+    NativeLayer(Fallback),
     /// Class 3 or 4.
     Fallback(Fallback),
-    /// A call that is only right inside a range that an earlier call opened, where the class of the range holds.
+    /// A call that is only right inside a range that an earlier call opened, where the class of the range holds, or
+    /// inside a mask or a group that the GPU draws, which the call goes on with.
     InsideRange,
 }
 
@@ -105,34 +107,19 @@ pub fn class_of(call: &Call<'_>) -> Class {
         }
         Call::PlayCommand { command_type, .. } => class_of_command(call, command_type),
 
-        Call::PushLayer(layer) => {
-            if layer.backdrop_filter_bytes_size != 0 {
-                // A backdrop filter, such as a blur, reads pixels around where it writes.
-                Class::Fallback(Fallback::ReadsDestination {
-                    writes: Bound::Clip,
-                    reads_around: true,
-                })
-            } else if !is_source_over(layer.blend_mode) {
-                Class::Fallback(READS_DESTINATION_IN_CLIP)
-            } else if layer.filter_bytes_size != 0 {
-                // A filter can draw past the bounds of the content, as a blur does.
-                Class::Fallback(Fallback::SelfContained(Bound::Clip))
-            } else {
-                Class::NativeLayer
-            }
-        }
+        Call::PushLayer(layer) => Class::NativeLayer(layer_fallback(layer)),
         Call::PushMask {
             backdrop: Some(backdrop),
             ..
-        } if backdrop.backdrop_filter_bytes_size != 0 => Class::Fallback(Fallback::ReadsDestination {
+        } if backdrop.backdrop_filter_bytes_size != 0 => Class::NativeLayer(Fallback::ReadsDestination {
             writes: Bound::Clip,
             reads_around: true,
         }),
-        Call::PushMask { .. } => Class::Fallback(Fallback::SelfContained(Bound::ClipAfterCall)),
+        Call::PushMask { .. } => Class::NativeLayer(Fallback::SelfContained(Bound::ClipAfterCall)),
         Call::BeginIsolatedGroup(group) if is_source_over(group.compositing_and_blending_operator) => {
-            Class::Fallback(Fallback::SelfContained(Bound::ClipAfterCall))
+            Class::NativeLayer(Fallback::SelfContained(Bound::ClipAfterCall))
         }
-        Call::BeginIsolatedGroup(_) => Class::Fallback(READS_DESTINATION_IN_CLIP),
+        Call::BeginIsolatedGroup(_) => Class::NativeLayer(READS_DESTINATION_IN_CLIP),
         // The records of the tile go into a raster of its own. The command that comes next draws that raster.
         Call::BeginTileRaster(_) => Class::Fallback(Fallback::SelfContained(Bound::Nothing)),
         // Skia draws the image from a raster, or replays its records in place, clipped to its rect.
@@ -147,6 +134,22 @@ pub fn class_of(call: &Call<'_>) -> Class {
         | Call::EndIsolatedGroup
         | Call::EndTileRaster
         | Call::EndVectorImage => Class::InsideRange,
+    }
+}
+
+/// What a layer is where Skia draws it.
+fn layer_fallback(layer: &ReplayLayer) -> Fallback {
+    if layer.backdrop_filter_bytes_size != 0 {
+        // A backdrop filter, such as a blur, reads pixels around where it writes.
+        Fallback::ReadsDestination {
+            writes: Bound::Clip,
+            reads_around: true,
+        }
+    } else if !is_source_over(layer.blend_mode) {
+        READS_DESTINATION_IN_CLIP
+    } else {
+        // A filter can draw past the bounds of the content, as a blur does.
+        Fallback::SelfContained(Bound::Clip)
     }
 }
 
@@ -185,7 +188,9 @@ fn class_of_command(call: &Call<'_>, command_type: DisplayListCommandType) -> Cl
         | T::PaintInnerBoxShadow
         | T::PaintPathBoxShadow
         | T::PaintTextShadow => Class::NativeLeaf(Fallback::SelfContained(bound)),
-        T::DrawVideoFrame | T::BackdropFilterRegion => self_contained,
+        // The layer of the effect draws the backdrop filter. The command draws nothing.
+        T::BackdropFilterRegion => Class::NativeLeaf(Fallback::SelfContained(Bound::Nothing)),
+        T::DrawVideoFrame => self_contained,
         T::FillPath => native(by_operator(
             call.command::<FillPath>().map(|c| c.compositing_and_blending_operator),
         )),
