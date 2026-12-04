@@ -46,6 +46,10 @@
 #    include <gpu/ganesh/GrDirectContext.h>
 #endif
 
+#ifdef AK_OS_MACOS
+#    include <LibGfx/VideoSurfaceImage.h>
+#endif
+
 namespace Compositor {
 
 static constexpr int gpu_completion_check_interval_ms = 1;
@@ -321,7 +325,7 @@ void CompositorState::add_video_sink(ConnectionFromWebContent& client, Media::Vi
     auto& sinks = m_video_sink_states.ensure(&client, [] { return HashMap<Media::VideoSinkHandle, VideoSinkState> {}; });
     if (sinks.contains(handle))
         return;
-    sinks.set(handle, VideoSinkState { .sink = nullptr, .requires_updates = false, .was_ticking = false, .published_frame_is_up_to_date = false, .up_to_date_request_token = {} });
+    sinks.set(handle, VideoSinkState {});
     client.create_video_edge(handle);
 }
 
@@ -1168,6 +1172,84 @@ u64 CompositorState::lend_pixels_of_image_frame(Gfx::DecodedImageFrame const& fr
     return frame.id();
 }
 
+#ifdef AK_OS_MACOS
+namespace {
+
+// Holds a video frame, so that its decoder does not decode into its surface again while the renderer can read a
+// texture over a plane of the surface.
+struct VideoFrameHold {
+    AK_ALLOC_WITH_KMALLOC;
+
+    NonnullRefPtr<Media::VideoFrame const> frame;
+};
+
+}
+
+// A texture over a surface stays this long after a frame of the surface was last lent, and at most this many surfaces
+// of a sink have textures.
+static constexpr auto VIDEO_SURFACE_TEXTURE_LIFETIME = AK::Duration::from_seconds(1);
+static constexpr size_t MAX_VIDEO_SURFACES_WITH_TEXTURES = 16;
+
+// Lends textures over the plane of Y and the plane of U and V of the surface of the frame on the device of the
+// renderer, with one byte of a sample in each channel, and a hold on the frame with each. Lends none where the planes
+// of the surface are not those of the frame.
+static void lend_planes_of_video_surface(HashMap<u64, VideoSurfaceTextures>& textures_of_surfaces, Media::VideoFrame const& frame, Media::VideoSurface const& surface, RustFFI::FfiRendererImage (&planes)[2])
+{
+    auto* metal_context = metal_context_for_video_surfaces();
+    if (!metal_context)
+        return;
+    auto now = MonotonicTime::now_coarse();
+    textures_of_surfaces.remove_all_matching([&](auto id, auto const& textures) {
+        return id != surface.id() && now - textures.last_used > VIDEO_SURFACE_TEXTURE_LIFETIME;
+    });
+
+    auto const& io_surface = surface.io_surface();
+    auto format = Gfx::biplanar_pixel_format(io_surface.pixel_format());
+    if (!format.has_value() || io_surface.plane_count() != 2 || format->bit_depth != frame.bit_depth() || format->subsampling != frame.subsampling())
+        return;
+    auto& textures = textures_of_surfaces.ensure(surface.id());
+    textures.last_used = now;
+    if (textures.pixel_format != io_surface.pixel_format() || textures.size != frame.size() || !textures.planes[0] || !textures.planes[1]) {
+        textures = { .pixel_format = io_surface.pixel_format(), .size = frame.size(), .planes = {}, .last_used = now };
+        auto luma_size = frame.size().to_type<size_t>();
+        Array plane_sizes { luma_size, frame.subsampling().subsampled_size(luma_size) };
+        auto wide = format->bit_depth > 8;
+        Array plane_formats {
+            wide ? Gfx::MetalTextureFormat::RG8 : Gfx::MetalTextureFormat::R8,
+            wide ? Gfx::MetalTextureFormat::RGBA8 : Gfx::MetalTextureFormat::RG8,
+        };
+        for (size_t plane = 0; plane < textures.planes.size(); ++plane) {
+            // A texture takes the size of the plane of the surface.
+            if (io_surface.plane_width(plane) != plane_sizes[plane].width() || io_surface.plane_height(plane) != plane_sizes[plane].height())
+                return;
+            textures.planes[plane] = metal_context->create_texture_from_iosurface(io_surface, plane_formats[plane], plane);
+            if (!textures.planes[plane])
+                return;
+        }
+    }
+    if (textures_of_surfaces.size() > MAX_VIDEO_SURFACES_WITH_TEXTURES) {
+        Optional<u64> least_recently_used;
+        MonotonicTime least_recent_use = now;
+        for (auto const& [id, other] : textures_of_surfaces) {
+            if (id != surface.id() && (!least_recently_used.has_value() || other.last_used < least_recent_use)) {
+                least_recently_used = id;
+                least_recent_use = other.last_used;
+            }
+        }
+        textures_of_surfaces.remove(*least_recently_used);
+    }
+
+    auto const& lent_textures = textures_of_surfaces.get(surface.id()).value();
+    for (size_t plane = 0; plane < lent_textures.planes.size(); ++plane) {
+        planes[plane] = {
+            .image = reinterpret_cast<u64>(lent_textures.planes[plane]->texture()),
+            .owner = make<VideoFrameHold>(NonnullRefPtr { frame }).leak_ptr(),
+            .release = [](void* hold) { (void)adopt_own(*static_cast<VideoFrameHold*>(hold)); },
+        };
+    }
+}
+#endif
+
 u64 CompositorState::lend_video_frame_planes(Web::CompositorContextId context_id, Media::VideoSinkHandle handle, u64 held_frame_id, void* receiver, void (*receive)(void*, RustFFI::FfiVideoFramePlanes const*))
 {
     auto* context = presented_context_if_present(context_id);
@@ -1193,6 +1275,7 @@ u64 CompositorState::lend_video_frame_planes(Web::CompositorContextId context_id
         .full_range = cicp.video_full_range_flag() == Media::VideoFullRangeFlag::Full,
         .color_space = ffi_color_space_of(color_space.is_error() ? nullptr : Gfx::to_skia_color_space(color_space.value()).get()),
         .peak_luminance = 0,
+        .surface_planes = {},
     };
     // NB: The tone map of Skia reads only the peak of the content, and the peak of the scene takes its place.
     auto const& color_metadata = frame->color_metadata();
@@ -1212,6 +1295,12 @@ u64 CompositorState::lend_video_frame_planes(Web::CompositorContextId context_id
         planes.planes[1] = plane(yuv_data->u_data(), static_cast<size_t>(chroma_size.width()) * sample_size);
         planes.planes[2] = plane(yuv_data->v_data(), static_cast<size_t>(chroma_size.width()) * sample_size);
     }
+#ifdef AK_OS_MACOS
+    if (auto surface = frame->surface()) {
+        if (auto* sink_state = video_sink_state(context->web_content_client, handle))
+            lend_planes_of_video_surface(sink_state->surface_textures, *frame, *surface, planes.surface_planes);
+    }
+#endif
     receive(receiver, &planes);
     return frame->id();
 }

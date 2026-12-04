@@ -36,10 +36,27 @@
 #include <LibMedia/VideoSinkHandle.h>
 #include <LibMediaCodecs/VideoFramePool.h>
 
+#ifdef AK_OS_MACOS
+#    include <AK/Array.h>
+#    include <AK/Time.h>
+#    include <LibGfx/MetalContext.h>
+#endif
+
 namespace Compositor {
 
 AK_TYPEDEF_DISTINCT_ORDERED_ID(u64, WebContentClientId);
 AK_TYPEDEF_DISTINCT_ORDERED_ID(u64, PresentationId);
+
+#ifdef AK_OS_MACOS
+// Textures over the planes of a surface of a hardware decoder on the device of the renderer. The decoder hands out a few
+// surfaces again and again, and a texture over a surface is costly to make.
+struct VideoSurfaceTextures {
+    u32 pixel_format { 0 };
+    Gfx::Size<u32> size;
+    Array<OwnPtr<Gfx::MetalTexture>, 2> planes;
+    MonotonicTime last_used { MonotonicTime::now_coarse() };
+};
+#endif
 
 class CompositorState final : public RefCounted<CompositorState> {
 public:
@@ -255,6 +272,10 @@ private:
         bool published_frame_is_up_to_date { false };
         // A client waits for one request at a time, so the request it waits for is the last one it made.
         Optional<u64> up_to_date_request_token;
+#ifdef AK_OS_MACOS
+        // By the identity of the surface.
+        HashMap<u64, VideoSurfaceTextures> surface_textures;
+#endif
     };
     VideoSinkState* video_sink_state(ConnectionFromWebContent&, Media::VideoSinkHandle);
     void video_sink_freshness_changed(ConnectionFromWebContent&, Media::VideoSinkHandle);

@@ -69,6 +69,11 @@ bool makes_shared_gpu_backing_stores_on_renderer_device();
 void draw_stores_on_renderer_device(RustFFI::FfiRendererMetalDevice const&);
 // The Metal context over the device and the queue of the renderer, or null where the renderer does not draw the stores.
 Gfx::MetalContext* metal_context_of_renderer_device();
+// Has textures made over the IOSurfaces of video frames on the device of the renderer that draws through wgpu, which
+// the renderer converts the frames from, whether or not it draws the stores.
+void sample_video_surfaces_on_renderer_device(RustFFI::FfiRendererMetalDevice const&);
+// The Metal context over the device and the queue of the renderer for video frames, or null where there is none.
+Gfx::MetalContext* metal_context_for_video_surfaces();
 // A surface over a new IOSurface that the window server can show, with a texture over the IOSurface on the device of
 // the renderer, through which the renderer draws into it.
 ErrorOr<NonnullRefPtr<PresentableSurface>> create_presentable_surface_on_renderer_device(Gfx::IntSize, OwnPtr<Gfx::MetalTexture>& renderer_texture);

@@ -37,12 +37,16 @@
 //! paints into the memory of the IOSurface, so its memory is its texture, and gpu_composition.rs copies nothing between
 //! them. Metal needs no transfer of the texture: the hand-off only submits the work that waits in the pending frame of
 //! the renderer.
+//!
+//! On macOS, C++ also makes textures over the planes of the IOSurfaces of video frames that a hardware decoder hands
+//! over, on the device of the renderer, whether or not the stores are textures, see `wrap_video_plane()`. Each holds
+//! its frame until wgpu destroys it.
 
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "android"))]
 pub use vulkan::{FrameSignal, SharedTexture, SharedTextures};
 
 #[cfg(target_os = "macos")]
-pub use metal::{FrameSignal, SharedTexture, SharedTextures};
+pub use metal::{FrameSignal, SharedTexture, SharedTextures, metal_device_of, wrap_video_plane};
 
 #[cfg(not(any(
     target_os = "linux",
@@ -497,6 +501,21 @@ mod metal {
     #[derive(Clone)]
     pub struct SharedTextures;
 
+    /// The release of a C++ image, which wgpu runs when it destroys the texture over the image.
+    struct ReleaseWhenDestroyed(RendererImage);
+
+    // SAFETY: Nothing but the texture holds the image. wgpu destroys textures on the thread that drops the last handle,
+    //         polls the device or submits work, which in the Compositor is always the main thread.
+    unsafe impl Send for ReleaseWhenDestroyed {}
+    // SAFETY: As for Send. The release is only run once, by value.
+    unsafe impl Sync for ReleaseWhenDestroyed {}
+
+    impl ReleaseWhenDestroyed {
+        fn run(self) {
+            drop(self.0);
+        }
+    }
+
     /// The part of a surface that is shown from a texture that the presentation shares.
     pub struct SharedTexture {
         is_handed_off: bool,
@@ -531,17 +550,7 @@ mod metal {
 
         /// The objects that C++ makes the textures over the IOSurfaces of the stores with.
         pub fn metal_device(&self, device: &GpuDevice) -> Option<FfiRendererMetalDevice> {
-            // SAFETY: Reading the handles leaves the device and the queue as they were.
-            let (hal_device, queue) = unsafe {
-                (
-                    device.device.as_hal::<wgpu::hal::api::Metal>()?,
-                    device.queue.as_hal::<wgpu::hal::api::Metal>()?,
-                )
-            };
-            Some(FfiRendererMetalDevice {
-                device: Retained::as_ptr(hal_device.raw_device()).cast_mut().cast(),
-                queue: std::ptr::from_ref(queue.as_raw()).cast_mut().cast(),
-            })
+            metal_device_of(device)
         }
 
         /// Wraps the Metal texture of the image, of the size, as a texture that the renderer draws into.
@@ -652,6 +661,97 @@ mod metal {
     impl FrameSignal {
         pub fn submit_with_signal(&self, _: &wgpu::Queue, _: impl FnOnce()) -> Option<super::WorkDoneFile> {
             match *self {}
+        }
+    }
+
+    /// The Metal objects of the device, where it is a Metal device.
+    pub fn metal_device_of(device: &GpuDevice) -> Option<FfiRendererMetalDevice> {
+        // SAFETY: Reading the handles leaves the device and the queue as they were.
+        let (hal_device, queue) = unsafe {
+            (
+                device.device.as_hal::<wgpu::hal::api::Metal>()?,
+                device.queue.as_hal::<wgpu::hal::api::Metal>()?,
+            )
+        };
+        Some(FfiRendererMetalDevice {
+            device: Retained::as_ptr(hal_device.raw_device()).cast_mut().cast(),
+            queue: std::ptr::from_ref(queue.as_raw()).cast_mut().cast(),
+        })
+    }
+
+    /// Wraps the Metal texture of the image, over a plane of the IOSurface of a video frame, as a texture that the
+    /// renderer reads. The texture gives the image up once wgpu destroys it, after the GPU is done with it.
+    pub fn wrap_video_plane(
+        device: &wgpu::Device,
+        image: RendererImage,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) -> Result<wgpu::Texture, String> {
+        let raw_texture = image.image as usize as *mut ProtocolObject<dyn MTLTexture>;
+        // SAFETY: C++ made the image as an `id<MTLTexture>` that it keeps alive while the image lives. wgpu takes a
+        //         reference of its own.
+        let raw_texture = unsafe { Retained::retain(raw_texture) }.ok_or("The image has no Metal texture")?;
+        let raw_format = match format {
+            wgpu::TextureFormat::R8Unorm => MTLPixelFormat::R8Unorm,
+            wgpu::TextureFormat::Rg8Unorm => MTLPixelFormat::RG8Unorm,
+            wgpu::TextureFormat::Rgba8Unorm => MTLPixelFormat::RGBA8Unorm,
+            _ => return Err("A plane of a video frame has no texture of this format".to_string()),
+        };
+        if raw_texture.width() != width as usize
+            || raw_texture.height() != height as usize
+            || raw_texture.pixelFormat() != raw_format
+            || raw_texture.textureType() != MTLTextureType::Type2D
+        {
+            return Err("The Metal texture of a plane is not 2D of its size and format".to_string());
+        }
+        let release = ReleaseWhenDestroyed(image);
+        // SAFETY: C++ made the texture on the device of the renderer, to be sampled. It is 2D of the format and the size,
+        //         with one level and one layer, as checked above. The texture keeps the IOSurface that it is over alive,
+        //         and the callback keeps the frame until wgpu destroys the texture.
+        let hal_texture = unsafe {
+            wgpu::hal::metal::Device::texture_from_raw(
+                raw_texture,
+                format,
+                MTLTextureType::Type2D,
+                1,
+                1,
+                wgpu::hal::CopyExtent {
+                    width,
+                    height,
+                    depth: 1,
+                },
+                Some(Box::new(move || release.run())),
+            )
+        };
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        // SAFETY: The texture is of this device and fits the descriptor. The decoder wrote it before it handed the frame
+        //         over, and wgpu only reads it.
+        let texture = unsafe {
+            device.create_texture_from_hal::<wgpu::hal::api::Metal>(
+                hal_texture,
+                &wgpu::TextureDescriptor {
+                    label: Some("Plane of a video frame"),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                wgpu::TextureUses::RESOURCE,
+            )
+        };
+        // A native backend answers at once.
+        match std::pin::pin!(scope.pop()).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(None) => Ok(texture),
+            Poll::Ready(Some(error)) => Err(error.to_string()),
+            Poll::Pending => Err("wgpu did not answer at once".to_string()),
         }
     }
 }
