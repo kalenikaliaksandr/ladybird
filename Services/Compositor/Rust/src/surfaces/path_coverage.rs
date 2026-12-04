@@ -20,7 +20,9 @@
 //! recently go first, until it holds three quarters of the budget. A coverage larger than a quarter of the budget is not
 //! kept. The cache also keeps the fills that made no coverage, so that the caller does not make their paths again.
 
-use compositor_renderer::{AffineTransform, Coverage, FillRule, IntRect, PathElement, PathRasterizer, Point};
+use compositor_renderer::{
+    AffineTransform, Coverage, CoverageOp, FillRule, IntRect, PathElement, PathRasterizer, Point,
+};
 use libgfx_rust::path::PathVerb;
 use libgfx_rust::{FloatPoint, WindingRule};
 use std::collections::HashMap;
@@ -110,6 +112,53 @@ pub enum Sampling {
     /// The mean of 4 by 4 samples of that area, for a path whose parts can overlap, see
     /// `PathRasterizer::fill_supersampled()`.
     Supersampled,
+    /// All or nothing: the pixels whose centers are inside, for a shape that Skia draws without antialiasing, see
+    /// `PathRasterizer::fill_aliased()`.
+    Aliased,
+}
+
+/// The fills of the paths that make one coverage of `PathCoverages::made_coverage()`, all under the transform and over
+/// the pixels of its `PathFill`, so that `Coverage::combine()` can join them.
+pub struct Fills<'a> {
+    rasterizer: &'a mut PathRasterizer,
+    transform: AffineTransform,
+    clip: IntRect,
+}
+
+impl Fills<'_> {
+    pub fn fill(
+        &mut self,
+        elements: impl IntoIterator<Item = PathElement>,
+        fill_rule: FillRule,
+        sampling: Sampling,
+    ) -> Result<Coverage, CoverageFailure> {
+        let (transform, clip) = (&self.transform, self.clip);
+        let mut coverage = Coverage::new();
+        match sampling {
+            Sampling::Area => self
+                .rasterizer
+                .fill(elements, transform, fill_rule, clip, &mut coverage),
+            Sampling::Supersampled => {
+                self.rasterizer
+                    .fill_supersampled(elements, transform, fill_rule, clip, &mut coverage)
+            }
+            Sampling::Aliased => self
+                .rasterizer
+                .fill_aliased(elements, transform, fill_rule, clip, &mut coverage),
+        }
+        .map_err(|_| CoverageFailure::Refused)?;
+        Ok(coverage)
+    }
+
+    /// The union or the difference of two coverages of these fills, see `Coverage::combine()`.
+    pub fn combine(&self, a: &Coverage, b: &Coverage, op: CoverageOp) -> Result<Coverage, CoverageFailure> {
+        let mut coverage = Coverage::new();
+        // NB: A supersampled fill holds fewer pixels where the clip is very large, and then the clips differ.
+        if !coverage.combine(a, b, op) {
+            return Err(CoverageFailure::Refused);
+        }
+        Ok(coverage)
+    }
 }
 
 pub struct PathCoverages {
@@ -152,6 +201,20 @@ impl PathCoverages {
         &mut self,
         fill: &PathFill<'_>,
         path: impl FnOnce() -> Option<(I, Sampling)>,
+    ) -> Result<Rc<Coverage>, CoverageFailure> {
+        let fill_rule = fill.fill_rule;
+        self.made_coverage(fill, |fills| {
+            let (elements, sampling) = path().ok_or(CoverageFailure::NoPath)?;
+            fills.fill(elements, fill_rule, sampling)
+        })
+    }
+
+    /// As `coverage()`, where `make` makes the coverage from fills of paths, which it can join with
+    /// `Coverage::combine()`, see `Fills`. The same key must always make the same coverage.
+    pub fn made_coverage(
+        &mut self,
+        fill: &PathFill<'_>,
+        make: impl FnOnce(&mut Fills<'_>) -> Result<Coverage, CoverageFailure>,
     ) -> Result<Rc<Coverage>, CoverageFailure> {
         let transform = fill.transform;
         // The whole pixels of the translation, where they fit.
@@ -196,7 +259,15 @@ impl PathCoverages {
         }
         self.counters.misses += 1;
         let start = Instant::now();
-        let coverage = self.make(fill, fraction, relative, path);
+        let mut fills = Fills {
+            rasterizer: &mut self.rasterizer,
+            transform: fraction,
+            clip: relative,
+        };
+        let coverage = make(&mut fills).map(|mut coverage| {
+            coverage.set_position(fill.region.x, fill.region.y);
+            Rc::new(coverage)
+        });
         self.counters.rasterizing += start.elapsed();
         if matches!(coverage, Err(CoverageFailure::Refused)) {
             self.counters.refusals += 1;
@@ -221,29 +292,6 @@ impl PathCoverages {
             }
         }
         coverage
-    }
-
-    fn make<I: IntoIterator<Item = PathElement>>(
-        &mut self,
-        fill: &PathFill<'_>,
-        fraction: AffineTransform,
-        relative: IntRect,
-        path: impl FnOnce() -> Option<(I, Sampling)>,
-    ) -> Result<Rc<Coverage>, CoverageFailure> {
-        let (elements, sampling) = path().ok_or(CoverageFailure::NoPath)?;
-        let mut coverage = Coverage::new();
-        match sampling {
-            Sampling::Area => self
-                .rasterizer
-                .fill(elements, &fraction, fill.fill_rule, relative, &mut coverage),
-            Sampling::Supersampled => {
-                self.rasterizer
-                    .fill_supersampled(elements, &fraction, fill.fill_rule, relative, &mut coverage)
-            }
-        }
-        .map_err(|_| CoverageFailure::Refused)?;
-        coverage.set_position(fill.region.x, fill.region.y);
-        Ok(Rc::new(coverage))
     }
 
     /// Drops the entries used least recently, until the cache holds three quarters of its budget.

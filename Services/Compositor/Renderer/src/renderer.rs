@@ -6928,8 +6928,9 @@ fn run_backdrop<'a>(
     (backdrop_edges, backdrop): (Edges, filter::Image<'a>),
     base_color: Color,
 ) -> Result<Option<filter::Image<'a>>, filter::DoesNotFit> {
+    // A graph that does not read the backdrop, as a flood alone, runs without it.
     let Some(read) = geometry.source_required else {
-        return Ok(None);
+        return runner.run(graph, geometry, None);
     };
     let source = runner.begin(read, BlurFormat::Color, [0.0; 4])?;
     let edge = (backdrop_edges, BlurEdge::Clamp);
