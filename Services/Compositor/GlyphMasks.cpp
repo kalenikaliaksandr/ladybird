@@ -65,11 +65,28 @@ static bool typeface_has_color_glyphs(SkTypeface const& typeface)
 static bool freetype_makes_lcd_masks(SkSurfaceProps const&);
 #endif
 
+// The font that the glyphs of the run are drawn with: as the Skia player of a page sets it up, or for the text of a 2D
+// canvas, as Canvas2DCommandPlayer does: without hinting and without a snap to the baseline.
+static Optional<SkFont> skia_font_of_run(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, bool uses_lcd_text)
+{
+    if (!run.canvas_text)
+        return glyph_run_skia_font(font, run.scale, run.font_smoothing, uses_lcd_text);
+    if (font.is_invisible())
+        return {};
+    auto sk_font = skia_font(font, 1);
+    if (!sk_font.has_value())
+        return {};
+    sk_font->setHinting(SkFontHinting::kNone);
+    sk_font->setForceAutoHinting(false);
+    sk_font->setBaselineSnap(false);
+    return sk_font;
+}
+
 RustFFI::FfiGlyphRunFont describe_glyph_run_font(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, SkSurfaceProps const& properties)
 {
     RustFFI::FfiGlyphRunFont result {};
     result.ascent = font.pixel_metrics().ascent;
-    auto sk_font = glyph_run_skia_font(font, run.scale, run.font_smoothing, false);
+    auto sk_font = skia_font_of_run(font, run, false);
     if (!sk_font.has_value()) {
         result.drawing = RustFFI::GlyphRunDrawing::Nothing;
         return result;
@@ -82,14 +99,15 @@ RustFFI::FfiGlyphRunFont describe_glyph_run_font(Gfx::Font const& font, RustFFI:
     asks_for_lcd_text = run.lcd && !has_color_glyphs && freetype_makes_lcd_masks(properties);
 #endif
     if (asks_for_lcd_text)
-        sk_font = glyph_run_skia_font(font, run.scale, run.font_smoothing, true);
+        sk_font = skia_font_of_run(font, run, true);
     bool draws_lcd_text = sk_font->getEdging() == SkFont::Edging::kSubpixelAntiAlias;
     if (draws_lcd_text && !asks_for_lcd_text) {
         result.drawing = RustFFI::GlyphRunDrawing::SubpixelAntialiasing;
         return result;
     }
-    // NB: How Skia places glyphs was measured with subpixel positions along x and the baseline snapped along y.
-    if (!sk_font->isSubpixel() || !sk_font->isBaselineSnap()) {
+    // NB: How Skia places glyphs was measured with subpixel positions along x and the baseline snapped along y, and for
+    //     the text of a 2D canvas, without the snap, which takes quarters of a pixel along y as along x.
+    if (!sk_font->isSubpixel() || (!sk_font->isBaselineSnap() && !run.canvas_text)) {
         result.drawing = RustFFI::GlyphRunDrawing::UnmeasuredPlacement;
         return result;
     }
@@ -177,7 +195,7 @@ RustFFI::FfiGlyphRunFont describe_glyph_run_font(Gfx::Font const& font, RustFFI:
 static void make_glyph_masks_with_skia(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, SkSurfaceProps const& properties, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, void* receiver, GlyphMaskReceiver receive, bool in_color = false)
 {
     auto const no_mask = Gfx::IntRect { 0, 0, -1, -1 };
-    auto sk_font = glyph_run_skia_font(font, run.scale, run.font_smoothing, false);
+    auto sk_font = skia_font_of_run(font, run, false);
     if (!sk_font.has_value()) {
         for (size_t i = 0; i < requests.size(); ++i)
             receive(receiver, i, no_mask, {});
@@ -648,18 +666,28 @@ static Gfx::FontSubpixelOrder subpixel_order_of(SkPixelGeometry geometry)
     }
 }
 
+// The settings of FreeType for the run, as skia_font_of_run() sets up its font.
+static FreeTypeMaskSettings freetype_settings_of_run(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run)
+{
+    auto options = font_rendering_options(font, run.scale);
+    if (run.canvas_text) {
+        options.hinting_style = Gfx::FontHintingStyle::None;
+        options.force_autohinting = false;
+    }
+    return {
+        .hinting_style = options.hinting_style,
+        .force_autohinting = options.force_autohinting,
+        .for_tests = uses_test_font_rendering(),
+    };
+}
+
 // Makes LCD masks with FreeType, and has Skia make gray coverage for the glyphs that FreeType leaves over. Answers
 // false where FreeType does not make LCD masks for the surface.
 static bool make_lcd_glyph_masks_from_freetype(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, SkSurfaceProps const& properties, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, void* receiver, GlyphMaskReceiver receive)
 {
     if (!freetype_makes_lcd_masks(properties))
         return false;
-    auto options = font_rendering_options(font, run.scale);
-    FreeTypeMaskSettings settings {
-        .hinting_style = options.hinting_style,
-        .force_autohinting = options.force_autohinting,
-        .for_tests = uses_test_font_rendering(),
-    };
+    auto settings = freetype_settings_of_run(font, run);
     auto& totals = ::Compositor::totals();
     ++totals.runs;
     Vector<FreeTypeLeftOver> left_over;
@@ -692,12 +720,7 @@ static bool make_glyph_masks_from_freetype(Gfx::Font const& font, RustFFI::FfiGl
         log_totals_if_due();
         return false;
     }
-    auto options = font_rendering_options(font, run.scale);
-    FreeTypeMaskSettings settings {
-        .hinting_style = options.hinting_style,
-        .force_autohinting = options.force_autohinting,
-        .for_tests = uses_test_font_rendering(),
-    };
+    auto settings = freetype_settings_of_run(font, run);
     ++totals.runs;
 
     Vector<FreeTypeLeftOver> left_over;
@@ -870,7 +893,7 @@ void make_glyph_masks(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, Sk
 {
     // Each glyph of a font with glyphs in color is drawn alone, and the mask keeps its pixels: by CoreText on macOS, and
     // by Skia elsewhere.
-    if (auto sk_font = glyph_run_skia_font(font, run.scale, run.font_smoothing, false); sk_font.has_value() && typeface_has_color_glyphs(*sk_font->getTypeface())) {
+    if (auto sk_font = skia_font_of_run(font, run, false); sk_font.has_value() && typeface_has_color_glyphs(*sk_font->getTypeface())) {
 #if defined(AK_OS_MACOS)
         if (make_glyph_masks_from_core_text(font, run, properties, color, requests, true, receiver, receive))
             return;

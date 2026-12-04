@@ -347,13 +347,19 @@ pub const CACHED_SHADOW_DATA_TEXELS: usize = 6;
 const LARGEST_SIGMA: f32 = 500.0;
 
 fn checked(draw: ShadowDraw, context: &ShapeContext<'_>, out: &mut Vec<ShadowDraw>) -> Result<(), LeafFallback> {
+    renderer_draws(&draw, context.scissor)?;
+    out.push(draw);
+    Ok(())
+}
+
+/// Why the renderer cannot draw the shadow within the scissor rect, if it cannot.
+pub(super) fn renderer_draws(draw: &ShadowDraw, scissor: IntRect) -> Result<(), LeafFallback> {
     if draw.device_sigma.is_nan() || draw.device_sigma > LARGEST_SIGMA {
         return Err(LeafFallback::ShadowLargeBlur);
     }
-    if !draw.fits(context.scissor) {
+    if !draw.fits(scissor) {
         return Err(LeafFallback::ShadowTooLarge);
     }
-    out.push(draw);
     Ok(())
 }
 

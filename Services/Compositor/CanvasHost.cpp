@@ -72,11 +72,7 @@ OwnPtr<Canvas2DCommandPlayer> CanvasHost::create_2d_command_player(Gfx::IntSize 
         // WebGL sources are presented separately and resolve via the registry.
         return m_canvas_surface_registry.canvas_surface(m_canvas_surface_owner_id, Compositing::CanvasId { canvas_id });
     };
-    auto font_resolver = [this](u64 font_id) -> Gfx::Font const* {
-        if (!m_described_canvas_2d_fonts.contains(Compositing::FontResourceId { font_id }))
-            return nullptr;
-        return &m_described_canvas_2d_fonts.font(Compositing::FontResourceId { font_id });
-    };
+    auto font_resolver = [this](u64 font_id) { return canvas_2d_font(Compositing::FontResourceId { font_id }); };
     auto image_frame_resolver = [this](u64 frame_id) -> Gfx::DecodedImageFrame const* {
         if (!m_image_frames_registered_while_painting)
             return nullptr;
@@ -199,6 +195,13 @@ bool CanvasHost::try_present_2d_context(Compositing::CanvasId canvas_id)
     m_canvas_surface_registry.set_canvas_surface(m_canvas_surface_owner_id, canvas_id, *presented_surface);
     context.presented_surface = presented_surface->painting_surface();
     return true;
+}
+
+Gfx::Font const* CanvasHost::canvas_2d_font(Compositing::FontResourceId font_id) const
+{
+    if (!m_described_canvas_2d_fonts.contains(font_id))
+        return nullptr;
+    return &m_described_canvas_2d_fonts.font(font_id);
 }
 
 bool CanvasHost::describe_canvas_2d_fonts(Vector<Compositing::DisplayListFontDescription> const& fonts, Compositing::RegisteredTypefaces const& registered_typefaces)

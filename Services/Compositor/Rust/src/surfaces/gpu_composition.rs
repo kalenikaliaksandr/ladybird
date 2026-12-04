@@ -302,8 +302,10 @@ struct Counters {
     memory_given_back_bytes: u64,
     /// What the native players of 2D canvases did, see canvas_player.rs.
     canvas: CanvasCounters,
-    /// Presents of canvases that copied the pixels on the GPU.
+    /// Presents of canvases that copied the pixels on the GPU, and of those, the ones that copied texels without a
+    /// render pass.
     present_copies: u64,
+    texture_copies: u64,
 }
 
 impl Counters {
@@ -365,6 +367,7 @@ impl Counters {
         self.memory_given_back_bytes += other.memory_given_back_bytes;
         self.canvas.add(&other.canvas);
         self.present_copies += other.present_copies;
+        self.texture_copies += other.texture_copies;
     }
 
     /// The time of the GPU draws and of the transfers.
@@ -431,6 +434,7 @@ impl Counters {
             ("memory_given_back", self.memory_given_back),
             ("memory_given_back_bytes", self.memory_given_back_bytes),
             ("present_copies", self.present_copies),
+            ("texture_copies", self.texture_copies),
         ];
         fields.extend(Activity::ALL.map(|activity| (activity.readbacks_name(), self.readbacks[activity as usize])));
         fields.extend(Fallback::ALL.map(|reason| (reason.name(), self.fallbacks[reason as usize])));
@@ -616,6 +620,10 @@ const SPARE_KEEP_TIME: Duration = Duration::from_secs(5);
 
 /// The sides and the origins of the textures of native layers are multiples of this, see `take_layer_part()`.
 const LAYER_TEXTURE_STEP: u32 = 64;
+
+/// The bytes of the textures of the surfaces of 2D canvases that native players keep at most, see
+/// `GpuComposition::keep_canvas_textures_within_budget()`.
+const CANVAS_TEXTURE_BUDGET_BYTES: u64 = 512 << 20;
 
 /// How often the sweep of rule 11 runs at most.
 const MEMORY_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
@@ -1357,19 +1365,28 @@ impl GpuComposition {
             let (GpuSide::Texture(source_side), GpuSide::Texture(target_side)) = (&*source_side, &*target_side) else {
                 unreachable!("both surfaces have a texture");
             };
-            let whole = to_renderer_float_rect(rect_of_size(source.size()));
-            self.render(
-                &target_side.texture,
-                &[Draw::DrawTexture {
-                    texture: &source_side.texture,
-                    source: whole,
-                    destination: whole,
-                    transform: Transform::IDENTITY,
-                    filter: Filter::Nearest,
-                    opacity: 1.0,
-                    blend_mode: BlendMode::Source,
-                }],
-            );
+            // A copy of the texels, where the textures allow it, costs less than a render pass.
+            let copied = self
+                .renderer
+                .borrow_mut()
+                .copy_texels(&source_side.texture, &target_side.texture);
+            if copied {
+                self.frame.borrow_mut().texture_copies += 1;
+            } else {
+                let whole = to_renderer_float_rect(rect_of_size(source.size()));
+                self.render(
+                    &target_side.texture,
+                    &[Draw::DrawTexture {
+                        texture: &source_side.texture,
+                        source: whole,
+                        destination: whole,
+                        transform: Transform::IDENTITY,
+                        filter: Filter::Nearest,
+                        opacity: 1.0,
+                        blend_mode: BlendMode::Source,
+                    }],
+                );
+            }
         }
         texture_alone_is_current(target);
         self.frame.borrow_mut().present_copies += 1;
@@ -1403,6 +1420,61 @@ impl GpuComposition {
         }
     }
 
+    /// Gives the surface of a 2D canvas a texture, where it has none as it went back to memory. Its pixels go into the
+    /// texture before the next draw into it.
+    pub(super) fn ensure_canvas_texture(self: &Rc<Self>, surface: &PaintingSurface) {
+        let _ = self.ensure_texture(surface);
+    }
+
+    /// Keeps the textures of the surfaces of 2D canvases within `CANVAS_TEXTURE_BUDGET_BYTES`: past it, the canvases
+    /// that played least recently, other than the one of `playing`, go back to memory. Their waiting draws render, their
+    /// memory gets the pixels that only the texture holds, and their textures go. A canvas that plays again gets a
+    /// texture again. Answers how many canvases went back to memory.
+    pub(super) fn keep_canvas_textures_within_budget(&self, playing: &PaintingSurface) -> u64 {
+        let lists: Vec<Rc<RefCell<CanvasDrawList>>> = self
+            .canvas_draw_lists
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        let texture_bytes = |surface: &PaintingSurface| match &*surface.gpu_side().borrow() {
+            GpuSide::Texture(side) => side.texture.memory_bytes(),
+            _ => 0,
+        };
+        let mut total: u64 = lists.iter().map(|list| texture_bytes(list.borrow().surface())).sum();
+        if total <= CANVAS_TEXTURE_BUDGET_BYTES {
+            return 0;
+        }
+        let mut by_play: Vec<(u64, Rc<RefCell<CanvasDrawList>>)> = lists
+            .into_iter()
+            .map(|list| {
+                let last_play = list.borrow().last_play();
+                (last_play, list)
+            })
+            .collect();
+        by_play.sort_by_key(|(last_play, _)| *last_play);
+        let mut evicted = 0;
+        for (_, list) in by_play {
+            if total <= CANVAS_TEXTURE_BUDGET_BYTES {
+                break;
+            }
+            let surface = list.borrow().surface().clone();
+            let bytes = texture_bytes(&surface);
+            if bytes == 0 || std::ptr::eq(Rc::as_ptr(&surface), playing) {
+                continue;
+            }
+            render_canvas_draw_list(&list, self);
+            let mut gpu_side = surface.gpu_side().borrow_mut();
+            if let GpuSide::Texture(side) = &mut *gpu_side {
+                make_memory_current(&surface, side);
+            }
+            *gpu_side = GpuSide::None;
+            total -= bytes;
+            evicted += 1;
+        }
+        evicted
+    }
+
     /// The texture of the surface of a 2D canvas that has one, with the current pixels, for native draws into it.
     pub(super) fn texture_for_canvas_draws(&self, surface: &PaintingSurface) -> Option<Texture> {
         self.make_texture_current(surface, true, false);
@@ -1421,6 +1493,11 @@ impl GpuComposition {
             GpuSide::Texture(side) => Ok(side.texture.clone()),
             _ => unreachable!("the surface has a texture"),
         }
+    }
+
+    /// Whether the texture of the surface holds the current pixels, and memory does not hold all of them.
+    pub(super) fn only_texture_is_current(surface: &PaintingSurface) -> bool {
+        matches!(&*surface.gpu_side().borrow(), GpuSide::Texture(side) if side.current == CurrentPixels::InTexture)
     }
 
     /// After native draws of a 2D canvas changed `written` of the texture of its surface, which held the current
@@ -1530,14 +1607,19 @@ impl GpuComposition {
     /// After Skia drew into the surface of a 2D canvas within the pixels that `begin_canvas_skia_draws()` was given.
     /// Where memory now holds every current pixel, the texture catches up when a GPU draw needs it, by rule 1, with
     /// the pixels that Skia changed. Else those pixels are uploaded now, and the texture holds every current pixel.
-    pub(super) fn end_canvas_skia_draws(&self, surface: &PaintingSurface, draws: &CanvasSkiaDraws) {
+    /// Answers the texture of an overlay and the rect that it covers, which the waiting draws of the canvas draw over
+    /// the texture with source-over, see `canvas_overlay()`.
+    pub(super) fn end_canvas_skia_draws(
+        &self,
+        surface: &PaintingSurface,
+        draws: &CanvasSkiaDraws,
+    ) -> Option<(Texture, IntRect)> {
         if draws.overlay {
-            self.draw_canvas_overlay(surface, draws);
-            return;
+            return self.canvas_overlay(surface, draws);
         }
         let mut gpu_side = surface.gpu_side().borrow_mut();
         let GpuSide::Texture(side) = &mut *gpu_side else {
-            return;
+            return None;
         };
         if draws.memory_stale.is_empty() {
             let stale = draws.texture_stale.united(draws.touched);
@@ -1547,7 +1629,7 @@ impl GpuComposition {
                 CurrentPixels::InMemory
             };
             side.stale = stale;
-            return;
+            return None;
         }
         let texture = side.texture.clone();
         drop(gpu_side);
@@ -1556,44 +1638,33 @@ impl GpuComposition {
             side.current = CurrentPixels::InTexture;
             side.stale = draws.memory_stale;
         }
+        None
     }
 
-    /// Draws what Skia drew into the cleared pixels of memory over the texture, see `begin_canvas_skia_draws()`. Memory
-    /// then holds those pixels alone where they are, so the texture alone holds the current pixels there.
-    fn draw_canvas_overlay(&self, surface: &PaintingSurface, draws: &CanvasSkiaDraws) {
+    /// Uploads what Skia drew into the cleared pixels of memory into an overlay texture, see `begin_canvas_skia_draws()`,
+    /// and answers it with the rect that it covers, which the waiting draws of the canvas draw over the texture, so
+    /// that it costs no render pass of its own. Memory then holds those pixels alone where they are, so the texture,
+    /// with its waiting draws, alone holds the current pixels there.
+    fn canvas_overlay(&self, surface: &PaintingSurface, draws: &CanvasSkiaDraws) -> Option<(Texture, IntRect)> {
         let rect = draws.touched.intersected(rect_of_size(surface.size()));
-        let texture = match &*surface.gpu_side().borrow() {
-            GpuSide::Texture(side) => side.texture.clone(),
-            _ => return,
+        let size = match &*surface.gpu_side().borrow() {
+            GpuSide::Texture(side) => (side.texture.width(), side.texture.height()),
+            _ => return None,
         };
+        let mut overlay = None;
         if !rect.is_empty()
             && let Some((pixels, stride)) = self.memory_pixels(surface, false)
         {
-            let overlay = self.take_texture(texture.width(), texture.height());
+            let texture = self.take_texture(size.0, size.1);
             let first = rect.y as usize * stride + rect.x as usize * 4;
-            self.upload_pixels(&overlay, rect, &pixels[first..], stride);
-            let pixels_of_rect = to_renderer_float_rect(rect);
-            self.render(
-                &texture,
-                &[
-                    Draw::SetScissor(Some(to_renderer_rect(rect))),
-                    Draw::DrawTexture {
-                        texture: &overlay,
-                        source: pixels_of_rect,
-                        destination: pixels_of_rect,
-                        transform: Transform::IDENTITY,
-                        filter: Filter::Nearest,
-                        opacity: 1.0,
-                        blend_mode: BlendMode::SourceOver,
-                    },
-                ],
-            );
-            self.spare_texture(overlay);
+            self.upload_pixels(&texture, rect, &pixels[first..], stride);
+            overlay = Some((texture, rect));
         }
         if let GpuSide::Texture(side) = &mut *surface.gpu_side().borrow_mut() {
             side.current = CurrentPixels::InTexture;
             side.stale = draws.memory_stale.united(rect);
         }
+        overlay
     }
 
     /// Sets where the pixels of a surface with a texture are current, as the check of the native player of a 2D canvas

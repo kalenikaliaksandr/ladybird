@@ -971,6 +971,13 @@ void CompositorState::end_painting()
 
 Gfx::Font const* CompositorState::font_of_glyph_run(RustFFI::FfiGlyphRun const& run)
 {
+    // NB: The text of a 2D canvas names the WebContent of the canvas, whose canvas host holds its fonts.
+    if (run.canvas_text) {
+        auto* client = web_content_client_if_present(WebContentClientId { run.context_id });
+        if (!client)
+            return nullptr;
+        return client->canvas_host().canvas_2d_font(Compositing::FontResourceId { run.font_id });
+    }
     auto* context = presented_context_if_present(Web::CompositorContextId { run.context_id });
     if (!context)
         return nullptr;

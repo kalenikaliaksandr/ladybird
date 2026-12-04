@@ -78,12 +78,14 @@ pub enum ShapePaint {
     Pattern(Rc<PatternPaint>),
 }
 
-/// The raster of the tile of a pattern, and the map from its texels to the local space of the draw. Skia repeats it on
-/// both axes and filters it bilinearly.
+/// The raster of the tile of a pattern, and the map from its texels to the local space of the draw. Skia filters it
+/// bilinearly, and repeats it on the axes that say so.
 #[derive(Debug)]
 pub struct PatternPaint {
     pub texture: Texture,
     pub transform: AffineTransform,
+    pub repeat_x: bool,
+    pub repeat_y: bool,
 }
 
 impl ShapePaint {
@@ -175,8 +177,8 @@ impl ShapeDraw {
         Some(Pattern {
             texture: &pattern.texture,
             transform: pattern.transform,
-            repeat_x: true,
-            repeat_y: true,
+            repeat_x: pattern.repeat_x,
+            repeat_y: pattern.repeat_y,
             filter: Filter::Bilinear,
         })
     }
@@ -586,6 +588,134 @@ pub(super) fn path_coverage<I: IntoIterator<Item = PathElement>>(
     })
 }
 
+/// As `path_coverage()`, with 4 by 4 samples of each pixel where edges of the path coincide, see
+/// `has_coinciding_edges()`: area coverage adds the areas of edges that lie on each other.
+pub(super) fn path_coverage_sampled_where_edges_coincide(
+    context: &mut ShapeContext<'_>,
+    key: &[u8],
+    fill_rule: FillRule,
+    local: [f32; 4],
+    path: &Path,
+) -> Result<Option<Rc<Coverage>>, LeafFallback> {
+    sampled_path_coverage(context, key, fill_rule, local, 0, || {
+        let elements = path_elements(path.verbs().iter().copied(), path.points(), path.conic_weights());
+        let sampling = if has_coinciding_edges(path) {
+            Sampling::Supersampled
+        } else {
+            Sampling::Area
+        };
+        Some((elements.collect::<Vec<_>>(), sampling))
+    })
+}
+
+/// The most segments of a path that `has_coinciding_edges()` looks at. A path with more counts as without.
+const MOST_SEGMENTS_TO_MATCH: usize = 1 << 16;
+
+/// Whether segments of the path lie on each other for more than a quarter of a unit, as where a path goes over its own
+/// lines again: lines on the same line whose extents overlap, or curves with the same points, in either direction.
+pub(super) fn has_coinciding_edges(path: &Path) -> bool {
+    use libgfx_rust::path::PathVerb;
+    use std::collections::HashMap;
+    // Lines by their direction, turned to point right, and their distance from the origin, in steps of these sizes.
+    const DIRECTION_STEP: f32 = 1e-4;
+    const DISTANCE_STEP: f32 = 0.05;
+    const LEAST_OVERLAP: f32 = 0.25;
+    let mut lines: HashMap<(i64, i64, i64), Vec<(f32, f32)>> = HashMap::new();
+    let mut curves: std::collections::HashSet<Vec<u32>> = std::collections::HashSet::new();
+    let points = path.points();
+    let weights = path.conic_weights();
+    let (mut next, mut next_weight, mut segments) = (0, 0, 0);
+    let mut current = FloatPoint { x: 0.0, y: 0.0 };
+    let mut start = current;
+    let mut add_line = |from: FloatPoint, to: FloatPoint| -> bool {
+        let (dx, dy) = (to.x - from.x, to.y - from.y);
+        let length = ak::math::hypot(dx, dy);
+        if !(length > LEAST_OVERLAP && length.is_finite()) {
+            return false;
+        }
+        let (mut ux, mut uy) = (dx / length, dy / length);
+        if ux < 0.0 || (ux == 0.0 && uy < 0.0) {
+            (ux, uy) = (-ux, -uy);
+        }
+        let distance = -uy * from.x + ux * from.y;
+        let (a, b) = (ux * from.x + uy * from.y, ux * to.x + uy * to.y);
+        let extent = (a.min(b), a.max(b));
+        let key = (
+            (ux / DIRECTION_STEP).round() as i64,
+            (uy / DIRECTION_STEP).round() as i64,
+            (distance / DISTANCE_STEP).round() as i64,
+        );
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dd in -1..=1 {
+                    let Some(known) = lines.get(&(key.0 + dx, key.1 + dy, key.2 + dd)) else {
+                        continue;
+                    };
+                    if known
+                        .iter()
+                        .any(|other| extent.1.min(other.1) - extent.0.max(other.0) > LEAST_OVERLAP)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        lines.entry(key).or_default().push(extent);
+        false
+    };
+    for verb in path.verbs() {
+        let count = verb.stored_point_count();
+        let Some(stored) = points.get(next..next + count) else {
+            break;
+        };
+        next += count;
+        segments += 1;
+        if segments > MOST_SEGMENTS_TO_MATCH {
+            return false;
+        }
+        match verb {
+            PathVerb::Move => {
+                current = stored[0];
+                start = current;
+            }
+            PathVerb::Line => {
+                if add_line(current, stored[0]) {
+                    return true;
+                }
+                current = stored[0];
+            }
+            PathVerb::Close => {
+                if add_line(current, start) {
+                    return true;
+                }
+                current = start;
+            }
+            PathVerb::Quad | PathVerb::Conic | PathVerb::Cubic => {
+                let mut curve: Vec<FloatPoint> = std::iter::once(current).chain(stored.iter().copied()).collect();
+                let end = stored[count - 1];
+                // The same curve the other way round has its points in the other order.
+                if (curve[0].x, curve[0].y) > (end.x, end.y) {
+                    curve.reverse();
+                }
+                let mut key: Vec<u32> = curve
+                    .iter()
+                    .flat_map(|point| [point.x.to_bits(), point.y.to_bits()])
+                    .collect();
+                key.push(*verb as u32);
+                if *verb == PathVerb::Conic {
+                    key.push(weights.get(next_weight).map_or(0, |weight| weight.to_bits()));
+                    next_weight += 1;
+                }
+                if !curves.insert(key) {
+                    return true;
+                }
+                current = end;
+            }
+        }
+    }
+    false
+}
+
 /// As `path_coverage()`, where the path also tells how its coverage takes the area of each pixel.
 fn sampled_path_coverage<I: IntoIterator<Item = PathElement>>(
     context: &mut ShapeContext<'_>,
@@ -971,9 +1101,22 @@ pub(super) struct Stroke<'a> {
     /// What the key of the coverage starts with, which tells the stroke from others.
     pub key: &'a [u8],
     pub blend_mode: BlendMode,
-    /// Whether pixels where the edges of two pieces that overlap cross get the area of the union, from samples of each
-    /// pixel. Else they get the sum of the areas, which costs less.
-    pub samples_overlaps: bool,
+    /// Where the coverage takes samples of each pixel, see `OverlapSampling`.
+    pub sampling: OverlapSampling,
+    /// How many pixels around the target a blur of the coverage can bring into it, see `path_coverage()`.
+    pub margin: i32,
+}
+
+/// Where the coverage of a stroke takes 4 by 4 samples of each pixel, which give pixels where the edges of two pieces
+/// that overlap lie the area of the union of the pieces. Area coverage gives them the sum of the areas, which costs less.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlapSampling {
+    /// Wherever pieces can overlap: where the stroker tells that pieces of a subpath overlap, or where the bounds of two
+    /// subpaths meet.
+    WherePiecesOverlap,
+    /// Only where edges of the path coincide, see `has_coinciding_edges()`. Elsewhere, pieces that cross get too much
+    /// coverage only in the few pixels where their edges cross, which does not show.
+    WhereEdgesCoincide,
 }
 
 pub(super) fn stroke(context: &mut ShapeContext<'_>, stroke: Stroke<'_>, out: &mut Shapes) -> Result<(), LeafFallback> {
@@ -1029,12 +1172,23 @@ fn stroke_with_antialiasing(
     key.extend_from_slice(&[style.cap_style as u8, style.join_style as u8, u8::from(antialias)]);
     push_floats_key(&mut key, &style.dash_array);
     let scale = outline_scale(&context.matrix);
-    let Some(coverage) = sampled_path_coverage(context, &key, FillRule::NonZero, local, 0, || {
-        let (outline, sampling) = if antialias && stroke.samples_overlaps {
-            sampled_outline_of_stroke(&stroke.path, &stroke.style, scale, reach)
-        } else {
-            let sampling = if antialias { Sampling::Area } else { Sampling::Aliased };
-            (outline_of_stroke(&stroke.path, &stroke.style, scale).0, sampling)
+    // Where pieces of the outline can overlap, the coverage takes samples, so that pixels where the edges of two pieces
+    // lie get the area of their union rather than the sum of their areas.
+    let Some(coverage) = sampled_path_coverage(context, &key, FillRule::NonZero, local, stroke.margin, || {
+        let (outline, sampling) = match stroke.sampling {
+            _ if !antialias => (
+                outline_of_stroke(&stroke.path, &stroke.style, scale).0,
+                Sampling::Aliased,
+            ),
+            OverlapSampling::WherePiecesOverlap => sampled_outline_of_stroke(&stroke.path, &stroke.style, scale, reach),
+            OverlapSampling::WhereEdgesCoincide => {
+                let sampling = if has_coinciding_edges(&stroke.path) {
+                    Sampling::Supersampled
+                } else {
+                    Sampling::Area
+                };
+                (outline_of_stroke(&stroke.path, &stroke.style, scale).0, sampling)
+            }
         };
         let elements = path_elements(outline.verbs().to_vec(), outline.points(), outline.conic_weights());
         Some((elements.collect::<Vec<_>>(), sampling))
@@ -1095,7 +1249,8 @@ pub(super) fn stroke_path(
             fill,
             key: &key,
             blend_mode: BlendMode::SourceOver,
-            samples_overlaps: true,
+            sampling: OverlapSampling::WherePiecesOverlap,
+            margin: 0,
         },
         command.should_anti_alias != ShouldAntiAlias::No,
         out,
@@ -1127,7 +1282,8 @@ pub(super) fn stroke_glyphs(
             fill: Fill::Color(color),
             key,
             blend_mode: BlendMode::SourceOver,
-            samples_overlaps: true,
+            sampling: OverlapSampling::WherePiecesOverlap,
+            margin: 0,
         },
         out,
     )
@@ -1201,7 +1357,8 @@ pub(super) fn line(context: &mut ShapeContext<'_>, command: &DrawLine, out: &mut
             fill: Fill::Color(command.color),
             key: &key,
             blend_mode: BlendMode::SourceOver,
-            samples_overlaps: true,
+            sampling: OverlapSampling::WherePiecesOverlap,
+            margin: 0,
         },
         out,
     )
@@ -1245,7 +1402,8 @@ pub(super) fn ellipse(
             fill: Fill::Color(command.color),
             key: &key,
             blend_mode: BlendMode::SourceOver,
-            samples_overlaps: true,
+            sampling: OverlapSampling::WherePiecesOverlap,
+            margin: 0,
         },
         out,
     )
