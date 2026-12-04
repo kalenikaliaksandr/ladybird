@@ -43,10 +43,11 @@ impl FilterSpace {
 /// The most nodes that a graph of the renderer takes from one filter.
 const MAX_NODES: usize = 128;
 
-/// The largest sigma in pixels of a blur of a filter that was measured against Skia's: up to it, the blur of a solid
-/// shape stays within 2 levels of Skia's, as the blurs of shadows do. At a sigma of 25, it differs by 3 levels, and by
-/// 5 at 125.
-pub const LARGEST_MEASURED_SIGMA: f32 = 12.0;
+/// The largest sigma in pixels of a blur of a filter that the renderer draws, which is also the largest that was
+/// measured against Skia's. The blur of a solid shape differs from Skia's by 1 level up to a sigma of 6, by 2 levels at
+/// 12, and by 3 to 5 levels from 25 up to this sigma. Skia would draw a blur on the CPU here, which takes much longer
+/// than the GPU for a wide blur, so these differences are accepted.
+pub const LARGEST_MEASURED_SIGMA: f32 = 500.0;
 
 /// A node of a filter graph that owns the data that the node points to.
 #[derive(Clone, Debug)]
