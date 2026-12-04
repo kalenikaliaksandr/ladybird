@@ -24,6 +24,7 @@
 #include <LibCompositing/DisplayList/RegisteredImageFrames.h>
 #include <LibCompositing/RustFFI.h>
 #include <LibCore/AnonymousBuffer.h>
+#include <LibCore/Environment.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Notifier.h>
 #include <LibCore/StatsLog.h>
@@ -785,6 +786,17 @@ void CompositorState::paint_screenshots_whose_sinks_have_caught_up()
     });
 }
 
+// A debug mode: with LADYBIRD_LCD_TEXT_WITHOUT_WINDOW set, frames that no window shows allow LCD text, see
+// lcd_text_without_window() of the Rust core. Screenshots then draw it too.
+static bool screenshots_draw_lcd_text()
+{
+    static bool const draws = [] {
+        auto value = Core::Environment::get("LADYBIRD_LCD_TEXT_WITHOUT_WINDOW"sv);
+        return value.has_value() && !value->is_empty() && *value != "0"sv;
+    }();
+    return draws;
+}
+
 void CompositorState::paint_pending_screenshot(u64 screenshot_id)
 {
     auto screenshot = m_pending_screenshots.take(screenshot_id);
@@ -794,7 +806,8 @@ void CompositorState::paint_pending_screenshot(u64 screenshot_id)
 
     auto painted = false;
     if (presented_context_if_present(screenshot->context_id) && screenshot->target_bitmap.is_valid() && screenshot->target_bitmap.bitmap()) {
-        auto target_surface = Gfx::PaintingSurface::wrap_bitmap(*screenshot->target_bitmap.bitmap());
+        auto text_antialiasing = screenshots_draw_lcd_text() ? Gfx::PaintingSurface::TextAntialiasing::LCD : Gfx::PaintingSurface::TextAntialiasing::Grayscale;
+        auto target_surface = Gfx::PaintingSurface::wrap_bitmap(*screenshot->target_bitmap.bitmap(), text_antialiasing);
         painted = RustFFI::compositor_core_paint_screenshot(m_core, screenshot->context_id.value(), target_surface.ptr(), screenshot->origin.x(), screenshot->origin.y(), now_nanoseconds());
     }
 

@@ -24,6 +24,7 @@
 #include <ports/SkFontMgr_empty.h>
 
 #if defined(USE_FONTCONFIG)
+#    include <LibCore/Environment.h>
 #    include <LibGfx/Font/GlobalFontConfig.h>
 #endif
 
@@ -242,6 +243,29 @@ void use_test_font_rendering()
     s_use_test_font_rendering = true;
 }
 
+#if defined(USE_FONTCONFIG)
+// A debug mode for frames that no window shows, see lcd_text_without_window() of the Rust core. The rules of fontconfig
+// for LCD text can depend on the desktop, which helper processes are not told. With LADYBIRD_LCD_TEXT_WITHOUT_WINDOW
+// set, surfaces get the subpixel order it names ("bgr", "vrgb", "vbgr", or else RGB) where fontconfig gives none, and
+// every font can draw LCD text.
+static SkPixelGeometry pixel_geometry_without_window()
+{
+    static auto const geometry = [] {
+        auto value = Core::Environment::get("LADYBIRD_LCD_TEXT_WITHOUT_WINDOW"sv);
+        if (!value.has_value() || value->is_empty() || *value == "0"sv)
+            return kUnknown_SkPixelGeometry;
+        if (*value == "bgr"sv)
+            return kBGR_H_SkPixelGeometry;
+        if (*value == "vrgb"sv)
+            return kRGB_V_SkPixelGeometry;
+        if (*value == "vbgr"sv)
+            return kBGR_V_SkPixelGeometry;
+        return kRGB_H_SkPixelGeometry;
+    }();
+    return geometry;
+}
+#endif
+
 #if defined(AK_OS_LINUX) && defined(USE_FONTCONFIG)
 static SkPixelGeometry configured_pixel_geometry()
 {
@@ -266,7 +290,10 @@ SkSurfaceProps skia_text_surface_properties(u32 flags, [[maybe_unused]] bool all
     auto geometry = kUnknown_SkPixelGeometry;
 #if defined(AK_OS_LINUX) && defined(USE_FONTCONFIG)
     if (allows_lcd_text && !s_use_test_font_rendering) {
-        static auto const configured_geometry = configured_pixel_geometry();
+        static auto const configured_geometry = [] {
+            auto geometry = configured_pixel_geometry();
+            return geometry == kUnknown_SkPixelGeometry ? pixel_geometry_without_window() : geometry;
+        }();
         geometry = configured_geometry;
     }
 #endif
@@ -299,7 +326,7 @@ Optional<SkFont> skia_font(Gfx::Font const& font, float scale, [[maybe_unused]] 
     auto options = rendering_options(font, scale, data);
     sk_font.setHinting(to_skia_hinting(options.hinting_style));
     sk_font.setForceAutoHinting(options.force_autohinting);
-    if (requests_lcd_text && options.allows_lcd_text)
+    if (requests_lcd_text && (options.allows_lcd_text || pixel_geometry_without_window() != kUnknown_SkPixelGeometry))
         sk_font.setEdging(SkFont::Edging::kSubpixelAntiAlias);
 #endif
 
