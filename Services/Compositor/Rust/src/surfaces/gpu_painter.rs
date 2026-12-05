@@ -51,7 +51,8 @@ use crate::surfaces::glyph_masks::{
     GLYPH_RECORD_SIZE, GlyphCache, MOST_GLYPHS_OF_A_RUN, PlacedMask, RunFallback, RunMatrix, RunToPlace,
 };
 use crate::surfaces::gpu_composition::{
-    self, Fallback as SurfaceFallback, GlyphOutlines, GpuComposition, GpuSide, ListBudget,
+    self, Counter, Fallback as SurfaceFallback, GlyphOutlines, GpuComposition, GpuSide, ListBudget, counters,
+    write_counts,
 };
 use crate::surfaces::gradient_draws::{self, Fill};
 use crate::surfaces::image_draws::{self, ImageDraw, ImageShape};
@@ -86,7 +87,6 @@ use libgfx_rust::{
     AffineTransform, CompositingAndBlendingOperator, FloatMatrix4x4, FloatPoint, FloatRect, GlyphRunOrientation,
     IntPoint, IntRect, IntSize,
 };
-use std::fmt::Write;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -1212,26 +1212,43 @@ impl LayerFallback {
     }
 }
 
+counters! {
 /// What GPU painters did.
 #[derive(Clone, Copy)]
 pub struct PainterCounters {
     pub paints: u64,
     /// By `WholeSkiaPaint::ALL`.
-    pub whole_skia_paints: [u64; WholeSkiaPaint::ALL.len()],
+    pub whole_skia_paints: [u64; WholeSkiaPaint::ALL.len()] => |counters, json| {
+        let names = WholeSkiaPaint::ALL.map(WholeSkiaPaint::name);
+        write_counts(json, "whole_skia_paints", names, &counters.whole_skia_paints);
+    },
     /// Paints that the GPU gave up, after which Skia painted the whole target. By the first call that the GPU could not
     /// draw: by `LeafFallback::ALL`, by `LayerFallback::ALL`, by `GiveUp::OTHER_NAMES`, and by its row of `Call::row()`.
     pub paints_given_up: u64,
-    pub leaf_fallbacks: [u64; LeafFallback::ALL.len()],
-    pub layer_fallbacks: [u64; LayerFallback::ALL.len()],
-    pub other_give_ups: [u64; GiveUp::OTHER_NAMES.len()],
-    pub given_up_by_row: [u64; CALL_ROW_COUNT],
+    pub leaf_fallbacks: [u64; LeafFallback::ALL.len()] => |counters, json| {
+        let names = LeafFallback::ALL.map(LeafFallback::name);
+        write_counts(json, "native_capable_fell_back", names, &counters.leaf_fallbacks);
+    },
+    pub layer_fallbacks: [u64; LayerFallback::ALL.len()] => |counters, json| {
+        write_counts(json, "layers_not_native", LayerFallback::ALL.map(LayerFallback::name), &counters.layer_fallbacks);
+    },
+    pub other_give_ups: [u64; GiveUp::OTHER_NAMES.len()] => |counters, json| {
+        write_counts(json, "other_give_ups", GiveUp::OTHER_NAMES, &counters.other_give_ups);
+    },
+    pub given_up_by_row: [u64; CALL_ROW_COUNT] => |counters, json| {
+        write_rows(json, "given_up_by_row", &counters.given_up_by_row);
+    },
     /// The time of the painters of the paints that the GPU gave up, without the Skia paints after them.
-    pub given_up_time: Duration,
+    pub given_up: Duration,
     /// Copies of the pixels of a target, made where a paint that can still be given up renders into it.
     pub target_backups: u64,
     /// Calls by class: state, native leaf, native layer. Native calls by their row of `Call::row()`.
-    pub calls_by_class: [u64; 3],
-    pub calls_by_row: [u64; CALL_ROW_COUNT],
+    pub calls_by_class: [u64; 3] => |counters, json| {
+        write_counts(json, "calls_by_class", ["state", "native_leaf", "native_layer"], &counters.calls_by_class);
+    },
+    pub calls_by_row: [u64; CALL_ROW_COUNT] => |counters, json| {
+        write_rows(json, "calls_by_row", &counters.calls_by_row);
+    },
     pub native_layers: u64,
     /// Backdrop filters that the GPU drew in place.
     pub native_backdrops: u64,
@@ -1249,7 +1266,9 @@ pub struct PainterCounters {
     /// Layers without effects whose draw went into their parents, see `DrawList::move_into()`.
     pub layers_drawn_in_parent: u64,
     /// Native draws and layers whose clip the renderer did not take, by `ClipFallback::ALL`.
-    pub clip_fallbacks: [u64; ClipFallback::ALL.len()],
+    pub clip_fallbacks: [u64; ClipFallback::ALL.len()] => |counters, json| {
+        write_counts(json, "clips_not_taken", ClipFallback::ALL.map(ClipFallback::name), &counters.clip_fallbacks);
+    },
     /// Native draws by their clip: only a scissor rect where the clip is a rect that Skia knows, only a scissor rect
     /// made of the clips, and a clip of the renderer. Then the native layers composited through a clip of the renderer.
     pub draws_by_clip: [u64; 3],
@@ -1265,77 +1284,9 @@ pub struct PainterCounters {
     pub tile_rasters: u64,
     pub tile_raster_hits: u64,
 }
-
-impl Default for PainterCounters {
-    fn default() -> Self {
-        Self {
-            paints: 0,
-            whole_skia_paints: [0; WholeSkiaPaint::ALL.len()],
-            paints_given_up: 0,
-            leaf_fallbacks: [0; LeafFallback::ALL.len()],
-            layer_fallbacks: [0; LayerFallback::ALL.len()],
-            other_give_ups: [0; GiveUp::OTHER_NAMES.len()],
-            given_up_by_row: [0; CALL_ROW_COUNT],
-            given_up_time: Duration::ZERO,
-            target_backups: 0,
-            calls_by_class: [0; 3],
-            calls_by_row: [0; CALL_ROW_COUNT],
-            native_layers: 0,
-            native_backdrops: 0,
-            native_filters: 0,
-            native_masks: 0,
-            empty_layers: 0,
-            layers_without_pixels: 0,
-            kept_layers_drawn: 0,
-            kept_layers_reused: 0,
-            layers_drawn_in_parent: 0,
-            clip_fallbacks: [0; ClipFallback::ALL.len()],
-            draws_by_clip: [0; 3],
-            layers_through_clips: 0,
-            cutouts: 0,
-            rings: 0,
-            shadow_draws: 0,
-            early_renders: 0,
-            tile_rasters: 0,
-            tile_raster_hits: 0,
-        }
-    }
 }
 
 impl PainterCounters {
-    pub fn add(&mut self, other: &Self) {
-        let add = |a: &mut [u64], b: &[u64]| a.iter_mut().zip(b).for_each(|(a, b)| *a += b);
-        self.paints += other.paints;
-        add(&mut self.whole_skia_paints, &other.whole_skia_paints);
-        self.paints_given_up += other.paints_given_up;
-        add(&mut self.leaf_fallbacks, &other.leaf_fallbacks);
-        add(&mut self.layer_fallbacks, &other.layer_fallbacks);
-        add(&mut self.other_give_ups, &other.other_give_ups);
-        add(&mut self.given_up_by_row, &other.given_up_by_row);
-        self.given_up_time += other.given_up_time;
-        self.target_backups += other.target_backups;
-        add(&mut self.calls_by_class, &other.calls_by_class);
-        add(&mut self.calls_by_row, &other.calls_by_row);
-        self.native_layers += other.native_layers;
-        self.native_backdrops += other.native_backdrops;
-        self.native_filters += other.native_filters;
-        self.native_masks += other.native_masks;
-        self.empty_layers += other.empty_layers;
-        self.layers_without_pixels += other.layers_without_pixels;
-        self.kept_layers_drawn += other.kept_layers_drawn;
-        self.kept_layers_reused += other.kept_layers_reused;
-        self.layers_drawn_in_parent += other.layers_drawn_in_parent;
-        add(&mut self.clip_fallbacks, &other.clip_fallbacks);
-        add(&mut self.draws_by_clip, &other.draws_by_clip);
-        self.layers_through_clips += other.layers_through_clips;
-        self.cutouts += other.cutouts;
-        self.rings += other.rings;
-        self.shadow_draws += other.shadow_draws;
-        self.early_renders += other.early_renders;
-        self.tile_rasters += other.tile_rasters;
-        self.tile_raster_hits += other.tile_raster_hits;
-    }
-
     /// Counts a paint that the GPU gave up, and why.
     pub fn count_give_up(&mut self, give_up: GiveUp, row: usize, time: Duration) {
         self.paints_given_up += 1;
@@ -1346,96 +1297,15 @@ impl PainterCounters {
             GiveUp::Unexpected => self.other_give_ups[1] += 1,
         }
         self.given_up_by_row[row] += 1;
-        self.given_up_time += time;
+        self.given_up += time;
     }
+}
 
-    /// A JSON object. The reasons of the paints that were given up are in `native_capable_fell_back`,
-    /// `layers_not_native` and `other_give_ups`, and their first calls in `given_up_by_row`.
-    pub fn to_json(&self) -> String {
-        let mut json = format!(
-            "{{\"paints\":{},\"paints_given_up\":{},\"given_up_us\":{},\"target_backups\":{},\"native_layers\":{},\
-             \"native_backdrops\":{},\"native_filters\":{},\"native_masks\":{},\"empty_layers\":{},\
-             \"layers_without_pixels\":{},\"kept_layers_drawn\":{},\"kept_layers_reused\":{},\
-             \"layers_drawn_in_parent\":{},\"draws_by_clip\":{:?},\"layers_through_clips\":{},\"cutouts\":{},\"rings\":{},\"shadow_draws\":{},\
-             \"early_renders\":{},\"tile_rasters\":{},\"tile_raster_hits\":{}",
-            self.paints,
-            self.paints_given_up,
-            self.given_up_time.as_micros(),
-            self.target_backups,
-            self.native_layers,
-            self.native_backdrops,
-            self.native_filters,
-            self.native_masks,
-            self.empty_layers,
-            self.layers_without_pixels,
-            self.kept_layers_drawn,
-            self.kept_layers_reused,
-            self.layers_drawn_in_parent,
-            self.draws_by_clip,
-            self.layers_through_clips,
-            self.cutouts,
-            self.rings,
-            self.shadow_draws,
-            self.early_renders,
-            self.tile_rasters,
-            self.tile_raster_hits,
-        );
-        let mut object = |name: &str, fields: &mut dyn Iterator<Item = (String, u64)>| {
-            let _ = write!(json, ",\"{name}\":{{");
-            for (index, (key, value)) in fields.enumerate() {
-                let _ = write!(json, "{}\"{key}\":{value}", if index == 0 { "" } else { "," });
-            }
-            json.push('}');
-        };
-        let named = |names: &[&str], counts: &[u64]| -> Vec<(String, u64)> {
-            names
-                .iter()
-                .map(|name| name.to_string())
-                .zip(counts.iter().copied())
-                .collect()
-        };
-        let by_row = |counts: &[u64]| -> Vec<(String, u64)> {
-            counts
-                .iter()
-                .enumerate()
-                .filter(|(_, count)| **count != 0)
-                .map(|(row, count)| (row_name(row), *count))
-                .collect()
-        };
-        let whole_skia_names = WholeSkiaPaint::ALL.map(WholeSkiaPaint::name);
-        object(
-            "whole_skia_paints",
-            &mut named(&whole_skia_names, &self.whole_skia_paints).into_iter(),
-        );
-        let class_names = ["state", "native_leaf", "native_layer"];
-        object(
-            "calls_by_class",
-            &mut named(&class_names, &self.calls_by_class).into_iter(),
-        );
-        let leaf_names = LeafFallback::ALL.map(LeafFallback::name);
-        object(
-            "native_capable_fell_back",
-            &mut named(&leaf_names, &self.leaf_fallbacks).into_iter(),
-        );
-        let layer_names = LayerFallback::ALL.map(LayerFallback::name);
-        object(
-            "layers_not_native",
-            &mut named(&layer_names, &self.layer_fallbacks).into_iter(),
-        );
-        object(
-            "other_give_ups",
-            &mut named(&GiveUp::OTHER_NAMES, &self.other_give_ups).into_iter(),
-        );
-        object("given_up_by_row", &mut by_row(&self.given_up_by_row).into_iter());
-        let clip_names = ClipFallback::ALL.map(ClipFallback::name);
-        object(
-            "clips_not_taken",
-            &mut named(&clip_names, &self.clip_fallbacks).into_iter(),
-        );
-        object("calls_by_row", &mut by_row(&self.calls_by_row).into_iter());
-        json.push('}');
-        json
-    }
+/// Writes the counts of the rows of `Call::row()` that are not 0, by the names of the rows.
+fn write_rows(json: &mut String, key: &str, counts: &[u64]) {
+    let rows = counts.iter().enumerate().filter(|(_, count)| **count != 0);
+    let (names, counts): (Vec<String>, Vec<u64>) = rows.map(|(row, count)| (row_name(row), *count)).unzip();
+    write_counts(json, key, names, &counts);
 }
 
 pub struct GpuPainter<'a> {

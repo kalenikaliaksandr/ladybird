@@ -119,7 +119,7 @@ use libgfx_rust::{AffineTransform, Color, IntRect, IntSize};
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::fmt::Write;
+use std::fmt::{Display, Write};
 use std::rc::{Rc, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -407,7 +407,148 @@ impl Activity {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+/// A value of the counters of the stats log: it adds up, and writes itself into a JSON object as `,"key":value`.
+pub trait Counter: Copy {
+    fn zero() -> Self;
+    fn add(&mut self, other: &Self);
+    fn write_json(&self, key: &str, json: &mut String);
+}
+
+impl Counter for u64 {
+    fn zero() -> Self {
+        0
+    }
+
+    fn add(&mut self, other: &Self) {
+        *self += other;
+    }
+
+    fn write_json(&self, key: &str, json: &mut String) {
+        let _ = write!(json, ",\"{key}\":{self}");
+    }
+}
+
+/// In microseconds, under the key with `_us` after it.
+impl Counter for Duration {
+    fn zero() -> Self {
+        Duration::ZERO
+    }
+
+    fn add(&mut self, other: &Self) {
+        *self += *other;
+    }
+
+    fn write_json(&self, key: &str, json: &mut String) {
+        let _ = write!(json, ",\"{key}_us\":{}", self.as_micros());
+    }
+}
+
+impl<T: Counter + std::fmt::Debug, const N: usize> Counter for [T; N] {
+    fn zero() -> Self {
+        [T::zero(); N]
+    }
+
+    fn add(&mut self, other: &Self) {
+        self.iter_mut().zip(other).for_each(|(value, other)| value.add(other));
+    }
+
+    fn write_json(&self, key: &str, json: &mut String) {
+        let _ = write!(json, ",\"{key}\":{self:?}");
+    }
+}
+
+impl Counter for FrameCounters {
+    fn zero() -> Self {
+        Self::default()
+    }
+
+    fn add(&mut self, other: &Self) {
+        self.submissions += other.submissions;
+        self.render_passes += other.render_passes;
+        self.copies += other.copies;
+        self.staging_bytes += other.staging_bytes;
+        self.buffers_made += other.buffers_made;
+        self.data_textures_made += other.data_textures_made;
+    }
+
+    fn write_json(&self, _: &str, json: &mut String) {
+        self.submissions.write_json("submissions", json);
+        self.render_passes.write_json("render_passes", json);
+        self.copies.write_json("staging_copies", json);
+        self.staging_bytes.write_json("staging_bytes", json);
+        self.buffers_made.write_json("buffers_made", json);
+        self.data_textures_made.write_json("data_textures_made", json);
+    }
+}
+
+/// Writes `,"key":{"name":count,...}`.
+pub fn write_counts(json: &mut String, key: &str, names: impl IntoIterator<Item = impl Display>, counts: &[u64]) {
+    let _ = write!(json, ",\"{key}\":{{");
+    for (index, (name, count)) in names.into_iter().zip(counts).enumerate() {
+        let _ = write!(json, "{}\"{name}\":{count}", if index == 0 { "" } else { "," });
+    }
+    json.push('}');
+}
+
+/// Declares a struct of counters with each field once, with its `Default`, `Counter` and `to_json()`. The JSON object
+/// has a key for each field, see `Counter`, or what the writer after `=>` writes for it.
+macro_rules! counters {
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident {
+            $(
+                $(#[$field_meta:meta])*
+                $field_vis:vis $field:ident: $type:ty $(=> $writer:expr)?
+            ),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        $vis struct $name {
+            $($(#[$field_meta])* $field_vis $field: $type,)*
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self {
+                    $($field: $crate::surfaces::gpu_composition::Counter::zero(),)*
+                }
+            }
+        }
+
+        impl $crate::surfaces::gpu_composition::Counter for $name {
+            fn zero() -> Self {
+                Self::default()
+            }
+
+            fn add(&mut self, other: &Self) {
+                $($crate::surfaces::gpu_composition::Counter::add(&mut self.$field, &other.$field);)*
+            }
+
+            fn write_json(&self, key: &str, json: &mut String) {
+                json.push_str(&format!(",\"{key}\":{}", self.to_json()));
+            }
+        }
+
+        impl $name {
+            pub fn to_json(self) -> String {
+                let mut json = String::new();
+                $($crate::surfaces::gpu_composition::counters!(@field self, json, $field $(, $writer)?);)*
+                format!("{{{}}}", json.strip_prefix(',').unwrap_or(&json))
+            }
+        }
+    };
+    (@field $self:ident, $json:ident, $field:ident) => {
+        $crate::surfaces::gpu_composition::Counter::write_json(&$self.$field, stringify!($field), &mut $json)
+    };
+    (@field $self:ident, $json:ident, $field:ident, $writer:expr) => {{
+        let write: fn(&Self, &mut String) = $writer;
+        write(&$self, &mut $json)
+    }};
+}
+pub(crate) use counters;
+
+counters! {
+#[derive(Clone, Copy)]
 struct Counters {
     gpu_draws: u64,
     gpu_clears: u64,
@@ -423,7 +564,7 @@ struct Counters {
     glyphs: GlyphCounters,
     images: ImageCounters,
     videos: VideoCounters,
-    coverages: CoverageCounters,
+    path_coverages: CoverageCounters,
     gradients: GradientCounters,
     /// Of the renders: the clips that their lists set, those of them with a mask, and the bytes of the pages of masks.
     clips: u64,
@@ -451,7 +592,13 @@ struct Counters {
     upload_bytes: u64,
     upload: Duration,
     /// By what the core does meanwhile, in the order of `Activity::ALL`. All but those to present are alternations.
-    readbacks: [u64; Activity::ALL.len()],
+    readbacks: [u64; Activity::ALL.len()] => |counters, json| {
+        counters.readbacks.iter().sum::<u64>().write_json("readbacks", json);
+        counters.alternations().write_json("alternations", json);
+        for activity in Activity::ALL {
+            counters.readbacks[activity as usize].write_json(activity.readbacks_name(), json);
+        }
+    },
     readback_bytes: u64,
     /// With the wait for the GPU.
     readback: Duration,
@@ -471,7 +618,11 @@ struct Counters {
     take_backs: u64,
     hand_off: Duration,
     /// In the order of `Fallback::ALL`.
-    fallbacks: [u64; Fallback::ALL.len()],
+    fallbacks: [u64; Fallback::ALL.len()] => |counters, json| {
+        for reason in Fallback::ALL {
+            counters.fallbacks[reason as usize].write_json(reason.name(), json);
+        }
+    },
     /// What the renderer recorded and submitted, see frame.rs of the renderer.
     submission: FrameCounters,
     /// Frames whose submission signals a sync file, see rule 9.
@@ -491,72 +642,9 @@ struct Counters {
     present_copies: u64,
     texture_copies: u64,
 }
+}
 
 impl Counters {
-    fn add(&mut self, other: &Counters) {
-        self.gpu_draws += other.gpu_draws;
-        self.gpu_clears += other.gpu_clears;
-        self.render += other.render;
-        self.skia_paints += other.skia_paints;
-        self.skia_paint += other.skia_paint;
-        self.painter_paint += other.painter_paint;
-        self.painter.add(&other.painter);
-        self.glyphs.add(&other.glyphs);
-        self.images.add(&other.images);
-        self.videos.add(&other.videos);
-        self.coverages.add(&other.coverages);
-        self.gradients.add(&other.gradients);
-        self.clips += other.clips;
-        self.clip_masks += other.clip_masks;
-        self.clip_mask_bytes += other.clip_mask_bytes;
-        self.renders += other.renders;
-        self.render_passes_of_lists += other.render_passes_of_lists;
-        self.gradients_uploaded += other.gradients_uploaded;
-        self.shadows += other.shadows;
-        self.renders_with_shadows += other.renders_with_shadows;
-        self.shadow_regions += other.shadow_regions;
-        self.shadow_passes += other.shadow_passes;
-        self.blur_page_bytes += other.blur_page_bytes;
-        self.dropped_draws += other.dropped_draws;
-        self.skia_clears += other.skia_clears;
-        self.skia_draws += other.skia_draws;
-        self.uploads += other.uploads;
-        self.uploads_of_targets += other.uploads_of_targets;
-        self.upload_bytes += other.upload_bytes;
-        self.upload += other.upload;
-        for (count, other) in self.readbacks.iter_mut().zip(other.readbacks) {
-            *count += other;
-        }
-        self.readback_bytes += other.readback_bytes;
-        self.readback += other.readback;
-        self.temporary_copies += other.temporary_copies;
-        self.temporary_copy_uploads += other.temporary_copy_uploads;
-        self.gpu_waits += other.gpu_waits;
-        self.gpu_wait += other.gpu_wait;
-        self.frames_from_texture += other.frames_from_texture;
-        self.hand_offs += other.hand_offs;
-        self.take_backs += other.take_backs;
-        self.hand_off += other.hand_off;
-        for (count, other) in self.fallbacks.iter_mut().zip(other.fallbacks) {
-            *count += other;
-        }
-        self.submission.submissions += other.submission.submissions;
-        self.submission.render_passes += other.submission.render_passes;
-        self.submission.copies += other.submission.copies;
-        self.submission.staging_bytes += other.submission.staging_bytes;
-        self.submission.buffers_made += other.submission.buffers_made;
-        self.submission.data_textures_made += other.submission.data_textures_made;
-        self.frames_signaled += other.frames_signaled;
-        self.memory_given_back += other.memory_given_back;
-        self.memory_given_back_bytes += other.memory_given_back_bytes;
-        self.moved_textures += other.moved_textures;
-        self.moved_texture_bytes += other.moved_texture_bytes;
-        self.texture_moving += other.texture_moving;
-        self.canvas.add(&other.canvas);
-        self.present_copies += other.present_copies;
-        self.texture_copies += other.texture_copies;
-    }
-
     /// The time of the GPU draws and of the transfers.
     fn gpu_work(&self) -> Duration {
         self.render + self.upload + self.readback + self.hand_off + self.gpu_wait
@@ -570,78 +658,6 @@ impl Counters {
             + self.temporary_copies
             + self.temporary_copy_uploads
             + self.gpu_waits
-    }
-
-    fn to_json(self) -> String {
-        let microseconds = |duration: Duration| duration.as_micros() as u64;
-        let mut fields = vec![
-            ("gpu_draws", self.gpu_draws),
-            ("gpu_clears", self.gpu_clears),
-            ("render_us", microseconds(self.render)),
-            ("skia_paints", self.skia_paints),
-            ("skia_paint_us", microseconds(self.skia_paint)),
-            ("painter_paint_us", microseconds(self.painter_paint)),
-            ("skia_clears", self.skia_clears),
-            ("skia_draws", self.skia_draws),
-            ("uploads", self.uploads),
-            ("uploads_of_targets", self.uploads_of_targets),
-            ("upload_bytes", self.upload_bytes),
-            ("upload_us", microseconds(self.upload)),
-            ("readbacks", self.readbacks.iter().sum()),
-            ("readback_bytes", self.readback_bytes),
-            ("readback_us", microseconds(self.readback)),
-            ("temporary_copies", self.temporary_copies),
-            ("temporary_copy_uploads", self.temporary_copy_uploads),
-            ("gpu_waits", self.gpu_waits),
-            ("gpu_wait_us", microseconds(self.gpu_wait)),
-            ("frames_from_texture", self.frames_from_texture),
-            ("hand_offs", self.hand_offs),
-            ("take_backs", self.take_backs),
-            ("hand_off_us", microseconds(self.hand_off)),
-            ("alternations", self.alternations()),
-            ("clips", self.clips),
-            ("clip_masks", self.clip_masks),
-            ("clip_mask_bytes", self.clip_mask_bytes),
-            ("renders", self.renders),
-            ("render_passes_of_lists", self.render_passes_of_lists),
-            ("gradients_uploaded", self.gradients_uploaded),
-            ("shadows", self.shadows),
-            ("renders_with_shadows", self.renders_with_shadows),
-            ("shadow_regions", self.shadow_regions),
-            ("shadow_passes", self.shadow_passes),
-            ("blur_page_bytes", self.blur_page_bytes),
-            ("dropped_draws", self.dropped_draws),
-            ("submissions", self.submission.submissions),
-            ("render_passes", self.submission.render_passes),
-            ("staging_copies", self.submission.copies),
-            ("staging_bytes", self.submission.staging_bytes),
-            ("buffers_made", self.submission.buffers_made),
-            ("data_textures_made", self.submission.data_textures_made),
-            ("frames_signaled", self.frames_signaled),
-            ("memory_given_back", self.memory_given_back),
-            ("memory_given_back_bytes", self.memory_given_back_bytes),
-            ("moved_textures", self.moved_textures),
-            ("moved_texture_bytes", self.moved_texture_bytes),
-            ("texture_moving_us", microseconds(self.texture_moving)),
-            ("present_copies", self.present_copies),
-            ("texture_copies", self.texture_copies),
-        ];
-        fields.extend(Activity::ALL.map(|activity| (activity.readbacks_name(), self.readbacks[activity as usize])));
-        fields.extend(Fallback::ALL.map(|reason| (reason.name(), self.fallbacks[reason as usize])));
-        let mut json = String::from("{");
-        for (index, (name, value)) in fields.iter().enumerate() {
-            let separator = if index == 0 { "" } else { "," };
-            let _ = write!(json, "{separator}\"{name}\":{value}");
-        }
-        let _ = write!(json, ",\"painter\":{}", self.painter.to_json());
-        let _ = write!(json, ",\"glyphs\":{}", self.glyphs.to_json());
-        let _ = write!(json, ",\"images\":{}", self.images.to_json());
-        let _ = write!(json, ",\"videos\":{}", self.videos.to_json());
-        let _ = write!(json, ",\"path_coverages\":{}", self.coverages.to_json());
-        let _ = write!(json, ",\"gradients\":{}", self.gradients.to_json());
-        let _ = write!(json, ",\"canvas\":{}", self.canvas.to_json());
-        json.push('}');
-        json
     }
 }
 
@@ -2730,7 +2746,7 @@ impl GpuComposition {
         let videos = self.videos.borrow_mut().end_frame();
         frame.videos.add(&videos);
         let coverages = self.coverages.borrow_mut().take_counters();
-        frame.coverages.add(&coverages);
+        frame.path_coverages.add(&coverages);
         let gradients = self.gradients.borrow_mut().take_counters();
         frame.gradients.add(&gradients);
         let submission = self.renderer.borrow().frame_counters();

@@ -20,6 +20,7 @@
 //! recently go first, until it holds three quarters of the budget. A coverage larger than a quarter of the budget is not
 //! kept. The cache also keeps the fills that made no coverage, so that the caller does not make their paths again.
 
+use crate::surfaces::gpu_composition::counters;
 use compositor_renderer::{
     AffineTransform, Coverage, CoverageOp, FillRule, IntRect, PathElement, PathRasterizer, Point,
 };
@@ -31,8 +32,9 @@ use std::time::{Duration, Instant};
 
 const CACHE_BUDGET_BYTES: usize = 16 << 20;
 
+counters! {
 /// What the cache did.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct CoverageCounters {
     pub hits: u64,
     /// Hits at another place, which copy the coverage and move it.
@@ -48,33 +50,6 @@ pub struct CoverageCounters {
     /// The bytes of the coverages that were made.
     pub made_bytes: u64,
 }
-
-impl CoverageCounters {
-    pub fn add(&mut self, other: &Self) {
-        self.hits += other.hits;
-        self.moved_hits += other.moved_hits;
-        self.failed_hits += other.failed_hits;
-        self.misses += other.misses;
-        self.refusals += other.refusals;
-        self.evictions += other.evictions;
-        self.rasterizing += other.rasterizing;
-        self.made_bytes += other.made_bytes;
-    }
-
-    pub fn to_json(&self) -> String {
-        format!(
-            "{{\"hits\":{},\"moved_hits\":{},\"failed_hits\":{},\"misses\":{},\"refusals\":{},\"evictions\":{},\
-             \"rasterizing_us\":{},\"made_bytes\":{}}}",
-            self.hits,
-            self.moved_hits,
-            self.failed_hits,
-            self.misses,
-            self.refusals,
-            self.evictions,
-            self.rasterizing.as_micros(),
-            self.made_bytes
-        )
-    }
 }
 
 struct Entry {

@@ -29,6 +29,7 @@
 //!   next, as a card under the pointer.
 
 use crate::raster_host::{ColorSpaceKind, FfiColorSpace, FfiImageFramePixels, ImageFramePixelFormat};
+use crate::surfaces::gpu_composition::counters;
 use ak::FastHasher;
 use compositor_renderer::{
     AlphaType, ColorSpace, ImageError, ParametricCurve, Renderer, Texture, TransferFunction, wgpu,
@@ -96,8 +97,9 @@ impl ImageEntry {
     }
 }
 
+counters! {
 /// What the cache did, since the counters were last taken.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct ImageCounters {
     /// Draws that got a texture.
     pub draws: u64,
@@ -117,39 +119,6 @@ pub struct ImageCounters {
     pub released: u64,
     pub released_bytes: u64,
 }
-
-impl ImageCounters {
-    pub fn add(&mut self, other: &Self) {
-        self.draws += other.draws;
-        self.uploads += other.uploads;
-        self.updates += other.updates;
-        self.upload_bytes += other.upload_bytes;
-        self.uploading += other.uploading;
-        self.evictions += other.evictions;
-        self.evicted_bytes += other.evicted_bytes;
-        self.forgotten += other.forgotten;
-        self.mip_levels_made += other.mip_levels_made;
-        self.released += other.released;
-        self.released_bytes += other.released_bytes;
-    }
-
-    pub fn to_json(&self) -> String {
-        format!(
-            "{{\"draws\":{},\"uploads\":{},\"updates\":{},\"upload_bytes\":{},\"uploading_us\":{},\"evictions\":{},\
-             \"evicted_bytes\":{},\"forgotten\":{},\"mip_levels_made\":{},\"released\":{},\"released_bytes\":{}}}",
-            self.draws,
-            self.uploads,
-            self.updates,
-            self.upload_bytes,
-            self.uploading.as_micros(),
-            self.evictions,
-            self.evicted_bytes,
-            self.forgotten,
-            self.mip_levels_made,
-            self.released,
-            self.released_bytes,
-        )
-    }
 }
 
 #[derive(Default)]
