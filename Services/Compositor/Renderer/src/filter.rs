@@ -21,7 +21,7 @@
 //! after the last pass that reads it. So a graph needs as many textures as it has images in use at once. The passes of
 //! a graph are those of its nodes; for the common CSS filters:
 //! - one color matrix, such as grayscale() or invert(): 1 pass;
-//! - blur(): 4 passes, as `Renderer::blur()` (3 if only one axis blurs);
+//! - blur(): 4 passes (3 if only one axis blurs);
 //! - drop-shadow(): 4 passes, those of the blur of its alpha, the last of which also draws the input over the shadow;
 //! - a chain such as grayscale() blur() contrast(): 1 + 4 + 1 = 6 passes, and two color matrices next to each other
 //!   cost 1 pass.
@@ -111,8 +111,7 @@ pub enum FilterNode<'a> {
         foreground: FilterInput,
         k: [f32; 4],
     },
-    /// The blur of Skia's blur image filter, as `Renderer::blur()` applies it. A sigma that is not a positive number
-    /// does not blur that axis.
+    /// The blur of Skia's blur image filter. A sigma that is not a positive number does not blur that axis.
     Blur {
         input: FilterInput,
         sigma_x: f32,
@@ -1769,8 +1768,8 @@ impl<'a> Runner<'_, 'a> {
         Ok(Some(target))
     }
 
-    /// Blurs an image over `bounds`, with the passes of `Renderer::blur()`. Takes the image. With a shadow, blurs its
-    /// alpha, draws it in the color and moves it by the offset; the last pass is then the one that made the result.
+    /// Blurs an image over `bounds`. Takes the image. With a shadow, blurs its alpha, draws it in the color and moves it
+    /// by the offset; the last pass is then the one that made the result.
     fn blur(
         &mut self,
         graph: &FilterGraph<'a>,
