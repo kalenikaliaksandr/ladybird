@@ -67,10 +67,9 @@
 //! A GPU draw takes the matrix and the clip from the Skia canvas of the target, so both sides always draw with the same
 //! state. A draw that the GPU cannot do as Skia does falls back to Skia, under rules 2 and 3.
 //!
-//! A painting goes through a painter of the GPU, see gpu_painter.rs, which holds a list of GPU draws until it renders
-//! them. So that rule 1 holds for these draws too, the draws that open painters hold run before any other GPU work and
-//! before any transfer of the pixels of a surface. Where the painter gives the paint up, Skia paints the whole target
-//! under rules 2 and 3, see `GpuComposition::paint()`.
+//! A painting goes through a painter of the GPU, see gpu_painter.rs, which makes all lists of GPU draws of the paint
+//! before it renders them, when the paint ends. Where the painter gives the paint up, no texture changed, and Skia
+//! paints the whole target under rules 2 and 3, see `GpuComposition::paint()`.
 //!
 //! A surface with a texture also keeps a rect outside which the side that is not current holds the current pixels too.
 //! The transfers of rules 1, 2 and 3 copy only that rect. It is the whole surface, except where the native player of a
@@ -90,9 +89,7 @@ use crate::raster_host::{
 };
 use crate::surfaces::canvas_player::{CanvasCounters, CanvasDrawList, render_canvas_draw_list};
 use crate::surfaces::glyph_masks::{GLYPH_RECORD_SIZE, GlyphCache, GlyphCounters, PlacedMask, RunFallback, RunToPlace};
-use crate::surfaces::gpu_painter::{
-    DrawList, GpuPainter, PainterCounters, PainterLists, WholeSkiaPaint, target_texture_is_current,
-};
+use crate::surfaces::gpu_painter::{DrawList, GpuPainter, PainterCounters, WholeSkiaPaint, target_texture_is_current};
 use crate::surfaces::gradient_draws::{GradientCache, GradientCounters};
 use crate::surfaces::image_draws::scale_translate_transform;
 use crate::surfaces::image_textures::{
@@ -733,11 +730,6 @@ pub struct GpuComposition {
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: RefCell<Renderer>,
-    /// The lists whose renders wait while a painter may still take a layer from an earlier part of a split shape, in
-    /// their order, see kept_layers.rs. None where no renders wait.
-    deferred_renders: RefCell<Option<Vec<DrawList>>>,
-    /// Whether the renders that waited ran early, as a flush needed them.
-    deferred_renders_ran: Cell<bool>,
     /// Set where stores are shown from textures that the presentation shares, until one cannot be made.
     shared_textures: Option<SharedTextures>,
     shares_textures: Cell<bool>,
@@ -752,8 +744,8 @@ pub struct GpuComposition {
     total: RefCell<Counters>,
     totals_logged_at: Cell<Instant>,
     submission_at_frame_end: Cell<FrameCounters>,
-    /// The draws that the painters of the GPU that are open hold, outermost first.
-    pub(super) painters: RefCell<Vec<PainterLists>>,
+    /// The targets of the painters of the GPU that are open, outermost first.
+    pub(super) painted_targets: RefCell<Vec<Rc<PaintingSurface>>>,
     /// Textures of native layers and of copies that no painter uses now, with when they were spared.
     spare_textures: RefCell<Vec<(Texture, Instant)>>,
     /// Surfaces with a texture whose memory C++ or a read back touched, see rule 11.
@@ -905,13 +897,11 @@ impl GpuComposition {
             host,
             activity: Cell::new(Activity::Other),
             paint_depth: Cell::new(0),
-            deferred_renders: RefCell::new(None),
-            deferred_renders_ran: Cell::new(false),
             frame: RefCell::default(),
             total: RefCell::default(),
             totals_logged_at: Cell::new(Instant::now()),
             submission_at_frame_end: Cell::default(),
-            painters: RefCell::default(),
+            painted_targets: RefCell::default(),
             spare_textures: RefCell::default(),
             memory_holders: RefCell::default(),
             textured_surfaces: RefCell::default(),
@@ -972,7 +962,7 @@ impl GpuComposition {
             });
         if waits_for_room
             || slack < MOVE_TEXTURES_AT_SLACK
-            || !self.painters.borrow().is_empty()
+            || !self.painted_targets.borrow().is_empty()
             || self.renderer.borrow().has_pending_work()
         {
             return;
@@ -1177,6 +1167,9 @@ impl GpuComposition {
         };
         let previous_activity = self.activity.replace(activity);
         let depth = self.paint_depth.get();
+        if depth == 0 {
+            self.evict_glyph_masks_if_over_budget();
+        }
         self.paint_depth.set(depth + 1);
         let work_before = self.frame.borrow().gpu_work();
         let start = Instant::now();
@@ -1259,7 +1252,7 @@ impl GpuComposition {
         allows_lcd_text: bool,
         paint: &mut impl FnMut(&mut FfiRasterPainter),
     ) -> bool {
-        // The draws that open painters hold run first, as this painting can change what they read.
+        // The draws that wait for canvases run first, as this painting can read the canvases.
         self.flush_painters();
         self.make_texture_current(target, true, false);
         target_texture_is_current(target);
@@ -1268,7 +1261,7 @@ impl GpuComposition {
             .paint_check
             .as_ref()
             .and_then(|check| check.copy_target(self, target));
-        let mut painter = GpuPainter::begin(self, target, target_state, context_id, resources, allows_lcd_text, true);
+        let mut painter = GpuPainter::begin(self, target, target_state, context_id, resources, allows_lcd_text);
         let canvas = painter.canvas_at_start();
         paint(&mut painter_calls::painter_for(&mut painter, canvas));
         let (mut counters, given_up) = painter.finish();
@@ -1453,105 +1446,13 @@ impl GpuComposition {
         &self.host
     }
 
-    /// Makes the renders of lists wait from now on, until `end_deferral()`, see kept_layers.rs.
-    pub(super) fn begin_deferral(&self) {
-        *self.deferred_renders.borrow_mut() = Some(Vec::new());
-        self.deferred_renders_ran.set(false);
-    }
-
-    pub(super) fn defers_renders(&self) -> bool {
-        self.deferred_renders.borrow().is_some()
-    }
-
-    /// Ends the wait of `begin_deferral()`: runs the renders that wait, in their order, or drops them and gives back
-    /// their textures. Answers false where the renders ran early, as a flush needed them.
-    pub(super) fn end_deferral(&self, runs: bool) -> bool {
-        let lists = self.deferred_renders.borrow_mut().take();
-        for mut list in lists.into_iter().flatten() {
-            if runs {
-                self.render_list(&mut list);
-            } else {
-                for texture in list.did_render() {
-                    self.spare_texture(texture);
-                }
-            }
-        }
-        !self.deferred_renders_ran.replace(false)
-    }
-
-    /// Runs the renders that wait, as the work that comes next needs them.
-    fn run_deferred_renders(&self) {
-        let lists = self.deferred_renders.borrow_mut().take();
-        if let Some(lists) = lists {
-            self.deferred_renders_ran.set(true);
-            for mut list in lists {
-                self.render_list(&mut list);
-            }
-        }
-    }
-
-    /// Runs the draws that the painters of the GPU that are open hold, and those that wait for canvases.
+    /// Runs the draws that wait for canvases.
     pub fn flush_painters(&self) {
-        self.run_deferred_renders();
         self.render_canvas_draw_lists(None);
-        let depth = self.painters.borrow().len();
-        for index in 0..depth {
-            self.flush_painter(index);
-        }
-    }
-
-    /// Runs the draws that the painter of the GPU at `depth` holds, one render for each target. Where the target keeps
-    /// its pixels until the paint ends, a copy of them is made before the first render into it.
-    pub(super) fn flush_painter(&self, depth: usize) {
-        self.run_deferred_renders();
-        let mut painters = self.painters.borrow_mut();
-        let painter = &mut painters[depth];
-        let mut lists = std::mem::take(&mut painter.lists);
-        let backs_up = painter.keeps_target_pixels
-            && painter.backup.is_none()
-            && lists.first().is_some_and(|list| !list.is_empty());
-        drop(painters);
-        if backs_up {
-            let target = &lists[0].target;
-            let backup = self.take_texture(target.width(), target.height());
-            self.copy_texture(&backup, target);
-            self.painters.borrow_mut()[depth].backup = Some(backup);
-            self.frame.borrow_mut().painter.target_backups += 1;
-        }
-        for list in &mut lists {
-            self.render_list(list);
-        }
-        self.painters.borrow_mut()[depth].lists = lists;
-    }
-
-    /// Puts the pixels that a target had before a paint that was given up back, from the copy of `flush_painter()`.
-    pub(super) fn restore_target(&self, target: &Texture, backup: &Texture) {
-        self.copy_texture(target, backup);
-    }
-
-    /// Replaces the pixels of the target with those of the source of the same size.
-    fn copy_texture(&self, target: &Texture, source: &Texture) {
-        let whole = Rect::new(0.0, 0.0, source.width() as f32, source.height() as f32);
-        self.render(
-            target,
-            &[Draw::DrawTexture {
-                texture: source,
-                source: whole,
-                destination: whole,
-                transform: Transform::IDENTITY,
-                filter: Filter::Nearest,
-                opacity: 1.0,
-                blend_mode: BlendMode::Source,
-            }],
-        );
     }
 
     pub(super) fn render_list(&self, list: &mut DrawList) {
         if list.is_empty() {
-            return;
-        }
-        if let Some(waiting) = self.deferred_renders.borrow_mut().as_mut() {
-            waiting.push(std::mem::replace(list, list.emptied()));
             return;
         }
         let glyphs = self.glyphs.borrow();
@@ -1582,6 +1483,14 @@ impl GpuComposition {
         }
     }
 
+    /// Drops all glyph masks where the atlas is over its budget, after the draws that read them ran.
+    fn evict_glyph_masks_if_over_budget(&self) {
+        if self.glyphs.borrow().needs_eviction() {
+            self.flush_painters();
+            self.glyphs.borrow_mut().evict(&self.renderer.borrow());
+        }
+    }
+
     /// Places the masks of a glyph run, see `GlyphCache::place()`. Drops all masks first where the atlas is over its
     /// budget, after the draws that read them ran.
     pub(super) fn place_glyph_run(
@@ -1590,9 +1499,10 @@ impl GpuComposition {
         run: &RunToPlace<'_>,
         placed: &mut Vec<PlacedMask>,
     ) -> Result<bool, RunFallback> {
-        if self.glyphs.borrow().needs_eviction() {
-            self.flush_painters();
-            self.glyphs.borrow_mut().evict(&self.renderer.borrow());
+        // NB: The lists of a page paint render after all of its draws are made, and they read the atlases as they are
+        //     then. So the masks are dropped only outside a page paint, see `paint()`.
+        if self.paint_depth.get() == 0 {
+            self.evict_glyph_masks_if_over_budget();
         }
         self.glyphs
             .borrow_mut()
@@ -1810,10 +1720,10 @@ impl GpuComposition {
     }
 
     pub(super) fn is_target_of_open_painter(&self, surface: &Rc<PaintingSurface>) -> bool {
-        self.painters
+        self.painted_targets
             .borrow()
             .iter()
-            .any(|painter| Rc::ptr_eq(&painter.target, surface))
+            .any(|target| Rc::ptr_eq(target, surface))
     }
 
     /// The texture of a surface that a GPU draw reads, with the current pixels.

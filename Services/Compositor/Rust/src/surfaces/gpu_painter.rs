@@ -27,13 +27,15 @@
 //! 4. A call that goes on with a mask, a group or the raster of a tile that an earlier call opened.
 //! 5. A call that the GPU does not draw.
 //!
-//! At the first call that the GPU cannot draw, the painter gives the paint up, see `GpuPainter::give_up()`. It drops the
-//! draws and the layers of the paint, and takes no tile raster or vector image after it. The target keeps the pixels
-//! that it had before the paint: a render into the target before the paint ends first copies them, and the copy goes
-//! back into the target. The composition then has Skia paint the whole target, see `GpuComposition::paint()`.
+//! The painter renders nothing before the paint ends. A list that is done, or that holds what one render can hold, goes
+//! into a queue, in the order in which the lists must render, and the queue renders when the paint ends. So at the
+//! first call that the GPU cannot draw, the painter gives the paint up without a change to any texture, see
+//! `GpuPainter::give_up()`: it drops the queue and the layers, and takes no tile raster or vector image after it. The
+//! composition then has Skia paint the whole target, see `GpuComposition::paint()`.
 //!
 //! The records of a tile go into a raster of their own, which a painter of the GPU on a surface of its own paints, see
-//! tile_rasters.rs. Where that painter gives its paint up, the painter of the target gives up its paint too.
+//! tile_rasters.rs. Its queue goes into the queue of the painter of the target. Where that painter gives its paint up,
+//! the painter of the target gives up its paint too.
 //!
 //! Where the painting allows LCD text, the painter follows the rule of the Skia player: an opaque fill of normal blend
 //! at the base of the save stack under a matrix that only translates makes its pixels, rounded inwards, the opaque text
@@ -160,6 +162,17 @@ impl DrawList {
             rendered: self.rendered,
             ..Self::of_part(self.target.clone(), self.part)
         }
+    }
+
+    /// Takes the draws of the list for a render, as `GpuComposition::render_list()` takes them, and leaves an empty list
+    /// into the same part of the same target in its place.
+    fn take_for_render(&mut self) -> Self {
+        let mut rest = self.emptied();
+        rest.rendered |= self
+            .draws
+            .iter()
+            .any(|draw| !matches!(draw, ListedDraw::Clear | ListedDraw::Scissor(_) | ListedDraw::Clip(_)));
+        std::mem::replace(self, rest)
     }
 
     /// Moves the draw of the list of a layer into the list of its parent, as the parent draws it where the layer goes
@@ -683,6 +696,11 @@ enum NativeDraw {
 struct KeptLayerRecording {
     serial: u64,
     hasher: CallHasher,
+    /// The length of the queue when the layer opened.
+    queue_start: usize,
+    /// Whether the lists of the layers around it went into the queue while it was open, which keeps it from being
+    /// dropped or kept.
+    flushed: bool,
 }
 
 /// The texture of a layer that a part of a split shape drew, which later parts of the paint draw again.
@@ -697,22 +715,19 @@ struct KeptLayer {
 /// The most bytes of the textures that a painter keeps for later parts of split shapes, see kept_layers.rs.
 const MOST_KEPT_LAYER_BYTES: u64 = 32 << 20;
 
-/// The draws of a painter that is open: in the list of its target, and in that of each native layer that is open,
-/// innermost last.
-pub struct PainterLists {
-    pub target: Rc<PaintingSurface>,
-    pub lists: Vec<DrawList>,
-    /// Whether the target keeps the pixels that it had before the paint, as long as the paint can be given up. A render
-    /// into the target before the paint ends then first copies those pixels into `backup`, see
-    /// `GpuComposition::flush_painter()`.
-    pub keeps_target_pixels: bool,
-    pub backup: Option<Texture>,
+/// The list that the draws go to now: that of the innermost native layer that is open, or that of the target.
+fn current(lists: &mut [DrawList]) -> &mut DrawList {
+    lists.last_mut().expect("a painter has the list of its target")
 }
 
-impl PainterLists {
-    fn current(&mut self) -> &mut DrawList {
-        self.lists.last_mut().expect("a painter has the list of its target")
-    }
+/// What a painter leaves when it closes.
+struct Closed {
+    counters: PainterCounters,
+    given_up: Option<(GiveUp, usize)>,
+    /// The lists to render, in their order.
+    renders: Vec<DrawList>,
+    /// The rasters of tiles that the queue paints, which the cache takes once they are rendered.
+    rastered_tiles: Vec<(TileRasterKey, Rc<PaintingSurface>)>,
 }
 
 /// A layer that the GPU draws, which the level of `serial` of the save stack opened.
@@ -1220,8 +1235,6 @@ pub struct PainterCounters {
     },
     /// The time of the painters of the paints that the GPU gave up, without the Skia paints after them.
     pub given_up: Duration,
-    /// Copies of the pixels of a target, made where a paint that can still be given up renders into it.
-    pub target_backups: u64,
     /// Calls by class: state, native leaf, native layer. Native calls by their row of `Call::row()`.
     pub calls_by_class: [u64; 3] => |counters, json| {
         write_counts(json, "calls_by_class", ["state", "native_leaf", "native_layer"], &counters.calls_by_class);
@@ -1256,7 +1269,7 @@ pub struct PainterCounters {
     pub rings: u64,
     /// Box and text shadows that the renderer draws, one for each layer of a text shadow.
     pub shadow_draws: u64,
-    /// Renders of the lists of a painter that ran early, as a list held what one render can hold.
+    /// Lists of a painter that went into the queue early, as a list held what one render can hold.
     pub early_renders: u64,
     /// Rasters of tiles that the GPU painted, and those that came from the cache instead.
     pub tile_rasters: u64,
@@ -1287,9 +1300,13 @@ fn write_rows(json: &mut String, key: &str, counts: &[u64]) {
 
 pub struct GpuPainter<'a> {
     composition: &'a Rc<GpuComposition>,
-    /// The index of the lists of this painter in those of the composition.
-    depth: usize,
     target: Rc<PaintingSurface>,
+    /// The list of the target, and that of each native layer that is open, innermost last.
+    lists: Vec<DrawList>,
+    /// The lists that render when the paint ends, in their order.
+    renders: Vec<DrawList>,
+    /// The rasters of tiles that the queue paints, which go into the cache once they are rendered.
+    rastered_tiles: Vec<(TileRasterKey, Rc<PaintingSurface>)>,
     /// The matrix and the clip of the canvas of the target, which the paint starts from.
     target_state: FfiCanvasState,
     size: IntSize,
@@ -1331,8 +1348,7 @@ pub struct GpuPainter<'a> {
 
 impl<'a> GpuPainter<'a> {
     /// Opens a painter on the target, whose texture holds its current pixels, and whose canvas has `target_state`: a
-    /// matrix that only scales and translates, and a clip of one rect. With `keeps_target_pixels`, the target keeps
-    /// the pixels that it has now where the paint is given up.
+    /// matrix that only scales and translates, and a clip of one rect.
     pub fn begin(
         composition: &'a Rc<GpuComposition>,
         target: &Rc<PaintingSurface>,
@@ -1340,25 +1356,18 @@ impl<'a> GpuPainter<'a> {
         context_id: u64,
         resources: PaintingResources,
         allows_lcd_text: bool,
-        keeps_target_pixels: bool,
     ) -> Self {
         let target_texture = match &*target.gpu_side().borrow() {
             GpuSide::Texture(side) => side.texture().clone(),
             _ => unreachable!("a painter of the GPU paints into a surface with a texture"),
         };
-        let mut painters = composition.painters.borrow_mut();
-        let depth = painters.len();
-        painters.push(PainterLists {
-            target: target.clone(),
-            lists: vec![DrawList::new(target_texture)],
-            keeps_target_pixels,
-            backup: None,
-        });
-        drop(painters);
+        composition.painted_targets.borrow_mut().push(target.clone());
         Self {
             composition,
-            depth,
             target: target.clone(),
+            lists: vec![DrawList::new(target_texture)],
+            renders: Vec::new(),
+            rastered_tiles: Vec::new(),
             target_state,
             size: target.size(),
             context_id,
@@ -1396,7 +1405,27 @@ impl<'a> GpuPainter<'a> {
 
     /// Closes what the replay left open and runs the GPU draws, or ends a paint that was given up. Answers the counters
     /// of the paint, and why it was given up, with the row of the first call that the GPU could not draw.
-    pub fn finish(mut self) -> (PainterCounters, Option<(GiveUp, usize)>) {
+    pub fn finish(self) -> (PainterCounters, Option<(GiveUp, usize)>) {
+        let composition = self.composition;
+        let Closed {
+            counters,
+            given_up,
+            renders,
+            rastered_tiles,
+        } = self.close();
+        for mut list in renders {
+            composition.render_list(&mut list);
+        }
+        let mut tile_rasters = composition.tile_rasters().borrow_mut();
+        for (key, surface) in rastered_tiles {
+            tile_rasters.add(key, surface);
+        }
+        (counters, given_up)
+    }
+
+    /// Closes what the replay left open, and answers the queue without running it. The queue is empty where the paint
+    /// was given up.
+    fn close(mut self) -> Closed {
         if self.given_up.is_none() {
             if self.tile.is_some() {
                 self.end_tile_raster();
@@ -1405,61 +1434,74 @@ impl<'a> GpuPainter<'a> {
                 while self.state.top_serial() != layer.serial && self.state.pop().is_some() {}
                 self.close_native_layer(layer);
             }
-            // The paint is done, so the target need not keep its pixels.
-            self.composition.painters.borrow_mut()[self.depth].keeps_target_pixels = false;
-            self.composition.flush_painter(self.depth);
+            self.queue_open_lists();
         }
         for kept in std::mem::take(&mut self.kept_layers) {
             self.composition.spare_texture(kept.texture);
         }
-        let mut painters = self.composition.painters.borrow_mut();
-        assert_eq!(
-            painters.len(),
-            self.depth + 1,
+        let mut targets = self.composition.painted_targets.borrow_mut();
+        let target = targets.pop().expect("the painter has a target");
+        assert!(
+            Rc::ptr_eq(&target, &self.target),
             "painters close in the order they opened"
         );
-        let lists = painters.pop().expect("the painter has lists");
-        drop(painters);
-        if let Some(backup) = lists.backup {
-            self.composition.spare_texture(backup);
+        drop(targets);
+        Closed {
+            counters: self.counters,
+            given_up: self.given_up,
+            renders: std::mem::take(&mut self.renders),
+            rastered_tiles: std::mem::take(&mut self.rastered_tiles),
         }
-        (self.counters, self.given_up)
     }
 
-    /// Gives the paint up at a call that the GPU cannot draw, see the docs at the top. Drops the draws, the layers and
-    /// the raster of a tile of the paint, and puts the pixels that the target had before the paint back.
+    /// Puts the lists that are open into the queue, outermost first, and leaves empty lists in their place.
+    fn queue_open_lists(&mut self) {
+        if let Some(recording) = &mut self.kept_recording {
+            recording.flushed = true;
+        }
+        for index in 0..self.lists.len() {
+            let list = self.lists[index].take_for_render();
+            self.queue(list);
+        }
+    }
+
+    /// Puts a list into the queue. The textures that it reads go back to the spares at once: a list that takes one of
+    /// them later goes into the queue later, and so renders after this one.
+    fn queue(&mut self, mut list: DrawList) {
+        for texture in std::mem::take(&mut list.textures_to_release) {
+            self.composition.spare_texture(texture);
+        }
+        self.renders.push(list);
+    }
+
+    /// Gives the paint up at a call that the GPU cannot draw, see the docs at the top. Drops the queue, the draws, the
+    /// layers and the raster of a tile of the paint. No texture changed.
     fn give_up(&mut self, give_up: GiveUp, row: usize) {
         if self.given_up.is_some() {
             return;
         }
         self.given_up = Some((give_up, row));
-        if self.kept_recording.take().is_some() {
-            self.composition.end_deferral(false);
-        }
+        self.kept_recording = None;
+        let mut textures = Vec::new();
         if let Some(tile) = self.tile.take() {
-            tile.painter.finish();
+            let closed = tile.painter.close();
+            for mut list in closed.renders {
+                textures.extend(list.did_render());
+            }
         }
         self.next_tile = None;
         self.masks.clear();
-        let mut textures = Vec::new();
+        self.rastered_tiles.clear();
         for layer in self.layers.drain(..) {
             textures.push(layer.texture);
             textures.extend(layer.mask.map(|mask| mask.texture));
         }
-        let mut painters = self.composition.painters.borrow_mut();
-        let lists = &mut painters[self.depth];
-        for list in &mut lists.lists {
+        for list in self.lists.iter_mut().chain(&mut self.renders) {
             textures.extend(list.did_render());
         }
-        lists.lists.clear();
+        self.lists.clear();
+        self.renders.clear();
         textures.extend(self.kept_layers.drain(..).map(|kept| kept.texture));
-        let backup = lists.backup.take();
-        drop(painters);
-        if let Some(backup) = backup {
-            let target = GpuComposition::texture_of(&self.target).expect("a painter of the GPU paints into a texture");
-            self.composition.restore_target(&target, &backup);
-            textures.push(backup);
-        }
         for texture in textures {
             self.composition.spare_texture(texture);
         }
@@ -1593,8 +1635,7 @@ impl<'a> GpuPainter<'a> {
             1
         };
         self.counters.draws_by_clip[kind] += 1;
-        let mut painters = self.composition.painters.borrow_mut();
-        let list = painters[self.depth].current();
+        let list = current(&mut self.lists);
         match draw {
             NativeDraw::Draw(draw) => list.push(placement, draw),
             NativeDraw::Glyphs(color) => list.push_glyphs(placement, color, &self.glyph_masks),
@@ -1621,13 +1662,10 @@ impl<'a> GpuPainter<'a> {
     fn make_room(&mut self, placement: &Placement, cut: Option<&Placement>, draw: &NativeDraw) {
         let more = self.budget_of(placement, draw);
         let budget = self.composition.list_budget();
-        let painters = self.composition.painters.borrow();
-        let list = &painters[self.depth].lists[painters[self.depth].lists.len() - 1];
-        let fits = list.fits([Some(placement), cut], &more, &budget);
-        drop(painters);
-        if !fits {
+        let list = &self.lists[self.lists.len() - 1];
+        if !list.fits([Some(placement), cut], &more, &budget) {
             self.counters.early_renders += 1;
-            self.composition.flush_painter(self.depth);
+            self.queue_open_lists();
         }
     }
 
@@ -2196,7 +2234,7 @@ impl<'a> GpuPainter<'a> {
             let mut list = DrawList::of_part(texture.clone(), part);
             list.draws.push(ListedDraw::Clear);
             list.push_glyphs(&Placement::rect(held), GpuColor::from_argb(run.color.0), &masks);
-            self.composition.render_list(&mut list);
+            self.queue(list);
             let graph = OwnedGraph::shadow_only(sigma_x, sigma_y, GpuColor::from_argb(layer.color.0));
             let filtered = FilterDrawKind::Filtered {
                 texture: texture.clone(),
@@ -2208,8 +2246,7 @@ impl<'a> GpuPainter<'a> {
             };
             self.make_room(placement, None, &NativeDraw::Images);
             let Some(space) = &space else {
-                let mut painters = self.composition.painters.borrow_mut();
-                let parent = painters[self.depth].current();
+                let parent = current(&mut self.lists);
                 parent.push_filter(placement, FilterDraw { graph, kind: filtered });
                 parent.textures_to_release.push(texture);
                 continue;
@@ -2222,9 +2259,8 @@ impl<'a> GpuPainter<'a> {
             list.draws.push(ListedDraw::Clear);
             list.push_filter(&Placement::rect(output), FilterDraw { graph, kind: filtered });
             list.textures_to_release.push(texture);
-            self.composition.render_list(&mut list);
-            let mut painters = self.composition.painters.borrow_mut();
-            let parent = painters[self.depth].current();
+            self.queue(list);
+            let parent = current(&mut self.lists);
             parent.push(
                 placement,
                 ListedDraw::Texture(Box::new(TextureDraw {
@@ -2848,10 +2884,9 @@ impl<'a> GpuPainter<'a> {
         let mut list = DrawList::of_part(texture.clone(), part);
         list.draws.push(ListedDraw::Clear);
         list.push_images(&Placement::rect(bounds), &self.image_draws);
-        self.composition.render_list(&mut list);
+        self.queue(list);
         self.make_room(placement, None, &NativeDraw::Images);
-        let mut painters = self.composition.painters.borrow_mut();
-        let parent = painters[self.depth].current();
+        let parent = current(&mut self.lists);
         parent.push_filter(
             placement,
             FilterDraw {
@@ -3245,8 +3280,14 @@ impl<'a> GpuPainter<'a> {
                 width: raster.width,
                 height: raster.height,
             });
+        let rastered_now = |key: &TileRasterKey| {
+            self.rastered_tiles
+                .iter()
+                .find(|(rastered, _)| rastered == key)
+                .map(|(_, surface)| surface.clone())
+        };
         if let Some(key) = &key
-            && let Some(cached) = self.composition.tile_rasters().borrow_mut().get(key)
+            && let Some(cached) = rastered_now(key).or_else(|| self.composition.tile_rasters().borrow_mut().get(key))
             && let Some(cached) = native_tile(cached)
         {
             self.count_native(&call, 2);
@@ -3306,15 +3347,11 @@ impl<'a> GpuPainter<'a> {
             self.context_id,
             self.resources,
             false,
-            false,
         );
         if native.part.is_some() {
             painter.state.move_base_space(-part_x as f32, -part_y as f32);
         }
-        self.composition.painters.borrow_mut()[painter.depth]
-            .current()
-            .draws
-            .push(ListedDraw::Clear);
+        current(&mut painter.lists).draws.push(ListedDraw::Clear);
         self.count_native(&call, 2);
         self.tile = Some(Box::new(TilePaint {
             painter,
@@ -3361,15 +3398,14 @@ impl<'a> GpuPainter<'a> {
     /// Finishes the raster of a tile that a painter of the GPU paints, which the next command draws.
     fn end_tile_raster(&mut self) {
         let TilePaint { painter, tile, key } = *self.tile.take().expect("a raster of a tile is open");
-        let (counters, _) = painter.finish();
-        self.counters.add(&counters);
+        let closed = painter.close();
+        self.counters.add(&closed.counters);
         self.counters.tile_rasters += 1;
+        self.renders.extend(closed.renders);
+        self.rastered_tiles.extend(closed.rastered_tiles);
         target_texture_is_current(&tile.surface);
         if let Some(key) = key {
-            self.composition
-                .tile_rasters()
-                .borrow_mut()
-                .add(key, tile.surface.clone());
+            self.rastered_tiles.push((key, tile.surface.clone()));
         }
         self.next_tile = Some(tile);
     }
@@ -3408,8 +3444,9 @@ impl<'a> GpuPainter<'a> {
             self.kept_recording = Some(KeptLayerRecording {
                 serial: self.state.top_serial(),
                 hasher,
+                queue_start: self.renders.len(),
+                flushed: false,
             });
-            self.composition.begin_deferral();
         }
         match opened {
             Ok(()) => self.count_native(&call, 2),
@@ -3647,7 +3684,7 @@ impl<'a> GpuPainter<'a> {
             ..*layer
         };
         // The backdrop is what the parent holds up to here.
-        self.composition.flush_painter(self.depth);
+        self.queue_open_lists();
         let (parent, parent_rect) = self.current_target_texture();
         self.open_layer(&plain, filter, LayerRole::Content)?;
         let top = self.state.top_serial();
@@ -3656,8 +3693,7 @@ impl<'a> GpuPainter<'a> {
             return Ok(());
         };
         let held = native.bounds;
-        let mut painters = self.composition.painters.borrow_mut();
-        painters[self.depth].current().push_filter(
+        current(&mut self.lists).push_filter(
             &Placement::rect(held),
             FilterDraw {
                 graph,
@@ -3669,7 +3705,6 @@ impl<'a> GpuPainter<'a> {
                 },
             },
         );
-        drop(painters);
         self.counters.native_backdrops += 1;
         Ok(())
     }
@@ -3744,8 +3779,7 @@ impl<'a> GpuPainter<'a> {
             native_clips::radii_of(layer.backdrop_corner_radii),
         );
         self.make_room(&placement, None, &NativeDraw::Images);
-        let mut painters = self.composition.painters.borrow_mut();
-        painters[self.depth].current().push_filter(
+        current(&mut self.lists).push_filter(
             &placement,
             FilterDraw {
                 graph,
@@ -3757,7 +3791,6 @@ impl<'a> GpuPainter<'a> {
                 },
             },
         );
-        drop(painters);
         Ok(())
     }
 
@@ -3791,8 +3824,7 @@ impl<'a> GpuPainter<'a> {
             && graph.is_pointwise()
         {
             self.make_room(&placement, None, &NativeDraw::Images);
-            let mut painters = self.composition.painters.borrow_mut();
-            painters[self.depth].current().push_filter(
+            current(&mut self.lists).push_filter(
                 &placement,
                 FilterDraw {
                     graph,
@@ -3850,7 +3882,7 @@ impl<'a> GpuPainter<'a> {
             })
             .unwrap_or(Edges::EMPTY);
         // The backdrop is what the parent holds up to here.
-        self.composition.flush_painter(self.depth);
+        self.queue_open_lists();
         let (parent, parent_rect) = self.current_target_texture();
         let held = backdrop.unwrap_or(parent_rect).intersected(parent_rect);
         let source = needed.intersected(space.edges_in_space(Edges::of(held)));
@@ -3885,7 +3917,7 @@ impl<'a> GpuPainter<'a> {
                 })),
             );
         }
-        self.composition.render_list(&mut list);
+        self.queue(list);
         let mut list = DrawList::of_part(filtered.clone(), filtered_part);
         list.draws.push(ListedDraw::Clear);
         list.push_filter(
@@ -3904,10 +3936,9 @@ impl<'a> GpuPainter<'a> {
             },
         );
         list.textures_to_release.push(backdrop_texture);
-        self.composition.render_list(&mut list);
+        self.queue(list);
         self.make_room(&placement, None, &NativeDraw::Images);
-        let mut painters = self.composition.painters.borrow_mut();
-        let parent = painters[self.depth].current();
+        let parent = current(&mut self.lists);
         parent.push(
             &placement,
             ListedDraw::Texture(Box::new(TextureDraw {
@@ -4127,7 +4158,7 @@ impl<'a> GpuPainter<'a> {
         let blend_mode = shape_draws::blend_mode_of_operator(layer.blend_mode);
         let mut list = DrawList::of_part(texture.clone(), part);
         list.draws.push(ListedDraw::Clear);
-        self.composition.painters.borrow_mut()[self.depth].lists.push(list);
+        self.lists.push(list);
         // NB: Skia takes an opacity that is not below 1, or that is not a number, as no opacity.
         let opacity = if layer.opacity < 1.0 {
             layer.opacity.max(0.0)
@@ -4186,65 +4217,58 @@ impl<'a> GpuPainter<'a> {
             .kept_layers
             .iter()
             .position(|kept| kept.hash == hash && kept.bounds == layer.bounds);
-        if reusable && let Some(kept) = kept {
-            if self.composition.end_deferral(false) {
-                self.counters.kept_layers_reused += 1;
-                self.state.pop();
-                let mut painters = self.composition.painters.borrow_mut();
-                let mut list = painters[self.depth]
-                    .lists
-                    .pop()
-                    .expect("a native layer has a list of its own");
-                drop(painters);
-                let mut textures = list.did_render();
-                textures.push(layer.texture.clone());
-                for texture in textures {
-                    self.composition.spare_texture(texture);
-                }
-                let kept = &self.kept_layers[kept];
-                let (texture, source) = (
-                    kept.texture.clone(),
-                    kept.bounds.translated(-kept.origin.0, -kept.origin.1),
-                );
-                let placement = self.layer_placement(&layer);
-                if !layer.bounds.is_empty() && layer.opacity > 0.0 {
-                    let mut painters = self.composition.painters.borrow_mut();
-                    painters[self.depth].current().push(
-                        &placement,
-                        ListedDraw::Texture(Box::new(TextureDraw {
-                            texture,
-                            source: to_gpu_rect(source.to_float()),
-                            destination: to_gpu_rect(layer.bounds.to_float()),
-                            transform: Transform::IDENTITY,
-                            filter: Filter::Nearest,
-                            opacity: layer.opacity,
-                            blend_mode: layer.blend_mode,
-                        })),
-                    );
-                }
-                return;
+        let in_order = !recording.flushed;
+        if reusable
+            && in_order
+            && let Some(kept) = kept
+        {
+            self.counters.kept_layers_reused += 1;
+            self.state.pop();
+            let mut list = self.lists.pop().expect("a native layer has a list of its own");
+            let mut textures = list.did_render();
+            for mut dropped in self.renders.drain(recording.queue_start..) {
+                textures.extend(dropped.did_render());
             }
-            // The renders that waited ran early, so the layer has its own pixels already.
-            self.close_layer(layer, true);
+            textures.push(layer.texture.clone());
+            for texture in textures {
+                self.composition.spare_texture(texture);
+            }
+            let kept = &self.kept_layers[kept];
+            let (texture, source) = (
+                kept.texture.clone(),
+                kept.bounds.translated(-kept.origin.0, -kept.origin.1),
+            );
+            let placement = self.layer_placement(&layer);
+            if !layer.bounds.is_empty() && layer.opacity > 0.0 {
+                current(&mut self.lists).push(
+                    &placement,
+                    ListedDraw::Texture(Box::new(TextureDraw {
+                        texture,
+                        source: to_gpu_rect(source.to_float()),
+                        destination: to_gpu_rect(layer.bounds.to_float()),
+                        transform: Transform::IDENTITY,
+                        filter: Filter::Nearest,
+                        opacity: layer.opacity,
+                        blend_mode: layer.blend_mode,
+                    })),
+                );
+            }
             return;
         }
-        let ran_in_order = self.composition.end_deferral(true);
         let (texture, bounds, origin) = (layer.texture.clone(), layer.bounds, layer.origin);
         // NB: A layer that the painter keeps does not move its draw into its parent, as its texture then holds nothing.
-        self.close_layer(layer, !keepable || !ran_in_order);
-        if !(keepable && ran_in_order) {
+        self.close_layer(layer, !keepable || !in_order);
+        if !(keepable && in_order) {
             return;
         }
         // The parent releases the texture once its draws ran. The painter keeps it for the rest of the paint instead.
-        let mut painters = self.composition.painters.borrow_mut();
-        let parent = painters[self.depth].current();
+        let parent = current(&mut self.lists);
         if let Some(index) = parent
             .textures_to_release
             .iter()
             .rposition(|released| released.ptr_eq(&texture))
         {
             parent.textures_to_release.remove(index);
-            drop(painters);
             self.counters.kept_layers_drawn += 1;
             self.kept_layers.push(KeptLayer {
                 hash,
@@ -4262,7 +4286,6 @@ impl<'a> GpuPainter<'a> {
     fn kept_layer_bounds(&self, layer: &ReplayLayer) -> Option<Edges> {
         if self.kept_recording.is_some()
             || self.tile.is_some()
-            || self.composition.defers_renders()
             || layer.filter_bytes_size != 0
             || layer.backdrop_filter_bytes_size != 0
             || !layer.content_bounds.has_value
@@ -4286,18 +4309,13 @@ impl<'a> GpuPainter<'a> {
     /// into its parent, see `DrawList::move_into()`.
     fn close_layer(&mut self, mut layer: NativeLayer, moves: bool) {
         self.state.pop();
-        let mut painters = self.composition.painters.borrow_mut();
-        let mut list = painters[self.depth]
-            .lists
-            .pop()
-            .expect("a native layer has a list of its own");
+        let mut list = self.lists.pop().expect("a native layer has a list of its own");
         // A layer that holds no pixels, or whose mask leaves none, changes nothing in its parent where its effects
         // keep the pixels below transparent ones. So it gets no render and no composite. The same holds for the mask of
         // a layer that holds no pixels.
         let holds_nothing = !list.drew || layer.masked_out;
-        let below_holds_nothing = matches!(layer.role, LayerRole::Mask(_))
-            && painters[self.depth].lists.last().is_some_and(|below| !below.drew);
-        drop(painters);
+        let below_holds_nothing =
+            matches!(layer.role, LayerRole::Mask(_)) && self.lists.last().is_some_and(|below| !below.drew);
         let changes_nothing = match layer.role {
             LayerRole::Mask(_) => below_holds_nothing,
             LayerRole::Content => {
@@ -4337,16 +4355,14 @@ impl<'a> GpuPainter<'a> {
         {
             let placement = self.layer_placement(&layer);
             let budget = self.composition.list_budget();
-            let mut painters = self.composition.painters.borrow_mut();
-            let parent = painters[self.depth].current();
+            let parent = current(&mut self.lists);
             if !placement.scissor.is_empty() && list.move_into(parent, &placement, &budget) {
                 parent.textures_to_release.push(layer.texture);
-                drop(painters);
                 self.counters.layers_drawn_in_parent += 1;
                 return;
             }
         }
-        self.composition.render_list(&mut list);
+        self.queue(list);
         if let LayerRole::Mask(kind) = layer.role {
             // The layer below takes the mask, and multiplies its pixels by it when it closes.
             let mask = LayerMask {
@@ -4356,10 +4372,7 @@ impl<'a> GpuPainter<'a> {
             };
             match self.layers.last_mut() {
                 Some(below) => below.mask = Some(mask),
-                None => self.composition.painters.borrow_mut()[self.depth]
-                    .current()
-                    .textures_to_release
-                    .push(mask.texture),
+                None => current(&mut self.lists).textures_to_release.push(mask.texture),
             }
             return;
         }
@@ -4378,8 +4391,7 @@ impl<'a> GpuPainter<'a> {
             self.counters.native_masks += 1;
             if layer.filter.is_none() && layer.blend_mode == BlendMode::SourceOver {
                 let placement = self.layer_placement(&layer);
-                let mut painters = self.composition.painters.borrow_mut();
-                let parent = painters[self.depth].current();
+                let parent = current(&mut self.lists);
                 if !placement.scissor.is_empty() && layer.opacity > 0.0 {
                     let draw = MaskedTextureDraw {
                         opacity: layer.opacity,
@@ -4405,7 +4417,7 @@ impl<'a> GpuPainter<'a> {
             list.textures_to_release
                 .push(std::mem::replace(&mut layer.texture, texture));
             list.textures_to_release.push(mask.texture);
-            self.composition.render_list(&mut list);
+            self.queue(list);
             layer.origin = (part.x, part.y);
         }
         let (x, y) = layer.origin;
@@ -4422,8 +4434,7 @@ impl<'a> GpuPainter<'a> {
             let placement = self
                 .native_placement()
                 .unwrap_or_else(|_| Placement::rect(layer.bounds));
-            let mut painters = self.composition.painters.borrow_mut();
-            let parent = painters[self.depth].current();
+            let parent = current(&mut self.lists);
             if !placement.scissor.is_empty() && layer.opacity > 0.0 {
                 parent.push_filter(
                     &placement,
@@ -4441,13 +4452,11 @@ impl<'a> GpuPainter<'a> {
                 );
             }
             parent.textures_to_release.push(layer.texture);
-            drop(painters);
             self.counters.native_filters += 1;
             return;
         }
         let placement = self.layer_placement(&layer);
-        let mut painters = self.composition.painters.borrow_mut();
-        let parent = painters[self.depth].current();
+        let parent = current(&mut self.lists);
         if !layer.bounds.is_empty() && layer.opacity > 0.0 {
             parent.push(
                 &placement,
@@ -4477,18 +4486,12 @@ impl<'a> GpuPainter<'a> {
         source: IntRect,
     ) {
         self.counters.native_filters += 1;
-        let release = |composition: &GpuComposition, texture: Texture| {
-            composition.painters.borrow_mut()[self.depth]
-                .current()
-                .textures_to_release
-                .push(texture);
-        };
         if layer.opacity <= 0.0 {
-            release(self.composition, layer.texture);
+            current(&mut self.lists).textures_to_release.push(layer.texture);
             return;
         }
         let Some((filtered, part)) = self.composition.take_layer_part(output, self.size) else {
-            release(self.composition, layer.texture);
+            current(&mut self.lists).textures_to_release.push(layer.texture);
             return;
         };
         let mut list = DrawList::of_part(filtered.clone(), part);
@@ -4508,12 +4511,11 @@ impl<'a> GpuPainter<'a> {
             },
         );
         list.textures_to_release.push(layer.texture);
-        self.composition.render_list(&mut list);
+        self.queue(list);
         let placement = self
             .native_placement()
             .unwrap_or_else(|_| Placement::rect(self.state.bounds().to_int_rect()));
-        let mut painters = self.composition.painters.borrow_mut();
-        let parent = painters[self.depth].current();
+        let parent = current(&mut self.lists);
         if !placement.scissor.is_empty() {
             parent.push(
                 &placement,
@@ -4757,11 +4759,7 @@ impl<'a> GpuPainter<'a> {
 
     /// The texture that the draws go to now, and the pixels of the target of the painter that it holds.
     fn current_target_texture(&self) -> (Texture, IntRect) {
-        let painters = self.composition.painters.borrow();
-        let list = painters[self.depth]
-            .lists
-            .last()
-            .expect("a painter has the list of its target");
+        let list = self.lists.last().expect("a painter has the list of its target");
         (list.target.clone(), list.texture_rect())
     }
 }
