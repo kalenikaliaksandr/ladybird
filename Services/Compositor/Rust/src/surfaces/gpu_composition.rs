@@ -321,8 +321,6 @@ pub struct SurfaceTexture {
     canvas_pixels: CanvasPixels,
     /// A read back of the rect where memory is stale that runs on the GPU, see `start_canvas_read_back()`.
     pending_read_back: Option<(PendingReadBack, IntRect)>,
-    /// The read backs of `start_canvas_read_back()` that waited for the GPU since the native player last took them.
-    read_back_waits: u32,
 }
 
 impl SurfaceTexture {
@@ -2333,14 +2331,6 @@ impl GpuComposition {
         }));
     }
 
-    /// The read backs of `start_canvas_read_back()` of the surface that waited for the GPU since this was last called.
-    pub(super) fn take_canvas_read_back_waits(surface: &PaintingSurface) -> u32 {
-        match &mut *surface.gpu_side().borrow_mut() {
-            GpuSide::Texture(side) => std::mem::take(&mut side.read_back_waits),
-            _ => 0,
-        }
-    }
-
     /// Writes the pixels of the read back that `start_canvas_read_back()` started into memory, where it holds every
     /// pixel that memory lacks: memory then holds every current pixel. Drops it otherwise. Answers whether it wrote.
     fn finish_canvas_read_back(&self, surface: &PaintingSurface, side: &mut SurfaceTexture) -> bool {
@@ -2366,7 +2356,6 @@ impl GpuComposition {
         };
         frame.canvas.count_read_back_finished(waited);
         drop(frame);
-        side.read_back_waits += u32::from(waited);
         side.current = CurrentPixels::InBoth;
         note_memory_touch(surface, side);
         true
@@ -2593,7 +2582,6 @@ impl GpuComposition {
                     gpu_used_memory: false,
                     canvas_pixels: CanvasPixels::default(),
                     pending_read_back: None,
-                    read_back_waits: 0,
                 }));
                 true
             }
@@ -2946,7 +2934,6 @@ impl GpuComposition {
                     gpu_used_memory: false,
                     canvas_pixels,
                     pending_read_back: None,
-                    read_back_waits: 0,
                 })),
                 Ok(canvas_pixels),
             ),
