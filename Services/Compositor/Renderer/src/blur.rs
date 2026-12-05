@@ -137,6 +137,21 @@ fn level_kernel(sigma: f64, scale: u32) -> Vec<f64> {
     fractional_triple_box((variance - (scale_squared - 1.0) / 4.0) / scale_squared)
 }
 
+/// The sigma of a blur by three boxes of continuous width, see shadow.rs, whose profile is nearest to that of Skia's kernel
+/// at full resolution applied to the coverage of the pixels of a shape. From BOX_SIGMA on, it has the variance of that
+/// kernel and 1/12 more for the area of a pixel, which keeps the profiles within 1 level. Below, the sampled Gaussian is
+/// nearest to the boxes of its own sigma, though up to 2 levels off from sigma 1.5 and up to 11 levels at sigma 0.5.
+pub(crate) fn coverage_sigma(sigma: f64) -> f64 {
+    if sigma < BOX_SIGMA {
+        return sigma;
+    }
+    let variance: f64 = box_widths(sigma)
+        .iter()
+        .map(|width| (width * width - 1) as f64 / 12.0)
+        .sum();
+    (variance + 1.0 / 12.0).sqrt()
+}
+
 /// The widths of Skia's three boxes for the sigma.
 fn box_widths(sigma: f64) -> [i64; 3] {
     let window = (sigma * 3.0 * (2.0 * PI).sqrt() / 4.0 + 0.5).floor() as i64;

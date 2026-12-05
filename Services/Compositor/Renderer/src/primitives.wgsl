@@ -54,13 +54,19 @@ const COLOR_QUAD: u32 = 8u;
 //      pixels, and the positions after those read it (z, w) pixels back
 //   4, 5: for a clip by coverage, the place of its region in shadow_page, and the offset from a target pixel to its
 //      texel there
-// Its paint is the color.
+// Its paint is the color. A shadow of mode SHADOW_ANALYTIC reads no region: the shader computes the blurred coverage of
+// a rounded rect in local space, see analytic_shadow(), from this data:
+//   0: the rect, as (left, top, right, bottom)
+//   1: the radii along x of the corners, in the order top-left, top-right, bottom-right, bottom-left
+//   2: 1 / sigma in target pixels; then in w the mode
+//   3: the radii along y of the corners
 const SHADOW: u32 = 16u;
-// The mode of a shadow, as in shadow.rs: 1 minus the value of the region, as for an inner shadow; a region read at
-// whole texels; and the clip from SHADOW_CLIP_SHIFT up.
+// The mode of a shadow, as in shadow.rs: 1 minus the value, as for an inner shadow; a region read at whole texels; a
+// value that the shader computes; and the clip from SHADOW_CLIP_SHIFT up.
 const SHADOW_INVERTED: u32 = 1u;
 const SHADOW_EXACT: u32 = 2u;
-const SHADOW_CLIP_SHIFT: u32 = 2u;
+const SHADOW_ANALYTIC: u32 = 4u;
+const SHADOW_CLIP_SHIFT: u32 = 3u;
 // The clips of shadows, as in shadow.rs.
 const SHADOW_INSIDE_ROUNDED_RECT: u32 = 1u;
 const SHADOW_OUTSIDE_ROUNDED_RECT: u32 = 2u;
@@ -149,9 +155,9 @@ fn ring_inner(inner: u32, to_local_rows: array<vec3<f32>, 3>, pixel: vec2<f32>) 
 // Discards the pixels that the fill does not cover. A ring is the fill of its outer rounded rect, less the coverage of
 // its inner rounded rect: where the inner one lies inside the outer one, as for a border, this is the area of the ring
 // in the pixel, also where both edges cross the pixel. A shadow is the fill of the rounded rect of its clip, or of 1
-// minus it for a clip outside it, under the value of its region, see shadow_value(). So the three share the code of
-// fill_coverage(), which takes the most registers. `draw_clip` is the coverage of the clip of the draw at the pixel,
-// see draw_clip_coverage().
+// minus it for a clip outside it, under its value, see shadow_value(). So the three share the code of fill_coverage(),
+// which takes the most registers. `draw_clip` is the coverage of the clip of the draw at the pixel, see
+// draw_clip_coverage().
 fn fill_painted(varyings: Varyings, draw_clip: f32) -> Painted {
     var clip = draw_clip;
     let to_local_rows = array<vec3<f32>, 3>(varyings.to_local_x, varyings.to_local_y, varyings.to_local_w);
@@ -160,9 +166,9 @@ fn fill_painted(varyings: Varyings, draw_clip: f32) -> Painted {
     // The coverage that the inner rounded rect of a ring takes away.
     var inner = 0.0;
     if RINGS && (varyings.flags & SHADOW) != 0u {
-        let shadow = shadow_value(paint, varyings.position.xy);
-        clip *= shadow.value;
-        outside = shadow.outside;
+        let mode = u32(clip_texel(paint + 2u).w);
+        outside = (mode >> SHADOW_CLIP_SHIFT) == SHADOW_OUTSIDE_ROUNDED_RECT;
+        clip *= shadow_value(paint, mode, to_local_rows, varyings.position.xy);
         paint = 0u;
     } else if RINGS && (varyings.flags & RING) != 0u {
         inner = ring_inner(paint - 1u, to_local_rows, varyings.position.xy);
@@ -229,22 +235,29 @@ fn shadow_region(position: vec2<f32>, place: vec4<f32>, scale: f32, exact: bool)
     return textureSampleLevel(shadow_page, shadow_sampler, point / vec2<f32>(textureDimensions(shadow_page)), 0.0).r;
 }
 
-// The value of a shadow at a pixel, see SHADOW: the value of its region, times a clip by coverage, and whether the
-// rounded rect of its clip clips it outside.
-struct ShadowValue {
-    value: f32,
-    outside: bool,
-}
-
-fn shadow_value(data: u32, pixel: vec2<f32>) -> ShadowValue {
-    let place = clip_texel(data);
-    let map_x = clip_texel(data + 1u);
-    let map_y = clip_texel(data + 2u);
-    let stretch = clip_texel(data + 3u);
-    var position = vec2<f32>(dot(map_x.xyz, vec3<f32>(pixel, 1.0)), dot(map_y.xyz, vec3<f32>(pixel, 1.0)));
-    position -= clamp(position - stretch.xy, vec2<f32>(0.0), stretch.zw);
-    let mode = u32(map_y.w);
-    var value = shadow_region(position, place, map_x.w, (mode & SHADOW_EXACT) != 0u);
+// The value of a shadow at a pixel, see SHADOW: the value that the shader computes or that its region holds, times a
+// clip by coverage. `mode` is the w of texel 2 of its data. Both kinds read texels 0 to 3, which are loaded at once.
+fn shadow_value(data: u32, mode: u32, to_local_rows: array<vec3<f32>, 3>, pixel: vec2<f32>) -> f32 {
+    let texels = array<vec4<f32>, 4>(clip_texel(data), clip_texel(data + 1u), clip_texel(data + 2u), clip_texel(data + 3u));
+    var value: f32;
+    if (mode & SHADOW_ANALYTIC) == 0u {
+        let map_x = texels[1];
+        let map_y = texels[2];
+        let stretch = texels[3];
+        var position = vec2<f32>(dot(map_x.xyz, vec3<f32>(pixel, 1.0)), dot(map_y.xyz, vec3<f32>(pixel, 1.0)));
+        position -= clamp(position - stretch.xy, vec2<f32>(0.0), stretch.zw);
+        value = shadow_region(position, texels[0], map_x.w, (mode & SHADOW_EXACT) != 0u);
+    } else {
+        // The blur has the sigma of the data in target pixels across the edges at each pixel: in local units, the sigma
+        // times the length of the gradient of local x, or of local y, by target position. A pixel that maps behind
+        // the viewer has no value.
+        let local = to_local(to_local_rows, pixel);
+        let point = local.xy / local.z;
+        let gradient_x = (to_local_rows[0].xy - point.x * to_local_rows[2].xy) / local.z;
+        let gradient_y = (to_local_rows[1].xy - point.y * to_local_rows[2].xy) / local.z;
+        let scale = texels[2].x / vec2<f32>(length(gradient_x), length(gradient_y));
+        value = select(0.0, analytic_shadow(texels, point, scale), local.z > 0.0);
+    }
     if (mode & SHADOW_INVERTED) != 0u {
         value = 1.0 - value;
     }
@@ -258,7 +271,100 @@ fn shadow_value(data: u32, pixel: vec2<f32>) -> ShadowValue {
         }
         value *= select(1.0 - coverage, coverage, clip == SHADOW_INSIDE_COVERAGE);
     }
-    return ShadowValue(value, clip == SHADOW_OUTSIDE_ROUNDED_RECT);
+    return value;
+}
+
+// The distribution function of the sum of three uniform variables on [-1, 1], whose variance is 1: a piecewise cubic.
+// It is the profile of an edge under a blur by three boxes of continuous width, which approximates a Gaussian blur.
+fn triple_box_distribution(t: f32) -> f32 {
+    let near = abs(t);
+    let far = max(3.0 - near, 0.0);
+    let tail = select(far * far * far / 48.0, 0.5 - (3.0 * near - near * near * near / 3.0) / 8.0, near < 1.0);
+    return select(1.0 - tail, tail, t < 0.0);
+}
+
+// The density of the same sum, the derivative of triple_box_distribution().
+fn triple_box_density(t: f32) -> f32 {
+    let near = abs(t);
+    let far = max(3.0 - near, 0.0);
+    return select(far * far / 16.0, (3.0 - near * near) / 8.0, near < 1.0);
+}
+
+// The parameter s at which the arc of a corner is `a` from the corner along x, see corner_cut().
+fn arc_parameter(a: f32, rx: f32) -> f32 {
+    let m = saturate(1.0 - a / rx);
+    return sqrt(1.0 - sqrt(1.0 - m * m));
+}
+
+// The blurred coverage of the part of a corner of a rounded rect that its arc cuts off, at (u, v) from the corner of
+// the rect toward the inside. Lengths are in units of the sigma of their axis, the radii too. The part holds the rows
+// y from 0 to ry, each from x = 0 to a = rx (1 - sqrt(1 - (1 - y / ry)^2)). With y = ry s^2, a = rx (1 - s sqrt(2 - s^2))
+// is smooth in s. The blur of a row along x is exact; along y, the rows are summed by Gauss-Legendre over the values
+// of s where the blur of the row reaches the pixel and where the end of the row is within 3 of the pixel. The rows
+// before those reach past the pixel, so their part along x is the same, and their sum along y is exact. Larger radii
+// take more nodes: 2, 4, 6 and 8 keep the sum within 1 level of 8 bits up to radii of 1, 3 and 8, and of 128 at least.
+fn corner_cut(u: f32, v: f32, rx: f32, ry: f32) -> f32 {
+    let first = sqrt(saturate((v - 3.0) / ry));
+    let last = min(sqrt(saturate((v + 3.0) / ry)), arc_parameter(u - 3.0, rx));
+    let middle = clamp(arc_parameter(u + 3.0, rx), first, max(last, first));
+    let half = 0.5 * (max(last, middle) - middle);
+    let center = middle + half;
+    let along_x = triple_box_distribution(u);
+    var cut = along_x * (triple_box_distribution(v - ry * first * first) - triple_box_distribution(v - ry * middle * middle));
+    // The nodes on [0, 1] of the pairs on either side of the center, and their weights.
+    let radius = max(rx, ry);
+    let pairs = 1u + u32(radius > 1.0) + u32(radius > 3.0) + u32(radius > 8.0);
+    var nodes = vec4<f32>(0.1834346425, 0.5255324099, 0.7966664774, 0.9602898565);
+    var weights = vec4<f32>(0.3626837834, 0.3137066459, 0.2223810345, 0.1012285363);
+    if pairs == 1u {
+        nodes = vec4<f32>(0.5773502692, 0.0, 0.0, 0.0);
+        weights = vec4<f32>(1.0, 0.0, 0.0, 0.0);
+    } else if pairs == 2u {
+        nodes = vec4<f32>(0.3399810436, 0.8611363116, 0.0, 0.0);
+        weights = vec4<f32>(0.6521451549, 0.3478548451, 0.0, 0.0);
+    } else if pairs == 3u {
+        nodes = vec4<f32>(0.2386191861, 0.6612093865, 0.9324695142, 0.0);
+        weights = vec4<f32>(0.4679139346, 0.3607615730, 0.1713244924, 0.0);
+    }
+    for (var pair = 0u; pair < pairs; pair++) {
+        let offset = half * nodes[pair];
+        let rows = corner_rows(center - offset, u, v, rx, ry, along_x) + corner_rows(center + offset, u, v, rx, ry, along_x);
+        cut += weights[pair] * half * rows;
+    }
+    return cut;
+}
+
+// The blurred coverage per unit of s of the rows of a corner at s, see corner_cut().
+fn corner_rows(s: f32, u: f32, v: f32, rx: f32, ry: f32, along_x: f32) -> f32 {
+    let a = rx * (1.0 - s * sqrt(2.0 - s * s));
+    return 2.0 * ry * s * triple_box_density(v - ry * s * s) * (along_x - triple_box_distribution(u - a));
+}
+
+// The blurred coverage of a rounded rect at a local point, see SHADOW_ANALYTIC: the blur of its rect, a product of two
+// profiles, less the blur of the parts that the arcs of its corners cut off.
+// `scale` is 1 / sigma in local units along x and y.
+fn analytic_shadow(texels: array<vec4<f32>, 4>, local: vec2<f32>, scale: vec2<f32>) -> f32 {
+    let rect = texels[0];
+    let radii_x = texels[1];
+    let radii_y = texels[3];
+    // From each edge toward the inside, in units of sigma.
+    let low = (local - rect.xy) * scale;
+    let high = (rect.zw - local) * scale;
+    let along = triple_box_distribution(low.x) + triple_box_distribution(high.x) - 1.0;
+    let across = triple_box_distribution(low.y) + triple_box_distribution(high.y) - 1.0;
+    var value = along * across;
+    for (var corner = 0u; corner < 4u; corner++) {
+        let u = select(low.x, high.x, corner == 1u || corner == 2u);
+        let v = select(low.y, high.y, corner >= 2u);
+        let rx = radii_x[corner] * scale.x;
+        let ry = radii_y[corner] * scale.y;
+        // The part lies inside the triangle of the corner and the ends of its arc, so the blur of a pixel reaches it
+        // only if the square of 3 around the pixel reaches that triangle.
+        if rx > 0.0 && ry > 0.0 && min(u, v) > -3.0 && max(u - 3.0, 0.0) * ry + max(v - 3.0, 0.0) * rx < rx * ry {
+            value -= corner_cut(u, v, rx, ry);
+        }
+    }
+    return saturate(value);
 }
 
 // The color of a fill of a quad of whole pixels, with the computation of fragment_main of quads.wgsl. `clip` is the
