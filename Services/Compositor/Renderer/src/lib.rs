@@ -31,7 +31,6 @@ mod source_color;
 mod video;
 
 pub use atlas::{Atlas, AtlasFormat, AtlasLocation, AtlasRegion, PageUsage};
-pub use blur::BlurEdge;
 pub use clip::{Clip, ClipElement, ClipMode, ClipShape};
 pub use coverage::{Coverage, CoverageOp, CoverageQuad};
 pub use draw::{
@@ -51,8 +50,7 @@ pub use path::{
 };
 pub use pixels::{premultiply_rgba_to_bgra, unpremultiply_bgra_to_rgba};
 pub use renderer::{
-    BlurError, BlurRequest, ImageError, MemoryReport, PendingReadBack, ReadbackError, RenderStats, Renderer,
-    TEXTURE_FORMAT, Texture,
+    ImageError, MemoryReport, PendingReadBack, ReadbackError, RenderStats, Renderer, TEXTURE_FORMAT, Texture,
 };
 pub use shadow_cache::ShadowCacheCounters;
 pub use source_color::{ColorSpace, MAX_TABLE_SAMPLES, ParametricCurve, TransferFunction, srgb_to_xyz_d50};

@@ -41,10 +41,9 @@ const BOX_SIGMA: f64 = 2.0;
 /// A blur of a shadow runs at the coarsest level where sigma is still at least this many texels of the level.
 const LEVEL_SIGMA: f64 = 6.0;
 
-/// The same for the blurs of filters and of `Renderer::blur()`. A shadow keeps finer levels: each draw of a shadow reads
-/// its region again, also in later frames from the cache, and a region at a level costs a filtered read, while the
-/// passes of a filter run each time that it draws. At a sigma of 8 and of 20, this level takes 0.32 and 0.56 of the time
-/// of the filter on a Radeon 780M.
+/// The same for the blurs of filters. A shadow keeps finer levels: each draw of a shadow reads its region again, also in
+/// later frames from the cache, and a region at a level costs a filtered read, while the passes of a filter run each
+/// time that it draws.
 const FILTER_LEVEL_SIGMA: f64 = 4.0;
 
 /// A larger sigma counts as this one. Its kernel reaches about 1410 texels.
@@ -411,7 +410,7 @@ const _: () = {
 
 /// What the edge of the source of a prepare pass gives past it. blur.wgsl has the same values.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum BlurEdge {
+pub(crate) enum BlurEdge {
     /// Transparent texels.
     #[default]
     Transparent = 0,
