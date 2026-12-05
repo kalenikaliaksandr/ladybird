@@ -1431,6 +1431,12 @@ impl GpuComposition {
         }
     }
 
+    /// The textures of the parts of an image frame with a side longer than a texture can be, with the pixels of the frame
+    /// that each holds, after `image_frame_texture()` answered `TooLarge` for it. Empty where it has none.
+    pub(super) fn image_frame_parts(&self, context_id: u64, frame_id: u64) -> Vec<(Texture, IntRect)> {
+        self.images.borrow().parts(context_id, frame_id)
+    }
+
     /// Drops the textures of the image frames that the context no longer draws: those of its page other than these, or
     /// all of them.
     pub fn keep_only_image_frames(&self, context_id: u64, page_image_frame_ids: Option<&[u64]>) {

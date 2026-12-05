@@ -103,6 +103,10 @@ pub struct TileRaster {
     /// for each pixel of the canvas that shows it.
     pub raster_scale: i32,
     pub cacheable: bool,
+    /// The part of the raster that the command after it can show, in raster pixels: from a pixel of the raster, and at
+    /// most as wide and as high as the raster. Where it reaches past the far edge of the raster, it goes on from the near
+    /// edge, as the next copy shows it. A painter can raster only that part.
+    pub shown: IntRect,
 }
 
 /// Where the records of an SVG image are painted, and the size they were recorded at. The records stay the same for as

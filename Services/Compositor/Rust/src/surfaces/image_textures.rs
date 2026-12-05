@@ -28,6 +28,7 @@ use ak::FastHasher;
 use compositor_renderer::{
     AlphaType, ColorSpace, ImageError, ParametricCurve, Renderer, Texture, TransferFunction, wgpu,
 };
+use libgfx_rust::IntRect;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
@@ -50,7 +51,8 @@ pub enum ImageFallback {
     Format,
     /// The renderer cannot convert from the color space of the pixels as Skia does.
     ColorSpace,
-    /// A side is longer than a texture can be, or the texture would take too much of the budget.
+    /// A side is longer than a texture can be, where the frame has textures of parts of it instead, see
+    /// `ImageEntry::parts`, or the texture would take too much of the budget.
     TooLarge,
     TextureCreationFailed,
 }
@@ -65,6 +67,9 @@ struct ImageEntry {
     /// The identity of the pixels that the texture holds, or that could not go into a texture.
     pixels_id: u64,
     texture: Result<Texture, ImageFallback>,
+    /// For a frame with a side longer than a texture can be, which has no texture: textures of parts of it, each with the
+    /// pixels of the frame that it holds.
+    parts: Vec<(Texture, IntRect)>,
     /// The color space that the texture converts from.
     color_space: ColorSpace,
     /// The value of the clock at the last draw.
@@ -164,19 +169,29 @@ impl ImageTextures {
         run_waiting_draws: &dyn Fn(),
     ) -> Result<Texture, ImageFallback> {
         let key = ImageKey { context_id, frame_id };
-        let texture = self.fill(renderer, device, key, pixels, run_waiting_draws);
+        let mut parts = Vec::new();
+        let texture = self.fill(renderer, device, key, pixels, run_waiting_draws, &mut parts);
         self.clock += 1;
-        self.counters.draws += u64::from(texture.is_ok());
+        self.counters.draws += u64::from(texture.is_ok() || !parts.is_empty());
         self.entries.insert(
             key,
             ImageEntry {
                 pixels_id: pixels.id,
                 texture: texture.clone(),
+                parts,
                 color_space: renderer_color_space(&pixels.color_space).unwrap_or_default(),
                 last_drawn: self.clock,
             },
         );
         texture
+    }
+
+    /// The textures of the parts of a frame with a side longer than a texture can be, see `ImageEntry::parts`, after a
+    /// draw of the frame took its texture.
+    pub fn parts(&self, context_id: u64, frame_id: u64) -> Vec<(Texture, IntRect)> {
+        self.entries
+            .get(&ImageKey { context_id, frame_id })
+            .map_or_else(Vec::new, |entry| entry.parts.clone())
     }
 
     fn fill(
@@ -186,6 +201,7 @@ impl ImageTextures {
         key: ImageKey,
         pixels: &FfiImageFramePixels,
         run_waiting_draws: &dyn Fn(),
+        parts: &mut Vec<(Texture, IntRect)>,
     ) -> Result<Texture, ImageFallback> {
         use ImageFramePixelFormat as F;
         let (alpha, red_first) = match pixels.format {
@@ -207,9 +223,10 @@ impl ImageTextures {
         }
         let bytes = u64::from(width) * u64::from(height) * 4;
         let max_side = renderer.borrow().max_texture_size();
-        if width > max_side || height > max_side || bytes > LARGEST_IMAGE_BYTES {
+        if bytes > LARGEST_IMAGE_BYTES {
             return Err(ImageFallback::TooLarge);
         }
+        let in_parts = width > max_side || height > max_side;
         let length = pixels.stride * (height as usize - 1) + width as usize * 4;
         // SAFETY: The host lends the pixels of the frame, every row of them, until this call returns, and the copy for
         //         the GPU below is made before that.
@@ -224,6 +241,24 @@ impl ImageTextures {
         };
 
         let start = Instant::now();
+        if in_parts {
+            self.entries.remove(&key);
+            self.make_room(bytes, run_waiting_draws);
+            *parts = make_parts(
+                renderer,
+                device,
+                (width, height),
+                max_side,
+                alpha,
+                &color_space,
+                data,
+                stride,
+            )?;
+            self.counters.uploads += parts.len() as u64;
+            self.counters.upload_bytes += bytes;
+            self.counters.uploading += start.elapsed();
+            return Err(ImageFallback::TooLarge);
+        }
         let same_texture = self.entries.get(&key).and_then(|entry| {
             entry
                 .texture
@@ -326,11 +361,58 @@ impl ImageTextures {
     pub fn usage(&self) -> (usize, u64) {
         self.entries
             .values()
-            .filter_map(|entry| entry.texture.as_ref().ok())
+            .flat_map(|entry| {
+                entry
+                    .texture
+                    .as_ref()
+                    .ok()
+                    .into_iter()
+                    .chain(entry.parts.iter().map(|part| &part.0))
+            })
             .fold((0, 0), |(count, bytes), texture| {
                 (count + 1, bytes + texture.memory_bytes())
             })
     }
+}
+
+/// The textures of the parts of a frame of `width` by `height` pixels, each at most `max_side` on a side, with the pixels
+/// of the frame that each holds.
+#[allow(clippy::too_many_arguments)]
+fn make_parts(
+    renderer: &RefCell<Renderer>,
+    device: &wgpu::Device,
+    (width, height): (u32, u32),
+    max_side: u32,
+    alpha: AlphaType,
+    color_space: &ColorSpace,
+    data: &[u8],
+    stride: usize,
+) -> Result<Vec<(Texture, IntRect)>, ImageFallback> {
+    let mut parts = Vec::new();
+    for y in (0..height).step_by(max_side as usize) {
+        for x in (0..width).step_by(max_side as usize) {
+            let (part_width, part_height) = ((width - x).min(max_side), (height - y).min(max_side));
+            let first = y as usize * stride + x as usize * 4;
+            let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let texture =
+                renderer
+                    .borrow_mut()
+                    .create_image(part_width, part_height, alpha, color_space, &data[first..], stride);
+            // A native backend answers at once.
+            let created = matches!(
+                std::pin::pin!(scope.pop()).poll(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready(None)
+            );
+            let texture = match texture {
+                Ok(texture) if created => texture,
+                Err(ImageError::Invalid) => return Err(ImageFallback::Missing),
+                _ => return Err(ImageFallback::TextureCreationFailed),
+            };
+            let rect = IntRect::new(x as i32, y as i32, part_width as i32, part_height as i32);
+            parts.push((texture, rect));
+        }
+    }
+    Ok(parts)
 }
 
 /// The color space of the renderer that converts to sRGB as Skia converts from the color space that the host describes,

@@ -747,7 +747,15 @@ enum MaskOpener {
 struct NativeTile {
     surface: Rc<PaintingSurface>,
     texture: Texture,
+    /// For a raster larger than a texture, the part of it that the next command shows, see `TileRaster::shown`, in
+    /// pixels of the raster, which the texture holds. None where the texture holds the whole raster.
+    part: Option<IntRect>,
+    /// The size of the whole raster, in pixels.
+    raster: IntSize,
 }
+
+/// The most bytes that the part of a raster of a tile larger than a texture takes.
+const MOST_TILE_PART_BYTES: u64 = 64 << 20;
 
 /// The raster of a tile that a painter of the GPU paints now.
 struct TilePaint<'a> {
@@ -2279,7 +2287,11 @@ impl<'a> GpuPainter<'a> {
                 .layers
                 .last()
                 .map_or([0, 0], |layer| [layer.bounds.x, layer.bounds.y]),
-            pattern: self.next_tile.as_ref().map(|tile| tile.texture.clone()),
+            pattern: self
+                .next_tile
+                .as_ref()
+                .filter(|tile| tile.part.is_none())
+                .map(|tile| tile.texture.clone()),
         };
         work(&mut context, &mut self.shapes, &mut self.shadow_draws)
     }
@@ -2363,7 +2375,19 @@ impl<'a> GpuPainter<'a> {
                     return Ok(None);
                 }
                 let force_dark = self.image_forces_dark(command.apply_force_dark, command.frame_id.0, blend_mode)?;
-                let texture = self.image_frame_texture(command.frame_id.0)?;
+                // A frame with a side longer than a texture can be is drawn in parts, each from the part of the source
+                // that it holds to where that part lands.
+                let (texture, parts) = match self.image_frame_texture(command.frame_id.0) {
+                    Ok(texture) => (Some(texture), Vec::new()),
+                    Err(LeafFallback::ImageTooLarge) if !force_dark => {
+                        let parts = self.composition.image_frame_parts(self.context_id, command.frame_id.0);
+                        if parts.is_empty() {
+                            return Err(LeafFallback::ImageTooLarge);
+                        }
+                        (None, parts)
+                    }
+                    Err(reason) => return Err(reason),
+                };
                 // The image blends with an opaque backdrop color inside its rect, and the result goes over the target:
                 // the image blends with a fill of the color that it draws over.
                 if command.isolated_backdrop_color.has_value {
@@ -2379,6 +2403,62 @@ impl<'a> GpuPainter<'a> {
                         self.push_native(&placement, draw);
                     }
                 }
+                let Some(texture) = texture else {
+                    let whole = parts.iter().fold(Rect::new(0.0, 0.0, 0.0, 0.0), |whole, (_, rect)| {
+                        let right = whole.width.max((rect.x + rect.width) as f32);
+                        let bottom = whole.height.max((rect.y + rect.height) as f32);
+                        Rect::new(0.0, 0.0, right, bottom)
+                    });
+                    let source = command.src_rect.get().map_or(whole, to_gpu_rect);
+                    let destination = place(command.dst_rect);
+                    if !(source.width > 0.0 && source.height > 0.0) {
+                        return Ok(None);
+                    }
+                    let (scale_x, scale_y) = (destination.width / source.width, destination.height / source.height);
+                    // Where the image lies on whole pixels, the parts cover each pixel once without antialiasing, and
+                    // two antialiased edges do not meet in the pixels of a seam.
+                    let on_whole_pixels = in_pixels
+                        && [
+                            destination.x,
+                            destination.y,
+                            destination.x + destination.width,
+                            destination.y + destination.height,
+                        ]
+                        .iter()
+                        .all(|edge| edge.fract() == 0.0);
+                    for (texture, rect) in parts {
+                        let left = source.x.max(rect.x as f32);
+                        let top = source.y.max(rect.y as f32);
+                        let right = (source.x + source.width).min((rect.x + rect.width) as f32);
+                        let bottom = (source.y + source.height).min((rect.y + rect.height) as f32);
+                        if right <= left || bottom <= top {
+                            continue;
+                        }
+                        self.image_draws.push(ImageDraw {
+                            texture,
+                            shape: ImageShape::Rect {
+                                source: Rect::new(
+                                    left - rect.x as f32,
+                                    top - rect.y as f32,
+                                    right - left,
+                                    bottom - top,
+                                ),
+                                destination: Rect::new(
+                                    destination.x + (left - source.x) * scale_x,
+                                    destination.y + (top - source.y) * scale_y,
+                                    (right - left) * scale_x,
+                                    (bottom - top) * scale_y,
+                                ),
+                                constraint: SourceConstraint::Strict,
+                            },
+                            transform,
+                            filter: image_draws::filter_of(command.scaling_mode),
+                            antialias: !on_whole_pixels,
+                            blend_mode,
+                        });
+                    }
+                    return Ok(Some((clip, NativeDraw::Images)));
+                };
                 let (source, constraint) = match command.src_rect.get() {
                     Some(source) => (to_gpu_rect(source), SourceConstraint::Strict),
                     None => (texture_rect(&texture), SourceConstraint::Fast),
@@ -2541,12 +2621,34 @@ impl<'a> GpuPainter<'a> {
                     repeat_x: command.repeat.x,
                     repeat_y: command.repeat.y,
                 };
-                // Skia reads no mip levels where the copies have gaps between them.
+                // Skia reads no mip levels where the copies have gaps between them. The part of a raster has gaps where
+                // the rest of the raster is.
                 let filter = match image_draws::filter_of(command.scaling_mode) {
-                    Filter::BilinearMipmap if step.width != destination.width || step.height != destination.height => {
+                    Filter::BilinearMipmap
+                        if step.width != destination.width
+                            || step.height != destination.height
+                            || tile.part.is_some() =>
+                    {
                         Filter::Bilinear
                     }
                     filter => filter,
+                };
+                // A part lands where its pixels lie in the copy of the whole raster, and repeats with it.
+                let tiling = match tile.part {
+                    Some(part) => {
+                        let (width, height) = (tile.raster.width as f32, tile.raster.height as f32);
+                        let copy = tiling.tile;
+                        Tiling {
+                            tile: Rect::new(
+                                copy.x + part.x as f32 / width * copy.width,
+                                copy.y + part.y as f32 / height * copy.height,
+                                part.width as f32 / width * copy.width,
+                                part.height as f32 / height * copy.height,
+                            ),
+                            ..tiling
+                        }
+                    }
+                    None => tiling,
                 };
                 self.image_draws.push(ImageDraw {
                     shape: ImageShape::Repeated {
@@ -3203,15 +3305,24 @@ impl<'a> GpuPainter<'a> {
         };
         let native_tile = |surface: Rc<PaintingSurface>| {
             let texture = GpuComposition::texture_of(&surface)?;
-            Some(NativeTile { surface, texture })
+            let raster = surface.size();
+            Some(NativeTile {
+                surface,
+                texture,
+                part: None,
+                raster,
+            })
         };
-        let key = tile.cacheable.then_some(TileRasterKey {
-            context_id: self.context_id,
-            resources: self.resources,
-            key: tile.key,
-            width: raster.width,
-            height: raster.height,
-        });
+        let key = (tile.cacheable
+            && raster.width <= self.composition.max_texture_side() as i32
+            && raster.height <= self.composition.max_texture_side() as i32)
+            .then_some(TileRasterKey {
+                context_id: self.context_id,
+                resources: self.resources,
+                key: tile.key,
+                width: raster.width,
+                height: raster.height,
+            });
         if let Some(key) = &key
             && let Some(cached) = self.composition.tile_rasters().borrow_mut().get(key)
             && let Some(cached) = native_tile(cached)
@@ -3234,26 +3345,39 @@ impl<'a> GpuPainter<'a> {
         }
         let max_side = self.composition.max_texture_side() as i32;
         let fits = raster.width <= max_side && raster.height <= max_side;
-        let native = fits
-            .then(|| self.composition.create_tile_surface(raster, &self.target))
-            .flatten()
-            .and_then(native_tile);
+        let native = if fits {
+            self.composition
+                .create_tile_surface(raster, &self.target)
+                .and_then(native_tile)
+        } else {
+            match self.tile_raster_part(raster, tile.shown) {
+                Ok(native) => native,
+                // The command shows nothing of the raster.
+                Err(()) => {
+                    self.count_native(&call, 2);
+                    self.next_tile_skipped = true;
+                    return Answer::Bool(false);
+                }
+            }
+        };
         let Some(native) = native else {
             self.give_up(GiveUp::Leaf(LeafFallback::TileRasterInSkia), call.row());
             return self.answer_after_giving_up(call);
         };
+        // A part of a raster lies at its origin in the texture: every matrix of the raster is moved by its corner.
+        let (part_x, part_y) = native.part.map_or((0, 0), |part| (part.x, part.y));
         let target_state = FfiCanvasState {
             is_scale_translate: true,
             scale_x: scale as f32,
             scale_y: scale as f32,
-            translate_x: 0.0,
-            translate_y: 0.0,
+            translate_x: -part_x as f32,
+            translate_y: -part_y as f32,
             clip_is_rect: true,
-            device_clip: IntRect::new(0, 0, raster.width, raster.height),
+            device_clip: IntRect::new(0, 0, native.texture.width() as i32, native.texture.height() as i32),
             draws_lcd_text: false,
         };
         // The painter of the raster starts with a transparent texture, and LCD text is not allowed in it.
-        let painter = GpuPainter::begin(
+        let mut painter = GpuPainter::begin(
             self.composition,
             &native.surface,
             target_state,
@@ -3262,6 +3386,9 @@ impl<'a> GpuPainter<'a> {
             false,
             false,
         );
+        if native.part.is_some() {
+            painter.state.move_base_space(-part_x as f32, -part_y as f32);
+        }
         self.composition.painters.borrow_mut()[painter.depth]
             .current()
             .draws
@@ -3273,6 +3400,40 @@ impl<'a> GpuPainter<'a> {
             key,
         }));
         Answer::Bool(true)
+    }
+
+    /// The part of a raster larger than a texture that the next command shows, see `TileRaster::shown`, with a new
+    /// surface. Answers None where that part is larger than a texture, takes too much memory, goes on from the near
+    /// edge of the raster, or cannot be made, and fails where the command shows nothing.
+    fn tile_raster_part(&self, raster: IntSize, shown: IntRect) -> Result<Option<NativeTile>, ()> {
+        if shown.is_empty() {
+            return Err(());
+        }
+        let max_side = self.composition.max_texture_side() as i32;
+        let in_raster = shown.x >= 0
+            && shown.y >= 0
+            && shown.x + shown.width <= raster.width
+            && shown.y + shown.height <= raster.height;
+        let bytes = shown.width as u64 * shown.height as u64 * 4;
+        if !in_raster || shown.width > max_side || shown.height > max_side || bytes > MOST_TILE_PART_BYTES {
+            return Ok(None);
+        }
+        let size = IntSize {
+            width: shown.width,
+            height: shown.height,
+        };
+        let Some(surface) = self.composition.create_tile_surface(size, &self.target) else {
+            return Ok(None);
+        };
+        let Some(texture) = GpuComposition::texture_of(&surface) else {
+            return Ok(None);
+        };
+        Ok(Some(NativeTile {
+            surface,
+            texture,
+            part: Some(shown),
+            raster,
+        }))
     }
 
     /// Finishes the raster of a tile that a painter of the GPU paints, which the next command draws.
