@@ -2457,11 +2457,20 @@ impl Renderer {
             filter_jobs: Vec::new(),
             pattern: None,
             lcd_masks: self.lcd_masks,
+            transparent_from: None,
         };
+        if let Some(Draw::Clear(color)) = skipped.and_then(|index| draws.get(index))
+            && color.premultiplied()[3] == 0.0
+        {
+            batches.transparent_from = Some(batches.work_so_far());
+        }
         // The gradients of a list are known by their addresses, which other lists can use for other gradients.
         batches.gradient_headers.clear();
         if let Some(color) = first_clear {
             batches.add_clear([color.r, color.g, color.b, color.a].map(|value| value as f32));
+            if color.a == 0.0 {
+                batches.transparent_from = Some(batches.work_so_far());
+            }
         }
         let (mut index, mut run_end) = (0, 0);
         while index < draws.len() {
@@ -4659,6 +4668,9 @@ struct Batches<'a> {
     pattern: Option<&'a Texture>,
     /// Whether the device can draw LCD masks, see `Renderer::supports_lcd_masks()`.
     lcd_masks: bool,
+    /// Where the list cleared its target to transparent, see `work_so_far()`. Until the list draws more, a draw that
+    /// blends with the destination sees transparent pixels, and blends as with source-over.
+    transparent_from: Option<[usize; 5]>,
 }
 
 impl FilterJob<'_> {
@@ -4773,6 +4785,18 @@ impl ShadowPasses {
 }
 
 impl<'a> Batches<'a> {
+    /// The counts of the steps and of the instances of each kind so far: where they are the same at a later point, the
+    /// list drew nothing in between, as each draw adds an instance, also one that joins the last step.
+    fn work_so_far(&self) -> [usize; 5] {
+        [
+            self.steps.len(),
+            self.instances.len(),
+            self.quads.len(),
+            self.images.len(),
+            self.shadow_instances.len(),
+        ]
+    }
+
     /// Fills the whole target with the premultiplied color, as `Draw::Clear` does.
     fn add_clear(&mut self, premultiplied: [f32; 4]) {
         let [left, top, right, bottom] = self.space.map(|edge| edge as f32);
@@ -4791,7 +4815,13 @@ impl<'a> Batches<'a> {
         }
         let space = self.space;
         match *draw {
-            Draw::Clear(color) => self.add_clear(color.premultiplied()),
+            Draw::Clear(color) => {
+                let first = self.steps.iter().all(|step| matches!(step, Step::Scissor(_)));
+                self.add_clear(color.premultiplied());
+                if first && color.premultiplied()[3] == 0.0 && self.scissor == self.space {
+                    self.transparent_from = Some(self.work_so_far());
+                }
+            }
             Draw::SetScissor(rect) => {
                 self.requested_scissor = clamp_to_space(rect, space);
                 self.update_scissor();
@@ -5621,6 +5651,20 @@ impl<'a> Batches<'a> {
         mode: BlendMode,
         bounds: impl FnOnce() -> Option<Edges>,
     ) -> Option<(Output, Option<u32>)> {
+        // Over transparent pixels, a blend mode of the colors gives the source, as source-over does.
+        if blend::is_source_over_on_transparent(mode)
+            && let Some([steps, instances, quads, images, shadows]) = self.transparent_from
+            && self.instances.len() == instances
+            && self.quads.len() == quads
+            && self.images.len() == images
+            && self.shadow_instances.len() == shadows
+            && self
+                .steps
+                .get(steps..)
+                .is_some_and(|steps| steps.iter().all(|step| matches!(step, Step::Scissor(_))))
+        {
+            return Some((Output::SourceOver, None));
+        }
         match blend::route(mode) {
             Route::Fixed(output) => Some((output, None)),
             Route::Common | Route::ReadsDestination => {

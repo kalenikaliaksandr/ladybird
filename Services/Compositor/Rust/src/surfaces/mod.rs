@@ -14,6 +14,7 @@ pub mod gpu_painter;
 pub mod gradient_draws;
 pub mod image_draws;
 pub mod image_textures;
+pub mod kept_layers;
 pub mod native_clips;
 pub mod paint_check;
 pub mod paint_classes;
