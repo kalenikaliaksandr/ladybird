@@ -1013,7 +1013,19 @@ struct DataMarks {
 }
 
 impl Renderer {
+    /// Makes a renderer that draws with the device. On D3D12, threads make the pipelines that pages often need, see
+    /// `with_warm_up()`: D3D12 compiles each shader again in each process, which takes seconds with FXC. On other
+    /// backends, it makes the pipelines of a first frame of plain content before it returns, and the others on first
+    /// use.
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        Self::with_warm_up(device, queue, device.adapter_info().backend == wgpu::Backend::Dx12)
+    }
+
+    /// As `new()`, with a choice. With `warm_up`, threads make the pipelines of a first frame of plain content and those
+    /// of rounded borders, box shadows and clips, and this returns before they are done: a list waits only for the
+    /// pipelines that it uses and that a thread still makes. Without it, this makes the pipelines of a first frame
+    /// before it returns, and a list makes the others that it uses.
+    pub fn with_warm_up(device: &wgpu::Device, queue: &wgpu::Queue, warm_up: bool) -> Self {
         let texture_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("compositor_renderer texture"),
             entries: &[
@@ -1188,6 +1200,7 @@ impl Renderer {
                 shadows: shadow_layout,
             },
             source_over_alpha,
+            warm_up,
         );
         // Long runs of glyph masks are on the first frame of most pages.
         let mut rare_pipelines = RarePipelines::new(source_over_alpha);
