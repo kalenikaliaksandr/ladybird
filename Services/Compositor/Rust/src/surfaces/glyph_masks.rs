@@ -54,6 +54,7 @@ use crate::raster_host::{
     FfiCanvasState, FfiGlyphMaskRequest, FfiGlyphRun, FfiGlyphRunFont, FfiRasterHost, GlyphMaskColorKey,
     GlyphMaskFormat, GlyphRunDrawing, PaintingResources, STRIKE_WORDS,
 };
+use crate::surfaces::gpu_composition::counters;
 use ak::FastHasher;
 use compositor_renderer::{Atlas, AtlasFormat, AtlasLocation, AtlasRegion, Renderer};
 use libgfx_rust::{Color, FloatPoint, GlyphRunOrientation, IntRect};
@@ -281,8 +282,9 @@ struct MadeMasks {
     widened: Vec<u8>,
 }
 
+counters! {
 /// What the cache did, since the counters were last taken.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct GlyphCounters {
     pub runs: u64,
     /// Of the runs, those that drew LCD masks.
@@ -309,53 +311,6 @@ pub struct GlyphCounters {
     pub transformed_over_budget: u64,
     pub transformed_strikes_dropped: u64,
 }
-
-impl GlyphCounters {
-    pub fn add(&mut self, other: &Self) {
-        self.runs += other.runs;
-        self.lcd_runs += other.lcd_runs;
-        self.glyphs += other.glyphs;
-        self.hits += other.hits;
-        self.misses += other.misses;
-        self.empty += other.empty;
-        self.uploads += other.uploads;
-        self.upload_bytes += other.upload_bytes;
-        self.making += other.making;
-        self.uploading += other.uploading;
-        self.evictions += other.evictions;
-        self.forgotten_strikes += other.forgotten_strikes;
-        self.forgotten_masks += other.forgotten_masks;
-        self.transformed_runs += other.transformed_runs;
-        self.transformed_misses += other.transformed_misses;
-        self.transformed_over_budget += other.transformed_over_budget;
-        self.transformed_strikes_dropped += other.transformed_strikes_dropped;
-    }
-
-    pub fn to_json(&self) -> String {
-        format!(
-            "{{\"runs\":{},\"lcd_runs\":{},\"glyphs\":{},\"hits\":{},\"misses\":{},\"empty\":{},\"uploads\":{},\"upload_bytes\":{},\
-             \"making_us\":{},\"uploading_us\":{},\"evictions\":{},\"forgotten_strikes\":{},\"forgotten_masks\":{},\
-             \"transformed_runs\":{},\"transformed_misses\":{},\"transformed_over_budget\":{},\
-             \"transformed_strikes_dropped\":{}}}",
-            self.runs,
-            self.lcd_runs,
-            self.glyphs,
-            self.hits,
-            self.misses,
-            self.empty,
-            self.uploads,
-            self.upload_bytes,
-            self.making.as_micros(),
-            self.uploading.as_micros(),
-            self.evictions,
-            self.forgotten_strikes,
-            self.forgotten_masks,
-            self.transformed_runs,
-            self.transformed_misses,
-            self.transformed_over_budget,
-            self.transformed_strikes_dropped,
-        )
-    }
 }
 
 /// The masks of glyphs, in atlases of the renderer, by strike, glyph, quarter of a pixel and color.

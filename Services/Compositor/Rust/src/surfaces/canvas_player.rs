@@ -74,8 +74,8 @@ use crate::surfaces::canvas_memory_draws::{
 use crate::surfaces::filter_graphs::{self, FilterSpace, OwnedGraph};
 use crate::surfaces::glyph_masks::{GLYPH_RECORD_SIZE, MOST_GLYPHS_OF_A_RUN, PlacedMask, RunToPlace};
 use crate::surfaces::gpu_composition::{
-    CanvasPixels, CurrentPixels, GpuComposition, ListBudget, color_space_into, has_linear_curve, has_srgb_curve,
-    rect_of_size,
+    CanvasPixels, Counter, CurrentPixels, GpuComposition, ListBudget, color_space_into, counters, has_linear_curve,
+    has_srgb_curve, rect_of_size, write_counts,
 };
 use crate::surfaces::gpu_painter::LeafFallback;
 use crate::surfaces::gradient_draws::{self, Fill};
@@ -387,7 +387,11 @@ struct Comparison {
     max_difference: u8,
 }
 
-impl Comparison {
+impl Counter for Comparison {
+    fn zero() -> Self {
+        Self::default()
+    }
+
     fn add(&mut self, other: &Self) {
         self.commands += other.commands;
         self.differing_commands += other.differing_commands;
@@ -396,21 +400,42 @@ impl Comparison {
         self.pixels_beyond_16 += other.pixels_beyond_16;
         self.max_difference = self.max_difference.max(other.max_difference);
     }
+
+    fn write_json(&self, key: &str, json: &mut String) {
+        let _ = write!(
+            json,
+            ",\"{key}\":{{\"commands\":{},\"differing_commands\":{},\"differing_pixels\":{},\"pixels_beyond_1\":{},\
+             \"pixels_beyond_16\":{},\"max_difference\":{}}}",
+            self.commands,
+            self.differing_commands,
+            self.differing_pixels,
+            self.pixels_beyond_1,
+            self.pixels_beyond_16,
+            self.max_difference
+        );
+    }
 }
 
+counters! {
 /// What the native players did.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct CanvasCounters {
     /// Draws that the native player drew, in the order of `NativeKind::ALL`.
-    native: [u64; NativeKind::ALL.len()],
+    native: [u64; NativeKind::ALL.len()] => |counters, json| {
+        write_counts(json, "native", NativeKind::ALL.map(NativeKind::name), &counters.native);
+    },
     /// Draws that Skia drew, in the order of `Reason::ALL`.
-    fallbacks: [u64; Reason::ALL.len()],
+    fallbacks: [u64; Reason::ALL.len()] => |counters, json| {
+        write_counts(json, "fallbacks", Reason::ALL.map(Reason::name), &counters.fallbacks);
+    },
     /// Commands that change the matrix or the clip, which both players play.
     state_commands: u64,
     /// Commands of canvases that Skia draws alone.
     skia_canvas_commands: u64,
     /// Canvases, by what draws them, in the order of `CanvasChoice::ALL`.
-    canvases: [u64; CanvasChoice::ALL.len()],
+    canvases: [u64; CanvasChoice::ALL.len()] => |counters, json| {
+        write_counts(json, "canvases", CanvasChoice::ALL.map(CanvasChoice::name), &counters.canvases);
+    },
     stretches: u64,
     /// Stretches that Skia drew into transparent pixels, which were then drawn over the texture.
     overlays: u64,
@@ -437,111 +462,23 @@ pub struct CanvasCounters {
     /// Time in the native player, without the GPU work and the transfers.
     playing: Duration,
     /// In the order of `NativeKind::ALL`, in the differential mode.
-    compared: [Comparison; NativeKind::ALL.len()],
+    compared: [Comparison; NativeKind::ALL.len()] => |counters, json| {
+        if counters.compared.iter().any(|comparison| comparison.commands > 0) {
+            json.push_str(",\"compared\":{");
+            let start = json.len();
+            for (kind, comparison) in NativeKind::ALL.iter().zip(&counters.compared) {
+                if comparison.commands > 0 {
+                    comparison.write_json(kind.name(), json);
+                }
+            }
+            json.remove(start);
+            json.push('}');
+        }
+    },
+}
 }
 
 impl CanvasCounters {
-    pub fn add(&mut self, other: &Self) {
-        for (count, other) in self.native.iter_mut().zip(other.native) {
-            *count += other;
-        }
-        for (count, other) in self.fallbacks.iter_mut().zip(other.fallbacks) {
-            *count += other;
-        }
-        for (count, other) in self.canvases.iter_mut().zip(other.canvases) {
-            *count += other;
-        }
-        for (comparison, other) in self.compared.iter_mut().zip(other.compared.iter()) {
-            comparison.add(other);
-        }
-        self.state_commands += other.state_commands;
-        self.skia_canvas_commands += other.skia_canvas_commands;
-        self.stretches += other.stretches;
-        self.overlays += other.overlays;
-        self.read_backs += other.read_backs;
-        self.read_back_bytes += other.read_back_bytes;
-        self.renders += other.renders;
-        self.texture_evictions += other.texture_evictions;
-        self.rect_reads += other.rect_reads;
-        self.through_layers += other.through_layers;
-        self.rect_read_bytes += other.rect_read_bytes;
-        self.read_backs_started += other.read_backs_started;
-        self.read_back_started_bytes += other.read_back_started_bytes;
-        self.read_backs_finished += other.read_backs_finished;
-        self.read_back_waits += other.read_back_waits;
-        self.memory_regimes += other.memory_regimes;
-        self.playing += other.playing;
-    }
-
-    pub fn to_json(&self) -> String {
-        let mut json = String::from("{\"native\":{");
-        for (index, kind) in NativeKind::ALL.iter().enumerate() {
-            let separator = if index == 0 { "" } else { "," };
-            let _ = write!(json, "{separator}\"{}\":{}", kind.name(), self.native[index]);
-        }
-        json.push_str("},\"fallbacks\":{");
-        for (index, reason) in Reason::ALL.iter().enumerate() {
-            let separator = if index == 0 { "" } else { "," };
-            let _ = write!(json, "{separator}\"{}\":{}", reason.name(), self.fallbacks[index]);
-        }
-        json.push_str("},\"canvases\":{");
-        for (index, choice) in CanvasChoice::ALL.iter().enumerate() {
-            let separator = if index == 0 { "" } else { "," };
-            let _ = write!(json, "{separator}\"{}\":{}", choice.name(), self.canvases[index]);
-        }
-        let _ = write!(
-            json,
-            "}},\"state_commands\":{},\"skia_canvas_commands\":{},\"stretches\":{},\"overlays\":{},\"read_backs\":{},\
-             \"read_back_bytes\":{},\"renders\":{},\"rect_reads\":{},\"rect_read_bytes\":{},\"texture_evictions\":{},\
-             \"read_backs_started\":{},\"read_back_started_bytes\":{},\"read_backs_finished\":{},\"read_back_waits\":{},\
-             \"through_layers\":{},\"memory_regimes\":{},\"playing_us\":{}",
-            self.state_commands,
-            self.skia_canvas_commands,
-            self.stretches,
-            self.overlays,
-            self.read_backs,
-            self.read_back_bytes,
-            self.renders,
-            self.rect_reads,
-            self.rect_read_bytes,
-            self.texture_evictions,
-            self.read_backs_started,
-            self.read_back_started_bytes,
-            self.read_backs_finished,
-            self.read_back_waits,
-            self.through_layers,
-            self.memory_regimes,
-            self.playing.as_micros()
-        );
-        if self.compared.iter().any(|comparison| comparison.commands > 0) {
-            json.push_str(",\"compared\":{");
-            let mut first = true;
-            for (index, kind) in NativeKind::ALL.iter().enumerate() {
-                let comparison = &self.compared[index];
-                if comparison.commands == 0 {
-                    continue;
-                }
-                let separator = if first { "" } else { "," };
-                first = false;
-                let _ = write!(
-                    json,
-                    "{separator}\"{}\":{{\"commands\":{},\"differing_commands\":{},\"differing_pixels\":{},\
-                     \"pixels_beyond_1\":{},\"pixels_beyond_16\":{},\"max_difference\":{}}}",
-                    kind.name(),
-                    comparison.commands,
-                    comparison.differing_commands,
-                    comparison.differing_pixels,
-                    comparison.pixels_beyond_1,
-                    comparison.pixels_beyond_16,
-                    comparison.max_difference
-                );
-            }
-            json.push('}');
-        }
-        json.push('}');
-        json
-    }
-
     /// Counts a canvas, and what draws it.
     pub fn count_canvas(&mut self, choice: CanvasChoice) {
         self.canvases[choice as usize] += 1;

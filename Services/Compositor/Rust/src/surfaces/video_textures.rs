@@ -30,6 +30,7 @@
 
 use crate::backing_stores::{FfiRendererImage, RendererImage};
 use crate::raster_host::{ColorSpaceKind, FfiVideoFramePlanes, FfiVideoPlane};
+use crate::surfaces::gpu_composition::counters;
 use crate::surfaces::image_textures::renderer_color_space;
 use ak::FastHasher;
 use compositor_renderer::{
@@ -72,8 +73,9 @@ struct VideoEntry {
     used: Instant,
 }
 
+counters! {
 /// What the cache did, since the counters were last taken.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct VideoCounters {
     /// Draws that got a texture.
     pub draws: u64,
@@ -87,31 +89,6 @@ pub struct VideoCounters {
     /// Draws of a frame that another key held already, which converted nothing.
     pub shared_frames: u64,
 }
-
-impl VideoCounters {
-    pub fn add(&mut self, other: &Self) {
-        self.draws += other.draws;
-        self.frames += other.frames;
-        self.new_textures += other.new_textures;
-        self.surface_frames += other.surface_frames;
-        self.plane_bytes += other.plane_bytes;
-        self.converting += other.converting;
-        self.shared_frames += other.shared_frames;
-    }
-
-    pub fn to_json(&self) -> String {
-        format!(
-            "{{\"draws\":{},\"frames\":{},\"new_textures\":{},\"surface_frames\":{},\"plane_bytes\":{},\"converting_us\":{},\
-             \"shared_frames\":{}}}",
-            self.draws,
-            self.frames,
-            self.new_textures,
-            self.surface_frames,
-            self.plane_bytes,
-            self.converting.as_micros(),
-            self.shared_frames,
-        )
-    }
 }
 
 #[derive(Default)]

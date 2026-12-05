@@ -26,6 +26,7 @@
 //! places it under its own transform, see `Gradient::with_transform()`. A CSS gradient is made relative to the corner
 //! of its rect, so that boxes of one size with the same gradient share one.
 
+use crate::surfaces::gpu_composition::counters;
 use crate::surfaces::gpu_painter::LeafFallback;
 use crate::surfaces::native_clips::affine_of;
 use crate::surfaces::shape_draws::{PatternPaint, ShapeContext, ShapePaint, Shapes, blend_mode_of_operator, fill_rect};
@@ -212,8 +213,9 @@ impl Fill {
     }
 }
 
+counters! {
 /// What the cache did.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct GradientCounters {
     pub hits: u64,
     pub misses: u64,
@@ -225,31 +227,6 @@ pub struct GradientCounters {
     pub placements: u64,
     pub placed_bytes: u64,
 }
-
-impl GradientCounters {
-    pub fn add(&mut self, other: &Self) {
-        self.hits += other.hits;
-        self.misses += other.misses;
-        self.evictions += other.evictions;
-        self.made_bytes += other.made_bytes;
-        self.making += other.making;
-        self.placements += other.placements;
-        self.placed_bytes += other.placed_bytes;
-    }
-
-    pub fn to_json(&self) -> String {
-        format!(
-            "{{\"hits\":{},\"misses\":{},\"evictions\":{},\"made_bytes\":{},\"making_us\":{},\"placements\":{},\
-             \"placed_bytes\":{}}}",
-            self.hits,
-            self.misses,
-            self.evictions,
-            self.made_bytes,
-            self.making.as_micros(),
-            self.placements,
-            self.placed_bytes
-        )
-    }
 }
 
 struct Entry {
