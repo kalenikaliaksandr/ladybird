@@ -193,6 +193,11 @@ pub struct Texture {
 }
 
 impl Texture {
+    /// Whether both are handles to the same texture.
+    pub fn ptr_eq(&self, other: &Texture) -> bool {
+        self.texture == other.texture
+    }
+
     pub fn width(&self) -> u32 {
         self.texture.width()
     }
@@ -1599,7 +1604,7 @@ impl Renderer {
     }
 
     /// Whether the pending frame holds work or data that the next flush submits.
-    fn has_pending_work(&self) -> bool {
+    pub fn has_pending_work(&self) -> bool {
         !self.frame.is_empty()
             || !self.atlas_pages.is_empty()
             || !self.frame_data_is_empty()
@@ -1837,6 +1842,49 @@ impl Renderer {
                     ..self.wrap_texture(texture)
                 }
             }
+        }
+    }
+
+    /// A texture in new memory with the size, the format, the usages, the alpha type and the conversion of `texture`,
+    /// but not its texels, which `copy_texels()` copies. A caller that moves its textures so lets the allocator give
+    /// back blocks that hold little else, see `device::memory_hints()`. Without mip levels: the next draw that reads
+    /// them makes them. None where the texture does not allow copies from and into it, as the frames of videos.
+    pub fn create_texture_like(&self, texture: &Texture) -> Option<Texture> {
+        let source = &texture.texture;
+        if !source
+            .usage()
+            .contains(wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST)
+            || source.mip_level_count() != 1
+        {
+            return None;
+        }
+        let new_texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("compositor_renderer moved texture"),
+            size: source.size(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: source.dimension(),
+            format: source.format(),
+            usage: source.usage(),
+            view_formats: &[],
+        });
+        let mut new_texture = self
+            .wrap_texture(new_texture)
+            .with_source(texture.state.alpha, texture.state.conversion.clone());
+        if texture.mask_bind_group.is_some() {
+            new_texture.mask_bind_group = Some(create_quad_bind_group(
+                &self.device,
+                &self.quad_bind_group_layout,
+                &new_texture.texture,
+            ));
+        }
+        Some(new_texture)
+    }
+
+    /// Moves the page of the cache of shadows into new memory, see `create_texture_like()`. The next flush copies it.
+    pub fn move_shadow_page(&mut self) {
+        if self.shadow_cache.as_mut().is_some_and(ShadowCache::move_page) {
+            self.update_clip_bind_group();
         }
     }
 

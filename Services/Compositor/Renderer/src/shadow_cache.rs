@@ -276,6 +276,20 @@ impl ShadowCache {
         self.page.as_ref()
     }
 
+    /// Makes a new page of the same size, into which the next flush copies the page and its regions, where no list of
+    /// the pending frame reads the page and no copy waits. Returns true if the page changed, as `make_page()` does.
+    pub(crate) fn move_page(&mut self) -> bool {
+        let Some(page) = &self.page else {
+            return false;
+        };
+        if self.read_in_frame || self.old_page.is_some() {
+            return false;
+        }
+        let new_page = self.maker.make(page.size().0, page.texture.usage());
+        self.old_page = self.page.replace(new_page);
+        true
+    }
+
     /// The page and the scratch textures, for the passes of the new regions of a flush. Makes the scratch textures if
     /// they do not exist. None without a page.
     pub(crate) fn region_textures(&mut self) -> Option<(&PooledTexture, &[PooledTexture; 2])> {
