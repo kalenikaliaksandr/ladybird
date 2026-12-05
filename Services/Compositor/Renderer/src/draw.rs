@@ -288,7 +288,7 @@ pub enum Filter {
     /// Bilinear in the two mip levels nearest to the scale of the draw, mixed linearly, as Skia chooses and makes them.
     /// Only `DrawImage` with `SourceConstraint::Fast` and `DrawImageRepeated` of a whole texture read mip levels, and
     /// not under a transform with perspective. `DrawImage` with `SourceConstraint::Strict` filters as `Bilinear`, as
-    /// Skia does. `DrawTexture` and `DrawMaskTransformed` filter as `Bilinear`.
+    /// Skia does. `DrawTexture` filters as `Bilinear`.
     BilinearMipmap,
 }
 
@@ -548,19 +548,6 @@ pub enum Draw<'a> {
         location: AtlasLocation,
         x: i32,
         y: i32,
-        color: Color,
-        opacity: f32,
-        blend_mode: BlendMode,
-    },
-    /// Draws a region of a mask atlas into `destination` under a transform, as `DrawTexture` draws a texture. The
-    /// color is drawn with the filtered texel as its coverage. `opacity` multiplies the color. Nothing is drawn for an
-    /// atlas of another format: a color glyph under a transform is a `DrawImage` of the page of its atlas.
-    DrawMaskTransformed {
-        atlas: &'a Atlas,
-        location: AtlasLocation,
-        destination: Rect,
-        transform: Transform,
-        filter: Filter,
         color: Color,
         opacity: f32,
         blend_mode: BlendMode,

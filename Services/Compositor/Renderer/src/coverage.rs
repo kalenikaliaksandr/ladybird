@@ -121,39 +121,6 @@ impl Coverage {
         })
     }
 
-    /// Writes the coverage of each pixel of the clip rect into a mask with one byte per pixel. Row y of the clip rect
-    /// starts at `mask[y * stride]`. Rows that do not fit into the mask are left out.
-    pub fn write_mask(&self, mask: &mut [u8], stride: usize) {
-        let width = self.clip.width.max(0) as usize;
-        if stride < width {
-            return;
-        }
-        for y in 0..self.clip.height.max(0) as usize {
-            match mask_row(mask, y, stride, width) {
-                Some(pixels) => pixels.fill(0),
-                None => break,
-            }
-        }
-        for quad in self.quads() {
-            let (x, quad_width) = (usize::from(quad.x), usize::from(quad.width));
-            for j in 0..usize::from(quad.height) {
-                let Some(pixels) = mask_row(mask, usize::from(quad.y) + j, stride, width) else {
-                    continue;
-                };
-                let pixels = &mut pixels[x..x + quad_width];
-                match quad.alpha_column {
-                    None => pixels.fill(255),
-                    Some(column) => {
-                        for (i, pixel) in pixels.iter_mut().enumerate() {
-                            let index = (column as usize + i) * usize::from(ROW_HEIGHT) + j;
-                            *pixel = self.alphas.get(index).copied().unwrap_or(0);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     /// Sets each pixel of the clip rect to the mean of the 4 by 4 pixels of `samples` that it holds, where `samples` is
     /// the coverage of the clip rect scaled by 4. A pixel is then one tile of `samples`, and a row of strips is four rows
     /// of strips of `samples`.
@@ -440,8 +407,4 @@ impl RowWriter {
         }
         coverage.alphas.extend_from_slice(bytes);
     }
-}
-
-fn mask_row(mask: &mut [u8], y: usize, stride: usize, width: usize) -> Option<&mut [u8]> {
-    mask.get_mut(y * stride..)?.get_mut(..width)
 }

@@ -667,10 +667,6 @@ impl TexturePool {
     }
 
     /// The bytes of all textures of the pool: free ones and those in use.
-    pub(crate) fn bytes(&self) -> u64 {
-        self.free_bytes() + self.in_use_bytes
-    }
-
     pub(crate) fn free_bytes(&self) -> u64 {
         self.free.iter().map(|(texture, _, _)| texture.bytes()).sum()
     }

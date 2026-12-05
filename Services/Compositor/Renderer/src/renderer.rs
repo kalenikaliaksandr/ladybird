@@ -877,7 +877,7 @@ fn must_bind<T: PartialEq>(bound: Option<Option<T>>, wanted: Option<T>) -> bool 
 /// gradient texture, the pages of masks of the list and the copy of the destination, and the groups above after it, and
 /// reads the clip of each draw from its instance, see clip.wgsl. Each pipeline that draws comes in two variants, for
 /// batches with and without a clip. Textures are only sampled through loads, except by `Draw::DrawTexture`,
-/// `Draw::DrawMaskTransformed`, `Draw::DrawMaskedTexture`, and the shadows and blurs that run at a coarser level. The
+/// `Draw::DrawMaskedTexture`, and the shadows and blurs that run at a coarser level. The
 /// renderer draws into textures of `TEXTURE_FORMAT`, and the passes of shadows, blurs and clips also into textures of
 /// `R8Unorm`, which every device can draw into, blend and filter. The pass of video frames reads the planes from
 /// textures of `R8Unorm`, `Rg8Unorm` or `Rgba8Unorm`, with a load for luma and gathers for chroma, and its parameters
@@ -1449,7 +1449,7 @@ impl Renderer {
     /// see frame.rs.
     ///
     /// The texture takes `width * height * 4` bytes of GPU memory. The textures of the planes go back to a pool, which
-    /// keeps those of the last two layouts and sizes of frames; see `video_pool_bytes()`.
+    /// keeps those of the last two layouts and sizes of frames; see `MemoryReport::video_planes`.
     ///
     /// A frame whose planes do not hold all their rows, with a bit depth outside of 8 to 16, or with a color space
     /// that `create_image()` refuses, is `ImageError::Invalid`. So is a frame with a tone map whose color space is sRGB
@@ -1544,11 +1544,6 @@ impl Renderer {
         }
     }
 
-    /// The bytes of the textures of planes of video frames that the pool holds.
-    pub fn video_pool_bytes(&self) -> u64 {
-        self.video.as_ref().map_or(0, VideoConverter::pool_bytes)
-    }
-
     /// The memory that the renderer holds, by kind: on the GPU, and the arrays of the frame in CPU memory, with the
     /// number of pipelines that it made. Cheap: it adds the sizes that the renderer keeps. The textures and atlases of
     /// the caller are not in it.
@@ -1585,7 +1580,7 @@ impl Renderer {
                     .sum::<u64>()
                 + replaced_buffers
                 + self.origins.buffer.size(),
-            video_planes: self.video_pool_bytes(),
+            video_planes: self.video.as_ref().map_or(0, VideoConverter::pool_bytes),
             shadow_cache: self.shadow_cache.as_ref().map_or(0, ShadowCache::page_bytes),
             shadow_scratch: self.shadow_cache.as_ref().map_or(0, ShadowCache::scratch_bytes),
             atlas_pages: self.atlas_bytes.textures.load(Ordering::Relaxed),
@@ -2306,11 +2301,6 @@ impl Renderer {
     /// What the renderer did since it was made.
     pub fn frame_counters(&self) -> FrameCounters {
         self.frame.counters
-    }
-
-    /// The bytes of the staging buffers that the renderer keeps.
-    pub fn staging_bytes(&self) -> u64 {
-        self.frame.staging.bytes()
     }
 
     /// Runs a draw list on the target: records its passes into the pending frame, see frame.rs. Later draw lists may
@@ -4070,11 +4060,6 @@ impl Renderer {
             height,
         )
     }
-
-    /// The bytes of the textures that the pool of blurs holds now, free or in use.
-    pub fn blur_pool_bytes(&self) -> u64 {
-        self.pool.bytes()
-    }
 }
 
 /// When a frame last needed more than a quarter of each kind of frame data that the renderer holds, or held it at its
@@ -5138,47 +5123,6 @@ impl<'a> Batches<'a> {
                             self.shadow_parts.push((index, index + 1..index + 1 + count));
                         }
                     }
-                }
-            }
-            Draw::DrawMaskTransformed {
-                atlas,
-                location,
-                destination,
-                transform,
-                filter,
-                color,
-                opacity,
-                blend_mode,
-            } => {
-                let color = premultiplied_with_opacity(color, opacity);
-                let invisible = color[3] <= 0.0 && blend::keeps_destination_under_transparent(blend_mode);
-                if atlas.format() != AtlasFormat::Mask || invisible {
-                    return;
-                }
-                let Some(texture) = atlas.texture_for(location) else {
-                    return;
-                };
-                let rect = location.rect;
-                let source = Rect::new(rect.x as f32, rect.y as f32, rect.width as f32, rect.height as f32);
-                let target = self.draw_target;
-                let Some(fitted) = instance::texture(source, destination, &transform, filter, 1.0, &target) else {
-                    return;
-                };
-                let instance = fitted.instance.with_mask_color(color);
-                if blend_mode == BlendMode::SourceOver {
-                    self.push(
-                        Pipeline::TextureSourceOver,
-                        Some(texture),
-                        &instance,
-                        fitted.needs_scissor,
-                    );
-                    return;
-                }
-                let bounds = || shadow::pixel_bounds(destination, &transform, space);
-                if let Some((output, header)) = self.rare_output(blend_mode, bounds) {
-                    let source = RareSource::Texture(texture);
-                    let instance = RareInstance::Shape(&instance);
-                    self.push_rare(Program::Texture, output, source, header, instance, fitted.needs_scissor);
                 }
             }
             Draw::Layered(draw) => self.add_layered(draw),

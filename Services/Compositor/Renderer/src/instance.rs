@@ -103,9 +103,8 @@ pub(crate) struct Instance {
     /// Premultiplied RGBA. Texture draws multiply the texels by it, and fills with a gradient the gradient color.
     color: [f32; 4],
     /// Bit 0: an antialiased fill, or a bilinear texture draw. Bit 1: a texture draw with an opacity below 1. Bit 2: a
-    /// texture draw from a mask, which multiplies the color by the red channel of the texel, or a masked texture draw
-    /// by the luminance of its mask. Bit 3: a fill of a ring, see `RING`. Bit 4: a shadow, see `SHADOW`. The bits from
-    /// `PAINT_SHIFT` up hold the paint.
+    /// masked texture draw by the luminance of its mask. Bit 3: a fill of a ring, see `RING`. Bit 4: a shadow, see
+    /// `SHADOW`. The bits from `PAINT_SHIFT` up hold the paint.
     flags: u32,
     /// The clip of the draw, see clip.wgsl.
     draw_clip: u32,
@@ -114,7 +113,6 @@ pub(crate) struct Instance {
 /// Flags of `Instance`.
 const FILTERED_OR_ANTIALIASED: u32 = 1;
 const OPACITY_BELOW_ONE: u32 = 2;
-const MASK: u32 = 4;
 const LUMINANCE: u32 = 4;
 /// A fill of a ring: the bits from `PAINT_SHIFT` up hold the first texel of the data of the inner rounded rect plus 1,
 /// in place of the paint, and the paint is the color. See primitives.wgsl.
@@ -216,13 +214,6 @@ impl Instance {
     /// source-over, which only that blending gives.
     pub(crate) fn without_blitter_opacity(mut self) -> Self {
         self.flags &= !OPACITY_BELOW_ONE;
-        self
-    }
-
-    /// The same texture draw, from a mask in the premultiplied color.
-    pub(crate) fn with_mask_color(mut self, color: [f32; 4]) -> Self {
-        self.color = color;
-        self.flags |= MASK;
         self
     }
 

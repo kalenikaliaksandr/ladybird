@@ -107,32 +107,6 @@ impl ChromaSiting {
         x: ChromaPosition::CoSited,
         y: ChromaPosition::Centered,
     };
-
-    /// Chroma420SampleLocType 1: centered along both axes, as JPEG and MPEG-1 put the chroma samples.
-    pub const CENTERED: Self = Self {
-        x: ChromaPosition::Centered,
-        y: ChromaPosition::Centered,
-    };
-
-    /// Chroma420SampleLocType 2: co-sited along both axes, as ITU-R BT.2020 and BT.2100 put the chroma samples of
-    /// 4:2:0.
-    pub const CO_SITED: Self = Self {
-        x: ChromaPosition::CoSited,
-        y: ChromaPosition::CoSited,
-    };
-
-    /// The siting of Chroma420SampleLocType of ITU-T H.273, table 8, from 0 to 3. Types 4 and 5 put the chroma samples
-    /// on the second luma row, which this type cannot hold, so they give None, as other values do.
-    pub const fn from_h273(location_type: u8) -> Option<Self> {
-        let (x, y) = match location_type {
-            0 => (ChromaPosition::CoSited, ChromaPosition::Centered),
-            1 => (ChromaPosition::Centered, ChromaPosition::Centered),
-            2 => (ChromaPosition::CoSited, ChromaPosition::CoSited),
-            3 => (ChromaPosition::Centered, ChromaPosition::CoSited),
-            _ => return None,
-        };
-        Some(Self { x, y })
-    }
 }
 
 impl Default for ChromaSiting {
