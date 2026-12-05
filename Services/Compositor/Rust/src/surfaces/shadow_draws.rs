@@ -4,9 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The shadows of the GPU painter, as the Skia player draws them, see DisplayListPlayerSkia.cpp. Each shadow is one
-//! `Draw::Shadow` of the renderer. Its sigma is half its blur radius, divided as whole numbers, as the player divides
-//! it.
+//! The shadows of the GPU painter. Each shadow is one `Draw::Shadow` of the renderer. Its sigma is half its blur
+//! radius, divided as whole numbers, as the player divides it.
 //!
 //! - PaintOuterBoxShadow: the shadow rect with its radii, blurred, outside the rounded rect of the box.
 //! - PaintInnerBoxShadow: the outer shadow rect without the inner shadow rect, blurred, inside the rounded rect of the
@@ -329,9 +328,7 @@ pub(super) fn scale_of(matrix: &FloatMatrix4x4) -> f32 {
 pub const CACHED_SHADOW_DATA_TEXELS: usize = 6;
 
 /// The largest sigma in pixels that the renderer blurs with, see `MAX_SIGMA` in blur.rs of the renderer, which takes a
-/// larger one as this one. A blurred rounded rect stays within 2 levels of Skia away from the edges of its clip from a
-/// sigma of 2 up to 100, and the blurred inside of a ring up to 50. Above that, Skia's ring leaves the exact blur, by up
-/// to 45 levels at a sigma of 100, and the renderer's does not.
+/// larger one as this one.
 pub(super) const LARGEST_SIGMA: f32 = 500.0;
 
 fn checked(draw: ShadowDraw, context: &ShapeContext<'_>, out: &mut Vec<ShadowDraw>) -> Result<(), LeafFallback> {

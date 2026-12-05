@@ -238,7 +238,8 @@ pub struct ShapeContext<'a> {
     pub target: IntRect,
     pub coverages: &'a mut PathCoverages,
     pub gradients: &'a mut GradientCache,
-    /// The corner of the innermost layer, where Skia starts the pattern of the dither of gradients.
+    /// The corner of the innermost layer, where the pattern of the dither of gradients starts, so that the pattern
+    /// moves with the content of the layer, as when it scrolls.
     pub dither_origin: [i32; 2],
     /// The raster of the tile of the pattern that the command paints with, where the GPU painted it.
     pub pattern: Option<Texture>,
