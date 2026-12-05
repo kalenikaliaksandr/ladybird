@@ -11,7 +11,7 @@ use super::{Batches, RareInstance, RareSource};
 use crate::blend::{Output, Program};
 use crate::clip;
 use crate::coverage::Coverage;
-use crate::draw::{AlphaType, BlendMode, Color, Draw, Filter, IntRect, Paint, Pattern, Rect, Transform};
+use crate::draw::{AlphaType, BlendMode, Color, Draw, Filter, Paint, Pattern, Rect, Transform};
 use crate::geometry::{Edges, invert_affine};
 use crate::instance::{self, Fitted, Instance, QuadInstance, QuadKind};
 
@@ -20,9 +20,6 @@ const PATTERN_BILINEAR: u32 = 1;
 const PATTERN_REPEAT_X: u32 = 2;
 const PATTERN_REPEAT_Y: u32 = 4;
 const PATTERN_ALPHA_SHIFT: u32 = 3;
-
-/// The texels of a pattern in the data texture.
-const PATTERN_TEXELS: usize = 2;
 
 impl<'a> Batches<'a> {
     /// The paint of a pattern: the opacity as the color of the instance, and the first texel of the data of the
@@ -44,10 +41,6 @@ impl<'a> Batches<'a> {
             Some(header) => *header,
             None => {
                 let [row_x, row_y] = to_texels(pattern)?;
-                if self.gradient_texels.len() + PATTERN_TEXELS > self.gradient_capacity {
-                    self.dropped_draws += 1;
-                    return None;
-                }
                 let alpha = match source.alpha {
                     AlphaType::Premultiplied => 0,
                     AlphaType::Unpremultiplied => 1,
@@ -60,9 +53,11 @@ impl<'a> Batches<'a> {
                 } | if pattern.repeat_x { PATTERN_REPEAT_X } else { 0 }
                     | if pattern.repeat_y { PATTERN_REPEAT_Y } else { 0 }
                     | alpha << PATTERN_ALPHA_SHIFT;
-                let header = self.gradient_texels.len() as u32;
-                self.gradient_texels.push([row_x[0], row_x[1], row_x[2], flags as f32]);
-                self.gradient_texels.push([row_y[0], row_y[1], row_y[2], 0.0]);
+                let texels = [
+                    [row_x[0], row_x[1], row_x[2], flags as f32],
+                    [row_y[0], row_y[1], row_y[2], 0.0],
+                ];
+                let header = self.push_texels(&texels)?;
                 self.gradient_headers.insert(key, header);
                 header
             }
@@ -167,7 +162,7 @@ impl<'a> Batches<'a> {
     /// every pixel inside the scissor rect. Returns None if the draw draws nothing.
     fn layer_route(&mut self, mode: BlendMode) -> Option<(Output, Option<u32>)> {
         if self.is_clipped() {
-            let header = self.read_destination(Some(self.scissor_edges()), mode)?;
+            let header = self.read_destination(Some(self.scissor), mode)?;
             return Some((Output::ReadsDestination, Some(header)));
         }
         let output = match mode {
@@ -190,7 +185,7 @@ impl<'a> Batches<'a> {
         antialias: bool,
         mode: BlendMode,
     ) {
-        let region = self.scissor_edges();
+        let region = self.scissor;
         let target = self.draw_target;
         let instance = self
             .paint(paint, 1.0)
@@ -213,18 +208,7 @@ impl<'a> Batches<'a> {
     /// Adds path coverage that is composited as a layer: its quads, as `add_coverage()` adds them, and solid quads in
     /// a transparent color over the pixels of the scissor rect around them.
     fn add_layered_coverage(&mut self, coverage: &Coverage, paint: Paint<'a>, opacity: f32, mode: BlendMode) {
-        let clip = coverage.clip();
-        let target_rect = |x: u16, y: u16, width: u16, height: u16| {
-            let x = i32::try_from(i64::from(clip.x) + i64::from(x)).ok()?;
-            let y = i32::try_from(i64::from(clip.y) + i64::from(y)).ok()?;
-            Some(IntRect::new(x, y, i32::from(width), i32::from(height)))
-        };
-        let needed: usize = coverage
-            .quads()
-            .filter(|quad| quad.alpha_column.is_some())
-            .map(|quad| usize::from(quad.width) * 4)
-            .sum();
-        if needed > self.free_alpha_bytes() {
+        if coverage.alpha_bytes(|_| true) > self.free_alpha_bytes() {
             self.dropped_draws += 1;
             return;
         }
@@ -251,35 +235,21 @@ impl<'a> Batches<'a> {
                 );
             }
         };
-        for quad in coverage.quads() {
-            let Some(rect) = target_rect(quad.x, quad.y, quad.width, quad.height) else {
-                continue;
-            };
-            let Some(inside) = self.place_in_scissor(rect) else {
-                continue;
-            };
-            let Some(column) = quad.alpha_column else {
-                let solid = QuadInstance::new(rect, QuadKind::Solid, 0, color, paint, &target, inside);
-                push(self, solid, None);
-                continue;
-            };
-            let start = column as usize * 4;
-            let Some(mut bytes) = coverage.alphas().get(start..start + usize::from(quad.width) * 4) else {
-                continue;
-            };
-            let mut x = rect.x;
-            while let Some((texture, first_column, columns)) = self.append_alpha_columns(bytes) {
-                let part = IntRect::new(x, rect.y, columns as i32, rect.height);
-                let kind = QuadKind::AlphaColumns;
-                let columns_quad = QuadInstance::new(part, kind, first_column, color, paint, &target, inside);
-                push(self, columns_quad, Some(texture));
-                x += columns as i32;
-                bytes = &bytes[columns * 4..];
-            }
-        }
+        self.add_coverage_quads(
+            coverage,
+            (0, 0),
+            Self::place_in_scissor,
+            |batches, (rect, kind, source, inside), texture| {
+                push(
+                    batches,
+                    QuadInstance::new(rect, kind, source, color, paint, &target, inside),
+                    texture,
+                );
+            },
+        );
         // The pixels that no quad of the coverage covers hold nothing of the layer.
         let mut uncovered = Vec::new();
-        clip::uncovered_rects(coverage, self.scissor_edges(), &mut uncovered);
+        clip::uncovered_rects(coverage, self.scissor, &mut uncovered);
         for rect in uncovered {
             let transparent = QuadInstance::new(rect, QuadKind::Solid, 0, [0.0; 4], 0, &target, true);
             push(self, transparent, None);
