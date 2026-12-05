@@ -221,7 +221,8 @@ impl Module {
 /// clip.wgsl.
 #[derive(Clone)]
 pub(crate) struct Layouts {
-    /// Group 1 is empty, groups 2 and 3 hold the mask texture and the alpha texture of quads.
+    /// Group 1 has the layout of `texture` and fills do not read it, groups 2 and 3 hold the mask texture and the alpha
+    /// texture of quads.
     pub(crate) fill: wgpu::PipelineLayout,
     /// Group 1 is the texture.
     pub(crate) texture: wgpu::PipelineLayout,
