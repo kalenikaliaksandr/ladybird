@@ -402,47 +402,34 @@ fn image_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
     let rect = vec4<f32>(varyings.rect0);
     let alpha_type = varyings.params.y & 3u;
     let conversion = varyings.params.y >> 2u;
+    // As image draws: one level, or two mixed, and the filtered color is not rounded.
     var color: vec4<f32>;
-    if varyings.params.z != 0u || conversion != 0u {
-        // As image draws with mip levels or of converted texels: one level, or two mixed, and the filtered color is
-        // not rounded.
-        if varyings.params.z == 0u {
-            color = image_texel(point, rect, varyings.params.x != 0u);
-        } else {
-            let first = varyings.params.z - 1u;
-            let weight = bitcast<f32>(varyings.params.w);
-            color = image_level(point, rect, first);
-            if weight > 0.0 {
-                color = mix(color, image_level(point, rect, first + 1u), weight);
-            }
+    if varyings.params.z == 0u {
+        color = image_texel(point, rect, varyings.params.x != 0u);
+    } else {
+        let first = varyings.params.z - 1u;
+        let weight = bitcast<f32>(varyings.params.w);
+        color = image_level(point, rect, first);
+        if weight > 0.0 {
+            color = mix(color, image_level(point, rect, first + 1u), weight);
         }
-        if alpha_type == 2u {
-            color.a = 1.0;
-        }
-        if conversion != 0u {
-            // The conversion reads the color without premultiplication, and its result is clamped as for image draws.
-            if alpha_type != 1u {
-                color = vec4<f32>(select(vec3<f32>(0.0), color.rgb / color.a, color.a > 0.0), color.a);
-            }
-            let linear = source_to_linear(color.rgb, conversion - 1u);
-            let srgb = select(linear_to_srgb(linear), linear, conversion_texel(conversion - 1u).w > 0.5);
-            return clamp(vec4<f32>(srgb * color.a, color.a), vec4<f32>(0.0), vec4<f32>(1.0)) * coverage;
-        }
-        if alpha_type == 1u {
-            color = vec4<f32>(color.rgb * color.a, color.a);
-        }
-        return color * coverage;
     }
-    color = image_texel(point, rect, varyings.params.x != 0u);
     if alpha_type == 2u {
         color.a = 1.0;
     }
-    // As image draws do, the filtered color is rounded to 8 bits and premultiplied as 8-bit colors are.
-    color = round(color * 255.0);
-    if alpha_type == 1u {
-        color = vec4<f32>(floor((color.rgb * color.a + 127.0) / 255.0), color.a);
+    if conversion != 0u {
+        // The conversion reads the color without premultiplication, and its result is clamped as for image draws.
+        if alpha_type != 1u {
+            color = vec4<f32>(select(vec3<f32>(0.0), color.rgb / color.a, color.a > 0.0), color.a);
+        }
+        let linear = source_to_linear(color.rgb, conversion - 1u);
+        let srgb = select(linear_to_srgb(linear), linear, conversion_texel(conversion - 1u).w > 0.5);
+        return clamp(vec4<f32>(srgb * color.a, color.a), vec4<f32>(0.0), vec4<f32>(1.0)) * coverage;
     }
-    return color / 255.0 * coverage;
+    if alpha_type == 1u {
+        color = vec4<f32>(color.rgb * color.a, color.a);
+    }
+    return color * coverage;
 }
 
 // The texel of the base level of the texture of an image node at `point`: the nearest one, or bilinear filtered.

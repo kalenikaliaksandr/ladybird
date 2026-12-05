@@ -101,9 +101,9 @@ pub(crate) struct Instance {
     radii_y: [f32; 4],
     /// Premultiplied RGBA. Texture draws multiply the texels by it, and fills with a gradient the gradient color.
     color: [f32; 4],
-    /// Bit 0: an antialiased fill, or a bilinear texture draw. Bit 1: a texture draw with an opacity below 1. Bit 2: a
-    /// masked texture draw by the luminance of its mask. Bit 3: a fill of a ring, see `RING`. Bit 4: a shadow, see
-    /// `SHADOW`. The bits from `PAINT_SHIFT` up hold the paint.
+    /// Bit 0: an antialiased fill, or a bilinear texture draw. Bit 2: a masked texture draw by the luminance of its
+    /// mask. Bit 3: a fill of a ring, see `RING`. Bit 4: a shadow, see `SHADOW`. The bits from `PAINT_SHIFT` up hold the
+    /// paint.
     flags: u32,
     /// The clip of the draw, see clip.wgsl.
     draw_clip: u32,
@@ -111,7 +111,6 @@ pub(crate) struct Instance {
 
 /// Flags of `Instance`.
 const FILTERED_OR_ANTIALIASED: u32 = 1;
-const OPACITY_BELOW_ONE: u32 = 2;
 const LUMINANCE: u32 = 4;
 /// A fill of a ring: the bits from `PAINT_SHIFT` up hold the first texel of the data of the inner rounded rect plus 1,
 /// in place of the paint, and the paint is the color. See primitives.wgsl.
@@ -206,13 +205,6 @@ impl Instance {
     /// The same draw over the quad `edges` in local space, which must lie inside its quad.
     pub(crate) fn with_quad(mut self, edges: [f32; 4]) -> Self {
         self.quad = edges;
-        self
-    }
-
-    /// The same texture draw, with its texels scaled by the opacity, without the blending of Skia's blitter for
-    /// source-over, which only that blending gives.
-    pub(crate) fn without_blitter_opacity(mut self) -> Self {
-        self.flags &= !OPACITY_BELOW_ONE;
         self
     }
 
@@ -1049,9 +1041,8 @@ pub(crate) fn texture(
     ];
     let target_to_texel = multiply(&local_to_texel, &projection.target_to_local);
     let opacity = if opacity.is_nan() { 0.0 } else { opacity.clamp(0.0, 1.0) };
-    // Skia rounds the opacity of a paint to 8 bits.
+    // The opacity is rounded to 8 bits, as for images.
     let opacity_255 = (opacity * 255.0 + 0.5).floor();
-    let scales_like_skia = opacity_255 < 255.0;
     let instance = Instance {
         to_clip: projection.to_clip(target),
         to_local: rows_to_f32(&target_to_texel),
@@ -1064,7 +1055,7 @@ pub(crate) fn texture(
             FILTERED_OR_ANTIALIASED
         } else {
             0
-        } | if scales_like_skia { OPACITY_BELOW_ONE } else { 0 },
+        },
         draw_clip: target.clip,
     };
     Some(Fitted {

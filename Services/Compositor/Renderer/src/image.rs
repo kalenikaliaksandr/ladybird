@@ -59,9 +59,6 @@ const CLIP: u32 = 1 << 5;
 const MODE_SHIFT: u32 = 6;
 /// The output is the coverage in every channel. The first half of a draw with `BlendMode::Source` and antialiasing.
 const ERASE: u32 = 1 << 10;
-/// The filtered color is rounded to 8 bits before it is premultiplied and blended. Skia's CPU raster backend does this
-/// for draws without mipmaps, and keeps floats for draws with mipmaps, whether they read a mip level or not.
-const ROUNDED: u32 = 1 << 11;
 /// The bits from here on hold the first texel of the data of the conversion of the texels to sRGB in the data texture,
 /// plus 1, see images_converted.wgsl, or 0 for texels in sRGB.
 pub(crate) const CONVERSION_SHIFT: u32 = 12;
@@ -69,9 +66,6 @@ pub(crate) const CONVERSION_SHIFT: u32 = 12;
 /// The opacity of a draw in levels, 0 to 255, is stored times this value next to its first mip level, which is below
 /// this value. Both are whole numbers, which a float holds exactly. images.wgsl has the same values.
 const OPACITY_STEP: f32 = 16.0;
-/// Added to that sum for a draw that Skia's CPU raster backend draws with its blitter of unscaled images, which scales
-/// a color by an opacity in another way than its other code, see `ImageInstance::with_opacity()`.
-const UNSCALED: f32 = OPACITY_STEP * 256.0;
 
 /// The variants of the image pipelines, see SIMPLE_ONLY and SIMPLE_MIPMAPS in images.wgsl. A variant draws the draws of
 /// those before it too.
@@ -144,14 +138,11 @@ impl ImageInstance {
         (self.sampling[2] % OPACITY_STEP) as u32 + u32::from(self.sampling[3] > 0.0)
     }
 
-    /// The same draw with an opacity, which is rounded to 8 bits. Returns the opacity in levels with it. `unscaled`
-    /// tells that the draw puts each texel on one pixel: Skia then scales a channel c in levels by the opacity a as
-    /// floor(c * (a + 1) / 256), and else as floor((c * a + 255) / 256).
-    pub(crate) fn with_opacity(mut self, opacity: f32, unscaled: bool) -> (Self, u32) {
+    /// The same draw with an opacity, which is rounded to 8 bits. Returns the opacity in levels with it.
+    pub(crate) fn with_opacity(mut self, opacity: f32) -> (Self, u32) {
         let opacity = if opacity.is_nan() { 0.0 } else { opacity.clamp(0.0, 1.0) };
         let levels = (opacity * 255.0 + 0.5).floor();
-        let blitter = if unscaled { UNSCALED } else { 0.0 };
-        self.sampling[2] = self.sampling[2] % OPACITY_STEP + OPACITY_STEP * levels + blitter;
+        self.sampling[2] = self.sampling[2] % OPACITY_STEP + OPACITY_STEP * levels;
         (self, levels as u32)
     }
 
@@ -361,27 +352,6 @@ pub(crate) fn image(
     )
 }
 
-/// True if a draw of `source` into `destination` puts each texel on one pixel: both rects have the same size and lie on
-/// whole numbers, and the transform does nothing or moves by whole pixels.
-pub(crate) fn is_unscaled(source: Rect, destination: Rect, transform: &Transform) -> bool {
-    let whole = |rect: Rect| {
-        [rect.x, rect.y, rect.width, rect.height]
-            .iter()
-            .all(|value| value.fract() == 0.0)
-    };
-    let (x, y) = (transform.elements[0][3], transform.elements[1][3]);
-    let mut moved_back = *transform;
-    moved_back.elements[0][3] = 0.0;
-    moved_back.elements[1][3] = 0.0;
-    moved_back == Transform::IDENTITY
-        && x.fract() == 0.0
-        && y.fract() == 0.0
-        && whole(source)
-        && whole(destination)
-        && source.width == destination.width
-        && source.height == destination.height
-}
-
 /// Makes the instance of `Draw::DrawImageRepeated`. Returns None if nothing would be drawn.
 pub(crate) fn repeated(
     texture: SourceTexture,
@@ -495,7 +465,6 @@ fn build(
 
     // A draw is opaque unless `ImageInstance::with_opacity()` says otherwise.
     let mut sampling = [period[0] as f32, period[1] as f32, OPACITY_STEP * 255.0, 0.0];
-    let rounded = if texture.converted { 0 } else { ROUNDED };
     // A map that puts each pixel center on a texel center makes every filter read that texel alone: the weights of the
     // other taps are 0, and a texel rounds to itself. The nearest filter reads it with one load.
     let filter = if modes == (AxisMode::Clamp, AxisMode::Clamp) && on_texel_centers(&target_to_texel) {
@@ -504,8 +473,8 @@ fn build(
         common.filter
     };
     match filter {
-        Filter::Nearest => flags |= rounded,
-        Filter::Bilinear => flags |= BILINEAR | rounded,
+        Filter::Nearest => {}
+        Filter::Bilinear => flags |= BILINEAR,
         Filter::BilinearMipmap => {
             flags |= BILINEAR;
             // Mip levels mix in the texels next to a source that is not the whole texture.

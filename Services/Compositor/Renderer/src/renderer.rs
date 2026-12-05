@@ -4362,7 +4362,7 @@ impl<'a> Batches<'a> {
                             self.rare_output(mode, bounds)
                         };
                         if let Some((output, header)) = route {
-                            let instance = RareInstance::Shape(&instance.without_blitter_opacity());
+                            let instance = RareInstance::Shape(instance);
                             let source = RareSource::Texture(texture);
                             self.push_rare(Program::Texture, output, source, header, instance, needs_scissor);
                         }
@@ -4428,8 +4428,7 @@ impl<'a> Batches<'a> {
                     // Only a draw with an opacity below 1 scales its color. The others, as all images of a page, keep
                     // the instance of an opaque draw, which `image::image()` made.
                     if opacity < 1.0 || opacity.is_nan() {
-                        let unscaled = image::is_unscaled(source, destination, &transform);
-                        let (instance, levels) = fitted.instance.with_opacity(opacity, unscaled);
+                        let (instance, levels) = fitted.instance.with_opacity(opacity);
                         if levels == 0 && blend::keeps_destination_under_transparent(blend_mode) {
                             return;
                         }
@@ -6052,9 +6051,6 @@ impl<'a> Batches<'a> {
                         &Target::of_space(self.space),
                     );
                     let mut instance = match instance {
-                        Some(fitted) if draw.blend_mode != BlendMode::SourceOver => {
-                            fitted.instance.without_blitter_opacity()
-                        }
                         Some(fitted) => fitted.instance,
                         None => Instance::zeroed(),
                     };

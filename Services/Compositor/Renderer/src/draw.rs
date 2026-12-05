@@ -524,8 +524,7 @@ pub enum Draw<'a> {
         destination: Rect,
         transform: Transform,
         filter: Filter,
-        /// Below 1, the opacity is rounded to 8 bits, and the texels are scaled and blended with it as Skia's CPU
-        /// blitter does for a layer with an opacity. The result is then within one level of Skia's.
+        /// Multiplies the texels. It is rounded to 8 bits.
         opacity: f32,
         blend_mode: BlendMode,
     },
@@ -557,11 +556,9 @@ pub enum Draw<'a> {
         opacity: f32,
         blend_mode: BlendMode,
     },
-    /// Draws the texels of `source` into `destination`, as Skia's CPU raster backend draws an image rect: the texels
-    /// are filtered as the alpha type of the texture says, and `constraint` tells which texels the filter may read. A
-    /// source that reaches past the texture is cut to it, and the destination with it. Without `Filter::BilinearMipmap`,
-    /// the filtered color is rounded to 8 bits before it is premultiplied and blended, as Skia does. Nothing is drawn
-    /// if the texture is the target of the list or the page of a mask atlas.
+    /// Draws the texels of `source` into `destination`: the texels are filtered as the alpha type of the texture says,
+    /// and `constraint` tells which texels the filter may read. A source that reaches past the texture is cut to it, and
+    /// the destination with it. Nothing is drawn if the texture is the target of the list or the page of a mask atlas.
     DrawImage {
         texture: &'a Texture,
         /// In texels.
@@ -575,16 +572,15 @@ pub enum Draw<'a> {
         antialias: bool,
         /// Limits the draw to a rounded rect in local space, always with antialiasing.
         clip: Option<&'a RoundedRect>,
-        /// Multiplies the color of the image, as the global alpha of a 2D canvas does. It is rounded to 8 bits, and
-        /// below 1, each premultiplied channel c in levels becomes floor(c * (opacity + 1) / 256) before the blend, as
-        /// Skia's CPU raster backend scales an image that it draws with an alpha.
+        /// Multiplies the premultiplied color of the image, as the global alpha of a 2D canvas does. It is rounded to 8
+        /// bits.
         opacity: f32,
         blend_mode: BlendMode,
     },
     /// Fills `area` with copies of the texels of `source`, as a repeating image shader fills. Every copy is
     /// filtered as one image: at the seam between two copies that touch, the filter reads the texels of the next copy,
-    /// and next to a gap or on an axis without repeat, transparent texels. The rules of `DrawImage` for the alpha type,
-    /// the rounding and the texture hold.
+    /// and next to a gap or on an axis without repeat, transparent texels. The rules of `DrawImage` for the alpha type
+    /// and the texture hold.
     DrawImageRepeated {
         texture: &'a Texture,
         /// In texels. Nothing is drawn if it is not a rect of whole texels inside the texture.
@@ -615,7 +611,7 @@ pub enum Draw<'a> {
         destination: Rect,
         transform: Transform,
         filter: Filter,
-        /// As for `DrawTexture`. Below 1, the masked texels are rounded to 8 bits first, as a layer holds them.
+        /// As for `DrawTexture`.
         opacity: f32,
     },
     /// Draws the coverage of the shape, blurred, in the color with source-over blending, as Skia's mask filter of the

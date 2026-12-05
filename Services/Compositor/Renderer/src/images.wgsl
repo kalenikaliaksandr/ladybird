@@ -49,7 +49,6 @@ const CLIP: u32 = 32u;
 // Two bits for the mode of x, then two bits for the mode of y.
 const MODE_SHIFT: u32 = 6u;
 const ERASE: u32 = 1024u;
-const ROUNDED: u32 = 2048u;
 // The bits of the flags above this hold the first texel of the data of the conversion in the data texture, plus 1, see
 // images_converted.wgsl. image.rs has the same value.
 const CONVERSION_SHIFT: u32 = 12u;
@@ -320,24 +319,12 @@ fn filtered_color(varyings: Varyings) -> vec4<f32> {
     return color;
 }
 
-// The opacity of a draw in levels is stored times this value in sampling.z, above its first mip level, and above the
-// opacity, whether the draw puts each texel on one pixel, as in image.rs.
+// The opacity of a draw in levels is stored times this value in sampling.z, above its first mip level, as in image.rs.
 const OPACITY_STEP: u32 = 16u;
 
-// The premultiplied color times the opacity of the draw. Below an opacity of 1, the color is rounded to 8 bits and
-// scaled as Skia's CPU raster backend scales the color of an image that it draws with an alpha: one way in its blitter
-// of unscaled images, another way in its other code.
+// The premultiplied color times the opacity of the draw.
 fn with_opacity(color: vec4<f32>, varyings: Varyings) -> vec4<f32> {
-    let packed = floor(varyings.sampling.z / f32(OPACITY_STEP));
-    let opacity = packed % 256.0;
-    if opacity >= 255.0 {
-        return color;
-    }
-    let levels = round(color * 255.0);
-    if packed >= 256.0 {
-        return floor(levels * (opacity + 1.0) / 256.0) / 255.0;
-    }
-    return floor((levels * opacity + 255.0) / 256.0) / 255.0;
+    return color * (floor(varyings.sampling.z / f32(OPACITY_STEP)) / 255.0);
 }
 
 // The premultiplied color of the image at the pixel.
@@ -374,14 +361,6 @@ fn simple_color(varyings: Varyings) -> vec4<f32> {
     let alpha = (flags >> ALPHA_SHIFT) & 3u;
     if alpha == OPAQUE {
         color.a = 1.0;
-    }
-    if (flags & ROUNDED) != 0u {
-        // As image_color_without_opacity() rounds it.
-        color = round(color * 255.0);
-        if alpha == UNPREMULTIPLIED {
-            color = vec4<f32>(floor((color.rgb * color.a + 127.0) / 255.0), color.a);
-        }
-        return color / 255.0;
     }
     if alpha == UNPREMULTIPLIED {
         color = vec4<f32>(color.rgb * color.a, color.a);
@@ -425,16 +404,7 @@ fn level_texel(level: u32, texel: vec2<i32>) -> vec4<f32> {
 fn image_color_without_opacity(varyings: Varyings) -> vec4<f32> {
     let flags = varyings.flags;
     var color = filtered_color(varyings);
-    let unpremultiplied = ((flags >> ALPHA_SHIFT) & 3u) == UNPREMULTIPLIED;
-    if (flags & ROUNDED) != 0u {
-        // As in Skia, the filtered color is rounded to 8 bits, and premultiplied as 8-bit colors are. The products are
-        // whole numbers below 2^16, which floats hold exactly.
-        color = round(color * 255.0);
-        if unpremultiplied {
-            color = vec4<f32>(floor((color.rgb * color.a + 127.0) / 255.0), color.a);
-        }
-        color /= 255.0;
-    } else if unpremultiplied {
+    if ((flags >> ALPHA_SHIFT) & 3u) == UNPREMULTIPLIED {
         color = vec4<f32>(color.rgb * color.a, color.a);
     }
     return color;
