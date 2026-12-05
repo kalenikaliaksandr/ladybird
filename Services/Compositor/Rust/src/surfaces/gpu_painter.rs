@@ -884,9 +884,7 @@ pub enum LeafFallback {
     Perspective,
     /// The shape is filled or stroked with a pattern.
     ShapePaintStyle,
-    /// The gradient interpolates in a color space that Skia does not know.
-    GradientColorSpace,
-    /// The geometry of the gradient has no size, which Skia draws in a way that was not measured.
+    /// A repeating gradient has no size, where it takes the average of its colors.
     GradientDegenerate,
     /// A gradient on coverage in pixels of the target, under a matrix with perspective.
     GradientPerspective,
@@ -953,12 +951,11 @@ pub enum LeafFallback {
 }
 
 impl LeafFallback {
-    const ALL: [Self; 36] = [
+    const ALL: [Self; 35] = [
         Self::ClipNotRect,
         Self::Matrix,
         Self::Perspective,
         Self::ShapePaintStyle,
-        Self::GradientColorSpace,
         Self::GradientDegenerate,
         Self::GradientPerspective,
         Self::GradientTooLarge,
@@ -998,7 +995,6 @@ impl LeafFallback {
             Self::Matrix => "matrix",
             Self::Perspective => "perspective",
             Self::ShapePaintStyle => "shape_paint_style",
-            Self::GradientColorSpace => "gradient_color_space",
             Self::GradientDegenerate => "gradient_degenerate",
             Self::GradientPerspective => "gradient_perspective",
             Self::GradientTooLarge => "gradient_too_large",
