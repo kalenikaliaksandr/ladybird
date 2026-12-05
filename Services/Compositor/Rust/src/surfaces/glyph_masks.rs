@@ -9,7 +9,8 @@
 //! Skia draws a glyph of a run from a mask: one byte of coverage per pixel, which it blends with the color of the run at
 //! whole pixels. The host makes the masks here. On Linux, FreeType renders the outline of each glyph, and the host adjusts
 //! its coverage by the luminance class of the color. On macOS, CoreGraphics draws each glyph alone in black, and the host
-//! adjusts its coverage by a class of the color. These give the masks that Skia draws, except for a synthetic bold.
+//! adjusts its coverage by a class of the color; FreeType renders the fonts that come from fontconfig, as on Linux. These
+//! give the masks that Skia draws, except for a synthetic bold.
 //! Elsewhere, Skia draws one glyph alone into a small surface, as it draws it in a run. So the GPU blends the same
 //! coverage at the same pixels. One atlas of the renderer holds the masks of the whole Compositor.
 //!
@@ -39,9 +40,10 @@
 //!    matrix, and adds 1/8 on both axes: a mask depends on the quarter of a pixel along x and along y, and on the
 //!    linear part of the matrix, which takes the place of its scale in the strike. Where the matrix turns by a multiple
 //!    of 90 degrees, only the axis that the text runs along has quarters, and Skia adds 1/2 along the other, as along y
-//!    in rule 2. The masks of such a strike change with any change of the angle, so an animation makes new masks in
-//!    each frame. The painter makes at most `MOST_TRANSFORMED_MASKS_PER_FRAME` of them in a frame, and drops the
-//!    strikes of matrices that were not drawn for `TRANSFORMED_STRIKE_FRAMES` frames.
+//!    in rule 2. On macOS, the same holds wherever the matrix keeps the baseline of page text horizontal or vertical,
+//!    as under a skew along x. The masks of such a strike change with any change of the angle, so an animation makes
+//!    new masks in each frame. The painter makes at most `MOST_TRANSFORMED_MASKS_PER_FRAME` of them in a frame, and
+//!    drops the strikes of matrices that were not drawn for `TRANSFORMED_STRIKE_FRAMES` frames.
 //! 7. Skia places the glyphs of LCD text as those of gray text. Its LCD masks depend on the color through the top 3
 //!    bits of each channel, each of which sets the coverage of its part of the pixel, and through the alpha, which
 //!    Skia applies to the coverage in whole steps of 1/32.
@@ -155,11 +157,14 @@ impl RunMatrix {
         }
     }
 
-    /// Which axes get quarters of a pixel, see rule 6.
-    fn subpixel_axes(&self) -> (bool, bool) {
-        if self.b == 0.0 && self.c == 0.0 {
+    /// Which axes get quarters of a pixel, for text that is snapped to its baseline or not, see rule 6.
+    fn subpixel_axes(&self, snaps_baseline: bool) -> (bool, bool) {
+        // NB: On macOS, Skia was measured to keep the baseline on whole pixels wherever the matrix keeps it horizontal
+        //     or vertical, as under a skew along x. Elsewhere only quarter turns were measured.
+        let snaps_any_baseline = snaps_baseline && cfg!(target_os = "macos");
+        if self.b == 0.0 && (self.c == 0.0 || snaps_any_baseline) {
             (true, false)
-        } else if self.a == 0.0 && self.d == 0.0 {
+        } else if self.a == 0.0 && (self.d == 0.0 || snaps_any_baseline) {
             (false, true)
         } else {
             (true, true)
@@ -622,7 +627,7 @@ impl GlyphCache {
         };
         let (subpixel_x, subpixel_y) = match run.matrix {
             None => (true, !run.snaps_baseline),
-            Some(m) => m.subpixel_axes(),
+            Some(m) => m.subpixel_axes(run.snaps_baseline),
         };
         let shift = |subpixel: bool| if subpixel { 0.125 } else { 0.5 };
         let color = color_key(run.color, &font);

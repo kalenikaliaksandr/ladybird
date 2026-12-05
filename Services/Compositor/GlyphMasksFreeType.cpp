@@ -479,6 +479,7 @@ void make_masks(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, FreeType
     }
 }
 
+#if defined(USE_FONTCONFIG)
 FT_LcdFilter to_freetype_lcd_filter(Gfx::FontLcdFilter filter)
 {
     switch (filter) {
@@ -493,6 +494,7 @@ FT_LcdFilter to_freetype_lcd_filter(Gfx::FontLcdFilter filter)
     }
     VERIFY_NOT_REACHED();
 }
+#endif
 
 }
 
@@ -514,12 +516,14 @@ void make_lcd_glyph_masks_with_freetype(Gfx::Font const& font, RustFFI::FfiGlyph
 {
     // NB: A build of FreeType without LCD filters answers an error here, and renders each part from the outline at the
     //     place of the part instead.
+#if defined(USE_FONTCONFIG)
     static bool filter_is_set = false;
     if (!filter_is_set) {
         filter_is_set = true;
         if (auto library = FaceCache::the().library())
             (void)FT_Library_SetLcdFilter(library, to_freetype_lcd_filter(Gfx::GlobalFontConfig::the().lcd_filter()));
     }
+#endif
     bool is_vertical = order == Gfx::FontSubpixelOrder::VerticalRGB || order == Gfx::FontSubpixelOrder::VerticalBGR;
     bool swaps_parts = order == Gfx::FontSubpixelOrder::BGR || order == Gfx::FontSubpixelOrder::VerticalBGR;
     make_masks(font, run, settings, color, requests, is_vertical ? Channels::Vertical : Channels::Horizontal, swaps_parts, receiver, receive, left_over);
