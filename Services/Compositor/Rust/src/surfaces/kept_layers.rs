@@ -14,17 +14,18 @@
 //! The painter draws such a layer once. A layer that the replay pushes right on top of the polygon of a part, without a
 //! filter or a backdrop filter, has bounds that do not depend on the polygon: the content bounds of the layer under its
 //! matrix, which can have perspective, within the clip below the polygon. While the layer is open, the painter hashes
-//! every call that it takes, with the parameters, the matrix and the bounds of the layer, see `CallHasher`, and the
-//! renders of the lists inside wait, see `GpuComposition::begin_deferral()`. When the layer closes:
+//! every call that it takes, with the parameters, the matrix and the bounds of the layer, see `CallHasher`. When the
+//! layer closes:
 //!
-//! 1. Where an earlier part of this paint kept a layer with the same hash, the waiting renders are dropped, and the
-//!    texture of that layer goes into the target through the polygon of this part.
-//! 2. Else the waiting renders run in their order, the layer closes as any other layer, and the painter keeps its
-//!    texture for the rest of the paint, within `MOST_KEPT_LAYER_BYTES` for all kept textures.
+//! 1. Where an earlier part of this paint kept a layer with the same hash, the lists that went into the queue of the
+//!    painter while the layer was open are dropped, and the texture of that layer goes into the target through the
+//!    polygon of this part.
+//! 2. Else the layer closes as any other layer, and the painter keeps its texture for the rest of the paint, within
+//!    `MOST_KEPT_LAYER_BYTES` for all kept textures.
 //!
 //! A layer with a call that the hash cannot tell apart from others, as a draw of a surface whose pixels can change, is
-//! not kept: its renders run when it closes. A call that needs the GPU work of the paint so far, as a flush, ends the
-//! wait: the renders run at once, and the layer is not kept.
+//! not kept. Where the lists of the layers around it went into the queue while it was open, as for a backdrop filter,
+//! the layer is neither dropped nor kept.
 
 use crate::surfaces::painter_calls::Call;
 use libcompositing_rust::display_list::commands::{
