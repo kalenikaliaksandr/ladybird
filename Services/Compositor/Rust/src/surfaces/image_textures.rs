@@ -63,6 +63,10 @@ struct ImageKey {
     frame_id: u64,
 }
 
+/// Where the cache holds a texture, see `ImageTextures::textures()`.
+#[derive(Clone, Copy)]
+pub struct ImageSlot(ImageKey);
+
 struct ImageEntry {
     /// The identity of the pixels that the texture holds, or that could not go into a texture.
     pixels_id: u64,
@@ -355,6 +359,21 @@ impl ImageTextures {
     pub fn end_frame(&mut self) -> ImageCounters {
         self.frame_start = self.clock;
         std::mem::take(&mut self.counters)
+    }
+
+    /// The textures, each with the slot that `replace_texture()` takes.
+    pub fn textures(&self) -> Vec<(ImageSlot, Texture)> {
+        self.entries
+            .iter()
+            .filter_map(|(key, entry)| Some((ImageSlot(*key), entry.texture.as_ref().ok()?.clone())))
+            .collect()
+    }
+
+    /// Puts a texture with the same texels in place of that of the slot, as one in new memory.
+    pub fn replace_texture(&mut self, slot: ImageSlot, texture: Texture) {
+        if let Some(Ok(held)) = self.entries.get_mut(&slot.0).map(|entry| &mut entry.texture) {
+            *held = texture;
+        }
     }
 
     /// The textures and the bytes of GPU memory that they take, with their mip levels.

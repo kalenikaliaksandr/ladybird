@@ -409,7 +409,16 @@ impl Renderer {
         }
     }
 
-    /// Makes the page larger and copies its texels into the new texture.
+    /// Moves the pages of the atlas into new memory, see `create_texture_like()`. The regions stay where they are.
+    pub fn move_atlas_pages(&mut self, atlas: &mut Atlas) {
+        for index in 0..atlas.pages.len() {
+            let texture = &atlas.pages[index].texture;
+            let (width, height) = (texture.width(), texture.height());
+            self.grow_page(atlas, index, width, height);
+        }
+    }
+
+    /// Makes the page larger, or a page of the same size in new memory, and copies its texels into the new texture.
     fn grow_page(&mut self, atlas: &mut Atlas, index: usize, width: u32, height: u32) {
         let texture = self.create_atlas_texture(atlas.format, width, height);
         // The changes that wait go into the old texture first, which the copy then carries over.
@@ -425,8 +434,11 @@ impl Renderer {
         drop(old);
         page.texels = Arc::new(Mutex::new(texels));
         page.bytes = PageBytes::new(self.atlas_bytes(), &texture, &page.texels);
+        let grows = (width, height) != (page.texture.width(), page.texture.height());
         page.texture = texture;
-        page.allocator.grow(size2(width as i32, height as i32));
+        if grows {
+            page.allocator.grow(size2(width as i32, height as i32));
+        }
     }
 }
 

@@ -399,6 +399,13 @@ impl GlyphCache {
         }
     }
 
+    /// Moves the pages of the atlases into new memory, see `Renderer::move_atlas_pages()`.
+    pub fn move_atlas_pages(&mut self, renderer: &mut Renderer) {
+        renderer.move_atlas_pages(&mut self.atlas);
+        renderer.move_atlas_pages(&mut self.lcd_atlas);
+        renderer.move_atlas_pages(&mut self.color_atlas);
+    }
+
     /// The atlas of the masks of one channel.
     pub fn atlas(&self) -> &Atlas {
         &self.atlas
