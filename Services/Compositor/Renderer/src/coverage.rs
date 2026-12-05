@@ -121,6 +121,21 @@ impl Coverage {
         })
     }
 
+    /// The rect of the quad in target pixels, or None where it does not fit i32.
+    pub(crate) fn target_rect(&self, quad: &CoverageQuad) -> Option<IntRect> {
+        let x = i32::try_from(i64::from(self.clip.x) + i64::from(quad.x)).ok()?;
+        let y = i32::try_from(i64::from(self.clip.y) + i64::from(quad.y)).ok()?;
+        Some(IntRect::new(x, y, i32::from(quad.width), i32::from(quad.height)))
+    }
+
+    /// The coverage bytes of the quads with an alpha column whose rects in target pixels `keep` takes.
+    pub(crate) fn alpha_bytes(&self, keep: impl Fn(IntRect) -> bool) -> usize {
+        self.quads()
+            .filter(|quad| quad.alpha_column.is_some() && self.target_rect(quad).is_some_and(&keep))
+            .map(|quad| usize::from(quad.width) * 4)
+            .sum()
+    }
+
     /// Sets each pixel of the clip rect to the mean of the 4 by 4 pixels of `samples` that it holds, where `samples` is
     /// the coverage of the clip rect scaled by 4. A pixel is then one tile of `samples`, and a row of strips is four rows
     /// of strips of `samples`.

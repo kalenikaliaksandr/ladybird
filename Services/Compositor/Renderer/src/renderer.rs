@@ -11,7 +11,7 @@ use crate::blur::{
     PooledTexture, Shelves, TexturePool,
 };
 use crate::clip::{self, Clip, ClipElement, ClipMode, ClipShape, Mechanism, PlannedClip};
-use crate::coverage::{Coverage, CoverageQuad};
+use crate::coverage::Coverage;
 use crate::draw::{
     AlphaType, BackdropFilter, BlendMode, Color, Draw, FilteredTexture, IntRect, MaskPlacement, Paint, Rect,
     RoundedRect, RoundedRectRing, Shadow, TargetPart, Transform,
@@ -4655,11 +4655,6 @@ impl<'a> Batches<'a> {
         };
     }
 
-    /// The scissor rect, as edges.
-    fn scissor_edges(&self) -> Edges {
-        self.scissor
-    }
-
     /// Plans the rects of a texture drawn through a filter graph over the pixels that the draw can touch, and adds the
     /// draw of the result, whose instance the run of the graph fills in.
     fn add_filtered(&mut self, draw: &'a FilteredTexture<'a>) {
@@ -4690,7 +4685,7 @@ impl<'a> Batches<'a> {
                 edges[3] + shift.1,
             ]
         });
-        let region = self.scissor_edges();
+        let region = self.scissor;
         let Some(geometry) = filter::geometry(draw.graph, inside, region, &mut self.kernels) else {
             self.dropped_draws += 1;
             return;
@@ -4743,7 +4738,7 @@ impl<'a> Batches<'a> {
     fn add_backdrop(&mut self, draw: &'a BackdropFilter<'a>) {
         let target = self.space;
         let Some(region) = shadow::pixel_bounds(draw.region.rect, &Transform::IDENTITY, target)
-            .and_then(|bounds| geometry::intersect(bounds, self.scissor_edges()))
+            .and_then(|bounds| geometry::intersect(bounds, self.scissor))
         else {
             return;
         };
@@ -4918,17 +4913,7 @@ impl<'a> Batches<'a> {
         if clamped_opacity(opacity) <= 0.0 && keeps_destination {
             return;
         }
-        let clip = coverage.clip();
-        let target_rect = |quad: &CoverageQuad| {
-            let x = i32::try_from(i64::from(clip.x) + i64::from(quad.x)).ok()?;
-            let y = i32::try_from(i64::from(clip.y) + i64::from(quad.y)).ok()?;
-            Some(IntRect::new(x, y, i32::from(quad.width), i32::from(quad.height)))
-        };
-        let needed: usize = coverage
-            .quads()
-            .filter(|quad| quad.alpha_column.is_some() && target_rect(quad).is_some_and(|rect| self.is_visible(rect)))
-            .map(|quad| usize::from(quad.width) * 4)
-            .sum();
+        let needed = coverage.alpha_bytes(|rect| self.place_in_scissor(rect).is_some());
         if needed > self.free_alpha_bytes() {
             self.dropped_draws += 1;
             return;
@@ -4948,29 +4933,72 @@ impl<'a> Batches<'a> {
             };
             Some(output)
         };
+        self.add_coverage_quads(
+            coverage,
+            (0, 0),
+            Self::place_in_scissor,
+            |batches, quad, alpha_texture| {
+                batches.push_any_quad(route, quad, color, paint, alpha_texture, None);
+            },
+        );
+    }
+
+    /// Adds the quads of a coverage whose rects, moved by `offset`, `place` takes: it gives whether a rect lies inside
+    /// the scissor rect, or None to leave it out. Solid quads need no coverage bytes. The other quads get their columns
+    /// of coverage bytes copied into the alpha textures, see `add_alpha_columns()`. `push` gets the rect, kind, source
+    /// and place of each quad, with its alpha texture.
+    fn add_coverage_quads(
+        &mut self,
+        coverage: &Coverage,
+        offset: (i32, i32),
+        place: impl Fn(&Self, IntRect) -> Option<bool>,
+        mut push: impl FnMut(&mut Self, (IntRect, QuadKind, u32, bool), Option<u32>),
+    ) {
         for quad in coverage.quads() {
-            let Some(rect) = target_rect(&quad) else {
+            let Some(rect) = coverage.target_rect(&quad) else {
                 continue;
             };
-            let Some(inside) = self.place_in_scissor(rect) else {
+            let rect = IntRect::new(rect.x + offset.0, rect.y + offset.1, rect.width, rect.height);
+            let Some(inside) = place(self, rect) else {
                 continue;
             };
             let Some(column) = quad.alpha_column else {
-                self.push_any_quad(route, (rect, QuadKind::Solid, 0, inside), color, paint, None, None);
+                push(self, (rect, QuadKind::Solid, 0, inside), None);
                 continue;
             };
             let start = column as usize * 4;
-            let Some(mut bytes) = coverage.alphas().get(start..start + usize::from(quad.width) * 4) else {
+            let Some(bytes) = coverage.alphas().get(start..start + usize::from(quad.width) * 4) else {
                 continue;
             };
-            let mut x = rect.x;
-            while let Some((texture, first_column, columns)) = self.append_alpha_columns(bytes) {
-                let part = IntRect::new(x, rect.y, columns as i32, rect.height);
-                let quad = (part, QuadKind::AlphaColumns, first_column, inside);
-                self.push_any_quad(route, quad, color, paint, Some(texture), None);
-                x += columns as i32;
-                bytes = &bytes[columns * 4..];
-            }
+            self.add_alpha_columns(bytes, rect, |batches, part, texture, first_column| {
+                push(
+                    batches,
+                    (part, QuadKind::AlphaColumns, first_column, inside),
+                    Some(texture),
+                );
+            });
+        }
+    }
+
+    /// Copies whole columns of coverage bytes into the alpha textures, a texture after the other, and gives `push` the
+    /// rect of each run of columns in one texture, from the left side of `rect` on, with the texture and the first
+    /// column in it.
+    fn add_alpha_columns(
+        &mut self,
+        mut bytes: &[u8],
+        rect: IntRect,
+        mut push: impl FnMut(&mut Self, IntRect, u32, u32),
+    ) {
+        let mut x = rect.x;
+        while let Some((texture, first_column, columns)) = self.append_alpha_columns(bytes) {
+            push(
+                self,
+                IntRect::new(x, rect.y, columns as i32, rect.height),
+                texture,
+                first_column,
+            );
+            x += columns as i32;
+            bytes = &bytes[columns * 4..];
         }
     }
 
@@ -5106,8 +5134,8 @@ impl<'a> Batches<'a> {
     /// the draw draws nothing.
     fn read_destination(&mut self, bounds: Option<Edges>, mode: BlendMode) -> Option<u32> {
         // The draw only reads the pixels of the part of the target that the texture holds.
-        let region = geometry::intersect(bounds?, self.scissor_edges())
-            .and_then(|region| geometry::intersect(region, self.part))?;
+        let region =
+            geometry::intersect(bounds?, self.scissor).and_then(|region| geometry::intersect(region, self.part))?;
         if !self.target_copyable || self.gradient_texels.len() + 2 > self.gradient_capacity {
             self.dropped_draws += 1;
             return None;
@@ -5260,12 +5288,7 @@ impl<'a> Batches<'a> {
         if let Some(header) = self.conversion_headers.get(&key) {
             return Some(*header);
         }
-        if self.gradient_texels.len() + conversion.len() > self.gradient_capacity {
-            self.dropped_draws += 1;
-            return None;
-        }
-        let header = self.gradient_texels.len() as u32;
-        self.gradient_texels.extend_from_slice(conversion);
+        let header = self.push_texels(conversion)?;
         self.conversion_headers.insert(key, header);
         Some(header)
     }
@@ -5277,14 +5300,21 @@ impl<'a> Batches<'a> {
         if let Some(header) = self.gradient_headers.get(&key) {
             return Some(*header);
         }
+        let header = self.push_texels(texels)?;
+        self.gradient_headers.insert(key, header);
+        Some(header)
+    }
+
+    /// Adds the texels to the data of the list, and returns the first. None, with a dropped draw, where they do not
+    /// fit.
+    fn push_texels(&mut self, texels: &[[f32; 4]]) -> Option<u32> {
         if self.gradient_texels.len() + texels.len() > self.gradient_capacity {
             self.dropped_draws += 1;
             return None;
         }
-        let header = self.gradient_texels.len() as u32;
+        let first = self.gradient_texels.len() as u32;
         self.gradient_texels.extend_from_slice(texels);
-        self.gradient_headers.insert(key, header);
-        Some(header)
+        Some(first)
     }
 
     /// The coverage bytes that still fit into the alpha textures of the list.
@@ -5340,14 +5370,6 @@ impl<'a> Batches<'a> {
             return None;
         }
         Some(left >= scissor_left && top >= scissor_top && right <= scissor_right && bottom <= scissor_bottom)
-    }
-
-    /// Returns true if the rect has pixels inside the scissor rect.
-    fn is_visible(&self, rect: IntRect) -> bool {
-        let [scissor_left, scissor_top, scissor_right, scissor_bottom] = self.scissor;
-        let (left, top) = (i64::from(rect.x), i64::from(rect.y));
-        let (right, bottom) = (left + i64::from(rect.width), top + i64::from(rect.height));
-        left < scissor_right && right > scissor_left && top < scissor_bottom && bottom > scissor_top
     }
 
     /// Adds the instance to the last draw step if that step uses the same pipeline and texture, and the same alpha and
@@ -5553,14 +5575,11 @@ impl<'a> Batches<'a> {
         let Some((color, _)) = self.paint(paint, 1.0) else {
             return;
         };
-        if self.gradient_texels.len() + 3 > self.gradient_capacity {
-            self.dropped_draws += 1;
-            return;
-        }
         // The data of the inner rounded rect, as a clip holds it for a rounded rect.
-        let first = self.gradient_texels.len() as u32;
         let (radii_x, radii_y) = instance::clamped_radii(inner.radii, inner.rect).unwrap_or_default();
-        self.gradient_texels.extend([inner.rect.edges(), radii_x, radii_y]);
+        let Some(first) = self.push_texels(&[inner.rect.edges(), radii_x, radii_y]) else {
+            return;
+        };
         // Only source-over draws the parts of the ring around its holes. The other blend modes keep one quad.
         let holes = (blend_mode == BlendMode::SourceOver)
             .then(|| clip::covered_pixels(inner.rect, radii_x, radii_y, &transform))
@@ -5703,15 +5722,12 @@ impl<'a> Batches<'a> {
         let mut header = None;
         let mut value = 0;
         if planned.mechanism != Mechanism::Scissor {
-            if self.gradient_texels.len() + planned.texels.len() <= self.gradient_capacity {
-                let first = self.gradient_texels.len() as u32;
-                self.gradient_texels.extend_from_slice(&planned.texels);
+            if let Some(first) = self.push_texels(&planned.texels) {
                 header = Some(first);
                 value = first + 1;
             } else {
                 // The data does not fit, so the clip leaves nothing to draw.
                 planned.bounds = None;
-                self.dropped_draws += 1;
             }
         }
         let first = self.clip_sides.len() as u32;
@@ -5743,7 +5759,7 @@ impl<'a> Batches<'a> {
             .unwrap_or([0; 4]);
         // Draws under an empty scissor rect are skipped, so the empty rect never reaches the GPU. So are draws under a
         // scissor rect outside the part of the target that the texture holds, see `Renderer::render_part()`.
-        self.scissor_is_empty = geometry::intersect(self.scissor_edges(), self.part).is_none();
+        self.scissor_is_empty = geometry::intersect(self.scissor, self.part).is_none();
         self.update_draw_target();
     }
 
@@ -5770,7 +5786,7 @@ impl<'a> Batches<'a> {
             if let Some(index) = self.clip
                 && self.clips[index].planned.mechanism == Mechanism::Mask
             {
-                let drawn = self.scissor_edges();
+                let drawn = self.scissor;
                 let used = &mut self.clips[index].used;
                 *used = Some(used.map_or(drawn, |used| union(used, drawn)));
             }
@@ -5831,12 +5847,12 @@ impl<'a> Batches<'a> {
         for (index, region) in requests {
             let (region_width, region_height) = ((region[2] - region[0]) as u32, (region[3] - region[1]) as u32);
             placed_texels += u64::from(region_width) * u64::from(region_height);
+            let in_region = |rect: IntRect| geometry::intersect(edges_of(rect), region).is_some();
             let needed: usize = self.clips[index]
                 .planned
                 .coverages
                 .iter()
-                .flat_map(|(coverage, _)| alpha_quads_in(coverage, region))
-                .map(|quad| usize::from(quad.width) * 4)
+                .map(|(coverage, _)| coverage.alpha_bytes(in_region))
                 .sum();
             let mut placed = None;
             if placed_texels <= MAX_CLIP_MASK_TEXELS && needed <= self.free_alpha_bytes() {
@@ -5899,14 +5915,12 @@ impl<'a> Batches<'a> {
         // The regions do not overlap, so their quads need no scissor rect and batch.
         for &(index, page, region, offset) in &places {
             let header = self.clips[index].header.unwrap_or(0);
-            let shapes = QuadInstance::new(
+            let shapes = page_quad(
                 place_of(region, offset),
                 QuadKind::Solid,
                 header,
                 [1.0; 4],
-                0,
-                &Target::whole(pages[page].texture.size()),
-                false,
+                pages[page].texture.size(),
             );
             let mut steps = std::mem::take(&mut pages[page].steps);
             self.push_mask_quad(&mut steps, MaskQuads::ClipShapes, shapes, None, None);
@@ -5928,52 +5942,23 @@ impl<'a> Batches<'a> {
                     ClipMode::Intersect => MaskQuads::Multiply,
                     ClipMode::Difference => MaskQuads::MultiplyInverse,
                 };
-                let clip_rect = coverage.clip();
-                for quad in coverage.quads() {
-                    let rect = IntRect::new(
-                        clip_rect.x + i32::from(quad.x) + offset.0,
-                        clip_rect.y + i32::from(quad.y) + offset.1,
-                        i32::from(quad.width),
-                        i32::from(quad.height),
-                    );
-                    if !overlaps(rect, place) {
-                        continue;
-                    }
-                    let Some(column) = quad.alpha_column else {
-                        let instance =
-                            QuadInstance::new(rect, QuadKind::Solid, 0, [1.0; 4], 0, &Target::whole(page_size), false);
-                        self.push_mask_quad(&mut steps, pipeline, instance, None, None);
-                        continue;
-                    };
-                    let start = column as usize * 4;
-                    let Some(mut bytes) = coverage.alphas().get(start..start + usize::from(quad.width) * 4) else {
-                        continue;
-                    };
-                    let mut x = rect.x;
-                    while let Some((texture, first_column, columns)) = self.append_alpha_columns(bytes) {
-                        let part = IntRect::new(x, rect.y, columns as i32, rect.height);
-                        let instance = QuadInstance::new(
-                            part,
-                            QuadKind::AlphaColumns,
-                            first_column,
-                            [1.0; 4],
-                            0,
-                            &Target::whole(page_size),
-                            false,
-                        );
-                        self.push_mask_quad(&mut steps, pipeline, instance, Some(texture), None);
-                        x += columns as i32;
-                        bytes = &bytes[columns * 4..];
-                    }
-                }
+                let overlapping = |_: &Self, rect: IntRect| overlaps(rect, place).then_some(false);
+                self.add_coverage_quads(
+                    coverage,
+                    offset,
+                    overlapping,
+                    |batches, (rect, kind, source, _), texture| {
+                        let instance = page_quad(rect, kind, source, [1.0; 4], page_size);
+                        batches.push_mask_quad(&mut steps, pipeline, instance, texture, None);
+                    },
+                );
                 // Outside the coverage of a path that the clip intersects with, the clip has no coverage.
                 if mode == ClipMode::Intersect {
                     uncovered.clear();
                     clip::uncovered_rects(coverage, region, &mut uncovered);
                     for rect in &uncovered {
                         let rect = IntRect::new(rect.x + offset.0, rect.y + offset.1, rect.width, rect.height);
-                        let instance =
-                            QuadInstance::new(rect, QuadKind::Solid, 0, [0.0; 4], 0, &Target::whole(page_size), false);
+                        let instance = page_quad(rect, QuadKind::Solid, 0, [0.0; 4], page_size);
                         self.push_mask_quad(&mut steps, pipeline, instance, None, None);
                     }
                 }
@@ -6353,15 +6338,11 @@ impl<'a> Batches<'a> {
                         columns[column * 4 + row] = texels[(band + row) * width + column];
                     }
                 }
-                let (mut bytes, mut left) = (&columns[..], x);
-                while let Some((texture, first_column, count)) = self.append_alpha_columns(bytes) {
-                    let part = IntRect::new(left, y + band as i32, count as i32, rows as i32);
-                    let page = Target::whole(target_size);
-                    let quad = QuadInstance::new(part, QuadKind::AlphaColumns, first_column, [1.0; 4], 0, &page, false);
-                    self.push_mask_quad(steps, MaskQuads::Over, quad, Some(texture), None);
-                    left += count as i32;
-                    bytes = &bytes[count * 4..];
-                }
+                let rect = IntRect::new(x, y + band as i32, width as i32, rows as i32);
+                self.add_alpha_columns(&columns, rect, |batches, part, texture, first_column| {
+                    let quad = page_quad(part, QuadKind::AlphaColumns, first_column, [1.0; 4], target_size);
+                    batches.push_mask_quad(steps, MaskQuads::Over, quad, Some(texture), None);
+                });
             }
         }
     }
@@ -6517,12 +6498,7 @@ impl<'a> Batches<'a> {
             let JobShape::Coverage(coverage) = job.shape else {
                 return true;
             };
-            let needed: usize = coverage
-                .quads()
-                .filter(|quad| quad.alpha_column.is_some())
-                .map(|quad| usize::from(quad.width) * 4)
-                .sum();
-            let fits = needed <= self.free_alpha_bytes();
+            let fits = coverage.alpha_bytes(|_| true) <= self.free_alpha_bytes();
             if !fits {
                 self.hide_shadow(job.instance);
             }
@@ -6704,8 +6680,7 @@ impl<'a> Batches<'a> {
     /// also with the clear in a pass of its own, and wrote them back where the coverage of a shape is 0 or partial.
     /// After the blur, a shadow then had a blot of more shadow. After this draw, the shapes read what a draw wrote.
     fn push_mask_zero(&mut self, steps: &mut Vec<MaskStep>, rect: IntRect, page_size: (u32, u32)) {
-        let page = Target::whole(page_size);
-        let quad = QuadInstance::new(rect, QuadKind::Solid, 0, [0.0; 4], 0, &page, false);
+        let quad = page_quad(rect, QuadKind::Solid, 0, [0.0; 4], page_size);
         self.push_mask_quad(steps, MaskQuads::Multiply, quad, None, None);
     }
 
@@ -6755,45 +6730,17 @@ impl<'a> Batches<'a> {
                 if subtract {
                     return;
                 }
-                let clip = coverage.clip();
                 let offset = (target.x - region.x, target.y - region.y);
-                for quad in coverage.quads() {
-                    let rect = IntRect::new(
-                        clip.x + i32::from(quad.x) + offset.0,
-                        clip.y + i32::from(quad.y) + offset.1,
-                        i32::from(quad.width),
-                        i32::from(quad.height),
-                    );
-                    if !overlaps(rect, target) {
-                        continue;
-                    }
-                    let Some(column) = quad.alpha_column else {
-                        let instance =
-                            QuadInstance::new(rect, QuadKind::Solid, 0, white, 0, &Target::whole(page_size), false);
-                        self.push_mask_quad(steps, MaskQuads::Over, instance, None, None);
-                        continue;
-                    };
-                    let start = column as usize * 4;
-                    let Some(mut bytes) = coverage.alphas().get(start..start + usize::from(quad.width) * 4) else {
-                        continue;
-                    };
-                    let mut x = rect.x;
-                    while let Some((texture, first_column, columns)) = self.append_alpha_columns(bytes) {
-                        let part = IntRect::new(x, rect.y, columns as i32, rect.height);
-                        let instance = QuadInstance::new(
-                            part,
-                            QuadKind::AlphaColumns,
-                            first_column,
-                            white,
-                            0,
-                            &Target::whole(page_size),
-                            false,
-                        );
-                        self.push_mask_quad(steps, MaskQuads::Over, instance, Some(texture), None);
-                        x += columns as i32;
-                        bytes = &bytes[columns * 4..];
-                    }
-                }
+                let overlapping = |_: &Self, rect: IntRect| overlaps(rect, target).then_some(false);
+                self.add_coverage_quads(
+                    coverage,
+                    offset,
+                    overlapping,
+                    |batches, (rect, kind, source, _), texture| {
+                        let instance = page_quad(rect, kind, source, white, page_size);
+                        batches.push_mask_quad(steps, MaskQuads::Over, instance, texture, None);
+                    },
+                );
             }
             JobShape::Masks { atlas, masks } => {
                 if subtract {
@@ -6815,8 +6762,7 @@ impl<'a> Batches<'a> {
                     }
                     // Pages are at most 4096 texels wide and high, so each position fits 16 bits.
                     let source = size.x as u32 | (size.y as u32) << 16;
-                    let instance =
-                        QuadInstance::new(rect, QuadKind::Mask, source, white, 0, &Target::whole(page_size), false);
+                    let instance = page_quad(rect, QuadKind::Mask, source, white, page_size);
                     self.push_mask_quad(steps, MaskQuads::Over, instance, None, texture.mask_bind_group.as_ref());
                 }
             }
@@ -6931,28 +6877,28 @@ fn shadow_part_instances(parts: &[(u32, std::ops::Range<u32>)]) -> usize {
 }
 
 /// The quads of a coverage with coverage bytes that have pixels in the region (left, top, right, bottom).
-fn alpha_quads_in(coverage: &Coverage, region: Edges) -> impl Iterator<Item = CoverageQuad> + '_ {
-    let clip = coverage.clip();
-    coverage.quads().filter(move |quad| {
-        let left = i64::from(clip.x) + i64::from(quad.x);
-        let top = i64::from(clip.y) + i64::from(quad.y);
-        quad.alpha_column.is_some()
-            && left < region[2]
-            && left + i64::from(quad.width) > region[0]
-            && top < region[3]
-            && top + i64::from(quad.height) > region[1]
-    })
+/// The rect as edges.
+fn edges_of(rect: IntRect) -> Edges {
+    let (x, y) = (i64::from(rect.x), i64::from(rect.y));
+    [x, y, x + i64::from(rect.width), y + i64::from(rect.height)]
+}
+
+/// A quad that covers `rect` of a page of the size, without a paint and without a cut.
+fn page_quad(
+    rect: IntRect,
+    kind: QuadKind,
+    source: u32,
+    color: [f32; 4],
+    page_size: (u32, u32),
+) -> Option<QuadInstance> {
+    QuadInstance::new(rect, kind, source, color, 0, &Target::whole(page_size), false)
 }
 
 /// The coverage bytes that the shape of a job of the cache of shadows takes in the alpha textures: those of a path
 /// coverage, and those of glyph masks, which go there as columns of 4 bytes, see `Batches::draw_masks_as_columns()`.
 fn job_alpha_bytes(job: &ShadowJob<'_>) -> usize {
     match job.shape {
-        JobShape::Coverage(coverage) => coverage
-            .quads()
-            .filter(|quad| quad.alpha_column.is_some())
-            .map(|quad| usize::from(quad.width) * 4)
-            .sum(),
+        JobShape::Coverage(coverage) => coverage.alpha_bytes(|_| true),
         JobShape::Masks { atlas, masks } => masks
             .iter()
             .filter(|mask| atlas.texture_for(mask.location).is_some())
