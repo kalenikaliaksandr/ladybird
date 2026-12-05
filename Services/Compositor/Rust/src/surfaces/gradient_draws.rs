@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The gradients of the GPU painter, as the Skia player draws them, see DisplayListPlayerSkia.cpp:
+//! The gradients of the GPU painter:
 //!
 //! - PaintLinearGradient: a rect without antialiasing. Under a matrix that scales by positive factors and translates,
 //!   its edges are rounded to whole pixels, halves up. The line of the gradient goes through the middle of the rect,
@@ -15,7 +15,7 @@
 //!   repeats.
 //!
 //!   These three mix the colors premultiplied, in the color space and with the hue method of the command, and dither.
-//!   The color spaces that the player does not know are mixed in Oklab, as the player mixes them.
+//!   The color spaces that the renderer does not know are mixed in Oklab.
 //! - FillPath and StrokePath with a linear or radial paint style: the coverage that a path in a color gets, see
 //!   shape_draws.rs, with a linear or a two-point conical gradient in the space of the bounds of the path, times the
 //!   opacity of the command. They mix the colors without premultiplication, in sRGB or in linear light, and do not
@@ -432,8 +432,8 @@ fn stops_of(payload: &[u8], stops: DisplayListGradientColorStops) -> Result<Vec<
         .collect())
 }
 
-/// The interpolation of a CSS gradient, as the player asks Skia for it. Skia has no space for XYZ.
-fn css_interpolation(method: GradientInterpolationMethod) -> Result<Interpolation, LeafFallback> {
+/// The interpolation of a CSS gradient.
+fn css_interpolation(method: GradientInterpolationMethod) -> Interpolation {
     use InterpolationColorSpace as Space;
     let (color_space, hue) = match method.interpolation_type {
         GradientInterpolationType::Rectangular => {
@@ -447,9 +447,9 @@ fn css_interpolation(method: GradientInterpolationMethod) -> Result<Interpolatio
                 RectangularColorSpace::Lab => Space::Lab,
                 RectangularColorSpace::Oklab
                 | RectangularColorSpace::DisplayP3Linear
+                | RectangularColorSpace::Xyz
                 | RectangularColorSpace::XyzD50
                 | RectangularColorSpace::XyzD65 => Space::Oklab,
-                RectangularColorSpace::Xyz => return Err(LeafFallback::GradientColorSpace),
             };
             (space, HueInterpolation::Shorter)
         }
@@ -469,11 +469,11 @@ fn css_interpolation(method: GradientInterpolationMethod) -> Result<Interpolatio
             (space, hue)
         }
     };
-    Ok(Interpolation {
+    Interpolation {
         color_space,
         hue,
         premultiplied: true,
-    })
+    }
 }
 
 /// The fill of a CSS gradient whose shape is relative to the corner of the rect, under `to_rect`, which maps that
@@ -511,10 +511,6 @@ fn css_spread(stops: DisplayListGradientColorStops) -> Spread {
     if stops.repeating { Spread::Repeat } else { Spread::Pad }
 }
 
-fn point(x: f64, y: f64) -> Point {
-    Point::new(x as f32, y as f32)
-}
-
 pub(super) fn linear(
     context: &mut ShapeContext<'_>,
     command: &PaintLinearGradient,
@@ -526,20 +522,21 @@ pub(super) fn linear(
         return Ok(());
     }
     let stops = stops_of(payload, command.color_stops)?;
-    let interpolation = css_interpolation(command.interpolation_method)?;
-    // As calculate_gradient_length() and the player compute them, in floats.
-    let (x, y, width, height) = (rect.x as f32, rect.y as f32, rect.width as f32, rect.height as f32);
-    let (sin, cos) = ak::math::sincos((90.0 - command.gradient_angle) * std::f32::consts::PI / 180.0);
-    let length = (height * sin).abs() + (width * cos).abs();
-    let center = (x + width / 2.0, y + height / 2.0);
-    let start_y = center.1 + (0.5 - command.first_stop_position) * length;
-    let end_y = start_y + command.repeat_length * -length;
-    let (x, y) = (f64::from(x), f64::from(y));
-    let shape = GradientShape::Linear {
-        start: point(f64::from(center.0) - x, f64::from(start_y) - y),
-        end: point(f64::from(center.0) - x, f64::from(end_y) - y),
-    };
-    let to_local = concat(rotation(command.gradient_angle, center.0, center.1), translation(x, y));
+    let interpolation = css_interpolation(command.interpolation_method);
+    // The gradient line goes through the middle of the rect at the angle, with the length of CSS. The stops start at
+    // the first stop position and repeat after the repeat length, both in parts of the length.
+    let (width, height) = (rect.width as f32, rect.height as f32);
+    let (sin, cos) = ak::math::sincos(command.gradient_angle.to_radians());
+    let length = (width * sin).abs() + (height * cos).abs();
+    let (dx, dy) = (sin * length, -cos * length);
+    let first = command.first_stop_position - 0.5;
+    let start = Point::new(width / 2.0 + dx * first, height / 2.0 + dy * first);
+    let end = Point::new(
+        start.x + dx * command.repeat_length,
+        start.y + dy * command.repeat_length,
+    );
+    let shape = GradientShape::Linear { start, end };
+    let to_local = translation(f64::from(rect.x), f64::from(rect.y));
     let fill = css_fill(
         context.gradients,
         shape,
@@ -562,42 +559,31 @@ pub(super) fn radial(
     if rect.width <= 0 || rect.height <= 0 {
         return Ok(());
     }
-    // Skia was measured to fill the rect with the last color where the circle has no radius, as for a height of 0 with
-    // any width. Where only the width is 0, the player stretches the circle along x by 0, and Skia fills the rect with
-    // opaque black, the color of a paint without a shader. A repeating gradient without a radius was not measured.
+    // An ending shape without width or height fills the rect with the last color, as CSS says. The average color that a
+    // repeating gradient takes then is left to Skia.
     let stops = stops_of(payload, command.color_stops)?;
     if command.size.width <= 0 || command.size.height <= 0 {
-        let color = if command.size.height <= 0 {
-            if command.color_stops.repeating {
-                return Err(LeafFallback::GradientDegenerate);
-            }
-            let last = stops[stops.len() - 1].color;
-            Color::from_rgba(last.red, last.green, last.blue, last.alpha)
-        } else {
-            Color::from_rgba(0, 0, 0, 255)
-        };
+        if command.color_stops.repeating {
+            return Err(LeafFallback::GradientDegenerate);
+        }
+        let last = stops[stops.len() - 1].color;
+        let color = Color::from_rgba(last.red, last.green, last.blue, last.alpha);
         let blend_mode = blend_mode_of_operator(command.compositing_and_blending_operator);
         return fill_rect(context, to_float_rect(rect), &Fill::Color(color), blend_mode, true, out);
     }
-    let interpolation = css_interpolation(command.interpolation_method)?;
-    let center = ((command.center.x + rect.x) as f32, (command.center.y + rect.y) as f32);
+    let interpolation = css_interpolation(command.interpolation_method);
+    // The ellipse is a circle with the height as its radius, stretched along x by the width over the height.
     let (width, height) = (command.size.width as f32, command.size.height as f32);
-    let stretch = width / height;
-    let stretch = if stretch.is_infinite() { 1.0 } else { stretch };
-    // A scale by the stretch along x about the center, as Skia's setScale() makes it.
-    let scale = [
-        f64::from(stretch),
-        0.0,
-        0.0,
-        1.0,
-        f64::from(center.0 - stretch * center.0),
-        0.0,
-    ];
+    let center = translation(
+        f64::from(command.center.x + rect.x),
+        f64::from(command.center.y + rect.y),
+    );
+    let stretch = [f64::from(width) / f64::from(height), 0.0, 0.0, 1.0, 0.0, 0.0];
     let shape = GradientShape::Radial {
-        center: Point::new(command.center.x as f32, command.center.y as f32),
+        center: Point::new(0.0, 0.0),
         radius: height,
     };
-    let to_local = concat(scale, translation(f64::from(rect.x), f64::from(rect.y)));
+    let to_local = concat(center, stretch);
     let fill = css_fill(
         context.gradients,
         shape,
@@ -620,12 +606,12 @@ pub(super) fn conic(
     if rect.width <= 0 || rect.height <= 0 {
         return Ok(());
     }
-    // Skia's sweep of no angle was not measured.
+    // The average color that a sweep of no angle takes is left to Skia.
     if command.repeat_length.is_nan() || command.repeat_length <= 0.0 || !command.first_stop_position.is_finite() {
         return Err(LeafFallback::GradientDegenerate);
     }
     let stops = stops_of(payload, command.color_stops)?;
-    let interpolation = css_interpolation(command.interpolation_method)?;
+    let interpolation = css_interpolation(command.interpolation_method);
     let center = (
         (command.position.x + rect.x) as f32,
         (command.position.y + rect.y) as f32,
@@ -671,14 +657,9 @@ pub(super) fn fill_of_paint_style(
         }
     };
     let gradient_style = &style.gradient;
-    // NB: Skia makes no shader of a gradient without stops, and the player then fills with the paint alone: opaque
-    //     black at the opacity.
+    // A gradient without stops paints nothing, as SVG says.
     if gradient_style.color_stops.colors.size == 0 && gradient_style.color_stops.positions.size == 0 {
-        if opacity.is_nan() {
-            return Err(LeafFallback::Shape);
-        }
-        let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
-        return Ok(Fill::Color(Color(alpha << 24)));
+        return Ok(Fill::Color(Color(0)));
     }
     let spread = match gradient_style.spread_method {
         DisplayListGradientSpreadMethod::Pad => Spread::Pad,
@@ -713,7 +694,7 @@ pub(super) fn fill_of_paint_style(
     }))
 }
 
-/// The fill of a pattern, as the Skia player paints it: the raster of the tile maps onto the rect of the tile, under
+/// The fill of a pattern: the raster of the tile maps onto the rect of the tile, under
 /// the transform of the pattern, and repeats. `raster` is the raster of the tile that the GPU painted, which the replay
 /// made just before the command.
 pub(super) fn fill_of_pattern(
@@ -727,11 +708,9 @@ pub(super) fn fill_of_pattern(
     if opacity.is_nan() {
         return Err(LeafFallback::Shape);
     }
-    // NB: The player gives Skia a paint without a shader for a tile without pixels, which fills with opaque black at the
-    //     opacity.
+    // A pattern without a pixel paints nothing, as SVG says of a pattern without width or height.
     if !(width >= 1.0 && height >= 1.0) {
-        let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
-        return Ok(Fill::Color(Color(alpha << 24)));
+        return Ok(Fill::Color(Color(0)));
     }
     let raster = raster.ok_or(LeafFallback::TileRasterInSkia)?;
     let texels_to_tile = [
