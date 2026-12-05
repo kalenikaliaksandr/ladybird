@@ -150,12 +150,16 @@ fn clip_coverage(clip: u32, pixel: vec2<f32>) -> f32 {
 // The value of clip_coverage(), for a draw whose vertex stage gave the boxes of clip_boxes(): a pixel inside them needs
 // no load.
 fn boxed_clip_coverage(clip: u32, boxes: ClipBoxes, pixel: vec2<f32>) -> f32 {
-    if !CLIPPED || clip == 0u {
+    if !CLIPPED {
         return 1.0;
     }
+    // The test of the boxes comes before the test of the clip, outside a branch: radv then reads the boxes from the
+    // varyings all at once, at the start of the shader. A draw without a clip has boxes that hold no pixel.
     let rows = boxes.rows;
     let columns = boxes.columns;
-    if (all(pixel >= rows.xy) && all(pixel <= rows.zw)) || (all(pixel >= columns.xy) && all(pixel <= columns.zw)) {
+    let inside_rows = all(pixel >= rows.xy) && all(pixel <= rows.zw);
+    let inside = inside_rows || (all(pixel >= columns.xy) && all(pixel <= columns.zw));
+    if clip == 0u || inside {
         return 1.0;
     }
     return clip_coverage(clip, pixel);
