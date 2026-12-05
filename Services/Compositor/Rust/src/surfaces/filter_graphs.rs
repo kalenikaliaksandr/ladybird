@@ -6,12 +6,11 @@
 
 //! The filters of layers and of backdrops as filter graphs of the renderer.
 //!
-//! The replay gives a filter as the bytes of a `Filter` of LibGfx, of which the Skia player makes an image filter, see
-//! to_skia_image_filter(). This module makes the same graph for the renderer. The renderer filters in pixels of the
-//! target, so the parameters of the graph are mapped there: under a matrix that scales by positive factors and
-//! translates, offsets, sigmas and radii scale, and rects map as the matrix maps them. The noise of a turbulence takes
-//! the map from pixels of the target back to the space of the filter. A graph that this module cannot make stays with
-//! Skia.
+//! The replay gives a filter as the bytes of a `Filter` of LibGfx, of which this module makes a graph of the renderer.
+//! The renderer filters in pixels of the target, so the parameters of the graph are mapped there: under a matrix that
+//! scales by positive factors and translates, offsets, sigmas and radii scale, and rects map as the matrix maps them.
+//! The noise of a turbulence takes the map from pixels of the target back to the space of the filter. A graph that this
+//! module cannot make stays with Skia.
 
 use crate::surfaces::image_draws;
 use compositor_renderer::{
@@ -113,8 +112,8 @@ impl FilterSpace {
         (x == y).then_some((x * self.scale_x, y * self.scale_y))
     }
 
-    /// Maps a rect to the rect that it covers in pixels of the target, edge by edge as Skia maps it. None where the axes
-    /// leave those of the target.
+    /// Maps a rect to the rect that it covers in pixels of the target, edge by edge. None where the axes leave those of
+    /// the target.
     fn map_rect_in_turns(&self, rect: FloatRect) -> Option<Rect> {
         if !self.turns() {
             return Some(self.map_rect(rect));
@@ -137,7 +136,7 @@ impl FilterSpace {
         Some(Rect::new(left, top, right - left, bottom - top))
     }
 
-    /// Maps a rect as Skia maps it, edge by edge.
+    /// Maps a rect, edge by edge.
     pub fn map_rect(&self, rect: FloatRect) -> Rect {
         let left = rect.x * self.scale_x + self.translate_x;
         let top = rect.y * self.scale_y + self.translate_y;
@@ -150,10 +149,7 @@ impl FilterSpace {
 /// The most nodes that a graph of the renderer takes from one filter.
 const MAX_NODES: usize = 128;
 
-/// The largest sigma in pixels of a blur of a filter that the renderer draws, which is also the largest that was
-/// measured against Skia's. The blur of a solid shape differs from Skia's by 1 level up to a sigma of 6, by 2 levels at
-/// 12, and by 3 to 5 levels from 25 up to this sigma. Skia would draw a blur on the CPU here, which takes much longer
-/// than the GPU for a wide blur, so these differences are accepted.
+/// The largest sigma in pixels of a blur of a filter that the renderer draws.
 pub const LARGEST_MEASURED_SIGMA: f32 = 500.0;
 
 #[derive(Clone, Debug)]
@@ -604,7 +600,7 @@ impl Builder<'_> {
                 let input = self.input(input.as_deref(), source)?;
                 self.graph.plain(FilterNode::ColorMatrix {
                     input,
-                    matrix: color_filter_matrix(*kind, *amount),
+                    matrix: css_color_matrix(css_function(*kind), *amount),
                 })
             }
             Filter::ColorMatrix { matrix, input } => {
@@ -762,9 +758,8 @@ impl Builder<'_> {
     }
 }
 
-/// The largest sigma on an axis that Skia takes as no blur on that axis, where the blur is a node of its own: it then
-/// reads no pixels around. A sigma of 0.03 was measured as no blur, and the next larger float as a blur. The blur of a
-/// drop shadow was measured to read around at a sigma of 0.023.
+/// The largest sigma on an axis that is no blur on that axis, where the blur is a node of its own: it then reads no
+/// pixels around.
 const LARGEST_SIGMA_WITHOUT_BLUR: f32 = 0.03;
 
 /// What Skia reads around a blur on an axis.
@@ -881,99 +876,20 @@ fn channel_of(selector: ChannelSelector) -> ColorChannel {
     }
 }
 
-/// The matrix that the player gives Skia for a CSS color filter function, with the same float operations.
-fn color_filter_matrix(kind: ColorFilterType, amount: f32) -> [f32; 20] {
-    let a = amount;
+/// The CSS filter function of a color filter.
+fn css_function(kind: ColorFilterType) -> CssColorFunction {
     match kind {
-        ColorFilterType::Grayscale => [
-            0.2126 + 0.7874 * (1.0 - a),
-            0.7152 - 0.7152 * (1.0 - a),
-            0.0722 - 0.0722 * (1.0 - a),
-            0.0,
-            0.0,
-            0.2126 - 0.2126 * (1.0 - a),
-            0.7152 + 0.2848 * (1.0 - a),
-            0.0722 - 0.0722 * (1.0 - a),
-            0.0,
-            0.0,
-            0.2126 - 0.2126 * (1.0 - a),
-            0.7152 - 0.7152 * (1.0 - a),
-            0.0722 + 0.9278 * (1.0 - a),
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            1.0,
-            0.0,
-        ],
-        ColorFilterType::Brightness => [
-            a, 0.0, 0.0, 0.0, 0.0, 0.0, a, 0.0, 0.0, 0.0, 0.0, 0.0, a, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
-        ],
-        ColorFilterType::Contrast => {
-            let intercept = -(0.5 * a) + 0.5;
-            [
-                a, 0.0, 0.0, 0.0, intercept, 0.0, a, 0.0, 0.0, intercept, 0.0, 0.0, a, 0.0, intercept, 0.0, 0.0, 0.0,
-                1.0, 0.0,
-            ]
-        }
-        ColorFilterType::Invert => {
-            let scale = 1.0 - 2.0 * a;
-            [
-                scale, 0.0, 0.0, 0.0, a, 0.0, scale, 0.0, 0.0, a, 0.0, 0.0, scale, 0.0, a, 0.0, 0.0, 0.0, 1.0, 0.0,
-            ]
-        }
-        ColorFilterType::Opacity => [
-            1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, a, 0.0,
-        ],
-        ColorFilterType::Sepia => [
-            0.393 + 0.607 * (1.0 - a),
-            0.769 - 0.769 * (1.0 - a),
-            0.189 - 0.189 * (1.0 - a),
-            0.0,
-            0.0,
-            0.349 - 0.349 * (1.0 - a),
-            0.686 + 0.314 * (1.0 - a),
-            0.168 - 0.168 * (1.0 - a),
-            0.0,
-            0.0,
-            0.272 - 0.272 * (1.0 - a),
-            0.534 - 0.534 * (1.0 - a),
-            0.131 + 0.869 * (1.0 - a),
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            1.0,
-            0.0,
-        ],
-        ColorFilterType::Saturate => [
-            0.213 + 0.787 * a,
-            0.715 - 0.715 * a,
-            0.072 - 0.072 * a,
-            0.0,
-            0.0,
-            0.213 - 0.213 * a,
-            0.715 + 0.285 * a,
-            0.072 - 0.072 * a,
-            0.0,
-            0.0,
-            0.213 - 0.213 * a,
-            0.715 - 0.715 * a,
-            0.072 + 0.928 * a,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            1.0,
-            0.0,
-        ],
+        ColorFilterType::Brightness => CssColorFunction::Brightness,
+        ColorFilterType::Contrast => CssColorFunction::Contrast,
+        ColorFilterType::Grayscale => CssColorFunction::Grayscale,
+        ColorFilterType::Invert => CssColorFunction::Invert,
+        ColorFilterType::Opacity => CssColorFunction::Opacity,
+        ColorFilterType::Saturate => CssColorFunction::Saturate,
+        ColorFilterType::Sepia => CssColorFunction::Sepia,
     }
 }
 
-/// The matrix that the player gives Skia for a rotation of the hue, with the same float operations.
+/// The matrix of a rotation of the hue, with the sine and cosine in floats, on which the pixels of 2D canvases depend.
 fn hue_rotate_matrix(angle_degrees: f32) -> [f32; 20] {
     let radians = angle_degrees * std::f32::consts::PI / 180.0;
     let (sin, cos) = ak::math::sincos(radians);
