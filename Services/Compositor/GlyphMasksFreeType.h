@@ -40,10 +40,6 @@ struct FreeTypeLeftOver {
     FreeTypeMaskFallback reason { FreeTypeMaskFallback::GlyphNotLoaded };
 };
 
-// The luminance class of a color, which masks depend on: the top 3 bits of each channel, widened back to 8 bits,
-// weighted as the luminance of Rec. 709, and the top 3 bits of that, as the glyph cache of the Rust core keys masks.
-unsigned luminance_class_of(Gfx::Color);
-
 // Makes the masks of the requests with FreeType, as make_glyph_masks() hands them to the receiver: the coverage of the
 // outline of each glyph under the scale of the run, the matrix of the run and the synthesis of the font, at the
 // quarters of a pixel of the request, adjusted for the luminance class of the color. Appends the requests that it does
