@@ -43,13 +43,10 @@ pub struct GpuDevice {
 /// has 4 MiB, the second 8 MiB and each later one 16 MiB; the blocks of the types that the CPU writes have half that,
 /// but at least 4 MiB. So an idle device holds 8 MiB of blocks, where blocks of 16 MiB held 24 MiB.
 ///
-/// Larger blocks keep more room that no resource uses: the blocks of 128 MiB that wgpu takes for speed, or blocks that
-/// grow to 64 MiB, stay held by a few small resources after a frame with much data or a resize. Smaller blocks cost
-/// time where textures of the size of a window come and go, because the kernel fills each new block with zeros. With
-/// blocks of 8 MiB, each such texture took a new block, and a resize of a window of 1280x900 took 13 to 25% more time
-/// on the CPU. With blocks of 4 MiB, the 81 steps of a resize from 800x600 to 2560x1440 and back, with new textures at
-/// each step, took 40 ms of system time against 23 ms. From the third block on, a block of 16 MiB holds three textures
-/// of a window of 1280x900, as before, and that resize takes the same time as with blocks of 16 MiB.
+/// Larger blocks keep more room that no resource uses: a few small resources hold a large block after a frame with
+/// much data or a resize. Smaller blocks cost time where textures of the size of a window come and go, because the
+/// kernel fills each new block with zeros; from the third block on, a block of 16 MiB holds three textures of a window
+/// of 1280x900.
 pub fn memory_hints() -> wgpu::MemoryHints {
     wgpu::MemoryHints::Manual {
         suballocated_device_memory_block_size: (4 << 20)..(16 << 20),

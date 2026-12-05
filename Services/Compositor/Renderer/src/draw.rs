@@ -40,8 +40,7 @@ impl Color {
         Self::new((argb >> 16) as u8, (argb >> 8) as u8, argb as u8, (argb >> 24) as u8)
     }
 
-    /// Returns the color as premultiplied RGBA in the range 0 to 1. Each channel is rounded to 8 bits first, as Skia
-    /// rounds it, so that a draw blends what Skia blends.
+    /// The color as premultiplied RGBA from 0 to 1, each channel rounded to 8 bits.
     pub(crate) fn premultiplied(self) -> [f32; 4] {
         let premultiply = |channel: u8| (u32::from(channel) * u32::from(self.alpha) + 127) / 255;
         [
@@ -61,14 +60,12 @@ pub enum Paint<'a> {
     Pattern(&'a Pattern<'a>),
 }
 
-/// An image that a fill draws its pixels with, as Skia fills with an image shader: a pattern of a 2D canvas or of SVG.
+/// An image that a fill draws its pixels with: a pattern of a 2D canvas or of SVG.
 ///
-/// The texels are filtered as the alpha type of the texture says, and premultiplied after that. Skia keeps the filtered
-/// color of an image shader in floats, so it is not rounded to 8 bits first, unlike that of `Draw::DrawImage`. Within
-/// a draw list, the renderer knows a pattern by its address, as it
-/// knows a gradient. A fill draws nothing if the texture is the target of the list, if it does not hold decoded pixels
-/// or the pixels of a target, if its texels are in another color space than sRGB, or if the transform cannot be
-/// inverted.
+/// The texels are filtered as the alpha type of the texture says, and premultiplied after that, without a rounding to 8
+/// bits. Within a draw list, the renderer knows a pattern by its address, as it knows a gradient. A fill draws nothing
+/// if the texture is the target of the list, if it does not hold decoded pixels or the pixels of a target, if its
+/// texels are in another color space than sRGB, or if the transform cannot be inverted.
 #[derive(Clone, Copy, Debug)]
 pub struct Pattern<'a> {
     pub texture: &'a Texture,
@@ -298,10 +295,9 @@ pub enum Filter {
     #[default]
     Nearest,
     Bilinear,
-    /// Bilinear in the two mip levels nearest to the scale of the draw, mixed linearly, as Skia chooses and makes them.
-    /// Only `DrawImage` with `SourceConstraint::Fast` and `DrawImageRepeated` of a whole texture read mip levels, and
-    /// not under a transform with perspective. `DrawImage` with `SourceConstraint::Strict` filters as `Bilinear`, as
-    /// Skia does. `DrawTexture` filters as `Bilinear`.
+    /// Bilinear in the two mip levels nearest to the scale of the draw, mixed linearly. Only `DrawImage` with
+    /// `SourceConstraint::Fast` and `DrawImageRepeated` of a whole texture read mip levels, and not under a transform
+    /// with perspective. `DrawImage` with `SourceConstraint::Strict` and `DrawTexture` filter as `Bilinear`.
     BilinearMipmap,
 }
 
@@ -312,13 +308,13 @@ pub enum AlphaType {
     #[default]
     Premultiplied,
     /// Color and alpha apart. Image draws filter the texels and mix the mip levels as they are, and multiply color by
-    /// alpha after that, as Skia does.
+    /// alpha after that.
     Unpremultiplied,
     /// Every texel is opaque. Image draws take the alpha channel as 1, whatever it holds.
     Opaque,
 }
 
-/// Which texels an image draw may read, as the source rect constraint of Skia.
+/// Which texels an image draw may read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SourceConstraint {
     /// Only the texels that the source rect touches. Past the edge of those texels, filters repeat the edge texels.
@@ -423,16 +419,16 @@ pub struct Shadow<'a> {
     pub shape: ShadowShape<'a>,
     /// Maps the rounded rects of the shape and of the clip from local space to target pixels.
     pub transform: Transform,
-    /// The standard deviation of the blur in local units. The renderer scales it to target pixels as Skia scales the
-    /// sigma of a mask filter: by the geometric mean of the lengths that the transform gives to the local x and y
-    /// units, at the origin, or at the middle of the shape under a transform with perspective. A sigma that is not a
+    /// The standard deviation of the blur in local units. The renderer scales it to target pixels by the geometric mean
+    /// of the lengths that the transform gives to the local x and y units, at the origin, or at the middle of the shape
+    /// under a transform with perspective. A sigma that is not a
     /// positive number blurs nothing.
     pub sigma: f32,
     pub color: Color,
     pub clip: ShadowClip<'a>,
 }
 
-/// A texture drawn through a filter graph, as Skia draws a layer whose paint has an image filter, see `Draw::DrawFiltered`.
+/// A texture drawn through a filter graph, see `Draw::DrawFiltered`.
 #[derive(Clone, Copy, Debug)]
 pub struct FilteredTexture<'a> {
     pub texture: &'a Texture,
@@ -457,8 +453,7 @@ pub struct BackdropFilter<'a> {
     pub graph: &'a FilterGraph<'a>,
     /// The color that the backdrop is read over.
     pub base_color: Color,
-    /// The pixels that hold the backdrop, in target pixels, as the pixels of a layer of Skia: past their edges, the
-    /// backdrop repeats its edge pixels. None for the whole target, or for the rect of the texture of `source`.
+    /// The pixels that hold the backdrop, in target pixels: past their edges, the backdrop repeats its edge pixels. None for the whole target, or for the rect of the texture of `source`.
     pub backdrop: Option<IntRect>,
     /// Where the backdrop comes from. None: the target of the list, as the list drew it up to this draw, for which the
     /// list breaks. A texture: its pixels at its place, transparent outside it, which the graph reads in passes before
@@ -505,8 +500,7 @@ pub enum Draw<'a> {
         blend_mode: BlendMode,
         /// With antialiasing, an edge pixel gets the part of its area that is inside the rect. Without it, a pixel
         /// is filled if its center is inside the rect. Under a transform that only scales and translates, a center
-        /// exactly on an edge is inside at the right and bottom edges and outside at the left and top edges, as Skia
-        /// rounds the edges of such a rect. The same holds for an image draw without antialiasing and without a clip.
+        /// exactly on an edge is inside at the right and bottom edges and outside at the left and top edges. The same holds for an image draw without antialiasing and without a clip.
         antialias: bool,
     },
     /// Always antialiased.
@@ -522,8 +516,8 @@ pub enum Draw<'a> {
     /// Draws the texels of `source` into `destination`. A pixel is drawn if its center is inside the destination;
     /// the edges are not antialiased. Sampling never reads texels outside `source`. The texels count as
     /// premultiplied, whatever the alpha type of the texture; `DrawImage` follows it. With a blend mode other than
-    /// SourceOver, every pixel of the destination is blended, also where the texels are transparent, as Skia composites
-    /// a layer with a blend mode inside the bounds of the layer. Nothing is drawn if the texture is the target of the
+    /// SourceOver, every pixel of the destination is blended, also where the texels are transparent, as a layer with a
+    /// blend mode composites inside its bounds. Nothing is drawn if the texture is the target of the
     /// list.
     DrawTexture {
         texture: &'a Texture,
@@ -589,7 +583,7 @@ pub enum Draw<'a> {
         opacity: f32,
         blend_mode: BlendMode,
     },
-    /// Fills `area` with copies of the texels of `source`, as Skia fills with a repeating image shader. Every copy is
+    /// Fills `area` with copies of the texels of `source`, as a repeating image shader fills. Every copy is
     /// filtered as one image: at the seam between two copies that touch, the filter reads the texels of the next copy,
     /// and next to a gap or on an axis without repeat, transparent texels. The rules of `DrawImage` for the alpha type,
     /// the rounding and the texture hold.
@@ -641,7 +635,7 @@ pub enum Draw<'a> {
     /// under a transparent source, such as SourceIn, changes all those pixels. Nothing is drawn if the texture is the
     /// target of the list.
     DrawFiltered(&'a FilteredTexture<'a>),
-    /// Draws a draw as Skia composites a layer that holds only that draw, with the blend mode of the draw, over all the
+    /// Draws a draw as a layer that holds only that draw composites, with the blend mode of the draw, over all the
     /// pixels inside the scissor rect and the clip. A 2D canvas draws this way with the operators that change pixels
     /// outside the shape: copy, source-in, source-out, destination-in and destination-atop.
     ///
@@ -658,7 +652,7 @@ pub enum Draw<'a> {
     /// Filters the pixels that the list drew before it, as the `backdrop-filter` property does: the list breaks, the
     /// renderer reads the backdrop over the base color, runs the graph on it, and draws the result over the pixels
     /// inside the region with source-over, under the scissor rect and the clip. Past the edges of the target, the
-    /// backdrop repeats its edge pixels, as Skia reads it. The layer content that follows draws over it. With a
+    /// backdrop repeats its edge pixels. The layer content that follows draws over it. With a
     /// texture as `BackdropFilter::source`, the backdrop is that texture, and the list does not break.
     BackdropFilter(&'a BackdropFilter<'a>),
 }

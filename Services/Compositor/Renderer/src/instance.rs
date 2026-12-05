@@ -74,9 +74,7 @@ pub(crate) struct Fitted<T> {
     pub(crate) needs_scissor: bool,
 }
 
-/// The GPU time of one more quad of a ring is about that of the shader of a ring on this many pixels. On radv, rings of
-/// cards of 21 by 21 pixels were fastest with one quad or four, and those of 76 by 74 pixels with eight, around both
-/// holes. See `ring()`.
+/// The GPU time of one more quad of a ring is about that of the shader of a ring on this many pixels. See `ring()`.
 const RING_PART_COST: f32 = 32.0;
 
 /// The largest translation, in target pixels, for which a quad is cut to the scissor rect. Below it, the GPU puts the
@@ -311,7 +309,7 @@ impl QuadInstance {
     /// `rect` is in target pixels. `paint` is 0, or the first texel of a gradient in the gradient texture plus 1. The
     /// quad covers the pixels of `rect` inside the scissor rect, or None if there are none. The caller tells with
     /// `inside` that `rect` lies inside the scissor rect, where the quad needs no cut. Always inlined into the loop of
-    /// glyph masks: as a call, it took about 38 more instructions per glyph mask.
+    /// glyph masks.
     #[inline(always)]
     pub(crate) fn new(
         rect: IntRect,

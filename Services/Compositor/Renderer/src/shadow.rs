@@ -817,12 +817,8 @@ pub(crate) struct CachedShadow<'a> {
 
 /// A rounded rect under a rotation is drawn from the cache only from this sigma in target pixels on, and only where its
 /// region is at full resolution, below sigma 12. The region of the turned frame is blurred along the axes of the shape
-/// and filtered between its texels, where the region of a list is blurred along the axes of the target. Against those,
-/// cards, bars and circles turned by 5 to 135 degrees, also scaled by 1.5 and by 2 x 1, gave up to 12 levels at sigma
-/// 2, and up to 3 levels in at most 3 pixels of a shadow from 3 to 8. At a level, from sigma 12 on, the filtering of
-/// both regions gave up to 3 levels in up to 1.2 percent of the pixels on radv, and 4 on llvmpipe. Skia blurs in
-/// target pixels; the turned frame is within 4 levels of it at sigma 3 and 4, and 3 at 6 and 8, away from the edge of
-/// the clip. See shadow_cache_scenes.rs.
+/// and filtered between its texels, where the region of a list is blurred along the axes of the target; below this
+/// sigma, the two differ by too many levels. See shadow_cache_scenes.rs.
 const MIN_ROTATED_SIGMA: f64 = 3.0;
 
 /// Edges that hold every value that a region can have, so that `device_bounds()` does not cut a shape.

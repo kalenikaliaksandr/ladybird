@@ -325,7 +325,7 @@ fn prepare(description: &GradientDescription<'_>) -> Option<(Prepared, Option<Af
     }
     let knots = ramp.knots(&stops)?;
     // Unpremultiplied sRGB colors without a dither are mixed, then rounded to 8 bits and premultiplied as the colors of
-    // solid fills are, so that the drawn levels are the ones that the Compositor drew until now.
+    // solid fills are.
     let eight_bit = !ramp.premultiplied && ramp.is_linear() && !description.dither;
     let samples = ramp_texels(&knots, !ramp.premultiplied);
     let flags = field.kind as u32
