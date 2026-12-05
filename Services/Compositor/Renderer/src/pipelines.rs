@@ -670,6 +670,9 @@ fn create(
         if let Some(mode) = rare.output.dual_mode() {
             constants.push(("DUAL_MODE", f64::from(mode as u32)));
         }
+        if rare.program == Program::Fill && rare.output.reads() {
+            constants.push(("ANALYTIC_SHADOWS", 0.0));
+        }
     }
     gpu::pipeline(device, module, layout, instances, entry, target, &constants)
 }

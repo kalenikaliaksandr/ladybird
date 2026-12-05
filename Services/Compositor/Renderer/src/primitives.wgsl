@@ -145,6 +145,10 @@ struct Painted {
 // code, which takes more registers, so that the other fills run as many at once as they did before rings.
 override RINGS: bool = true;
 
+// False in the pipelines of fills that read the destination, which draw no shadows. The driver then leaves out the
+// code of computed shadows, so that these shaders compile as fast as before it.
+override ANALYTIC_SHADOWS: bool = true;
+
 // The coverage of the inner rounded rect of a ring at a pixel. Its data starts at texel `inner`.
 fn ring_inner(inner: u32, to_local_rows: array<vec3<f32>, 3>, pixel: vec2<f32>) -> f32 {
     let shape = Shape(to_local_rows, clip_texel(inner), clip_texel(inner + 1u), clip_texel(inner + 2u));
@@ -247,7 +251,7 @@ fn shadow_value(data: u32, mode: u32, to_local_rows: array<vec3<f32>, 3>, pixel:
         var position = vec2<f32>(dot(map_x.xyz, vec3<f32>(pixel, 1.0)), dot(map_y.xyz, vec3<f32>(pixel, 1.0)));
         position -= clamp(position - stretch.xy, vec2<f32>(0.0), stretch.zw);
         value = shadow_region(position, texels[0], map_x.w, (mode & SHADOW_EXACT) != 0u);
-    } else {
+    } else if ANALYTIC_SHADOWS {
         // The blur has the sigma of the data in target pixels across the edges at each pixel: in local units, the sigma
         // times the length of the gradient of local x, or of local y, by target position. A pixel that maps behind
         // the viewer has no value.
