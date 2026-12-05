@@ -13,7 +13,7 @@
 //! - A clip is whole where it leaves every pixel of its bounds, so that a scissor rect of them is the clip. A rect on
 //!   whole pixels under a matrix that only scales and translates keeps the clip whole, as does a rect or a rounded rect
 //!   that holds all of the bounds. A rect within 1/8 of a pixel of whole pixels counts as one, with its edges rounded,
-//!   halves up. Once a clip is not whole, every rect is antialiased.
+//!   halves up.
 //! - A layer starts with a whole clip of its own bounds: the bounds of the clip around it, cut to its content bounds
 //!   mapped and rounded out. Under perspective, the layer takes the bounds that its content projects to, see
 //!   `projected_content_bounds()`.
@@ -23,7 +23,7 @@ use libcompositing_rust::display_list::commands::{ClipMode, ReplayClip, ReplayLa
 use libgfx_rust::path::Path;
 use libgfx_rust::{CompositingAndBlendingOperator, FloatMatrix4x4, FloatPoint, FloatVector3, IntRect};
 
-/// A rect of whole pixels by its edges, as Skia keeps one.
+/// A rect of whole pixels by its edges.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Edges {
     pub left: i32,
@@ -58,7 +58,7 @@ impl Edges {
         )
     }
 
-    /// As Skia: empty without width or height, or where these do not fit in 32 bits.
+    /// Empty without width or height, or where these do not fit in 32 bits.
     pub fn is_empty(self) -> bool {
         let width = i64::from(self.right) - i64::from(self.left);
         let height = i64::from(self.bottom) - i64::from(self.top);
@@ -180,7 +180,7 @@ pub fn clip_after(bounds: Edges, whole: bool, element: &ClipElement<'_>) -> (Edg
 /// The bounds of the clip after the replay pushes a rect or a rounded rect, and whether it stays whole.
 fn clip_rect_or_rounded_rect(bounds: Edges, whole: bool, matrix: &FloatMatrix4x4, clip: &ReplayClip) -> (Edges, bool) {
     let rect = sorted(make_xywh(clip.rect.x, clip.rect.y, clip.rect.width, clip.rect.height));
-    // NB: Skia ignores a rect that is not finite.
+    // A rect that is not finite does not clip.
     if bounds.is_empty() || !is_finite(&rect) {
         return (bounds, whole);
     }
@@ -215,19 +215,18 @@ fn clip_rect_or_rounded_rect(bounds: Edges, whole: bool, matrix: &FloatMatrix4x4
     }
 }
 
-/// What Skia does with a layer that only has an opacity.
+/// The bounds of a layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayerBounds {
-    /// It makes a layer with these bounds, or empties the clip where they are empty.
+    /// The layer has these bounds, or draws nothing where they are empty.
     Known(Edges),
-    /// Only Skia knows.
+    /// The bounds are not known.
     Unknown,
 }
 
-/// What Skia does with a layer that only has an opacity, see SkCanvas::saveLayer(), under a clip of `clip` and the
-/// matrix: its clip holds the pixels that `reads` answers for the clip, where it has a filter, in pixels of the target,
-/// or None where the filter reads none. Under a clip that is not whole, the bounds of the clip take the place of the
-/// clip, which can be larger than Skia's by a pixel.
+/// The bounds of a layer under a clip of `clip` and the matrix: the pixels that `reads` answers for the clip, where it
+/// has a filter, in pixels of the target, or None where the filter reads none, cut to its content bounds. Under a clip
+/// that is not whole, the bounds of the clip take the place of the clip.
 pub fn layer_bounds(
     layer: &ReplayLayer,
     clip: Edges,
@@ -241,15 +240,13 @@ pub fn layer_bounds(
     if clip.is_empty() {
         return LayerBounds::Known(Edges::EMPTY);
     }
-    if !device.elements.iter().flatten().all(|value| value.is_finite()) || !is_invertible(device) {
+    if !device.elements.iter().flatten().all(|value| value.is_finite()) || !device.is_invertible() {
         return LayerBounds::Known(Edges::EMPTY);
     }
     let Some(mut bounds) = reads(clip).filter(|read| !read.is_empty()) else {
         return LayerBounds::Known(Edges::EMPTY);
     };
-    // NB: Skia takes the content bounds of a layer as no bounds where a runtime blender blends it, as for the
-    //     plus-lighter and plus-darker operators.
-    if layer.content_bounds.has_value && !has_runtime_blender(layer.blend_mode) {
+    if layer.content_bounds.has_value {
         match content_bounds_under(device, layer) {
             Some(known) => {
                 bounds = bounds.intersected(known);
@@ -267,9 +264,9 @@ pub fn layer_bounds(
     LayerBounds::Known(bounds)
 }
 
-/// The content bounds of a layer opened under the matrix, mapped and rounded out as Skia rounds the bounds of a layer, in
-/// pixels of the target, or under perspective the pixels that they project to, see `projected_content_bounds()`. None
-/// where they are not known. Every pixel that the layer draws inside lies within them.
+/// The content bounds of a layer opened under the matrix, mapped and rounded out, in pixels of the target, or under
+/// perspective the pixels that they project to, see `projected_content_bounds()`. None where they are not known. Every
+/// pixel that the layer draws inside lies within them.
 pub fn layer_content_bounds(matrix: &FloatMatrix4x4, layer: &ReplayLayer) -> Option<Edges> {
     let device = normalized_perspective(matrix);
     if !layer.content_bounds.has_value {
@@ -302,7 +299,7 @@ pub fn mapped(to_space: Option<&FloatMatrix4x4>, matrix: &FloatMatrix4x4) -> Flo
 /// The map into the space of a layer inside an offscreen whose own map is `below`.
 pub fn space_inside(to_space: &FloatMatrix4x4, below: Option<&FloatMatrix4x4>) -> FloatMatrix4x4 {
     match below {
-        Some(below) => concat(to_space, below),
+        Some(below) => to_space.multiplied(*below),
         None => *to_space,
     }
 }
@@ -344,8 +341,8 @@ pub fn projected_content_bounds(matrix: &FloatMatrix4x4, layer: &ReplayLayer) ->
     })
 }
 
-/// The content bounds of a layer under the matrix, mapped and rounded out as Skia rounds the bounds of a layer. None
-/// where they are not known, as under perspective.
+/// The content bounds of a layer under the matrix, mapped and rounded out. None where they are not known, as under
+/// perspective.
 pub fn content_bounds_under(device: &FloatMatrix4x4, layer: &ReplayLayer) -> Option<Edges> {
     let content = layer.content_bounds.value;
     let content = make_xywh(content.x, content.y, content.width, content.height);
@@ -359,14 +356,7 @@ pub fn content_bounds_under(device: &FloatMatrix4x4, layer: &ReplayLayer) -> Opt
         // Under perspective, Skia's bounds were measured a pixel narrower than the rect mapped and rounded out.
         return None;
     };
-    // Skia rounds out with a tolerance of 1/1000 of a pixel.
-    const TOLERANCE: f32 = 1e-3;
-    Some(Edges {
-        left: floor_to_int(mapped[0] + TOLERANCE),
-        top: floor_to_int(mapped[1] + TOLERANCE),
-        right: ceil_to_int(mapped[2] - TOLERANCE),
-        bottom: ceil_to_int(mapped[3] - TOLERANCE),
-    })
+    Some(round_out(mapped))
 }
 
 /// Whether a layer that is drawn with the operator leaves the pixels below its transparent pixels as they are.
@@ -383,18 +373,10 @@ fn keeps_destination_under_transparent(operator: CompositingAndBlendingOperator)
     )
 }
 
-/// Whether the player gives Skia a blender of its own for the operator, see to_skia_blender().
-fn has_runtime_blender(operator: CompositingAndBlendingOperator) -> bool {
-    matches!(
-        operator,
-        CompositingAndBlendingOperator::PlusLighter | CompositingAndBlendingOperator::PlusDarker
-    )
-}
-
 /// Whether no rounded corner of the clip can reach the pixels of `bounds`, under a matrix that only scales and
 /// translates.
 fn corners_miss(device: &FloatMatrix4x4, rect: [f32; 4], clip: &ReplayClip, bounds: Edges) -> bool {
-    // The radii that Skia draws are at most those given, and at most the sides of the rect.
+    // A radius reaches at most the side of the rect.
     let (width, height) = (rect[2] - rect[0], rect[3] - rect[1]);
     let radii = clip.corner_radii;
     [
@@ -429,27 +411,11 @@ fn shape_bounds(before: Edges, shape: Option<[f32; 4]>) -> Edges {
     }
 }
 
-// Skia's arithmetic. A FloatMatrix4x4 holds rows, and Skia's 4x4 matrix holds columns, so element (row, column) here
-// is fMat[column * 4 + row] there.
-
-/// `a * b`, see SkM44::setConcat().
-fn concat(a: &FloatMatrix4x4, b: &FloatMatrix4x4) -> FloatMatrix4x4 {
-    let (a, b) = (&a.elements, &b.elements);
-    let mut result = [[0.0; 4]; 4];
-    for (row, result_row) in result.iter_mut().enumerate() {
-        for (column, value) in result_row.iter_mut().enumerate() {
-            *value = a[row][0] * b[0][column]
-                + (a[row][1] * b[1][column] + (a[row][2] * b[2][column] + a[row][3] * b[3][column]));
-        }
-    }
-    FloatMatrix4x4 { elements: result }
-}
-
 /// A matrix in pixels of the target mapped into a space of a layer: `to_space * matrix`. The space only scales where the
 /// matrix of the layer did, so terms that come out within float error of 0 are 0, which keeps such a matrix one that
 /// only scales and translates.
 fn in_space(to_space: &FloatMatrix4x4, matrix: &FloatMatrix4x4) -> FloatMatrix4x4 {
-    let mut result = concat(to_space, matrix);
+    let mut result = to_space.multiplied(*matrix);
     let m = &mut result.elements;
     let largest = m[0][0].abs().max(m[1][1].abs()).max(m[0][1].abs()).max(m[1][0].abs());
     for (row, column) in [(0, 1), (1, 0), (0, 0), (1, 1)] {
@@ -497,14 +463,13 @@ fn without_common_w(matrix: &FloatMatrix4x4) -> FloatMatrix4x4 {
     }
 }
 
-/// See SkM44::normalizePerspective().
+/// The matrix divided by its w where w is the same for every point: the last row is (0, 0, 0, w).
 pub fn normalized_perspective(matrix: &FloatMatrix4x4) -> FloatMatrix4x4 {
     let mut result = *matrix;
     let m = &mut result.elements;
     let w = m[3][3];
     if w != 1.0 && w != 0.0 && m[3][0] == 0.0 && m[3][1] == 0.0 && m[3][2] == 0.0 {
-        // NB: Skia's vectors of floats take the double as a float.
-        let inverse = (1.0 / f64::from(w)) as f32;
+        let inverse = 1.0 / w;
         m.iter_mut().flatten().for_each(|value| *value *= inverse);
         m[3][3] = 1.0;
     }
@@ -534,57 +499,13 @@ impl MatrixClass {
     }
 }
 
-/// Whether the 3x3 matrix that Skia makes of the 4x4 one only scales and translates, see SkMatrix::getType().
+/// Whether the matrix only scales and translates points with z = 0.
 pub fn is_scale_translate(matrix: &FloatMatrix4x4) -> bool {
     let m = &matrix.elements;
     m[3][0] == 0.0 && m[3][1] == 0.0 && m[3][3] == 1.0 && m[0][1] == 0.0 && m[1][0] == 0.0
 }
 
-/// Whether Skia can invert the 4x4 matrix, see SkInvert4x4Matrix(), which reads Skia's columns as rows.
-fn is_invertible(matrix: &FloatMatrix4x4) -> bool {
-    let a = |i: usize, j: usize| f64::from(matrix.elements[j][i]);
-    let (a00, a01, a02, a03) = (a(0, 0), a(0, 1), a(0, 2), a(0, 3));
-    let (a10, a11, a12, a13) = (a(1, 0), a(1, 1), a(1, 2), a(1, 3));
-    let (a20, a21, a22, a23) = (a(2, 0), a(2, 1), a(2, 2), a(2, 3));
-    let (a30, a31, a32, a33) = (a(3, 0), a(3, 1), a(3, 2), a(3, 3));
-    let b00 = a00 * a11 - a01 * a10;
-    let b01 = a00 * a12 - a02 * a10;
-    let b02 = a00 * a13 - a03 * a10;
-    let b03 = a01 * a12 - a02 * a11;
-    let b04 = a01 * a13 - a03 * a11;
-    let b05 = a02 * a13 - a03 * a12;
-    let b06 = a20 * a31 - a21 * a30;
-    let b07 = a20 * a32 - a22 * a30;
-    let b08 = a20 * a33 - a23 * a30;
-    let b09 = a21 * a32 - a22 * a31;
-    let b10 = a21 * a33 - a23 * a31;
-    let b11 = a22 * a33 - a23 * a32;
-    let determinant = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
-    let inverse = 1.0 / determinant;
-    let [b00, b01, b02, b03, b04, b05, b06, b07, b08, b09, b10, b11] =
-        [b00, b01, b02, b03, b04, b05, b06, b07, b08, b09, b10, b11].map(|b| b * inverse);
-    let inverted = [
-        a11 * b11 - a12 * b10 + a13 * b09,
-        a02 * b10 - a01 * b11 - a03 * b09,
-        a31 * b05 - a32 * b04 + a33 * b03,
-        a22 * b04 - a21 * b05 - a23 * b03,
-        a12 * b08 - a10 * b11 - a13 * b07,
-        a00 * b11 - a02 * b08 + a03 * b07,
-        a32 * b02 - a30 * b05 - a33 * b01,
-        a20 * b05 - a22 * b02 + a23 * b01,
-        a10 * b10 - a11 * b08 + a13 * b06,
-        a01 * b08 - a00 * b10 - a03 * b06,
-        a30 * b04 - a31 * b02 + a33 * b00,
-        a21 * b02 - a20 * b04 - a23 * b00,
-        a11 * b07 - a10 * b09 - a12 * b06,
-        a00 * b09 - a01 * b07 + a02 * b06,
-        a31 * b01 - a30 * b03 - a32 * b00,
-        a20 * b03 - a21 * b01 + a22 * b00,
-    ];
-    determinant as f32 != 0.0 && inverted.iter().all(|value| (*value as f32).is_finite())
-}
-
-/// SkRect::MakeXYWH().
+/// A rect (left, top, right, bottom) from its corner and its size.
 pub fn make_xywh(x: f32, y: f32, width: f32, height: f32) -> [f32; 4] {
     [x, y, x + width, y + height]
 }
@@ -602,19 +523,13 @@ pub fn is_finite(rect: &[f32; 4]) -> bool {
     rect.iter().all(|value| value.is_finite())
 }
 
-/// See SkMatrix::mapRect() for a matrix that only scales and translates.
+/// The rect (left, top, right, bottom) mapped by a matrix that only scales and translates.
 pub fn map_rect_scale_translate(matrix: &FloatMatrix4x4, rect: [f32; 4]) -> [f32; 4] {
     let m = &matrix.elements;
     let (scale_x, scale_y, translate_x, translate_y) = (m[0][0], m[1][1], m[0][3], m[1][3]);
     let (left, top) = (rect[0] * scale_x + translate_x, rect[1] * scale_y + translate_y);
     let (right, bottom) = (rect[2] * scale_x + translate_x, rect[3] * scale_y + translate_y);
-    // sort_as_rect(), with Skia's min() and max() of vectors.
-    [
-        if left < right { left } else { right },
-        if top < bottom { top } else { bottom },
-        if left < right { right } else { left },
-        if top < bottom { bottom } else { top },
-    ]
+    [left.min(right), top.min(bottom), left.max(right), top.max(bottom)]
 }
 
 /// The bounds of the part of a rect (left, top, right, bottom) in front of the viewer under the matrix, in pixels, see
@@ -670,13 +585,13 @@ pub fn projected_corners(matrix: &FloatMatrix4x4, rect: [f32; 4]) -> Vec<[f32; 2
         .collect()
 }
 
-/// Skia's nearly_integral(): within 1/8 of a pixel of a whole pixel, which its antialiasing does not tell apart.
+/// Whether the value is within 1/8 of a pixel of a whole pixel, where a rect clips as one of whole pixels.
 pub fn is_nearly_whole(value: f32) -> bool {
     let value = value + 0.125;
     value - value.floor() < 0.25
 }
 
-/// sk_float_saturate2int().
+/// The value as a whole number, at most as large as the largest float below 2^31.
 fn saturate_to_int(value: f32) -> i32 {
     const LARGEST: f32 = 2_147_483_520.0;
     let value = if value < LARGEST { value } else { LARGEST };
@@ -684,7 +599,7 @@ fn saturate_to_int(value: f32) -> i32 {
     value as i32
 }
 
-/// sk_float_round2int(), which rounds halves up in doubles.
+/// The nearest whole number, halves up, so that a move by whole pixels moves the result by as much.
 pub fn round_to_int(value: f32) -> i32 {
     saturate_to_int((f64::from(value) + 0.5).floor() as f32)
 }
@@ -697,7 +612,7 @@ fn ceil_to_int(value: f32) -> i32 {
     saturate_to_int(value.ceil())
 }
 
-/// SkRect::roundOut().
+/// The smallest rect of whole pixels that holds the rect.
 pub fn round_out(rect: [f32; 4]) -> Edges {
     Edges {
         left: floor_to_int(rect[0]),

@@ -9,8 +9,7 @@
 //! A draw is clipped to the clips of its chain inside the offscreen that it draws into, and to the bounds of that
 //! offscreen. Each clip becomes one of these:
 //! - A rect on whole pixels, under a matrix that only scales and translates, is part of the scissor rect. A rect within
-//!   1/8 of a pixel of whole pixels counts as one, with its edges rounded, as Skia clips it.
-//!   Once the clip holds coverage values, as below a rounded clip, Skia antialiases every rect, and so does this.
+//!   1/8 of a pixel of whole pixels counts as one, with its edges rounded.
 //! - Any other rect, and a rounded rect, is a rounded rect of the renderer, antialiased, under the matrix of its push.
 //!   Under a matrix that scales by positive factors and translates, it is mapped to pixels first, as the fills of
 //!   shape_draws.rs are, so that a fill and a clip of the same shape cover the same pixels.
@@ -236,7 +235,7 @@ fn placement_of(
         let clip = if level_whole {
             LevelClip::Scissor(level_bounds)
         } else {
-            level_clip(element, below, coverages)?
+            level_clip(element, below.0, coverages)?
         };
         match clip {
             LevelClip::Nothing => {}
@@ -265,7 +264,7 @@ fn placement_of(
 /// What a clip adds for the renderer, inside the bounds of the clip around it and whether that one is whole.
 fn level_clip(
     element: &ClipElement<'_>,
-    (before, below_is_whole): (Edges, bool),
+    before: Edges,
     coverages: &mut PathCoverages,
 ) -> Result<LevelClip, ClipFallback> {
     match element {
@@ -276,9 +275,7 @@ fn level_clip(
                 return Ok(LevelClip::Nothing);
             }
             let device = normalized_perspective(matrix);
-            // Skia keeps a clip of whole pixels as long as each rect that clips it is within 1/8 of a pixel of whole
-            // pixels. Once it holds coverage values, it antialiases every rect.
-            if !clip.corner_radii.has_any_radius() && is_scale_translate(&device) && below_is_whole {
+            if !clip.corner_radii.has_any_radius() && is_scale_translate(&device) {
                 let mapped = map_rect_scale_translate(&device, rect);
                 if mapped.iter().all(|edge| is_nearly_whole(*edge)) {
                     let edges = Edges {
@@ -433,7 +430,7 @@ pub fn radii_of(radii: libgfx_rust::CornerRadii) -> CornerRadii {
 }
 
 /// A rounded rect in local space under a matrix, as the renderer takes it: in pixels of the target where the matrix
-/// only scales by positive factors and translates, as Skia maps the rect, else under the matrix.
+/// only scales by positive factors and translates, else under the matrix.
 pub fn rounded_rect_shape(matrix: &FloatMatrix4x4, rect: Rect, radii: CornerRadii) -> NativeShape {
     let (rect, radii, transform) = mapped_rounded_rect(matrix, rect, radii);
     NativeShape::RoundedRect { rect, radii, transform }
