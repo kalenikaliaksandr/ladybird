@@ -23,6 +23,9 @@
 //! holds the frame, so that the decoder does not decode into the surface again, until wgpu destroys the texture, which
 //! it does once the GPU is done with the conversion. Where the host makes no such textures, Skia draws the frame.
 //!
+//! A frame that another key holds already, as the page and a 2D canvas that both draw a video, is drawn from the texture
+//! of that key, and is converted once.
+//!
 //! A texture goes when the context no longer draws its sink, and when the context ends.
 
 use crate::backing_stores::{FfiRendererImage, RendererImage};
@@ -63,6 +66,10 @@ struct VideoEntry {
     /// The identity of the frame that the texture holds, or that could not go into a texture.
     frame_id: u64,
     texture: Result<Texture, VideoFallback>,
+    /// The color space of the texels, which draws convert to sRGB: that of the frame, or sRGB after a tone map.
+    color_space: ColorSpace,
+    /// When the texture was last drawn.
+    used: Instant,
 }
 
 /// What the cache did, since the counters were last taken.
@@ -77,6 +84,8 @@ pub struct VideoCounters {
     pub surface_frames: u64,
     pub plane_bytes: u64,
     pub converting: Duration,
+    /// Draws of a frame that another key held already, which converted nothing.
+    pub shared_frames: u64,
 }
 
 impl VideoCounters {
@@ -87,17 +96,20 @@ impl VideoCounters {
         self.surface_frames += other.surface_frames;
         self.plane_bytes += other.plane_bytes;
         self.converting += other.converting;
+        self.shared_frames += other.shared_frames;
     }
 
     pub fn to_json(&self) -> String {
         format!(
-            "{{\"draws\":{},\"frames\":{},\"new_textures\":{},\"surface_frames\":{},\"plane_bytes\":{},\"converting_us\":{}}}",
+            "{{\"draws\":{},\"frames\":{},\"new_textures\":{},\"surface_frames\":{},\"plane_bytes\":{},\"converting_us\":{},\
+             \"shared_frames\":{}}}",
             self.draws,
             self.frames,
             self.new_textures,
             self.surface_frames,
             self.plane_bytes,
             self.converting.as_micros(),
+            self.shared_frames,
         )
     }
 }
@@ -118,9 +130,26 @@ impl VideoTextures {
 
     /// The texture of the sink, whose frame the host answered is the one that the cache holds.
     pub fn draw_held(&mut self, context_id: u64, sink: u64) -> Option<Result<Texture, VideoFallback>> {
-        let texture = self.entries.get(&VideoKey { context_id, sink })?.texture.clone();
+        let entry = self.entries.get_mut(&VideoKey { context_id, sink })?;
+        entry.used = Instant::now();
+        let texture = entry.texture.clone();
         self.counters.draws += u64::from(texture.is_ok());
         Some(texture)
+    }
+
+    /// The color space of the texels of a texture of the cache, which draws convert to sRGB.
+    pub fn color_space_of(&self, texture: &Texture) -> Option<ColorSpace> {
+        self.entries.values().find_map(|entry| match &entry.texture {
+            Ok(held) if held.wgpu_texture() == texture.wgpu_texture() => Some(entry.color_space.clone()),
+            _ => None,
+        })
+    }
+
+    /// Drops the textures of the keys that `drops` names that no draw used for the time.
+    pub fn drop_unused(&mut self, drops: impl Fn(u64) -> bool, unused_for: Duration) {
+        let now = Instant::now();
+        self.entries
+            .retain(|key, entry| !drops(key.context_id) || now.duration_since(entry.used) < unused_for);
     }
 
     /// Converts a frame that the host lent into the texture of the sink, and answers the texture. `run_waiting_draws`
@@ -137,6 +166,21 @@ impl VideoTextures {
         // SAFETY: The host hands the textures over the planes of a surface over with the frame.
         let surface_planes = unsafe { adopt_surface_planes(frame) };
         let key = VideoKey { context_id, sink };
+        // Another key that holds the frame lends its texture. This key keeps its own, which the next frame goes into,
+        // as that one would change the frame of the other key.
+        let shared = self.entries.iter_mut().find_map(|(other, entry)| {
+            (other.sink == sink && *other != key && entry.frame_id == frame.frame_id)
+                .then_some(entry)
+                .and_then(|entry| {
+                    entry.used = Instant::now();
+                    entry.texture.clone().ok()
+                })
+        });
+        if let Some(texture) = shared {
+            self.counters.draws += 1;
+            self.counters.shared_frames += 1;
+            return Ok(texture);
+        }
         let texture = self.fill(renderer, device, key, frame, surface_planes, run_waiting_draws);
         self.counters.draws += u64::from(texture.is_ok());
         self.entries.insert(
@@ -144,6 +188,11 @@ impl VideoTextures {
             VideoEntry {
                 frame_id: frame.frame_id,
                 texture: texture.clone(),
+                color_space: color_of(frame).map_or(ColorSpace::Srgb, |(color_space, tone_map)| match tone_map {
+                    Some(_) => ColorSpace::Srgb,
+                    None => color_space,
+                }),
+                used: Instant::now(),
             },
         );
         texture

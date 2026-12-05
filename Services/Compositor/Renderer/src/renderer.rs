@@ -261,6 +261,18 @@ impl Texture {
             .with_source(self.state.alpha, conversion.map(Vec::into_boxed_slice)))
     }
 
+    /// Another handle to the texels, through which image draws give the color in linear light in the primaries whose map
+    /// to XYZ D50 is `target_to_xyz_d50`, as a target in a color space with a linear transfer function holds it, instead
+    /// of sRGB.
+    pub fn in_linear_light(&self, target_to_xyz_d50: &[[f32; 3]; 3]) -> Result<Texture, ImageError> {
+        let target = target_to_xyz_d50.map(|row| row.map(f64::from));
+        let conversion =
+            source_color::conversion_to_linear(self.state.conversion.as_deref(), &target).ok_or(ImageError::Invalid)?;
+        Ok(self
+            .clone()
+            .with_source(self.state.alpha, Some(conversion.into_boxed_slice())))
+    }
+
     /// The texture in the layout that the quad and fill pipelines load texels through: for the page of a mask atlas,
     /// and for the image of a pattern from the first list that fills with it on, see `Batches::pattern_paint()`.
     fn texel_bind_group(&self) -> Option<&wgpu::BindGroup> {
