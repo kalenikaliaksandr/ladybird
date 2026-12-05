@@ -7,10 +7,10 @@
 //! Blend modes other than source-over and source: how each one reaches the target, the pipelines that the renderer
 //! makes for them on first use, and the copies of the destination that the draws read.
 //!
-//! The blending of the GPU gives out = source * F + destination * G. Where a pixel is partly covered, Skia gives
+//! The blending of the GPU gives out = source * F + destination * G. Where a pixel is partly covered, a draw gives
 //! destination + (result - destination) * coverage. For DestinationOver, DestinationOut, SourceAtop and Xor, the
 //! result is linear in the source, so the shader multiplies the source by the coverage and the GPU blends the product.
-//! Plus clamps the sum, and Skia multiplies the source by the coverage before the clamp, as the GPU does. Screen is
+//! Plus clamps the sum after the source is multiplied by the coverage, as the GPU does. Screen is
 //! source + destination * (1 - source) in each channel, which is linear in the source too. Clear is the erase of the
 //! fills with the source of Source. Every other mode reads a copy of the pixels below the draw in the shader, see
 //! blend.wgsl.
