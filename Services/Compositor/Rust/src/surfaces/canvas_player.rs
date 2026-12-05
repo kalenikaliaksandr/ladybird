@@ -23,11 +23,6 @@
 //! its shape or image under the matrix, 2 pixels larger, within the clip. A draw with a shadow, a filter or an operator
 //! that changes pixels outside the shape takes the whole clip, and a draw of the canvas onto itself reads all of it.
 //!
-//! A canvas whose frames make the GPU wait for read backs `READ_BACKS_PER_FRAME` times or more draws everything with
-//! Skia for the next `SKIA_PRESENTS` presents, and then tries again, twice as late each time that the first frame of
-//! the try makes it go back to Skia. A canvas that scripts read often draws in memory instead, see
-//! `CanvasPlayer::draws_in_memory`.
-//!
 //! The native draws follow the Skia player:
 //! - clearRect(): the pixels whose centers are inside the rect under the matrix get the color.
 //! - A fill: a rect, a rounded rect or an ellipse where the path is one, else the coverage of the path. A paint other
@@ -116,8 +111,6 @@ use std::time::{Duration, Instant};
 /// See the module comment.
 const SPLIT_RUN: usize = 32;
 const READ_BACKS_PER_FRAME: u32 = 3;
-const SKIA_PRESENTS: u32 = 60;
-const MOST_REGIME_DOUBLINGS: u32 = 5;
 
 thread_local! {
     /// The plays of all canvases so far, see `CanvasDrawList::last_play`.
@@ -282,12 +275,10 @@ pub enum Reason {
     Geometry,
     /// The native player could draw it, but it lies in a stretch of draws that go to Skia.
     Stretch,
-    /// The canvas draws with Skia for a while, see the module comment.
-    Regime,
 }
 
 impl Reason {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 14] = [
         Self::Text,
         Self::Shadow,
         Self::Filter,
@@ -302,7 +293,6 @@ impl Reason {
         Self::PathRefused,
         Self::Geometry,
         Self::Stretch,
-        Self::Regime,
     ];
 
     fn name(self) -> &'static str {
@@ -321,7 +311,6 @@ impl Reason {
             Self::PathRefused => "path_refused",
             Self::Geometry => "geometry",
             Self::Stretch => "stretch",
-            Self::Regime => "regime",
         }
     }
 
@@ -437,8 +426,6 @@ pub struct CanvasCounters {
     /// Rects that script read straight from the texture, and their bytes.
     rect_reads: u64,
     rect_read_bytes: u64,
-    /// Canvases that went to draw with Skia for a while.
-    skia_regimes: u64,
     /// Read backs that canvases that scripts read often started after their draws, and their bytes; of those, the
     /// ones whose pixels went into memory, and of those, the ones that waited for the GPU.
     read_backs_started: u64,
@@ -478,7 +465,6 @@ impl CanvasCounters {
         self.rect_reads += other.rect_reads;
         self.through_layers += other.through_layers;
         self.rect_read_bytes += other.rect_read_bytes;
-        self.skia_regimes += other.skia_regimes;
         self.read_backs_started += other.read_backs_started;
         self.read_back_started_bytes += other.read_back_started_bytes;
         self.read_backs_finished += other.read_backs_finished;
@@ -506,7 +492,7 @@ impl CanvasCounters {
         let _ = write!(
             json,
             "}},\"state_commands\":{},\"skia_canvas_commands\":{},\"stretches\":{},\"overlays\":{},\"read_backs\":{},\
-             \"read_back_bytes\":{},\"renders\":{},\"rect_reads\":{},\"rect_read_bytes\":{},\"texture_evictions\":{},\"skia_regimes\":{},\
+             \"read_back_bytes\":{},\"renders\":{},\"rect_reads\":{},\"rect_read_bytes\":{},\"texture_evictions\":{},\
              \"read_backs_started\":{},\"read_back_started_bytes\":{},\"read_backs_finished\":{},\"read_back_waits\":{},\
              \"through_layers\":{},\"memory_regimes\":{},\"playing_us\":{}",
             self.state_commands,
@@ -519,7 +505,6 @@ impl CanvasCounters {
             self.rect_reads,
             self.rect_read_bytes,
             self.texture_evictions,
-            self.skia_regimes,
             self.read_backs_started,
             self.read_back_started_bytes,
             self.read_backs_finished,
@@ -736,11 +721,6 @@ pub struct CanvasPlayer {
     /// Image textures in another color space than that of the canvas, with their copies converted to it, which patterns
     /// draw, the most recently used last, see `pattern_copy_of()`.
     pattern_copies: RefCell<Vec<(Texture, Texture)>>,
-    /// See the module comment.
-    read_backs_since_present: u32,
-    skia_presents_left: u32,
-    /// The draws with Skia for a while that followed each other, each after one frame of native draws.
-    regimes_in_a_row: u32,
     counters: CanvasCounters,
     /// Lines that the differential mode logged.
     logged_differences: u32,
@@ -788,9 +768,6 @@ impl CanvasPlayer {
             list,
             copy_of_itself: None,
             pattern_copies: RefCell::new(Vec::new()),
-            read_backs_since_present: 0,
-            skia_presents_left: 0,
-            regimes_in_a_row: 0,
             counters: CanvasCounters::default(),
             logged_differences: 0,
         }
@@ -816,7 +793,7 @@ impl CanvasPlayer {
                 .any(|&(command_type, _)| !is_state_command(command_type));
         }
         let mut planned = self.plan(composition, painting, &commands);
-        let stretches = stretches_of(&mut planned, self.skia_presents_left > 0);
+        let stretches = stretches_of(&mut planned);
         let mut storage = Vec::new();
         let mut stretch_index = 0;
         let mut open_stretch = None;
@@ -882,32 +859,12 @@ impl CanvasPlayer {
         composition.submit_piled_up_work();
     }
 
-    /// Ends the frame of the canvas at a present: decides whether its next frames draw with Skia alone. A read of a
-    /// canvas that scripts read often counts where it waited for the GPU.
+    /// Ends the frame of the canvas at a present, see `draws_in_memory`.
     pub fn presented(&mut self) {
-        self.read_backs_since_present += GpuComposition::take_canvas_read_back_waits(&self.surface);
-        if self.mirrors {
-            if self.draws_in_memory && self.reads_after_draws < READ_BACKS_PER_FRAME {
-                self.draws_in_memory = false;
-            }
-            self.reads_after_draws = 0;
-            self.read_backs_since_present = 0;
-            return;
+        if self.draws_in_memory && self.reads_after_draws < READ_BACKS_PER_FRAME {
+            self.draws_in_memory = false;
         }
-        if self.read_backs_since_present >= READ_BACKS_PER_FRAME {
-            if self.skia_presents_left == 0 {
-                self.counters.skia_regimes += 1;
-                // A canvas that goes back to Skia at once after it tried again stays with Skia twice as long.
-                self.regimes_in_a_row = (self.regimes_in_a_row + 1).min(MOST_REGIME_DOUBLINGS);
-            }
-            self.skia_presents_left = SKIA_PRESENTS << self.regimes_in_a_row.saturating_sub(1);
-        } else {
-            if self.skia_presents_left == 0 {
-                self.regimes_in_a_row = 0;
-            }
-            self.skia_presents_left = self.skia_presents_left.saturating_sub(1);
-        }
-        self.read_backs_since_present = 0;
+        self.reads_after_draws = 0;
     }
 
     /// Readies the pixels for a stretch of draws that Skia does.
@@ -921,7 +878,7 @@ impl CanvasPlayer {
         let touched = draws
             .clone()
             .fold(IntRect::default(), |touched, command| touched.united(command.bounds));
-        let reads_all = draws.clone().any(|command| command.reads_all) || self.skia_presents_left > 0;
+        let reads_all = draws.clone().any(|command| command.reads_all);
         let replaced = draws
             .clone()
             .next()
@@ -933,7 +890,6 @@ impl CanvasPlayer {
         if !skia_draws.read_back.is_empty() {
             self.counters.read_backs += 1;
             self.counters.read_back_bytes += skia_draws.read_back.width as u64 * skia_draws.read_back.height as u64 * 4;
-            self.read_backs_since_present += 1;
         }
         skia_draws
     }
@@ -980,7 +936,6 @@ impl CanvasPlayer {
             saved: self.saved.clone(),
             size: self.size,
         };
-        let skia_alone = self.skia_presents_left > 0;
         commands
             .iter()
             .map(|&(command_type, payload)| {
@@ -1000,7 +955,6 @@ impl CanvasPlayer {
                 let state = &planner.state;
                 planned.plan = match plan_draw(command_type, state) {
                     Some(reason) => Plan::Skia(reason),
-                    None if skia_alone => Plan::Skia(Reason::Regime),
                     None => Plan::Native,
                 };
                 (planned.bounds, planned.replaced, planned.reads_all) =
@@ -5105,7 +5059,7 @@ fn pruned_for_stroking(path: &Path) -> Option<Vec<u8>> {
 
 /// Splits the draws of a batch into stretches that go to Skia, see the module comment, and plans the draws inside them
 /// for Skia. Answers the first and the last command of each stretch.
-fn stretches_of(planned: &mut [Planned<'_>], skia_alone: bool) -> Vec<(usize, usize)> {
+fn stretches_of(planned: &mut [Planned<'_>]) -> Vec<(usize, usize)> {
     let mut stretches: Vec<(usize, usize)> = Vec::new();
     let mut native_run = 0;
     for (index, command) in planned.iter().enumerate() {
@@ -5114,7 +5068,7 @@ fn stretches_of(planned: &mut [Planned<'_>], skia_alone: bool) -> Vec<(usize, us
             Plan::Native => native_run += 1,
             Plan::Skia(_) => {
                 match stretches.last_mut() {
-                    Some(stretch) if native_run < SPLIT_RUN || skia_alone => stretch.1 = index,
+                    Some(stretch) if native_run < SPLIT_RUN => stretch.1 = index,
                     _ => stretches.push((index, index)),
                 }
                 native_run = 0;
