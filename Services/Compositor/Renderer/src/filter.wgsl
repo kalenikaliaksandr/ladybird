@@ -4,9 +4,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-// The passes of filter graphs, see filter.rs. The renderer puts clip.wgsl and blend.wgsl before this file, for the
-// blend modes, and source_color.wgsl, for images in other color spaces. One rect is read from a vertex buffer that steps once per instance. The locations must match
-// FilterInstance in filter.rs.
+// The passes of filter graphs, see filter.rs. The renderer puts blend.wgsl before this file, for the blend modes,
+// source_color.wgsl, for images in other color spaces, and colors.wgsl, for chains of color operations. One rect is
+// read from a vertex buffer that steps once per instance. The locations must match FilterInstance in filter.rs.
 struct FilterInput {
     // The rect to draw, in clip space, as (left, top, right, bottom).
     @location(0) clip_rect: vec4<f32>,
@@ -91,107 +91,16 @@ fn data_texel(index: u32) -> vec4<f32> {
     return textureLoad(data, vec2<u32>(index & width_mask, index >> DATA_WIDTH_BITS), 0);
 }
 
-// The kinds of color operations, as ColorOperation in filter.rs. Each operation is a header texel with the kind,
-// then its data.
-const COLOR_MATRIX: u32 = 0u;
-const COLOR_TABLE: u32 = 1u;
-const TO_LINEAR: u32 = 2u;
-const TO_SRGB: u32 = 3u;
-const FORCE_DARK: u32 = 4u;
-
-// The transfer functions of sRGB, after the CSS Color 4 specification, section 10.2.
-fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
-    return select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
-}
-
-// The data of conversions of color spaces, for source_color.wgsl, whose linear_to_srgb() these passes use as well.
+// The data of conversions of color spaces and of chains of color operations, for source_color.wgsl and colors.wgsl.
 fn conversion_texel(index: u32) -> vec4<f32> {
     return data_texel(index);
 }
 
-// The color filter that Ladybird gives images in forced dark mode: it inverts the lightness in Oklab and moves the
-// grays of a band to one dark color. `color` is not premultiplied.
-fn force_dark(color: vec3<f32>) -> vec3<f32> {
-    let linear = srgb_to_linear(color);
-    let lms = pow(
-        vec3<f32>(
-            0.41222146 * linear.r + 0.53633255 * linear.g + 0.051445995 * linear.b,
-            0.2119035 * linear.r + 0.6806995 * linear.g + 0.10739696 * linear.b,
-            0.08830246 * linear.r + 0.28171885 * linear.g + 0.6299787 * linear.b,
-        ),
-        vec3<f32>(1.0 / 3.0),
-    );
-    var l = 0.21045426 * lms.x + 0.7936178 * lms.y - 0.004072047 * lms.z;
-    let a = 1.9779985 * lms.x - 2.4285922 * lms.y + 0.4505937 * lms.z;
-    let b = 0.025904037 * lms.x + 0.78277177 * lms.y - 0.80867577 * lms.z;
-    l = min(1.2264 - l, 1.0);
-    var back = vec3<f32>(
-        l + 0.39633778 * a + 0.21580376 * b,
-        l - 0.105561346 * a - 0.06385417 * b,
-        l - 0.08948418 * a - 1.2914855 * b,
-    );
-    back = back * back * back;
-    let rgb = vec3<f32>(
-        4.0767417 * back.x - 3.3077116 * back.y + 0.23096994 * back.z,
-        -1.268438 * back.x + 2.6097574 * back.y - 0.34131938 * back.z,
-        -0.0041960863 * back.x - 0.7034186 * back.y + 1.7076147 * back.z,
-    );
-    var inverted = clamp(linear_to_srgb(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0))), vec3<f32>(0.0), vec3<f32>(1.0));
-    let epsilon = 1.0 / 255.0;
-    if abs(inverted.r - inverted.g) <= epsilon && abs(inverted.r - inverted.b) <= epsilon && inverted.r < 32.0 / 255.0
-        && inverted.r > 18.0 / 255.0 {
-        inverted = vec3<f32>(28.0, 28.0, 30.0) / 255.0;
-    }
-    return inverted;
-}
-
-// Applies a chain of color operations to the first input: params.x is the first texel of the chain, params.y the
-// number of operations. Each operation takes the color without premultiplication; a color whose alpha becomes 0 loses
-// its channels, as it does when it is premultiplied between two operations.
+// Applies the chain of color operations that starts at texel params.x to the first input, see colors.wgsl.
 @fragment
 fn color_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
     let premultiplied = load0(local_texel(varyings) + varyings.offset0, varyings.rect0);
-    var color = vec4<f32>(0.0);
-    if premultiplied.a > 0.0 {
-        color = vec4<f32>(premultiplied.rgb / premultiplied.a, premultiplied.a);
-    }
-    var index = varyings.params.x;
-    for (var operation = 0u; operation < varyings.params.y; operation++) {
-        let kind = u32(data_texel(index).x);
-        index += 1u;
-        switch kind {
-            case COLOR_MATRIX: {
-                let rows = mat4x4<f32>(data_texel(index), data_texel(index + 1u), data_texel(index + 2u), data_texel(index + 3u));
-                // The rows of the matrix are the columns of `rows`, so the product goes from the left.
-                color = clamp(color * rows + data_texel(index + 4u), vec4<f32>(0.0), vec4<f32>(1.0));
-                index += 5u;
-            }
-            case COLOR_TABLE: {
-                // Skia rounds each channel to 8 bits, halves up, to look it up, and the tables hold levels.
-                let levels = vec4<u32>(floor(clamp(color, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0 + 0.5));
-                color = vec4<f32>(
-                    data_texel(index + levels.r).r,
-                    data_texel(index + levels.g).g,
-                    data_texel(index + levels.b).b,
-                    data_texel(index + levels.a).a,
-                ) / 255.0;
-                index += 256u;
-            }
-            case TO_LINEAR: {
-                color = vec4<f32>(srgb_to_linear(color.rgb), color.a);
-            }
-            case TO_SRGB: {
-                color = vec4<f32>(linear_to_srgb(color.rgb), color.a);
-            }
-            default: {
-                color = vec4<f32>(force_dark(color.rgb), color.a);
-            }
-        }
-        if color.a <= 0.0 {
-            color = vec4<f32>(0.0);
-        }
-    }
-    return vec4<f32>(color.rgb * color.a, color.a);
+    return apply_colors(premultiplied, varyings.params.x);
 }
 
 // Copies the first input, transparent outside its rect. Merges draw each input with this and source-over blending.

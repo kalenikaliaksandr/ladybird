@@ -86,6 +86,8 @@ impl Module {
         const BLEND: &str = include_str!("blend.wgsl");
         const BLUR: &str = include_str!("blur.wgsl");
         const CLIP: &str = include_str!("clip.wgsl");
+        // colors.wgsl reads linear_to_srgb() of source_color.wgsl.
+        const COLORS: &str = concat!(include_str!("source_color.wgsl"), include_str!("colors.wgsl"));
         const COVERAGE: &str = include_str!("coverage.wgsl");
         const DESTINATION: &str = include_str!("destination.wgsl");
         const FILTER: &str = include_str!("filter.wgsl");
@@ -101,7 +103,7 @@ impl Module {
         const REGION: &str = include_str!("region.wgsl");
         const SOURCE_COLOR: &str = include_str!("source_color.wgsl");
         match self {
-            Self::Primitives => &[COVERAGE, CLIP, PRIMITIVES, QUAD_COVERAGE, GRADIENT],
+            Self::Primitives => &[COVERAGE, CLIP, PRIMITIVES, QUAD_COVERAGE, GRADIENT, COLORS],
             Self::Quads => &[COVERAGE, CLIP, QUADS, QUAD_COVERAGE, GRADIENT],
             Self::Images => &[COVERAGE, CLIP, NEAREST, IMAGES],
             Self::Shadows => &[COVERAGE, CLIP, REGION, include_str!("shadow.wgsl")],
@@ -112,6 +114,7 @@ impl Module {
                 PRIMITIVES,
                 QUAD_COVERAGE,
                 GRADIENT,
+                COLORS,
                 include_str!("lcd_fills.wgsl"),
                 include_str!("texture_multiply.wgsl"),
             ],
@@ -133,6 +136,7 @@ impl Module {
                 PRIMITIVES,
                 QUAD_COVERAGE,
                 GRADIENT,
+                COLORS,
                 include_str!("primitives_destination.wgsl"),
             ],
             Self::QuadsDestination => &[
@@ -173,6 +177,7 @@ impl Module {
                 PRIMITIVES,
                 QUAD_COVERAGE,
                 GRADIENT,
+                COLORS,
                 PATTERN,
                 include_str!("pattern_fills.wgsl"),
             ],
@@ -195,6 +200,7 @@ impl Module {
                 PRIMITIVES,
                 QUAD_COVERAGE,
                 GRADIENT,
+                COLORS,
                 PATTERN,
                 include_str!("layer_fills.wgsl"),
             ],
@@ -210,7 +216,7 @@ impl Module {
                 include_str!("layer_quads.wgsl"),
             ],
             Self::Blurs => &[REGION, BLUR],
-            Self::Filters => &[BLEND, SOURCE_COLOR, NEAREST, FILTER],
+            Self::Filters => &[BLEND, COLORS, NEAREST, FILTER],
             Self::MipLevels => &[include_str!("mipmap.wgsl")],
             Self::Video => &[SOURCE_COLOR, include_str!("video.wgsl")],
         }
@@ -574,7 +580,7 @@ fn create(
             let (layout, instances, rings) = match rare.program {
                 Program::Fill => (&layouts.fill, Instance::LAYOUT, true),
                 Program::PatternFill | Program::LayerFill => (&layouts.fill, Instance::LAYOUT, false),
-                Program::Texture => (&layouts.texture, Instance::LAYOUT, false),
+                Program::Texture | Program::FilteredTexture => (&layouts.texture, Instance::LAYOUT, false),
                 Program::Quads | Program::PatternQuads | Program::LayerQuads => {
                     (&layouts.quads, QuadInstance::LAYOUT, true)
                 }
@@ -643,7 +649,13 @@ fn create(
             source: wgpu::ShaderSource::Wgsl(module.files().concat().into()),
         })
     });
-    gpu::pipeline(device, module, layout, instances, entry, target, constants)
+    let mut constants = constants.to_vec();
+    if let Key::Rare(rare) = key
+        && rare.program == Program::FilteredTexture
+    {
+        constants.push(("COLORS", 1.0));
+    }
+    gpu::pipeline(device, module, layout, instances, entry, target, &constants)
 }
 
 /// The override constants of the fragment stage of a pipeline that draws. Without a clip, the shaders hold no code of

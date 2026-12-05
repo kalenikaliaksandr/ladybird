@@ -3462,9 +3462,11 @@ impl Renderer {
                     }
                     let (buffers, per_buffer, bound): (&[wgpu::Buffer], usize, fn(usize) -> BoundBuffer) = match program
                     {
-                        Program::Fill | Program::Texture | Program::PatternFill | Program::LayerFill => {
-                            (&self.instance_buffers, INSTANCES_PER_BUFFER, BoundBuffer::Instances)
-                        }
+                        Program::Fill
+                        | Program::Texture
+                        | Program::FilteredTexture
+                        | Program::PatternFill
+                        | Program::LayerFill => (&self.instance_buffers, INSTANCES_PER_BUFFER, BoundBuffer::Instances),
                         Program::Quads | Program::PatternQuads | Program::LayerQuads => {
                             (&self.quad_buffers, QUADS_PER_BUFFER, BoundBuffer::Quads)
                         }
@@ -4693,7 +4695,7 @@ impl<'a> Batches<'a> {
         // The result can reach past the scissor rect, so the GPU applies it.
         let instance = RareInstance::Shape(&Instance::zeroed());
         self.push_rare(
-            Program::Texture,
+            Program::FilteredTexture,
             output,
             RareSource::Filtered(job),
             header,
@@ -5974,13 +5976,7 @@ impl<'a> Batches<'a> {
                 };
                 let result = match job.kind {
                     FilterKind::Layer { draw, source, covered } => {
-                        let origin = (
-                            i64::from(draw.x) - i64::from(draw.source.x),
-                            i64::from(draw.y) - i64::from(draw.source.y),
-                        );
-                        let source = (source[0] < source[2])
-                            .then(|| filter::placed(filter::Input::Texture(draw.texture), source, origin));
-                        run_layer(&mut runner, job.graph, &job.geometry, source.as_ref(), covered)
+                        run_layer(&mut runner, job.graph, &job.geometry, draw, (source, covered))
                     }
                     FilterKind::Backdrop { draw } => {
                         // The pixels of the target that the texture holds, or of a texture of the draw.
@@ -6041,12 +6037,24 @@ impl<'a> Batches<'a> {
                         Some(drawn),
                     )
                 }
-                None => (
-                    to_rect(result.texel_rect().map(|value| value as f32)),
-                    to_rect(result.rect.map(|edge| edge as f32)),
-                    crate::draw::Filter::Nearest,
-                    None,
-                ),
+                None => {
+                    // A result whose color operations the draw applies holds the texels of the source, of which the
+                    // draw covers those where it can be visible.
+                    let rect = match job.kind {
+                        FilterKind::Layer { covered, .. } if result.has_colors() => {
+                            geometry::intersect(result.rect, covered).unwrap_or([result.rect[0]; 4])
+                        }
+                        _ => result.rect,
+                    };
+                    let texels = rect.map(|edge| edge as f32);
+                    let (x, y) = (result.origin.0 as f32, result.origin.1 as f32);
+                    (
+                        to_rect([texels[0] - x, texels[1] - y, texels[2] - x, texels[3] - y]),
+                        to_rect(texels),
+                        crate::draw::Filter::Nearest,
+                        None,
+                    )
+                }
             };
             match job.kind {
                 FilterKind::Layer { draw, .. } => {
@@ -6064,6 +6072,12 @@ impl<'a> Batches<'a> {
                     };
                     if let Some(drawn) = drawn {
                         instance = instance.with_quad(drawn);
+                    }
+                    if result.has_colors() {
+                        instance = match self.push_texels(&result.color_texels(job.graph)) {
+                            Some(first) => instance.with_colors(first),
+                            None => Instance::zeroed(),
+                        };
                     }
                     // The instance that the list added keeps the clip of the draw.
                     let index = job.instance as usize;
@@ -6798,15 +6812,25 @@ impl<'a> Batches<'a> {
     }
 }
 
-/// Runs the graph of a layer. The result holds all pixels that the draw of the result covers.
+/// Runs the graph of a texture drawn through it, whose texels in `source` hold its source, for the pixels that the draw
+/// covers. The result holds all of those pixels, or it is the source with color operations that the draw applies to
+/// the texels that it holds: where the blend mode keeps the destination under transparent pixels.
 fn run_layer<'a>(
     runner: &mut filter::Runner<'_, 'a>,
     graph: &FilterGraph<'a>,
     geometry: &Geometry,
-    source: Option<&filter::Image<'a>>,
-    covered: Edges,
+    draw: &'a FilteredTexture<'a>,
+    (source, covered): (Edges, Edges),
 ) -> Result<Option<filter::Image<'a>>, filter::DoesNotFit> {
-    let result = match runner.run(graph, geometry, source)? {
+    let origin = (
+        i64::from(draw.x) - i64::from(draw.source.x),
+        i64::from(draw.y) - i64::from(draw.source.y),
+    );
+    let source = (source[0] < source[2]).then(|| filter::placed(filter::Input::Texture(draw.texture), source, origin));
+    let applies_colors = blend::keeps_destination_under_transparent(draw.blend_mode);
+    let result = match runner.run(graph, geometry, source.as_ref(), applies_colors)? {
+        // The draw reads the texels of the source, which are transparent outside their rect.
+        Some(result) if result.has_colors() => return Ok(Some(result)),
         Some(result) => result,
         // A transparent result still changes the destination under some blend modes.
         None => runner.begin(covered, BlurFormat::Color, [0.0; 4])?,
@@ -6826,11 +6850,11 @@ fn run_backdrop<'a>(
 ) -> Result<Option<filter::Image<'a>>, filter::DoesNotFit> {
     // A graph that does not read the backdrop, as a flood alone, runs without it.
     let Some(read) = geometry.source_required else {
-        return runner.run(graph, geometry, None);
+        return runner.run(graph, geometry, None, false);
     };
     // The first pass that reads the backdrop applies the edges and the base color, see `filter::Image::clamp`.
     let source = filter::backdrop(backdrop, backdrop_edges, base_color.premultiplied(), read);
-    let result = runner.run(graph, geometry, Some(&source));
+    let result = runner.run(graph, geometry, Some(&source), false);
     runner.done_with(&source);
     result
 }

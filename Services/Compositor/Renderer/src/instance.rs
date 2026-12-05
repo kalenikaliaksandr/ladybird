@@ -103,7 +103,7 @@ pub(crate) struct Instance {
     color: [f32; 4],
     /// Bit 0: an antialiased fill, or a bilinear texture draw. Bit 2: a masked texture draw by the luminance of its
     /// mask. Bit 3: a fill of a ring, see `RING`. Bit 4: a shadow, see `SHADOW`. The bits from `PAINT_SHIFT` up hold the
-    /// paint.
+    /// paint, and for a texture draw the chain of color operations that it applies, see `with_colors()`.
     flags: u32,
     /// The clip of the draw, see clip.wgsl.
     draw_clip: u32,
@@ -205,6 +205,13 @@ impl Instance {
     /// The same draw over the quad `edges` in local space, which must lie inside its quad.
     pub(crate) fn with_quad(mut self, edges: [f32; 4]) -> Self {
         self.quad = edges;
+        self
+    }
+
+    /// The same texture draw, which applies the chain of color operations that starts at texel `first` of the data
+    /// texture to its texels, see colors.wgsl: the bits from `PAINT_SHIFT` up hold `first` plus 1.
+    pub(crate) fn with_colors(mut self, first: u32) -> Self {
+        self.flags |= (first + 1) << PAINT_SHIFT;
         self
     }
 

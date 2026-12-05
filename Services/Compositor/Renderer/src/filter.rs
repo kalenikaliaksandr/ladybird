@@ -14,17 +14,18 @@
 //! rect where each node can be other than transparent. Then it runs the nodes in order:
 //! - An offset, and a crop to a rect, give a part of the image of their input at another place, so they cost no pass.
 //! - Color operations wait in a chain on the image of their input. A node that reads the image applies the chain in one
-//!   pass, in floats, as Skia applies the color filters that follow each other.
+//!   pass, in floats, as Skia applies the color filters that follow each other. The draw that composites the result
+//!   of a graph can apply the chain itself, see `Runner::run()`, which then costs no pass.
 //! - Every other node draws into a texture: one pass, or the passes of a blur.
 //!
 //! Each pass draws into a texture that is no larger than the rect of its node, and a texture is free for later passes
 //! after the last pass that reads it. So a graph needs as many textures as it has images in use at once. The passes of
 //! a graph are those of its nodes; for the common CSS filters:
-//! - one color matrix, such as grayscale() or invert(): 1 pass;
+//! - one color matrix, such as grayscale() or invert(): no pass where the composite applies it, else 1 pass;
 //! - blur(): 4 passes (3 if only one axis blurs);
 //! - drop-shadow(): 4 passes, those of the blur of its alpha, the last of which also draws the input over the shadow;
-//! - a chain such as grayscale() blur() contrast(): 1 + 4 + 1 = 6 passes, and two color matrices next to each other
-//!   cost 1 pass.
+//! - a chain such as grayscale() blur() contrast(): 1 + 4 passes, and 1 more where the composite does not apply the
+//!   last one; two color matrices next to each other cost 1 pass.
 
 use crate::blur::{
     self, BlurEdge, BlurFormat, BlurInstance, BlurPass, KernelStyle, KernelTable, PooledTexture, TexturePool,
@@ -949,6 +950,21 @@ impl Image<'_> {
         ]
     }
 
+    /// Whether color operations wait on the image.
+    pub(crate) fn has_colors(&self) -> bool {
+        !self.colors.is_empty()
+    }
+
+    /// The texels of the data texture that hold the chain of the color operations that wait on the image, see
+    /// colors.wgsl.
+    pub(crate) fn color_texels(&self, graph: &FilterGraph<'_>) -> Vec<[f32; 4]> {
+        let mut texels = vec![[self.colors.len() as f32, 0.0, 0.0, 0.0]];
+        for operation in &self.colors {
+            write_color_operation(&mut texels, &graph.nodes[operation.0]);
+        }
+        texels
+    }
+
     fn is_plain(&self) -> bool {
         self.colors.is_empty() && self.mirror.is_none() && self.level.is_none() && self.clamp.is_none()
     }
@@ -1193,15 +1209,14 @@ impl<'a> Runner<'_, 'a> {
         if image.colors.is_empty() {
             return Ok(Some(image));
         }
-        let first = self.data.len() as u32;
-        for operation in &image.colors {
-            write_color_operation(self.data, &graph.nodes[operation.0]);
-        }
-        if self.data.len() > self.data_capacity {
+        let texels = image.color_texels(graph);
+        if self.data.len() + texels.len() > self.data_capacity {
             return Err(DoesNotFit);
         }
+        let first = self.data.len() as u32;
+        self.data.extend_from_slice(&texels);
         let target = self.begin(rect, BlurFormat::Color, [0.0; 4])?;
-        let params = [first, image.colors.len() as u32, 0, 0];
+        let params = [first, 0, 0, 0];
         let input = (!matches!(image.input, Input::None)).then_some(&image);
         self.draw(FilterPipeline::Color, rect, [input, None], params, [0.0; 4], [0.0; 4]);
         self.done_with(&image);
@@ -1301,13 +1316,16 @@ impl<'a> Runner<'_, 'a> {
     }
 
     /// Runs a graph whose source is `source`, with the rects of `geometry`. Returns the image of the result, or None if
-    /// it is transparent. The run takes a use of the texture of the source for each node that reads it, and leaves the
-    /// use of the caller as it is.
+    /// it is transparent. With `draw_applies_colors`, a result whose texels only wait on color operations that keep
+    /// transparent pixels transparent keeps them, for the draw of the result to apply, see `Image::color_texels()`.
+    /// The run takes a use of the texture of the source for each node that reads it, and leaves the use of the caller
+    /// as it is.
     pub(crate) fn run(
         &mut self,
         graph: &FilterGraph<'a>,
         geometry: &Geometry,
         source: Option<&Image<'a>>,
+        draw_applies_colors: bool,
     ) -> Result<Option<Image<'a>>, DoesNotFit> {
         let count = graph.nodes.len();
         if count == 0 {
@@ -1369,6 +1387,19 @@ impl<'a> Runner<'_, 'a> {
         match result {
             // The draw of the list reads a blur at a level itself, see `Image::level`.
             Some(image) if image.level.is_some() && image.colors.is_empty() && image.mirror.is_none() => {
+                Ok(Some(image))
+            }
+            // The draw reads a blur at a level as the output pass of blurs does, then applies the colors.
+            Some(image)
+                if draw_applies_colors
+                    && image.mirror.is_none()
+                    && image.clamp.is_none()
+                    && !matches!(image.input, Input::None)
+                    && !image
+                        .colors
+                        .iter()
+                        .any(|operation| shows_transparent(&graph.nodes[operation.0])) =>
+            {
                 Ok(Some(image))
             }
             Some(image) => {
