@@ -73,7 +73,6 @@ pub struct PathFill<'a> {
 /// Why `PathCoverages::coverage()` made no coverage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoverageFailure {
-    /// The rasterizer refused the path.
     Refused,
     /// The caller had no path to give, as for a path with a point behind the viewer.
     NoPath,
@@ -303,7 +302,6 @@ impl PathCoverages {
     }
 }
 
-/// The fill rule of the renderer for a winding rule.
 pub fn fill_rule_of(winding_rule: WindingRule) -> FillRule {
     match winding_rule {
         WindingRule::Nonzero => FillRule::NonZero,
@@ -452,7 +450,6 @@ pub fn push_path_key(key: &mut Vec<u8>, verbs: &[PathVerb], points: &[FloatPoint
     }
 }
 
-/// Appends the bits of each float to a key.
 pub fn push_floats_key(key: &mut Vec<u8>, values: &[f32]) {
     for value in values {
         key.extend_from_slice(&value.to_bits().to_le_bytes());

@@ -346,7 +346,7 @@ fn wrap_surface_planes(
     ])
 }
 
-/// The host makes no textures over the surfaces of hardware decoders on other platforms yet.
+/// The host makes no textures over the surfaces of hardware decoders on other platforms.
 #[cfg(not(target_os = "macos"))]
 fn wrap_surface_planes(
     _: &wgpu::Device,

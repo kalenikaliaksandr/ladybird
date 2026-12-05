@@ -890,7 +890,6 @@ impl RasterHost {
         Self(self.0, Some(composition))
     }
 
-    /// The renderer that composites surfaces through wgpu, where the Compositor has one.
     pub fn composition(&self) -> Option<&Rc<GpuComposition>> {
         self.1.as_ref()
     }
@@ -1740,7 +1739,6 @@ impl Canvas2DPainting<'_> {
         unsafe { (self.painter.play_command)(self.painter.player, command_type, ak::Span::new(payload)) };
     }
 
-    /// The surface that the player draws into.
     pub fn surface(&self) -> Option<Rc<PaintingSurface>> {
         // SAFETY: The host lends a live surface, or null.
         (!self.painter.surface.is_null()).then(|| unsafe { PaintingSurface::retained_from_ffi(self.painter.surface) })
@@ -1761,7 +1759,6 @@ impl Canvas2DPainting<'_> {
         .then_some(bounds)
     }
 
-    /// The surface of a canvas that the commands draw.
     pub fn canvas_surface(&self, canvas_id: u64) -> Option<Rc<PaintingSurface>> {
         // SAFETY: The painting has not ended.
         let surface = unsafe { (self.painter.canvas_surface)(self.painter.player, canvas_id) };

@@ -141,7 +141,6 @@ impl ShadowDraw {
         }
     }
 
-    /// The bytes of coverage that the shadow reads.
     pub fn coverage_bytes(&self) -> usize {
         let shape = match &self.shape {
             ShadowDrawShape::Coverage(coverage) => coverage.alphas().len(),

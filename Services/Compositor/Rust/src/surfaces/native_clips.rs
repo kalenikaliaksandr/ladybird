@@ -49,11 +49,8 @@ const LONGEST_MASK_SIDE: i64 = 4096;
 pub enum ClipFallback {
     /// A path with a part behind the viewer.
     PathPerspective,
-    /// The rasterizer refused the path.
     PathRefused,
-    /// A polygon that is not convex.
     PolygonNotConvex,
-    /// The mask of the clip would be too large.
     MaskTooLarge,
 }
 
@@ -108,7 +105,6 @@ impl NativeElement {
     }
 }
 
-/// The shapes of a clip of a native draw.
 #[derive(Debug)]
 pub struct NativeClip {
     pub elements: Vec<NativeElement>,

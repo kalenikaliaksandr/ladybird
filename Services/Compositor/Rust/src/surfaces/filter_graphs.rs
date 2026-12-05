@@ -156,7 +156,6 @@ const MAX_NODES: usize = 128;
 /// than the GPU for a wide blur, so these differences are accepted.
 pub const LARGEST_MEASURED_SIGMA: f32 = 500.0;
 
-/// A node of a filter graph that owns the data that the node points to.
 #[derive(Clone, Debug)]
 enum OwnedNode {
     Plain(FilterNode<'static>),
@@ -176,7 +175,6 @@ enum OwnedNode {
     },
 }
 
-/// A filter graph of the renderer that owns its data.
 #[derive(Clone, Debug, Default)]
 pub struct OwnedGraph {
     nodes: Vec<OwnedNode>,
