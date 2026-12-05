@@ -4,8 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The shape draws of the GPU painter, and the geometry of each shape command as the Skia player draws it, see
-//! DisplayListPlayerSkia.cpp:
+//! The shape draws of the GPU painter, and the geometry of each shape command:
 //!
 //! - fill_rect and PaintCaret: an antialiased rect. Under a matrix that only scales and translates, where its edges land
 //!   on whole pixels, it is a fill of those pixels.
@@ -31,8 +30,8 @@
 //! - paint_scrollbar: the gutter rect, the thumb as a rounded rect, and its outline as a ring of one unit, all
 //!   antialiased.
 //!
-//! Rects and rounded rects under a matrix that scales by positive factors and translates are mapped to pixels as Skia
-//! maps them, as the clips of native_clips.rs are, so that a fill, a ring and a clip of the same shape cover the same
+//! Rects and rounded rects under a matrix that scales by positive factors and translates are mapped to pixels on the
+//! CPU, as the clips of native_clips.rs are, so that a fill, a ring and a clip of the same shape cover the same
 //! pixels. A shape with a part behind the viewer is left to Skia, except a rect of a color, see
 //! `fill_rect_behind_viewer()`.
 
@@ -294,7 +293,7 @@ pub struct ShapeContext<'a> {
     pub pattern: Option<Texture>,
 }
 
-/// The blend mode of the renderer that composites as the operator does in Skia, see `to_skia_blender()`.
+/// The blend mode of the renderer for the compositing operator.
 pub fn blend_mode_of_operator(operator: CompositingAndBlendingOperator) -> BlendMode {
     use CompositingAndBlendingOperator as Operator;
     match operator {
@@ -361,7 +360,7 @@ pub(super) fn placing(matrix: &FloatMatrix4x4, rect: Rect) -> Result<Placing, Le
     }))
 }
 
-/// A rect in pixels, mapped as Skia maps it, and its pixels where all its edges are whole.
+/// A rect mapped to pixels, and its pixels where all its edges are whole.
 fn pixels_of(matrix: &FloatMatrix4x4, rect: Rect) -> (Rect, Option<IntRect>) {
     let [left, top, right, bottom] =
         map_rect_scale_translate(matrix, [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height]);
@@ -373,7 +372,7 @@ fn pixels_of(matrix: &FloatMatrix4x4, rect: Rect) -> (Rect, Option<IntRect>) {
     (Rect::new(left, top, right - left, bottom - top), whole)
 }
 
-/// An antialiased rect, or one whose pixels are those whose centers are inside, as Skia fills it. Under a matrix that
+/// An antialiased rect, or one whose pixels are those whose centers are inside. Under a matrix that
 /// scales by positive factors and translates, those are the pixels between its edges rounded to whole pixels, halves
 /// up.
 pub(super) fn fill_rect(
@@ -487,7 +486,7 @@ fn fill_rect_behind_viewer(
     Ok(())
 }
 
-/// An antialiased rounded rect, as Skia's drawRRect() fills it. Without radii, it is an antialiased rect.
+/// An antialiased rounded rect. Without radii, it is an antialiased rect.
 pub(super) fn fill_rounded_rect(
     context: &mut ShapeContext<'_>,
     rect: Rect,
@@ -1307,7 +1306,8 @@ pub(super) fn stroke_path(
     )
 }
 
-/// The stroke of the outlines of the glyphs of a run, as Skia strokes text: with miter joins of limit 4 and butt caps.
+/// The stroke of the outlines of the glyphs of a run, with the initial values of SVG: miter joins of limit 4 and butt
+/// caps.
 /// `key` tells the outlines apart from others.
 pub(super) fn stroke_glyphs(
     context: &mut ShapeContext<'_>,
@@ -1339,7 +1339,7 @@ pub(super) fn stroke_glyphs(
     )
 }
 
-/// The outlines of glyphs filled with antialiasing and the nonzero rule, as Skia fills glyphs that it draws as paths.
+/// The outlines of glyphs filled with antialiasing and the nonzero rule.
 pub(super) fn fill_glyphs(
     context: &mut ShapeContext<'_>,
     outlines: Path,
