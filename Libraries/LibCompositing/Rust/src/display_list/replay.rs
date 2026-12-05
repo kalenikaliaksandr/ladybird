@@ -697,6 +697,103 @@ fn raster_scale_of_repeated_tile(
     scale
 }
 
+/// The part of the raster of the tile of a repeated tile command that the command can show within the visible rect of
+/// the canvas, see `TileRaster::shown`, with a margin of the pixels that a filter reads past it. The whole raster where
+/// the canvas does not map device pixels back to its space by an affine map.
+fn shown_part_of_repeated_tile(
+    canvas_matrix: &FloatMatrix4x4,
+    visible_rect: IntRect,
+    command: &DrawRepeatedTile,
+    raster_scale: i32,
+) -> IntRect {
+    const MARGIN: f64 = 2.0;
+    let scale = raster_scale.max(1);
+    let raster = IntSize {
+        width: command.tile_size.width.saturating_mul(scale),
+        height: command.tile_size.height.saturating_mul(scale),
+    };
+    let whole = IntRect::new(0, 0, raster.width, raster.height);
+    let Some(to_local) = canvas_matrix
+        .is_2d_affine()
+        .then(|| canvas_matrix.extract_2d_affine().inverse())
+        .flatten()
+    else {
+        return whole;
+    };
+    let local = to_local.map_rect(visible_rect.to_float());
+    // On each axis: the first raster pixel and the pixel count, where a count of the whole raster shows all of it.
+    let axis = |start: f32, length: f32, copy_start: f32, copy_length: f32, step: f32, repeats: bool, pixels: i32| {
+        let [start, length, copy_start, copy_length, step] =
+            [start, length, copy_start, copy_length, step].map(f64::from);
+        let all = (0, pixels);
+        if ![start, length, copy_start, copy_length, step]
+            .iter()
+            .all(|value| value.is_finite())
+            || copy_length <= 0.0
+            || (repeats && (step < copy_length || length >= step))
+        {
+            return all;
+        }
+        let pixels_per_unit = f64::from(pixels) / copy_length;
+        // Where the visible range starts and ends in the copy that it starts in, which starts at 0. Where it reaches into
+        // the next copy, its pixels go on past the raster, as the raster starts again there.
+        let first = if repeats {
+            (start - copy_start).rem_euclid(step)
+        } else {
+            start - copy_start
+        };
+        let last = first + length;
+        let (from, to, wraps) = if repeats && last > step {
+            let end = (last - step).min(copy_length) * pixels_per_unit;
+            if first < copy_length {
+                (first * pixels_per_unit, f64::from(pixels) + end, true)
+            } else {
+                (0.0, end, false)
+            }
+        } else if first < copy_length && last > 0.0 {
+            (
+                first.max(0.0) * pixels_per_unit,
+                last.min(copy_length) * pixels_per_unit,
+                false,
+            )
+        } else {
+            return (0, 0);
+        };
+        let (from, to) = ((from - MARGIN).floor(), (to + MARGIN).ceil());
+        if !wraps {
+            // The margin stays within the raster where the range does not go on from the near edge.
+            let (from, to) = (from.max(0.0), to.min(f64::from(pixels)));
+            return if to > from {
+                (from as i32, (to - from) as i32)
+            } else {
+                (0, 0)
+            };
+        }
+        let count = (to - from).min(f64::from(pixels));
+        (from.rem_euclid(f64::from(pixels)) as i32, count as i32)
+    };
+    let destination = command.dst_rect;
+    let (x, width) = axis(
+        local.x,
+        local.width,
+        destination.x,
+        destination.width,
+        command.tile_step.width,
+        command.repeat.x,
+        raster.width,
+    );
+    let (y, height) = axis(
+        local.y,
+        local.height,
+        destination.y,
+        destination.height,
+        command.tile_step.height,
+        command.repeat.y,
+        raster.height,
+    );
+    IntRect::new(x, y, width, height)
+}
+
 fn rasterize_tile_if_pattern<'t, Painter: ReplayPainter + ?Sized>(
     paint_kind: PathPaintKind,
     paint_style: &crate::display_list::commands::DisplayListPaintStyle,
@@ -722,6 +819,7 @@ fn rasterize_tile_if_pattern<'t, Painter: ReplayPainter + ?Sized>(
         size: tile_size,
         raster_scale: 1,
         cacheable: false,
+        shown: IntRect::new(0, 0, tile_size.width, tile_size.height),
     };
     if canvas.begin_tile_raster(&tile) {
         let tile_frame = context.frame.without_scroll_offsets();
@@ -903,6 +1001,7 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
                 size: command.tile_size,
                 raster_scale,
                 cacheable: true,
+                shown: shown_part_of_repeated_tile(&canvas.matrix(), canvas.visible_rect(), &command, raster_scale),
             };
             if canvas.begin_tile_raster(&tile) {
                 let tile_frame = context.frame.without_scroll_offsets();

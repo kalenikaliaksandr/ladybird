@@ -242,6 +242,19 @@ impl CanvasState {
         }
     }
 
+    /// Moves the space of the base level by (x, y), as for a target that holds a part of the raster of a tile: every
+    /// matrix that the replay sets lands moved there too. The matrix of the base moves with the target state.
+    pub fn move_base_space(&mut self, x: f32, y: f32) {
+        self.levels[0].to_space = Some(FloatMatrix4x4 {
+            elements: [
+                [1.0, 0.0, 0.0, x],
+                [0.0, 1.0, 0.0, y],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        });
+    }
+
     pub fn levels(&self) -> &[Level] {
         &self.levels
     }
