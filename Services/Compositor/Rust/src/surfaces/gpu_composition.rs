@@ -139,8 +139,10 @@ pub struct CanvasPixels {
     /// alpha and without premultiplication.
     pub opaque: bool,
     /// The rows of the map from linear light to XYZ D50 of a color space other than sRGB whose transfer function is
-    /// that of sRGB, as display-p3. The draws into the canvas convert to it, and its readers from it.
+    /// that of sRGB, as display-p3, or linear. The draws into the canvas convert to it, and its readers from it.
     pub to_xyz_d50: Option<[[f32; 3]; 3]>,
+    /// The transfer function of that color space is linear, as of srgb-linear: the canvas holds linear light.
+    pub linear: bool,
 }
 
 impl CanvasPixels {
@@ -148,19 +150,31 @@ impl CanvasPixels {
         !self.opaque && self.to_xyz_d50.is_none()
     }
 
-    /// The pixels as the host describes them, or None for a color space whose transfer function is not that of sRGB.
+    /// The pixels as the host describes them, or None for a color space whose transfer function is neither that of sRGB
+    /// nor linear.
     fn of(pixels: &FfiSurfacePixels) -> Option<Self> {
-        let to_xyz_d50 = match pixels.color_space.kind {
-            ColorSpaceKind::Srgb => None,
-            ColorSpaceKind::Parametric if has_srgb_curve(&pixels.color_space.transfer) => {
-                Some(pixels.color_space.to_xyz_d50)
-            }
+        let transfer = &pixels.color_space.transfer;
+        let (to_xyz_d50, linear) = match pixels.color_space.kind {
+            ColorSpaceKind::Srgb => (None, false),
+            ColorSpaceKind::Parametric if has_srgb_curve(transfer) => (Some(pixels.color_space.to_xyz_d50), false),
+            ColorSpaceKind::Parametric if has_linear_curve(transfer) => (Some(pixels.color_space.to_xyz_d50), true),
             _ => return None,
         };
         Some(Self {
             opaque: pixels.opaque,
             to_xyz_d50,
+            linear,
         })
+    }
+
+    /// The transfer function of the color space, or None for that of sRGB.
+    pub fn transfer(&self) -> Option<TransferFunction> {
+        self.linear.then_some(TransferFunction::Parametric(LINEAR_CURVE))
+    }
+
+    /// Whether the pixels are in the same color space as those of the other canvas.
+    pub fn same_color_space(&self, other: &Self) -> bool {
+        self.to_xyz_d50 == other.to_xyz_d50 && self.linear == other.linear
     }
 }
 
@@ -238,6 +252,25 @@ pub(super) fn invert3(m: &[[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
     Some(std::array::from_fn(|row| {
         std::array::from_fn(|column| cofactor(column, row) / determinant)
     }))
+}
+
+/// The parametric curve of linear light: y = x.
+const LINEAR_CURVE: ParametricCurve = ParametricCurve {
+    g: 1.0,
+    a: 1.0,
+    b: 0.0,
+    c: 0.0,
+    d: 0.0,
+    e: 0.0,
+    f: 0.0,
+};
+
+/// Whether the parameters of a parametric curve are those of linear light, as Skia writes them.
+pub fn has_linear_curve(transfer: &[f32; 7]) -> bool {
+    transfer
+        .iter()
+        .zip([1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        .all(|(value, expected)| (value - expected).abs() <= 1e-4)
 }
 
 /// Whether the parameters of a parametric curve are those of the curve of sRGB, as Skia writes them.
@@ -804,6 +837,8 @@ const MOVE_TEXTURES_AGAIN_AT_GROWTH: u64 = 4 << 20;
 const CANVAS_IMAGES_KEY: u64 = 1 << 63;
 /// With `CANVAS_IMAGES_KEY`, the bit for the frames that canvases in another color space draw, converted to it.
 const CANVAS_IMAGES_CONVERTED_KEY: u64 = 1 << 62;
+/// How long the texture of the frame of a video that 2D canvases drew stays after their last draw of it.
+const CANVAS_VIDEO_KEEP_TIME: Duration = Duration::from_secs(2);
 
 /// How much GPU work the draws of canvases pile up before it is submitted where no frame submits it.
 const PILED_UP_STAGING_BYTES: u64 = 64 << 20;
@@ -1659,14 +1694,15 @@ impl GpuComposition {
     }
 
     /// The texture of the frame of a video sink that the 2D canvases of the client hold under the generation, see
-    /// video_textures.rs, or None where they hold no such frame. The textures share the cache with those of pages,
-    /// under a key that no context has.
+    /// video_textures.rs, with the color space of its texels, or None where they hold no such frame. The textures share
+    /// the cache with those of pages, under a key that no context has, and go once no canvas drew them for
+    /// `CANVAS_VIDEO_KEEP_TIME`.
     pub(super) fn canvas_video_texture(
         &self,
         client: u64,
         sink: u64,
         generation: u64,
-    ) -> Result<Option<Texture>, VideoFallback> {
+    ) -> Result<Option<(Texture, ColorSpace)>, VideoFallback> {
         struct Receiver<'a> {
             composition: &'a GpuComposition,
             key: u64,
@@ -1709,14 +1745,18 @@ impl GpuComposition {
         if frame_id == 0 {
             return Ok(None);
         }
-        match receiver.texture {
+        let texture = match receiver.texture {
             Some(texture) => texture.map(Some),
             None => self
                 .videos
                 .borrow_mut()
                 .draw_held(key, sink)
                 .map_or(Ok(None), |texture| texture.map(Some)),
-        }
+        }?;
+        Ok(texture.map(|texture| {
+            let color_space = self.videos.borrow().color_space_of(&texture).unwrap_or_default();
+            (texture, color_space)
+        }))
     }
 
     /// Drops the textures of the video sinks that the context no longer draws: those of its page other than these, or
@@ -1793,7 +1833,7 @@ impl GpuComposition {
         }
         // The pixels of a canvas in another color space go into the target converted, see `canvas_pixels_as_srgb()`.
         let converted = match pixels.to_xyz_d50 {
-            Some(to_xyz_d50) => match self.canvas_pixels_as_srgb(source, to_xyz_d50) {
+            Some(_) => match self.canvas_pixels_as_srgb(source, pixels) {
                 Some(view) => Some(view),
                 None => return false,
             },
@@ -1904,12 +1944,8 @@ impl GpuComposition {
 
     /// Another handle to the texture of the surface of a 2D canvas in another color space, through which image draws
     /// convert its pixels to sRGB. None where the renderer takes no such color space.
-    pub(super) fn canvas_pixels_as_srgb(
-        &self,
-        surface: &PaintingSurface,
-        to_xyz_d50: [[f32; 3]; 3],
-    ) -> Option<Texture> {
-        let color_space = color_space_into(Some(to_xyz_d50), None, None)?;
+    pub(super) fn canvas_pixels_as_srgb(&self, surface: &PaintingSurface, pixels: CanvasPixels) -> Option<Texture> {
+        let color_space = color_space_into(pixels.to_xyz_d50, pixels.transfer(), None)?;
         match &*surface.gpu_side().borrow() {
             GpuSide::Texture(side) => side.texture.with_color_space(&color_space).ok(),
             _ => None,
@@ -1997,6 +2033,28 @@ impl GpuComposition {
         match &*surface.gpu_side().borrow() {
             GpuSide::Texture(side) => Ok(side.texture.clone()),
             _ => unreachable!("the surface has a texture"),
+        }
+    }
+
+    /// Whether memory holds every current pixel of the surface of a 2D canvas, so that C++ or a draw into memory can read
+    /// it without a read back: no native draw of the canvas waits, and its texture holds no pixel that memory lacks.
+    pub(super) fn canvas_memory_is_current(&self, surface: &PaintingSurface) -> bool {
+        let draws_wait = self
+            .canvas_draw_lists
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|list| {
+                list.try_borrow().map_or(true, |list| {
+                    !list.is_empty() && std::ptr::eq(Rc::as_ptr(list.surface()), surface)
+                })
+            });
+        if draws_wait {
+            return false;
+        }
+        match &*surface.gpu_side().borrow() {
+            GpuSide::Texture(side) => side.current != CurrentPixels::InTexture || side.stale.is_empty(),
+            _ => true,
         }
     }
 
@@ -2672,6 +2730,9 @@ impl GpuComposition {
         self.spare_textures
             .borrow_mut()
             .retain(|(_, spared_at)| now.duration_since(*spared_at) < SPARE_KEEP_TIME);
+        self.videos
+            .borrow_mut()
+            .drop_unused(|key| key & CANVAS_IMAGES_KEY != 0, CANVAS_VIDEO_KEEP_TIME);
         let mut frame = self.frame.borrow_mut();
         frame.memory_given_back += given_back;
         frame.memory_given_back_bytes += given_back_bytes;

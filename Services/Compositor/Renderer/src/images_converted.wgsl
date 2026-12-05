@@ -22,7 +22,9 @@ fn converted_color(varyings: Varyings) -> vec4<f32> {
         color = vec4<f32>(select(vec3<f32>(0.0), color.rgb / color.a, color.a > 0.0), color.a);
     }
     let header = (varyings.flags >> CONVERSION_SHIFT) - 1u;
-    let srgb = linear_to_srgb(source_to_linear(color.rgb, header));
+    let linear = source_to_linear(color.rgb, header);
+    // A conversion into a target in linear light leaves the color linear, see conversion_to_linear() in source_color.rs.
+    let srgb = select(linear_to_srgb(linear), linear, conversion_texel(header).w > 0.5);
     // As Skia does, the premultiplied color is clamped to 0 to 1 before the coverage and the blend, but not to alpha.
     return with_opacity(clamp(vec4<f32>(srgb * color.a, color.a), vec4<f32>(0.0), vec4<f32>(1.0)), varyings);
 }

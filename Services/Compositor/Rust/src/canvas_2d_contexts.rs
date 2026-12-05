@@ -250,10 +250,9 @@ fn choose_player(
         return (CanvasChoice::NoTexture, none);
     };
     // The color space of the surface, as the host describes it. Only one whose transfer function is that of sRGB is
-    // taken, and only for a canvas with alpha.
-    let pixels = match composition.canvas_pixels_of(&surface) {
-        Some(pixels) if pixels.to_xyz_d50.is_none() || !pixels.opaque => pixels,
-        _ => return (CanvasChoice::ColorSpace, none),
+    // taken.
+    let Some(pixels) = composition.canvas_pixels_of(&surface) else {
+        return (CanvasChoice::ColorSpace, none);
     };
     if pixels.opaque != !context.alpha
         || (pixels.to_xyz_d50.is_none() != (context.color_space == Web_Bindings_PredefinedColorSpace::Srgb))

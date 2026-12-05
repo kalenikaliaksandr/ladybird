@@ -216,6 +216,38 @@ pub(crate) fn conversion_to_srgb(color_space: &ColorSpace) -> Result<Option<Vec<
     }
 }
 
+/// The value in the fourth place of the header of the data of a conversion whose draws leave the converted color in
+/// linear light, see images_converted.wgsl.
+const LINEAR_DESTINATION: f32 = 1.0;
+
+/// The data of a conversion to sRGB, `conversion`, or of texels in sRGB where it is None, for draws that leave the
+/// converted color in linear light in the primaries whose map to XYZ D50 is `destination_to_xyz_d50`, as a target in a
+/// color space with a linear transfer function holds it. None for data without a matrix, or a map that cannot be
+/// inverted.
+pub(crate) fn conversion_to_linear(
+    conversion: Option<&[[f32; 4]]>,
+    destination_to_xyz_d50: &Matrix,
+) -> Option<Vec<[f32; 4]>> {
+    let srgb = srgb_to_xyz_d50();
+    let mut texels = match conversion {
+        Some(texels) if texels.len() >= CONVERSION_TEXELS => texels.to_vec(),
+        Some(_) => return None,
+        None => conversion_texels(
+            &srgb.map(|row| row.map(|value| value as f32)),
+            &TransferFunction::Parametric(ParametricCurve::SRGB),
+            &srgb,
+        )?,
+    };
+    // The rows of the matrix into the primaries of sRGB, then the map from those into the destination primaries.
+    let rows: Matrix = std::array::from_fn(|row| std::array::from_fn(|column| f64::from(texels[3 + row][column])));
+    let to_destination = multiply(&multiply(&invert(destination_to_xyz_d50)?, &srgb), &rows);
+    for (row, values) in to_destination.iter().enumerate() {
+        texels[3 + row] = [values[0] as f32, values[1] as f32, values[2] as f32, 0.0];
+    }
+    texels[0][3] = LINEAR_DESTINATION;
+    texels.iter().flatten().all(|value| value.is_finite()).then_some(texels)
+}
+
 /// A color space with values that no conversion can use.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct InvalidColorSpace;

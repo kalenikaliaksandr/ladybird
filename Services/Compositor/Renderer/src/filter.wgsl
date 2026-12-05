@@ -424,7 +424,8 @@ fn image_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
             if alpha_type != 1u {
                 color = vec4<f32>(select(vec3<f32>(0.0), color.rgb / color.a, color.a > 0.0), color.a);
             }
-            let srgb = linear_to_srgb(source_to_linear(color.rgb, conversion - 1u));
+            let linear = source_to_linear(color.rgb, conversion - 1u);
+            let srgb = select(linear_to_srgb(linear), linear, conversion_texel(conversion - 1u).w > 0.5);
             return clamp(vec4<f32>(srgb * color.a, color.a), vec4<f32>(0.0), vec4<f32>(1.0)) * coverage;
         }
         if alpha_type == 1u {
