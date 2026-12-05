@@ -261,6 +261,10 @@ fn image_coverage(varyings: Varyings, draw_clip: u32) -> f32 {
     } else {
         coverage = clip_coverage(draw_clip, varyings.position.xy);
     }
+    // A pixel that the clip leaves out needs no coverage of the image, which costs more under perspective.
+    if coverage <= 0.0 {
+        discard;
+    }
     if SIMPLE_ONLY {
         // The map keeps the axes, so aligned_coverage() gives the value that fill_coverage() gives.
         if (flags & ANTIALIAS) != 0u {

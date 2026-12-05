@@ -12,7 +12,8 @@
 //   a header: the kind of clip, the number of shapes, and for a mask what to add to a pixel to give its texel in the
 //     mask, all as floats that hold whole numbers. The kind of a mask is CLIP_MASK plus the index of its page.
 //   two boxes (left, top, right, bottom) of pixels that the shapes cover fully, which analytic clips read
-//   then for each shape: its kind, 0 to intersect or 1 to subtract, and for a polygon its number of half-planes
+//   then for each shape: its kind, 0 to intersect or 1 to subtract, and for a polygon its number of half-planes, or
+//     for a rounded rect how many times its coverage multiplies, as an element that repeats counts again
 //   then for a rounded rect: the rows of the map from a target pixel to a local point, its rect and its radii
 //   or for a polygon: its half-planes (a, b, c), where a * x + b * y + c >= 0 inside
 
@@ -59,6 +60,7 @@ fn clip_shapes(header: u32, pixel: vec2<f32>) -> f32 {
     for (var shape = 0u; shape < count; shape++) {
         let head = clip_texel(index);
         var value: f32;
+        var repeats = 1.0;
         if u32(head.x) == SHAPE_POLYGON {
             let planes = u32(head.z);
             var inside = true;
@@ -76,9 +78,13 @@ fn clip_shapes(header: u32, pixel: vec2<f32>) -> f32 {
             let shape = Shape(rows, clip_texel(index + 4u), clip_texel(index + 5u), clip_texel(index + 6u));
             // A pixel that maps behind the viewer is not inside the shape.
             value = select(0.0, fill_coverage(shape, pixel), to_local(rows, pixel).z > 0.0);
+            repeats = head.z;
             index += 7u;
         }
-        coverage *= select(value, 1.0 - value, head.y != 0.0);
+        // A rounded rect that repeats multiplies its coverage up to 3 times, as MAX_REPEATS in clip.rs.
+        let factor = select(value, 1.0 - value, head.y != 0.0);
+        let twice = select(factor, factor * factor, repeats >= 2.0);
+        coverage *= select(twice, twice * factor, repeats >= 3.0);
     }
     // NaN, from values too large for floats, clips the pixel.
     return select(0.0, min(coverage, 1.0), coverage > 0.0);

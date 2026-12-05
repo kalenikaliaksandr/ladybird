@@ -58,6 +58,12 @@ pub(crate) fn keeps_destination_under_transparent(mode: BlendMode) -> bool {
     )
 }
 
+/// Returns true if a draw in the mode over a transparent destination gives what source-over gives: the source. The
+/// blend modes of the colors, from Multiply on, do; the Porter-Duff modes do not all.
+pub(crate) fn is_source_over_on_transparent(mode: BlendMode) -> bool {
+    (BlendMode::Multiply as u32..=BlendMode::Luminosity as u32).contains(&(mode as u32))
+}
+
 // blend.wgsl has the values of the modes that it computes.
 const _: () = {
     assert!(BlendMode::Source as u32 == 1);

@@ -114,6 +114,11 @@ fn fragment_main(input: Varyings) -> @location(0) vec4<f32> {
     varyings.position = in_target(input.position);
     let flags = varyings.params.x;
     let pixel = vec2<i32>(floor(varyings.position.xy));
+    // A pixel that the clip of the draw leaves out reads no region, and needs no clip of the shadow.
+    let draw_clip = clip_coverage(varyings.draw_clip, varyings.position.xy);
+    if draw_clip <= 0.0 {
+        discard;
+    }
     var value: f32;
     if (flags & 3u) == KIND_RECT {
         // Skia samples the profiles at the pixel centers.
@@ -136,7 +141,7 @@ fn fragment_main(input: Varyings) -> @location(0) vec4<f32> {
         let coverage = load_in_region(clip_texture, texel, vec4<i32>(varyings.clip)).r;
         value *= select(1.0 - coverage, coverage, clip == CLIP_INSIDE_COVERAGE);
     }
-    value *= clip_coverage(varyings.draw_clip, varyings.position.xy);
+    value *= draw_clip;
     if value <= 0.0 {
         discard;
     }

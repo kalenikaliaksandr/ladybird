@@ -276,8 +276,10 @@ impl ShadowJob<'_> {
     }
 
     /// The bits of all that the region of the job holds, with the position of the shape taken from the corner of
-    /// the region, so that the same shape at another whole-pixel position gives the same key. None for a job whose
-    /// region depends on more, such as a region that cuts the shape.
+    /// the region, so that the same shape at another whole-pixel position gives the same key. Under a transform with
+    /// perspective, the key holds the whole transform and the place of the region, so only the same shadow at the same
+    /// place shares, as the parts of a shape that a 3D context splits draw it. None for a job whose region depends on
+    /// more, such as a region that cuts the shape.
     pub(crate) fn sharing_key(&self) -> Option<Vec<u64>> {
         if self.needs_scissor || self.is_clip {
             return None;
@@ -293,12 +295,33 @@ impl ShadowJob<'_> {
         };
         let rounded_rects = &shapes[..count];
         let m = transform.elements.map(|row| row.map(f64::from));
-        if m[3][0] != 0.0 || m[3][1] != 0.0 || m[3][3] != 1.0 {
-            return None;
-        }
         let kernel = self.kernel.map_or(u64::MAX, |kernel| {
             u64::from(kernel.first_texel) << 32 | u64::from(kernel.radius)
         });
+        if m[3][0] != 0.0 || m[3][1] != 0.0 || m[3][3] != 1.0 {
+            let mut key = vec![
+                u64::MAX - 1,
+                u64::from(self.scale),
+                kernel,
+                self.region.x as u64,
+                self.region.y as u64,
+                self.region.width as u64,
+                self.region.height as u64,
+            ];
+            key.extend(
+                transform
+                    .elements
+                    .iter()
+                    .flatten()
+                    .map(|value| u64::from(value.to_bits())),
+            );
+            for (rect, radii) in rounded_rects {
+                key.extend([rect.x, rect.y, rect.width, rect.height].map(|value| u64::from(value.to_bits())));
+                let (radii_x, radii_y) = radii.unwrap_or_default();
+                key.extend(radii_x.iter().chain(&radii_y).map(|value| u64::from(value.to_bits())));
+            }
+            return Some(key);
+        }
         let mut key = vec![
             u64::from(self.scale),
             kernel,

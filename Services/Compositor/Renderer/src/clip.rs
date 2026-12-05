@@ -15,13 +15,19 @@
 //! A list applies a clip in one of three ways, chosen by this rule:
 //! 1. A rect that intersects, has square corners and has its edges on whole target pixels becomes part of the scissor
 //!    rect. A clip of only such rects is only a scissor rect, and costs nothing per pixel.
-//! 2. If no path and no polygon is left, and at most `MAX_ANALYTIC_ELEMENTS` rounded rects, the clip is analytic:
-//!    each fragment of a draw computes the coverage of the rounded rects with the function of rounded rect fills. This
-//!    costs no pass and no texture.
+//! 2. If no path is left, at most `MAX_ANALYTIC_ELEMENTS` rounded rects and at most `MAX_ANALYTIC_POLYGONS`
+//!    polygons, the clip is analytic: each fragment of a draw computes the coverage of the rounded rects with the
+//!    function of rounded rect fills, and tests its center against the half-planes of the polygons. This costs no pass
+//!    and no texture.
 //! 3. Every other clip gets a mask: before the draws of the list, one pass per page draws the coverage of the clip
 //!    into a region of a texture with one byte per texel, at the pixels that the draws under the clip can touch. The
 //!    draws load the byte of their pixel. The draws of a list bind all its pages at once, so a change of clip does
 //!    not end a batch of draws.
+//!
+//! A rounded rect that repeats an earlier one of the clip, with the same mode, is not stored again: the earlier one
+//! counts how often it comes, up to `MAX_REPEATS`, and its coverage is multiplied that many times, as for separate
+//! elements. So repeats do not make a clip leave the analytic way. A polygon that repeats an earlier one is left out, as
+//! its coverage is 0 or 1.
 //!
 //! The renderer keeps the data of analytic clips and of the shapes of masks in the data texture of the list, next to
 //! the gradients, see clip.wgsl.
@@ -35,6 +41,13 @@ use ak::math::hypot;
 
 /// The most rounded rects that an analytic clip has. A clip with more gets a mask.
 pub(crate) const MAX_ANALYTIC_ELEMENTS: usize = 2;
+
+/// The most times that one stored rounded rect of a clip counts, see the docs at the top. clip.wgsl has the same value.
+const MAX_REPEATS: f32 = 3.0;
+
+/// The most polygons that an analytic clip has besides its rounded rects. A polygon costs a fragment a dot product for
+/// each of its half-planes, far less than a rounded rect. A clip with more gets a mask.
+pub(crate) const MAX_ANALYTIC_POLYGONS: usize = 2;
 
 /// The kinds of clips and of their shapes in the data texture. clip.wgsl has the same values. The kind of a mask is
 /// CLIP_MASK plus the index of its page.
@@ -116,9 +129,32 @@ pub(crate) fn plan<'a>(elements: impl IntoIterator<Item = ClipElement<'a>>, spac
     let everything = [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY];
     let mut inside = Some([everything; 2]);
     let mut shapes = 0;
-    let mut has_polygon = false;
+    let mut rounded_rects = 0;
+    let mut polygons = 0;
     let mut coverages = Vec::new();
+    // The elements so far, with the texel of the header of each rounded rect.
+    let mut earlier: Vec<(ClipElement<'a>, Option<usize>)> = Vec::new();
     for element in elements {
+        if let Some((other, header)) = earlier.iter().find(|(other, _)| is_same_element(other, &element)) {
+            match (other.shape, header) {
+                (ClipShape::RoundedRect { .. }, Some(header)) if texels[*header][2] < MAX_REPEATS => {
+                    texels[*header][2] += 1.0;
+                    continue;
+                }
+                // A repeat past the most counts is stored as an element of its own.
+                (ClipShape::RoundedRect { .. }, Some(_)) => {}
+                // The earlier one is a rect of whole pixels in the scissor rect, or has no pixels.
+                (ClipShape::RoundedRect { .. }, None) => continue,
+                // A polygon covers a pixel fully or not at all, so a repeat changes nothing.
+                (ClipShape::Polygon(_), _) => continue,
+                // The coverage of a path that repeats multiplies the mask again.
+                (ClipShape::Coverage(coverage), _) => {
+                    coverages.push((coverage, element.mode));
+                    continue;
+                }
+            }
+        }
+        earlier.push((element, None));
         let intersects = element.mode == ClipMode::Intersect;
         let mode = if intersects { 0.0 } else { 1.0 };
         let Some(limit) = bounds else {
@@ -152,8 +188,11 @@ pub(crate) fn plan<'a>(elements: impl IntoIterator<Item = ClipElement<'a>>, spac
                         _ => None,
                     };
                     let [x, y, w] = rows_to_f32(&projection.target_to_local);
+                    if let Some(last) = earlier.last_mut() {
+                        last.1 = Some(texels.len());
+                    }
                     texels.extend([
-                        [SHAPE_ROUNDED_RECT, mode, 0.0, 0.0],
+                        [SHAPE_ROUNDED_RECT, mode, 1.0, 0.0],
                         [x[0], x[1], x[2], 0.0],
                         [y[0], y[1], y[2], 0.0],
                         [w[0], w[1], w[2], 0.0],
@@ -162,16 +201,29 @@ pub(crate) fn plan<'a>(elements: impl IntoIterator<Item = ClipElement<'a>>, spac
                         radii_y,
                     ]);
                     shapes += 1;
+                    rounded_rects += 1;
                 }
             }
             ClipShape::Polygon(points) => {
-                inside = None;
+                inside = match (inside, intersects) {
+                    (Some(boxes), true) => polygon_inside_box(points).map(|polygon_box| {
+                        boxes.map(|a| {
+                            [
+                                a[0].max(polygon_box[0]),
+                                a[1].max(polygon_box[1]),
+                                a[2].min(polygon_box[2]),
+                                a[3].min(polygon_box[3]),
+                            ]
+                        })
+                    }),
+                    _ => None,
+                };
                 if let Some((planes, polygon_bounds)) = half_planes(points, limit) {
                     element_bounds = Some(polygon_bounds);
                     texels.push([SHAPE_POLYGON, mode, planes.len() as f32, 0.0]);
                     texels.extend(planes);
                     shapes += 1;
-                    has_polygon = true;
+                    polygons += 1;
                 }
             }
             ClipShape::Coverage(coverage) => {
@@ -188,7 +240,7 @@ pub(crate) fn plan<'a>(elements: impl IntoIterator<Item = ClipElement<'a>>, spac
     }
     let mechanism = if bounds.is_none() || (shapes == 0 && coverages.is_empty()) {
         Mechanism::Scissor
-    } else if coverages.is_empty() && !has_polygon && shapes <= MAX_ANALYTIC_ELEMENTS {
+    } else if coverages.is_empty() && rounded_rects <= MAX_ANALYTIC_ELEMENTS && polygons <= MAX_ANALYTIC_POLYGONS {
         Mechanism::Analytic
     } else {
         Mechanism::Mask
@@ -217,6 +269,83 @@ pub(crate) fn plan<'a>(elements: impl IntoIterator<Item = ClipElement<'a>>, spac
         texels,
         coverages,
     }
+}
+
+/// Whether two elements of a clip are the same shape with the same mode, see the docs at the top.
+fn is_same_element(a: &ClipElement<'_>, b: &ClipElement<'_>) -> bool {
+    if a.mode != b.mode {
+        return false;
+    }
+    match (a.shape, b.shape) {
+        (
+            ClipShape::RoundedRect { rect, radii, transform },
+            ClipShape::RoundedRect {
+                rect: other_rect,
+                radii: other_radii,
+                transform: other_transform,
+            },
+        ) => rect == other_rect && radii == other_radii && transform == other_transform,
+        (ClipShape::Polygon(points), ClipShape::Polygon(other)) => {
+            points.len() == other.len() && points.iter().zip(other).all(|(p, q)| p.x == q.x && p.y == q.y)
+        }
+        (ClipShape::Coverage(coverage), ClipShape::Coverage(other)) => std::ptr::eq(coverage, other),
+        _ => false,
+    }
+}
+
+/// A box of target pixels, as (left, top, right, bottom), inside a convex polygon, so that every pixel whose center is
+/// in the box is inside the polygon. Its edges are the second smallest and the second largest x and y of the points,
+/// which for a polygon of four points near the axes is the box inside it. None where its corners are not all inside, as
+/// for a polygon that turns far from the axes, or where the polygon has fewer than four points.
+fn polygon_inside_box(points: &[Point]) -> Option<[f64; 4]> {
+    if points.len() < 4 {
+        return None;
+    }
+    let points: Vec<[f64; 2]> = points.iter().map(|p| [f64::from(p.x), f64::from(p.y)]).collect();
+    if !points.iter().flatten().all(|value| value.is_finite()) {
+        return None;
+    }
+    let mut xs: Vec<f64> = points.iter().map(|p| p[0]).collect();
+    let mut ys: Vec<f64> = points.iter().map(|p| p[1]).collect();
+    xs.sort_by(f64::total_cmp);
+    ys.sort_by(f64::total_cmp);
+    let count = points.len();
+    let candidate = [xs[1], ys[1], xs[count - 2], ys[count - 2]];
+    if candidate[0] >= candidate[2] || candidate[1] >= candidate[3] {
+        return None;
+    }
+    let twice_area: f64 = (0..count)
+        .map(|i| {
+            let (p, q) = (points[i], points[(i + 1) % count]);
+            p[0] * q[1] - q[0] * p[1]
+        })
+        .sum();
+    if twice_area == 0.0 || !twice_area.is_finite() {
+        return None;
+    }
+    let orientation = twice_area.signum();
+    // The box is inside the convex polygon where its corners are on the inner side of every edge, with a margin for the
+    // rounding of the half-planes that the shader tests.
+    let corners = [
+        [candidate[0], candidate[1]],
+        [candidate[2], candidate[1]],
+        [candidate[0], candidate[3]],
+        [candidate[2], candidate[3]],
+    ];
+    let inside = (0..count).all(|i| {
+        let (p, q) = (points[i], points[(i + 1) % count]);
+        let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+        let length = hypot(dx, dy);
+        if length == 0.0 {
+            return true;
+        }
+        let (a, b) = (-dy * orientation / length, dx * orientation / length);
+        let c = -(a * p[0] + b * p[1]);
+        corners
+            .iter()
+            .all(|corner| a * corner[0] + b * corner[1] + c >= 1.0 / 64.0)
+    });
+    inside.then_some(candidate)
 }
 
 /// The header texel of a clip with a mask in a page: the page, and what is added to a target pixel to give its texel in

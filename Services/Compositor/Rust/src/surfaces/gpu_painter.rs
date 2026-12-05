@@ -43,7 +43,9 @@
 //! where there is such a background.
 
 use crate::raster_host::{FfiCanvasState, FfiGlyphRun, GlyphMaskFormat, GlyphRunDrawing, PaintingResources};
-use crate::surfaces::canvas_state::{self, CanvasState, Edges, LayerBounds, MatrixClass, normalized_perspective};
+use crate::surfaces::canvas_state::{
+    self, CanvasState, ClipElement, Edges, LayerBounds, MatrixClass, Opener, normalized_perspective,
+};
 use crate::surfaces::filter_graphs::{self, FilterSpace, OwnedGraph};
 use crate::surfaces::glyph_masks::{
     GLYPH_RECORD_SIZE, GlyphCache, MOST_GLYPHS_OF_A_RUN, PlacedMask, RunFallback, RunMatrix, RunToPlace,
@@ -52,6 +54,7 @@ use crate::surfaces::gpu_composition::{self, Fallback as SurfaceFallback, GpuCom
 use crate::surfaces::gradient_draws::{self, Fill};
 use crate::surfaces::image_draws::{self, ImageDraw, ImageShape};
 use crate::surfaces::image_textures::ImageFallback;
+use crate::surfaces::kept_layers::CallHasher;
 use crate::surfaces::native_clips::{self, ClipFallback, NativeClip, NativeClips, NativeElement, Placement};
 use crate::surfaces::paint_classes::{Class, class_of};
 use crate::surfaces::painter_calls::{Answer, CALL_ROW_COUNT, Call, CallHandler, row_name};
@@ -112,6 +115,10 @@ pub struct DrawList {
     used: ListBudget,
     /// Textures of native layers that the draws read, which go back to the spares once the draws ran.
     pub textures_to_release: Vec<Texture>,
+    /// Whether the list took a draw other than a clear since it was made, also one that a render already ran.
+    drew: bool,
+    /// Whether a render ran draws of the list.
+    rendered: bool,
 }
 
 impl DrawList {
@@ -141,11 +148,138 @@ impl DrawList {
             filter_draws: Vec::new(),
             used: ListBudget::default(),
             textures_to_release: Vec::new(),
+            drew: false,
+            rendered: false,
         }
     }
 
     pub fn is_empty(&self) -> bool {
         self.draws.is_empty()
+    }
+
+    /// An empty list into the same part of the same target, which keeps whether this one drew.
+    pub fn emptied(&self) -> Self {
+        Self {
+            drew: self.drew,
+            rendered: self.rendered,
+            ..Self::of_part(self.target.clone(), self.part)
+        }
+    }
+
+    /// Moves the draw of the list of a layer into the list of its parent, as the parent draws it where the layer goes
+    /// into it with source-over and an opacity of 1, at `placement`: the layer then changes nothing. The draw takes the
+    /// scissor rect and the clip of both. Only a list of one draw that blends with source-over moves, where no render
+    /// ran it and the parent can hold it, and not a glyph run.
+    ///
+    /// The pixels can differ by a level where the draw has some alpha: the layer rounds them to 8 bits before they go
+    /// into the parent. Glyph runs stay in their layers, as the antialiased edges of text show such differences most.
+    /// Answers whether the draw moved.
+    fn move_into(&mut self, parent: &mut DrawList, placement: &Placement, budget: &ListBudget) -> bool {
+        let draws = self
+            .draws
+            .iter()
+            .filter(|draw| !matches!(draw, ListedDraw::Clear | ListedDraw::Scissor(_) | ListedDraw::Clip(_)))
+            .count();
+        if self.rendered || draws != 1 {
+            return false;
+        }
+        let source_over = |blend_mode: BlendMode| blend_mode == BlendMode::SourceOver;
+        let movable = self.draws.iter().enumerate().all(|(index, draw)| match draw {
+            ListedDraw::Clear => index == 0,
+            ListedDraw::Scissor(_) | ListedDraw::Clip(_) | ListedDraw::Shadows(_) => true,
+            ListedDraw::MaskedTexture(_) => true,
+            ListedDraw::Texture(draw) => source_over(draw.blend_mode),
+            ListedDraw::Images(range) => self.images[range.clone()]
+                .iter()
+                .all(|image| source_over(image.blend_mode)),
+            ListedDraw::Shapes(range) => self.shapes[range.clone()].iter().all(|shape| match shape {
+                ShapeDraw::FillRect { blend_mode, .. }
+                | ShapeDraw::FillRoundedRect { blend_mode, .. }
+                | ShapeDraw::FillCoverage { blend_mode, .. } => source_over(*blend_mode),
+            }),
+            ListedDraw::Glyphs { .. } | ListedDraw::Rings(_) | ListedDraw::Filter(_) => false,
+        });
+        if !movable {
+            return false;
+        }
+        // The clips of the draws, each with the clip of the placement, made once for each clip of the list.
+        let combined: Vec<Rc<NativeClip>> = self
+            .clips
+            .iter()
+            .map(|clip| match &placement.clip {
+                Some(outer) => {
+                    let mut elements = outer.elements.clone();
+                    elements.extend(clip.elements.iter().cloned());
+                    Rc::new(NativeClip {
+                        elements,
+                        bounds: intersect_int_rects(outer.bounds, clip.bounds),
+                    })
+                }
+                None => clip.clone(),
+            })
+            .collect();
+        let mut used = parent.used;
+        used.add(&self.used);
+        for clip in combined.iter().chain(placement.clip.as_ref()) {
+            used.add_clip(clip);
+        }
+        if !used.fits(budget) {
+            return false;
+        }
+        let mut scissor = placement.scissor;
+        let mut clip = placement.clip.clone();
+        for draw in std::mem::take(&mut self.draws) {
+            match draw {
+                ListedDraw::Clear => {}
+                ListedDraw::Scissor(rect) => scissor = intersect_int_rects(placement.scissor, rect),
+                ListedDraw::Clip(index) => {
+                    clip = match index {
+                        Some(index) => Some(combined[index].clone()),
+                        None => placement.clip.clone(),
+                    }
+                }
+                ListedDraw::Images(range) => {
+                    let placed = Placement {
+                        scissor,
+                        clip: clip.clone(),
+                    };
+                    parent.push_images(&placed, &self.images[range]);
+                }
+                ListedDraw::Shapes(range) => {
+                    let placed = Placement {
+                        scissor,
+                        clip: clip.clone(),
+                    };
+                    let start = parent.shapes.len();
+                    for shape in &self.shapes[range] {
+                        parent.used.coverage_bytes += shape.coverage_bytes();
+                        parent.used.gradient_texels += shape.gradient_texels();
+                        parent.shapes.push(shape.clone());
+                    }
+                    let end = parent.shapes.len();
+                    parent.push(&placed, ListedDraw::Shapes(start..end));
+                }
+                ListedDraw::Shadows(range) => {
+                    let placed = Placement {
+                        scissor,
+                        clip: clip.clone(),
+                    };
+                    parent.push_shadows(&placed, &self.shadow_draws[range]);
+                }
+                draw @ (ListedDraw::Texture(_) | ListedDraw::MaskedTexture(_)) => {
+                    let placed = Placement {
+                        scissor,
+                        clip: clip.clone(),
+                    };
+                    parent.push(&placed, draw);
+                }
+                ListedDraw::Glyphs { .. } | ListedDraw::Rings(_) | ListedDraw::Filter(_) => {
+                    unreachable!("a list with these draws does not move")
+                }
+            }
+        }
+        parent.textures_to_release.append(&mut self.textures_to_release);
+        true
     }
 
     /// The pixels of the target of the painter that the texture holds.
@@ -159,6 +293,7 @@ impl DrawList {
     }
 
     fn push(&mut self, placement: &Placement, draw: ListedDraw) {
+        self.drew = true;
         self.set_clip(placement.clip.as_ref());
         if self.scissor != Some(placement.scissor) {
             self.draws.push(ListedDraw::Scissor(placement.scissor));
@@ -362,6 +497,10 @@ impl DrawList {
 
     /// Forgets the draws after they ran. Answers the textures that they no longer read.
     pub fn did_render(&mut self) -> Vec<Texture> {
+        self.rendered |= self
+            .draws
+            .iter()
+            .any(|draw| !matches!(draw, ListedDraw::Clear | ListedDraw::Scissor(_) | ListedDraw::Clip(_)));
         self.draws.clear();
         self.scissor = None;
         self.clips.clear();
@@ -552,6 +691,25 @@ enum NativeDraw {
     Shadows,
 }
 
+/// A layer of a part of a split shape that the painter hashes while it is open, see kept_layers.rs.
+struct KeptLayerRecording {
+    /// The serial of the level of the layer.
+    serial: u64,
+    hasher: CallHasher,
+}
+
+/// The texture of a layer that a part of a split shape drew, which later parts of the paint draw again.
+struct KeptLayer {
+    hash: u128,
+    texture: Texture,
+    /// The pixels that the texture holds, and the pixel of the target that its top-left texel holds.
+    bounds: IntRect,
+    origin: (i32, i32),
+}
+
+/// The most bytes of the textures that a painter keeps for later parts of split shapes, see kept_layers.rs.
+const MOST_KEPT_LAYER_BYTES: u64 = 32 << 20;
+
 /// The draws of a painter that is open: in the list of its target, and in that of each native layer that is open,
 /// innermost last.
 pub struct PainterLists {
@@ -584,6 +742,8 @@ struct NativeLayer {
     role: LayerRole,
     /// The mask that the texture is multiplied by before its effects apply.
     mask: Option<LayerMask>,
+    /// Whether a mask layer that drew nothing closed over it, which leaves none of its pixels.
+    masked_out: bool,
     texture: Texture,
     /// The pixel of the target of the painter that the top-left texel of the texture holds.
     origin: (i32, i32),
@@ -1090,6 +1250,13 @@ pub struct PainterCounters {
     pub native_masks: u64,
     /// Layers that empty the clip, inside which nothing draws.
     pub empty_layers: u64,
+    /// Native layers that held no pixels, or masks of such layers, which got no render and no composite.
+    pub layers_without_pixels: u64,
+    /// Layers of parts of split shapes whose textures the painter kept, and those that it drew from a kept texture.
+    pub kept_layers_drawn: u64,
+    pub kept_layers_reused: u64,
+    /// Layers without effects whose draw went into their parents, see `DrawList::move_into()`.
+    pub layers_drawn_in_parent: u64,
     /// Native draws and layers whose clip the renderer did not take, by `ClipFallback::ALL`.
     pub clip_fallbacks: [u64; ClipFallback::ALL.len()],
     /// Native draws by their clip: only a scissor rect where the clip is a rect that Skia knows, only a scissor rect
@@ -1127,6 +1294,10 @@ impl Default for PainterCounters {
             native_filters: 0,
             native_masks: 0,
             empty_layers: 0,
+            layers_without_pixels: 0,
+            kept_layers_drawn: 0,
+            kept_layers_reused: 0,
+            layers_drawn_in_parent: 0,
             clip_fallbacks: [0; ClipFallback::ALL.len()],
             draws_by_clip: [0; 3],
             layers_through_clips: 0,
@@ -1159,6 +1330,10 @@ impl PainterCounters {
         self.native_filters += other.native_filters;
         self.native_masks += other.native_masks;
         self.empty_layers += other.empty_layers;
+        self.layers_without_pixels += other.layers_without_pixels;
+        self.kept_layers_drawn += other.kept_layers_drawn;
+        self.kept_layers_reused += other.kept_layers_reused;
+        self.layers_drawn_in_parent += other.layers_drawn_in_parent;
         add(&mut self.clip_fallbacks, &other.clip_fallbacks);
         add(&mut self.draws_by_clip, &other.draws_by_clip);
         self.layers_through_clips += other.layers_through_clips;
@@ -1189,7 +1364,8 @@ impl PainterCounters {
         let mut json = format!(
             "{{\"paints\":{},\"paints_given_up\":{},\"given_up_us\":{},\"target_backups\":{},\"native_layers\":{},\
              \"native_backdrops\":{},\"native_filters\":{},\"native_masks\":{},\"empty_layers\":{},\
-             \"draws_by_clip\":{:?},\"layers_through_clips\":{},\"cutouts\":{},\"rings\":{},\"shadow_draws\":{},\
+             \"layers_without_pixels\":{},\"kept_layers_drawn\":{},\"kept_layers_reused\":{},\
+             \"layers_drawn_in_parent\":{},\"draws_by_clip\":{:?},\"layers_through_clips\":{},\"cutouts\":{},\"rings\":{},\"shadow_draws\":{},\
              \"early_renders\":{},\"tile_rasters\":{},\"tile_raster_hits\":{}",
             self.paints,
             self.paints_given_up,
@@ -1200,6 +1376,10 @@ impl PainterCounters {
             self.native_filters,
             self.native_masks,
             self.empty_layers,
+            self.layers_without_pixels,
+            self.kept_layers_drawn,
+            self.kept_layers_reused,
+            self.layers_drawn_in_parent,
             self.draws_by_clip,
             self.layers_through_clips,
             self.cutouts,
@@ -1306,6 +1486,9 @@ pub struct GpuPainter<'a> {
     next_tile_skipped: bool,
     /// Set once the paint is given up, with the row of the first call that the GPU could not draw.
     given_up: Option<(GiveUp, usize)>,
+    /// The layer of a part of a split shape that is open, and the layers that earlier parts kept, see kept_layers.rs.
+    kept_recording: Option<KeptLayerRecording>,
+    kept_layers: Vec<KeptLayer>,
     pub counters: PainterCounters,
 }
 
@@ -1358,6 +1541,8 @@ impl<'a> GpuPainter<'a> {
             next_tile: None,
             next_tile_skipped: false,
             given_up: None,
+            kept_recording: None,
+            kept_layers: Vec::new(),
             counters: PainterCounters {
                 paints: 1,
                 ..Default::default()
@@ -1388,6 +1573,9 @@ impl<'a> GpuPainter<'a> {
             self.composition.painters.borrow_mut()[self.depth].keeps_target_pixels = false;
             self.composition.flush_painter(self.depth);
         }
+        for kept in std::mem::take(&mut self.kept_layers) {
+            self.composition.spare_texture(kept.texture);
+        }
         let mut painters = self.composition.painters.borrow_mut();
         assert_eq!(
             painters.len(),
@@ -1409,6 +1597,9 @@ impl<'a> GpuPainter<'a> {
             return;
         }
         self.given_up = Some((give_up, row));
+        if self.kept_recording.take().is_some() {
+            self.composition.end_deferral(false);
+        }
         if let Some(tile) = self.tile.take() {
             tile.painter.finish();
         }
@@ -1425,6 +1616,7 @@ impl<'a> GpuPainter<'a> {
             textures.extend(list.did_render());
         }
         lists.lists.clear();
+        textures.extend(self.kept_layers.drain(..).map(|kept| kept.texture));
         let backup = lists.backup.take();
         drop(painters);
         if let Some(backup) = backup {
@@ -3462,12 +3654,33 @@ impl<'a> GpuPainter<'a> {
             self.state.apply(Call::PushTransform(&AffineTransform::identity()));
             return Answer::Nothing;
         }
+        let kept_bounds = self.kept_layer_bounds(layer);
         let opened = if layer.backdrop_filter_bytes_size != 0 {
             self.push_backdrop(layer)
+        } else if let Some(bounds) = kept_bounds {
+            self.open_layer_with_bounds(layer, None, LayerRole::Content, Some(bounds))
         } else {
             self.layer_filter(layer)
                 .and_then(|filter| self.open_layer(layer, filter, LayerRole::Content))
         };
+        if let (Ok(()), Some(bounds)) = (&opened, kept_bounds)
+            && self
+                .layers
+                .last()
+                .is_some_and(|open| open.serial == self.state.top_serial())
+        {
+            let mut hasher = CallHasher::default();
+            hasher.write_layer(layer);
+            hasher.write_matrix(&self.state.matrix());
+            for edge in [bounds.left, bounds.top, bounds.right, bounds.bottom] {
+                hasher.write_u32(edge as u32);
+            }
+            self.kept_recording = Some(KeptLayerRecording {
+                serial: self.state.top_serial(),
+                hasher,
+            });
+            self.composition.begin_deferral();
+        }
         match opened {
             Ok(()) => self.count_native(&call, 2),
             Err(reason) => self.give_up(GiveUp::Layer(reason), call.row()),
@@ -3483,6 +3696,17 @@ impl<'a> GpuPainter<'a> {
         filter: Option<LayerFilter>,
         role: LayerRole,
     ) -> Result<(), LayerFallback> {
+        self.open_layer_with_bounds(layer, filter, role, None)
+    }
+
+    /// As `open_layer()`, with the bounds of a layer without a filter where they are known already.
+    fn open_layer_with_bounds(
+        &mut self,
+        layer: &ReplayLayer,
+        filter: Option<LayerFilter>,
+        role: LayerRole,
+        known_bounds: Option<Edges>,
+    ) -> Result<(), LayerFallback> {
         let filter = match filter {
             Some(LayerFilter {
                 graph,
@@ -3496,6 +3720,7 @@ impl<'a> GpuPainter<'a> {
         // give its result within the clip.
         // NB: Skia clips the layer of a filter to what the filter reads, within the content bounds.
         let bounds = match &filter {
+            None if known_bounds.is_some() => LayerBounds::Known(known_bounds.unwrap_or(Edges::EMPTY)),
             Some(graph) => self.state.layer_bounds_reading(layer, |clip| {
                 let edges = [clip.left, clip.top, clip.right, clip.bottom].map(i64::from);
                 let [left, top, right, bottom] = graph
@@ -4194,6 +4419,7 @@ impl<'a> GpuPainter<'a> {
             filter,
             role,
             mask: None,
+            masked_out: false,
             texture,
             origin: (part.x, part.y),
             through_clip,
@@ -4202,14 +4428,227 @@ impl<'a> GpuPainter<'a> {
     }
 
     /// Closes the native layer of the top level of the save stack.
-    fn close_native_layer(&mut self, mut layer: NativeLayer) {
+    fn close_native_layer(&mut self, layer: NativeLayer) {
+        if self
+            .kept_recording
+            .as_ref()
+            .is_some_and(|recording| recording.serial == layer.serial)
+        {
+            self.close_kept_layer(layer);
+            return;
+        }
+        self.close_layer(layer, true);
+    }
+
+    /// Closes the layer of a part of a split shape, see kept_layers.rs: draws the texture that an earlier part kept,
+    /// or closes the layer as any other and keeps its texture.
+    fn close_kept_layer(&mut self, layer: NativeLayer) {
+        let recording = self.kept_recording.take().expect("the layer is recorded");
+        let hash = recording.hasher.finish();
+        let reusable = recording.hasher.knows_all()
+            && layer.role == LayerRole::Content
+            && layer.filter.is_none()
+            && layer.mask.is_none()
+            && !layer.masked_out
+            && layer.space.is_none();
+        let kept_bytes: u64 = self.kept_layers.iter().map(|kept| kept.texture.memory_bytes()).sum();
+        let keepable = reusable && kept_bytes + layer.texture.memory_bytes() <= MOST_KEPT_LAYER_BYTES;
+        let kept = self
+            .kept_layers
+            .iter()
+            .position(|kept| kept.hash == hash && kept.bounds == layer.bounds);
+        if reusable && let Some(kept) = kept {
+            if self.composition.end_deferral(false) {
+                self.counters.kept_layers_reused += 1;
+                self.state.pop();
+                let mut painters = self.composition.painters.borrow_mut();
+                let mut list = painters[self.depth]
+                    .lists
+                    .pop()
+                    .expect("a native layer has a list of its own");
+                drop(painters);
+                let mut textures = list.did_render();
+                textures.push(layer.texture.clone());
+                for texture in textures {
+                    self.composition.spare_texture(texture);
+                }
+                let kept = &self.kept_layers[kept];
+                let (texture, source) = (
+                    kept.texture.clone(),
+                    kept.bounds.translated(-kept.origin.0, -kept.origin.1),
+                );
+                let placement = self.layer_placement(&layer);
+                if !layer.bounds.is_empty() && layer.opacity > 0.0 {
+                    let mut painters = self.composition.painters.borrow_mut();
+                    painters[self.depth].current().push(
+                        &placement,
+                        ListedDraw::Texture(Box::new(TextureDraw {
+                            texture,
+                            source: to_gpu_rect(source.to_float()),
+                            destination: to_gpu_rect(layer.bounds.to_float()),
+                            transform: Transform::IDENTITY,
+                            filter: Filter::Nearest,
+                            opacity: layer.opacity,
+                            blend_mode: layer.blend_mode,
+                        })),
+                    );
+                }
+                return;
+            }
+            // The renders that waited ran early, so the layer has its own pixels already.
+            self.close_layer(layer, true);
+            return;
+        }
+        let ran_in_order = self.composition.end_deferral(true);
+        let (texture, bounds, origin) = (layer.texture.clone(), layer.bounds, layer.origin);
+        // NB: A layer that the painter keeps does not move its draw into its parent, as its texture then holds nothing.
+        self.close_layer(layer, !keepable || !ran_in_order);
+        if !(keepable && ran_in_order) {
+            return;
+        }
+        // The parent releases the texture once its draws ran. The painter keeps it for the rest of the paint instead.
+        let mut painters = self.composition.painters.borrow_mut();
+        let parent = painters[self.depth].current();
+        if let Some(index) = parent
+            .textures_to_release
+            .iter()
+            .rposition(|released| released.ptr_eq(&texture))
+        {
+            parent.textures_to_release.remove(index);
+            drop(painters);
+            self.counters.kept_layers_drawn += 1;
+            self.kept_layers.push(KeptLayer {
+                hash,
+                texture,
+                bounds,
+                origin,
+            });
+        }
+    }
+
+    /// The bounds of a layer that the replay pushes right on top of the polygon of a part of a split shape, which do
+    /// not depend on the polygon, see kept_layers.rs: its content bounds under the matrix, within the clip below the
+    /// polygon. None for another layer, for one with a filter, and where the content bounds are not known, or have a
+    /// corner behind the viewer or near the horizon.
+    fn kept_layer_bounds(&self, layer: &ReplayLayer) -> Option<Edges> {
+        if self.kept_recording.is_some()
+            || self.tile.is_some()
+            || self.composition.defers_renders()
+            || layer.filter_bytes_size != 0
+            || layer.backdrop_filter_bytes_size != 0
+            || !layer.content_bounds.has_value
+            || (layer.can_draw_directly_for_lcd_text && !self.opaque_text_background.is_empty())
+        {
+            return None;
+        }
+        let levels = self.state.levels();
+        let [.., below, top] = levels else {
+            return None;
+        };
+        if !matches!(top.opener, Opener::Clip(ClipElement::Polygon(_))) {
+            return None;
+        }
+        let m = &self.state.matrix().elements;
+        let rect = layer.content_bounds.value;
+        let (mut left, mut top_edge, mut right, mut bottom) =
+            (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for (x, y) in [
+            (rect.x, rect.y),
+            (rect.x + rect.width, rect.y),
+            (rect.x, rect.y + rect.height),
+            (rect.x + rect.width, rect.y + rect.height),
+        ] {
+            let w = m[3][0] * x + m[3][1] * y + m[3][3];
+            // NB: A corner near the horizon maps far away, where the bounds hold more than a part needs.
+            if w.is_nan() || w <= 1.0 / 16.0 {
+                return None;
+            }
+            let (device_x, device_y) = (
+                (m[0][0] * x + m[0][1] * y + m[0][3]) / w,
+                (m[1][0] * x + m[1][1] * y + m[1][3]) / w,
+            );
+            left = left.min(device_x);
+            top_edge = top_edge.min(device_y);
+            right = right.max(device_x);
+            bottom = bottom.max(device_y);
+        }
+        // Content that the replay moves in z within the layer lands a little apart from the plane of the layer.
+        const MARGIN: f32 = 2.0;
+        let edge = |value: f32| value.clamp(-(1 << 24) as f32, (1 << 24) as f32) as i32;
+        let projected = Edges {
+            left: edge((left - MARGIN).floor()),
+            top: edge((top_edge - MARGIN).floor()),
+            right: edge((right + MARGIN).ceil()),
+            bottom: edge((bottom + MARGIN).ceil()),
+        };
+        let bounds = below.bounds().intersected(projected);
+        (!bounds.is_empty()).then_some(bounds)
+    }
+
+    /// Closes a native layer as its role and effects say. With `moves`, the draw of a layer without effects can move
+    /// into its parent, see `DrawList::move_into()`.
+    fn close_layer(&mut self, mut layer: NativeLayer, moves: bool) {
         self.state.pop();
         let mut painters = self.composition.painters.borrow_mut();
         let mut list = painters[self.depth]
             .lists
             .pop()
             .expect("a native layer has a list of its own");
+        // A layer that holds no pixels, or whose mask leaves none, changes nothing in its parent where its effects
+        // keep the pixels below transparent ones. So it gets no render and no composite. The same holds for the mask of
+        // a layer that holds no pixels.
+        let holds_nothing = !list.drew || layer.masked_out;
+        let below_holds_nothing = matches!(layer.role, LayerRole::Mask(_))
+            && painters[self.depth].lists.last().is_some_and(|below| !below.drew);
         drop(painters);
+        let changes_nothing = match layer.role {
+            LayerRole::Mask(_) => below_holds_nothing,
+            LayerRole::Content => {
+                holds_nothing
+                    && keeps_destination_under_transparent(layer.blend_mode)
+                    && !layer.filter.as_ref().is_some_and(OwnedGraph::draws_without_source)
+            }
+        };
+        if changes_nothing || (holds_nothing && matches!(layer.role, LayerRole::Mask(_))) {
+            self.counters.layers_without_pixels += 1;
+            let mut textures = list.did_render();
+            textures.push(layer.texture);
+            textures.extend(layer.mask.map(|mask| mask.texture));
+            if let (LayerRole::Mask(_), Some(below)) = (layer.role, self.layers.last_mut()) {
+                below.masked_out = true;
+            }
+            for texture in textures {
+                self.composition.spare_texture(texture);
+            }
+            return;
+        }
+        if layer.masked_out {
+            // The mask leaves no pixel, so the layer goes into its parent transparent.
+            list.draws.clear();
+            list.draws.push(ListedDraw::Clear);
+        }
+        // A layer that goes into its parent with source-over and an opacity of 1 changes nothing where its one draw
+        // blends with source-over: the draw goes into the parent.
+        if moves
+            && layer.role == LayerRole::Content
+            && layer.opacity >= 1.0
+            && layer.blend_mode == BlendMode::SourceOver
+            && layer.filter.is_none()
+            && layer.mask.is_none()
+            && layer.space.is_none()
+            && !layer.masked_out
+        {
+            let placement = self.layer_placement(&layer);
+            let budget = self.composition.list_budget();
+            let mut painters = self.composition.painters.borrow_mut();
+            let parent = painters[self.depth].current();
+            if !placement.scissor.is_empty() && list.move_into(parent, &placement, &budget) {
+                parent.textures_to_release.push(layer.texture);
+                drop(painters);
+                self.counters.layers_drawn_in_parent += 1;
+                return;
+            }
+        }
         self.composition.render_list(&mut list);
         if let LayerRole::Mask(kind) = layer.role {
             // The layer below takes the mask, and multiplies its pixels by it when it closes.
@@ -4635,6 +5074,9 @@ impl CallHandler for GpuPainter<'_> {
         if self.given_up.is_some() {
             return self.answer_after_giving_up(call);
         }
+        if let Some(recording) = &mut self.kept_recording {
+            recording.hasher.write_call(&call);
+        }
         if let Some(tile) = &mut self.tile {
             if matches!(call, Call::EndTileRaster) && tile.painter.tile.is_none() {
                 self.end_tile_raster();
@@ -4688,6 +5130,11 @@ impl CallHandler for GpuPainter<'_> {
         }
         answer
     }
+}
+
+/// The intersection of two rects, which is empty where they do not overlap.
+fn intersect_int_rects(a: IntRect, b: IntRect) -> IntRect {
+    Edges::of(a).intersected(Edges::of(b)).to_int_rect()
 }
 
 /// Maps a rect through a matrix that only scales and translates, as Skia does, and answers its edges in order.

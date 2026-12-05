@@ -718,6 +718,11 @@ pub struct GpuComposition {
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: RefCell<Renderer>,
+    /// The lists whose renders wait while a painter may still take a layer from an earlier part of a split shape, in
+    /// their order, see kept_layers.rs. None where no renders wait.
+    deferred_renders: RefCell<Option<Vec<DrawList>>>,
+    /// Whether the renders that waited ran early, as a flush needed them.
+    deferred_renders_ran: Cell<bool>,
     /// Set where stores are shown from textures that the presentation shares, until one cannot be made.
     shared_textures: Option<SharedTextures>,
     shares_textures: Cell<bool>,
@@ -897,6 +902,8 @@ impl GpuComposition {
             host,
             activity: Cell::new(Activity::Other),
             paint_depth: Cell::new(0),
+            deferred_renders: RefCell::new(None),
+            deferred_renders_ran: Cell::new(false),
             frame: RefCell::default(),
             total: RefCell::default(),
             totals_logged_at: Cell::new(Instant::now()),
@@ -1440,8 +1447,47 @@ impl GpuComposition {
         &self.host
     }
 
+    /// Makes the renders of lists wait from now on, until `end_deferral()`, see kept_layers.rs.
+    pub(super) fn begin_deferral(&self) {
+        *self.deferred_renders.borrow_mut() = Some(Vec::new());
+        self.deferred_renders_ran.set(false);
+    }
+
+    /// Whether renders wait, see `begin_deferral()`.
+    pub(super) fn defers_renders(&self) -> bool {
+        self.deferred_renders.borrow().is_some()
+    }
+
+    /// Ends the wait of `begin_deferral()`: runs the renders that wait, in their order, or drops them and gives back
+    /// their textures. Answers false where the renders ran early, as a flush needed them.
+    pub(super) fn end_deferral(&self, runs: bool) -> bool {
+        let lists = self.deferred_renders.borrow_mut().take();
+        for mut list in lists.into_iter().flatten() {
+            if runs {
+                self.render_list(&mut list);
+            } else {
+                for texture in list.did_render() {
+                    self.spare_texture(texture);
+                }
+            }
+        }
+        !self.deferred_renders_ran.replace(false)
+    }
+
+    /// Runs the renders that wait, as the work that comes next needs them.
+    fn run_deferred_renders(&self) {
+        let lists = self.deferred_renders.borrow_mut().take();
+        if let Some(lists) = lists {
+            self.deferred_renders_ran.set(true);
+            for mut list in lists {
+                self.render_list(&mut list);
+            }
+        }
+    }
+
     /// Runs the draws that the painters of the GPU that are open hold, and those that wait for canvases.
     pub fn flush_painters(&self) {
+        self.run_deferred_renders();
         self.render_canvas_draw_lists(None);
         let depth = self.painters.borrow().len();
         for index in 0..depth {
@@ -1452,6 +1498,7 @@ impl GpuComposition {
     /// Runs the draws that the painter of the GPU at `depth` holds, one render for each target. Where the target keeps
     /// its pixels until the paint ends, a copy of them is made before the first render into it.
     pub(super) fn flush_painter(&self, depth: usize) {
+        self.run_deferred_renders();
         let mut painters = self.painters.borrow_mut();
         let painter = &mut painters[depth];
         let mut lists = std::mem::take(&mut painter.lists);
@@ -1496,6 +1543,10 @@ impl GpuComposition {
 
     pub(super) fn render_list(&self, list: &mut DrawList) {
         if list.is_empty() {
+            return;
+        }
+        if let Some(waiting) = self.deferred_renders.borrow_mut().as_mut() {
+            waiting.push(std::mem::replace(list, list.emptied()));
             return;
         }
         let glyphs = self.glyphs.borrow();

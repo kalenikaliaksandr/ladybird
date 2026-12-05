@@ -313,10 +313,10 @@ impl CanvasState {
             Call::SetMatrix(matrix) => {
                 self.changes += 1;
                 let top = self.levels.last_mut().expect("the save stack has its base");
-                top.matrix = match &top.to_space {
+                top.matrix = without_common_w(&match &top.to_space {
                     Some(to_space) => in_space(to_space, matrix),
                     None => *matrix,
-                };
+                });
             }
             Call::PushTransform(transform) => {
                 let mut matrix = matrix;
@@ -732,6 +732,43 @@ fn in_space(to_space: &FloatMatrix4x4, matrix: &FloatMatrix4x4) -> FloatMatrix4x
         }
     }
     result
+}
+
+/// The matrix divided by its w, where w is the same for every point with z = 0: the last row is (0, 0, k, w) with w > 0.
+/// The two map every point to the same place, as homogeneous coordinates that differ by a factor do. A matrix that
+/// moves its content in z under a perspective has such a row, and so does content in a plane that faces the viewer in a
+/// 3D context: the result only scales and translates those points, and draws take the paths of such matrices.
+///
+/// Turns by half or quarter turns in 3D leave terms of the order of 1e-16 where the math gives 0, as the sine of a half
+/// turn is not 0 in floats. Terms that move no point of a page by more than a thousandth of a pixel are 0 first.
+fn without_common_w(matrix: &FloatMatrix4x4) -> FloatMatrix4x4 {
+    let mut snapped = *matrix;
+    let m = &mut snapped.elements;
+    // A point at up to 1e6 pixels moves by less than 1e-7 of its distance, which is 0.1 pixels there and less than a
+    // thousandth of a pixel within 1e4 pixels.
+    if (m[3][0].abs() + m[3][1].abs()) * 1e6 <= m[3][3].abs() * 1e-7 {
+        m[3][0] = 0.0;
+        m[3][1] = 0.0;
+    }
+    let largest = m[0][0].abs().max(m[1][1].abs());
+    if m[0][1].abs() <= largest * 1e-7 && m[1][0].abs() <= largest * 1e-7 {
+        m[0][1] = 0.0;
+        m[1][0] = 0.0;
+    }
+    let matrix = &snapped;
+    let m = &matrix.elements;
+    let w = m[3][3];
+    if m[3][0] != 0.0 || m[3][1] != 0.0 || w == 1.0 || !(w > 0.0 && w.is_finite()) {
+        return *matrix;
+    }
+    let mut result = *matrix;
+    result.elements.iter_mut().flatten().for_each(|value| *value /= w);
+    result.elements[3][3] = 1.0;
+    if result.elements.iter().flatten().all(|value| value.is_finite()) {
+        result
+    } else {
+        *matrix
+    }
 }
 
 /// See SkM44::preTranslate().
