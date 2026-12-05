@@ -94,6 +94,7 @@ use crate::surfaces::gpu_painter::{
     DrawList, GpuPainter, PainterCounters, PainterLists, WholeSkiaPaint, target_texture_is_current,
 };
 use crate::surfaces::gradient_draws::{GradientCache, GradientCounters};
+use crate::surfaces::image_draws::scale_translate_transform;
 use crate::surfaces::image_textures::{
     IMAGE_TEXTURE_BUDGET_BYTES, ImageCounters, ImageFallback, ImageTextures, renderer_color_space,
 };
@@ -344,12 +345,10 @@ pub enum Fallback {
     ClipNotRect,
     /// The matrix of the canvas does more than translate and scale by positive factors.
     Transform,
-    /// A draw without filtering is not at whole pixels and at its own size, where Skia rounds otherwise.
-    NearestNotAtWholePixels,
 }
 
 impl Fallback {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 7] = [
         Self::PixelFormat,
         Self::TooLarge,
         Self::TextureCreationFailed,
@@ -357,7 +356,6 @@ impl Fallback {
         Self::SourceRectOutsideSurface,
         Self::ClipNotRect,
         Self::Transform,
-        Self::NearestNotAtWholePixels,
     ];
 
     fn name(self) -> &'static str {
@@ -369,7 +367,6 @@ impl Fallback {
             Self::SourceRectOutsideSurface => "fallback_source_rect_outside_surface",
             Self::ClipNotRect => "fallback_clip_not_rect",
             Self::Transform => "fallback_transform",
-            Self::NearestNotAtWholePixels => "fallback_nearest_not_at_whole_pixels",
         }
     }
 }
@@ -3313,10 +3310,10 @@ pub fn plan_surface_draw(
     if !state.is_scale_translate || state.scale_x <= 0.0 || state.scale_y <= 0.0 {
         return Err(Fallback::Transform);
     }
-    match sampling {
-        SurfaceSampling::Nearest => draw_at_whole_pixels(state, clip, source_rect, target_rect, target_size),
-        SurfaceSampling::Linear => Ok(draw_filtered(state, clip, source_rect, target_rect, source_size)),
-    }
+    Ok(match sampling {
+        SurfaceSampling::Nearest => draw_nearest(state, clip, source_rect, target_rect, target_size),
+        SurfaceSampling::Linear => draw_filtered(state, clip, source_rect, target_rect, source_size),
+    })
 }
 
 /// The rect of pixels that the clip of the canvas leaves, None where it leaves none.
@@ -3327,36 +3324,38 @@ fn clip_of(state: &FfiCanvasState) -> Result<Option<IntRect>, Fallback> {
     Ok((!state.device_clip.is_empty()).then_some(state.device_clip))
 }
 
-/// Skia draws a surface without filtering, at whole pixels and at its own size, by copying its pixels. Other such draws
-/// round in ways that the GPU does not.
-fn draw_at_whole_pixels(
+/// A draw without filtering takes the nearest texel of the source rect for each pixel whose center is inside the target
+/// rect, as Skia samples with the strict constraint. At whole pixels and at its own size, it copies the pixels.
+fn draw_nearest(
     state: &FfiCanvasState,
     clip: IntRect,
     source_rect: IntRect,
     target_rect: IntRect,
     target_size: IntSize,
-) -> Result<Option<SurfaceDraw>, Fallback> {
-    let at_whole_pixels = state.scale_x == 1.0
+) -> Option<SurfaceDraw> {
+    if source_rect.is_empty() || target_rect.is_empty() {
+        return None;
+    }
+    let copies = state.scale_x == 1.0
         && state.scale_y == 1.0
         && state.translate_x.fract() == 0.0
-        && state.translate_y.fract() == 0.0;
-    if !at_whole_pixels || source_rect.width != target_rect.width || source_rect.height != target_rect.height {
-        return Err(Fallback::NearestNotAtWholePixels);
-    }
+        && state.translate_y.fract() == 0.0
+        && source_rect.width == target_rect.width
+        && source_rect.height == target_rect.height;
     let drawn = target_rect
         .translated(state.translate_x as i32, state.translate_y as i32)
         .intersected(clip);
-    if drawn.is_empty() {
-        return Ok(None);
+    if copies && drawn.is_empty() {
+        return None;
     }
-    Ok(Some(SurfaceDraw {
+    Some(SurfaceDraw {
         scissor: clip,
         source: to_renderer_float_rect(source_rect),
         destination: to_renderer_float_rect(target_rect),
-        transform: Transform::translation(state.translate_x, state.translate_y),
+        transform: scale_translate_transform(state),
         filter: Filter::Nearest,
-        replaces_every_pixel: drawn == rect_of_size(target_size),
-    }))
+        replaces_every_pixel: copies && drawn == rect_of_size(target_size),
+    })
 }
 
 /// Skia draws a surface with filtering by sampling all of the surface, not only the source rect, and fills the pixels
@@ -3383,9 +3382,6 @@ fn draw_filtered(
     }
     let scale_x = target_rect.width as f32 / source_rect.width as f32;
     let scale_y = target_rect.height as f32 / source_rect.height as f32;
-    let mut transform = Transform::translation(state.translate_x, state.translate_y);
-    transform.elements[0][0] = state.scale_x;
-    transform.elements[1][1] = state.scale_y;
     Some(SurfaceDraw {
         scissor: filled,
         source: Rect::new(0.0, 0.0, source_size.width as f32, source_size.height as f32),
@@ -3395,7 +3391,7 @@ fn draw_filtered(
             source_size.width as f32 * scale_x,
             source_size.height as f32 * scale_y,
         ),
-        transform,
+        transform: scale_translate_transform(state),
         filter: Filter::Bilinear,
         replaces_every_pixel: false,
     })

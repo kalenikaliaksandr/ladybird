@@ -1164,7 +1164,7 @@ impl LeafFallback {
         match fallback {
             SurfaceFallback::ClipNotRect => Self::ClipNotRect,
             SurfaceFallback::Transform => Self::Matrix,
-            SurfaceFallback::NearestNotAtWholePixels | SurfaceFallback::SourceRectOutsideSurface => Self::Geometry,
+            SurfaceFallback::SourceRectOutsideSurface => Self::Geometry,
             SurfaceFallback::SameSurface => Self::SourceIsTarget,
             SurfaceFallback::PixelFormat | SurfaceFallback::TooLarge | SurfaceFallback::TextureCreationFailed => {
                 Self::SourceTexture

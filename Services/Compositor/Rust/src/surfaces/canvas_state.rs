@@ -197,8 +197,6 @@ pub struct CanvasState {
     levels: Vec<Level>,
     /// Counts the changes of the save stack. A new level takes the count as its serial.
     changes: u64,
-    /// Skia does not antialias clips on a surface this large, see SkScan::PathRequiresTiling().
-    antialiases: bool,
 }
 
 impl CanvasState {
@@ -218,7 +216,6 @@ impl CanvasState {
             right: size.width,
             bottom: size.height,
         };
-        const LARGEST_ANTIALIASED_SIDE: i32 = 32767 >> 1;
         Self {
             levels: vec![Level {
                 serial: 0,
@@ -229,7 +226,6 @@ impl CanvasState {
                 to_space: None,
             }],
             changes: 1,
-            antialiases: size.width <= LARGEST_ANTIALIASED_SIDE && size.height <= LARGEST_ANTIALIASED_SIDE,
         }
     }
 
@@ -280,11 +276,6 @@ impl CanvasState {
     /// See `Level::is_whole()`.
     pub fn is_whole(&self) -> bool {
         self.top().whole
-    }
-
-    /// Whether Skia antialiases clips on the surface.
-    pub fn antialiases(&self) -> bool {
-        self.antialiases
     }
 
     /// The index of the level of the innermost layer, or of the base. The clips that the next draw is clipped to are
@@ -463,8 +454,7 @@ impl CanvasState {
                 ClipMode::Intersect if holds_bounds && corners_miss_bounds() => return (bounds, true),
                 ClipMode::Difference if bounds.intersected(round_out(mapped)).is_empty() => return (bounds, true),
                 ClipMode::Intersect
-                    if !clip.corner_radii.has_any_radius()
-                        && (!self.antialiases || mapped.iter().all(|edge| is_nearly_whole(*edge))) =>
+                    if !clip.corner_radii.has_any_radius() && mapped.iter().all(|edge| is_nearly_whole(*edge)) =>
                 {
                     let rounded = Edges {
                         left: round_to_int(mapped[0]),
