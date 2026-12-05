@@ -19,7 +19,7 @@ fn fill_destination_fragment(input: Varyings) -> @location(0) vec4<f32> {
     let boxes = clip_boxes(draw.clip);
     own.clip_rows = boxes.rows;
     own.clip_columns = boxes.columns;
-    let painted = fill_painted(own);
+    let painted = fill_painted(own, draw_clip_coverage(own));
     let destination = destination_pixel(draw, varyings.position.xy);
     return composite(painted.color, 1.0, painted.coverage, destination, draw.mode);
 }
