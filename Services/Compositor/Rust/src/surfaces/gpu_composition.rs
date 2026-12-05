@@ -21,7 +21,9 @@
 //!    2. After the write, only memory is current.
 //! 4. A clear runs on each side that holds the current pixels, so it needs no transfer.
 //! 5. A flush and the submission of a frame need the current pixels where whoever shows the surface reads them: in
-//!    memory, as in rule 2, or for a surface shown from its texture, in the texture, as in rule 1.
+//!    memory, as in rule 2, or for a surface shown from its texture, in the texture, as in rule 1. The surface of the
+//!    frame of a context that its parent draws is not flushed so: the parent reads it as any other source, under rules
+//!    1 and 2.
 //! 6. A surface shown from its texture has no pixels in memory of its own: rules 2 and 3 read the texture back into
 //!    memory that is otherwise empty, which makes a temporary copy. Once the texture alone is current again, after a
 //!    GPU draw or after rule 5 uploads a copy that C++ wrote, the memory of the copy goes back to the system.
