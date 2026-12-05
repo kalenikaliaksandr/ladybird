@@ -4,8 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-// The fills of rects and rounded rects with a pattern, see pattern.wgsl. The renderer puts blend.wgsl, destination.wgsl,
-// primitives.wgsl and pattern.wgsl before this file, in a module that it makes on first use.
+// The fills of rects and rounded rects with a pattern, see pattern.wgsl. The renderer puts blend.wgsl, destination.wgsl
+// or dual.wgsl, primitives.wgsl and pattern.wgsl before this file, in modules that it makes on first use.
 
 struct PatternFill {
     // The premultiplied color of the pattern times the opacity of the draw.
@@ -46,7 +46,7 @@ fn pattern_fragment(input: Varyings) -> @location(0) vec4<f32> {
 // A fill with a pattern and a blend mode that reads the destination, see blend.wgsl. Its draw value is the header of
 // the draw.
 @fragment
-fn pattern_destination_fragment(input: Varyings) -> @location(0) vec4<f32> {
+fn pattern_destination_fragment(input: Varyings) -> BlendOutput {
     var varyings = input;
     varyings.position = in_target(input.position);
     let draw = destination_draw(varyings.draw_clip);
@@ -56,6 +56,5 @@ fn pattern_destination_fragment(input: Varyings) -> @location(0) vec4<f32> {
     varyings.clip_rows = boxes.rows;
     varyings.clip_columns = boxes.columns;
     let fill = pattern_fill(varyings);
-    let destination = destination_pixel(draw, varyings.position.xy);
-    return composite(fill.color, 1.0, fill.coverage, destination, draw.mode);
+    return blend_output(draw, fill.color, fill.coverage, varyings.position.xy);
 }

@@ -868,8 +868,8 @@ pub struct Renderer {
     data_needed: DataNeeded,
     /// The origins of the parts of targets that the lists of the frame draw into, see `render_part()`.
     origins: TargetOrigins,
-    /// Whether the device can blend LCD masks, see `supports_lcd_masks()`.
-    lcd_masks: bool,
+    /// Whether the device has dual-source blending, which LCD masks and the blend modes of `Route::Dual` need.
+    dual_source: bool,
     next_atlas_id: AtomicU32,
     /// The bytes of the pages of the atlases that the renderer made, see `MemoryReport`.
     atlas_bytes: Arc<AtlasBytes>,
@@ -1097,7 +1097,7 @@ impl Renderer {
             readback_used_at: Instant::now(),
             data_needed: DataNeeded::new(),
             origins,
-            lcd_masks: device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING),
+            dual_source: device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING),
             next_atlas_id: AtomicU32::new(0),
             atlas_bytes: Arc::default(),
             last_stats: RenderStats::default(),
@@ -1132,7 +1132,7 @@ impl Renderer {
     /// `wgpu::Features::DUAL_SOURCE_BLENDING`, as `GpuDevice::create()` opens it where the adapter has the feature.
     /// Elsewhere such draws draw nothing, and the caller draws masks of `AtlasFormat::Mask` in their place.
     pub fn supports_lcd_masks(&self) -> bool {
-        self.lcd_masks
+        self.dual_source
     }
 
     pub fn max_texture_size(&self) -> u32 {
@@ -2196,7 +2196,7 @@ impl Renderer {
             target_readable: target.texture.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING),
             filter_jobs: Vec::new(),
             pattern: None,
-            lcd_masks: self.lcd_masks,
+            dual_source: self.dual_source,
             transparent_from: None,
         };
         if let Some(Draw::Clear(color)) = skipped.and_then(|index| draws.get(index))
@@ -4107,8 +4107,8 @@ struct Batches<'a> {
     filter_jobs: Vec<FilterJob<'a>>,
     /// The image of the pattern that `paint()` returned last, see renderer/canvas.rs.
     pattern: Option<&'a Texture>,
-    /// Whether the device can draw LCD masks, see `Renderer::supports_lcd_masks()`.
-    lcd_masks: bool,
+    /// Whether the device has dual-source blending, see `Renderer::dual_source`.
+    dual_source: bool,
     /// Where the list cleared its target to transparent, see `work_so_far()`. Until the list draws more, a draw that
     /// blends with the destination sees transparent pixels, and blends as with source-over.
     transparent_from: Option<[usize; 5]>,
@@ -4362,12 +4362,12 @@ impl<'a> Batches<'a> {
                             self.push(Pipeline::FillErase, None, &erase.instance, erase.needs_scissor);
                         }
                     }
-                    (mode, _) => {
+                    (mode, clipped) => {
                         let bounds = || shadow::pixel_bounds(destination, &transform, space);
-                        // Multiply blends on the GPU where it has dual-source blending, without a copy of the
-                        // destination, see texture_multiply.wgsl.
-                        let route = if mode == BlendMode::Multiply && self.lcd_masks {
-                            Some((Output::Multiply, None))
+                        // A texture draw covers its pixels fully where no clip takes coverage, and there PlusLighter
+                        // gives what Plus gives.
+                        let route = if mode == BlendMode::PlusLighter && !clipped {
+                            Some((Output::Plus, None))
                         } else {
                             self.rare_output(mode, bounds)
                         };
@@ -4509,7 +4509,9 @@ impl<'a> Batches<'a> {
                 let kind = match atlas.format() {
                     AtlasFormat::Mask => QuadKind::Mask,
                     AtlasFormat::Color => QuadKind::ColorMask,
-                    AtlasFormat::LcdMask if self.lcd_masks && blend_mode == BlendMode::SourceOver => QuadKind::LcdMask,
+                    AtlasFormat::LcdMask if self.dual_source && blend_mode == BlendMode::SourceOver => {
+                        QuadKind::LcdMask
+                    }
                     AtlasFormat::LcdMask => return,
                 };
                 if invisible {
@@ -4595,7 +4597,7 @@ impl<'a> Batches<'a> {
             let kind = match atlas.format() {
                 AtlasFormat::Mask => QuadKind::Mask,
                 AtlasFormat::Color => QuadKind::ColorMask,
-                AtlasFormat::LcdMask if self.lcd_masks => QuadKind::LcdMask,
+                AtlasFormat::LcdMask if self.dual_source => QuadKind::LcdMask,
                 AtlasFormat::LcdMask => continue,
             };
             let color = self.mask_color(color, opacity);
@@ -4793,10 +4795,16 @@ impl<'a> Batches<'a> {
             };
             let instance = RareInstance::Image(&instance.converting(header));
             let source = RareSource::Image(bind_group);
-            if blend_mode == BlendMode::SourceOver {
-                let output = Output::SourceOver;
-                self.push_rare(Program::ConvertedImage, output, source, None, instance, needs_scissor);
-            } else if let Some((output, header)) = self.rare_output(blend_mode, bounds) {
+            // A converted color can exceed its alpha. Multiply then has a factor above 1 for the destination, which
+            // dual-source blending clamps, so it reads the destination.
+            let route = match blend_mode {
+                BlendMode::SourceOver => Some((Output::SourceOver, None)),
+                BlendMode::Multiply => self
+                    .read_destination(bounds(), blend_mode)
+                    .map(|header| (Output::ReadsDestination, Some(header))),
+                _ => self.rare_output(blend_mode, bounds),
+            };
+            if let Some((output, header)) = route {
                 self.push_rare(Program::ConvertedImage, output, source, header, instance, needs_scissor);
             }
             return;
@@ -5093,7 +5101,8 @@ impl<'a> Batches<'a> {
         }
         match blend::route(mode) {
             Route::Fixed(output) => Some((output, None)),
-            Route::Common | Route::ReadsDestination => {
+            Route::Dual(output) if self.dual_source => Some((output, None)),
+            Route::Common | Route::Dual(_) | Route::ReadsDestination => {
                 let header = self.read_destination(bounds(), mode)?;
                 Some((Output::ReadsDestination, Some(header)))
             }

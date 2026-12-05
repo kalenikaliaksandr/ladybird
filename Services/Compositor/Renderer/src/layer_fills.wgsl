@@ -5,8 +5,8 @@
  */
 
 // The fills of rects and rounded rects that a draw list composites as a layer, see `Draw::Layered`. The renderer puts
-// blend.wgsl, destination.wgsl, primitives.wgsl and pattern.wgsl before this file, in a module that it makes on first
-// use. The quad of such a fill covers all the pixels that the layer changes, not only its shape.
+// blend.wgsl, destination.wgsl or dual.wgsl, primitives.wgsl and pattern.wgsl before this file, in modules that it
+// makes on first use. The quad of such a fill covers all the pixels that the layer changes, not only its shape.
 
 struct LayerFill {
     // The premultiplied color of the paint times the coverage of the shape: what the layer holds at the pixel.
@@ -49,22 +49,13 @@ fn layer_fill(varyings: Varyings, draw_clip: u32) -> LayerFill {
     return LayerFill(color * coverage, clip);
 }
 
-// Under a clip that is only a scissor rect, the blending of the GPU gives the blend mode from the color of the layer.
+// The shader blends the color of the layer with a copy of the destination, see blend.wgsl, whose header is the draw
+// value, or through dual-source blending, see dual.wgsl.
 @fragment
-fn layer_fragment(input: Varyings) -> @location(0) vec4<f32> {
-    var varyings = input;
-    varyings.position = in_target(input.position);
-    return layer_fill(varyings, varyings.draw_clip).color;
-}
-
-// Under any other clip, the shader blends the color of the layer with a copy of the destination, see blend.wgsl. The
-// draw value is the header of the draw.
-@fragment
-fn layer_destination_fragment(input: Varyings) -> @location(0) vec4<f32> {
+fn layer_destination_fragment(input: Varyings) -> BlendOutput {
     var varyings = input;
     varyings.position = in_target(input.position);
     let draw = destination_draw(varyings.draw_clip);
     let layer = layer_fill(varyings, draw.clip);
-    let destination = destination_pixel(draw, varyings.position.xy);
-    return composite(layer.color, 1.0, layer.clip, destination, draw.mode);
+    return blend_output(draw, layer.color, layer.clip, varyings.position.xy);
 }
