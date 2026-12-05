@@ -67,7 +67,7 @@
 
 use crate::raster_host::{
     Canvas2DPainting, ColorSpaceKind, FfiCanvasState, FfiGlyphRun, FfiImageFramePixels, GlyphMaskFormat,
-    ImageFramePixelFormat, PaintingResources,
+    ImageFramePixelFormat, PaintingResources, lend,
 };
 use crate::surfaces::canvas_memory_draws::{
     MemoryBlend, MemoryDraw, MemorySource, color_of_clear, premultiplied_color,
@@ -104,7 +104,6 @@ use libgfx_rust::{
     IntSize, JoinStyle,
 };
 use std::cell::RefCell;
-use std::ffi::c_void;
 use std::fmt::Write;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -1655,23 +1654,15 @@ impl CanvasPlayer {
         command: &Planned<'_>,
     ) -> Result<NativeKind, Reason> {
         let put = read_command::<Canvas2DPutImageFrame>(command.payload);
-        struct Receiver {
-            to_xyz_d50: Option<[[f32; 3]; 3]>,
-            linear: bool,
-            opaque: bool,
-            pixels: Vec<u8>,
-            size: IntSize,
-            usable: bool,
-        }
-        unsafe extern "C" fn receive(receiver: *mut c_void, pixels: *const FfiImageFramePixels) {
-            // SAFETY: The receiver is the one below, and the host lends the pixels for the call.
-            let (receiver, pixels) = unsafe { (&mut *receiver.cast::<Receiver>(), &*pixels) };
+        let canvas = self.pixels;
+        let mut lent = None;
+        let on_lent = |pixels: &FfiImageFramePixels| {
             // The pixels go in as they are where they are in the color space of the canvas.
-            let same_color_space = match receiver.to_xyz_d50 {
+            let same_color_space = match canvas.to_xyz_d50 {
                 None => pixels.color_space.kind == ColorSpaceKind::Srgb,
                 Some(to_xyz_d50) => {
                     pixels.color_space.kind == ColorSpaceKind::Parametric
-                        && if receiver.linear {
+                        && if canvas.linear {
                             has_linear_curve(&pixels.color_space.transfer)
                         } else {
                             has_srgb_curve(&pixels.color_space.transfer)
@@ -1696,11 +1687,11 @@ impl CanvasPlayer {
             if pixels.stride < row_size {
                 return;
             }
-            receiver.pixels.resize(row_size * pixels.size.height as usize, 0);
-            for (y, row) in receiver.pixels.chunks_exact_mut(row_size).enumerate() {
+            let mut bytes = vec![0u8; row_size * pixels.size.height as usize];
+            for (y, row) in bytes.chunks_exact_mut(row_size).enumerate() {
                 // SAFETY: The frame holds `stride` bytes for each of its rows.
                 let source = unsafe { ak::slice_from_raw_parts(pixels.data.add(y * pixels.stride), row_size) };
-                if receiver.opaque {
+                if canvas.opaque {
                     // Skia writes the pixels into a canvas without alpha as they are, see `CanvasPixels::opaque`.
                     for (into, from) in row.as_chunks_mut::<4>().0.iter_mut().zip(source.as_chunks::<4>().0) {
                         *into = [from[2], from[1], from[0], from[3]];
@@ -1709,28 +1700,21 @@ impl CanvasPlayer {
                     premultiply_rgba_to_bgra(source, row);
                 }
             }
-            receiver.size = pixels.size;
-            receiver.usable = true;
-        }
-        let mut receiver = Receiver {
-            to_xyz_d50: self.pixels.to_xyz_d50,
-            linear: self.pixels.linear,
-            opaque: self.pixels.opaque,
-            pixels: Vec::new(),
-            size: IntSize::default(),
-            usable: false,
+            lent = Some((bytes, pixels.size));
         };
-        // SAFETY: `receive` takes the receiver during the call.
-        let identity =
-            unsafe { painting.lend_image_frame_pixels(put.frame_id.0, 0, (&raw mut receiver).cast(), receive) };
+        // SAFETY: The player calls the receiver only during the call.
+        let identity = unsafe {
+            lend(on_lent, |receiver, receive| {
+                painting.lend_image_frame_pixels(put.frame_id.0, 0, receiver, receive)
+            })
+        };
         // The Skia player writes nothing without the frame.
         if identity == 0 {
             return Ok(NativeKind::PutImageData);
         }
-        if !receiver.usable {
+        let Some((pixels, size)) = lent else {
             return Err(Reason::PutImageData);
-        }
-        let size = receiver.size;
+        };
         let rect =
             IntRect::new(put.position.x, put.position.y, size.width, size.height).intersected(rect_of_size(self.size));
         if rect.is_empty() {
@@ -1745,11 +1729,7 @@ impl CanvasPlayer {
             // reads it.
             let draws = composition.begin_canvas_skia_draws(&self.surface, rect, rect, false, false);
             if let Some((memory, stride, _)) = composition.memory_pixels_of_any_kind(&self.surface, true) {
-                for (row, source) in receiver.pixels[first..]
-                    .chunks(row_size)
-                    .take(rect.height as usize)
-                    .enumerate()
-                {
+                for (row, source) in pixels[first..].chunks(row_size).take(rect.height as usize).enumerate() {
                     let start = (rect.y as usize + row) * stride + rect.x as usize * 4;
                     memory[start..start + rect.width as usize * 4].copy_from_slice(&source[..rect.width as usize * 4]);
                 }
@@ -1762,7 +1742,7 @@ impl CanvasPlayer {
         let texture = composition
             .canvas_texture(&self.surface)
             .map_err(|_| Reason::PutImageData)?;
-        composition.upload_pixels(&texture, rect, &receiver.pixels[first..], row_size);
+        composition.upload_pixels(&texture, rect, &pixels[first..], row_size);
         GpuComposition::canvas_texture_written(&self.surface, rect);
         Ok(NativeKind::PutImageData)
     }
@@ -2078,16 +2058,9 @@ impl CanvasPlayer {
     /// color space that a draw into memory copies as Skia does: premultiplied or opaque pixels in the color space of
     /// the canvas. None for any other frame, and where there is no such frame.
     fn frame_pixels(&self, painting: &Canvas2DPainting<'_>, frame_id: u64, part: IntRect) -> Option<Vec<u8>> {
-        struct Receiver {
-            to_xyz_d50: Option<[[f32; 3]; 3]>,
-            linear: bool,
-            part: IntRect,
-            bytes: Option<Vec<u8>>,
-        }
-        unsafe extern "C" fn receive(receiver: *mut c_void, pixels: *const FfiImageFramePixels) {
-            // SAFETY: The receiver is the one below, and the host lends the pixels for the call.
-            let (receiver, pixels) = unsafe { (&mut *receiver.cast::<Receiver>(), &*pixels) };
-            let part = receiver.part;
+        let canvas = self.pixels;
+        let mut lent = None;
+        let on_lent = |pixels: &FfiImageFramePixels| {
             let (swaps, opaque) = match pixels.format {
                 ImageFramePixelFormat::Bgra8888Premultiplied => (false, false),
                 ImageFramePixelFormat::Rgba8888Premultiplied => (true, false),
@@ -2096,8 +2069,8 @@ impl CanvasPlayer {
                 _ => return,
             };
             let size = IntRect::new(0, 0, pixels.size.width, pixels.size.height);
-            if receiver.linear
-                || !is_in_color_space(&pixels.color_space, receiver.to_xyz_d50)
+            if canvas.linear
+                || !is_in_color_space(&pixels.color_space, canvas.to_xyz_d50)
                 || !size.contains_rect(part)
                 || pixels.stride < pixels.size.width as usize * 4
             {
@@ -2121,20 +2094,18 @@ impl CanvasPlayer {
                     *into = pixel;
                 }
             }
-            receiver.bytes = Some(bytes);
-        }
-        let mut receiver = Receiver {
-            to_xyz_d50: self.pixels.to_xyz_d50,
-            linear: self.pixels.linear,
-            part,
-            bytes: None,
+            lent = Some(bytes);
         };
-        // SAFETY: `receive` takes the receiver during the call.
-        let identity = unsafe { painting.lend_image_frame_pixels(frame_id, 0, (&raw mut receiver).cast(), receive) };
+        // SAFETY: The player calls the receiver only during the call.
+        let identity = unsafe {
+            lend(on_lent, |receiver, receive| {
+                painting.lend_image_frame_pixels(frame_id, 0, receiver, receive)
+            })
+        };
         if identity == 0 {
             return None;
         }
-        receiver.bytes
+        lent
     }
 
     /// In the differential mode, for a draw into memory: Skia draws the command into memory too, from the same pixels,

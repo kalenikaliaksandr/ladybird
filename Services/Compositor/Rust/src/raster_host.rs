@@ -271,6 +271,23 @@ pub struct FfiCanvasState {
     pub draws_lcd_text: bool,
 }
 
+/// Calls `call` with a receiver and its function, which run `on_lent` with what the host lends, and answers what `call`
+/// answers.
+///
+/// # Safety
+///
+/// `call` must hand them to a host that calls the function only during `call`, with the receiver and a valid `T`.
+pub unsafe fn lend<T, F: FnMut(&T)>(
+    mut on_lent: F,
+    call: impl FnOnce(*mut c_void, unsafe extern "C" fn(*mut c_void, *const T)) -> u64,
+) -> u64 {
+    unsafe extern "C" fn receive<T, F: FnMut(&T)>(receiver: *mut c_void, lent: *const T) {
+        // SAFETY: The receiver is the `on_lent` of `lend()`, and the host lends `lent` for the call.
+        unsafe { (*receiver.cast::<F>())(&*lent) };
+    }
+    call((&raw mut on_lent).cast(), receive::<T, F>)
+}
+
 /// A glyph run that the GPU painter draws, with what the host needs to find the Skia font that Skia draws it with.
 #[derive(Clone, Copy)]
 #[repr(C)]

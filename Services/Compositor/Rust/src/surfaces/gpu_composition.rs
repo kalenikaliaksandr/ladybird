@@ -85,7 +85,7 @@
 use crate::backing_stores::RendererImage;
 use crate::raster_host::{
     ColorSpaceKind, FfiCanvasState, FfiColorSpace, FfiGlyphRun, FfiGlyphRunFont, FfiImageFramePixels, FfiRasterHost,
-    FfiSurfacePixels, FfiVideoFramePlanes, GlyphRunDrawing, PaintingResources, SurfaceBlend, SurfaceSampling,
+    FfiSurfacePixels, FfiVideoFramePlanes, GlyphRunDrawing, PaintingResources, SurfaceBlend, SurfaceSampling, lend,
     paint_through_host,
 };
 use crate::surfaces::canvas_player::{CanvasCounters, CanvasDrawList, render_canvas_draw_list};
@@ -1634,50 +1634,33 @@ impl GpuComposition {
     /// The texture of an image frame that the page of the context draws, with the pixels that the frame has now, see
     /// image_textures.rs.
     pub(super) fn image_frame_texture(&self, context_id: u64, frame_id: u64) -> Result<Texture, ImageFallback> {
-        struct Receiver<'a> {
-            composition: &'a GpuComposition,
-            context_id: u64,
-            frame_id: u64,
-            texture: Option<Result<Texture, ImageFallback>>,
-        }
-        unsafe extern "C" fn receive(receiver: *mut c_void, pixels: *const FfiImageFramePixels) {
-            // SAFETY: The receiver is the one below, and the host lends the pixels for the call.
-            let (receiver, pixels) = unsafe { (&mut *receiver.cast::<Receiver<'_>>(), &*pixels) };
-            let composition = receiver.composition;
-            receiver.texture = Some(composition.images.borrow_mut().draw_lent(
-                &composition.renderer,
-                &composition.device,
-                receiver.context_id,
-                receiver.frame_id,
-                pixels,
-                &|| composition.flush_painters(),
-            ));
-        }
         let held = self.images.borrow().held_pixels_id(context_id, frame_id);
-        let mut receiver = Receiver {
-            composition: self,
-            context_id,
-            frame_id,
-            texture: None,
-        };
+        let mut texture = None;
         // SAFETY: The host outlives this, and calls the receiver only before it returns.
         let pixels_id = unsafe {
-            (self.host.lend_image_frame_pixels)(
-                self.host.host,
-                context_id,
-                frame_id,
-                held,
-                (&raw mut receiver).cast(),
-                receive,
+            lend(
+                |pixels| texture = Some(self.draw_lent_image(context_id, frame_id, pixels)),
+                |receiver, receive| {
+                    (self.host.lend_image_frame_pixels)(self.host.host, context_id, frame_id, held, receiver, receive)
+                },
             )
         };
         if pixels_id == 0 {
             return Err(ImageFallback::Missing);
         }
-        match receiver.texture {
-            Some(texture) => texture,
-            None => self.images.borrow_mut().draw_held(context_id, frame_id),
-        }
+        texture.unwrap_or_else(|| self.images.borrow_mut().draw_held(context_id, frame_id))
+    }
+
+    fn draw_lent_image(&self, key: u64, frame_id: u64, pixels: &FfiImageFramePixels) -> Result<Texture, ImageFallback> {
+        let flush_painters = || self.flush_painters();
+        let mut images = self.images.borrow_mut();
+        images.draw_lent(&self.renderer, &self.device, key, frame_id, pixels, &flush_painters)
+    }
+
+    fn draw_lent_video(&self, key: u64, sink: u64, frame: &FfiVideoFramePlanes) -> Result<Texture, VideoFallback> {
+        let flush_painters = || self.flush_painters();
+        let mut videos = self.videos.borrow_mut();
+        videos.draw_lent(&self.renderer, &self.device, key, sink, frame, &flush_painters)
     }
 
     /// The textures of the parts of an image frame with a side longer than a texture can be, with the pixels of the frame
@@ -1695,54 +1678,23 @@ impl GpuComposition {
     /// The texture of the frame that a video sink that the page of the context draws shows now, see video_textures.rs,
     /// or None where it shows none.
     pub(super) fn video_frame_texture(&self, context_id: u64, sink: u64) -> Result<Option<Texture>, VideoFallback> {
-        struct Receiver<'a> {
-            composition: &'a GpuComposition,
-            context_id: u64,
-            sink: u64,
-            texture: Option<Result<Texture, VideoFallback>>,
-        }
-        unsafe extern "C" fn receive(receiver: *mut c_void, frame: *const FfiVideoFramePlanes) {
-            // SAFETY: The receiver is the one below, and the host lends the frame for the call.
-            let (receiver, frame) = unsafe { (&mut *receiver.cast::<Receiver<'_>>(), &*frame) };
-            let composition = receiver.composition;
-            receiver.texture = Some(composition.videos.borrow_mut().draw_lent(
-                &composition.renderer,
-                &composition.device,
-                receiver.context_id,
-                receiver.sink,
-                frame,
-                &|| composition.flush_painters(),
-            ));
-        }
         let held = self.videos.borrow().held_frame_id(context_id, sink);
-        let mut receiver = Receiver {
-            composition: self,
-            context_id,
-            sink,
-            texture: None,
-        };
+        let mut texture = None;
         // SAFETY: The host outlives this, and calls the receiver only before it returns.
         let frame_id = unsafe {
-            (self.host.lend_video_frame_planes)(
-                self.host.host,
-                context_id,
-                sink,
-                held,
-                (&raw mut receiver).cast(),
-                receive,
+            lend(
+                |frame| texture = Some(self.draw_lent_video(context_id, sink, frame)),
+                |receiver, receive| {
+                    (self.host.lend_video_frame_planes)(self.host.host, context_id, sink, held, receiver, receive)
+                },
             )
         };
         if frame_id == 0 {
             return Ok(None);
         }
-        match receiver.texture {
-            Some(texture) => texture.map(Some),
-            None => self
-                .videos
-                .borrow_mut()
-                .draw_held(context_id, sink)
-                .map_or(Ok(None), |texture| texture.map(Some)),
-        }
+        texture
+            .or_else(|| self.videos.borrow_mut().draw_held(context_id, sink))
+            .transpose()
     }
 
     /// The texture of the frame of a video sink that the 2D canvases of the client hold under the generation, see
@@ -1755,56 +1707,25 @@ impl GpuComposition {
         sink: u64,
         generation: u64,
     ) -> Result<Option<(Texture, ColorSpace)>, VideoFallback> {
-        struct Receiver<'a> {
-            composition: &'a GpuComposition,
-            key: u64,
-            sink: u64,
-            texture: Option<Result<Texture, VideoFallback>>,
-        }
-        unsafe extern "C" fn receive(receiver: *mut c_void, frame: *const FfiVideoFramePlanes) {
-            // SAFETY: The receiver is the one below, and the host lends the frame for the call.
-            let (receiver, frame) = unsafe { (&mut *receiver.cast::<Receiver<'_>>(), &*frame) };
-            let composition = receiver.composition;
-            receiver.texture = Some(composition.videos.borrow_mut().draw_lent(
-                &composition.renderer,
-                &composition.device,
-                receiver.key,
-                receiver.sink,
-                frame,
-                &|| composition.flush_painters(),
-            ));
-        }
         let key = CANVAS_IMAGES_KEY | client;
         let held = self.videos.borrow().held_frame_id(key, sink);
-        let mut receiver = Receiver {
-            composition: self,
-            key,
-            sink,
-            texture: None,
-        };
+        let mut texture = None;
         // SAFETY: The host outlives this, and calls the receiver only before it returns.
         let frame_id = unsafe {
-            (self.host.lend_held_video_frame_planes)(
-                self.host.host,
-                client,
-                sink,
-                generation,
-                held,
-                (&raw mut receiver).cast(),
-                receive,
+            lend(
+                |frame| texture = Some(self.draw_lent_video(key, sink, frame)),
+                |receiver, receive| {
+                    let lend_planes = self.host.lend_held_video_frame_planes;
+                    lend_planes(self.host.host, client, sink, generation, held, receiver, receive)
+                },
             )
         };
         if frame_id == 0 {
             return Ok(None);
         }
-        let texture = match receiver.texture {
-            Some(texture) => texture.map(Some),
-            None => self
-                .videos
-                .borrow_mut()
-                .draw_held(key, sink)
-                .map_or(Ok(None), |texture| texture.map(Some)),
-        }?;
+        let texture = texture
+            .or_else(|| self.videos.borrow_mut().draw_held(key, sink))
+            .transpose()?;
         Ok(texture.map(|texture| {
             let color_space = self.videos.borrow().color_space_of(&texture).unwrap_or_default();
             (texture, color_space)
@@ -2398,9 +2319,9 @@ impl GpuComposition {
         true
     }
 
-    /// The texture of an image frame that a 2D canvas of the client draws, with the pixels that `lend` lends, see
-    /// `image_frame_texture()`. `lend` takes the identity of the pixels that the cache holds, or 0, and a receiver,
-    /// and answers the identity of the pixels that the frame has, or 0 where there is no such frame.
+    /// The texture of an image frame that a 2D canvas of the client draws, with the pixels that `lend_pixels` lends,
+    /// see `image_frame_texture()`. `lend_pixels` takes the identity of the pixels that the cache holds, or 0, and a
+    /// receiver, and answers the identity of the pixels that the frame has, or 0 where there is no such frame.
     ///
     /// For a canvas in another color space, whose map to XYZ D50 is `target_to_xyz_d50`, the texture converts the
     /// pixels to that color space, see `color_space_into()`.
@@ -2409,40 +2330,8 @@ impl GpuComposition {
         client: u64,
         frame_id: u64,
         target_to_xyz_d50: Option<[[f32; 3]; 3]>,
-        lend: impl FnOnce(u64, *mut c_void, unsafe extern "C" fn(*mut c_void, *const FfiImageFramePixels)) -> u64,
+        lend_pixels: impl FnOnce(u64, *mut c_void, unsafe extern "C" fn(*mut c_void, *const FfiImageFramePixels)) -> u64,
     ) -> Result<Texture, ImageFallback> {
-        struct Receiver<'a> {
-            composition: &'a GpuComposition,
-            key: u64,
-            frame_id: u64,
-            target_to_xyz_d50: Option<[[f32; 3]; 3]>,
-            texture: Option<Result<Texture, ImageFallback>>,
-        }
-        unsafe extern "C" fn receive(receiver: *mut c_void, pixels: *const FfiImageFramePixels) {
-            // SAFETY: The receiver is the one below, and the host lends the pixels for the call.
-            let (receiver, pixels) = unsafe { (&mut *receiver.cast::<Receiver<'_>>(), &*pixels) };
-            let composition = receiver.composition;
-            let converted;
-            let pixels = match receiver.target_to_xyz_d50 {
-                Some(target) => {
-                    let Some(color_space) = ffi_color_space_into(&pixels.color_space, target) else {
-                        receiver.texture = Some(Err(ImageFallback::ColorSpace));
-                        return;
-                    };
-                    converted = FfiImageFramePixels { color_space, ..*pixels };
-                    &converted
-                }
-                None => pixels,
-            };
-            receiver.texture = Some(composition.images.borrow_mut().draw_lent(
-                &composition.renderer,
-                &composition.device,
-                receiver.key,
-                receiver.frame_id,
-                pixels,
-                &|| composition.flush_painters(),
-            ));
-        }
         // The frames of the canvases of a client share the cache with those of pages, under a key that no context has,
         // and those of canvases in another color space under another.
         let key = CANVAS_IMAGES_KEY
@@ -2453,21 +2342,24 @@ impl GpuComposition {
                 0
             };
         let held = self.images.borrow().held_pixels_id(key, frame_id);
-        let mut receiver = Receiver {
-            composition: self,
-            key,
-            frame_id,
-            target_to_xyz_d50,
-            texture: None,
+        let mut texture = None;
+        let mut on_lent = |pixels: &FfiImageFramePixels| {
+            texture = Some(match target_to_xyz_d50 {
+                Some(target) => match ffi_color_space_into(&pixels.color_space, target) {
+                    Some(color_space) => {
+                        self.draw_lent_image(key, frame_id, &FfiImageFramePixels { color_space, ..*pixels })
+                    }
+                    None => Err(ImageFallback::ColorSpace),
+                },
+                None => self.draw_lent_image(key, frame_id, pixels),
+            });
         };
-        let pixels_id = lend(held, (&raw mut receiver).cast(), receive);
+        // SAFETY: `lend_pixels` hands the receiver to the host, which calls it only before it returns.
+        let pixels_id = unsafe { lend(&mut on_lent, |receiver, receive| lend_pixels(held, receiver, receive)) };
         if pixels_id == 0 {
             return Err(ImageFallback::Missing);
         }
-        match receiver.texture {
-            Some(texture) => texture,
-            None => self.images.borrow_mut().draw_held(key, frame_id),
-        }
+        texture.unwrap_or_else(|| self.images.borrow_mut().draw_held(key, frame_id))
     }
 
     /// Drops the textures of the image frames that the 2D canvases of the client drew.
