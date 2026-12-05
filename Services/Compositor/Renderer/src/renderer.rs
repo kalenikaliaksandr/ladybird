@@ -1109,10 +1109,10 @@ impl Renderer {
     }
 
     /// Turns the cache of the regions of shadows on or off, see shadow_cache.rs. It is on in a new renderer. Without it,
-    /// each list makes the regions of its shadows, which gives the same pixels within a level, or within 3 levels for
-    /// the shadows under a rotation that the cache serves; for checks and measurements, and for a device on which the
-    /// cache must stay off. A renderer whose cache is off from the start makes no texture for it. A cache that is
-    /// turned off later keeps its textures and its regions until `trim()`, and reads them again once it is on.
+    /// each list makes the regions of its shadows, which gives the same pixels within a level; for checks and
+    /// measurements, and for a device on which the cache must stay off. A renderer whose cache is off from the start
+    /// makes no texture for it. A cache that is turned off later keeps its textures and its regions until `trim()`, and
+    /// reads them again once it is on.
     pub fn set_shadow_cache(&mut self, enabled: bool) {
         if let Some(cache) = &mut self.shadow_cache {
             cache.enabled = enabled;
@@ -2165,6 +2165,7 @@ impl Renderer {
             shadow_parts: Vec::new(),
             shadow_cache: self.shadow_cache.take(),
             cached_shadows: 0,
+            analytic_shadows: 0,
             cache_regions_placed: 0,
             kernels: std::mem::take(&mut self.kernels),
             max_region_side,
@@ -2332,7 +2333,8 @@ impl Renderer {
             image_instances: (batches.images.len() - marks.images) as u32,
             shadows: (batches.shadow_instances.len() - marks.shadows - shadow_part_instances(&batches.shadow_parts))
                 as u32
-                + batches.cached_shadows,
+                + batches.cached_shadows
+                + batches.analytic_shadows,
             shadow_regions: shadow_passes.regions,
             cached_shadows: batches.cached_shadows,
             cache_regions_placed: batches.cache_regions_placed,
@@ -4063,6 +4065,8 @@ struct Batches<'a> {
     /// that the fill pipelines draw from it, and the regions that the list placed in it.
     shadow_cache: Option<ShadowCache>,
     cached_shadows: u32,
+    /// The shadows whose value the fill pipelines compute, see `add_analytic_shadow()`.
+    analytic_shadows: u32,
     cache_regions_placed: u32,
     kernels: KernelTable,
     /// The largest side of the region of a job at its level.
@@ -4537,7 +4541,7 @@ impl<'a> Batches<'a> {
                 self.push_any_quad(route, (rect, kind, source, inside), color, 0, None, Some(texture));
             }
             Draw::Shadow(shadow) => {
-                if self.add_cached_shadow(shadow) {
+                if self.add_analytic_shadow(shadow) || self.add_cached_shadow(shadow) {
                     return;
                 }
                 let limits = shadow::Limits::new(self.scissor, space, self.max_region_side);
@@ -6134,6 +6138,46 @@ impl<'a> Batches<'a> {
             }
         }
         self.filter_jobs = jobs;
+    }
+
+    /// Adds a shadow whose value the fill pipelines compute, see `shadow::plan_analytic()`, in the batch of the fills
+    /// around it. Returns false if it is not such a shadow, which leaves it to the cache and to `shadow::plan()`.
+    #[inline(never)]
+    fn add_analytic_shadow(&mut self, shadow: &'a Shadow<'a>) -> bool {
+        let Some(planned) = shadow::plan_analytic(shadow) else {
+            return false;
+        };
+        if self.gradient_texels.len() + planned.data.len() > self.gradient_capacity {
+            return false;
+        }
+        let first = self.gradient_texels.len() as u32;
+        self.gradient_texels.extend_from_slice(&planned.data);
+        let target = self.draw_target;
+        let mut fitted_parts = [None; shadow::MAX_ANALYTIC_PARTS];
+        let mut count = 0;
+        instance::analytic_shadow(
+            (planned.quad, &planned.parts),
+            planned.clip_shape,
+            &planned.transform,
+            (planned.color, first),
+            &target,
+            |fitted| {
+                fitted_parts[count] = Some(*fitted);
+                count += 1;
+            },
+        );
+        for fitted in fitted_parts.iter().flatten() {
+            self.push_draw(
+                Pipeline::FillSourceOver,
+                None,
+                (None, None),
+                &fitted.instance,
+                fitted.needs_scissor,
+                true,
+            );
+        }
+        self.analytic_shadows += 1;
+        true
     }
 
     /// Adds a shadow that the fill pipelines draw from regions of the cache of shadows, see shadow_cache.rs, in the batch

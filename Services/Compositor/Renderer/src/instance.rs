@@ -748,6 +748,56 @@ pub(crate) fn shadow(
     projection.cut_parts(target, quads)
 }
 
+/// Makes the instances of a shadow that the fill pipelines compute, see `shadow::plan_analytic()`: one for each part of
+/// `parts` with an area, each a quad in local space with whether it takes the coverage of the rounded rect of the clip.
+/// `quad` holds all parts. The data of the shadow starts at texel `data` of the data texture. Calls `push` with each
+/// instance that has pixels inside the scissor rect.
+pub(crate) fn analytic_shadow(
+    (quad, parts): ([f32; 4], &[([f32; 4], bool)]),
+    clip: Option<ClampedRoundedRect>,
+    transform: &Transform,
+    (color, data): ([f32; 4], u32),
+    target: &Target,
+    mut push: impl FnMut(&Fitted<Instance>),
+) {
+    let Some(projection) = Projection::new(transform) else {
+        return;
+    };
+    // Only where the parts reach past the scissor rect is each part cut, or left out, on its own.
+    let Some((_, needs_scissor)) = projection.cut(quad, target) else {
+        return;
+    };
+    let (rect, (radii_x, radii_y)) = clip.map_or(([0.0; 4], ([0.0; 4], [0.0; 4])), |(rect, radii)| {
+        (rect.edges(), radii.unwrap_or_default())
+    });
+    let flags = SHADOW | data << PAINT_SHIFT;
+    let far = projection.instance(target, (quad, rect), (radii_x, radii_y), color, flags);
+    let near = Instance {
+        flags: flags | FILTERED_OR_ANTIALIASED,
+        ..far
+    };
+    for &(part, clipped) in parts {
+        if !(part[0] < part[2] && part[1] < part[3]) {
+            continue;
+        }
+        let instance = if clipped && clip.is_some() { near } else { far };
+        let fitted = if needs_scissor {
+            projection.cut(part, target).map(|(part, needs_scissor)| Fitted {
+                instance: Instance { quad: part, ..instance },
+                needs_scissor,
+            })
+        } else {
+            Some(Fitted {
+                instance: Instance { quad: part, ..instance },
+                needs_scissor: false,
+            })
+        };
+        if let Some(fitted) = fitted {
+            push(&fitted);
+        }
+    }
+}
+
 /// Makes the instance of a fill whose quad covers `region` of the target, (left, top, right, bottom) in pixels, in place
 /// of the shape alone: a fill that the list composites as a layer, see `Draw::Layered`, which also changes the pixels
 /// around its shape. The GPU must apply the scissor rect to it. Returns None if the fill covers no pixel: the rect is
