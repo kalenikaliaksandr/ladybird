@@ -986,7 +986,7 @@ pub enum LeafFallback {
     ImageForceDark,
     /// The image blends with a backdrop color first, which is not opaque.
     ImageBackdrop,
-    /// The copies of a tiled image are not at whole pixels, where Skia filters them twice.
+    /// The copies of a tiled image are not at whole pixels, where copies drawn apart would leave seams.
     ImageFractionalTiles,
     /// A tiled image has more copies than the GPU draws.
     ImageTileCount,
@@ -2768,7 +2768,7 @@ impl<'a> GpuPainter<'a> {
         match command_type {
             DisplayListCommandType::DrawScaledDecodedImageFrame => {
                 let command = command::<DrawScaledDecodedImageFrame>(call).ok_or(LeafFallback::Shape)?;
-                // Skia was measured to blend an image with any operator as a fill of the same pixels blends.
+                // An image blends with any operator as a fill of the same pixels blends.
                 let blend_mode = shape_draws::blend_mode_of_operator(command.compositing_and_blending_operator);
                 if outside_clip(command.dst_rect) {
                     return Ok(None);
@@ -2889,7 +2889,7 @@ impl<'a> GpuPainter<'a> {
                     if color.alpha() != 255 {
                         return Err(LeafFallback::ImageBackdrop);
                     }
-                    // The clip is one rect of whole pixels, which Skia fills whole.
+                    // The clip is one rect of whole pixels, which is filled whole.
                     self.shapes.clear();
                     self.shapes.draws.push((
                         ShapeDraw::FillRect {
@@ -2936,7 +2936,7 @@ impl<'a> GpuPainter<'a> {
                     texture,
                     transform,
                     filter: image_draws::filter_of(command.scaling_mode),
-                    // The clip is one rect of whole pixels, which Skia fills whole.
+                    // The clip is one rect of whole pixels, which is filled whole.
                     antialias: false,
                     blend_mode,
                 });
@@ -3016,7 +3016,7 @@ impl<'a> GpuPainter<'a> {
                     repeat_x: command.repeat.x,
                     repeat_y: command.repeat.y,
                 };
-                // Skia reads no mip levels where the copies have gaps between them. The part of a raster has gaps where
+                // No mip levels are read where the copies have gaps between them. The part of a raster has gaps where
                 // the rest of the raster is.
                 let filter = match image_draws::filter_of(command.scaling_mode) {
                     Filter::BilinearMipmap
@@ -3054,7 +3054,7 @@ impl<'a> GpuPainter<'a> {
                     texture: tile.texture.clone(),
                     transform,
                     filter,
-                    // The clip is one rect of whole pixels, which Skia fills whole.
+                    // The clip is one rect of whole pixels, which is filled whole.
                     antialias: false,
                     blend_mode,
                 });

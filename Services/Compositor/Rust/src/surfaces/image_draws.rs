@@ -4,35 +4,25 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The image draws of the GPU painter, and the geometry of each image command as the Skia player draws it, see
-//! `play_command()` in DisplayListPlayerSkia.cpp:
+//! The image draws of the GPU painter, and the geometry of each image command:
 //!
-//! - DrawScaledDecodedImageFrame: Skia draws an image rect with antialiasing, from the source rect with the strict
-//!   constraint, or from the whole image with the fast constraint where the command has no source rect.
-//! - DrawRepeatedDecodedImageFrame: Skia fills the whole clip with an image shader. The shader puts one copy of the
-//!   image at the destination rect, and repeats it on each axis that repeats. The rest is transparent.
-//! - DrawTiledDecodedImageFrame: Skia draws the source rect into a raster of one tile, and repeats the raster with a
-//!   shader. Where the copies land on whole pixels at whole steps, each pixel of the raster lands on one pixel of the
-//!   target, and the shader reads it as it is. Then one draw of each copy from the source rect with the strict
-//!   constraint gives the same pixels. Elsewhere, Skia filters the pixels twice, which the GPU does not.
-//! - DrawCanvas: Skia draws an image rect of the whole canvas with antialiasing and the strict constraint.
+//! - DrawScaledDecodedImageFrame: an antialiased image rect, from the source rect with the strict constraint, or from
+//!   the whole image with the fast constraint where the command has no source rect.
+//! - DrawRepeatedDecodedImageFrame: copies of the image fill the whole clip: one copy at the destination rect, repeated
+//!   on each axis that repeats. The rest is transparent.
+//! - DrawTiledDecodedImageFrame: copies of the source rect at the tile rect, repeated every step. Where the copies land
+//!   on whole pixels at whole steps, each is one draw from the source rect with the strict constraint, and copies that
+//!   touch meet without a seam. Elsewhere, the paint goes to Skia.
+//! - DrawCanvas: an antialiased image rect of the whole canvas with the strict constraint.
 //!
 //! The painter draws the surfaces of the Compositor as images too, where the matrix does more than scale by positive
-//! factors and translate, see `draw_tile_image_rect()` and `draw_composited_context()` in the Skia player:
+//! factors and translate:
 //!
-//! - draw_surface: Skia fills the pixels whose centers lie inside the target rect, without antialiasing, and filters
-//!   bilinearly from any texel of the surface (the fast constraint), or takes the nearest texel of the source rect. The tiles of one layer
-//!   share their edges, so each pixel along a seam belongs to one tile, and the filter of a tile reads the texels past
-//!   its source rect from the border of its surface, which holds the pixels of the next tile.
-//! - draw_composited_context: Skia draws an image rect with antialiasing and the strict constraint, as for DrawCanvas.
-//!
-//! Under rotation, skew and perspective, with the filter of the command, the inside of these draws was measured within
-//! one level of Skia's, but for a few translucent pixels that differ by two. Skia picks the same mip level under
-//! rotation, and reads the base level under perspective, as the renderer does.
-//!
-//! Skia and the GPU find the place that a pixel samples in floats, which round apart. A filter hides that, but a draw
-//! without filtering can pick the other texel where a pixel samples the place where two texels meet. Both are the
-//! nearest texel, so such a draw takes the GPU's.
+//! - draw_surface: the pixels whose centers lie inside the target rect, without antialiasing, filtered bilinearly from
+//!   any texel of the surface (the fast constraint), or from the nearest texel of the source rect. The tiles of one
+//!   layer share their edges, so each pixel along a seam belongs to one tile, and the filter of a tile reads the texels
+//!   past its source rect from the border of its surface, which holds the pixels of the next tile.
+//! - draw_composited_context: an antialiased image rect with the strict constraint, as for DrawCanvas.
 
 use crate::raster_host::FfiCanvasState;
 use crate::surfaces::gpu_painter::LeafFallback;
@@ -41,14 +31,11 @@ use compositor_renderer::{BlendMode, Draw, Filter, Rect, SourceConstraint, Textu
 use libcompositing_rust::display_list::commands::DrawTiledDecodedImageFrame;
 use libgfx_rust::{FloatMatrix4x4, FloatRect, IntRect, ScalingMode};
 
-/// The most copies that one tiled image draws on the GPU. Above that, Skia draws it.
+/// The most copies that one tiled image draws on the GPU. Above that, the paint goes to Skia.
 const MOST_TILE_COPIES: i64 = 1024;
 
-/// How far from a whole pixel a place can be and still count as one. Skia reads the raster of a tile one to one then.
+/// How far from a whole pixel a place can be and still count as one, against the error of floats.
 const WHOLE_PIXEL_TOLERANCE: f64 = 1.0 / 1024.0;
-
-/// The largest raster of a tile that Skia makes at the scale of the target, in pixels. A larger one is made smaller.
-const LARGEST_TILE_RASTER_AREA: f32 = 2048.0 * 2048.0;
 
 /// One draw of the renderer from an image, which holds the texture that it reads.
 #[derive(Clone)]
@@ -107,7 +94,7 @@ impl ImageDraw {
     }
 }
 
-/// The filter of the renderer that samples as Skia samples for the scaling mode, see `to_skia_sampling_options()`.
+/// The filter of the renderer for the scaling mode.
 pub fn filter_of(scaling_mode: ScalingMode) -> Filter {
     match scaling_mode {
         ScalingMode::None | ScalingMode::NearestNeighbor => Filter::Nearest,
@@ -116,8 +103,8 @@ pub fn filter_of(scaling_mode: ScalingMode) -> Filter {
     }
 }
 
-/// The draw of `source_rect` of a surface into `target_rect`, with the filter, under the transform, as
-/// `draw_tile_image_rect()` draws it, see the module comment.
+/// The draw of `source_rect` of a surface into `target_rect`, with the filter, under the transform, see the module
+/// comment.
 pub fn surface_draw(
     texture: Texture,
     source_rect: IntRect,
@@ -164,8 +151,7 @@ pub fn is_outside_clip(state: &FfiCanvasState, rect: FloatRect, clip: IntRect) -
         || y0.min(y1) > f64::from(clip.bottom()) + 1.0
 }
 
-/// A rect in pixels of the target, under a matrix that only scales by positive factors and translates, mapped in
-/// floats as Skia maps it: `SkMatrix::mapRect()`.
+/// A rect in pixels of the target, under a matrix that only scales by positive factors and translates.
 pub fn map_to_pixels(state: &FfiCanvasState, rect: FloatRect) -> Rect {
     let left = rect.x * state.scale_x + state.translate_x;
     let top = rect.y * state.scale_y + state.translate_y;
@@ -302,7 +288,6 @@ impl TileCopies {
 struct TileAxis {
     tile_start: f32,
     tile_length: f32,
-    source_length: f32,
     step: f32,
     count: Option<u32>,
     clip_start: i32,
@@ -320,8 +305,7 @@ struct AxisCopies {
     single: bool,
 }
 
-/// Where the copies of a tiled image land, where Skia reads its raster of a tile one to one, see the module comment.
-/// None where nothing is drawn.
+/// Where the copies of a tiled image land, all on whole pixels, see the module comment. None where nothing is drawn.
 pub(super) fn tile_copies(
     command: &DrawTiledDecodedImageFrame,
     state: &FfiCanvasState,
@@ -335,7 +319,6 @@ pub(super) fn tile_copies(
         TileAxis {
             tile_start: pick(command.tile_rect.x, command.tile_rect.y),
             tile_length: pick(command.tile_rect.width, command.tile_rect.height),
-            source_length: pick(command.src_rect.width, command.src_rect.height),
             step: pick(command.tile_step.width, command.tile_step.height),
             count: if vertical {
                 command.tile_count_y.get()
@@ -357,18 +340,8 @@ pub(super) fn tile_copies(
         }
     };
     let (horizontal, vertical) = (axis(false), axis(true));
-    // The size of the raster of a tile, as Skia finds it in floats: SkPictureShader::CachedImageInfo::Make().
-    let raster_length = |axis: &TileAxis| {
-        let scale = axis.tile_length / axis.source_length;
-        let bounds = axis.step / scale;
-        (axis.scale * scale).abs() * bounds
-    };
-    let raster = (raster_length(&horizontal), raster_length(&vertical));
-    if !(raster.0 > 0.0 && raster.1 > 0.0) || raster.0 * raster.1 > LARGEST_TILE_RASTER_AREA {
-        return Err(LeafFallback::ImageFractionalTiles);
-    }
-    let x = axis_copies(&horizontal, raster.0.ceil())?;
-    let y = axis_copies(&vertical, raster.1.ceil())?;
+    let x = axis_copies(&horizontal)?;
+    let y = axis_copies(&vertical)?;
     let pattern = IntRect::new(
         x.pattern.0 as i32,
         y.pattern.0 as i32,
@@ -406,21 +379,19 @@ pub(super) fn tile_copies(
     }))
 }
 
-/// One axis of the copies of a tiled image, where every place is on a whole pixel and the raster of a tile has one
-/// pixel for each pixel of the target. `raster_pixels` is the length of that raster, as Skia rounds it.
-fn axis_copies(axis: &TileAxis, raster_pixels: f32) -> Result<AxisCopies, LeafFallback> {
+/// One axis of the copies of a tiled image, where every place is on a whole pixel.
+fn axis_copies(axis: &TileAxis) -> Result<AxisCopies, LeafFallback> {
     let whole = |value: f64| {
         let rounded = value.round();
         ((value - rounded).abs() <= WHOLE_PIXEL_TOLERANCE && rounded.abs() < 1e9).then_some(rounded as i64)
     };
     let scale = f64::from(axis.scale);
     let fractional = LeafFallback::ImageFractionalTiles;
-    // NB: Skia adds the translation of the canvas to the place of the tile in floats: SkMatrix::setConcat().
-    let origin = whole(f64::from(axis.scale * axis.tile_start + axis.translate)).ok_or(fractional)?;
+    let origin = whole(scale * f64::from(axis.tile_start) + f64::from(axis.translate)).ok_or(fractional)?;
     let step = whole(scale * f64::from(axis.step)).ok_or(fractional)?;
     let length = whole(scale * f64::from(axis.tile_length)).ok_or(fractional)?;
-    // A raster of another size than the step is scaled, and a tile longer than the step is cut.
-    if step != i64::from(raster_pixels as i32) || step <= 0 || length <= 0 || length > step {
+    // A tile longer than the step is cut.
+    if step <= 0 || length <= 0 || length > step {
         return Err(fractional);
     }
     let clip_start = whole(scale * f64::from(axis.clip_start) + f64::from(axis.translate)).ok_or(fractional)?;
