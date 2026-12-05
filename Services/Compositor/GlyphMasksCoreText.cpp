@@ -293,6 +293,9 @@ struct RunRaster {
     // The linear part of the matrix of the run, in the y-down space of the mask: x' = a x + c y and y' = b x + d y.
     double a { 1 }, b { 0 }, c { 0 }, d { 1 };
     bool smooths { true };
+    // Whether CoreGraphics antialiases the glyphs. Skia was measured to draw the glyphs of runs without antialiasing as
+    // CoreGraphics draws them without antialiasing.
+    bool antialiased { true };
     bool in_color { false };
     // Whether the glyphs lie at the nearest whole pixel, as bitmaps of an 'sbix' table do in the text drawn before.
     bool at_whole_pixels { false };
@@ -399,8 +402,8 @@ Drawn draw_glyph(RunRaster const& raster, CGGlyph glyph, RustFFI::FfiGlyphMaskRe
     ScopeGuard restore_state = [&] { CGContextRestoreGState(context); };
     CGContextSetRGBFillColor(context, raster.fill.red() / 255.0, raster.fill.green() / 255.0, raster.fill.blue() / 255.0, 1);
     CGContextSetRGBStrokeColor(context, raster.fill.red() / 255.0, raster.fill.green() / 255.0, raster.fill.blue() / 255.0, 1);
-    CGContextSetAllowsAntialiasing(context, true);
-    CGContextSetShouldAntialias(context, true);
+    CGContextSetAllowsAntialiasing(context, raster.antialiased);
+    CGContextSetShouldAntialias(context, raster.antialiased);
     CGContextSetAllowsFontSmoothing(context, raster.smooths);
     CGContextSetShouldSmoothFonts(context, raster.smooths);
     CGContextSetAllowsFontSubpixelPositioning(context, true);
@@ -473,10 +476,6 @@ void make_masks(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, Gfx::Col
         for (size_t i = 0; i < requests.size(); ++i)
             left_over.append({ i, reason });
     };
-    if (static_cast<Compositing::FontSmoothing>(run.font_smoothing) == Compositing::FontSmoothing::None) {
-        leave_all(CoreTextMaskFallback::Aliased);
-        return;
-    }
     auto synthesis = font.synthesis();
     auto size = font.pixel_size() * run.scale;
     // NB: The y axis runs down, so a slant that tips the tops of the glyphs toward the end of the line is a negative
@@ -484,7 +483,8 @@ void make_masks(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, Gfx::Col
     float skew = synthesis.oblique_angle != 0 ? -AK::tan(AK::to_radians(synthesis.oblique_angle)) : 0;
 
     RunRaster raster;
-    raster.smooths = core_text_smooths_glyphs(run.font_smoothing);
+    raster.antialiased = static_cast<Compositing::FontSmoothing>(run.font_smoothing) != Compositing::FontSmoothing::None;
+    raster.smooths = raster.antialiased && core_text_smooths_glyphs(run.font_smoothing);
     raster.in_color = in_color;
     raster.a = run.matrix_scale_x;
     raster.b = run.matrix_skew_y;
@@ -497,15 +497,27 @@ void make_masks(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, Gfx::Col
             receive(receiver, i, {}, {});
         return;
     }
+    float font_skew = skew;
     if (in_color) {
-        // NB: Glyphs in color take the scale of the run in the size of the font, see FaceCache::run_font().
-        bool upright = run.matrix_skew_x == 0 && run.matrix_skew_y == 0 && run.matrix_scale_x > 0 && run.matrix_scale_x == run.matrix_scale_y;
-        if (!upright || synthesis.bold || skew != 0) {
+        bool upright = run.matrix_skew_x == 0 && run.matrix_skew_y == 0 && run.matrix_scale_x > 0 && run.matrix_scale_y > 0;
+        if (!upright) {
             leave_all(CoreTextMaskFallback::ColorGlyphsTransformed);
             return;
         }
-        size *= run.matrix_scale_x;
-        raster.a = raster.d = 1;
+        // NB: Glyphs in color take the vertical scale of the run in the size of the font, see FaceCache::run_font(), and
+        //     the matrix scales them along x by what is left. A synthetic bold does not change them. A synthetic oblique
+        //     skews them, and makes them smaller by the length that the skew gives to the y axis. Skia was measured to
+        //     draw them so.
+        size *= run.matrix_scale_y;
+        raster.a = run.matrix_scale_x / run.matrix_scale_y;
+        raster.d = 1;
+        font_skew = 0;
+        if (skew != 0) {
+            auto length = AK::sqrt(1 + skew * skew);
+            raster.a /= length;
+            raster.d /= length;
+            raster.c = skew * raster.a;
+        }
         raster.fill = color.with_alpha(255);
     } else {
         // NB: The length that the matrix gives the y axis is not 0, as the matrix keeps both axes.
@@ -517,7 +529,7 @@ void make_masks(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, Gfx::Col
     }
 
     auto reason = CoreTextMaskFallback::FaceNotLoaded;
-    auto font_of_run = FaceCache::the().run_font(font, size, skew, in_color, reason);
+    auto font_of_run = FaceCache::the().run_font(font, size, font_skew, in_color, reason);
     if (!font_of_run.has_value()) {
         leave_all(reason);
         return;
