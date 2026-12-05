@@ -256,14 +256,14 @@ pub(crate) struct PendingFrame {
 }
 
 impl PendingFrame {
-    pub(crate) fn new(device: &wgpu::Device) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, clear_alone: bool) -> Self {
         Self {
             pass: Pass::None,
             encoder: None,
             first: Vec::new(),
             staging: StagingRing::new(device),
             counters: FrameCounters::default(),
-            clear_alone: needs_clear_alone(device),
+            clear_alone,
         }
     }
 
@@ -447,19 +447,10 @@ impl PendingFrame {
     }
 }
 
-/// Whether the GPU of the device is one of AMD, by its PCI vendor id, which wgpu gives with every backend, and its
-/// driver is not one of Windows. Two faults of a Radeon 780M with the drivers of Mesa have remedies that cost time, so
-/// only these devices get them, see `SourceOverAlpha` and `PageWrites`.
-///
-/// With the drivers of Windows, on Direct3D 12 and on Vulkan, 30,000 repeats of the lists that show the faults gave
-/// none without the remedies, on a Radeon RX 9070 XT and on integrated graphics, and the copies of `PageWrites` took up
-/// to 42% more GPU time for a frame with many new shadows.
-pub(crate) fn is_amd(device: &wgpu::Device) -> bool {
-    cfg!(not(target_os = "windows")) && device.adapter_info().vendor == 0x1002
-}
-
-/// Whether the device needs each clear in a render pass of its own, see `begin_render_pass()`: radv does.
-pub(crate) fn needs_clear_alone(device: &wgpu::Device) -> bool {
+/// Whether the device runs on radv, the Vulkan driver of Mesa for GPUs of AMD. Faults of radv on a Radeon 780M have
+/// remedies that cost time, so only radv gets them: see `SourceOverAlpha`, `PageWrites`, `begin_render_pass()`, and
+/// the clears drawn as fills and the zero draws of `Renderer`.
+pub(crate) fn is_radv(device: &wgpu::Device) -> bool {
     let info = device.adapter_info();
     info.backend == wgpu::Backend::Vulkan && info.driver == "radv"
 }

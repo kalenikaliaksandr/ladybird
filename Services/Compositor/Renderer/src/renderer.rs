@@ -17,7 +17,7 @@ use crate::draw::{
     RoundedRect, RoundedRectRing, Shadow, TargetPart, Transform,
 };
 use crate::filter::{self, FilterGraph, FilterInstance, FilterPass, FilterTextures, Geometry};
-use crate::frame::{FrameCounters, PendingFrame};
+use crate::frame::{self, FrameCounters, PendingFrame};
 use crate::geometry::{self, Edges, union};
 use crate::gpu;
 use crate::gradient::{Gradient, Prepared};
@@ -1022,8 +1022,13 @@ impl Renderer {
             video: gpu::pipeline_layout(device, "compositor_renderer video", &[&video_planes]),
             video_planes,
         };
-        // The device tells how source-over blends in every pipeline that the renderer makes.
-        let mut pipelines = Pipelines::new(device, layouts, SourceOverAlpha::for_device(device), warm_up);
+        let radv = frame::is_radv(device);
+        let source_over_alpha = if radv {
+            SourceOverAlpha::ReadsDestination
+        } else {
+            SourceOverAlpha::FromSource
+        };
+        let mut pipelines = Pipelines::new(device, layouts, source_over_alpha, warm_up);
         // Long runs of glyph masks are on the first frame of most pages.
         pipelines.make(device, Key::Rare(LONG_QUAD_RUN_PIPELINE));
         let empty_texture = create_byte_texture(device, "compositor_renderer empty", 1, 1);
@@ -1054,6 +1059,7 @@ impl Renderer {
             &texture_bind_group_layout,
             &bilinear_sampler,
             device.limits().max_texture_dimension_2d,
+            if radv { PageWrites::Copies } else { PageWrites::Draws },
         );
 
         Self {
@@ -1066,7 +1072,7 @@ impl Renderer {
             pipelines,
             image_bind_group_layout,
             mip_generator,
-            frame: PendingFrame::new(device),
+            frame: PendingFrame::new(device, radv),
             replaced: Vec::new(),
             atlas_pages: Vec::new(),
             image_buffers: Vec::new(),
