@@ -20,9 +20,7 @@ enum class CoreTextMaskFallback : u8 {
     NoFont,
     // CoreText does not load the face, or its variations.
     FaceNotLoaded,
-    // The run draws without antialiasing.
-    Aliased,
-    // A run of glyphs in color with a synthetic bold or oblique, or with a scale that is not the same on both axes.
+    // A run of glyphs in color under a matrix that turns, skews or flips, for which the painter asks no masks.
     ColorGlyphsTransformed,
     Count,
 };
@@ -42,12 +40,14 @@ unsigned core_text_color_class(Gfx::Color, bool smooths_glyphs);
 
 // Makes the masks of the requests with CoreText, as make_glyph_masks() hands them to the receiver: CoreGraphics draws each
 // glyph alone in black, with the size, the synthesis and the matrix of the run, at the quarters of a pixel of the
-// request, with font smoothing where core_text_smooths_glyphs() says. The coverage is then adjusted for the class of the
-// color. Appends the requests that it does not make to `left_over`. The GPU painter calls this on one thread only.
+// request, with font smoothing where core_text_smooths_glyphs() says, and without antialiasing for runs that ask for
+// none. The coverage is then adjusted for the class of the color. Appends the requests that it does not make to
+// `left_over`. The GPU painter calls this on one thread only.
 void make_glyph_masks_with_core_text(Gfx::Font const&, RustFFI::FfiGlyphRun const&, Gfx::Color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest>, void* receiver, GlyphMaskReceiver, Vector<CoreTextLeftOver>& left_over);
 
 // As make_glyph_masks_with_core_text(), for fonts with glyphs in color, as emoji: each mask holds the glyph in its own
-// colors as premultiplied BGRA, and the glyphs that are not in color take the color of the run.
+// colors as premultiplied BGRA, and the glyphs that are not in color take the color of the run. A synthetic bold does not
+// change such glyphs, and a synthetic oblique skews them, as Skia was measured to draw them.
 void make_color_glyph_masks_with_core_text(Gfx::Font const&, RustFFI::FfiGlyphRun const&, Gfx::Color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest>, void* receiver, GlyphMaskReceiver, Vector<CoreTextLeftOver>& left_over);
 
 }

@@ -32,6 +32,7 @@
 #    include <LibGfx/Font/GlobalFontConfig.h>
 #elif defined(AK_OS_MACOS)
 #    include <Compositor/GlyphMasksCoreText.h>
+#    include <LibCompositing/DisplayList/DisplayListResources.h>
 #endif
 
 #include <core/SkCanvas.h>
@@ -304,7 +305,7 @@ namespace {
 using PlatformMaskFallback = CoreTextMaskFallback;
 // The name of the producer of the platform in the totals, and the reasons why it leaves masks to Skia.
 constexpr StringView platform_producer = "core_text"sv;
-constexpr Array<StringView, to_underlying(CoreTextMaskFallback::Count)> fallback_names { "no_font"sv, "face_not_loaded"sv, "aliased"sv, "color_glyphs_transformed"sv };
+constexpr Array<StringView, to_underlying(CoreTextMaskFallback::Count)> fallback_names { "no_font"sv, "face_not_loaded"sv, "color_glyphs_transformed"sv };
 constexpr StringView color_classes_name = "by_color_class"sv;
 #    else
 using PlatformMaskFallback = FreeTypeMaskFallback;
@@ -797,6 +798,8 @@ static ByteString core_text_settings_label(Gfx::Font const& font, RustFFI::FfiGl
     StringBuilder builder;
     if (in_color)
         builder.append("color"sv);
+    else if (static_cast<Compositing::FontSmoothing>(run.font_smoothing) == Compositing::FontSmoothing::None)
+        builder.append("aliased"sv);
     else
         builder.append(core_text_smooths_glyphs(run.font_smoothing) ? "smoothed"sv : "antialiased"sv);
     if (font.synthesis().bold)
@@ -805,6 +808,8 @@ static ByteString core_text_settings_label(Gfx::Font const& font, RustFFI::FfiGl
         builder.append("+oblique"sv);
     if (run.matrix_skew_x != 0 || run.matrix_skew_y != 0 || run.matrix_scale_x <= 0 || run.matrix_scale_y <= 0)
         builder.append("+transformed"sv);
+    else if (run.matrix_scale_x != run.matrix_scale_y)
+        builder.append("+unequal_scales"sv);
     else if (run.matrix_scale_x != 1 || run.matrix_scale_y != 1)
         builder.append("+scaled"sv);
     return builder.to_byte_string();
