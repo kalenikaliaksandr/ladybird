@@ -4,10 +4,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The clip of a native draw, as the renderer takes it, made from the clips of the save stack, see canvas_state.rs.
+//! The clip of a native draw, as the renderer takes it, made from the clips of its chain, see canvas_state.rs.
 //!
-//! A draw is clipped to the clips of the levels above the innermost layer, and to the bounds of that layer. Each clip
-//! becomes one of these, as the Skia player pushes it:
+//! A draw is clipped to the clips of its chain inside the offscreen that it draws into, and to the bounds of that
+//! offscreen. Each clip becomes one of these:
 //! - A rect on whole pixels, under a matrix that only scales and translates, is part of the scissor rect. A rect within
 //!   1/8 of a pixel of whole pixels counts as one, with its edges rounded, as Skia clips it.
 //!   Once the clip holds coverage values, as below a rounded clip, Skia antialiases every rect, and so does this.
@@ -16,15 +16,15 @@
 //!   shape_draws.rs are, so that a fill and a clip of the same shape cover the same pixels.
 //! - A path that outlines a rounded rect is that rounded rect, see rounded_rect_paths.rs. Any other path is the coverage
 //!   that the rasterizer computes for it, as for a path fill, so that a fill and a clip of one path cover the same
-//!   pixels. It is made when a draw first needs it, and kept while the clip is on the stack.
+//!   pixels.
 //! - A polygon in pixels of the target is a polygon of the renderer, without antialiasing.
 //!
 //! The renderer computes up to two rounded rects in its shaders, and draws any other clip into a mask first. A clip that
 //! the renderer cannot take leaves the draws under it to Skia, with a reason, see `ClipFallback`.
 
 use crate::surfaces::canvas_state::{
-    CanvasState, ClipElement, ClipPath, Edges, Level, Opener, is_finite, is_nearly_whole, is_scale_translate,
-    make_xywh, map_rect_4x4, map_rect_scale_translate, normalized_perspective, round_out, round_to_int, sorted,
+    ClipElement, Edges, clip_after, is_finite, is_nearly_whole, is_scale_translate, make_xywh, map_rect_4x4,
+    map_rect_scale_translate, normalized_perspective, round_out, round_to_int, sorted,
 };
 use crate::surfaces::path_coverage::{
     PathCoverages, PathFill, fill_rule_of, path_elements, projected_path, push_floats_key, push_path_key,
@@ -36,7 +36,6 @@ use compositor_renderer::{
     Coverage as PathCoverage, Point, Rect, Transform,
 };
 use libcompositing_rust::display_list::commands::ClipMode as ReplayClipMode;
-use libgfx_rust::path::PathVerb;
 use libgfx_rust::{FloatMatrix4x4, IntRect, WindingRule};
 use std::rc::Rc;
 
@@ -180,107 +179,95 @@ impl Placement {
     }
 }
 
-/// What the clip of a level adds for the renderer.
+/// What a clip of a chain adds for the renderer.
 #[derive(Clone, Debug)]
 enum LevelClip {
-    /// Nothing, as for a rect that is not finite, or a level that does not clip.
+    /// Nothing, as for a rect that is not finite, or a clip that does not clip.
     Nothing,
     /// A rect of whole pixels that the scissor rect takes.
     Scissor(Edges),
     Element(NativeElement),
 }
 
-/// The clips of the levels of a save stack as the renderer takes them, made when a draw first needs them.
-#[derive(Default)]
-pub struct NativeClips {
-    /// By the index of the level, with its serial.
-    levels: Vec<Option<(u64, Result<LevelClip, ClipFallback>)>>,
-    /// The placement for the version of the save stack that it was made for.
-    current: Option<(u64, Result<Placement, ClipFallback>)>,
+/// The clip of a draw inside an offscreen: the bounds of the clip in pixels of the offscreen, whether the clip leaves
+/// every pixel of them, and where a draw lands under it, or why the renderer cannot take it.
+#[derive(Clone, Debug)]
+pub struct ChainClip {
+    pub bounds: Edges,
+    pub whole: bool,
+    pub placement: Result<Placement, ClipFallback>,
 }
 
-impl NativeClips {
-    /// Where a native draw lands now, or why the renderer cannot take the clip. Draws under the same save stack get the
-    /// same clip, which a draw list sets once for all of them.
-    pub fn placement(
-        &mut self,
-        state: &CanvasState,
-        coverages: &mut PathCoverages,
-        max_texture_side: u32,
-    ) -> Result<Placement, ClipFallback> {
-        if let Some((version, placement)) = &self.current
-            && *version == state.version()
-        {
-            return placement.clone();
-        }
-        let placement = self.make_placement(state, coverages, max_texture_side);
-        self.current = Some((state.version(), placement.clone()));
-        placement
+/// The clip of the elements, outermost first, inside an offscreen whose pixels are within `base`.
+pub fn chain_clip(
+    base: Edges,
+    elements: &[ClipElement<'_>],
+    coverages: &mut PathCoverages,
+    max_texture_side: u32,
+) -> ChainClip {
+    let mut levels = Vec::with_capacity(elements.len() + 1);
+    levels.push((base, true));
+    for element in elements {
+        let (bounds, whole) = *levels.last().expect("the base is a level");
+        levels.push(clip_after(bounds, whole, element));
     }
+    let (bounds, whole) = *levels.last().expect("the base is a level");
+    ChainClip {
+        bounds,
+        whole,
+        placement: placement_of(&levels, elements, coverages, max_texture_side),
+    }
+}
 
-    fn make_placement(
-        &mut self,
-        state: &CanvasState,
-        coverages: &mut PathCoverages,
-        max_texture_side: u32,
-    ) -> Result<Placement, ClipFallback> {
-        if state.is_whole() {
-            return Ok(Placement::rect(state.bounds().to_int_rect()));
-        }
-        let levels = state.levels();
-        self.levels.resize(levels.len(), None);
-        let mut scissor = state.bounds();
-        let mut elements = Vec::new();
-        for index in state.innermost_layer() + 1..levels.len() {
-            let level = &levels[index];
-            let Opener::Clip(element) = &level.opener else {
-                continue;
-            };
-            let known = self.levels[index]
-                .as_ref()
-                .filter(|(serial, _)| *serial == level.serial)
-                .map(|(_, clip)| clip.clone());
-            let clip = match known {
-                Some(clip) => clip,
-                None => {
-                    let below = &levels[index - 1];
-                    let clip = if level.is_whole() {
-                        Ok(LevelClip::Scissor(level.bounds()))
-                    } else {
-                        level_clip(element, below, coverages)
-                    };
-                    self.levels[index] = Some((level.serial, clip.clone()));
-                    clip
-                }
-            };
-            match clip? {
-                LevelClip::Nothing => {}
-                LevelClip::Scissor(edges) => scissor = scissor.intersected(edges),
-                LevelClip::Element(element) => elements.push(element),
-            }
-        }
-        if elements.is_empty() {
-            return Ok(Placement::rect(scissor.to_int_rect()));
-        }
-        let clip = NativeClip {
-            elements,
-            bounds: scissor.to_int_rect(),
+fn placement_of(
+    levels: &[(Edges, bool)],
+    elements: &[ClipElement<'_>],
+    coverages: &mut PathCoverages,
+    max_texture_side: u32,
+) -> Result<Placement, ClipFallback> {
+    let (bounds, whole) = *levels.last().expect("the base is a level");
+    if whole {
+        return Ok(Placement::rect(bounds.to_int_rect()));
+    }
+    let mut scissor = bounds;
+    let mut native = Vec::new();
+    for (index, element) in elements.iter().enumerate() {
+        let (below, (level_bounds, level_whole)) = (levels[index], levels[index + 1]);
+        let clip = if level_whole {
+            LevelClip::Scissor(level_bounds)
+        } else {
+            level_clip(element, below, coverages)?
         };
-        let longest_side = LONGEST_MASK_SIDE.min(i64::from(max_texture_side));
-        let (width, height) = (i64::from(clip.bounds.width), i64::from(clip.bounds.height));
-        if clip.needs_mask() && (width > longest_side || height > longest_side || width * height > MOST_MASK_TEXELS) {
-            return Err(ClipFallback::MaskTooLarge);
+        match clip {
+            LevelClip::Nothing => {}
+            LevelClip::Scissor(edges) => scissor = scissor.intersected(edges),
+            LevelClip::Element(element) => native.push(element),
         }
-        Ok(Placement {
-            scissor: clip.bounds,
-            clip: Some(Rc::new(clip)),
-        })
     }
+    if native.is_empty() {
+        return Ok(Placement::rect(scissor.to_int_rect()));
+    }
+    let clip = NativeClip {
+        elements: native,
+        bounds: scissor.to_int_rect(),
+    };
+    let longest_side = LONGEST_MASK_SIDE.min(i64::from(max_texture_side));
+    let (width, height) = (i64::from(clip.bounds.width), i64::from(clip.bounds.height));
+    if clip.needs_mask() && (width > longest_side || height > longest_side || width * height > MOST_MASK_TEXELS) {
+        return Err(ClipFallback::MaskTooLarge);
+    }
+    Ok(Placement {
+        scissor: clip.bounds,
+        clip: Some(Rc::new(clip)),
+    })
 }
 
-/// The clip of a level for the renderer, which `below` is the level below of.
-fn level_clip(element: &ClipElement, below: &Level, coverages: &mut PathCoverages) -> Result<LevelClip, ClipFallback> {
-    let before = below.bounds();
+/// What a clip adds for the renderer, inside the bounds of the clip around it and whether that one is whole.
+fn level_clip(
+    element: &ClipElement<'_>,
+    (before, below_is_whole): (Edges, bool),
+    coverages: &mut PathCoverages,
+) -> Result<LevelClip, ClipFallback> {
     match element {
         ClipElement::Rect { clip, matrix } => {
             let mode = clip_mode(clip.mode);
@@ -291,7 +278,6 @@ fn level_clip(element: &ClipElement, below: &Level, coverages: &mut PathCoverage
             let device = normalized_perspective(matrix);
             // Skia keeps a clip of whole pixels as long as each rect that clips it is within 1/8 of a pixel of whole
             // pixels. Once it holds coverage values, it antialiases every rect.
-            let below_is_whole = below.is_whole();
             if !clip.corner_radii.has_any_radius() && is_scale_translate(&device) && below_is_whole {
                 let mapped = map_rect_scale_translate(&device, rect);
                 if mapped.iter().all(|edge| is_nearly_whole(*edge)) {
@@ -327,22 +313,15 @@ fn level_clip(element: &ClipElement, below: &Level, coverages: &mut PathCoverage
                 mode,
             }))
         }
-        ClipElement::Path { path, matrix } => {
-            let mode = clip_mode(path.mode());
-            let rounded_rect = match &**path {
-                ClipPath::Geometry {
-                    verbs,
-                    points,
-                    conic_weights,
-                    ..
-                } => {
-                    let verbs: Vec<_> = verbs.iter().map_while(|verb| PathVerb::from_u8(*verb)).collect();
-                    rounded_rect_of_path(&verbs, points, conic_weights)
-                }
-                ClipPath::Serialized { path, .. } => {
-                    rounded_rect_of_path(path.verbs(), path.points(), path.conic_weights())
-                }
-            };
+        ClipElement::Path {
+            path,
+            winding_rule,
+            mode,
+            matrix,
+        } => {
+            let mode = clip_mode(*mode);
+            let geometry = path.path();
+            let rounded_rect = rounded_rect_of_path(geometry.verbs(), geometry.points(), geometry.conic_weights());
             if let Some((rect, radii)) = rounded_rect {
                 return Ok(LevelClip::Element(NativeElement {
                     shape: rounded_rect_shape(&normalized_perspective(matrix), rect, radii),
@@ -385,27 +364,14 @@ fn level_clip(element: &ClipElement, below: &Level, coverages: &mut PathCoverage
                 push_floats_key(&mut key, matrix.elements.as_flattened());
             }
             let mapping = (transform, matrix);
-            let coverage = match &**path {
-                ClipPath::Geometry {
-                    verbs,
-                    points,
-                    conic_weights,
-                    winding_rule,
-                    ..
-                } => {
-                    let verbs: Vec<_> = verbs.iter().map_while(|verb| PathVerb::from_u8(*verb)).collect();
-                    push_path_key(&mut key, &verbs, points, conic_weights);
-                    clip_path_coverage(coverages, &key, mapping, *winding_rule, region, || {
-                        path_elements(verbs.iter().copied(), points, conic_weights)
-                    })
-                }
-                ClipPath::Serialized { path, winding_rule, .. } => {
-                    push_path_key(&mut key, path.verbs(), path.points(), path.conic_weights());
-                    clip_path_coverage(coverages, &key, mapping, *winding_rule, region, || {
-                        path_elements(path.verbs().iter().copied(), path.points(), path.conic_weights())
-                    })
-                }
-            }?;
+            push_path_key(&mut key, geometry.verbs(), geometry.points(), geometry.conic_weights());
+            let coverage = clip_path_coverage(coverages, &key, mapping, *winding_rule, region, || {
+                path_elements(
+                    geometry.verbs().iter().copied(),
+                    geometry.points(),
+                    geometry.conic_weights(),
+                )
+            })?;
             Ok(LevelClip::Element(NativeElement {
                 shape: NativeShape::Coverage(coverage),
                 mode,
