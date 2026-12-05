@@ -29,9 +29,9 @@ pub(crate) struct TextureState {
     /// Grows each time the texels change, so that mip levels made before are made again.
     version: AtomicU64,
     mips: Mutex<Mips>,
-    /// The texture in the layout that the fill and quad pipelines load texels through, for the image of a pattern. The
-    /// first list that fills with the texture makes it, so the other textures hold none.
-    pub(crate) pattern_bind_group: OnceLock<wgpu::BindGroup>,
+    /// The texture in the layout that the fill and quad pipelines load texels through: for the pages of atlases, made
+    /// with the page, and for the image of a pattern, made by the first list that fills with it.
+    pub(crate) texel_bind_group: OnceLock<wgpu::BindGroup>,
 }
 
 #[derive(Debug)]
@@ -68,7 +68,7 @@ impl TextureState {
                 levels: None,
                 bind_group,
             }),
-            pattern_bind_group: OnceLock::new(),
+            texel_bind_group: OnceLock::new(),
         }
     }
 
