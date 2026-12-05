@@ -7,7 +7,8 @@
 //! The per-quad data that the shaders read, and how draws turn into it.
 
 use crate::draw::{CornerRadii, Filter, IntRect, MaskKind, Rect, Transform};
-use crate::shadow::{ClampedRoundedRect, Edges, intersect};
+use crate::geometry::{Edges, Matrix3, apply, intersect, invert, multiply};
+use crate::shadow::ClampedRoundedRect;
 use bytemuck::{Pod, Zeroable};
 
 /// The location of the clip of a draw in the instances of every pipeline that draws: a u32, the last field of the
@@ -358,13 +359,11 @@ const _: () = {
     assert!(5 <= limits.max_inter_stage_shader_variables);
 };
 
-pub(crate) type Matrix3 = [[f64; 3]; 3];
-
 /// The smallest and the largest length in target pixels that the transform gives a local unit, in any direction, or
 /// None for a transform with perspective or without area.
 pub(crate) fn singular_values(transform: &Transform) -> Option<(f64, f64)> {
     let m = transform.elements.map(|row| row.map(f64::from));
-    if m[3][0] != 0.0 || m[3][1] != 0.0 || m[3][3] != 1.0 {
+    if !transform.is_affine() {
         return None;
     }
     let (a, b, c, d) = (m[0][0], m[1][0], m[0][1], m[1][1]);
@@ -1181,34 +1180,6 @@ pub(crate) fn clamped_radii(radii: CornerRadii, rect: Rect) -> Option<([f32; 4],
         radii_x.map(|radius| (f64::from(radius) * scale) as f32),
         radii_y.map(|radius| (f64::from(radius) * scale) as f32),
     ))
-}
-
-fn apply(m: &Matrix3, v: [f64; 3]) -> [f64; 3] {
-    std::array::from_fn(|row| m[row][0] * v[0] + m[row][1] * v[1] + m[row][2] * v[2])
-}
-
-#[inline]
-pub(crate) fn multiply(a: &Matrix3, b: &Matrix3) -> Matrix3 {
-    std::array::from_fn(|row| std::array::from_fn(|column| (0..3).map(|i| a[row][i] * b[i][column]).sum()))
-}
-
-fn invert(m: &Matrix3) -> Option<Matrix3> {
-    let cofactor = |row: usize, column: usize| {
-        let (r0, r1) = ((row + 1) % 3, (row + 2) % 3);
-        let (c0, c1) = ((column + 1) % 3, (column + 2) % 3);
-        m[r0][c0] * m[r1][c1] - m[r0][c1] * m[r1][c0]
-    };
-    let determinant = m[0][0] * cofactor(0, 0) + m[0][1] * cofactor(0, 1) + m[0][2] * cofactor(0, 2);
-    if determinant == 0.0 || !determinant.is_finite() {
-        return None;
-    }
-    // The inverse is the transposed cofactor matrix over the determinant.
-    let inverse: Matrix3 = std::array::from_fn(|row| std::array::from_fn(|column| cofactor(column, row) / determinant));
-    inverse
-        .iter()
-        .flatten()
-        .all(|value| value.is_finite())
-        .then_some(inverse)
 }
 
 /// From 2^52 on, every f64 is a whole number, and the sum of a smaller value that is not negative and 2^52 is rounded

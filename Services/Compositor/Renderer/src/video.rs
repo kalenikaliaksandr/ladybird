@@ -29,6 +29,7 @@
 //! `Renderer::update_video_frame()` puts the next frame into it.
 
 use crate::frame;
+use crate::geometry;
 use crate::gpu;
 use crate::source_color::{self, ColorSpace, ParametricCurve, TransferFunction};
 use ak::math::exp2;
@@ -583,8 +584,8 @@ fn parameters(frame: &VideoFrame<'_>, layout: PlaneLayout) -> Result<Parameters,
             flags |= ROLL_OFF;
             texels[2] = curve;
         }
-        let rec2020_to_srgb = source_color::invert(&source_color::srgb_to_xyz_d50())
-            .map(|inverse| source_color::multiply(&inverse, &source_color::rec2020_to_xyz_d50()))
+        let rec2020_to_srgb = geometry::invert(&source_color::srgb_to_xyz_d50())
+            .map(|inverse| geometry::multiply(&inverse, &source_color::rec2020_to_xyz_d50()))
             .ok_or(FrameError::Invalid)?;
         for (row, values) in rec2020_to_srgb.iter().enumerate() {
             texels[3 + row] = [values[0] as f32, values[1] as f32, values[2] as f32, 0.0];

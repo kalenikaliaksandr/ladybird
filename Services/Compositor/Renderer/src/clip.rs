@@ -34,9 +34,10 @@
 
 use crate::coverage::Coverage;
 use crate::draw::{CornerRadii, IntRect, Rect, Transform};
+use crate::geometry::{Edges, intersect};
 use crate::instance::{Projection, clamped_radii, rows_to_f32};
 use crate::path::Point;
-use crate::shadow::{Edges, coverage_bounds, device_bounds, intersect};
+use crate::shadow::{coverage_bounds, device_bounds};
 use ak::math::hypot;
 
 /// The most rounded rects that an analytic clip has. A clip with more gets a mask.
@@ -367,7 +368,7 @@ pub(crate) fn inside_boxes(
     transform: &Transform,
 ) -> Option<[[f64; 4]; 2]> {
     let m = transform.elements.map(|row| row.map(f64::from));
-    if m[0][1] != 0.0 || m[1][0] != 0.0 || m[3][0] != 0.0 || m[3][1] != 0.0 || m[3][3] != 1.0 {
+    if !transform.scales_and_translates() {
         return None;
     }
     let [rx, ry] = [radii_x, radii_y].map(|radii| radii.map(f64::from));
@@ -417,7 +418,7 @@ pub(crate) fn covered_pixels(
 /// Such a rect covers each pixel fully or not at all, as the scissor rect does.
 pub(crate) fn whole_pixel_rect(rect: Rect, transform: &Transform) -> Option<Edges> {
     let m = &transform.elements;
-    if m[0][1] != 0.0 || m[1][0] != 0.0 || m[3][0] != 0.0 || m[3][1] != 0.0 || m[3][3] != 1.0 {
+    if !transform.scales_and_translates() {
         return None;
     }
     let (scale_x, offset_x) = (f64::from(m[0][0]), f64::from(m[0][3]));

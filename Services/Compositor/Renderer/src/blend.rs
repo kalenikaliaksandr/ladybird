@@ -17,8 +17,8 @@
 
 use crate::blur::{self, Shelves};
 use crate::draw::{BlendMode, IntRect};
+use crate::geometry::{Edges, intersect};
 use crate::pipelines::Module;
-use crate::shadow::{Edges, intersect};
 
 /// How a draw with a blend mode reaches the target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
