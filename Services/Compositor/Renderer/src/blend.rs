@@ -162,7 +162,7 @@ pub(crate) enum Output {
 impl Output {
     /// Whether the pipeline runs the entry points of the draws that read the destination: with a copy of the
     /// destination, or in a module of dual-source blending, see `Module::source()`.
-    fn reads(self) -> bool {
+    pub(crate) fn reads(self) -> bool {
         self == Self::ReadsDestination || self.dual_mode().is_some()
     }
 
