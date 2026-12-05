@@ -50,7 +50,9 @@ use crate::surfaces::filter_graphs::{self, FilterSpace, OwnedGraph};
 use crate::surfaces::glyph_masks::{
     GLYPH_RECORD_SIZE, GlyphCache, MOST_GLYPHS_OF_A_RUN, PlacedMask, RunFallback, RunMatrix, RunToPlace,
 };
-use crate::surfaces::gpu_composition::{self, Fallback as SurfaceFallback, GpuComposition, GpuSide, ListBudget};
+use crate::surfaces::gpu_composition::{
+    self, Fallback as SurfaceFallback, GlyphOutlines, GpuComposition, GpuSide, ListBudget,
+};
 use crate::surfaces::gradient_draws::{self, Fill};
 use crate::surfaces::image_draws::{self, ImageDraw, ImageShape};
 use crate::surfaces::image_textures::ImageFallback;
@@ -60,7 +62,7 @@ use crate::surfaces::paint_classes::{Class, class_of};
 use crate::surfaces::painter_calls::{Answer, CALL_ROW_COUNT, Call, CallHandler, row_name};
 use crate::surfaces::painting_surface::PaintingSurface;
 use crate::surfaces::shadow_draws::{self, ShadowDraw};
-use crate::surfaces::shape_draws::{self, ShapeContext, ShapeDraw, Shapes};
+use crate::surfaces::shape_draws::{self, ShapeContext, ShapeDraw, Shapes, to_gpu_int_rect};
 use crate::surfaces::tile_rasters::TileRasterKey;
 use crate::surfaces::video_textures::VideoFallback;
 use compositor_renderer::{
@@ -69,7 +71,7 @@ use compositor_renderer::{
     SourceConstraint, TargetPart, Texture, Tiling, Transform,
 };
 use libcompositing_rust::display_list::commands::{
-    ClipMode, DisplayListCommandType, DisplayListDataSpan, DrawCanvas, DrawEllipse, DrawGlyphRun, DrawLine, DrawRect,
+    ClipMode, DisplayListCommandType, DrawCanvas, DrawEllipse, DrawGlyphRun, DrawLine, DrawRect,
     DrawRepeatedDecodedImageFrame, DrawRepeatedTile, DrawScaledDecodedImageFrame, DrawTiledDecodedImageFrame,
     DrawVideoFrame, FillPath, FillRoundedRectRing, PaintCaret, PaintConicGradient, PaintInnerBoxShadow,
     PaintLinearGradient, PaintOuterBoxShadow, PaintPathBoxShadow, PaintRadialGradient, PaintTextShadow, ReplayClip,
@@ -752,13 +754,6 @@ struct NativeLayer {
     /// Where its pixels are in a space of their own, see `LayerSpace`: the space, and the pixels of the space where the
     /// result of the filter is drawn.
     space: Option<(LayerSpace, IntRect)>,
-}
-
-/// The outlines of the glyphs of a run, see `GpuPainter::glyph_outlines()`.
-struct GlyphOutlines {
-    path: libgfx_rust::path::Path,
-    key: Vec<u8>,
-    facts: libgfx_rust::font::FontFacts,
 }
 
 /// The filter of a layer, as a graph of the renderer, with the space where it filters the pixels of the layer where
@@ -2171,13 +2166,7 @@ impl<'a> GpuPainter<'a> {
         state: &FfiCanvasState,
         placement: &Placement,
     ) -> Result<(), LeafFallback> {
-        let span = |span: DisplayListDataSpan| {
-            let start = span.offset as usize;
-            payload
-                .get(start..start + span.size as usize)
-                .ok_or(LeafFallback::Shape)
-        };
-        let glyphs = span(command.glyphs)?;
+        let glyphs = shape_draws::span_bytes(payload, command.glyphs)?;
         if !glyphs.len().is_multiple_of(GLYPH_RECORD_SIZE) {
             return Err(LeafFallback::Shape);
         }
@@ -2188,7 +2177,7 @@ impl<'a> GpuPainter<'a> {
         if glyphs.len() / GLYPH_RECORD_SIZE > MOST_GLYPHS_OF_A_RUN {
             return Ok(());
         }
-        let layers: Vec<TextShadowLayer> = span(command.layers)?
+        let layers: Vec<TextShadowLayer> = shape_draws::span_bytes(payload, command.layers)?
             .as_chunks::<{ size_of::<TextShadowLayer>() }>()
             .0
             .iter()
@@ -2199,7 +2188,6 @@ impl<'a> GpuPainter<'a> {
         if !uniform {
             return self.text_shadow_through_filters(command, &layers, glyphs, placement);
         }
-        // A vertical run turns about the corner of its rect, which each layer moves by its offset in whole pixels.
         let canvas = RunMatrix {
             a: state.scale_x,
             b: 0.0,
@@ -2208,29 +2196,12 @@ impl<'a> GpuPainter<'a> {
             e: state.translate_x,
             f: state.translate_y,
         };
-        let matrix_of_layer = |rounded_offset: IntPoint| {
-            RunMatrix::of_orientation(
-                command.rect.translated(rounded_offset.x, rounded_offset.y),
-                command.orientation,
-            )
-            .map(|turn| canvas.after(&turn))
-        };
+        let matrix_of_layer = |rounded_offset| matrix_of_shadow_layer(command, &canvas, rounded_offset);
         let strike = matrix_of_layer(IntPoint { x: 0, y: 0 }).unwrap_or(canvas);
         // NB: Text shadows are gray.
-        let request = FfiGlyphRun {
-            context_id: self.context_id,
-            resources: self.resources,
-            font_id: command.font_id.0,
-            scale: command.scale,
-            font_smoothing: command.font_smoothing,
-            matrix_scale_x: strike.a,
-            matrix_scale_y: strike.d,
-            matrix_skew_x: strike.c,
-            matrix_skew_y: strike.b,
-            surface: Rc::as_ptr(&self.target),
-            lcd: false,
-            canvas_text: false,
-        };
+        let request = self
+            .glyph_request(command.font_id.0, command.scale, command.font_smoothing)
+            .with_matrix(strike.a, strike.d, strike.c, strike.b);
         let composition = self.composition;
         let mut place = |translation, rounded_offset, color, clip| {
             let state = FfiCanvasState {
@@ -2316,29 +2287,12 @@ impl<'a> GpuPainter<'a> {
         if clip.is_empty() {
             return Ok(());
         }
-        let matrix_of_layer = |rounded_offset: IntPoint| {
-            RunMatrix::of_orientation(
-                command.rect.translated(rounded_offset.x, rounded_offset.y),
-                command.orientation,
-            )
-            .map(|turn| canvas.after(&turn))
-        };
+        let matrix_of_layer = |rounded_offset| matrix_of_shadow_layer(command, &canvas, rounded_offset);
         let strike = matrix_of_layer(IntPoint { x: 0, y: 0 }).unwrap_or(canvas);
         // NB: Text shadows are gray.
-        let request = FfiGlyphRun {
-            context_id: self.context_id,
-            resources: self.resources,
-            font_id: command.font_id.0,
-            scale: command.scale,
-            font_smoothing: command.font_smoothing,
-            matrix_scale_x: strike.a,
-            matrix_scale_y: strike.d,
-            matrix_skew_x: strike.c,
-            matrix_skew_y: strike.b,
-            surface: Rc::as_ptr(&self.target),
-            lcd: false,
-            canvas_text: false,
-        };
+        let request = self
+            .glyph_request(command.font_id.0, command.scale, command.font_smoothing)
+            .with_matrix(strike.a, strike.d, strike.c, strike.b);
         for layer in layers {
             if layer.color.alpha() == 0 {
                 continue;
@@ -3177,18 +3131,10 @@ impl<'a> GpuPainter<'a> {
             return Ok(None);
         }
         let request = FfiGlyphRun {
-            context_id: self.context_id,
-            resources: self.resources,
-            font_id: run.font_id.0,
-            scale: run.scale,
-            font_smoothing: run.font_smoothing,
-            matrix_scale_x: scale_x,
-            matrix_scale_y: scale_y,
-            matrix_skew_x: skew_x,
-            matrix_skew_y: skew_y,
-            surface: Rc::as_ptr(&self.target),
             lcd,
-            canvas_text: false,
+            ..self
+                .glyph_request(run.font_id.0, run.scale, run.font_smoothing)
+                .with_matrix(scale_x, scale_y, skew_x, skew_y)
         };
         let to_place = RunToPlace {
             glyphs,
@@ -3241,12 +3187,8 @@ impl<'a> GpuPainter<'a> {
             return Err(LeafFallback::TextColorGlyphs);
         }
         let upright_request = FfiGlyphRun {
-            matrix_scale_x: scale_x,
-            matrix_scale_y: scale_y,
-            matrix_skew_x: 0.0,
-            matrix_skew_y: 0.0,
             lcd: false,
-            ..*request
+            ..request.with_matrix(scale_x, scale_y, 0.0, 0.0)
         };
         // The masks are placed in a space that only scales, where every mask lies within the clip.
         let upright_state = FfiCanvasState {
@@ -3346,22 +3288,8 @@ impl<'a> GpuPainter<'a> {
         placement: &Placement,
         reason: LeafFallback,
     ) -> Result<Option<(Placement, NativeDraw)>, LeafFallback> {
-        // A request under a skew tells a font with glyphs in color apart.
-        let probe = FfiGlyphRun {
-            context_id: self.context_id,
-            resources: self.resources,
-            font_id: run.font_id.0,
-            scale: run.scale,
-            font_smoothing: run.font_smoothing,
-            matrix_scale_x: 1.0,
-            matrix_scale_y: 1.0,
-            matrix_skew_x: 0.5,
-            matrix_skew_y: 0.0,
-            surface: Rc::as_ptr(&self.target),
-            lcd: false,
-            canvas_text: false,
-        };
-        if self.composition.glyph_run_drawing(&probe) == GlyphRunDrawing::ColorGlyphs {
+        let request = self.glyph_request(run.font_id.0, run.scale, run.font_smoothing);
+        if self.composition.has_color_glyphs(&request) {
             return Err(reason);
         }
         let Some(outlines) = self.glyph_outlines(run, payload, placement)? else {
@@ -3397,68 +3325,37 @@ impl<'a> GpuPainter<'a> {
         if glyphs.len() / GLYPH_RECORD_SIZE > MOST_GLYPHS_OF_A_RUN {
             return Ok(None);
         }
-        let request = FfiGlyphRun {
-            context_id: self.context_id,
-            resources: self.resources,
-            font_id: run.font_id.0,
-            scale: run.scale,
-            font_smoothing: run.font_smoothing,
-            matrix_scale_x: 1.0,
-            matrix_scale_y: 1.0,
-            matrix_skew_x: 0.0,
-            matrix_skew_y: 0.0,
-            surface: Rc::as_ptr(&self.target),
-            lcd: false,
-            canvas_text: false,
-        };
-        let font = self
-            .composition
-            .glyph_run_font(&request)
-            .ok_or(LeafFallback::TextFont)?;
-        let facts = font.facts();
-        let (scale, ascent) = (run.scale, facts.ascent);
+        let request = self.glyph_request(run.font_id.0, run.scale, run.font_smoothing);
+        let scale = run.scale;
         let turn = RunMatrix::of_orientation(run.rect, run.orientation);
-        let mapped: Vec<(u16, AffineTransform)> = glyphs
-            .as_chunks::<GLYPH_RECORD_SIZE>()
-            .0
-            .iter()
-            .map(|record| {
-                let (words, _) = record.as_chunks::<4>();
-                let x = f32::from_ne_bytes(words[0]);
-                let y = f32::from_ne_bytes(words[1]);
-                // NB: Skia takes 16 bits of a glyph id.
-                let glyph_id = u32::from_ne_bytes(words[2]) as u16;
-                let glyph = RunMatrix {
-                    a: scale,
-                    b: 0.0,
-                    c: 0.0,
-                    d: scale,
-                    e: x * scale + run.translation.x,
-                    f: (y + ascent) * scale + run.translation.y,
-                };
-                let m = turn.map_or(glyph, |turn| turn.after(&glyph));
-                (
-                    glyph_id,
-                    AffineTransform {
-                        values: [m.a, m.b, m.c, m.d, m.e, m.f],
-                    },
-                )
-            })
-            .collect();
-        let path = libgfx_rust::path::Path::from_mapped_glyphs(&font, &mapped);
-        let mut key = vec![b'g'];
-        key.extend_from_slice(&run.font_id.0.to_le_bytes());
-        for value in mapped.iter().flat_map(|(_, transform)| transform.values) {
-            key.extend_from_slice(&value.to_bits().to_le_bytes());
-        }
-        for (glyph_id, _) in &mapped {
-            key.extend_from_slice(&glyph_id.to_le_bytes());
-        }
-        Ok(Some(GlyphOutlines {
-            path,
-            key,
-            facts: *facts,
-        }))
+        let outlines = self.composition.glyph_outlines(&request, glyphs, b'g', |x, y, ascent| {
+            let glyph = RunMatrix {
+                a: scale,
+                b: 0.0,
+                c: 0.0,
+                d: scale,
+                e: x * scale + run.translation.x,
+                f: (y + ascent) * scale + run.translation.y,
+            };
+            let m = turn.map_or(glyph, |turn| turn.after(&glyph));
+            AffineTransform {
+                values: [m.a, m.b, m.c, m.d, m.e, m.f],
+            }
+        });
+        outlines.map(Some).ok_or(LeafFallback::TextFont)
+    }
+
+    /// A request for the glyphs of a run of the font, drawn into the target.
+    fn glyph_request(&self, font_id: u64, scale: f32, font_smoothing: u8) -> FfiGlyphRun {
+        FfiGlyphRun::new(
+            self.context_id,
+            self.resources,
+            font_id,
+            scale,
+            font_smoothing,
+            Rc::as_ptr(&self.target),
+            false,
+        )
     }
 
     /// The matrix of the canvas as the matrix of a run, after the quarter turn of a vertical run.
@@ -5159,16 +5056,24 @@ fn is_translate(matrix: &FloatMatrix4x4) -> bool {
     canvas_state::is_scale_translate(matrix) && matrix.elements[0][0] == 1.0 && matrix.elements[1][1] == 1.0
 }
 
+/// The matrix of a layer of a text shadow as the matrix of a run under the canvas matrix: a vertical run turns about the
+/// corner of its rect, which the layer moves by its offset in whole pixels.
+fn matrix_of_shadow_layer(
+    command: &PaintTextShadow,
+    canvas: &RunMatrix,
+    rounded_offset: IntPoint,
+) -> Option<RunMatrix> {
+    RunMatrix::of_orientation(
+        command.rect.translated(rounded_offset.x, rounded_offset.y),
+        command.orientation,
+    )
+    .map(|turn| canvas.after(&turn))
+}
+
 /// The pixels that a rect covers under a matrix that only scales and translates, where every edge lands on a whole
 /// pixel. Skia fills exactly those pixels then, with or without antialiasing. None for other rects.
 fn whole_pixel_rect(state: &FfiCanvasState, rect: FloatRect) -> Option<IntRect> {
-    let edges = map_scale_translate(state, rect);
-    let fits = |value: f32| value.is_finite() && value == value.floor() && value.abs() < 1e9;
-    if !edges.iter().all(|edge| fits(*edge)) {
-        return None;
-    }
-    let [left, top, right, bottom] = edges.map(|edge| edge as i32);
-    Some(IntRect::new(left, top, right - left, bottom - top))
+    shape_draws::whole_pixels(map_scale_translate(state, rect))
 }
 
 fn whole_rect(rect: FloatRect) -> Option<IntRect> {
@@ -5186,10 +5091,6 @@ fn to_gpu_rect(rect: FloatRect) -> Rect {
 
 fn texture_rect(texture: &Texture) -> Rect {
     Rect::new(0.0, 0.0, texture.width() as f32, texture.height() as f32)
-}
-
-fn to_gpu_int_rect(rect: IntRect) -> compositor_renderer::IntRect {
-    compositor_renderer::IntRect::new(rect.x, rect.y, rect.width, rect.height)
 }
 
 /// A layer without effects and without content bounds.

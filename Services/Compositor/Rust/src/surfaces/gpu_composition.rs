@@ -89,7 +89,7 @@ use crate::raster_host::{
     paint_through_host,
 };
 use crate::surfaces::canvas_player::{CanvasCounters, CanvasDrawList, render_canvas_draw_list};
-use crate::surfaces::glyph_masks::{GlyphCache, GlyphCounters, PlacedMask, RunFallback, RunToPlace};
+use crate::surfaces::glyph_masks::{GLYPH_RECORD_SIZE, GlyphCache, GlyphCounters, PlacedMask, RunFallback, RunToPlace};
 use crate::surfaces::gpu_painter::{
     DrawList, GpuPainter, PainterCounters, PainterLists, WholeSkiaPaint, target_texture_is_current,
 };
@@ -103,6 +103,7 @@ use crate::surfaces::paint_check::PaintCheck;
 use crate::surfaces::painter_calls;
 use crate::surfaces::painting_surface::{PaintingSurface, PixelRange};
 use crate::surfaces::path_coverage::{CoverageCounters, PathCoverages};
+use crate::surfaces::shape_draws::{to_gpu_float_rect, to_gpu_int_rect};
 use crate::surfaces::shared_texture::{FrameSignal, SharedTexture, SharedTextures, WorkDoneFile};
 use crate::surfaces::tile_rasters::TileRasters;
 use crate::surfaces::video_textures::{VideoCounters, VideoFallback, VideoTextures};
@@ -112,7 +113,9 @@ use compositor_renderer::{
     Renderer, TargetPart, Texture, TransferFunction, Transform, wgpu,
 };
 use libcompositing_rust::host::FfiRasterPainter;
-use libgfx_rust::{Color, IntRect, IntSize};
+use libgfx_rust::font::FontFacts;
+use libgfx_rust::path::Path;
+use libgfx_rust::{AffineTransform, Color, IntRect, IntSize};
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -694,6 +697,13 @@ pub struct CanvasSkiaDraws {
     /// Whether Skia draws into transparent pixels of memory, which are then drawn over the texture, see
     /// `begin_canvas_skia_draws()`.
     pub overlay: bool,
+}
+
+/// The outlines of the glyphs of a run, see `GpuComposition::glyph_outlines()`.
+pub struct GlyphOutlines {
+    pub path: Path,
+    pub key: Vec<u8>,
+    pub facts: FontFacts,
 }
 
 /// A draw of a surface that the GPU does as Skia would.
@@ -1847,6 +1857,47 @@ impl GpuComposition {
         answer.drawing
     }
 
+    /// Whether the font of the run has glyphs in color, which a request under a skew tells apart.
+    pub(super) fn has_color_glyphs(&self, run: &FfiGlyphRun) -> bool {
+        self.glyph_run_drawing(&run.with_matrix(1.0, 1.0, 0.5, 0.0)) == GlyphRunDrawing::ColorGlyphs
+    }
+
+    /// The outlines of the glyphs of a run, which LibGfx gives as for SVG text on a path, each under the transform that
+    /// `place` makes of its position and of the ascent of the font, and the key of their coverage, which starts with
+    /// `kind`. None where the host does not hold the font.
+    pub(super) fn glyph_outlines(
+        &self,
+        run: &FfiGlyphRun,
+        glyphs: &[u8],
+        kind: u8,
+        place: impl Fn(f32, f32, f32) -> AffineTransform,
+    ) -> Option<GlyphOutlines> {
+        let font = self.glyph_run_font(run)?;
+        let facts = *font.facts();
+        let mapped: Vec<(u16, AffineTransform)> = glyphs
+            .as_chunks::<GLYPH_RECORD_SIZE>()
+            .0
+            .iter()
+            .map(|record| {
+                let (words, _) = record.as_chunks::<4>();
+                // NB: Skia takes 16 bits of a glyph id.
+                let glyph_id = u32::from_ne_bytes(words[2]) as u16;
+                let (x, y) = (f32::from_ne_bytes(words[0]), f32::from_ne_bytes(words[1]));
+                (glyph_id, place(x, y, facts.ascent))
+            })
+            .collect();
+        let path = Path::from_mapped_glyphs(&font, &mapped);
+        let mut key = vec![kind];
+        key.extend_from_slice(&run.font_id.to_le_bytes());
+        for value in mapped.iter().flat_map(|(_, transform)| transform.values) {
+            key.extend_from_slice(&value.to_bits().to_le_bytes());
+        }
+        for (glyph_id, _) in &mapped {
+            key.extend_from_slice(&glyph_id.to_le_bytes());
+        }
+        Some(GlyphOutlines { path, key, facts })
+    }
+
     /// Whether the surface is the target of a painter of the GPU that is open.
     pub(super) fn is_target_of_open_painter(&self, surface: &Rc<PaintingSurface>) -> bool {
         self.painters
@@ -1896,7 +1947,7 @@ impl GpuComposition {
             let (GpuSide::Texture(source_side), GpuSide::Texture(target_side)) = (&*source_side, &*target_side) else {
                 unreachable!("both surfaces have a texture");
             };
-            let whole = to_renderer_float_rect(rect_of_size(source.size()));
+            let whole = to_gpu_float_rect(rect_of_size(source.size()));
             if let Some(view) = &converted {
                 self.render(
                     &target_side.texture,
@@ -2319,7 +2370,7 @@ impl GpuComposition {
         let pending = self
             .renderer
             .borrow_mut()
-            .start_read_back(&side.texture, to_renderer_rect(rect));
+            .start_read_back(&side.texture, to_gpu_int_rect(rect));
         side.pending_read_back = pending.map(|pending| (pending, rect));
         let mut frame = self.frame.borrow_mut();
         frame.canvas.count_read_back_started(byte_count(IntSize {
@@ -2491,7 +2542,7 @@ impl GpuComposition {
         let start = Instant::now();
         self.renderer
             .borrow_mut()
-            .upload(texture, to_renderer_rect(rect), pixels, stride);
+            .upload(texture, to_gpu_int_rect(rect), pixels, stride);
         let mut frame = self.frame.borrow_mut();
         frame.upload_bytes += byte_count(IntSize {
             width: rect.width,
@@ -2510,7 +2561,7 @@ impl GpuComposition {
         let read = self
             .renderer
             .borrow_mut()
-            .read_back(texture, to_renderer_rect(rect), pixels, stride);
+            .read_back(texture, to_gpu_int_rect(rect), pixels, stride);
         if read.is_err() {
             ak::warnln!("Compositor: Reading pixels back from a texture failed");
         }
@@ -2845,7 +2896,7 @@ impl GpuComposition {
             self.render(
                 &target_side.texture,
                 &[
-                    Draw::SetScissor(Some(to_renderer_rect(draw.scissor))),
+                    Draw::SetScissor(Some(to_gpu_int_rect(draw.scissor))),
                     Draw::DrawTexture {
                         texture: &source_side.texture,
                         source: draw.source,
@@ -2876,7 +2927,7 @@ impl GpuComposition {
         self.render(
             &side.texture,
             &[
-                Draw::SetScissor(Some(to_renderer_rect(clip))),
+                Draw::SetScissor(Some(to_gpu_int_rect(clip))),
                 Draw::Clear(compositor_renderer::Color::from_argb(color.0)),
             ],
         );
@@ -3007,7 +3058,7 @@ impl GpuComposition {
         let first = rect.y as usize * stride + rect.x as usize * 4;
         self.renderer
             .borrow_mut()
-            .upload(texture, to_renderer_rect(rect), &pixels[first..], stride);
+            .upload(texture, to_gpu_int_rect(rect), &pixels[first..], stride);
         let mut frame = self.frame.borrow_mut();
         if is_shown_from_texture(surface) {
             frame.temporary_copy_uploads += 1;
@@ -3037,7 +3088,7 @@ impl GpuComposition {
         let read = self
             .renderer
             .borrow_mut()
-            .read_back(texture, to_renderer_rect(rect), &mut pixels[first..], stride);
+            .read_back(texture, to_gpu_int_rect(rect), &mut pixels[first..], stride);
         if read.is_err() {
             ak::warnln!("Compositor: Reading the pixels of a surface back from its texture failed");
         }
@@ -3350,8 +3401,8 @@ fn draw_nearest(
     }
     Some(SurfaceDraw {
         scissor: clip,
-        source: to_renderer_float_rect(source_rect),
-        destination: to_renderer_float_rect(target_rect),
+        source: to_gpu_float_rect(source_rect),
+        destination: to_gpu_float_rect(target_rect),
         transform: scale_translate_transform(state),
         filter: Filter::Nearest,
         replaces_every_pixel: copies && drawn == rect_of_size(target_size),
@@ -3420,12 +3471,4 @@ fn spare_texture_bytes(spares: &[(Texture, Instant)]) -> u64 {
 
 fn byte_count(size: IntSize) -> u64 {
     size.width as u64 * size.height as u64 * 4
-}
-
-fn to_renderer_rect(rect: IntRect) -> compositor_renderer::IntRect {
-    compositor_renderer::IntRect::new(rect.x, rect.y, rect.width, rect.height)
-}
-
-fn to_renderer_float_rect(rect: IntRect) -> Rect {
-    Rect::new(rect.x as f32, rect.y as f32, rect.width as f32, rect.height as f32)
 }

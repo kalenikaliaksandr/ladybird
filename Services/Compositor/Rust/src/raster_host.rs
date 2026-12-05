@@ -272,6 +272,7 @@ pub struct FfiCanvasState {
 }
 
 /// A glyph run that the GPU painter draws, with what the host needs to find the Skia font that Skia draws it with.
+#[derive(Clone, Copy)]
 #[repr(C)]
 pub struct FfiGlyphRun {
     pub context_id: u64,
@@ -295,6 +296,44 @@ pub struct FfiGlyphRun {
     /// Whether the run is text of a 2D canvas, which is drawn without hinting and without a snap to the baseline, at
     /// a scale of 1. The context is then the WebContent of the canvas, whose canvas host holds the font.
     pub canvas_text: bool,
+}
+
+impl FfiGlyphRun {
+    /// A run under the identity matrix, without LCD masks.
+    pub fn new(
+        context_id: u64,
+        resources: PaintingResources,
+        font_id: u64,
+        scale: f32,
+        font_smoothing: u8,
+        surface: *const PaintingSurface,
+        canvas_text: bool,
+    ) -> Self {
+        Self {
+            context_id,
+            resources,
+            font_id,
+            scale,
+            font_smoothing,
+            matrix_scale_x: 1.0,
+            matrix_scale_y: 1.0,
+            matrix_skew_x: 0.0,
+            matrix_skew_y: 0.0,
+            surface,
+            lcd: false,
+            canvas_text,
+        }
+    }
+
+    pub fn with_matrix(self, scale_x: f32, scale_y: f32, skew_x: f32, skew_y: f32) -> Self {
+        Self {
+            matrix_scale_x: scale_x,
+            matrix_scale_y: scale_y,
+            matrix_skew_x: skew_x,
+            matrix_skew_y: skew_y,
+            ..self
+        }
+    }
 }
 
 /// How Skia draws the glyphs of a run.

@@ -332,7 +332,7 @@ pub fn blend_mode_of_operator(operator: CompositingAndBlendingOperator) -> Blend
     }
 }
 
-fn gpu_color(color: Color) -> GpuColor {
+pub(super) fn gpu_color(color: Color) -> GpuColor {
     GpuColor::from_argb(color.0)
 }
 
@@ -413,7 +413,7 @@ pub(super) fn fill_rect(
                         return Ok(());
                     }
                     ShapeDraw::FillRect {
-                        rect: to_gpu_rect(whole),
+                        rect: to_gpu_float_rect(whole),
                         transform: Transform::IDENTITY,
                         paint,
                         blend_mode,
@@ -606,7 +606,7 @@ pub(super) fn ring(
         rect.width - left - right,
         rect.height - top - bottom,
     );
-    let outer = to_gpu_rect(rect);
+    let outer = to_gpu_float_rect(rect);
     let radii = radii_of(command.corner_radii);
     let m = &context.matrix.elements;
     let translates_by_whole_pixels = is_scale_translate(&context.matrix)
@@ -657,7 +657,7 @@ pub(super) fn ring(
         bottom_right: inner_corner(corners.bottom_right, right, bottom),
         bottom_left: inner_corner(corners.bottom_left, left, bottom),
     };
-    let inner = to_gpu_rect(inner);
+    let inner = to_gpu_float_rect(inner);
     let start = out.draws.len();
     fill_rounded_rect(context, outer, radii, command.color, out)?;
     for (_, cut) in &mut out.draws[start..] {
@@ -938,7 +938,7 @@ fn coverage_region(context: &ShapeContext<'_>, local: [f32; 4], margin: i32) -> 
 }
 
 /// The bytes of a span of the payload of a command.
-fn span_bytes(payload: &[u8], span: DisplayListDataSpan) -> Result<&[u8], LeafFallback> {
+pub(super) fn span_bytes(payload: &[u8], span: DisplayListDataSpan) -> Result<&[u8], LeafFallback> {
     let start = span.offset as usize;
     payload
         .get(start..start + span.size as usize)
@@ -1554,7 +1554,7 @@ pub(super) fn rect_outline(
     if rect.width <= 0 || rect.height <= 0 {
         return Err(LeafFallback::Shape);
     }
-    let rect = to_gpu_rect(rect);
+    let rect = to_gpu_float_rect(rect);
     let outer = Rect::new(rect.x - 0.5, rect.y - 0.5, rect.width + 1.0, rect.height + 1.0);
     let inner = Rect::new(rect.x + 0.5, rect.y + 0.5, rect.width - 1.0, rect.height - 1.0);
     outlined(
@@ -1725,7 +1725,7 @@ fn thumb_without_antialiasing(
                 IntRect::new(start_column, row, stop_column - start_column, end - row).intersected(context.scissor);
             if !rect.is_empty() {
                 out.push(ShapeDraw::FillRect {
-                    rect: to_gpu_rect(rect),
+                    rect: to_gpu_float_rect(rect),
                     transform: Transform::IDENTITY,
                     paint: ShapePaint::Color(gpu_color(color)),
                     blend_mode: BlendMode::SourceOver,
@@ -1786,6 +1786,22 @@ fn thumb_without_antialiasing(
     Ok(())
 }
 
-fn to_gpu_rect(rect: IntRect) -> Rect {
+pub(super) fn to_gpu_float_rect(rect: IntRect) -> Rect {
     Rect::new(rect.x as f32, rect.y as f32, rect.width as f32, rect.height as f32)
+}
+
+pub(super) fn to_gpu_int_rect(rect: IntRect) -> GpuIntRect {
+    GpuIntRect::new(rect.x, rect.y, rect.width, rect.height)
+}
+
+/// The pixels between the edges (left, top, right, bottom), where each edge is a whole pixel. None otherwise.
+pub(super) fn whole_pixels(edges: [f32; 4]) -> Option<IntRect> {
+    if !edges
+        .iter()
+        .all(|edge| edge.is_finite() && *edge == edge.floor() && edge.abs() < 1e9)
+    {
+        return None;
+    }
+    let [left, top, right, bottom] = edges.map(|edge| edge as i32);
+    Some(IntRect::new(left, top, right - left, bottom - top))
 }

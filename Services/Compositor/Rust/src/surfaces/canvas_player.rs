@@ -66,7 +66,7 @@
 
 use crate::raster_host::{
     Canvas2DPainting, ColorSpaceKind, FfiCanvasState, FfiGlyphRun, FfiImageFramePixels, GlyphMaskFormat,
-    GlyphRunDrawing, ImageFramePixelFormat, PaintingResources,
+    ImageFramePixelFormat, PaintingResources,
 };
 use crate::surfaces::canvas_memory_draws::{
     MemoryBlend, MemoryDraw, MemorySource, color_of_clear, premultiplied_color,
@@ -904,7 +904,7 @@ impl CanvasPlayer {
         let Some((overlay, rect)) = composition.end_canvas_skia_draws(&self.surface, draws) else {
             return;
         };
-        let pixels = Rect::new(rect.x as f32, rect.y as f32, rect.width as f32, rect.height as f32);
+        let pixels = shape_draws::to_gpu_float_rect(rect);
         let draw = PendingDraw {
             leaf: Leaf::Image {
                 texture: overlay,
@@ -1150,7 +1150,7 @@ impl CanvasPlayer {
         // The pixels of the filtered draw that the composites read: where it lands, and where its shadow comes from.
         let shadow_source = shadow.map(|node| match node {
             FilterNode::DropShadowOnly { dx, dy, sigma_x, .. } => {
-                let reach = shadow_reach(sigma_x);
+                let reach = filter_graphs::shadow_reach(sigma_x);
                 let [left, top, right, bottom] = edges(output);
                 let (dx, dy) = (f64::from(dx), f64::from(dy));
                 [
@@ -1252,12 +1252,7 @@ impl CanvasPlayer {
                     &filtered,
                     part,
                     &[
-                        Draw::SetScissor(Some(GpuIntRect::new(
-                            filtered_region.x,
-                            filtered_region.y,
-                            filtered_region.width,
-                            filtered_region.height,
-                        ))),
+                        Draw::SetScissor(Some(shape_draws::to_gpu_int_rect(filtered_region))),
                         Draw::Clear(GpuColor::default()),
                         Draw::DrawFiltered(&filtered_layer),
                     ],
@@ -1430,7 +1425,7 @@ impl CanvasPlayer {
         composition.render(
             &layer,
             &[
-                Draw::SetScissor(Some(GpuIntRect::new(region.x, region.y, region.width, region.height))),
+                Draw::SetScissor(Some(shape_draws::to_gpu_int_rect(region))),
                 Draw::Clear(GpuColor::default()),
             ],
         );
@@ -2313,20 +2308,9 @@ impl CanvasPlayer {
             if count == 0 {
                 continue;
             }
-            let request = FfiGlyphRun {
-                context_id: self.client,
-                resources: PaintingResources::Page,
-                font_id: run.font_id.0,
-                scale: 1.0,
-                font_smoothing: CANVAS_FONT_SMOOTHING,
-                matrix_scale_x: matrix.a() * horizontal_scale,
-                matrix_scale_y: matrix.d(),
-                matrix_skew_x: 0.0,
-                matrix_skew_y: 0.0,
-                surface: Rc::as_ptr(&self.surface),
-                lcd: false,
-                canvas_text: true,
-            };
+            let request =
+                self.glyph_request(run.font_id.0)
+                    .with_matrix(matrix.a() * horizontal_scale, matrix.d(), 0.0, 0.0);
             let to_place = RunToPlace {
                 glyphs: run_glyphs,
                 scale: 1.0,
@@ -2366,6 +2350,19 @@ impl CanvasPlayer {
             self.push(composition, draw, command.bounds);
         }
         Ok(kind)
+    }
+
+    /// A request for the glyphs of a run of canvas text in the font, drawn into the canvas.
+    fn glyph_request(&self, font_id: u64) -> FfiGlyphRun {
+        FfiGlyphRun::new(
+            self.client,
+            PaintingResources::Page,
+            font_id,
+            1.0,
+            CANVAS_FONT_SMOOTHING,
+            Rc::as_ptr(&self.surface),
+            true,
+        )
     }
 
     /// Text drawn as the outlines of its glyphs, filled with the paint of the draw with the nonzero rule: text with a
@@ -2412,64 +2409,27 @@ impl CanvasPlayer {
             if count == 0 || count > MOST_GLYPHS_OF_A_RUN {
                 continue;
             }
-            let request = |skew: f32| FfiGlyphRun {
-                context_id: self.client,
-                resources: PaintingResources::Page,
-                font_id: run.font_id.0,
-                scale: 1.0,
-                font_smoothing: CANVAS_FONT_SMOOTHING,
-                matrix_scale_x: 1.0,
-                matrix_scale_y: 1.0,
-                matrix_skew_x: skew,
-                matrix_skew_y: 0.0,
-                surface: Rc::as_ptr(&self.surface),
-                lcd: false,
-                canvas_text: true,
-            };
-            // A request under a skew tells a font with glyphs in color apart.
-            if composition.glyph_run_drawing(&request(0.5)) == GlyphRunDrawing::ColorGlyphs {
+            let request = self.glyph_request(run.font_id.0);
+            if composition.has_color_glyphs(&request) {
                 return Err(Reason::Text);
             }
             // The Skia player draws nothing of a run whose font it does not hold.
-            let Some(font) = composition.glyph_run_font(&request(0.0)) else {
+            let Some(run_outlines) = composition.glyph_outlines(&request, run_glyphs, b'G', |x, y, ascent| {
+                AffineTransform::new(
+                    horizontal_scale,
+                    0.0,
+                    0.0,
+                    1.0,
+                    draw.translation.x + x * horizontal_scale,
+                    draw.translation.y + y + ascent,
+                )
+            }) else {
                 continue;
             };
-            let facts = font.facts();
-            if facts.has_synthetic_bold {
+            if run_outlines.facts.has_synthetic_bold {
                 return Err(Reason::Text);
             }
-            let ascent = facts.ascent;
-            let mapped: Vec<(u16, libgfx_rust::AffineTransform)> = run_glyphs
-                .as_chunks::<GLYPH_RECORD_SIZE>()
-                .0
-                .iter()
-                .map(|record| {
-                    let (words, _) = record.as_chunks::<4>();
-                    let x = f32::from_ne_bytes(words[0]);
-                    let y = f32::from_ne_bytes(words[1]);
-                    // NB: Skia takes 16 bits of a glyph id.
-                    let glyph_id = u32::from_ne_bytes(words[2]) as u16;
-                    let transform = AffineTransform::new(
-                        horizontal_scale,
-                        0.0,
-                        0.0,
-                        1.0,
-                        draw.translation.x + x * horizontal_scale,
-                        draw.translation.y + y + ascent,
-                    );
-                    (glyph_id, transform)
-                })
-                .collect();
-            let path = Path::from_mapped_glyphs(&font, &mapped);
-            let mut key = vec![b'G'];
-            key.extend_from_slice(&run.font_id.0.to_le_bytes());
-            for value in mapped.iter().flat_map(|(_, transform)| transform.values) {
-                key.extend_from_slice(&value.to_bits().to_le_bytes());
-            }
-            for (glyph_id, _) in &mapped {
-                key.extend_from_slice(&glyph_id.to_le_bytes());
-            }
-            outlines.push((path, key));
+            outlines.push((run_outlines.path, run_outlines.key));
         }
         // A shadow in one color: the coverage of the outlines moved by the offset, see `shadow_of_coverage()`. Text with
         // another paint casts its shadow through a layer, see `shadow_fallback()`.
@@ -3066,7 +3026,7 @@ impl CanvasPlayer {
             self.render_pending(composition);
         }
         let layer = composition.take_layer_texture(self.size);
-        let scissor = GpuIntRect::new(region.x, region.y, region.width, region.height);
+        let scissor = shape_draws::to_gpu_int_rect(region);
         let mut draws = vec![Draw::SetScissor(Some(scissor)), Draw::Clear(GpuColor::default())];
         draws.extend(shapes.draws.iter().map(|(draw, _)| draw.as_draw(None)));
         composition.render(&layer, &draws);
@@ -3921,7 +3881,7 @@ fn render_draws(
                 Some(graph),
             ) => Some(FilteredTexture {
                 texture: layer,
-                source: GpuIntRect::new(texels.x, texels.y, texels.width, texels.height),
+                source: shape_draws::to_gpu_int_rect(*texels),
                 x: region.x,
                 y: region.y,
                 graph,
@@ -3943,7 +3903,7 @@ fn render_draws(
     for ((((draw, pattern), inner), shadow), filtered) in
         pending.iter().zip(&patterns).zip(&inner).zip(&shadows).zip(&filtered)
     {
-        let draw_scissor = GpuIntRect::new(draw.scissor.x, draw.scissor.y, draw.scissor.width, draw.scissor.height);
+        let draw_scissor = shape_draws::to_gpu_int_rect(draw.scissor);
         if scissor != Some(draw_scissor) {
             draws.push(Draw::SetScissor(Some(draw_scissor)));
             scissor = Some(draw_scissor);
@@ -4203,7 +4163,7 @@ fn clip_to(
                     f: matrix.f(),
                 },
                 fill_rule: fill_rule_of(clip.winding_rule),
-                region: GpuIntRect::new(bounds.x, bounds.y, bounds.width, bounds.height),
+                region: shape_draws::to_gpu_int_rect(bounds),
             };
             let coverage = composition.coverages().borrow_mut().coverage(&fill, || {
                 Some(path_elements(
@@ -4331,15 +4291,6 @@ fn shadow_node(
     Ok((node, fraction))
 }
 
-/// What Skia reads around the blur of a drop shadow on an axis: 3 sigmas, rounded up.
-fn shadow_reach(sigma: f32) -> i64 {
-    if sigma > 0.0 {
-        (3.0 * f64::from(sigma)).ceil().min(1e6) as i64
-    } else {
-        0
-    }
-}
-
 fn union_of_edges(a: [i64; 4], b: [i64; 4]) -> [i64; 4] {
     [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
 }
@@ -4408,19 +4359,7 @@ fn whole_pixels_of(matrix: AffineTransform, rect: FloatRect) -> Option<IntRect> 
     if !is_scale_translate(matrix) {
         return None;
     }
-    let mapped = map_rect(matrix, [rect.x, rect.y, rect.right(), rect.bottom()]);
-    if !mapped
-        .iter()
-        .all(|edge| edge.is_finite() && *edge == edge.floor() && edge.abs() < 1e9)
-    {
-        return None;
-    }
-    Some(IntRect::new(
-        mapped[0] as i32,
-        mapped[1] as i32,
-        (mapped[2] - mapped[0]) as i32,
-        (mapped[3] - mapped[1]) as i32,
-    ))
+    shape_draws::whole_pixels(map_rect(matrix, [rect.x, rect.y, rect.right(), rect.bottom()]))
 }
 
 /// The draw into memory of a coverage of a path in the premultiplied color, within the clip. None draws nothing.

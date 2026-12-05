@@ -36,6 +36,7 @@
 
 use crate::raster_host::FfiCanvasState;
 use crate::surfaces::gpu_painter::LeafFallback;
+use crate::surfaces::shape_draws::to_gpu_float_rect;
 use compositor_renderer::{BlendMode, Draw, Filter, Rect, SourceConstraint, Texture, Tiling, Transform};
 use libcompositing_rust::display_list::commands::DrawTiledDecodedImageFrame;
 use libgfx_rust::{FloatMatrix4x4, FloatRect, IntRect, ScalingMode};
@@ -124,12 +125,11 @@ pub fn surface_draw(
     transform: Transform,
     filter: Filter,
 ) -> ImageDraw {
-    let rect = |rect: IntRect| Rect::new(rect.x as f32, rect.y as f32, rect.width as f32, rect.height as f32);
     ImageDraw {
         texture,
         shape: ImageShape::Rect {
-            source: rect(source_rect),
-            destination: rect(target_rect),
+            source: to_gpu_float_rect(source_rect),
+            destination: to_gpu_float_rect(target_rect),
             constraint: if filter == Filter::Nearest {
                 SourceConstraint::Strict
             } else {
