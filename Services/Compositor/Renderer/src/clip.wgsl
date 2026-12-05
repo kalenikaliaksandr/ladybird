@@ -85,6 +85,10 @@ fn clip_shapes(header: u32, pixel: vec2<f32>) -> f32 {
         let factor = select(value, 1.0 - value, head.y != 0.0);
         let twice = select(factor, factor * factor, repeats >= 2.0);
         coverage *= select(twice, twice * factor, repeats >= 3.0);
+        // The shapes after one that leaves nothing change nothing, as the pixels outside a part of a split plane.
+        if coverage <= 0.0 {
+            return 0.0;
+        }
     }
     // NaN, from values too large for floats, clips the pixel.
     return select(0.0, min(coverage, 1.0), coverage > 0.0);
