@@ -25,9 +25,8 @@ struct InstanceInput {
     @location(9) radii_y: vec4<f32>,
     // Premultiplied RGBA. Texture draws multiply the texels by it, and gradient fills the gradient color.
     @location(10) color: vec4<f32>,
-    // Bit 0: an antialiased fill, or a bilinear texture draw. Bit 1: a texture draw with an opacity below 1. Bit 2: a
-    // texture draw from a mask, which multiplies the color by the red channel of the texel, or a masked texture draw by
-    // the luminance of its mask. Bits 1 and 2 of a fill: see QUAD_SHIFT. Bit 3 of a fill: see RING. Bit 4: see SHADOW.
+    // Bit 0: an antialiased fill, or a bilinear texture draw. Bit 2: a masked texture draw by the luminance of its mask.
+    // Bits 1 and 2 of a fill: see QUAD_SHIFT. Bit 3 of a fill: see RING. Bit 4: see SHADOW.
     // The bits from PAINT_SHIFT up: for fills with a gradient, the first texel of the gradient in clip_data plus 1,
     // else 0.
     @location(11) flags: u32,
@@ -305,31 +304,13 @@ fn source_texel(varyings: Varyings) -> vec2<f32> {
     return q.xy / q.z;
 }
 
-// Returns the premultiplied color that a texture draw blends for a texel of the source.
-fn texture_color(varyings: Varyings, color: vec4<f32>) -> vec4<f32> {
-    if (varyings.flags & 2u) != 0u {
-        // Skia's CPU blitter draws a layer with an opacity as (source * scale + destination * destination_scale) / 256,
-        // rounded down, where the scale is the 8-bit opacity plus 1. The source part goes out as the color, and the
-        // alpha makes the blending scale the destination by the same factor.
-        let scale = round(varyings.color.a * 255.0) + 1.0;
-        let source = round(color * 255.0);
-        let product = 65535.0 - source.a * scale;
-        let destination_scale = floor((product + floor(product / 256.0)) / 256.0);
-        return vec4<f32>(source.rgb * scale / (256.0 * 255.0), (256.0 - destination_scale) / 256.0);
-    }
-    return varyings.color * color;
-}
-
 @fragment
 fn texture_fragment(input: Varyings) -> @location(0) vec4<f32> {
     var varyings = input;
     varyings.position = in_target(input.position);
     let clip = draw_clip_coverage(varyings);
     let color = sample_source(source_texture, source_texel(varyings), varyings.rect, (varyings.flags & 1u) != 0u);
-    if (varyings.flags & 4u) != 0u {
-        return varyings.color * color.r * clip;
-    }
-    return texture_color(varyings, color) * clip;
+    return varyings.color * color * clip;
 }
 
 // A texture draw whose texels are multiplied by a mask: by the alpha of the texel of the mask, or with bit 2 of the
@@ -349,5 +330,5 @@ fn masked_texture_fragment(input: Varyings) -> @location(0) vec4<f32> {
     // it.
     let luminance = dot(mask.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
     let value = select(mask.a, luminance, (varyings.flags & 4u) != 0u);
-    return texture_color(varyings, color * value) * clip;
+    return varyings.color * color * value * clip;
 }
