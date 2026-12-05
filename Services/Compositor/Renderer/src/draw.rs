@@ -229,13 +229,12 @@ impl CornerRadii {
 /// specification, on premultiplied colors.
 ///
 /// Where a pixel is partly covered, by antialiasing or by a clip with coverage c, it gets
-/// destination + (result - destination) * c, as Skia gives it. For SourceOver, DestinationOver, DestinationOut,
-/// SourceAtop and Xor, this is the same as the result for the source times c. For Plus, Skia multiplies the source by c
-/// before the sum is clamped, and the renderer does the same.
+/// destination + (result - destination) * c. For SourceOver, DestinationOver, DestinationOut, SourceAtop and Xor, this
+/// is the same as the result for the source times c. For Plus, the source is multiplied by c before the sum is clamped.
 ///
 /// SourceOver, Source, Clear, DestinationOver, DestinationOut, SourceAtop, Xor, Plus and Screen use the blending of the
 /// GPU. The other operators read the pixels that the list drew before them: the renderer copies those pixels first, see
-/// `Draw`. For most of them, the renderer rounds as Skia's CPU raster backend does, see blend.wgsl.
+/// `Draw`, and computes the operator in floats, see blend.wgsl.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum BlendMode {
     /// out = source + destination * (1 - source alpha).
@@ -263,10 +262,9 @@ pub enum BlendMode {
     Xor,
     /// out = min(source + destination, 1), the "lighter" operator of canvas.
     Plus,
-    /// out = min(source + destination, 1), with the coverage applied after the clamp, as Skia's runtime blender for
-    /// plus-lighter gives it.
+    /// out = min(source + destination, 1), with the coverage applied after the clamp.
     PlusLighter,
-    /// The formula that Ladybird gives Skia for plus-darker, on each channel:
+    /// Plus-darker, on each channel:
     /// out = clamp(clamp(destination alpha + source alpha) - clamp(destination alpha - destination)
     /// - clamp(source alpha - source)), where clamp() limits a value to 0 to 1.
     PlusDarker,
