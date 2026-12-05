@@ -120,6 +120,11 @@ impl Canvas2DStream {
         self.pending.command_count
     }
 
+    /// The number of image frames that the records of the stream hold.
+    pub(crate) fn pending_image_frame_count(&self) -> usize {
+        self.pending.image_frames.len()
+    }
+
     /// The records that the stream holds, one per line, for tests.
     fn dump(&self) -> String {
         libweb_rust::dump_canvas_2d_tapes(

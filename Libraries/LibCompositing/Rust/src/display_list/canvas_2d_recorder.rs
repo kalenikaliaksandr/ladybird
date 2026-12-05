@@ -16,9 +16,13 @@ use libgfx_rust::{
 };
 use libipc_rust::wire::{Decode, Encode};
 
-/// The number of commands that the shared stream carries to the Compositor at most in one batch. A batch holds the
-/// image frames of its commands, each a bitmap that an IPC attachment carries, so it has to stay small.
-pub const MAX_PENDING_COMMANDS: usize = 64;
+/// The number of commands that the shared stream carries to the Compositor at most in one batch. Each batch costs a
+/// message and a play of its commands on both sides, so larger batches cost less per command.
+pub const MAX_PENDING_COMMANDS: usize = 1024;
+
+/// The number of image frames that one batch holds at most. Each is a bitmap that an IPC attachment carries, so their
+/// number has to stay small.
+pub const MAX_PENDING_IMAGE_FRAMES: usize = 64;
 
 // The values of Gfx::AlphaType.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
@@ -80,6 +84,8 @@ pub trait Transport {
     fn record_present(&self);
     /// The number of records that the shared stream holds for every canvas.
     fn pending_command_count(&self) -> usize;
+    /// The number of image frames that the records of the shared stream hold.
+    fn pending_image_frame_count(&self) -> usize;
     fn flush(&self);
 
     /// Unpremultiplied pixels come back as RGBA8888, premultiplied pixels as BGRA8888, in the color space.
@@ -144,7 +150,9 @@ impl<T: Transport> Recorder<T> {
     /// Sends the shared stream once it holds a batch. A caller does this before it adds the resources of what it
     /// records, so that they travel in the batch of the records that name them.
     pub fn prepare_to_record(&self) {
-        if self.transport.pending_command_count() >= MAX_PENDING_COMMANDS {
+        if self.transport.pending_command_count() >= MAX_PENDING_COMMANDS
+            || self.transport.pending_image_frame_count() >= MAX_PENDING_IMAGE_FRAMES
+        {
             self.transport.flush();
         }
     }
@@ -370,6 +378,10 @@ mod tests {
 
         fn pending_command_count(&self) -> usize {
             self.pending_command_count.get()
+        }
+
+        fn pending_image_frame_count(&self) -> usize {
+            0
         }
 
         fn flush(&self) {
