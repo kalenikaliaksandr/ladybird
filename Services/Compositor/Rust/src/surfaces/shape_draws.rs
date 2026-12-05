@@ -10,11 +10,9 @@
 //!   on whole pixels, it is a fill of those pixels.
 //! - fill_rect_with_rounded_corners: an antialiased rounded rect, or a rect without radii.
 //! - FillRoundedRectRing: the outer rounded rect without the inner one, whose radii are the outer radii less the widths
-//!   of the edges beside them. A ring without radii under a translation by whole pixels is four bands of whole pixels.
-//!   Otherwise the outer shape is drawn under a clip that takes the inner shape away, the cutout. The renderer draws an
-//!   antialiased fill with a color under a cutout as one ring of its own, see `ShapeDraw::as_ring()`, whose coverage is
-//!   the outer coverage less the inner one: the exact area of the ring, also where both edges cross a pixel, and
-//!   nothing where an edge without width puts the inner outline on the outer one.
+//!   of the edges beside them: one ring of the renderer, whose coverage is the outer coverage less the inner one, the
+//!   exact area of the ring, also where both edges cross a pixel, and nothing where an edge without width puts the
+//!   inner outline on the outer one.
 //! - FillPath with a color: the coverage of the path, with its winding rule and compositing operator. A path of rounded
 //!   rects that lie apart, see rounded_rect_paths.rs, is a fill of each rounded rect. With a gradient paint style, it
 //!   is the same coverage with the gradient, see gradient_draws.rs.
@@ -40,16 +38,16 @@ use crate::surfaces::canvas_state::{
 };
 use crate::surfaces::gpu_painter::LeafFallback;
 use crate::surfaces::gradient_draws::{self, Fill, GradientCache};
-use crate::surfaces::native_clips::{NativeElement, NativeShape, affine_of, mapped_rounded_rect, radii_of};
+use crate::surfaces::native_clips::{affine_of, mapped_rounded_rect, radii_of};
 use crate::surfaces::path_coverage::{
     CoverageFailure, Fills, PathCoverages, PathFill, Sampling, fill_rule_of, path_elements, projected_path,
     push_floats_key,
 };
 use crate::surfaces::rounded_rect_paths::rounded_rects_of_contours;
 use compositor_renderer::{
-    AffineTransform, BlendMode, ClipMode, Color as GpuColor, CornerRadii, CornerRadius, Coverage, Draw, FillRule,
-    Filter, Gradient, IntRect as GpuIntRect, Paint, PathElement, Pattern, Point, Rect, RoundedRect, RoundedRectRing,
-    Texture, Transform,
+    AffineTransform, BlendMode, Color as GpuColor, CornerRadii, CornerRadius, Coverage, Draw, FillRule, Filter,
+    Gradient, IntRect as GpuIntRect, Paint, PathElement, Pattern, Point, Rect, RoundedRect, RoundedRectRing, Texture,
+    Transform,
 };
 use libcompositing_rust::display_list::commands::{
     DisplayListDataSpan, DisplayListPaintStyle, DisplayListPaintStyleType, DrawEllipse, DrawLine, DrawRect, FillPath,
@@ -122,6 +120,8 @@ pub enum ShapeDraw {
         opacity: f32,
         blend_mode: BlendMode,
     },
+    /// A ring of a color: the coverage of the outer rounded rect less that of the inner one.
+    Ring(RoundedRectRing<'static>),
 }
 
 impl ShapeDraw {
@@ -165,12 +165,13 @@ impl ShapeDraw {
                 opacity: *opacity,
                 blend_mode: *blend_mode,
             },
+            Self::Ring(ring) => Draw::FillRoundedRectRing(ring),
         }
     }
 
     /// The pattern of the renderer that the draw paints with, which `as_draw()` takes.
     pub fn pattern(&self) -> Option<Pattern<'_>> {
-        let ShapePaint::Pattern(pattern) = self.paint() else {
+        let Some(ShapePaint::Pattern(pattern)) = self.paint() else {
             return None;
         };
         Some(Pattern {
@@ -182,11 +183,13 @@ impl ShapeDraw {
         })
     }
 
-    pub fn paint(&self) -> &ShapePaint {
+    /// The paint of the draw, which a ring does not have.
+    pub fn paint(&self) -> Option<&ShapePaint> {
         match self {
             Self::FillRect { paint, .. } | Self::FillRoundedRect { paint, .. } | Self::FillCoverage { paint, .. } => {
-                paint
+                Some(paint)
             }
+            Self::Ring(_) => None,
         }
     }
 
@@ -200,58 +203,10 @@ impl ShapeDraw {
     /// The texels of the data of its gradient that the draw puts into the data texture of a list.
     pub fn gradient_texels(&self) -> usize {
         match self.paint() {
-            ShapePaint::Color(_) | ShapePaint::Pattern(_) => 0,
-            ShapePaint::Gradient(gradient) => gradient_draws::data_texels(gradient),
+            Some(ShapePaint::Color(_) | ShapePaint::Pattern(_)) => 0,
+            Some(ShapePaint::Gradient(gradient)) => gradient_draws::data_texels(gradient),
+            None => RING_DATA_TEXELS,
         }
-    }
-
-    /// The ring of the renderer that stands for this draw under a clip that takes the cutout away too. Where one edge
-    /// crosses a pixel, it gives the same pixels as the clip; where both do, it gives the exact area of the ring. The
-    /// renderer has one for an antialiased rect or rounded rect with a color, where the cutout is a rounded rect under
-    /// the same transform.
-    pub fn as_ring(&self, cutout: &NativeElement) -> Option<RoundedRectRing<'static>> {
-        let (rect, radii, transform, paint, blend_mode) = match self {
-            Self::FillRect {
-                rect,
-                transform,
-                paint,
-                blend_mode,
-                antialias: true,
-            } => (rect, CornerRadii::default(), transform, paint, blend_mode),
-            Self::FillRoundedRect {
-                rect,
-                radii,
-                transform,
-                paint,
-                blend_mode,
-            } => (rect, *radii, transform, paint, blend_mode),
-            _ => return None,
-        };
-        let ShapePaint::Color(color) = paint else {
-            return None;
-        };
-        let NativeElement {
-            shape:
-                NativeShape::RoundedRect {
-                    rect: inner,
-                    radii: inner_radii,
-                    transform: inner_transform,
-                },
-            mode: ClipMode::Difference,
-        } = cutout
-        else {
-            return None;
-        };
-        (transform == inner_transform).then_some(RoundedRectRing {
-            outer: RoundedRect { rect: *rect, radii },
-            inner: RoundedRect {
-                rect: *inner,
-                radii: *inner_radii,
-            },
-            transform: *transform,
-            paint: Paint::Color(*color),
-            blend_mode: *blend_mode,
-        })
     }
 }
 
@@ -261,20 +216,16 @@ pub const RING_DATA_TEXELS: usize = 3;
 /// The draws of one shape command.
 #[derive(Default)]
 pub struct Shapes {
-    /// Each draw, and whether it is drawn under the cutout too.
-    pub draws: Vec<(ShapeDraw, bool)>,
-    /// A clip element that takes the inside of a ring away, besides the clip of the save stack.
-    pub cutout: Option<NativeElement>,
+    pub draws: Vec<ShapeDraw>,
 }
 
 impl Shapes {
     pub fn clear(&mut self) {
         self.draws.clear();
-        self.cutout = None;
     }
 
     fn push(&mut self, draw: ShapeDraw) {
-        self.draws.push((draw, false));
+        self.draws.push(draw);
     }
 }
 
@@ -559,42 +510,6 @@ pub(super) fn ring(
     );
     let outer = to_gpu_float_rect(rect);
     let radii = radii_of(command.corner_radii);
-    let m = &context.matrix.elements;
-    let translates_by_whole_pixels = is_scale_translate(&context.matrix)
-        && m[0][0] == 1.0
-        && m[1][1] == 1.0
-        && m[0][3] == m[0][3].floor()
-        && m[1][3] == m[1][3].floor();
-    if !command.corner_radii.has_any_radius() && translates_by_whole_pixels {
-        let bands = [
-            (rect.x, rect.y, rect.width, top),
-            (rect.x, inner.y + inner.height, rect.width, bottom),
-            (rect.x, inner.y, left, inner.height),
-            (inner.x + inner.width, inner.y, right, inner.height),
-        ];
-        for (x, y, width, height) in bands {
-            if width > 0 && height > 0 {
-                let band = FloatRect {
-                    x: x as f32,
-                    y: y as f32,
-                    width: width as f32,
-                    height: height as f32,
-                };
-                fill_rect(
-                    context,
-                    band,
-                    &Fill::Color(command.color),
-                    BlendMode::SourceOver,
-                    true,
-                    out,
-                )?;
-            }
-        }
-        return Ok(());
-    }
-    if inner.is_empty() {
-        return fill_rounded_rect(context, outer, radii, command.color, out);
-    }
     let inner_corner = |corner: libgfx_rust::CornerRadius, horizontal_width: i32, vertical_width: i32| {
         CornerRadius::new(
             (corner.horizontal_radius - horizontal_width).max(0) as f32,
@@ -608,19 +523,15 @@ pub(super) fn ring(
         bottom_right: inner_corner(corners.bottom_right, right, bottom),
         bottom_left: inner_corner(corners.bottom_left, left, bottom),
     };
-    let inner = to_gpu_float_rect(inner);
-    let start = out.draws.len();
-    fill_rounded_rect(context, outer, radii, command.color, out)?;
-    for (_, cut) in &mut out.draws[start..] {
-        *cut = true;
-    }
-    placing(&context.matrix, inner)?;
-    let (rect, radii, transform) = mapped_rounded_rect(&context.matrix, inner, inner_radii);
-    out.cutout = Some(NativeElement {
-        shape: NativeShape::RoundedRect { rect, radii, transform },
-        mode: ClipMode::Difference,
-    });
-    Ok(())
+    outlined(
+        context,
+        outer,
+        to_gpu_float_rect(inner),
+        radii,
+        inner_radii,
+        command.color,
+        out,
+    )
 }
 
 /// The coverage of a path in its own space, within the local bounds, under the matrix of the context. Under an affine
@@ -1517,7 +1428,8 @@ pub(super) fn rect_outline(
     )
 }
 
-/// A fill of the outer shape without the inner one, which is empty where it has no area.
+/// A fill of the outer shape without the inner one, which is empty where it has no area: a ring of the renderer, whose
+/// coverage is the exact area of the ring, also where both edges cross a pixel.
 pub(super) fn outlined(
     context: &mut ShapeContext<'_>,
     outer: Rect,
@@ -1530,20 +1442,23 @@ pub(super) fn outlined(
     if color.alpha() == 0 {
         return Ok(());
     }
-    let start = out.draws.len();
-    fill_rounded_rect(context, outer, radii, color, out)?;
     if inner.width <= 0.0 || inner.height <= 0.0 {
-        return Ok(());
+        return fill_rounded_rect(context, outer, radii, color, out);
     }
-    for (_, cut) in &mut out.draws[start..] {
-        *cut = true;
-    }
+    placing(&context.matrix, outer)?;
     placing(&context.matrix, inner)?;
-    let (rect, radii, transform) = mapped_rounded_rect(&context.matrix, inner, inner_radii);
-    out.cutout = Some(NativeElement {
-        shape: NativeShape::RoundedRect { rect, radii, transform },
-        mode: ClipMode::Difference,
-    });
+    let (rect, radii, transform) = mapped_rounded_rect(&context.matrix, outer, radii);
+    let (inner, inner_radii, _) = mapped_rounded_rect(&context.matrix, inner, inner_radii);
+    out.push(ShapeDraw::Ring(RoundedRectRing {
+        outer: RoundedRect { rect, radii },
+        inner: RoundedRect {
+            rect: inner,
+            radii: inner_radii,
+        },
+        transform,
+        paint: Paint::Color(gpu_color(color)),
+        blend_mode: BlendMode::SourceOver,
+    }));
     Ok(())
 }
 

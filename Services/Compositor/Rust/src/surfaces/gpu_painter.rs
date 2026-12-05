@@ -53,7 +53,7 @@ use crate::surfaces::gpu_composition::{
 use crate::surfaces::gradient_draws::{self, Fill};
 use crate::surfaces::image_draws::{self, ImageDraw, ImageShape};
 use crate::surfaces::image_textures::ImageFallback;
-use crate::surfaces::native_clips::{self, ChainClip, ClipFallback, NativeClip, NativeElement, Placement};
+use crate::surfaces::native_clips::{self, ChainClip, ClipFallback, NativeClip, Placement};
 use crate::surfaces::painting_surface::PaintingSurface;
 use crate::surfaces::shadow_draws::{self, ShadowDraw};
 use crate::surfaces::shape_draws::{self, ShapeContext, ShapeDraw, Shapes, to_gpu_int_rect};
@@ -61,8 +61,8 @@ use crate::surfaces::tile_rasters::TileRasterKey;
 use crate::surfaces::video_textures::VideoFallback;
 use compositor_renderer::{
     Atlas, BackdropFilter, BackdropTexture, BlendMode, Clip, Color as GpuColor, Draw, Filter, FilterGraph,
-    FilteredTexture, MaskKind, MaskPlacement, Pattern, Rect, RoundedRect, RoundedRectRing, Shadow as RendererShadow,
-    SourceConstraint, TargetPart, Texture, Tiling, Transform,
+    FilteredTexture, MaskKind, MaskPlacement, Pattern, Rect, RoundedRect, Shadow as RendererShadow, SourceConstraint,
+    TargetPart, Texture, Tiling, Transform,
 };
 use libcompositing_rust::display_list::builder::read_command;
 use libcompositing_rust::display_list::commands::{
@@ -97,8 +97,6 @@ pub struct DrawList {
     glyph_masks: Vec<PlacedMask>,
     images: Vec<ImageDraw>,
     shapes: Vec<ShapeDraw>,
-    /// The rings of the list: shape draws under a cutout that the renderer draws as one draw each.
-    rings: Vec<RoundedRectRing<'static>>,
     shadow_draws: Vec<ShadowDraw>,
     filter_draws: Vec<FilterDraw>,
     /// What the draws take of what one render holds, see `ListBudget`.
@@ -132,7 +130,6 @@ impl DrawList {
             glyph_masks: Vec::new(),
             images: Vec::new(),
             shapes: Vec::new(),
-            rings: Vec::new(),
             shadow_draws: Vec::new(),
             filter_draws: Vec::new(),
             used: ListBudget::default(),
@@ -196,8 +193,9 @@ impl DrawList {
                 ShapeDraw::FillRect { blend_mode, .. }
                 | ShapeDraw::FillRoundedRect { blend_mode, .. }
                 | ShapeDraw::FillCoverage { blend_mode, .. } => source_over(*blend_mode),
+                ShapeDraw::Ring(ring) => source_over(ring.blend_mode),
             }),
-            ListedDraw::Glyphs { .. } | ListedDraw::Rings(_) | ListedDraw::Filter(_) => false,
+            ListedDraw::Glyphs { .. } | ListedDraw::Filter(_) => false,
         });
         if !movable {
             return false;
@@ -273,7 +271,7 @@ impl DrawList {
                     };
                     parent.push(&placed, draw);
                 }
-                ListedDraw::Glyphs { .. } | ListedDraw::Rings(_) | ListedDraw::Filter(_) => {
+                ListedDraw::Glyphs { .. } | ListedDraw::Filter(_) => {
                     unreachable!("a list with these draws does not move")
                 }
             }
@@ -322,14 +320,12 @@ impl DrawList {
         }
     }
 
-    /// Whether the list can take draws at these placements, which take `more` besides their clips, besides the draws
-    /// it holds, with what one render holds.
-    fn fits(&self, placements: [Option<&Placement>; 2], more: &ListBudget, budget: &ListBudget) -> bool {
+    /// Whether the list can take draws at this placement, which take `more` besides their clip, besides the draws it
+    /// holds, with what one render holds.
+    fn fits(&self, placement: &Placement, more: &ListBudget, budget: &ListBudget) -> bool {
         let mut used = self.used;
-        for placement in placements.into_iter().flatten() {
-            if let Some(clip) = &placement.clip {
-                used.add_clip(clip);
-            }
+        if let Some(clip) = &placement.clip {
+            used.add_clip(clip);
         }
         used.add(more);
         used.fits(budget)
@@ -353,52 +349,14 @@ impl DrawList {
         self.push(placement, ListedDraw::Images(start..self.images.len()));
     }
 
-    /// Adds the draws of a shape command. The draws that the cutout takes away from go to `cut`, which is where they
-    /// land with the cutout, or become rings where the renderer has a ring for each. Answers whether they became rings.
-    fn push_shapes(&mut self, placement: &Placement, cut: Option<&Placement>, shapes: &Shapes) -> bool {
-        let mut index = 0;
-        let mut has_rings = false;
-        while index < shapes.draws.len() {
-            let is_cut = shapes.draws[index].1;
-            let end = shapes.draws[index..]
-                .iter()
-                .position(|(_, cut)| *cut != is_cut)
-                .map_or(shapes.draws.len(), |length| index + length);
-            if is_cut
-                && let (Some(cut), Some(cutout)) = (cut, &shapes.cutout)
-                && shapes.draws[index..end]
-                    .iter()
-                    .all(|(draw, _)| draw.as_ring(cutout).is_some())
-            {
-                // Under a clip with a mask, the renderer makes the clip with the cutout itself, so the list counts it.
-                if let Some(clip) = &cut.clip {
-                    self.used.add_clip(clip);
-                }
-                let start = self.rings.len();
-                let rings = shapes.draws[index..end]
-                    .iter()
-                    .filter_map(|(draw, _)| draw.as_ring(cutout));
-                self.rings.extend(rings);
-                self.used.gradient_texels += (self.rings.len() - start) * shape_draws::RING_DATA_TEXELS;
-                self.push(placement, ListedDraw::Rings(start..self.rings.len()));
-                has_rings = true;
-                index = end;
-                continue;
-            }
-            let start = self.shapes.len();
-            for (draw, _) in &shapes.draws[index..end] {
-                self.used.coverage_bytes += draw.coverage_bytes();
-                self.used.gradient_texels += draw.gradient_texels();
-                self.shapes.push(draw.clone());
-            }
-            let placement = match (cut, is_cut) {
-                (Some(cut), true) => cut,
-                _ => placement,
-            };
-            self.push(placement, ListedDraw::Shapes(start..self.shapes.len()));
-            index = end;
+    fn push_shapes(&mut self, placement: &Placement, shapes: &Shapes) {
+        let start = self.shapes.len();
+        for draw in &shapes.draws {
+            self.used.coverage_bytes += draw.coverage_bytes();
+            self.used.gradient_texels += draw.gradient_texels();
+            self.shapes.push(draw.clone());
         }
-        has_rings
+        self.push(placement, ListedDraw::Shapes(start..self.shapes.len()));
     }
 
     fn push_filter(&mut self, placement: &Placement, draw: FilterDraw) {
@@ -470,9 +428,6 @@ impl DrawList {
                         .zip(&patterns[range.clone()])
                         .map(|(draw, pattern)| draw.as_draw(pattern.as_ref())),
                 ),
-                ListedDraw::Rings(range) => {
-                    draws.extend(self.rings[range.clone()].iter().map(Draw::FillRoundedRectRing));
-                }
                 ListedDraw::Glyphs { color, masks } => {
                     draws.extend(self.glyph_masks[masks.clone()].iter().map(|mask| Draw::DrawMask {
                         atlas: glyphs.atlas_of(mask.format),
@@ -508,7 +463,6 @@ impl DrawList {
         self.glyph_masks.clear();
         self.images.clear();
         self.shapes.clear();
-        self.rings.clear();
         self.shadow_draws.clear();
         self.filter_draws.clear();
         self.used = ListBudget::default();
@@ -524,7 +478,6 @@ enum ListedDraw {
     /// Makes the pixels transparent. As the first draw of a list, this applies to the whole target.
     Clear,
     Shapes(std::ops::Range<usize>),
-    Rings(std::ops::Range<usize>),
     /// Boxed, as the handles of the texture make it much larger than the other draws.
     Texture(Box<TextureDraw>),
     /// The masks of a glyph run in `DrawList::glyph_masks`, in the color of the run.
@@ -660,7 +613,6 @@ impl ListedDraw {
             Self::Glyphs { .. }
             | Self::Images(_)
             | Self::Shapes(_)
-            | Self::Rings(_)
             | Self::Shadows(_)
             | Self::Filter(_)
             | Self::Clip(_) => {
@@ -1225,9 +1177,6 @@ pub struct PainterCounters {
     /// made of the clips, and a clip of the renderer. Then the native layers composited through a clip of the renderer.
     pub draws_by_clip: [u64; 3],
     pub layers_through_clips: u64,
-    /// Shape commands drawn under a cutout of their own, and those drawn as rings of the renderer instead.
-    pub cutouts: u64,
-    pub rings: u64,
     /// Box and text shadows that the renderer draws, one for each layer of a text shadow.
     pub shadow_draws: u64,
     /// Lists of a painter that went into the queue early, as a list held what one render can hold.
@@ -2006,11 +1955,7 @@ impl<'a> GpuPainter<'a> {
     }
 
     fn push_native(&mut self, placement: &Placement, draw: NativeDraw) {
-        let cut = match (&draw, &self.shapes.cutout) {
-            (NativeDraw::Shapes, Some(cutout)) => Some(cut_placement(placement, cutout)),
-            _ => None,
-        };
-        self.make_room(placement, cut.as_ref(), &draw);
+        self.make_room(placement, &draw);
         let kind = if placement.clip.is_some() {
             2
         } else if self.clip.whole {
@@ -2024,11 +1969,7 @@ impl<'a> GpuPainter<'a> {
             NativeDraw::Draw(draw) => list.push(placement, draw),
             NativeDraw::Glyphs(color) => list.push_glyphs(placement, color, &self.glyph_masks),
             NativeDraw::Images => list.push_images(placement, &self.image_draws),
-            NativeDraw::Shapes => {
-                let has_rings = list.push_shapes(placement, cut.as_ref(), &self.shapes);
-                self.counters.rings += u64::from(has_rings);
-                self.counters.cutouts += u64::from(cut.is_some() && !has_rings);
-            }
+            NativeDraw::Shapes => list.push_shapes(placement, &self.shapes),
             NativeDraw::Shadows => {
                 list.push_shadows(placement, &self.shadow_draws);
                 self.counters.shadow_draws += self.shadow_draws.len() as u64;
@@ -2043,11 +1984,11 @@ impl<'a> GpuPainter<'a> {
     }
 
     /// Renders the lists of the painter before a draw that the current list cannot hold besides its draws.
-    fn make_room(&mut self, placement: &Placement, cut: Option<&Placement>, draw: &NativeDraw) {
+    fn make_room(&mut self, placement: &Placement, draw: &NativeDraw) {
         let more = self.budget_of(placement, draw);
         let budget = self.composition.list_budget();
         let list = &self.lists[self.lists.len() - 1];
-        if !list.fits([Some(placement), cut], &more, &budget) {
+        if !list.fits(placement, &more, &budget) {
             self.counters.early_renders += 1;
             self.queue_open_lists();
         }
@@ -2058,11 +1999,9 @@ impl<'a> GpuPainter<'a> {
         let mut budget = ListBudget::default();
         match draw {
             NativeDraw::Shapes => {
-                for (draw, is_cut) in &self.shapes.draws {
+                for draw in &self.shapes.draws {
                     budget.coverage_bytes += draw.coverage_bytes();
                     budget.gradient_texels += draw.gradient_texels();
-                    // It can become a ring.
-                    budget.gradient_texels += usize::from(*is_cut) * shape_draws::RING_DATA_TEXELS;
                 }
             }
             NativeDraw::Shadows => {
@@ -2550,12 +2489,12 @@ impl<'a> GpuPainter<'a> {
             return Ok(None);
         }
         // A coverage or the data of gradients larger than half of what one render holds goes to Skia.
-        let coverage_bytes: usize = self.shapes.draws.iter().map(|(draw, _)| draw.coverage_bytes()).sum();
+        let coverage_bytes: usize = self.shapes.draws.iter().map(|draw| draw.coverage_bytes()).sum();
         let budget = self.composition.list_budget();
         if coverage_bytes > budget.coverage_bytes / 2 {
             return Err(LeafFallback::PathRefused);
         }
-        let gradient_texels: usize = self.shapes.draws.iter().map(|(draw, _)| draw.gradient_texels()).sum();
+        let gradient_texels: usize = self.shapes.draws.iter().map(|draw| draw.gradient_texels()).sum();
         if gradient_texels > budget.gradient_texels / 2 {
             return Err(LeafFallback::GradientTooLarge);
         }
@@ -2729,16 +2668,13 @@ impl<'a> GpuPainter<'a> {
                     }
                     // The clip is one rect of whole pixels, which is filled whole.
                     self.shapes.clear();
-                    self.shapes.draws.push((
-                        ShapeDraw::FillRect {
-                            rect: to_gpu_rect(clip.to_float()),
-                            transform: Transform::IDENTITY,
-                            paint: shape_draws::ShapePaint::Color(GpuColor::from_argb(color.0)),
-                            blend_mode: BlendMode::SourceOver,
-                            antialias: false,
-                        },
-                        false,
-                    ));
+                    self.shapes.draws.push(ShapeDraw::FillRect {
+                        rect: to_gpu_rect(clip.to_float()),
+                        transform: Transform::IDENTITY,
+                        paint: shape_draws::ShapePaint::Color(GpuColor::from_argb(color.0)),
+                        blend_mode: BlendMode::SourceOver,
+                        antialias: false,
+                    });
                     self.push_native(&place_clip(clip), NativeDraw::Shapes);
                 }
                 // The draw fills the clip, which is a rect in pixels of the target. A pixel of margin keeps every pixel
@@ -3098,7 +3034,7 @@ impl<'a> GpuPainter<'a> {
         list.draws.push(ListedDraw::Clear);
         list.push_images(&Placement::rect(bounds), &self.image_draws);
         self.queue(list);
-        self.make_room(placement, None, &NativeDraw::Images);
+        self.make_room(placement, &NativeDraw::Images);
         let parent = current(&mut self.lists);
         parent.push_filter(
             placement,
@@ -3823,7 +3759,7 @@ impl<'a> GpuPainter<'a> {
             to_gpu_rect(region.to_float()),
             native_clips::radii_of(layer.backdrop_corner_radii),
         );
-        self.make_room(&placement, None, &NativeDraw::Images);
+        self.make_room(&placement, &NativeDraw::Images);
         current(&mut self.lists).push_filter(
             &placement,
             FilterDraw {
@@ -3883,7 +3819,7 @@ impl<'a> GpuPainter<'a> {
         if let Ok(graph) = self.backdrop_graph_in(layer, FilterSpace::PIXELS, None)
             && graph.is_pointwise()
         {
-            self.make_room(&placement, None, &NativeDraw::Images);
+            self.make_room(&placement, &NativeDraw::Images);
             current(&mut self.lists).push_filter(
                 &placement,
                 FilterDraw {
@@ -3997,7 +3933,7 @@ impl<'a> GpuPainter<'a> {
         );
         list.textures_to_release.push(backdrop_texture);
         self.queue(list);
-        self.make_room(&placement, None, &NativeDraw::Images);
+        self.make_room(&placement, &NativeDraw::Images);
         let parent = current(&mut self.lists);
         parent.push(
             &placement,
@@ -4548,21 +4484,6 @@ fn map_scale_translate(state: &FfiCanvasState, rect: FloatRect) -> [f32; 4] {
     let y0 = rect.y * state.scale_y + state.translate_y;
     let y1 = (rect.y + rect.height) * state.scale_y + state.translate_y;
     [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]
-}
-
-/// Where the draws of a shape command that the cutout takes away from land.
-fn cut_placement(placement: &Placement, cutout: &NativeElement) -> Placement {
-    let clip = match &placement.clip {
-        Some(clip) => clip.with(cutout.clone()),
-        None => NativeClip {
-            elements: vec![cutout.clone()],
-            bounds: placement.scissor,
-        },
-    };
-    Placement {
-        scissor: placement.scissor,
-        clip: Some(Rc::new(clip)),
-    }
 }
 
 /// Whether the 3x3 matrix that Skia makes of the 4x4 one only translates, see SkMatrix::isTranslate().
