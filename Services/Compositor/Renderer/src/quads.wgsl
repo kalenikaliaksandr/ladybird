@@ -14,7 +14,7 @@ struct QuadInput {
     // Where the coverage comes from. See the kinds below.
     @location(2) source: u32,
     // The bits below PAINT_SHIFT: the kind. The bits from PAINT_SHIFT up: for quads with a gradient, the first texel
-    // of the gradient in gradient_texture plus 1, else 0.
+    // of the gradient in clip_data plus 1, else 0.
     @location(3) kind: u32,
     // Premultiplied RGBA. Quads with a gradient multiply the gradient color by it.
     @location(4) color: vec4<f32>,
@@ -30,8 +30,6 @@ const PAINT_SHIFT: u32 = 5u;
 // Group 0 holds the clip.
 @group(1) @binding(0) var alpha_texture: texture_2d<f32>;
 @group(2) @binding(0) var mask_texture: texture_2d<f32>;
-// The binding is the one of the fill pipelines, which share its bind group layout.
-@group(3) @binding(2) var gradient_texture: texture_2d<f32>;
 
 struct Varyings {
     @builtin(position) position: vec4<f32>,

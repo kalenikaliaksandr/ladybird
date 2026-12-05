@@ -221,13 +221,13 @@ impl Module {
 /// clip.wgsl.
 #[derive(Clone)]
 pub(crate) struct Layouts {
-    /// Group 1 is the gradient texture, groups 2 and 3 the mask texture and the alpha texture of quads.
+    /// Group 1 is empty, groups 2 and 3 hold the mask texture and the alpha texture of quads.
     pub(crate) fill: wgpu::PipelineLayout,
     /// Group 1 is the texture.
     pub(crate) texture: wgpu::PipelineLayout,
     /// Group 1 is the texture, group 2 the mask.
     pub(crate) masked_texture: wgpu::PipelineLayout,
-    /// Group 1 is the alpha texture, group 2 the mask texture and group 3 the gradient texture.
+    /// Group 1 is the alpha texture, group 2 the mask texture.
     pub(crate) quads: wgpu::PipelineLayout,
     /// Group 1 is the base level and the mip levels of the image.
     pub(crate) images: wgpu::PipelineLayout,

@@ -127,10 +127,10 @@ const MAX_ORIGINS: usize = 63;
 const _: () = {
     let limits = wgpu::Limits::downlevel_webgl2_defaults();
     assert!(CLIP_GROUP < limits.max_bind_groups);
-    // The fragment stage of the quad pipeline has the most textures in its layout: alpha, mask, gradients, and those of
+    // The fragment stages of fills and quads have the most textures in their layouts: alpha and mask, and those of
     // group 0: the data texture, the pages of the masks of clips, the copy of the destination and the page of shadows.
-    assert!(3 + 3 + MAX_CLIP_PAGES as u32 <= limits.max_sampled_textures_per_shader_stage);
-    // The quad pipeline uses four bind groups.
+    assert!(2 + 3 + MAX_CLIP_PAGES as u32 <= limits.max_sampled_textures_per_shader_stage);
+    // The fill pipelines use four bind groups.
     assert!(4 <= limits.max_bind_groups);
 };
 
@@ -565,11 +565,10 @@ enum Step<'a> {
 /// What the draws of a `Step::Rare` read, besides group 0.
 #[derive(Clone)]
 enum RareSource<'a> {
-    /// Fills read the gradient texture.
-    Gradients,
+    /// Fills read only group 0.
+    Fill,
     Texture(&'a Texture),
-    /// Fills with a pattern read the gradient texture and the image of the pattern, which takes the place of the mask
-    /// of quads.
+    /// Fills with a pattern read the image of the pattern, which takes the place of the mask of quads.
     Pattern(&'a Texture),
     Quads {
         alpha_texture: Option<u32>,
@@ -588,7 +587,7 @@ impl<'a> RareSource<'a> {
     #[inline(always)]
     fn join(&mut self, other: &RareSource<'a>) -> bool {
         match (self, other) {
-            (Self::Gradients, Self::Gradients) => true,
+            (Self::Fill, Self::Fill) => true,
             (Self::Texture(a), Self::Texture(b)) | (Self::Pattern(a), Self::Pattern(b)) => std::ptr::eq(*a, *b),
             (
                 Self::Quads {
@@ -786,13 +785,6 @@ struct DataTexture {
     bind_group: wgpu::BindGroup,
 }
 
-/// What group 1 of the shape and texture pipelines holds.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Group1 {
-    Texture(*const Texture),
-    Gradients,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BoundBuffer {
     Instances(usize),
@@ -811,25 +803,12 @@ fn must_bind<T: PartialEq>(bound: Option<Option<T>>, wanted: Option<T>) -> bool 
     }
 }
 
-/// Draws lists of rects, rounded rects, textures, path coverage, masks and shadows into textures, under clips, and
-/// blurs textures.
+/// Draws lists of rects, rounded rects, textures, images, path coverage, masks, shadows and filters into textures,
+/// under clips.
 ///
-/// It needs no device features and stays within `wgpu::Limits::downlevel_webgl2_defaults()`: it uses no storage buffers
-/// and no uniform buffers. The texture pipelines use one bind group with one texture and one sampler, the masked
-/// texture pipeline two of them, the shape pipelines three bind groups with the gradient texture and the mask and alpha
-/// textures of the quads that they draw, the quad pipeline three bind groups with one texture each, and the image
-/// pipelines and the pipeline that makes mip levels one bind group with two textures and one texture. The shadow
-/// pipeline uses two bind groups of the layout of the texture pipelines, the blur passes that and the one of the
-/// gradient texture. Every pipeline that draws into a target or into a mask of a clip has the clip as group 0, with the
-/// gradient texture, the pages of masks of the list and the copy of the destination, and the groups above after it, and
-/// reads the clip of each draw from its instance, see clip.wgsl. Each pipeline that draws comes in two variants, for
-/// batches with and without a clip. Textures are only sampled through loads, except by `Draw::DrawTexture`,
-/// `Draw::DrawMaskedTexture`, and the shadows and blurs that run at a coarser level. The
-/// renderer draws into textures of `TEXTURE_FORMAT`, and the passes of shadows, blurs and clips also into textures of
-/// `R8Unorm`, which every device can draw into, blend and filter. The pass of video frames reads the planes from
-/// textures of `R8Unorm`, `Rg8Unorm` or `Rgba8Unorm`, with a load for luma and gathers for chroma, and its parameters
-/// from a uniform buffer, all from one bind group. The renderer makes most of its pipelines on first use, see
-/// pipelines.rs.
+/// It needs no device features and stays within `wgpu::Limits::downlevel_webgl2_defaults()`. Group 0 of every
+/// pipeline that draws holds the clip and the data texture of the list, see clip.wgsl; pipelines.rs has the layouts.
+/// Each pipeline that draws comes in two variants, for batches with and without a clip.
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -1016,12 +995,14 @@ impl Renderer {
             gpu::bind_group_layout(device, "compositor_renderer quads", &[gpu::texture_entry(0, false)]);
         let texture = &texture_bind_group_layout;
         let (gradients, quads) = (&gradient_bind_group_layout, &quad_bind_group_layout);
-        // Groups 2 and 3 hold the mask texture and the alpha texture of the quads that fills draw.
-        let fill_layout = gpu::pipeline_layout(device, "compositor_renderer fill", &[clip, gradients, quads, quads]);
+        // Fills read nothing from group 1, where texture draws read their texture. Groups 2 and 3 hold the mask
+        // texture and the alpha texture of the quads that fills draw.
+        let nothing = gpu::bind_group_layout(device, "compositor_renderer nothing", &[]);
+        let fill_layout = gpu::pipeline_layout(device, "compositor_renderer fill", &[clip, &nothing, quads, quads]);
         let texture_layout = gpu::pipeline_layout(device, "compositor_renderer texture", &[clip, texture]);
         let masked_texture_layout =
             gpu::pipeline_layout(device, "compositor_renderer masked texture", &[clip, texture, texture]);
-        let quad_layout = gpu::pipeline_layout(device, "compositor_renderer quads", &[clip, quads, quads, gradients]);
+        let quad_layout = gpu::pipeline_layout(device, "compositor_renderer quads", &[clip, quads, quads]);
         let shadow_layout = gpu::pipeline_layout(device, "compositor_renderer shadows", &[clip, texture, texture]);
         let image_bind_group_layout = gpu::bind_group_layout(
             device,
@@ -2499,7 +2480,6 @@ impl Renderer {
             clip_group: list_clip_group.as_ref().unwrap_or(&self.clip_bind_group),
             origin_offset,
             part: PartOfTarget::new(part, batches.space, (target.width(), target.height())),
-            gradients: gradient_bind_group,
             shadow_passes: &shadow_passes,
             filter_jobs: &batches.filter_jobs,
             filter_textures: &filter_textures,
@@ -3192,7 +3172,6 @@ impl Renderer {
                             continue;
                         };
                         pass.set_pipeline(pipeline);
-                        pass.set_bind_group(1, &self.empty_gradient_bind_group, &[]);
                         pass.set_bind_group(2, &self.empty_bind_group, &[]);
                         pass.set_bind_group(3, &self.empty_bind_group, &[]);
                         bound_fills = Some(*subtract);
@@ -3216,7 +3195,6 @@ impl Renderer {
                             continue;
                         };
                         pass.set_pipeline(render_pipeline);
-                        pass.set_bind_group(3, &self.empty_gradient_bind_group, &[]);
                         bound_quads = Some(*pipeline);
                         bound_fills = None;
                     }
@@ -3296,7 +3274,7 @@ impl Renderer {
                         current_pipeline = Some(key);
                     }
                     current_mask = None;
-                    let group1 = Group1::Texture(std::ptr::from_ref(*texture));
+                    let group1 = std::ptr::from_ref(*texture);
                     if current_group1 != Some(group1) {
                         pass.set_bind_group(1, &texture.bind_group, &[]);
                         current_group1 = Some(group1);
@@ -3356,14 +3334,12 @@ impl Renderer {
                             current_alpha_texture = Some(*alpha_texture);
                         }
                     }
-                    // Texture draws read their texture from group 1, fills the gradient texture.
-                    let group1 = texture.map_or(Group1::Gradients, |texture| {
-                        Group1::Texture(std::ptr::from_ref(texture))
-                    });
-                    if current_group1 != Some(group1) {
-                        let bind_group = texture.map_or(bindings.gradients, |texture| &texture.bind_group);
-                        pass.set_bind_group(1, bind_group, &[]);
-                        current_group1 = Some(group1);
+                    // Texture draws read their texture from group 1.
+                    if let Some(texture) = texture
+                        && current_group1 != Some(std::ptr::from_ref(*texture))
+                    {
+                        pass.set_bind_group(1, &texture.bind_group, &[]);
+                        current_group1 = Some(std::ptr::from_ref(*texture));
                     }
                     // A step never spans two buffers, see Batches::push().
                     let buffer = instances.start as usize / INSTANCES_PER_BUFFER;
@@ -3491,15 +3467,13 @@ impl Renderer {
                             };
                             pass.set_bind_group(1, bind_group, &[]);
                         }
-                        RareSource::Gradients => {
-                            pass.set_bind_group(1, bindings.gradients, &[]);
+                        RareSource::Fill => {
                             pass.set_bind_group(2, &self.empty_bind_group, &[]);
                             pass.set_bind_group(3, &self.empty_bind_group, &[]);
                         }
                         RareSource::Texture(texture) => pass.set_bind_group(1, &texture.bind_group, &[]),
                         RareSource::Pattern(texture) => {
                             let image = texture.texel_bind_group().unwrap_or(&self.empty_bind_group);
-                            pass.set_bind_group(1, bindings.gradients, &[]);
                             pass.set_bind_group(2, image, &[]);
                             pass.set_bind_group(3, &self.empty_bind_group, &[]);
                         }
@@ -3513,7 +3487,6 @@ impl Renderer {
                                 .and_then(Texture::texel_bind_group)
                                 .unwrap_or(&self.empty_bind_group);
                             pass.set_bind_group(2, mask, &[]);
-                            pass.set_bind_group(3, bindings.gradients, &[]);
                         }
                     }
                     let (buffers, per_buffer, bound): (&[wgpu::Buffer], usize, fn(usize) -> BoundBuffer) = match program
@@ -4219,7 +4192,6 @@ struct ListBindings<'b, 'a> {
     clip_group: &'b wgpu::BindGroup,
     origin_offset: u32,
     part: PartOfTarget,
-    gradients: &'b wgpu::BindGroup,
     shadow_passes: &'b ShadowPasses,
     filter_jobs: &'b [FilterJob<'a>],
     filter_textures: &'b FilterTextures,
@@ -5495,7 +5467,7 @@ impl<'a> Batches<'a> {
             (mode, _) => {
                 if let Some((output, header)) = self.rare_output(mode, bounds) {
                     let instance = RareInstance::Shape(instance);
-                    let source = RareSource::Gradients;
+                    let source = RareSource::Fill;
                     self.push_rare(Program::Fill, output, source, header, instance, needs_scissor);
                 }
             }
