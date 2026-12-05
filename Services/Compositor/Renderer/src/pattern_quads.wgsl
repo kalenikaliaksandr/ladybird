@@ -4,9 +4,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-// The quads of path coverage with a pattern, see pattern.wgsl. The renderer puts blend.wgsl, destination.wgsl,
-// quads.wgsl and pattern.wgsl before this file, in a module that it makes on first use. The mask texture holds the
-// image of the pattern, so these quads are solid or read the alpha texture.
+// The quads of path coverage with a pattern, see pattern.wgsl. The renderer puts blend.wgsl, destination.wgsl or
+// dual.wgsl, quads.wgsl and pattern.wgsl before this file, in modules that it makes on first use. The mask texture
+// holds the image of the pattern, so these quads are solid or read the alpha texture.
 
 // The coverage of the pixel by the quad under the clip whose value is `draw_clip`.
 fn pattern_quad_coverage(varyings: Varyings, draw_clip: u32) -> f32 {
@@ -40,11 +40,10 @@ fn pattern_fragment(input: Varyings) -> @location(0) vec4<f32> {
 // A quad with a pattern and a blend mode that reads the destination, see blend.wgsl. Its draw value is the header of
 // the draw.
 @fragment
-fn pattern_destination_fragment(input: Varyings) -> @location(0) vec4<f32> {
+fn pattern_destination_fragment(input: Varyings) -> BlendOutput {
     var varyings = input;
     varyings.position = in_target(input.position);
     let draw = destination_draw(varyings.draw_clip);
     let coverage = pattern_quad_coverage(varyings, draw.clip);
-    let destination = destination_pixel(draw, varyings.position.xy);
-    return composite(pattern_quad_color(varyings), 1.0, coverage, destination, draw.mode);
+    return blend_output(draw, pattern_quad_color(varyings), coverage, varyings.position.xy);
 }

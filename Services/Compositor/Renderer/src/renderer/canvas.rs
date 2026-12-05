@@ -8,7 +8,7 @@
 //! are composited as a layer.
 
 use super::{Batches, RareInstance, RareSource};
-use crate::blend::{Output, Program};
+use crate::blend::{self, Output, Program, Route};
 use crate::clip;
 use crate::coverage::Coverage;
 use crate::draw::{AlphaType, BlendMode, Color, Draw, Filter, Paint, Pattern, Rect, Transform};
@@ -156,21 +156,15 @@ impl<'a> Batches<'a> {
         });
     }
 
-    /// How the draws of a layer with the blend mode reach the target: with the blending of the GPU where the clip is
-    /// only the scissor rect, or else through a copy of the destination, with the header of the draw. The layer changes
-    /// every pixel inside the scissor rect. Returns None if the draw draws nothing.
+    /// How the draws of a layer with the blend mode reach the target: through dual-source blending where the device
+    /// has it, or else through a copy of the destination, with the header of the draw. The layer changes every pixel
+    /// inside the scissor rect. Returns None if the draw draws nothing.
     fn layer_route(&mut self, mode: BlendMode) -> Option<(Output, Option<u32>)> {
-        if self.is_clipped() {
-            let header = self.read_destination(Some(self.scissor), mode)?;
-            return Some((Output::ReadsDestination, Some(header)));
+        if let (Route::Dual(output), true) = (blend::route(mode), self.dual_source) {
+            return Some((output, None));
         }
-        let output = match mode {
-            BlendMode::SourceIn => Output::LayerSourceIn,
-            BlendMode::SourceOut => Output::LayerSourceOut,
-            BlendMode::DestinationIn => Output::LayerDestinationIn,
-            _ => Output::LayerDestinationAtop,
-        };
-        Some((output, None))
+        let header = self.read_destination(Some(self.scissor), mode)?;
+        Some((Output::ReadsDestination, Some(header)))
     }
 
     /// Adds a fill of a rect or a rounded rect that is composited as a layer: one quad over the scissor rect, whose

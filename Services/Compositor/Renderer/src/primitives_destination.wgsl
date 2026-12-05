@@ -4,12 +4,13 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-// The fills and texture draws whose blend modes read the destination, see blend.wgsl. The renderer puts blend.wgsl and
-// primitives.wgsl before this file, in a module that it makes on first use.
+// The fills and texture draws whose blend modes read the destination, see blend.wgsl, or blend through dual-source
+// blending, see dual.wgsl. The renderer puts blend.wgsl, destination.wgsl or dual.wgsl, and primitives.wgsl before this
+// file, in modules that it makes on first use.
 
 // A fill with a blend mode that reads the destination, see blend.wgsl. Its draw value is the header of the draw.
 @fragment
-fn fill_destination_fragment(input: Varyings) -> @location(0) vec4<f32> {
+fn fill_destination_fragment(input: Varyings) -> BlendOutput {
     var varyings = input;
     varyings.position = in_target(input.position);
     let draw = destination_draw(varyings.draw_clip);
@@ -20,14 +21,13 @@ fn fill_destination_fragment(input: Varyings) -> @location(0) vec4<f32> {
     own.clip_rows = boxes.rows;
     own.clip_columns = boxes.columns;
     let painted = fill_painted(own, draw_clip_coverage(own));
-    let destination = destination_pixel(draw, varyings.position.xy);
-    return composite(painted.color, 1.0, painted.coverage, destination, draw.mode);
+    return blend_output(draw, painted.color, painted.coverage, varyings.position.xy);
 }
 
 // A texture draw with a blend mode that reads the destination, see blend.wgsl. The texels are the source, with the
 // opacity of the draw.
 @fragment
-fn texture_destination_fragment(input: Varyings) -> @location(0) vec4<f32> {
+fn texture_destination_fragment(input: Varyings) -> BlendOutput {
     var varyings = input;
     varyings.position = in_target(input.position);
     let draw = destination_draw(varyings.draw_clip);
@@ -35,7 +35,5 @@ fn texture_destination_fragment(input: Varyings) -> @location(0) vec4<f32> {
     if clip <= 0.0 {
         discard;
     }
-    let color = texture_color(varyings);
-    let destination = destination_pixel(draw, varyings.position.xy);
-    return composite(color, varyings.color.a, clip, destination, draw.mode);
+    return blend_output(draw, texture_color(varyings) * varyings.color.a, clip, varyings.position.xy);
 }

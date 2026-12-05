@@ -78,10 +78,24 @@ pub(crate) enum Module {
 
 const MODULES: usize = Module::Video as usize + 1;
 
-/// The shader modules made so far, by `Module`.
-type Modules = [Option<wgpu::ShaderModule>; MODULES];
+/// The shader modules made so far, by `Module`, then the same modules with dual-source blending, see `Module::source()`.
+type Modules = [Option<wgpu::ShaderModule>; 2 * MODULES];
+
+const DESTINATION: &str = include_str!("destination.wgsl");
 
 impl Module {
+    /// The WGSL of the module. With dual-source blending, which only a device with it makes, dual.wgsl comes first and
+    /// takes the place of destination.wgsl in a module of draws that read the destination.
+    fn source(self, dual: bool) -> String {
+        if !dual {
+            return self.files().concat();
+        }
+        let files = self.files().iter().filter(|file| **file != DESTINATION);
+        std::iter::once(include_str!("dual.wgsl"))
+            .chain(files.copied())
+            .collect()
+    }
+
     fn files(self) -> &'static [&'static str] {
         const BLEND: &str = include_str!("blend.wgsl");
         const BLUR: &str = include_str!("blur.wgsl");
@@ -89,7 +103,6 @@ impl Module {
         // colors.wgsl reads linear_to_srgb() of source_color.wgsl.
         const COLORS: &str = concat!(include_str!("source_color.wgsl"), include_str!("colors.wgsl"));
         const COVERAGE: &str = include_str!("coverage.wgsl");
-        const DESTINATION: &str = include_str!("destination.wgsl");
         const FILTER: &str = include_str!("filter.wgsl");
         const GRADIENT: &str = include_str!("gradient.wgsl");
         const IMAGES: &str = include_str!("images.wgsl");
@@ -116,7 +129,6 @@ impl Module {
                 GRADIENT,
                 COLORS,
                 include_str!("lcd_fills.wgsl"),
-                include_str!("texture_multiply.wgsl"),
             ],
             Self::LcdQuads => &[
                 LCD,
@@ -312,7 +324,7 @@ impl Pipelines {
     ) -> Self {
         let mut pipelines = Self {
             warm_up: warm_up.then(|| WarmUp::start(device, &layouts, source_over_alpha)),
-            modules: Default::default(),
+            modules: std::array::from_fn(|_| None),
             layouts,
             source_over_alpha,
             pipelines: HashMap::default(),
@@ -434,7 +446,7 @@ impl WarmUp {
 
     /// Makes the pipelines that no thread has started, one after the other, until none is left.
     fn run(&self, device: &wgpu::Device, layouts: &Layouts, alpha: SourceOverAlpha) {
-        let mut modules = Modules::default();
+        let mut modules: Modules = std::array::from_fn(|_| None);
         loop {
             let index = {
                 let mut slots = self.lock();
@@ -643,17 +655,21 @@ fn create(
             &[][..],
         ),
     };
-    let module = modules[module as usize].get_or_insert_with(|| {
+    let dual = matches!(key, Key::Rare(rare) if rare.output.dual_mode().is_some());
+    let module = modules[module as usize + usize::from(dual) * MODULES].get_or_insert_with(|| {
         device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("compositor_renderer"),
-            source: wgpu::ShaderSource::Wgsl(module.files().concat().into()),
+            source: wgpu::ShaderSource::Wgsl(module.source(dual).into()),
         })
     });
     let mut constants = constants.to_vec();
-    if let Key::Rare(rare) = key
-        && rare.program == Program::FilteredTexture
-    {
-        constants.push(("COLORS", 1.0));
+    if let Key::Rare(rare) = key {
+        if rare.program == Program::FilteredTexture {
+            constants.push(("COLORS", 1.0));
+        }
+        if let Some(mode) = rare.output.dual_mode() {
+            constants.push(("DUAL_MODE", f64::from(mode as u32)));
+        }
     }
     gpu::pipeline(device, module, layout, instances, entry, target, &constants)
 }

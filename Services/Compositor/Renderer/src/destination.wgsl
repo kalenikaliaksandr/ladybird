@@ -37,3 +37,13 @@ fn destination_pixel(draw: DestinationDraw, pixel: vec2<f32>) -> vec4<f32> {
     }
     return textureLoad(destination_copy, vec2<i32>(floor(pixel)) + draw.offset, 0);
 }
+
+// What a draw that reads the destination writes, see composite() in blend.wgsl. dual.wgsl has the same struct and
+// function for the modes of dual-source blending.
+struct BlendOutput {
+    @location(0) color: vec4<f32>,
+}
+
+fn blend_output(draw: DestinationDraw, source: vec4<f32>, coverage: f32, pixel: vec2<f32>) -> BlendOutput {
+    return BlendOutput(composite(source, 1.0, coverage, destination_pixel(draw, pixel), draw.mode));
+}

@@ -10,10 +10,15 @@
 //! The blending of the GPU gives out = source * F + destination * G. Where a pixel is partly covered, a draw gives
 //! destination + (result - destination) * coverage. For DestinationOver, DestinationOut, SourceAtop and Xor, the
 //! result is linear in the source, so the shader multiplies the source by the coverage and the GPU blends the product.
-//! Plus clamps the sum after the source is multiplied by the coverage, as the GPU does. Screen is
-//! source + destination * (1 - source) in each channel, which is linear in the source too. Clear is the erase of the
+//! Plus clamps the sum after the source is multiplied by the coverage, as the GPU does; PlusLighter clamps it before,
+//! which is the same where the coverage is 1. Screen is source + destination * (1 - source) in each channel, and
+//! Exclusion source * (1 - destination) + destination * (1 - source), which are linear in the source too.
+//!
+//! With dual-source blending, the shader also gives G in each channel, see dual.wgsl: Multiply is source *
+//! (1 - destination alpha) + destination * (1 - source alpha + source), and SourceIn, SourceOut, DestinationIn and
+//! DestinationAtop take the coverage c into G, as destination * (1 - c) plus their own term. Clear is the erase of the
 //! fills with the source of Source. Every other mode reads a copy of the pixels below the draw in the shader, see
-//! blend.wgsl.
+//! blend.wgsl, and so do the modes of dual-source blending on a device without it.
 
 use crate::blur::{self, Shelves};
 use crate::draw::{BlendMode, IntRect};
@@ -27,6 +32,8 @@ pub(crate) enum Route {
     Common,
     /// A pipeline with a blend state of the GPU, made on first use.
     Fixed(Output),
+    /// A pipeline with dual-source blending where the device has it, else one that reads a copy of the destination.
+    Dual(Output),
     /// A pipeline whose shader reads a copy of the destination, made on first use.
     ReadsDestination,
 }
@@ -40,6 +47,12 @@ pub(crate) fn route(mode: BlendMode) -> Route {
         BlendMode::Xor => Route::Fixed(Output::Xor),
         BlendMode::Plus => Route::Fixed(Output::Plus),
         BlendMode::Screen => Route::Fixed(Output::Screen),
+        BlendMode::Exclusion => Route::Fixed(Output::Exclusion),
+        BlendMode::Multiply => Route::Dual(Output::Multiply),
+        BlendMode::SourceIn => Route::Dual(Output::SourceIn),
+        BlendMode::SourceOut => Route::Dual(Output::SourceOut),
+        BlendMode::DestinationIn => Route::Dual(Output::DestinationIn),
+        BlendMode::DestinationAtop => Route::Dual(Output::DestinationAtop),
         _ => Route::ReadsDestination,
     }
 }
@@ -122,21 +135,6 @@ pub(crate) fn lcd(alpha: SourceOverAlpha) -> wgpu::BlendState {
     }
 }
 
-/// The blending of texture draws with Multiply through dual-source blending, see texture_multiply.wgsl: each color
-/// channel gets source * (1 - destination alpha) + destination * the channel of the second source, and the alpha the
-/// factors of source-over of `alpha`, which read the destination. A device without
-/// `wgpu::Features::DUAL_SOURCE_BLENDING` cannot make such pipelines.
-pub(crate) fn multiply(alpha: SourceOverAlpha) -> wgpu::BlendState {
-    wgpu::BlendState {
-        color: wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
-            dst_factor: wgpu::BlendFactor::Src1,
-            operation: wgpu::BlendOperation::Add,
-        },
-        alpha: source_over(alpha).alpha,
-    }
-}
-
 /// How a pipeline that the renderer makes on first use writes its output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Output {
@@ -147,32 +145,64 @@ pub(crate) enum Output {
     Xor,
     Plus,
     Screen,
+    Exclusion,
     /// The shader computes the whole result, which replaces the pixel.
     ReadsDestination,
-    /// The blend modes of `Draw::Layered` that the blending of the GPU gives where the shader writes the source times
-    /// the coverage of its shape, and the clip has no coverage of its own.
-    LayerSourceIn,
-    LayerSourceOut,
-    LayerDestinationIn,
-    LayerDestinationAtop,
     /// Quads of LCD masks, and the quads with source-over that join their batches, see lcd.wgsl.
     Lcd,
-    /// Texture draws with Multiply on a device with dual-source blending, see texture_multiply.wgsl.
+    /// The modes of dual-source blending, see dual.wgsl. A device without `wgpu::Features::DUAL_SOURCE_BLENDING`
+    /// cannot make their pipelines.
     Multiply,
+    SourceIn,
+    SourceOut,
+    DestinationIn,
+    DestinationAtop,
 }
 
 impl Output {
-    /// The blend state of the output. `alpha` picks the factors of the two states whose factors let a GPU write a
-    /// texel without a read of the destination, source-over and Screen. The other states read the destination for
-    /// their source, or have a source factor of 0, with which the GPU of `SourceOverAlpha` lost no texel.
+    /// Whether the pipeline runs the entry points of the draws that read the destination: with a copy of the
+    /// destination, or in a module of dual-source blending, see `Module::source()`.
+    fn reads(self) -> bool {
+        self == Self::ReadsDestination || self.dual_mode().is_some()
+    }
+
+    /// The blend mode that a pipeline of dual-source blending computes, which its shader takes, see dual.wgsl.
+    pub(crate) fn dual_mode(self) -> Option<BlendMode> {
+        match self {
+            Self::Multiply => Some(BlendMode::Multiply),
+            Self::SourceIn => Some(BlendMode::SourceIn),
+            Self::SourceOut => Some(BlendMode::SourceOut),
+            Self::DestinationIn => Some(BlendMode::DestinationIn),
+            Self::DestinationAtop => Some(BlendMode::DestinationAtop),
+            _ => None,
+        }
+    }
+
+    /// The blend state of the output. `alpha` picks the factors of the states whose factors let a GPU write a texel
+    /// without a read of the destination: source-over, Screen and the alpha of Exclusion and Multiply. The other
+    /// states read the destination for their source, or have a source factor of 0, with which the GPU of
+    /// `SourceOverAlpha` lost no texel.
     pub(crate) fn blend(self, alpha: SourceOverAlpha) -> Option<wgpu::BlendState> {
         use wgpu::BlendFactor::{
-            DstAlpha, One, OneMinusDst, OneMinusDstAlpha, OneMinusSrc, OneMinusSrcAlpha, SrcAlpha, Zero,
+            DstAlpha, One, OneMinusDst, OneMinusDstAlpha, OneMinusSrc, OneMinusSrcAlpha, Src1, Zero,
+        };
+        let component = |src_factor, dst_factor| wgpu::BlendComponent {
+            src_factor,
+            dst_factor,
+            operation: wgpu::BlendOperation::Add,
+        };
+        // A color component of its own, with the alpha of source-over.
+        let with_source_over_alpha = |src_factor, dst_factor| {
+            Some(wgpu::BlendState {
+                color: component(src_factor, dst_factor),
+                alpha: source_over(alpha).alpha,
+            })
         };
         let (source, destination) = match self {
             Self::SourceOver => return Some(source_over(alpha)),
             Self::Lcd => return Some(lcd(alpha)),
-            Self::Multiply => return Some(multiply(alpha)),
+            Self::Exclusion => return with_source_over_alpha(OneMinusDst, OneMinusSrc),
+            Self::Multiply => return with_source_over_alpha(OneMinusDstAlpha, Src1),
             Self::DestinationOver => (OneMinusDstAlpha, One),
             Self::DestinationOut => (Zero, OneMinusSrcAlpha),
             Self::SourceAtop => (DstAlpha, OneMinusSrcAlpha),
@@ -185,19 +215,13 @@ impl Output {
                 SourceOverAlpha::ReadsDestination => (OneMinusDst, One),
             },
             Self::ReadsDestination => return None,
-            Self::LayerSourceIn => (DstAlpha, Zero),
-            Self::LayerSourceOut => (OneMinusDstAlpha, Zero),
-            Self::LayerDestinationIn => (Zero, SrcAlpha),
-            Self::LayerDestinationAtop => (OneMinusDstAlpha, SrcAlpha),
-        };
-        let component = wgpu::BlendComponent {
-            src_factor: source,
-            dst_factor: destination,
-            operation: wgpu::BlendOperation::Add,
+            Self::SourceIn => (DstAlpha, Src1),
+            Self::SourceOut | Self::DestinationAtop => (OneMinusDstAlpha, Src1),
+            Self::DestinationIn => (Zero, Src1),
         };
         Some(wgpu::BlendState {
-            color: component,
-            alpha: component,
+            color: component(source, destination),
+            alpha: component(source, destination),
         })
     }
 }
@@ -233,11 +257,7 @@ impl Program {
         if output == Output::Lcd {
             return "lcd_quad_fragment";
         }
-        if output == Output::Multiply {
-            return "texture_multiply_fragment";
-        }
-        let reads = output == Output::ReadsDestination;
-        match (self, reads) {
+        match (self, output.reads()) {
             (Self::Fill, false) => "fill_fragment",
             (Self::Fill, true) => "fill_destination_fragment",
             (Self::Texture | Self::FilteredTexture, false) => "texture_fragment",
@@ -248,8 +268,7 @@ impl Program {
             (Self::ConvertedImage, true) => "converted_destination_fragment",
             (Self::PatternFill | Self::PatternQuads, false) => "pattern_fragment",
             (Self::PatternFill | Self::PatternQuads, true) => "pattern_destination_fragment",
-            (Self::LayerFill | Self::LayerQuads, false) => "layer_fragment",
-            (Self::LayerFill | Self::LayerQuads, true) => "layer_destination_fragment",
+            (Self::LayerFill | Self::LayerQuads, _) => "layer_destination_fragment",
         }
     }
 }
@@ -257,23 +276,22 @@ impl Program {
 impl Program {
     /// The module that holds the entry point of the program for the output.
     pub(crate) fn module(self, output: Output) -> Module {
-        match (output, self) {
-            (Output::Lcd, _) => Module::LcdQuads,
-            (Output::Multiply, _) => Module::LcdFills,
-            (_, Self::PatternFill) => Module::PatternFills,
-            (_, Self::PatternQuads) => Module::PatternQuads,
-            (_, Self::LayerFill) => Module::LayerFills,
-            (_, Self::LayerQuads) => Module::LayerQuads,
-            (Output::ReadsDestination, Self::Fill | Self::Texture | Self::FilteredTexture) => {
-                Module::PrimitivesDestination
-            }
-            (Output::ReadsDestination, Self::Quads) => Module::QuadsDestination,
-            (Output::ReadsDestination, Self::Image) => Module::ImagesDestination,
-            (Output::ReadsDestination, Self::ConvertedImage) => Module::ConvertedImagesDestination,
-            (_, Self::Fill | Self::Texture | Self::FilteredTexture) => Module::Primitives,
-            (_, Self::Quads) => Module::Quads,
-            (_, Self::Image) => Module::Images,
-            (_, Self::ConvertedImage) => Module::ConvertedImages,
+        if output == Output::Lcd {
+            return Module::LcdQuads;
+        }
+        match (self, output.reads()) {
+            (Self::PatternFill, _) => Module::PatternFills,
+            (Self::PatternQuads, _) => Module::PatternQuads,
+            (Self::LayerFill, _) => Module::LayerFills,
+            (Self::LayerQuads, _) => Module::LayerQuads,
+            (Self::Fill | Self::Texture | Self::FilteredTexture, true) => Module::PrimitivesDestination,
+            (Self::Quads, true) => Module::QuadsDestination,
+            (Self::Image, true) => Module::ImagesDestination,
+            (Self::ConvertedImage, true) => Module::ConvertedImagesDestination,
+            (Self::Fill | Self::Texture | Self::FilteredTexture, false) => Module::Primitives,
+            (Self::Quads, false) => Module::Quads,
+            (Self::Image, false) => Module::Images,
+            (Self::ConvertedImage, false) => Module::ConvertedImages,
         }
     }
 }
