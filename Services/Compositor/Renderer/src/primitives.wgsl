@@ -153,9 +153,10 @@ fn ring_inner(inner: u32, to_local_rows: array<vec3<f32>, 3>, pixel: vec2<f32>) 
 // its inner rounded rect: where the inner one lies inside the outer one, as for a border, this is the area of the ring
 // in the pixel, also where both edges cross the pixel. A shadow is the fill of the rounded rect of its clip, or of 1
 // minus it for a clip outside it, under the value of its region, see shadow_value(). So the three share the code of
-// fill_coverage(), which takes the most registers.
-fn fill_painted(varyings: Varyings) -> Painted {
-    var clip = draw_clip_coverage(varyings);
+// fill_coverage(), which takes the most registers. `draw_clip` is the coverage of the clip of the draw at the pixel,
+// see draw_clip_coverage().
+fn fill_painted(varyings: Varyings, draw_clip: f32) -> Painted {
+    var clip = draw_clip;
     let to_local_rows = array<vec3<f32>, 3>(varyings.to_local_x, varyings.to_local_y, varyings.to_local_w);
     var paint = varyings.flags >> PAINT_SHIFT;
     var outside = false;
@@ -200,17 +201,19 @@ fn fill_painted(varyings: Varyings) -> Painted {
 fn fill_fragment(input: Varyings) -> @location(0) vec4<f32> {
     var varyings = input;
     varyings.position = in_target(input.position);
-    return fill_color(varyings);
+    return fill_color(varyings, draw_clip_coverage(varyings));
 }
 
 // The premultiplied color times the coverage that a fill blends at its pixel. The position of the varyings is in pixels
-// of the larger target.
-fn fill_color(varyings: Varyings) -> vec4<f32> {
+// of the larger target, and `clip` is the coverage of the clip of the draw there, see draw_clip_coverage(). The callers
+// compute the clip one time, before the branches. Each call of the clip code puts all of that code into the shader
+// again, and each copy adds about a second to the compile time with FXC.
+fn fill_color(varyings: Varyings, clip: f32) -> vec4<f32> {
     let quad = (varyings.flags >> QUAD_SHIFT) & 3u;
     if quad != 0u {
-        return quad_color(varyings, quad - 1u);
+        return quad_color(varyings, quad - 1u, clip);
     }
-    let painted = fill_painted(varyings);
+    let painted = fill_painted(varyings, clip);
     return painted.color * painted.coverage;
 }
 
@@ -261,9 +264,10 @@ fn shadow_value(data: u32, pixel: vec2<f32>) -> ShadowValue {
     return ShadowValue(value, clip == SHADOW_OUTSIDE_ROUNDED_RECT);
 }
 
-// The color of a fill of a quad of whole pixels, with the computation of fragment_main of quads.wgsl.
-fn quad_color(varyings: Varyings, kind: u32) -> vec4<f32> {
-    var color = varyings.color * draw_clip_coverage(varyings);
+// The color of a fill of a quad of whole pixels, with the computation of fragment_main of quads.wgsl. `clip` is the
+// coverage of the clip of the draw at the pixel.
+fn quad_color(varyings: Varyings, kind: u32, clip: f32) -> vec4<f32> {
+    var color = varyings.color * clip;
     let paint = varyings.flags >> PAINT_SHIFT;
     if paint != 0u {
         // The local space of quads is the space of target pixels.

@@ -14,13 +14,14 @@ const LCD_QUAD: u32 = 1u;
 fn lcd_fill_fragment(input: Varyings) -> DualOutput {
     var varyings = input;
     varyings.position = in_target(input.position);
+    let clip = draw_clip_coverage(varyings);
     let quad = (varyings.flags >> QUAD_SHIFT) & 3u;
     if quad == MASK + 1u && (varyings.flags & LCD_QUAD) != 0u {
-        let color = varyings.color * draw_clip_coverage(varyings);
+        let color = varyings.color * clip;
         // Pixel centers are at half-integers, so this is the position of the pixel in the quad.
         let offset = vec2<u32>(vec2<i32>(floor(varyings.position.xy)) - vec2<i32>(varyings.rect.xy));
         return lcd_output(color, textureLoad(mask_texture, vec2<u32>(varyings.rect.zw) + offset, 0));
     }
-    let color = fill_color(varyings);
+    let color = fill_color(varyings, clip);
     return DualOutput(color, vec4<f32>(color.a));
 }
