@@ -18,6 +18,7 @@ use crate::draw::{
 };
 use crate::filter::{self, FilterGraph, FilterInstance, FilterPass, FilterPipelines, FilterTextures, Geometry};
 use crate::frame::{FrameCounters, PendingFrame};
+use crate::gpu;
 use crate::gradient::{Gradient, Prepared};
 use crate::image::{self, ImageInstance, ImageVariant, SourceTexture};
 use crate::instance::{self, Fitted, Instance, QuadInstance, QuadKind, Target};
@@ -996,62 +997,28 @@ impl Renderer {
     /// pipelines that it uses and that a thread still makes. Without it, this makes the pipelines of a first frame
     /// before it returns, and a list makes the others that it uses.
     pub fn with_warm_up(device: &wgpu::Device, queue: &wgpu::Queue, warm_up: bool) -> Self {
-        let texture_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("compositor_renderer texture"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
+        let texture_bind_group_layout = gpu::bind_group_layout(
+            device,
+            "compositor_renderer texture",
+            &[
+                gpu::texture_entry(0, true),
+                gpu::sampler_entry(1, wgpu::SamplerBindingType::Filtering),
             ],
-        });
+        );
         let bilinear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("compositor_renderer bilinear"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let gradient_bind_group_layout =
+            gpu::bind_group_layout(device, "compositor_renderer gradients", &[gpu::texture_entry(2, false)]);
 
-        let gradient_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("compositor_renderer gradients"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            }],
-        });
-
-        let load_entry = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
         // The data texture, the pages of the masks of clips, the copy of the destination for the draws that read it,
         // and the origin of the part of the target, see `TargetOrigins`.
-        let mut clip_entries: Vec<wgpu::BindGroupLayoutEntry> =
-            (0..2 + MAX_CLIP_PAGES as u32).map(load_entry).collect();
+        let mut clip_entries: Vec<wgpu::BindGroupLayoutEntry> = (0..2 + MAX_CLIP_PAGES as u32)
+            .map(|binding| gpu::texture_entry(binding, false))
+            .collect();
         // The vertex stages read the boxes of analytic clips from the data texture, see clip_boxes() in clip.wgsl.
         clip_entries[0].visibility = wgpu::ShaderStages::VERTEX_FRAGMENT;
         clip_entries.push(wgpu::BindGroupLayoutEntry {
@@ -1064,99 +1031,35 @@ impl Renderer {
             },
             count: None,
         });
-        clip_entries.push(wgpu::BindGroupLayoutEntry {
-            binding: SHADOW_PAGE_BINDING,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        });
-        clip_entries.push(wgpu::BindGroupLayoutEntry {
-            binding: SHADOW_SAMPLER_BINDING,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-            count: None,
-        });
-        let clip_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("compositor_renderer clip"),
-            entries: &clip_entries,
-        });
+        clip_entries.push(gpu::texture_entry(SHADOW_PAGE_BINDING, true));
+        clip_entries.push(gpu::sampler_entry(
+            SHADOW_SAMPLER_BINDING,
+            wgpu::SamplerBindingType::Filtering,
+        ));
+        let clip_bind_group_layout = gpu::bind_group_layout(device, "compositor_renderer clip", &clip_entries);
         let origins = TargetOrigins::new(device);
-        let clip = Some(&clip_bind_group_layout);
+        let clip = &clip_bind_group_layout;
 
-        let quad_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("compositor_renderer quads"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            }],
-        });
+        let quad_bind_group_layout =
+            gpu::bind_group_layout(device, "compositor_renderer quads", &[gpu::texture_entry(0, false)]);
+        let texture = &texture_bind_group_layout;
+        let (gradients, quads) = (&gradient_bind_group_layout, &quad_bind_group_layout);
         // Groups 2 and 3 hold the mask texture and the alpha texture of the quads that fills draw.
-        let fill_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("compositor_renderer fill"),
-            bind_group_layouts: &[
-                clip,
-                Some(&gradient_bind_group_layout),
-                Some(&quad_bind_group_layout),
-                Some(&quad_bind_group_layout),
-            ],
-            immediate_size: 0,
-        });
-        let texture_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("compositor_renderer texture"),
-            bind_group_layouts: &[clip, Some(&texture_bind_group_layout)],
-            immediate_size: 0,
-        });
-        let masked_texture_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("compositor_renderer masked texture"),
-            bind_group_layouts: &[clip, Some(&texture_bind_group_layout), Some(&texture_bind_group_layout)],
-            immediate_size: 0,
-        });
-        let quad_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("compositor_renderer quads"),
-            bind_group_layouts: &[
-                clip,
-                Some(&quad_bind_group_layout),
-                Some(&quad_bind_group_layout),
-                Some(&gradient_bind_group_layout),
-            ],
-            immediate_size: 0,
-        });
-        let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("compositor_renderer shadows"),
-            bind_group_layouts: &[clip, Some(&texture_bind_group_layout), Some(&texture_bind_group_layout)],
-            immediate_size: 0,
-        });
+        let fill_layout = gpu::pipeline_layout(device, "compositor_renderer fill", &[clip, gradients, quads, quads]);
+        let texture_layout = gpu::pipeline_layout(device, "compositor_renderer texture", &[clip, texture]);
+        let masked_texture_layout =
+            gpu::pipeline_layout(device, "compositor_renderer masked texture", &[clip, texture, texture]);
+        let quad_layout = gpu::pipeline_layout(device, "compositor_renderer quads", &[clip, quads, quads, gradients]);
+        let shadow_layout = gpu::pipeline_layout(device, "compositor_renderer shadows", &[clip, texture, texture]);
         let blur_pipelines = BlurPipelines::new(device, &texture_bind_group_layout, &gradient_bind_group_layout);
 
-        let image_texture_entry = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
-        let image_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("compositor_renderer image"),
-            entries: &[image_texture_entry(0), image_texture_entry(1)],
-        });
-        let image_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("compositor_renderer images"),
-            bind_group_layouts: &[clip, Some(&image_bind_group_layout)],
-            immediate_size: 0,
-        });
+        let image_bind_group_layout = gpu::bind_group_layout(
+            device,
+            "compositor_renderer image",
+            &[gpu::texture_entry(0, false), gpu::texture_entry(1, false)],
+        );
+        let image_layout =
+            gpu::pipeline_layout(device, "compositor_renderer images", &[clip, &image_bind_group_layout]);
         // The device tells how source-over blends in every pipeline that the renderer makes.
         let source_over_alpha = SourceOverAlpha::for_device(device);
         let mut pipelines = Pipelines::new(
@@ -1183,20 +1086,13 @@ impl Renderer {
         let empty_texture = create_byte_texture(device, "compositor_renderer empty", 1, 1);
         let empty_bind_group = create_quad_bind_group(device, &quad_bind_group_layout, &empty_texture);
         let empty_view = empty_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let empty_texture_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("compositor_renderer empty"),
-            layout: &texture_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&empty_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&bilinear_sampler),
-                },
-            ],
-        });
+        let empty_texture_bind_group = gpu::texture_bind_group(
+            device,
+            "compositor_renderer empty",
+            &texture_bind_group_layout,
+            &empty_view,
+            Some(&bilinear_sampler),
+        );
         let empty_gradient_texture = create_gradient_texture(device, 1, 1);
         let empty_gradient_bind_group =
             create_gradient_bind_group(device, &gradient_bind_group_layout, &empty_gradient_texture);
@@ -1331,23 +1227,17 @@ impl Renderer {
 
     /// Each side must be from 1 to `max_texture_dimension_2d` of the device limits.
     pub fn create_texture(&self, width: u32, height: u32) -> Texture {
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("compositor_renderer texture"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: TEXTURE_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST;
+        let texture = gpu::texture(
+            &self.device,
+            "compositor_renderer texture",
+            (width, height),
+            TEXTURE_FORMAT,
+            usage,
+        );
         self.wrap_texture(texture)
     }
 
@@ -1375,20 +1265,15 @@ impl Renderer {
             return Err(ImageError::TooLarge);
         }
         let conversion = source_color::conversion_to_srgb(color_space).map_err(|_| ImageError::Invalid)?;
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("compositor_renderer image"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: TEXTURE_FORMAT,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
+        let usage =
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
+        let texture = gpu::texture(
+            &self.device,
+            "compositor_renderer image",
+            (width, height),
+            TEXTURE_FORMAT,
+            usage,
+        );
         let texture = self
             .wrap_texture(texture)
             .with_source(alpha, conversion.map(Vec::into_boxed_slice));
@@ -1426,22 +1311,17 @@ impl Renderer {
     /// or has a table, or whose encoding cannot be inverted.
     pub fn create_video_frame(&mut self, frame: &VideoFrame<'_>) -> Result<Texture, ImageError> {
         let conversion = video::output_conversion(frame, self.max_texture_size()).map_err(image_error)?;
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("compositor_renderer video frame"),
-            size: wgpu::Extent3d {
-                width: frame.width,
-                height: frame.height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: TEXTURE_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC;
+        let size = (frame.width, frame.height);
+        let texture = gpu::texture(
+            &self.device,
+            "compositor_renderer video frame",
+            size,
+            TEXTURE_FORMAT,
+            usage,
+        );
         let texture = self
             .wrap_texture(texture)
             .with_source(AlphaType::Opaque, conversion.map(Vec::into_boxed_slice));
@@ -1848,16 +1728,9 @@ impl Renderer {
         {
             return None;
         }
-        let new_texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("compositor_renderer moved texture"),
-            size: source.size(),
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: source.dimension(),
-            format: source.format(),
-            usage: source.usage(),
-            view_formats: &[],
-        });
+        let size = (source.width(), source.height());
+        let label = "compositor_renderer moved texture";
+        let new_texture = gpu::texture(&self.device, label, size, source.format(), source.usage());
         let mut new_texture = self
             .wrap_texture(new_texture)
             .with_source(texture.state.alpha, texture.state.conversion.clone());
@@ -1910,20 +1783,13 @@ impl Renderer {
     /// have `TEXTURE_FORMAT` and the usages of the textures that `create_texture()` makes.
     pub fn wrap_texture(&self, texture: wgpu::Texture) -> Texture {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("compositor_renderer texture"),
-            layout: &self.texture_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.bilinear_sampler),
-                },
-            ],
-        });
+        let bind_group = gpu::texture_bind_group(
+            &self.device,
+            "compositor_renderer texture",
+            &self.texture_bind_group_layout,
+            &view,
+            Some(&self.bilinear_sampler),
+        );
         let image_bind_group =
             mipmap::create_image_bind_group(&self.device, &self.image_bind_group_layout, &texture, &view);
         Texture {
@@ -4124,40 +3990,17 @@ fn create_mask_texture(
     device: &wgpu::Device,
     label: &str,
     format: wgpu::TextureFormat,
-    (width, height): (u32, u32),
+    size: (u32, u32),
 ) -> wgpu::Texture {
-    device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    })
+    let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
+    gpu::texture(device, label, size, format, usage)
 }
 
 /// A texture of four 32-bit floats per texel that the shaders load texels from.
 fn create_gradient_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
-    device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("compositor_renderer gradients"),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba32Float,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    })
+    let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+    let format = wgpu::TextureFormat::Rgba32Float;
+    gpu::texture(device, "compositor_renderer gradients", (width, height), format, usage)
 }
 
 fn create_gradient_bind_group(
@@ -4166,14 +4009,8 @@ fn create_gradient_bind_group(
     texture: &wgpu::Texture,
 ) -> wgpu::BindGroup {
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("compositor_renderer gradients"),
-        layout,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 2,
-            resource: wgpu::BindingResource::TextureView(&view),
-        }],
-    })
+    let resources = [(2, wgpu::BindingResource::TextureView(&view))];
+    gpu::bind_group(device, "compositor_renderer gradients", layout, &resources)
 }
 
 /// The bind group of the clip: the data texture, the pages of masks, with `empty` where a list has fewer, the copy of
@@ -4189,39 +4026,26 @@ fn create_clip_bind_group(
     (shadow_page, sampler): (&wgpu::TextureView, &wgpu::Sampler),
 ) -> wgpu::BindGroup {
     let data = data.create_view(&wgpu::TextureViewDescriptor::default());
-    let mut entries = vec![wgpu::BindGroupEntry {
-        binding: 0,
-        resource: wgpu::BindingResource::TextureView(&data),
-    }];
-    entries.extend((0..MAX_CLIP_PAGES).map(|index| wgpu::BindGroupEntry {
-        binding: 1 + index as u32,
-        resource: wgpu::BindingResource::TextureView(pages.get(index).copied().unwrap_or(empty)),
+    let mut resources = vec![(0, wgpu::BindingResource::TextureView(&data))];
+    resources.extend((0..MAX_CLIP_PAGES).map(|index| {
+        let page = pages.get(index).copied().unwrap_or(empty);
+        (1 + index as u32, wgpu::BindingResource::TextureView(page))
     }));
-    entries.push(wgpu::BindGroupEntry {
-        binding: 1 + MAX_CLIP_PAGES as u32,
-        resource: wgpu::BindingResource::TextureView(destination),
-    });
-    entries.push(wgpu::BindGroupEntry {
-        binding: ORIGIN_BINDING,
-        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-            buffer: origins,
-            offset: 0,
-            size: wgpu::BufferSize::new(ORIGIN_SIZE),
-        }),
-    });
-    entries.push(wgpu::BindGroupEntry {
-        binding: SHADOW_PAGE_BINDING,
-        resource: wgpu::BindingResource::TextureView(shadow_page),
-    });
-    entries.push(wgpu::BindGroupEntry {
-        binding: SHADOW_SAMPLER_BINDING,
-        resource: wgpu::BindingResource::Sampler(sampler),
-    });
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("compositor_renderer clip"),
-        layout,
-        entries: &entries,
-    })
+    let origins = wgpu::BufferBinding {
+        buffer: origins,
+        offset: 0,
+        size: wgpu::BufferSize::new(ORIGIN_SIZE),
+    };
+    resources.extend([
+        (
+            1 + MAX_CLIP_PAGES as u32,
+            wgpu::BindingResource::TextureView(destination),
+        ),
+        (ORIGIN_BINDING, wgpu::BindingResource::Buffer(origins)),
+        (SHADOW_PAGE_BINDING, wgpu::BindingResource::TextureView(shadow_page)),
+        (SHADOW_SAMPLER_BINDING, wgpu::BindingResource::Sampler(sampler)),
+    ]);
+    gpu::bind_group(device, "compositor_renderer clip", layout, &resources)
 }
 
 fn create_quad_bind_group(
@@ -4230,14 +4054,7 @@ fn create_quad_bind_group(
     texture: &wgpu::Texture,
 ) -> wgpu::BindGroup {
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("compositor_renderer quads"),
-        layout,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: wgpu::BindingResource::TextureView(&view),
-        }],
-    })
+    gpu::texture_bind_group(device, "compositor_renderer quads", layout, &view, None)
 }
 
 /// A validated rect of a texture for a copy to or from memory.
@@ -7298,170 +7115,4 @@ fn clamp_to_space(rect: Option<IntRect>, space: Edges) -> Edges {
     let (left, right) = clamp(rect.x, rect.width, space[0], space[2]);
     let (top, bottom) = clamp(rect.y, rect.height, space[1], space[3]);
     [left, top, right, bottom]
-}
-
-/// The options of the fragment stage of a pipeline that draws: without a clip, the shaders hold no code of clips. See
-/// CLIPPED in clip.wgsl.
-pub(crate) fn fragment_options(clipped: bool) -> wgpu::PipelineCompilationOptions<'static> {
-    const WITHOUT_CLIP: &[(&str, f64)] = &[("CLIPPED", 0.0)];
-    wgpu::PipelineCompilationOptions {
-        constants: if clipped { &[] } else { WITHOUT_CLIP },
-        ..Default::default()
-    }
-}
-
-/// As `fragment_options()`, for the pipelines of the module of fills and texture draws: without rings, the shaders also
-/// hold no code of rings. See RINGS in primitives.wgsl.
-pub(crate) fn primitives_options(clipped: bool, rings: bool) -> wgpu::PipelineCompilationOptions<'static> {
-    const WITHOUT_RINGS: &[(&str, f64)] = &[("RINGS", 0.0)];
-    const WITHOUT_EITHER: &[(&str, f64)] = &[("CLIPPED", 0.0), ("RINGS", 0.0)];
-    if rings {
-        return fragment_options(clipped);
-    }
-    wgpu::PipelineCompilationOptions {
-        constants: if clipped { WITHOUT_RINGS } else { WITHOUT_EITHER },
-        ..Default::default()
-    }
-}
-
-/// Makes a pipeline of the module of fills and texture draws, with the options of `primitives_options()`.
-pub(crate) fn create_pipeline(
-    device: &wgpu::Device,
-    module: &wgpu::ShaderModule,
-    layout: &wgpu::PipelineLayout,
-    fragment_entry: &str,
-    format: wgpu::TextureFormat,
-    blend: Option<wgpu::BlendState>,
-    options: wgpu::PipelineCompilationOptions<'static>,
-) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(fragment_entry),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module,
-            entry_point: Some("vertex_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers: &[Some(Instance::LAYOUT)],
-        },
-        primitive: wgpu::PrimitiveState::default(),
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        fragment: Some(wgpu::FragmentState {
-            module,
-            entry_point: Some(fragment_entry),
-            compilation_options: options,
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        multiview_mask: None,
-        cache: None,
-    })
-}
-
-pub(crate) fn create_image_pipeline(
-    device: &wgpu::Device,
-    module: &wgpu::ShaderModule,
-    layout: &wgpu::PipelineLayout,
-    fragment_entry: &str,
-    blend: Option<wgpu::BlendState>,
-    options: wgpu::PipelineCompilationOptions<'static>,
-) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("images"),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module,
-            entry_point: Some("vertex_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers: &[Some(ImageInstance::LAYOUT)],
-        },
-        primitive: wgpu::PrimitiveState::default(),
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        fragment: Some(wgpu::FragmentState {
-            module,
-            entry_point: Some(fragment_entry),
-            compilation_options: options,
-            targets: &[Some(wgpu::ColorTargetState {
-                format: TEXTURE_FORMAT,
-                blend,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        multiview_mask: None,
-        cache: None,
-    })
-}
-
-pub(crate) fn create_quad_pipeline(
-    device: &wgpu::Device,
-    module: &wgpu::ShaderModule,
-    layout: &wgpu::PipelineLayout,
-    fragment_entry: &str,
-    format: wgpu::TextureFormat,
-    blend: Option<wgpu::BlendState>,
-    clipped: bool,
-) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("quads"),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module,
-            entry_point: Some("vertex_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers: &[Some(QuadInstance::LAYOUT)],
-        },
-        primitive: wgpu::PrimitiveState::default(),
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        fragment: Some(wgpu::FragmentState {
-            module,
-            entry_point: Some(fragment_entry),
-            compilation_options: fragment_options(clipped),
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        multiview_mask: None,
-        cache: None,
-    })
-}
-
-pub(crate) fn create_shadow_pipeline(
-    device: &wgpu::Device,
-    module: &wgpu::ShaderModule,
-    layout: &wgpu::PipelineLayout,
-    clipped: bool,
-    alpha: SourceOverAlpha,
-) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("shadows"),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module,
-            entry_point: Some("vertex_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers: &[Some(ShadowInstance::LAYOUT)],
-        },
-        primitive: wgpu::PrimitiveState::default(),
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        fragment: Some(wgpu::FragmentState {
-            module,
-            entry_point: Some("fragment_main"),
-            compilation_options: fragment_options(clipped),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: TEXTURE_FORMAT,
-                blend: Pipeline::FillSourceOver.blend(alpha),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        multiview_mask: None,
-        cache: None,
-    })
 }

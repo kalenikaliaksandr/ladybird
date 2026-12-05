@@ -28,6 +28,8 @@
 //! its own, so that it can be drawn many times, in many tiles and while the video pauses, and
 //! `Renderer::update_video_frame()` puts the next frame into it.
 
+use crate::frame;
+use crate::gpu;
 use crate::source_color::{self, ColorSpace, ParametricCurve, TransferFunction};
 use ak::math::exp2;
 use std::time::{Duration, Instant};
@@ -248,28 +250,14 @@ pub(crate) struct VideoConverter {
 
 impl VideoConverter {
     pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
-        let texture = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("compositor_renderer video planes"),
-            entries: &[
-                texture(0),
-                texture(1),
-                texture(2),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
-                    count: None,
-                },
+        let bind_group_layout = gpu::bind_group_layout(
+            device,
+            "compositor_renderer video planes",
+            &[
+                gpu::texture_entry(0, false),
+                gpu::texture_entry(1, false),
+                gpu::texture_entry(2, false),
+                gpu::sampler_entry(3, wgpu::SamplerBindingType::NonFiltering),
                 wgpu::BindGroupLayoutEntry {
                     binding: 4,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -281,43 +269,15 @@ impl VideoConverter {
                     count: None,
                 },
             ],
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("compositor_renderer video"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
+        );
+        let layout = gpu::pipeline_layout(device, "compositor_renderer video", &[&bind_group_layout]);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("compositor_renderer video"),
             source: wgpu::ShaderSource::Wgsl(
                 concat!(include_str!("source_color.wgsl"), include_str!("video.wgsl")).into(),
             ),
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("video"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vertex_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fragment_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let pipeline = gpu::pipeline(device, &module, &layout, None, "fragment_main", (format, None), &[]);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("compositor_renderer video planes"),
             ..Default::default()
@@ -378,22 +338,8 @@ impl VideoConverter {
         target: &wgpu::TextureView,
     ) {
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("compositor_renderer video"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
+            let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
+            let mut pass = frame::begin_render_pass(encoder, "compositor_renderer video", target, clear, false);
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &set.bind_group, &[]);
             pass.draw(0..3, 0..1);
@@ -417,22 +363,8 @@ impl VideoConverter {
     }
 
     fn create_set(&self, device: &wgpu::Device, layout: PlaneLayout) -> PlaneSet {
-        let create = |label, (width, height), format| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            })
-        };
+        let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        let create = |label, size, format| gpu::texture(device, label, size, format, usage);
         let (single, double) = plane_formats(layout.wide);
         let mut planes = vec![create("compositor_renderer video luma", layout.luma, single)];
         if layout.biplanar {
@@ -503,28 +435,20 @@ impl VideoConverter {
             .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()))
             .collect();
         // A frame of two planes reads its second plane at the binding of the third as well.
-        let view_of_binding = [0, 1, views.len() - 1];
-        let mut entries: Vec<wgpu::BindGroupEntry<'_>> = view_of_binding
-            .iter()
-            .enumerate()
-            .map(|(binding, view)| wgpu::BindGroupEntry {
-                binding: binding as u32,
-                resource: wgpu::BindingResource::TextureView(&views[*view]),
-            })
-            .collect();
-        entries.push(wgpu::BindGroupEntry {
-            binding: 3,
-            resource: wgpu::BindingResource::Sampler(&self.sampler),
-        });
-        entries.push(wgpu::BindGroupEntry {
-            binding: 4,
-            resource: parameters.as_entire_binding(),
-        });
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("compositor_renderer video planes"),
-            layout: &self.bind_group_layout,
-            entries: &entries,
-        })
+        let view = |binding: usize| wgpu::BindingResource::TextureView(&views[binding.min(views.len() - 1)]);
+        let resources = [
+            (0, view(0)),
+            (1, view(1)),
+            (2, view(2)),
+            (3, wgpu::BindingResource::Sampler(&self.sampler)),
+            (4, parameters.as_entire_binding()),
+        ];
+        gpu::bind_group(
+            device,
+            "compositor_renderer video planes",
+            &self.bind_group_layout,
+            &resources,
+        )
     }
 
     /// The bytes of the textures of planes that the pool holds.

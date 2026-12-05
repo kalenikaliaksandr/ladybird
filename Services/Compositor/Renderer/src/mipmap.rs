@@ -13,6 +13,8 @@
 //! where it reads deeper ones.
 
 use crate::draw::AlphaType;
+use crate::frame;
+use crate::gpu;
 use crate::image::mip_level_count;
 use crate::renderer::TEXTURE_FORMAT;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -104,19 +106,7 @@ impl MipGenerator {
     }
 
     pub(crate) fn new(device: &wgpu::Device) -> Self {
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("compositor_renderer mip level"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            }],
-        });
+        let layout = gpu::bind_group_layout(device, "compositor_renderer mip level", &[gpu::texture_entry(0, false)]);
         Self { layout, pipeline: None }
     }
 
@@ -129,36 +119,17 @@ impl MipGenerator {
             label: Some("compositor_renderer mip levels"),
             source: wgpu::ShaderSource::Wgsl(include_str!("mipmap.wgsl").into()),
         });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("compositor_renderer mip levels"),
-            bind_group_layouts: &[Some(&self.layout)],
-            immediate_size: 0,
-        });
-        self.pipeline = Some(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mip levels"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vertex_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fragment_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: TEXTURE_FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        }));
+        let pipeline_layout = gpu::pipeline_layout(device, "compositor_renderer mip levels", &[&self.layout]);
+        let target = (TEXTURE_FORMAT, None);
+        self.pipeline = Some(gpu::pipeline(
+            device,
+            &module,
+            &pipeline_layout,
+            None,
+            "fragment_main",
+            target,
+            &[],
+        ));
         true
     }
 
@@ -174,31 +145,11 @@ impl MipGenerator {
                     0 => job.base.create_view(&wgpu::TextureViewDescriptor::default()),
                     _ => level_view(&job.levels, level - 1),
                 };
-                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("compositor_renderer mip level"),
-                    layout: &self.layout,
-                    entries: &[wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&above),
-                    }],
-                });
+                let label = "compositor_renderer mip level";
+                let bind_group = gpu::texture_bind_group(device, label, &self.layout, &above, None);
                 let target = level_view(&job.levels, level);
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("compositor_renderer mip level"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &target,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
+                let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
+                let mut pass = frame::begin_render_pass(encoder, label, &target, clear, false);
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &bind_group, &[]);
                 pass.draw(0..3, 0..1);
@@ -267,20 +218,11 @@ pub(crate) fn create_image_bind_group(
     levels: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     let base = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("compositor_renderer image"),
-        layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&base),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(levels),
-            },
-        ],
-    })
+    let resources = [
+        (0, wgpu::BindingResource::TextureView(&base)),
+        (1, wgpu::BindingResource::TextureView(levels)),
+    ];
+    gpu::bind_group(device, "compositor_renderer image", layout, &resources)
 }
 
 /// A texture for the levels below the base level of `texture`. Its base level is level 1 of the texture.

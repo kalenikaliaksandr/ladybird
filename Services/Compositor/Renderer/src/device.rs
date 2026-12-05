@@ -6,6 +6,7 @@
 
 //! The GPU device the renderer draws with.
 
+use crate::{frame, gpu};
 use std::io::Write;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
@@ -150,21 +151,9 @@ impl GpuDevice {
     /// have the color that was cleared to, or else an error that names the first texel that does not.
     pub fn self_check(&self) -> Result<[u8; 4], String> {
         const SIZE: u32 = 4;
-        let extent = wgpu::Extent3d {
-            width: SIZE,
-            height: SIZE,
-            depth_or_array_layers: 1,
-        };
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Self-check"),
-            size: extent,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let texture = gpu::texture(&self.device, "Self-check", (SIZE, SIZE), format, usage);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bytes_per_row = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -178,22 +167,14 @@ impl GpuDevice {
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         let [r, g, b, a] = SELF_CHECK_COLOR.map(|channel| f64::from(channel) / 255.0);
-        drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("Self-check"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a }),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        }));
+        let clear = wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a });
+        drop(frame::begin_render_pass(
+            &mut encoder,
+            "Self-check",
+            &view,
+            clear,
+            false,
+        ));
         encoder.copy_texture_to_buffer(
             texture.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
@@ -204,7 +185,7 @@ impl GpuDevice {
                     rows_per_image: None,
                 },
             },
-            extent,
+            texture.size(),
         );
         let submission = self.queue.submit([encoder.finish()]);
 

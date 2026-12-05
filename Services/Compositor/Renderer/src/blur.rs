@@ -28,6 +28,7 @@
 //! primitives-check).
 
 use crate::draw::IntRect;
+use crate::gpu;
 use crate::renderer::TEXTURE_FORMAT;
 use ak::math::exp;
 use bytemuck::{Pod, Zeroable};
@@ -460,16 +461,8 @@ impl BlurPipelines {
         texture_layout: &wgpu::BindGroupLayout,
         data_layout: &wgpu::BindGroupLayout,
     ) -> Self {
-        let blur_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("compositor_renderer blur"),
-            bind_group_layouts: &[Some(texture_layout), Some(data_layout)],
-            immediate_size: 0,
-        });
-        let copy_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("compositor_renderer blur copy"),
-            bind_group_layouts: &[Some(texture_layout)],
-            immediate_size: 0,
-        });
+        let blur_layout = gpu::pipeline_layout(device, "compositor_renderer blur", &[texture_layout, data_layout]);
+        let copy_layout = gpu::pipeline_layout(device, "compositor_renderer blur copy", &[texture_layout]);
         Self {
             module: None,
             blur_layout,
@@ -513,7 +506,16 @@ impl BlurPipelines {
                 &mut self.output,
             ),
         };
-        *slot = Some(create_pipeline(device, module, layout, entry, format));
+        let target = (format.texture_format(), None);
+        *slot = Some(gpu::pipeline(
+            device,
+            module,
+            layout,
+            Some(BlurInstance::LAYOUT),
+            entry,
+            target,
+            &[],
+        ));
         true
     }
 
@@ -531,40 +533,6 @@ impl BlurPipelines {
             BlurPass::Output => self.output.as_ref(),
         }
     }
-}
-
-fn create_pipeline(
-    device: &wgpu::Device,
-    module: &wgpu::ShaderModule,
-    layout: &wgpu::PipelineLayout,
-    entry: &str,
-    format: BlurFormat,
-) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(entry),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module,
-            entry_point: Some("vertex_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers: &[Some(BlurInstance::LAYOUT)],
-        },
-        primitive: wgpu::PrimitiveState::default(),
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        fragment: Some(wgpu::FragmentState {
-            module,
-            entry_point: Some(entry),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: format.texture_format(),
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        multiview_mask: None,
-        cache: None,
-    })
 }
 
 /// A texture of the pool, which passes draw into and read from.
@@ -704,35 +672,15 @@ pub(crate) fn create_pooled_texture(
     (width, height): (u32, u32),
     usage: wgpu::TextureUsages,
 ) -> PooledTexture {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("compositor_renderer blur"),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: format.texture_format(),
+    let texture = gpu::texture(
+        device,
+        "compositor_renderer blur",
+        (width, height),
+        format.texture_format(),
         usage,
-        view_formats: &[],
-    });
+    );
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("compositor_renderer blur"),
-        layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::Sampler(sampler),
-            },
-        ],
-    });
+    let bind_group = gpu::texture_bind_group(device, "compositor_renderer blur", layout, &view, Some(sampler));
     PooledTexture {
         texture,
         view,
