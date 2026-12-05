@@ -1194,7 +1194,7 @@ u64 CompositorState::lend_pixels_of_image_frame(Gfx::DecodedImageFrame const& fr
     return frame.id();
 }
 
-#ifdef AK_OS_MACOS
+#if defined(AK_OS_MACOS) || defined(USE_VULKAN_DMABUF_IMAGES)
 namespace {
 
 // Holds a video frame, so that its decoder does not decode into its surface again while the renderer can read a
@@ -1203,6 +1203,10 @@ struct VideoFrameHold {
     AK_ALLOC_WITH_KMALLOC;
 
     NonnullRefPtr<Media::VideoFrame const> frame;
+#    ifdef USE_VULKAN_DMABUF_IMAGES
+    // The images that the textures are over.
+    NonnullRefPtr<VideoSurfacePlaneImages> images;
+#    endif
 };
 
 }
@@ -1211,6 +1215,9 @@ struct VideoFrameHold {
 // of a sink have textures.
 static constexpr auto VIDEO_SURFACE_TEXTURE_LIFETIME = AK::Duration::from_seconds(1);
 static constexpr size_t MAX_VIDEO_SURFACES_WITH_TEXTURES = 16;
+#endif
+
+#ifdef AK_OS_MACOS
 
 // Lends textures over the plane of Y and the plane of U and V of the surface of the frame on the device of the
 // renderer, with one byte of a sample in each channel, and a hold on the frame with each. Lends none where the planes
@@ -1269,6 +1276,107 @@ static void lend_planes_of_video_surface(HashMap<u64, VideoSurfaceTextures>& tex
             .release = [](void* hold) { (void)adopt_own(*static_cast<VideoFrameHold*>(hold)); },
         };
     }
+}
+#endif
+
+#ifdef USE_VULKAN_DMABUF_IMAGES
+VideoSurfacePlaneImages::~VideoSurfacePlaneImages()
+{
+    for (auto const& plane : planes) {
+        if (plane.image != VK_NULL_HANDLE)
+            vkDestroyImage(m_context.logical_device, plane.image, nullptr);
+        if (plane.memory != VK_NULL_HANDLE)
+            vkFreeMemory(m_context.logical_device, plane.memory, nullptr);
+    }
+}
+
+namespace {
+
+// The bit depth of the samples of a surface of two planes in the DRM format, and the formats of the images over its
+// plane of Y and its plane of U and V, with one byte of a sample in each channel.
+struct BiplanarDrmFormat {
+    u8 bit_depth { 0 };
+    VkFormat luma { VK_FORMAT_UNDEFINED };
+    VkFormat chroma { VK_FORMAT_UNDEFINED };
+};
+
+Optional<BiplanarDrmFormat> biplanar_drm_format(u32 drm_format)
+{
+    switch (drm_format) {
+    case DRM_FORMAT_NV12:
+        return BiplanarDrmFormat { 8, VK_FORMAT_R8_UNORM, VK_FORMAT_R8G8_UNORM };
+    case DRM_FORMAT_P010:
+        return BiplanarDrmFormat { 10, VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8B8A8_UNORM };
+    default:
+        return {};
+    }
+}
+
+}
+
+enum class LentPlanes {
+    Yes,
+    No,
+};
+
+// Lends an image over the plane of Y and one over the plane of U and V of the dma-buf of the surface of the frame on
+// the device of the renderer, with one byte of a sample in each channel, and a hold on the frame and the images with
+// each. Lends none where the planes of the surface are not those of the frame, or where the images cannot be made.
+static LentPlanes lend_planes_of_video_surface(Gfx::VulkanContext const& vulkan_context, HashMap<u64, VideoSurfaceTextures>& textures_of_surfaces, Media::VideoFrame const& frame, Media::VideoSurface const& surface, RustFFI::FfiRendererImage (&planes)[2])
+{
+    auto now = MonotonicTime::now_coarse();
+    textures_of_surfaces.remove_all_matching([&](auto id, auto const& textures) {
+        return id != surface.id() && now - textures.last_used > VIDEO_SURFACE_TEXTURE_LIFETIME;
+    });
+
+    auto const& dma_buf = surface.dma_buf();
+    auto format = biplanar_drm_format(dma_buf.drm_format);
+    if (!format.has_value() || dma_buf.planes.size() != 2 || format->bit_depth != frame.bit_depth() || frame.subsampling() != Media::Subsampling::yuv420())
+        return LentPlanes::No;
+    if (frame.width() > static_cast<u32>(dma_buf.size.width()) || frame.height() > static_cast<u32>(dma_buf.size.height()))
+        return LentPlanes::No;
+    Array plane_layouts { dma_buf.planes[0], dma_buf.planes[1] };
+    auto& textures = textures_of_surfaces.ensure(surface.id());
+    textures.last_used = now;
+    if (textures.drm_format != dma_buf.drm_format || textures.modifier != dma_buf.modifier || textures.size != frame.size() || textures.plane_layouts != plane_layouts) {
+        textures = { .drm_format = dma_buf.drm_format, .modifier = dma_buf.modifier, .size = frame.size(), .plane_layouts = plane_layouts, .images = nullptr, .last_used = now };
+        auto luma_size = frame.size().to_type<int>();
+        Array plane_sizes { luma_size, frame.subsampling().subsampled_size(luma_size) };
+        Array plane_formats { format->luma, format->chroma };
+        auto images = make_ref_counted<VideoSurfacePlaneImages>(vulkan_context);
+        for (size_t plane = 0; plane < images->planes.size(); ++plane) {
+            auto image = Gfx::import_plane_of_linux_dmabuf_image(vulkan_context, dma_buf, plane, plane_formats[plane], plane_sizes[plane], VK_IMAGE_USAGE_SAMPLED_BIT);
+            if (image.is_error()) {
+                dbgln("Could not import a plane of a video surface: {}", image.error());
+                return LentPlanes::No;
+            }
+            images->planes[plane] = image.release_value();
+        }
+        textures.images = move(images);
+    }
+    if (!textures.images)
+        return LentPlanes::No;
+    NonnullRefPtr images = *textures.images;
+    if (textures_of_surfaces.size() > MAX_VIDEO_SURFACES_WITH_TEXTURES) {
+        Optional<u64> least_recently_used;
+        MonotonicTime least_recent_use = now;
+        for (auto const& [id, other] : textures_of_surfaces) {
+            if (id != surface.id() && (!least_recently_used.has_value() || other.last_used < least_recent_use)) {
+                least_recently_used = id;
+                least_recent_use = other.last_used;
+            }
+        }
+        textures_of_surfaces.remove(*least_recently_used);
+    }
+
+    for (size_t plane = 0; plane < images->planes.size(); ++plane) {
+        planes[plane] = {
+            .image = reinterpret_cast<u64>(images->planes[plane].image),
+            .owner = make<VideoFrameHold>(NonnullRefPtr { frame }, images).leak_ptr(),
+            .release = [](void* hold) { (void)adopt_own(*static_cast<VideoFrameHold*>(hold)); },
+        };
+    }
+    return LentPlanes::Yes;
 }
 #endif
 
@@ -1338,6 +1446,16 @@ u64 CompositorState::lend_planes_of_video_frame(ConnectionFromWebContent& client
     if (auto surface = frame->surface()) {
         if (auto* sink_state = video_sink_state(client, handle))
             lend_planes_of_video_surface(sink_state->surface_textures, *frame, *surface, planes.surface_planes);
+    }
+#elif defined(USE_VULKAN_DMABUF_IMAGES)
+    auto const* vulkan_context = vulkan_context_for_video_surfaces();
+    if (auto surface = frame->surface(); surface && vulkan_context) {
+        auto* sink_state = video_sink_state(client, handle);
+        if (sink_state && lend_planes_of_video_surface(*vulkan_context, sink_state->surface_textures, *frame, *surface, planes.surface_planes) == LentPlanes::No) {
+            // Skia cannot read the pixels of the surface back either, so the decoders must give frames in memory.
+            if (auto on_cannot_be_imported = move(on_video_surface_cannot_be_imported))
+                on_cannot_be_imported();
+        }
     }
 #else
     (void)client;

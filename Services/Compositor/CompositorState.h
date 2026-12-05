@@ -43,6 +43,13 @@
 #    include <LibGfx/MetalContext.h>
 #endif
 
+#ifdef USE_VULKAN_DMABUF_IMAGES
+#    include <AK/Array.h>
+#    include <AK/Time.h>
+#    include <LibGfx/LinuxDmaBufHandle.h>
+#    include <LibGfx/VulkanImage.h>
+#endif
+
 namespace Compositor {
 
 AK_TYPEDEF_DISTINCT_ORDERED_ID(u64, WebContentClientId);
@@ -55,6 +62,36 @@ struct VideoSurfaceTextures {
     u32 pixel_format { 0 };
     Gfx::Size<u32> size;
     Array<OwnPtr<Gfx::MetalTexture>, 2> planes;
+    MonotonicTime last_used { MonotonicTime::now_coarse() };
+};
+#endif
+
+#ifdef USE_VULKAN_DMABUF_IMAGES
+// Images over the planes of a surface of a hardware decoder on the device of the renderer, each over the memory of the
+// dma-buf of the surface. The cache and each texture that the renderer reads them through hold them.
+class VideoSurfacePlaneImages : public RefCounted<VideoSurfacePlaneImages> {
+public:
+    explicit VideoSurfacePlaneImages(Gfx::VulkanContext const& context)
+        : m_context(context)
+    {
+    }
+    ~VideoSurfacePlaneImages();
+
+    Array<Gfx::ImportedDmaBufImage, 2> planes;
+
+private:
+    Gfx::VulkanContext const& m_context;
+};
+
+// The images over the planes of a surface, and the layout they were made for. The decoder hands out a few surfaces
+// again and again, and an image over a plane is costly to make. Images that could not be made are not tried again for
+// the same layout.
+struct VideoSurfaceTextures {
+    u32 drm_format { 0 };
+    u64 modifier { 0 };
+    Gfx::Size<u32> size;
+    Array<Gfx::LinuxDmaBufPlane, 2> plane_layouts;
+    RefPtr<VideoSurfacePlaneImages> images;
     MonotonicTime last_used { MonotonicTime::now_coarse() };
 };
 #endif
@@ -76,6 +113,12 @@ public:
 
     RefPtr<Gfx::SkiaBackendContext> skia_backend_context() const { return m_skia_backend_context; }
     CanvasSurfaceRegistry& canvas_surface_registry() { return m_canvas_surface_registry; }
+
+#ifdef USE_VULKAN_DMABUF_IMAGES
+    // Called once, when the renderer that draws through wgpu cannot import the surface of a video frame, so that
+    // decoders stop decoding into surfaces of the GPU and give their frames in memory.
+    Function<void()> on_video_surface_cannot_be_imported;
+#endif
 
     void create_context(Web::CompositorContextId, Optional<u64> page_id, ConnectionFromWebContent&);
     void destroy_context(Web::CompositorContextId);
@@ -279,7 +322,7 @@ private:
         bool published_frame_is_up_to_date { false };
         // A client waits for one request at a time, so the request it waits for is the last one it made.
         Optional<u64> up_to_date_request_token;
-#ifdef AK_OS_MACOS
+#if defined(AK_OS_MACOS) || defined(USE_VULKAN_DMABUF_IMAGES)
         // By the identity of the surface.
         HashMap<u64, VideoSurfaceTextures> surface_textures;
 #endif
