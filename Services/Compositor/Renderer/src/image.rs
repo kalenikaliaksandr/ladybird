@@ -74,15 +74,11 @@ const UNSCALED: f32 = OPACITY_STEP * 256.0;
 
 /// The variants of the image pipelines, see SIMPLE_ONLY and SIMPLE_MIPMAPS in images.wgsl. A variant draws the draws of
 /// those before it too.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum ImageVariant {
     Simple,
     SimpleMipmaps,
     General,
-}
-
-impl ImageVariant {
-    pub(crate) const ALL: [Self; 3] = [Self::Simple, Self::SimpleMipmaps, Self::General];
 }
 
 /// How an axis of an image draw reads texels past the edge of its source.

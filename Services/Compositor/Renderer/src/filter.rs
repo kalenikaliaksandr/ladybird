@@ -26,16 +26,18 @@
 //! - a chain such as grayscale() blur() contrast(): 1 + 4 + 1 = 6 passes, and two color matrices next to each other
 //!   cost 1 pass.
 
-use crate::blur::{self, BlurEdge, BlurFormat, BlurInstance, KernelStyle, KernelTable, PooledTexture, TexturePool};
+use crate::blur::{
+    self, BlurEdge, BlurFormat, BlurInstance, BlurPass, KernelStyle, KernelTable, PooledTexture, TexturePool,
+};
 use crate::draw::{AlphaType, BlendMode, Color, Filter, IntRect, Rect};
 use crate::gpu;
 use crate::mipmap::{self, MipJob};
 use crate::path::AffineTransform;
-use crate::renderer::{TEXTURE_FORMAT, Texture};
+use crate::pipelines::{Key, Pipelines};
+use crate::renderer::Texture;
 use crate::shadow::{Edges, intersect};
 use ak::math::sincos;
 use bytemuck::{Pod, Zeroable};
-use std::collections::HashMap;
 
 /// What a node of a filter graph reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -776,7 +778,7 @@ pub(crate) enum FilterPipeline {
 }
 
 impl FilterPipeline {
-    fn entry(self) -> &'static str {
+    pub(crate) fn entry(self) -> &'static str {
         match self {
             Self::Color => "color_fragment",
             Self::Copy | Self::CopyOver => "copy_fragment",
@@ -787,76 +789,6 @@ impl FilterPipeline {
             Self::Turbulence => "turbulence_fragment",
             Self::Image => "image_fragment",
         }
-    }
-}
-
-/// The pipelines of filters, made on first use, as filters are rare.
-pub(crate) struct FilterPipelines {
-    layout: wgpu::PipelineLayout,
-    /// How the pipeline that draws one input over another blends its alpha, which the device tells.
-    source_over_alpha: crate::blend::SourceOverAlpha,
-    module: Option<wgpu::ShaderModule>,
-    pipelines: HashMap<FilterPipeline, wgpu::RenderPipeline>,
-}
-
-impl FilterPipelines {
-    /// The pipelines that `prepare()` made.
-    pub(crate) fn count(&self) -> usize {
-        self.pipelines.len()
-    }
-
-    /// `texture_layout` is the layout of `Texture::bind_group`, `data_layout` that of the gradient texture.
-    pub(crate) fn new(
-        device: &wgpu::Device,
-        texture_layout: &wgpu::BindGroupLayout,
-        data_layout: &wgpu::BindGroupLayout,
-        source_over_alpha: crate::blend::SourceOverAlpha,
-    ) -> Self {
-        let layout = gpu::pipeline_layout(
-            device,
-            "compositor_renderer filters",
-            &[texture_layout, texture_layout, data_layout],
-        );
-        Self {
-            layout,
-            source_over_alpha,
-            module: None,
-            pipelines: HashMap::new(),
-        }
-    }
-
-    /// Makes the pipeline if it does not exist yet. Returns true if it made it.
-    pub(crate) fn prepare(&mut self, device: &wgpu::Device, pipeline: FilterPipeline) -> bool {
-        if self.pipelines.contains_key(&pipeline) {
-            return false;
-        }
-        let module = self
-            .module
-            .get_or_insert_with(|| {
-                device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("compositor_renderer filters"),
-                    source: wgpu::ShaderSource::Wgsl(
-                        concat!(
-                            include_str!("blend.wgsl"),
-                            include_str!("source_color.wgsl"),
-                            include_str!("nearest.wgsl"),
-                            include_str!("filter.wgsl")
-                        )
-                        .into(),
-                    ),
-                })
-            })
-            .clone();
-        let blend = (pipeline == FilterPipeline::CopyOver).then(|| crate::blend::source_over(self.source_over_alpha));
-        let instances = Some(FilterInstance::LAYOUT);
-        let target = (TEXTURE_FORMAT, blend);
-        let render_pipeline = gpu::pipeline(device, &module, &self.layout, instances, pipeline.entry(), target, &[]);
-        self.pipelines.insert(pipeline, render_pipeline);
-        true
-    }
-
-    pub(crate) fn get(&self, pipeline: FilterPipeline) -> Option<&wgpu::RenderPipeline> {
-        self.pipelines.get(&pipeline)
     }
 }
 
@@ -897,6 +829,17 @@ pub(crate) enum FilterDraw<'a> {
     },
     /// An instance of the output pass of blurs.
     BlurOutput { input: Input<'a>, instance: u32 },
+}
+
+impl FilterDraw<'_> {
+    fn key(&self) -> Key {
+        match *self {
+            Self::Filter { pipeline, .. } => Key::Filter(pipeline),
+            Self::BlurPrepare { format, .. } => Key::Blur(BlurPass::Prepare(format)),
+            Self::Blur { format, .. } => Key::Blur(BlurPass::Blur(format)),
+            Self::BlurOutput { .. } => Key::Blur(BlurPass::Output),
+        }
+    }
 }
 
 /// One render pass of a filter: into a texture of the filters of the list, cleared to the color first.
@@ -2196,21 +2139,11 @@ impl Noise {
 }
 
 /// Makes the pipelines that the passes need and that do not exist yet. Returns how many it made.
-pub(crate) fn prepare_pipelines(
-    device: &wgpu::Device,
-    pipelines: &mut FilterPipelines,
-    blur_pipelines: &mut blur::BlurPipelines,
-    passes: &[FilterPass<'_>],
-) -> u32 {
+pub(crate) fn prepare_pipelines(device: &wgpu::Device, pipelines: &mut Pipelines, passes: &[FilterPass<'_>]) -> u32 {
     let mut made = 0;
     for pass in passes {
         for draw in &pass.draws {
-            made += u32::from(match draw {
-                FilterDraw::Filter { pipeline, .. } => pipelines.prepare(device, *pipeline),
-                FilterDraw::BlurPrepare { format, .. } => blur_pipelines.make(device, blur::BlurPass::Prepare(*format)),
-                FilterDraw::Blur { format, .. } => blur_pipelines.make(device, blur::BlurPass::Blur(*format)),
-                FilterDraw::BlurOutput { .. } => blur_pipelines.make(device, blur::BlurPass::Output),
-            });
+            made += u32::from(pipelines.make(device, draw.key()));
         }
     }
     made
@@ -2218,8 +2151,7 @@ pub(crate) fn prepare_pipelines(
 
 /// What the recording of the passes of filters reads.
 pub(crate) struct Recording<'b> {
-    pub(crate) pipelines: &'b FilterPipelines,
-    pub(crate) blur_pipelines: &'b blur::BlurPipelines,
+    pub(crate) pipelines: &'b Pipelines,
     pub(crate) textures: &'b FilterTextures,
     pub(crate) instance_buffer: Option<&'b wgpu::Buffer>,
     pub(crate) blur_buffer: Option<&'b wgpu::Buffer>,
@@ -2281,67 +2213,29 @@ impl Recording<'_> {
                 self.clear_alone && blends,
             );
             for draw in &pass.draws {
+                let buffer = match draw {
+                    FilterDraw::Filter { .. } => self.instance_buffer,
+                    _ => self.blur_buffer,
+                };
+                let (Some(pipeline), Some(buffer)) = (self.pipelines.get(draw.key()), buffer) else {
+                    continue;
+                };
+                render_pass.set_pipeline(pipeline);
+                render_pass.set_vertex_buffer(0, buffer.slice(..));
                 let instance = match *draw {
-                    FilterDraw::Filter {
-                        pipeline,
-                        inputs,
-                        instance,
-                    } => {
-                        let (Some(render_pipeline), Some(buffer)) =
-                            (self.pipelines.get(pipeline), self.instance_buffer)
-                        else {
-                            continue;
-                        };
-                        render_pass.set_pipeline(render_pipeline);
+                    FilterDraw::Filter { inputs, instance, .. } => {
                         render_pass.set_bind_group(0, self.bind_group(&inputs[0]), &[]);
                         render_pass.set_bind_group(1, self.bind_group(&inputs[1]), &[]);
                         render_pass.set_bind_group(2, self.data, &[]);
-                        render_pass.set_vertex_buffer(0, buffer.slice(..));
                         instance
                     }
-                    FilterDraw::BlurPrepare {
-                        format,
-                        input,
-                        instance,
-                    } => {
-                        let Some(buffer) = self.blur_buffer else {
-                            continue;
-                        };
-                        let Some(pipeline) = self.blur_pipelines.get(blur::BlurPass::Prepare(format)) else {
-                            continue;
-                        };
-                        render_pass.set_pipeline(pipeline);
+                    FilterDraw::BlurPrepare { input, instance, .. } | FilterDraw::BlurOutput { input, instance } => {
                         render_pass.set_bind_group(0, self.bind_group(&input), &[]);
-                        render_pass.set_vertex_buffer(0, buffer.slice(..));
                         instance
                     }
-                    FilterDraw::Blur {
-                        format,
-                        input,
-                        instance,
-                    } => {
-                        let Some(buffer) = self.blur_buffer else {
-                            continue;
-                        };
-                        let Some(pipeline) = self.blur_pipelines.get(blur::BlurPass::Blur(format)) else {
-                            continue;
-                        };
-                        render_pass.set_pipeline(pipeline);
+                    FilterDraw::Blur { input, instance, .. } => {
                         render_pass.set_bind_group(0, self.bind_group(&input), &[]);
                         render_pass.set_bind_group(1, self.kernels, &[]);
-                        render_pass.set_vertex_buffer(0, buffer.slice(..));
-                        instance
-                    }
-                    FilterDraw::BlurOutput { input, instance } => {
-                        let Some(buffer) = self.blur_buffer else {
-                            continue;
-                        };
-                        let Some(pipeline) = self.blur_pipelines.get(blur::BlurPass::Output) else {
-                            continue;
-                        };
-                        render_pass.set_pipeline(pipeline);
-                        render_pass.set_bind_group(0, self.bind_group(&input), &[]);
-                        render_pass.set_vertex_buffer(0, buffer.slice(..));
                         instance
                     }
                 };

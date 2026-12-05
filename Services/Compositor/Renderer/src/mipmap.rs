@@ -93,49 +93,26 @@ impl TextureState {
     }
 }
 
-/// Makes mip levels with render passes. Its pipeline is made on first use.
+/// Makes mip levels with render passes, see `Key::MipLevels`.
 pub(crate) struct MipGenerator {
-    layout: wgpu::BindGroupLayout,
-    pipeline: Option<wgpu::RenderPipeline>,
+    pub(crate) layout: wgpu::BindGroupLayout,
 }
 
 impl MipGenerator {
-    /// The pipelines that the generator made: 0 or 1.
-    pub(crate) fn pipelines(&self) -> usize {
-        usize::from(self.pipeline.is_some())
-    }
-
     pub(crate) fn new(device: &wgpu::Device) -> Self {
         let layout = gpu::bind_group_layout(device, "compositor_renderer mip level", &[gpu::texture_entry(0, false)]);
-        Self { layout, pipeline: None }
-    }
-
-    /// Makes the pipeline if it does not exist yet. Returns true if it made it.
-    pub(crate) fn make_pipeline(&mut self, device: &wgpu::Device) -> bool {
-        if self.pipeline.is_some() {
-            return false;
-        }
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("compositor_renderer mip levels"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("mipmap.wgsl").into()),
-        });
-        let pipeline_layout = gpu::pipeline_layout(device, "compositor_renderer mip levels", &[&self.layout]);
-        let target = (TEXTURE_FORMAT, None);
-        self.pipeline = Some(gpu::pipeline(
-            device,
-            &module,
-            &pipeline_layout,
-            None,
-            "fragment_main",
-            target,
-            &[],
-        ));
-        true
+        Self { layout }
     }
 
     /// Records the render passes of the jobs. Returns the number of levels made.
-    pub(crate) fn encode(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, jobs: &[MipJob]) -> u32 {
-        let Some(pipeline) = &self.pipeline else {
+    pub(crate) fn encode(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        pipeline: Option<&wgpu::RenderPipeline>,
+        jobs: &[MipJob],
+    ) -> u32 {
+        let Some(pipeline) = pipeline else {
             return 0;
         };
         let mut made = 0;

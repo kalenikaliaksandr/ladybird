@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The pipelines that draw into targets, and into the pages of shadows and of masks of clips.
+//! The render pipelines of the renderer and their shader modules, made on first use.
 //!
 //! The renderer makes a pipeline before the first list that uses it records its passes, and a shader module with the
 //! first pipeline that needs it. At start, it makes only the pipelines that a first frame of plain content draws with,
@@ -13,17 +13,21 @@
 //! Where shader compiles are slow, threads can make the pipelines that pages often need ahead of their first use, see
 //! `WarmUp`.
 
-use crate::blend::SourceOverAlpha;
+use crate::blend::{Program, RareKey, SourceOverAlpha};
+use crate::blur::{BlurFormat, BlurInstance, BlurPass};
+use crate::filter::{FilterInstance, FilterPipeline};
 use crate::gpu;
 use crate::image::{ImageInstance, ImageVariant};
 use crate::instance::{Instance, QuadInstance};
 use crate::renderer::{ImagePipeline, MaskQuads, Pipeline, TEXTURE_FORMAT};
 use crate::shadow::ShadowInstance;
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-/// A pipeline that draws. The bool of a variant tells if it is the one for draws with a clip, see clip.wgsl.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A pipeline. A bool named `clipped` tells if it is the variant for draws with a clip, see clip.wgsl.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Key {
     /// Fills, which also draw path coverage and masks, and texture draws. The second bool tells if it is the variant of
     /// fills for batches with rings, see primitives.wgsl. Texture draws have no rings.
@@ -34,9 +38,15 @@ pub(crate) enum Key {
     MaskFill(bool),
     /// Quads into pages of one byte per texel.
     MaskQuads(MaskQuads),
+    /// The pipelines of blend modes, see blend.rs.
+    Rare(RareKey),
+    Filter(FilterPipeline),
+    Blur(BlurPass),
+    MipLevels,
+    Video,
 }
 
-/// The shader modules of the pipelines that draw.
+/// The shader modules, each made of WGSL files one after another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Module {
     /// Fills and texture draws.
@@ -47,79 +57,168 @@ pub(crate) enum Module {
     /// Fills and quads of the pipelines of LCD masks, see lcd.wgsl. Only a device with dual-source blending makes them.
     LcdFills,
     LcdQuads,
+    /// Images in another color space than sRGB, see source_color.rs.
+    ConvertedImages,
+    /// The entry points of the draws that read the destination, see blend.rs. The pipelines that the renderer makes at
+    /// start leave them out, so that they cost nothing at start. The modules of patterns and of layers hold all their
+    /// entry points.
+    PrimitivesDestination,
+    QuadsDestination,
+    ImagesDestination,
+    ConvertedImagesDestination,
+    PatternFills,
+    PatternQuads,
+    LayerFills,
+    LayerQuads,
+    Blurs,
+    Filters,
+    MipLevels,
+    Video,
 }
 
+const MODULES: usize = Module::Video as usize + 1;
+
+/// The shader modules made so far, by `Module`.
+type Modules = [Option<wgpu::ShaderModule>; MODULES];
+
 impl Module {
-    fn source(self) -> &'static str {
+    fn files(self) -> &'static [&'static str] {
+        const BLEND: &str = include_str!("blend.wgsl");
+        const BLUR: &str = include_str!("blur.wgsl");
+        const CLIP: &str = include_str!("clip.wgsl");
+        const COVERAGE: &str = include_str!("coverage.wgsl");
+        const DESTINATION: &str = include_str!("destination.wgsl");
+        const FILTER: &str = include_str!("filter.wgsl");
+        const GRADIENT: &str = include_str!("gradient.wgsl");
+        const IMAGES: &str = include_str!("images.wgsl");
+        const IMAGES_CONVERTED: &str = include_str!("images_converted.wgsl");
+        const LCD: &str = include_str!("lcd.wgsl");
+        const NEAREST: &str = include_str!("nearest.wgsl");
+        const PATTERN: &str = include_str!("pattern.wgsl");
+        const PRIMITIVES: &str = include_str!("primitives.wgsl");
+        const QUAD_COVERAGE: &str = include_str!("quad_coverage.wgsl");
+        const QUADS: &str = include_str!("quads.wgsl");
+        const REGION: &str = include_str!("region.wgsl");
+        const SOURCE_COLOR: &str = include_str!("source_color.wgsl");
         match self {
-            Self::Primitives => concat!(
-                include_str!("coverage.wgsl"),
-                include_str!("clip.wgsl"),
-                include_str!("primitives.wgsl"),
-                include_str!("quad_coverage.wgsl"),
-                include_str!("gradient.wgsl")
-            ),
-            Self::Quads => concat!(
-                include_str!("coverage.wgsl"),
-                include_str!("clip.wgsl"),
-                include_str!("quads.wgsl"),
-                include_str!("quad_coverage.wgsl"),
-                include_str!("gradient.wgsl")
-            ),
-            Self::Images => concat!(
-                include_str!("coverage.wgsl"),
-                include_str!("clip.wgsl"),
-                include_str!("nearest.wgsl"),
-                include_str!("images.wgsl")
-            ),
-            Self::Shadows => concat!(
-                include_str!("coverage.wgsl"),
-                include_str!("clip.wgsl"),
-                include_str!("region.wgsl"),
-                include_str!("shadow.wgsl")
-            ),
-            Self::LcdFills => concat!(
-                include_str!("lcd.wgsl"),
-                include_str!("coverage.wgsl"),
-                include_str!("clip.wgsl"),
-                include_str!("primitives.wgsl"),
-                include_str!("quad_coverage.wgsl"),
-                include_str!("gradient.wgsl"),
+            Self::Primitives => &[COVERAGE, CLIP, PRIMITIVES, QUAD_COVERAGE, GRADIENT],
+            Self::Quads => &[COVERAGE, CLIP, QUADS, QUAD_COVERAGE, GRADIENT],
+            Self::Images => &[COVERAGE, CLIP, NEAREST, IMAGES],
+            Self::Shadows => &[COVERAGE, CLIP, REGION, include_str!("shadow.wgsl")],
+            Self::LcdFills => &[
+                LCD,
+                COVERAGE,
+                CLIP,
+                PRIMITIVES,
+                QUAD_COVERAGE,
+                GRADIENT,
                 include_str!("lcd_fills.wgsl"),
-                include_str!("texture_multiply.wgsl")
-            ),
-            Self::LcdQuads => concat!(
-                include_str!("lcd.wgsl"),
-                include_str!("coverage.wgsl"),
-                include_str!("clip.wgsl"),
-                include_str!("quads.wgsl"),
-                include_str!("quad_coverage.wgsl"),
-                include_str!("gradient.wgsl"),
-                include_str!("lcd_quads.wgsl")
-            ),
+                include_str!("texture_multiply.wgsl"),
+            ],
+            Self::LcdQuads => &[
+                LCD,
+                COVERAGE,
+                CLIP,
+                QUADS,
+                QUAD_COVERAGE,
+                GRADIENT,
+                include_str!("lcd_quads.wgsl"),
+            ],
+            Self::ConvertedImages => &[COVERAGE, CLIP, NEAREST, IMAGES, SOURCE_COLOR, IMAGES_CONVERTED],
+            Self::PrimitivesDestination => &[
+                COVERAGE,
+                CLIP,
+                BLEND,
+                DESTINATION,
+                PRIMITIVES,
+                QUAD_COVERAGE,
+                GRADIENT,
+                include_str!("primitives_destination.wgsl"),
+            ],
+            Self::QuadsDestination => &[
+                COVERAGE,
+                CLIP,
+                BLEND,
+                DESTINATION,
+                QUADS,
+                QUAD_COVERAGE,
+                GRADIENT,
+                include_str!("quads_destination.wgsl"),
+            ],
+            Self::ImagesDestination => &[
+                COVERAGE,
+                CLIP,
+                BLEND,
+                DESTINATION,
+                NEAREST,
+                IMAGES,
+                include_str!("images_destination.wgsl"),
+            ],
+            Self::ConvertedImagesDestination => &[
+                COVERAGE,
+                CLIP,
+                BLEND,
+                DESTINATION,
+                NEAREST,
+                IMAGES,
+                SOURCE_COLOR,
+                IMAGES_CONVERTED,
+                include_str!("images_converted_destination.wgsl"),
+            ],
+            Self::PatternFills => &[
+                COVERAGE,
+                CLIP,
+                BLEND,
+                DESTINATION,
+                PRIMITIVES,
+                QUAD_COVERAGE,
+                GRADIENT,
+                PATTERN,
+                include_str!("pattern_fills.wgsl"),
+            ],
+            Self::PatternQuads => &[
+                COVERAGE,
+                CLIP,
+                BLEND,
+                DESTINATION,
+                QUADS,
+                QUAD_COVERAGE,
+                GRADIENT,
+                PATTERN,
+                include_str!("pattern_quads.wgsl"),
+            ],
+            Self::LayerFills => &[
+                COVERAGE,
+                CLIP,
+                BLEND,
+                DESTINATION,
+                PRIMITIVES,
+                QUAD_COVERAGE,
+                GRADIENT,
+                PATTERN,
+                include_str!("layer_fills.wgsl"),
+            ],
+            Self::LayerQuads => &[
+                COVERAGE,
+                CLIP,
+                BLEND,
+                DESTINATION,
+                QUADS,
+                QUAD_COVERAGE,
+                GRADIENT,
+                PATTERN,
+                include_str!("layer_quads.wgsl"),
+            ],
+            Self::Blurs => &[REGION, BLUR],
+            Self::Filters => &[BLEND, SOURCE_COLOR, NEAREST, FILTER],
+            Self::MipLevels => &[include_str!("mipmap.wgsl")],
+            Self::Video => &[SOURCE_COLOR, include_str!("video.wgsl")],
         }
     }
 }
 
-/// The shader modules of the pipelines that draw, made on first use. The pipelines of blend modes use them too.
-#[derive(Default)]
-pub(crate) struct Modules {
-    /// By `Module`.
-    modules: [Option<wgpu::ShaderModule>; 6],
-}
-
-impl Modules {
-    pub(crate) fn get(&mut self, device: &wgpu::Device, module: Module) -> &wgpu::ShaderModule {
-        self.modules[module as usize].get_or_insert_with(|| {
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("compositor_renderer draws"),
-                source: wgpu::ShaderSource::Wgsl(module.source().into()),
-            })
-        })
-    }
-}
-
-/// The layouts of the pipelines that draw. Group 0 of each is the clip, see clip.wgsl.
+/// The layouts of the pipelines. Group 0 of each pipeline that draws into a target or into a page is the clip, see
+/// clip.wgsl.
 #[derive(Clone)]
 pub(crate) struct Layouts {
     /// Group 1 is the gradient texture, groups 2 and 3 the mask texture and the alpha texture of quads.
@@ -134,24 +233,52 @@ pub(crate) struct Layouts {
     pub(crate) images: wgpu::PipelineLayout,
     /// Group 1 is the page of the region of a shadow, group 2 the page of its clip.
     pub(crate) shadows: wgpu::PipelineLayout,
+    /// The passes of blurs read a texture, and the passes along an axis also the kernels.
+    pub(crate) blur: wgpu::PipelineLayout,
+    pub(crate) blur_copy: wgpu::PipelineLayout,
+    /// Two inputs and the data texture.
+    pub(crate) filters: wgpu::PipelineLayout,
+    pub(crate) mip_levels: wgpu::PipelineLayout,
+    pub(crate) video: wgpu::PipelineLayout,
+    /// The bind group of the pass of video frames, see video.rs.
+    pub(crate) video_planes: wgpu::BindGroupLayout,
 }
 
-/// The pipelines that draw, made on first use.
+/// Hashes the few small numbers of a `Key`, one multiply each.
+#[derive(Default)]
+pub(crate) struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.write_u64(u64::from(*byte));
+        }
+    }
+
+    fn write_u8(&mut self, value: u8) {
+        self.write_u64(u64::from(value));
+    }
+
+    fn write_isize(&mut self, value: isize) {
+        self.write_u64(value as u64);
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+/// The pipelines and the shader modules that the renderer made.
 pub(crate) struct Pipelines {
-    pub(crate) modules: Modules,
+    modules: Modules,
     pub(crate) layouts: Layouts,
     /// How the pipelines of source-over blend their alpha, which the device tells.
     source_over_alpha: SourceOverAlpha,
-    /// By the variant: for draws with a clip, and for the draw pipelines, for batches with rings, see `variant()`. Then
-    /// by `Pipeline` or `ImagePipeline`.
-    draws: [[Option<wgpu::RenderPipeline>; Pipeline::ALL.len()]; 4],
-    /// By whether the pipeline is for draws with a clip, and by `ImageVariant`.
-    images: [[[Option<wgpu::RenderPipeline>; ImagePipeline::ALL.len()]; ImageVariant::ALL.len()]; 2],
-    shadows: [Option<wgpu::RenderPipeline>; 2],
-    /// By whether the fill subtracts.
-    mask_fills: [Option<wgpu::RenderPipeline>; 2],
-    /// By `MaskQuads`.
-    mask_quads: [Option<wgpu::RenderPipeline>; MaskQuads::ALL.len()],
+    pipelines: HashMap<Key, wgpu::RenderPipeline, BuildHasherDefault<KeyHasher>>,
     /// The pipelines that threads make ahead of their first use, if the renderer started them.
     warm_up: Option<Arc<WarmUp>>,
 }
@@ -178,14 +305,10 @@ impl Pipelines {
     ) -> Self {
         let mut pipelines = Self {
             warm_up: warm_up.then(|| WarmUp::start(device, &layouts, source_over_alpha)),
-            modules: Modules::default(),
+            modules: Default::default(),
             layouts,
             source_over_alpha,
-            draws: Default::default(),
-            images: Default::default(),
-            shadows: Default::default(),
-            mask_fills: Default::default(),
-            mask_quads: Default::default(),
+            pipelines: HashMap::default(),
         };
         if pipelines.warm_up.is_none() {
             for key in Self::FIRST_FRAME {
@@ -195,53 +318,27 @@ impl Pipelines {
         pipelines
     }
 
-    /// Makes the pipeline if it does not exist yet, or takes it from the threads of the warm-up. Returns true if it did.
-    pub(crate) fn make(&mut self, device: &wgpu::Device, key: Key) -> bool {
-        if self.get(key).is_some() {
-            return false;
-        }
-        let pipeline = match self.warm_up.as_ref().and_then(|warm_up| warm_up.take(key)) {
-            Some(pipeline) => pipeline,
-            None => make_pipeline(device, &mut self.modules, &self.layouts, self.source_over_alpha, key),
-        };
-        *self.slot(key) = Some(pipeline);
-        true
-    }
-
     /// The pipelines that `make()` made.
     pub(crate) fn count(&self) -> usize {
-        let draws = self
-            .draws
-            .iter()
-            .flatten()
-            .chain(self.images.iter().flatten().flatten());
-        let others = self.shadows.iter().chain(&self.mask_fills).chain(&self.mask_quads);
-        draws.chain(others).filter(|pipeline| pipeline.is_some()).count()
+        self.pipelines.len()
     }
 
     /// The pipeline, if `make()` made it.
     pub(crate) fn get(&self, key: Key) -> Option<&wgpu::RenderPipeline> {
-        match key {
-            Key::Draw(pipeline, clipped, rings) => self.draws[variant(clipped, rings)][pipeline as usize].as_ref(),
-            Key::Image(pipeline, clipped, image_variant) => {
-                self.images[usize::from(clipped)][image_variant as usize][pipeline as usize].as_ref()
-            }
-            Key::Shadow(clipped) => self.shadows[usize::from(clipped)].as_ref(),
-            Key::MaskFill(subtract) => self.mask_fills[usize::from(subtract)].as_ref(),
-            Key::MaskQuads(pipeline) => self.mask_quads[pipeline as usize].as_ref(),
-        }
+        self.pipelines.get(&key)
     }
 
-    fn slot(&mut self, key: Key) -> &mut Option<wgpu::RenderPipeline> {
-        match key {
-            Key::Draw(pipeline, clipped, rings) => &mut self.draws[variant(clipped, rings)][pipeline as usize],
-            Key::Image(pipeline, clipped, image_variant) => {
-                &mut self.images[usize::from(clipped)][image_variant as usize][pipeline as usize]
-            }
-            Key::Shadow(clipped) => &mut self.shadows[usize::from(clipped)],
-            Key::MaskFill(subtract) => &mut self.mask_fills[usize::from(subtract)],
-            Key::MaskQuads(pipeline) => &mut self.mask_quads[pipeline as usize],
+    /// Makes the pipeline if it does not exist yet, or takes it from the threads of the warm-up. Returns true if it did.
+    pub(crate) fn make(&mut self, device: &wgpu::Device, key: Key) -> bool {
+        if self.pipelines.contains_key(&key) {
+            return false;
         }
+        let pipeline = match self.warm_up.as_ref().and_then(|warm_up| warm_up.take(key)) {
+            Some(pipeline) => pipeline,
+            None => create(device, &mut self.modules, &self.layouts, self.source_over_alpha, key),
+        };
+        self.pipelines.insert(key, pipeline);
+        true
     }
 }
 
@@ -349,7 +446,7 @@ impl WarmUp {
                 index,
                 pipeline: None,
             };
-            claim.pipeline = Some(make_pipeline(device, &mut modules, layouts, alpha, WARM_UP[index]));
+            claim.pipeline = Some(create(device, &mut modules, layouts, alpha, WARM_UP[index]));
         }
     }
 
@@ -394,14 +491,15 @@ impl Drop for Claim<'_> {
 }
 
 /// Makes the pipeline of `key`, with the shader modules of `modules`.
-fn make_pipeline(
+fn create(
     device: &wgpu::Device,
     modules: &mut Modules,
     layouts: &Layouts,
     alpha: SourceOverAlpha,
     key: Key,
 ) -> wgpu::RenderPipeline {
-    match key {
+    let replace = |format| (format, None);
+    let (module, layout, instances, entry, target, constants) = match key {
         Key::Draw(pipeline, clipped, rings) => {
             let (layout, entry, module) = match pipeline {
                 Pipeline::MaskedTexture => (&layouts.masked_texture, "masked_texture_fragment", Module::Primitives),
@@ -409,10 +507,8 @@ fn make_pipeline(
                 _ if pipeline.samples_texture() => (&layouts.texture, "texture_fragment", Module::Primitives),
                 _ => (&layouts.fill, "fill_fragment", Module::Primitives),
             };
-            let module = modules.get(device, module);
             let target = (TEXTURE_FORMAT, pipeline.blend(alpha));
-            gpu::pipeline(
-                device,
+            (
                 module,
                 layout,
                 Some(Instance::LAYOUT),
@@ -421,18 +517,16 @@ fn make_pipeline(
                 constants(clipped, rings),
             )
         }
-        Key::Image(pipeline, clipped, image_variant) => gpu::pipeline(
-            device,
-            modules.get(device, Module::Images),
+        Key::Image(pipeline, clipped, image_variant) => (
+            Module::Images,
             &layouts.images,
             Some(ImageInstance::LAYOUT),
             "fragment_main",
             (TEXTURE_FORMAT, pipeline.blend(alpha)),
             image_constants(clipped, image_variant),
         ),
-        Key::Shadow(clipped) => gpu::pipeline(
-            device,
-            modules.get(device, Module::Shadows),
+        Key::Shadow(clipped) => (
+            Module::Shadows,
             &layouts.shadows,
             Some(ShadowInstance::LAYOUT),
             "fragment_main",
@@ -456,34 +550,99 @@ fn make_pipeline(
             } else {
                 MaskQuads::Over.blend()
             };
-            let module = modules.get(device, Module::Primitives);
             let target = (wgpu::TextureFormat::R8Unorm, blend);
-            let constants = constants(false, false);
-            gpu::pipeline(
-                device,
-                module,
+            let instances = Some(Instance::LAYOUT);
+            (
+                Module::Primitives,
                 &layouts.fill,
-                Some(Instance::LAYOUT),
+                instances,
                 "fill_fragment",
                 target,
-                constants,
+                constants(false, false),
             )
         }
-        Key::MaskQuads(pipeline) => gpu::pipeline(
-            device,
-            modules.get(device, Module::Quads),
+        Key::MaskQuads(pipeline) => (
+            Module::Quads,
             &layouts.quads,
             Some(QuadInstance::LAYOUT),
             pipeline.fragment_entry(),
             (wgpu::TextureFormat::R8Unorm, pipeline.blend()),
             constants(false, true),
         ),
-    }
-}
-
-/// The index of the variant of a draw pipeline.
-fn variant(clipped: bool, rings: bool) -> usize {
-    usize::from(clipped) | usize::from(rings) << 1
+        Key::Rare(rare) => {
+            let (layout, instances, rings) = match rare.program {
+                Program::Fill => (&layouts.fill, Instance::LAYOUT, true),
+                Program::PatternFill | Program::LayerFill => (&layouts.fill, Instance::LAYOUT, false),
+                Program::Texture => (&layouts.texture, Instance::LAYOUT, false),
+                Program::Quads | Program::PatternQuads | Program::LayerQuads => {
+                    (&layouts.quads, QuadInstance::LAYOUT, true)
+                }
+                Program::Image | Program::ConvertedImage => (&layouts.images, ImageInstance::LAYOUT, true),
+            };
+            (
+                rare.program.module(rare.output),
+                layout,
+                Some(instances),
+                rare.program.fragment_entry(rare.output),
+                (TEXTURE_FORMAT, rare.output.blend(alpha)),
+                constants(rare.clipped, rings),
+            )
+        }
+        Key::Filter(pipeline) => {
+            let blend = (pipeline == FilterPipeline::CopyOver).then(|| crate::blend::source_over(alpha));
+            let instances = Some(FilterInstance::LAYOUT);
+            (
+                Module::Filters,
+                &layouts.filters,
+                instances,
+                pipeline.entry(),
+                (TEXTURE_FORMAT, blend),
+                &[][..],
+            )
+        }
+        Key::Blur(pass) => {
+            let (layout, entry, format) = match pass {
+                BlurPass::Prepare(format) => (&layouts.blur_copy, "prepare_fragment", format),
+                BlurPass::Blur(format) => (&layouts.blur, "blur_fragment", format),
+                BlurPass::Output => (&layouts.blur_copy, "output_fragment", BlurFormat::Color),
+            };
+            let target = replace(format.texture_format());
+            (
+                Module::Blurs,
+                layout,
+                Some(BlurInstance::LAYOUT),
+                entry,
+                target,
+                &[][..],
+            )
+        }
+        Key::MipLevels => {
+            let target = replace(TEXTURE_FORMAT);
+            (
+                Module::MipLevels,
+                &layouts.mip_levels,
+                None,
+                "fragment_main",
+                target,
+                &[][..],
+            )
+        }
+        Key::Video => (
+            Module::Video,
+            &layouts.video,
+            None,
+            "fragment_main",
+            replace(TEXTURE_FORMAT),
+            &[][..],
+        ),
+    };
+    let module = modules[module as usize].get_or_insert_with(|| {
+        device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("compositor_renderer"),
+            source: wgpu::ShaderSource::Wgsl(module.files().concat().into()),
+        })
+    });
+    gpu::pipeline(device, module, layout, instances, entry, target, constants)
 }
 
 /// The override constants of the fragment stage of a pipeline that draws. Without a clip, the shaders hold no code of

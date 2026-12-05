@@ -5,10 +5,10 @@
  */
 
 use crate::atlas::{Atlas, AtlasBytes, AtlasFormat, PageTexels};
-use crate::blend::{self, DestinationReads, Output, Program, RareKey, RarePipelines, Route, SourceOverAlpha};
+use crate::blend::{self, DestinationReads, Output, Program, RareKey, Route, SourceOverAlpha};
 use crate::blur::{
-    self, BlurEdge, BlurFormat, BlurInstance, BlurPass, BlurPipelines, KERNEL_TEXTURE_WIDTH, KernelTable,
-    MAX_KERNEL_TEXTURE_ROWS, PooledTexture, Shelves, TexturePool,
+    self, BlurEdge, BlurFormat, BlurInstance, BlurPass, KERNEL_TEXTURE_WIDTH, KernelTable, MAX_KERNEL_TEXTURE_ROWS,
+    PooledTexture, Shelves, TexturePool,
 };
 use crate::clip::{self, Clip, ClipElement, ClipMode, ClipShape, Mechanism, PlannedClip};
 use crate::coverage::{Coverage, CoverageQuad};
@@ -16,7 +16,7 @@ use crate::draw::{
     AlphaType, BackdropFilter, BlendMode, Color, Draw, FilteredTexture, IntRect, MaskPlacement, Paint, Rect,
     RoundedRect, RoundedRectRing, Shadow, TargetPart, Transform,
 };
-use crate::filter::{self, FilterGraph, FilterInstance, FilterPass, FilterPipelines, FilterTextures, Geometry};
+use crate::filter::{self, FilterGraph, FilterInstance, FilterPass, FilterTextures, Geometry};
 use crate::frame::{FrameCounters, PendingFrame};
 use crate::gpu;
 use crate::gradient::{Gradient, Prepared};
@@ -437,7 +437,7 @@ pub struct PendingReadBack {
     mapped: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Pipeline {
     FillSourceOver,
     FillReplace,
@@ -457,19 +457,6 @@ pub(crate) enum Pipeline {
 }
 
 impl Pipeline {
-    /// All pipelines, in the order of their values.
-    pub(crate) const ALL: [Self; 9] = [
-        Self::FillSourceOver,
-        Self::FillReplace,
-        Self::FillErase,
-        Self::FillAdd,
-        Self::TextureSourceOver,
-        Self::TextureReplace,
-        Self::TextureAdd,
-        Self::MaskedTexture,
-        Self::FillLcd,
-    ];
-
     pub(crate) fn samples_texture(self) -> bool {
         matches!(
             self,
@@ -502,7 +489,7 @@ impl Pipeline {
 }
 
 /// The pipelines of image draws. Their blending is that of the fill pipeline of the same name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ImagePipeline {
     SourceOver,
     Replace,
@@ -511,8 +498,6 @@ pub(crate) enum ImagePipeline {
 }
 
 impl ImagePipeline {
-    pub(crate) const ALL: [Self; 4] = [Self::SourceOver, Self::Replace, Self::Erase, Self::Add];
-
     pub(crate) fn blend(self, alpha: SourceOverAlpha) -> Option<wgpu::BlendState> {
         match self {
             Self::SourceOver => Pipeline::FillSourceOver,
@@ -648,7 +633,7 @@ pub(crate) enum MaskStep {
 }
 
 /// The pipelines that draw quads into pages of one byte per texel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum MaskQuads {
     /// Coverage drawn over the page with source-over: the shapes of shadows. See `blend()` for its factors.
     Over,
@@ -661,8 +646,6 @@ pub(crate) enum MaskQuads {
 }
 
 impl MaskQuads {
-    pub(crate) const ALL: [Self; 4] = [Self::Over, Self::ClipShapes, Self::Multiply, Self::MultiplyInverse];
-
     pub(crate) fn fragment_entry(self) -> &'static str {
         match self {
             Self::ClipShapes => "shapes_fragment",
@@ -803,13 +786,6 @@ struct DataTexture {
     bind_group: wgpu::BindGroup,
 }
 
-/// The pipeline that the render pass has bound, so that it binds only what changes.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Bound {
-    Pipeline(Key),
-    Rare(RareKey),
-}
-
 /// What group 1 of the shape and texture pipelines holds.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Group1 {
@@ -904,7 +880,6 @@ pub struct Renderer {
     empty_gradient_bind_group: wgpu::BindGroup,
     /// Binds a texture of one transparent texel in the layout of `Texture::bind_group`, where a shadow reads no page.
     empty_texture_bind_group: wgpu::BindGroup,
-    blur_pipelines: BlurPipelines,
     pool: TexturePool,
     /// The kernels of the blurs of the frame, and the texture that holds them.
     kernels: KernelTable,
@@ -924,10 +899,7 @@ pub struct Renderer {
     clip_bind_group: wgpu::BindGroup,
     empty_gradient_texture: wgpu::Texture,
     empty_view: wgpu::TextureView,
-    /// The pipelines of rare blend modes, made on first use.
-    rare_pipelines: RarePipelines,
-    /// The pipelines of filters, made on first use, the instances of their passes, and the buffer that holds them.
-    filter_pipelines: FilterPipelines,
+    /// The instances of the passes of filters, and the buffer that holds them.
     filter_instances: Vec<FilterInstance>,
     filter_buffer: Option<wgpu::Buffer>,
     /// The pass that converts video frames and the pool of the textures of their planes, made on first use.
@@ -1051,8 +1023,6 @@ impl Renderer {
             gpu::pipeline_layout(device, "compositor_renderer masked texture", &[clip, texture, texture]);
         let quad_layout = gpu::pipeline_layout(device, "compositor_renderer quads", &[clip, quads, quads, gradients]);
         let shadow_layout = gpu::pipeline_layout(device, "compositor_renderer shadows", &[clip, texture, texture]);
-        let blur_pipelines = BlurPipelines::new(device, &texture_bind_group_layout, &gradient_bind_group_layout);
-
         let image_bind_group_layout = gpu::bind_group_layout(
             device,
             "compositor_renderer image",
@@ -1060,29 +1030,26 @@ impl Renderer {
         );
         let image_layout =
             gpu::pipeline_layout(device, "compositor_renderer images", &[clip, &image_bind_group_layout]);
+        let mip_generator = MipGenerator::new(device);
+        let video_planes = video::bind_group_layout(device);
+        let layouts = Layouts {
+            fill: fill_layout,
+            texture: texture_layout,
+            masked_texture: masked_texture_layout,
+            quads: quad_layout,
+            images: image_layout,
+            shadows: shadow_layout,
+            blur: gpu::pipeline_layout(device, "compositor_renderer blur", &[texture, gradients]),
+            blur_copy: gpu::pipeline_layout(device, "compositor_renderer blur copy", &[texture]),
+            filters: gpu::pipeline_layout(device, "compositor_renderer filters", &[texture, texture, gradients]),
+            mip_levels: gpu::pipeline_layout(device, "compositor_renderer mip levels", &[&mip_generator.layout]),
+            video: gpu::pipeline_layout(device, "compositor_renderer video", &[&video_planes]),
+            video_planes,
+        };
         // The device tells how source-over blends in every pipeline that the renderer makes.
-        let source_over_alpha = SourceOverAlpha::for_device(device);
-        let mut pipelines = Pipelines::new(
-            device,
-            Layouts {
-                fill: fill_layout,
-                texture: texture_layout,
-                masked_texture: masked_texture_layout,
-                quads: quad_layout,
-                images: image_layout,
-                shadows: shadow_layout,
-            },
-            source_over_alpha,
-            warm_up,
-        );
+        let mut pipelines = Pipelines::new(device, layouts, SourceOverAlpha::for_device(device), warm_up);
         // Long runs of glyph masks are on the first frame of most pages.
-        let mut rare_pipelines = RarePipelines::new(source_over_alpha);
-        rare_pipelines.prepare(
-            device,
-            &mut pipelines.modules,
-            &pipelines.layouts,
-            LONG_QUAD_RUN_PIPELINE,
-        );
+        pipelines.make(device, Key::Rare(LONG_QUAD_RUN_PIPELINE));
         let empty_texture = create_byte_texture(device, "compositor_renderer empty", 1, 1);
         let empty_bind_group = create_quad_bind_group(device, &quad_bind_group_layout, &empty_texture);
         let empty_view = empty_texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1105,12 +1072,6 @@ impl Renderer {
             &origins.buffer,
             (&empty_view, &bilinear_sampler),
         );
-        let filter_pipelines = FilterPipelines::new(
-            device,
-            &texture_bind_group_layout,
-            &gradient_bind_group_layout,
-            source_over_alpha,
-        );
 
         let shadow_cache = ShadowCache::new(
             device,
@@ -1128,7 +1089,7 @@ impl Renderer {
             bilinear_sampler,
             pipelines,
             image_bind_group_layout,
-            mip_generator: MipGenerator::new(device),
+            mip_generator,
             frame: PendingFrame::new(device),
             replaced: Vec::new(),
             atlas_pages: Vec::new(),
@@ -1147,7 +1108,6 @@ impl Renderer {
             gradient_headers: HashMap::new(),
             empty_gradient_bind_group,
             empty_texture_bind_group,
-            blur_pipelines,
             pool: TexturePool::default(),
             kernels: KernelTable::default(),
             kernel_texture: None,
@@ -1160,12 +1120,10 @@ impl Renderer {
             clip_bind_group,
             empty_gradient_texture,
             empty_view,
-            rare_pipelines,
             long_quad_run: match device.adapter_info().device_type {
                 wgpu::DeviceType::Cpu => LONG_QUAD_RUN_ON_CPU,
                 _ => LONG_QUAD_RUN,
             },
-            filter_pipelines,
             filter_instances: Vec::new(),
             filter_buffer: None,
             video: None,
@@ -1350,7 +1308,7 @@ impl Renderer {
     fn convert_video_frame(&mut self, texture: &Texture, frame: &VideoFrame<'_>) -> Result<(), ImageError> {
         let video = self
             .video
-            .get_or_insert_with(|| VideoConverter::new(&self.device, TEXTURE_FORMAT));
+            .get_or_insert_with(|| VideoConverter::new(&self.device, &self.pipelines.layouts.video_planes));
         let (set, uploads) = video.take_set(&self.device, frame).map_err(image_error)?;
         self.frame.record_clear_of(&self.device, &texture.texture);
         for upload in uploads {
@@ -1370,8 +1328,9 @@ impl Renderer {
             }
         }
         self.frame.counters.render_passes += 1;
-        if let Some(video) = &mut self.video {
-            video.record_pass(self.frame.encoder(&self.device), set, &texture.view);
+        self.pipelines.make(&self.device, Key::Video);
+        if let (Some(video), Some(pipeline)) = (&mut self.video, self.pipelines.get(Key::Video)) {
+            video.record_pass(self.frame.encoder(&self.device), pipeline, set, &texture.view);
         }
         texture.state.texels_change();
         Ok(())
@@ -1436,12 +1395,7 @@ impl Renderer {
             atlas_pages: self.atlas_bytes.textures.load(Ordering::Relaxed),
             atlas_copies: self.atlas_bytes.copies.load(Ordering::Relaxed),
             cpu_arrays: self.array_bytes().1,
-            pipelines: (self.pipelines.count()
-                + self.rare_pipelines.count()
-                + self.filter_pipelines.count()
-                + self.blur_pipelines.count()
-                + self.mip_generator.pipelines()
-                + usize::from(self.video.is_some())) as u32,
+            pipelines: self.pipelines.count() as u32,
         }
     }
 
@@ -2377,10 +2331,12 @@ impl Renderer {
             ..
         } = list;
         if !batches.mip_jobs.is_empty() {
-            self.mip_generator.make_pipeline(&self.device);
+            self.pipelines.make(&self.device, Key::MipLevels);
             self.frame.settle(&self.device);
             let encoder = self.frame.encoder(&self.device);
-            self.mip_generator.encode(&self.device, encoder, &batches.mip_jobs);
+            let pipeline = self.pipelines.get(Key::MipLevels);
+            self.mip_generator
+                .encode(&self.device, encoder, pipeline, &batches.mip_jobs);
         }
         for page in shadow_passes.pages {
             for texture in [page.mask, page.temp].into_iter().flatten() {
@@ -2498,8 +2454,7 @@ impl Renderer {
             || layer_passes > 0;
         self.frame.begin_list(&self.device, &target.texture, !has_passes_before);
         let recording = filter::Recording {
-            pipelines: &self.filter_pipelines,
-            blur_pipelines: &self.blur_pipelines,
+            pipelines: &self.pipelines,
             textures: &filter_textures,
             instance_buffer: self.filter_buffer.as_ref(),
             blur_buffer: self.blur_buffer.as_ref(),
@@ -2516,7 +2471,10 @@ impl Renderer {
             let clear_alone = self.frame.clear_alone;
             let mut encoder = self.frame.take_encoder(&self.device);
             // The mip levels that the draws read are made first, then the regions of the shadows.
-            stats.mip_levels_made = self.mip_generator.encode(&self.device, &mut encoder, &batches.mip_jobs);
+            let mip_pipeline = self.pipelines.get(Key::MipLevels);
+            stats.mip_levels_made =
+                self.mip_generator
+                    .encode(&self.device, &mut encoder, mip_pipeline, &batches.mip_jobs);
             let (shadow_passes_recorded, shadow_draw_calls) = self.encode_shadow_passes(&mut encoder, &shadow_passes);
             // Then the masks of the clips, one pass per page.
             for page in &clip_pages {
@@ -3008,9 +2966,10 @@ impl Renderer {
             };
         }
         if !new.prepares.is_empty() {
-            self.blur_pipelines.make(device, BlurPass::Prepare(BlurFormat::Mask));
+            self.pipelines
+                .make(device, Key::Blur(BlurPass::Prepare(BlurFormat::Mask)));
         }
-        self.blur_pipelines.make(device, BlurPass::Blur(BlurFormat::Mask));
+        self.pipelines.make(device, Key::Blur(BlurPass::Blur(BlurFormat::Mask)));
         // The instances of the passes go with the data of the frame.
         let start = self.blur_instances.len() as u32;
         let prepares = start..start + new.prepares.len() as u32;
@@ -3096,7 +3055,7 @@ impl Renderer {
             self.encode_mask_steps(&mut pass, &new.shapes);
             if let (false, Some(pipeline)) = (
                 prepares.is_empty(),
-                self.blur_pipelines.get(BlurPass::Prepare(BlurFormat::Mask)),
+                self.pipelines.get(Key::Blur(BlurPass::Prepare(BlurFormat::Mask))),
             ) {
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &second.bind_group, &[]);
@@ -3112,7 +3071,7 @@ impl Renderer {
         {
             let mut pass = blur::begin_pass(encoder, "compositor_renderer shadow blur", &target.view, (clear, false));
             passes += 1;
-            let Some(pipeline) = self.blur_pipelines.get(BlurPass::Blur(BlurFormat::Mask)) else {
+            let Some(pipeline) = self.pipelines.get(Key::Blur(BlurPass::Blur(BlurFormat::Mask))) else {
                 continue;
             };
             pass.set_pipeline(pipeline);
@@ -3176,7 +3135,7 @@ impl Renderer {
             };
             let mut pass = blur::begin_pass(encoder, "compositor_renderer shadow levels", &mask.view, (false, false));
             pass_count += 1;
-            let Some(pipeline) = self.blur_pipelines.get(BlurPass::Prepare(BlurFormat::Mask)) else {
+            let Some(pipeline) = self.pipelines.get(Key::Blur(BlurPass::Prepare(BlurFormat::Mask))) else {
                 continue;
             };
             pass.set_pipeline(pipeline);
@@ -3201,7 +3160,7 @@ impl Renderer {
                 let mut pass =
                     blur::begin_pass(encoder, "compositor_renderer shadow blur", &target.view, (clear, false));
                 pass_count += 1;
-                let Some(pipeline) = self.blur_pipelines.get(BlurPass::Blur(BlurFormat::Mask)) else {
+                let Some(pipeline) = self.pipelines.get(Key::Blur(BlurPass::Blur(BlurFormat::Mask))) else {
                     continue;
                 };
                 pass.set_pipeline(pipeline);
@@ -3325,16 +3284,16 @@ impl Renderer {
                     instances,
                 } => {
                     let key = Key::Draw(Pipeline::MaskedTexture, *clipped, false);
-                    if current_pipeline != Some(Bound::Pipeline(key)) {
+                    if current_pipeline != Some(key) {
                         let Some(pipeline) = self.pipelines.get(key) else {
                             continue;
                         };
-                        if !matches!(current_pipeline, Some(Bound::Pipeline(Key::Draw(..)))) {
+                        if !matches!(current_pipeline, Some(Key::Draw(..))) {
                             current_group1 = None;
                         }
                         pass.set_pipeline(pipeline);
                         pipeline_changes += 1;
-                        current_pipeline = Some(Bound::Pipeline(key));
+                        current_pipeline = Some(key);
                     }
                     current_mask = None;
                     let group1 = Group1::Texture(std::ptr::from_ref(*texture));
@@ -3364,11 +3323,11 @@ impl Renderer {
                     instances,
                 } => {
                     let key = Key::Draw(*pipeline, *clipped, *rings);
-                    if current_pipeline != Some(Bound::Pipeline(key)) {
+                    if current_pipeline != Some(key) {
                         let Some(render_pipeline) = self.pipelines.get(key) else {
                             continue;
                         };
-                        if !matches!(current_pipeline, Some(Bound::Pipeline(Key::Draw(..)))) {
+                        if !matches!(current_pipeline, Some(Key::Draw(..))) {
                             current_group1 = None;
                         }
                         // Only the fill pipelines have the textures of quads in groups 2 and 3.
@@ -3378,7 +3337,7 @@ impl Renderer {
                         }
                         pass.set_pipeline(render_pipeline);
                         pipeline_changes += 1;
-                        current_pipeline = Some(Bound::Pipeline(key));
+                        current_pipeline = Some(key);
                     }
                     if !pipeline.samples_texture() {
                         // A step that reads no alpha or mask texture keeps what is bound, if anything is.
@@ -3424,16 +3383,16 @@ impl Renderer {
                     instances,
                 } => {
                     let key = Key::Image(*pipeline, *clipped, *variant);
-                    if current_pipeline != Some(Bound::Pipeline(key)) {
+                    if current_pipeline != Some(key) {
                         let Some(pipeline) = self.pipelines.get(key) else {
                             continue;
                         };
-                        if !matches!(current_pipeline, Some(Bound::Pipeline(Key::Image(..)))) {
+                        if !matches!(current_pipeline, Some(Key::Image(..))) {
                             current_image_bind_group = None;
                         }
                         pass.set_pipeline(pipeline);
                         pipeline_changes += 1;
-                        current_pipeline = Some(Bound::Pipeline(key));
+                        current_pipeline = Some(key);
                         current_group1 = None;
                         current_alpha_texture = None;
                         current_mask = None;
@@ -3454,13 +3413,13 @@ impl Renderer {
                 }
                 Step::Shadows { clipped, instances } => {
                     let key = Key::Shadow(*clipped);
-                    if current_pipeline != Some(Bound::Pipeline(key)) {
+                    if current_pipeline != Some(key) {
                         let Some(pipeline) = self.pipelines.get(key) else {
                             continue;
                         };
                         pass.set_pipeline(pipeline);
                         pipeline_changes += 1;
-                        current_pipeline = Some(Bound::Pipeline(key));
+                        current_pipeline = Some(key);
                         current_group1 = None;
                         current_alpha_texture = None;
                         current_mask = None;
@@ -3506,19 +3465,19 @@ impl Renderer {
                     clipped,
                     instances,
                 } => {
-                    let key = RareKey {
+                    let key = Key::Rare(RareKey {
                         program: *program,
                         output: *output,
                         clipped: *clipped,
-                    };
+                    });
                     // The pipelines of the steps were made before the list was recorded.
-                    let Some(pipeline) = self.rare_pipelines.get(key) else {
+                    let Some(pipeline) = self.pipelines.get(key) else {
                         continue;
                     };
-                    if current_pipeline != Some(Bound::Rare(key)) {
+                    if current_pipeline != Some(key) {
                         pass.set_pipeline(pipeline);
                         pipeline_changes += 1;
-                        current_pipeline = Some(Bound::Rare(key));
+                        current_pipeline = Some(key);
                     }
                     // These pipelines have the layouts of the others, so the steps after them bind their groups again.
                     current_group1 = None;
@@ -3590,64 +3549,62 @@ impl Renderer {
     /// its shadows, clips and filters, and of its mip levels. Returns how many it made.
     fn prepare_pipelines(&mut self, list: &PlannedList<'_>) -> u32 {
         let device = &self.device;
-        let mut made = u32::from(!list.batches.mip_jobs.is_empty() && self.mip_generator.make_pipeline(device));
-        let mut make = |key| made += u32::from(self.pipelines.make(device, key));
-        for step in &list.batches.steps {
-            match step {
-                Step::Draw {
-                    pipeline,
-                    clipped,
-                    rings,
-                    ..
-                } => make(Key::Draw(*pipeline, *clipped, *rings)),
-                Step::MaskedTextures { clipped, .. } => make(Key::Draw(Pipeline::MaskedTexture, *clipped, false)),
-                Step::Images {
-                    pipeline,
-                    clipped,
-                    variant,
-                    ..
-                } => make(Key::Image(*pipeline, *clipped, *variant)),
-                Step::Shadows { clipped, .. } => make(Key::Shadow(*clipped)),
-                Step::Scissor(_) | Step::Rare { .. } | Step::CopyDestination(_) | Step::Backdrop(_) => {}
-            }
-        }
-        let shadow_steps = list.shadow_passes.pages.iter().flat_map(|page| &page.steps);
-        for step in shadow_steps.chain(list.clip_pages.iter().flat_map(|page| &page.steps)) {
-            match step {
-                MaskStep::Fills { subtract, .. } => make(Key::MaskFill(*subtract)),
-                MaskStep::Quads { pipeline, .. } => make(Key::MaskQuads(*pipeline)),
-                MaskStep::Scissor(_) => {}
-            }
-        }
-        for step in &list.batches.steps {
-            if let Step::Rare {
+        let steps = list.batches.steps.iter().filter_map(|step| match step {
+            Step::Draw {
+                pipeline,
+                clipped,
+                rings,
+                ..
+            } => Some(Key::Draw(*pipeline, *clipped, *rings)),
+            Step::MaskedTextures { clipped, .. } => Some(Key::Draw(Pipeline::MaskedTexture, *clipped, false)),
+            Step::Images {
+                pipeline,
+                clipped,
+                variant,
+                ..
+            } => Some(Key::Image(*pipeline, *clipped, *variant)),
+            Step::Shadows { clipped, .. } => Some(Key::Shadow(*clipped)),
+            Step::Rare {
                 pipeline: (program, output),
                 clipped,
                 ..
-            } = step
-            {
-                let key = RareKey {
-                    program: *program,
-                    output: *output,
-                    clipped: *clipped,
-                };
-                let (modules, layouts) = (&mut self.pipelines.modules, &self.pipelines.layouts);
-                made += u32::from(self.rare_pipelines.prepare(device, modules, layouts, key));
+            } => Some(Key::Rare(RareKey {
+                program: *program,
+                output: *output,
+                clipped: *clipped,
+            })),
+            Step::Scissor(_) | Step::CopyDestination(_) | Step::Backdrop(_) => None,
+        });
+        let shadow_steps = list.shadow_passes.pages.iter().flat_map(|page| &page.steps);
+        let mask_steps = shadow_steps
+            .chain(list.clip_pages.iter().flat_map(|page| &page.steps))
+            .filter_map(|step| match step {
+                MaskStep::Fills { subtract, .. } => Some(Key::MaskFill(*subtract)),
+                MaskStep::Quads { pipeline, .. } => Some(Key::MaskQuads(*pipeline)),
+                MaskStep::Scissor(_) => None,
+            });
+        let shadow_passes = &list.shadow_passes;
+        let others = [
+            (!list.batches.mip_jobs.is_empty(), Key::MipLevels),
+            (
+                !shadow_passes.prepares.is_empty(),
+                Key::Blur(BlurPass::Prepare(BlurFormat::Mask)),
+            ),
+            (
+                !shadow_passes.blurs.is_empty(),
+                Key::Blur(BlurPass::Blur(BlurFormat::Mask)),
+            ),
+        ];
+        let others = others.into_iter().filter_map(|(needed, key)| needed.then_some(key));
+        // Steps in a row often share a pipeline, and a key compares faster than a lookup.
+        let (mut made, mut last) = (0, None);
+        for key in steps.chain(mask_steps).chain(others) {
+            if last != Some(key) {
+                made += u32::from(self.pipelines.make(device, key));
+                last = Some(key);
             }
         }
-        let shadow_passes = &list.shadow_passes;
-        for (needed, pass) in [
-            (!shadow_passes.prepares.is_empty(), BlurPass::Prepare(BlurFormat::Mask)),
-            (!shadow_passes.blurs.is_empty(), BlurPass::Blur(BlurFormat::Mask)),
-        ] {
-            made += u32::from(needed && self.blur_pipelines.make(device, pass));
-        }
-        made + filter::prepare_pipelines(
-            device,
-            &mut self.filter_pipelines,
-            &mut self.blur_pipelines,
-            &list.filter_passes,
-        )
+        made + filter::prepare_pipelines(device, &mut self.pipelines, &list.filter_passes)
     }
 }
 
