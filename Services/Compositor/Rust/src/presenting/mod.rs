@@ -28,12 +28,11 @@ use layer_overlay::LayerOverlaySwitch;
 use layers::ContextLayers;
 use libcompositing_rust::display_list::commands::CompositorContextId;
 use libcompositing_rust::display_list::layers::SpaceToFrame;
+use libcompositing_rust::display_list::paint_source::{CompositeSteps, PaintSource};
 use libcompositing_rust::display_list::replay::{
-    CompositedContexts, CompositedInto, CompositingInsideEffects, NoCompositedContexts, ReplayCanvas, ReplayFrame,
-    ReplaySelection, ResolvedCompositedContext, composite_inside_effects, replay_display_list,
+    CompositedContexts, CompositedInto, NoCompositedContexts, ReplayFrame, ReplaySelection, ResolvedCompositedContext,
 };
 use libcompositing_rust::display_list::tile_keys::ContentHash;
-use libcompositing_rust::host::FfiRasterPainter;
 use libcompositing_rust::ipc_types::Compositing_CompositorLayersDescription as CompositorLayersDescription;
 use libcompositing_rust::scrolling::DisplayList;
 use libcompositing_rust::time::{Duration, MonotonicTime};
@@ -1285,36 +1284,18 @@ impl ContextPresenting {
     ) {
         // Overlays that cover nothing draw nothing, and a paint costs even when it draws nothing.
         if !frame_inputs.overlays.bounds.is_empty() {
-            env.raster.paint(
-                env.context_id,
-                target,
-                PaintingResources::Overlays,
-                false,
-                None,
-                None,
-                |painter| {
-                    let start = painter.start;
-                    frame_inputs.overlays.paint(&mut ReplayCanvas::new(painter, start));
-                },
-            );
+            frame_inputs.overlays.with_paint_source(|source| {
+                env.raster
+                    .paint(env.context_id, target, PaintingResources::Overlays, false, None, source);
+            });
         }
         let Some(layer_overlay_frame) = self.layer_overlay.latest_frame() else {
             return;
         };
-        env.raster.paint(
-            env.context_id,
-            target,
-            PaintingResources::Overlays,
-            false,
-            None,
-            None,
-            |painter| {
-                let start = painter.start;
-                layer_overlay_frame
-                    .records
-                    .paint(&mut ReplayCanvas::new(painter, start));
-            },
-        );
+        layer_overlay_frame.records.with_paint_source(|source| {
+            env.raster
+                .paint(env.context_id, target, PaintingResources::Overlays, false, None, source);
+        });
     }
 
     /// Until when the compositor layers overlay needs frames without anything else changing.
@@ -1428,75 +1409,60 @@ pub(crate) fn replay_with_scroll_offsets(
         display_list.compatible_visual_context_tree_structural_epoch(),
         frame_inputs.visual_context_tree.structural_epoch
     );
+    let source = PaintSource::List {
+        tree: &frame_inputs.visual_context_tree,
+        display_list: display_list.storage(),
+        root_group_color: display_list.root_group_color(),
+        frame: ReplayFrame {
+            scroll_offsets,
+            scrollbars: &frame_inputs.scrollbars,
+            time_ns: frame_inputs.painted_at.nanoseconds(),
+            composited_contexts: env.nested_contexts,
+        },
+        selection,
+    };
     env.raster.paint(
         env.context_id,
         target,
         PaintingResources::Page,
         selection.allows_lcd_text,
-        selection.gain_map_headroom,
         Some(content.name(frame)),
-        |painter| {
-            let replay_frame = ReplayFrame {
-                scroll_offsets,
-                scrollbars: &frame_inputs.scrollbars,
-                time_ns: frame_inputs.painted_at.nanoseconds(),
-                composited_contexts: env.nested_contexts,
-            };
-            let storage = display_list.storage();
-            let tree = &frame_inputs.visual_context_tree;
-            replay_display_list(
-                tree,
-                storage,
-                display_list.root_group_color(),
-                &replay_frame,
-                selection,
-                painter.start,
-                painter,
-            );
-        },
+        &source,
     );
 }
 
-/// Composites rasters of the frame into the target, which is what `composited_into` says, through `composite`, which
-/// enters the effects the compositor applies to them as a replay of the frame's list enters them. `composite` can run
-/// more than once, see `RasterHost::paint()`.
+/// Composites rasters of the frame into the target, which is what `composited_into` says, through `steps`, which
+/// enter the effects the compositor applies to them as a replay of the frame's list enters them.
 pub(crate) fn composite_inside_effects_of_frame(
     env: &PresentingEnvironment<'_>,
     target: &Rc<PaintingSurface>,
     frame: &FrameToPaint<'_>,
     composited_into: CompositedInto,
-    mut composite: impl FnMut(&mut CompositingInsideEffects<'_, '_, FfiRasterPainter>),
+    steps: &CompositeSteps,
 ) {
     let frame_inputs = frame.frame_inputs;
     let display_list = frame.display_list;
+    let source = PaintSource::Composite {
+        tree: &frame_inputs.visual_context_tree,
+        display_list: display_list.storage(),
+        root_group_color: display_list.root_group_color(),
+        frame: ReplayFrame {
+            scroll_offsets: frame_inputs.presented_scroll_state_snapshot.device_offsets(),
+            scrollbars: &frame_inputs.scrollbars,
+            time_ns: frame_inputs.painted_at.nanoseconds(),
+            composited_contexts: env.nested_contexts,
+        },
+        composited_into,
+        steps,
+    };
     let content = PaintedContent::Composite.name(frame);
     env.raster.paint(
         env.context_id,
         target,
         PaintingResources::Page,
         false,
-        None,
         Some(content),
-        |painter| {
-            let replay_frame = ReplayFrame {
-                scroll_offsets: frame_inputs.presented_scroll_state_snapshot.device_offsets(),
-                scrollbars: &frame_inputs.scrollbars,
-                time_ns: frame_inputs.painted_at.nanoseconds(),
-                composited_contexts: env.nested_contexts,
-            };
-            let storage = display_list.storage();
-            let tree = &frame_inputs.visual_context_tree;
-            composite_inside_effects(
-                tree,
-                storage,
-                display_list.root_group_color(),
-                &replay_frame,
-                composited_into,
-                painter.start,
-                painter,
-                &mut composite,
-            );
-        },
+        &source,
     );
 }
 

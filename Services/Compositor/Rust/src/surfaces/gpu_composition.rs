@@ -109,7 +109,7 @@ use compositor_renderer::{
     BlendMode, Clip, ClipElement, ColorSpace, Draw, Filter, FrameCounters, ParametricCurve, PendingReadBack, Rect,
     Renderer, TargetPart, Texture, TransferFunction, Transform, wgpu,
 };
-use libcompositing_rust::host::FfiRasterPainter;
+use libcompositing_rust::display_list::paint_source::{PaintSource, play_paint_source};
 use libgfx_rust::font::FontFacts;
 use libgfx_rust::path::Path;
 use libgfx_rust::{AffineTransform, Color, IntRect, IntSize};
@@ -1147,9 +1147,8 @@ impl GpuComposition {
         drawn
     }
 
-    /// Paints into the surface through a painter of the GPU, or through Skia where the GPU cannot paint into it, and
-    /// counts and times it. Where the painter gives the paint up, `paint` runs again for Skia, which paints the whole
-    /// surface. `content` names what the paint draws, as the content hash of a tile: a paint of a content whose last
+    /// Paints the source into the surface through a painter of the GPU, or through Skia where the GPU cannot paint into
+    /// it, and counts and times it. Where the painter gives the paint up, Skia paints the whole surface. `content` names what the paint draws, as the content hash of a tile: a paint of a content whose last
     /// paint the GPU gave up goes to Skia at once.
     pub fn paint(
         self: &Rc<Self>,
@@ -1157,9 +1156,8 @@ impl GpuComposition {
         surface: &Rc<PaintingSurface>,
         resources: PaintingResources,
         allows_lcd_text: bool,
-        gain_map_headroom: Option<f32>,
         content: Option<u128>,
-        mut paint: impl FnMut(&mut FfiRasterPainter),
+        source: &PaintSource<'_>,
     ) {
         let activity = match resources {
             PaintingResources::Page => Activity::PagePaint,
@@ -1182,35 +1180,19 @@ impl GpuComposition {
         };
         let on_gpu = match target_state {
             Ok(state) => {
-                let on_gpu = self.paint_on_gpu(context_id, surface, state, resources, allows_lcd_text, &mut paint);
+                let on_gpu = self.paint_on_gpu(context_id, surface, state, resources, allows_lcd_text, source);
                 if !on_gpu {
                     if let Some(content) = content {
                         self.contents_for_skia.borrow_mut().insert((context_id, content));
                     }
                     skia_start = Instant::now();
-                    paint_through_host(
-                        &self.host,
-                        context_id,
-                        surface,
-                        resources,
-                        allows_lcd_text,
-                        gain_map_headroom,
-                        &mut paint,
-                    );
+                    paint_through_host(&self.host, context_id, surface, resources, allows_lcd_text, source);
                 }
                 on_gpu
             }
             Err(reason) => {
                 self.frame.borrow_mut().painter.whole_skia_paints[reason as usize] += 1;
-                paint_through_host(
-                    &self.host,
-                    context_id,
-                    surface,
-                    resources,
-                    allows_lcd_text,
-                    gain_map_headroom,
-                    &mut paint,
-                );
+                paint_through_host(&self.host, context_id, surface, resources, allows_lcd_text, source);
                 false
             }
         };
@@ -1250,7 +1232,7 @@ impl GpuComposition {
         target_state: FfiCanvasState,
         resources: PaintingResources,
         allows_lcd_text: bool,
-        paint: &mut impl FnMut(&mut FfiRasterPainter),
+        source: &PaintSource<'_>,
     ) -> bool {
         // The draws that wait for canvases run first, as this painting can read the canvases.
         self.flush_painters();
@@ -1263,7 +1245,7 @@ impl GpuComposition {
             .and_then(|check| check.copy_target(self, target));
         let mut painter = GpuPainter::begin(self, target, target_state, context_id, resources, allows_lcd_text);
         let canvas = painter.canvas_at_start();
-        paint(&mut painter_calls::painter_for(&mut painter, canvas));
+        play_paint_source(source, canvas, &mut painter_calls::painter_for(&mut painter, canvas));
         let (mut counters, given_up) = painter.finish();
         if let Some((give_up, row)) = given_up {
             counters.count_give_up(give_up, row, start.elapsed());
@@ -1274,7 +1256,7 @@ impl GpuComposition {
         self.frame.borrow_mut().painter.add(&counters);
         if let (Some(check), Some(before), None) = (&self.paint_check, before, given_up) {
             check.compare(self, before, target, &target_state, |surface| {
-                paint_through_host(&self.host, context_id, surface, resources, allows_lcd_text, None, &mut *paint);
+                paint_through_host(&self.host, context_id, surface, resources, allows_lcd_text, source);
             });
         }
         given_up.is_none()

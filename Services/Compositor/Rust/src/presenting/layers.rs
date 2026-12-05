@@ -41,6 +41,7 @@ use libcompositing_rust::display_list::layers::{
     WhatWindowServerShowsOfFrame, WhyFrameHoldsLayer, WhyListIsOneLayer, WindowServerCompositing,
     WindowServerPlacementsOfEffects, WindowServerPlacementsOfMedia,
 };
+use libcompositing_rust::display_list::paint_source::CompositeSteps;
 use libcompositing_rust::display_list::placement::{
     RasterSpaceGeometry, RasterSpaces, WhatEverySpaceOfTreeShares, raster_scroll_offsets,
 };
@@ -2164,8 +2165,10 @@ impl ContextPresenting {
                 .composited_bands_around_layer_innermost_first_out_to(compositing.layer_index, outermost_band_entered);
             (compositing, bands_entered)
         });
-        composite_inside_effects_of_frame(env, surface, frame, composited_into, |compositing_session| {
-            walk_composition(layers_with_bands_entered.clone(), |step| {
+        let mut steps = CompositeSteps::default();
+        {
+            let compositing_session = &mut steps;
+            walk_composition(layers_with_bands_entered, |step| {
                 let compositing = match step {
                     CompositionStep::EnterBandOfCompositedEffect(band_index) => {
                         let effect = stack.nodes[stack.bands[band_index.0].placement_node_index.0]
@@ -2238,7 +2241,8 @@ impl ContextPresenting {
                     }
                 }
             });
-        });
+        }
+        composite_inside_effects_of_frame(env, surface, frame, composited_into, &steps);
     }
 }
 

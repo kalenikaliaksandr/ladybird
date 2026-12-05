@@ -24,6 +24,7 @@ use crate::window_server::{VideoColorMetadata, VideoFrameForWindowServer};
 use compositor_renderer::device::GpuDevice;
 use libcompositing_rust::display_list::commands::VideoSinkHandle;
 use libcompositing_rust::display_list::commands::{CanvasId, CompositorContextId, DisplayListCommandType};
+use libcompositing_rust::display_list::paint_source::{PaintSource, play_paint_source};
 use libcompositing_rust::display_list::storage::{
     ListChunk, PackedChunkSize, receive_packed_chunks_from_shared_memory,
 };
@@ -1020,37 +1021,20 @@ impl RasterHost {
         }
     }
 
-    /// Paints into the surface through a painter, which `paint` drives. `content` names what the paint draws, where
-    /// the caller has a name for it, see `GpuComposition::paint()`. `paint` can run more than once.
+    /// Paints the source into the surface. `content` names what the paint draws, where the caller has a name for it,
+    /// see `GpuComposition::paint()`.
     pub fn paint(
         &self,
         context_id: CompositorContextId,
         surface: &Rc<PaintingSurface>,
         resources: PaintingResources,
         allows_lcd_text: bool,
-        gain_map_headroom: Option<f32>,
         content: Option<u128>,
-        paint: impl FnMut(&mut FfiRasterPainter),
+        source: &PaintSource<'_>,
     ) {
         match &self.1 {
-            Some(composition) => composition.paint(
-                context_id.0,
-                surface,
-                resources,
-                allows_lcd_text,
-                gain_map_headroom,
-                content,
-                paint,
-            ),
-            None => paint_through_host(
-                &self.0,
-                context_id.0,
-                surface,
-                resources,
-                allows_lcd_text,
-                gain_map_headroom,
-                paint,
-            ),
+            Some(composition) => composition.paint(context_id.0, surface, resources, allows_lcd_text, content, source),
+            None => paint_through_host(&self.0, context_id.0, surface, resources, allows_lcd_text, source),
         }
     }
 
@@ -1524,15 +1508,14 @@ impl RasterHost {
     }
 }
 
-/// Paints into the surface through the Skia painter of the host, which `paint` drives.
+/// Paints the source into the surface through the Skia painter of the host.
 pub fn paint_through_host(
     host: &FfiRasterHost,
     context_id: u64,
     surface: &Rc<PaintingSurface>,
     resources: PaintingResources,
     allows_lcd_text: bool,
-    gain_map_headroom: Option<f32>,
-    paint: impl FnOnce(&mut FfiRasterPainter),
+    source: &PaintSource<'_>,
 ) {
     let mut painter = std::mem::MaybeUninit::<FfiRasterPainter>::uninit();
     // SAFETY: The host outlives this, the surface is live, and the host writes the painter.
@@ -1543,12 +1526,12 @@ pub fn paint_through_host(
             Rc::as_ptr(surface),
             resources,
             allows_lcd_text,
-            gain_map_headroom.unwrap_or(1.0),
+            source.gain_map_headroom().unwrap_or(1.0),
             painter.as_mut_ptr(),
         );
         painter.assume_init()
     };
-    paint(&mut painter);
+    play_paint_source(source, painter.start, &mut painter);
     // SAFETY: The host outlives this, and the painting began above.
     unsafe { (host.end_painting)(host.host) };
 }
