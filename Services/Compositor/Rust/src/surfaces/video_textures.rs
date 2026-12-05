@@ -18,10 +18,12 @@
 //! subsampled chroma plane is interpolated between its samples, which lie where `ChromaSiting::VIDEO` puts them, see
 //! video.rs of the renderer. A frame of PQ or HLG maps its light into SDR first, see `ToneMap` of the renderer.
 //!
-//! A frame in a surface of a hardware decoder has no planes in memory here. On macOS, the host makes textures over the
-//! planes of the surface on the device of the renderer, which the renderer converts from with no copy. Each texture
-//! holds the frame, so that the decoder does not decode into the surface again, until wgpu destroys the texture, which
-//! it does once the GPU is done with the conversion. Where the host makes no such textures, Skia draws the frame.
+//! A frame in a surface of a hardware decoder has no planes in memory here. The host makes textures over the planes of
+//! the surface on the device of the renderer, which the renderer converts from with no copy: on macOS over the planes
+//! of the IOSurface, and with Vulkan an image over each plane of the dma-buf, which a command buffer first in the
+//! submission acquires from the decoder, see shared_texture.rs. Each texture holds the frame, so that the decoder does
+//! not decode into the surface again, until wgpu destroys the texture, which it does once the GPU is done with the
+//! conversion. Where the host makes no such textures, Skia draws the frame.
 //!
 //! A frame that another key holds already, as the page and a 2D canvas that both draw a video, is drawn from the texture
 //! of that key, and is converted once.
@@ -202,9 +204,20 @@ impl VideoTextures {
             data: unsafe { ak::slice_from_raw_parts(plane.data, plane.size) },
             stride: plane.stride,
         };
-        let surface_textures = match surface_planes {
-            Some(images) => Some(wrap_surface_planes(device, images, frame, width, height)?),
-            None => None,
+        let (surface_textures, mut acquire) = match surface_planes {
+            Some(images) => {
+                let textures = wrap_surface_planes(device, images, frame, width, height)?;
+                let acquire = acquire_surface_planes(device, &textures)?;
+                (Some(textures), acquire)
+            }
+            None => (None, None),
+        };
+        // A conversion from the planes of a surface goes into the next submission, after the command buffer that
+        // acquires them.
+        let mut acquire_before_conversion = |renderer: &mut Renderer| {
+            if let Some(acquire) = acquire.take() {
+                renderer.put_first(acquire);
+            }
         };
         let planes = match &surface_textures {
             Some([y, uv]) => VideoPlanes::BiplanarTextures { y, uv },
@@ -237,13 +250,27 @@ impl VideoTextures {
             .cloned();
         // The new frame lands before the next render, so the draws that read the frame before run first.
         run_waiting_draws();
-        let updated = held.filter(|texture| renderer.borrow_mut().update_video_frame(texture, &video_frame).is_ok());
+        let updated = held.filter(|texture| {
+            let mut renderer = renderer.borrow_mut();
+            let updated = renderer.update_video_frame(texture, &video_frame).is_ok();
+            if updated {
+                acquire_before_conversion(&mut renderer);
+            }
+            updated
+        });
         let texture = match updated {
             Some(texture) => texture,
             None => {
                 self.entries.remove(&key);
                 let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-                let texture = renderer.borrow_mut().create_video_frame(&video_frame);
+                let texture = {
+                    let mut renderer = renderer.borrow_mut();
+                    let texture = renderer.create_video_frame(&video_frame);
+                    if texture.is_ok() {
+                        acquire_before_conversion(&mut renderer);
+                    }
+                    texture
+                };
                 // A native backend answers at once.
                 let created = matches!(
                     std::pin::pin!(scope.pop()).poll(&mut Context::from_waker(Waker::noop())),
@@ -317,7 +344,12 @@ unsafe fn adopt_surface_planes(frame: &FfiVideoFramePlanes) -> Option<[RendererI
 
 /// Wraps the textures that the host made over the plane of Y and the plane of U and V of a surface, as the renderer
 /// takes them: a byte of a sample in each channel.
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "android"
+))]
 fn wrap_surface_planes(
     device: &wgpu::Device,
     [y, uv]: [RendererImage; 2],
@@ -347,7 +379,12 @@ fn wrap_surface_planes(
 }
 
 /// The host makes no textures over the surfaces of hardware decoders on other platforms.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "android"
+)))]
 fn wrap_surface_planes(
     _: &wgpu::Device,
     _: [RendererImage; 2],
@@ -356,6 +393,27 @@ fn wrap_surface_planes(
     _: u32,
 ) -> Result<[wgpu::Texture; 2], VideoFallback> {
     Err(VideoFallback::Surface)
+}
+
+/// With Vulkan, the command buffer that acquires the textures over the planes of a surface from the decoder, which must
+/// go before the conversion in submission order.
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "android"))]
+fn acquire_surface_planes(
+    device: &wgpu::Device,
+    textures: &[wgpu::Texture; 2],
+) -> Result<Option<wgpu::CommandBuffer>, VideoFallback> {
+    crate::surfaces::shared_texture::acquire_video_planes(device, textures)
+        .map(Some)
+        .ok_or(VideoFallback::TextureCreationFailed)
+}
+
+/// Other backends read the textures with no command first.
+#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "android")))]
+fn acquire_surface_planes(
+    _: &wgpu::Device,
+    _: &[wgpu::Texture; 2],
+) -> Result<Option<wgpu::CommandBuffer>, VideoFallback> {
+    Ok(None)
 }
 
 /// The matrix of the MatrixCoefficients of ITU-T H.273, as the player takes it: BT.709 for one that it does not know.

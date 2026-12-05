@@ -58,6 +58,11 @@ void set_presentation_drm_format_modifiers(Vector<u64>);
 // Has shared GPU backing stores made on the device of the renderer that draws through wgpu, while Skia paints on the
 // CPU. Fails where the device cannot share images.
 bool make_shared_gpu_backing_stores_on_renderer_device(RustFFI::FfiRendererVulkanDevice const&);
+// Has the planes of the dma-bufs of video frames imported on the device of the renderer that draws through wgpu, which
+// the renderer converts the frames from, whether or not it draws the stores.
+void sample_video_surfaces_on_renderer_device(RustFFI::FfiRendererVulkanDevice const&);
+// The context over the device of the renderer for video frames, or null where there is none.
+Gfx::VulkanContext const* vulkan_context_for_video_surfaces();
 #endif
 // Whether shared GPU backing stores are made on the device of the renderer: images that the presentation imports, or on
 // macOS, IOSurfaces with a texture over them.

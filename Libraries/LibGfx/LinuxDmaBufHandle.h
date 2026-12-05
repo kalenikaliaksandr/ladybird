@@ -17,6 +17,8 @@ struct LinuxDmaBufPlane {
     u32 object_index { 0 };
     u32 offset { 0 };
     u32 pitch { 0 };
+
+    bool operator==(LinuxDmaBufPlane const&) const = default;
 };
 
 // An image in one or more dma-buf objects. The format and modifier say how many planes it has and how each lays out

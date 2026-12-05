@@ -210,20 +210,20 @@ static Optional<Gfx::VulkanContext>& renderer_vulkan_context()
     return *context;
 }
 
-bool make_shared_gpu_backing_stores_on_renderer_device(RustFFI::FfiRendererVulkanDevice const& device)
+// The context over the device of the renderer, where C++ can make and import images on it.
+static Optional<Gfx::VulkanContext> vulkan_context_of_renderer_device(RustFFI::FfiRendererVulkanDevice const& device)
 {
-    VERIFY(!renderer_vulkan_context().has_value());
     // NB: The images are made through functions of Vulkan 1.1.
     if (device.api_version < VK_API_VERSION_1_1)
-        return false;
+        return {};
     auto* logical_device = static_cast<VkDevice>(device.device);
     auto get_memory_fd = reinterpret_cast<PFN_vkGetMemoryFdKHR>(vkGetDeviceProcAddr(logical_device, "vkGetMemoryFdKHR"));
     auto get_memory_fd_properties = reinterpret_cast<PFN_vkGetMemoryFdPropertiesKHR>(vkGetDeviceProcAddr(logical_device, "vkGetMemoryFdPropertiesKHR"));
     auto get_image_drm_format_modifier_properties = reinterpret_cast<PFN_vkGetImageDrmFormatModifierPropertiesEXT>(vkGetDeviceProcAddr(logical_device, "vkGetImageDrmFormatModifierPropertiesEXT"));
     if (!get_memory_fd || !get_memory_fd_properties || !get_image_drm_format_modifier_properties)
-        return false;
+        return {};
     auto* physical_device = static_cast<VkPhysicalDevice>(device.physical_device);
-    renderer_vulkan_context() = Gfx::VulkanContext {
+    return Gfx::VulkanContext {
         .api_version = device.api_version,
         .instance = static_cast<VkInstance>(device.instance),
         .physical_device = physical_device,
@@ -244,7 +244,33 @@ bool make_shared_gpu_backing_stores_on_renderer_device(RustFFI::FfiRendererVulka
             .get_image_drm_format_modifier_properties = get_image_drm_format_modifier_properties,
         },
     };
-    return true;
+}
+
+bool make_shared_gpu_backing_stores_on_renderer_device(RustFFI::FfiRendererVulkanDevice const& device)
+{
+    VERIFY(!renderer_vulkan_context().has_value());
+    renderer_vulkan_context() = vulkan_context_of_renderer_device(device);
+    return renderer_vulkan_context().has_value();
+}
+
+// The device of the renderer for the planes of video frames, which owns it. The images made on it refer to this until
+// they are gone, so it is never destroyed.
+static Optional<Gfx::VulkanContext>& video_surface_vulkan_context()
+{
+    static NeverDestroyed<Optional<Gfx::VulkanContext>> context;
+    return *context;
+}
+
+void sample_video_surfaces_on_renderer_device(RustFFI::FfiRendererVulkanDevice const& device)
+{
+    VERIFY(!video_surface_vulkan_context().has_value());
+    video_surface_vulkan_context() = vulkan_context_of_renderer_device(device);
+}
+
+Gfx::VulkanContext const* vulkan_context_for_video_surfaces()
+{
+    auto const& context = video_surface_vulkan_context();
+    return context.has_value() ? &context.value() : nullptr;
 }
 
 // A store that the renderer draws into through wgpu. Skia paints on the CPU, so the surface has pixels in memory, which

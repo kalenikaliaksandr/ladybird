@@ -128,6 +128,22 @@ pub extern "C" fn compositor_renderer_gpu_device_vulkan_device(
     true
 }
 
+/// Writes the objects that C++ imports the planes of the dma-bufs of video frames with, which the renderer reads
+/// whether or not the stores are textures of the device. Answers false where the device is not a GPU that can import
+/// dma-bufs.
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "android"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_renderer_gpu_device_vulkan_device_of_video_frames(
+    device: &RendererGpuDevice,
+    vulkan_device: &mut FfiRendererVulkanDevice,
+) -> bool {
+    let Some(written) = crate::surfaces::shared_texture::vulkan_device_of_video_frames(&device.device) else {
+        return false;
+    };
+    *vulkan_device = written;
+    true
+}
+
 /// The Metal objects of the device of the renderer, which C++ makes the textures of stores with. Each lives as long as
 /// the device.
 #[cfg(target_os = "macos")]
