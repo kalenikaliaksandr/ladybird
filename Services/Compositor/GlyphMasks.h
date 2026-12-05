@@ -20,6 +20,13 @@ RustFFI::FfiGlyphRunFont describe_glyph_run_font(Gfx::Font const&, RustFFI::FfiG
 
 using GlyphMaskReceiver = void (*)(void*, size_t, Gfx::IntRect, ReadonlyBytes);
 
+// A glyph mask larger than this on a side is not made.
+constexpr int largest_mask_side = 2048;
+
+// The luminance class of a color, which masks depend on: the top 3 bits of each channel, widened back to 8 bits,
+// weighted as the luminance of Rec. 709, and the top 3 bits of that, as the glyph cache of the Rust core keys masks.
+unsigned luminance_class_of(Gfx::Color);
+
 // Makes the masks of the glyphs of such a run that Skia draws from masks: the coverage of each glyph alone, in the
 // color, which is opaque except for LCD masks, at a whole pixel plus the quarters of a pixel that the request asks for.
 // On Linux, FreeType makes them, see GlyphMasksFreeType.h; on macOS, CoreText, see GlyphMasksCoreText.h; elsewhere, Skia
