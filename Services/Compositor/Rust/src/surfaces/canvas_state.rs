@@ -28,8 +28,7 @@ use libcompositing_rust::display_list::commands::{ClipMode, ReplayClip, ReplayLa
 use libgfx_rust::path::Path;
 use libgfx_rust::path::ffi::PathGeometryData;
 use libgfx_rust::{
-    AffineTransform, CompositingAndBlendingOperator, FloatMatrix4x4, FloatPoint, FloatVector3, IntRect, IntSize,
-    WindingRule,
+    CompositingAndBlendingOperator, FloatMatrix4x4, FloatPoint, FloatVector3, IntRect, IntSize, WindingRule,
 };
 use std::rc::Rc;
 
@@ -111,12 +110,9 @@ pub enum ClipPath {
         verbs: Vec<u8>,
         points: Vec<FloatPoint>,
         conic_weights: Vec<f32>,
-        fill_rule: u8,
-        identity: u64,
         winding_rule: WindingRule,
     },
     Serialized {
-        bytes: Vec<u8>,
         /// The path that the bytes describe, which is empty where they describe none, as for Skia.
         path: Path,
         winding_rule: WindingRule,
@@ -158,7 +154,7 @@ pub enum Opener {
     /// The state that the paint began with.
     Base,
     Clip(ClipElement),
-    Transform(AffineTransform),
+    Transform,
     /// A layer that the GPU draws, or that empties the clip.
     Layer,
 }
@@ -177,11 +173,6 @@ pub struct Level {
 }
 
 impl Level {
-    /// The bounds of the layer that opened the level, which are empty where it empties the clip.
-    pub fn layer_bounds(&self) -> Option<Edges> {
-        matches!(self.opener, Opener::Layer).then_some(self.bounds)
-    }
-
     /// The pixels outside of which the clip of the level leaves nothing, see the docs at the top.
     pub fn bounds(&self) -> Edges {
         self.bounds
@@ -333,7 +324,7 @@ impl CanvasState {
                     };
                     matrix = concat(&matrix, &affine);
                 }
-                self.push(Opener::Transform(*transform), matrix, bounds, whole);
+                self.push(Opener::Transform, matrix, bounds, whole);
             }
             Call::PushClip(clip) => {
                 let (bounds, whole) = self.clip_rect_or_rounded_rect(clip);
@@ -344,13 +335,9 @@ impl CanvasState {
                     whole,
                 );
             }
-            Call::PushClipPath {
-                path,
-                identity,
-                winding_rule,
-            } => {
+            Call::PushClipPath { path, winding_rule, .. } => {
                 // SAFETY: The replay lends the path for the call.
-                let path = Rc::new(unsafe { copy_path(path, identity, winding_rule) });
+                let path = Rc::new(unsafe { copy_path(path, winding_rule) });
                 let bounds = shape_bounds(bounds, path.local_bounds().map(|rect| map_rect_4x4(&matrix, rect)));
                 self.push(Opener::Clip(ClipElement::Path { path, matrix }), matrix, bounds, false);
             }
@@ -360,7 +347,6 @@ impl CanvasState {
                 mode,
             } => {
                 let path = Rc::new(ClipPath::Serialized {
-                    bytes: bytes.to_vec(),
                     path: Path::from_serialized_bytes(bytes),
                     winding_rule,
                     mode,
@@ -629,15 +615,13 @@ pub fn content_bounds_under(device: &FloatMatrix4x4, layer: &ReplayLayer) -> Opt
 /// # Safety
 ///
 /// The data must point to as many verbs, points and weights as it says.
-unsafe fn copy_path(path: &PathGeometryData, identity: u64, winding_rule: WindingRule) -> ClipPath {
+unsafe fn copy_path(path: &PathGeometryData, winding_rule: WindingRule) -> ClipPath {
     // SAFETY: Guaranteed by the caller.
     unsafe {
         ClipPath::Geometry {
             verbs: ak::slice_from_raw_parts(path.verbs, path.verb_count).to_vec(),
             points: ak::slice_from_raw_parts(path.points, path.point_count).to_vec(),
             conic_weights: ak::slice_from_raw_parts(path.conic_weights, path.conic_weight_count).to_vec(),
-            fill_rule: path.fill_rule,
-            identity,
             winding_rule,
         }
     }
@@ -800,7 +784,7 @@ pub fn normalized_perspective(matrix: &FloatMatrix4x4) -> FloatMatrix4x4 {
     result
 }
 
-/// What a matrix does to points with z = 0, which the counters of the painter tell apart.
+/// What a matrix does to points with z = 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MatrixClass {
     ScaleTranslate,
@@ -810,8 +794,6 @@ pub enum MatrixClass {
 }
 
 impl MatrixClass {
-    pub const ALL: [Self; 3] = [Self::ScaleTranslate, Self::Affine, Self::Perspective];
-
     pub fn of(matrix: &FloatMatrix4x4) -> Self {
         let device = normalized_perspective(matrix);
         let m = &device.elements;
@@ -821,14 +803,6 @@ impl MatrixClass {
             Self::Affine
         } else {
             Self::Perspective
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::ScaleTranslate => "scale_translate",
-            Self::Affine => "affine",
-            Self::Perspective => "perspective",
         }
     }
 }

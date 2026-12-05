@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Composition of surfaces through wgpu, while Skia still paints them in memory.
+//! Composition of surfaces through wgpu.
 //!
 //! With wgpu painting, a surface keeps its pixels in memory, where Skia paints them, and gets a texture the first time
 //! a GPU draw uses it. A store that the presentation shows from GPU memory is the other way round: it is made with a

@@ -60,10 +60,7 @@ pub enum Call<'a> {
     EndIsolatedGroup,
     BeginTileRaster(&'a TileRaster),
     EndTileRaster,
-    BeginVectorImage {
-        placement: &'a VectorImagePlacement,
-        requires_direct_replay: bool,
-    },
+    BeginVectorImage(&'a VectorImagePlacement),
     EndVectorImage,
     DrawSurface(&'a SurfaceDraw),
 }
@@ -211,7 +208,7 @@ impl Call<'_> {
             Self::EndIsolatedGroup => Entry::EndIsolatedGroup,
             Self::BeginTileRaster(_) => Entry::BeginTileRaster,
             Self::EndTileRaster => Entry::EndTileRaster,
-            Self::BeginVectorImage { .. } => Entry::BeginVectorImage,
+            Self::BeginVectorImage(_) => Entry::BeginVectorImage,
             Self::EndVectorImage => Entry::EndVectorImage,
             Self::DrawSurface(_) => Entry::DrawSurface,
         }
@@ -474,18 +471,10 @@ unsafe extern "C" fn end_tile_raster<H: CallHandler>(context: *mut c_void) {
 unsafe extern "C" fn begin_vector_image<H: CallHandler>(
     context: *mut c_void,
     placement: *const VectorImagePlacement,
-    requires_direct_replay: bool,
+    _requires_direct_replay: bool,
 ) -> VectorImageReplay {
     // SAFETY: See above.
-    let answer = unsafe {
-        handle::<H>(
-            context,
-            Call::BeginVectorImage {
-                placement: &*placement,
-                requires_direct_replay,
-            },
-        )
-    };
+    let answer = unsafe { handle::<H>(context, Call::BeginVectorImage(&*placement)) };
     match answer {
         Answer::VectorImage(replay) => replay,
         _ => unreachable!("a painter answers begin_vector_image with how it replays the image"),
