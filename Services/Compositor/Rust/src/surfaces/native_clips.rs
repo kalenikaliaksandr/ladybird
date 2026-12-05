@@ -50,8 +50,6 @@ pub enum ClipFallback {
     PathPerspective,
     /// The rasterizer refused the path.
     PathRefused,
-    /// A rounded rect on a surface where Skia does not antialias clips.
-    NotAntialiased,
     /// A polygon that is not convex.
     PolygonNotConvex,
     /// The mask of the clip would be too large.
@@ -59,10 +57,9 @@ pub enum ClipFallback {
 }
 
 impl ClipFallback {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 4] = [
         Self::PathPerspective,
         Self::PathRefused,
-        Self::NotAntialiased,
         Self::PolygonNotConvex,
         Self::MaskTooLarge,
     ];
@@ -71,7 +68,6 @@ impl ClipFallback {
         match self {
             Self::PathPerspective => "path_perspective",
             Self::PathRefused => "path_refused",
-            Self::NotAntialiased => "not_antialiased",
             Self::PolygonNotConvex => "polygon_not_convex",
             Self::MaskTooLarge => "mask_too_large",
         }
@@ -254,7 +250,7 @@ impl NativeClips {
                     let clip = if level.is_whole() {
                         Ok(LevelClip::Scissor(level.bounds()))
                     } else {
-                        level_clip(element, below, state.antialiases(), coverages)
+                        level_clip(element, below, coverages)
                     };
                     self.levels[index] = Some((level.serial, clip.clone()));
                     clip
@@ -286,12 +282,7 @@ impl NativeClips {
 }
 
 /// The clip of a level for the renderer, which `below` is the level below of.
-fn level_clip(
-    element: &ClipElement,
-    below: &Level,
-    antialiases: bool,
-    coverages: &mut PathCoverages,
-) -> Result<LevelClip, ClipFallback> {
+fn level_clip(element: &ClipElement, below: &Level, coverages: &mut PathCoverages) -> Result<LevelClip, ClipFallback> {
     let before = below.bounds();
     match element {
         ClipElement::Rect { clip, matrix } => {
@@ -306,7 +297,7 @@ fn level_clip(
             let below_is_whole = below.is_whole();
             if !clip.corner_radii.has_any_radius() && is_scale_translate(&device) && below_is_whole {
                 let mapped = map_rect_scale_translate(&device, rect);
-                if !antialiases || mapped.iter().all(|edge| is_nearly_whole(*edge)) {
+                if mapped.iter().all(|edge| is_nearly_whole(*edge)) {
                     let edges = Edges {
                         left: round_to_int(mapped[0]),
                         top: round_to_int(mapped[1]),
@@ -331,9 +322,6 @@ fn level_clip(
                         }),
                     });
                 }
-            }
-            if !antialiases {
-                return Err(ClipFallback::NotAntialiased);
             }
             let radii = radii_of(clip.corner_radii);
             let local = Rect::new(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]);
