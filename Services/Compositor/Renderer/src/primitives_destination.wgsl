@@ -35,7 +35,7 @@ fn texture_destination_fragment(input: Varyings) -> @location(0) vec4<f32> {
     if clip <= 0.0 {
         discard;
     }
-    let color = sample_source(source_texture, source_texel(varyings), varyings.rect, (varyings.flags & 1u) != 0u);
+    let color = texture_color(varyings);
     let destination = destination_pixel(draw, varyings.position.xy);
     return composite(color, varyings.color.a, clip, destination, draw.mode);
 }

@@ -304,13 +304,31 @@ fn source_texel(varyings: Varyings) -> vec2<f32> {
     return q.xy / q.z;
 }
 
+// False in the pipelines of texture draws that apply no color operations. The driver then leaves out their code.
+override COLORS: bool = false;
+
+// The data of chains of color operations, for colors.wgsl, and of conversions of color spaces, for source_color.wgsl.
+fn conversion_texel(index: u32) -> vec4<f32> {
+    return clip_texel(index);
+}
+
+// The premultiplied color that a texture draw reads at its pixel: its texel, after the chain of color operations whose
+// first texel plus 1 the bits of the flags from PAINT_SHIFT up hold, if they are not 0.
+fn texture_color(varyings: Varyings) -> vec4<f32> {
+    let color = sample_source(source_texture, source_texel(varyings), varyings.rect, (varyings.flags & 1u) != 0u);
+    let colors = varyings.flags >> PAINT_SHIFT;
+    if COLORS && colors != 0u {
+        return apply_colors(color, colors - 1u);
+    }
+    return color;
+}
+
 @fragment
 fn texture_fragment(input: Varyings) -> @location(0) vec4<f32> {
     var varyings = input;
     varyings.position = in_target(input.position);
     let clip = draw_clip_coverage(varyings);
-    let color = sample_source(source_texture, source_texel(varyings), varyings.rect, (varyings.flags & 1u) != 0u);
-    return varyings.color * color * clip;
+    return varyings.color * texture_color(varyings) * clip;
 }
 
 // A texture draw whose texels are multiplied by a mask: by the alpha of the texel of the mask, or with bit 2 of the
