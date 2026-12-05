@@ -17,7 +17,10 @@
 
 use crate::blur::{self, Shelves};
 use crate::draw::{BlendMode, IntRect};
-use crate::pipelines::{Layouts, Module, Modules};
+use crate::gpu;
+use crate::image::ImageInstance;
+use crate::instance::{Instance, QuadInstance};
+use crate::pipelines::{Layouts, Module, Modules, constants};
 use crate::shadow::{Edges, intersect};
 use std::collections::HashMap;
 
@@ -431,8 +434,6 @@ impl RarePipelines {
             return false;
         }
         let entry = key.program.fragment_entry(key.output);
-        let blend = key.output.blend(self.source_over_alpha);
-        let format = crate::renderer::TEXTURE_FORMAT;
         let module = if key.output == Output::Lcd {
             modules.get(device, Module::LcdQuads).clone()
         } else if key.output == Output::Multiply {
@@ -471,37 +472,24 @@ impl RarePipelines {
                     .clone(),
             }
         };
-        let pipeline = match key.program {
-            Program::Fill => {
-                let options = crate::renderer::primitives_options(key.clipped, true);
-                crate::renderer::create_pipeline(device, &module, &layouts.fill, entry, format, blend, options)
-            }
+        let (layout, instances, constants) = match key.program {
+            Program::Fill => (&layouts.fill, Instance::LAYOUT, constants(key.clipped, true)),
             Program::PatternFill | Program::LayerFill => {
-                let options = crate::renderer::primitives_options(key.clipped, false);
-                crate::renderer::create_pipeline(device, &module, &layouts.fill, entry, format, blend, options)
+                (&layouts.fill, Instance::LAYOUT, constants(key.clipped, false))
             }
-            Program::Texture => {
-                let options = crate::renderer::primitives_options(key.clipped, false);
-                crate::renderer::create_pipeline(device, &module, &layouts.texture, entry, format, blend, options)
+            Program::Texture => (&layouts.texture, Instance::LAYOUT, constants(key.clipped, false)),
+            Program::Quads | Program::PatternQuads | Program::LayerQuads => {
+                (&layouts.quads, QuadInstance::LAYOUT, constants(key.clipped, true))
             }
-            Program::Quads | Program::PatternQuads | Program::LayerQuads => crate::renderer::create_quad_pipeline(
-                device,
-                &module,
-                &layouts.quads,
-                entry,
-                format,
-                blend,
-                key.clipped,
-            ),
-            Program::Image | Program::ConvertedImage => crate::renderer::create_image_pipeline(
-                device,
-                &module,
-                &layouts.images,
-                entry,
-                blend,
-                crate::renderer::fragment_options(key.clipped),
-            ),
+            Program::Image | Program::ConvertedImage => {
+                (&layouts.images, ImageInstance::LAYOUT, constants(key.clipped, true))
+            }
         };
+        let target = (
+            crate::renderer::TEXTURE_FORMAT,
+            key.output.blend(self.source_over_alpha),
+        );
+        let pipeline = gpu::pipeline(device, &module, layout, Some(instances), entry, target, constants);
         self.pipelines.insert(key, pipeline);
         true
     }

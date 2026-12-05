@@ -28,6 +28,7 @@
 
 use crate::blur::{self, BlurEdge, BlurFormat, BlurInstance, KernelStyle, KernelTable, PooledTexture, TexturePool};
 use crate::draw::{AlphaType, BlendMode, Color, Filter, IntRect, Rect};
+use crate::gpu;
 use crate::mipmap::{self, MipJob};
 use crate::path::AffineTransform;
 use crate::renderer::{TEXTURE_FORMAT, Texture};
@@ -811,11 +812,11 @@ impl FilterPipelines {
         data_layout: &wgpu::BindGroupLayout,
         source_over_alpha: crate::blend::SourceOverAlpha,
     ) -> Self {
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("compositor_renderer filters"),
-            bind_group_layouts: &[Some(texture_layout), Some(texture_layout), Some(data_layout)],
-            immediate_size: 0,
-        });
+        let layout = gpu::pipeline_layout(
+            device,
+            "compositor_renderer filters",
+            &[texture_layout, texture_layout, data_layout],
+        );
         Self {
             layout,
             source_over_alpha,
@@ -847,31 +848,9 @@ impl FilterPipelines {
             })
             .clone();
         let blend = (pipeline == FilterPipeline::CopyOver).then(|| crate::blend::source_over(self.source_over_alpha));
-        let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(pipeline.entry()),
-            layout: Some(&self.layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vertex_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(FilterInstance::LAYOUT)],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some(pipeline.entry()),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: TEXTURE_FORMAT,
-                    blend,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let instances = Some(FilterInstance::LAYOUT);
+        let target = (TEXTURE_FORMAT, blend);
+        let render_pipeline = gpu::pipeline(device, &module, &self.layout, instances, pipeline.entry(), target, &[]);
         self.pipelines.insert(pipeline, render_pipeline);
         true
     }
@@ -2010,20 +1989,9 @@ impl<'a> Runner<'_, 'a> {
                     mip_level_count: Some(deepest),
                     ..Default::default()
                 });
-                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("compositor_renderer filter mip levels"),
-                    layout: self.texture_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::Sampler(self.sampler),
-                        },
-                    ],
-                });
+                let label = "compositor_renderer filter mip levels";
+                let bind_group =
+                    gpu::texture_bind_group(self.device, label, self.texture_layout, &view, Some(self.sampler));
                 self.textures.bind_groups.push(bind_group);
                 second = Some((self.textures.bind_groups.len() - 1, first, weight));
             }

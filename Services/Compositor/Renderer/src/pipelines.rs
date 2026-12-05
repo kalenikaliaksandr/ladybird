@@ -14,11 +14,11 @@
 //! `WarmUp`.
 
 use crate::blend::SourceOverAlpha;
-use crate::image::ImageVariant;
-use crate::renderer::{
-    ImagePipeline, MaskQuads, Pipeline, TEXTURE_FORMAT, create_image_pipeline, create_pipeline, create_quad_pipeline,
-    create_shadow_pipeline, primitives_options,
-};
+use crate::gpu;
+use crate::image::{ImageInstance, ImageVariant};
+use crate::instance::{Instance, QuadInstance};
+use crate::renderer::{ImagePipeline, MaskQuads, Pipeline, TEXTURE_FORMAT};
+use crate::shadow::ShadowInstance;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
@@ -410,36 +410,39 @@ fn make_pipeline(
                 _ => (&layouts.fill, "fill_fragment", Module::Primitives),
             };
             let module = modules.get(device, module);
-            let options = primitives_options(clipped, rings);
-            create_pipeline(
+            let target = (TEXTURE_FORMAT, pipeline.blend(alpha));
+            gpu::pipeline(
                 device,
                 module,
                 layout,
+                Some(Instance::LAYOUT),
                 entry,
-                TEXTURE_FORMAT,
-                pipeline.blend(alpha),
-                options,
+                target,
+                constants(clipped, rings),
             )
         }
-        Key::Image(pipeline, clipped, image_variant) => {
-            let module = modules.get(device, Module::Images);
-            create_image_pipeline(
-                device,
-                module,
-                &layouts.images,
-                "fragment_main",
-                pipeline.blend(alpha),
-                image_options(clipped, image_variant),
-            )
-        }
-        Key::Shadow(clipped) => {
-            let module = modules.get(device, Module::Shadows);
-            create_shadow_pipeline(device, module, &layouts.shadows, clipped, alpha)
-        }
+        Key::Image(pipeline, clipped, image_variant) => gpu::pipeline(
+            device,
+            modules.get(device, Module::Images),
+            &layouts.images,
+            Some(ImageInstance::LAYOUT),
+            "fragment_main",
+            (TEXTURE_FORMAT, pipeline.blend(alpha)),
+            image_constants(clipped, image_variant),
+        ),
+        Key::Shadow(clipped) => gpu::pipeline(
+            device,
+            modules.get(device, Module::Shadows),
+            &layouts.shadows,
+            Some(ShadowInstance::LAYOUT),
+            "fragment_main",
+            (TEXTURE_FORMAT, Pipeline::FillSourceOver.blend(alpha)),
+            constants(clipped, true),
+        ),
         Key::MaskFill(subtract) => {
             // The shapes of shadows are drawn in white into a page of one byte per texel, which takes the red
-            // channel, with source-over blending, as Skia draws the glyphs of a text shadow into a layer. The inner
-            // part of a ring is subtracted. See `MaskQuads::blend()` for the factors of source-over in a page.
+            // channel, with source-over blending. The inner part of a ring is subtracted. See
+            // `MaskQuads::blend()` for the factors of source-over in a page.
             let blend = if subtract {
                 let component = wgpu::BlendComponent {
                     src_factor: wgpu::BlendFactor::One,
@@ -454,15 +457,27 @@ fn make_pipeline(
                 MaskQuads::Over.blend()
             };
             let module = modules.get(device, Module::Primitives);
-            let format = wgpu::TextureFormat::R8Unorm;
-            let options = primitives_options(false, false);
-            create_pipeline(device, module, &layouts.fill, "fill_fragment", format, blend, options)
+            let target = (wgpu::TextureFormat::R8Unorm, blend);
+            let constants = constants(false, false);
+            gpu::pipeline(
+                device,
+                module,
+                &layouts.fill,
+                Some(Instance::LAYOUT),
+                "fill_fragment",
+                target,
+                constants,
+            )
         }
-        Key::MaskQuads(pipeline) => {
-            let module = modules.get(device, Module::Quads);
-            let (entry, format) = (pipeline.fragment_entry(), wgpu::TextureFormat::R8Unorm);
-            create_quad_pipeline(device, module, &layouts.quads, entry, format, pipeline.blend(), false)
-        }
+        Key::MaskQuads(pipeline) => gpu::pipeline(
+            device,
+            modules.get(device, Module::Quads),
+            &layouts.quads,
+            Some(QuadInstance::LAYOUT),
+            pipeline.fragment_entry(),
+            (wgpu::TextureFormat::R8Unorm, pipeline.blend()),
+            constants(false, true),
+        ),
     }
 }
 
@@ -471,9 +486,21 @@ fn variant(clipped: bool, rings: bool) -> usize {
     usize::from(clipped) | usize::from(rings) << 1
 }
 
-/// The options of the fragment stage of an image pipeline, see CLIPPED in clip.wgsl, and SIMPLE_ONLY and SIMPLE_MIPMAPS
-/// in images.wgsl.
-fn image_options(clipped: bool, image_variant: ImageVariant) -> wgpu::PipelineCompilationOptions<'static> {
+/// The override constants of the fragment stage of a pipeline that draws. Without a clip, the shaders hold no code of
+/// clips, see CLIPPED in clip.wgsl. Without rings, the fills and texture draws hold no code of rings, see RINGS in
+/// primitives.wgsl; the other modules have no rings, so their pipelines pass true.
+pub(crate) fn constants(clipped: bool, rings: bool) -> &'static [(&'static str, f64)] {
+    match (clipped, rings) {
+        (true, true) => &[],
+        (false, true) => &[("CLIPPED", 0.0)],
+        (true, false) => &[("RINGS", 0.0)],
+        (false, false) => &[("CLIPPED", 0.0), ("RINGS", 0.0)],
+    }
+}
+
+/// The override constants of the fragment stage of an image pipeline, see CLIPPED in clip.wgsl, and SIMPLE_ONLY and
+/// SIMPLE_MIPMAPS in images.wgsl.
+fn image_constants(clipped: bool, image_variant: ImageVariant) -> &'static [(&'static str, f64)] {
     const WITHOUT_CLIP: [&[(&str, f64)]; 3] = [
         &[("CLIPPED", 0.0), ("SIMPLE_ONLY", 1.0), ("SIMPLE_MIPMAPS", 0.0)],
         &[("CLIPPED", 0.0), ("SIMPLE_ONLY", 1.0)],
@@ -485,8 +512,5 @@ fn image_options(clipped: bool, image_variant: ImageVariant) -> wgpu::PipelineCo
         &[],
     ];
     let constants = if clipped { WITH_CLIP } else { WITHOUT_CLIP };
-    wgpu::PipelineCompilationOptions {
-        constants: constants[image_variant as usize],
-        ..Default::default()
-    }
+    constants[image_variant as usize]
 }
