@@ -1967,9 +1967,9 @@ impl CanvasPlayer {
                     )
                     .ok()?;
                 // The outline as one coverage alone: other strokes are shapes of the GPU.
-                let coverage = match (shapes.draws.len(), shapes.cutout.is_some(), shapes.draws.pop()) {
-                    (0, false, _) => None,
-                    (1, false, Some((ShapeDraw::FillCoverage { coverage, .. }, _))) => Some(coverage),
+                let coverage = match (shapes.draws.len(), shapes.draws.pop()) {
+                    (0, _) => None,
+                    (1, Some(ShapeDraw::FillCoverage { coverage, .. })) => Some(coverage),
                     _ => return None,
                 };
                 let color = premultiplied_color(stroke.paint.color, stroke.compositing.global_alpha);
@@ -2378,15 +2378,12 @@ impl CanvasPlayer {
                 .paint(&mut composition.gradients().borrow_mut(), [0, 0], Some(&matrix))
                 .map_err(Reason::of_leaf_fallback)?;
             let mut shapes = Shapes::default();
-            shapes.draws.push((
-                ShapeDraw::FillCoverage {
-                    coverage,
-                    paint,
-                    opacity: fill.opacity(),
-                    blend_mode,
-                },
-                false,
-            ));
+            shapes.draws.push(ShapeDraw::FillCoverage {
+                coverage,
+                paint,
+                opacity: fill.opacity(),
+                blend_mode,
+            });
             self.push_shapes(composition, shapes, command.bounds);
         }
         Ok(kind)
@@ -2590,15 +2587,12 @@ impl CanvasPlayer {
                     let paint = fill
                         .paint(&mut composition.gradients().borrow_mut(), [0, 0], Some(&matrix))
                         .map_err(Reason::of_leaf_fallback)?;
-                    shapes.draws.push((
-                        ShapeDraw::FillCoverage {
-                            coverage,
-                            paint,
-                            opacity: fill.opacity(),
-                            blend_mode,
-                        },
-                        false,
-                    ));
+                    shapes.draws.push(ShapeDraw::FillCoverage {
+                        coverage,
+                        paint,
+                        opacity: fill.opacity(),
+                        blend_mode,
+                    });
                 }
                 NativeKind::FillPath
             }
@@ -2926,7 +2920,7 @@ impl CanvasPlayer {
         let layer = composition.take_layer_texture(self.size);
         let scissor = shape_draws::to_gpu_int_rect(region);
         let mut draws = vec![Draw::SetScissor(Some(scissor)), Draw::Clear(GpuColor::default())];
-        draws.extend(shapes.draws.iter().map(|(draw, _)| draw.as_draw(None)));
+        draws.extend(shapes.draws.iter().map(|draw| draw.as_draw(None)));
         composition.render(&layer, &draws);
         let rect = Rect::new(
             region.x as f32,
@@ -3140,15 +3134,12 @@ impl CanvasPlayer {
                         Some(&matrix_4x4(matrix)),
                     )
                     .map_err(Reason::of_leaf_fallback)?;
-                shapes.draws.push((
-                    ShapeDraw::FillCoverage {
-                        coverage,
-                        paint,
-                        opacity,
-                        blend_mode,
-                    },
-                    false,
-                ));
+                shapes.draws.push(ShapeDraw::FillCoverage {
+                    coverage,
+                    paint,
+                    opacity,
+                    blend_mode,
+                });
             }
         }
         self.push_layered_shapes(composition, shapes, bounds)
@@ -3229,7 +3220,7 @@ impl CanvasPlayer {
     }
 
     fn push_shapes(&mut self, composition: &Rc<GpuComposition>, shapes: Shapes, bounds: IntRect) {
-        for (draw, _) in shapes.draws {
+        for draw in shapes.draws {
             let draw = PendingDraw {
                 leaf: Leaf::Shape(draw),
                 scissor: self.state.scissor,
@@ -3332,7 +3323,7 @@ impl CanvasPlayer {
                 &mut shapes,
             )?;
             Ok(match shapes.draws.pop() {
-                Some((ShapeDraw::FillCoverage { coverage, .. }, _)) => Some(coverage),
+                Some(ShapeDraw::FillCoverage { coverage, .. }) => Some(coverage),
                 _ => None,
             })
         })
@@ -3450,10 +3441,10 @@ impl CanvasPlayer {
         mut shapes: Shapes,
         bounds: IntRect,
     ) -> Result<(), Reason> {
-        if shapes.draws.len() != 1 || shapes.cutout.is_some() {
+        if shapes.draws.len() != 1 {
             return Err(Reason::OperatorLayered);
         }
-        let (draw, _) = shapes.draws.remove(0);
+        let draw = shapes.draws.remove(0);
         let draw = PendingDraw {
             leaf: Leaf::Shape(draw),
             scissor: self.state.scissor,
