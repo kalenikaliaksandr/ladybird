@@ -117,9 +117,10 @@ const MAX_ORIGINS: usize = 63;
 const _: () = {
     let limits = wgpu::Limits::downlevel_webgl2_defaults();
     assert!(CLIP_GROUP < limits.max_bind_groups);
-    // The fragment stages of fills and quads have the most textures in their layouts: alpha and mask, and those of
-    // group 0: the data texture, the pages of the masks of clips, the copy of the destination and the page of shadows.
-    assert!(2 + 3 + MAX_CLIP_PAGES as u32 <= limits.max_sampled_textures_per_shader_stage);
+    // The fragment stage of fills has the most textures in its layout: the texture of group 1, alpha and mask, and
+    // those of group 0: the data texture, the pages of the masks of clips, the copy of the destination and the page of
+    // shadows.
+    assert!(3 + 3 + MAX_CLIP_PAGES as u32 <= limits.max_sampled_textures_per_shader_stage);
     // The fill pipelines use four bind groups.
     assert!(4 <= limits.max_bind_groups);
 };
@@ -972,10 +973,11 @@ impl Renderer {
             gpu::bind_group_layout(device, "compositor_renderer quads", &[gpu::texture_entry(0, false)]);
         let texture = &texture_bind_group_layout;
         let (gradients, quads) = (&gradient_bind_group_layout, &quad_bind_group_layout);
-        // Fills read nothing from group 1, where texture draws read their texture. Groups 2 and 3 hold the mask
-        // texture and the alpha texture of the quads that fills draw.
-        let nothing = gpu::bind_group_layout(device, "compositor_renderer nothing", &[]);
-        let fill_layout = gpu::pipeline_layout(device, "compositor_renderer fill", &[clip, &nothing, quads, quads]);
+        // Group 1 of fills has the layout of texture draws, which read their texture there. Fills do not read it, but
+        // an empty group would be a gap in the layout: after a change from the quad pipeline, wgpu would not bind
+        // group 2 again, and D3D12 and some Vulkan drivers would then read another texture. Groups 2 and 3 hold the
+        // mask texture and the alpha texture of the quads that fills draw.
+        let fill_layout = gpu::pipeline_layout(device, "compositor_renderer fill", &[clip, texture, quads, quads]);
         let texture_layout = gpu::pipeline_layout(device, "compositor_renderer texture", &[clip, texture]);
         let masked_texture_layout =
             gpu::pipeline_layout(device, "compositor_renderer masked texture", &[clip, texture, texture]);
@@ -3136,6 +3138,7 @@ impl Renderer {
                             continue;
                         };
                         pass.set_pipeline(pipeline);
+                        pass.set_bind_group(1, &self.empty_texture_bind_group, &[]);
                         pass.set_bind_group(2, &self.empty_bind_group, &[]);
                         pass.set_bind_group(3, &self.empty_bind_group, &[]);
                         bound_fills = Some(*subtract);
@@ -3297,12 +3300,15 @@ impl Renderer {
                             current_alpha_texture = Some(*alpha_texture);
                         }
                     }
-                    // Texture draws read their texture from group 1.
+                    // Texture draws read their texture from group 1. Fills keep any texture there, or the empty one.
                     if let Some(texture) = texture
                         && current_group1 != Some(std::ptr::from_ref(*texture))
                     {
                         pass.set_bind_group(1, &texture.bind_group, &[]);
                         current_group1 = Some(std::ptr::from_ref(*texture));
+                    } else if texture.is_none() && current_group1.is_none() {
+                        pass.set_bind_group(1, &self.empty_texture_bind_group, &[]);
+                        current_group1 = Some(std::ptr::null());
                     }
                     // A step never spans two buffers, see Batches::push().
                     let buffer = instances.start as usize / INSTANCES_PER_BUFFER;
@@ -3431,12 +3437,14 @@ impl Renderer {
                             pass.set_bind_group(1, bind_group, &[]);
                         }
                         RareSource::Fill => {
+                            pass.set_bind_group(1, &self.empty_texture_bind_group, &[]);
                             pass.set_bind_group(2, &self.empty_bind_group, &[]);
                             pass.set_bind_group(3, &self.empty_bind_group, &[]);
                         }
                         RareSource::Texture(texture) => pass.set_bind_group(1, &texture.bind_group, &[]),
                         RareSource::Pattern(texture) => {
                             let image = texture.texel_bind_group().unwrap_or(&self.empty_bind_group);
+                            pass.set_bind_group(1, &self.empty_texture_bind_group, &[]);
                             pass.set_bind_group(2, image, &[]);
                             pass.set_bind_group(3, &self.empty_bind_group, &[]);
                         }
