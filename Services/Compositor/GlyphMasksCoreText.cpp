@@ -31,8 +31,8 @@ static constexpr u8 smoothed_color_classes[4][4][4] = {
 
 // The coverage of a mask for each coverage that CoreGraphics draws in black, by the class of the color, where
 // CoreGraphics smooths the glyphs and where it does not. Light text gets thicker, so that text keeps its weight where it
-// is blended with its background in sRGB. The classes and the tables were measured against the masks that the
-// Compositor drew before, which they give exactly.
+// is blended with its background in sRGB. The classes and the tables were measured against the masks of Skia, which
+// they give exactly.
 static constexpr u8 smoothed_coverage[4][256] = {
     { 0, 1, 2, 3, 4, 4, 5, 6, 7, 8, 9, 10, 10, 11, 12, 13, 14, 15, 16, 17, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 36, 37, 39, 39, 40, 41, 42, 43, 44, 45, 46, 46, 47, 49, 49, 50, 51, 52, 53, 54, 55, 56, 56, 58, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 68, 70, 70, 72, 73, 73, 75, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 85, 87, 88, 88, 89, 91, 92, 92, 93, 94, 96, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 107, 108, 109, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 126, 127, 128, 129, 130, 131, 133, 134, 135, 136, 136, 137, 138, 140, 141, 142, 142, 143, 145, 146, 147, 147, 149, 150, 151, 151, 153, 154, 156, 156, 157, 159, 159, 160, 162, 162, 163, 165, 165, 167, 169, 169, 170, 170, 172, 174, 174, 176, 176, 178, 178, 180, 180, 182, 182, 184, 184, 186, 186, 189, 189, 191, 191, 194, 194, 196, 196, 196, 199, 199, 202, 202, 202, 205, 205, 205, 209, 209, 209, 213, 213, 213, 217, 217, 217, 217, 221, 221, 221, 221, 227, 227, 227, 227, 233, 233, 233, 233, 233, 233, 242, 242, 242, 242, 242, 242, 242, 242, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255 },
     { 0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 35, 35, 36, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 52, 52, 54, 54, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 70, 70, 72, 73, 74, 75, 76, 77, 79, 79, 80, 82, 82, 84, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 95, 97, 98, 99, 100, 101, 102, 103, 104, 106, 107, 108, 109, 109, 111, 112, 113, 114, 115, 116, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 129, 130, 131, 132, 133, 134, 136, 137, 138, 139, 140, 141, 142, 143, 145, 146, 146, 147, 148, 149, 151, 152, 153, 154, 156, 157, 157, 158, 160, 161, 162, 164, 164, 165, 167, 168, 169, 169, 171, 172, 174, 174, 175, 177, 179, 179, 180, 182, 182, 183, 185, 185, 187, 188, 188, 190, 192, 192, 194, 194, 196, 198, 198, 200, 200, 202, 202, 204, 204, 206, 206, 208, 208, 210, 210, 212, 212, 215, 215, 217, 217, 219, 219, 219, 222, 222, 225, 225, 225, 227, 227, 227, 230, 230, 230, 233, 233, 233, 236, 236, 236, 236, 240, 240, 240, 240, 243, 243, 243, 243, 247, 247, 247, 247, 247, 247, 251, 251, 251, 251, 251, 251, 251, 251, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255 },
@@ -152,7 +152,7 @@ public:
             }
         }
         // NB: Outlines are drawn from the font at its own size with a matrix that scales, so that a font with optical
-        //     sizes keeps that of its size, as the text drawn before did. Bitmap glyphs are drawn from a font at the size,
+        //     sizes keeps that of its size, as in the text of Skia. Bitmap glyphs are drawn from a font at the size,
         //     as CoreGraphics picks the bitmaps by the size of the font.
         auto own_size = CTFontGetSize(entry.font);
         CTFontRef copy = nullptr;
@@ -266,7 +266,7 @@ Scratch& scratch()
 
 // How much a synthetic bold grows a glyph of this size in pixels, as the width of the stroke around its outline: a
 // share of the size that grows from 0.8% at 9 pixels to 2.4% at 48 pixels and above. The shares were measured to keep
-// the weight of the bold that was drawn before, which CoreGraphics does not smooth.
+// the weight of the synthetic bold of Skia, which CoreGraphics does not smooth.
 double synthetic_bold_stroke_width(double size)
 {
     static constexpr struct {
@@ -294,7 +294,7 @@ struct RunRaster {
     // CoreGraphics draws them without antialiasing.
     bool antialiased { true };
     bool in_color { false };
-    // Whether the glyphs lie at the nearest whole pixel, as bitmaps of an 'sbix' table do in the text drawn before.
+    // Whether the glyphs lie at the nearest whole pixel, as bitmaps of an 'sbix' table do in the text of Skia.
     bool at_whole_pixels { false };
     // The width of the stroke of a synthetic bold, before the matrix of the run, or 0.
     double stroke_width { 0 };

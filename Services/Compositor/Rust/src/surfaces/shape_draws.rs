@@ -192,7 +192,6 @@ impl ShapeDraw {
         }
     }
 
-    /// The bytes of coverage that the draw reads.
     pub fn coverage_bytes(&self) -> usize {
         match self {
             Self::FillCoverage { coverage, .. } => coverage.alphas().len(),

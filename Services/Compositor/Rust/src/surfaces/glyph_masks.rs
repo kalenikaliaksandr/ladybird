@@ -425,7 +425,6 @@ impl GlyphCache {
         self.evictions += 1;
     }
 
-    /// How many times all masks were dropped so far.
     pub fn evictions(&self) -> u64 {
         self.evictions
     }

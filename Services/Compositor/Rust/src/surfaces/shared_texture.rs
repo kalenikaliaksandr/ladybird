@@ -769,7 +769,7 @@ mod unsupported {
     use compositor_renderer::{Renderer, Texture, wgpu};
     use libgfx_rust::IntSize;
 
-    /// The presentation shares no textures on this platform yet.
+    /// The presentation shares no textures on this platform.
     #[derive(Clone)]
     pub enum SharedTextures {}
 

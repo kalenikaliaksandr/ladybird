@@ -43,7 +43,6 @@ pub enum MemorySource {
     Coverage { coverage: Rc<Coverage>, color: [u8; 4] },
 }
 
-/// A draw into memory.
 pub struct MemoryDraw {
     /// The pixels that the source goes into.
     pub rect: IntRect,

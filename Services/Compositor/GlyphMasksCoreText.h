@@ -30,8 +30,7 @@ struct CoreTextLeftOver {
     CoreTextMaskFallback reason { CoreTextMaskFallback::NoFont };
 };
 
-// Whether CoreGraphics smooths the glyphs of runs with this font smoothing: all but antialiased text, as the text drawn
-// before did.
+// Whether CoreGraphics smooths the glyphs of runs with this font smoothing: all but antialiased text, as Skia does.
 bool core_text_smooths_glyphs(u8 font_smoothing);
 
 // The class of a color that the coverage of a mask depends on: where CoreGraphics smooths the glyphs, one of 4 that the

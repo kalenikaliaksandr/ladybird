@@ -101,17 +101,12 @@ pub struct DrawList {
     /// The clips that the draws set, by their index, and the one that the last draw set.
     pub clips: Vec<Rc<NativeClip>>,
     clip: Option<usize>,
-    /// The masks that the glyph runs of the list draw.
     glyph_masks: Vec<PlacedMask>,
-    /// The image draws of the list.
     images: Vec<ImageDraw>,
-    /// The shape draws of the list.
     shapes: Vec<ShapeDraw>,
     /// The rings of the list: shape draws under a cutout that the renderer draws as one draw each.
     rings: Vec<RoundedRectRing<'static>>,
-    /// The box and text shadows of the list.
     shadow_draws: Vec<ShadowDraw>,
-    /// The draws through filter graphs of the list.
     filter_draws: Vec<FilterDraw>,
     /// What the draws take of what one render holds, see `ListBudget`.
     used: ListBudget,
@@ -119,7 +114,6 @@ pub struct DrawList {
     pub textures_to_release: Vec<Texture>,
     /// Whether the list took a draw other than a clear since it was made, also one that a render already ran.
     drew: bool,
-    /// Whether a render ran draws of the list.
     rendered: bool,
 }
 
@@ -525,9 +519,7 @@ enum ListedDraw {
     Clip(Option<usize>),
     /// Makes the pixels transparent. As the first draw of a list, this applies to the whole target.
     Clear,
-    /// Draws in `DrawList::shapes`.
     Shapes(std::ops::Range<usize>),
-    /// Draws in `DrawList::rings`.
     Rings(std::ops::Range<usize>),
     /// Boxed, as the handles of the texture make it much larger than the other draws.
     Texture(Box<TextureDraw>),
@@ -536,11 +528,8 @@ enum ListedDraw {
         color: GpuColor,
         masks: std::ops::Range<usize>,
     },
-    /// Draws in `DrawList::images`.
     Images(std::ops::Range<usize>),
-    /// Draws in `DrawList::shadow_draws`.
     Shadows(std::ops::Range<usize>),
-    /// The draw of this index in `DrawList::filter_draws`.
     Filter(usize),
     /// Boxed, as the handles of the textures make it much larger than the other draws.
     MaskedTexture(Box<MaskedTextureDraw>),
@@ -685,17 +674,13 @@ enum NativeDraw {
     Draw(ListedDraw),
     /// The masks of a glyph run, which `GpuPainter::glyph_masks` holds, in the color of the run.
     Glyphs(GpuColor),
-    /// The draws in `GpuPainter::image_draws`.
     Images,
-    /// The draws in `GpuPainter::shapes`.
     Shapes,
-    /// The draws in `GpuPainter::shadow_draws`.
     Shadows,
 }
 
 /// A layer of a part of a split shape that the painter hashes while it is open, see kept_layers.rs.
 struct KeptLayerRecording {
-    /// The serial of the level of the layer.
     serial: u64,
     hasher: CallHasher,
 }
@@ -865,7 +850,6 @@ impl LayerSpace {
     }
 }
 
-/// What a native layer is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LayerRole {
     /// It goes into its parent with its effects: a layer of push_layer, the content of a mask, or a group.
@@ -925,7 +909,6 @@ struct TilePaint<'a> {
 pub enum WholeSkiaPaint {
     /// The matrix of the target does more than scale and translate, or its clip is not one rect.
     TargetState,
-    /// The target cannot have a texture.
     NoTexture,
     /// The GPU gave up the last paint of the same content, see `GpuComposition::paint()`.
     Remembered,
@@ -948,7 +931,6 @@ impl WholeSkiaPaint {
 pub enum GiveUp {
     Leaf(LeafFallback),
     Layer(LayerFallback),
-    /// The GPU does not draw such a call.
     NotNative,
     /// The call goes on with a mask, a group or the raster of a tile that no earlier call opened.
     Unexpected,
@@ -1213,11 +1195,9 @@ impl LayerFallback {
 }
 
 counters! {
-/// What GPU painters did.
 #[derive(Clone, Copy)]
 pub struct PainterCounters {
     pub paints: u64,
-    /// By `WholeSkiaPaint::ALL`.
     pub whole_skia_paints: [u64; WholeSkiaPaint::ALL.len()] => |counters, json| {
         let names = WholeSkiaPaint::ALL.map(WholeSkiaPaint::name);
         write_counts(json, "whole_skia_paints", names, &counters.whole_skia_paints);
@@ -1252,9 +1232,7 @@ pub struct PainterCounters {
     pub native_layers: u64,
     /// Backdrop filters that the GPU drew in place.
     pub native_backdrops: u64,
-    /// Native layers that went through a filter.
     pub native_filters: u64,
-    /// Native layers that a mask multiplied.
     pub native_masks: u64,
     /// Layers that empty the clip, inside which nothing draws.
     pub empty_layers: u64,
@@ -1287,7 +1265,6 @@ pub struct PainterCounters {
 }
 
 impl PainterCounters {
-    /// Counts a paint that the GPU gave up, and why.
     pub fn count_give_up(&mut self, give_up: GiveUp, row: usize, time: Duration) {
         self.paints_given_up += 1;
         match give_up {
@@ -1336,7 +1313,6 @@ pub struct GpuPainter<'a> {
     shapes: Shapes,
     /// The box or text shadows of the shadow command that is drawn now.
     shadow_draws: Vec<ShadowDraw>,
-    /// The clips of the save stack as the renderer takes them.
     native_clips: NativeClips,
     /// The raster of a tile that a painter of the GPU paints now, which takes every call up to its end.
     tile: Option<Box<TilePaint<'a>>>,
@@ -1411,7 +1387,6 @@ impl<'a> GpuPainter<'a> {
         }
     }
 
-    /// The canvas of the target as the paint begins.
     pub fn canvas_at_start(&self) -> CanvasAtStart {
         CanvasAtStart {
             matrix: self.state.matrix(),
@@ -1499,7 +1474,6 @@ impl<'a> GpuPainter<'a> {
         }
     }
 
-    /// The matrix and the clip that a draw has now.
     fn canvas_state(&self) -> FfiCanvasState {
         self.state.draw_state(self.target_state.draws_lcd_text)
     }
@@ -1605,7 +1579,6 @@ impl<'a> GpuPainter<'a> {
         Answer::Nothing
     }
 
-    /// Adds the draws of a native leaf to the current list.
     fn push_native(&mut self, placement: &Placement, draw: NativeDraw) {
         let cut = match (&draw, &self.shapes.cutout) {
             (NativeDraw::Shapes, Some(cutout)) => Some(cut_placement(placement, cutout)),
@@ -1889,7 +1862,6 @@ impl<'a> GpuPainter<'a> {
         }
     }
 
-    /// The draws of a shape command of the display list, see shape_draws.rs.
     fn native_shape_command(
         &mut self,
         call: Call<'_>,
@@ -2898,7 +2870,6 @@ impl<'a> GpuPainter<'a> {
         Ok(())
     }
 
-    /// The texture of an image frame of the page that is painted.
     fn image_frame_texture(&self, frame_id: u64) -> Result<Texture, LeafFallback> {
         if self.resources != PaintingResources::Page {
             return Err(LeafFallback::ImageMissing);
@@ -3215,7 +3186,6 @@ impl<'a> GpuPainter<'a> {
         outlines.map(Some).ok_or(LeafFallback::TextFont)
     }
 
-    /// A request for the glyphs of a run of the font, drawn into the target.
     fn glyph_request(&self, font_id: u64, scale: f32, font_smoothing: u8) -> FfiGlyphRun {
         FfiGlyphRun::new(
             self.context_id,
@@ -4187,7 +4157,6 @@ impl<'a> GpuPainter<'a> {
         });
     }
 
-    /// Closes the native layer of the top level of the save stack.
     fn close_native_layer(&mut self, layer: NativeLayer) {
         if self
             .kept_recording
@@ -4892,7 +4861,6 @@ impl CallHandler for GpuPainter<'_> {
     }
 }
 
-/// The intersection of two rects, which is empty where they do not overlap.
 fn intersect_int_rects(a: IntRect, b: IntRect) -> IntRect {
     Edges::of(a).intersected(Edges::of(b)).to_int_rect()
 }
@@ -4995,7 +4963,6 @@ fn keeps_destination_under_transparent(blend_mode: BlendMode) -> bool {
     )
 }
 
-/// Marks the pixels in the texture of the target as current after the paint.
 pub fn target_texture_is_current(target: &PaintingSurface) {
     gpu_composition::texture_alone_is_current(target);
 }

@@ -47,8 +47,8 @@
 //!    polls the device until wgpu reports that the work is done.
 //! 10. A paint into a tile does not submit, nor does any other work: a frame that rasters tiles is one submission
 //!     too, besides those of rule 9. A submission after each paint into a tile lets the GPU draw a tile while the CPU
-//!     paints the next one, but each submission takes GPU time of its own, and on the pages that were measured that
-//!     cost more than the earlier start saved.
+//!     paints the next one, but each submission takes GPU time of its own, which costs more than the earlier start
+//!     saves.
 //!
 //! The pixels in memory of a surface that the Compositor makes with wgpu painting take no memory until they are written,
 //! see `PaintingSurface::create_with_discardable_pixels()`. So a surface that only the GPU draws, as most tiles, has
@@ -176,7 +176,6 @@ impl CanvasPixels {
         self.linear.then_some(TransferFunction::Parametric(LINEAR_CURVE))
     }
 
-    /// Whether the pixels are in the same color space as those of the other canvas.
     pub fn same_color_space(&self, other: &Self) -> bool {
         self.to_xyz_d50 == other.to_xyz_d50 && self.linear == other.linear
     }
@@ -297,7 +296,6 @@ enum TextureFor {
     Existing,
 }
 
-/// The part of a surface on the GPU.
 #[derive(Default)]
 pub enum GpuSide {
     /// No GPU draw used the surface yet.
@@ -342,9 +340,7 @@ pub enum Fallback {
     TooLarge,
     TextureCreationFailed,
     SameSurface,
-    /// The source rect is not inside the source.
     SourceRectOutsideSurface,
-    /// The clip of the canvas is not one rect.
     ClipNotRect,
     /// The matrix of the canvas does more than translate and scale by positive factors.
     Transform,
@@ -617,7 +613,6 @@ struct Counters {
     hand_offs: u64,
     take_backs: u64,
     hand_off: Duration,
-    /// In the order of `Fallback::ALL`.
     fallbacks: [u64; Fallback::ALL.len()] => |counters, json| {
         for reason in Fallback::ALL {
             counters.fallbacks[reason as usize].write_json(reason.name(), json);
@@ -635,7 +630,6 @@ struct Counters {
     moved_textures: u64,
     moved_texture_bytes: u64,
     texture_moving: Duration,
-    /// What the native players of 2D canvases did, see canvas_player.rs.
     canvas: CanvasCounters,
     /// Presents of canvases that copied the pixels on the GPU, and of those, the ones that copied texels without a
     /// render pass.
@@ -756,9 +750,7 @@ pub struct GpuComposition {
     /// Since the last flush or submission of a frame.
     frame: RefCell<Counters>,
     total: RefCell<Counters>,
-    /// When the totals last went to the standard error, which helper processes log.
     totals_logged_at: Cell<Instant>,
-    /// The counters of the renderer at the end of the last frame.
     submission_at_frame_end: Cell<FrameCounters>,
     /// The draws that the painters of the GPU that are open hold, outermost first.
     pub(super) painters: RefCell<Vec<PainterLists>>,
@@ -776,21 +768,13 @@ pub struct GpuComposition {
     memory_swept_at: Cell<Instant>,
     /// The submissions of the renderer at the last `submitted_since_idle_check()`.
     submissions_at_idle_check: Cell<u64>,
-    /// The masks of glyphs that native glyph runs draw.
     glyphs: RefCell<GlyphCache>,
-    /// The textures of the image frames that native image draws read.
     images: RefCell<ImageTextures>,
-    /// The textures of the frames of videos that native video draws read.
     videos: RefCell<VideoTextures>,
-    /// The rasters of tiles that painters of the GPU made.
     tile_rasters: RefCell<TileRasters>,
-    /// The coverage of the paths that native draws fill and clip to.
     coverages: RefCell<PathCoverages>,
-    /// The gradients that native draws fill with.
     gradients: RefCell<GradientCache>,
-    /// What one render of a draw list holds, see `ListBudget`.
     list_budget: ListBudget,
-    /// The contents whose last paint the GPU gave up, see `paint()`.
     contents_for_skia: RefCell<ContentsForSkia>,
     /// A developer mode that paints each target that the GPU paints with Skia too, see paint_check.rs.
     paint_check: Option<PaintCheck>,
@@ -875,12 +859,10 @@ thread_local! {
     static MAIN_COMPOSITION: RefCell<Weak<GpuComposition>> = const { RefCell::new(Weak::new()) };
 }
 
-/// Makes the composition the one of the main thread, see `main_composition()`.
 pub fn set_main_composition(composition: &Rc<GpuComposition>) {
     MAIN_COMPOSITION.with(|main| *main.borrow_mut() = Rc::downgrade(composition));
 }
 
-/// The composition of the main thread, where the Compositor has one.
 pub fn main_composition() -> Option<Rc<GpuComposition>> {
     MAIN_COMPOSITION.with(|main| main.borrow().upgrade())
 }
@@ -1459,7 +1441,6 @@ impl GpuComposition {
         self.deferred_renders_ran.set(false);
     }
 
-    /// Whether renders wait, see `begin_deferral()`.
     pub(super) fn defers_renders(&self) -> bool {
         self.deferred_renders.borrow().is_some()
     }
@@ -1600,17 +1581,14 @@ impl GpuComposition {
             .place(&mut self.renderer.borrow_mut(), &self.host, request, run, placed)
     }
 
-    /// The coverage of paths, and its cache.
     pub(super) fn coverages(&self) -> &RefCell<PathCoverages> {
         &self.coverages
     }
 
-    /// The cache of gradients.
     pub(super) fn gradients(&self) -> &RefCell<GradientCache> {
         &self.gradients
     }
 
-    /// Whether the renderer draws LCD masks, see `Renderer::supports_lcd_masks()`.
     pub(super) fn supports_lcd_masks(&self) -> bool {
         self.renderer.borrow().supports_lcd_masks()
     }
@@ -1619,7 +1597,6 @@ impl GpuComposition {
         self.list_budget
     }
 
-    /// The longest side of a texture of the device.
     pub(super) fn max_texture_side(&self) -> u32 {
         self.device.limits().max_texture_dimension_2d
     }
@@ -1831,7 +1808,6 @@ impl GpuComposition {
             .retain(|(context, _), _| *context != context_id);
     }
 
-    /// The surface of a canvas that the page of the context draws.
     pub(super) fn canvas_surface(&self, context_id: u64, canvas_id: u64) -> Option<Rc<PaintingSurface>> {
         // SAFETY: The host outlives this.
         let surface = unsafe { (self.host.canvas_surface)(self.host.host, context_id, canvas_id) };
@@ -1839,7 +1815,6 @@ impl GpuComposition {
         (!surface.is_null()).then(|| unsafe { PaintingSurface::retained_from_ffi(surface) })
     }
 
-    /// The font that a glyph run draws with, or None where the host holds none.
     pub(super) fn glyph_run_font(&self, run: &FfiGlyphRun) -> Option<libgfx_rust::font::FontHandle> {
         // SAFETY: The host outlives this, and reads the run during the call.
         let font = unsafe { (self.host.glyph_run_gfx_font)(self.host.host, run) };
@@ -1847,7 +1822,6 @@ impl GpuComposition {
         (!font.is_null()).then(|| unsafe { libgfx_rust::font::FontHandle::intern(font) })
     }
 
-    /// How the host draws the glyphs of the run.
     pub(super) fn glyph_run_drawing(&self, run: &FfiGlyphRun) -> GlyphRunDrawing {
         let mut answer = FfiGlyphRunFont::default();
         // SAFETY: The host outlives this, reads the run during the call, and writes the answer.
@@ -1896,7 +1870,6 @@ impl GpuComposition {
         Some(GlyphOutlines { path, key, facts })
     }
 
-    /// Whether the surface is the target of a painter of the GPU that is open.
     pub(super) fn is_target_of_open_painter(&self, surface: &Rc<PaintingSurface>) -> bool {
         self.painters
             .borrow()
@@ -2507,7 +2480,6 @@ impl GpuComposition {
         self.frame.borrow().gpu_work()
     }
 
-    /// Adds what the native player of a 2D canvas did to the counters of the frame.
     pub fn count_canvas(&self, counters: &CanvasCounters) {
         self.frame.borrow_mut().canvas.add(counters);
     }
@@ -2641,12 +2613,10 @@ impl GpuComposition {
         }
     }
 
-    /// Whether stores are to be shown from textures that the presentation shares.
     pub fn shares_textures(&self) -> bool {
         self.shares_textures.get()
     }
 
-    /// Whether stores of the kind `SharedGpuImage` are to be made, as textures that the presentation shares.
     pub fn makes_shared_gpu_images(&self) -> bool {
         self.shares_textures()
             && self
@@ -3319,7 +3289,6 @@ pub fn texture_alone_is_current(surface: &PaintingSurface) {
     }
 }
 
-/// Whether the pixels in memory of the surface are its texture.
 fn memory_is_texture(surface: &PaintingSurface) -> bool {
     let gpu_side = surface.gpu_side().borrow();
     let GpuSide::Texture(side) = &*gpu_side else {
@@ -3328,7 +3297,6 @@ fn memory_is_texture(surface: &PaintingSurface) -> bool {
     side.shared.as_ref().is_some_and(SharedTexture::memory_is_texture)
 }
 
-/// Whether the surface is shown from a texture that the presentation shares.
 fn is_shown_from_texture(surface: &PaintingSurface) -> bool {
     matches!(&*surface.gpu_side().borrow(), GpuSide::Texture(side) if side.shared.is_some())
 }
@@ -3446,7 +3414,6 @@ fn draw_filtered(
     })
 }
 
-/// What the renderer did between two readings of its counters.
 fn counters_between(earlier: &FrameCounters, later: &FrameCounters) -> FrameCounters {
     FrameCounters {
         submissions: later.submissions - earlier.submissions,

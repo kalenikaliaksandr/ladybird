@@ -57,12 +57,13 @@
 //!
 //! A canvas without alpha, or in a color space whose transfer function is that of sRGB, as display-p3, or linear, as
 //! srgb-linear, plays natively too: its texture holds the bytes that Skia keeps in memory, and its readers follow
-//! `CanvasPixels`. The colors of the
-//! commands are in the color space of the canvas already. A canvas that scripts read often keeps a copy of its pixels
-//! in memory, see `CanvasPlayer::mirrors`, and can draw simple draws there, see canvas_memory_draws.rs.
+//! `CanvasPixels`. The colors of the commands are in the color space of the canvas already. A canvas that scripts read
+//! often keeps a copy of its pixels in memory, see `CanvasPlayer::mirrors`, and can draw simple draws there, see
+//! canvas_memory_draws.rs.
 //!
 //! With `LADYBIRD_CANVAS_2D_PLAYER=skia`, every canvas draws with Skia. With `LADYBIRD_CANVAS_2D_PLAYER=differential`,
-//! Skia also draws each command that the native player draws, and the pixels of both are compared, see `Differential`.
+//! Skia also draws each command that the native player draws, and the pixels of both are compared, see
+//! `CanvasPlayer::compare_with_skia()`.
 
 use crate::raster_host::{
     Canvas2DPainting, ColorSpaceKind, FfiCanvasState, FfiGlyphRun, FfiImageFramePixels, GlyphMaskFormat,
@@ -417,7 +418,6 @@ impl Counter for Comparison {
 }
 
 counters! {
-/// What the native players did.
 #[derive(Clone, Copy, Debug)]
 pub struct CanvasCounters {
     /// Draws that the native player drew, in the order of `NativeKind::ALL`.
@@ -442,7 +442,6 @@ pub struct CanvasCounters {
     /// Stretches that read pixels back first, and their bytes.
     read_backs: u64,
     read_back_bytes: u64,
-    /// Renders of native draws.
     renders: u64,
     /// Canvases that went back to memory, as the textures of canvases took more than their budget.
     texture_evictions: u64,
@@ -479,12 +478,10 @@ pub struct CanvasCounters {
 }
 
 impl CanvasCounters {
-    /// Counts a canvas, and what draws it.
     pub fn count_canvas(&mut self, choice: CanvasChoice) {
         self.canvases[choice as usize] += 1;
     }
 
-    /// Counts the commands of a canvas that Skia draws alone.
     pub fn count_skia_canvas_commands(&mut self, count: u64) {
         self.skia_canvas_commands += count;
     }
@@ -512,7 +509,6 @@ struct DrawState {
     clip: Option<Rc<NativeClip>>,
     /// Whether a clip other than a rect of whole pixels clips.
     has_shapes: bool,
-    /// Why the renderer cannot take the clip.
     clip_fallback: Option<Reason>,
 }
 
@@ -537,7 +533,6 @@ enum Plan {
     Skia(Reason),
 }
 
-/// A command of a batch, with its plan.
 struct Planned<'a> {
     command_type: DisplayListCommandType,
     payload: &'a [u8],
@@ -625,7 +620,6 @@ impl PendingDraw {
     }
 }
 
-/// The native player of one canvas.
 pub struct CanvasPlayer {
     surface: Rc<PaintingSurface>,
     client: u64,
@@ -659,7 +653,6 @@ pub struct CanvasPlayer {
     /// draw, the most recently used last, see `pattern_copy_of()`.
     pattern_copies: RefCell<Vec<(Texture, Texture)>>,
     counters: CanvasCounters,
-    /// Lines that the differential mode logged.
     logged_differences: u32,
 }
 
@@ -915,7 +908,6 @@ impl CanvasPlayer {
         );
     }
 
-    /// Draws a draw natively, or answers why it cannot.
     fn play_native(
         &mut self,
         composition: &Rc<GpuComposition>,
@@ -1488,7 +1480,6 @@ impl CanvasPlayer {
         Ok(graph)
     }
 
-    /// Makes the native draws of a command.
     fn native_leaves(
         &mut self,
         composition: &Rc<GpuComposition>,
@@ -2289,7 +2280,6 @@ impl CanvasPlayer {
         Ok(kind)
     }
 
-    /// A request for the glyphs of a run of canvas text in the font, drawn into the canvas.
     fn glyph_request(&self, font_id: u64) -> FfiGlyphRun {
         FfiGlyphRun::new(
             self.client,
@@ -3508,7 +3498,6 @@ impl CanvasPlayer {
         self.list.borrow_mut().push(composition, draw, bounds);
     }
 
-    /// Renders the draws that wait into the texture of the canvas.
     fn render_pending(&mut self, composition: &GpuComposition) {
         render_canvas_draw_list(&self.list, composition);
     }
@@ -4006,7 +3995,6 @@ fn apply_state_command(
     }
 }
 
-/// Intersects the clip of the state with that of the command.
 fn clip_to(
     state: &mut DrawState,
     clip: &Canvas2DClipPath,
@@ -4129,7 +4117,6 @@ fn clip_to(
     }
 }
 
-/// Adds a shape to the clip of the state for the renderer.
 fn push_clip_element(state: &mut DrawState, shape: NativeShape, composition: &GpuComposition) {
     let element = NativeElement {
         shape,
@@ -4393,7 +4380,6 @@ fn plan_draw(command_type: DisplayListCommandType, state: &DrawState) -> Option<
     }
 }
 
-/// The compositing of a draw that has one.
 fn compositing_of(command_type: DisplayListCommandType, payload: &[u8]) -> Option<Canvas2DCompositing> {
     Some(match command_type {
         DisplayListCommandType::Canvas2DFillPath => read_command::<Canvas2DFillPath>(payload).compositing,
@@ -4547,7 +4533,6 @@ fn is_additive(command_type: DisplayListCommandType, payload: &[u8], canvas_id: 
     )
 }
 
-/// Whether an operator changes the pixels outside the shape of a draw.
 fn changes_pixels_outside_shape(operator: CompositingAndBlendingOperator) -> bool {
     use CompositingAndBlendingOperator as Operator;
     matches!(
