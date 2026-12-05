@@ -12,8 +12,8 @@ use crate::blend::{Output, Program};
 use crate::clip;
 use crate::coverage::Coverage;
 use crate::draw::{AlphaType, BlendMode, Color, Draw, Filter, IntRect, Paint, Pattern, Rect, Transform};
+use crate::geometry::{Edges, invert_affine};
 use crate::instance::{self, Fitted, Instance, QuadInstance, QuadKind};
-use crate::shadow::Edges;
 
 /// The flags of a pattern in the data texture. pattern.wgsl has the same values.
 const PATTERN_BILINEAR: u32 = 1;
@@ -316,19 +316,5 @@ fn with_blend_mode<'a>(draw: &Draw<'a>, mode: BlendMode) -> Draw<'a> {
 /// The two rows of the map from the space where a draw fills to the texels of its pattern: the inverse of the
 /// transform of the pattern. None if the transform cannot be inverted.
 fn to_texels(pattern: &Pattern<'_>) -> Option<[[f32; 3]; 2]> {
-    let t = pattern.transform;
-    let [a, b, c, d, e, f] = [t.a, t.b, t.c, t.d, t.e, t.f].map(f64::from);
-    let determinant = a * d - b * c;
-    if determinant == 0.0 || !determinant.is_finite() {
-        return None;
-    }
-    // The transform maps a texel (u, v) to x = a * u + c * v + e and y = b * u + d * v + f.
-    let rows = [
-        [d / determinant, -c / determinant, (c * f - d * e) / determinant],
-        [-b / determinant, a / determinant, (b * e - a * f) / determinant],
-    ];
-    rows.iter()
-        .flatten()
-        .all(|value| value.is_finite())
-        .then(|| rows.map(|row| row.map(|value| value as f32)))
+    invert_affine(&pattern.transform).map(|rows| rows.map(|row| row.map(|value| value as f32)))
 }

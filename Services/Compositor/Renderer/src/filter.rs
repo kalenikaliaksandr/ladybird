@@ -30,12 +30,12 @@ use crate::blur::{
     self, BlurEdge, BlurFormat, BlurInstance, BlurPass, KernelStyle, KernelTable, PooledTexture, TexturePool,
 };
 use crate::draw::{AlphaType, BlendMode, Color, Filter, IntRect, Rect};
+use crate::geometry::{self, Edges, intersect, outset, to_int_rect};
 use crate::gpu;
 use crate::mipmap::{self, MipJob};
 use crate::path::AffineTransform;
 use crate::pipelines::{Key, Pipelines};
 use crate::renderer::Texture;
-use crate::shadow::{Edges, intersect};
 use ak::math::sincos;
 use bytemuck::{Pod, Zeroable};
 
@@ -432,13 +432,9 @@ fn shift(edges: Edges, dx: i64, dy: i64) -> Edges {
     [edges[0] + dx, edges[1] + dy, edges[2] + dx, edges[3] + dy]
 }
 
-fn outset(edges: Edges, x: i64, y: i64) -> Edges {
-    [edges[0] - x, edges[1] - y, edges[2] + x, edges[3] + y]
-}
-
 fn union(a: Option<Edges>, b: Option<Edges>) -> Option<Edges> {
     match (a, b) {
-        (Some(a), Some(b)) => Some([a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]),
+        (Some(a), Some(b)) => Some(geometry::union(a, b)),
         (a, None) => a,
         (None, b) => b,
     }
@@ -1020,15 +1016,6 @@ fn size_of_edges(rect: Edges, max_side: u32) -> Result<(u32, u32), DoesNotFit> {
         return Err(DoesNotFit);
     }
     Ok((width as u32, height as u32))
-}
-
-fn to_int_rect(edges: Edges) -> IntRect {
-    IntRect::new(
-        edges[0] as i32,
-        edges[1] as i32,
-        (edges[2] - edges[0]) as i32,
-        (edges[3] - edges[1]) as i32,
-    )
 }
 
 impl<'a> Runner<'_, 'a> {

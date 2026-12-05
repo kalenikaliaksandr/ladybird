@@ -170,6 +170,19 @@ impl Transform {
         transform.elements[1][3] = y;
         transform
     }
+
+    /// Whether the transform has no perspective: w stays 1.
+    #[inline]
+    pub(crate) fn is_affine(&self) -> bool {
+        let m = &self.elements;
+        m[3][0] == 0.0 && m[3][1] == 0.0 && m[3][3] == 1.0
+    }
+
+    /// Whether the transform only scales and translates.
+    #[inline]
+    pub(crate) fn scales_and_translates(&self) -> bool {
+        self.is_affine() && self.elements[0][1] == 0.0 && self.elements[1][0] == 0.0
+    }
 }
 
 impl Default for Transform {

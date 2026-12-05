@@ -17,6 +17,7 @@ mod draw;
 mod filter;
 mod flatten;
 mod frame;
+mod geometry;
 mod gpu;
 mod gradient;
 mod image;

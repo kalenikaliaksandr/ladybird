@@ -17,6 +17,7 @@ use crate::atlas::{Atlas, AtlasFormat};
 use crate::blur::{self, KernelRef, KernelStyle, KernelTable};
 use crate::coverage::Coverage;
 use crate::draw::{IntRect, MaskPlacement, Rect, RoundedRect, Shadow, ShadowClip, ShadowShape, Transform};
+use crate::geometry::{Edges, intersect, outset, to_int_rect, union};
 use crate::instance::{self, Projection, Target, clamped_radii, rows_to_f32};
 use crate::shadow_cache::CacheKey;
 use ak::math::hypot;
@@ -298,7 +299,7 @@ impl ShadowJob<'_> {
         let kernel = self.kernel.map_or(u64::MAX, |kernel| {
             u64::from(kernel.first_texel) << 32 | u64::from(kernel.radius)
         });
-        if m[3][0] != 0.0 || m[3][1] != 0.0 || m[3][3] != 1.0 {
+        if !transform.is_affine() {
             let mut key = vec![
                 u64::MAX - 1,
                 u64::from(self.scale),
@@ -387,37 +388,6 @@ impl Outside {
 /// A shadow that does not fit: its kernel or its region is too large.
 pub(crate) struct Dropped;
 
-/// Edges of a rect of pixels as (left, top, right, bottom). Wide, so that outsets do not overflow.
-pub(crate) type Edges = [i64; 4];
-
-pub(crate) fn intersect(a: Edges, b: Edges) -> Option<Edges> {
-    let edges = [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])];
-    (edges[0] < edges[2] && edges[1] < edges[3]).then_some(edges)
-}
-
-fn outset(edges: Edges, distance: i64) -> Edges {
-    [
-        edges[0] - distance,
-        edges[1] - distance,
-        edges[2] + distance,
-        edges[3] + distance,
-    ]
-}
-
-fn union(a: Edges, b: Edges) -> Edges {
-    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
-}
-
-/// Edges inside the target, so their values fit i32.
-fn to_int_rect(edges: Edges) -> IntRect {
-    IntRect::new(
-        edges[0] as i32,
-        edges[1] as i32,
-        (edges[2] - edges[0]) as i32,
-        (edges[3] - edges[1]) as i32,
-    )
-}
-
 /// The pixels that a rect under the transform touches, with one more pixel around them for antialiasing, cut to
 /// `limit`. A rect with a corner behind the viewer touches all of `limit`.
 pub(crate) fn device_bounds(rect: Rect, transform: &Transform, limit: Edges) -> Option<Edges> {
@@ -496,7 +466,7 @@ fn has_closed_form(width: f64, height: f64, sigma: f64) -> bool {
 /// translation.
 fn axis_aligned(rect: Rect, transform: &Transform) -> Option<[f64; 4]> {
     let m = transform.elements.map(|row| row.map(f64::from));
-    if m[0][1] != 0.0 || m[1][0] != 0.0 || m[3][0] != 0.0 || m[3][1] != 0.0 || m[3][3] != 1.0 {
+    if !transform.scales_and_translates() {
         return None;
     }
     let [left, top, right, bottom] = rect.edges().map(f64::from);
@@ -633,7 +603,7 @@ pub(crate) fn plan<'a>(
     };
 
     // The pixels that the instance draws.
-    let Some(mut drawn) = intersect(outset(shape_bounds, reach), target) else {
+    let Some(mut drawn) = intersect(outset(shape_bounds, reach, reach), target) else {
         return Ok(None);
     };
     let mut instance = ShadowInstance::zeroed();
@@ -736,10 +706,10 @@ pub(crate) fn plan<'a>(
     // The job blurs the shape where it can reach the drawn pixels, and keeps the result for the drawn pixels. A shape
     // that the drawn pixels cut gets its whole region all the same while that costs little, so that the region does
     // not depend on where the shape is, and the same shape elsewhere can share it.
-    let Some(input) = intersect(shape_bounds, outset(drawn, reach)) else {
+    let Some(input) = intersect(shape_bounds, outset(drawn, reach, reach)) else {
         return Ok(None);
     };
-    let whole = outset(shape_bounds, reach);
+    let whole = outset(shape_bounds, reach, reach);
     let cut = union(drawn, input);
     let area = |edges: Edges| (edges[2] - edges[0]) * (edges[3] - edges[1]);
     let whole_is_cheap = area(whole) <= 2 * area(cut) || area(whole) <= SMALL_REGION_TEXELS * i64::from(scale * scale);
@@ -878,7 +848,7 @@ struct FrameShape {
 /// transforms, such as a skew or a perspective.
 fn in_frame(rect: Rect, radii: Option<([f32; 4], [f32; 4])>, transform: &Transform) -> Option<FrameShape> {
     let m = transform.elements.map(|row| row.map(f64::from));
-    if m[3][0] != 0.0 || m[3][1] != 0.0 || m[3][3] != 1.0 || rect.is_empty_or_invalid() {
+    if !transform.is_affine() || rect.is_empty_or_invalid() {
         return None;
     }
     let (radii_x, radii_y) = radii.unwrap_or_default();
@@ -997,7 +967,7 @@ fn content_request<'a>(
     let scale = blur::level_scale(sigma);
     let kernel = kernels.kernel(sigma, scale)?;
     let reach = i64::from(blur::reach(kernel, scale));
-    let region = outset(bounds, reach);
+    let region = outset(bounds, reach, reach);
     if !region.iter().all(|edge| i32::try_from(*edge).is_ok()) {
         return None;
     }
@@ -1160,7 +1130,7 @@ pub(crate) fn plan_cached<'a>(
             ];
             let small_rect = Rect::new(small[0], small[1], small[2] - small[0], small[3] - small[1]);
             let small_radii = radii.map(|_| (frame.radii_x, frame.radii_y));
-            let region = outset(device_bounds(small_rect, &Transform::IDENTITY, NO_LIMIT)?, reach);
+            let region = outset(device_bounds(small_rect, &Transform::IDENTITY, NO_LIMIT)?, reach, reach);
             let key = [
                 KEY_ROUNDED_RECT | u64::from(scale) << 8,
                 sigma.to_bits(),
@@ -1198,7 +1168,7 @@ pub(crate) fn plan_cached<'a>(
             };
             let shape_bounds = device_bounds(outer.rect, &transform, scissor)?;
             let (drawn, quad) = if frame.axis_aligned {
-                (intersect(outset(shape_bounds, reach), scissor)?, [0.0; 4])
+                (intersect(outset(shape_bounds, reach, reach), scissor)?, [0.0; 4])
             } else {
                 quad_from_drawn = false;
                 // The blur reaches along the axes of the frame, which are not those of the target.
@@ -1228,7 +1198,7 @@ pub(crate) fn plan_cached<'a>(
                 kernels,
                 hasher(),
             )?;
-            let drawn = intersect(outset(bounds, reach), scissor)?;
+            let drawn = intersect(outset(bounds, reach, reach), scissor)?;
             (request, drawn, [0.0; 4])
         }
         ShadowShape::Masks { atlas, masks } => {
@@ -1243,7 +1213,7 @@ pub(crate) fn plan_cached<'a>(
             let sigma = blur::applied_sigma(device_sigma(&transform, shadow.sigma, middle), KernelStyle::Image);
             let shape = JobShape::Masks { atlas, masks };
             let (request, reach) = content_request(shape, bounds, sigma, KEY_MASKS, kernels, hasher())?;
-            let drawn = intersect(outset(bounds, reach), scissor)?;
+            let drawn = intersect(outset(bounds, reach, reach), scissor)?;
             (request, drawn, [0.0; 4])
         }
     };

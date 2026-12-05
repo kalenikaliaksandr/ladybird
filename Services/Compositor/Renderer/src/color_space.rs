@@ -8,31 +8,31 @@
 //! in the range 0 to 1, except hues, which are in degrees, and the components of Lab and LCH, which use the CSS
 //! ranges (L from 0 to 100).
 
+use crate::geometry::{Matrix3, apply, invert};
 use crate::gradient::InterpolationColorSpace as Space;
 use ak::math::{atan2, cbrt, hypot, pow, sincos};
 
 type Vector = [f64; 3];
-type Matrix = [[f64; 3]; 3];
 
 // The matrices are the ones of CSS Color 4. Each maps linear-light RGB to CIE XYZ with the D65 white point, or back.
 
-const LINEAR_SRGB_TO_XYZ: Matrix = [
+const LINEAR_SRGB_TO_XYZ: Matrix3 = [
     [506752.0 / 1228815.0, 87881.0 / 245763.0, 12673.0 / 70218.0],
     [87098.0 / 409605.0, 175762.0 / 245763.0, 12673.0 / 175545.0],
     [7918.0 / 409605.0, 87881.0 / 737289.0, 1001167.0 / 1053270.0],
 ];
-const XYZ_TO_LINEAR_SRGB: Matrix = [
+const XYZ_TO_LINEAR_SRGB: Matrix3 = [
     [12831.0 / 3959.0, -329.0 / 214.0, -1974.0 / 3959.0],
     [-851781.0 / 878810.0, 1648619.0 / 878810.0, 36519.0 / 878810.0],
     [705.0 / 12673.0, -2585.0 / 12673.0, 705.0 / 667.0],
 ];
 
-const LINEAR_DISPLAY_P3_TO_XYZ: Matrix = [
+const LINEAR_DISPLAY_P3_TO_XYZ: Matrix3 = [
     [608311.0 / 1250200.0, 189793.0 / 714400.0, 198249.0 / 1000160.0],
     [35783.0 / 156275.0, 247089.0 / 357200.0, 198249.0 / 2500400.0],
     [0.0, 32229.0 / 714400.0, 5220557.0 / 5000800.0],
 ];
-const XYZ_TO_LINEAR_DISPLAY_P3: Matrix = [
+const XYZ_TO_LINEAR_DISPLAY_P3: Matrix3 = [
     [446124.0 / 178915.0, -333277.0 / 357830.0, -72051.0 / 178915.0],
     [-14852.0 / 17905.0, 63121.0 / 35810.0, 423.0 / 17905.0],
     [11844.0 / 330415.0, -50337.0 / 660830.0, 316169.0 / 330415.0],
@@ -42,21 +42,21 @@ const XYZ_TO_LINEAR_DISPLAY_P3: Matrix = [
 // of sRGB (in steps of 1/65536) and of Adobe RGB (1998), and a gamma of 2.2. These matrices are rounded, so a
 // channel that is 0 in exact A98 RGB can come out a little off 0, and the power curve, which is steep at 0, makes that
 // as much as 2 levels of 8 bits. The Compositor has drawn these gradients so until now, and this keeps its pixels.
-const LINEAR_SRGB_TO_XYZ_D50_ICC: Matrix = [
+const LINEAR_SRGB_TO_XYZ_D50_ICC: Matrix3 = [
     [28578.0 / 65536.0, 25241.0 / 65536.0, 9376.0 / 65536.0],
     [14581.0 / 65536.0, 46981.0 / 65536.0, 3972.0 / 65536.0],
     [912.0 / 65536.0, 6362.0 / 65536.0, 46799.0 / 65536.0],
 ];
-const XYZ_D50_TO_LINEAR_SRGB_ICC: Matrix = invert(&LINEAR_SRGB_TO_XYZ_D50_ICC);
-const LINEAR_A98_RGB_TO_XYZ_D50_ICC: Matrix = [
+const XYZ_D50_TO_LINEAR_SRGB_ICC: Matrix3 = invert(&LINEAR_SRGB_TO_XYZ_D50_ICC).unwrap();
+const LINEAR_A98_RGB_TO_XYZ_D50_ICC: Matrix3 = [
     [0.60974, 0.20528, 0.14919],
     [0.31111, 0.62567, 0.06322],
     [0.01947, 0.06087, 0.74457],
 ];
-const XYZ_D50_TO_LINEAR_A98_RGB_ICC: Matrix = invert(&LINEAR_A98_RGB_TO_XYZ_D50_ICC);
+const XYZ_D50_TO_LINEAR_A98_RGB_ICC: Matrix3 = invert(&LINEAR_A98_RGB_TO_XYZ_D50_ICC).unwrap();
 const A98_RGB_GAMMA: f64 = 2.2;
 
-const LINEAR_REC2020_TO_XYZ: Matrix = [
+const LINEAR_REC2020_TO_XYZ: Matrix3 = [
     [
         63426534.0 / 99577255.0,
         20160776.0 / 139408157.0,
@@ -69,7 +69,7 @@ const LINEAR_REC2020_TO_XYZ: Matrix = [
     ],
     [0.0, 19567812.0 / 697040785.0, 295819943.0 / 278816314.0],
 ];
-const XYZ_TO_LINEAR_REC2020: Matrix = [
+const XYZ_TO_LINEAR_REC2020: Matrix3 = [
     [
         30757411.0 / 17917100.0,
         -6372589.0 / 17917100.0,
@@ -81,7 +81,7 @@ const XYZ_TO_LINEAR_REC2020: Matrix = [
 
 // ProPhoto RGB and Lab use the D50 white point. The Bradford transform adapts XYZ between the two white points.
 
-const LINEAR_PROPHOTO_RGB_TO_XYZ_D50: Matrix = [
+const LINEAR_PROPHOTO_RGB_TO_XYZ_D50: Matrix3 = [
     [
         0.797_766_644_900_642_3,
         0.135_181_297_400_533_08,
@@ -90,7 +90,7 @@ const LINEAR_PROPHOTO_RGB_TO_XYZ_D50: Matrix = [
     [0.288_074_828_819_401_3, 0.711_835_234_241_873, 0.000_089_936_938_725_64],
     [0.0, 0.0, 0.825_104_602_510_460_2],
 ];
-const XYZ_D50_TO_LINEAR_PROPHOTO_RGB: Matrix = [
+const XYZ_D50_TO_LINEAR_PROPHOTO_RGB: Matrix3 = [
     [
         1.345_786_881_647_158_3,
         -0.255_572_087_379_794_64,
@@ -104,7 +104,7 @@ const XYZ_D50_TO_LINEAR_PROPHOTO_RGB: Matrix = [
     [0.0, 0.0, 1.211_967_545_638_945_2],
 ];
 
-const XYZ_D65_TO_D50: Matrix = [
+const XYZ_D65_TO_D50: Matrix3 = [
     [
         1.047_929_792_544_997,
         0.022_946_870_601_609_652,
@@ -121,7 +121,7 @@ const XYZ_D65_TO_D50: Matrix = [
         0.751_874_281_428_137_1,
     ],
 ];
-const XYZ_D50_TO_D65: Matrix = [
+const XYZ_D50_TO_D65: Matrix3 = [
     [
         0.955_473_421_488_075,
         -0.023_098_454_948_764_71,
@@ -143,7 +143,7 @@ const D50_WHITE: Vector = [0.3457 / 0.3585, 1.0, (1.0 - 0.3457 - 0.3585) / 0.358
 
 // Oklab goes from XYZ to cone responses (LMS), takes their cube roots, and mixes them into L, a and b.
 
-const XYZ_TO_LMS: Matrix = [
+const XYZ_TO_LMS: Matrix3 = [
     [0.819_022_437_996_703, 0.361_906_260_052_890_4, -0.128_873_781_520_987_9],
     [
         0.032_983_653_932_388_5,
@@ -156,7 +156,7 @@ const XYZ_TO_LMS: Matrix = [
         0.633_547_828_469_430_9,
     ],
 ];
-const LMS_TO_XYZ: Matrix = [
+const LMS_TO_XYZ: Matrix3 = [
     [
         1.226_879_875_845_924_3,
         -0.557_814_994_460_217_1,
@@ -173,7 +173,7 @@ const LMS_TO_XYZ: Matrix = [
         1.586_924_019_836_781_6,
     ],
 ];
-const LMS_TO_OKLAB: Matrix = [
+const LMS_TO_OKLAB: Matrix3 = [
     [0.210_454_268_309_314, 0.793_617_774_702_305_4, -0.004_072_043_011_619_3],
     [1.977_998_532_431_168_4, -2.428_592_242_048_58, 0.450_593_709_617_411],
     [
@@ -182,7 +182,7 @@ const LMS_TO_OKLAB: Matrix = [
         -0.808_675_754_923_077_4,
     ],
 ];
-const OKLAB_TO_LMS: Matrix = [
+const OKLAB_TO_LMS: Matrix3 = [
     [1.0, 0.396_337_777_376_174_9, 0.215_803_757_309_913_6],
     [1.0, -0.105_561_345_815_658_6, -0.063_854_172_825_813_3],
     [1.0, -0.089_484_177_529_811_9, -1.291_485_548_019_409_2],
@@ -217,16 +217,14 @@ pub(crate) fn from_srgb(space: Space, rgb: Vector) -> Vector {
     match space {
         Space::Srgb => rgb,
         Space::SrgbLinear => rgb.map(srgb_to_linear),
-        Space::DisplayP3 => multiply(&XYZ_TO_LINEAR_DISPLAY_P3, xyz_of_srgb(rgb)).map(linear_to_srgb),
-        Space::A98Rgb => multiply(
+        Space::DisplayP3 => apply(&XYZ_TO_LINEAR_DISPLAY_P3, xyz_of_srgb(rgb)).map(linear_to_srgb),
+        Space::A98Rgb => apply(
             &XYZ_D50_TO_LINEAR_A98_RGB_ICC,
-            multiply(&LINEAR_SRGB_TO_XYZ_D50_ICC, rgb.map(srgb_to_linear)),
+            apply(&LINEAR_SRGB_TO_XYZ_D50_ICC, rgb.map(srgb_to_linear)),
         )
         .map(linear_to_a98_rgb),
-        Space::ProphotoRgb => {
-            multiply(&XYZ_D50_TO_LINEAR_PROPHOTO_RGB, xyz_d50_of_srgb(rgb)).map(linear_to_prophoto_rgb)
-        }
-        Space::Rec2020 => multiply(&XYZ_TO_LINEAR_REC2020, xyz_of_srgb(rgb)).map(linear_to_rec2020),
+        Space::ProphotoRgb => apply(&XYZ_D50_TO_LINEAR_PROPHOTO_RGB, xyz_d50_of_srgb(rgb)).map(linear_to_prophoto_rgb),
+        Space::Rec2020 => apply(&XYZ_TO_LINEAR_REC2020, xyz_of_srgb(rgb)).map(linear_to_rec2020),
         Space::Lab => lab_of_xyz_d50(xyz_d50_of_srgb(rgb)),
         Space::Oklab => oklab_of_xyz(xyz_of_srgb(rgb)),
         Space::Lch => polar_of_rectangular(lab_of_xyz_d50(xyz_d50_of_srgb(rgb))),
@@ -241,68 +239,36 @@ pub(crate) fn to_srgb(space: Space, color: Vector) -> Vector {
     match space {
         Space::Srgb => color,
         Space::SrgbLinear => color.map(linear_to_srgb),
-        Space::DisplayP3 => srgb_of_xyz(multiply(&LINEAR_DISPLAY_P3_TO_XYZ, color.map(srgb_to_linear))),
-        Space::A98Rgb => multiply(
+        Space::DisplayP3 => srgb_of_xyz(apply(&LINEAR_DISPLAY_P3_TO_XYZ, color.map(srgb_to_linear))),
+        Space::A98Rgb => apply(
             &XYZ_D50_TO_LINEAR_SRGB_ICC,
-            multiply(&LINEAR_A98_RGB_TO_XYZ_D50_ICC, color.map(a98_rgb_to_linear)),
+            apply(&LINEAR_A98_RGB_TO_XYZ_D50_ICC, color.map(a98_rgb_to_linear)),
         )
         .map(linear_to_srgb),
-        Space::ProphotoRgb => srgb_of_xyz(multiply(
+        Space::ProphotoRgb => srgb_of_xyz(apply(
             &XYZ_D50_TO_D65,
-            multiply(&LINEAR_PROPHOTO_RGB_TO_XYZ_D50, color.map(prophoto_rgb_to_linear)),
+            apply(&LINEAR_PROPHOTO_RGB_TO_XYZ_D50, color.map(prophoto_rgb_to_linear)),
         )),
-        Space::Rec2020 => srgb_of_xyz(multiply(&LINEAR_REC2020_TO_XYZ, color.map(rec2020_to_linear))),
-        Space::Lab => srgb_of_xyz(multiply(&XYZ_D50_TO_D65, xyz_d50_of_lab(color))),
+        Space::Rec2020 => srgb_of_xyz(apply(&LINEAR_REC2020_TO_XYZ, color.map(rec2020_to_linear))),
+        Space::Lab => srgb_of_xyz(apply(&XYZ_D50_TO_D65, xyz_d50_of_lab(color))),
         Space::Oklab => srgb_of_xyz(xyz_of_oklab(color)),
-        Space::Lch => srgb_of_xyz(multiply(&XYZ_D50_TO_D65, xyz_d50_of_lab(rectangular_of_polar(color)))),
+        Space::Lch => srgb_of_xyz(apply(&XYZ_D50_TO_D65, xyz_d50_of_lab(rectangular_of_polar(color)))),
         Space::Oklch => srgb_of_xyz(xyz_of_oklab(rectangular_of_polar(color))),
         Space::Hsl => srgb_of_hsl(color),
         Space::Hwb => srgb_of_hwb(color),
     }
 }
 
-fn multiply(m: &Matrix, v: Vector) -> Vector {
-    m.map(|row| row[0] * v[0] + row[1] * v[1] + row[2] * v[2])
-}
-
-/// The inverse of an invertible matrix: the transposed cofactors over the determinant.
-const fn invert(m: &Matrix) -> Matrix {
-    let mut cofactors = [[0.0; 3]; 3];
-    let mut row = 0;
-    while row < 3 {
-        let mut column = 0;
-        while column < 3 {
-            let (r0, r1) = ((row + 1) % 3, (row + 2) % 3);
-            let (c0, c1) = ((column + 1) % 3, (column + 2) % 3);
-            cofactors[row][column] = m[r0][c0] * m[r1][c1] - m[r0][c1] * m[r1][c0];
-            column += 1;
-        }
-        row += 1;
-    }
-    let determinant = m[0][0] * cofactors[0][0] + m[0][1] * cofactors[0][1] + m[0][2] * cofactors[0][2];
-    let mut inverse = [[0.0; 3]; 3];
-    let mut row = 0;
-    while row < 3 {
-        let mut column = 0;
-        while column < 3 {
-            inverse[row][column] = cofactors[column][row] / determinant;
-            column += 1;
-        }
-        row += 1;
-    }
-    inverse
-}
-
 fn xyz_of_srgb(rgb: Vector) -> Vector {
-    multiply(&LINEAR_SRGB_TO_XYZ, rgb.map(srgb_to_linear))
+    apply(&LINEAR_SRGB_TO_XYZ, rgb.map(srgb_to_linear))
 }
 
 fn xyz_d50_of_srgb(rgb: Vector) -> Vector {
-    multiply(&XYZ_D65_TO_D50, xyz_of_srgb(rgb))
+    apply(&XYZ_D65_TO_D50, xyz_of_srgb(rgb))
 }
 
 fn srgb_of_xyz(xyz: Vector) -> Vector {
-    multiply(&XYZ_TO_LINEAR_SRGB, xyz).map(linear_to_srgb)
+    apply(&XYZ_TO_LINEAR_SRGB, xyz).map(linear_to_srgb)
 }
 
 // The transfer functions keep the sign, so that values outside of the gamut convert back to themselves.
@@ -408,13 +374,13 @@ fn xyz_d50_of_lab(lab: Vector) -> Vector {
 }
 
 fn oklab_of_xyz(xyz: Vector) -> Vector {
-    multiply(&LMS_TO_OKLAB, multiply(&XYZ_TO_LMS, xyz).map(cbrt))
+    apply(&LMS_TO_OKLAB, apply(&XYZ_TO_LMS, xyz).map(cbrt))
 }
 
 fn xyz_of_oklab(oklab: Vector) -> Vector {
-    multiply(
+    apply(
         &LMS_TO_XYZ,
-        multiply(&OKLAB_TO_LMS, oklab).map(|value| value * value * value),
+        apply(&OKLAB_TO_LMS, oklab).map(|value| value * value * value),
     )
 }
 

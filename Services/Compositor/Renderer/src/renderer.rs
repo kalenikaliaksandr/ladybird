@@ -18,13 +18,14 @@ use crate::draw::{
 };
 use crate::filter::{self, FilterGraph, FilterInstance, FilterPass, FilterTextures, Geometry};
 use crate::frame::{FrameCounters, PendingFrame};
+use crate::geometry::{self, Edges, union};
 use crate::gpu;
 use crate::gradient::{Gradient, Prepared};
 use crate::image::{self, ImageInstance, ImageVariant, SourceTexture};
 use crate::instance::{self, Fitted, Instance, QuadInstance, QuadKind, Target};
 use crate::mipmap::{self, MipGenerator, MipJob, TextureState};
 use crate::pipelines::{Key, Layouts, Pipelines};
-use crate::shadow::{self, CacheRequest, Edges, JobShape, Planned, ShadowInstance, ShadowJob};
+use crate::shadow::{self, CacheRequest, JobShape, Planned, ShadowInstance, ShadowJob};
 use crate::shadow_cache::{NewRegions, PageWrites, ShadowCache, ShadowCacheCounters};
 use crate::source_color::{self, ColorSpace};
 use crate::video::{self, VideoConverter, VideoFrame};
@@ -4667,7 +4668,7 @@ impl<'a> Batches<'a> {
             return;
         }
         let source = draw.source;
-        let inside = shadow::intersect(
+        let inside = geometry::intersect(
             [
                 source.x,
                 source.y,
@@ -4742,7 +4743,7 @@ impl<'a> Batches<'a> {
     fn add_backdrop(&mut self, draw: &'a BackdropFilter<'a>) {
         let target = self.space;
         let Some(region) = shadow::pixel_bounds(draw.region.rect, &Transform::IDENTITY, target)
-            .and_then(|bounds| shadow::intersect(bounds, self.scissor_edges()))
+            .and_then(|bounds| geometry::intersect(bounds, self.scissor_edges()))
         else {
             return;
         };
@@ -5105,8 +5106,8 @@ impl<'a> Batches<'a> {
     /// the draw draws nothing.
     fn read_destination(&mut self, bounds: Option<Edges>, mode: BlendMode) -> Option<u32> {
         // The draw only reads the pixels of the part of the target that the texture holds.
-        let region =
-            shadow::intersect(bounds?, self.scissor_edges()).and_then(|region| shadow::intersect(region, self.part))?;
+        let region = geometry::intersect(bounds?, self.scissor_edges())
+            .and_then(|region| geometry::intersect(region, self.part))?;
         if !self.target_copyable || self.gradient_texels.len() + 2 > self.gradient_capacity {
             self.dropped_draws += 1;
             return None;
@@ -5738,11 +5739,11 @@ impl<'a> Batches<'a> {
             None => Some(self.space),
         };
         self.scissor = clip_bounds
-            .and_then(|bounds| shadow::intersect(self.requested_scissor, bounds))
+            .and_then(|bounds| geometry::intersect(self.requested_scissor, bounds))
             .unwrap_or([0; 4]);
         // Draws under an empty scissor rect are skipped, so the empty rect never reaches the GPU. So are draws under a
         // scissor rect outside the part of the target that the texture holds, see `Renderer::render_part()`.
-        self.scissor_is_empty = shadow::intersect(self.scissor_edges(), self.part).is_none();
+        self.scissor_is_empty = geometry::intersect(self.scissor_edges(), self.part).is_none();
         self.update_draw_target();
     }
 
@@ -5801,9 +5802,9 @@ impl<'a> Batches<'a> {
             .iter()
             .enumerate()
             .filter_map(|(index, clip)| {
-                let region = shadow::intersect(clip.used?, clip.planned.bounds?)?;
+                let region = geometry::intersect(clip.used?, clip.planned.bounds?)?;
                 // The draws under the clip only touch the part of the target that the texture holds.
-                Some((index, shadow::intersect(region, self.part)?))
+                Some((index, geometry::intersect(region, self.part)?))
             })
             .collect();
         requests.sort_by_key(|(_, region)| {
@@ -6941,10 +6942,6 @@ fn alpha_quads_in(coverage: &Coverage, region: Edges) -> impl Iterator<Item = Co
             && top < region[3]
             && top + i64::from(quad.height) > region[1]
     })
-}
-
-fn union(a: Edges, b: Edges) -> Edges {
-    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
 }
 
 /// The coverage bytes that the shape of a job of the cache of shadows takes in the alpha textures: those of a path

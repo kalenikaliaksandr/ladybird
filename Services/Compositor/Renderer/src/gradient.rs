@@ -14,6 +14,7 @@
 
 use crate::color_space;
 use crate::draw::Color;
+use crate::geometry::invert_affine;
 use crate::path::{AffineTransform, Point};
 use ak::math::hypot;
 
@@ -202,7 +203,7 @@ impl Gradient {
                 _ => nothing,
             };
         };
-        let Some(local_to_gradient) = invert(&transform) else {
+        let Some(local_to_gradient) = invert_affine(&transform) else {
             return nothing;
         };
         let map = compose(&field_map, &local_to_gradient);
@@ -294,7 +295,7 @@ fn prepare(description: &GradientDescription<'_>) -> Option<(Prepared, Option<Af
     if stops.len() == 1 {
         return Some((Prepared::Solid(ramp.solid(first.color)), None));
     }
-    let local_to_gradient = invert(&description.transform)?;
+    let local_to_gradient = invert_affine(&description.transform)?;
     let field = match geometry(description.shape, description.spread)? {
         Geometry::Field(field) => field,
         Geometry::Edge(field) => {
@@ -594,32 +595,6 @@ fn radial(center: [f64; 2], unit: f64, scale: f64, bias: f64) -> Field {
         ],
         params: [scale, bias, 0.0, 0.0],
     }
-}
-
-/// The inverse of the map x' = a * x + c * y + e, y' = b * x + d * y + f.
-fn invert(transform: &AffineTransform) -> Option<Affine> {
-    let [a, b, c, d, e, f] = [
-        transform.a,
-        transform.b,
-        transform.c,
-        transform.d,
-        transform.e,
-        transform.f,
-    ]
-    .map(f64::from);
-    let determinant = a * d - b * c;
-    if determinant == 0.0 || !determinant.is_finite() {
-        return None;
-    }
-    let inverse = [
-        [d / determinant, -c / determinant, (c * f - d * e) / determinant],
-        [-b / determinant, a / determinant, (b * e - a * f) / determinant],
-    ];
-    inverse
-        .iter()
-        .flatten()
-        .all(|value| value.is_finite())
-        .then_some(inverse)
 }
 
 /// The map that applies `second` after `first`.

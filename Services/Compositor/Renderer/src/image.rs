@@ -12,7 +12,8 @@
 //! same rect or rounded rect, so that both cover the same pixels.
 
 use crate::draw::{AlphaType, Filter, Rect, RoundedRect, SourceConstraint, Tiling, Transform};
-use crate::instance::{self, Fitted, Matrix3, Projection, Target, clamped_radii, multiply, rows_to_f32};
+use crate::geometry::{Matrix3, multiply};
+use crate::instance::{self, Fitted, Projection, Target, clamped_radii, rows_to_f32};
 use ak::math::{hypot, log2};
 use bytemuck::{Pod, Zeroable};
 

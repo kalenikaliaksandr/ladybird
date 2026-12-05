@@ -20,10 +20,8 @@
 //! The conversion happens when a draw reads the texels: the texels are filtered as they are stored, and the filtered
 //! color is converted, as Skia does. A conversion keeps values outside of 0 to 1 until the target clamps them.
 
+use crate::geometry::{Matrix3, apply, invert, multiply};
 use ak::math::pow;
-
-/// A 3x3 matrix, row by row, that maps a column vector.
-type Matrix = [[f64; 3]; 3];
 
 /// The color space of the pixels of an image or a video frame.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -146,7 +144,7 @@ pub(crate) const CONVERSION_TEXELS: usize = 6;
 pub(crate) fn conversion_texels(
     to_xyz_d50: &[[f32; 3]; 3],
     transfer: &TransferFunction,
-    destination_to_xyz_d50: &Matrix,
+    destination_to_xyz_d50: &Matrix3,
 ) -> Option<Vec<[f32; 4]>> {
     let source = to_xyz_d50.map(|row| row.map(f64::from));
     if !source.iter().flatten().all(|value| value.is_finite()) || invert(&source).is_none() {
@@ -226,7 +224,7 @@ const LINEAR_DESTINATION: f32 = 1.0;
 /// inverted.
 pub(crate) fn conversion_to_linear(
     conversion: Option<&[[f32; 4]]>,
-    destination_to_xyz_d50: &Matrix,
+    destination_to_xyz_d50: &Matrix3,
 ) -> Option<Vec<[f32; 4]>> {
     let srgb = srgb_to_xyz_d50();
     let mut texels = match conversion {
@@ -239,7 +237,7 @@ pub(crate) fn conversion_to_linear(
         )?,
     };
     // The rows of the matrix into the primaries of sRGB, then the map from those into the destination primaries.
-    let rows: Matrix = std::array::from_fn(|row| std::array::from_fn(|column| f64::from(texels[3 + row][column])));
+    let rows: Matrix3 = std::array::from_fn(|row| std::array::from_fn(|column| f64::from(texels[3 + row][column])));
     let to_destination = multiply(&multiply(&invert(destination_to_xyz_d50)?, &srgb), &rows);
     for (row, values) in to_destination.iter().enumerate() {
         texels[3 + row] = [values[0] as f32, values[1] as f32, values[2] as f32, 0.0];
@@ -265,7 +263,7 @@ const REC2020_CHROMATICITIES: Chromaticities = [[0.708, 0.292], [0.170, 0.797], 
 const D50_XYZ: [f64; 3] = [0.9642, 1.0, 0.8249];
 
 /// The linearized Bradford matrix of ICC.1, annex E.3, from XYZ to cone responses.
-const BRADFORD: Matrix = [
+const BRADFORD: Matrix3 = [
     [0.8951, 0.2664, -0.1614],
     [-0.7502, 1.7135, 0.0367],
     [0.0389, -0.0685, 1.0296],
@@ -276,14 +274,14 @@ pub fn srgb_to_xyz_d50() -> [[f64; 3]; 3] {
     to_xyz_d50_of(&SRGB_CHROMATICITIES)
 }
 
-pub(crate) fn rec2020_to_xyz_d50() -> Matrix {
+pub(crate) fn rec2020_to_xyz_d50() -> Matrix3 {
     to_xyz_d50_of(&REC2020_CHROMATICITIES)
 }
 
 /// The map from linear RGB with the chromaticities to XYZ D50: the primaries are scaled so that RGB (1, 1, 1) is the
 /// white point (SMPTE RP 177, section 3.3), and the result is adapted to D50 with the Bradford transform (ICC.1,
 /// annex E.3).
-fn to_xyz_d50_of(chromaticities: &Chromaticities) -> Matrix {
+fn to_xyz_d50_of(chromaticities: &Chromaticities) -> Matrix3 {
     let xyz_of = |[x, y]: [f64; 2]| [x / y, 1.0, (1.0 - x - y) / y];
     let primaries = [0, 1, 2].map(|i| xyz_of(chromaticities[i]));
     let white = xyz_of(chromaticities[3]);
@@ -306,31 +304,6 @@ fn to_xyz_d50_of(chromaticities: &Chromaticities) -> Matrix {
     multiply(&adaptation, &to_xyz)
 }
 
-fn apply(m: &Matrix, v: [f64; 3]) -> [f64; 3] {
-    m.map(|row| row[0] * v[0] + row[1] * v[1] + row[2] * v[2])
-}
-
-pub(crate) fn multiply(a: &Matrix, b: &Matrix) -> Matrix {
-    std::array::from_fn(|row| std::array::from_fn(|column| (0..3).map(|k| a[row][k] * b[k][column]).sum()))
-}
-
-fn transpose(m: &Matrix) -> Matrix {
+fn transpose(m: &Matrix3) -> Matrix3 {
     std::array::from_fn(|row| std::array::from_fn(|column| m[column][row]))
-}
-
-/// The inverse of the matrix: the transposed cofactors over the determinant. None if the determinant is 0 or not
-/// finite.
-pub(crate) fn invert(m: &Matrix) -> Option<Matrix> {
-    let cofactor = |row: usize, column: usize| {
-        let (r0, r1) = ((row + 1) % 3, (row + 2) % 3);
-        let (c0, c1) = ((column + 1) % 3, (column + 2) % 3);
-        m[r0][c0] * m[r1][c1] - m[r0][c1] * m[r1][c0]
-    };
-    let determinant = (0..3).map(|column| m[0][column] * cofactor(0, column)).sum::<f64>();
-    if determinant == 0.0 || !determinant.is_finite() {
-        return None;
-    }
-    Some(std::array::from_fn(|row| {
-        std::array::from_fn(|column| cofactor(column, row) / determinant)
-    }))
 }
