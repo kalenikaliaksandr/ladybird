@@ -794,7 +794,7 @@ fn blur_reach(sigma: f32) -> i64 {
 }
 
 /// What Skia reads around the blur of a drop shadow on an axis: 3 sigmas, rounded up.
-fn shadow_reach(sigma: f32) -> i64 {
+pub(super) fn shadow_reach(sigma: f32) -> i64 {
     let sigma = f64::from(sigma);
     if sigma > 0.0 {
         (3.0 * sigma).ceil().min(1e6) as i64

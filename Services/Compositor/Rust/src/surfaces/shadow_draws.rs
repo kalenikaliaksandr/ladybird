@@ -42,15 +42,15 @@ use crate::surfaces::native_clips::{affine_of, mapped_rounded_rect, radii_of};
 use crate::surfaces::path_coverage::{CoverageFailure, Fills, Sampling, fill_rule_of};
 use crate::surfaces::rounded_rect_paths::rounded_rect_of_path;
 use crate::surfaces::shape_draws::{
-    Placing, ShapeContext, Shapes, made_path_coverage, outline_scale, outlined, path_bounds, path_coverage, placing,
-    sampled_outline_of_stroke,
+    Placing, ShapeContext, Shapes, gpu_color, made_path_coverage, outline_scale, outlined, path_bounds, path_coverage,
+    placing, sampled_outline_of_stroke, span_bytes, to_gpu_float_rect,
 };
 use compositor_renderer::{
     Atlas, BlendMode, Color as GpuColor, CornerRadii, Coverage, CoverageOp, Draw, FillRule, MaskPlacement, PathElement,
     Point, Rect, RoundedRect, Shadow, ShadowClip, ShadowShape, Transform,
 };
 use libcompositing_rust::display_list::commands::{
-    DisplayListDataSpan, PaintInnerBoxShadow, PaintOuterBoxShadow, PaintPathBoxShadow, PaintTextShadow, TextShadowLayer,
+    PaintInnerBoxShadow, PaintOuterBoxShadow, PaintPathBoxShadow, PaintTextShadow, TextShadowLayer,
 };
 use libgfx_rust::path::{Path, StrokeStyle};
 use libgfx_rust::{CapStyle, Color, FloatMatrix4x4, FloatPoint, IntPoint, IntRect, JoinStyle, WindingRule};
@@ -270,10 +270,6 @@ pub(super) fn sigma_of(blur_radius: i32) -> f32 {
     (blur_radius / 2) as f32
 }
 
-fn gpu_color(color: Color) -> GpuColor {
-    GpuColor::from_argb(color.0)
-}
-
 /// Where the rounded rects of a box shadow are drawn: in pixels of the target, or under the matrix.
 struct BoxPlacing {
     matrix: FloatMatrix4x4,
@@ -294,7 +290,7 @@ impl BoxPlacing {
     }
 
     fn rounded(&self, rect: IntRect, radii: libgfx_rust::CornerRadii) -> RoundedRect {
-        self.rounded_rect(to_rect(rect), radii_of(radii))
+        self.rounded_rect(to_gpu_float_rect(rect), radii_of(radii))
     }
 
     fn rounded_rect(&self, rect: Rect, radii: CornerRadii) -> RoundedRect {
@@ -333,10 +329,6 @@ fn scale_of(matrix: &FloatMatrix4x4) -> f32 {
     (ak::math::hypot(m[0][0], m[1][0]) * ak::math::hypot(m[0][1], m[1][1])).sqrt()
 }
 
-fn to_rect(rect: IntRect) -> Rect {
-    Rect::new(rect.x as f32, rect.y as f32, rect.width as f32, rect.height as f32)
-}
-
 /// The most texels that a shadow puts into the data texture of a list where the renderer draws it from its cache of
 /// shadows.
 pub const CACHED_SHADOW_DATA_TEXELS: usize = 6;
@@ -372,8 +364,8 @@ pub(super) fn unblurred_outer_box_shadow(
 ) -> Result<(), LeafFallback> {
     outlined(
         context,
-        to_rect(command.shadow_rect),
-        to_rect(command.device_content_rect),
+        to_gpu_float_rect(command.shadow_rect),
+        to_gpu_float_rect(command.device_content_rect),
         radii_of(command.shadow_corner_radii),
         radii_of(command.content_corner_radii),
         command.color,
@@ -389,8 +381,8 @@ pub(super) fn unblurred_inner_box_shadow(
 ) -> Result<(), LeafFallback> {
     outlined(
         context,
-        to_rect(command.device_content_rect),
-        to_rect(command.inner_shadow_rect),
+        to_gpu_float_rect(command.device_content_rect),
+        to_gpu_float_rect(command.inner_shadow_rect),
         radii_of(command.content_corner_radii),
         radii_of(command.inner_shadow_corner_radii),
         command.color,
@@ -411,7 +403,7 @@ pub(super) fn outer_box_shadow(
     if command.color.alpha() == 0 {
         return Ok(());
     }
-    let placing = BoxPlacing::new(context, to_rect(command.shadow_rect))?;
+    let placing = BoxPlacing::new(context, to_gpu_float_rect(command.shadow_rect))?;
     let draw = placing.draw(
         ShadowDrawShape::RoundedRect(placing.rounded(command.shadow_rect, command.shadow_corner_radii)),
         sigma_of(command.blur_radius),
@@ -429,7 +421,7 @@ pub(super) fn inner_box_shadow(
     if command.color.alpha() == 0 {
         return Ok(());
     }
-    let placing = BoxPlacing::new(context, to_rect(command.outer_shadow_rect))?;
+    let placing = BoxPlacing::new(context, to_gpu_float_rect(command.outer_shadow_rect))?;
     let draw = placing.draw(
         ShadowDrawShape::Ring {
             outer: placing.rounded(command.outer_shadow_rect, command.content_corner_radii),
@@ -440,14 +432,6 @@ pub(super) fn inner_box_shadow(
         ShadowDrawClip::InsideRoundedRect(placing.rounded(command.device_content_rect, command.content_corner_radii)),
     );
     checked(draw, context, out)
-}
-
-/// The bytes of a span of the payload of a command.
-fn span_bytes(payload: &[u8], span: DisplayListDataSpan) -> Result<&[u8], LeafFallback> {
-    let start = span.offset as usize;
-    payload
-        .get(start..start + span.size as usize)
-        .ok_or(LeafFallback::Shape)
 }
 
 /// The elements of a path, moved by an offset.

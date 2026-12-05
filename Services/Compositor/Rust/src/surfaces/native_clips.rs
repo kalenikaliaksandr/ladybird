@@ -30,9 +30,10 @@ use crate::surfaces::path_coverage::{
     PathCoverages, PathFill, fill_rule_of, path_elements, projected_path, push_floats_key, push_path_key,
 };
 use crate::surfaces::rounded_rect_paths::rounded_rect_of_path;
+use crate::surfaces::shape_draws;
 use compositor_renderer::{
     AffineTransform, ClipElement as RendererClipElement, ClipMode, ClipShape, CornerRadii, CornerRadius,
-    Coverage as PathCoverage, IntRect as RendererIntRect, Point, Rect, Transform,
+    Coverage as PathCoverage, Point, Rect, Transform,
 };
 use libcompositing_rust::display_list::commands::ClipMode as ReplayClipMode;
 use libgfx_rust::path::PathVerb;
@@ -440,7 +441,7 @@ fn clip_path_coverage<I: IntoIterator<Item = compositor_renderer::PathElement>>(
         key,
         transform: transform.unwrap_or(AffineTransform::IDENTITY),
         fill_rule: fill_rule_of(winding_rule),
-        region: RendererIntRect::new(region.x, region.y, region.width, region.height),
+        region: shape_draws::to_gpu_int_rect(region),
     };
     let coverage = match transform {
         Some(_) => coverages.coverage(&fill, || Some(elements())),
