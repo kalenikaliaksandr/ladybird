@@ -2973,6 +2973,45 @@ mod tests {
         );
     }
 
+    /// The offscreens and the shapes of the clip entries of the data of a paint of the runs, which a painter with the
+    /// canvas of `painter` paints.
+    fn offscreens_and_clips_of_data(
+        tree: &VisualContextTree,
+        runs: &[DisplayListCommandRun],
+        painter: &RecordingPainter,
+    ) -> (Vec<(Option<f32>, u32)>, Vec<String>) {
+        use crate::display_list::paint_data::{ClipShape, OffscreenKind, build_paint_data};
+        use crate::display_list::paint_source::PaintSource;
+        let list = list_of_runs(runs);
+        let source = PaintSource::List {
+            tree,
+            display_list: &list,
+            root_group_color: Color::TRANSPARENT,
+            frame: ReplayFrame::unscrolled(0),
+            selection: ReplaySelection::default(),
+        };
+        let data = build_paint_data(&source, painter.start());
+        let offscreens = data
+            .offscreens
+            .iter()
+            .map(|offscreen| match offscreen.kind {
+                OffscreenKind::Layer(layer) => (Some(layer.opacity), offscreen.clip),
+                _ => (None, offscreen.clip),
+            })
+            .collect();
+        let clips = data
+            .clips
+            .iter()
+            .map(|clip| match clip.shape {
+                ClipShape::Nothing => "nothing".to_string(),
+                ClipShape::Rect(rect) => format!("rect {:?} in {}", rect.rect, clip.parent),
+                ClipShape::Polygon { count, .. } => format!("polygon of {count} in {}", clip.parent),
+                _ => "path".to_string(),
+            })
+            .collect();
+        (offscreens, clips)
+    }
+
     fn replay_selection(
         tree: &VisualContextTree,
         runs: &mut [DisplayListCommandRun],
@@ -3426,6 +3465,12 @@ mod tests {
                 PainterEvent::SetMatrix(base),
             ]
         );
+        let (offscreens, clips) = offscreens_and_clips_of_data(&tree, &runs, &painter);
+        assert_eq!(offscreens, vec![(Some(0.25), 1)]);
+        assert_eq!(
+            clips[1],
+            format!("rect {:?} in 0", FloatRect::new(0.0, 0.0, 50.0, 50.0))
+        );
     }
 
     #[test]
@@ -3640,6 +3685,8 @@ mod tests {
                 PainterEvent::SetMatrix(base),
             ]
         );
+        let (offscreens, _) = offscreens_and_clips_of_data(&tree, &runs, &painter);
+        assert_eq!(offscreens, vec![(Some(0.5), 0)]);
     }
 
     #[test]
@@ -4174,6 +4221,9 @@ mod tests {
         assert_eq!(pops, plane_clip_pushes);
         assert!(executed_runs >= runs.len());
         assert_eq!(painter.events.last(), Some(&PainterEvent::SetMatrix(base)));
+        let (_, clips) = offscreens_and_clips_of_data(&tree, &runs, &painter);
+        let polygons = clips.iter().filter(|clip| clip.starts_with("polygon")).count();
+        assert_eq!(polygons, plane_clip_pushes);
     }
 
     #[test]

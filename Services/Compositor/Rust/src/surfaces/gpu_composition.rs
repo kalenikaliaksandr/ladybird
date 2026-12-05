@@ -89,7 +89,9 @@ use crate::raster_host::{
 };
 use crate::surfaces::canvas_player::{CanvasCounters, CanvasDrawList, render_canvas_draw_list};
 use crate::surfaces::glyph_masks::{GLYPH_RECORD_SIZE, GlyphCache, GlyphCounters, PlacedMask, RunFallback, RunToPlace};
-use crate::surfaces::gpu_painter::{DrawList, GpuPainter, PainterCounters, WholeSkiaPaint, target_texture_is_current};
+use crate::surfaces::gpu_painter::{
+    self, DrawList, GpuPainter, PainterCounters, WholeSkiaPaint, target_texture_is_current,
+};
 use crate::surfaces::gradient_draws::{GradientCache, GradientCounters};
 use crate::surfaces::image_draws::scale_translate_transform;
 use crate::surfaces::image_textures::{
@@ -97,7 +99,6 @@ use crate::surfaces::image_textures::{
 };
 use crate::surfaces::native_clips::NativeClip;
 use crate::surfaces::paint_check::PaintCheck;
-use crate::surfaces::painter_calls;
 use crate::surfaces::painting_surface::{PaintingSurface, PixelRange};
 use crate::surfaces::path_coverage::{CoverageCounters, PathCoverages};
 use crate::surfaces::shape_draws::{to_gpu_float_rect, to_gpu_int_rect};
@@ -109,7 +110,8 @@ use compositor_renderer::{
     BlendMode, Clip, ClipElement, ColorSpace, Draw, Filter, FrameCounters, ParametricCurve, PendingReadBack, Rect,
     Renderer, TargetPart, Texture, TransferFunction, Transform, wgpu,
 };
-use libcompositing_rust::display_list::paint_source::{PaintSource, play_paint_source};
+use libcompositing_rust::display_list::paint_data::build_paint_data;
+use libcompositing_rust::display_list::paint_source::PaintSource;
 use libgfx_rust::font::FontFacts;
 use libgfx_rust::path::Path;
 use libgfx_rust::{AffineTransform, Color, IntRect, IntSize};
@@ -1244,13 +1246,13 @@ impl GpuComposition {
             .as_ref()
             .and_then(|check| check.copy_target(self, target));
         let mut painter = GpuPainter::begin(self, target, target_state, context_id, resources, allows_lcd_text);
-        let canvas = painter.canvas_at_start();
-        play_paint_source(source, canvas, &mut painter_calls::painter_for(&mut painter, canvas));
+        let data = build_paint_data(source, painter.canvas_at_start());
+        painter.paint(&data);
         let (mut counters, given_up) = painter.finish();
         if let Some((give_up, row)) = given_up {
             counters.count_give_up(give_up, row, start.elapsed());
             if let Some(check) = &self.paint_check {
-                check.note_give_up(target, &format!("{give_up:?} at {}", painter_calls::row_name(row)));
+                check.note_give_up(target, &format!("{give_up:?} at {}", gpu_painter::row_name(row)));
             }
         }
         self.frame.borrow_mut().painter.add(&counters);
