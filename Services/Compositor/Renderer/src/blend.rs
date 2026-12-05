@@ -17,12 +17,8 @@
 
 use crate::blur::{self, Shelves};
 use crate::draw::{BlendMode, IntRect};
-use crate::gpu;
-use crate::image::ImageInstance;
-use crate::instance::{Instance, QuadInstance};
-use crate::pipelines::{Layouts, Module, Modules, constants};
+use crate::pipelines::Module;
 use crate::shadow::{Edges, intersect};
-use std::collections::HashMap;
 
 /// How a draw with a blend mode reaches the target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,122 +264,25 @@ impl Program {
 }
 
 impl Program {
-    /// The index of the module of the entry points that read the destination. The module of a program of patterns or
-    /// of layers holds all its entry points.
-    fn destination_module(self) -> usize {
-        match self {
-            Self::Fill | Self::Texture => 0,
-            Self::Quads => 1,
-            Self::Image => 2,
-            Self::ConvertedImage => 3,
-            Self::PatternFill => 4,
-            Self::PatternQuads => 5,
-            Self::LayerFill => 6,
-            Self::LayerQuads => 7,
+    /// The module that holds the entry point of the program for the output.
+    pub(crate) fn module(self, output: Output) -> Module {
+        match (output, self) {
+            (Output::Lcd, _) => Module::LcdQuads,
+            (Output::Multiply, _) => Module::LcdFills,
+            (_, Self::PatternFill) => Module::PatternFills,
+            (_, Self::PatternQuads) => Module::PatternQuads,
+            (_, Self::LayerFill) => Module::LayerFills,
+            (_, Self::LayerQuads) => Module::LayerQuads,
+            (Output::ReadsDestination, Self::Fill | Self::Texture) => Module::PrimitivesDestination,
+            (Output::ReadsDestination, Self::Quads) => Module::QuadsDestination,
+            (Output::ReadsDestination, Self::Image) => Module::ImagesDestination,
+            (Output::ReadsDestination, Self::ConvertedImage) => Module::ConvertedImagesDestination,
+            (_, Self::Fill | Self::Texture) => Module::Primitives,
+            (_, Self::Quads) => Module::Quads,
+            (_, Self::Image) => Module::Images,
+            (_, Self::ConvertedImage) => Module::ConvertedImages,
         }
     }
-
-    fn has_one_module(self) -> bool {
-        matches!(
-            self,
-            Self::PatternFill | Self::PatternQuads | Self::LayerFill | Self::LayerQuads
-        )
-    }
-}
-
-/// The module with the entry points of the draws of the program that read the destination. The modules of the
-/// pipelines that the renderer makes at start leave these entry points out, so that they cost nothing at start.
-fn create_destination_module(device: &wgpu::Device, program: Program) -> wgpu::ShaderModule {
-    let source = match program {
-        Program::Fill | Program::Texture => concat!(
-            include_str!("coverage.wgsl"),
-            include_str!("clip.wgsl"),
-            include_str!("blend.wgsl"),
-            include_str!("destination.wgsl"),
-            include_str!("primitives.wgsl"),
-            include_str!("quad_coverage.wgsl"),
-            include_str!("gradient.wgsl"),
-            include_str!("primitives_destination.wgsl")
-        ),
-        Program::Quads => concat!(
-            include_str!("coverage.wgsl"),
-            include_str!("clip.wgsl"),
-            include_str!("blend.wgsl"),
-            include_str!("destination.wgsl"),
-            include_str!("quads.wgsl"),
-            include_str!("quad_coverage.wgsl"),
-            include_str!("gradient.wgsl"),
-            include_str!("quads_destination.wgsl")
-        ),
-        Program::Image => concat!(
-            include_str!("coverage.wgsl"),
-            include_str!("clip.wgsl"),
-            include_str!("blend.wgsl"),
-            include_str!("destination.wgsl"),
-            include_str!("nearest.wgsl"),
-            include_str!("images.wgsl"),
-            include_str!("images_destination.wgsl")
-        ),
-        Program::ConvertedImage => concat!(
-            include_str!("coverage.wgsl"),
-            include_str!("clip.wgsl"),
-            include_str!("blend.wgsl"),
-            include_str!("destination.wgsl"),
-            include_str!("nearest.wgsl"),
-            include_str!("images.wgsl"),
-            include_str!("source_color.wgsl"),
-            include_str!("images_converted.wgsl"),
-            include_str!("images_converted_destination.wgsl")
-        ),
-        Program::PatternFill => concat!(
-            include_str!("coverage.wgsl"),
-            include_str!("clip.wgsl"),
-            include_str!("blend.wgsl"),
-            include_str!("destination.wgsl"),
-            include_str!("primitives.wgsl"),
-            include_str!("quad_coverage.wgsl"),
-            include_str!("gradient.wgsl"),
-            include_str!("pattern.wgsl"),
-            include_str!("pattern_fills.wgsl")
-        ),
-        Program::PatternQuads => concat!(
-            include_str!("coverage.wgsl"),
-            include_str!("clip.wgsl"),
-            include_str!("blend.wgsl"),
-            include_str!("destination.wgsl"),
-            include_str!("quads.wgsl"),
-            include_str!("quad_coverage.wgsl"),
-            include_str!("gradient.wgsl"),
-            include_str!("pattern.wgsl"),
-            include_str!("pattern_quads.wgsl")
-        ),
-        Program::LayerFill => concat!(
-            include_str!("coverage.wgsl"),
-            include_str!("clip.wgsl"),
-            include_str!("blend.wgsl"),
-            include_str!("destination.wgsl"),
-            include_str!("primitives.wgsl"),
-            include_str!("quad_coverage.wgsl"),
-            include_str!("gradient.wgsl"),
-            include_str!("pattern.wgsl"),
-            include_str!("layer_fills.wgsl")
-        ),
-        Program::LayerQuads => concat!(
-            include_str!("coverage.wgsl"),
-            include_str!("clip.wgsl"),
-            include_str!("blend.wgsl"),
-            include_str!("destination.wgsl"),
-            include_str!("quads.wgsl"),
-            include_str!("quad_coverage.wgsl"),
-            include_str!("gradient.wgsl"),
-            include_str!("pattern.wgsl"),
-            include_str!("layer_quads.wgsl")
-        ),
-    };
-    device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("compositor_renderer destination reads"),
-        source: wgpu::ShaderSource::Wgsl(source.into()),
-    })
 }
 
 /// A pipeline that the renderer makes on first use.
@@ -393,111 +292,6 @@ pub(crate) struct RareKey {
     pub(crate) output: Output,
     /// The variant for draws with a clip.
     pub(crate) clipped: bool,
-}
-
-/// The pipelines that the renderer made on first use, and the modules that only they use.
-pub(crate) struct RarePipelines {
-    source_over_alpha: SourceOverAlpha,
-    /// The module of the draws of images in another color space than sRGB, made on first use.
-    converted_image_module: Option<wgpu::ShaderModule>,
-    /// The modules with the entry points of the draws that read the destination, made on first use, as the pipelines.
-    /// By `Program::destination_module()`.
-    destination_modules: [Option<wgpu::ShaderModule>; 8],
-    pipelines: HashMap<RareKey, wgpu::RenderPipeline>,
-}
-
-impl RarePipelines {
-    pub(crate) fn new(source_over_alpha: SourceOverAlpha) -> Self {
-        Self {
-            source_over_alpha,
-            converted_image_module: None,
-            destination_modules: Default::default(),
-            pipelines: HashMap::new(),
-        }
-    }
-
-    /// The pipelines that `prepare()` made.
-    pub(crate) fn count(&self) -> usize {
-        self.pipelines.len()
-    }
-
-    /// Makes the pipeline if it does not exist yet, with the modules and layouts of the other pipelines that draw.
-    /// Returns true if it made it.
-    pub(crate) fn prepare(
-        &mut self,
-        device: &wgpu::Device,
-        modules: &mut Modules,
-        layouts: &Layouts,
-        key: RareKey,
-    ) -> bool {
-        if self.pipelines.contains_key(&key) {
-            return false;
-        }
-        let entry = key.program.fragment_entry(key.output);
-        let module = if key.output == Output::Lcd {
-            modules.get(device, Module::LcdQuads).clone()
-        } else if key.output == Output::Multiply {
-            modules.get(device, Module::LcdFills).clone()
-        } else if key.output == Output::ReadsDestination || key.program.has_one_module() {
-            let index = key.program.destination_module();
-            self.destination_modules[index]
-                .get_or_insert_with(|| create_destination_module(device, key.program))
-                .clone()
-        } else {
-            match key.program {
-                Program::Fill | Program::Texture => modules.get(device, Module::Primitives).clone(),
-                Program::Quads => modules.get(device, Module::Quads).clone(),
-                Program::Image => modules.get(device, Module::Images).clone(),
-                Program::PatternFill | Program::PatternQuads | Program::LayerFill | Program::LayerQuads => {
-                    unreachable!("handled above")
-                }
-                Program::ConvertedImage => self
-                    .converted_image_module
-                    .get_or_insert_with(|| {
-                        device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                            label: Some("compositor_renderer converted images"),
-                            source: wgpu::ShaderSource::Wgsl(
-                                concat!(
-                                    include_str!("coverage.wgsl"),
-                                    include_str!("clip.wgsl"),
-                                    include_str!("nearest.wgsl"),
-                                    include_str!("images.wgsl"),
-                                    include_str!("source_color.wgsl"),
-                                    include_str!("images_converted.wgsl")
-                                )
-                                .into(),
-                            ),
-                        })
-                    })
-                    .clone(),
-            }
-        };
-        let (layout, instances, constants) = match key.program {
-            Program::Fill => (&layouts.fill, Instance::LAYOUT, constants(key.clipped, true)),
-            Program::PatternFill | Program::LayerFill => {
-                (&layouts.fill, Instance::LAYOUT, constants(key.clipped, false))
-            }
-            Program::Texture => (&layouts.texture, Instance::LAYOUT, constants(key.clipped, false)),
-            Program::Quads | Program::PatternQuads | Program::LayerQuads => {
-                (&layouts.quads, QuadInstance::LAYOUT, constants(key.clipped, true))
-            }
-            Program::Image | Program::ConvertedImage => {
-                (&layouts.images, ImageInstance::LAYOUT, constants(key.clipped, true))
-            }
-        };
-        let target = (
-            crate::renderer::TEXTURE_FORMAT,
-            key.output.blend(self.source_over_alpha),
-        );
-        let pipeline = gpu::pipeline(device, &module, layout, Some(instances), entry, target, constants);
-        self.pipelines.insert(key, pipeline);
-        true
-    }
-
-    /// The pipeline, which `prepare()` made.
-    pub(crate) fn get(&self, key: RareKey) -> Option<&wgpu::RenderPipeline> {
-        self.pipelines.get(&key)
-    }
 }
 
 /// One copy of a rect of the target into the texture of the copies.

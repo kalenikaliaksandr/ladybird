@@ -238,7 +238,6 @@ impl PlaneSet {
 /// The pipeline of the pass, which the renderer makes on first use, and the pool of the textures of planes.
 pub(crate) struct VideoConverter {
     bind_group_layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::RenderPipeline,
     /// Nearest, with clamped edges: the gathers read the samples at the edge of a plane past it.
     sampler: wgpu::Sampler,
     free: Vec<PlaneSet>,
@@ -248,43 +247,39 @@ pub(crate) struct VideoConverter {
     used_at: Instant,
 }
 
-impl VideoConverter {
-    pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
-        let bind_group_layout = gpu::bind_group_layout(
-            device,
-            "compositor_renderer video planes",
-            &[
-                gpu::texture_entry(0, false),
-                gpu::texture_entry(1, false),
-                gpu::texture_entry(2, false),
-                gpu::sampler_entry(3, wgpu::SamplerBindingType::NonFiltering),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new((PARAMETER_TEXELS * 16) as u64),
-                    },
-                    count: None,
+/// The layout of the bind group of the pass of video frames: the planes, the sampler and the parameters.
+pub(crate) fn bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    gpu::bind_group_layout(
+        device,
+        "compositor_renderer video planes",
+        &[
+            gpu::texture_entry(0, false),
+            gpu::texture_entry(1, false),
+            gpu::texture_entry(2, false),
+            gpu::sampler_entry(3, wgpu::SamplerBindingType::NonFiltering),
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new((PARAMETER_TEXELS * 16) as u64),
                 },
-            ],
-        );
-        let layout = gpu::pipeline_layout(device, "compositor_renderer video", &[&bind_group_layout]);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("compositor_renderer video"),
-            source: wgpu::ShaderSource::Wgsl(
-                concat!(include_str!("source_color.wgsl"), include_str!("video.wgsl")).into(),
-            ),
-        });
-        let pipeline = gpu::pipeline(device, &module, &layout, None, "fragment_main", (format, None), &[]);
+                count: None,
+            },
+        ],
+    )
+}
+
+impl VideoConverter {
+    /// `bind_group_layout` is that of `bind_group_layout()`.
+    pub(crate) fn new(device: &wgpu::Device, bind_group_layout: &wgpu::BindGroupLayout) -> Self {
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("compositor_renderer video planes"),
             ..Default::default()
         });
         Self {
-            bind_group_layout,
-            pipeline,
+            bind_group_layout: bind_group_layout.clone(),
             sampler,
             free: Vec::new(),
             free_parameters: Vec::new(),
@@ -334,13 +329,14 @@ impl VideoConverter {
     pub(crate) fn record_pass(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
+        pipeline: &wgpu::RenderPipeline,
         set: PlaneSet,
         target: &wgpu::TextureView,
     ) {
         {
             let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
             let mut pass = frame::begin_render_pass(encoder, "compositor_renderer video", target, clear, false);
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &set.bind_group, &[]);
             pass.draw(0..3, 0..1);
         }

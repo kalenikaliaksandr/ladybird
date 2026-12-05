@@ -300,7 +300,7 @@ impl KernelTable {
 }
 
 /// The formats that blurs draw into.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum BlurFormat {
     /// One byte per texel, for coverage.
     Mask = 0,
@@ -435,104 +435,12 @@ pub(crate) fn output_params(scale: (u32, u32), tinted: bool) -> [u32; 4] {
 }
 
 /// A pass of blurs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum BlurPass {
     Prepare(BlurFormat),
     Blur(BlurFormat),
     /// Into TEXTURE_FORMAT, with the color replacing the target texels.
     Output,
-}
-
-/// The render pipelines of the passes of blurs, made on first use.
-pub(crate) struct BlurPipelines {
-    module: Option<wgpu::ShaderModule>,
-    blur_layout: wgpu::PipelineLayout,
-    copy_layout: wgpu::PipelineLayout,
-    /// By `BlurFormat`.
-    blur: [Option<wgpu::RenderPipeline>; 2],
-    prepare: [Option<wgpu::RenderPipeline>; 2],
-    output: Option<wgpu::RenderPipeline>,
-}
-
-impl BlurPipelines {
-    /// `texture_layout` is the layout of `Texture::bind_group`, `data_layout` that of the gradient texture.
-    pub(crate) fn new(
-        device: &wgpu::Device,
-        texture_layout: &wgpu::BindGroupLayout,
-        data_layout: &wgpu::BindGroupLayout,
-    ) -> Self {
-        let blur_layout = gpu::pipeline_layout(device, "compositor_renderer blur", &[texture_layout, data_layout]);
-        let copy_layout = gpu::pipeline_layout(device, "compositor_renderer blur copy", &[texture_layout]);
-        Self {
-            module: None,
-            blur_layout,
-            copy_layout,
-            blur: [None, None],
-            prepare: [None, None],
-            output: None,
-        }
-    }
-
-    /// Makes the pipeline of the pass if it does not exist yet. Returns true if it made it.
-    pub(crate) fn make(&mut self, device: &wgpu::Device, pass: BlurPass) -> bool {
-        if self.get(pass).is_some() {
-            return false;
-        }
-        let module = self.module.get_or_insert_with(|| {
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("compositor_renderer blurs"),
-                source: wgpu::ShaderSource::Wgsl(
-                    concat!(include_str!("region.wgsl"), include_str!("blur.wgsl")).into(),
-                ),
-            })
-        });
-        let (layout, entry, format, slot) = match pass {
-            BlurPass::Prepare(format) => (
-                &self.copy_layout,
-                "prepare_fragment",
-                format,
-                &mut self.prepare[format as usize],
-            ),
-            BlurPass::Blur(format) => (
-                &self.blur_layout,
-                "blur_fragment",
-                format,
-                &mut self.blur[format as usize],
-            ),
-            BlurPass::Output => (
-                &self.copy_layout,
-                "output_fragment",
-                BlurFormat::Color,
-                &mut self.output,
-            ),
-        };
-        let target = (format.texture_format(), None);
-        *slot = Some(gpu::pipeline(
-            device,
-            module,
-            layout,
-            Some(BlurInstance::LAYOUT),
-            entry,
-            target,
-            &[],
-        ));
-        true
-    }
-
-    /// The pipelines that `make()` made.
-    pub(crate) fn count(&self) -> usize {
-        let made = self.blur.iter().chain(&self.prepare).chain([&self.output]);
-        made.filter(|pipeline| pipeline.is_some()).count()
-    }
-
-    /// The pipeline of the pass, if `make()` made it.
-    pub(crate) fn get(&self, pass: BlurPass) -> Option<&wgpu::RenderPipeline> {
-        match pass {
-            BlurPass::Prepare(format) => self.prepare[format as usize].as_ref(),
-            BlurPass::Blur(format) => self.blur[format as usize].as_ref(),
-            BlurPass::Output => self.output.as_ref(),
-        }
-    }
 }
 
 /// A texture of the pool, which passes draw into and read from.
