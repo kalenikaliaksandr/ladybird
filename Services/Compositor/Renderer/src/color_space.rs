@@ -41,7 +41,7 @@ const XYZ_TO_LINEAR_DISPLAY_P3: Matrix3 = [
 // A98 RGB is different: it goes through XYZ with the D50 white point, with the colorant matrices of the ICC profiles
 // of sRGB (in steps of 1/65536) and of Adobe RGB (1998), and a gamma of 2.2. These matrices are rounded, so a
 // channel that is 0 in exact A98 RGB can come out a little off 0, and the power curve, which is steep at 0, makes that
-// as much as 2 levels of 8 bits. The Compositor has drawn these gradients so until now, and this keeps its pixels.
+// as much as 2 levels of 8 bits.
 const LINEAR_SRGB_TO_XYZ_D50_ICC: Matrix3 = [
     [28578.0 / 65536.0, 25241.0 / 65536.0, 9376.0 / 65536.0],
     [14581.0 / 65536.0, 46981.0 / 65536.0, 3972.0 / 65536.0],

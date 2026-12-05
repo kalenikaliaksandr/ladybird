@@ -457,10 +457,10 @@ pub(crate) fn is_radv(device: &wgpu::Device) -> bool {
 
 /// Begins a render pass into the view that stores what it draws, and that begins with `load`.
 ///
-/// With `clear_alone`, a clear goes into a render pass of its own, and the returned pass loads. On radv (Mesa 26.1.8,
-/// Radeon 780M), a draw that blends with the destination right after the clear of its render pass read some texels
-/// from before the clear, when other render passes came before it in the same submission. At the end of a render pass
-/// that only clears, radv flushes the color caches and waits for that, so the draws of the next pass see the clear.
+/// With `clear_alone`, a clear goes into a render pass of its own, and the returned pass loads. On radv, a draw that
+/// blends with the destination right after the clear of its render pass can read texels from before the clear, when
+/// other render passes came before it in the same submission. At the end of a render pass that only clears, radv
+/// flushes the color caches, so the draws of the next pass see the clear.
 pub(crate) fn begin_render_pass<'e>(
     encoder: &'e mut wgpu::CommandEncoder,
     label: &str,

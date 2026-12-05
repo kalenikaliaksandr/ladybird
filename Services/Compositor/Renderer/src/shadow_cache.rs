@@ -46,8 +46,7 @@ const FIRST_PAGE_SIDE: u32 = 512;
 const SCRATCH_SIDE: u32 = 1024;
 
 /// A page grows where the regions that this many frames read take more than half of it, see `ShadowCache::allocate()`.
-/// Regions that come back every few frames, as those of shapes at a few sub-pixel places in a resize, then stay: with 2
-/// frames, the cards of the frame bench made their regions again each frame and took 21% more GPU time.
+/// Regions that come back every few frames, as those of shapes at a few sub-pixel places in a resize, then stay.
 const RECENT_FRAMES: u64 = 16;
 
 /// The scratch textures go once no frame made new regions for this long, see `ShadowCache::end_frame()`.
@@ -391,8 +390,7 @@ impl ShadowCache {
 
     /// Allocates room in the page. Where none is left, drops the regions that the pending frame does not read, the
     /// least recently used first, until the room is there and a quarter of the page is free again, so that the next new
-    /// regions do not sort the regions again: a frame of 200 new regions in a full page took 1.7 ms in render() with one
-    /// region at a time.
+    /// regions do not sort the regions again.
     fn allocate(&mut self, width: u32, height: u32) -> Option<guillotiere::Allocation> {
         let size = size2(width as i32, height as i32);
         if let Some(allocation) = self.allocator.allocate(size) {

@@ -43,17 +43,14 @@ mod canvas;
 pub const TEXTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 
 /// The fewest target pixels of a simple image draw, see `ImageInstance::variant()`, that start a step of their own after
-/// a step of the general variant. A change of pipeline costs about 1 to 8 us of GPU time, and a pixel of a simple draw
-/// about 0.05 ns less with its variant, on radv at the idle clock.
+/// a step of the general variant. For fewer pixels, the change of pipeline costs more GPU time than the simple variant
+/// saves.
 const MIN_SIMPLE_STEP_PIXELS: f32 = 32768.0;
 
-/// The number of instances in one instance buffer. A longer draw list fills several buffers.
+/// The instances in one buffer of each kind. A longer draw list fills several buffers.
 const INSTANCES_PER_BUFFER: usize = 4096;
-/// The number of instances in one buffer of quad instances.
 const QUADS_PER_BUFFER: usize = 8192;
-/// The number of instances in one buffer of image instances.
 const IMAGES_PER_BUFFER: usize = 4096;
-/// The number of instances in one buffer of shadow instances.
 const SHADOWS_PER_BUFFER: usize = 4096;
 
 /// The first buffer of each kind of instances holds this many at first, and grows in powers of two up to the number of
@@ -62,22 +59,15 @@ const FIRST_INSTANCE_ENTRIES: usize = 256;
 
 /// A run of draws of quads with source-over (glyph masks, path coverage), with only changes of the clip or the scissor
 /// rect between them, goes to the quad pipeline if it has at least this many quads. A shorter run goes to the fill
-/// pipeline, in the batch of the draws around it. A quad is an instance of 52 bytes in the quad pipeline and of 160
-/// bytes in the fill pipeline, whose shader is also larger, but a run in the quad pipeline takes draw calls of its own.
-///
-/// The values come from lists of tiles of text: a background rect, then a run of k glyph masks, then a rect or a rounded
-/// rect, repeated, with k from 1 to 500, and lists of glyph masks alone and of path coverage alone. On a GPU (radv), a
-/// change of pipeline between such small draws costs more GPU time than the fill pipeline loses on runs of up to 500
-/// glyph masks, and the quad pipeline is faster from about 1000. On a CPU device (llvmpipe), the quad pipeline is
-/// faster from runs of about 100 glyph masks, and the fill pipeline up to about 50.
+/// pipeline, in the batch of the draws around it. The quad pipeline has smaller instances and a smaller shader, but a
+/// run there takes draw calls of its own, and a change of pipeline between small draws costs GPU time. A device that
+/// runs on the CPU changes pipelines at a lower cost.
 const LONG_QUAD_RUN: usize = 512;
 const LONG_QUAD_RUN_ON_CPU: usize = 64;
 
 /// A fill or a quad with source-over of at most this many target pixels that comes after a step of LCD masks takes the
-/// pipeline of LCD masks, which blends it as source-over; a larger one takes its own pipeline. On radv, a change between
-/// the two pipelines took about 1.25 us of GPU time, and dual-source blending about 0.05 ns more per pixel than
-/// source-over, so the two cost the same at about 24,000 pixels. Glyph masks and the strips of path coverage are far
-/// smaller.
+/// pipeline of LCD masks, which blends it as source-over. A larger one takes its own pipeline: for more pixels,
+/// dual-source blending costs more GPU time than the change of pipeline.
 const LCD_JOIN_PIXELS: f32 = 16384.0;
 
 /// The most pages of regions that the shadows of one draw list fill, each a texture of the pool for the shapes and
@@ -98,8 +88,8 @@ const MAX_CLIP_MASK_TEXELS: u64 = 16 << 20;
 const CLIP_GROUP: u32 = 0;
 
 /// The most texels of a texture whose clear a draw list draws as a fill where clears cannot share a render pass with
-/// draws, see `Renderer::render_part()`. On radv, the fill of a texture of 1280x900 took about 0.13 ms more of the GPU
-/// than its clear, and a render pass of its own for a clear took about 0.02 to 0.03 ms for a texture of any size.
+/// draws, see `Renderer::render_part()`. For more texels, the fill costs more GPU time than a render pass of its own
+/// for the clear.
 const MAX_FILLED_CLEAR_TEXELS: u64 = 1 << 17;
 
 /// A buffer of a read back that is larger than this is not kept for the next read back.
@@ -107,8 +97,7 @@ const MAX_KEPT_READBACK_BYTES: u64 = 32 << 20;
 
 /// Frame data that no frame needed at more than a quarter of its size for this long is dropped: the data textures,
 /// the buffers of the instances of blurs and filters, and the arrays of the frame in CPU memory. So one frame with much
-/// data does not keep its memory for good, and the next frame that needs them makes them again at its size. A time, as
-/// for the staging buffers, see frame.rs. Data textures and buffers of their first size, and arrays of at most
+/// data does not keep its memory. Data textures and buffers of their first size, and arrays of at most
 /// KEPT_ARRAY_BYTES, stay. The free textures of the pool, the planes of video frames and the buffer of read backs that
 /// no frame used for this long go too. The flush drops them, see `Renderer::release_idle()` for an idle renderer.
 const FRAME_DATA_KEEP_TIME: Duration = Duration::from_secs(2);
@@ -278,7 +267,6 @@ impl Texture {
     }
 }
 
-/// What the last `Renderer::render()` did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RenderStats {
     pub draw_calls: u32,
@@ -647,14 +635,10 @@ impl MaskQuads {
         }
     }
 
-    /// The blend state of the pipeline.
-    ///
-    /// `Over` adds the coverage s of a draw to the coverage d of the page as s * (1 - d) + d. This is source-over,
-    /// s + d * (1 - s), and it gives the same bytes. But it does not have the factors of source-over, (1, 1 - s). With
-    /// those, the drivers of the Radeon 780M (radv and radeonsi of Mesa 26.1.8) let the GPU write a texel of s = 1
-    /// without a read of the page, and blend the other texels. Then a page of the shapes of path shadows lost texels
-    /// of full coverage in about 1 of 1000 draw lists, in blocks of 4 by 2 texels where the two triangles of a quad
-    /// meet. A factor of the source that reads the page gives the GPU no such choice.
+    /// `Over` adds the coverage s of a draw to the coverage d of the page as s * (1 - d) + d, which gives the same bytes
+    /// as source-over, s + d * (1 - s). With the factors of source-over, (1, 1 - s), some drivers write a texel of
+    /// s = 1 without a read of the page, which lost texels on radv. A source factor that reads the page leaves no such
+    /// choice.
     pub(crate) fn blend(self) -> Option<wgpu::BlendState> {
         let add = |src_factor, dst_factor| {
             let component = wgpu::BlendComponent {
@@ -812,11 +796,9 @@ pub struct Renderer {
     texture_bind_group_layout: wgpu::BindGroupLayout,
     /// One texture that the quad pipeline loads texels from.
     quad_bind_group_layout: wgpu::BindGroupLayout,
-    /// The texture of gradient data, at binding 2, for the shape pipelines and the quad pipeline.
+    /// The data texture at binding 2, for the passes of blurs and filters.
     gradient_bind_group_layout: wgpu::BindGroupLayout,
     bilinear_sampler: wgpu::Sampler,
-    /// The pipelines that draw, made on first use. They come in two variants: for draws without a clip, whose shaders
-    /// hold no code of clips, and for draws with one.
     pipelines: Pipelines,
     /// The base level and the mip levels of a texture, for the image pipelines.
     image_bind_group_layout: wgpu::BindGroupLayout,
@@ -845,8 +827,8 @@ pub struct Renderer {
     used_alpha_textures: usize,
     /// Binds a texture of one transparent texel where a step of quads reads no alpha or mask texture.
     empty_bind_group: wgpu::BindGroup,
-    /// The texture of gradient data, and the texels of the frame and the places of the gradients of a list, by the
-    /// gradient's address. A list adds the gradients that it draws again, even where an earlier list added them.
+    /// The data texture, the texels of the frame, and the first texels of the gradients of a list, by the gradient's
+    /// address. A list adds the gradients that it draws again, even where an earlier list added them.
     gradient_texture: Option<DataTexture>,
     gradient_texels: Vec<[f32; 4]>,
     gradient_headers: HashMap<usize, u32>,
@@ -1120,7 +1102,6 @@ impl Renderer {
         }
     }
 
-    /// What the last `render()` did.
     pub fn last_render_stats(&self) -> RenderStats {
         self.last_stats
     }
@@ -1152,7 +1133,6 @@ impl Renderer {
         self.lcd_masks
     }
 
-    /// The longest side of a texture that the device allows.
     pub fn max_texture_size(&self) -> u32 {
         self.device.limits().max_texture_dimension_2d
     }
@@ -2059,7 +2039,6 @@ impl Renderer {
         self.frame.record_clear_of(&self.device, texture);
     }
 
-    /// What the renderer did since it was made.
     pub fn frame_counters(&self) -> FrameCounters {
         self.frame.counters
     }
@@ -2094,11 +2073,6 @@ impl Renderer {
     /// destination and the draws are limited to the texture; shadows and filter graphs are planned as on the larger
     /// target, so that their values stay the same. Nothing is drawn if the larger target with the part is larger than
     /// the largest texture.
-    ///
-    /// A part can lie at any x and y. On a Radeon 780M, a part at an odd x or y gave values that differ by 1 from the
-    /// larger target in a few pixels of gradients, images and patterns while the alpha of source-over had the factors
-    /// of the source there, see `SourceOverAlpha`. With the factors that read the destination, which its devices get,
-    /// and on llvmpipe, the bytes were the same at odd and at even places in all scenes of primitives-check.
     pub fn render_part(&mut self, target: &Texture, part: TargetPart, draws: &[Draw]) {
         let space = part_space(part, (target.width(), target.height()));
         let max_side = i64::from(self.max_texture_size());
@@ -3206,8 +3180,7 @@ impl Renderer {
     }
 
     /// Records the steps of a draw list between two breaks into a render pass. `scissor` holds the scissor rect that
-    /// the steps before set, and gets the one that these steps set. Returns the number of draw calls.
-    /// Records the steps into the pass. Returns the draw calls and the changes of pipeline.
+    /// the steps before set, and gets the one that these steps set. Returns the draw calls and the changes of pipeline.
     fn encode_list_steps(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
@@ -4168,8 +4141,8 @@ enum FilterKind<'a> {
     },
 }
 
-/// An instance of a `Step::Rare`, which goes into the buffers of its kind. It holds a reference. When an arm of a match
-/// moved an instance into it, the compiler copied the instance before the match, so every draw paid for the copy.
+/// An instance of a `Step::Rare`, which goes into the buffers of its kind. A reference, so that no draw copies the
+/// instance.
 enum RareInstance<'i> {
     Shape(&'i Instance),
     Quad(&'i QuadInstance),
@@ -4264,7 +4237,7 @@ impl<'a> Batches<'a> {
         }
     }
 
-    /// Always inlined into the loop of `Renderer::plan()`: as a call, it took 37 more instructions per glyph mask.
+    /// Always inlined into the loop of `Renderer::plan()`, which glyph masks make hot.
     #[inline(always)]
     fn add(&mut self, draw: &Draw<'a>) {
         if self.scissor_is_empty && !matches!(draw, Draw::SetScissor(_) | Draw::SetClip(_)) {
@@ -6664,10 +6637,9 @@ impl<'a> Batches<'a> {
     /// Adds a draw that writes 0 into the texels of `rect` of a page of one byte per texel: 0 times what the page
     /// holds, which is 0 whatever the GPU reads.
     ///
-    /// The shapes of a region blend with what its texels hold, and a clear comes before them. On radv (Mesa 26.1.8,
-    /// Radeon 780M), the blend then read other values than the clear wrote in some blocks of texels of a large page,
-    /// also with the clear in a pass of its own, and wrote them back where the coverage of a shape is 0 or partial.
-    /// After the blur, a shadow then had a blot of more shadow. After this draw, the shapes read what a draw wrote.
+    /// The shapes of a region blend with what its texels hold, and a clear comes before them. On radv, the blend can
+    /// read other values than the clear wrote in some blocks of texels of a large page, also with the clear in a pass
+    /// of its own. After this draw, the shapes read what a draw wrote.
     fn push_mask_zero(&mut self, steps: &mut Vec<MaskStep>, rect: IntRect, page_size: (u32, u32)) {
         let quad = page_quad(rect, QuadKind::Solid, 0, [0.0; 4], page_size);
         self.push_mask_quad(steps, MaskQuads::Multiply, quad, None, None);
@@ -6839,8 +6811,7 @@ fn run_layer<'a>(
 }
 
 /// Runs the graph of a backdrop filter on the backdrop over the base color, which the first pass that reads it applies.
-/// Past the edges of the backdrop, the backdrop repeats its edge pixels, as Skia reads the backdrop of a layer with its
-/// default tile mode, clamp. `backdrop` is the image of the target, whose texture holds the pixels of a part of the
+/// Past the edges of the backdrop, the backdrop repeats its edge pixels. `backdrop` is the image of the target, whose texture holds the pixels of a part of the
 /// target, or of a texture: its other pixels are transparent.
 fn run_backdrop<'a>(
     runner: &mut filter::Runner<'_, 'a>,
