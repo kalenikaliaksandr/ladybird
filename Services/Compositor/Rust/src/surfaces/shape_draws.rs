@@ -29,8 +29,8 @@
 //!   dashes as long as their gaps, with the ends moved as the player moves them.
 //! - DrawRect: a stroke of one pixel, which is the rect grown by half a pixel without the rect shrunk by half a pixel.
 //! - DrawEllipse: the coverage of the stroke of the ellipse.
-//! - paint_scrollbar: the gutter rect, the thumb as a rounded rect, and its outline as a ring of one pixel. Skia does not
-//!   antialias a rect or a thumb on whole local units: their pixels are those whose centers are inside.
+//! - paint_scrollbar: the gutter rect, the thumb as a rounded rect, and its outline as a ring of one unit, all
+//!   antialiased.
 //!
 //! Rects and rounded rects under a matrix that scales by positive factors and translates are mapped to pixels as Skia
 //! maps them, as the clips of native_clips.rs are, so that a fill, a ring and a clip of the same shape cover the same
@@ -1611,10 +1611,6 @@ pub(super) fn scrollbar(
         let alpha = f32::from(color.alpha()) / 255.0 * opacity;
         color.with_alpha((alpha * 255.0).round().clamp(0.0, 255.0) as u8)
     };
-    let is_on_whole_units = |rect: FloatRect| {
-        let edges = [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height];
-        edges.iter().all(|edge| *edge == edge.round())
-    };
     let gutter = with_opacity(scrollbar.track_color);
     if gutter.alpha() > 0 {
         fill_rect(
@@ -1622,7 +1618,7 @@ pub(super) fn scrollbar(
             scrollbar.gutter_rect,
             &Fill::Color(gutter),
             BlendMode::SourceOver,
-            !is_on_whole_units(scrollbar.gutter_rect),
+            true,
             out,
         )?;
     }
@@ -1630,28 +1626,15 @@ pub(super) fn scrollbar(
     if thumb.width <= 0.0 || thumb.height <= 0.0 || !thumb.width.is_finite() || !thumb.height.is_finite() {
         return Ok(());
     }
-    let radius = thumb.width / 2.0;
+    // The ends of the thumb are round: the radius is half of the shorter side.
+    let radius = thumb.width.min(thumb.height) / 2.0;
     let thumb_rect = Rect::new(thumb.x, thumb.y, thumb.width, thumb.height);
-    let radii = CornerRadii::uniform(radius);
     let fill = with_opacity(scrollbar.thumb_color);
     if fill.alpha() > 0 {
-        if is_on_whole_units(thumb) {
-            thumb_without_antialiasing(context, thumb_rect, radius, fill, out)?;
-        } else {
-            fill_rounded_rect(context, thumb_rect, radii, fill, out)?;
-        }
+        fill_rounded_rect(context, thumb_rect, CornerRadii::uniform(radius), fill, out)?;
     }
     // The outline is a stroke of one unit along the rounded rect, so its radii grow and shrink by half a unit.
-    let grown = |corner: CornerRadius, by: f32| {
-        CornerRadius::new((corner.horizontal + by).max(0.0), (corner.vertical + by).max(0.0))
-    };
-    let clamped = clamped_radii(radii, thumb_rect);
-    let around = |by: f32| CornerRadii {
-        top_left: grown(clamped.top_left, by),
-        top_right: grown(clamped.top_right, by),
-        bottom_right: grown(clamped.bottom_right, by),
-        bottom_left: grown(clamped.bottom_left, by),
-    };
+    let around = |by: f32| CornerRadii::uniform((radius + by).max(0.0));
     let outer = Rect::new(thumb.x - 0.5, thumb.y - 0.5, thumb.width + 1.0, thumb.height + 1.0);
     let inner = Rect::new(thumb.x + 0.5, thumb.y + 0.5, thumb.width - 1.0, thumb.height - 1.0);
     outlined(
@@ -1663,126 +1646,6 @@ pub(super) fn scrollbar(
         with_opacity(scrollbar.thumb_outline_color),
         out,
     )
-}
-
-/// Radii that a side cannot hold, scaled down as CSS says.
-fn clamped_radii(radii: CornerRadii, rect: Rect) -> CornerRadii {
-    let corners = [radii.top_left, radii.top_right, radii.bottom_right, radii.bottom_left];
-    let sum = |a: f32, b: f32| f64::from(a) + f64::from(b);
-    let mut scale = 1.0f64;
-    for (length, sum) in [
-        (rect.width, sum(corners[0].horizontal, corners[1].horizontal)),
-        (rect.width, sum(corners[3].horizontal, corners[2].horizontal)),
-        (rect.height, sum(corners[0].vertical, corners[3].vertical)),
-        (rect.height, sum(corners[1].vertical, corners[2].vertical)),
-    ] {
-        if sum > f64::from(length) {
-            scale = scale.min(f64::from(length) / sum);
-        }
-    }
-    let scaled = |corner: CornerRadius| {
-        CornerRadius::new(
-            (f64::from(corner.horizontal) * scale) as f32,
-            (f64::from(corner.vertical) * scale) as f32,
-        )
-    };
-    CornerRadii {
-        top_left: scaled(corners[0]),
-        top_right: scaled(corners[1]),
-        bottom_right: scaled(corners[2]),
-        bottom_left: scaled(corners[3]),
-    }
-}
-
-/// A thumb that Skia fills without antialiasing: the pixels whose centers are inside, as rows of whole pixels. The
-/// straight edges are rounded to whole pixels, halves up.
-fn thumb_without_antialiasing(
-    context: &mut ShapeContext<'_>,
-    rect: Rect,
-    radius: f32,
-    color: Color,
-    out: &mut Shapes,
-) -> Result<(), LeafFallback> {
-    let Placing::Pixels { matrix } = placing(&context.matrix, rect)? else {
-        return Err(LeafFallback::Matrix);
-    };
-    let (pixels, _) = pixels_of(&matrix, rect);
-    let m = &matrix.elements;
-    let radii = clamped_radii(CornerRadii::uniform(radius), rect);
-    let (rx, ry) = (radii.top_left.horizontal * m[0][0], radii.top_left.vertical * m[1][1]);
-    let (left, top) = (pixels.x, pixels.y);
-    let (right, bottom) = (pixels.x + pixels.width, pixels.y + pixels.height);
-    let round = |value: f32| round_to_int(value);
-    let (first_column, end_column) = (round(left), round(right));
-    let (first_row, end_row) = (round(top), round(bottom));
-    // Rows whose spans are the same are one rect.
-    let mut run: Option<(i32, i32, i32, i32)> = None;
-    let push = |rows: (i32, i32, i32, i32), out: &mut Shapes| {
-        let (row, end, start_column, stop_column) = rows;
-        if stop_column > start_column && end > row {
-            let rect =
-                IntRect::new(start_column, row, stop_column - start_column, end - row).intersected(context.scissor);
-            if !rect.is_empty() {
-                out.push(ShapeDraw::FillRect {
-                    rect: to_gpu_float_rect(rect),
-                    transform: Transform::IDENTITY,
-                    paint: ShapePaint::Color(gpu_color(color)),
-                    blend_mode: BlendMode::SourceOver,
-                    antialias: false,
-                });
-            }
-        }
-    };
-    for row in first_row..end_row {
-        let center_y = row as f32 + 0.5;
-        let (mut start, mut stop) = (first_column, end_column);
-        let corner_y = if center_y < top + ry {
-            Some(top + ry)
-        } else if center_y > bottom - ry {
-            Some(bottom - ry)
-        } else {
-            None
-        };
-        if let (Some(corner_y), true) = (corner_y, rx > 0.0 && ry > 0.0) {
-            let dy = (center_y - corner_y) / ry;
-            let half = if dy * dy > 1.0 {
-                -1.0
-            } else {
-                rx * (1.0 - dy * dy).sqrt()
-            };
-            let (left_center, right_center) = (left + rx, right - rx);
-            // The first and the last column whose centers are within the arc.
-            while start < stop {
-                let x = start as f32 + 0.5;
-                if x >= left_center || left_center - x <= half {
-                    break;
-                }
-                start += 1;
-            }
-            while stop > start {
-                let x = (stop - 1) as f32 + 0.5;
-                if x <= right_center || x - right_center <= half {
-                    break;
-                }
-                stop -= 1;
-            }
-        }
-        match run {
-            Some((run_row, end, run_start, run_stop)) if run_start == start && run_stop == stop && end == row => {
-                run = Some((run_row, row + 1, start, stop));
-            }
-            _ => {
-                if let Some(finished) = run {
-                    push(finished, out);
-                }
-                run = Some((row, row + 1, start, stop));
-            }
-        }
-    }
-    if let Some(finished) = run {
-        push(finished, out);
-    }
-    Ok(())
 }
 
 pub(super) fn to_gpu_float_rect(rect: IntRect) -> Rect {
