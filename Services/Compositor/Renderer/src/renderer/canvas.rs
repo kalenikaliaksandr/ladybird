@@ -202,7 +202,7 @@ impl<'a> Batches<'a> {
         };
         let source = match self.pattern {
             Some(texture) if instance.has_pattern() => RareSource::Pattern(texture),
-            _ => RareSource::Gradients,
+            _ => RareSource::Fill,
         };
         if let Some((output, header)) = self.layer_route(mode) {
             let instance = RareInstance::Shape(&instance);

@@ -28,8 +28,8 @@ struct InstanceInput {
     // Bit 0: an antialiased fill, or a bilinear texture draw. Bit 1: a texture draw with an opacity below 1. Bit 2: a
     // texture draw from a mask, which multiplies the color by the red channel of the texel, or a masked texture draw by
     // the luminance of its mask. Bits 1 and 2 of a fill: see QUAD_SHIFT. Bit 3 of a fill: see RING. Bit 4: see SHADOW.
-    // The bits from PAINT_SHIFT up: for fills with a gradient, the first texel of the gradient in gradient_texture plus
-    // 1, else 0.
+    // The bits from PAINT_SHIFT up: for fills with a gradient, the first texel of the gradient in clip_data plus 1,
+    // else 0.
     @location(11) flags: u32,
     // The clip of the draw, see clip.wgsl.
     @location(15) draw_clip: u32,
@@ -68,12 +68,10 @@ const SHADOW_OUTSIDE_ROUNDED_RECT: u32 = 2u;
 const SHADOW_INSIDE_COVERAGE: u32 = 3u;
 const SHADOW_OUTSIDE_COVERAGE: u32 = 4u;
 
-// Group 0 holds the clip. Texture draws read group 1 with bindings 0 and 1, fills group 1 with binding 2. Masked
-// texture draws read their mask from group 2. Fills read the mask atlas of their quads from group 2, and the alpha
-// texture of their quads from group 3.
+// Group 0 holds the clip and the data texture. Texture draws read group 1. Masked texture draws read their mask from
+// group 2. Fills read the mask atlas of their quads from group 2, and the alpha texture of their quads from group 3.
 @group(1) @binding(0) var source_texture: texture_2d<f32>;
 @group(1) @binding(1) var bilinear_sampler: sampler;
-@group(1) @binding(2) var gradient_texture: texture_2d<f32>;
 @group(2) @binding(0) var mask_texture: texture_2d<f32>;
 @group(3) @binding(0) var alpha_texture: texture_2d<f32>;
 // The page of the cache of shadows, and the sampler that filters it. Bindings 0 to 6 of group 0 are in clip.wgsl.

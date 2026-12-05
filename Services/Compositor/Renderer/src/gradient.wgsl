@@ -4,8 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-// Gradients. The renderer appends this file to the shader modules that draw fills, and each of them declares
-// gradient_texture, the texture of gradient data.
+// Gradients. The renderer appends this file to the shader modules that draw fills, after clip.wgsl: the gradients are
+// in the data texture of the list, clip_data.
 //
 // A gradient is a run of texels, which gradient.rs writes:
 //   texel 0: the first row of the affine map from the draw's local space to field space, then the flags
@@ -43,7 +43,7 @@ const TURNS_PER_RADIAN: f32 = 0.15915494309189535;
 
 fn gradient_texel(index: u32) -> vec4<f32> {
     let width_mask = (1u << GRADIENT_WIDTH_BITS) - 1u;
-    return textureLoad(gradient_texture, vec2<u32>(index & width_mask, index >> GRADIENT_WIDTH_BITS), 0);
+    return textureLoad(clip_data, vec2<u32>(index & width_mask, index >> GRADIENT_WIDTH_BITS), 0);
 }
 
 fn knot_position(first_texel: u32, knot: u32) -> f32 {
