@@ -382,21 +382,6 @@ impl OwnedGraph {
         source
     }
 
-    /// The graph of the shadow of its source alone, as Skia's drop shadow image filter without its input gives it, in
-    /// place: the alpha of the source blurred by the sigmas, in the color.
-    pub fn shadow_only(sigma_x: f32, sigma_y: f32, color: GpuColor) -> Self {
-        Self {
-            nodes: vec![OwnedNode::Plain(FilterNode::DropShadowOnly {
-                input: FilterInput::Source,
-                dx: 0.0,
-                dy: 0.0,
-                sigma_x,
-                sigma_y,
-                color,
-            })],
-        }
-    }
-
     /// The graph of the color filter that force dark gives images.
     pub fn force_dark() -> Self {
         Self {

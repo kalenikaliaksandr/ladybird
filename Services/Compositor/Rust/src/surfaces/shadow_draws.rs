@@ -18,11 +18,8 @@
 //!   gives a spread but no path for it, the player grows or shrinks the shape by the outline of a stroke along it with
 //!   path operations; here, the coverages of the shape and of that outline are joined, see `spread_fills()`.
 //! - PaintTextShadow: for each layer, from the bottom one up, the masks of the glyphs of the run at the offset of the
-//!   layer, made in the color of the layer without its alpha, blurred as Skia's blur image filter blurs them, in the
-//!   color of the layer. A glyph in color casts the shadow of its alpha, as the player tints the shadow. Several layers
-//!   that the player draws in one Skia layer give the same pixels this way, as each is the same raster at a shift by
-//!   whole pixels. Under a matrix that scales x and y apart, turns or skews, the painter draws each layer through a
-//!   filter, as the player does, see `GpuPainter::text_shadow_through_filters()`.
+//!   layer, made in the color of the layer without its alpha, blurred, in the color of the layer. A glyph in color
+//!   casts the shadow of its alpha. Under a matrix that scales x and y apart, the blur takes the mean of the scales.
 //!
 //! A box shadow without a blur is a fill of its shape without the clipped part, as a ring is drawn, see
 //! `shape_draws::ring()`, so that it costs no passes and meets fills of the same shapes exactly. A text shadow without
@@ -36,7 +33,6 @@
 //! alike share one region, see `Draw::Shadow`. A rect without radii that is large enough for its blur needs no region.
 //! A blur wider than the renderer draws is drawn by Skia, see `LARGEST_SIGMA`.
 
-use crate::raster_host::FfiCanvasState;
 use crate::surfaces::gpu_painter::LeafFallback;
 use crate::surfaces::native_clips::{affine_of, mapped_rounded_rect, radii_of};
 use crate::surfaces::path_coverage::{CoverageFailure, Fills, Sampling, fill_rule_of};
@@ -323,7 +319,7 @@ impl BoxPlacing {
 }
 
 /// About how much the matrix scales lengths around the origin: the geometric mean of the lengths of its unit vectors.
-fn scale_of(matrix: &FloatMatrix4x4) -> f32 {
+pub(super) fn scale_of(matrix: &FloatMatrix4x4) -> f32 {
     let m = &matrix.elements;
     (ak::math::hypot(m[0][0], m[1][0]) * ak::math::hypot(m[0][1], m[1][1])).sqrt()
 }
@@ -725,24 +721,21 @@ pub(super) fn path_box_shadow(
 pub(super) type PlaceGlyphs<'a> =
     dyn FnMut(FloatPoint, IntPoint, Color, IntRect) -> Result<Option<Vec<MaskPlacement>>, LeafFallback> + 'a;
 
+/// The shadows of the layers of a text shadow, whose blur the matrix scales by `scale`, within the pixels of `clip`.
 pub(super) fn text_shadow(
     command: &PaintTextShadow,
     layers: &[TextShadowLayer],
-    state: &FfiCanvasState,
+    scale: f32,
+    clip: IntRect,
     place: &mut PlaceGlyphs<'_>,
     out: &mut Vec<ShadowDraw>,
 ) -> Result<(), LeafFallback> {
-    // NB: Skia's blur image filter blurs each axis by its own scale. Under other matrices, the painter draws the text
-    //     shadow through filters, see `GpuPainter::text_shadow_through_filters()`.
-    if !(state.is_scale_translate && state.scale_x > 0.0 && state.scale_x == state.scale_y) {
-        return Err(LeafFallback::Matrix);
-    }
     for layer in layers {
         if layer.color.alpha() == 0 {
             continue;
         }
         let sigma = sigma_of(layer.blur_radius);
-        let device_sigma = sigma * state.scale_x;
+        let device_sigma = sigma * scale;
         if device_sigma.is_nan() || device_sigma > LARGEST_SIGMA {
             return Err(LeafFallback::ShadowLargeBlur);
         }
@@ -755,7 +748,7 @@ pub(super) fn text_shadow(
             translation,
             layer.rounded_offset,
             layer.color.with_alpha(255),
-            state.device_clip.inflated(reach, reach),
+            clip.inflated(reach, reach),
         )?
         else {
             continue;
