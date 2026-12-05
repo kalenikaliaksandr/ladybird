@@ -76,8 +76,8 @@ if (HAS_DIRECTX)
     target_sources(compositorservice PRIVATE Direct3DCompletionFence.cpp)
 endif()
 
-# On Linux, FreeType makes the glyph masks that the GPU painter draws.
-if (LINUX AND HAS_FONTCONFIG)
+# On Linux, FreeType makes the glyph masks that the GPU painter draws, and on macOS those of the fonts of fontconfig.
+if ((LINUX AND HAS_FONTCONFIG) OR APPLE)
     find_package(Freetype REQUIRED)
     target_sources(compositorservice PRIVATE GlyphMasksFreeType.cpp)
     target_link_libraries(compositorservice PRIVATE Freetype::Freetype)
