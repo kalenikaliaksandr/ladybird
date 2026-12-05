@@ -477,13 +477,7 @@ fn build(
     }
     let mut quad = quad.map(|value| value as f32);
     if antialias || common.clip.is_some() {
-        let (outset_x, outset_y) = projection.antialias_outset(quad)?;
-        quad = [
-            quad[0] - outset_x,
-            quad[1] - outset_y,
-            quad[2] + outset_x,
-            quad[3] + outset_y,
-        ];
+        quad = projection.antialias_quad(quad)?;
         // Without antialiasing, the pixels whose centers are inside the destination are drawn.
         if !antialias {
             let edges = edges.map(|value| value as f32);
