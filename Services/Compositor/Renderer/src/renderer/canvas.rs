@@ -31,11 +31,10 @@ impl<'a> Batches<'a> {
         // The fills load the texels of the image through a bind group of the layout of quads. Only the images of
         // patterns need one, so the first list that fills with a texture makes it.
         let image = &pattern.texture;
-        if image.mask_bind_group.is_none() {
-            image.state.pattern_bind_group.get_or_init(|| {
-                super::create_quad_bind_group(&self.device, &self.quad_bind_group_layout, &image.texture)
-            });
-        }
+        image
+            .state
+            .texel_bind_group
+            .get_or_init(|| super::create_quad_bind_group(&self.device, &self.quad_bind_group_layout, &image.texture));
         let key = std::ptr::from_ref(pattern).addr();
         let header = match self.gradient_headers.get(&key) {
             Some(header) => *header,

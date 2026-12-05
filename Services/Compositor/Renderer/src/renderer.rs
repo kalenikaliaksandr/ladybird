@@ -188,9 +188,6 @@ pub struct Texture {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
-    /// For the pages of atlases: the bind group in the layout of quads, through which fills and quads load the texels
-    /// of masks, see `QuadKind`.
-    mask_bind_group: Option<wgpu::BindGroup>,
     state: Arc<TextureState>,
 }
 
@@ -275,12 +272,9 @@ impl Texture {
             .with_source(self.state.alpha, Some(conversion.into_boxed_slice())))
     }
 
-    /// The texture in the layout that the quad and fill pipelines load texels through: for the page of a mask atlas,
-    /// and for the image of a pattern from the first list that fills with it on, see `Batches::pattern_paint()`.
+    /// See `TextureState::texel_bind_group`.
     fn texel_bind_group(&self) -> Option<&wgpu::BindGroup> {
-        self.mask_bind_group
-            .as_ref()
-            .or_else(|| self.state.pattern_bind_group.get())
+        self.state.texel_bind_group.get()
     }
 }
 
@@ -626,7 +620,7 @@ pub(crate) enum MaskStep {
     Quads {
         pipeline: MaskQuads,
         alpha_texture: Option<u32>,
-        /// The bind group of the page of a mask atlas that the quads read, see `Texture::mask_bind_group`.
+        /// The bind group of the page of a mask atlas that the quads read, see `TextureState::texel_bind_group`.
         mask: Option<wgpu::BindGroup>,
         instances: Range<u32>,
     },
@@ -1626,29 +1620,23 @@ impl Renderer {
     /// draw target. The page of a color atlas is a texture of `create_texture()`, which the quads of color masks also
     /// load texels from.
     pub(crate) fn create_atlas_texture(&self, format: AtlasFormat, width: u32, height: u32) -> Texture {
-        match format {
-            AtlasFormat::Color => {
-                let texture = self.create_texture(width, height);
-                let mask_bind_group =
-                    create_quad_bind_group(&self.device, &self.quad_bind_group_layout, &texture.texture);
-                Texture {
-                    mask_bind_group: Some(mask_bind_group),
-                    ..texture
-                }
-            }
+        let texture = match format {
+            AtlasFormat::Color => self.create_texture(width, height),
             AtlasFormat::Mask | AtlasFormat::LcdMask => {
                 let (label, texel_format) = match format {
                     AtlasFormat::LcdMask => ("compositor_renderer LCD mask atlas", wgpu::TextureFormat::Rgba8Unorm),
                     _ => ("compositor_renderer mask atlas", wgpu::TextureFormat::R8Unorm),
                 };
-                let texture = create_mask_texture(&self.device, label, texel_format, (width, height));
-                let mask_bind_group = create_quad_bind_group(&self.device, &self.quad_bind_group_layout, &texture);
-                Texture {
-                    mask_bind_group: Some(mask_bind_group),
-                    ..self.wrap_texture(texture)
-                }
+                self.wrap_texture(create_mask_texture(&self.device, label, texel_format, (width, height)))
             }
-        }
+        };
+        self.make_texel_bind_group(&texture);
+        texture
+    }
+
+    fn make_texel_bind_group(&self, texture: &Texture) {
+        let bind_group = create_quad_bind_group(&self.device, &self.quad_bind_group_layout, &texture.texture);
+        let _ = texture.state.texel_bind_group.set(bind_group);
     }
 
     /// A texture in new memory with the size, the format, the usages, the alpha type and the conversion of `texture`,
@@ -1667,15 +1655,11 @@ impl Renderer {
         let size = (source.width(), source.height());
         let label = "compositor_renderer moved texture";
         let new_texture = gpu::texture(&self.device, label, size, source.format(), source.usage());
-        let mut new_texture = self
+        let new_texture = self
             .wrap_texture(new_texture)
             .with_source(texture.state.alpha, texture.state.conversion.clone());
-        if texture.mask_bind_group.is_some() {
-            new_texture.mask_bind_group = Some(create_quad_bind_group(
-                &self.device,
-                &self.quad_bind_group_layout,
-                &new_texture.texture,
-            ));
+        if texture.texel_bind_group().is_some() {
+            self.make_texel_bind_group(&new_texture);
         }
         Some(new_texture)
     }
@@ -1732,7 +1716,6 @@ impl Renderer {
             texture,
             view,
             bind_group,
-            mask_bind_group: None,
             state: Arc::new(TextureState::new(AlphaType::Premultiplied, image_bind_group)),
         }
     }
@@ -6763,7 +6746,7 @@ impl<'a> Batches<'a> {
                     // Pages are at most 4096 texels wide and high, so each position fits 16 bits.
                     let source = size.x as u32 | (size.y as u32) << 16;
                     let instance = page_quad(rect, QuadKind::Mask, source, white, page_size);
-                    self.push_mask_quad(steps, MaskQuads::Over, instance, None, texture.mask_bind_group.as_ref());
+                    self.push_mask_quad(steps, MaskQuads::Over, instance, None, texture.texel_bind_group());
                 }
             }
         }
