@@ -76,8 +76,8 @@ use libcompositing_rust::display_list::paint_data::{ClipShape, Item, ItemDraw, O
 use libcompositing_rust::host::{CanvasAtStart, CompositedContextDraw, ResolvedFillRect, SurfaceDraw};
 use libgfx_rust::filter::Filter as GfxFilter;
 use libgfx_rust::{
-    AffineTransform, CompositingAndBlendingOperator, FloatMatrix4x4, FloatPoint, FloatRect, GlyphRunOrientation,
-    IntPoint, IntRect, IntSize,
+    AffineTransform, CompositingAndBlendingOperator, FloatMatrix4x4, FloatRect, GlyphRunOrientation, IntPoint, IntRect,
+    IntSize,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -2399,7 +2399,7 @@ impl<'a> GpuPainter<'a> {
             }
             _ => {
                 let shadow = command::<PaintTextShadow>(call).ok_or(LeafFallback::Shape)?;
-                self.native_text_shadow(&shadow, payload, state, placement)?;
+                self.native_text_shadow(&shadow, payload, state)?;
             }
         }
         if self.shadow_draws.is_empty() {
@@ -2425,7 +2425,6 @@ impl<'a> GpuPainter<'a> {
         command: &PaintTextShadow,
         payload: &[u8],
         state: &FfiCanvasState,
-        placement: &Placement,
     ) -> Result<(), LeafFallback> {
         let glyphs = shape_draws::span_bytes(payload, command.glyphs)?;
         if !glyphs.len().is_multiple_of(GLYPH_RECORD_SIZE) {
@@ -2444,20 +2443,14 @@ impl<'a> GpuPainter<'a> {
             .iter()
             .map(|layer| libcompositing_rust::display_list::builder::read_command::<TextShadowLayer>(layer))
             .collect();
-        let uniform =
-            state.is_scale_translate && state.scale_x > 0.0 && state.scale_y > 0.0 && state.scale_x == state.scale_y;
-        if !uniform {
-            return self.text_shadow_through_filters(command, &layers, glyphs, placement);
-        }
-        let canvas = RunMatrix {
-            a: state.scale_x,
-            b: 0.0,
-            c: 0.0,
-            d: state.scale_y,
-            e: state.translate_x,
-            f: state.translate_y,
+        // Under a matrix that does more than scale by positive factors and translate, the masks are made under the
+        // whole matrix, as for a glyph run. The blur takes the mean scale of the matrix, see `scale_of()`.
+        let canvas = self.run_matrix(None)?;
+        let upright = state.is_scale_translate && state.scale_x > 0.0 && state.scale_y > 0.0;
+        let matrix_of_layer = |rounded_offset| {
+            let turned = matrix_of_shadow_layer(command, &canvas, rounded_offset);
+            if upright { turned } else { turned.or(Some(canvas)) }
         };
-        let matrix_of_layer = |rounded_offset| matrix_of_shadow_layer(command, &canvas, rounded_offset);
         let strike = matrix_of_layer(IntPoint { x: 0, y: 0 }).unwrap_or(canvas);
         // NB: Text shadows are gray.
         let request = self
@@ -2495,168 +2488,13 @@ impl<'a> GpuPainter<'a> {
             }))
         };
         let evictions = composition.glyphs().evictions();
-        shadow_draws::text_shadow(command, &layers, state, &mut place, &mut self.shadow_draws)?;
+        let scale = shadow_draws::scale_of(&self.matrix);
+        let clip = state.device_clip;
+        shadow_draws::text_shadow(command, &layers, scale, clip, &mut place, &mut self.shadow_draws)?;
         // The masks of the layers placed before the masks were dropped are gone.
         if composition.glyphs().evictions() != evictions {
             self.shadow_draws.clear();
             return Err(LeafFallback::TextMask);
-        }
-        Ok(())
-    }
-
-    /// The layers of a text shadow under a matrix that scales x and y apart, turns or skews, as the Skia player draws
-    /// each: the glyphs of the run at the offset of the layer, in the color of the layer without its alpha, in a layer
-    /// whose filter gives their shadow alone. Skia blurs each axis by its own scale. Under a matrix that does more than
-    /// scale and translate, the glyphs and their shadow are in a space of their own, see `LayerSpace`. The draws go to
-    /// the list at once.
-    fn text_shadow_through_filters(
-        &mut self,
-        command: &PaintTextShadow,
-        layers: &[TextShadowLayer],
-        glyphs: &[u8],
-        placement: &Placement,
-    ) -> Result<(), LeafFallback> {
-        let matrix = normalized_perspective(&self.matrix);
-        let space = match MatrixClass::of(&matrix) {
-            MatrixClass::Perspective => return Err(LeafFallback::Perspective),
-            MatrixClass::ScaleTranslate if matrix.elements[0][0] > 0.0 && matrix.elements[1][1] > 0.0 => None,
-            _ => Some(LayerSpace::of(&matrix).ok_or(LeafFallback::Matrix)?),
-        };
-        let m = &matrix.elements;
-        let canvas = match &space {
-            None => RunMatrix {
-                a: m[0][0],
-                b: 0.0,
-                c: 0.0,
-                d: m[1][1],
-                e: m[0][3],
-                f: m[1][3],
-            },
-            Some(space) => RunMatrix {
-                a: space.scale_x,
-                b: 0.0,
-                c: 0.0,
-                d: space.scale_y,
-                e: 0.0,
-                f: 0.0,
-            },
-        };
-        let clip = match &space {
-            None => Edges::of(placement.scissor),
-            Some(space) => space.edges_in_space(Edges::of(placement.scissor)),
-        };
-        if clip.is_empty() {
-            return Ok(());
-        }
-        let matrix_of_layer = |rounded_offset| matrix_of_shadow_layer(command, &canvas, rounded_offset);
-        let strike = matrix_of_layer(IntPoint { x: 0, y: 0 }).unwrap_or(canvas);
-        // NB: Text shadows are gray.
-        let request = self
-            .glyph_request(command.font_id.0, command.scale, command.font_smoothing)
-            .with_matrix(strike.a, strike.d, strike.c, strike.b);
-        for layer in layers {
-            if layer.color.alpha() == 0 {
-                continue;
-            }
-            let sigma = shadow_draws::sigma_of(layer.blur_radius);
-            let (sigma_x, sigma_y) = (sigma * canvas.a, sigma * canvas.d);
-            let largest = sigma_x.max(sigma_y);
-            if largest.is_nan() || largest > shadow_draws::LARGEST_SIGMA {
-                return Err(LeafFallback::ShadowLargeBlur);
-            }
-            let (reach_x, reach_y) = (shadow_draws::blur_reach(sigma_x), shadow_draws::blur_reach(sigma_y));
-            let state = FfiCanvasState {
-                is_scale_translate: true,
-                scale_x: canvas.a,
-                scale_y: canvas.d,
-                translate_x: canvas.e,
-                translate_y: canvas.f,
-                clip_is_rect: true,
-                device_clip: clip.to_int_rect().inflated(reach_x, reach_y),
-                draws_lcd_text: false,
-            };
-            let run = RunToPlace {
-                glyphs,
-                scale: command.scale,
-                translation: FloatPoint {
-                    x: command.translation.x + layer.offset.x,
-                    y: command.translation.y + layer.offset.y,
-                },
-                color: layer.color.with_alpha(255),
-                state: &state,
-                matrix: matrix_of_layer(layer.rounded_offset),
-                alpha_of_color: true,
-                snaps_baseline: true,
-            };
-            let mut masks = Vec::new();
-            let draws = self
-                .composition
-                .place_glyph_run(&request, &run, &mut masks)
-                .map_err(LeafFallback::from_run_fallback)?;
-            let Some(held) = masks
-                .iter()
-                .filter(|_| draws)
-                .map(|mask| IntRect::new(mask.x, mask.y, mask.location.rect.width, mask.location.rect.height))
-                .filter(|rect| !rect.is_empty())
-                .reduce(|a, b| a.united(b))
-            else {
-                continue;
-            };
-            let output = Edges::of(held.inflated(reach_x, reach_y))
-                .intersected(clip)
-                .to_int_rect();
-            if output.is_empty() {
-                continue;
-            }
-            let (texture, part) = self
-                .composition
-                .take_layer_part(held, self.size)
-                .ok_or(LeafFallback::ShadowTooLarge)?;
-            let mut list = DrawList::of_part(texture.clone(), part);
-            list.draws.push(ListedDraw::Clear);
-            list.push_glyphs(&Placement::rect(held), GpuColor::from_argb(run.color.0), &masks);
-            self.queue(list);
-            let graph = OwnedGraph::shadow_only(sigma_x, sigma_y, GpuColor::from_argb(layer.color.0));
-            let filtered = FilterDrawKind::Filtered {
-                texture: texture.clone(),
-                source: to_gpu_int_rect(held.translated(-part.x, -part.y)),
-                x: held.x,
-                y: held.y,
-                opacity: 1.0,
-                blend_mode: BlendMode::SourceOver,
-            };
-            self.make_room(placement, None, &NativeDraw::Images);
-            let Some(space) = &space else {
-                let parent = current(&mut self.lists);
-                parent.push_filter(placement, FilterDraw { graph, kind: filtered });
-                parent.textures_to_release.push(texture);
-                continue;
-            };
-            let (result, result_part) = self
-                .composition
-                .take_layer_part(output, self.size)
-                .ok_or(LeafFallback::ShadowTooLarge)?;
-            let mut list = DrawList::of_part(result.clone(), result_part);
-            list.draws.push(ListedDraw::Clear);
-            list.push_filter(&Placement::rect(output), FilterDraw { graph, kind: filtered });
-            list.textures_to_release.push(texture);
-            self.queue(list);
-            let parent = current(&mut self.lists);
-            parent.push(
-                placement,
-                ListedDraw::Texture(Box::new(TextureDraw {
-                    texture: result.clone(),
-                    source: to_gpu_rect(output.translated(-result_part.x, -result_part.y).to_float()),
-                    destination: to_gpu_rect(output.to_float()),
-                    transform: Transform {
-                        elements: LayerSpace::as_matrix(space.to_parent).elements,
-                    },
-                    filter: Filter::Bilinear,
-                    opacity: 1.0,
-                    blend_mode: BlendMode::SourceOver,
-                })),
-            );
-            parent.textures_to_release.push(result);
         }
         Ok(())
     }
