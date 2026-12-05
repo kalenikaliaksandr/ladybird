@@ -4277,39 +4277,7 @@ impl<'a> GpuPainter<'a> {
         if !matches!(top.opener, Opener::Clip(ClipElement::Polygon(_))) {
             return None;
         }
-        let m = &self.state.matrix().elements;
-        let rect = layer.content_bounds.value;
-        let (mut left, mut top_edge, mut right, mut bottom) =
-            (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
-        for (x, y) in [
-            (rect.x, rect.y),
-            (rect.x + rect.width, rect.y),
-            (rect.x, rect.y + rect.height),
-            (rect.x + rect.width, rect.y + rect.height),
-        ] {
-            let w = m[3][0] * x + m[3][1] * y + m[3][3];
-            // NB: A corner near the horizon maps far away, where the bounds hold more than a part needs.
-            if w.is_nan() || w <= 1.0 / 16.0 {
-                return None;
-            }
-            let (device_x, device_y) = (
-                (m[0][0] * x + m[0][1] * y + m[0][3]) / w,
-                (m[1][0] * x + m[1][1] * y + m[1][3]) / w,
-            );
-            left = left.min(device_x);
-            top_edge = top_edge.min(device_y);
-            right = right.max(device_x);
-            bottom = bottom.max(device_y);
-        }
-        // Content that the replay moves in z within the layer lands a little apart from the plane of the layer.
-        const MARGIN: f32 = 2.0;
-        let edge = |value: f32| value.clamp(-(1 << 24) as f32, (1 << 24) as f32) as i32;
-        let projected = Edges {
-            left: edge((left - MARGIN).floor()),
-            top: edge((top_edge - MARGIN).floor()),
-            right: edge((right + MARGIN).ceil()),
-            bottom: edge((bottom + MARGIN).ceil()),
-        };
+        let projected = canvas_state::projected_content_bounds(&self.state.matrix(), layer)?;
         let bounds = below.bounds().intersected(projected);
         (!bounds.is_empty()).then_some(bounds)
     }

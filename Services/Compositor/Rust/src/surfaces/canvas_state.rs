@@ -563,16 +563,52 @@ impl CanvasState {
     }
 
     /// The content bounds of a layer pushed now, mapped and rounded out as Skia rounds the bounds of a layer, in pixels
-    /// of the target. None where they are not known, as under perspective. Every pixel that the layer draws inside lies
-    /// within them.
+    /// of the target, or under perspective the pixels that they project to, see `projected_content_bounds()`. None
+    /// where they are not known. Every pixel that the layer draws inside lies within them.
     pub fn layer_content_bounds(&self, layer: &ReplayLayer) -> Option<Edges> {
         let device = normalized_perspective(&self.top().matrix);
-        layer
-            .content_bounds
-            .has_value
-            .then(|| content_bounds_under(&device, layer))
-            .flatten()
+        if !layer.content_bounds.has_value {
+            return None;
+        }
+        content_bounds_under(&device, layer).or_else(|| projected_content_bounds(&self.top().matrix, layer))
     }
+}
+
+/// The pixels that the content bounds of a layer project to under the matrix, which can have perspective, with a margin
+/// for content that the replay moves in z within the layer, a little apart from the plane of the layer. None where a
+/// corner lies behind the viewer or near the horizon, where the bounds would hold far more than the content draws.
+pub fn projected_content_bounds(matrix: &FloatMatrix4x4, layer: &ReplayLayer) -> Option<Edges> {
+    let m = &matrix.elements;
+    let rect = layer.content_bounds.value;
+    let (mut left, mut top, mut right, mut bottom) =
+        (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for (x, y) in [
+        (rect.x, rect.y),
+        (rect.x + rect.width, rect.y),
+        (rect.x, rect.y + rect.height),
+        (rect.x + rect.width, rect.y + rect.height),
+    ] {
+        let w = m[3][0] * x + m[3][1] * y + m[3][3];
+        if w.is_nan() || w <= 1.0 / 16.0 {
+            return None;
+        }
+        let (device_x, device_y) = (
+            (m[0][0] * x + m[0][1] * y + m[0][3]) / w,
+            (m[1][0] * x + m[1][1] * y + m[1][3]) / w,
+        );
+        left = left.min(device_x);
+        top = top.min(device_y);
+        right = right.max(device_x);
+        bottom = bottom.max(device_y);
+    }
+    const MARGIN: f32 = 2.0;
+    let edge = |value: f32| value.clamp(-(1 << 24) as f32, (1 << 24) as f32) as i32;
+    Some(Edges {
+        left: edge((left - MARGIN).floor()),
+        top: edge((top - MARGIN).floor()),
+        right: edge((right + MARGIN).ceil()),
+        bottom: edge((bottom + MARGIN).ceil()),
+    })
 }
 
 /// The content bounds of a layer under the matrix, mapped and rounded out as Skia rounds the bounds of a layer. None
