@@ -215,7 +215,7 @@ impl CallHasher {
             | Call::DrawCompositedContext(_)
             | Call::BeginTileRaster(_)
             | Call::EndTileRaster
-            | Call::BeginVectorImage { .. }
+            | Call::BeginVectorImage(_)
             | Call::EndVectorImage
             | Call::DrawSurface(_) => self.unknown = true,
         }

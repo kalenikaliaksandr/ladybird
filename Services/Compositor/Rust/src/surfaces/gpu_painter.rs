@@ -1001,8 +1001,6 @@ pub enum LeafFallback {
     SourceTexture,
     /// The surface drawn is the target of a painter that is open.
     SourceIsTarget,
-    /// Skia strokes the outlines of the glyphs.
-    TextStroke,
     /// The font asks for LCD antialiasing where the GPU does not draw it, as a font smoothing of macOS does.
     TextSubpixelSmoothing,
     /// The font has glyphs in color, and the run is under a matrix that turns, skews or flips, with a color that is not
@@ -1048,7 +1046,7 @@ pub enum LeafFallback {
 }
 
 impl LeafFallback {
-    const ALL: [Self; 38] = [
+    const ALL: [Self; 37] = [
         Self::ClipNotRect,
         Self::Matrix,
         Self::Perspective,
@@ -1066,7 +1064,6 @@ impl LeafFallback {
         Self::Shape,
         Self::SourceTexture,
         Self::SourceIsTarget,
-        Self::TextStroke,
         Self::TextSubpixelSmoothing,
         Self::TextColorGlyphs,
         Self::TextPaths,
@@ -1108,7 +1105,6 @@ impl LeafFallback {
             Self::Shape => "shape",
             Self::SourceTexture => "source_texture",
             Self::SourceIsTarget => "source_is_target",
-            Self::TextStroke => "text_stroke",
             Self::TextSubpixelSmoothing => "text_subpixel_smoothing",
             Self::TextColorGlyphs => "text_color_glyphs",
             Self::TextPaths => "text_paths",
@@ -1633,7 +1629,7 @@ impl<'a> GpuPainter<'a> {
     fn answer_after_giving_up(&self, call: Call<'_>) -> Answer {
         match call {
             Call::BeginTileRaster(_) => Answer::Bool(false),
-            Call::BeginVectorImage { .. } => Answer::VectorImage(VectorImageReplay::Skipped),
+            Call::BeginVectorImage(_) => Answer::VectorImage(VectorImageReplay::Skipped),
             _ => Answer::Nothing,
         }
     }
@@ -1650,7 +1646,7 @@ impl<'a> GpuPainter<'a> {
                 self.pop_level();
                 Answer::Nothing
             }
-            Call::BeginVectorImage { placement, .. } => self.begin_vector_image(placement),
+            Call::BeginVectorImage(placement) => self.begin_vector_image(placement),
             Call::EndVectorImage => {
                 let start = self.vector_images.pop().expect("a vector image began");
                 while self.state.levels().len() > start {
@@ -3157,9 +3153,6 @@ impl<'a> GpuPainter<'a> {
         run: &DrawGlyphRun,
         payload: &[u8],
     ) -> Result<Option<(IntRect, NativeDraw)>, LeafFallback> {
-        if run.stroke_width > 0.0 {
-            return Err(LeafFallback::TextStroke);
-        }
         // Under a matrix that does more than scale by positive factors and translate, the masks are made under the
         // whole matrix, see rule 6 of glyph_masks.rs. A vertical run is a horizontal run under a quarter turn.
         let turn = RunMatrix::of_orientation(run.rect, run.orientation);

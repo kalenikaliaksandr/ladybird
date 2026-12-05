@@ -19,7 +19,7 @@
 //! - FillPath and StrokePath with a linear or radial paint style: the coverage that a path in a color gets, see
 //!   shape_draws.rs, with a linear or a two-point conical gradient in the space of the bounds of the path, times the
 //!   opacity of the command. They mix the colors without premultiplication, in sRGB or in linear light, and do not
-//!   dither. A pattern paint style is drawn by Skia.
+//!   dither.
 //!
 //! The renderer makes the knots of a gradient once, which can take long, see gradient.rs of the renderer. So a cache
 //! keeps each gradient that was made with the identity transform, keyed on all else that makes it, and each draw

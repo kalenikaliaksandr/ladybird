@@ -260,14 +260,10 @@ impl NativeKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
     Text,
-    Gradient,
-    Pattern,
     Shadow,
     Filter,
     /// copy, source-in, source-out, destination-in and destination-atop, which change pixels outside the shape.
     OperatorLayered,
-    /// The blend modes that read the destination, as multiply.
-    OperatorReadsDestination,
     Video,
     PutImageData,
     /// The renderer does not take the clip, as a mask too large.
@@ -291,14 +287,11 @@ pub enum Reason {
 }
 
 impl Reason {
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 15] = [
         Self::Text,
-        Self::Gradient,
-        Self::Pattern,
         Self::Shadow,
         Self::Filter,
         Self::OperatorLayered,
-        Self::OperatorReadsDestination,
         Self::Video,
         Self::PutImageData,
         Self::Clip,
@@ -315,12 +308,9 @@ impl Reason {
     fn name(self) -> &'static str {
         match self {
             Self::Text => "text",
-            Self::Gradient => "gradient",
-            Self::Pattern => "pattern",
             Self::Shadow => "shadow",
             Self::Filter => "filter",
             Self::OperatorLayered => "operator_layered",
-            Self::OperatorReadsDestination => "operator_reads_destination",
             Self::Video => "video",
             Self::PutImageData => "put_image_data",
             Self::Clip => "clip",

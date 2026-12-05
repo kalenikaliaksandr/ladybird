@@ -45,7 +45,7 @@ pub fn class_of(call: &Call<'_>) -> Class {
         | Call::PushTransform(_)
         | Call::Pop => Class::State,
         // The painter replays the records of the image in place, clipped to its rect, as levels of its save stack.
-        Call::BeginVectorImage { .. } | Call::EndVectorImage => Class::State,
+        Call::BeginVectorImage(_) | Call::EndVectorImage => Class::State,
 
         Call::FillRect(_)
         | Call::FillRectWithRoundedCorners(_)
