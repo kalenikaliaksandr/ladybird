@@ -76,9 +76,10 @@ const _: () = {
 
 /// How the pipelines blend the alpha of source-over, see `source_over()`.
 ///
-/// On a GPU of AMD, a draw that blends with the factors (1, 1 - source alpha) loses texels of alpha 1 now and then,
-/// where the two triangles of a quad meet, when the same draw call also holds texels of a lower alpha. With those
-/// factors its drivers let the GPU write a texel of alpha 1 without a read of the destination, and blend the others.
+/// On radv, a draw that blends with the factors (1, 1 - source alpha) loses texels of alpha 1 now and then, where the
+/// two triangles of a quad meet, when the same draw call also holds texels of a lower alpha: with those factors the
+/// GPU writes a texel of alpha 1 without a read of the destination, and blends the others. The read costs GPU time
+/// where draws are opaque, so only radv reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SourceOverAlpha {
     /// The factors (1, 1 - source alpha): a + d * (1 - a). The GPU can write an opaque texel without a read.
@@ -86,19 +87,6 @@ pub(crate) enum SourceOverAlpha {
     /// The factors (1 - destination alpha, 1): a * (1 - d) + d, the same value. The GPU reads the destination for
     /// every texel, so it has no choice between a write and a blend.
     ReadsDestination,
-}
-
-impl SourceOverAlpha {
-    /// The choice for a device, which the renderer makes once: every blend state reads the destination on a GPU of
-    /// AMD, where a Radeon 780M lost texels with two drivers of Mesa. The read costs GPU time where draws are opaque,
-    /// 4 to 9 percent of a frame of scrolled tiles there, so the other devices, which lost no texel, do without it.
-    pub(crate) fn for_device(device: &wgpu::Device) -> Self {
-        if crate::frame::is_amd(device) {
-            Self::ReadsDestination
-        } else {
-            Self::FromSource
-        }
-    }
 }
 
 /// Source-over of premultiplied colors into a target with an alpha channel: s + d * (1 - source alpha). The color has

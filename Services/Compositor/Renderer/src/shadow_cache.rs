@@ -133,16 +133,15 @@ pub(crate) struct NewPlace {
 
 /// How the blurred regions of a frame reach the page.
 ///
-/// On a Radeon 780M, a page that was a render target lost blocks of 4 by 2 texels of new regions now and then. The
-/// blocks kept the texels of the region that was there before, for as long as the cache held the new region: 7 to 9 of
-/// 200,000 regions with a draw into the page, and 9 of 200,000 with a copy into it. A page that only takes copies lost
-/// none of 1,000,000 regions. The scratch textures, which each pass clears, lost none in all of these.
+/// On radv, a page that was a render target lost blocks of 4 by 2 texels of new regions now and then: the blocks kept
+/// the texels of the region that was there before. A page that only takes copies lost none, and neither did the
+/// scratch textures, which each pass clears. So radv takes copies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PageWrites {
     /// The blur along y draws each region into the page, which is a render target: one draw call for all regions.
     Draws,
     /// The blur along y draws each region back into the first scratch texture, and a copy then puts it into the page,
-    /// which is not a render target. A copy took about 1.8 us in the flush and 1.7 us of the GPU on that Radeon.
+    /// which is not a render target.
     Copies,
 }
 
@@ -156,17 +155,6 @@ impl Maker {
             (side, side),
             usage,
         )
-    }
-}
-
-impl PageWrites {
-    /// The choice for a device, which the renderer makes once: copies on a GPU of AMD.
-    pub(crate) fn for_device(device: &wgpu::Device) -> Self {
-        if crate::frame::is_amd(device) {
-            Self::Copies
-        } else {
-            Self::Draws
-        }
     }
 }
 
@@ -212,10 +200,11 @@ impl ShadowCache {
         layout: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
         max_side: u32,
+        page_writes: PageWrites,
     ) -> Self {
         Self {
             enabled: true,
-            page_writes: PageWrites::for_device(device),
+            page_writes,
             maker: Maker {
                 device: device.clone(),
                 layout: layout.clone(),
