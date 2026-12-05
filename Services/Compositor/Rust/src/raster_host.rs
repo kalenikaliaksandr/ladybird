@@ -927,6 +927,18 @@ impl RasterHost {
         }
     }
 
+    /// Flushes the surface that holds the frame of a context that its parent draws. The parent reads the surface as any
+    /// other source: a GPU draw reads the texture, and Skia reads memory, which rule 2 of gpu_composition.rs makes
+    /// current then. So with wgpu painting, no pixels move here, and the work goes to the GPU with the frame of the
+    /// parent.
+    pub fn flush_surface_drawn_by_parent(&self, surface: &Rc<PaintingSurface>) {
+        // SAFETY: The surface is live.
+        unsafe { (self.0.flush_surface)(Rc::as_ptr(surface)) };
+        if let Some(composition) = &self.1 {
+            composition.end_frame("flush");
+        }
+    }
+
     /// Paints into the surface through a painter, which `paint` drives. `content` names what the paint draws, where
     /// the caller has a name for it, see `GpuComposition::paint()`. `paint` can run more than once.
     pub fn paint(
