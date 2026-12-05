@@ -2643,9 +2643,9 @@ impl GpuComposition {
         work_done
     }
 
-    /// Ends the counting for a frame, and logs what it did to the stats log, with the totals so far. Every few seconds,
-    /// the totals also go to the standard error. A flush inside a paint, as of the frame of a context that its parent
-    /// draws, belongs to the frame of the parent.
+    /// Ends the counting for a frame, and logs what it did to the stats log, with the totals so far. With a stats log or
+    /// in the developer mode of paint_check.rs, the totals also go to the standard error every few seconds. A flush
+    /// inside a paint, as of the frame of a context that its parent draws, belongs to the frame of the parent.
     pub fn end_frame(&self, ended_by: &str) {
         if self.paint_depth.get() > 0 {
             return;
@@ -2673,7 +2673,8 @@ impl GpuComposition {
         total.add(&frame);
         // The event of a frame costs more than the counting, so it is only made where a stats log takes it.
         // SAFETY: The host outlives this.
-        if unsafe { (self.host.has_stats_log)(self.host.host) } {
+        let has_stats_log = unsafe { (self.host.has_stats_log)(self.host.host) };
+        if has_stats_log {
             let json = format!(
                 "{{\"ended_by\":\"{ended_by}\",\"frame\":{},\"total\":{},\"glyph_atlas\":{},\"image_textures\":{},\
                  \"path_coverage_cache\":{},\"gradient_cache\":{},\"contents_for_skia\":{}}}",
@@ -2685,14 +2686,7 @@ impl GpuComposition {
                 self.gradient_cache_json(),
                 self.contents_for_skia.borrow().last_asked.len()
             );
-            // SAFETY: The host outlives this, and reads the name and the data during the call.
-            unsafe {
-                (self.host.log_stats_event)(
-                    self.host.host,
-                    ak::Span::new(b"gpu_composition".as_slice()),
-                    ak::Span::new(json.as_bytes()),
-                );
-            }
+            self.log_stats_event("gpu_composition", &json);
         }
         drop(total);
         // The check of paint_check.rs logs its totals more often, as the processes of tests live only for a short time.
@@ -2701,7 +2695,7 @@ impl GpuComposition {
         } else {
             TOTALS_LOG_INTERVAL
         };
-        if self.totals_logged_at.get().elapsed() >= interval {
+        if (has_stats_log || self.paint_check.is_some()) && self.totals_logged_at.get().elapsed() >= interval {
             self.totals_logged_at.set(Instant::now());
             self.log_totals();
         }
