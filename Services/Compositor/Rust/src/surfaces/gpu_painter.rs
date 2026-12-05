@@ -2179,42 +2179,9 @@ impl<'a> GpuPainter<'a> {
                 if self.composition.is_target_of_open_painter(&source) {
                     return Err(LeafFallback::SourceIsTarget);
                 }
-                // Skia copies the pixels where the source rect lands on whole pixels at its own size, whatever the
-                // sampling. Other draws filter and antialias their edges, as an image rect.
-                let upright = state.is_scale_translate && state.scale_x > 0.0 && state.scale_y > 0.0;
-                let copy = upright
-                    .then(|| whole_pixel_rect(&state, draw.dst_rect))
-                    .flatten()
-                    .zip(whole_rect(draw.src_rect))
-                    .filter(|(destination, source_rect)| {
-                        source_rect.width == destination.width
-                            && source_rect.height == destination.height
-                            && gpu_composition::rect_of_size(source.size()).contains_rect(*source_rect)
-                    });
-                let Some((destination, source_rect)) = copy else {
-                    return Ok(self
-                        .native_composited_context(&state, &source, draw)?
-                        .map(|(scissor, draw)| (place(scissor), draw)));
-                };
-                if destination.intersected(clip).is_empty() {
-                    return Ok(None);
-                }
-                let texture = self
-                    .composition
-                    .current_texture_of(&source)
-                    .map_err(LeafFallback::from_surface_fallback)?;
-                Ok(Some((
-                    place(clip),
-                    NativeDraw::Draw(ListedDraw::Texture(Box::new(TextureDraw {
-                        texture,
-                        source: to_gpu_rect(source_rect.to_float()),
-                        destination: to_gpu_rect(destination.to_float()),
-                        transform: Transform::IDENTITY,
-                        filter: Filter::Nearest,
-                        opacity: 1.0,
-                        blend_mode: BlendMode::SourceOver,
-                    }))),
-                )))
+                Ok(self
+                    .native_composited_context(&state, &source, draw)?
+                    .map(|(scissor, draw)| (place(scissor), draw)))
             }
             ItemDraw::Offscreen(_) => unreachable!("an offscreen is not a leaf"),
         }
@@ -2933,7 +2900,7 @@ impl<'a> GpuPainter<'a> {
         Ok(Some((clip, NativeDraw::Images)))
     }
 
-    /// The draw of the frame of another context that Skia does not copy, as an image rect, as DrawCanvas draws.
+    /// The draw of the frame of another context, as an image rect, as DrawCanvas draws.
     fn native_composited_context(
         &mut self,
         state: &FfiCanvasState,
@@ -4503,21 +4470,6 @@ fn matrix_of_shadow_layer(
         command.orientation,
     )
     .map(|turn| canvas.after(&turn))
-}
-
-/// The pixels that a rect covers under a matrix that only scales and translates, where every edge lands on a whole
-/// pixel. Skia fills exactly those pixels then, with or without antialiasing. None for other rects.
-fn whole_pixel_rect(state: &FfiCanvasState, rect: FloatRect) -> Option<IntRect> {
-    shape_draws::whole_pixels(map_scale_translate(state, rect))
-}
-
-fn whole_rect(rect: FloatRect) -> Option<IntRect> {
-    let edges = [rect.x, rect.y, rect.width, rect.height];
-    let fits = |value: f32| value.is_finite() && value == value.floor() && value.abs() < 1e9;
-    edges
-        .iter()
-        .all(|edge| fits(*edge))
-        .then(|| IntRect::new(rect.x as i32, rect.y as i32, rect.width as i32, rect.height as i32))
 }
 
 fn to_gpu_rect(rect: FloatRect) -> Rect {
