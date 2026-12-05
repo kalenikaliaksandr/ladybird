@@ -55,6 +55,21 @@ pub fn memory_hints() -> wgpu::MemoryHints {
     }
 }
 
+/// The limits that the renderer asks for, for `GpuDevice::create()` and for callers that open the device in another way.
+///
+/// A 2D renderer needs no compute and no storage buffers, so it asks for what WebGL 2 has. Only its textures can be as
+/// large as the adapter allows. D3D12 makes one shader-visible heap for `max_non_sampler_bindings` views as it opens the
+/// device, and wgpu's default of 1,000,000 views took 28.5 MiB of video memory on a Radeon RX 9070 XT. A bind group
+/// holds its views in the heap while it lives, a few for each texture and list of the renderer, so 65,536 views leave
+/// room for tens of thousands of textures; all scenes of the check harness draw with 2,048. Other backends do not use
+/// this limit.
+pub fn limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
+    wgpu::Limits {
+        max_non_sampler_bindings: 65_536,
+        ..wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits())
+    }
+}
+
 /// The color that the self-check clears to. Each channel converts to a float and back without a change.
 const SELF_CHECK_COLOR: [u8; 4] = [0x33, 0x66, 0x99, 0xff];
 
@@ -94,13 +109,12 @@ impl GpuDevice {
         };
         let adapter = adapter.ok_or("No GPU adapter fits")?;
 
-        // A 2D renderer needs no compute and no storage buffers, so it asks for what WebGL 2 has. Only its textures
-        // can be as large as the adapter allows. Dual-source blending, where the adapter has it, lets the renderer
-        // draw LCD masks, see `Renderer::supports_lcd_masks()`.
+        // Dual-source blending, where the adapter has it, lets the renderer draw LCD masks, see
+        // `Renderer::supports_lcd_masks()`.
         let descriptor = wgpu::DeviceDescriptor {
             label: Some("Compositor"),
             required_features: adapter.features() & wgpu::Features::DUAL_SOURCE_BLENDING,
-            required_limits: wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
+            required_limits: limits(&adapter),
             memory_hints: memory_hints(),
             ..Default::default()
         };
