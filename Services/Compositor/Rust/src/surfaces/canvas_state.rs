@@ -617,61 +617,57 @@ pub fn map_rect_scale_translate(matrix: &FloatMatrix4x4, rect: [f32; 4]) -> [f32
     ]
 }
 
-/// See SkMatrixPriv::MapRect() for a 4x4 matrix, which clips to w > 0 under perspective.
+/// The bounds of the part of a rect (left, top, right, bottom) in front of the viewer under the matrix, in pixels, see
+/// `projected_corners()`. Where no part is in front, the bounds are empty: (inf, inf, -inf, -inf).
 pub fn map_rect_4x4(matrix: &FloatMatrix4x4, rect: [f32; 4]) -> [f32; 4] {
+    projected_corners(matrix, rect).iter().fold(
+        [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY],
+        |bounds, [x, y]| {
+            [
+                bounds[0].min(*x),
+                bounds[1].min(*y),
+                bounds[2].max(*x),
+                bounds[3].max(*y),
+            ]
+        },
+    )
+}
+
+/// The least w of a point that is drawn. A point with a smaller w is behind the viewer, or too near to the plane of the
+/// viewer.
+const NEAREST_W: f32 = 1.0 / 16384.0;
+
+/// The corners of the part of a rect (left, top, right, bottom) in front of the viewer under the matrix, mapped to
+/// pixels, in order around that part. The rect is cut where w is `NEAREST_W`. Empty where no part is in front.
+pub fn projected_corners(matrix: &FloatMatrix4x4, rect: [f32; 4]) -> Vec<[f32; 2]> {
     let m = &matrix.elements;
-    let has_perspective = m[3][0] != 0.0 || m[3][1] != 0.0 || m[3][2] != 0.0 || m[3][3] != 1.0;
-    // Skia's min() of vectors, lane by lane.
-    let min = |a: [f32; 4], b: [f32; 4]| -> [f32; 4] { std::array::from_fn(|i| if b[i] < a[i] { b[i] } else { a[i] }) };
-    const FLIP: [f32; 4] = [1.0, 1.0, -1.0, -1.0];
     let [left, top, right, bottom] = rect;
-    if !has_perspective {
-        // map_rect_affine()
-        let c0: [f32; 4] = std::array::from_fn(|i| [m[0][0], m[1][0]][i % 2] * FLIP[i]);
-        let c1: [f32; 4] = std::array::from_fn(|i| [m[0][1], m[1][1]][i % 2] * FLIP[i]);
-        let c3: [f32; 4] = std::array::from_fn(|i| [m[0][3], m[1][3]][i % 2]);
-        let corner = |x: f32, y: f32| -> [f32; 4] { std::array::from_fn(|i| c0[i] * x + c1[i] * y) };
-        let lowest = min(
-            min(corner(left, top), corner(right, top)),
-            min(corner(left, bottom), corner(right, bottom)),
-        );
-        return std::array::from_fn(|i| c3[i] + FLIP[i] * lowest[i]);
-    }
-    // map_rect_perspective()
-    let column = |c: usize| -> [f32; 4] { std::array::from_fn(|i| m[i][c]) };
-    let (c0, c1, c3) = (column(0), column(1), column(3));
-    let corner = |x: f32, y: f32| -> [f32; 4] { std::array::from_fn(|i| c0[i] * x + c1[i] * y + c3[i]) };
-    let (top_left, top_right) = (corner(left, top), corner(right, top));
-    let (bottom_left, bottom_right) = (corner(left, bottom), corner(right, bottom));
-    const W0_PLANE_DISTANCE: f32 = 1.0 / (1 << 14) as f32;
-    let project = |p0: [f32; 4], p1: [f32; 4], p2: [f32; 4]| -> [f32; 4] {
-        let w0 = p0[3];
-        if w0 >= W0_PLANE_DISTANCE {
-            return std::array::from_fn(|i| FLIP[i] * p0[i % 2] / w0);
+    let corners = [(left, top), (right, top), (right, bottom), (left, bottom)].map(|(x, y)| {
+        [
+            m[0][0] * x + m[0][1] * y + m[0][3],
+            m[1][0] * x + m[1][1] * y + m[1][3],
+            m[3][0] * x + m[3][1] * y + m[3][3],
+        ]
+    });
+    let mut kept = Vec::with_capacity(8);
+    for (index, from) in corners.iter().enumerate() {
+        let to = corners[(index + 1) % corners.len()];
+        let (from_in, to_in) = (from[2] >= NEAREST_W, to[2] >= NEAREST_W);
+        if from_in {
+            kept.push(*from);
         }
-        let clip = |p: [f32; 4]| -> [f32; 4] {
-            let w = p[3];
-            if w >= W0_PLANE_DISTANCE {
-                let t = (W0_PLANE_DISTANCE - w0) / (w - w0);
-                let point: [f32; 2] = std::array::from_fn(|i| (t * p[i] + (1.0 - t) * p0[i]) / W0_PLANE_DISTANCE);
-                std::array::from_fn(|i| FLIP[i] * point[i % 2])
-            } else {
-                [f32::INFINITY; 4]
-            }
-        };
-        min(clip(p1), clip(p2))
-    };
-    let lowest = min(
-        min(
-            project(top_left, top_right, bottom_left),
-            project(top_right, bottom_right, top_left),
-        ),
-        min(
-            project(bottom_right, bottom_left, top_right),
-            project(bottom_left, top_left, bottom_right),
-        ),
-    );
-    std::array::from_fn(|i| FLIP[i] * lowest[i])
+        if from_in != to_in {
+            let t = (NEAREST_W - from[2]) / (to[2] - from[2]);
+            kept.push([
+                from[0] + t * (to[0] - from[0]),
+                from[1] + t * (to[1] - from[1]),
+                NEAREST_W,
+            ]);
+        }
+    }
+    kept.iter()
+        .map(|point| [point[0] / point[2], point[1] / point[2]])
+        .collect()
 }
 
 /// Skia's nearly_integral(): within 1/8 of a pixel of a whole pixel, which its antialiasing does not tell apart.

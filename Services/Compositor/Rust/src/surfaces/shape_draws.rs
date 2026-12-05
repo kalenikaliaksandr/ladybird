@@ -33,11 +33,11 @@
 //!
 //! Rects and rounded rects under a matrix that scales by positive factors and translates are mapped to pixels as Skia
 //! maps them, as the clips of native_clips.rs are, so that a fill, a ring and a clip of the same shape cover the same
-//! pixels. A shape with a part behind the viewer is left to Skia, which cuts it at the plane of the viewer, except a
-//! rect of a color, which is cut there as Skia cuts it, see `fill_rect_behind_viewer()`.
+//! pixels. A shape with a part behind the viewer is left to Skia, except a rect of a color, see
+//! `fill_rect_behind_viewer()`.
 
 use crate::surfaces::canvas_state::{
-    is_scale_translate, map_rect_4x4, map_rect_scale_translate, normalized_perspective, round_to_int,
+    is_scale_translate, map_rect_4x4, map_rect_scale_translate, normalized_perspective, projected_corners, round_to_int,
 };
 use crate::surfaces::gpu_painter::LeafFallback;
 use crate::surfaces::gradient_draws::{self, Fill, GradientCache};
@@ -439,11 +439,8 @@ pub(super) fn fill_rect(
     Ok(())
 }
 
-/// Where Skia cuts a shape under perspective in front of the viewer: at w = 1/16384, as SkMatrixPriv::MapRect() cuts.
-const NEAREST_W: f64 = 1.0 / 16384.0;
-
-/// An antialiased rect of a color under perspective, with a part behind the viewer. Skia was measured to fill the part
-/// in front of the plane where w is `NEAREST_W`, mapped to pixels, which is a convex polygon.
+/// An antialiased rect of a color under perspective, with a part behind the viewer: the part in front, see
+/// `projected_corners()`, which is a convex polygon.
 fn fill_rect_behind_viewer(
     context: &mut ShapeContext<'_>,
     rect: Rect,
@@ -451,68 +448,25 @@ fn fill_rect_behind_viewer(
     blend_mode: BlendMode,
     out: &mut Shapes,
 ) -> Result<(), LeafFallback> {
-    let m = context.matrix.elements.map(|row| row.map(f64::from));
-    let corners = [
-        (rect.x, rect.y),
-        (rect.x + rect.width, rect.y),
-        (rect.x + rect.width, rect.y + rect.height),
-        (rect.x, rect.y + rect.height),
-    ]
-    .map(|(x, y)| {
-        let (x, y) = (f64::from(x), f64::from(y));
-        [
-            m[0][0] * x + m[0][1] * y + m[0][3],
-            m[1][0] * x + m[1][1] * y + m[1][3],
-            m[3][0] * x + m[3][1] * y + m[3][3],
-        ]
-    });
-    if !corners.iter().flatten().all(|value| value.is_finite()) {
-        return Err(LeafFallback::Perspective);
-    }
-    // The polygon cut at the plane, edge by edge.
-    let mut kept: Vec<[f64; 3]> = Vec::with_capacity(8);
-    for index in 0..corners.len() {
-        let (from, to) = (corners[index], corners[(index + 1) % corners.len()]);
-        let (from_in, to_in) = (from[2] >= NEAREST_W, to[2] >= NEAREST_W);
-        if from_in {
-            kept.push(from);
-        }
-        if from_in != to_in {
-            let t = (NEAREST_W - from[2]) / (to[2] - from[2]);
-            kept.push([
-                from[0] + t * (to[0] - from[0]),
-                from[1] + t * (to[1] - from[1]),
-                NEAREST_W,
-            ]);
-        }
-    }
-    if kept.len() < 3 {
+    let edges = [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height];
+    let points = projected_corners(&context.matrix, edges);
+    if points.len() < 3 {
         return Ok(());
     }
-    let points: Vec<Point> = kept
-        .iter()
-        .map(|point| Point::new((point[0] / point[2]) as f32, (point[1] / point[2]) as f32))
-        .collect();
-    if !points.iter().all(|point| point.x.is_finite() && point.y.is_finite()) {
+    if !points.iter().flatten().all(|value| value.is_finite()) {
         return Err(LeafFallback::Perspective);
     }
-    let bounds = points.iter().fold(
-        [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY],
-        |bounds, point| {
-            [
-                bounds[0].min(point.x),
-                bounds[1].min(point.y),
-                bounds[2].max(point.x),
-                bounds[3].max(point.y),
-            ]
-        },
-    );
+    let bounds = map_rect_4x4(&context.matrix, edges);
     let mut key = vec![b'w'];
-    push_floats_key(&mut key, &[rect.x, rect.y, rect.width, rect.height]);
+    push_floats_key(&mut key, &edges);
     push_floats_key(&mut key, context.matrix.elements.as_flattened());
     let elements = || {
-        let mut elements = vec![PathElement::MoveTo(points[0])];
-        elements.extend(points[1..].iter().map(|point| PathElement::LineTo(*point)));
+        let mut elements = vec![PathElement::MoveTo(Point::new(points[0][0], points[0][1]))];
+        elements.extend(
+            points[1..]
+                .iter()
+                .map(|point| PathElement::LineTo(Point::new(point[0], point[1]))),
+        );
         elements.push(PathElement::Close);
         Some(elements)
     };
@@ -1058,10 +1012,7 @@ fn lie_apart(matrix: &FloatMatrix4x4, rects: &[(Rect, CornerRadii)]) -> bool {
     let pixels: Vec<Option<[f32; 4]>> = rects
         .iter()
         .map(|(rect, _)| {
-            let mapped = crate::surfaces::canvas_state::map_rect_4x4(
-                matrix,
-                [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height],
-            );
+            let mapped = map_rect_4x4(matrix, [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height]);
             mapped.iter().all(|edge| edge.is_finite()).then(|| {
                 [
                     mapped[0].floor() - 1.0,
