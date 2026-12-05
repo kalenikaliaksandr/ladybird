@@ -930,8 +930,6 @@ pub enum LeafFallback {
     /// The matrix has perspective, where the rasterizer of paths does not take it, or a corner of the shape is behind
     /// the viewer.
     Perspective,
-    /// Skia draws a stroke without width as a hairline.
-    Hairline,
     /// The shape is filled or stroked with a pattern.
     ShapePaintStyle,
     /// The gradient interpolates in a color space that Skia does not know.
@@ -1003,11 +1001,10 @@ pub enum LeafFallback {
 }
 
 impl LeafFallback {
-    const ALL: [Self; 37] = [
+    const ALL: [Self; 36] = [
         Self::ClipNotRect,
         Self::Matrix,
         Self::Perspective,
-        Self::Hairline,
         Self::ShapePaintStyle,
         Self::GradientColorSpace,
         Self::GradientDegenerate,
@@ -1048,7 +1045,6 @@ impl LeafFallback {
             Self::ClipNotRect => "clip_not_rect",
             Self::Matrix => "matrix",
             Self::Perspective => "perspective",
-            Self::Hairline => "hairline",
             Self::ShapePaintStyle => "shape_paint_style",
             Self::GradientColorSpace => "gradient_color_space",
             Self::GradientDegenerate => "gradient_degenerate",

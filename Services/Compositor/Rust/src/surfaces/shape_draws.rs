@@ -23,8 +23,7 @@
 //!   the stroke, in pieces that only touch where the stroker can cut them so. The rasterizer adds the coverage of the
 //!   pieces, so where the strokes of two subpaths can overlap, or pieces of one stroke still overlap, as where the path
 //!   turns back on itself or its lines are shorter than the stroke is wide, the coverage takes 4 by 4 samples of each
-//!   pixel instead, which gives the area of the union of the pieces. Skia draws a stroke without width as a hairline,
-//!   which is not drawn here.
+//!   pixel instead, which gives the area of the union of the pieces. A stroke without width draws nothing.
 //! - DrawLine: a stroke of the line with butt caps; dotted lines are dashes of no length with round caps, and dashed lines
 //!   dashes as long as their gaps, with the ends moved as the player moves them.
 //! - DrawRect: a stroke of one pixel, which is the rect grown by half a pixel without the rect shrunk by half a pixel.
@@ -1231,9 +1230,9 @@ fn stroke_with_antialiasing(
     out: &mut Shapes,
 ) -> Result<(), LeafFallback> {
     let style = &stroke.style;
-    // Skia draws a stroke without a width as a hairline.
-    if !style.thickness.is_finite() || style.thickness <= 0.0 {
-        return Err(LeafFallback::Hairline);
+    // A stroke without width draws nothing.
+    if style.thickness.is_nan() || style.thickness <= 0.0 {
+        return Ok(());
     }
     if stroke.fill.draws_nothing(stroke.blend_mode) {
         return Ok(());
