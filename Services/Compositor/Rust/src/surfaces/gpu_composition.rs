@@ -932,9 +932,9 @@ impl GpuComposition {
         self.submissions_at_idle_check.replace(submissions) != submissions
     }
 
-    /// Gives back the memory of the renderer that frames make again cheaply, see `Renderer::release_idle()`, and the
-    /// spare textures, once the renderer submitted no work for a while. Where work is pending, the renderer gives back
-    /// nothing and submits nothing.
+    /// Gives back the memory of the renderer that frames make again cheaply, see `Renderer::release_idle()`, the spare
+    /// textures, and the image textures that the last frame did not read, see image_textures.rs, once the renderer
+    /// submitted no work for a while. Where work is pending, the renderer gives back nothing and submits nothing.
     pub fn release_idle(&self) {
         if let Ok(mut renderer) = self.renderer.try_borrow_mut() {
             renderer.release_idle();
@@ -942,6 +942,9 @@ impl GpuComposition {
         // The end of a frame drops the spares that no paint took for SPARE_KEEP_TIME, so without frames they stay.
         if let Ok(mut spares) = self.spare_textures.try_borrow_mut() {
             spares.clear();
+        }
+        if let Ok(mut images) = self.images.try_borrow_mut() {
+            images.release_idle();
         }
         self.move_textures_into_fewer_blocks();
     }
@@ -2784,6 +2787,7 @@ impl GpuComposition {
         self.videos
             .borrow_mut()
             .drop_unused(|key| key & CANVAS_IMAGES_KEY != 0, CANVAS_VIDEO_KEEP_TIME);
+        self.images.borrow_mut().drop_unused(now);
         let mut frame = self.frame.borrow_mut();
         frame.memory_given_back += given_back;
         frame.memory_given_back_bytes += given_back_bytes;

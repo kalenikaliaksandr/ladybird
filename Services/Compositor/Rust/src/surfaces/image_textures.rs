@@ -21,7 +21,12 @@
 //! again, so that they read the pixels they were made for.
 //!
 //! The decoded pixels of a frame stay in memory for as long as the context holds the frame, so the textures take GPU
-//! memory on top of them: 4 bytes per pixel, and a third more where a draw reads mip levels.
+//! memory on top of them: 4 bytes per pixel, and a third more where a draw reads mip levels. A texture is only a copy of
+//! those pixels, which a later draw makes again without a decode. So textures also go when no draw reads them:
+//! - A texture that no draw read for `UNUSED_TEXTURE_KEEP_TIME` goes, also while frames run.
+//! - When the renderer is idle, only the textures that the last frame with draws of images read stay. The content that
+//!   the page shows holds their pixels already, and they are those that a frame that changes the same content reads
+//!   next, as a card under the pointer.
 
 use crate::raster_host::{ColorSpaceKind, FfiColorSpace, FfiImageFramePixels, ImageFramePixelFormat};
 use ak::FastHasher;
@@ -34,6 +39,9 @@ use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
+
+/// A texture that no draw read for this long goes, see the rules at the top.
+pub const UNUSED_TEXTURE_KEEP_TIME: Duration = Duration::from_secs(5);
 
 /// The bytes of GPU memory that the textures of image frames take, with their mip levels, above which those drawn least
 /// recently go.
@@ -76,8 +84,16 @@ struct ImageEntry {
     parts: Vec<(Texture, IntRect)>,
     /// The color space that the texture converts from.
     color_space: ColorSpace,
-    /// The value of the clock at the last draw.
+    /// The value of the clock at the last draw, and the time of that draw.
     last_drawn: u64,
+    drawn_at: Instant,
+}
+
+impl ImageEntry {
+    /// Whether the entry holds GPU memory, which `release()` gives back.
+    fn holds_textures(&self) -> bool {
+        self.texture.is_ok() || !self.parts.is_empty()
+    }
 }
 
 /// What the cache did, since the counters were last taken.
@@ -97,6 +113,9 @@ pub struct ImageCounters {
     pub forgotten: u64,
     /// Mip levels that renders made, which only image draws read.
     pub mip_levels_made: u64,
+    /// Textures dropped as no draw read them for a while or at idle, see the rules at the top, and their bytes.
+    pub released: u64,
+    pub released_bytes: u64,
 }
 
 impl ImageCounters {
@@ -110,12 +129,14 @@ impl ImageCounters {
         self.evicted_bytes += other.evicted_bytes;
         self.forgotten += other.forgotten;
         self.mip_levels_made += other.mip_levels_made;
+        self.released += other.released;
+        self.released_bytes += other.released_bytes;
     }
 
     pub fn to_json(&self) -> String {
         format!(
             "{{\"draws\":{},\"uploads\":{},\"updates\":{},\"upload_bytes\":{},\"uploading_us\":{},\"evictions\":{},\
-             \"evicted_bytes\":{},\"forgotten\":{},\"mip_levels_made\":{}}}",
+             \"evicted_bytes\":{},\"forgotten\":{},\"mip_levels_made\":{},\"released\":{},\"released_bytes\":{}}}",
             self.draws,
             self.uploads,
             self.updates,
@@ -125,6 +146,8 @@ impl ImageCounters {
             self.evicted_bytes,
             self.forgotten,
             self.mip_levels_made,
+            self.released,
+            self.released_bytes,
         )
     }
 }
@@ -134,8 +157,9 @@ pub struct ImageTextures {
     entries: HashMap<ImageKey, ImageEntry, BuildHasherDefault<FastHasher>>,
     /// Advances at each draw.
     clock: u64,
-    /// The value of the clock when the current frame began.
+    /// The value of the clock when the current frame began, and when the last frame that drew images began.
     frame_start: u64,
+    drawing_frame_start: u64,
     counters: ImageCounters,
     /// Kept to save allocations.
     eviction_order: Vec<(u64, ImageKey)>,
@@ -156,6 +180,7 @@ impl ImageTextures {
         };
         self.clock += 1;
         entry.last_drawn = self.clock;
+        entry.drawn_at = Instant::now();
         let texture = entry.texture.clone();
         self.counters.draws += u64::from(texture.is_ok());
         texture
@@ -185,6 +210,7 @@ impl ImageTextures {
                 parts,
                 color_space: renderer_color_space(&pixels.color_space).unwrap_or_default(),
                 last_drawn: self.clock,
+                drawn_at: Instant::now(),
             },
         );
         texture
@@ -357,8 +383,43 @@ impl ImageTextures {
 
     /// Starts a frame: the textures drawn so far can go for the budget.
     pub fn end_frame(&mut self) -> ImageCounters {
+        if self.clock > self.frame_start {
+            self.drawing_frame_start = self.frame_start;
+        }
         self.frame_start = self.clock;
         std::mem::take(&mut self.counters)
+    }
+
+    /// Drops the textures that no draw read for `UNUSED_TEXTURE_KEEP_TIME`.
+    pub fn drop_unused(&mut self, now: Instant) {
+        self.release(|entry| now.duration_since(entry.drawn_at) >= UNUSED_TEXTURE_KEEP_TIME);
+    }
+
+    /// Drops the textures that the last frame with draws of images did not read, for a renderer that is idle.
+    pub fn release_idle(&mut self) {
+        let kept_from = self.drawing_frame_start;
+        self.release(|entry| entry.last_drawn <= kept_from);
+    }
+
+    /// Drops the textures of the entries that `drops` answers true for. The draws that wait in painters keep those that
+    /// they read until they run.
+    fn release(&mut self, drops: impl Fn(&ImageEntry) -> bool) {
+        let (mut released, mut released_bytes) = (0, 0);
+        self.entries.retain(|_, entry| {
+            if !entry.holds_textures() || !drops(entry) {
+                return true;
+            }
+            released += 1;
+            released_bytes += entry.texture.as_ref().map_or(0, Texture::memory_bytes);
+            released_bytes += entry
+                .parts
+                .iter()
+                .map(|(texture, _)| texture.memory_bytes())
+                .sum::<u64>();
+            false
+        });
+        self.counters.released += released;
+        self.counters.released_bytes += released_bytes;
     }
 
     /// The textures, each with the slot that `replace_texture()` takes.
