@@ -26,7 +26,7 @@ const PLOT_SIDE: u32 = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AtlasFormat {
-    /// One byte of coverage per texel. `Draw::DrawMask` and `Draw::DrawMaskTransformed` draw it with a color.
+    /// One byte of coverage per texel. `Draw::DrawMask` draws it with a color.
     Mask,
     /// Premultiplied BGRA, 4 bytes per texel, as `Renderer::upload()` takes it. `Draw::DrawTexture` and
     /// `Draw::DrawImage` draw it from `Atlas::texture()`.
