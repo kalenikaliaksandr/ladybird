@@ -2042,6 +2042,12 @@ impl Renderer {
         self.frame.record_clear_of(&self.device, texture);
     }
 
+    /// Whether every texel of the texture is transparent black for the next work on it: the last work was a clear of
+    /// all of it to transparent black, which waits for the next draw list, see rule 5 of frame.rs.
+    pub fn is_cleared_to_transparent(&self, texture: &Texture) -> bool {
+        self.frame.clear_waiting_for(&texture.texture) == Some(wgpu::Color::TRANSPARENT)
+    }
+
     pub fn frame_counters(&self) -> FrameCounters {
         self.frame.counters
     }

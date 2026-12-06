@@ -1118,6 +1118,24 @@ impl LayerFallback {
     }
 }
 
+/// Why the first layer that the items of a paint open on the target is not drawn in place, see
+/// `GpuPainter::layer_in_place()`.
+#[derive(Clone, Copy)]
+enum LayerNotInPlace {
+    /// It has an opacity, a blend mode, a filter or a backdrop filter.
+    Effects,
+    /// It is a layer of a part of a split 3D plane.
+    Polygon,
+    /// It goes into the target through a clip that is not a rect of whole pixels.
+    ClipShape,
+    /// The target does not start transparent.
+    Target,
+    /// Its bounds are not known, are empty, reach past the target, or hold pixels where its content is not.
+    Bounds,
+}
+
+const LAYER_NOT_IN_PLACE_NAMES: [&str; 5] = ["effects", "polygon", "clip_shape", "target", "bounds"];
+
 counters! {
 #[derive(Clone, Copy)]
 pub struct PainterCounters {
@@ -1165,6 +1183,12 @@ pub struct PainterCounters {
     pub kept_layers_reused: u64,
     /// Layers without effects whose draw went into their parents, see `DrawList::move_into()`.
     pub layers_drawn_in_parent: u64,
+    /// First layers of paints whose items the painter drew into the target, and those that it did not, by
+    /// `LAYER_NOT_IN_PLACE_NAMES`, see `GpuPainter::layer_in_place()`.
+    pub layers_in_place: u64,
+    pub layers_not_in_place: [u64; LAYER_NOT_IN_PLACE_NAMES.len()] => |counters, json| {
+        write_counts(json, "layers_not_in_place", LAYER_NOT_IN_PLACE_NAMES, &counters.layers_not_in_place);
+    },
     /// Native draws and layers whose clip the renderer did not take, by `ClipFallback::ALL`.
     pub clip_fallbacks: [u64; ClipFallback::ALL.len()] => |counters, json| {
         write_counts(json, "clips_not_taken", ClipFallback::ALL.map(ClipFallback::name), &counters.clip_fallbacks);
@@ -1237,6 +1261,10 @@ pub struct GpuPainter<'a> {
     layers: Vec<NativeLayer>,
     /// The pixels where Skia knows the target to be opaque below text, see the docs at the top. Empty where none are.
     opaque_text_background: IntRect,
+    /// Whether every pixel of the target is transparent when the paint begins.
+    target_is_transparent: bool,
+    /// The pixels of the layer whose items draw into the target now, see `layer_in_place()`.
+    layer_in_place: Option<IntRect>,
     /// The masks of the glyph run that is drawn now.
     glyph_masks: Vec<PlacedMask>,
     /// The draws of the image command that is drawn now.
@@ -1272,6 +1300,7 @@ impl<'a> GpuPainter<'a> {
             GpuSide::Texture(side) => side.texture().clone(),
             _ => unreachable!("a painter of the GPU paints into a surface with a texture"),
         };
+        let target_is_transparent = composition.is_cleared_to_transparent(&target_texture);
         composition.painted_targets.borrow_mut().push(target.clone());
         Self {
             composition,
@@ -1309,6 +1338,8 @@ impl<'a> GpuPainter<'a> {
             plain_levels: 0,
             layers: Vec::new(),
             opaque_text_background: IntRect::default(),
+            target_is_transparent,
+            layer_in_place: None,
             glyph_masks: Vec::new(),
             image_draws: Vec::new(),
             shapes: Shapes::default(),
@@ -1770,6 +1801,24 @@ impl<'a> GpuPainter<'a> {
             self.plain_levels -= 1;
             return;
         }
+        if let Some(held) = self.layer_in_place(item, offscreen, (layer, has_effects), level) {
+            self.count_native(row, 2);
+            self.counters.layers_in_place += 1;
+            let target = current(&mut self.lists);
+            if target.draws.is_empty() {
+                target.draws.push(ListedDraw::Clear);
+            }
+            let inside = Level {
+                bounds: Edges::of(held),
+                to_space: self.to_space,
+                mask_rect: None,
+                serial: self.next_serial(),
+            };
+            self.layer_in_place = Some(held);
+            self.items(data, &offscreen.items, offscreen.clip, &inside);
+            self.layer_in_place = None;
+            return;
+        }
         // NB: A layer that the builder made for a part of a split 3D plane is drawn through the polygon of the part, above
         //     the clips of its items, see paint_data.rs.
         let on_polygon = item.clip != offscreen.clip;
@@ -1823,6 +1872,72 @@ impl<'a> GpuPainter<'a> {
                 .and_then(|filter| self.open_layer(layer, filter, LayerRole::Content))
         };
         self.in_layer(data, offscreen, opened, None, kept_bounds.map(|_| index), row);
+    }
+
+    /// The pixels of a layer whose items the painter draws into the target, as if they were drawn into the layer and the
+    /// layer then into the target, or None where it opens the layer. Counts the first layer that the items open on the
+    /// target, by why it is not drawn in place.
+    ///
+    /// A layer is drawn in place where nothing drew into the target in this paint, so the layer is the first item that
+    /// draws, and:
+    /// - it is plain: without `has_effects` (an opacity below 1, a blend mode other than normal, a filter) and without a
+    ///   backdrop filter, and not the layer of a part of a split 3D plane. Its texture then goes into the target as a
+    ///   source-over draw of whole texels;
+    /// - it goes into the target through a rect of whole pixels: a scissor, which holds its bounds;
+    /// - every pixel of the target is transparent: a clear of all of it to transparent black waits, or the painter of
+    ///   the raster of a tile cleared it. A source-over draw of the layer over transparent pixels gives the texels of
+    ///   the layer, so the target gets the bytes that the items give in a transparent layer. A target that starts with
+    ///   a color, as the store that the window shows, or with pixels, as the paints that draw over earlier ones, keeps
+    ///   the layer: a draw inside that blends with what is below would see them;
+    /// - its bounds are known, lie inside the target, and its content fills them, so the texture would hold all of
+    ///   its bounds. The items then draw within those bounds, as in the layer.
+    ///
+    /// The items draw in the same pixels of the target, under the same matrices and clips, in the same order, so draws
+    /// that read what is below them, backdrop filters, layers inside and gradients give the same bytes. What reads the
+    /// layer around them keeps it: the dither of gradients starts at the corner of the layer, a backdrop filter reads
+    /// only the pixels of the layer, and no glyph run inside draws LCD masks.
+    fn layer_in_place(
+        &mut self,
+        item: &Item<'_>,
+        offscreen: &Offscreen<'_>,
+        (layer, has_effects): (&ReplayLayer, bool),
+        level: &Level,
+    ) -> Option<IntRect> {
+        let first = level.serial == self.base.serial
+            && self.layers.is_empty()
+            && self.plain_levels == 0
+            && self.lists.len() == 1
+            && !self.lists[0].drew;
+        if !first {
+            return None;
+        }
+        let plain = !has_effects && layer.backdrop_filter_bytes_size == 0;
+        let bounds = canvas_state::layer_bounds(layer, self.clip.bounds, &normalized_perspective(&self.matrix), Some);
+        let content = canvas_state::layer_content_bounds(&self.matrix, layer);
+        let held = match bounds {
+            LayerBounds::Known(bounds) => Some(bounds.to_int_rect()),
+            LayerBounds::Unknown => None,
+        }
+        .filter(|held| {
+            !held.is_empty()
+                && gpu_composition::rect_of_size(self.size).contains_rect(*held)
+                && content.is_none_or(|content| Edges::of(*held).intersected(content).to_int_rect() == *held)
+        });
+        let reason = if !plain {
+            LayerNotInPlace::Effects
+        } else if item.clip != offscreen.clip {
+            LayerNotInPlace::Polygon
+        } else if !self.clip.whole {
+            LayerNotInPlace::ClipShape
+        } else if !self.target_is_transparent {
+            LayerNotInPlace::Target
+        } else if let Some(held) = held {
+            return Some(held);
+        } else {
+            LayerNotInPlace::Bounds
+        };
+        self.counters.layers_not_in_place[reason as usize] += 1;
+        None
     }
 
     /// Paints the raster of a tile that the command that is drawn now draws, or takes it from the cache, see
@@ -1927,6 +2042,7 @@ impl<'a> GpuPainter<'a> {
             false,
         );
         current(&mut painter.lists).draws.push(ListedDraw::Clear);
+        painter.target_is_transparent = true;
         self.count_native(row, 2);
         let level = Level {
             to_space: native.part.map(|part| FloatMatrix4x4 {
@@ -2430,7 +2546,9 @@ impl<'a> GpuPainter<'a> {
             dither_origin: self
                 .layers
                 .last()
-                .map_or([0, 0], |layer| [layer.bounds.x, layer.bounds.y]),
+                .map(|layer| layer.bounds)
+                .or(self.layer_in_place)
+                .map_or([0, 0], |bounds| [bounds.x, bounds.y]),
             pattern: self
                 .next_tile
                 .as_ref()
@@ -3068,6 +3186,7 @@ impl<'a> GpuPainter<'a> {
         let matrix = self.matrix;
         if background.is_empty()
             || !self.layers.is_empty()
+            || self.layer_in_place.is_some()
             || run.stroke_width != 0.0
             || run.orientation != GlyphRunOrientation::Horizontal
             || !state.draws_lcd_text
@@ -3622,7 +3741,7 @@ impl<'a> GpuPainter<'a> {
             native_clips::radii_of(layer.backdrop_corner_radii),
         );
         // Inside a native layer, Skia reads the backdrop from the pixels of the layer alone.
-        let backdrop = self.layers.last().map(|native| native.layer_bounds);
+        let backdrop = self.backdrop_bounds();
         // NB: Skia sizes such a layer by the clip, without content bounds.
         let plain = ReplayLayer {
             backdrop_filter_bytes: std::ptr::null(),
@@ -3652,6 +3771,15 @@ impl<'a> GpuPainter<'a> {
         );
         self.counters.native_backdrops += 1;
         Ok(Some(level))
+    }
+
+    /// The pixels that a backdrop filter reads: those of the innermost layer, also of one drawn in place, or None for
+    /// all of the target.
+    fn backdrop_bounds(&self) -> Option<IntRect> {
+        self.layers
+            .last()
+            .map(|native| native.layer_bounds)
+            .or(self.layer_in_place)
     }
 
     /// The graph of the backdrop filter of a layer, in pixels of the target.
@@ -3713,7 +3841,7 @@ impl<'a> GpuPainter<'a> {
         }
         let graph = self.backdrop_graph(layer)?;
         // Inside a native layer, Skia reads the backdrop from the pixels of the layer alone.
-        let backdrop = self.layers.last().map(|native| native.layer_bounds);
+        let backdrop = self.backdrop_bounds();
         let state = self.canvas_state();
         let placement = self.placement(&state).map_err(|_| LayerFallback::ClipNotRect)?;
         if placement.scissor.is_empty() {
@@ -3780,7 +3908,7 @@ impl<'a> GpuPainter<'a> {
             return Ok(());
         }
         // Inside a native layer, Skia reads the backdrop from the pixels of the layer alone.
-        let backdrop = self.layers.last().map(|native| native.layer_bounds);
+        let backdrop = self.backdrop_bounds();
         let base_color = GpuColor::from_argb(layer.backdrop_base_color.0);
         if let Ok(graph) = self.backdrop_graph_in(layer, FilterSpace::PIXELS, None)
             && graph.is_pointwise()
