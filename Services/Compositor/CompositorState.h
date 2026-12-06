@@ -230,8 +230,10 @@ private:
     Gfx::PaintingSurface const* wrap_d3d12_resource_as_surface(void* resource, Gfx::IntSize);
     void finish_gpu_work();
     u64 submit_frame(Gfx::PaintingSurface*, bool is_in_texture_of_renderer, int work_done_sync_file);
+#if !defined(AK_OS_WINDOWS)
     void watch_sync_file_of_gpu_work(u64 token, int sync_file);
     void sync_file_of_gpu_work_signaled(u64 token);
+#endif
     void hand_off_once_gpu_work_is_scheduled(u64 token);
     void release_store_later(Web::CompositorContextId, i32 bitmap_id);
     void gpu_work_finished(u64 token);

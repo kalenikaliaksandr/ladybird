@@ -1759,8 +1759,13 @@ u64 CompositorState::submit_frame(Gfx::PaintingSurface* surface, bool is_in_text
     auto token = m_next_gpu_work_token++;
     m_gpu_work_in_flight.set(token);
     if (work_done_sync_file >= 0) {
+#if defined(AK_OS_WINDOWS)
+        // NB: Sync files are files of Unix, so the renderer gives none on Windows.
+        VERIFY_NOT_REACHED();
+#else
         watch_sync_file_of_gpu_work(token, work_done_sync_file);
         return token;
+#endif
     }
     auto& event_loop = Core::EventLoop::current();
     auto did_finish = [self = NonnullRefPtr { *this }, &event_loop, token] {
@@ -1791,6 +1796,7 @@ u64 CompositorState::submit_frame(Gfx::PaintingSurface* surface, bool is_in_text
     return token;
 }
 
+#if !defined(AK_OS_WINDOWS)
 // The event loop waits until the sync file is readable, which it is once the GPU is done with the work. So the frame is
 // delivered then, without polls of the timer.
 void CompositorState::watch_sync_file_of_gpu_work(u64 token, int sync_file)
@@ -1816,6 +1822,7 @@ void CompositorState::sync_file_of_gpu_work_signaled(u64 token)
     RustFFI::compositor_renderer_gpu_device_poll(m_renderer_gpu_device);
     gpu_work_finished(token);
 }
+#endif
 
 void CompositorState::gpu_work_finished(u64 token)
 {
