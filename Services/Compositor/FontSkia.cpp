@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AnyOf.h>
+#include <AK/Array.h>
 #include <AK/Atomic.h>
 #include <AK/Math.h>
 #include <AK/NeverDestroyed.h>
@@ -11,6 +13,7 @@
 #include <AK/TypeCasts.h>
 #include <Compositor/FontSkia.h>
 #include <LibGfx/Font/Font.h>
+#include <LibGfx/Font/FontTable.h>
 #include <LibGfx/RasterizerData.h>
 
 #include <core/SkData.h>
@@ -185,13 +188,22 @@ sk_sp<SkTypeface> typeface_with_variations(Gfx::Font const& font)
 
 }
 
+// Whether the face has glyphs in color.
+static bool has_color_glyph_tables(Gfx::Typeface const& typeface)
+{
+    auto* face = typeface.harfbuzz_typeface();
+    return any_of(Array { "COLR", "CBDT", "sbix", "SVG " }, [&](char const* tag) { return Gfx::face_has_table(face, Gfx::FourCC { tag }); });
+}
+
 // What the compositor keeps with each font.
 struct Gfx::FontRasterizerData final : public Gfx::RasterizerData {
     explicit FontRasterizerData(Font const& font)
-        : typeface(typeface_with_variations(font))
+        : has_color_glyphs(has_color_glyph_tables(font.typeface()))
+        , typeface(typeface_with_variations(font))
     {
     }
 
+    bool has_color_glyphs { false };
     sk_sp<SkTypeface> typeface;
 #if defined(USE_FONTCONFIG)
     // A font is drawn at one scale most of the time, and fontconfig's answer is a pure function of the family, the
@@ -309,6 +321,11 @@ SkSurfaceProps skia_text_surface_properties(u32 flags, [[maybe_unused]] bool all
         return { flags, geometry, 0.2f, 1.2f };
 #endif
     return { flags, geometry };
+}
+
+bool font_has_color_glyphs(Gfx::Font const& font)
+{
+    return font_data(font).has_color_glyphs;
 }
 
 Optional<SkFont> skia_font(Gfx::Font const& font, float scale, [[maybe_unused]] bool requests_lcd_text)

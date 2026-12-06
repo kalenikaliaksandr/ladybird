@@ -9,6 +9,7 @@
 #include <AK/StdLibExtras.h>
 #include <AK/Vector.h>
 #include <Compositor/DisplayListRasterCache.h>
+#include <Compositor/FontSkia.h>
 #include <Compositor/GlyphMasks.h>
 #include <Compositor/SkiaUtils.h>
 #include <LibGfx/Font/Font.h>
@@ -21,7 +22,6 @@
 #    include <AK/NeverDestroyed.h>
 #    include <AK/StringBuilder.h>
 #    include <AK/Time.h>
-#    include <Compositor/FontSkia.h>
 #    include <LibCore/Environment.h>
 #    include <LibCore/File.h>
 #    include <LibCore/Timer.h>
@@ -29,6 +29,7 @@
 
 #if defined(AK_OS_LINUX) && defined(USE_FONTCONFIG)
 #    include <Compositor/GlyphMasksFreeType.h>
+#    include <LibGfx/Font/FontTable.h>
 #    include <LibGfx/Font/GlobalFontConfig.h>
 #elif defined(AK_OS_MACOS)
 #    include <Compositor/GlyphMasksCoreText.h>
@@ -50,15 +51,6 @@ namespace Compositor {
 // Skia draws the glyphs of text larger than this on the device as paths, and smaller text from masks. Skia switches at
 // 256 pixels; the margin keeps clear of how it measures the size.
 static constexpr float largest_text_size_drawn_from_masks = 255;
-
-static bool typeface_has_color_glyphs(SkTypeface const& typeface)
-{
-    for (auto tag : { SkSetFourByteTag('C', 'O', 'L', 'R'), SkSetFourByteTag('C', 'B', 'D', 'T'), SkSetFourByteTag('s', 'b', 'i', 'x'), SkSetFourByteTag('S', 'V', 'G', ' ') }) {
-        if (typeface.getTableSize(tag) > 0)
-            return true;
-    }
-    return false;
-}
 
 #if defined(AK_OS_LINUX) && defined(USE_FONTCONFIG)
 static bool freetype_makes_lcd_masks(SkSurfaceProps const&);
@@ -92,7 +84,7 @@ RustFFI::FfiGlyphRunFont describe_glyph_run_font(Gfx::Font const& font, RustFFI:
         result.drawing = RustFFI::GlyphRunDrawing::Nothing;
         return result;
     }
-    bool has_color_glyphs = typeface_has_color_glyphs(*sk_font->getTypeface());
+    bool has_color_glyphs = font_has_color_glyphs(font);
     // NB: Only FreeType makes LCD masks, and not for fonts with glyphs in color. Where it does not, the run draws gray
     //     coverage.
     bool asks_for_lcd_text = false;
@@ -812,12 +804,12 @@ static bool make_lcd_glyph_masks_from_freetype(Gfx::Font const& font, RustFFI::F
     return true;
 }
 
-static ByteString color_settings_label(SkTypeface const& typeface, Gfx::Font const& font, RustFFI::FfiGlyphRun const& run)
+static ByteString color_settings_label(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run)
 {
     StringBuilder builder;
     builder.append("color"sv);
     for (auto tag : { "COLR"sv, "CBDT"sv, "sbix"sv, "SVG "sv }) {
-        if (typeface.getTableSize(SkSetFourByteTag(tag[0], tag[1], tag[2], tag[3])) > 0)
+        if (Gfx::face_has_table(font.typeface().harfbuzz_typeface(), Gfx::FourCC { tag.characters_without_null_termination() }))
             builder.appendff("+{}", tag.trim_whitespace());
     }
     if (font.synthesis().bold)
@@ -831,7 +823,7 @@ static ByteString color_settings_label(SkTypeface const& typeface, Gfx::Font con
 
 // Makes the masks of glyphs in color with FreeType and HarfBuzz, and those that they leave over with Skia. Answers
 // false where Skia makes all.
-static bool make_color_glyph_masks_from_freetype(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, SkTypeface const& typeface, SkSurfaceProps const& properties, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, void* receiver, GlyphMaskReceiver receive)
+static bool make_color_glyph_masks_from_freetype(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, SkSurfaceProps const& properties, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, void* receiver, GlyphMaskReceiver receive)
 {
     auto producer = mask_producer();
     if (producer == MaskProducer::Skia)
@@ -846,7 +838,7 @@ static bool make_color_glyph_masks_from_freetype(Gfx::Font const& font, RustFFI:
             make_color_glyph_masks_with_freetype(font, run, color, requests, masks, capture, left_over);
             return left_over.is_empty();
         };
-        make_glyph_masks_differentially(font, run, properties, color, requests, true, 0, color_settings_label(typeface, font, run), "FreeType"sv, make_with_freetype, receiver, receive);
+        make_glyph_masks_differentially(font, run, properties, color, requests, true, 0, color_settings_label(font, run), "FreeType"sv, make_with_freetype, receiver, receive);
     }
     count_freetype_masks(MaskKind::Color, requests.size(), left_over);
     log_totals_if_due();
@@ -985,12 +977,12 @@ void make_glyph_masks(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, Sk
 {
     // Each glyph of a font with glyphs in color is drawn alone, and the mask keeps its pixels: by CoreText on macOS, by
     // FreeType and HarfBuzz on Linux, and by Skia elsewhere.
-    if (auto sk_font = skia_font_of_run(font, run, false); sk_font.has_value() && typeface_has_color_glyphs(*sk_font->getTypeface())) {
+    if (font_has_color_glyphs(font)) {
 #if defined(AK_OS_MACOS)
         if (make_glyph_masks_from_core_text(font, run, properties, color, requests, true, receiver, receive))
             return;
 #elif defined(AK_OS_LINUX) && defined(USE_FONTCONFIG)
-        if (make_color_glyph_masks_from_freetype(font, run, *sk_font->getTypeface(), properties, color, requests, receiver, receive))
+        if (make_color_glyph_masks_from_freetype(font, run, properties, color, requests, receiver, receive))
             return;
 #endif
         make_glyph_masks_with_skia(font, run, properties, color, requests, receiver, receive, true);
