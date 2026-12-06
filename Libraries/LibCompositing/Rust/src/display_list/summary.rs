@@ -176,9 +176,6 @@ fn note_referenced_ids(command_type: DisplayListCommandType, payload: &[u8], ids
         T::FillBox
         | T::PaintCaret
         | T::DrawRepeatedTile
-        | T::PaintLinearGradient
-        | T::PaintRadialGradient
-        | T::PaintConicGradient
         | T::PaintOuterBoxShadow
         | T::PaintInnerBoxShadow
         | T::PaintPathBoxShadow
@@ -370,18 +367,6 @@ pub(crate) fn command_blend(
         }
         T::DrawRepeatedTile => Some((
             read_command::<DrawRepeatedTile>(payload).compositing_and_blending_operator,
-            false,
-        )),
-        T::PaintLinearGradient => Some((
-            read_command::<PaintLinearGradient>(payload).compositing_and_blending_operator,
-            false,
-        )),
-        T::PaintRadialGradient => Some((
-            read_command::<PaintRadialGradient>(payload).compositing_and_blending_operator,
-            false,
-        )),
-        T::PaintConicGradient => Some((
-            read_command::<PaintConicGradient>(payload).compositing_and_blending_operator,
             false,
         )),
         T::FillPath => Some((

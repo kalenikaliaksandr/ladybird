@@ -46,7 +46,6 @@
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/ColorSpace.h>
 #include <LibGfx/DecodedImageFrame.h>
-#include <LibGfx/Gradients.h>
 #include <private/SkGainmapShader.h>
 
 namespace Compositor {
@@ -138,6 +137,7 @@ struct DisplayListPlayerSkia::PainterCallbacks {
             .end_isolated_group = [](void* context) { PainterCallbacks::player(context).end_isolated_group(); },
             .begin_tile_raster = [](void* context, RustFFI::TileRaster const* tile) -> bool { return PainterCallbacks::player(context).begin_tile_raster(*tile); },
             .end_tile_raster = [](void* context) { PainterCallbacks::player(context).end_tile_raster(); },
+            .draw_repeated_tile_raster = [](void* context, RustFFI::RepeatedTileRasterDraw const* draw) { PainterCallbacks::player(context).draw_repeated_tile_raster(*draw); },
             .begin_vector_image = [](void* context, RustFFI::VectorImagePlacement const* placement, bool requires_direct_replay) { return PainterCallbacks::player(context).begin_vector_image(*placement, requires_direct_replay); },
             .end_vector_image = [](void* context) { PainterCallbacks::player(context).end_vector_image(); },
             .draw_surface = [](void* context, RustFFI::SurfaceDraw const* draw) { PainterCallbacks::player(context).draw_surface(*draw); },
@@ -375,15 +375,25 @@ static void apply_compositing_and_blending_operator(SkPaint& paint, Gfx::Composi
 void DisplayListPlayerSkia::play_command(FillBox const& command)
 {
     auto corner_radii = inline_objects<Gfx::CornerRadii>(command.corner_radii);
-    if (corner_radii.is_empty()) {
+    auto paints_color = command.paint.kind == DisplayListPaintKind::Color;
+    if (paints_color && corner_radii.is_empty()) {
         fill_rect_with_color(command.rect, command.paint.color, command.compositing_and_blending_operator);
         return;
     }
     SkPaint paint;
     paint.setAntiAlias(true);
-    paint.setColor(to_skia_color(command.paint.color));
+    if (paints_color) {
+        paint.setColor(to_skia_color(command.paint.color));
+    } else {
+        paint.setDither(true);
+        paint.setShader(gradient_shader(command.paint, command.rect.location()));
+    }
     apply_compositing_and_blending_operator(paint, command.compositing_and_blending_operator);
-    surface().canvas().drawRRect(to_skia_rrect(command.rect, corner_radii[0]), paint);
+    auto& canvas = surface().canvas();
+    if (corner_radii.is_empty())
+        canvas.drawRect(to_skia_rect(command.rect), paint);
+    else
+        canvas.drawRRect(to_skia_rrect(command.rect, corner_radii[0]), paint);
 }
 
 void DisplayListPlayerSkia::fill_rect_with_color(Gfx::FloatRect const& fill_rect, Color color, Gfx::CompositingAndBlendingOperator compositing_and_blending_operator)
@@ -780,12 +790,12 @@ void DisplayListPlayerSkia::play_command(DrawTiledDecodedImageFrame const& comma
     canvas.drawRect(to_skia_rect(pattern_rect), paint);
 }
 
-void DisplayListPlayerSkia::play_command(DrawRepeatedTile const& command)
+void DisplayListPlayerSkia::draw_repeated_tile_raster(RustFFI::RepeatedTileRasterDraw const& draw)
 {
     auto image = exchange(m_raster_state->tile_raster_for_next_command, nullptr);
     if (!image)
         return;
-    paint_repeated_image(surface().canvas(), *image, command.dst_rect, command.tile_step, command.scaling_mode, command.compositing_and_blending_operator, command.repeat.x, command.repeat.y);
+    paint_repeated_image(surface().canvas(), *image, draw.dst_rect, draw.tile_step, draw.scaling_mode, draw.compositing_and_blending_operator, draw.repeat.x, draw.repeat.y);
 }
 
 static Gfx::IntSize raster_size_of(RustFFI::TileRaster const& tile)
@@ -919,41 +929,6 @@ static Vector<SkColor4f> to_skia_gradient_colors(ReadonlySpan<Color> color_stop_
     for (auto color : color_stop_colors)
         colors.unchecked_append(to_skia_color4f(color));
     return colors;
-}
-
-void DisplayListPlayerSkia::play_command(PaintLinearGradient const& command)
-{
-    auto color_stop_colors = gradient_colors(command.color_stops);
-    auto color_stop_positions = gradient_positions(command.color_stops);
-    VERIFY(!color_stop_colors.is_empty());
-
-    auto colors = to_skia_gradient_colors(color_stop_colors);
-
-    auto rect = command.gradient_rect.to_type<float>();
-    auto length = calculate_gradient_length<float>(rect.size(), command.gradient_angle);
-
-    // Starting and ending points before rotation (0deg / "to top")
-    auto rect_center = rect.center();
-    auto start = rect_center.translated(0, (.5f - command.first_stop_position) * length);
-    auto end = start.translated(0, command.repeat_length * -length);
-    Array const points { to_skia_point(start), to_skia_point(end) };
-
-    SkMatrix matrix;
-    matrix.setRotate(command.gradient_angle, rect_center.x(), rect_center.y());
-
-    // NB: A gradient that does not repeat extends its first and last colors past its gradient line. Repeating it
-    //     instead puts its first color where the edges of the box sample just past the end of the line.
-    auto tile_mode = command.color_stops.repeating ? SkTileMode::kRepeat : SkTileMode::kClamp;
-    auto color_space = SkColorSpace::MakeSRGB();
-    auto interpolation = to_skia_interpolation(command.interpolation_method);
-    SkGradient gradient { SkGradient::Colors { { colors.data(), colors.size() }, { color_stop_positions.data(), color_stop_positions.size() }, tile_mode, color_space }, interpolation };
-    auto shader = SkShaders::LinearGradient(points.data(), gradient, &matrix);
-
-    SkPaint paint;
-    paint.setDither(true);
-    paint.setShader(shader);
-    apply_compositing_and_blending_operator(paint, command.compositing_and_blending_operator);
-    surface().canvas().drawRect(to_skia_rect(rect), paint);
 }
 
 // Skia scales the blur of a mask filter by how far apart the canvas matrix maps points around the origin of the local
@@ -1200,6 +1175,41 @@ static SkTileMode to_skia_tile_mode(DisplayListGradientSpreadMethod spread_metho
     }
 }
 
+sk_sp<SkShader> DisplayListPlayerSkia::gradient_shader(DisplayListPaint const& paint, Gfx::FloatPoint box_origin) const
+{
+    auto const& gradient = inline_objects<DisplayListGradient>(paint.gradient)[0];
+    auto color_stop_colors = gradient_colors(gradient.color_stops);
+    auto color_stop_positions = gradient_positions(gradient.color_stops);
+    VERIFY(!color_stop_colors.is_empty());
+    auto colors = to_skia_gradient_colors(color_stop_colors);
+    SkGradient skia_gradient {
+        SkGradient::Colors { { colors.data(), colors.size() }, { color_stop_positions.data(), color_stop_positions.size() }, to_skia_tile_mode(gradient.spread_method), SkColorSpace::MakeSRGB() },
+        to_skia_interpolation(gradient.interpolation_method),
+    };
+
+    // The gradient's geometry is in the coordinates of the box.
+    auto matrix = SkMatrix::Translate(box_origin.x(), box_origin.y());
+    if (gradient.transform.has_value())
+        matrix.preConcat(to_skia_matrix(gradient.transform.value()));
+    auto start_point = to_skia_point(gradient.start_point);
+    auto end_point = to_skia_point(gradient.end_point);
+    switch (paint.kind) {
+    case DisplayListPaintKind::LinearGradient: {
+        Array const points { start_point, end_point };
+        return SkShaders::LinearGradient(points.data(), skia_gradient, &matrix);
+    }
+    case DisplayListPaintKind::RadialGradient:
+        if (start_point == end_point && gradient.start_radius == 0)
+            return SkShaders::RadialGradient(start_point, gradient.end_radius, skia_gradient, &matrix);
+        return SkShaders::TwoPointConicalGradient(start_point, gradient.start_radius, end_point, gradient.end_radius, skia_gradient, &matrix);
+    case DisplayListPaintKind::ConicGradient:
+        return SkShaders::SweepGradient(start_point, gradient.start_angle, gradient.end_angle, skia_gradient, &matrix);
+    case DisplayListPaintKind::Color:
+        break;
+    }
+    VERIFY_NOT_REACHED();
+}
+
 template<typename MakeShader>
 static SkPaint gradient_paint_style_to_skia_paint(
     DisplayListGradientPaintStyle const& paint_style,
@@ -1406,69 +1416,6 @@ void DisplayListPlayerSkia::play_command(DrawRect const& command)
     paint.setStrokeWidth(1);
     paint.setColor(to_skia_color(command.color));
     canvas.drawRect(to_skia_rect(rect), paint);
-}
-
-void DisplayListPlayerSkia::play_command(PaintRadialGradient const& command)
-{
-    auto color_stop_colors = gradient_colors(command.color_stops);
-    auto color_stop_positions = gradient_positions(command.color_stops);
-    VERIFY(!color_stop_colors.is_empty());
-
-    auto colors = to_skia_gradient_colors(color_stop_colors);
-
-    auto const& rect = command.rect;
-    auto center = to_skia_point(command.center.translated(command.rect.location()));
-
-    auto const size = command.size.to_type<float>();
-    SkMatrix matrix;
-    // Skia does not support specifying of horizontal and vertical radius's separately,
-    // so instead we apply scale matrix
-    auto const aspect_ratio = size.width() / size.height();
-    auto const sx = isinf(aspect_ratio) ? 1.0f : aspect_ratio;
-    matrix.setScale(sx, 1.0f, center.x(), center.y());
-
-    SkTileMode tile_mode = command.color_stops.repeating ? SkTileMode::kRepeat : SkTileMode::kClamp;
-
-    auto color_space = SkColorSpace::MakeSRGB();
-    auto interpolation = to_skia_interpolation(command.interpolation_method);
-    SkGradient gradient { SkGradient::Colors { { colors.data(), colors.size() }, { color_stop_positions.data(), color_stop_positions.size() }, tile_mode, color_space }, interpolation };
-    auto shader = SkShaders::RadialGradient(center, size.height(), gradient, &matrix);
-
-    SkPaint paint;
-    paint.setDither(true);
-    paint.setAntiAlias(true);
-    paint.setShader(shader);
-    apply_compositing_and_blending_operator(paint, command.compositing_and_blending_operator);
-    surface().canvas().drawRect(to_skia_rect(rect), paint);
-}
-
-void DisplayListPlayerSkia::play_command(PaintConicGradient const& command)
-{
-    auto color_stop_colors = gradient_colors(command.color_stops);
-    auto color_stop_positions = gradient_positions(command.color_stops);
-    VERIFY(!color_stop_colors.is_empty());
-
-    auto colors = to_skia_gradient_colors(color_stop_colors);
-
-    auto const& rect = command.rect;
-    auto center = command.position.translated(rect.location()).to_type<float>();
-
-    SkMatrix matrix;
-    matrix.setRotate(-90 + command.start_angle, center.x(), center.y());
-    auto color_space = SkColorSpace::MakeSRGB();
-    auto interpolation = to_skia_interpolation(command.interpolation_method);
-    SkGradient gradient { SkGradient::Colors { { colors.data(), colors.size() }, { color_stop_positions.data(), color_stop_positions.size() }, SkTileMode::kRepeat, color_space }, interpolation };
-    // The stops' positions run from the first stop's fraction of a turn across as many turns as the gradient's span.
-    auto start_degrees = command.first_stop_position * 360;
-    auto end_degrees = (command.first_stop_position + command.repeat_length) * 360;
-    auto shader = SkShaders::SweepGradient(to_skia_point(center), start_degrees, end_degrees, gradient, &matrix);
-
-    SkPaint paint;
-    paint.setDither(true);
-    paint.setAntiAlias(true);
-    paint.setShader(shader);
-    apply_compositing_and_blending_operator(paint, command.compositing_and_blending_operator);
-    surface().canvas().drawRect(to_skia_rect(rect), paint);
 }
 
 void DisplayListPlayerSkia::begin_isolated_group(RustFFI::IsolatedGroup const& group)

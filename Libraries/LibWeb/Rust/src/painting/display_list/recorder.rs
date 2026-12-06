@@ -101,35 +101,32 @@ impl ColorStops {
         DisplayListGradientColorStops {
             colors: payload.append_colors(&self.colors),
             positions: payload.append_f32s(&self.positions),
-            repeating: self.repeating,
         }
     }
 }
 
+/// A gradient as a fill paints it, in the coordinates of the box it fills: its geometry, whose span of color stops the
+/// color stops fill once they are in the payload. See `DisplayListGradient`.
 #[derive(Clone, Debug, PartialEq)]
-pub struct LinearGradientData {
-    pub gradient_angle: f32,
+pub struct BoxGradient {
+    pub kind: DisplayListPaintKind,
+    pub geometry: DisplayListGradient,
     pub color_stops: ColorStops,
-    pub first_stop_position: f32,
-    pub repeat_length: f32,
-    pub interpolation_method: GradientInterpolationMethod,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct ConicGradientData {
-    pub start_angle: f32,
-    pub color_stops: ColorStops,
-    /// The fraction of a turn the stops' positions start from, and how many turns they run, as for a linear
-    /// gradient's line.
-    pub first_stop_position: f32,
-    pub repeat_length: f32,
-    pub interpolation_method: GradientInterpolationMethod,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct RadialGradientData {
-    pub color_stops: ColorStops,
-    pub interpolation_method: GradientInterpolationMethod,
+impl BoxGradient {
+    fn append_to(&self, color_stops: &ColorStops, payload: &mut CommandPayloadBuilder) -> DisplayListPaint {
+        let color_stops = color_stops.append_to(payload);
+        let gradient = payload.append_objects([DisplayListGradient {
+            color_stops,
+            ..self.geometry
+        }]);
+        DisplayListPaint {
+            kind: self.kind,
+            color: Color::TRANSPARENT,
+            gradient,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -659,22 +656,96 @@ impl DisplayListRecorder {
         compositing_and_blending_operator: CompositingAndBlendingOperator,
         background_color_animation_effect: EffectNodeIndex,
     ) {
+        self.fill_box(
+            rect.to_float(),
+            corner_radii,
+            |_| DisplayListPaint::of_color(color),
+            None,
+            compositing_and_blending_operator,
+            background_color_animation_effect,
+        );
+    }
+
+    /// Fills `rect`, inside the corners that `corner_radii` round, with the paint that `append_paint` writes into the
+    /// payload, whose colors are resolved already, once or in each cell of `tile`.
+    fn fill_box(
+        &mut self,
+        rect: FloatRect,
+        corner_radii: CornerRadii,
+        append_paint: impl FnOnce(&mut CommandPayloadBuilder) -> DisplayListPaint,
+        tile: Option<FillBoxTile>,
+        compositing_and_blending_operator: CompositingAndBlendingOperator,
+        background_color_animation_effect: EffectNodeIndex,
+    ) {
+        let (kept_inline_clips, corner_radii) = self.inline_clips_kept_by_fill(rect, corner_radii);
         let mut payload = CommandPayloadBuilder::new::<FillBox>(&self.builder);
         let corner_radii = if corner_radii.has_any_radius() {
             payload.append_objects([corner_radii])
         } else {
             DisplayListDataSpan::default()
         };
-        self.append_command(
-            &FillBox {
-                rect: rect.to_float(),
-                paint: DisplayListPaint::of_color(color),
-                compositing_and_blending_operator,
-                background_color_animation_effect,
-                corner_radii,
-            },
+        let paint = append_paint(&mut payload);
+        let tile = tile.map_or_else(DisplayListDataSpan::default, |tile| payload.append_objects([tile]));
+        let command = FillBox {
+            rect,
+            paint,
+            compositing_and_blending_operator,
+            background_color_animation_effect,
+            corner_radii,
+            tile,
+        };
+        self.note_record_start(false);
+        self.builder.append_with_inline_state(
+            &command,
             payload.inline_data(),
+            self.context,
+            kept_inline_clips.as_deref().unwrap_or(&self.ambient_inline_clips),
+            self.ambient_inline_transform
+                .filter(|transform| !transform.is_identity()),
         );
+    }
+
+    /// The ambient inline clips that a fill of `rect` keeps, or None where it keeps them all, and the corners it takes
+    /// from them. A fill paints only within its rect and corners, so a clip to a rect that holds the rect cuts nothing
+    /// from it, and neither does a clip to the rect itself with rounded corners once the fill takes those corners.
+    /// Recording either would clip the antialiased edges of the fill a second time.
+    fn inline_clips_kept_by_fill(
+        &self,
+        rect: FloatRect,
+        mut corner_radii: CornerRadii,
+    ) -> (Option<Vec<PendingInlineClip>>, CornerRadii) {
+        if self
+            .ambient_inline_transform
+            .is_some_and(|transform| !transform.is_identity())
+        {
+            return (None, corner_radii);
+        }
+        let is_left_out = |clip: &PendingInlineClip, corner_radii: CornerRadii| {
+            clip.holds_rect(rect)
+                || clip
+                    .corner_radii_of_rounded_rect(rect)
+                    .is_some_and(|clip_corner_radii| {
+                        !corner_radii.has_any_radius() || clip_corner_radii == corner_radii
+                    })
+        };
+        if !self
+            .ambient_inline_clips
+            .iter()
+            .any(|clip| is_left_out(clip, corner_radii))
+        {
+            return (None, corner_radii);
+        }
+        let mut kept = Vec::with_capacity(self.ambient_inline_clips.len());
+        for clip in &self.ambient_inline_clips {
+            if !is_left_out(clip, corner_radii) {
+                kept.push(clip.clone());
+            } else if !corner_radii.has_any_radius()
+                && let Some(clip_corner_radii) = clip.corner_radii_of_rounded_rect(rect)
+            {
+                corner_radii = clip_corner_radii;
+            }
+        }
+        (Some(kept), corner_radii)
     }
 
     pub fn paint_caret(&mut self, rect: IntRect, color: Color, blink_cycle_start_time_ns: i64, should_blink: bool) {
@@ -800,85 +871,27 @@ impl DisplayListRecorder {
         self.append_command(&DrawEllipse { rect, color, thickness }, &[]);
     }
 
-    pub fn fill_rect_with_linear_gradient(
+    pub fn fill_box_with_gradient(
         &mut self,
-        gradient_rect: IntRect,
-        data: &LinearGradientData,
-        compositing_and_blending_operator: CompositingAndBlendingOperator,
-        force_dark_role: ForceDarkRole,
-    ) {
-        if gradient_rect.is_empty() {
-            return;
-        }
-        let resolved_stops = self.resolve_color_stops(&data.color_stops, force_dark_role);
-        let stops = resolved_stops.as_ref().unwrap_or(&data.color_stops);
-        let mut payload = CommandPayloadBuilder::new::<PaintLinearGradient>(&self.builder);
-        let color_stops = stops.append_to(&mut payload);
-        let command = PaintLinearGradient {
-            gradient_rect,
-            gradient_angle: data.gradient_angle,
-            color_stops,
-            first_stop_position: data.first_stop_position,
-            repeat_length: data.repeat_length,
-            interpolation_method: data.interpolation_method,
-            compositing_and_blending_operator,
-        };
-        self.append_command(&command, payload.inline_data());
-    }
-
-    pub fn fill_rect_with_conic_gradient(
-        &mut self,
-        rect: IntRect,
-        data: &ConicGradientData,
-        position: IntPoint,
+        rect: FloatRect,
+        gradient: &BoxGradient,
+        tile: Option<FillBoxTile>,
         compositing_and_blending_operator: CompositingAndBlendingOperator,
         force_dark_role: ForceDarkRole,
     ) {
         if rect.is_empty() {
             return;
         }
-        let resolved_stops = self.resolve_color_stops(&data.color_stops, force_dark_role);
-        let stops = resolved_stops.as_ref().unwrap_or(&data.color_stops);
-        let mut payload = CommandPayloadBuilder::new::<PaintConicGradient>(&self.builder);
-        let color_stops = stops.append_to(&mut payload);
-        let command = PaintConicGradient {
+        let resolved_stops = self.resolve_color_stops(&gradient.color_stops, force_dark_role);
+        let stops = resolved_stops.as_ref().unwrap_or(&gradient.color_stops);
+        self.fill_box(
             rect,
-            start_angle: data.start_angle,
-            color_stops,
-            first_stop_position: data.first_stop_position,
-            repeat_length: data.repeat_length,
-            interpolation_method: data.interpolation_method,
-            position,
+            CornerRadii::default(),
+            |payload| gradient.append_to(stops, payload),
+            tile,
             compositing_and_blending_operator,
-        };
-        self.append_command(&command, payload.inline_data());
-    }
-
-    pub fn fill_rect_with_radial_gradient(
-        &mut self,
-        rect: IntRect,
-        data: &RadialGradientData,
-        center: IntPoint,
-        size: IntSize,
-        compositing_and_blending_operator: CompositingAndBlendingOperator,
-        force_dark_role: ForceDarkRole,
-    ) {
-        if rect.is_empty() {
-            return;
-        }
-        let resolved_stops = self.resolve_color_stops(&data.color_stops, force_dark_role);
-        let stops = resolved_stops.as_ref().unwrap_or(&data.color_stops);
-        let mut payload = CommandPayloadBuilder::new::<PaintRadialGradient>(&self.builder);
-        let color_stops = stops.append_to(&mut payload);
-        let command = PaintRadialGradient {
-            rect,
-            color_stops,
-            interpolation_method: data.interpolation_method,
-            center,
-            size,
-            compositing_and_blending_operator,
-        };
-        self.append_command(&command, payload.inline_data());
+            EffectNodeIndex::NONE,
+        );
     }
 
     pub fn draw_rect(&mut self, rect: IntRect, color: Color, rough: bool, force_dark_role: ForceDarkRole) {
@@ -1177,8 +1190,18 @@ impl DisplayListRecorder {
             compositing_and_blending_operator,
             repeat,
         };
-        self.builder
-            .finish_group_clipped_to(group.group, &command, group.context, clip_rect);
+        // The tile repeats over the whole canvas, so its group clips it to `clip_rect`, unless a clip of the layer
+        // around it keeps it there already: clipping to the same edges twice would clip their antialiasing twice.
+        let clipped_within_clip_rect_already = group
+            .suspended_ambient_inline_clips
+            .iter()
+            .any(|clip| clip.lies_within(clip_rect.to_float()));
+        if clipped_within_clip_rect_already {
+            self.builder.finish_group(group.group, &command, group.context);
+        } else {
+            self.builder
+                .finish_group_clipped_to(group.group, &command, group.context, clip_rect);
+        }
         self.ambient_inline_clips = group.suspended_ambient_inline_clips;
     }
 

@@ -245,12 +245,11 @@ impl RecordField for DisplayListGradientColorStops {
         let Self {
             colors: _,
             positions: _,
-            repeating: _,
         } = self;
         RecordFieldValue::GradientColorStops(*self)
     }
     fn holds_neutral_value(&self) -> bool {
-        self.colors.is_empty() && self.positions.is_empty() && !self.repeating
+        self.colors.is_empty() && self.positions.is_empty()
     }
 }
 
@@ -271,6 +270,8 @@ macro_rules! record_field_with_fields {
 
 record_field_with_fields!(
     DisplayListPaint,
+    DisplayListGradient,
+    FillBoxTile,
     GradientInterpolationMethod,
     DisplayListGradientPaintStyle,
     DisplayListPaintStyle,
@@ -280,6 +281,24 @@ record_field_with_fields!(
     Canvas2DShadow,
     Canvas2DCompositing,
 );
+
+// Only the fields of the paint's kind are read, so only those are listed.
+impl RecordFields for DisplayListPaint {
+    fn visit_record_fields(&self, visit: &mut dyn FnMut(&'static str, RecordFieldValue<'_>, bool)) {
+        let Self { kind, color, gradient } = self;
+        visit("kind", kind.record_field_value(), kind.holds_neutral_value());
+        match kind {
+            DisplayListPaintKind::Color => visit("color", color.record_field_value(), color.holds_neutral_value()),
+            DisplayListPaintKind::LinearGradient
+            | DisplayListPaintKind::RadialGradient
+            | DisplayListPaintKind::ConicGradient => visit(
+                "gradient",
+                RecordFieldValue::ObjectInSpan(ObjectInSpan::of::<DisplayListGradient>(*gradient)),
+                gradient.is_empty(),
+            ),
+        }
+    }
+}
 
 display_list_record_fields!(GradientInterpolationMethod {
     interpolation_type,
@@ -328,6 +347,7 @@ mod tests {
                 ("compositing_and_blending_operator", true),
                 ("background_color_animation_effect", true),
                 ("corner_radii", true),
+                ("tile", true),
             ]
         );
     }

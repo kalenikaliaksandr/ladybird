@@ -94,6 +94,23 @@ impl PendingInlineClip {
             && rect.contains_rect(self.clip_rect_or_path_device_bounds)
     }
 
+    /// Whether this clip cuts nothing from what lies within `rect`, in the space of the command it is recorded on: it is
+    /// a clip to a rect that holds `rect`.
+    pub fn holds_rect(&self, rect: FloatRect) -> bool {
+        self.confines_the_command()
+            && self.kind == InlineClipKind::Rect
+            && self.clip_rect_or_path_device_bounds.contains_rect(rect)
+    }
+
+    /// The corners of this clip, where it is a clip to `rect` with rounded corners, in the space of the command it is
+    /// recorded on.
+    pub fn corner_radii_of_rounded_rect(&self, rect: FloatRect) -> Option<CornerRadii> {
+        (self.confines_the_command()
+            && self.kind == InlineClipKind::RoundedRect
+            && self.clip_rect_or_path_device_bounds == rect)
+            .then_some(self.corner_radii)
+    }
+
     /// The same clip, applied in `space` rather than in the space of the command it ends up on, unless it already has
     /// a space of its own. A clip in a space of its own does not bound the command, as the two spaces can move apart.
     pub fn in_space(&self, space: SpatialNodeIndex) -> Self {

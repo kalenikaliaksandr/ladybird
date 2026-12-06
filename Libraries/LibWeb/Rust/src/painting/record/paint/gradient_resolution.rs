@@ -5,23 +5,22 @@
  */
 
 use crate::css::style_value::{ConicGradientPayload, LinearGradientPayload, RadialGradientPayload};
-use crate::painting::record::trace::Observer;
 use ak::math;
 
 use crate::css::color_resolution::{ColorResolutionInput, to_color};
 use crate::css::computed_value_views::ComputedValuesView;
 use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixelSize};
 use crate::css::style_value::{RetainedColorStop, RetainedStyleValueData, StyleValueData};
-use crate::painting::display_list::device_pixels::DevicePixelConverter;
-use crate::painting::display_list::recorder::{
-    ColorStops, ConicGradientData, DisplayListRecorder, LinearGradientData, RadialGradientData,
+use crate::painting::display_list::commands::{
+    DisplayListGradient, DisplayListGradientColorStops, DisplayListGradientSpreadMethod, DisplayListPaintKind,
+    OptionalAffineTransform,
 };
-use crate::painting::force_dark::ForceDarkRole;
-use crate::painting::record::PaintRecorder;
+use crate::painting::display_list::device_pixels::DevicePixelConverter;
+use crate::painting::display_list::recorder::{BoxGradient, ColorStops};
 use crate::painting::visual_context::basic_shapes::{position_resolved, resolve_circle_size, resolve_ellipse_size};
 use libgfx_rust::{
-    Color, CompositingAndBlendingOperator, FloatRect, GradientInterpolationMethod, GradientInterpolationType,
-    HueInterpolationMethod, IntRect, PolarColorSpace, RectangularColorSpace,
+    AffineTransform, Color, FloatPoint, GradientInterpolationMethod, GradientInterpolationType, HueInterpolationMethod,
+    IntPoint, IntSize, PolarColorSpace, RectangularColorSpace,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -35,19 +34,6 @@ struct ResolvedColorStopData {
     list: Vec<GradientStop>,
     repeat_length: Option<f32>,
     repeating: bool,
-}
-
-pub(crate) enum ResolvedGradientPaint {
-    Linear(LinearGradientData),
-    Conic {
-        data: ConicGradientData,
-        position: CssPixelPoint,
-    },
-    Radial {
-        data: RadialGradientData,
-        center: CssPixelPoint,
-        size: CssPixelSize,
-    },
 }
 
 #[allow(clippy::excessive_precision, clippy::approx_constant)]
@@ -802,12 +788,19 @@ fn linear_gradient_angle_degrees(
     }
 }
 
-fn calculate_gradient_length(gradient_size: CssPixelSize, gradient_angle: f32) -> f32 {
+fn gradient_line_length(width: f32, height: f32, gradient_angle: f32) -> f32 {
     let real_angle = 90.0 - gradient_angle;
     let radians = real_angle * std::f32::consts::PI / 180.0;
-    let sin_angle = math::sin(radians as f64) as f32;
-    let cos_angle = math::cos(radians as f64) as f32;
-    (gradient_size.height.to_float() * sin_angle).abs() + (gradient_size.width.to_float() * cos_angle).abs()
+    let sin_angle = snapped_to_zero(math::sin(radians as f64) as f32);
+    let cos_angle = snapped_to_zero(math::cos(radians as f64) as f32);
+    (height * sin_angle).abs() + (width * cos_angle).abs()
+}
+
+/// `value`, or zero where it is within 1/4096 of zero, as `SkMatrix::setRotate()` snaps the sines and cosines it turns
+/// by, so that right angles give exact sines and cosines.
+fn snapped_to_zero(value: f32) -> f32 {
+    const NEARLY_ZERO: f32 = 1.0 / 4096.0;
+    if value.abs() <= NEARLY_ZERO { 0.0 } else { value }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -820,10 +813,15 @@ fn resolve_linear_gradient_paint(
     color_interpolation_method: &RetainedStyleValueData,
     color_syntax: u8,
     gradient_size: CssPixelSize,
+    box_size: IntSize,
     color_input: &ColorResolutionInput<'_>,
-) -> LinearGradientData {
+) -> BoxGradient {
     let gradient_angle = linear_gradient_angle_degrees(direction_value, side_or_corner, gradient_type, gradient_size);
-    let gradient_length_px = calculate_gradient_length(gradient_size, gradient_angle);
+    let gradient_length_px = gradient_line_length(
+        gradient_size.width.to_float(),
+        gradient_size.height.to_float(),
+        gradient_angle,
+    );
 
     let mut resolved_color_stops = resolve_color_stop_positions(
         color_stop_list,
@@ -846,12 +844,35 @@ fn resolve_linear_gradient_paint(
     let color_stops = to_color_stops(&resolved_color_stops.list, resolved_color_stops.repeating, |position| {
         (position - first_stop_position) / repeat_length
     });
-    LinearGradientData {
-        gradient_angle,
+    // The gradient line runs through the middle of the box, turned clockwise from pointing up by its angle.
+    let width = box_size.width as f32;
+    let height = box_size.height as f32;
+    let length = gradient_line_length(width, height, gradient_angle);
+    let center = FloatPoint {
+        x: width / 2.0,
+        y: height / 2.0,
+    };
+    let start_point = FloatPoint {
+        x: center.x,
+        y: center.y + (0.5 - first_stop_position) * length,
+    };
+    let end_point = FloatPoint {
+        x: start_point.x,
+        y: start_point.y + repeat_length * -length,
+    };
+    let rotation = rotation_about(gradient_angle, center);
+    BoxGradient {
+        kind: DisplayListPaintKind::LinearGradient,
+        geometry: DisplayListGradient {
+            start_point: rotation.map_point(start_point),
+            end_point: rotation.map_point(end_point),
+            spread_method: spread_method_of(color_stops.repeating),
+            ..gradient_geometry_with_interpolation(gradient_interpolation_method(
+                color_interpolation_method,
+                color_syntax,
+            ))
+        },
         color_stops,
-        first_stop_position,
-        repeat_length,
-        interpolation_method: gradient_interpolation_method(color_interpolation_method, color_syntax),
     }
 }
 
@@ -864,8 +885,9 @@ fn resolve_conic_gradient_paint(
     color_interpolation_method: &RetainedStyleValueData,
     color_syntax: u8,
     gradient_box: CssPixelRect,
+    converter: DevicePixelConverter,
     color_input: &ColorResolutionInput<'_>,
-) -> (ConicGradientData, CssPixelPoint) {
+) -> BoxGradient {
     let resolved_color_stops =
         resolve_color_stop_positions(color_stop_list, color_input, stop_angle_fraction_of_turn, repeating);
     let resolved_color_stops = stops_for_painting(resolved_color_stops);
@@ -877,14 +899,25 @@ fn resolve_conic_gradient_paint(
         Some(from_angle) => angle_to_degrees(from_angle) as f32,
         None => 0.0,
     };
-    let data = ConicGradientData {
-        start_angle,
+    // The stops' positions run from the first stop's fraction of a turn across as many turns as the gradient's span,
+    // from the top, which the transform turns to the gradient's start angle.
+    let center =
+        device_point(converter.rounded_device_point(position_resolved(position.optional_data(), gradient_box)));
+    BoxGradient {
+        kind: DisplayListPaintKind::ConicGradient,
+        geometry: DisplayListGradient {
+            start_point: center,
+            start_angle: first_stop_position * 360.0,
+            end_angle: (first_stop_position + repeat_length) * 360.0,
+            transform: unless_identity(rotation_about(-90.0 + start_angle, center)),
+            spread_method: DisplayListGradientSpreadMethod::Repeat,
+            ..gradient_geometry_with_interpolation(gradient_interpolation_method(
+                color_interpolation_method,
+                color_syntax,
+            ))
+        },
         color_stops,
-        first_stop_position,
-        repeat_length,
-        interpolation_method: gradient_interpolation_method(color_interpolation_method, color_syntax),
-    };
-    (data, position_resolved(position.optional_data(), gradient_box))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -897,8 +930,9 @@ fn resolve_radial_gradient_paint(
     color_interpolation_method: &RetainedStyleValueData,
     color_syntax: u8,
     gradient_box: CssPixelRect,
+    converter: DevicePixelConverter,
     color_input: &ColorResolutionInput<'_>,
-) -> (RadialGradientData, CssPixelPoint, CssPixelSize) {
+) -> BoxGradient {
     const ENDING_SHAPE_CIRCLE: u8 = 0;
     let center = position_resolved(position.optional_data(), gradient_box);
     let gradient_size = if ending_shape == ENDING_SHAPE_CIRCLE {
@@ -940,11 +974,32 @@ fn resolve_radial_gradient_paint(
             gradient_size.height.scaled(f64::from(last)),
         );
     }
-    let data = RadialGradientData {
+    // A circle around the center, which the transform stretches across into the ending shape's ellipse, as
+    // `SkMatrix::setScale()` builds the stretch.
+    let center = device_point(converter.rounded_device_point(center));
+    let size = converter.rounded_device_size(gradient_size);
+    let aspect_ratio = size.width as f32 / size.height as f32;
+    let horizontal_scale = if aspect_ratio.is_infinite() { 1.0 } else { aspect_ratio };
+    BoxGradient {
+        kind: DisplayListPaintKind::RadialGradient,
+        geometry: DisplayListGradient {
+            start_point: center,
+            end_point: center,
+            end_radius: size.height as f32,
+            transform: unless_identity(
+                AffineTransform::identity()
+                    .translated(center.x, center.y)
+                    .scaled(horizontal_scale, 1.0)
+                    .translated(-center.x, -center.y),
+            ),
+            spread_method: spread_method_of(color_stops.repeating),
+            ..gradient_geometry_with_interpolation(gradient_interpolation_method(
+                color_interpolation_method,
+                color_syntax,
+            ))
+        },
         color_stops,
-        interpolation_method: gradient_interpolation_method(color_interpolation_method, color_syntax),
-    };
-    (data, center, gradient_size)
+    }
 }
 
 pub(crate) fn gradient_paint_value<'a>(
@@ -963,19 +1018,30 @@ pub(crate) fn gradient_paint_value<'a>(
     .then_some(value)
 }
 
+/// The gradient that fills a box of `box_size` device pixels, which is `tile_size` in CSS pixels.
 pub(crate) fn resolve_gradient_paint(
     style: ComputedValuesView<'_>,
     gradient_value: &StyleValueData,
     tile_size: CssPixelSize,
-) -> ResolvedGradientPaint {
-    resolve_gradient_paint_with_input(gradient_value, tile_size, &ColorResolutionInput::for_style(style))
+    box_size: IntSize,
+    converter: DevicePixelConverter,
+) -> BoxGradient {
+    resolve_gradient_paint_with_input(
+        gradient_value,
+        tile_size,
+        box_size,
+        converter,
+        &ColorResolutionInput::for_style(style),
+    )
 }
 
 pub(crate) fn resolve_gradient_paint_with_input(
     gradient_value: &StyleValueData,
     tile_size: CssPixelSize,
+    box_size: IntSize,
+    converter: DevicePixelConverter,
     color_input: &ColorResolutionInput<'_>,
-) -> ResolvedGradientPaint {
+) -> BoxGradient {
     let gradient_box = CssPixelRect::from_location_and_size(CssPixelPoint::default(), tile_size);
     match gradient_value {
         StyleValueData::LinearGradient(linear_gradient_payload) => {
@@ -989,7 +1055,7 @@ pub(crate) fn resolve_gradient_paint_with_input(
                 color_interpolation_method,
                 color_syntax,
             } = &**linear_gradient_payload;
-            ResolvedGradientPaint::Linear(resolve_linear_gradient_paint(
+            resolve_linear_gradient_paint(
                 color_stop_list.as_slice(),
                 has_direction_value.then(|| direction_value.data()),
                 *side_or_corner,
@@ -998,8 +1064,9 @@ pub(crate) fn resolve_gradient_paint_with_input(
                 color_interpolation_method,
                 *color_syntax,
                 tile_size,
+                box_size,
                 color_input,
-            ))
+            )
         }
         StyleValueData::ConicGradient(conic_gradient_payload) => {
             let ConicGradientPayload {
@@ -1010,7 +1077,7 @@ pub(crate) fn resolve_gradient_paint_with_input(
                 color_interpolation_method,
                 color_syntax,
             } = &**conic_gradient_payload;
-            let (data, resolved_position) = resolve_conic_gradient_paint(
+            resolve_conic_gradient_paint(
                 color_stop_list.as_slice(),
                 from_angle,
                 position,
@@ -1018,12 +1085,9 @@ pub(crate) fn resolve_gradient_paint_with_input(
                 color_interpolation_method,
                 *color_syntax,
                 gradient_box,
+                converter,
                 color_input,
-            );
-            ResolvedGradientPaint::Conic {
-                data,
-                position: resolved_position,
-            }
+            )
         }
         StyleValueData::RadialGradient(radial_gradient_payload) => {
             let RadialGradientPayload {
@@ -1036,7 +1100,7 @@ pub(crate) fn resolve_gradient_paint_with_input(
                 color_syntax,
                 ..
             } = &**radial_gradient_payload;
-            let (data, center, gradient_size) = resolve_radial_gradient_paint(
+            resolve_radial_gradient_paint(
                 color_stop_list.as_slice(),
                 *ending_shape,
                 size,
@@ -1045,79 +1109,59 @@ pub(crate) fn resolve_gradient_paint_with_input(
                 color_interpolation_method,
                 *color_syntax,
                 gradient_box,
+                converter,
                 color_input,
-            );
-            ResolvedGradientPaint::Radial {
-                data,
-                center,
-                size: gradient_size,
-            }
+            )
         }
         _ => unreachable!("resolve_gradient_paint takes a gradient style value"),
     }
 }
 
-pub(crate) fn record_gradient_fill<O: Observer>(
-    recorder: &mut PaintRecorder<'_, O>,
-    paint: &ResolvedGradientPaint,
-    dest_rect: FloatRect,
-    compositing_and_blending_operator: CompositingAndBlendingOperator,
-) {
-    let converter = recorder.converter;
-    record_resolved_gradient_fill(
-        &mut recorder.recorder,
-        converter,
-        paint,
-        dest_rect,
-        compositing_and_blending_operator,
-        ForceDarkRole::Background,
-    );
+fn spread_method_of(repeating: bool) -> DisplayListGradientSpreadMethod {
+    if repeating {
+        DisplayListGradientSpreadMethod::Repeat
+    } else {
+        DisplayListGradientSpreadMethod::Pad
+    }
 }
 
-pub(crate) fn record_resolved_gradient_fill(
-    recorder: &mut DisplayListRecorder,
-    converter: DevicePixelConverter,
-    paint: &ResolvedGradientPaint,
-    dest_rect: FloatRect,
-    compositing_and_blending_operator: CompositingAndBlendingOperator,
-    force_dark_role: ForceDarkRole,
-) {
-    let dest_int_rect = IntRect::new(
-        dest_rect.x as i32,
-        dest_rect.y as i32,
-        dest_rect.width as i32,
-        dest_rect.height as i32,
-    );
-    match paint {
-        ResolvedGradientPaint::Linear(data) => {
-            recorder.fill_rect_with_linear_gradient(
-                dest_int_rect,
-                data,
-                compositing_and_blending_operator,
-                force_dark_role,
-            );
-        }
-        ResolvedGradientPaint::Radial { data, center, size } => {
-            let center = converter.rounded_device_point(*center);
-            let size = converter.rounded_device_size(*size);
-            recorder.fill_rect_with_radial_gradient(
-                dest_int_rect,
-                data,
-                center,
-                size,
-                compositing_and_blending_operator,
-                force_dark_role,
-            );
-        }
-        ResolvedGradientPaint::Conic { data, position } => {
-            let position = converter.rounded_device_point(*position);
-            recorder.fill_rect_with_conic_gradient(
-                dest_int_rect,
-                data,
-                position,
-                compositing_and_blending_operator,
-                force_dark_role,
-            );
-        }
+fn gradient_geometry_with_interpolation(interpolation_method: GradientInterpolationMethod) -> DisplayListGradient {
+    DisplayListGradient {
+        start_point: FloatPoint::default(),
+        end_point: FloatPoint::default(),
+        start_radius: 0.0,
+        end_radius: 0.0,
+        start_angle: 0.0,
+        end_angle: 0.0,
+        transform: OptionalAffineTransform::none(),
+        spread_method: DisplayListGradientSpreadMethod::Pad,
+        interpolation_method,
+        color_stops: DisplayListGradientColorStops::default(),
     }
+}
+
+fn device_point(point: IntPoint) -> FloatPoint {
+    FloatPoint {
+        x: point.x as f32,
+        y: point.y as f32,
+    }
+}
+
+fn unless_identity(transform: AffineTransform) -> OptionalAffineTransform {
+    OptionalAffineTransform::from((!transform.is_identity()).then_some(transform))
+}
+
+/// A rotation by `degrees` clockwise about `center`, as `SkMatrix::setRotate()` builds it.
+fn rotation_about(degrees: f32, center: FloatPoint) -> AffineTransform {
+    let (sin, cos) = math::sincos(degrees * (std::f32::consts::PI / 180.0));
+    let (sin, cos) = (snapped_to_zero(sin), snapped_to_zero(cos));
+    let one_minus_cos = 1.0 - cos;
+    AffineTransform::new(
+        cos,
+        sin,
+        -sin,
+        cos,
+        sin * center.y + one_minus_cos * center.x,
+        -sin * center.x + one_minus_cos * center.y,
+    )
 }

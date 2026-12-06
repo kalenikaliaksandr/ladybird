@@ -10,9 +10,10 @@ use crate::display_list::builder::{
 };
 use crate::display_list::commands::{
     ClipMode, ClipNodeIndex, DisplayListCommandHeader, DisplayListCommandRun, DisplayListCommandType,
-    DisplayListPaintStyleType, DrawCompositedContext, DrawIsolatedGroup, DrawRepeatedTile, EffectNodeIndex, FillBox,
-    FillPath, InlineClipKind, OptionalFloatRect, PaintCaret, PaintScrollBar, PaintVectorImage, PathPaintKind,
-    ReplayClip, ReplayLayer, ReplayMask, SpatialNodeIndex, StrokePath,
+    DisplayListDataSpan, DisplayListGradient, DisplayListGradientColorStops, DisplayListPaintStyleType,
+    DrawCompositedContext, DrawIsolatedGroup, DrawRepeatedTile, EffectNodeIndex, FillBox, FillBoxTile, FillPath,
+    InlineClipKind, OptionalFloatRect, PaintCaret, PaintScrollBar, PaintVectorImage, PathPaintKind, ReplayClip,
+    ReplayLayer, ReplayMask, SpatialNodeIndex, StrokePath,
 };
 use crate::display_list::depth_sorted_plan::{DepthSortedReplayStep, build_depth_sorted_replay_plan};
 use crate::display_list::effect_clip_plan::EffectClipPlan;
@@ -25,8 +26,8 @@ use crate::display_list::nested_records::{holds_nested_records, span_bytes};
 use crate::display_list::placement::{enclosing_int_rect_within_extent_limit, is_finite_rect};
 use crate::display_list::storage::{ChunkIndexInList, DisplayListStorage, ListSpan};
 use crate::host::{
-    CanvasAtStart, CompositedContextDraw, IsolatedGroup, PresentedScrollbar, SurfaceDraw, TileRaster,
-    VectorImagePlacement, VectorImageReplay,
+    CanvasAtStart, CompositedContextDraw, IsolatedGroup, PresentedScrollbar, RepeatedTileRasterDraw, SurfaceDraw,
+    TileRaster, VectorImagePlacement, VectorImageReplay,
 };
 use crate::visual_context::queries::TreeCullingScratch;
 use crate::visual_context::world_transforms::bounds_of_projected_rect_if_corners_in_front_of_eye;
@@ -37,8 +38,8 @@ use crate::visual_context::{
 use libgfx_rust::filter::Filter;
 use libgfx_rust::path::Path;
 use libgfx_rust::{
-    AffineTransform, Color, CornerRadii, FloatMatrix4x4, FloatPoint, FloatRect, FloatVector3, IntRect, IntSize,
-    MaskKind, WindingRule, affine_to_matrix, multiply_affine,
+    AffineTransform, Color, CompositingAndBlendingOperator, CornerRadii, FloatMatrix4x4, FloatPoint, FloatRect,
+    FloatVector3, IntRect, IntSize, MaskKind, ScalingMode, WindingRule, affine_to_matrix, multiply_affine,
 };
 use std::cell::{OnceCell, RefCell};
 use std::hash::Hasher;
@@ -73,6 +74,7 @@ pub trait ReplayPainter {
     /// go into a canvas of the size of the raster, scaled by its raster scale.
     fn begin_tile_raster(&mut self, tile: &TileRaster) -> bool;
     fn end_tile_raster(&mut self);
+    fn draw_repeated_tile_raster(&mut self, draw: &RepeatedTileRasterDraw);
     /// Unless the painter skips the image, the replay of its records is followed by `end_vector_image`. Records replayed
     /// in place have the matrix and the clip of `ReplayCanvas::place_vector_image()`.
     fn begin_vector_image(
@@ -169,6 +171,23 @@ impl<'p, Painter: ReplayPainter + ?Sized> ReplayCanvas<'p, Painter> {
         };
         let clip = clip.inflated(2.0, 2.0);
         !(bounds.x < clip.right() && clip.x < bounds.right() && bounds.y < clip.bottom() && clip.y < bounds.bottom())
+    }
+
+    /// The part of `rect`, in the coordinates of the matrix, that can show within the bounds of the clip grown by the
+    /// pixel that antialiasing can touch. All of it where the matrix is not a 2D one that inverts.
+    fn part_that_can_show(&self, rect: FloatRect) -> FloatRect {
+        let Some(clip) = self.level.clip_bounds else {
+            return rect;
+        };
+        if !self.level.matrix.is_2d_affine() {
+            return rect;
+        }
+        self.level
+            .matrix
+            .inverse()
+            .and_then(|inverse| bounds_of_projected_rect_if_corners_in_front_of_eye(inverse, clip.inflated(2.0, 2.0)))
+            .filter(|bounds| is_finite_rect(*bounds))
+            .map_or(rect, |bounds| rect.intersected(bounds))
     }
 
     fn save(&mut self) {
@@ -674,6 +693,8 @@ fn raster_scale_to_show(
     scale
 }
 
+const LARGEST_TILE_RASTER_SIDE: i64 = 16384;
+
 /// The raster scale of a repeated tile, which is rastered whole: that which shows it sharp, lowered until the raster
 /// fits in one surface of at most 16 MiB.
 fn raster_scale_of_repeated_tile(
@@ -682,12 +703,13 @@ fn raster_scale_of_repeated_tile(
     shown_height: f32,
     tile_size: IntSize,
 ) -> i32 {
-    const LARGEST_DIMENSION: i64 = 16384;
     const LARGEST_BYTE_SIZE: i64 = 16 * 1024 * 1024;
     let fits = |scale: i32| {
         let width = i64::from(tile_size.width) * i64::from(scale);
         let height = i64::from(tile_size.height) * i64::from(scale);
-        width <= LARGEST_DIMENSION && height <= LARGEST_DIMENSION && width * height * 4 <= LARGEST_BYTE_SIZE
+        width <= LARGEST_TILE_RASTER_SIDE
+            && height <= LARGEST_TILE_RASTER_SIDE
+            && width * height * 4 <= LARGEST_BYTE_SIZE
     };
     let mut scale = raster_scale_to_show(canvas_matrix, shown_width, shown_height, tile_size);
     while scale > 1 && !fits(scale) {
@@ -737,10 +759,189 @@ fn rasterize_tile_if_pattern<'t, Painter: ReplayPainter + ?Sized>(
     }
 }
 
+/// Repeats the raster of a tile of `size` as `draw` says, at the raster scale that shows it sharp under the canvas's
+/// matrix. The raster comes from the painter's cache under the key that `key_at_raster_scale` gives, or else from what
+/// `paint_tile` paints into a canvas of the tile's size.
+fn play_repeated_tile_raster<Painter: ReplayPainter + ?Sized>(
+    canvas: &mut ReplayCanvas<'_, Painter>,
+    size: IntSize,
+    key_at_raster_scale: impl FnOnce(i32) -> u64,
+    draw: &RepeatedTileRasterDraw,
+    paint_tile: impl FnOnce(&mut ReplayCanvas<'_, Painter>),
+) {
+    let raster_scale = raster_scale_of_repeated_tile(&canvas.matrix(), draw.dst_rect.width, draw.dst_rect.height, size);
+    let tile = TileRaster {
+        key: key_at_raster_scale(raster_scale),
+        size,
+        raster_scale,
+        cacheable: true,
+    };
+    if canvas.begin_tile_raster(&tile) {
+        paint_tile(canvas);
+        canvas.end_tile_raster();
+    }
+    canvas.painter.draw_repeated_tile_raster(draw);
+}
+
 fn play_fill_box<Painter: ReplayPainter + ?Sized>(fill: &FillBox, payload: &[u8], painter: &mut Painter) {
     let mut command_bytes = [0; std::mem::size_of::<FillBox>()];
     fill.write_ffi_bytes(&mut command_bytes);
     painter.play_command(DisplayListCommandType::FillBox, &command_bytes, payload);
+}
+
+/// The most pixels that the raster of one cell of a fill holds. A fill of larger cells paints each of them instead.
+const LARGEST_CELL_RASTER_PIXEL_COUNT: i64 = 1024 * 1024;
+
+/// The most cells that a fill paints one by one, which only a list from another process can reach.
+const LARGEST_COUNT_OF_CELLS_PAINTED_ONE_BY_ONE: i64 = 1 << 16;
+
+/// Whether the cells of a fill are painted from a raster of one cell, repeated: where they are small, and at least two
+/// of them fit across the fill along an axis it repeats on. This depends only on the fill, never on the clip, so that
+/// every part of a surface paints the cells the same way.
+fn paints_cells_from_one_raster(fill: &FillBox, tile: &FillBoxTile) -> bool {
+    let size = tile.raster_size();
+    if i64::from(size.width) > LARGEST_TILE_RASTER_SIDE
+        || i64::from(size.height) > LARGEST_TILE_RASTER_SIDE
+        || i64::from(size.width) * i64::from(size.height) > LARGEST_CELL_RASTER_PIXEL_COUNT
+    {
+        return false;
+    }
+    (tile.repeat.x && fill.rect.width >= 2.0 * tile.rect.width)
+        || (tile.repeat.y && fill.rect.height >= 2.0 * tile.rect.height)
+}
+
+fn cell_raster_cache_key(cell: &FillBox, payload: &[u8], size: IntSize, raster_scale: i32) -> u64 {
+    let mut hasher = crate::fast_hash::fast_hasher();
+    hasher.write(b"fill box cell");
+    hasher.write_u8(cell.paint.kind as u8);
+    hasher.write_u32(cell.paint.color.0);
+    if cell.paint.is_gradient() {
+        let mut gradient = read_command::<DisplayListGradient>(span_bytes(payload, cell.paint.gradient));
+        hasher.write(span_bytes(payload, gradient.color_stops.colors));
+        hasher.write(span_bytes(payload, gradient.color_stops.positions));
+        gradient.color_stops = DisplayListGradientColorStops::default();
+        let mut gradient_bytes = [0; std::mem::size_of::<DisplayListGradient>()];
+        gradient.write_ffi_bytes(&mut gradient_bytes);
+        hasher.write(&gradient_bytes);
+    }
+    hasher.write_i32(size.width);
+    hasher.write_i32(size.height);
+    hasher.write_i32(raster_scale);
+    hasher.finish()
+}
+
+/// The indices of the cells along one axis that reach into `start..end`: cells `size` long, one every `step`, with the
+/// one at index zero at `origin`. Only that one where the fill does not repeat along the axis. A list from another
+/// process can put the cells so far away that no integer holds their indices, so the indices saturate.
+fn indices_of_cells_reaching_into(
+    start: f64,
+    end: f64,
+    origin: f64,
+    size: f64,
+    step: f64,
+    repeats: bool,
+) -> std::ops::Range<i64> {
+    if !repeats {
+        return if origin < end && start < origin + size {
+            0..1
+        } else {
+            0..0
+        };
+    }
+    let first = (((start - origin - size) / step).floor() as i64).saturating_add(1);
+    let past_last = ((end - origin) / step).ceil() as i64;
+    first..past_last.max(first)
+}
+
+/// The start and the length of a cell along one axis in whole pixels, with both of its edges rounded as
+/// `DevicePixelConverter::rounded_device_rect()` rounds them, and at least one pixel long.
+fn cell_edges_in_whole_pixels(start: f64, size: f64) -> (i32, i32) {
+    let rounded_start = start.round();
+    let rounded_end = (start + size).round();
+    (rounded_start as i32, ((rounded_end - rounded_start) as i32).max(1))
+}
+
+/// Fills the cells of a tiled gradient fill, from one raster of a cell or cell by cell, inside the clip of the fill's
+/// rect and corners.
+fn play_fill_box_cells<Painter: ReplayPainter + ?Sized>(
+    fill: &FillBox,
+    tile: &FillBoxTile,
+    payload: &[u8],
+    canvas: &mut ReplayCanvas<'_, Painter>,
+) {
+    let cell = FillBox {
+        corner_radii: DisplayListDataSpan::default(),
+        tile: DisplayListDataSpan::default(),
+        ..*fill
+    };
+    let step = tile.step();
+    if paints_cells_from_one_raster(fill, tile) {
+        let size = tile.raster_size();
+        play_repeated_tile_raster(
+            canvas,
+            size,
+            |raster_scale| cell_raster_cache_key(&cell, payload, size, raster_scale),
+            &RepeatedTileRasterDraw {
+                dst_rect: tile.rect,
+                tile_step: step,
+                scaling_mode: ScalingMode::Bilinear,
+                compositing_and_blending_operator: fill.compositing_and_blending_operator,
+                repeat: tile.repeat,
+            },
+            |canvas| {
+                let cell_at_origin = FillBox {
+                    rect: FloatRect::new(0.0, 0.0, size.width as f32, size.height as f32),
+                    compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+                    ..cell
+                };
+                play_fill_box(&cell_at_origin, payload, canvas.painter);
+            },
+        );
+    } else {
+        let shown = canvas.part_that_can_show(fill.rect);
+        let columns = indices_of_cells_reaching_into(
+            f64::from(shown.x),
+            f64::from(shown.right()),
+            f64::from(tile.rect.x),
+            f64::from(tile.rect.width),
+            f64::from(step.width),
+            tile.repeat.x,
+        );
+        let rows = indices_of_cells_reaching_into(
+            f64::from(shown.y),
+            f64::from(shown.bottom()),
+            f64::from(tile.rect.y),
+            f64::from(tile.rect.height),
+            f64::from(step.height),
+            tile.repeat.y,
+        );
+        let cell_count = columns
+            .end
+            .saturating_sub(columns.start)
+            .saturating_mul(rows.end.saturating_sub(rows.start));
+        if cell_count <= LARGEST_COUNT_OF_CELLS_PAINTED_ONE_BY_ONE {
+            for row in rows {
+                let (y, height) = cell_edges_in_whole_pixels(
+                    f64::from(tile.rect.y) + row as f64 * f64::from(step.height),
+                    f64::from(tile.rect.height),
+                );
+                for column in columns.clone() {
+                    let (x, width) = cell_edges_in_whole_pixels(
+                        f64::from(tile.rect.x) + column as f64 * f64::from(step.width),
+                        f64::from(tile.rect.width),
+                    );
+                    play_fill_box(
+                        &FillBox {
+                            rect: FloatRect::new(x as f32, y as f32, width as f32, height as f32),
+                            ..cell
+                        },
+                        payload,
+                        canvas.painter,
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
@@ -759,10 +960,18 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
             {
                 command.paint.color = sampled_color;
             }
-            if animates_color {
-                play_fill_box(&command, payload, canvas.painter);
-            } else {
-                canvas.painter.play_command(header.command_type, payload, payload);
+            match command.tile_in(payload) {
+                Some(tile) => {
+                    canvas.push_clip(&ReplayClip {
+                        rect: command.rect,
+                        corner_radii: command.corner_radii_in(payload),
+                        mode: ClipMode::Intersect,
+                    });
+                    play_fill_box_cells(&command, &tile, payload, canvas);
+                    canvas.pop();
+                }
+                None if animates_color => play_fill_box(&command, payload, canvas.painter),
+                None => canvas.painter.play_command(header.command_type, payload, payload),
             }
         }
         DisplayListCommandType::PaintCaret => {
@@ -881,32 +1090,30 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
                 return;
             }
             let tile_records = span_bytes(payload, command.tile);
-            let raster_scale = raster_scale_of_repeated_tile(
-                &canvas.matrix(),
-                command.dst_rect.width,
-                command.dst_rect.height,
+            play_repeated_tile_raster(
+                canvas,
                 command.tile_size,
+                |raster_scale| tile_raster_cache_key(tile_records, command.tile_size, raster_scale),
+                &RepeatedTileRasterDraw {
+                    dst_rect: command.dst_rect,
+                    tile_step: command.tile_step,
+                    scaling_mode: command.scaling_mode,
+                    compositing_and_blending_operator: command.compositing_and_blending_operator,
+                    repeat: command.repeat,
+                },
+                |canvas| {
+                    let tile_frame = context.frame.without_scroll_offsets();
+                    replay_records(
+                        tile_records,
+                        &RecordsContext {
+                            tree: context.tree,
+                            frame: &tile_frame,
+                            to_root_matrix_of_inline_clip_space: &|_| None,
+                        },
+                        canvas,
+                    );
+                },
             );
-            let tile = TileRaster {
-                key: tile_raster_cache_key(tile_records, command.tile_size, raster_scale),
-                size: command.tile_size,
-                raster_scale,
-                cacheable: true,
-            };
-            if canvas.begin_tile_raster(&tile) {
-                let tile_frame = context.frame.without_scroll_offsets();
-                replay_records(
-                    tile_records,
-                    &RecordsContext {
-                        tree: context.tree,
-                        frame: &tile_frame,
-                        to_root_matrix_of_inline_clip_space: &|_| None,
-                    },
-                    canvas,
-                );
-                canvas.end_tile_raster();
-            }
-            canvas.painter.play_command(header.command_type, payload, payload);
         }
         DisplayListCommandType::FillPath => {
             let command = read_command::<FillPath>(payload);
@@ -2422,6 +2629,7 @@ mod tests {
             false
         }
         fn end_tile_raster(&mut self) {}
+        fn draw_repeated_tile_raster(&mut self, _draw: &RepeatedTileRasterDraw) {}
         fn begin_vector_image(
             &mut self,
             _placement: &VectorImagePlacement,

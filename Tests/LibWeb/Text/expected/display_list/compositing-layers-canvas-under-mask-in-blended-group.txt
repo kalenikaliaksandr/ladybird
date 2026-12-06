@@ -17,6 +17,6 @@ Layers (for a window server that shows tiles and filters what is below layers):
 DisplayList:
 L0 DrawGlyphRun@s1/e0 font_id=font1 glyphs=28 rect=[0,16 236x16] glyph_bounding_rect=[0,16 239x15] translation=[0,29] color=rgb(0, 0, 0) text="text below the blended group" owner=BlockContainer<P> phase=foreground
 L2 DeclareMaskContent@s1/e2 rect=[0,48 200x120] effect=e2 owner=BlockContainer<DIV>.masked phase=preamble
-     PaintLinearGradient@s1/e2 gradient_rect=[0,48 200x120] gradient_angle=180 color_stops=[rgb(0, 0, 0) 0, rgba(0, 0, 0, 0) 1] repeat_length=1 interpolation_method={rectangular_color_space=Srgb} inline_clips=[clip=[0,48 200x120]] owner=BlockContainer<DIV>.masked phase=preamble
+     FillBox@s1/e2 rect=[0,48 200x120] paint={kind=LinearGradient gradient={start_point=[100,0] end_point=[100,120] interpolation_method={rectangular_color_space=Srgb} color_stops=[rgb(0, 0, 0) 0, rgba(0, 0, 0, 0) 1]}} owner=BlockContainer<DIV>.masked phase=preamble
 L3 DrawCanvas@s1/e2 dst_rect=[0,48 200x120] canvas_id=canvas1 scaling_mode=Bilinear owner=CanvasBox<CANVAS>#canvas phase=foreground
 

@@ -6,6 +6,8 @@
 
 use crate::css::computed_value_types::ComputedStyleValueHandle;
 use crate::css::style_value::BorderImageSlicePayload;
+use crate::painting::display_list::commands::FillBoxTile;
+use crate::painting::display_list::recorder::BoxGradient;
 use crate::painting::paint_read::PaintRead;
 use crate::painting::record::trace::Observer;
 
@@ -15,21 +17,23 @@ use crate::css::css_pixels::{CssPixelFraction, CssPixels};
 use crate::css::css_pixels::{CssPixelRect, CssPixelSize};
 use crate::css::style_value::StyleValueData;
 use crate::layout::node_data::NodeSlotId;
-use crate::painting::display_list::commands::{ImageFrameResourceId, Repeat};
+use crate::painting::display_list::commands::{
+    DisplayListGradient, ImageFrameResourceId, OptionalAffineTransform, Repeat,
+};
 use crate::painting::force_dark::ForceDarkRole;
 use crate::painting::host::FfiLayerImageList;
 use crate::painting::image_content::ImageContent;
 use crate::painting::paintable_data::{PIECE_EDGE_BOTTOM, PIECE_EDGE_LEFT, PIECE_EDGE_RIGHT, PIECE_EDGE_TOP};
 use crate::painting::record::PaintRecorder;
 use crate::painting::record::paint::background::to_gfx_scaling_mode;
-use crate::painting::record::paint::gradient_resolution::{
-    ResolvedGradientPaint, record_resolved_gradient_fill, resolve_gradient_paint,
-};
+use crate::painting::record::paint::gradient_resolution::resolve_gradient_paint;
 use crate::painting::record::vector_images::{
     VectorImageRenderRequest, VectorImageSource, vector_image_render_geometry,
 };
 use crate::painting::style_queries;
-use libgfx_rust::{AffineTransform, CompositingAndBlendingOperator, FloatRect, FloatSize, IntRect, IntSize};
+use libgfx_rust::{
+    AffineTransform, CompositingAndBlendingOperator, FloatRect, FloatSize, IntRect, IntSize, multiply_affine,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Track {
@@ -246,6 +250,49 @@ fn paint_border_image_slice<O: Observer>(
     );
 }
 
+/// The rect that the tiles of a slice fill within the destination, and the cells they are: they span the destination
+/// along an axis they repeat on without a count, and as many steps as the count along any other.
+fn fill_box_cells_of_tiles(tiling: &SliceTiling, dest_rect: IntRect) -> Option<(FloatRect, FillBoxTile)> {
+    let span_of_tiles =
+        |first_start: f32, size: f32, step: f32, count: Option<u32>, dest_start: i32, dest_size: i32| match count {
+            Some(count) => (first_start, first_start + count.saturating_sub(1) as f32 * step + size),
+            None => (dest_start as f32, (dest_start + dest_size) as f32),
+        };
+    let first_tile = tiling.first_tile;
+    let (left, right) = span_of_tiles(
+        first_tile.x,
+        first_tile.width,
+        tiling.step.width,
+        tiling.count_x,
+        dest_rect.x,
+        dest_rect.width,
+    );
+    let (top, bottom) = span_of_tiles(
+        first_tile.y,
+        first_tile.height,
+        tiling.step.height,
+        tiling.count_y,
+        dest_rect.y,
+        dest_rect.height,
+    );
+    let fill_rect = FloatRect::new(left, top, right - left, bottom - top).intersected(dest_rect.to_float());
+    if fill_rect.is_empty() || first_tile.is_empty() {
+        return None;
+    }
+    let tile = FillBoxTile {
+        rect: first_tile,
+        spacing: FloatSize {
+            width: (tiling.step.width - first_tile.width).max(0.0),
+            height: (tiling.step.height - first_tile.height).max(0.0),
+        },
+        repeat: Repeat {
+            x: tiling.count_x != Some(1),
+            y: tiling.count_y != Some(1),
+        },
+    };
+    Some((fill_rect, tile))
+}
+
 /// The most device pixels used to rasterize one piece of a generated border image.
 const MAXIMUM_BORDER_IMAGE_TILE_AREA: f32 = 2048.0 * 2048.0;
 
@@ -346,18 +393,17 @@ fn paint_vector_border_image_slice<O: Observer>(
 enum BorderImageContent {
     Raster(ImageFrameResourceId),
     Vector(VectorBorderImage),
-    Gradient(ResolvedGradientPaint),
+    Gradient(BoxGradient),
 }
 
 #[allow(clippy::too_many_arguments)]
 fn paint_gradient_border_image_slice<O: Observer>(
     recorder: &mut PaintRecorder<'_, O>,
-    gradient: &ResolvedGradientPaint,
+    gradient: &BoxGradient,
     source_size: CssPixelSize,
     source_rect: FloatRect,
     dest_rect: IntRect,
     device_tile_size: FloatSize,
-    image_rendering: u8,
     repeat_x: u8,
     repeat_y: u8,
 ) {
@@ -371,21 +417,17 @@ fn paint_gradient_border_image_slice<O: Observer>(
     if image_size.width <= 0 || image_size.height <= 0 {
         return;
     }
-    let tile = tiling.first_tile;
-    let scale = (MAXIMUM_BORDER_IMAGE_TILE_AREA / (tile.width * tile.height))
-        .sqrt()
-        .min(1.0)
-        .min(16384.0 / tile.width)
-        .min(16384.0 / tile.height);
-    let tile_size = IntSize {
-        width: (tile.width * scale).ceil().max(1.0) as i32,
-        height: (tile.height * scale).ceil().max(1.0) as i32,
+    let Some((fill_rect, tile)) = fill_box_cells_of_tiles(&tiling, dest_rect) else {
+        return;
     };
+    // The gradient is resolved for the whole image, whose slice each cell stretches to its size. Resolving it at the
+    // cell's size would move its stops, and change radial and conic geometry where the slice stretches unevenly.
     let source_scale_x = image_size.width as f32 / source_size.width.to_float();
     let source_scale_y = image_size.height as f32 / source_size.height.to_float();
-    let scale_x = tile_size.width as f32 / (source_rect.width * source_scale_x);
-    let scale_y = tile_size.height as f32 / (source_rect.height * source_scale_y);
-    let transform = AffineTransform::new(
+    let cell_size = tile.raster_size();
+    let scale_x = cell_size.width as f32 / (source_rect.width * source_scale_x);
+    let scale_y = cell_size.height as f32 / (source_rect.height * source_scale_y);
+    let image_to_cell = AffineTransform::new(
         scale_x,
         0.0,
         0.0,
@@ -393,35 +435,26 @@ fn paint_gradient_border_image_slice<O: Observer>(
         -source_rect.x * source_scale_x * scale_x,
         -source_rect.y * source_scale_y * scale_y,
     );
-    let group = recorder.recorder.begin_repeated_tile();
-    let previous_transform = recorder.recorder.set_ambient_inline_transform(Some(transform));
-    // Resolve the gradient for the whole image, then clip and stretch its slice into the tile. Resolving it at the
-    // tile's size would move its stops and change radial and conic geometry when the slice stretches unevenly.
-    record_resolved_gradient_fill(
-        &mut recorder.recorder,
-        recorder.converter,
-        gradient,
-        FloatRect::new(0.0, 0.0, image_size.width as f32, image_size.height as f32),
+    let transform = gradient
+        .geometry
+        .transform
+        .get()
+        .map_or(image_to_cell, |gradient_to_image| {
+            multiply_affine(image_to_cell, gradient_to_image)
+        });
+    let slice_gradient = BoxGradient {
+        geometry: DisplayListGradient {
+            transform: OptionalAffineTransform::some(transform),
+            ..gradient.geometry
+        },
+        ..gradient.clone()
+    };
+    recorder.recorder.fill_box_with_gradient(
+        fill_rect,
+        &slice_gradient,
+        Some(tile),
         CompositingAndBlendingOperator::Normal,
         ForceDarkRole::Border,
-    );
-    recorder.recorder.set_ambient_inline_transform(previous_transform);
-    recorder.recorder.finish_repeated_tile(
-        group,
-        tiling.first_tile,
-        dest_rect,
-        tile_size,
-        tiling.step,
-        to_gfx_scaling_mode(
-            image_rendering,
-            (tile_size.width, tile_size.height),
-            tile_size_for_scaling(&tiling),
-        ),
-        CompositingAndBlendingOperator::Normal,
-        Repeat {
-            x: tiling.count_x != Some(1),
-            y: tiling.count_y != Some(1),
-        },
     );
 }
 
@@ -773,7 +806,13 @@ pub(crate) fn paint_nine_piece_image<O: Observer>(
             return false;
         }
         (
-            BorderImageContent::Gradient(resolve_gradient_paint(style, source, size)),
+            BorderImageContent::Gradient(resolve_gradient_paint(
+                style,
+                source,
+                size,
+                recorder.converter.rounded_device_size(size),
+                recorder.converter,
+            )),
             size,
         )
     } else {
@@ -923,7 +962,6 @@ pub(crate) fn paint_nine_piece_image<O: Observer>(
                     source_rect,
                     destination_device_rect,
                     tile_device_size,
-                    image_rendering,
                     horizontal_repeat,
                     vertical_repeat,
                 ),

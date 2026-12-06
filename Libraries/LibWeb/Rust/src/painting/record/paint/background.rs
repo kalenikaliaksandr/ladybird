@@ -16,7 +16,7 @@ use crate::painting::border_radii::BorderRadii;
 use crate::painting::corner_shape::{CornerShapes, Insets, border_contour_path};
 use crate::painting::display_list::builder::PendingInlineClip;
 use crate::painting::display_list::commands::Repeat;
-use crate::painting::display_list::commands::{ContextRef, VISUAL_VIEWPORT_NODE_INDEX};
+use crate::painting::display_list::commands::{ContextRef, FillBoxTile, VISUAL_VIEWPORT_NODE_INDEX};
 use crate::painting::force_dark::ForceDarkRole;
 use crate::painting::node_painting;
 use crate::painting::paintable_data::FfiPixelBox;
@@ -25,15 +25,13 @@ use crate::painting::record::paint::background_resolution::{
     BackgroundPaintInputs, ResolvedBackgroundLayer, background_has_fixed_attachment,
     operator_erases_destination_outside_the_drawn_geometry, resolve_background_for_paint, resolve_background_layers,
 };
-use crate::painting::record::paint::gradient_resolution::{gradient_paint_value, record_gradient_fill};
+use crate::painting::record::paint::gradient_resolution::{gradient_paint_value, resolve_gradient_paint};
 use crate::painting::record::paint::table_backgrounds;
 use crate::painting::record::paint::text_decoration;
 use crate::painting::visual_context::SpatialData;
 use libgfx_rust::{
     CompositingAndBlendingOperator, FloatRect, FloatSize, IntRect, IntSize, MaskKind, ScalingMode, WindingRule,
 };
-
-const MAX_DIRECT_GRADIENT_TILES: f64 = 1000.0;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BackgroundBox {
@@ -405,6 +403,7 @@ fn paint_background_layers<O: Observer>(
 
         let layer_erases_uncovered_destination =
             operator_erases_destination_outside_the_drawn_geometry(compositing_and_blending_operator);
+
         if layer_erases_uncovered_destination {
             // https://drafts.fxtf.org/css-masking-1/#the-mask-composite
             // The composite must erase the accumulated mask outside the drawn geometry, but only
@@ -831,17 +830,7 @@ fn paint_image_layer_in_current_space<O: Observer>(
     let initial_image_x = image_rect.x;
     let image_y = image_rect.y;
 
-    let resolved_gradient = gradient_paint_value(&image).map(|gradient_value| {
-        let style = recorder
-            .source
-            .node_style_if_live(paintable)
-            .expect("a painted layer's layout node is live");
-        crate::painting::record::paint::gradient_resolution::resolve_gradient_paint(
-            style,
-            gradient_value,
-            crate::css::css_pixels::CssPixelSize::new(image_rect.width, image_rect.height),
-        )
-    });
+    let gradient_value = gradient_paint_value(&image);
 
     let tile_device_rect = |rect: CssPixelRect| -> IntRect {
         let mut rect = converter.rounded_device_rect(rect);
@@ -895,7 +884,7 @@ fn paint_image_layer_in_current_space<O: Observer>(
 
     let inline_operator = compositing_and_blending_operator;
 
-    if let (None, Some(single_pixel_color)) = (&resolved_gradient, facts.single_pixel_color)
+    if let (None, Some(single_pixel_color)) = (gradient_value, facts.single_pixel_color)
         && !repeat_x_has_gap
         && !repeat_y_has_gap
     {
@@ -1136,109 +1125,94 @@ fn paint_image_layer_in_current_space<O: Observer>(
                 );
             }
         }
-    } else if let Some(gradient) = &resolved_gradient
-        && (tile_count > MAX_DIRECT_GRADIENT_TILES
-            || (repeat_x && css_clip_rect.width.to_double() >= 2.0 * image_rect.width.to_double())
-            || (repeat_y && css_clip_rect.height.to_double() >= 2.0 * image_rect.height.to_double()))
-        && let Some(tile_size) = cached_gradient_tile_size(
-            converter.rounded_device_size(crate::css::css_pixels::CssPixelSize::new(
-                image_rect.width,
-                image_rect.height,
-            )),
-            tile_count,
-        )
-    {
-        if clip_rect.is_empty() {
+    } else if let Some(gradient_value) = gradient_value {
+        // The gradient fills the clip in each tile, as one record whose cells are the tiles. Where the first tile is
+        // the clip, it is the only tile that shows, and the gradient fills the clip once.
+        let mut fill_rect = converter.rounded_device_rect(css_clip_rect);
+        if let Some(visible) = visible_device_rect {
+            fill_rect = fill_rect.intersected(visible);
+        }
+        if fill_rect.is_empty() {
             return;
         }
-
-        // Rasterize when at least two full tiles fit on a repeating axis. A background-sized gradient may
-        // also touch adjacent tiles at the borders, but gains nothing from an intermediate raster.
-        // Record a gradient once and let the player repeat its raster, including any space between tiles.
-        // Keep the content local to the tile so moving the background can reuse the same cached raster.
-        let scale = converter.device_pixels_per_css_pixel() as f32;
-        let dest_rect = FloatRect::new(
-            image_rect.x.to_float() * scale,
-            image_rect.y.to_float() * scale,
-            image_rect.width.to_float() * scale,
-            image_rect.height.to_float() * scale,
-        );
-        let tile_step = FloatSize {
-            width: if repeat_x {
-                x_step.to_float() * scale
-            } else {
-                dest_rect.width
-            },
-            height: if repeat_y {
-                y_step.to_float() * scale
-            } else {
-                dest_rect.height
-            },
+        let gradient_for_box = |recorder: &PaintRecorder<'_, O>, box_size| {
+            let style = recorder
+                .source
+                .node_style_if_live(paintable)
+                .expect("a painted layer's layout node is live");
+            resolve_gradient_paint(
+                style,
+                gradient_value,
+                crate::css::css_pixels::CssPixelSize::new(image_rect.width, image_rect.height),
+                box_size,
+                converter,
+            )
         };
-        let group = recorder.recorder.begin_repeated_tile();
-        recorder.trace_paint(Operation::Named(Some(paintable), "background-tile"), |recorder| {
-            record_gradient_fill(
+        if tile_device_rect(image_rect) == fill_rect {
+            let gradient = gradient_for_box(
                 recorder,
-                gradient,
-                FloatRect::new(0.0, 0.0, tile_size.width as f32, tile_size.height as f32),
-                CompositingAndBlendingOperator::Normal,
+                IntSize {
+                    width: fill_rect.width,
+                    height: fill_rect.height,
+                },
             );
-        });
-        recorder.recorder.finish_repeated_tile(
-            group,
-            dest_rect,
-            clip_rect,
-            tile_size,
-            tile_step,
-            to_gfx_scaling_mode(
-                image_rendering,
-                (tile_size.width, tile_size.height),
-                (tile_size.width, tile_size.height),
+            recorder.recorder.fill_box_with_gradient(
+                fill_rect.to_float(),
+                &gradient,
+                None,
+                inline_operator,
+                ForceDarkRole::Background,
+            );
+            return;
+        }
+        let scale = converter.device_pixels_per_css_pixel() as f32;
+        let tile = FillBoxTile {
+            rect: FloatRect::new(
+                image_rect.x.to_float() * scale,
+                image_rect.y.to_float() * scale,
+                image_rect.width.to_float() * scale,
+                image_rect.height.to_float() * scale,
             ),
-            inline_operator,
-            Repeat {
+            spacing: FloatSize {
+                width: if repeat_x {
+                    (x_step - image_rect.width).to_float() * scale
+                } else {
+                    0.0
+                },
+                height: if repeat_y {
+                    (y_step - image_rect.height).to_float() * scale
+                } else {
+                    0.0
+                },
+            },
+            repeat: Repeat {
                 x: repeat_x,
                 y: repeat_y,
             },
+        };
+        let gradient = gradient_for_box(recorder, tile.raster_size());
+        recorder.recorder.fill_box_with_gradient(
+            fill_rect.to_float(),
+            &gradient,
+            Some(tile),
+            inline_operator,
+            ForceDarkRole::Background,
         );
     } else {
         for image_device_rect in device_rects(image_rect) {
-            let dest_rect = image_device_rect.to_float();
-            if let Some(gradient) = &resolved_gradient {
-                record_gradient_fill(recorder, gradient, dest_rect, inline_operator);
-                continue;
-            }
             let accumulated_scale =
                 recorder.accumulated_2d_scale_at(recorder.recorder.accumulated_visual_context().spatial);
             paint_image_content(
                 recorder,
                 vector_image_source,
                 &facts.content,
-                dest_rect,
+                image_device_rect.to_float(),
                 image_rendering,
                 accumulated_scale,
                 inline_operator,
             );
         }
     }
-}
-
-fn cached_gradient_tile_size(size: IntSize, tile_count: f64) -> Option<IntSize> {
-    let size = IntSize {
-        width: size.width.max(1),
-        height: size.height.max(1),
-    };
-    // Preserve the fallback for enormous tile counts: recording every tile can overflow the display list.
-    if tile_count > MAX_DIRECT_GRADIENT_TILES {
-        return Some(size);
-    }
-    // Keep large gradients analytic instead of allocating a large bitmap just to repeat them a few times.
-    const MAX_TILE_DIMENSION: i32 = 16384;
-    const MAX_TILE_PIXELS: i64 = 1024 * 1024;
-    (size.width <= MAX_TILE_DIMENSION
-        && size.height <= MAX_TILE_DIMENSION
-        && i64::from(size.width) * i64::from(size.height) <= MAX_TILE_PIXELS)
-        .then_some(size)
 }
 
 fn fraction_to_int(numerator: CssPixels, denominator: CssPixels) -> i32 {

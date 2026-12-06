@@ -28,9 +28,6 @@ pub enum DisplayListCommandType {
     DrawCompositedContext,
     DrawCanvas,
     DrawVideoFrame,
-    PaintLinearGradient,
-    PaintRadialGradient,
-    PaintConicGradient,
     PaintOuterBoxShadow,
     PaintInnerBoxShadow,
     PaintPathBoxShadow,
@@ -338,13 +335,8 @@ impl DisplayListDataSpan {
 pub struct DisplayListGradientColorStops {
     pub colors: DisplayListDataSpan,
     pub positions: DisplayListDataSpan,
-    pub repeating: bool,
 }
-ffi_bytes_fields!(DisplayListGradientColorStops {
-    colors,
-    positions,
-    repeating
-});
+ffi_bytes_fields!(DisplayListGradientColorStops { colors, positions });
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
@@ -509,9 +501,6 @@ pub fn visit_command_struct<V: CommandStructVisitor>(command_type: DisplayListCo
         T::DrawCompositedContext => visitor.visit::<DrawCompositedContext>(),
         T::DrawCanvas => visitor.visit::<DrawCanvas>(),
         T::DrawVideoFrame => visitor.visit::<DrawVideoFrame>(),
-        T::PaintLinearGradient => visitor.visit::<PaintLinearGradient>(),
-        T::PaintRadialGradient => visitor.visit::<PaintRadialGradient>(),
-        T::PaintConicGradient => visitor.visit::<PaintConicGradient>(),
         T::PaintOuterBoxShadow => visitor.visit::<PaintOuterBoxShadow>(),
         T::PaintInnerBoxShadow => visitor.visit::<PaintInnerBoxShadow>(),
         T::PaintPathBoxShadow => visitor.visit::<PaintPathBoxShadow>(),
@@ -614,32 +603,104 @@ impl DisplayListCommand for DrawGlyphRun {
 pub enum DisplayListPaintKind {
     #[default]
     Color,
+    LinearGradient,
+    RadialGradient,
+    ConicGradient,
 }
 ffi_enum_bytes!(DisplayListPaintKind as u8);
 
-/// What a fill paints its shape with. Only the fields of its kind are read.
+/// A gradient, in the coordinates of the box it fills, whose origin is the box's top left corner. A linear gradient
+/// runs from the start point to the end point. A radial one grows from the start circle to the end circle. A conic one
+/// sweeps around the start point from the start angle to the end angle, in degrees clockwise from the positive x axis.
+/// The transform, where there is one, maps that geometry into the box, and the spread method says what lies past its
+/// ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct DisplayListGradient {
+    pub start_point: FloatPoint,
+    pub end_point: FloatPoint,
+    pub start_radius: f32,
+    pub end_radius: f32,
+    pub start_angle: f32,
+    pub end_angle: f32,
+    pub transform: OptionalAffineTransform,
+    pub spread_method: DisplayListGradientSpreadMethod,
+    pub interpolation_method: GradientInterpolationMethod,
+    pub color_stops: DisplayListGradientColorStops,
+}
+display_list_record_fields!(DisplayListGradient {
+    start_point,
+    end_point,
+    start_radius,
+    end_radius,
+    start_angle,
+    end_angle,
+    transform,
+    spread_method,
+    interpolation_method,
+    color_stops
+});
+
+/// What a fill paints its shape with: a color, or a gradient that `gradient` holds one `DisplayListGradient` of. Only
+/// the fields of its kind are read.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 pub struct DisplayListPaint {
     pub kind: DisplayListPaintKind,
     pub color: Color,
+    pub gradient: DisplayListDataSpan,
 }
-display_list_record_fields!(DisplayListPaint { kind, color });
+ffi_bytes_fields!(DisplayListPaint { kind, color, gradient });
 
 impl DisplayListPaint {
     pub const fn of_color(color: Color) -> Self {
         Self {
             kind: DisplayListPaintKind::Color,
             color,
+            gradient: DisplayListDataSpan { offset: 0, size: 0 },
         }
     }
 
     pub fn is_color(&self) -> bool {
         self.kind == DisplayListPaintKind::Color
     }
+
+    pub fn is_gradient(&self) -> bool {
+        !self.is_color()
+    }
 }
 
-/// Fills `rect` with its paint, inside the corners that `corner_radii` rounds when it holds them.
+/// The cells that a fill repeats its paint in. `rect` is one of them, whose size every cell has. Along an axis that the
+/// fill repeats on, a cell follows the one before it after `spacing`, on both sides, and along any other axis there is
+/// only the column or row of `rect`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+pub struct FillBoxTile {
+    pub rect: FloatRect,
+    pub spacing: FloatSize,
+    pub repeat: Repeat,
+}
+display_list_record_fields!(FillBoxTile { rect, spacing, repeat });
+
+impl FillBoxTile {
+    pub fn step(&self) -> FloatSize {
+        FloatSize {
+            width: self.rect.width + self.spacing.width,
+            height: self.rect.height + self.spacing.height,
+        }
+    }
+
+    /// The cell's size in whole pixels, at least one.
+    pub fn raster_size(&self) -> IntSize {
+        IntSize {
+            width: (self.rect.width.round() as i32).max(1),
+            height: (self.rect.height.round() as i32).max(1),
+        }
+    }
+}
+
+/// Fills `rect` with its paint, inside the corners that `corner_radii` rounds when it holds them. Where `tile` holds
+/// cells, the paint fills each cell inside `rect`, in the coordinates of the cell.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 pub struct FillBox {
@@ -649,6 +710,7 @@ pub struct FillBox {
     /// Unless none, the effect of a compositor animation whose sampled background color replaces the paint's color.
     pub background_color_animation_effect: EffectNodeIndex,
     pub corner_radii: DisplayListDataSpan,
+    pub tile: DisplayListDataSpan,
 }
 display_list_record_fields!(FillBox {
     rect,
@@ -656,6 +718,7 @@ display_list_record_fields!(FillBox {
     compositing_and_blending_operator,
     background_color_animation_effect,
     corner_radii: holds CornerRadii,
+    tile: holds FillBoxTile,
 });
 
 impl FillBox {
@@ -667,6 +730,7 @@ impl FillBox {
             compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
             background_color_animation_effect: EffectNodeIndex::NONE,
             corner_radii: DisplayListDataSpan { offset: 0, size: 0 },
+            tile: DisplayListDataSpan { offset: 0, size: 0 },
         }
     }
 
@@ -675,6 +739,11 @@ impl FillBox {
             return CornerRadii::default();
         }
         read_command::<CornerRadii>(super::nested_records::span_bytes(payload, self.corner_radii))
+    }
+
+    pub fn tile_in(&self, payload: &[u8]) -> Option<FillBoxTile> {
+        (!self.tile.is_empty())
+            .then(|| read_command::<FillBoxTile>(super::nested_records::span_bytes(payload, self.tile)))
     }
 
     /// Whether the fill paints its recorded color: a color that no compositor animation replaces.
@@ -894,34 +963,6 @@ impl DisplayListCommand for DrawVideoFrame {
     const COMMAND_TYPE: DisplayListCommandType = DisplayListCommandType::DrawVideoFrame;
     fn bounding_rect(&self) -> Option<IntRect> {
         Some(self.dst_rect)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
-pub struct PaintLinearGradient {
-    pub gradient_rect: IntRect,
-    pub gradient_angle: f32,
-    pub color_stops: DisplayListGradientColorStops,
-    pub first_stop_position: f32,
-    pub repeat_length: f32,
-    pub interpolation_method: GradientInterpolationMethod,
-    pub compositing_and_blending_operator: CompositingAndBlendingOperator,
-}
-display_list_record_fields!(PaintLinearGradient {
-    gradient_rect,
-    gradient_angle,
-    color_stops,
-    first_stop_position,
-    repeat_length,
-    interpolation_method,
-    compositing_and_blending_operator
-});
-
-impl DisplayListCommand for PaintLinearGradient {
-    const COMMAND_TYPE: DisplayListCommandType = DisplayListCommandType::PaintLinearGradient;
-    fn bounding_rect(&self) -> Option<IntRect> {
-        Some(self.gradient_rect)
     }
 }
 
@@ -1309,62 +1350,6 @@ display_list_record_fields!(DrawRect { rect, color, rough });
 
 impl DisplayListCommand for DrawRect {
     const COMMAND_TYPE: DisplayListCommandType = DisplayListCommandType::DrawRect;
-    fn bounding_rect(&self) -> Option<IntRect> {
-        Some(self.rect)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
-pub struct PaintRadialGradient {
-    pub rect: IntRect,
-    pub color_stops: DisplayListGradientColorStops,
-    pub interpolation_method: GradientInterpolationMethod,
-    pub center: IntPoint,
-    pub size: IntSize,
-    pub compositing_and_blending_operator: CompositingAndBlendingOperator,
-}
-display_list_record_fields!(PaintRadialGradient {
-    rect,
-    color_stops,
-    interpolation_method,
-    center,
-    size,
-    compositing_and_blending_operator
-});
-
-impl DisplayListCommand for PaintRadialGradient {
-    const COMMAND_TYPE: DisplayListCommandType = DisplayListCommandType::PaintRadialGradient;
-    fn bounding_rect(&self) -> Option<IntRect> {
-        Some(self.rect)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
-pub struct PaintConicGradient {
-    pub rect: IntRect,
-    pub start_angle: f32,
-    pub color_stops: DisplayListGradientColorStops,
-    pub first_stop_position: f32,
-    pub repeat_length: f32,
-    pub interpolation_method: GradientInterpolationMethod,
-    pub position: IntPoint,
-    pub compositing_and_blending_operator: CompositingAndBlendingOperator,
-}
-display_list_record_fields!(PaintConicGradient {
-    rect,
-    start_angle,
-    color_stops,
-    first_stop_position,
-    repeat_length,
-    interpolation_method,
-    position,
-    compositing_and_blending_operator
-});
-
-impl DisplayListCommand for PaintConicGradient {
-    const COMMAND_TYPE: DisplayListCommandType = DisplayListCommandType::PaintConicGradient;
     fn bounding_rect(&self) -> Option<IntRect> {
         Some(self.rect)
     }

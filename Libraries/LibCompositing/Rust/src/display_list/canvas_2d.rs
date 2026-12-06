@@ -137,7 +137,6 @@ impl InlineData<'_> {
             DisplayListGradientColorStops {
                 colors: inline_data.append_objects(color_stops.colors),
                 positions: inline_data.append_objects(color_stops.positions),
-                repeating: false,
             }
         };
         match *paint {

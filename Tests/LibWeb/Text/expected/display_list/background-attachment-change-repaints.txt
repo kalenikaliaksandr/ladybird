@@ -10,7 +10,7 @@ Layers (for a window server that shows tiles and filters what is below layers):
   [L0] base space=viewport
 
 DisplayList:
-L0 PaintLinearGradient@s1/e0 gradient_rect=[0,0 200x600] gradient_angle=180 color_stops=[rgb(0, 128, 0) 0, rgb(0, 0, 255) 1] repeat_length=1 interpolation_method={rectangular_color_space=Srgb} inline_clips=[clip=[0,0 200x200]] owner=BlockContainer<DIV>#box phase=background
+L0 FillBox@s1/e0 rect=[0,0 200x200] paint={kind=LinearGradient gradient={start_point=[100,0] end_point=[100,600] interpolation_method={rectangular_color_space=Srgb} color_stops=[rgb(0, 128, 0) 0, rgb(0, 0, 255) 1]}} tile={rect=[0,0 200x600]} owner=BlockContainer<DIV>#box phase=background
 
 After background-attachment change:
 AccumulatedVisualContext Tree:
@@ -23,5 +23,5 @@ Layers (for a window server that shows tiles and filters what is below layers):
   [L0] base space=viewport
 
 DisplayList:
-L0 PaintLinearGradient@s0/e0 gradient_rect=[0,0 800x600] gradient_angle=180 color_stops=[rgb(0, 128, 0) 0, rgb(0, 0, 255) 1] repeat_length=1 interpolation_method={rectangular_color_space=Srgb} inline_clips=[clip=[0,0 200x200] in s1] owner=BlockContainer<DIV>#box phase=background
+L0 FillBox@s0/e0 rect=[0,0 800x600] paint={kind=LinearGradient gradient={start_point=[400,0] end_point=[400,600] interpolation_method={rectangular_color_space=Srgb} color_stops=[rgb(0, 128, 0) 0, rgb(0, 0, 255) 1]}} inline_clips=[clip=[0,0 200x200] in s1] owner=BlockContainer<DIV>#box phase=background
 

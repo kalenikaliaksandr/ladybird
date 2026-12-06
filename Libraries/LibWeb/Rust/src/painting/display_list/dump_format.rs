@@ -199,7 +199,6 @@ pub(crate) fn dumped_record_field(
                 .zip(positions)
                 .map(|(color, position)| DumpValue::GradientColorStop(color, position))
                 .collect();
-            let name = if stops.repeating { "repeating_color_stops" } else { name };
             return Some((name, DumpValue::List(stops_list)));
         }
         RecordFieldValue::Fields(fields) => DumpValue::Fields(dumped_fields(fields, payload)),

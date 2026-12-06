@@ -9,7 +9,7 @@
     test(() => {
         function checkBackground(label) {
             const list = internals.dumpDisplayList();
-            const gradient = list.match(/Paint(?:Linear|Radial|Conic)Gradient@(s[0-9]+)/);
+            const gradient = list.match(/FillBox@(s[0-9]+)[^\n]*kind=(?:Linear|Radial|Conic)Gradient/);
             const content = list.match(/FillBox@(s[0-9]+)[^\n]*color=rgba\(0, 255, 0,/);
             println(`${label}: background moves with its content: ${!!gradient && !!content && gradient[1] === content[1]}`);
         }
@@ -28,7 +28,7 @@
         scroller.style.backgroundSize = "40px 40px";
         checkBackground("repeating");
         const list = internals.dumpDisplayList();
-        const repeated = list.match(/DrawRepeatedTile@[^\n]*clip_rect=\[(-?\d+),(-?\d+) (\d+)x(\d+)\]/);
+        const repeated = list.match(/FillBox@[^\n]* rect=\[(-?\d+),(-?\d+) (\d+)x(\d+)\][^\n]* tile=/);
         const bottom = repeated ? Number(repeated[2]) + Number(repeated[4]) : 0;
         println(`Repeated background covers content below the scrollport: ${bottom >= 408}`);
     });

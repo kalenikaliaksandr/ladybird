@@ -10,6 +10,6 @@ Layers (for a window server that shows tiles and filters what is below layers):
 
 DisplayList:
 L0 DrawIsolatedGroup@s1/e0 clip_rect=[8,8 100x50] owner=BlockContainer<DIV>#box phase=background
-     PaintLinearGradient@s1/e0 gradient_rect=[8,8 100x50] gradient_angle=180 color_stops=[rgb(0, 0, 255) 0, rgb(0, 0, 255) 1] repeat_length=1 interpolation_method={rectangular_color_space=Srgb} inline_clips=[clip=[8,8 100x50]] owner=BlockContainer<DIV>#box phase=background
-     PaintLinearGradient@s1/e0 gradient_rect=[8,8 100x50] gradient_angle=180 color_stops=[rgb(255, 0, 0) 0, rgb(255, 0, 0) 1] repeat_length=1 interpolation_method={rectangular_color_space=Srgb} compositing_and_blending_operator=Multiply inline_clips=[clip=[8,8 100x50]] owner=BlockContainer<DIV>#box phase=background
+     FillBox@s1/e0 rect=[8,8 100x50] paint={kind=LinearGradient gradient={start_point=[50,0] end_point=[50,50] interpolation_method={rectangular_color_space=Srgb} color_stops=[rgb(0, 0, 255) 0, rgb(0, 0, 255) 1]}} owner=BlockContainer<DIV>#box phase=background
+     FillBox@s1/e0 rect=[8,8 100x50] paint={kind=LinearGradient gradient={start_point=[50,0] end_point=[50,50] interpolation_method={rectangular_color_space=Srgb} color_stops=[rgb(255, 0, 0) 0, rgb(255, 0, 0) 1]}} compositing_and_blending_operator=Multiply owner=BlockContainer<DIV>#box phase=background
 

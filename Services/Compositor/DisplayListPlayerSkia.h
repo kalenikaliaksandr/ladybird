@@ -28,6 +28,7 @@ class SkImage;
 class SkImageFilter;
 class SkPaint;
 class SkPath;
+class SkShader;
 template<typename T>
 class sk_sp;
 
@@ -112,6 +113,7 @@ private:
     void end_isolated_group();
     bool begin_tile_raster(Compositing::RustFFI::TileRaster const&);
     void end_tile_raster();
+    void draw_repeated_tile_raster(Compositing::RustFFI::RepeatedTileRasterDraw const&);
     Compositing::RustFFI::VectorImageReplay begin_vector_image(Compositing::RustFFI::VectorImagePlacement const&, bool requires_direct_replay);
     void end_vector_image();
     void draw_surface(Compositing::RustFFI::SurfaceDraw const&);
@@ -125,6 +127,7 @@ private:
     SkPath path_from_data(Compositing::DisplayListDataSpan) const;
     ReadonlySpan<Color> gradient_colors(Compositing::DisplayListGradientColorStops) const;
     ReadonlySpan<float> gradient_positions(Compositing::DisplayListGradientColorStops) const;
+    sk_sp<SkShader> gradient_shader(Compositing::DisplayListPaint const&, Gfx::FloatPoint box_origin) const;
 
     RefPtr<Gfx::SkiaBackendContext> m_skia_backend_context;
 

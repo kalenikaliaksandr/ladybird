@@ -28,7 +28,7 @@ use libcompositing_rust::ipc_types::Compositing_DisplayListProperties;
 use libcompositing_rust::ipc_types::compositor_web_content_server::messages::RasterizeDisplayList;
 use libgfx_rust::font::FontHandle;
 use libgfx_rust::image_frame::ImageFrameHandle;
-use libgfx_rust::{CompositingAndBlendingOperator, FloatPoint, FloatRect, IntSize, ScalingMode};
+use libgfx_rust::{CompositingAndBlendingOperator, FloatPoint, FloatRect, IntRect, IntSize, ScalingMode};
 use libipc_rust::cpp_connection::{CppConnection, FfiConnection, FfiThreadSafeMessagePoster};
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -72,9 +72,7 @@ unsafe fn record_image(image: &FfiImageRasterization) -> (RecordedDisplayList, D
     use crate::css::color_resolution::ColorResolutionInput;
     use crate::painting::display_list::device_pixels::DevicePixelConverter;
     use crate::painting::display_list::recorder::DisplayListRecorder;
-    use crate::painting::record::paint::gradient_resolution::{
-        record_resolved_gradient_fill, resolve_gradient_paint_with_input,
-    };
+    use crate::painting::record::paint::gradient_resolution::resolve_gradient_paint_with_input;
     // Force-dark never reaches here: an image is darkened by classifying the image itself — not by inverting the fills
     // that raster it.
     let mut recorder = DisplayListRecorder::new(None);
@@ -118,13 +116,22 @@ unsafe fn record_image(image: &FfiImageRasterization) -> (RecordedDisplayList, D
                     ColorResolutionInput::for_ffi_style(image.gradient_stop_color_resolution_style.cast()),
                 )
             };
-            let resolved =
-                resolve_gradient_paint_with_input(gradient_style_value, image.gradient_tile_size.into(), &color_input);
-            record_resolved_gradient_fill(
-                &mut recorder,
+            // The gradient fills the whole pixels of the destination.
+            let box_size = IntSize {
+                width: dest_rect.width as i32,
+                height: dest_rect.height as i32,
+            };
+            let gradient = resolve_gradient_paint_with_input(
+                gradient_style_value,
+                image.gradient_tile_size.into(),
+                box_size,
                 DevicePixelConverter::new(image.device_pixels_per_css_pixel),
-                &resolved,
-                dest_rect,
+                &color_input,
+            );
+            recorder.fill_box_with_gradient(
+                IntRect::new(dest_rect.x as i32, dest_rect.y as i32, box_size.width, box_size.height).to_float(),
+                &gradient,
+                None,
                 CompositingAndBlendingOperator::Normal,
                 ForceDarkRole::None,
             );

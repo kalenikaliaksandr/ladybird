@@ -4,15 +4,27 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use crate::display_list::commands::{ClipMode, DisplayListCommandType, ReplayClip, ReplayLayer, ReplayMask};
+use crate::display_list::commands::{ClipMode, DisplayListCommandType, Repeat, ReplayClip, ReplayLayer, ReplayMask};
 use crate::display_list::replay::ReplayPainter;
 use libgfx_rust::path::Path;
 use libgfx_rust::path::ffi::PathGeometryData;
 use libgfx_rust::{
-    AffineTransform, Color, CompositingAndBlendingOperator, FloatMatrix4x4, FloatRect, FloatVector3, IntRect, IntSize,
-    MaskKind, ScalingMode, WindingRule,
+    AffineTransform, Color, CompositingAndBlendingOperator, FloatMatrix4x4, FloatRect, FloatSize, FloatVector3,
+    IntRect, IntSize, MaskKind, ScalingMode, WindingRule,
 };
 use std::ffi::c_void;
+
+/// The raster that `end_tile_raster` finished last, or that `begin_tile_raster` found, drawn from `dst_rect` and again
+/// every `tile_step` along the axes it repeats on, under the canvas's matrix and clip.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct RepeatedTileRasterDraw {
+    pub dst_rect: FloatRect,
+    pub tile_step: FloatSize,
+    pub scaling_mode: ScalingMode,
+    pub compositing_and_blending_operator: CompositingAndBlendingOperator,
+    pub repeat: Repeat,
+}
 
 /// A scrollbar as it is painted, somewhere between its thin and its expanded geometry.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -158,6 +170,7 @@ pub struct FfiRasterPainter {
     /// The command that draws the tiles comes next.
     pub begin_tile_raster: unsafe extern "C" fn(*mut c_void, *const TileRaster) -> bool,
     pub end_tile_raster: unsafe extern "C" fn(*mut c_void),
+    pub draw_repeated_tile_raster: unsafe extern "C" fn(*mut c_void, *const RepeatedTileRasterDraw),
     /// Arguments: the placement, and whether a raster of the image's records can differ from replaying them. Unless
     /// the image is skipped, the replay of its records is followed by `end_vector_image`.
     pub begin_vector_image: unsafe extern "C" fn(*mut c_void, *const VectorImagePlacement, bool) -> VectorImageReplay,
@@ -275,6 +288,11 @@ impl ReplayPainter for FfiRasterPainter {
     fn end_tile_raster(&mut self) {
         // SAFETY: The C++ painter finishes the raster synchronously.
         unsafe { (self.end_tile_raster)(self.context) };
+    }
+
+    fn draw_repeated_tile_raster(&mut self, draw: &RepeatedTileRasterDraw) {
+        // SAFETY: The C++ painter reads the draw synchronously.
+        unsafe { (self.draw_repeated_tile_raster)(self.context, draw) };
     }
 
     fn begin_vector_image(

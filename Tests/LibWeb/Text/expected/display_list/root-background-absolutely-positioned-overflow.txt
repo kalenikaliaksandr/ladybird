@@ -12,6 +12,5 @@ Layers (for a window server that shows tiles and filters what is below layers):
   [L1] base space=document
 
 DisplayList:
-L1 DrawRepeatedTile@s1/e0 dst_rect=[0,0 50x50] clip_rect=[0,0 800x3000] tile_size=[50x50] tile_step=[50x50] scaling_mode=Bilinear repeat={x=true y=true} inline_clips=[clip=[0,0 800x3000]] owner=BlockContainer<HTML> phase=background
-     PaintLinearGradient@s1/e0 gradient_rect=[0,0 50x50] gradient_angle=180 repeating_color_stops=[rgb(0, 128, 0) 0, rgb(0, 128, 0) 0.5, rgb(0, 255, 0) 0.5, rgb(0, 255, 0) 1] repeat_length=0.99999994 interpolation_method={rectangular_color_space=Srgb} owner=BlockContainer<HTML> phase=background
+L1 FillBox@s1/e0 rect=[0,0 800x3000] paint={kind=LinearGradient gradient={start_point=[25,0] end_point=[25,50] spread_method=Repeat interpolation_method={rectangular_color_space=Srgb} color_stops=[rgb(0, 128, 0) 0, rgb(0, 128, 0) 0.5, rgb(0, 255, 0) 0.5, rgb(0, 255, 0) 1]}} tile={rect=[0,0 50x50] repeat={x=true y=true}} owner=BlockContainer<HTML> phase=background
 

@@ -17,11 +17,11 @@
         const target = document.getElementById("target");
         function check(label) {
             const lines = internals.dumpDisplayList().replace(/^L\d+(,L\d+)* /gm, "").split("\n");
-            const tiles = lines.filter(line => line.trimStart().startsWith("DrawRepeatedTile@"));
-            const gradients = lines.filter(line => /Paint(Linear|Radial|Conic)Gradient@/.test(line));
+            const gradients = lines.filter(line => /FillBox@[^\n]*kind=(Linear|Radial|Conic)Gradient/.test(line));
+            const tiles = gradients.filter(line => line.includes(" tile={"));
             println(`${label}: ${tiles.length} tiles, ${gradients.length} gradients`);
             for (const tile of tiles)
-                println(tile.slice(tile.indexOf(" dst_rect="), tile.indexOf(" inline_clips=")));
+                println(tile.match(/ tile=\{(?:[^{}]|\{[^{}]*\})*\}/)[0]);
             println(`gradient content has no outer clips: ${gradients.every(line => !line.includes("inline_clips="))}`);
         }
 

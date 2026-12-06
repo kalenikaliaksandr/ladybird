@@ -11,7 +11,7 @@ Layers (for a window server that shows tiles and filters what is below layers):
 
 DisplayList:
 L0 FillBox@s1/e0 rect=[8,13 100x100] paint={color=rgb(173, 216, 230)} owner=BlockContainer<DIV>#box.box phase=background
-L0 PaintLinearGradient@s1/e0 gradient_rect=[8,13 100x100] gradient_angle=180 color_stops=[rgb(255, 0, 0) 0, rgb(0, 0, 255) 1] repeat_length=1 interpolation_method={rectangular_color_space=Srgb} inline_clips=[clip=[8,13 100x100]] owner=BlockContainer<DIV>#box.box phase=background
+L0 FillBox@s1/e0 rect=[8,13 100x100] paint={kind=LinearGradient gradient={start_point=[50,0] end_point=[50,100] interpolation_method={rectangular_color_space=Srgb} color_stops=[rgb(255, 0, 0) 0, rgb(0, 0, 255) 1]}} owner=BlockContainer<DIV>#box.box phase=background
 L0 DrawGlyphRun@s1/e0 font_id=font1 glyphs=3 rect=[8,13 30x16] glyph_bounding_rect=[8,14 33x15] translation=[8,26] color=rgb(0, 0, 0) text="Box" owner=BlockContainer<DIV>#box.box phase=foreground
 
 After background-blend-mode change:
@@ -27,6 +27,6 @@ Layers (for a window server that shows tiles and filters what is below layers):
 
 DisplayList:
 L0 FillBox@s1/e0 rect=[8,13 100x100] paint={color=rgb(173, 216, 230)} owner=BlockContainer<DIV>#box.box phase=background
-L0 PaintLinearGradient@s1/e0 gradient_rect=[8,13 100x100] gradient_angle=180 color_stops=[rgb(255, 0, 0) 0, rgb(0, 0, 255) 1] repeat_length=1 interpolation_method={rectangular_color_space=Srgb} compositing_and_blending_operator=Multiply inline_clips=[clip=[8,13 100x100]] owner=BlockContainer<DIV>#box.box phase=background
+L0 FillBox@s1/e0 rect=[8,13 100x100] paint={kind=LinearGradient gradient={start_point=[50,0] end_point=[50,100] interpolation_method={rectangular_color_space=Srgb} color_stops=[rgb(255, 0, 0) 0, rgb(0, 0, 255) 1]}} compositing_and_blending_operator=Multiply owner=BlockContainer<DIV>#box.box phase=background
 L0 DrawGlyphRun@s1/e0 font_id=font1 glyphs=3 rect=[8,13 30x16] glyph_bounding_rect=[8,14 33x15] translation=[8,26] color=rgb(0, 0, 0) text="Box" owner=BlockContainer<DIV>#box.box phase=foreground
 

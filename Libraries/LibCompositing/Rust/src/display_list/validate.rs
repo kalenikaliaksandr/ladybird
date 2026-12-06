@@ -13,9 +13,10 @@ use super::builder::{COMMAND_ALIGNMENT, HEADER_SIZE, bounding_rect_computed_from
 use super::commands::*;
 use libgfx_rust::filter::Filter;
 use libgfx_rust::{
-    CapStyle, Color, CompositingAndBlendingOperator, CornerRadii, GlyphRunOrientation, GradientInterpolationMethod,
-    GradientInterpolationType, HueInterpolationMethod, IntRect, InterpolationColorSpace, JoinStyle, LineStyle,
-    MaskKind, Orientation, PolarColorSpace, RectangularColorSpace, ScalingMode, ShouldAntiAlias, WindingRule,
+    CapStyle, Color, CompositingAndBlendingOperator, CornerRadii, FloatRect, FloatSize, GlyphRunOrientation,
+    GradientInterpolationMethod, GradientInterpolationType, HueInterpolationMethod, IntRect, InterpolationColorSpace,
+    JoinStyle, LineStyle, MaskKind, Orientation, PolarColorSpace, RectangularColorSpace, ScalingMode, ShouldAntiAlias,
+    WindingRule,
 };
 use std::mem::{align_of, offset_of, size_of};
 
@@ -49,7 +50,12 @@ macro_rules! tape_enum {
 tape_enum!(InlineClipKind as u8 { Rect, RoundedRect, Path });
 tape_enum!(ClipMode as u8 { Intersect, Difference });
 tape_enum!(PathPaintKind as u8 { Color, PaintStyle });
-tape_enum!(DisplayListPaintKind as u8 { Color });
+tape_enum!(DisplayListPaintKind as u8 {
+    Color,
+    LinearGradient,
+    RadialGradient,
+    ConicGradient,
+});
 tape_enum!(DisplayListPaintStyleType as u8 { None, LinearGradient, RadialGradient, Pattern });
 tape_enum!(DisplayListGradientSpreadMethod as u8 { Pad, Repeat, Reflect });
 tape_enum!(Canvas2DPaintKind as u8 {
@@ -215,7 +221,6 @@ impl NestedSpans<'_> {
 fn validate_color_stops(payload: Payload, offset: usize, must_have_stops: bool) -> Result<(), ValidationError> {
     let colors = payload.array_span_at::<Color>(offset + offset_of!(DisplayListGradientColorStops, colors))?;
     let positions = payload.array_span_at::<f32>(offset + offset_of!(DisplayListGradientColorStops, positions))?;
-    payload.bool_at(offset + offset_of!(DisplayListGradientColorStops, repeating))?;
     if colors != positions {
         return Err("Display list gradient has a different number of colors and positions");
     }
@@ -233,6 +238,57 @@ fn validate_interpolation_method(payload: Payload, offset: usize) -> Result<(), 
     payload.enum_at::<PolarColorSpace>(offset + offset_of!(GradientInterpolationMethod, polar_color_space))?;
     payload
         .enum_at::<HueInterpolationMethod>(offset + offset_of!(GradientInterpolationMethod, hue_interpolation_method))
+}
+
+// A color, or a gradient whose span holds one with stops, as the player reads it.
+fn validate_paint(payload: Payload, offset: usize) -> Result<(), ValidationError> {
+    payload.enum_at::<DisplayListPaintKind>(offset + offset_of!(DisplayListPaint, kind))?;
+    let span = offset + offset_of!(DisplayListPaint, gradient);
+    let kind = payload.u8_at(offset + offset_of!(DisplayListPaint, kind));
+    if kind == DisplayListPaintKind::Color as u8 {
+        if payload.span_at(span)?.1 != 0 {
+            return Err("Display list color paint holds a gradient");
+        }
+        return Ok(());
+    }
+    let gradient = payload
+        .object_span_at::<DisplayListGradient>(span)?
+        .ok_or("Display list gradient paint holds no gradient")?;
+    validate_optional_at(
+        payload,
+        gradient + offset_of!(DisplayListGradient, transform),
+        offset_of!(OptionalAffineTransform, has_value),
+    )?;
+    payload.enum_at::<DisplayListGradientSpreadMethod>(gradient + offset_of!(DisplayListGradient, spread_method))?;
+    validate_interpolation_method(
+        payload,
+        gradient + offset_of!(DisplayListGradient, interpolation_method),
+    )?;
+    validate_color_stops(payload, gradient + offset_of!(DisplayListGradient, color_stops), true)
+}
+
+// The replay steps from cell to cell, which a cell of no size, or one that is not finite, would never finish.
+fn validate_fill_box_tile(payload: Payload, offset: usize) -> Result<(), ValidationError> {
+    validate_repeat(payload, offset + offset_of!(FillBoxTile, repeat))?;
+    let rect = offset + offset_of!(FillBoxTile, rect);
+    let spacing = offset + offset_of!(FillBoxTile, spacing);
+    let finite_and_positive = |value: f32| value.is_finite() && value > 0.0;
+    let finite_and_not_negative = |value: f32| value.is_finite() && value >= 0.0;
+    if !payload.f32_at(rect + offset_of!(FloatRect, x)).is_finite()
+        || !payload.f32_at(rect + offset_of!(FloatRect, y)).is_finite()
+        || !finite_and_positive(payload.f32_at(rect + offset_of!(FloatRect, width)))
+        || !finite_and_positive(payload.f32_at(rect + offset_of!(FloatRect, height)))
+        || !finite_and_not_negative(payload.f32_at(spacing + offset_of!(FloatSize, width)))
+        || !finite_and_not_negative(payload.f32_at(spacing + offset_of!(FloatSize, height)))
+    {
+        return Err("Display list fill tile has cells of no size, or a position or spacing that is not finite");
+    }
+    Ok(())
+}
+
+fn validate_repeat(payload: Payload, offset: usize) -> Result<(), ValidationError> {
+    payload.bool_at(offset + offset_of!(Repeat, x))?;
+    payload.bool_at(offset + offset_of!(Repeat, y))
 }
 
 fn validate_optional_at(payload: Payload, offset: usize, has_value_offset: usize) -> Result<(), ValidationError> {
@@ -373,9 +429,12 @@ fn validate_command_fields(
             p.enum_at::<GlyphRunOrientation>(offset_of!(DrawGlyphRun, orientation))?;
         }
         T::FillBox => {
-            p.enum_at::<DisplayListPaintKind>(offset_of!(FillBox, paint) + offset_of!(DisplayListPaint, kind))?;
+            validate_paint(p, offset_of!(FillBox, paint))?;
             p.enum_at::<CompositingAndBlendingOperator>(offset_of!(FillBox, compositing_and_blending_operator))?;
             p.object_span_at::<CornerRadii>(offset_of!(FillBox, corner_radii))?;
+            if let Some(tile) = p.object_span_at::<FillBoxTile>(offset_of!(FillBox, tile))? {
+                validate_fill_box_tile(p, tile)?;
+            }
         }
         T::PaintCaret => p.bool_at(offset_of!(PaintCaret, should_blink))?,
         T::DrawScaledDecodedImageFrame => {
@@ -419,9 +478,7 @@ fn validate_command_fields(
                 DrawRepeatedTile,
                 compositing_and_blending_operator
             ))?;
-            let repeat = offset_of!(DrawRepeatedTile, repeat);
-            p.bool_at(repeat + offset_of!(Repeat, x))?;
-            p.bool_at(repeat + offset_of!(Repeat, y))?;
+            validate_repeat(p, offset_of!(DrawRepeatedTile, repeat))?;
         }
         T::DrawTiledDecodedImageFrame => {
             p.enum_at::<ScalingMode>(offset_of!(DrawTiledDecodedImageFrame, scaling_mode))?;
@@ -443,30 +500,6 @@ fn validate_command_fields(
         }
         T::DrawCanvas => p.enum_at::<ScalingMode>(offset_of!(DrawCanvas, scaling_mode))?,
         T::DrawVideoFrame => p.enum_at::<ScalingMode>(offset_of!(DrawVideoFrame, scaling_mode))?,
-        T::PaintLinearGradient => {
-            validate_color_stops(p, offset_of!(PaintLinearGradient, color_stops), true)?;
-            validate_interpolation_method(p, offset_of!(PaintLinearGradient, interpolation_method))?;
-            p.enum_at::<CompositingAndBlendingOperator>(offset_of!(
-                PaintLinearGradient,
-                compositing_and_blending_operator
-            ))?;
-        }
-        T::PaintRadialGradient => {
-            validate_color_stops(p, offset_of!(PaintRadialGradient, color_stops), true)?;
-            validate_interpolation_method(p, offset_of!(PaintRadialGradient, interpolation_method))?;
-            p.enum_at::<CompositingAndBlendingOperator>(offset_of!(
-                PaintRadialGradient,
-                compositing_and_blending_operator
-            ))?;
-        }
-        T::PaintConicGradient => {
-            validate_color_stops(p, offset_of!(PaintConicGradient, color_stops), true)?;
-            validate_interpolation_method(p, offset_of!(PaintConicGradient, interpolation_method))?;
-            p.enum_at::<CompositingAndBlendingOperator>(offset_of!(
-                PaintConicGradient,
-                compositing_and_blending_operator
-            ))?;
-        }
         T::PaintTextShadow => {
             p.array_span_at::<DisplayListGlyph>(offset_of!(PaintTextShadow, glyphs))?;
             p.array_span_at::<TextShadowLayer>(offset_of!(PaintTextShadow, layers))?;
@@ -873,7 +906,7 @@ mod tests {
         assert!(validate_tape(&recorded.bytes, &run_bytes).is_ok());
 
         let mut widened_tape = recorded.bytes.clone();
-        let width_offset = HEADER_SIZE + offset_of!(FillBox, rect) + offset_of!(libgfx_rust::FloatRect, width);
+        let width_offset = HEADER_SIZE + offset_of!(FillBox, rect) + offset_of!(FloatRect, width);
         widened_tape[width_offset..width_offset + 4].copy_from_slice(&20.0f32.to_ne_bytes());
         assert_eq!(
             validate_tape(&widened_tape, &run_bytes),
