@@ -40,7 +40,6 @@ class D3DSharedTexture;
 #endif
 
 class SkCanvas;
-class SkColorSpace;
 class SkSurface;
 
 namespace Gfx {
@@ -123,7 +122,7 @@ public:
     // alpha, so that the GPU can copy them, or null for any other surface. Writes the bytes per row, whether the
     // surface has no alpha, and the color space of the pixels. With `will_write`, Skia is told first that the pixels
     // change.
-    u8* pixels_for_gpu_copy(bool will_write, size_t& stride, bool& opaque, SkColorSpace const*& color_space) const;
+    u8* pixels_for_gpu_copy(bool will_write, size_t& stride, bool& opaque, ColorSpace const*& color_space) const;
 
     template<typename T>
     T sk_image_snapshot() const;

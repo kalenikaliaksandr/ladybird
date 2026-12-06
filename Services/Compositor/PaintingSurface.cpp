@@ -49,6 +49,8 @@ struct PaintingSurface::Impl {
     Function<void(PaintingSurface&)> on_flush {};
     PixelRange pixel_range { PixelRange::Standard };
     bool has_discardable_pixels { false };
+    // The color space of the pixels, which the Skia surface has as well.
+    ColorSpace color_space {};
 };
 
 void PaintingSurface::destroy_impl(void* impl)
@@ -255,6 +257,7 @@ ErrorOr<NonnullRefPtr<PaintingSurface>> PaintingSurface::try_create_with_size(In
         if (surface) {
             auto impl = make<Impl>(context, surface, nullptr);
             impl->pixel_range = pixel_range;
+            impl->color_space = color_space;
             return adopt_impl(size, move(impl));
         }
     }
@@ -271,7 +274,9 @@ ErrorOr<NonnullRefPtr<PaintingSurface>> PaintingSurface::try_create_with_size(In
     auto surface = SkSurfaces::WrapPixels(image_info, bitmap->begin(), bitmap->pitch(), &properties);
     if (!surface)
         return Error::from_string_literal("Unable to create a surface for the bitmap");
-    return adopt_impl(size, make<Impl>(context, surface, bitmap));
+    auto impl = make<Impl>(context, surface, bitmap);
+    impl->color_space = color_space;
+    return adopt_impl(size, move(impl));
 }
 
 NonnullRefPtr<PaintingSurface> PaintingSurface::wrap_bitmap(Bitmap& bitmap, TextAntialiasing text_antialiasing)
@@ -424,14 +429,15 @@ SkCanvas& PaintingSurface::untracked_canvas() const
     return *impl().surface->getCanvas();
 }
 
-u8* PaintingSurface::pixels_for_gpu_copy(bool will_write, size_t& stride, bool& opaque, SkColorSpace const*& color_space) const
+u8* PaintingSurface::pixels_for_gpu_copy(bool will_write, size_t& stride, bool& opaque, ColorSpace const*& color_space) const
 {
-    auto& surface = *impl().surface;
+    auto& surface_impl = impl();
+    auto& surface = *surface_impl.surface;
     auto const& info = surface.imageInfo();
-    if (info.colorType() != kBGRA_8888_SkColorType || (info.alphaType() != kPremul_SkAlphaType && info.alphaType() != kOpaque_SkAlphaType) || !info.colorSpace())
+    if (info.colorType() != kBGRA_8888_SkColorType || (info.alphaType() != kPremul_SkAlphaType && info.alphaType() != kOpaque_SkAlphaType))
         return nullptr;
     opaque = info.alphaType() == kOpaque_SkAlphaType;
-    color_space = info.colorSpace();
+    color_space = &surface_impl.color_space;
     // NB: A snapshot of the surface can hold a copy of the pixels, which Skia then drops.
     if (will_write)
         surface.notifyContentWillChange(SkSurface::kRetain_ContentChangeMode);

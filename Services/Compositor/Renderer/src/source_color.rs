@@ -251,7 +251,7 @@ pub(crate) fn conversion_to_linear(
 pub(crate) struct InvalidColorSpace;
 
 /// The CIE 1931 chromaticities of the primaries red, green and blue and of the white point.
-type Chromaticities = [[f64; 2]; 4];
+pub type Chromaticities = [[f64; 2]; 4];
 
 /// IEC 61966-2-1, table 1: the primaries of ITU-R BT.709 and the D65 white point.
 const SRGB_CHROMATICITIES: Chromaticities = [[0.64, 0.33], [0.30, 0.60], [0.15, 0.06], [0.3127, 0.3290]];
@@ -281,7 +281,7 @@ pub(crate) fn rec2020_to_xyz_d50() -> Matrix3 {
 /// The map from linear RGB with the chromaticities to XYZ D50: the primaries are scaled so that RGB (1, 1, 1) is the
 /// white point (SMPTE RP 177, section 3.3), and the result is adapted to D50 with the Bradford transform (ICC.1,
 /// annex E.3).
-fn to_xyz_d50_of(chromaticities: &Chromaticities) -> Matrix3 {
+pub fn to_xyz_d50_of(chromaticities: &Chromaticities) -> [[f64; 3]; 3] {
     let xyz_of = |[x, y]: [f64; 2]| [x / y, 1.0, (1.0 - x - y) / y];
     let primaries = [0, 1, 2].map(|i| xyz_of(chromaticities[i]));
     let white = xyz_of(chromaticities[3]);

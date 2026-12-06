@@ -55,6 +55,8 @@ pub use renderer::{
     ImageError, MemoryReport, PendingReadBack, ReadbackError, RenderStats, Renderer, TEXTURE_FORMAT, Texture,
 };
 pub use shadow_cache::ShadowCacheCounters;
-pub use source_color::{ColorSpace, MAX_TABLE_SAMPLES, ParametricCurve, TransferFunction, srgb_to_xyz_d50};
+pub use source_color::{
+    Chromaticities, ColorSpace, MAX_TABLE_SAMPLES, ParametricCurve, TransferFunction, srgb_to_xyz_d50, to_xyz_d50_of,
+};
 pub use video::{ChromaPosition, ChromaSiting, Plane, ToneMap, VideoFrame, VideoPlanes, YuvMatrix};
 pub use wgpu;

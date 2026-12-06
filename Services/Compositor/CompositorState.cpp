@@ -1147,6 +1147,19 @@ static RustFFI::FfiColorSpace ffi_color_space_of(SkColorSpace const* color_space
     return result;
 }
 
+// How the renderer that draws through wgpu converts pixels of the color space into sRGB.
+static RustFFI::FfiColorSpace ffi_color_space_of(Gfx::ColorSpace const& color_space)
+{
+    return color_space.data().visit(
+        [](Empty) { return RustFFI::FfiColorSpace {}; },
+        [](Gfx::ColorSpace::CICP const& cicp) {
+            return RustFFI::compositor_color_space_of_code_points(to_underlying(cicp.color_primaries), to_underlying(cicp.transfer_characteristics));
+        },
+        [&](NonnullRefPtr<Gfx::ColorSpace::ICCProfile const> const&) {
+            return ffi_color_space_of(Gfx::to_skia_color_space(color_space).get());
+        });
+}
+
 u64 CompositorState::lend_image_frame_pixels(Web::CompositorContextId context_id, Compositing::ImageFrameResourceId id, u64 held_pixels_id, void* receiver, void (*receive)(void*, RustFFI::FfiImageFramePixels const*))
 {
     auto* context = presented_context_if_present(context_id);
@@ -1188,7 +1201,7 @@ u64 CompositorState::lend_pixels_of_image_frame(Gfx::DecodedImageFrame const& fr
         .stride = frame.pitch(),
         .size = frame.size(),
         .format = format,
-        .color_space = ffi_color_space_of(Gfx::to_skia_color_space(frame.color_space()).get()),
+        .color_space = ffi_color_space_of(frame.color_space()),
     };
     receive(receiver, &pixels);
     return frame.id();
@@ -1420,7 +1433,7 @@ u64 CompositorState::lend_planes_of_video_frame(ConnectionFromWebContent& client
         .planes = {},
         .matrix_coefficients = to_underlying(cicp.matrix_coefficients()),
         .full_range = cicp.video_full_range_flag() == Media::VideoFullRangeFlag::Full,
-        .color_space = ffi_color_space_of(color_space.is_error() ? nullptr : Gfx::to_skia_color_space(color_space.value()).get()),
+        .color_space = color_space.is_error() ? RustFFI::FfiColorSpace {} : ffi_color_space_of(color_space.value()),
         .peak_luminance = 0,
         .surface_planes = {},
     };
@@ -2090,10 +2103,12 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
             return true; },
         .flush_surface = [](Gfx::PaintingSurface const* surface) { DisplayListPlayerSkia::flush(mutable_surface(surface)); },
         .surface_pixels = [](Gfx::PaintingSurface const* surface, bool will_write, RustFFI::FfiSurfacePixels* pixels) {
-            SkColorSpace const* color_space = nullptr;
+            Gfx::ColorSpace const* color_space = nullptr;
             pixels->data = surface->pixels_for_gpu_copy(will_write, pixels->stride, pixels->opaque, color_space);
-            pixels->color_space = ffi_color_space_of(color_space);
-            return pixels->data != nullptr; },
+            if (!pixels->data)
+                return false;
+            pixels->color_space = ffi_color_space_of(*color_space);
+            return true; },
         .surface_canvas_state = [](Gfx::PaintingSurface const* surface, RustFFI::FfiCanvasState* state) {
             auto& canvas = canvas_of(surface);
             auto matrix = canvas.getTotalMatrix();
