@@ -33,6 +33,8 @@
 #include <effects/SkGradient.h>
 #include <effects/SkImageFilters.h>
 
+#include <harfbuzz/hb.h>
+
 // NB: GPU canvases share the compositor's Skia context.
 struct Gfx::DecodedImageFrameRasterizerData final : public Gfx::RasterizerData {
     sk_sp<SkImage> raster_image;
@@ -722,9 +724,11 @@ Optional<Gfx::FloatRect> Canvas2DCommandPlayer::bounds_of_command(DisplayListCom
     auto command = read_display_list_object<Canvas2DDrawGlyphRuns>(payload);
     auto tape_glyphs = inline_objects<DisplayListGlyph>(payload.slice(command.glyphs.offset, command.glyphs.size));
     auto tape_runs = inline_objects<Canvas2DGlyphRun>(payload.slice(command.runs.offset, command.runs.size));
-    auto bounds = SkRect::MakeEmpty();
-    Vector<SkGlyphID, 32> glyph_ids;
-    Vector<SkRect, 32> bounds_of_glyphs;
+    // HarfBuzz gives the extents of the glyphs with the synthetic oblique of the font, in units of 1/64 of a pixel with
+    // y up. They grow where a draw can reach farther: by a synthetic bold, which grows a glyph by less than 1/48 of the
+    // size on each side, by a skew that the horizontal scale does not scale, and out to the whole pixels around the
+    // glyph and one more, as antialiasing and the rounding of the extents can reach that far.
+    Gfx::FloatRect bounds;
     size_t first_glyph = 0;
     for (auto const& run : tape_runs) {
         auto run_glyphs = tape_glyphs.span().slice(first_glyph, run.glyph_count);
@@ -732,27 +736,28 @@ Optional<Gfx::FloatRect> Canvas2DCommandPlayer::bounds_of_command(DisplayListCom
         auto const* font = m_resolvers.font(run.font_id.value());
         if (!font || run_glyphs.is_empty() || font->is_invisible())
             continue;
-        auto sk_font = skia_font(*font, 1);
-        if (!sk_font.has_value())
-            return {};
-        // NB: As play_command() sets up the font of a run.
-        sk_font->setHinting(SkFontHinting::kNone);
-        sk_font->setForceAutoHinting(false);
-        sk_font->setBaselineSnap(false);
-        sk_font->setScaleX(sk_font->getScaleX() * command.horizontal_scale);
-        glyph_ids.clear_with_capacity();
-        for (auto const& glyph : run_glyphs)
-            glyph_ids.append(static_cast<SkGlyphID>(glyph.glyph_id));
-        bounds_of_glyphs.resize(glyph_ids.size());
-        sk_font->getBounds({ glyph_ids.data(), glyph_ids.size() }, { bounds_of_glyphs.data(), bounds_of_glyphs.size() }, nullptr);
+        auto skew = AK::abs(AK::tan(AK::to_radians(font->synthesis().oblique_angle)) * (1 - command.horizontal_scale));
+        auto outset = font->synthesis().bold ? font->pixel_size() / 16 : 0.0f;
         auto font_ascent = font->pixel_metrics().ascent;
-        for (size_t i = 0; i < glyph_ids.size(); ++i)
-            bounds.join(bounds_of_glyphs[i].makeOffset(run_glyphs[i].position.x() * command.horizontal_scale, run_glyphs[i].position.y() + font_ascent));
+        for (auto const& glyph : run_glyphs) {
+            hb_glyph_extents_t extents {};
+            if (!hb_font_get_glyph_extents(font->harfbuzz_font(), glyph.glyph_id, &extents) || extents.width == 0 || extents.height == 0)
+                continue;
+            auto x0 = static_cast<float>(extents.x_bearing) * command.horizontal_scale / Gfx::text_shaping_resolution;
+            auto x1 = static_cast<float>(extents.x_bearing + extents.width) * command.horizontal_scale / Gfx::text_shaping_resolution;
+            auto top = -static_cast<float>(extents.y_bearing) / Gfx::text_shaping_resolution - outset;
+            auto bottom = -static_cast<float>(extents.y_bearing + extents.height) / Gfx::text_shaping_resolution + outset;
+            auto reach_x = skew * max(AK::abs(top), AK::abs(bottom)) + outset;
+            auto left = AK::floor(min(x0, x1) - reach_x) - 1;
+            auto right = AK::ceil(max(x0, x1) + reach_x) + 1;
+            auto x = glyph.position.x() * command.horizontal_scale;
+            auto y = glyph.position.y() + font_ascent;
+            bounds.unite(Gfx::FloatRect::from_two_points({ x + left, y + AK::floor(top) - 1 }, { x + right, y + AK::ceil(bottom) + 1 }));
+        }
     }
-    if (!bounds.isFinite())
+    if (!__builtin_isfinite(bounds.left()) || !__builtin_isfinite(bounds.top()) || !__builtin_isfinite(bounds.right()) || !__builtin_isfinite(bounds.bottom()))
         return {};
-    bounds.offset(Gfx::to_skia_point(command.translation));
-    return Gfx::FloatRect { bounds.x(), bounds.y(), bounds.width(), bounds.height() };
+    return bounds.translated(command.translation);
 }
 
 Gfx::PaintingSurface const* Canvas2DCommandPlayer::resolved_canvas_surface(u64 canvas_id) const
