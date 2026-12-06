@@ -1729,6 +1729,15 @@ impl<'a> GpuPainter<'a> {
                     .and_then(|filter| self.open_layer(&layer, filter, LayerRole::Content));
                 self.in_layer(data, offscreen, opened, mask.map(|mask| (mask, None)), None, row);
             }
+            OffscreenKind::ForceDarkVectorImage => {
+                // The filter changes each pixel by itself alone, so it filters pixels of the target under any matrix.
+                let filter = LayerFilter {
+                    graph: OwnedGraph::force_dark(),
+                    space: None,
+                };
+                let opened = self.open_layer(&plain_layer(), Some(filter), LayerRole::Content);
+                self.in_layer(data, offscreen, opened, None, None, row);
+            }
             OffscreenKind::MaskPixels { .. } | OffscreenKind::TileRaster(_) => {
                 unreachable!("the pixels of a mask and the raster of a tile are not drawn by an item")
             }
@@ -4768,6 +4777,7 @@ fn row_of_offscreen(kind: &OffscreenKind) -> usize {
         OffscreenKind::MaskedContent { .. } | OffscreenKind::MaskPixels { .. } => other(6),
         OffscreenKind::Group { .. } => other(7),
         OffscreenKind::TileRaster(_) => other(8),
+        OffscreenKind::ForceDarkVectorImage => DisplayListCommandType::PaintVectorImage as usize,
     }
 }
 

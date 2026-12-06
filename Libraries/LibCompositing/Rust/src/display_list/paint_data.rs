@@ -12,10 +12,10 @@
 //! - A clip entry is one shape that clips, under a transform, with the entry that clips around it. Entry 0 clips
 //!   nothing. An item names the innermost entry of its clips.
 //! - An offscreen holds the items of an effect that needs pixels of its own: a layer, the content of a mask, the pixels
-//!   of a mask, an isolated group, or the raster of the tile of a repeated tile or a pattern. It opens where the
-//!   call-stream replay pushes a layer, and an `ItemDraw::Offscreen` item at that place draws it into its parent. The
-//!   clips of the items inside go up to the clip of the offscreen. The clips from there up to the clip of the parent
-//!   apply when the offscreen is drawn into the parent.
+//!   of a mask, an isolated group, the raster of the tile of a repeated tile or a pattern, or an SVG image that force
+//!   dark inverts. It opens where the call-stream replay pushes a layer, and an `ItemDraw::Offscreen` item at that
+//!   place draws it into its parent. The clips of the items inside go up to the clip of the offscreen. The clips from
+//!   there up to the clip of the parent apply when the offscreen is drawn into the parent.
 //!
 //! The depth sort draws each part of a split 3D plane under the polygon of the part, with the same items. A layer that
 //! a part opens right on its polygon, without a filter, has its clips and bounds below the polygon, and its item draws
@@ -149,6 +149,9 @@ pub enum OffscreenKind {
         mask: Option<u32>,
     },
     TileRaster(TileRaster),
+    /// An SVG image that force dark inverts as one picture: its items go into one layer, which goes through the color
+    /// filter that force dark gives images.
+    ForceDarkVectorImage,
 }
 
 /// Builds the data of a paint of the source into a target whose matrix and clip bounds are `start`.
@@ -557,7 +560,8 @@ impl<'a> Builder<'a> {
                 command(raster)
             }
             T::PaintVectorImage => {
-                let placement = vector_image_placement(&read_command::<PaintVectorImage>(payload), &matrix);
+                let vector_image = read_command::<PaintVectorImage>(payload);
+                let placement = vector_image_placement(&vector_image, &matrix);
                 // NB: The records are replayed in place.
                 if placement.rect.is_empty() {
                     return;
@@ -585,9 +589,18 @@ impl<'a> Builder<'a> {
                     scrollbars: &[],
                     ..*frame
                 };
-                let records = span_bytes(payload, read_command::<PaintVectorImage>(payload).records);
-                let at = At { transform, clip, ..at };
-                self.records(tree, records, at, &vector_image_frame, &mut |_, _| None);
+                let records = span_bytes(payload, vector_image.records);
+                let mut inside = At { transform, clip, ..at };
+                // The image is inverted as one picture, once its records have composited it.
+                if vector_image.apply_force_dark {
+                    let scope = self.scope_inside(clip, self.scopes[at.scope as usize].base_node);
+                    self.open(OffscreenKind::ForceDarkVectorImage, clip_transform, Some(clip), scope);
+                    inside.scope = self.current_scope();
+                }
+                self.records(tree, records, inside, &vector_image_frame, &mut |_, _| None);
+                if vector_image.apply_force_dark {
+                    self.close();
+                }
                 return;
             }
             _ => command(None),
