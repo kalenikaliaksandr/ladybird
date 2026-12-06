@@ -19,7 +19,6 @@ pub mod paint_check;
 pub mod painting_surface;
 pub mod path_coverage;
 pub mod presentable_surface;
-pub mod rounded_rect_paths;
 pub mod shadow_draws;
 pub mod shape_draws;
 pub mod shared_texture;

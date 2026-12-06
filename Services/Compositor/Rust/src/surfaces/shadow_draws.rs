@@ -35,7 +35,6 @@
 use crate::surfaces::gpu_painter::LeafFallback;
 use crate::surfaces::native_clips::{affine_of, mapped_rounded_rect, radii_of};
 use crate::surfaces::path_coverage::{CoverageFailure, Fills, Sampling, fill_rule_of};
-use crate::surfaces::rounded_rect_paths::rounded_rect_of_path;
 use crate::surfaces::shape_draws::{
     Placing, ShapeContext, Shapes, gpu_color, made_path_coverage, outline_scale, outlined, path_bounds, path_coverage,
     placing, sampled_outline_of_stroke, span_bytes, to_gpu_float_rect,
@@ -549,48 +548,24 @@ pub(super) fn path_box_shadow(
     let device_sigma = sigma * scale_of(&context.matrix);
     let margin = 2 * blur_reach(device_sigma);
     let (dx, dy) = (command.offset.x, command.offset.y);
-    // A path that outlines a rounded rect is that rounded rect, as for a fill of the path, see rounded_rect_paths.rs.
-    // So a box with the shape of a rounded rect casts the shadow that a box with border-radius casts.
-    let rounded = |path: &Path| rounded_rect_of_path(path.verbs(), path.points(), path.conic_weights());
-    let shape_rect = rounded(&shape);
-    let shadow_rect = rounded(&shadow)
-        .filter(|_| spread.is_none())
-        .map(|(rect, radii)| (Rect::new(rect.x + dx, rect.y + dy, rect.width, rect.height), radii));
-    let placing = match (shape_rect, shadow_rect) {
-        (None, None) => None,
-        (Some((rect, _)), _) | (None, Some((rect, _))) => Some(BoxPlacing::new(context, rect)?),
-    };
-
     // The clip of the shape of the box, as a fill of its path makes it.
-    let clip = match (shape_rect, &placing) {
-        (Some((rect, radii)), Some(placing)) => {
-            let rounded = placing.rounded_rect(rect, radii);
-            Some(if command.inner {
-                ShadowDrawClip::InsideRoundedRect(rounded)
-            } else {
-                ShadowDrawClip::OutsideRoundedRect(rounded)
-            })
+    let mut key = vec![b'f'];
+    key.extend_from_slice(shape_bytes);
+    let rule = fill_rule_of(winding_of(&shape));
+    let clip = path_coverage(context, &key, rule, shape_bounds, 0, || {
+        Some(crate::surfaces::path_coverage::path_elements(
+            shape.verbs().iter().copied(),
+            shape.points(),
+            shape.conic_weights(),
+        ))
+    })?
+    .map(|coverage| {
+        if command.inner {
+            ShadowDrawClip::InsideCoverage(coverage)
+        } else {
+            ShadowDrawClip::OutsideCoverage(coverage)
         }
-        _ => {
-            let mut key = vec![b'f'];
-            key.extend_from_slice(shape_bytes);
-            let rule = fill_rule_of(winding_of(&shape));
-            let coverage = path_coverage(context, &key, rule, shape_bounds, 0, || {
-                Some(crate::surfaces::path_coverage::path_elements(
-                    shape.verbs().iter().copied(),
-                    shape.points(),
-                    shape.conic_weights(),
-                ))
-            })?;
-            coverage.map(|coverage| {
-                if command.inner {
-                    ShadowDrawClip::InsideCoverage(coverage)
-                } else {
-                    ShadowDrawClip::OutsideCoverage(coverage)
-                }
-            })
-        }
-    };
+    });
     let clip = match clip {
         Some(clip) => clip,
         // Nothing of the shape is in the target: an inner shadow is not either, and an outer one is not clipped.
@@ -607,12 +582,8 @@ pub(super) fn path_box_shadow(
             shape_bounds[2] + reach,
             shape_bounds[3] + reach,
         ];
-        match (shadow_rect, &placing) {
-            (Some((rect, radii)), Some(placing)) => Some(ShadowDrawShape::Ring {
-                outer: placing.rounded_rect(Rect::new(left, top, right - left, bottom - top), CornerRadii::default()),
-                inner: placing.rounded_rect(rect, radii),
-            }),
-            _ if spread.is_some() => {
+        match spread {
+            Some(_) => {
                 let bounds = [left, top, right, bottom];
                 let key = spread_key(b'I', &bounds, dx, dy, spread, shadow_bytes);
                 let rule = fill_rule_of(winding_of(&shadow));
@@ -631,7 +602,7 @@ pub(super) fn path_box_shadow(
                 })?
                 .map(ShadowDrawShape::Coverage)
             }
-            _ => {
+            None => {
                 let mut key = vec![b'i'];
                 for value in [left, top, right, bottom, dx, dy] {
                     key.extend_from_slice(&value.to_bits().to_le_bytes());
@@ -654,11 +625,8 @@ pub(super) fn path_box_shadow(
             }
         }
     } else {
-        match (shadow_rect, &placing) {
-            (Some((rect, radii)), Some(placing)) => {
-                Some(ShadowDrawShape::RoundedRect(placing.rounded_rect(rect, radii)))
-            }
-            _ if spread.is_some() => {
+        match spread {
+            Some(_) => {
                 let bounds = [
                     shadow_bounds[0] + dx,
                     shadow_bounds[1] + dy,
@@ -673,7 +641,7 @@ pub(super) fn path_box_shadow(
                 })?
                 .map(ShadowDrawShape::Coverage)
             }
-            _ => {
+            None => {
                 let mut key = vec![b'o'];
                 for value in [dx, dy] {
                     key.extend_from_slice(&value.to_bits().to_le_bytes());
@@ -696,19 +664,16 @@ pub(super) fn path_box_shadow(
     let Some(shape) = shape else {
         return Ok(());
     };
-    let draw = match &placing {
-        Some(placing) => placing.draw(shape, sigma, command.color, clip),
-        // The coverage is in pixels; the matrix scales the sigma.
-        None => ShadowDraw {
-            shape,
-            transform: Transform {
-                elements: context.matrix.elements,
-            },
-            sigma,
-            color: gpu_color(command.color),
-            clip,
-            device_sigma,
+    // The coverage is in pixels; the matrix scales the sigma.
+    let draw = ShadowDraw {
+        shape,
+        transform: Transform {
+            elements: context.matrix.elements,
         },
+        sigma,
+        color: gpu_color(command.color),
+        clip,
+        device_sigma,
     };
     checked(draw, context, out)
 }

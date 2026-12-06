@@ -1482,21 +1482,28 @@ impl<'a> GpuPainter<'a> {
             elements.push(match clip.shape {
                 ClipShape::Nothing => continue,
                 ClipShape::Rect(rect) => ClipElement::Rect { clip: rect, matrix },
-                ClipShape::Path { path, winding_rule } => ClipElement::Path {
+                ClipShape::Path {
+                    path,
+                    winding_rule,
+                    shape,
+                } => ClipElement::Path {
                     path: ClipPath::Tree(path),
                     winding_rule,
                     mode: ClipMode::Intersect,
                     matrix,
+                    shape,
                 },
                 ClipShape::PathBytes {
                     bytes,
                     winding_rule,
                     mode,
+                    shape,
                 } => ClipElement::Path {
                     path: ClipPath::Serialized(libgfx_rust::path::Path::from_serialized_bytes(bytes)),
                     winding_rule,
                     mode,
                     matrix,
+                    shape,
                 },
                 ClipShape::Polygon { first, count } => {
                     let vertices = &data.vertices[first as usize..(first + count) as usize];
