@@ -807,7 +807,7 @@ impl HeaderReader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use libgfx_rust::{Color, CompositingAndBlendingOperator, FloatRect, IntRect};
+    use libgfx_rust::{Color, FloatRect, IntRect};
 
     fn context(spatial: u32, effect: Option<u32>) -> ContextRef {
         ContextRef {
@@ -817,13 +817,8 @@ mod tests {
         }
     }
 
-    fn fill_rect(x: i32, y: i32, width: i32, height: i32) -> FillRect {
-        FillRect {
-            rect: IntRect::new(x, y, width, height),
-            color: Color::default(),
-            compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
-            background_color_animation_effect: EffectNodeIndex::NONE,
-        }
+    fn fill_rect(x: i32, y: i32, width: i32, height: i32) -> FillBox {
+        FillBox::of_color(IntRect::new(x, y, width, height), Color::default())
     }
 
     fn assert_runs_cover_tape(builder: &DisplayListBuilder) {

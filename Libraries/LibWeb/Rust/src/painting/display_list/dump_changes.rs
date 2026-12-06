@@ -220,9 +220,9 @@ mod tests {
         "\n",
         r#"{"type":"chunk","name":"k1","id":"aa"}"#,
         "\n",
-        r#"{"type":"record","id":1,"op":"FillRect","context":{"spatial":{"name":"s1","raw":4}},"fields":{"rect":[0,0,10,10]},"owner":"BlockContainer<DIV>#moved","phase":"background"}"#,
+        r#"{"type":"record","id":1,"op":"FillBox","context":{"spatial":{"name":"s1","raw":4}},"fields":{"rect":[0,0,10,10]},"owner":"BlockContainer<DIV>#moved","phase":"background"}"#,
         "\n",
-        r#"{"type":"record","id":2,"op":"FillRect","context":{"spatial":{"name":"s0","raw":0}},"fields":{"rect":[0,0,5,5]},"owner":"BlockContainer<DIV>#gone","phase":"background"}"#,
+        r#"{"type":"record","id":2,"op":"FillBox","context":{"spatial":{"name":"s0","raw":0}},"fields":{"rect":[0,0,5,5]},"owner":"BlockContainer<DIV>#gone","phase":"background"}"#,
         "\n",
     );
 
@@ -233,7 +233,7 @@ mod tests {
         "\n",
         r#"{"type":"chunk","name":"k1","id":"bb"}"#,
         "\n",
-        r#"{"type":"record","id":1,"op":"FillRect","context":{"spatial":{"name":"s1","raw":2}},"fields":{"rect":[0,0,10,10]},"owner":"BlockContainer<DIV>#moved","phase":"background"}"#,
+        r#"{"type":"record","id":1,"op":"FillBox","context":{"spatial":{"name":"s1","raw":2}},"fields":{"rect":[0,0,10,10]},"owner":"BlockContainer<DIV>#moved","phase":"background"}"#,
         "\n",
         r#"{"type":"record","id":2,"op":"DrawGlyphRun","context":{"spatial":{"name":"s0","raw":0}},"fields":{"glyphs":2},"text":"hi","owner":"BlockContainer<DIV>#new","phase":"foreground"}"#,
         "\n",
@@ -249,7 +249,7 @@ mod tests {
                 "    was [s1] transform=[1,0,0,1,5,0] origin=(0,0) (BlockContainer<DIV>#moved)\n",
                 "Records: 1 added, 1 removed, 0 changed, 1 unchanged\n",
                 "  + DrawGlyphRun {\"glyphs\":2} text=\"hi\" owner=BlockContainer<DIV>#new phase=foreground\n",
-                "  - FillRect {\"rect\":[0,0,5,5]} owner=BlockContainer<DIV>#gone phase=background\n",
+                "  - FillBox {\"rect\":[0,0,5,5]} owner=BlockContainer<DIV>#gone phase=background\n",
                 "Chunks: 0 of 1 kept their id\n",
             )
         );

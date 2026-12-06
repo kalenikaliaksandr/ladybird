@@ -175,6 +175,11 @@ pub(crate) fn dumped_record_field(
         RecordFieldValue::SpatialNode(value) => DumpValue::SpatialNode(value),
         RecordFieldValue::EffectNode(value) => DumpValue::EffectNode(value),
         RecordFieldValue::Resource(kind, raw) => DumpValue::Resource(kind, raw),
+        RecordFieldValue::ObjectInSpan(object) => {
+            let mut dumped = None;
+            object.visit_object(payload, &mut |value| dumped = dumped_record_field(name, value, payload));
+            return Some(dumped.unwrap_or((name, DumpValue::Unreadable(object.span.size as usize))));
+        }
         RecordFieldValue::Span(_) if is_span_of_nested_records(name) => return None,
         // NB: A box shadow leaves out its spread shape when the player grows its shape instead.
         RecordFieldValue::Span(span) if name == "spread_shadow_shape_path_data" && span.is_empty() => return None,

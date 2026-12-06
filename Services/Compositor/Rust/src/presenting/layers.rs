@@ -2229,12 +2229,12 @@ mod tests {
     use super::*;
     use libcompositing_rust::display_list::builder::DisplayListBuilder;
     use libcompositing_rust::display_list::commands::{
-        ContextRef, EffectNodeIndex, FillRect, SpatialNodeIndex, VISUAL_VIEWPORT_NODE_INDEX,
+        ContextRef, FillBox, SpatialNodeIndex, VISUAL_VIEWPORT_NODE_INDEX,
     };
     use libcompositing_rust::display_list::storage::DisplayListStorage;
     use libcompositing_rust::display_list::tiles::TileCoord;
     use libcompositing_rust::visual_context::{SpatialData, TransformData, TransformDataRole};
-    use libgfx_rust::{AffineTransform, CompositingAndBlendingOperator, FloatRect};
+    use libgfx_rust::{AffineTransform, FloatRect};
     use std::sync::Arc;
 
     const VIEWPORT: IntRect = IntRect::new(0, 0, 800, 600);
@@ -2414,12 +2414,7 @@ mod tests {
             (blue_plane, Color::from_rgb(0, 0, 255)),
         ] {
             builder.append(
-                &FillRect {
-                    rect: VIEWPORT,
-                    color,
-                    compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
-                    background_color_animation_effect: EffectNodeIndex::NONE,
-                },
+                &FillBox::of_color(VIEWPORT, color),
                 &[],
                 ContextRef {
                     spatial,

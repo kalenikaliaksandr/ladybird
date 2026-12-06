@@ -19,6 +19,6 @@ Layers (for a window server that shows tiles and filters what is below layers):
 
 DisplayList:
 L0 BackdropFilterRegion@s2/c0/e1 rect=[20,20 100x100] owner=BlockContainer<DIV>#transformed phase=background
-L0 FillRect@s3/e2 rect=[200,20 100x100] color=rgb(0, 128, 0) owner=BlockContainer<DIV>#plain phase=background
+L0 FillBox@s3/e2 rect=[200,20 100x100] paint={color=rgb(0, 128, 0)} owner=BlockContainer<DIV>#plain phase=background
 L0 BackdropFilterRegion@s1/e3 rect=[400,20 50x50] owner=BlockContainer<DIV>#empty phase=background
 

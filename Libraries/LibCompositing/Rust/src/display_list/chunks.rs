@@ -199,7 +199,7 @@ pub fn top_level_records_reaching_outside_run_context(
 mod tests {
     use super::*;
     use crate::display_list::builder::{DisplayListBuilder, PendingInlineClip, RecordedDisplayList};
-    use crate::display_list::commands::{ClipNodeIndex, ContextRef, EffectNodeIndex, FillRect, SpatialNodeIndex};
+    use crate::display_list::commands::{ClipNodeIndex, ContextRef, EffectNodeIndex, FillBox, SpatialNodeIndex};
     use crate::display_list::test_fixtures::{fill, scroll_bar};
     use libgfx_rust::{Color, FloatRect, IntRect};
 
@@ -211,7 +211,7 @@ mod tests {
         }
     }
 
-    fn fill_rect(y: i32) -> FillRect {
+    fn fill_rect(y: i32) -> FillBox {
         fill(IntRect::new(0, y, 10, 10), Color::default())
     }
 

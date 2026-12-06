@@ -29,7 +29,7 @@
         }
         // Each highlight's shadow shadows the line it adds, and not the other highlight's.
         for (const line of internals.dumpDisplayList().split("\n")) {
-            if (/FillRect.*color=rgb\((20, 20, 20|40, 40, 40)\)/.test(line))
+            if (/FillBox.*color=rgb\((20, 20, 20|40, 40, 40)\)/.test(line))
                 println(line.replace(/^\s*L\d+ /, "").replace(/ owner=.*/, ""));
         }
     });

@@ -148,7 +148,7 @@ fn command_draws_inputs_driven_ink(
 ) -> bool {
     inputs_ink_in_device_pixels.is_some_and(|rect| rect.contains_rect(bounding_rect))
         && (command_type == DisplayListCommandType::PaintCaret
-            || (command_type == DisplayListCommandType::FillRect
+            || (command_type == DisplayListCommandType::FillBox
                 && inputs.caret.is_some_and(|caret| {
                     caret.target == CaretTarget::EmptyInline(owner)
                         && converter.rounded_device_rect(caret.rect) == bounding_rect

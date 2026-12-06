@@ -14,8 +14,8 @@ use crate::painting::display_list::chunks::{Chunk, DisplayListChunk};
 use crate::painting::display_list::commands::{
     DeclareMaskContent, DisplayListCommandHeader, DisplayListCommandRun, DisplayListCommandType, DisplayListDataSpan,
     DisplayListGradientColorStops, DisplayListGradientPaintStyle, DisplayListInlineClip, DisplayListPaintStyle,
-    DrawIsolatedGroup, DrawRepeatedTile, EffectNodeIndex, FillPath, FillRect, FillRectWithRoundedCorners,
-    INLINE_CLIP_ENTRY_SIZE, ImageFrameResourceId, PaintVectorImage, StrokePath,
+    DrawIsolatedGroup, DrawRepeatedTile, EffectNodeIndex, FillBox, FillPath, INLINE_CLIP_ENTRY_SIZE,
+    ImageFrameResourceId, PaintVectorImage, StrokePath,
 };
 use crate::painting::display_list::ffi_bytes::FfiBytes;
 use crate::painting::display_list::ids::allocate_display_list_id;
@@ -148,13 +148,10 @@ fn forget_visual_context_nodes_named_by(records: &mut [u8]) {
     let mut effect_field_offsets = Vec::new();
     crate::painting::display_list::nested_records::for_each_command_including_nested(
         records,
-        &mut |command_type, payload_offset, _| match command_type {
-            DisplayListCommandType::FillRect => {
-                effect_field_offsets.push(payload_offset + offset_of!(FillRect, background_color_animation_effect));
+        &mut |command_type, payload_offset, _| {
+            if command_type == DisplayListCommandType::FillBox {
+                effect_field_offsets.push(payload_offset + offset_of!(FillBox, background_color_animation_effect));
             }
-            DisplayListCommandType::FillRectWithRoundedCorners => effect_field_offsets
-                .push(payload_offset + offset_of!(FillRectWithRoundedCorners, background_color_animation_effect)),
-            _ => {}
         },
     );
     for offset in effect_field_offsets {
@@ -415,13 +412,8 @@ mod tests {
         ScalingMode, WindingRule,
     };
 
-    fn fill(color: Color) -> FillRect {
-        FillRect {
-            rect: IntRect::new(0, 0, 10, 10),
-            color,
-            compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
-            background_color_animation_effect: EffectNodeIndex::NONE,
-        }
+    fn fill(color: Color) -> FillBox {
+        FillBox::of_color(IntRect::new(0, 0, 10, 10), color)
     }
 
     fn reference_to(vector_image: &VectorImageRecords) -> PaintVectorImage {
@@ -435,7 +427,7 @@ mod tests {
         }
     }
 
-    fn vector_image_of(fills: &[FillRect]) -> Arc<VectorImageRecords> {
+    fn vector_image_of(fills: &[FillBox]) -> Arc<VectorImageRecords> {
         let mut builder = DisplayListBuilder::new();
         for fill in fills {
             builder.append(fill, &[], ContextRef::default());
@@ -571,7 +563,7 @@ mod tests {
 
     #[test]
     fn the_records_of_an_image_blend_inside_an_isolated_group_of_their_own() {
-        let blended = FillRect {
+        let blended = FillBox {
             compositing_and_blending_operator: CompositingAndBlendingOperator::Multiply,
             ..fill(Color::from_rgb(255, 0, 0))
         };

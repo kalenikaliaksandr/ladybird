@@ -23,7 +23,7 @@ test(() => {
         const rect = span.getBoundingClientRect();
         const at = `rect=[${Math.round(rect.left)},${Math.round(rect.top)} `;
         const lines = internals.dumpDisplayList().split("\n").filter(line => line.includes(at));
-        const background = color(lines.find(line => line.includes("FillRect")));
+        const background = color(lines.find(line => line.includes("FillBox")));
         const text = color(lines.find(line => line.includes("DrawGlyphRun")));
         println(`${id}: selection ${background}, text ${text}`);
     }

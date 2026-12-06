@@ -10,7 +10,7 @@
 use libcompositing_rust::display_list::builder::{DisplayListBuilder, HEADER_SIZE, PendingInlineClip};
 use libcompositing_rust::display_list::commands::{
     ContextRef, DisplayListCommand, DisplayListDataSpan, DisplayListGlyph, DisplayListPaintStyle, DrawGlyphRun,
-    FillPath, FillRect, FontResourceId, OptionalFloatRect, PathPaintKind, ReplayLayer, StrokePath,
+    FillBox, FillPath, FontResourceId, OptionalFloatRect, PathPaintKind, ReplayLayer, StrokePath,
 };
 use libcompositing_rust::display_list::ffi_bytes::FfiBytes;
 use libcompositing_rust::display_list::replay::{
@@ -404,25 +404,12 @@ impl OverlayRecorder<'_> {
     }
 
     pub(crate) fn fill_rect(&mut self, rect: IntRect, color: Color) {
-        self.append(
-            &FillRect {
-                rect,
-                color,
-                compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
-                background_color_animation_effect: libcompositing_rust::display_list::commands::EffectNodeIndex::NONE,
-            },
-            &[],
-        );
+        self.append(&FillBox::of_color(rect, color), &[]);
     }
 
     fn fill_rect_clipped_to(&mut self, rect: IntRect, color: Color, clip: &Path) {
         self.builder.append_with_inline_clips(
-            &FillRect {
-                rect,
-                color,
-                compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
-                background_color_animation_effect: libcompositing_rust::display_list::commands::EffectNodeIndex::NONE,
-            },
+            &FillBox::of_color(rect, color),
             &[],
             ContextRef::default(),
             &[PendingInlineClip::intersecting_path(clip, WindingRule::Nonzero)],

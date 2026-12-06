@@ -43,8 +43,40 @@ pub enum RecordFieldValue<'a> {
     EffectNode(EffectNodeIndex),
     Resource(ResourceKind, u64),
     Span(DisplayListDataSpan),
+    ObjectInSpan(ObjectInSpan),
     GradientColorStops(DisplayListGradientColorStops),
     Fields(&'a dyn RecordFields),
+}
+
+type VisitObjectInBytes = fn(&[u8], &mut dyn FnMut(RecordFieldValue<'_>));
+
+/// A span of the payload that holds one struct of a known type, or nothing.
+#[derive(Clone, Copy)]
+pub struct ObjectInSpan {
+    pub span: DisplayListDataSpan,
+    visit_object: VisitObjectInBytes,
+}
+
+impl ObjectInSpan {
+    pub fn of<T: RecordField + Copy>(span: DisplayListDataSpan) -> Self {
+        fn visit_object<T: RecordField + Copy>(bytes: &[u8], visit: &mut dyn FnMut(RecordFieldValue<'_>)) {
+            if bytes.len() == std::mem::size_of::<T>() {
+                visit(read_command::<T>(bytes).record_field_value());
+            }
+        }
+        Self {
+            span,
+            visit_object: visit_object::<T>,
+        }
+    }
+
+    pub fn visit_object(&self, payload: &[u8], visit: &mut dyn FnMut(RecordFieldValue<'_>)) {
+        let Some(bytes) = payload.get(self.span.offset as usize..(self.span.offset as usize + self.span.size as usize))
+        else {
+            return;
+        };
+        (self.visit_object)(bytes, visit);
+    }
 }
 
 pub trait RecordField {
@@ -59,10 +91,11 @@ pub trait RecordFields {
 }
 
 /// Lists the fields of a command struct, or of a struct a command holds, for both its bytes and its dump. A field whose
-/// neutral value is not the one of its type names it after `=`.
+/// neutral value is not the one of its type names it after `=`. A span that holds one struct names its type after
+/// `: holds`.
 #[macro_export]
 macro_rules! display_list_record_fields {
-    ($name:ident { $($field:ident $(= $neutral:expr)?),* $(,)? }) => {
+    ($name:ident { $($field:ident $(: holds $object:ty)? $(= $neutral:expr)?),* $(,)? }) => {
         $crate::ffi_bytes_fields!($name { $($field),* });
 
         impl $crate::display_list::record_fields::RecordFields for $name {
@@ -74,12 +107,25 @@ macro_rules! display_list_record_fields {
                 $(
                     visit(
                         stringify!($field),
-                        $crate::display_list::record_fields::RecordField::record_field_value($field),
+                        $crate::display_list_field_value!($field $(, holds $object)?),
                         $crate::display_list_field_holds_neutral_value!($field $(, $neutral)?),
                     );
                 )*
             }
         }
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! display_list_field_value {
+    ($field:ident) => {
+        $crate::display_list::record_fields::RecordField::record_field_value($field)
+    };
+    ($field:ident, holds $object:ty) => {
+        $crate::display_list::record_fields::RecordFieldValue::ObjectInSpan(
+            $crate::display_list::record_fields::ObjectInSpan::of::<$object>(*$field),
+        )
     };
 }
 
@@ -174,6 +220,7 @@ record_field_enum!(
     DisplayListGradientSpreadMethod,
     Canvas2DPaintKind,
     Canvas2DPatternRepetition,
+    DisplayListPaintKind,
 );
 
 // The optional values hold their value or nothing, which is neutral.
@@ -223,6 +270,7 @@ macro_rules! record_field_with_fields {
 }
 
 record_field_with_fields!(
+    DisplayListPaint,
     GradientInterpolationMethod,
     DisplayListGradientPaintStyle,
     DisplayListPaintStyle,
@@ -271,19 +319,15 @@ mod tests {
 
     #[test]
     fn a_command_lists_every_field_in_declaration_order_with_its_neutral_value() {
-        let fill = FillRect {
-            rect: IntRect::new(1, 2, 3, 4),
-            color: Color::TRANSPARENT,
-            compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
-            background_color_animation_effect: EffectNodeIndex::NONE,
-        };
+        let fill = FillBox::of_color(IntRect::new(1, 2, 3, 4), Color::TRANSPARENT);
         assert_eq!(
             visited_fields(&fill),
             [
                 ("rect", false),
-                ("color", false),
+                ("paint", false),
                 ("compositing_and_blending_operator", true),
                 ("background_color_animation_effect", true),
+                ("corner_radii", true),
             ]
         );
     }

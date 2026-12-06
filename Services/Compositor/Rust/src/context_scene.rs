@@ -693,7 +693,7 @@ mod tests {
     use super::*;
     use libcompositing_rust::animation_timing::{AnimationEffectTiming, TimeValue};
     use libcompositing_rust::display_list::builder::DisplayListBuilder;
-    use libcompositing_rust::display_list::commands::{ContextRef, EffectNodeIndex, FillRect};
+    use libcompositing_rust::display_list::commands::{ContextRef, EffectNodeIndex, FillBox};
     use libcompositing_rust::display_list::layers::planning::InputsOfLayerPlan;
     use libcompositing_rust::display_list::layers::{LayerPlan, StackOnWire};
     use libcompositing_rust::display_list::storage::DisplayListStorage;
@@ -714,13 +714,8 @@ mod tests {
     const VIEWPORT: IntRect = IntRect::new(0, 0, 800, 600);
     const DISPLAY_LIST_ID: u64 = 7;
 
-    fn fill_of(rect: IntRect) -> FillRect {
-        FillRect {
-            rect,
-            color: Color::from_rgb(0, 128, 0),
-            compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
-            background_color_animation_effect: EffectNodeIndex::NONE,
-        }
+    fn fill_of(rect: IntRect) -> FillBox {
+        FillBox::of_color(rect, Color::from_rgb(0, 128, 0))
     }
 
     fn list_of_rects(tree: &Arc<VisualContextTree>, rect_count: usize) -> Arc<DisplayListStorage> {

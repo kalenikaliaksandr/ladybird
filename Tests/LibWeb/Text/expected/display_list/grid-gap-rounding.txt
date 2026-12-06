@@ -9,9 +9,9 @@ Layers (for a window server that shows tiles and filters what is below layers):
   [L0] base space=viewport
 
 DisplayList:
-L0 FillRect@s1/e0 rect=[8,8 29x30] color=rgb(0, 0, 0) owner=BlockContainer<DIV>.b phase=background
-L0 FillRect@s1/e0 rect=[38,8 28x30] color=rgb(0, 0, 0) owner=BlockContainer<DIV>.b phase=background
-L0 FillRect@s1/e0 rect=[67,8 29x30] color=rgb(0, 0, 0) owner=BlockContainer<DIV>.b phase=background
-L0 FillRect@s1/e0 rect=[97,8 28x30] color=rgb(0, 0, 0) owner=BlockContainer<DIV>.b phase=background
-L0 FillRect@s1/e0 rect=[126,8 29x30] color=rgb(0, 0, 0) owner=BlockContainer<DIV>.b phase=background
+L0 FillBox@s1/e0 rect=[8,8 29x30] paint={color=rgb(0, 0, 0)} owner=BlockContainer<DIV>.b phase=background
+L0 FillBox@s1/e0 rect=[38,8 28x30] paint={color=rgb(0, 0, 0)} owner=BlockContainer<DIV>.b phase=background
+L0 FillBox@s1/e0 rect=[67,8 29x30] paint={color=rgb(0, 0, 0)} owner=BlockContainer<DIV>.b phase=background
+L0 FillBox@s1/e0 rect=[97,8 28x30] paint={color=rgb(0, 0, 0)} owner=BlockContainer<DIV>.b phase=background
+L0 FillBox@s1/e0 rect=[126,8 29x30] paint={color=rgb(0, 0, 0)} owner=BlockContainer<DIV>.b phase=background
 

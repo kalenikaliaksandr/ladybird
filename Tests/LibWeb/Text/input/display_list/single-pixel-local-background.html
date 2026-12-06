@@ -15,7 +15,7 @@
 
         function fill(label) {
             const list = internals.dumpDisplayList();
-            const fills = list.split("\n").filter(line => line.includes("FillRect@") && line.includes("color=rgb(17, 93, 151)"));
+            const fills = list.split("\n").filter(line => line.includes("FillBox@") && line.includes("color=rgb(17, 93, 151)"));
             println(`${label}: ${fills.length} fill, ${fills[0]?.match(/rect=\[[^\]]+\]/)?.[0]}`);
         }
 

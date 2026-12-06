@@ -515,7 +515,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
             return;
         }
 
-        // For elements with SVG filters, emit a transparent FillRect to trigger filter application.
+        // For elements with SVG filters, emit a transparent fill to trigger filter application.
         // This ensures content-generating filters (feFlood, feImage) work even with empty source.
         if let Some(svg_filter_bounds) = self.source.committed_side_data(svg_box).svg_filter_bounds {
             let device_rect = self

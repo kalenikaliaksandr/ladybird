@@ -19,7 +19,7 @@ pub use super::tape::*;
 #[repr(u8)]
 pub enum DisplayListCommandType {
     DrawGlyphRun,
-    FillRect,
+    FillBox,
     PaintCaret,
     DrawScaledDecodedImageFrame,
     DrawRepeatedDecodedImageFrame,
@@ -35,7 +35,6 @@ pub enum DisplayListCommandType {
     PaintInnerBoxShadow,
     PaintPathBoxShadow,
     PaintTextShadow,
-    FillRectWithRoundedCorners,
     FillRoundedRectRing,
     FillPath,
     StrokePath,
@@ -501,7 +500,7 @@ pub fn visit_command_struct<V: CommandStructVisitor>(command_type: DisplayListCo
     use DisplayListCommandType as T;
     match command_type {
         T::DrawGlyphRun => visitor.visit::<DrawGlyphRun>(),
-        T::FillRect => visitor.visit::<FillRect>(),
+        T::FillBox => visitor.visit::<FillBox>(),
         T::PaintCaret => visitor.visit::<PaintCaret>(),
         T::DrawScaledDecodedImageFrame => visitor.visit::<DrawScaledDecodedImageFrame>(),
         T::DrawRepeatedDecodedImageFrame => visitor.visit::<DrawRepeatedDecodedImageFrame>(),
@@ -517,7 +516,6 @@ pub fn visit_command_struct<V: CommandStructVisitor>(command_type: DisplayListCo
         T::PaintInnerBoxShadow => visitor.visit::<PaintInnerBoxShadow>(),
         T::PaintPathBoxShadow => visitor.visit::<PaintPathBoxShadow>(),
         T::PaintTextShadow => visitor.visit::<PaintTextShadow>(),
-        T::FillRectWithRoundedCorners => visitor.visit::<FillRectWithRoundedCorners>(),
         T::FillRoundedRectRing => visitor.visit::<FillRoundedRectRing>(),
         T::FillPath => visitor.visit::<FillPath>(),
         T::StrokePath => visitor.visit::<StrokePath>(),
@@ -611,25 +609,84 @@ impl DisplayListCommand for DrawGlyphRun {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DisplayListPaintKind {
+    #[default]
+    Color,
+}
+ffi_enum_bytes!(DisplayListPaintKind as u8);
+
+/// What a fill paints its shape with. Only the fields of its kind are read.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
-pub struct FillRect {
-    pub rect: IntRect,
+pub struct DisplayListPaint {
+    pub kind: DisplayListPaintKind,
     pub color: Color,
-    pub compositing_and_blending_operator: CompositingAndBlendingOperator,
-    pub background_color_animation_effect: EffectNodeIndex,
 }
-display_list_record_fields!(FillRect {
+display_list_record_fields!(DisplayListPaint { kind, color });
+
+impl DisplayListPaint {
+    pub const fn of_color(color: Color) -> Self {
+        Self {
+            kind: DisplayListPaintKind::Color,
+            color,
+        }
+    }
+
+    pub fn is_color(&self) -> bool {
+        self.kind == DisplayListPaintKind::Color
+    }
+}
+
+/// Fills `rect` with its paint, inside the corners that `corner_radii` rounds when it holds them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct FillBox {
+    pub rect: FloatRect,
+    pub paint: DisplayListPaint,
+    pub compositing_and_blending_operator: CompositingAndBlendingOperator,
+    /// Unless none, the effect of a compositor animation whose sampled background color replaces the paint's color.
+    pub background_color_animation_effect: EffectNodeIndex,
+    pub corner_radii: DisplayListDataSpan,
+}
+display_list_record_fields!(FillBox {
     rect,
-    color,
+    paint,
     compositing_and_blending_operator,
-    background_color_animation_effect
+    background_color_animation_effect,
+    corner_radii: holds CornerRadii,
 });
 
-impl DisplayListCommand for FillRect {
-    const COMMAND_TYPE: DisplayListCommandType = DisplayListCommandType::FillRect;
+impl FillBox {
+    /// A fill whose record needs no payload.
+    pub fn of_color(rect: IntRect, color: Color) -> Self {
+        Self {
+            rect: rect.to_float(),
+            paint: DisplayListPaint::of_color(color),
+            compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+            background_color_animation_effect: EffectNodeIndex::NONE,
+            corner_radii: DisplayListDataSpan { offset: 0, size: 0 },
+        }
+    }
+
+    pub fn corner_radii_in(&self, payload: &[u8]) -> CornerRadii {
+        if self.corner_radii.is_empty() {
+            return CornerRadii::default();
+        }
+        read_command::<CornerRadii>(super::nested_records::span_bytes(payload, self.corner_radii))
+    }
+
+    /// Whether the fill paints its recorded color: a color that no compositor animation replaces.
+    pub fn paints_recorded_color(&self) -> bool {
+        self.paint.is_color() && self.background_color_animation_effect.is_none()
+    }
+}
+
+impl DisplayListCommand for FillBox {
+    const COMMAND_TYPE: DisplayListCommandType = DisplayListCommandType::FillBox;
     fn bounding_rect(&self) -> Option<IntRect> {
-        Some(self.rect)
+        Some(enclosing_int_rect(self.rect))
     }
 }
 
@@ -1031,28 +1088,6 @@ impl DisplayListCommand for PaintTextShadow {
     const COMMAND_TYPE: DisplayListCommandType = DisplayListCommandType::PaintTextShadow;
     fn bounding_rect(&self) -> Option<IntRect> {
         Some(self.shadows_bounding_rect)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
-pub struct FillRectWithRoundedCorners {
-    pub rect: IntRect,
-    pub color: Color,
-    pub corner_radii: CornerRadii,
-    pub background_color_animation_effect: EffectNodeIndex,
-}
-display_list_record_fields!(FillRectWithRoundedCorners {
-    rect,
-    color,
-    corner_radii,
-    background_color_animation_effect
-});
-
-impl DisplayListCommand for FillRectWithRoundedCorners {
-    const COMMAND_TYPE: DisplayListCommandType = DisplayListCommandType::FillRectWithRoundedCorners;
-    fn bounding_rect(&self) -> Option<IntRect> {
-        Some(self.rect)
     }
 }
 

@@ -9,7 +9,7 @@
 use crate::display_list::builder::DisplayListBuilder;
 use crate::display_list::commands::{
     CanvasId, ClipNodeIndex, CompositorContextId, ContextRef, DisplayListCommand, DrawCanvas, DrawCompositedContext,
-    EffectNodeIndex, FillRect, ImageFrameResourceId, PaintCaret, PaintScrollBar, SpatialNodeIndex,
+    EffectNodeIndex, FillBox, ImageFrameResourceId, PaintCaret, PaintScrollBar, SpatialNodeIndex,
     VISUAL_VIEWPORT_NODE_INDEX, VideoSinkHandle,
 };
 use crate::display_list::layers::LayerStack;
@@ -182,13 +182,8 @@ pub fn tree_with_document_scroll() -> (VisualContextTree, ContextRef, ContextRef
     (tree, viewport, contexts[0])
 }
 
-pub fn fill(rect: IntRect, color: Color) -> FillRect {
-    FillRect {
-        rect,
-        color,
-        compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
-        background_color_animation_effect: EffectNodeIndex::NONE,
-    }
+pub fn fill(rect: IntRect, color: Color) -> FillBox {
+    FillBox::of_color(rect, color)
 }
 
 pub fn canvas(rect: IntRect, id: u64) -> DrawCanvas {

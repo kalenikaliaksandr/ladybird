@@ -11,6 +11,6 @@ Layers (for a window server that shows tiles and filters what is below layers):
   [L0] single layer replaying the whole list: filter that moves what it filters is composited
 
 DisplayList:
-L0 FillRect@s1/e1 rect=[8,8 784x100] color=rgba(0, 0, 0, 0) owner=BlockContainer<DIV> phase=preamble
+L0 FillBox@s1/e1 rect=[8,8 784x100] paint={color=rgba(0, 0, 0, 0)} owner=BlockContainer<DIV> phase=preamble
 L0 BackdropFilterRegion@s1/e2 rect=[8,8 100x100] owner=BlockContainer<DIV> phase=background
 

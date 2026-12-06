@@ -1050,20 +1050,15 @@ pub extern "C" fn navigable_presenter_last_keyboard_scroll_state_generation(
 mod tests {
     use super::*;
     use crate::painting::display_list::builder::DisplayListBuilder;
-    use crate::painting::display_list::commands::{ContextRef, EffectNodeIndex, FillRect};
-    use libgfx_rust::{Color, CompositingAndBlendingOperator};
+    use crate::painting::display_list::commands::{ContextRef, FillBox};
+    use libgfx_rust::Color;
 
     // A window can be dragged larger than the viewports the compositor takes plans within.
     #[test]
     fn a_frame_presented_within_a_viewport_the_compositor_takes_no_plan_within_gets_no_plan_for_its_scroll_state() {
         let mut builder = DisplayListBuilder::new();
         builder.append(
-            &FillRect {
-                rect: IntRect::new(0, 0, 800, 600),
-                color: Color::from_rgb(0, 128, 0),
-                compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
-                background_color_animation_effect: EffectNodeIndex::NONE,
-            },
+            &FillBox::of_color(IntRect::new(0, 0, 800, 600), Color::from_rgb(0, 128, 0)),
             &[],
             ContextRef::default(),
         );

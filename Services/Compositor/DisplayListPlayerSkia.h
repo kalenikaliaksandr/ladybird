@@ -79,6 +79,8 @@ private:
     {
         static_assert(alignof(T) <= Compositing::display_list_payload_alignment);
         auto bytes = inline_data(span);
+        if (bytes.is_empty())
+            return {};
         VERIFY(bytes.size() % sizeof(T) == 0);
         VERIFY(reinterpret_cast<FlatPtr>(bytes.data()) % alignof(T) == 0);
         return { reinterpret_cast<T const*>(bytes.data()), bytes.size() / sizeof(T) };
@@ -101,8 +103,7 @@ private:
     void pop_mask();
     void pop();
     void push_device_space_plane_clip(ReadonlySpan<Gfx::FloatVector3> polygon_vertices);
-    void fill_rect(Compositing::RustFFI::ResolvedFillRect const&);
-    void fill_rect_with_rounded_corners(Compositing::RustFFI::ResolvedFillRectWithRoundedCorners const&);
+    void fill_rect_with_color(Gfx::FloatRect const&, Color, Gfx::CompositingAndBlendingOperator);
     void paint_scrollbar(PresentedScrollbar const&);
     void draw_composited_context(Compositing::RustFFI::CompositedContextDraw const&);
     void begin_isolated_group(Compositing::RustFFI::IsolatedGroup const&);

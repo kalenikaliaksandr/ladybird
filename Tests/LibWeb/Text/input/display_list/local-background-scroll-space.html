@@ -10,7 +10,7 @@
         function checkBackground(label) {
             const list = internals.dumpDisplayList();
             const gradient = list.match(/Paint(?:Linear|Radial|Conic)Gradient@(s[0-9]+)/);
-            const content = list.match(/FillRect@(s[0-9]+)[^\n]*color=rgba\(0, 255, 0,/);
+            const content = list.match(/FillBox@(s[0-9]+)[^\n]*color=rgba\(0, 255, 0,/);
             println(`${label}: background moves with its content: ${!!gradient && !!content && gradient[1] === content[1]}`);
         }
         checkBackground("linear");

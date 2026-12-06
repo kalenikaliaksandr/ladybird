@@ -130,8 +130,6 @@ struct DisplayListPlayerSkia::PainterCallbacks {
             .push_transform = [](void* context, Gfx::AffineTransform const* transform) { PainterCallbacks::player(context).push_transform(*transform); },
             .push_clip_path_bytes = [](void* context, u8 const* path_bytes, size_t path_bytes_size, Gfx::WindingRule winding_rule, Compositing::ClipMode mode) { PainterCallbacks::player(context).push_clip_path_bytes({ path_bytes, path_bytes_size }, winding_rule, mode); },
             .play_command = [](void* context, DisplayListCommandType command_type, u8 const* command, u8 const* payload, size_t payload_size) { PainterCallbacks::player(context).play_command_bytes(command_type, command, { payload, payload_size }); },
-            .fill_rect = [](void* context, RustFFI::ResolvedFillRect const* fill) { PainterCallbacks::player(context).fill_rect(*fill); },
-            .fill_rect_with_rounded_corners = [](void* context, RustFFI::ResolvedFillRectWithRoundedCorners const* fill) { PainterCallbacks::player(context).fill_rect_with_rounded_corners(*fill); },
             .paint_scrollbar = [](void* context, PresentedScrollbar const* scrollbar) { PainterCallbacks::player(context).paint_scrollbar(*scrollbar); },
             .draw_composited_context = [](void* context, RustFFI::CompositedContextDraw const* draw) { PainterCallbacks::player(context).draw_composited_context(*draw); },
             .begin_isolated_group = [](void* context, RustFFI::IsolatedGroup const* group) { PainterCallbacks::player(context).begin_isolated_group(*group); },
@@ -374,19 +372,33 @@ static void apply_compositing_and_blending_operator(SkPaint& paint, Gfx::Composi
         paint.setBlender(Gfx::to_skia_blender(compositing_and_blending_operator));
 }
 
-void DisplayListPlayerSkia::fill_rect(RustFFI::ResolvedFillRect const& fill)
+void DisplayListPlayerSkia::play_command(FillBox const& command)
+{
+    auto corner_radii = inline_objects<Gfx::CornerRadii>(command.corner_radii);
+    if (corner_radii.is_empty()) {
+        fill_rect_with_color(command.rect, command.paint.color, command.compositing_and_blending_operator);
+        return;
+    }
+    SkPaint paint;
+    paint.setAntiAlias(true);
+    paint.setColor(to_skia_color(command.paint.color));
+    apply_compositing_and_blending_operator(paint, command.compositing_and_blending_operator);
+    surface().canvas().drawRRect(to_skia_rrect(command.rect, corner_radii[0]), paint);
+}
+
+void DisplayListPlayerSkia::fill_rect_with_color(Gfx::FloatRect const& fill_rect, Color color, Gfx::CompositingAndBlendingOperator compositing_and_blending_operator)
 {
     auto& canvas = surface().canvas();
     SkPaint paint;
     paint.setAntiAlias(true);
-    paint.setColor(to_skia_color(fill.color));
-    apply_compositing_and_blending_operator(paint, fill.compositing_and_blending_operator);
-    auto rect = to_skia_rect(fill.rect);
+    paint.setColor(to_skia_color(color));
+    apply_compositing_and_blending_operator(paint, compositing_and_blending_operator);
+    auto rect = to_skia_rect(fill_rect);
     canvas.drawRect(rect, paint);
 
     if (m_allows_lcd_text
-        && fill.color.alpha() == 255
-        && fill.compositing_and_blending_operator == Gfx::CompositingAndBlendingOperator::Normal
+        && color.alpha() == 255
+        && compositing_and_blending_operator == Gfx::CompositingAndBlendingOperator::Normal
         && m_surfaces.size() == 1
         && canvas.getSaveCount() == m_raster_state->base_save_count
         && canvas.getTopProps().pixelGeometry() != kUnknown_SkPixelGeometry
@@ -1099,17 +1111,6 @@ void DisplayListPlayerSkia::play_command(PaintTextShadow const& command)
 
         group_start = group_end;
     }
-}
-
-void DisplayListPlayerSkia::fill_rect_with_rounded_corners(RustFFI::ResolvedFillRectWithRoundedCorners const& fill)
-{
-    auto& canvas = surface().canvas();
-    SkPaint paint;
-    paint.setColor(to_skia_color(fill.color));
-    paint.setAntiAlias(true);
-
-    auto rounded_rect = to_skia_rrect(fill.rect, fill.corner_radii);
-    canvas.drawRRect(rounded_rect, paint);
 }
 
 void DisplayListPlayerSkia::play_command(FillRoundedRectRing const& command)

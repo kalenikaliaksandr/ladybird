@@ -126,7 +126,7 @@
         const legacyNodes = visualContextNodes(document.querySelector("#legacy"));
         const displayList = internals.dumpDisplayList().replace(/^L\d+(,L\d+)* /gm, "");
         const transparentFillIsRetained = displayList.split("\n").some(line =>
-            line.startsWith("FillRectWithRoundedCorners") && line.includes("color=rgba(0, 0, 0, 0)"));
+            line.startsWith("FillBox") && line.includes("corner_radii=") && line.includes("color=rgba(0, 0, 0, 0)"));
         const rootNodes = visualContextNodes(document.documentElement);
         const unsupportedTargets = [document.body, document.querySelector("#text-clip"), document.querySelector("#blended")];
         const unsupportedTargetsHaveNoMarker = !unsupportedTargets.some(ownsCompositorBackgroundColorFrame);

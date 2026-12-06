@@ -10,9 +10,9 @@ use crate::display_list::builder::{
 };
 use crate::display_list::commands::{
     ClipMode, ClipNodeIndex, DisplayListCommandHeader, DisplayListCommandRun, DisplayListCommandType,
-    DisplayListPaintStyleType, DrawCompositedContext, DrawIsolatedGroup, DrawRepeatedTile, EffectNodeIndex, FillPath,
-    FillRect, FillRectWithRoundedCorners, InlineClipKind, OptionalFloatRect, PaintCaret, PaintScrollBar,
-    PaintVectorImage, PathPaintKind, ReplayClip, ReplayLayer, ReplayMask, SpatialNodeIndex, StrokePath,
+    DisplayListPaintStyleType, DrawCompositedContext, DrawIsolatedGroup, DrawRepeatedTile, EffectNodeIndex, FillBox,
+    FillPath, InlineClipKind, OptionalFloatRect, PaintCaret, PaintScrollBar, PaintVectorImage, PathPaintKind,
+    ReplayClip, ReplayLayer, ReplayMask, SpatialNodeIndex, StrokePath,
 };
 use crate::display_list::depth_sorted_plan::{DepthSortedReplayStep, build_depth_sorted_replay_plan};
 use crate::display_list::effect_clip_plan::EffectClipPlan;
@@ -20,12 +20,13 @@ use crate::display_list::effect_geometry::{
     EffectGeometry, Extent, compute_effect_geometry, filter_read_reach_in_device_pixels,
     nearest_effects_at_or_above_where,
 };
+use crate::display_list::ffi_bytes::FfiBytes;
 use crate::display_list::nested_records::{holds_nested_records, span_bytes};
 use crate::display_list::placement::{enclosing_int_rect_within_extent_limit, is_finite_rect};
 use crate::display_list::storage::{ChunkIndexInList, DisplayListStorage, ListSpan};
 use crate::host::{
-    CanvasAtStart, CompositedContextDraw, IsolatedGroup, PresentedScrollbar, ResolvedFillRect,
-    ResolvedFillRectWithRoundedCorners, SurfaceDraw, TileRaster, VectorImagePlacement, VectorImageReplay,
+    CanvasAtStart, CompositedContextDraw, IsolatedGroup, PresentedScrollbar, SurfaceDraw, TileRaster,
+    VectorImagePlacement, VectorImageReplay,
 };
 use crate::visual_context::queries::TreeCullingScratch;
 use crate::visual_context::world_transforms::bounds_of_projected_rect_if_corners_in_front_of_eye;
@@ -36,8 +37,8 @@ use crate::visual_context::{
 use libgfx_rust::filter::Filter;
 use libgfx_rust::path::Path;
 use libgfx_rust::{
-    AffineTransform, Color, CompositingAndBlendingOperator, CornerRadii, FloatMatrix4x4, FloatPoint, FloatRect,
-    FloatVector3, IntRect, IntSize, MaskKind, WindingRule, affine_to_matrix, multiply_affine,
+    AffineTransform, Color, CornerRadii, FloatMatrix4x4, FloatPoint, FloatRect, FloatVector3, IntRect, IntSize,
+    MaskKind, WindingRule, affine_to_matrix, multiply_affine,
 };
 use std::cell::{OnceCell, RefCell};
 use std::hash::Hasher;
@@ -62,8 +63,6 @@ pub trait ReplayPainter {
     /// Plays one command as it was recorded. `command` holds the command struct, which can differ from the one at the
     /// start of `payload`; the command's spans point into `payload`.
     fn play_command(&mut self, command_type: DisplayListCommandType, command: &[u8], payload: &[u8]);
-    fn fill_rect(&mut self, fill: &ResolvedFillRect);
-    fn fill_rect_with_rounded_corners(&mut self, fill: &ResolvedFillRectWithRoundedCorners);
     fn paint_scrollbar(&mut self, scrollbar: &PresentedScrollbar);
     fn draw_composited_context(&mut self, draw: &CompositedContextDraw);
     fn begin_isolated_group(&mut self, group: &IsolatedGroup);
@@ -738,6 +737,12 @@ fn rasterize_tile_if_pattern<'t, Painter: ReplayPainter + ?Sized>(
     }
 }
 
+fn play_fill_box<Painter: ReplayPainter + ?Sized>(fill: &FillBox, payload: &[u8], painter: &mut Painter) {
+    let mut command_bytes = [0; std::mem::size_of::<FillBox>()];
+    fill.write_ffi_bytes(&mut command_bytes);
+    painter.play_command(DisplayListCommandType::FillBox, &command_bytes, payload);
+}
+
 fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
     header: &DisplayListCommandHeader,
     payload: &'t [u8],
@@ -746,35 +751,19 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
 ) {
     let tree = context.tree;
     match header.command_type {
-        DisplayListCommandType::FillRect => {
-            let command = read_command::<FillRect>(payload);
-            let color = if command.background_color_animation_effect == EffectNodeIndex::NONE {
-                command.color
+        DisplayListCommandType::FillBox => {
+            let mut command = read_command::<FillBox>(payload);
+            let animates_color = !command.background_color_animation_effect.is_none();
+            if animates_color
+                && let Some(sampled_color) = tree.sampled_background_color(command.background_color_animation_effect)
+            {
+                command.paint.color = sampled_color;
+            }
+            if animates_color {
+                play_fill_box(&command, payload, canvas.painter);
             } else {
-                tree.sampled_background_color(command.background_color_animation_effect)
-                    .unwrap_or(command.color)
-            };
-            canvas.painter.fill_rect(&ResolvedFillRect {
-                rect: command.rect,
-                color,
-                compositing_and_blending_operator: command.compositing_and_blending_operator,
-            });
-        }
-        DisplayListCommandType::FillRectWithRoundedCorners => {
-            let command = read_command::<FillRectWithRoundedCorners>(payload);
-            let color = if command.background_color_animation_effect == EffectNodeIndex::NONE {
-                command.color
-            } else {
-                tree.sampled_background_color(command.background_color_animation_effect)
-                    .unwrap_or(command.color)
-            };
-            canvas
-                .painter
-                .fill_rect_with_rounded_corners(&ResolvedFillRectWithRoundedCorners {
-                    rect: command.rect,
-                    color,
-                    corner_radii: command.corner_radii,
-                });
+                canvas.painter.play_command(header.command_type, payload, payload);
+            }
         }
         DisplayListCommandType::PaintCaret => {
             let command = read_command::<PaintCaret>(payload);
@@ -2098,12 +2087,9 @@ impl<Painter: ReplayPainter + ?Sized> CompositingInsideEffects<'_, '_, Painter> 
         clips: CompositeClipsOfRaster<'_>,
         rect_to_surface: Option<AffineTransform>,
     ) {
+        let fill = FillBox::of_color(rect, color);
         self.draw_at_raster_pixels_inside_innermost_effect(clips, rect_to_surface, |painter| {
-            painter.fill_rect(&ResolvedFillRect {
-                rect,
-                color,
-                compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
-            });
+            play_fill_box(&fill, &[], painter);
         });
     }
 
@@ -2418,11 +2404,12 @@ mod tests {
 
         fn push_clip_path_bytes(&mut self, _path_bytes: &[u8], _winding_rule: WindingRule, _mode: ClipMode) {}
 
-        fn play_command(&mut self, _command_type: DisplayListCommandType, _command: &[u8], _payload: &[u8]) {}
-        fn fill_rect(&mut self, fill: &ResolvedFillRect) {
-            self.filled_rects.push(fill.rect);
+        fn play_command(&mut self, command_type: DisplayListCommandType, command: &[u8], _payload: &[u8]) {
+            if command_type == DisplayListCommandType::FillBox {
+                self.filled_rects
+                    .push(libgfx_rust::enclosing_int_rect(read_command::<FillBox>(command).rect));
+            }
         }
-        fn fill_rect_with_rounded_corners(&mut self, _fill: &ResolvedFillRectWithRoundedCorners) {}
         fn paint_scrollbar(&mut self, _scrollbar: &PresentedScrollbar) {}
         fn draw_composited_context(&mut self, _draw: &CompositedContextDraw) {}
         fn begin_isolated_group(&mut self, _group: &IsolatedGroup) {

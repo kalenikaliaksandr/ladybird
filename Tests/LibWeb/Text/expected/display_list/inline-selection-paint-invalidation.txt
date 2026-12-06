@@ -1,1 +1,1 @@
-New FillRect commands after selection: 4
+New FillBox commands after selection: 4

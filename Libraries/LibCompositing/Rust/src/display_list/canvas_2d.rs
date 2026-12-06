@@ -650,12 +650,7 @@ mod tests {
         let mut page_records = Vec::new();
         append_record(
             &mut page_records,
-            &FillRect {
-                rect: IntRect::new(0, 0, 1, 1),
-                color: Color(0),
-                compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
-                background_color_animation_effect: EffectNodeIndex::NONE,
-            },
+            &FillBox::of_color(IntRect::new(0, 0, 1, 1), Color(0)),
             &[],
         );
         assert_eq!(

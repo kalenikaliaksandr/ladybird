@@ -89,21 +89,16 @@ mod tests {
     use super::*;
     use libcompositing_rust::display_list::builder::DisplayListBuilder;
     use libcompositing_rust::display_list::chunks::{Chunk, DISPLAY_LISTS_WHOSE_CHUNKS_ARE_KEPT};
-    use libcompositing_rust::display_list::commands::{ContextRef, EffectNodeIndex, FillRect};
+    use libcompositing_rust::display_list::commands::{ContextRef, FillBox};
     use libcompositing_rust::display_list::storage::{
         PackedChunkSize, packed_size_of_chunks, receive_packed_chunks, write_packed_chunks,
     };
-    use libgfx_rust::{Color, CompositingAndBlendingOperator, IntRect};
+    use libgfx_rust::{Color, IntRect};
 
     fn chunk(y: i32) -> Chunk {
         let mut builder = DisplayListBuilder::new();
         builder.append(
-            &FillRect {
-                rect: IntRect::new(0, y, 10, 10),
-                color: Color::default(),
-                compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
-                background_color_animation_effect: EffectNodeIndex::NONE,
-            },
+            &FillBox::of_color(IntRect::new(0, y, 10, 10), Color::default()),
             &[],
             ContextRef::default(),
         );

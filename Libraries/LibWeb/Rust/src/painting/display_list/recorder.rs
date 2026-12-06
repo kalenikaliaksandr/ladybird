@@ -642,14 +642,38 @@ impl DisplayListRecorder {
             return;
         }
         let color = self.resolve_color(color, force_dark_role);
+        self.fill_box_with_color(
+            rect,
+            CornerRadii::default(),
+            color,
+            compositing_and_blending_operator,
+            EffectNodeIndex::NONE,
+        );
+    }
+
+    fn fill_box_with_color(
+        &mut self,
+        rect: IntRect,
+        corner_radii: CornerRadii,
+        color: Color,
+        compositing_and_blending_operator: CompositingAndBlendingOperator,
+        background_color_animation_effect: EffectNodeIndex,
+    ) {
+        let mut payload = CommandPayloadBuilder::new::<FillBox>(&self.builder);
+        let corner_radii = if corner_radii.has_any_radius() {
+            payload.append_objects([corner_radii])
+        } else {
+            DisplayListDataSpan::default()
+        };
         self.append_command(
-            &FillRect {
-                rect,
-                color,
+            &FillBox {
+                rect: rect.to_float(),
+                paint: DisplayListPaint::of_color(color),
                 compositing_and_blending_operator,
-                background_color_animation_effect: EffectNodeIndex::NONE,
+                background_color_animation_effect,
+                corner_radii,
             },
-            &[],
+            payload.inline_data(),
         );
     }
 
@@ -674,15 +698,7 @@ impl DisplayListRecorder {
         if rect.is_empty() {
             return;
         }
-        self.append_command(
-            &FillRect {
-                rect,
-                color: Color::TRANSPARENT,
-                compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
-                background_color_animation_effect: EffectNodeIndex::NONE,
-            },
-            &[],
-        );
+        self.append_command(&FillBox::of_color(rect, Color::TRANSPARENT), &[]);
     }
 
     fn resolve_paint(
@@ -1361,19 +1377,13 @@ impl DisplayListRecorder {
         if rect.is_empty() || color.alpha() == 0 {
             return;
         }
-        if !corner_radii.has_any_radius() {
-            self.fill_rect(rect, color, force_dark_role);
-            return;
-        }
         let color = self.resolve_color(color, force_dark_role);
-        self.append_command(
-            &FillRectWithRoundedCorners {
-                rect,
-                color,
-                corner_radii,
-                background_color_animation_effect: EffectNodeIndex::NONE,
-            },
-            &[],
+        self.fill_box_with_color(
+            rect,
+            corner_radii,
+            color,
+            CompositingAndBlendingOperator::Normal,
+            EffectNodeIndex::NONE,
         );
     }
 
@@ -1419,28 +1429,13 @@ impl DisplayListRecorder {
         }
         // NB: An effect means the player samples the animated color at play time, past this resolution. So while
         // force-dark applies, Document::update_compositor_animations() keeps background colors off the compositor.
-        let animation_effect = animation_effect.unwrap_or(EffectNodeIndex::NONE);
         let color = self.resolve_color(color, force_dark_role);
-        if !corner_radii.has_any_radius() {
-            self.append_command(
-                &FillRect {
-                    rect,
-                    color,
-                    compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
-                    background_color_animation_effect: animation_effect,
-                },
-                &[],
-            );
-            return;
-        }
-        self.append_command(
-            &FillRectWithRoundedCorners {
-                rect,
-                color,
-                corner_radii,
-                background_color_animation_effect: animation_effect,
-            },
-            &[],
+        self.fill_box_with_color(
+            rect,
+            corner_radii,
+            color,
+            CompositingAndBlendingOperator::Normal,
+            animation_effect.unwrap_or(EffectNodeIndex::NONE),
         );
     }
 

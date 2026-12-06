@@ -12,8 +12,7 @@ use crate::display_list::builder::{
     HEADER_SIZE, bounding_rect_computed_from_payload, for_each_command, has_inline_clip_in_its_own_space, read_command,
 };
 use crate::display_list::commands::{
-    ContextRef, DisplayListCommandRun, DisplayListCommandType, EffectNodeIndex, FillRect, FillRectWithRoundedCorners,
-    FillRoundedRectRing,
+    ContextRef, DisplayListCommandRun, DisplayListCommandType, EffectNodeIndex, FillBox, FillRoundedRectRing,
 };
 use crate::display_list::nested_records::{
     NestedRecordsRole, for_each_command_including_nested, for_each_nested_record_span, span_bytes,
@@ -106,10 +105,7 @@ pub(super) fn background_color_animation_effect_of(
     payload: &[u8],
 ) -> EffectNodeIndex {
     match command_type {
-        DisplayListCommandType::FillRect => read_command::<FillRect>(payload).background_color_animation_effect,
-        DisplayListCommandType::FillRectWithRoundedCorners => {
-            read_command::<FillRectWithRoundedCorners>(payload).background_color_animation_effect
-        }
+        DisplayListCommandType::FillBox => read_command::<FillBox>(payload).background_color_animation_effect,
         _ => EffectNodeIndex::NONE,
     }
 }
@@ -279,24 +275,19 @@ impl TileKeyingOfRasterSpace<'_> {
         let color;
         let draws_recorded_color_with_source_over;
         let (rect, corner_radii, unfilled_inner_rect_of_ring) = match header.command_type {
-            DisplayListCommandType::FillRect => {
-                let fill = read_command::<FillRect>(payload);
-                hasher.write_u32(fill.color.0);
+            DisplayListCommandType::FillBox => {
+                let fill = read_command::<FillBox>(payload);
+                if !fill.paint.is_color() {
+                    return None;
+                }
+                hasher.write_u32(fill.paint.color.0);
                 hasher.write_u32(fill.compositing_and_blending_operator as u32);
                 hasher.write_u32(fill.background_color_animation_effect.0);
-                color = fill.color;
+                color = fill.paint.color;
                 draws_recorded_color_with_source_over = fill.compositing_and_blending_operator
                     == CompositingAndBlendingOperator::Normal
-                    && fill.background_color_animation_effect.is_none();
-                (fill.rect, CornerRadii::default(), None)
-            }
-            DisplayListCommandType::FillRectWithRoundedCorners => {
-                let fill = read_command::<FillRectWithRoundedCorners>(payload);
-                hasher.write_u32(fill.color.0);
-                hasher.write_u32(fill.background_color_animation_effect.0);
-                color = fill.color;
-                draws_recorded_color_with_source_over = fill.background_color_animation_effect.is_none();
-                (fill.rect, fill.corner_radii, None)
+                    && fill.paints_recorded_color();
+                (fill.rect, fill.corner_radii_in(payload), None)
             }
             DisplayListCommandType::FillRoundedRectRing => {
                 let ring = read_command::<FillRoundedRectRing>(payload);
@@ -306,7 +297,11 @@ impl TileKeyingOfRasterSpace<'_> {
                 for width in ring.widths_within_rect() {
                     hasher.write_i32(width);
                 }
-                (ring.rect, ring.corner_radii, Some(ring.unfilled_inner_rect()?))
+                (
+                    ring.rect.to_float(),
+                    ring.corner_radii,
+                    Some(ring.unfilled_inner_rect()?),
+                )
             }
             _ => return None,
         };
@@ -320,12 +315,7 @@ impl TileKeyingOfRasterSpace<'_> {
             None => None,
         };
         Some(DeviceAlignedFill {
-            rect: RoundedRect::device_aligned_of(
-                &self.geometry.world,
-                context.spatial,
-                rect.to_float(),
-                &corner_radii,
-            )?,
+            rect: RoundedRect::device_aligned_of(&self.geometry.world, context.spatial, rect, &corner_radii)?,
             unfilled_inner_rect_of_ring,
             content_hash_except_rects: hasher.finish(),
             color,

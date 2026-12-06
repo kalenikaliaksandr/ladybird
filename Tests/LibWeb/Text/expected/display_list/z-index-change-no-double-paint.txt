@@ -10,7 +10,7 @@ Layers (for a window server that shows tiles and filters what is below layers):
   [L0] base space=viewport
 
 DisplayList:
-L0 FillRect@s1/e0 rect=[8,8 50x50] color=rgb(0, 0, 255) owner=BlockContainer<DIV>#target.target phase=background
+L0 FillBox@s1/e0 rect=[8,8 50x50] paint={color=rgb(0, 0, 255)} owner=BlockContainer<DIV>#target.target phase=background
 
 After z-index change:
 AccumulatedVisualContext Tree:
@@ -24,5 +24,5 @@ Layers (for a window server that shows tiles and filters what is below layers):
   [L0] base space=viewport
 
 DisplayList:
-L0 FillRect@s1/e0 rect=[8,8 50x50] color=rgb(0, 0, 255) owner=BlockContainer<DIV>#target.target phase=background
+L0 FillBox@s1/e0 rect=[8,8 50x50] paint={color=rgb(0, 0, 255)} owner=BlockContainer<DIV>#target.target phase=background
 

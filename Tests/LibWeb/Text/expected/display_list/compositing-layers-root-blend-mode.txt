@@ -14,5 +14,5 @@ Layers (for a window server that shows tiles and filters what is below layers):
 
 DisplayList:
 L1 DrawCanvas@s1/e0 dst_rect=[8,8 200x120] canvas_id=canvas1 scaling_mode=Bilinear owner=CanvasBox<CANVAS>#canvas phase=foreground
-L3 FillRect@s1/e1 rect=[8,131 50x50] color=rgb(255, 165, 0) owner=BlockContainer<DIV> phase=background
+L3 FillBox@s1/e1 rect=[8,131 50x50] paint={color=rgb(255, 165, 0)} owner=BlockContainer<DIV> phase=background
 

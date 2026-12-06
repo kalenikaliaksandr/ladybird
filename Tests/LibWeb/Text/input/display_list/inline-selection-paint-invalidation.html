@@ -6,7 +6,7 @@
 <script>
 test(() => {
     const before = internals.dumpDisplayList();
-    const fillRectsBefore = before.split('\n').filter(l => l.includes('FillRect')).length;
+    const fillRectsBefore = before.split('\n').filter(l => l.includes('FillBox')).length;
 
     const selection = window.getSelection();
     const range = document.createRange();
@@ -15,8 +15,8 @@ test(() => {
     selection.addRange(range);
 
     const after = internals.dumpDisplayList();
-    const fillRectsAfter = after.split('\n').filter(l => l.includes('FillRect')).length;
+    const fillRectsAfter = after.split('\n').filter(l => l.includes('FillBox')).length;
 
-    println(`New FillRect commands after selection: ${fillRectsAfter - fillRectsBefore}`);
+    println(`New FillBox commands after selection: ${fillRectsAfter - fillRectsBefore}`);
 });
 </script>

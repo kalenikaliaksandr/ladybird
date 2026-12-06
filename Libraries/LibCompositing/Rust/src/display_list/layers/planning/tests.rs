@@ -2010,7 +2010,7 @@ fn a_background_color_animation_reaches_the_whole_viewport() {
         animated_background.0,
         vec![keyframe(0.0, GREEN), keyframe(1.0, Color::from_rgb(255, 0, 0))],
     )]);
-    let box_far_below_the_viewport = crate::display_list::commands::FillRect {
+    let box_far_below_the_viewport = crate::display_list::commands::FillBox {
         background_color_animation_effect: animated_background,
         ..fill(IntRect::new(100, 1500, 50, 50), GREEN)
     };

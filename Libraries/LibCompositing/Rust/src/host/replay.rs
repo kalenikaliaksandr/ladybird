@@ -9,28 +9,10 @@ use crate::display_list::replay::ReplayPainter;
 use libgfx_rust::path::Path;
 use libgfx_rust::path::ffi::PathGeometryData;
 use libgfx_rust::{
-    AffineTransform, Color, CompositingAndBlendingOperator, CornerRadii, FloatMatrix4x4, FloatRect, FloatVector3,
-    IntRect, IntSize, MaskKind, ScalingMode, WindingRule,
+    AffineTransform, Color, CompositingAndBlendingOperator, FloatMatrix4x4, FloatRect, FloatVector3, IntRect, IntSize,
+    MaskKind, ScalingMode, WindingRule,
 };
 use std::ffi::c_void;
-
-/// A rect fill whose color the replay resolved for the frame.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
-pub struct ResolvedFillRect {
-    pub rect: IntRect,
-    pub color: Color,
-    pub compositing_and_blending_operator: CompositingAndBlendingOperator,
-}
-
-/// A rounded rect fill whose color the replay resolved for the frame.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
-pub struct ResolvedFillRectWithRoundedCorners {
-    pub rect: IntRect,
-    pub color: Color,
-    pub corner_radii: CornerRadii,
-}
 
 /// A scrollbar as it is painted, somewhere between its thin and its expanded geometry.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -166,8 +148,6 @@ pub struct FfiRasterPainter {
     pub push_clip_path_bytes: unsafe extern "C" fn(*mut c_void, *const u8, usize, WindingRule, ClipMode),
     // Arguments: the command type, the command struct, and the payload its spans point into, with its size.
     pub play_command: unsafe extern "C" fn(*mut c_void, DisplayListCommandType, *const u8, *const u8, usize),
-    pub fill_rect: unsafe extern "C" fn(*mut c_void, *const ResolvedFillRect),
-    pub fill_rect_with_rounded_corners: unsafe extern "C" fn(*mut c_void, *const ResolvedFillRectWithRoundedCorners),
     pub paint_scrollbar: unsafe extern "C" fn(*mut c_void, *const PresentedScrollbar),
     pub draw_composited_context: unsafe extern "C" fn(*mut c_void, *const CompositedContextDraw),
     pub begin_isolated_group: unsafe extern "C" fn(*mut c_void, *const IsolatedGroup),
@@ -255,16 +235,6 @@ impl ReplayPainter for FfiRasterPainter {
                 payload.len(),
             );
         }
-    }
-
-    fn fill_rect(&mut self, fill: &ResolvedFillRect) {
-        // SAFETY: The C++ painter reads the fill synchronously.
-        unsafe { (self.fill_rect)(self.context, fill) };
-    }
-
-    fn fill_rect_with_rounded_corners(&mut self, fill: &ResolvedFillRectWithRoundedCorners) {
-        // SAFETY: The C++ painter reads the fill synchronously.
-        unsafe { (self.fill_rect_with_rounded_corners)(self.context, fill) };
     }
 
     fn paint_scrollbar(&mut self, scrollbar: &PresentedScrollbar) {

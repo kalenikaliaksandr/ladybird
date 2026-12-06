@@ -173,7 +173,7 @@ fn note_referenced_ids(command_type: DisplayListCommandType, payload: &[u8], ids
                 });
             }
         }
-        T::FillRect
+        T::FillBox
         | T::PaintCaret
         | T::DrawRepeatedTile
         | T::PaintLinearGradient
@@ -182,7 +182,6 @@ fn note_referenced_ids(command_type: DisplayListCommandType, payload: &[u8], ids
         | T::PaintOuterBoxShadow
         | T::PaintInnerBoxShadow
         | T::PaintPathBoxShadow
-        | T::FillRectWithRoundedCorners
         | T::FillRoundedRectRing
         | T::FillPath
         | T::StrokePath
@@ -351,8 +350,8 @@ pub(crate) fn command_blend(
 ) -> Option<(CompositingAndBlendingOperator, bool)> {
     use DisplayListCommandType as T;
     match command_type {
-        T::FillRect => Some((
-            read_command::<FillRect>(payload).compositing_and_blending_operator,
+        T::FillBox => Some((
+            read_command::<FillBox>(payload).compositing_and_blending_operator,
             false,
         )),
         T::DrawScaledDecodedImageFrame => {
@@ -403,7 +402,6 @@ pub(crate) fn command_blend(
         | T::PaintInnerBoxShadow
         | T::PaintPathBoxShadow
         | T::PaintTextShadow
-        | T::FillRectWithRoundedCorners
         | T::FillRoundedRectRing
         | T::StrokePath
         | T::DrawEllipse

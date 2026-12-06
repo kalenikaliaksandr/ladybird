@@ -13,7 +13,7 @@ use super::builder::{COMMAND_ALIGNMENT, HEADER_SIZE, bounding_rect_computed_from
 use super::commands::*;
 use libgfx_rust::filter::Filter;
 use libgfx_rust::{
-    CapStyle, Color, CompositingAndBlendingOperator, GlyphRunOrientation, GradientInterpolationMethod,
+    CapStyle, Color, CompositingAndBlendingOperator, CornerRadii, GlyphRunOrientation, GradientInterpolationMethod,
     GradientInterpolationType, HueInterpolationMethod, IntRect, InterpolationColorSpace, JoinStyle, LineStyle,
     MaskKind, Orientation, PolarColorSpace, RectangularColorSpace, ScalingMode, ShouldAntiAlias, WindingRule,
 };
@@ -49,6 +49,7 @@ macro_rules! tape_enum {
 tape_enum!(InlineClipKind as u8 { Rect, RoundedRect, Path });
 tape_enum!(ClipMode as u8 { Intersect, Difference });
 tape_enum!(PathPaintKind as u8 { Color, PaintStyle });
+tape_enum!(DisplayListPaintKind as u8 { Color });
 tape_enum!(DisplayListPaintStyleType as u8 { None, LinearGradient, RadialGradient, Pattern });
 tape_enum!(DisplayListGradientSpreadMethod as u8 { Pad, Repeat, Reflect });
 tape_enum!(Canvas2DPaintKind as u8 {
@@ -154,6 +155,18 @@ impl Payload<'_> {
     fn filter_span_at(self, offset: usize) -> Result<Filter, ValidationError> {
         let (start, size) = self.span_at(offset)?;
         Filter::deserialize(&self.bytes[start..start + size]).ok_or("Display list command has a malformed filter")
+    }
+
+    // A span that holds one `T`, which the player reads in place, or nothing. Answers where the `T` starts.
+    fn object_span_at<T>(self, offset: usize) -> Result<Option<usize>, ValidationError> {
+        let (start, size) = self.span_at(offset)?;
+        if size == 0 {
+            return Ok(None);
+        }
+        if size != size_of::<T>() || !start.is_multiple_of(align_of::<T>()) {
+            return Err("Display list span does not hold one aligned value");
+        }
+        Ok(Some(start))
     }
 
     // A span of `T` values, which the player reads in place.
@@ -359,8 +372,10 @@ fn validate_command_fields(
             p.array_span_at::<DisplayListGlyph>(offset_of!(DrawGlyphRun, glyphs))?;
             p.enum_at::<GlyphRunOrientation>(offset_of!(DrawGlyphRun, orientation))?;
         }
-        T::FillRect => {
-            p.enum_at::<CompositingAndBlendingOperator>(offset_of!(FillRect, compositing_and_blending_operator))?;
+        T::FillBox => {
+            p.enum_at::<DisplayListPaintKind>(offset_of!(FillBox, paint) + offset_of!(DisplayListPaint, kind))?;
+            p.enum_at::<CompositingAndBlendingOperator>(offset_of!(FillBox, compositing_and_blending_operator))?;
+            p.object_span_at::<CornerRadii>(offset_of!(FillBox, corner_radii))?;
         }
         T::PaintCaret => p.bool_at(offset_of!(PaintCaret, should_blink))?,
         T::DrawScaledDecodedImageFrame => {
@@ -550,7 +565,6 @@ fn validate_command_fields(
         }
         T::PaintOuterBoxShadow
         | T::PaintInnerBoxShadow
-        | T::FillRectWithRoundedCorners
         | T::FillRoundedRectRing
         | T::DrawEllipse
         | T::BackdropFilterRegion
@@ -791,7 +805,7 @@ mod tests {
     use crate::display_list::storage::write_run_with_zeroed_padding;
     use crate::display_list::test_fixtures::{caret, fill, scroll_bar};
 
-    fn fill_rect() -> FillRect {
+    fn fill_rect() -> FillBox {
         fill(IntRect::new(0, 0, 10, 10), Color::default())
     }
 
@@ -808,10 +822,10 @@ mod tests {
     fn records_reaching_past_where_coordinates_fit_validate_with_bounds_whose_edges_fit() {
         use crate::display_list::builder::PendingInlineClip;
         use crate::display_list::commands::PaintOuterBoxShadow;
-        use libgfx_rust::{CornerRadii, FloatRect};
+        use libgfx_rust::FloatRect;
         let mut builder = DisplayListBuilder::new();
-        let fill_past_the_right_edge = FillRect {
-            rect: IntRect::new(2_147_483_000, 0, 1000, 10),
+        let fill_past_the_right_edge = FillBox {
+            rect: FloatRect::new(2_147_483_000.0, 0.0, 1000.0, 10.0),
             ..fill_rect()
         };
         builder.append(&fill_past_the_right_edge, &[], ContextRef::default());
@@ -859,8 +873,8 @@ mod tests {
         assert!(validate_tape(&recorded.bytes, &run_bytes).is_ok());
 
         let mut widened_tape = recorded.bytes.clone();
-        let width_offset = HEADER_SIZE + offset_of!(FillRect, rect) + offset_of!(IntRect, width);
-        widened_tape[width_offset..width_offset + 4].copy_from_slice(&20i32.to_ne_bytes());
+        let width_offset = HEADER_SIZE + offset_of!(FillBox, rect) + offset_of!(libgfx_rust::FloatRect, width);
+        widened_tape[width_offset..width_offset + 4].copy_from_slice(&20.0f32.to_ne_bytes());
         assert_eq!(
             validate_tape(&widened_tape, &run_bytes),
             Err("Display list command run summary disagrees with its records")

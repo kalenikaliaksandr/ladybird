@@ -684,11 +684,11 @@ pub fn receive_packed_chunks(packed: &[u8], sizes: &[PackedChunkSize]) -> Result
 mod tests {
     use super::*;
     use crate::display_list::builder::DisplayListBuilder;
-    use crate::display_list::commands::{EffectNodeIndex, FillRect};
+    use crate::display_list::commands::{EffectNodeIndex, FillBox};
     use crate::display_list::test_fixtures::{fill, scroll_bar};
     use libgfx_rust::{Color, IntRect};
 
-    fn fill_rect(y: i32) -> FillRect {
+    fn fill_rect(y: i32) -> FillBox {
         fill(IntRect::new(0, y, 10, 10), Color::default())
     }
 

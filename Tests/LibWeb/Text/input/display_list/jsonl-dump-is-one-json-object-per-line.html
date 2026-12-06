@@ -30,7 +30,7 @@
                 println(JSON.stringify(object));
         }
         for (const record of records) {
-            if (record.op === "FillRect" || record.op === "DeclareMaskContent" || record.op === "PaintLinearGradient")
+            if (record.op === "FillBox" || record.op === "DeclareMaskContent" || record.op === "PaintLinearGradient")
                 println(JSON.stringify(record));
             if (record.op === "DrawGlyphRun")
                 println(JSON.stringify({ id: record.id, text: record.text, has_font: typeof record.font === "string", owner: record.owner, phase: record.phase }));

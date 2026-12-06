@@ -1503,11 +1503,9 @@ mod tests {
             effect,
             ..ContextRef::default()
         };
-        let fill = FillRect {
-            rect: IntRect::new(1, 2, 30, 40),
-            color: Color::from_rgba(101, 2, 0, 204),
+        let fill = FillBox {
             compositing_and_blending_operator: CompositingAndBlendingOperator::Multiply,
-            background_color_animation_effect: EffectNodeIndex::NONE,
+            ..FillBox::of_color(IntRect::new(1, 2, 30, 40), Color::from_rgba(101, 2, 0, 204))
         };
         let dump = |context: ContextRef| {
             let mut builder = DisplayListBuilder::new();
@@ -1530,26 +1528,21 @@ mod tests {
         };
         assert_eq!(
             dump(clip_and_effect),
-            "FillRect@s0/c0/e0 rect=[1,2 30x40] color=rgba(101, 2, 0, 0.8) compositing_and_blending_operator=Multiply"
+            "FillBox@s0/c0/e0 rect=[1,2 30x40] paint={color=rgba(101, 2, 0, 0.8)} compositing_and_blending_operator=Multiply"
         );
         assert_eq!(
             dump(effect_only),
-            "FillRect@s0/e0 rect=[1,2 30x40] color=rgba(101, 2, 0, 0.8) compositing_and_blending_operator=Multiply"
+            "FillBox@s0/e0 rect=[1,2 30x40] paint={color=rgba(101, 2, 0, 0.8)} compositing_and_blending_operator=Multiply"
         );
         assert_eq!(
             dump(ContextRef::default()),
-            "FillRect@s0 rect=[1,2 30x40] color=rgba(101, 2, 0, 0.8) compositing_and_blending_operator=Multiply"
+            "FillBox@s0 rect=[1,2 30x40] paint={color=rgba(101, 2, 0, 0.8)} compositing_and_blending_operator=Multiply"
         );
     }
 
     #[test]
     fn record_ids_count_nested_records_and_join_adjacent_records_of_a_layer() {
-        let fill = FillRect {
-            rect: IntRect::new(0, 0, 10, 10),
-            color: Color::from_rgba(0, 0, 0, 255),
-            compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
-            background_color_animation_effect: EffectNodeIndex::NONE,
-        };
+        let fill = FillBox::of_color(IntRect::new(0, 0, 10, 10), Color::from_rgba(0, 0, 0, 255));
         let mut builder = DisplayListBuilder::new();
         builder.append(&fill, &[], ContextRef::default());
         let group = builder.begin_group::<DrawIsolatedGroup>(Vec::new());

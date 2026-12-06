@@ -24,7 +24,7 @@
             }
             const segmentsPerRow = new Map();
             for (const line of internals.dumpDisplayList().split("\n")) {
-                const match = line.match(/FillRect.* rect=\[-?\d+,(-?\d+) \d+x\d+\] color=rgb\(0, 0, 255\)/);
+                const match = line.match(/FillBox.* rect=\[-?\d+,(-?\d+) \d+x\d+\] paint=\{color=rgb\(0, 0, 255\)\}/);
                 if (match)
                     segmentsPerRow.set(match[1], (segmentsPerRow.get(match[1]) ?? 0) + 1);
             }

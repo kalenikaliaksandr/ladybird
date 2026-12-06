@@ -2279,9 +2279,7 @@ impl<'a> TileKeyingOfRasterSpace<'a> {
 mod tests {
     use super::*;
     use crate::display_list::builder::DisplayListBuilder;
-    use crate::display_list::commands::{
-        DeclareMaskContent, FillRect, FillRoundedRectRing, VISUAL_VIEWPORT_NODE_INDEX,
-    };
+    use crate::display_list::commands::{DeclareMaskContent, FillBox, FillRoundedRectRing, VISUAL_VIEWPORT_NODE_INDEX};
     use crate::display_list::layers::planning::{LayerStackInputs, plan_layer_stack};
     use crate::display_list::layers::{LayerIdentity, LayerStack, LayeringObstacles, SpaceToFrame, WhyListIsOneLayer};
     use crate::display_list::placement::{RasterSpaceIndex, RasterSpaces, WhatEverySpaceOfTreeShares};
@@ -2893,7 +2891,7 @@ mod tests {
         let display_list = DisplayListStorage::of_chunks(vec![
             chunk_of(fill(VIEWPORT, GREEN), root),
             chunk_of(
-                FillRect {
+                FillBox {
                     background_color_animation_effect: animated_color,
                     ..fill(animated_box, RED)
                 },
@@ -3137,7 +3135,7 @@ mod tests {
             innermost = tree.append_clip_node_under(innermost, ClipNodeData::rect_clip(VIEWPORT.to_float()));
             innermost = tree.append_effect_node_under(innermost, effects(1.0, CompositingAndBlendingOperator::Normal));
         }
-        let multiplied_fill = FillRect {
+        let multiplied_fill = FillBox {
             compositing_and_blending_operator: CompositingAndBlendingOperator::Multiply,
             ..fill(VIEWPORT, BLUE)
         };
