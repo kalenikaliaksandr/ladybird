@@ -41,6 +41,9 @@ bool uses_test_font_rendering();
 Gfx::FontRenderingOptions font_rendering_options(Gfx::Font const&, float scale);
 #endif
 
+// Whether the typeface of the font has glyphs in color: a COLR, CBDT, sbix or SVG table.
+bool font_has_color_glyphs(Gfx::Font const&);
+
 SkSurfaceProps skia_text_surface_properties(u32 flags, bool allows_lcd_text);
 
 // The Skia font that draws the glyphs of a font at a scale. Empty if Skia cannot load the font's typeface; the caller
