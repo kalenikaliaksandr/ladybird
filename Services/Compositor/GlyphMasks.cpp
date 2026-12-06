@@ -311,7 +311,7 @@ constexpr StringView color_classes_name = "by_color_class"sv;
 #    else
 using PlatformMaskFallback = FreeTypeMaskFallback;
 constexpr StringView platform_producer = "freetype"sv;
-constexpr Array<StringView, to_underlying(FreeTypeMaskFallback::Count)> fallback_names { "no_font_data"sv, "face_not_loaded"sv, "glyph_not_loaded"sv };
+constexpr Array<StringView, to_underlying(FreeTypeMaskFallback::Count)> fallback_names { "no_font_data"sv, "face_not_loaded"sv, "glyph_not_loaded"sv, "color_glyphs_transformed"sv };
 constexpr StringView color_classes_name = "by_luminance_class"sv;
 #    endif
 
@@ -382,7 +382,9 @@ struct GlyphMaskTotals {
     u64 masks_from_freetype { 0 };
     u64 masks_left_by_freetype { 0 };
 #    else
-    // Of all masks, those of faces of bitmaps only, by who made them.
+    // Of all masks, those of fonts with glyphs in color and those of faces of bitmaps only, by who made them.
+    u64 color_masks_from_platform { 0 };
+    u64 color_masks_left_to_skia { 0 };
     u64 bitmap_masks_from_platform { 0 };
     u64 bitmap_masks_left_to_skia { 0 };
 #    endif
@@ -420,7 +422,8 @@ void log_totals()
 #    if defined(AK_OS_MACOS)
     builder.appendff(",\"masks_from_freetype\":{},\"masks_left_by_freetype\":{}", totals.masks_from_freetype, totals.masks_left_by_freetype);
 #    else
-    builder.appendff(",\"bitmap_masks\":{{\"from_freetype\":{},\"left_to_skia\":{}}}", totals.bitmap_masks_from_platform, totals.bitmap_masks_left_to_skia);
+    builder.appendff(",\"color_masks\":{{\"from_freetype\":{},\"left_to_skia\":{}}},\"bitmap_masks\":{{\"from_freetype\":{},\"left_to_skia\":{}}}",
+        totals.color_masks_from_platform, totals.color_masks_left_to_skia, totals.bitmap_masks_from_platform, totals.bitmap_masks_left_to_skia);
 #    endif
     if (totals.timed_masks > 0) {
         builder.appendff(",\"timed_masks\":{},\"{}_us_per_mask\":{:.3},\"skia_us_per_mask\":{:.3}", totals.timed_masks, platform_producer,
@@ -773,6 +776,7 @@ static FreeTypeMaskSettings freetype_settings_of_run([[maybe_unused]] Gfx::Font 
 enum class MaskKind : u8 {
     Outlines,
     Bitmaps,
+    Color,
 };
 
 // Counts the masks of a run that FreeType made, and those that it left to Skia.
@@ -786,6 +790,9 @@ static void count_freetype_masks(MaskKind kind, size_t requested, Vector<FreeTyp
     if (kind == MaskKind::Bitmaps) {
         totals.bitmap_masks_from_platform += made;
         totals.bitmap_masks_left_to_skia += left_over.size();
+    } else if (kind == MaskKind::Color) {
+        totals.color_masks_from_platform += made;
+        totals.color_masks_left_to_skia += left_over.size();
     }
 }
 
@@ -801,6 +808,47 @@ static bool make_lcd_glyph_masks_from_freetype(Gfx::Font const& font, RustFFI::F
     bool from_bitmaps = make_lcd_glyph_masks_with_freetype(font, run, settings, subpixel_order_of(properties.pixelGeometry()), color, requests, receiver, receive, left_over);
     make_left_over_masks_with_skia(font, run, properties, color, requests, left_over, receiver, receive);
     count_freetype_masks(from_bitmaps ? MaskKind::Bitmaps : MaskKind::Outlines, requests.size(), left_over);
+    log_totals_if_due();
+    return true;
+}
+
+static ByteString color_settings_label(SkTypeface const& typeface, Gfx::Font const& font, RustFFI::FfiGlyphRun const& run)
+{
+    StringBuilder builder;
+    builder.append("color"sv);
+    for (auto tag : { "COLR"sv, "CBDT"sv, "sbix"sv, "SVG "sv }) {
+        if (typeface.getTableSize(SkSetFourByteTag(tag[0], tag[1], tag[2], tag[3])) > 0)
+            builder.appendff("+{}", tag.trim_whitespace());
+    }
+    if (font.synthesis().bold)
+        builder.append("+bold"sv);
+    if (font.synthesis().oblique_angle != 0)
+        builder.append("+oblique"sv);
+    if (run.matrix_scale_x != 1 || run.matrix_scale_y != 1)
+        builder.append("+scaled"sv);
+    return builder.to_byte_string();
+}
+
+// Makes the masks of glyphs in color with FreeType and HarfBuzz, and those that they leave over with Skia. Answers
+// false where Skia makes all.
+static bool make_color_glyph_masks_from_freetype(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, SkTypeface const& typeface, SkSurfaceProps const& properties, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, void* receiver, GlyphMaskReceiver receive)
+{
+    auto producer = mask_producer();
+    if (producer == MaskProducer::Skia)
+        return false;
+    ++totals().runs;
+    Vector<FreeTypeLeftOver> left_over;
+    if (producer == MaskProducer::Platform) {
+        make_color_glyph_masks_with_freetype(font, run, color, requests, receiver, receive, left_over);
+        make_left_over_masks_with_skia(font, run, properties, color, requests, left_over, receiver, receive, true);
+    } else {
+        auto make_with_freetype = [&](void* masks, GlyphMaskReceiver capture) {
+            make_color_glyph_masks_with_freetype(font, run, color, requests, masks, capture, left_over);
+            return left_over.is_empty();
+        };
+        make_glyph_masks_differentially(font, run, properties, color, requests, true, 0, color_settings_label(typeface, font, run), "FreeType"sv, make_with_freetype, receiver, receive);
+    }
+    count_freetype_masks(MaskKind::Color, requests.size(), left_over);
     log_totals_if_due();
     return true;
 }
@@ -935,11 +983,14 @@ void log_glyph_mask_totals_before_exit()
 
 void make_glyph_masks(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, SkSurfaceProps const& properties, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, void* receiver, GlyphMaskReceiver receive)
 {
-    // Each glyph of a font with glyphs in color is drawn alone, and the mask keeps its pixels: by CoreText on macOS, and
-    // by Skia elsewhere.
+    // Each glyph of a font with glyphs in color is drawn alone, and the mask keeps its pixels: by CoreText on macOS, by
+    // FreeType and HarfBuzz on Linux, and by Skia elsewhere.
     if (auto sk_font = skia_font_of_run(font, run, false); sk_font.has_value() && typeface_has_color_glyphs(*sk_font->getTypeface())) {
 #if defined(AK_OS_MACOS)
         if (make_glyph_masks_from_core_text(font, run, properties, color, requests, true, receiver, receive))
+            return;
+#elif defined(AK_OS_LINUX) && defined(USE_FONTCONFIG)
+        if (make_color_glyph_masks_from_freetype(font, run, *sk_font->getTypeface(), properties, color, requests, receiver, receive))
             return;
 #endif
         make_glyph_masks_with_skia(font, run, properties, color, requests, receiver, receive, true);

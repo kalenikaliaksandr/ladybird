@@ -29,8 +29,9 @@ unsigned luminance_class_of(Gfx::Color);
 
 // Makes the masks of the glyphs of such a run that Skia draws from masks: the coverage of each glyph alone, in the
 // color, which is opaque except for LCD masks, at a whole pixel plus the quarters of a pixel that the request asks for.
-// On Linux, FreeType makes them, see GlyphMasksFreeType.h; on macOS, CoreText, see GlyphMasksCoreText.h; elsewhere, Skia
-// draws each glyph alone. The coverage goes to the receiver, see `make_glyph_masks` of `FfiRasterHost`.
+// On Linux, FreeType makes them, with HarfBuzz for glyphs in color, see GlyphMasksFreeType.h; on macOS, CoreText, see
+// GlyphMasksCoreText.h; elsewhere, Skia draws each glyph alone. The coverage goes to the receiver, see
+// `make_glyph_masks` of `FfiRasterHost`.
 void make_glyph_masks(Gfx::Font const&, RustFFI::FfiGlyphRun const&, SkSurfaceProps const&, Gfx::Color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest>, void* receiver, GlyphMaskReceiver);
 
 // Logs the totals of the masks made since they were last logged, before the process ends.

@@ -15,8 +15,9 @@
 //! coverage at the same pixels. One atlas of the renderer holds the masks of the whole Compositor.
 //!
 //! For LCD text, the host makes masks of three coverages per pixel, one for each part of the pixel, which a second
-//! atlas holds, see `AtlasFormat::LcdMask`. For fonts with glyphs in color, as emoji, CoreGraphics on macOS and Skia
-//! elsewhere draw each glyph alone, and a third atlas holds its pixels in premultiplied BGRA, see `AtlasFormat::Color`.
+//! atlas holds, see `AtlasFormat::LcdMask`. For fonts with glyphs in color, as emoji, CoreGraphics on macOS, FreeType
+//! and HarfBuzz on Linux, and Skia elsewhere draw each glyph alone, and a third atlas holds its pixels in premultiplied
+//! BGRA, see `AtlasFormat::Color`.
 //! The host makes such masks upright only: under a matrix that turns, skews or flips, the painter draws the masks of the
 //! scales of the matrix along the axes of the run as images under the rest of the matrix. A text shadow of such glyphs
 //! takes the alpha of their masks, which the atlas of coverage holds.
