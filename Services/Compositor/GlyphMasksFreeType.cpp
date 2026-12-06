@@ -8,11 +8,14 @@
 #include <AK/NeverDestroyed.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/ScopeGuard.h>
+#include <Compositor/GlyphMasksColr.h>
 #include <Compositor/GlyphMasksFreeType.h>
 #include <LibGfx/AffineTransform.h>
 #include <LibGfx/Font/Font.h>
 #include <LibGfx/Font/Typeface.h>
 #include <LibGfx/Rect.h>
+
+#include <harfbuzz/hb.h>
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -532,7 +535,7 @@ void receive_covered_part(ReadonlyBytes pixels, Gfx::IntRect rect, size_t bytes_
     receive(receiver, index, covered.translated(rect.location()), mask.span());
 }
 
-// The scratch that bitmaps of strikes are made in.
+// The scratch that bitmaps of strikes and painted glyphs are made in.
 Vector<u8>& pixel_scratch()
 {
     static NeverDestroyed<Vector<u8>> scratch;
@@ -632,11 +635,12 @@ float synthetic_skew(Gfx::Font const& font)
     return angle != 0 ? -AK::tan(AK::to_radians(angle)) : 0;
 }
 
-// Makes the mask of a glyph from its bitmap in the active strike of the face, as coverage adjusted by the table. Answers
-// false where the glyph has no bitmap.
-bool make_bitmap_mask(FT_Face face, FT_Bitmap_Size const& strike, Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, RustFFI::FfiGlyphMaskRequest request, u8 const* coverage, size_t index, void* receiver, GlyphMaskReceiver receive)
+// Makes the mask of a glyph from its bitmap in the active strike of the face: in its own colors where the bitmap is in
+// color, and else as coverage, adjusted by the table, or in the color for a mask in color. Answers false where the glyph
+// has no bitmap.
+bool make_bitmap_mask(FT_Face face, FT_Bitmap_Size const& strike, Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, RustFFI::FfiGlyphMaskRequest request, Gfx::Color color, bool in_color, u8 const* coverage, size_t index, void* receiver, GlyphMaskReceiver receive)
 {
-    if (FT_Load_Glyph(face, request.glyph_id, FT_LOAD_DEFAULT) != 0 || face->glyph->format != FT_GLYPH_FORMAT_BITMAP)
+    if (FT_Load_Glyph(face, request.glyph_id, in_color ? FT_LOAD_COLOR : FT_LOAD_DEFAULT) != 0 || face->glyph->format != FT_GLYPH_FORMAT_BITMAP)
         return false;
     auto* slot = face->glyph;
     // The bitmap is scaled from the strike to the size of the font, skewed by a synthetic oblique, and mapped by the
@@ -646,8 +650,15 @@ bool make_bitmap_mask(FT_Face face, FT_Bitmap_Size const& strike, Gfx::Font cons
     matrix.multiply({ 1, 0, synthetic_skew(font), 1, 0, 0 });
     matrix.multiply({ size * 64 / strike.x_ppem, 0, 0, size * 64 / strike.y_ppem, 0, 0 });
     matrix.multiply({ 1, 0, 0, 1, static_cast<float>(slot->bitmap_left), static_cast<float>(-slot->bitmap_top) });
+    auto& pixels = pixel_scratch();
+    if (slot->bitmap.pixel_mode == FT_PIXEL_MODE_BGRA) {
+        if (!in_color)
+            return false;
+        receive_covered_part(pixels, resample_bitmap(slot->bitmap, 4, matrix, pixels), 4, nullptr, index, receiver, receive);
+        return true;
+    }
 
-    // The bitmaps hold coverage, of 1, 2, 4 or 8 bits per pixel.
+    // Other bitmaps hold coverage, of 1, 2, 4 or 8 bits per pixel.
     auto* library = FaceCache::the().library();
     FT_Bitmap gray;
     FT_Bitmap_Init(&gray);
@@ -660,11 +671,52 @@ bool make_bitmap_mask(FT_Face face, FT_Bitmap_Size const& strike, Gfx::Font cons
         gray.num_grays = 256;
     }
     // A synthetic bold grows the glyph by a pixel of the strike along x.
-    if (font.synthesis().bold)
+    if (!in_color && font.synthesis().bold)
         (void)FT_Bitmap_Embolden(library, &gray, 64, 0);
-    auto& pixels = pixel_scratch();
-    receive_covered_part(pixels, resample_bitmap(gray, 1, matrix, pixels), 1, coverage, index, receiver, receive);
+    auto rect = resample_bitmap(gray, 1, matrix, pixels);
+    if (!in_color) {
+        receive_covered_part(pixels, rect, 1, coverage, index, receiver, receive);
+        return true;
+    }
+    static NeverDestroyed<Vector<u8>> tinted;
+    tinted->resize(pixels.size() * 4);
+    for (size_t i = 0; i < pixels.size(); ++i) {
+        auto alpha = pixels[i];
+        u8 const tinted_pixel[] = { static_cast<u8>(color.blue() * alpha / 255), static_cast<u8>(color.green() * alpha / 255), static_cast<u8>(color.red() * alpha / 255), alpha };
+        __builtin_memcpy(&tinted->at(i * 4), tinted_pixel, 4);
+    }
+    receive_covered_part(*tinted, rect, 4, nullptr, index, receiver, receive);
     return true;
+}
+
+// Paints the glyph into pixels around its extents, again with a larger margin where paint reaches an edge, and hands
+// its mask to the receiver. The matrix maps font units to pixels around the origin of the glyph.
+void make_painted_mask(hb_font_t* hb_font, u32 glyph_id, Gfx::AffineTransform const& font_matrix, Gfx::Color color, size_t index, void* receiver, GlyphMaskReceiver receive)
+{
+    hb_glyph_extents_t extents {};
+    if (!hb_font_get_glyph_extents(hb_font, glyph_id, &extents) || extents.width == 0 || extents.height == 0) {
+        receive(receiver, index, {}, {});
+        return;
+    }
+    // NB: The extents run up from the top of the glyph.
+    Gfx::FloatRect extents_rect { static_cast<float>(extents.x_bearing), static_cast<float>(extents.y_bearing + extents.height), static_cast<float>(extents.width), static_cast<float>(-extents.height) };
+    auto bounds = Gfx::enclosing_int_rect(font_matrix.map(extents_rect));
+    auto& pixels = pixel_scratch();
+    for (int margin = 2;; margin *= 4) {
+        auto canvas = bounds.inflated(2 * margin, 2 * margin);
+        if (canvas.width() > largest_mask_side + 2 * margin || canvas.height() > largest_mask_side + 2 * margin) {
+            receive(receiver, index, { 0, 0, -1, -1 }, {});
+            return;
+        }
+        Gfx::AffineTransform matrix { font_matrix.a(), font_matrix.b(), font_matrix.c(), font_matrix.d(), font_matrix.e() - canvas.x(), font_matrix.f() - canvas.y() };
+        paint_color_glyph(FaceCache::the().library(), hb_font, glyph_id, matrix, color, canvas.size(), pixels);
+        auto covered = covered_part(pixels, canvas.size(), 4);
+        bool touches_edge = !covered.is_empty() && (covered.left() == 0 || covered.top() == 0 || covered.right() == canvas.width() || covered.bottom() == canvas.height());
+        if (!touches_edge || margin >= 32) {
+            receive_covered_part(pixels, canvas, 4, nullptr, index, receiver, receive);
+            return;
+        }
+    }
 }
 
 bool make_masks(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, FreeTypeMaskSettings settings, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, Channels channels, bool swaps_parts, void* receiver, GlyphMaskReceiver receive, Vector<FreeTypeLeftOver>& left_over)
@@ -696,7 +748,7 @@ bool make_masks(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, FreeType
         }
         // NB: A glyph without a bitmap in the strike draws nothing.
         for (size_t i = 0; i < requests.size(); ++i) {
-            if (!make_bitmap_mask(face, strike, font, run, requests[i], raster->coverage, i, receiver, receive))
+            if (!make_bitmap_mask(face, strike, font, run, requests[i], color, false, raster->coverage, i, receiver, receive))
                 receive(receiver, i, {}, {});
         }
         return true;
@@ -755,6 +807,64 @@ bool make_lcd_glyph_masks_with_freetype(Gfx::Font const& font, RustFFI::FfiGlyph
     bool is_vertical = order == Gfx::FontSubpixelOrder::VerticalRGB || order == Gfx::FontSubpixelOrder::VerticalBGR;
     bool swaps_parts = order == Gfx::FontSubpixelOrder::BGR || order == Gfx::FontSubpixelOrder::VerticalBGR;
     return make_masks(font, run, settings, color, requests, is_vertical ? Channels::Vertical : Channels::Horizontal, swaps_parts, receiver, receive, left_over);
+}
+
+void make_color_glyph_masks_with_freetype(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, void* receiver, GlyphMaskReceiver receive, Vector<FreeTypeLeftOver>& left_over)
+{
+    auto leave_all = [&](FreeTypeMaskFallback reason) {
+        for (size_t i = 0; i < requests.size(); ++i)
+            left_over.append({ i, reason });
+    };
+    if (run.matrix_skew_x != 0 || run.matrix_skew_y != 0 || !(run.matrix_scale_x > 0) || !(run.matrix_scale_y > 0)) {
+        leave_all(FreeTypeMaskFallback::ColorGlyphsTransformed);
+        return;
+    }
+    auto size = font.pixel_size() * run.scale;
+    if (!(size > 0)) {
+        for (size_t i = 0; i < requests.size(); ++i)
+            receive(receiver, i, {}, {});
+        return;
+    }
+    auto reason = FreeTypeMaskFallback::FaceNotLoaded;
+    auto* face = FaceCache::the().face(font, reason);
+    if (!face) {
+        leave_all(reason);
+        return;
+    }
+    // FreeType gives the bitmaps of CBDT and sbix strikes in color.
+    FT_Bitmap_Size strike {};
+    FT_Face strike_face = nullptr;
+    if (FT_HAS_COLOR(face) && FT_HAS_FIXED_SIZES(face)) {
+        strike_face = FaceCache::the().face_at_strike(font, size * run.matrix_scale_y, strike, reason);
+        if (!strike_face) {
+            leave_all(reason);
+            return;
+        }
+    }
+
+    // HarfBuzz reads the paint graphs and the outlines in font units, with the variations of the font.
+    auto* hb_font = hb_font_create(font.typeface().harfbuzz_typeface());
+    ScopeGuard destroy_hb_font = [&] { hb_font_destroy(hb_font); };
+    auto units_per_em = static_cast<int>(hb_face_get_upem(hb_font_get_face(hb_font)));
+    hb_font_set_scale(hb_font, units_per_em, units_per_em);
+    if (!font.variation_settings().is_empty()) {
+        Vector<hb_variation_t> variations;
+        for (auto const& axis : font.variation_settings().axes)
+            variations.append({ axis.key.to_u32(), axis.value });
+        hb_font_set_variations(hb_font, variations.data(), variations.size());
+    }
+
+    // Font units, y up, to pixels around the origin of the glyph, y down.
+    auto x_scale = size / units_per_em * run.matrix_scale_x;
+    auto y_scale = size / units_per_em * run.matrix_scale_y;
+    auto skew = synthetic_skew(font);
+    for (size_t i = 0; i < requests.size(); ++i) {
+        auto const& request = requests[i];
+        if (strike_face && !has_colr_glyph(hb_font, request.glyph_id) && make_bitmap_mask(strike_face, strike, font, run, request, color, true, nullptr, i, receiver, receive))
+            continue;
+        Gfx::AffineTransform font_matrix { x_scale, 0, -skew * x_scale, -y_scale, request.subpixel_x * 0.25f, request.subpixel_y * 0.25f };
+        make_painted_mask(hb_font, request.glyph_id, font_matrix, color.with_alpha(255), i, receiver, receive);
+    }
 }
 
 }

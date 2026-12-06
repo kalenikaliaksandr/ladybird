@@ -23,6 +23,8 @@ enum class FreeTypeMaskFallback : u8 {
     FaceNotLoaded,
     // The glyph does not load, or has no outline or bitmap.
     GlyphNotLoaded,
+    // A run of glyphs in color under a matrix that turns, skews or flips, for which the painter asks no masks.
+    ColorGlyphsTransformed,
     Count,
 };
 
@@ -52,5 +54,13 @@ bool make_glyph_masks_with_freetype(Gfx::Font const&, RustFFI::FfiGlyphRun const
 // with the LCD filter of fontconfig where its build has LCD filters; otherwise it renders each part from the outline at
 // its place. A face of bitmaps only gets masks of one byte per pixel.
 bool make_lcd_glyph_masks_with_freetype(Gfx::Font const&, RustFFI::FfiGlyphRun const&, FreeTypeMaskSettings, Gfx::FontSubpixelOrder, Gfx::Color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest>, void* receiver, GlyphMaskReceiver, Vector<FreeTypeLeftOver>& left_over);
+
+// Makes the masks of a run of a font with glyphs in color, as make_glyph_masks() hands them to the receiver: each mask
+// holds the glyph in its own colors as premultiplied BGRA. A glyph with a paint graph in the COLR table is painted on
+// the CPU, see GlyphMasksColr.h. A glyph with a bitmap in a CBDT or sbix strike takes the bitmap of the strike that
+// suits the size best, scaled as for a face of bitmaps only. Other glyphs, as those of an SVG table, are their outline
+// in the color of the run. A synthetic oblique skews the glyphs, and a synthetic bold does not change them. Only runs
+// under an upright matrix get masks.
+void make_color_glyph_masks_with_freetype(Gfx::Font const&, RustFFI::FfiGlyphRun const&, Gfx::Color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest>, void* receiver, GlyphMaskReceiver, Vector<FreeTypeLeftOver>& left_over);
 
 }
