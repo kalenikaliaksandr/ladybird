@@ -1040,29 +1040,25 @@ pub(crate) fn plan_analytic(shadow: &Shadow<'_>) -> Option<AnalyticShadow> {
     })
 }
 
-/// The levels, at full opacity, by which a computed shadow may differ from its blur in target pixels by the estimate of
-/// `close_to_affine()`. The scenes of steep perspective in primitives-check measure at most 5 levels for the shadows
-/// that this keeps computed, and no pixel past the reach of that blur.
-const MAX_ESTIMATED_LEVELS: f64 = 4.0;
+/// The largest correlation of the local axes, and the largest change of scale over the reach of the blur, of a computed
+/// shadow, see `close_to_affine()`. Within both, the computed shadows of the scenes of steep perspective in
+/// primitives-check differ from the blur in target pixels by at most 4 levels, and have no pixel past its reach.
+const MAX_CORRELATION: f64 = 0.45;
+const MAX_SCALE_CHANGE: f64 = 0.085;
 
-/// The levels that the estimate counts for a correlation of 1 and for a change of scale of 1 over the reach. A blur
-/// with correlation c gives a quadrant past a sharp corner a share of asin(c) / (2 pi) more, about 41 levels times c.
-/// The scenes measure the levels of the change of scale.
-const LEVELS_OF_CORRELATION: f64 = 40.0;
-const LEVELS_OF_SCALE_CHANGE: f64 = 20.0;
-
-/// True if the computed value of a shadow is close to its blur in target pixels: if LEVELS_OF_CORRELATION times the
-/// largest correlation of the local axes over the shape, plus LEVELS_OF_SCALE_CHANGE times the change of scale over the
-/// reach of the blur, stays within MAX_ESTIMATED_LEVELS, and all pixels that the blur reaches lie in front of the viewer.
-/// Other shadows take the regions of `plan()`, which blur in target pixels.
+/// True if the computed value of a shadow is close to its blur in target pixels: if the correlation of the local axes
+/// stays within MAX_CORRELATION over the shape, the scale changes by at most MAX_SCALE_CHANGE over the reach of the
+/// blur, and all pixels that the blur reaches lie in front of the viewer. Other shadows take the regions of `plan()`,
+/// which blur in target pixels.
 ///
-/// The shader blurs each pixel in local space, along local x and y apart, with the sigmas that the size of that pixel in
-/// local units gives. That leaves out the correlation of the two axes, the cosine of the angle between the gradients of
-/// local x and local y by target position, which a skew or a tilt about two axes gives; this takes the largest one at
-/// the corners and the middle of the shape. And it holds only while the size of a pixel changes little over the reach
-/// of the blur, which perspective changes as 1 / w of the map from target pixels to local space; this takes the change
-/// of that w over `reach`, at the pixel where it is smallest over the target bounds of `drawn` grown by `reach`, as a
-/// share of it.
+/// The shader blurs each pixel in local space with the sigmas along local x and y that the size of that pixel in local
+/// units gives. The correlation of the two axes, the cosine of the angle between the gradients of local x and local y
+/// by target position, which a skew or a tilt about two axes gives, enters in terms of first order, and of second order
+/// for the rect; past MAX_CORRELATION, the terms it leaves out reach 4 levels. This takes the largest correlation at
+/// the corners and the middle of the shape. And the blur holds only while the size of a pixel changes little over the
+/// reach of the blur, which perspective changes as 1 / w of the map from target pixels to local space; this takes the
+/// change of that w over `reach`, at the pixel where it is smallest over the target bounds of `drawn` grown by `reach`,
+/// as a share of it.
 fn close_to_affine(projection: &Projection, (shape, drawn): ([f64; 4], [f64; 4]), reach: f64) -> bool {
     let to_target = &projection.local_to_target;
     let to_local = &projection.target_to_local;
@@ -1094,7 +1090,7 @@ fn close_to_affine(projection: &Projection, (shape, drawn): ([f64; 4], [f64; 4])
     let has_perspective = to_local[2][0] != 0.0 || to_local[2][1] != 0.0;
     if !has_perspective {
         // Without perspective, the gradients are the same everywhere.
-        return LEVELS_OF_CORRELATION * correlation(0.0, 0.0) <= MAX_ESTIMATED_LEVELS;
+        return correlation(0.0, 0.0) <= MAX_CORRELATION;
     }
     let middle = (0.5 * (shape[0] + shape[2]), 0.5 * (shape[1] + shape[3]));
     let mut largest_correlation: f64 = 0.0;
@@ -1129,7 +1125,7 @@ fn close_to_affine(projection: &Projection, (shape, drawn): ([f64; 4], [f64; 4])
     let smallest = w.into_iter().fold(f64::INFINITY, f64::min);
     let scale_change = reach * hypot(to_local[2][0], to_local[2][1]) / smallest;
     // NaN fails the test.
-    LEVELS_OF_CORRELATION * largest_correlation + LEVELS_OF_SCALE_CHANGE * scale_change <= MAX_ESTIMATED_LEVELS
+    largest_correlation <= MAX_CORRELATION && scale_change <= MAX_SCALE_CHANGE
 }
 
 /// The most parts of an analytic shadow: the cells of a grid of 7 by 7, see `plan_analytic()`.
