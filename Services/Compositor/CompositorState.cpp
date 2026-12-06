@@ -1112,41 +1112,6 @@ void CompositorState::set_drawn_resources(Web::CompositorContextId context_id, R
     raster_targets.raster_cache().keep_only_layer_filters(resources.layer_filter_cache_keys);
 }
 
-// How Skia converts pixels of the color space into sRGB, for the renderer that draws through wgpu.
-static RustFFI::FfiColorSpace ffi_color_space_of(SkColorSpace const* color_space)
-{
-    RustFFI::FfiColorSpace result {};
-    if (!color_space || color_space->isSRGB())
-        return result;
-    skcms_Matrix3x3 to_xyz_d50;
-    skcms_TransferFunction transfer;
-    result.kind = RustFFI::ColorSpaceKind::Other;
-    if (!color_space->toXYZD50(&to_xyz_d50))
-        return result;
-    color_space->transferFn(&transfer);
-    switch (skcms_TransferFunction_getType(&transfer)) {
-    case skcms_TFType_sRGBish:
-        result.kind = RustFFI::ColorSpaceKind::Parametric;
-        break;
-    case skcms_TFType_PQ:
-        result.kind = RustFFI::ColorSpaceKind::Pq;
-        break;
-    case skcms_TFType_HLG:
-        result.kind = RustFFI::ColorSpaceKind::Hlg;
-        break;
-    default:
-        return result;
-    }
-    for (size_t row = 0; row < 3; ++row) {
-        for (size_t column = 0; column < 3; ++column)
-            result.to_xyz_d50[row][column] = to_xyz_d50.vals[row][column];
-    }
-    float const values[] = { transfer.g, transfer.a, transfer.b, transfer.c, transfer.d, transfer.e, transfer.f };
-    for (size_t index = 0; index < 7; ++index)
-        result.transfer[index] = values[index];
-    return result;
-}
-
 // How the renderer that draws through wgpu converts pixels of the color space into sRGB.
 static RustFFI::FfiColorSpace ffi_color_space_of(Gfx::ColorSpace const& color_space)
 {
@@ -1155,8 +1120,8 @@ static RustFFI::FfiColorSpace ffi_color_space_of(Gfx::ColorSpace const& color_sp
         [](Gfx::ColorSpace::CICP const& cicp) {
             return RustFFI::compositor_color_space_of_code_points(to_underlying(cicp.color_primaries), to_underlying(cicp.transfer_characteristics));
         },
-        [&](NonnullRefPtr<Gfx::ColorSpace::ICCProfile const> const&) {
-            return ffi_color_space_of(Gfx::to_skia_color_space(color_space).get());
+        [](NonnullRefPtr<Gfx::ColorSpace::ICCProfile const> const& icc_profile) {
+            return RustFFI::compositor_color_space_of_icc_profile(icc_profile->bytes());
         });
 }
 

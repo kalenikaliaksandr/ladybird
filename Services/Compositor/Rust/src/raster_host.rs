@@ -428,15 +428,15 @@ pub struct FfiImageFramePixels {
     pub stride: usize,
     pub size: IntSize,
     pub format: ImageFramePixelFormat,
-    /// The color space that Skia converts the pixels from when it draws them into an sRGB surface.
+    /// The color space that the pixels are converted from when they are drawn into an sRGB target.
     pub color_space: FfiColorSpace,
 }
 
-/// The kind of transfer function of a color space, as Skia takes it.
+/// The kind of transfer function of a color space.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ColorSpaceKind {
-    /// Skia draws the pixels into an sRGB surface as they are.
+    /// The pixels are drawn into an sRGB target as they are.
     #[default]
     Srgb,
     /// The parametric curve of ICC.1, section 10.18.
@@ -449,7 +449,7 @@ pub enum ColorSpaceKind {
     Other,
 }
 
-/// A color space as Skia converts it to sRGB: a transfer function, and the map from linear light to XYZ D50.
+/// A color space as the renderer converts it to sRGB: a transfer function, and the map from linear light to XYZ D50.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct FfiColorSpace {
@@ -489,7 +489,7 @@ pub struct FfiVideoFramePlanes {
     /// The MatrixCoefficients of ITU-T H.273.
     pub matrix_coefficients: u8,
     pub full_range: bool,
-    /// The color space of the R'G'B' values, as Skia converts them.
+    /// The color space of the R'G'B' values.
     pub color_space: FfiColorSpace,
     /// For PQ and HLG, the luminance of the brightest light of the content in cd/m² that the frame tells, or 0.
     pub peak_luminance: f32,
