@@ -300,6 +300,14 @@ impl PendingFrame {
         Some(color)
     }
 
+    /// The color of the clear that waits for `texture`, see rule 5 above.
+    pub(crate) fn clear_waiting_for(&self, texture: &wgpu::Texture) -> Option<wgpu::Color> {
+        match &self.pass {
+            Pass::Clear { target, color, .. } if target == texture => Some(*color),
+            _ => None,
+        }
+    }
+
     /// Records the clear that waits, unless its target is `texture`, before a draw list into the texture.
     fn record_other_clear(&mut self, device: &wgpu::Device, texture: &wgpu::Texture) {
         if matches!(&self.pass, Pass::Clear { target, .. } if target != texture) {

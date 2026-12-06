@@ -1241,11 +1241,12 @@ impl GpuComposition {
         self.make_texture_current(target, true, false);
         target_texture_is_current(target);
         let start = Instant::now();
+        // NB: The painter asks whether the target starts transparent before the check copies it.
+        let mut painter = GpuPainter::begin(self, target, target_state, context_id, resources, allows_lcd_text);
         let before = self
             .paint_check
             .as_ref()
             .and_then(|check| check.copy_target(self, target));
-        let mut painter = GpuPainter::begin(self, target, target_state, context_id, resources, allows_lcd_text);
         let data = build_paint_data(source, painter.canvas_at_start());
         painter.paint(&data);
         let (mut counters, given_up) = painter.finish();
@@ -1499,6 +1500,12 @@ impl GpuComposition {
 
     pub(super) fn gradients(&self) -> &RefCell<GradientCache> {
         &self.gradients
+    }
+
+    /// Whether every texel of the texture is transparent for the next work on it, see
+    /// `Renderer::is_cleared_to_transparent()`.
+    pub(super) fn is_cleared_to_transparent(&self, texture: &Texture) -> bool {
+        self.renderer.borrow().is_cleared_to_transparent(texture)
     }
 
     pub(super) fn supports_lcd_masks(&self) -> bool {
