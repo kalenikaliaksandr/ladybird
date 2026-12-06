@@ -17,7 +17,8 @@ use crate::raster_host::SharedMemory;
 use crate::webgl::host::{ContextOptions, MappedMemory};
 use crate::webgl::replay::ReplayError;
 use libcompositing_rust::display_list::commands::CanvasId;
-use libcompositing_rust::display_list::replay::{ReplayFrame, ReplayPainter, ReplaySelection, replay_display_list};
+use libcompositing_rust::display_list::paint_source::PaintSource;
+use libcompositing_rust::display_list::replay::{ReplayFrame, ReplaySelection};
 use libcompositing_rust::display_list::storage::DisplayListStorage;
 use libcompositing_rust::display_list::window::RecordedWindow;
 use libcompositing_rust::ipc_types::compositor_control_server::messages::{
@@ -303,31 +304,24 @@ impl MessagesFromWebContent<'_> {
             return not_rasterized("Display list draws resources that were not staged for it");
         }
         let time_ns = self.now.nanoseconds();
-        let success = raster.rasterize_staged(client, token, |painter| {
-            let frame = ReplayFrame {
+        let (origin, selection) = match &inside_context {
+            Some((inside_context, clips_left_to_composite)) => (
+                inside_context.origin,
+                inside_context.replay_selection(clips_left_to_composite),
+            ),
+            None => (FloatPoint::default(), ReplaySelection::default()),
+        };
+        let source = PaintSource::List {
+            tree: &tree,
+            display_list: &storage,
+            root_group_color: properties.root_group_color,
+            frame: ReplayFrame {
                 scroll_offsets: &scroll_offsets,
                 ..ReplayFrame::unscrolled(time_ns)
-            };
-            let mut start = painter.start;
-            let selection = match &inside_context {
-                Some((inside_context, clips_left_to_composite)) => {
-                    start.matrix = inside_context.canvas_matrix();
-                    painter.set_matrix(&start.matrix);
-                    inside_context.replay_selection(clips_left_to_composite)
-                }
-                None => ReplaySelection::default(),
-            };
-            replay_display_list(
-                &tree,
-                &storage,
-                properties.root_group_color,
-                &frame,
-                selection,
-                start,
-                painter,
-            );
-        });
-        Ok(success)
+            },
+            selection,
+        };
+        Ok(raster.rasterize_staged(client, token, origin, &source))
     }
 }
 

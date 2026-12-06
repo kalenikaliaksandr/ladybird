@@ -967,6 +967,12 @@ CompositorState::PresentedContext& CompositorState::presented_context(Web::Compo
 
 Optional<CompositorState::PageResources> CompositorState::page_resources(Web::CompositorContextId context_id)
 {
+    if (context_id == Web::CompositorContextId { RustFFI::STAGED_RASTERIZATION_CONTEXT_ID }) {
+        auto* rasterization = m_painted_staged_rasterization;
+        if (!rasterization)
+            return {};
+        return PageResources { rasterization->web_content_client, rasterization->fonts, rasterization->image_frames, *rasterization->canvas_surfaces };
+    }
     auto* context = presented_context_if_present(context_id);
     if (!context)
         return {};
@@ -976,6 +982,14 @@ Optional<CompositorState::PageResources> CompositorState::page_resources(Web::Co
 
 Compositing::RustFFI::FfiRasterPainter CompositorState::begin_painting(Web::CompositorContextId context_id, Gfx::PaintingSurface& surface, RustFFI::PaintingResources resources, bool allows_lcd_text, float gain_map_headroom)
 {
+    if (context_id == Web::CompositorContextId { RustFFI::STAGED_RASTERIZATION_CONTEXT_ID }) {
+        VERIFY(m_painted_staged_rasterization && resources == RustFFI::PaintingResources::Page && !m_skia_paints_staged_rasterization);
+        auto& rasterization = *m_painted_staged_rasterization;
+        if (!rasterization.player)
+            rasterization.player = make<DisplayListPlayerSkia>(RefPtr<Gfx::SkiaBackendContext> {});
+        m_skia_paints_staged_rasterization = true;
+        return rasterization.player->begin_painting(surface, rasterization.fonts, &rasterization.image_frames, rasterization.raster_cache, &*rasterization.canvas_surfaces, [this, &client = rasterization.web_content_client](Media::VideoSinkHandle handle) { return current_video_frame(client, handle); }, allows_lcd_text);
+    }
     auto& context = presented_context(context_id);
     auto& raster_targets = context.raster_targets;
     if (m_painting_depth == m_display_list_players.size())
@@ -992,6 +1006,10 @@ Compositing::RustFFI::FfiRasterPainter CompositorState::begin_painting(Web::Comp
 
 void CompositorState::end_painting()
 {
+    if (exchange(m_skia_paints_staged_rasterization, false)) {
+        m_painted_staged_rasterization->player->end_painting();
+        return;
+    }
     VERIFY(m_painting_depth > 0);
     m_display_list_players[--m_painting_depth]->end_painting();
 }
@@ -1482,7 +1500,7 @@ bool CompositorState::stage_rasterization(ConnectionFromWebContent& client, u64 
     auto& staged = m_staged_rasterizations.ensure(client.web_content_client_id());
     if (staged.contains(token) || staged.size() >= maximum_staged_rasterizations_per_client)
         return false;
-    auto rasterization = make<StagedRasterization>();
+    auto rasterization = make<StagedRasterization>(client);
     if (!rasterization->fonts.add_described_fonts_made_of_registered_typefaces(fonts, registered_typefaces))
         return false;
     Vector<u64> ids_of_image_frames;
@@ -1565,31 +1583,24 @@ bool CompositorState::end_canvas_2d_painting_reporting_whether_video_frames_were
     return exchange(m_canvas_host_painting_2d_context, nullptr)->end_2d_painting_reporting_whether_video_frames_were_sampled_on_gpu();
 }
 
-bool CompositorState::begin_staged_rasterization(WebContentClientId client, u64 token, Compositing::RustFFI::FfiRasterPainter& painter)
+Gfx::PaintingSurface const* CompositorState::begin_staged_rasterization(WebContentClientId client, u64 token)
 {
+    VERIFY(!m_painted_staged_rasterization);
     auto* rasterization = staged_rasterization(client, token);
     if (!rasterization || !rasterization->target_bitmap.is_valid() || !rasterization->target_bitmap.bitmap())
-        return false;
+        return nullptr;
     auto& target = *rasterization->target_bitmap.bitmap();
     if (target.format() != Gfx::BitmapFormat::BGRA8888 || target.alpha_type() != Gfx::AlphaType::Premultiplied) {
         dbgln("Compositor: Not rasterizing display list from WebContent: Target bitmap is not BGRA8888 with premultiplied alpha");
-        return false;
+        return nullptr;
     }
     if (target.width() > max_rasterization_target_dimension || target.height() > max_rasterization_target_dimension) {
         dbgln("Compositor: Not rasterizing display list from WebContent: Target bitmap is too large");
-        return false;
+        return nullptr;
     }
-    __builtin_memset(target.scanline_u8(0), 0, target.size_in_bytes());
     rasterization->target_surface = Gfx::PaintingSurface::wrap_bitmap(target);
-    rasterization->player = make<DisplayListPlayerSkia>(RefPtr<Gfx::SkiaBackendContext> {});
-    DisplayListPlayerSkia::CurrentVideoFrame current_video_frame;
-    if (auto web_content_client = m_web_content_clients.get(client); web_content_client.has_value()) {
-        current_video_frame = [this, &web_content_client = *web_content_client.value()](Media::VideoSinkHandle handle) {
-            return this->current_video_frame(web_content_client, handle);
-        };
-    }
-    painter = rasterization->player->begin_painting(*rasterization->target_surface, rasterization->fonts, &rasterization->image_frames, rasterization->raster_cache, &*rasterization->canvas_surfaces, move(current_video_frame));
-    return true;
+    m_painted_staged_rasterization = rasterization;
+    return rasterization->target_surface.ptr();
 }
 
 void CompositorState::finish_staged_rasterization(WebContentClientId client, u64 token)
@@ -1600,10 +1611,8 @@ void CompositorState::finish_staged_rasterization(WebContentClientId client, u64
     auto rasterization = staged->value.take(token);
     if (!rasterization.has_value())
         return;
-    if (auto& player = (*rasterization)->player) {
-        player->end_painting();
-        DisplayListPlayerSkia::flush(*(*rasterization)->target_surface);
-    }
+    if (m_painted_staged_rasterization == rasterization->ptr())
+        m_painted_staged_rasterization = nullptr;
 }
 
 namespace {
@@ -2213,7 +2222,7 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
         .lend_held_video_frame_planes = [](void* host, u64 client, u64 sink, u64 generation, u64 held_frame_id, void* receiver, void (*receive)(void*, RustFFI::FfiVideoFramePlanes const*)) { return state_of(host).lend_held_video_frame_planes(WebContentClientId { client }, Media::VideoSinkHandle { sink }, generation, held_frame_id, receiver, receive); },
         .canvas_surface = [](void* host, u64 context_id, u64 canvas_id) { return state_of(host).canvas_surface(Context { context_id }, Compositing::CanvasId { canvas_id }); },
         .staged_rasterization_has_resources = [](void* host, u64 client, u64 token, ReadonlySpan<u64> font_ids, ReadonlySpan<u64> image_frame_ids) { return state_of(host).staged_rasterization_has_resources(WebContentClientId { client }, token, font_ids, image_frame_ids); },
-        .begin_staged_rasterization = [](void* host, u64 client, u64 token, Compositing::RustFFI::FfiRasterPainter* painter) { return state_of(host).begin_staged_rasterization(WebContentClientId { client }, token, *painter); },
+        .begin_staged_rasterization = [](void* host, u64 client, u64 token) { return state_of(host).begin_staged_rasterization(WebContentClientId { client }, token); },
         .finish_staged_rasterization = [](void* host, u64 client, u64 token) { state_of(host).finish_staged_rasterization(WebContentClientId { client }, token); },
         .reserve_canvas_ids = [](void* host, u64 count) { return state_of(host).m_canvas_surface_registry.reserve_canvas_ids(count).value(); },
         .create_canvas_2d_context = [](void* host, u64 client, Compositing::CanvasId canvas_id, Gfx::IntSize size, bool alpha, bool will_read_frequently, Web::Bindings::PredefinedColorSpace color_space) { return state_of(host).canvas_host_of(WebContentClientId { client }).create_2d_context(canvas_id, size, alpha, will_read_frequently, Compositing::gfx_color_space_for(color_space)); },

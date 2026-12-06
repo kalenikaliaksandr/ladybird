@@ -648,6 +648,9 @@ struct Counters {
     /// render pass.
     present_copies: u64,
     texture_copies: u64,
+    /// Paints of staged rasterizations, and of those, the ones that Skia did, see `RasterHost::rasterize_staged()`.
+    staged_rasterizations: u64,
+    staged_rasterizations_by_skia: u64,
 }
 }
 
@@ -1173,7 +1176,7 @@ impl GpuComposition {
 
     /// Paints the source into the surface through a painter of the GPU, or through Skia where the GPU cannot paint into
     /// it, and counts and times it. Where the painter gives the paint up, Skia paints the whole surface. `content` names what the paint draws, as the content hash of a tile: a paint of a content whose last
-    /// paint the GPU gave up goes to Skia at once.
+    /// paint the GPU gave up goes to Skia at once. Answers whether the painter of the GPU painted it.
     pub fn paint(
         self: &Rc<Self>,
         context_id: u64,
@@ -1182,7 +1185,7 @@ impl GpuComposition {
         allows_lcd_text: bool,
         content: Option<u128>,
         source: &PaintSource<'_>,
-    ) {
+    ) -> bool {
         let activity = match resources {
             PaintingResources::Page => Activity::PagePaint,
             PaintingResources::Overlays => Activity::OverlayPaint,
@@ -1235,6 +1238,14 @@ impl GpuComposition {
                 frame.skia_paint += time;
             }
         }
+        on_gpu
+    }
+
+    /// Counts the paint of a staged rasterization, and whether Skia painted it in place of the GPU.
+    pub fn count_staged_rasterization(&self, on_gpu: bool) {
+        let mut frame = self.frame.borrow_mut();
+        frame.staged_rasterizations += 1;
+        frame.staged_rasterizations_by_skia += u64::from(!on_gpu);
     }
 
     /// The matrix and the clip of the canvas of the surface, where a painter of the GPU can paint into it.

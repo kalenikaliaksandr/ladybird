@@ -194,7 +194,8 @@ private:
     PresentedContext& presented_context(Web::CompositorContextId);
     ConnectionFromPresentation* presentation_if_present(PresentationId) const;
 
-    // What the page of a context draws with.
+    // What the page of a context draws with: that of a presented context, or under
+    // `RustFFI::STAGED_RASTERIZATION_CONTEXT_ID`, what was staged for the rasterization that is painted.
     struct PageResources {
         ConnectionFromWebContent& web_content_client;
         DrawnFonts const& fonts;
@@ -229,7 +230,7 @@ private:
     struct StagedRasterization;
     StagedRasterization* staged_rasterization(WebContentClientId, u64 token);
     bool staged_rasterization_has_resources(WebContentClientId, u64 token, ReadonlySpan<u64> font_ids, ReadonlySpan<u64> image_frame_ids);
-    bool begin_staged_rasterization(WebContentClientId, u64 token, Compositing::RustFFI::FfiRasterPainter&);
+    Gfx::PaintingSurface const* begin_staged_rasterization(WebContentClientId, u64 token);
     void finish_staged_rasterization(WebContentClientId, u64 token);
     CanvasHost& canvas_host_of(WebContentClientId);
     void begin_canvas_2d_painting(WebContentClientId, Compositing::CanvasId, RustFFI::FfiCanvas2DPainter&);
@@ -271,18 +272,26 @@ private:
     public:
         AK_ALLOC_WITH_KMALLOC;
 
-        StagedRasterization() = default;
+        explicit StagedRasterization(ConnectionFromWebContent& client)
+            : web_content_client(client)
+        {
+        }
 
+        ConnectionFromWebContent& web_content_client;
         DrawnFonts fonts;
         DrawnImageFrames image_frames;
         DisplayListRasterCache raster_cache;
         Optional<OwnedCanvasSurfaces> canvas_surfaces;
         Gfx::ShareableBitmap target_bitmap;
         RefPtr<Gfx::PaintingSurface> target_surface;
-        // Rasters on the CPU, so the pixels match a raster of the same list in any other process.
+        // Where the GPU does not paint the rasterization, Skia paints it on the CPU, so the pixels match a raster of the
+        // same list in any other process.
         OwnPtr<DisplayListPlayerSkia> player;
     };
     HashMap<WebContentClientId, HashMap<u64, NonnullOwnPtr<StagedRasterization>>> m_staged_rasterizations;
+    // The rasterization between its begin and its finish, and whether Skia paints it now.
+    StagedRasterization* m_painted_staged_rasterization { nullptr };
+    bool m_skia_paints_staged_rasterization { false };
 
     // A screenshot whose context has descendants in other processes, which waits for those processes to paint them.
     struct ScreenshotPreparation {

@@ -32,7 +32,7 @@ use libcompositing_rust::host::FfiRasterPainter;
 use libcompositing_rust::ipc_types::{Core_AnonymousBuffer, Gfx_AlphaType, Web_Bindings_PredefinedColorSpace};
 use libcompositing_rust::time::MonotonicTime;
 use libcompositing_rust::webgl::ImageSource;
-use libgfx_rust::{Color, FloatRect, IntPoint, IntRect, IntSize};
+use libgfx_rust::{Color, FloatPoint, FloatRect, IntPoint, IntRect, IntSize};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::NonNull;
@@ -503,6 +503,10 @@ pub struct FfiVideoFramePlanes {
 /// The number of words that tell strikes apart.
 pub const STRIKE_WORDS: usize = 11;
 
+/// The context that a staged rasterization is painted as, which no context has. The host lends the resources that were
+/// staged for the rasterization as those of its page, see `RasterHost::rasterize_staged()`.
+pub const STAGED_RASTERIZATION_CONTEXT_ID: u64 = 0x2000_0000_0000_0000;
+
 /// How the host draws the glyphs of a run.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -729,10 +733,11 @@ pub struct FfiRasterHost {
     /// frames, so the sinks are not asked about.
     pub staged_rasterization_has_resources:
         unsafe extern "C" fn(*mut c_void, u64, u64, ak::Span<'_, u64>, ak::Span<'_, u64>) -> bool,
-    /// Writes the painter that paints into the target of the staged rasterization, with its resources, until
-    /// `finish_staged_rasterization`. Answers false for a target that cannot be painted into.
-    pub begin_staged_rasterization: unsafe extern "C" fn(*mut c_void, u64, u64, *mut FfiRasterPainter) -> bool,
-    /// Ends the painting that began, flushes it into the target, and drops what was staged.
+    /// Answers a surface over the target of the staged rasterization, lent until `finish_staged_rasterization`, or null
+    /// for a target that cannot be painted into. Until then, the host lends the resources that were staged for it as
+    /// those of the page of `STAGED_RASTERIZATION_CONTEXT_ID`.
+    pub begin_staged_rasterization: unsafe extern "C" fn(*mut c_void, u64, u64) -> *const PaintingSurface,
+    /// Drops what was staged.
     pub finish_staged_rasterization: unsafe extern "C" fn(*mut c_void, u64, u64),
 
     /// Reserves canvas IDs that name nothing else, as many as asked for, and answers the first of them.
@@ -1039,7 +1044,7 @@ impl RasterHost {
     }
 
     /// Paints the source into the surface. `content` names what the paint draws, where the caller has a name for it,
-    /// see `GpuComposition::paint()`.
+    /// see `GpuComposition::paint()`. Answers whether a painter of the GPU painted it.
     pub fn paint(
         &self,
         context_id: CompositorContextId,
@@ -1048,10 +1053,13 @@ impl RasterHost {
         allows_lcd_text: bool,
         content: Option<u128>,
         source: &PaintSource<'_>,
-    ) {
+    ) -> bool {
         match &self.1 {
             Some(composition) => composition.paint(context_id.0, surface, resources, allows_lcd_text, content, source),
-            None => paint_through_host(&self.0, context_id.0, surface, resources, allows_lcd_text, source),
+            None => {
+                paint_through_host(&self.0, context_id.0, surface, resources, allows_lcd_text, source);
+                false
+            }
         }
     }
 
@@ -1428,19 +1436,46 @@ impl RasterHost {
         unsafe { (self.0.finish_staged_rasterization)(self.host(), client, token) };
     }
 
-    /// Paints into the target of a staged rasterization through a painter, which `paint` drives, and drops what was
-    /// staged. Answers whether the target was painted.
-    pub fn rasterize_staged(&self, client: u64, token: u64, paint: impl FnOnce(&mut FfiRasterPainter)) -> bool {
-        let mut painter = std::mem::MaybeUninit::<FfiRasterPainter>::uninit();
-        // SAFETY: The host outlives this, and writes the painter where it answers true.
-        let began = unsafe { (self.0.begin_staged_rasterization)(self.host(), client, token, painter.as_mut_ptr()) };
-        if began {
-            // SAFETY: The host wrote the painter.
-            paint(unsafe { painter.assume_init_mut() });
+    /// Paints the source into the target of a staged rasterization, with `origin` of the source at the top left of the
+    /// target, and drops what was staged. The target is painted as the page of `STAGED_RASTERIZATION_CONTEXT_ID`, as
+    /// `paint()` paints, and the GPU keeps nothing of that context after. Answers whether the target was painted.
+    pub fn rasterize_staged(&self, client: u64, token: u64, origin: FloatPoint, source: &PaintSource<'_>) -> bool {
+        // SAFETY: The host outlives this, and lends a surface until the rasterization finishes, or answers null.
+        let target = unsafe { (self.0.begin_staged_rasterization)(self.host(), client, token) };
+        let painted = !target.is_null();
+        if painted {
+            // SAFETY: The host lends a live surface.
+            let target = unsafe { PaintingSurface::retained_from_ffi(target) };
+            self.paint_staged(&target, origin, source);
+            if let Some(composition) = &self.1 {
+                composition.make_pixels_current_to_present(&target, false);
+            }
         }
         // SAFETY: The host outlives this.
         unsafe { (self.0.finish_staged_rasterization)(self.host(), client, token) };
-        began
+        // The finish drops the target, so the end of the frame keeps its texture as a spare.
+        if let Some(composition) = self.1.as_ref().filter(|_| painted) {
+            self.context_destroyed(CompositorContextId(STAGED_RASTERIZATION_CONTEXT_ID));
+            composition.end_frame("staged rasterization");
+        }
+        painted
+    }
+
+    /// Paints a staged rasterization into a surface, which it clears first.
+    fn paint_staged(&self, surface: &Rc<PaintingSurface>, origin: FloatPoint, source: &PaintSource<'_>) {
+        self.clear(surface, Color::TRANSPARENT);
+        self.translate(surface, -origin.x, -origin.y);
+        let on_gpu = self.paint(
+            CompositorContextId(STAGED_RASTERIZATION_CONTEXT_ID),
+            surface,
+            PaintingResources::Page,
+            false,
+            None,
+            source,
+        );
+        if let Some(composition) = &self.1 {
+            composition.count_staged_rasterization(on_gpu);
+        }
     }
 
     pub fn reserve_canvas_ids(&self, count: u64) -> u64 {
