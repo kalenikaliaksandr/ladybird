@@ -838,6 +838,9 @@ struct NativeTile {
 /// The most bytes that the part of a raster of a tile larger than a texture takes.
 const MOST_TILE_PART_BYTES: u64 = 64 << 20;
 
+/// The longest side of a part of a clip that `GpuPainter::leaf_in_parts()` splits further.
+const SMALLEST_LEAF_PART_SIDE: i32 = 256;
+
 /// Why a paint went to Skia whole, without a painter of the GPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WholeSkiaPaint {
@@ -890,12 +893,16 @@ pub enum LeafFallback {
     GradientPerspective,
     /// A shadow of a path under a matrix with perspective.
     ShadowPerspective,
-    /// The blur of the shadow needs a region larger than the renderer makes.
+    /// The blur of the shadow needs a region larger than the renderer makes, or its regions take more than one render
+    /// holds, also in the smallest part of the clip, see `GpuPainter::leaf_in_parts()`.
     ShadowTooLarge,
     /// The sigma of the blur is larger than the renderer blurs with.
     ShadowLargeBlur,
-    /// The rasterizer of paths refused the path, or its coverage is larger than one render holds.
+    /// The rasterizer of paths refused the path.
     PathRefused,
+    /// The coverage of the shape takes more than one render holds, also in the smallest part of the clip, see
+    /// `GpuPainter::leaf_in_parts()`.
+    CoverageTooLarge,
     /// The draw is not at whole pixels, or not at the size of its source, where Skia rounds or filters otherwise.
     Geometry,
     /// The draw holds a shape that the GPU does not draw, as the outline of a scrollbar thumb.
@@ -949,7 +956,7 @@ pub enum LeafFallback {
 }
 
 impl LeafFallback {
-    const ALL: [Self; 34] = [
+    const ALL: [Self; 35] = [
         Self::ClipNotRect,
         Self::Matrix,
         Self::Perspective,
@@ -960,6 +967,7 @@ impl LeafFallback {
         Self::ShadowTooLarge,
         Self::ShadowLargeBlur,
         Self::PathRefused,
+        Self::CoverageTooLarge,
         Self::Geometry,
         Self::Shape,
         Self::SourceTexture,
@@ -998,6 +1006,7 @@ impl LeafFallback {
             Self::ShadowTooLarge => "shadow_too_large",
             Self::ShadowLargeBlur => "shadow_large_blur",
             Self::PathRefused => "path_refused",
+            Self::CoverageTooLarge => "coverage_too_large",
             Self::Geometry => "geometry",
             Self::Shape => "shape",
             Self::SourceTexture => "source_texture",
@@ -1599,16 +1608,84 @@ impl<'a> GpuPainter<'a> {
         if let ItemDraw::FillRect(fill) = &item.draw {
             self.note_opaque_text_background(fill);
         }
-        match self.native_draw(&item.draw) {
+        let drawn = if matches!(self.clip.placement, Err(ClipFallback::MaskTooLarge)) {
+            Err(LeafFallback::ClipNotRect)
+        } else {
+            self.native_draw(&item.draw)
+        };
+        match drawn {
             Ok(Some((placement, draw))) => {
                 self.count_native(row, 1);
                 self.push_native(&placement, draw);
             }
             Ok(None) => self.count_native(row, 1),
+            Err(reason) if self.draws_in_parts(reason) => self.leaf_in_parts(data, item, base, level, row),
             Err(reason) => self.give_up(GiveUp::Leaf(reason), row),
         }
         self.next_tile = None;
         self.next_tile_skipped = false;
+    }
+
+    /// Whether the draw of the leaf failed only because what it needs within its clip is too large: its shadows or its
+    /// coverage take more than one render holds, or its clip needs a larger mask than the renderer makes.
+    fn draws_in_parts(&self, reason: LeafFallback) -> bool {
+        match reason {
+            LeafFallback::ShadowTooLarge | LeafFallback::CoverageTooLarge => true,
+            LeafFallback::ClipNotRect => matches!(self.clip.placement, Err(ClipFallback::MaskTooLarge)),
+            _ => false,
+        }
+    }
+
+    /// Draws a leaf for which `draws_in_parts()` holds in parts of its clip. The regions of shadows, the coverage of
+    /// shapes and the masks of clips grow with the clip, so each part draws the leaf within the part as one render holds
+    /// it. A part that still does not fit is split in two along its longer side, down to `SMALLEST_LEAF_PART_SIDE`. The
+    /// parts do not overlap, so each pixel gets the draw once.
+    fn leaf_in_parts(&mut self, data: &PaintData<'_>, item: &Item<'_>, base: u32, level: &Level, row: usize) {
+        let elements = self.chain_elements(data, item.clip, base, level);
+        let max_texture_side = self.composition.max_texture_side();
+        let mut parts = vec![self.clip.bounds];
+        while let Some(part) = parts.pop() {
+            self.clip = native_clips::chain_clip(
+                level.bounds.intersected(part),
+                &elements,
+                &mut self.composition.coverages().borrow_mut(),
+                max_texture_side,
+            );
+            if self.clip.bounds.is_empty() {
+                continue;
+            }
+            let drawn = if matches!(self.clip.placement, Err(ClipFallback::MaskTooLarge)) {
+                Err(LeafFallback::ClipNotRect)
+            } else {
+                self.native_draw(&item.draw)
+            };
+            match drawn {
+                Ok(Some((placement, draw))) => self.push_native(&placement, draw),
+                Ok(None) => {}
+                Err(reason)
+                    if self.draws_in_parts(reason)
+                        && (part.right - part.left).max(part.bottom - part.top) > SMALLEST_LEAF_PART_SIDE =>
+                {
+                    let (width, height) = (part.right - part.left, part.bottom - part.top);
+                    let (first, second) = if width >= height {
+                        let middle = part.left + width / 2;
+                        (Edges { right: middle, ..part }, Edges { left: middle, ..part })
+                    } else {
+                        let middle = part.top + height / 2;
+                        (Edges { bottom: middle, ..part }, Edges { top: middle, ..part })
+                    };
+                    parts.extend([second, first]);
+                }
+                Err(reason) => {
+                    if matches!(self.clip.placement, Err(ClipFallback::MaskTooLarge)) {
+                        self.counters.clip_fallbacks[ClipFallback::MaskTooLarge as usize] += 1;
+                    }
+                    self.give_up(GiveUp::Leaf(reason), row);
+                    return;
+                }
+            }
+        }
+        self.count_native(row, 1);
     }
 
     /// Draws an offscreen into the items around it: its items into a texture of its own, which then goes into the parent.
@@ -2422,7 +2499,7 @@ impl<'a> GpuPainter<'a> {
         if self.shadow_draws.is_empty() {
             return Ok(None);
         }
-        // Regions larger than half of what one render holds go to Skia.
+        // Regions larger than half of what one render holds are drawn in parts, see `leaf_in_parts()`.
         let texels: u64 = self
             .shadow_draws
             .iter()
@@ -2568,13 +2645,13 @@ impl<'a> GpuPainter<'a> {
         if self.shapes.draws.is_empty() {
             return Ok(None);
         }
-        // A coverage larger than half of what one render holds goes to Skia. The data of a gradient is never larger than
-        // one render holds besides the data of the clips of a list, as the renderer makes at most `MAX_KNOTS` knots, see
-        // gradient.rs of the renderer. A draw whose gradients do not fit in the list goes into a new list, see
-        // `make_room()`.
+        // A coverage larger than half of what one render holds is drawn in parts, see `leaf_in_parts()`. The data of a
+        // gradient is never larger than one render holds besides the data of the clips of a list, as the renderer makes
+        // at most `MAX_KNOTS` knots, see gradient.rs of the renderer. A draw whose gradients do not fit in the list goes
+        // into a new list, see `make_room()`.
         let coverage_bytes: usize = self.shapes.draws.iter().map(|draw| draw.coverage_bytes()).sum();
         if coverage_bytes > self.composition.list_budget().coverage_bytes / 2 {
-            return Err(LeafFallback::PathRefused);
+            return Err(LeafFallback::CoverageTooLarge);
         }
         Ok(Some((placement.clone(), NativeDraw::Shapes)))
     }
