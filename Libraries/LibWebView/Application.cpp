@@ -539,7 +539,7 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
             return parse_feature_list(value, force_enabled_features);
         },
     });
-    args_parser.add_option(use_software_wgpu_adapter, "With wgpu_painting, paint on the software Vulkan device, such as llvmpipe", "wgpu-software-adapter");
+    args_parser.add_option(use_software_wgpu_adapter, "With wgpu_painting, paint on the software adapter, such as llvmpipe or WARP", "wgpu-software-adapter");
     args_parser.add_option(wgpu_self_check, "With wgpu_painting, check that wgpu still draws once the sandbox is in place", "wgpu-self-check");
     args_parser.add_option(force_fontconfig, "Force using fontconfig for font loading", "force-fontconfig");
     args_parser.add_option(collect_garbage_on_every_allocation, "Collect garbage after every JS heap allocation", "collect-garbage-on-every-allocation", 'g');

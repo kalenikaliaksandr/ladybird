@@ -22,6 +22,7 @@
 #include <LibCore/ResourceImplementationFile.h>
 #include <LibCore/StatsLog.h>
 #include <LibCore/System.h>
+#include <LibGfx/Direct3DContext.h>
 #include <LibGfx/Font/Font.h>
 #include <LibGfx/GpuDeviceIdentity.h>
 #include <LibIPC/SingleServer.h>
@@ -63,7 +64,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     StringView drm_format_modifiers;
     args_parser.add_option(drm_format_modifiers, "The DRM format modifiers the presentation can import from that GPU", "drm-format-modifiers", 0, "hex,...");
     bool use_software_wgpu_adapter = false;
-    args_parser.add_option(use_software_wgpu_adapter, "With wgpu_painting, paint on the software Vulkan device", "wgpu-software-adapter");
+    args_parser.add_option(use_software_wgpu_adapter, "With wgpu_painting, paint on the software adapter, which runs on the CPU", "wgpu-software-adapter");
     bool wgpu_self_check = false;
     args_parser.add_option(wgpu_self_check, "With wgpu_painting, check that wgpu still draws once the sandbox is in place", "wgpu-self-check");
     args_parser.parse(arguments);
@@ -140,11 +141,24 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
             Compositor::RustFFI::compositor_renderer_gpu_device_destroy(renderer_gpu_device);
     };
     if (features.is_enabled(PlatformFeatures::Feature::WgpuPainting)) {
-#if defined(USE_VULKAN) || defined(AK_OS_MACOS)
-        auto preferred_device_identity = preferred_gpu_device.has_value() ? preferred_gpu_device->bytes.bytes() : ReadonlyBytes {};
+#if defined(USE_VULKAN) || defined(AK_OS_MACOS) || defined(USE_DIRECTX)
+        auto preferred_renderer_device = preferred_gpu_device;
+#    ifdef USE_DIRECTX
+        // The UI shows the frames through Direct3D on the adapter that it takes, so the renderer prefers that adapter.
+        if (!preferred_renderer_device.has_value()) {
+            if (auto adapter_luid = Gfx::default_dxgi_adapter_luid(); adapter_luid.has_value())
+                preferred_renderer_device = Gfx::GpuDeviceIdentity::from_direct3d_adapter_luid(*adapter_luid);
+        }
+#    endif
+        auto preferred_device_identity = preferred_renderer_device.has_value() ? preferred_renderer_device->bytes.bytes() : ReadonlyBytes {};
+#    ifdef USE_DIRECTX
+        // FIXME: Present frames from GPU memory on Windows too, once the stores can be textures of the device.
+        auto shares_frames_in_gpu_memory = false;
+#    else
         // Frames are presented from GPU memory where Skia would paint on the GPU. Test mode and the software device keep
         // them in shared memory.
         auto shares_frames_in_gpu_memory = features.is_enabled(PlatformFeatures::Feature::GpuPainting) && !enable_test_mode && !use_software_wgpu_adapter;
+#    endif
         renderer_gpu_device = Compositor::RustFFI::compositor_renderer_gpu_device_create(preferred_device_identity, use_software_wgpu_adapter, shares_frames_in_gpu_memory);
         // FIXME: Where no wgpu device opens, not even on the software adapter, Skia paints. Remove this case with Skia.
         if (!renderer_gpu_device && stats_log)

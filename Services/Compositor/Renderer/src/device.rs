@@ -17,7 +17,7 @@ pub enum AdapterChoice<'a> {
     /// The adapter that the function accepts. Else the last discrete GPU, as LibGfx picks when it has no preference,
     /// or else the first adapter that does not run on the CPU.
     Default(&'a dyn Fn(&wgpu::Adapter) -> bool),
-    /// The first adapter that runs on the CPU, such as llvmpipe.
+    /// The first adapter that runs on the CPU, such as llvmpipe or WARP.
     Software,
 }
 

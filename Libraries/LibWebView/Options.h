@@ -87,7 +87,7 @@ enum class ForceVideoDecoderServer {
 enum class WgpuAdapter {
     // The GPU that Skia paints on when wgpu does not.
     Default,
-    // The software Vulkan device, such as llvmpipe.
+    // The software adapter, which runs on the CPU, such as llvmpipe or WARP.
     Software,
 };
 

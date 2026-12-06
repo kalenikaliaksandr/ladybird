@@ -15,7 +15,9 @@ use std::sync::mpsc;
 /// What painting without a GPU needs, for the log where the software adapter does not work.
 #[cfg(target_os = "macos")]
 const SOFTWARE_ADAPTER_NEEDS: &str = "Metal has no software adapter";
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+const SOFTWARE_ADAPTER_NEEDS: &str = "Painting without a GPU needs Direct3D 12 and WARP, its software adapter";
+#[cfg(not(any(target_os = "macos", windows)))]
 const SOFTWARE_ADAPTER_NEEDS: &str =
     "Painting without a GPU needs the Vulkan loader and a Vulkan driver that runs on the CPU, such as lavapipe of Mesa";
 
@@ -252,11 +254,24 @@ fn device_identity(adapter: &wgpu::Adapter) -> Option<Vec<u8>> {
     Some(adapter.raw_device().registryID().to_ne_bytes().to_vec())
 }
 
+/// What `Gfx::GpuDeviceIdentity::from_direct3d_adapter_luid()` gives for the DXGI adapter: its LUID, packed into 64
+/// bits as `Gfx::Direct3DContext::adapter_luid()` packs it.
+#[cfg(windows)]
+fn device_identity(adapter: &wgpu::Adapter) -> Option<Vec<u8>> {
+    // SAFETY: Reading the description of the adapter leaves it as it was.
+    let adapter = unsafe { adapter.as_hal::<wgpu::hal::api::Dx12>() }?;
+    // SAFETY: The adapter lives as long as the guard.
+    let luid = unsafe { adapter.raw_adapter().GetDesc1() }.ok()?.AdapterLuid;
+    let luid = (u64::from(luid.HighPart.cast_unsigned()) << 32) | u64::from(luid.LowPart);
+    Some(luid.to_ne_bytes().to_vec())
+}
+
 #[cfg(not(any(
     target_os = "linux",
     target_os = "freebsd",
     target_os = "android",
-    target_os = "macos"
+    target_os = "macos",
+    windows
 )))]
 fn device_identity(_: &wgpu::Adapter) -> Option<Vec<u8>> {
     None
