@@ -7,13 +7,16 @@
 #include <AK/Math.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/NonnullOwnPtr.h>
+#include <AK/ScopeGuard.h>
 #include <Compositor/GlyphMasksFreeType.h>
+#include <LibGfx/AffineTransform.h>
 #include <LibGfx/Font/Font.h>
 #include <LibGfx/Font/Typeface.h>
 #include <LibGfx/Rect.h>
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_BITMAP_H
 #include FT_LCD_FILTER_H
 #include FT_MULTIPLE_MASTERS_H
 #include FT_OUTLINE_H
@@ -82,6 +85,8 @@ public:
     // Why the face cannot be drawn with, where it cannot.
     Optional<FreeTypeMaskFallback> failure;
     Vector<CachedSize, most_sizes_per_face> sizes;
+    // The size that strikes of bitmaps are selected in.
+    FT_Size strike_size { nullptr };
     u64 last_use { 0 };
 };
 
@@ -95,6 +100,47 @@ public:
 
     FT_Library library() const { return m_library; }
 
+    // The face of the font, or null with the reason that there is none.
+    FT_Face face(Gfx::Font const& font, FreeTypeMaskFallback& reason)
+    {
+        auto* found = face_of(font, reason);
+        return found ? found->face : nullptr;
+    }
+
+    // The face of the font with the strike of bitmaps that suits the size best active: the smallest strike that is at
+    // least as large, else the largest. Null with the reason where there is none.
+    FT_Face face_at_strike(Gfx::Font const& font, double size, FT_Bitmap_Size& strike, FreeTypeMaskFallback& reason)
+    {
+        auto* found = face_of(font, reason);
+        if (!found)
+            return nullptr;
+        auto& entry = *found;
+        auto* face = entry.face;
+        if (face->num_fixed_sizes <= 0) {
+            reason = FreeTypeMaskFallback::GlyphNotLoaded;
+            return nullptr;
+        }
+        int best = 0;
+        for (int i = 1; i < face->num_fixed_sizes; ++i) {
+            auto ppem = face->available_sizes[i].y_ppem / 64.0;
+            auto best_ppem = face->available_sizes[best].y_ppem / 64.0;
+            if (best_ppem < size ? ppem > best_ppem : ppem >= size && ppem < best_ppem)
+                best = i;
+        }
+        if (!entry.strike_size && FT_New_Size(face, &entry.strike_size) != 0) {
+            entry.strike_size = nullptr;
+            reason = FreeTypeMaskFallback::FaceNotLoaded;
+            return nullptr;
+        }
+        FT_Activate_Size(entry.strike_size);
+        if (FT_Select_Size(face, best) != 0) {
+            reason = FreeTypeMaskFallback::FaceNotLoaded;
+            return nullptr;
+        }
+        strike = face->available_sizes[best];
+        return face;
+    }
+
     // The face of the font with its size active, or null with the reason that there is none.
     FT_Face face_at_size(Gfx::Font const& font, FT_F26Dot6 width, FT_F26Dot6 height, FreeTypeMaskFallback& reason)
     {
@@ -102,8 +148,6 @@ public:
         if (!found)
             return nullptr;
         auto& entry = *found;
-        ++m_clock;
-        entry.last_use = m_clock;
         for (auto& size : entry.sizes) {
             if (size.width == width && size.height == height) {
                 size.last_use = m_clock;
@@ -166,6 +210,7 @@ private:
                 reason = *entry->failure;
                 return nullptr;
             }
+            entry->last_use = ++m_clock;
             return entry.ptr();
         }
 
@@ -188,6 +233,7 @@ private:
             reason = *added.failure;
             return nullptr;
         }
+        added.last_use = ++m_clock;
         return &added;
     }
 
@@ -200,8 +246,6 @@ private:
             entry.face = nullptr;
             return FreeTypeMaskFallback::FaceNotLoaded;
         }
-        if (!FT_IS_SCALABLE(entry.face))
-            return FreeTypeMaskFallback::NotScalable;
         if (entry.axes.is_empty() || !FT_HAS_MULTIPLE_MASTERS(entry.face))
             return {};
 
@@ -444,7 +488,186 @@ void receive_rendered_glyph(FT_GlyphSlot slot, RunRaster const& raster, Channels
     receive(receiver, index, rect, mask.span());
 }
 
-void make_masks(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, FreeTypeMaskSettings settings, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, Channels channels, bool swaps_parts, void* receiver, GlyphMaskReceiver receive, Vector<FreeTypeLeftOver>& left_over)
+// The pixels of a mask with coverage: those whose last byte is not 0.
+Gfx::IntRect covered_part(ReadonlyBytes pixels, Gfx::IntSize size, size_t bytes_per_pixel)
+{
+    int left = size.width(), top = size.height(), right = 0, bottom = 0;
+    for (int y = 0; y < size.height(); ++y) {
+        for (int x = 0; x < size.width(); ++x) {
+            if (pixels[(static_cast<size_t>(y) * size.width() + x + 1) * bytes_per_pixel - 1] == 0)
+                continue;
+            left = min(left, x);
+            top = min(top, y);
+            right = max(right, x + 1);
+            bottom = max(bottom, y + 1);
+        }
+    }
+    if (right <= left)
+        return {};
+    return { left, top, right - left, bottom - top };
+}
+
+// Hands the part of the pixels of a mask with coverage to the receiver, with the coverage of a mask of one byte per
+// pixel adjusted by the table. The mask spans the rect around the origin of the glyph, or none where its width is
+// negative.
+void receive_covered_part(ReadonlyBytes pixels, Gfx::IntRect rect, size_t bytes_per_pixel, u8 const* coverage, size_t index, void* receiver, GlyphMaskReceiver receive)
+{
+    auto covered = rect.width() < 0 ? Gfx::IntRect {} : covered_part(pixels, rect.size(), bytes_per_pixel);
+    if (rect.width() < 0 || covered.width() > largest_mask_side || covered.height() > largest_mask_side) {
+        receive(receiver, index, { 0, 0, -1, -1 }, {});
+        return;
+    }
+    if (covered.is_empty()) {
+        receive(receiver, index, {}, {});
+        return;
+    }
+    auto& mask = mask_scratch();
+    mask.resize(static_cast<size_t>(covered.width()) * covered.height() * bytes_per_pixel);
+    size_t offset = 0;
+    for (int y = covered.top(); y < covered.bottom(); ++y) {
+        auto const* row = &pixels[(static_cast<size_t>(y) * rect.width() + covered.left()) * bytes_per_pixel];
+        for (size_t i = 0; i < covered.width() * bytes_per_pixel; ++i)
+            mask[offset++] = coverage ? coverage[row[i]] : row[i];
+    }
+    receive(receiver, index, covered.translated(rect.location()), mask.span());
+}
+
+// The scratch that bitmaps of strikes are made in.
+Vector<u8>& pixel_scratch()
+{
+    static NeverDestroyed<Vector<u8>> scratch;
+    return *scratch;
+}
+
+// Resamples a bitmap with the bytes per pixel, premultiplied where it has 4, into a mask, whose pixels the matrix maps
+// the pixels of the bitmap to, y down. While a pixel of the mask spans more than two pixels of the bitmap, the bitmap is
+// halved, each pixel the mean of 2 by 2. Each pixel of the mask then averages bilinear samples of the bitmap at points
+// spread evenly over it, at least one for each pixel of the bitmap that it spans, so that downscales stay smooth.
+// Answers the rect of the mask, or one of negative width where it is too large.
+Gfx::IntRect resample_bitmap(FT_Bitmap const& bitmap, size_t bytes_per_pixel, Gfx::AffineTransform matrix, Vector<u8>& pixels)
+{
+    auto width = static_cast<int>(bitmap.width);
+    auto height = static_cast<int>(bitmap.rows);
+    auto pitch = static_cast<ptrdiff_t>(bitmap.pitch);
+    u8 const* data = bitmap.buffer;
+    auto inverse = matrix.inverse();
+    if (width == 0 || height == 0 || !inverse.has_value())
+        return {};
+    auto steps = max(AK::sqrt(inverse->a() * inverse->a() + inverse->b() * inverse->b()), AK::sqrt(inverse->c() * inverse->c() + inverse->d() * inverse->d()));
+    static NeverDestroyed<Array<Vector<u8>, 2>> halves;
+    for (size_t level = 0; steps > 2 && width > 1 && height > 1; ++level) {
+        auto& half = (*halves)[level % 2];
+        auto half_width = (width + 1) / 2;
+        auto half_height = (height + 1) / 2;
+        half.resize(static_cast<size_t>(half_width) * half_height * bytes_per_pixel);
+        for (int y = 0; y < half_height; ++y) {
+            for (int x = 0; x < half_width; ++x) {
+                for (size_t byte = 0; byte < bytes_per_pixel; ++byte) {
+                    unsigned sum = 2;
+                    for (int j = 2 * y; j < min(2 * y + 2, height); ++j) {
+                        for (int i = 2 * x; i < min(2 * x + 2, width); ++i)
+                            sum += data[j * pitch + i * bytes_per_pixel + byte];
+                    }
+                    half[(static_cast<size_t>(y) * half_width + x) * bytes_per_pixel + byte] = static_cast<u8>(sum / 4);
+                }
+            }
+        }
+        data = half.data();
+        width = half_width;
+        height = half_height;
+        pitch = static_cast<ptrdiff_t>(half_width * bytes_per_pixel);
+        matrix.multiply({ 2, 0, 0, 2, 0, 0 });
+        steps /= 2;
+    }
+    inverse = matrix.inverse();
+    // NB: Bilinear samples reach half a pixel of the bitmap beyond its edges.
+    auto rect = Gfx::enclosing_int_rect(matrix.map(Gfx::FloatRect { -0.5f, -0.5f, width + 1.0f, height + 1.0f }));
+    if (rect.width() > largest_mask_side || rect.height() > largest_mask_side)
+        return { 0, 0, -1, -1 };
+    auto samples = clamp(static_cast<int>(AK::ceil(steps)), 1, 2);
+    pixels.clear_with_capacity();
+    pixels.resize_and_keep_capacity(static_cast<size_t>(rect.width()) * rect.height() * bytes_per_pixel);
+    // Adds a pixel of the bitmap with the weight to the sums, where the bitmap has the pixel.
+    auto add_texel = [&](float* sums, int x, int y, float weight) {
+        if (x < 0 || y < 0 || x >= width || y >= height)
+            return;
+        auto const* texel = &data[y * pitch + x * bytes_per_pixel];
+        for (size_t byte = 0; byte < bytes_per_pixel; ++byte)
+            sums[byte] += texel[byte] * weight;
+    };
+    auto weight = 1.0f / static_cast<float>(samples * samples);
+    for (int y = 0; y < rect.height(); ++y) {
+        for (int x = 0; x < rect.width(); ++x) {
+            float sums[4] {};
+            for (int sample_y = 0; sample_y < samples; ++sample_y) {
+                for (int sample_x = 0; sample_x < samples; ++sample_x) {
+                    float u = 0;
+                    float v = 0;
+                    inverse->map(rect.x() + x + (sample_x + 0.5f) / samples, rect.y() + y + (sample_y + 0.5f) / samples, u, v);
+                    // NB: The centers of the pixels of the bitmap lie at halves.
+                    auto left = AK::floor(u - 0.5f);
+                    auto top = AK::floor(v - 0.5f);
+                    auto fraction_x = u - 0.5f - left;
+                    auto fraction_y = v - 0.5f - top;
+                    auto i = static_cast<int>(left);
+                    auto j = static_cast<int>(top);
+                    add_texel(sums, i, j, (1 - fraction_x) * (1 - fraction_y));
+                    add_texel(sums, i + 1, j, fraction_x * (1 - fraction_y));
+                    add_texel(sums, i, j + 1, (1 - fraction_x) * fraction_y);
+                    add_texel(sums, i + 1, j + 1, fraction_x * fraction_y);
+                }
+            }
+            for (size_t byte = 0; byte < bytes_per_pixel; ++byte)
+                pixels[(static_cast<size_t>(y) * rect.width() + x) * bytes_per_pixel + byte] = static_cast<u8>(min(255.0f, sums[byte] * weight + 0.5f));
+        }
+    }
+    return rect;
+}
+
+// The skew along x of a synthetic oblique. The y axis runs down, so a slant that tips the tops of the glyphs toward the
+// end of the line is a negative skew, as for Skia's fonts.
+float synthetic_skew(Gfx::Font const& font)
+{
+    auto angle = font.synthesis().oblique_angle;
+    return angle != 0 ? -AK::tan(AK::to_radians(angle)) : 0;
+}
+
+// Makes the mask of a glyph from its bitmap in the active strike of the face, as coverage adjusted by the table. Answers
+// false where the glyph has no bitmap.
+bool make_bitmap_mask(FT_Face face, FT_Bitmap_Size const& strike, Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, RustFFI::FfiGlyphMaskRequest request, u8 const* coverage, size_t index, void* receiver, GlyphMaskReceiver receive)
+{
+    if (FT_Load_Glyph(face, request.glyph_id, FT_LOAD_DEFAULT) != 0 || face->glyph->format != FT_GLYPH_FORMAT_BITMAP)
+        return false;
+    auto* slot = face->glyph;
+    // The bitmap is scaled from the strike to the size of the font, skewed by a synthetic oblique, and mapped by the
+    // matrix of the run, around the origin of the glyph at the quarters of a pixel of the request.
+    auto size = font.pixel_size() * run.scale;
+    Gfx::AffineTransform matrix { run.matrix_scale_x, run.matrix_skew_y, run.matrix_skew_x, run.matrix_scale_y, request.subpixel_x * 0.25f, request.subpixel_y * 0.25f };
+    matrix.multiply({ 1, 0, synthetic_skew(font), 1, 0, 0 });
+    matrix.multiply({ size * 64 / strike.x_ppem, 0, 0, size * 64 / strike.y_ppem, 0, 0 });
+    matrix.multiply({ 1, 0, 0, 1, static_cast<float>(slot->bitmap_left), static_cast<float>(-slot->bitmap_top) });
+
+    // The bitmaps hold coverage, of 1, 2, 4 or 8 bits per pixel.
+    auto* library = FaceCache::the().library();
+    FT_Bitmap gray;
+    FT_Bitmap_Init(&gray);
+    ScopeGuard free_gray = [&] { FT_Bitmap_Done(library, &gray); };
+    if (FT_Bitmap_Convert(library, &slot->bitmap, &gray, 1) != 0)
+        return false;
+    if (gray.num_grays > 1 && gray.num_grays < 256) {
+        for (size_t i = 0; i < static_cast<size_t>(gray.pitch) * gray.rows; ++i)
+            gray.buffer[i] = gray.buffer[i] * 255 / (gray.num_grays - 1);
+        gray.num_grays = 256;
+    }
+    // A synthetic bold grows the glyph by a pixel of the strike along x.
+    if (font.synthesis().bold)
+        (void)FT_Bitmap_Embolden(library, &gray, 64, 0);
+    auto& pixels = pixel_scratch();
+    receive_covered_part(pixels, resample_bitmap(gray, 1, matrix, pixels), 1, coverage, index, receiver, receive);
+    return true;
+}
+
+bool make_masks(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, FreeTypeMaskSettings settings, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, Channels channels, bool swaps_parts, void* receiver, GlyphMaskReceiver receive, Vector<FreeTypeLeftOver>& left_over)
 {
     auto leave_all = [&](FreeTypeMaskFallback reason) {
         for (size_t i = 0; i < requests.size(); ++i)
@@ -455,17 +678,33 @@ void make_masks(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, FreeType
         // Nothing of the glyphs of a run under a matrix that collapses an axis shows.
         for (size_t i = 0; i < requests.size(); ++i)
             receive(receiver, i, {}, {});
-        return;
+        return false;
     }
     // NB: A synthetic bold of LCD text was measured to keep the weight of the LCD text of Skia with a strength that is a
     //     tenth larger.
     if (channels != Channels::One)
         raster->embolden = static_cast<FT_Pos>(AK::round(static_cast<double>(raster->embolden) * 1.1));
     auto reason = FreeTypeMaskFallback::FaceNotLoaded;
-    auto* face = FaceCache::the().face_at_size(font, raster->width, raster->height, reason);
+    auto* face = FaceCache::the().face(font, reason);
+    if (face && !FT_IS_SCALABLE(face)) {
+        // A face of bitmaps only takes the strike that suits the size on the device. Its masks have one byte per pixel.
+        FT_Bitmap_Size strike {};
+        face = FaceCache::the().face_at_strike(font, max(raster->width, raster->height) / 64.0, strike, reason);
+        if (!face) {
+            leave_all(reason);
+            return true;
+        }
+        // NB: A glyph without a bitmap in the strike draws nothing.
+        for (size_t i = 0; i < requests.size(); ++i) {
+            if (!make_bitmap_mask(face, strike, font, run, requests[i], raster->coverage, i, receiver, receive))
+                receive(receiver, i, {}, {});
+        }
+        return true;
+    }
+    face = FaceCache::the().face_at_size(font, raster->width, raster->height, reason);
     if (!face) {
         leave_all(reason);
-        return;
+        return false;
     }
     for (size_t i = 0; i < requests.size(); ++i) {
         if (!render_glyph(face, *raster, requests[i], channels)) {
@@ -474,6 +713,7 @@ void make_masks(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, FreeType
         }
         receive_rendered_glyph(face->glyph, *raster, channels, swaps_parts, i, receiver, receive);
     }
+    return false;
 }
 
 #if defined(USE_FONTCONFIG)
@@ -495,12 +735,12 @@ FT_LcdFilter to_freetype_lcd_filter(Gfx::FontLcdFilter filter)
 
 }
 
-void make_glyph_masks_with_freetype(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, FreeTypeMaskSettings settings, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, void* receiver, GlyphMaskReceiver receive, Vector<FreeTypeLeftOver>& left_over)
+bool make_glyph_masks_with_freetype(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, FreeTypeMaskSettings settings, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, void* receiver, GlyphMaskReceiver receive, Vector<FreeTypeLeftOver>& left_over)
 {
-    make_masks(font, run, settings, color, requests, Channels::One, false, receiver, receive, left_over);
+    return make_masks(font, run, settings, color, requests, Channels::One, false, receiver, receive, left_over);
 }
 
-void make_lcd_glyph_masks_with_freetype(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, FreeTypeMaskSettings settings, Gfx::FontSubpixelOrder order, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, void* receiver, GlyphMaskReceiver receive, Vector<FreeTypeLeftOver>& left_over)
+bool make_lcd_glyph_masks_with_freetype(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, FreeTypeMaskSettings settings, Gfx::FontSubpixelOrder order, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, void* receiver, GlyphMaskReceiver receive, Vector<FreeTypeLeftOver>& left_over)
 {
     // NB: A build of FreeType without LCD filters answers an error here, and renders each part from the outline at the
     //     place of the part instead.
@@ -514,7 +754,7 @@ void make_lcd_glyph_masks_with_freetype(Gfx::Font const& font, RustFFI::FfiGlyph
 #endif
     bool is_vertical = order == Gfx::FontSubpixelOrder::VerticalRGB || order == Gfx::FontSubpixelOrder::VerticalBGR;
     bool swaps_parts = order == Gfx::FontSubpixelOrder::BGR || order == Gfx::FontSubpixelOrder::VerticalBGR;
-    make_masks(font, run, settings, color, requests, is_vertical ? Channels::Vertical : Channels::Horizontal, swaps_parts, receiver, receive, left_over);
+    return make_masks(font, run, settings, color, requests, is_vertical ? Channels::Vertical : Channels::Horizontal, swaps_parts, receiver, receive, left_over);
 }
 
 }
