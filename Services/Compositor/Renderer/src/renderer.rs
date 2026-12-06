@@ -914,19 +914,10 @@ struct DataMarks {
 }
 
 impl Renderer {
-    /// Makes a renderer that draws with the device. On D3D12, threads make the pipelines that pages often need, see
-    /// `with_warm_up()`: D3D12 compiles each shader again in each process, which takes seconds with FXC. On other
-    /// backends, it makes the pipelines of a first frame of plain content before it returns, and the others on first
-    /// use.
+    /// Makes a renderer that draws with the device. Threads make the pipelines that pages often need, see
+    /// pipelines.rs, and this returns before they are done: a list waits only for the pipelines that it uses and that a
+    /// thread still makes.
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        Self::with_warm_up(device, queue, device.adapter_info().backend == wgpu::Backend::Dx12)
-    }
-
-    /// As `new()`, with a choice. With `warm_up`, threads make the pipelines of a first frame of plain content and those
-    /// of rounded borders, box shadows and clips, and this returns before they are done: a list waits only for the
-    /// pipelines that it uses and that a thread still makes. Without it, this makes the pipelines of a first frame
-    /// before it returns, and a list makes the others that it uses.
-    pub fn with_warm_up(device: &wgpu::Device, queue: &wgpu::Queue, warm_up: bool) -> Self {
         let texture_bind_group_layout = gpu::bind_group_layout(
             device,
             "compositor_renderer texture",
@@ -1013,9 +1004,7 @@ impl Renderer {
         } else {
             SourceOverAlpha::FromSource
         };
-        let mut pipelines = Pipelines::new(device, layouts, source_over_alpha, warm_up);
-        // Long runs of glyph masks are on the first frame of most pages.
-        pipelines.make(device, Key::Rare(LONG_QUAD_RUN_PIPELINE));
+        let pipelines = Pipelines::new(device, layouts, source_over_alpha);
         let empty_texture = create_byte_texture(device, "compositor_renderer empty", 1, 1);
         let empty_bind_group = create_quad_bind_group(device, &quad_bind_group_layout, &empty_texture);
         let empty_view = empty_texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -7017,7 +7006,7 @@ fn clamped_opacity(opacity: f32) -> f32 {
 }
 
 /// The pipeline of the quads of long runs, see `LONG_QUAD_RUN`.
-const LONG_QUAD_RUN_PIPELINE: RareKey = RareKey {
+pub(crate) const LONG_QUAD_RUN_PIPELINE: RareKey = RareKey {
     program: Program::Quads,
     output: Output::SourceOver,
     clipped: false,

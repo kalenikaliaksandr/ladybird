@@ -4,22 +4,19 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The render pipelines of the renderer and their shader modules, made on first use.
+//! The render pipelines of the renderer and their shader modules.
 //!
-//! The renderer makes a pipeline before the first list that uses it records its passes, and a shader module with the
-//! first pipeline that needs it. At start, it makes only the pipelines that a first frame of plain content draws with,
-//! see `Pipelines::new()`. So a renderer pays for no pipeline that it never uses.
-//!
-//! Where shader compiles are slow, threads can make the pipelines that pages often need ahead of their first use, see
-//! `WARM_UP`.
+//! As the renderer starts, threads make the pipelines that pages often need, see `WARM_UP`. The renderer makes each
+//! other pipeline before the first list that uses it records its passes, and a shader module with the first pipeline
+//! that needs it.
 
-use crate::blend::{Program, RareKey, SourceOverAlpha};
+use crate::blend::{Output, Program, RareKey, SourceOverAlpha};
 use crate::blur::{BlurFormat, BlurInstance, BlurPass};
 use crate::filter::{FilterInstance, FilterPipeline};
 use crate::gpu;
 use crate::image::{ImageInstance, ImageVariant};
 use crate::instance::{Instance, QuadInstance};
-use crate::renderer::{ImagePipeline, MaskQuads, Pipeline, TEXTURE_FORMAT};
+use crate::renderer::{ImagePipeline, LONG_QUAD_RUN_PIPELINE, MaskQuads, Pipeline, TEXTURE_FORMAT};
 use crate::shadow::ShadowInstance;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -300,53 +297,30 @@ pub(crate) struct Pipelines {
 }
 
 impl Pipelines {
-    /// The pipelines without clips that a first frame draws with: fills (rects, rounded rects, path coverage, glyph
-    /// masks, and clears that do not cover the whole target), the composites of tiles and layers, and images.
-    const FIRST_FRAME: [Key; 6] = [
-        Key::Draw(Pipeline::FillSourceOver, false, false),
-        Key::Draw(Pipeline::FillReplace, false, false),
-        Key::Draw(Pipeline::TextureSourceOver, false, false),
-        Key::Draw(Pipeline::TextureReplace, false, false),
-        Key::Image(ImagePipeline::SourceOver, false, ImageVariant::General),
-        Key::Image(ImagePipeline::SourceOver, false, ImageVariant::Simple),
-    ];
-
-    /// Makes the pipelines of a first frame, so that it does not wait for them. With `warm_up`, threads make them and
-    /// the pipelines of `WARM_UP` instead, and this returns at once.
-    pub(crate) fn new(
-        device: &wgpu::Device,
-        layouts: Layouts,
-        source_over_alpha: SourceOverAlpha,
-        warm_up: bool,
-    ) -> Self {
+    /// Starts the threads that make the pipelines of `WARM_UP`, and returns at once.
+    pub(crate) fn new(device: &wgpu::Device, layouts: Layouts, source_over_alpha: SourceOverAlpha) -> Self {
+        let threads = std::thread::available_parallelism().map_or(1, |cores| cores.get().saturating_sub(1));
+        let threads = threads.clamp(1, WARM_UP_THREADS);
         let shared = Arc::new(Shared {
             layouts,
             source_over_alpha,
             modules: std::array::from_fn(|_| OnceLock::new()),
             warmed: std::array::from_fn(|_| OnceLock::new()),
             next: AtomicUsize::new(0),
+            threads: AtomicUsize::new(threads),
             stop: AtomicBool::new(false),
         });
-        if warm_up {
-            let threads = std::thread::available_parallelism().map_or(1, |cores| cores.get().saturating_sub(1));
-            for _ in 0..threads.clamp(1, WARM_UP_THREADS) {
-                let (shared, device) = (shared.clone(), device.clone());
-                // Without the thread, the renderer makes each pipeline on first use, as it does without a warm-up.
-                let _ = std::thread::Builder::new()
-                    .name("Pipeline warm-up".to_string())
-                    .spawn(move || shared.warm_up(&device));
-            }
+        for _ in 0..threads {
+            let (shared, device) = (shared.clone(), device.clone());
+            // Without the thread, the renderer makes each pipeline on first use.
+            let _ = std::thread::Builder::new()
+                .name("Pipeline warm-up".to_string())
+                .spawn(move || shared.warm_up(&device));
         }
-        let mut pipelines = Self {
+        Self {
             shared,
             pipelines: HashMap::default(),
-        };
-        if !warm_up {
-            for key in Self::FIRST_FRAME {
-                pipelines.make(device, key);
-            }
         }
-        pipelines
     }
 
     pub(crate) fn layouts(&self) -> &Layouts {
@@ -369,7 +343,7 @@ impl Pipelines {
         if self.pipelines.contains_key(&key) {
             return false;
         }
-        let pipeline = match WARM_UP.iter().position(|warm| *warm == key) {
+        let pipeline = match WARM_UP.iter().position(|(warm, _)| *warm == key) {
             Some(index) => self.shared.warm(device, index).clone(),
             None => self.shared.create(device, key),
         };
@@ -385,28 +359,112 @@ impl Drop for Pipelines {
     }
 }
 
-/// The pipelines that the threads of a warm-up make, in this order: the fill of a first frame of plain content, and at
-/// once the fill with clips and rings, which takes the longest (2.6 s with FXC): a batch of borders with rounded corners
-/// and of draws under a rounded clip needs it. Then the other pipelines of a first frame (`Pipelines::FIRST_FRAME`),
-/// and those of borders with rounded corners, box shadows, rounded clips and other clips. Pipelines that differ only in
-/// their blend state from one in this list are not in it: D3D12 compiles no shader for them once it compiled that one,
-/// and a thread that made one before then would compile the shader a second time.
-const WARM_UP: [Key; 14] = [
-    Key::Draw(Pipeline::FillSourceOver, false, false),
-    Key::Draw(Pipeline::FillSourceOver, true, true),
-    Key::Draw(Pipeline::TextureSourceOver, false, false),
-    Key::Image(ImagePipeline::SourceOver, false, ImageVariant::Simple),
-    Key::Image(ImagePipeline::SourceOver, false, ImageVariant::General),
-    Key::Draw(Pipeline::FillSourceOver, false, true),
-    Key::Draw(Pipeline::FillSourceOver, true, false),
-    Key::Shadow(false),
-    Key::Image(ImagePipeline::SourceOver, true, ImageVariant::Simple),
-    Key::Draw(Pipeline::TextureSourceOver, true, false),
-    Key::MaskQuads(MaskQuads::ClipShapes),
-    Key::Image(ImagePipeline::SourceOver, false, ImageVariant::SimpleMipmaps),
-    Key::Image(ImagePipeline::SourceOver, true, ImageVariant::General),
-    Key::Shadow(true),
+/// The pipelines that the threads of the warm-up make, in this order: those that pages often draw with. First the fill
+/// of a first frame of plain content, and at once the fill with clips and rings, which takes the longest (2.6 s with
+/// FXC): a batch of borders with rounded corners and of draws under a rounded clip needs it. Then the other pipelines of
+/// a first frame: images, long runs of glyph masks, the composites of tiles and layers, and clears that do not cover the
+/// whole target. Then the pipelines that take only a few milliseconds: mip levels and blurs. Then, the most used first,
+/// those of borders with rounded corners, clips, box shadows, clipped and scaled images, and layers with opacity or
+/// filters. Last, those of clipped effects: blend modes that read the destination, and masks.
+///
+/// The index after a pipeline names the pipeline before it that has the same shaders, where the two differ only in
+/// their blend state. Some drivers, and D3D12 in wgpu, compile no shader for the second one once they compiled the
+/// first one, so the second one is made only after the first one.
+const WARM_UP: [(Key, Option<usize>); 30] = [
+    (Key::Draw(Pipeline::FillSourceOver, false, false), None),
+    (Key::Draw(Pipeline::FillSourceOver, true, true), None),
+    (
+        Key::Image(ImagePipeline::SourceOver, false, ImageVariant::General),
+        None,
+    ),
+    (Key::Image(ImagePipeline::SourceOver, false, ImageVariant::Simple), None),
+    (Key::Rare(LONG_QUAD_RUN_PIPELINE), None),
+    (Key::Draw(Pipeline::TextureSourceOver, false, false), None),
+    (Key::Draw(Pipeline::FillReplace, false, false), Some(0)),
+    (Key::Draw(Pipeline::TextureReplace, false, false), Some(5)),
+    (Key::MipLevels, None),
+    (Key::Blur(BlurPass::Blur(BlurFormat::Mask)), None),
+    (Key::Blur(BlurPass::Prepare(BlurFormat::Color)), None),
+    (Key::Blur(BlurPass::Blur(BlurFormat::Color)), None),
+    (Key::Draw(Pipeline::FillSourceOver, false, true), None),
+    (Key::Draw(Pipeline::FillSourceOver, true, false), None),
+    (Key::MaskFill(false), None),
+    (Key::MaskQuads(MaskQuads::Multiply), None),
+    (Key::Image(ImagePipeline::SourceOver, true, ImageVariant::Simple), None),
+    (Key::Shadow(false), None),
+    (Key::Draw(Pipeline::TextureSourceOver, true, false), None),
+    (
+        Key::Image(ImagePipeline::SourceOver, true, ImageVariant::SimpleMipmaps),
+        None,
+    ),
+    (
+        Key::Image(ImagePipeline::SourceOver, false, ImageVariant::SimpleMipmaps),
+        None,
+    ),
+    (
+        Key::Rare(RareKey {
+            program: Program::FilteredTexture,
+            output: Output::SourceOver,
+            clipped: false,
+        }),
+        None,
+    ),
+    (
+        Key::Rare(RareKey {
+            program: Program::Image,
+            output: Output::SourceOver,
+            clipped: false,
+        }),
+        Some(2),
+    ),
+    (
+        Key::Rare(RareKey {
+            program: Program::Image,
+            output: Output::ReadsDestination,
+            clipped: true,
+        }),
+        None,
+    ),
+    (Key::Image(ImagePipeline::SourceOver, true, ImageVariant::General), None),
+    (
+        Key::Rare(RareKey {
+            program: Program::FilteredTexture,
+            output: Output::ReadsDestination,
+            clipped: true,
+        }),
+        None,
+    ),
+    (
+        Key::Rare(RareKey {
+            program: Program::Texture,
+            output: Output::ReadsDestination,
+            clipped: true,
+        }),
+        None,
+    ),
+    (Key::Draw(Pipeline::MaskedTexture, true, false), None),
+    (
+        Key::Rare(RareKey {
+            program: Program::Fill,
+            output: Output::SourceOver,
+            clipped: true,
+        }),
+        Some(1),
+    ),
+    (Key::MaskFill(true), Some(14)),
 ];
+
+// A pipeline that names another with the same shaders comes after that one, so that no thread waits for a pipeline that
+// it makes itself.
+const _: () = {
+    let mut index = 0;
+    while index < WARM_UP.len() {
+        if let Some(first) = WARM_UP[index].1 {
+            assert!(first < index);
+        }
+        index += 1;
+    }
+};
 
 /// The most threads that a warm-up starts.
 const WARM_UP_THREADS: usize = 3;
@@ -421,32 +479,59 @@ struct Shared {
     warmed: [OnceLock<wgpu::RenderPipeline>; WARM_UP.len()],
     /// The index in `WARM_UP` that the next thread takes.
     next: AtomicUsize,
+    /// The threads of the warm-up that run.
+    threads: AtomicUsize,
     /// Set when the renderer goes: the threads then stop.
     stop: AtomicBool,
 }
 
 impl Shared {
-    /// Makes the pipelines of `WARM_UP` that no thread has taken, one after the other, until none is left.
+    /// Makes the pipelines of `WARM_UP` that no thread has taken, one after the other, until none is left. The last
+    /// thread that stops gives back the memory that the compiles freed.
     fn warm_up(&self, device: &wgpu::Device) {
         while !self.stop.load(Ordering::Relaxed) {
             let index = self.next.fetch_add(1, Ordering::Relaxed);
             if index >= WARM_UP.len() {
-                return;
+                break;
             }
             self.warm(device, index);
+        }
+        if self.threads.fetch_sub(1, Ordering::AcqRel) == 1 {
+            give_back_free_memory();
         }
     }
 
     /// The pipeline of `WARM_UP` at `index`. The caller makes it if no thread has started it, else waits until the
     /// thread that makes it is done. A thread of the warm-up that comes to it later takes it as it is.
     fn warm(&self, device: &wgpu::Device, index: usize) -> &wgpu::RenderPipeline {
-        self.warmed[index].get_or_init(|| self.create(device, WARM_UP[index]))
+        let (key, same_shaders) = WARM_UP[index];
+        self.warmed[index].get_or_init(|| {
+            if let Some(first) = same_shaders {
+                self.warm(device, first);
+            }
+            self.create(device, key)
+        })
     }
 
     fn create(&self, device: &wgpu::Device, key: Key) -> wgpu::RenderPipeline {
         create(device, &self.modules, &self.layouts, self.source_over_alpha, key)
     }
 }
+
+/// Gives the free memory of the heaps of the C allocator back to the system. The driver compiles with memory of that
+/// allocator, which keeps a heap for each thread that allocates, and keeps the free memory of a heap after its thread
+/// stops. On radv, the heaps of the threads of the warm-up held 80 MiB after it.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn give_back_free_memory() {
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    }
+    // SAFETY: malloc_trim() takes no pointers. It gives back only memory that no allocation holds.
+    unsafe { malloc_trim(0) };
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn give_back_free_memory() {}
 
 /// Makes the pipeline of `key`, with the shader modules of `modules`.
 fn create(
