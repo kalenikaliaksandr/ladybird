@@ -289,7 +289,7 @@ pub unsafe fn lend<T, F: FnMut(&T)>(
     call((&raw mut on_lent).cast(), receive::<T, F>)
 }
 
-/// A glyph run that the GPU painter draws, with what the host needs to find the Skia font that Skia draws it with.
+/// A glyph run that the GPU painter draws, with what the host needs to find its font and how to draw it.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct FfiGlyphRun {
@@ -305,11 +305,9 @@ pub struct FfiGlyphRun {
     pub matrix_scale_y: f32,
     pub matrix_skew_x: f32,
     pub matrix_skew_y: f32,
-    /// A surface with the text settings of the one that the run is drawn into. Its text contrast and gamma change the
+    /// For `glyph_run_font`: whether the run asks for LCD masks, as it is drawn into a surface that draws LCD text,
+    /// which the host gives where the font draws LCD text. For `make_glyph_masks`: whether the font answered LCD
     /// masks.
-    pub surface: *const PaintingSurface,
-    /// For `glyph_run_font`: whether the run asks for LCD masks, which the host gives where the font draws LCD text
-    /// into the surface. For `make_glyph_masks`: whether the font answered LCD masks.
     pub lcd: bool,
     /// Whether the run is text of a 2D canvas, which is drawn without hinting and without a snap to the baseline, at
     /// a scale of 1. The context is then the WebContent of the canvas, whose canvas host holds the font.
@@ -324,7 +322,6 @@ impl FfiGlyphRun {
         font_id: u64,
         scale: f32,
         font_smoothing: u8,
-        surface: *const PaintingSurface,
         canvas_text: bool,
     ) -> Self {
         Self {
@@ -337,7 +334,6 @@ impl FfiGlyphRun {
             matrix_scale_y: 1.0,
             matrix_skew_x: 0.0,
             matrix_skew_y: 0.0,
-            surface,
             lcd: false,
             canvas_text,
         }
@@ -354,13 +350,13 @@ impl FfiGlyphRun {
     }
 }
 
-/// How Skia draws the glyphs of a run.
+/// How the glyphs of a run are drawn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub enum GlyphRunDrawing {
     /// Each glyph from a mask of coverage, which `make_glyph_masks` makes.
     Masks,
-    /// Skia draws nothing, as for an invisible font.
+    /// Nothing is drawn, as for an invisible font.
     #[default]
     Nothing,
     /// The host does not hold the font.
@@ -369,9 +365,9 @@ pub enum GlyphRunDrawing {
     ColorGlyphs,
     /// As paths, as the glyphs are too large for masks.
     Paths,
-    /// With LCD antialiasing.
+    /// With LCD antialiasing that no mask is made for: on macOS, text with subpixel antialiased font smoothing.
     SubpixelAntialiasing,
-    /// At places that were not measured, such as without subpixel positions.
+    /// At places that were not measured: on Windows, under a matrix that turns, skews or flips.
     UnmeasuredPlacement,
 }
 
@@ -505,7 +501,7 @@ pub struct FfiVideoFramePlanes {
 }
 
 /// The number of words that tell strikes apart.
-pub const STRIKE_WORDS: usize = 13;
+pub const STRIKE_WORDS: usize = 11;
 
 /// How the host draws the glyphs of a run.
 #[repr(C)]
@@ -518,8 +514,8 @@ pub struct FfiGlyphRunFont {
     pub mask_color_key: GlyphMaskColorKey,
     /// What the masks hold. LCD masks depend on the color through the top 3 bits of each channel.
     pub mask_format: GlyphMaskFormat,
-    /// Everything else that the masks depend on: the typeface, the size and style of the font, the linear part of the
-    /// matrix, and the text settings of the surface. Equal words name the same masks.
+    /// Everything else that the masks depend on: the typeface and its variations, the size and style of the font, and
+    /// the linear part of the matrix. The text settings are the same for all surfaces. Equal words name the same masks.
     pub strike: [u32; STRIKE_WORDS],
 }
 

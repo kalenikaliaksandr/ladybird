@@ -9,6 +9,7 @@
 #include <AK/Atomic.h>
 #include <AK/Math.h>
 #include <AK/NeverDestroyed.h>
+#include <AK/Once.h>
 #include <AK/ScopeGuard.h>
 #include <AK/TypeCasts.h>
 #include <Compositor/FontSkia.h>
@@ -199,11 +200,12 @@ static bool has_color_glyph_tables(Gfx::Typeface const& typeface)
 struct Gfx::FontRasterizerData final : public Gfx::RasterizerData {
     explicit FontRasterizerData(Font const& font)
         : has_color_glyphs(has_color_glyph_tables(font.typeface()))
-        , typeface(typeface_with_variations(font))
     {
     }
 
     bool has_color_glyphs { false };
+    // The Skia typeface, which only the Skia painters draw with, is made on first use.
+    OnceFlag typeface_once;
     sk_sp<SkTypeface> typeface;
 #if defined(USE_FONTCONFIG)
     // A font is drawn at one scale most of the time, and fontconfig's answer is a pure function of the family, the
@@ -265,40 +267,39 @@ void use_test_font_rendering()
 // for LCD text can depend on the desktop, which helper processes are not told. With LADYBIRD_LCD_TEXT_WITHOUT_WINDOW
 // set, surfaces get the subpixel order it names ("bgr", "vrgb", "vbgr", or else RGB) where fontconfig gives none, and
 // every font can draw LCD text.
-static SkPixelGeometry pixel_geometry_without_window()
+static Gfx::FontSubpixelOrder subpixel_order_without_window()
 {
-    static auto const geometry = [] {
+    static auto const order = [] {
         auto value = Core::Environment::get("LADYBIRD_LCD_TEXT_WITHOUT_WINDOW"sv);
         if (!value.has_value() || value->is_empty() || *value == "0"sv)
-            return kUnknown_SkPixelGeometry;
+            return Gfx::FontSubpixelOrder::None;
         if (*value == "bgr"sv)
-            return kBGR_H_SkPixelGeometry;
+            return Gfx::FontSubpixelOrder::BGR;
         if (*value == "vrgb"sv)
-            return kRGB_V_SkPixelGeometry;
+            return Gfx::FontSubpixelOrder::VerticalRGB;
         if (*value == "vbgr"sv)
-            return kBGR_V_SkPixelGeometry;
-        return kRGB_H_SkPixelGeometry;
+            return Gfx::FontSubpixelOrder::VerticalBGR;
+        return Gfx::FontSubpixelOrder::RGB;
     }();
-    return geometry;
+    return order;
+}
+
+bool font_draws_lcd_text(Gfx::Font const& font, float scale)
+{
+    return font_rendering_options(font, scale).allows_lcd_text || subpixel_order_without_window() != Gfx::FontSubpixelOrder::None;
 }
 #endif
 
 #if defined(AK_OS_LINUX) && defined(USE_FONTCONFIG)
-static SkPixelGeometry configured_pixel_geometry()
+Gfx::FontSubpixelOrder lcd_subpixel_order()
 {
-    switch (Gfx::GlobalFontConfig::the().subpixel_order()) {
-    case Gfx::FontSubpixelOrder::None:
-        return kUnknown_SkPixelGeometry;
-    case Gfx::FontSubpixelOrder::RGB:
-        return kRGB_H_SkPixelGeometry;
-    case Gfx::FontSubpixelOrder::BGR:
-        return kBGR_H_SkPixelGeometry;
-    case Gfx::FontSubpixelOrder::VerticalRGB:
-        return kRGB_V_SkPixelGeometry;
-    case Gfx::FontSubpixelOrder::VerticalBGR:
-        return kBGR_V_SkPixelGeometry;
-    }
-    VERIFY_NOT_REACHED();
+    if (s_use_test_font_rendering)
+        return Gfx::FontSubpixelOrder::None;
+    static auto const order = [] {
+        auto order = Gfx::GlobalFontConfig::the().subpixel_order();
+        return order == Gfx::FontSubpixelOrder::None ? subpixel_order_without_window() : order;
+    }();
+    return order;
 }
 #endif
 
@@ -306,13 +307,10 @@ SkSurfaceProps skia_text_surface_properties(u32 flags, [[maybe_unused]] bool all
 {
     auto geometry = kUnknown_SkPixelGeometry;
 #if defined(AK_OS_LINUX) && defined(USE_FONTCONFIG)
-    if (allows_lcd_text && !s_use_test_font_rendering) {
-        static auto const configured_geometry = [] {
-            auto geometry = configured_pixel_geometry();
-            return geometry == kUnknown_SkPixelGeometry ? pixel_geometry_without_window() : geometry;
-        }();
-        geometry = configured_geometry;
-    }
+    // NB: In the order of Gfx::FontSubpixelOrder.
+    static constexpr SkPixelGeometry geometries[] = { kUnknown_SkPixelGeometry, kRGB_H_SkPixelGeometry, kBGR_H_SkPixelGeometry, kRGB_V_SkPixelGeometry, kBGR_V_SkPixelGeometry };
+    if (allows_lcd_text)
+        geometry = geometries[to_underlying(lcd_subpixel_order())];
 #endif
 #if defined(AK_OS_LINUX)
     // Skia's default sRGB text gamma makes partially covered pixels too bright on dark backgrounds.
@@ -331,6 +329,7 @@ bool font_has_color_glyphs(Gfx::Font const& font)
 Optional<SkFont> skia_font(Gfx::Font const& font, float scale, [[maybe_unused]] bool requests_lcd_text)
 {
     auto& data = font_data(font);
+    call_once(data.typeface_once, [&] { data.typeface = typeface_with_variations(font); });
     if (!data.typeface)
         return {};
 
@@ -348,7 +347,7 @@ Optional<SkFont> skia_font(Gfx::Font const& font, float scale, [[maybe_unused]] 
     auto options = rendering_options(font, scale, data);
     sk_font.setHinting(to_skia_hinting(options.hinting_style));
     sk_font.setForceAutoHinting(options.force_autohinting);
-    if (requests_lcd_text && (options.allows_lcd_text || pixel_geometry_without_window() != kUnknown_SkPixelGeometry))
+    if (requests_lcd_text && font_draws_lcd_text(font, scale))
         sk_font.setEdging(SkFont::Edging::kSubpixelAntiAlias);
 #endif
 

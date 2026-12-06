@@ -2258,7 +2258,6 @@ impl CanvasPlayer {
             font_id,
             1.0,
             CANVAS_FONT_SMOOTHING,
-            Rc::as_ptr(&self.surface),
             true,
         )
     }
