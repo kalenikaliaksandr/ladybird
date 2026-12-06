@@ -68,6 +68,71 @@ pub fn limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
     }
 }
 
+fn instance_descriptor(backend_options: wgpu::BackendOptions) -> wgpu::InstanceDescriptor {
+    wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        // wgpu validates each call in every build. Debug builds also turn on the driver's validation layer, where the
+        // system has it, and pass labels to the driver.
+        flags: if cfg!(debug_assertions) {
+            wgpu::InstanceFlags::DEBUG | wgpu::InstanceFlags::VALIDATION
+        } else {
+            wgpu::InstanceFlags::empty()
+        },
+        backend_options,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    }
+}
+
+/// Makes an instance in which D3D12 compiles shaders with `shader_compiler`. Also tells whether D3D12 started in it:
+/// wgpu leaves out a backend that does not start, as D3D12 where its shader compiler does not load.
+#[cfg(windows)]
+fn instance_with_compiler(shader_compiler: wgpu::Dx12Compiler) -> (wgpu::Instance, bool) {
+    let instance = wgpu::Instance::new(instance_descriptor(wgpu::BackendOptions {
+        dx12: wgpu::Dx12BackendOptions {
+            shader_compiler,
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    // SAFETY: The instance of the backend is only asked for, not used.
+    let has_direct3d_12 = unsafe { instance.as_hal::<wgpu::hal::api::Dx12>() }.is_some();
+    (instance, has_direct3d_12)
+}
+
+/// Makes the instance for a GPU, in which D3D12 compiles shaders with DXC from the `dxcompiler.dll` that the build puts
+/// next to the executable. Where DXC does not load, D3D12 compiles them with FXC, which Windows has, but which takes
+/// several times as long: seconds for the shaders of a first page.
+#[cfg(windows)]
+fn instance_that_compiles_with_dxc() -> wgpu::Instance {
+    static LOG_FXC: std::sync::Once = std::sync::Once::new();
+    let dxc_path = std::env::current_exe().ok().and_then(|executable| {
+        executable
+            .with_file_name("dxcompiler.dll")
+            .into_os_string()
+            .into_string()
+            .ok()
+    });
+    if let Some(dxc_path) = &dxc_path {
+        let (instance, has_direct3d_12) = instance_with_compiler(wgpu::Dx12Compiler::DynamicDxc {
+            dxc_path: dxc_path.clone(),
+        });
+        if has_direct3d_12 {
+            return instance;
+        }
+    }
+    let (instance, has_direct3d_12) = instance_with_compiler(wgpu::Dx12Compiler::Fxc);
+    if has_direct3d_12 {
+        LOG_FXC.call_once(|| {
+            let _ = writeln!(
+                std::io::stderr(),
+                "Compositor: Unable to load DXC from {}, so wgpu compiles shaders with FXC, which takes longer",
+                dxc_path.as_deref().unwrap_or("the directory of the executable")
+            );
+        });
+    }
+    instance
+}
+
 /// The color that the self-check clears to. Each channel converts to a float and back without a change.
 const SELF_CHECK_COLOR: [u8; 4] = [0x33, 0x66, 0x99, 0xff];
 
@@ -75,17 +140,15 @@ impl GpuDevice {
     /// Opens a device on the adapter that `choice` names, through `open` where it is given. A system without a usable
     /// adapter gives an error. The process does not exit yet when the device is lost, see `exit_when_lost()`.
     pub fn create(choice: AdapterChoice<'_>, open: Option<OpenDevice<'_>>) -> Result<Self, String> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY,
-            // wgpu validates each call in every build. Debug builds also turn on the driver's validation layer, where
-            // the system has it, and pass labels to the driver.
-            flags: if cfg!(debug_assertions) {
-                wgpu::InstanceFlags::DEBUG | wgpu::InstanceFlags::VALIDATION
-            } else {
-                wgpu::InstanceFlags::empty()
-            },
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
+        // WARP, the software adapter of D3D12, runs some shaders that DXC compiles far slower than those of FXC: the
+        // frame of a page with one gradient came 22 s later. So only a GPU gets DXC.
+        #[cfg(windows)]
+        let instance = match choice {
+            AdapterChoice::Default(_) => instance_that_compiles_with_dxc(),
+            AdapterChoice::Software => instance_with_compiler(wgpu::Dx12Compiler::Fxc).0,
+        };
+        #[cfg(not(windows))]
+        let instance = wgpu::Instance::new(instance_descriptor(wgpu::BackendOptions::default()));
 
         let mut adapters = ready_now(instance.enumerate_adapters(wgpu::Backends::PRIMARY))?;
         let device_type = |adapter: &wgpu::Adapter| adapter.get_info().device_type;
@@ -95,6 +158,9 @@ impl GpuDevice {
                 .find(|adapter| device_type(adapter) == wgpu::DeviceType::Cpu)
                 .ok_or("No adapter runs on the CPU")?,
             AdapterChoice::Default(is_preferred) => {
+                // WARP is only taken as the software adapter, in an instance with FXC, also where it is preferred.
+                #[cfg(windows)]
+                adapters.retain(|adapter| device_type(adapter) != wgpu::DeviceType::Cpu);
                 let index = adapters
                     .iter()
                     .position(is_preferred)
