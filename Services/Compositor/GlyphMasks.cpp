@@ -311,7 +311,7 @@ constexpr StringView color_classes_name = "by_color_class"sv;
 #    else
 using PlatformMaskFallback = FreeTypeMaskFallback;
 constexpr StringView platform_producer = "freetype"sv;
-constexpr Array<StringView, to_underlying(FreeTypeMaskFallback::Count)> fallback_names { "no_font_data"sv, "face_not_loaded"sv, "not_scalable"sv, "glyph_not_loaded"sv };
+constexpr Array<StringView, to_underlying(FreeTypeMaskFallback::Count)> fallback_names { "no_font_data"sv, "face_not_loaded"sv, "glyph_not_loaded"sv };
 constexpr StringView color_classes_name = "by_luminance_class"sv;
 #    endif
 
@@ -381,6 +381,10 @@ struct GlyphMaskTotals {
     // The masks that FreeType makes for the fonts of fontconfig, and those that it leaves to Skia.
     u64 masks_from_freetype { 0 };
     u64 masks_left_by_freetype { 0 };
+#    else
+    // Of all masks, those of faces of bitmaps only, by who made them.
+    u64 bitmap_masks_from_platform { 0 };
+    u64 bitmap_masks_left_to_skia { 0 };
 #    endif
     // Runs whose surface has other text settings than those that the coverage of FreeType is adjusted for.
     u64 runs_with_other_text_settings { 0 };
@@ -415,6 +419,8 @@ void log_totals()
     builder.appendff("}},\"runs_with_other_text_settings\":{}", totals.runs_with_other_text_settings);
 #    if defined(AK_OS_MACOS)
     builder.appendff(",\"masks_from_freetype\":{},\"masks_left_by_freetype\":{}", totals.masks_from_freetype, totals.masks_left_by_freetype);
+#    else
+    builder.appendff(",\"bitmap_masks\":{{\"from_freetype\":{},\"left_to_skia\":{}}}", totals.bitmap_masks_from_platform, totals.bitmap_masks_left_to_skia);
 #    endif
     if (totals.timed_masks > 0) {
         builder.appendff(",\"timed_masks\":{},\"{}_us_per_mask\":{:.3},\"skia_us_per_mask\":{:.3}", totals.timed_masks, platform_producer,
@@ -663,7 +669,9 @@ void check_lcd_masks(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, Fre
     one_channel.resize(requests.size());
     three_channels.resize(requests.size());
     Vector<FreeTypeLeftOver> left_over;
-    make_glyph_masks_with_freetype(font, run, settings, color, requests, &one_channel, capture_mask, left_over);
+    // NB: A face of bitmaps only makes no masks of three channels.
+    if (make_glyph_masks_with_freetype(font, run, settings, color, requests, &one_channel, capture_mask, left_over))
+        return;
     make_lcd_glyph_masks_with_freetype(font, run, settings, order, color, requests, &three_channels, capture_mask, left_over);
     auto& check = totals().lcd;
     for (size_t i = 0; i < requests.size(); ++i) {
@@ -762,6 +770,25 @@ static FreeTypeMaskSettings freetype_settings_of_run([[maybe_unused]] Gfx::Font 
 
 #    if defined(AK_OS_LINUX)
 
+enum class MaskKind : u8 {
+    Outlines,
+    Bitmaps,
+};
+
+// Counts the masks of a run that FreeType made, and those that it left to Skia.
+static void count_freetype_masks(MaskKind kind, size_t requested, Vector<FreeTypeLeftOver> const& left_over)
+{
+    auto& totals = ::Compositor::totals();
+    for (auto const& left : left_over)
+        ++totals.masks_left_to_skia[to_underlying(left.reason)];
+    auto made = requested - left_over.size();
+    totals.masks_from_platform += made;
+    if (kind == MaskKind::Bitmaps) {
+        totals.bitmap_masks_from_platform += made;
+        totals.bitmap_masks_left_to_skia += left_over.size();
+    }
+}
+
 // Makes LCD masks with FreeType, and has Skia make gray coverage for the glyphs that FreeType leaves over. Answers
 // false where FreeType does not make LCD masks for the surface.
 static bool make_lcd_glyph_masks_from_freetype(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, SkSurfaceProps const& properties, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, void* receiver, GlyphMaskReceiver receive)
@@ -769,14 +796,11 @@ static bool make_lcd_glyph_masks_from_freetype(Gfx::Font const& font, RustFFI::F
     if (!freetype_makes_lcd_masks(properties))
         return false;
     auto settings = freetype_settings_of_run(font, run);
-    auto& totals = ::Compositor::totals();
-    ++totals.runs;
+    ++totals().runs;
     Vector<FreeTypeLeftOver> left_over;
-    make_lcd_glyph_masks_with_freetype(font, run, settings, subpixel_order_of(properties.pixelGeometry()), color, requests, receiver, receive, left_over);
+    bool from_bitmaps = make_lcd_glyph_masks_with_freetype(font, run, settings, subpixel_order_of(properties.pixelGeometry()), color, requests, receiver, receive, left_over);
     make_left_over_masks_with_skia(font, run, properties, color, requests, left_over, receiver, receive);
-    for (auto const& left : left_over)
-        ++totals.masks_left_to_skia[to_underlying(left.reason)];
-    totals.masks_from_platform += requests.size() - left_over.size();
+    count_freetype_masks(from_bitmaps ? MaskKind::Bitmaps : MaskKind::Outlines, requests.size(), left_over);
     log_totals_if_due();
     return true;
 }
@@ -811,20 +835,19 @@ static bool make_glyph_masks_from_freetype(Gfx::Font const& font, RustFFI::FfiGl
     ++totals.runs;
 
     Vector<FreeTypeLeftOver> left_over;
+    [[maybe_unused]] bool from_bitmaps = false;
     if (producer == MaskProducer::Platform) {
-        make_glyph_masks_with_freetype(font, run, settings, color, requests, receiver, receive, left_over);
+        from_bitmaps = make_glyph_masks_with_freetype(font, run, settings, color, requests, receiver, receive, left_over);
         make_left_over_masks_with_skia(font, run, properties, color, requests, left_over, receiver, receive);
     } else {
         auto make_with_freetype = [&](void* masks, GlyphMaskReceiver capture) {
-            make_glyph_masks_with_freetype(font, run, settings, color, requests, masks, capture, left_over);
+            from_bitmaps = make_glyph_masks_with_freetype(font, run, settings, color, requests, masks, capture, left_over);
             return left_over.is_empty();
         };
         make_glyph_masks_differentially(font, run, properties, color, requests, false, luminance_class_of(color), settings_label(font, run, settings), "FreeType"sv, make_with_freetype, receiver, receive);
     }
 #    if defined(AK_OS_LINUX)
-    for (auto const& left : left_over)
-        ++totals.masks_left_to_skia[to_underlying(left.reason)];
-    totals.masks_from_platform += requests.size() - left_over.size();
+    count_freetype_masks(from_bitmaps ? MaskKind::Bitmaps : MaskKind::Outlines, requests.size(), left_over);
     if (auto directory = lcd_dump_directory(); directory.has_value())
         check_lcd_masks(font, run, settings, color, requests, *directory);
 #    else

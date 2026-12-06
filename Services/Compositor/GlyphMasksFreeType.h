@@ -21,9 +21,7 @@ enum class FreeTypeMaskFallback : u8 {
     NoFontData,
     // FreeType does not load the face, or its variations.
     FaceNotLoaded,
-    // The face has no outlines, as a font of bitmaps only.
-    NotScalable,
-    // The glyph does not load, or has no outline.
+    // The glyph does not load, or has no outline or bitmap.
     GlyphNotLoaded,
     Count,
 };
@@ -42,15 +40,17 @@ struct FreeTypeLeftOver {
 
 // Makes the masks of the requests with FreeType, as make_glyph_masks() hands them to the receiver: the coverage of the
 // outline of each glyph under the scale of the run, the matrix of the run and the synthesis of the font, at the
-// quarters of a pixel of the request, adjusted for the luminance class of the color. Appends the requests that it does
-// not make to `left_over`. The GPU painter calls this on one thread only.
-void make_glyph_masks_with_freetype(Gfx::Font const&, RustFFI::FfiGlyphRun const&, FreeTypeMaskSettings, Gfx::Color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest>, void* receiver, GlyphMaskReceiver, Vector<FreeTypeLeftOver>& left_over);
+// quarters of a pixel of the request, adjusted for the luminance class of the color. A face of bitmaps only takes the
+// bitmaps of the strike that suits the size best, resampled to the size, and a synthetic bold grows them by a pixel of
+// the strike. Appends the requests that it does not make to `left_over`, and answers whether the face has bitmaps only.
+// The GPU painter calls this on one thread only.
+bool make_glyph_masks_with_freetype(Gfx::Font const&, RustFFI::FfiGlyphRun const&, FreeTypeMaskSettings, Gfx::Color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest>, void* receiver, GlyphMaskReceiver, Vector<FreeTypeLeftOver>& left_over);
 
 // As make_glyph_masks_with_freetype(), but each mask has three bytes per pixel: the coverage of the red, the green and
 // the blue part of the pixel, for parts in the order given. The coverage of each part is adjusted by the top 3 bits of
 // the channel of the color, and kept to the steps of LCD text for the alpha of the color. FreeType filters the coverage
 // with the LCD filter of fontconfig where its build has LCD filters; otherwise it renders each part from the outline at
-// its place.
-void make_lcd_glyph_masks_with_freetype(Gfx::Font const&, RustFFI::FfiGlyphRun const&, FreeTypeMaskSettings, Gfx::FontSubpixelOrder, Gfx::Color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest>, void* receiver, GlyphMaskReceiver, Vector<FreeTypeLeftOver>& left_over);
+// its place. A face of bitmaps only gets masks of one byte per pixel.
+bool make_lcd_glyph_masks_with_freetype(Gfx::Font const&, RustFFI::FfiGlyphRun const&, FreeTypeMaskSettings, Gfx::FontSubpixelOrder, Gfx::Color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest>, void* receiver, GlyphMaskReceiver, Vector<FreeTypeLeftOver>& left_over);
 
 }
