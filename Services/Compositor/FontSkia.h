@@ -16,6 +16,7 @@ class SkSurfaceProps;
 namespace Gfx {
 
 struct FontRenderingOptions;
+enum class FontSubpixelOrder;
 
 }
 #endif
@@ -39,6 +40,14 @@ bool uses_test_font_rendering();
 #if defined(USE_FONTCONFIG)
 // How glyphs of the font are hinted at the scale: as fontconfig says, or with the fixed settings of tests.
 Gfx::FontRenderingOptions font_rendering_options(Gfx::Font const&, float scale);
+
+// Whether the glyphs of the font at the scale are drawn as LCD text into a surface that allows LCD text.
+bool font_draws_lcd_text(Gfx::Font const&, float scale);
+#endif
+
+#if defined(AK_OS_LINUX) && defined(USE_FONTCONFIG)
+// The order of the parts of a pixel in surfaces that allow LCD text. None where they draw no LCD text.
+Gfx::FontSubpixelOrder lcd_subpixel_order();
 #endif
 
 // Whether the typeface of the font has glyphs in color: a COLR, CBDT, sbix or SVG table.

@@ -2086,7 +2086,7 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
                 font->drawing = RustFFI::GlyphRunDrawing::UnknownFont;
                 return;
             }
-            *font = describe_glyph_run_font(*drawn_font, *run, canvas_of(run->surface).getTopProps()); },
+            *font = describe_glyph_run_font(*drawn_font, *run); },
         .glyph_run_gfx_font = [](void* host, RustFFI::FfiGlyphRun const* run) -> void const* { return state_of(host).font_of_glyph_run(*run); },
         .make_glyph_masks = [](void* host, RustFFI::FfiGlyphRun const* run, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, void* receiver, GlyphMaskReceiver receive) {
             auto const* font = state_of(host).font_of_glyph_run(*run);
@@ -2095,7 +2095,7 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
                     receive(receiver, i, { 0, 0, -1, -1 }, {});
                 return;
             }
-            make_glyph_masks(*font, *run, canvas_of(run->surface).getTopProps(), color, requests, receiver, receive); },
+            make_glyph_masks(*font, *run, color, requests, receiver, receive); },
         .create_store = [](void* host, u64 context_id, RustFFI::StoreKind kind, Gfx::IntSize size, RustFFI::FfiNewStore* new_store) { return state_of(host).create_store(Context { context_id }, kind, size, *new_store); },
         .publish_stores = [](void* host, u64 presentation_id, u64 context_id, bool added, ReadonlySpan<i32> bitmap_ids, ReadonlySpan<void*> images) { state_of(host).publish_stores(PresentationId { presentation_id }, Context { context_id }, added, bitmap_ids, images); },
         .retire_published_stores = [](void* host, u64 presentation_id, u64 context_id, ReadonlySpan<i32> bitmap_ids) { state_of(host).retire_published_stores(PresentationId { presentation_id }, Context { context_id }, bitmap_ids); },

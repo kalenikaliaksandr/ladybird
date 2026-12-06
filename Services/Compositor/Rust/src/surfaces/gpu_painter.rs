@@ -3530,15 +3530,7 @@ impl<'a> GpuPainter<'a> {
     }
 
     fn glyph_request(&self, font_id: u64, scale: f32, font_smoothing: u8) -> FfiGlyphRun {
-        FfiGlyphRun::new(
-            self.context_id,
-            self.resources,
-            font_id,
-            scale,
-            font_smoothing,
-            Rc::as_ptr(&self.target),
-            false,
-        )
+        FfiGlyphRun::new(self.context_id, self.resources, font_id, scale, font_smoothing, false)
     }
 
     /// The matrix of the canvas as the matrix of a run, after the quarter turn of a vertical run.
