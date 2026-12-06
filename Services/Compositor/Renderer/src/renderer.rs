@@ -1273,7 +1273,7 @@ impl Renderer {
     fn convert_video_frame(&mut self, texture: &Texture, frame: &VideoFrame<'_>) -> Result<(), ImageError> {
         let video = self
             .video
-            .get_or_insert_with(|| VideoConverter::new(&self.device, &self.pipelines.layouts.video_planes));
+            .get_or_insert_with(|| VideoConverter::new(&self.device, &self.pipelines.layouts().video_planes));
         let (set, uploads) = video.take_set(&self.device, frame).map_err(image_error)?;
         self.frame.record_clear_of(&self.device, &texture.texture);
         for upload in uploads {

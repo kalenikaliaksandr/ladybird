@@ -11,7 +11,7 @@
 //! see `Pipelines::new()`. So a renderer pays for no pipeline that it never uses.
 //!
 //! Where shader compiles are slow, threads can make the pipelines that pages often need ahead of their first use, see
-//! `WarmUp`.
+//! `WARM_UP`.
 
 use crate::blend::{Program, RareKey, SourceOverAlpha};
 use crate::blur::{BlurFormat, BlurInstance, BlurPass};
@@ -23,8 +23,8 @@ use crate::renderer::{ImagePipeline, MaskQuads, Pipeline, TEXTURE_FORMAT};
 use crate::shadow::ShadowInstance;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// A pipeline. A bool named `clipped` tells if it is the variant for draws with a clip, see clip.wgsl.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -78,8 +78,9 @@ pub(crate) enum Module {
 
 const MODULES: usize = Module::Video as usize + 1;
 
-/// The shader modules made so far, by `Module`, then the same modules with dual-source blending, see `Module::source()`.
-type Modules = [Option<wgpu::ShaderModule>; 2 * MODULES];
+/// The shader modules, by `Module`, then the same modules with dual-source blending, see `Module::source()`. The first
+/// thread that needs a module makes it.
+type Modules = [OnceLock<wgpu::ShaderModule>; 2 * MODULES];
 
 const DESTINATION: &str = include_str!("destination.wgsl");
 
@@ -293,13 +294,9 @@ impl Hasher for KeyHasher {
 
 /// The pipelines and the shader modules that the renderer made.
 pub(crate) struct Pipelines {
-    modules: Modules,
-    pub(crate) layouts: Layouts,
-    /// How the pipelines of source-over blend their alpha, which the device tells.
-    source_over_alpha: SourceOverAlpha,
+    /// What the renderer shares with the threads of the warm-up.
+    shared: Arc<Shared>,
     pipelines: HashMap<Key, wgpu::RenderPipeline, BuildHasherDefault<KeyHasher>>,
-    /// The pipelines that threads make ahead of their first use, if the renderer started them.
-    warm_up: Option<Arc<WarmUp>>,
 }
 
 impl Pipelines {
@@ -315,26 +312,45 @@ impl Pipelines {
     ];
 
     /// Makes the pipelines of a first frame, so that it does not wait for them. With `warm_up`, threads make them and
-    /// the pipelines of `WARM_UP` instead, and this returns at once, see `WarmUp`.
+    /// the pipelines of `WARM_UP` instead, and this returns at once.
     pub(crate) fn new(
         device: &wgpu::Device,
         layouts: Layouts,
         source_over_alpha: SourceOverAlpha,
         warm_up: bool,
     ) -> Self {
-        let mut pipelines = Self {
-            warm_up: warm_up.then(|| WarmUp::start(device, &layouts, source_over_alpha)),
-            modules: std::array::from_fn(|_| None),
+        let shared = Arc::new(Shared {
             layouts,
             source_over_alpha,
+            modules: std::array::from_fn(|_| OnceLock::new()),
+            warmed: std::array::from_fn(|_| OnceLock::new()),
+            next: AtomicUsize::new(0),
+            stop: AtomicBool::new(false),
+        });
+        if warm_up {
+            let threads = std::thread::available_parallelism().map_or(1, |cores| cores.get().saturating_sub(1));
+            for _ in 0..threads.clamp(1, WARM_UP_THREADS) {
+                let (shared, device) = (shared.clone(), device.clone());
+                // Without the thread, the renderer makes each pipeline on first use, as it does without a warm-up.
+                let _ = std::thread::Builder::new()
+                    .name("Pipeline warm-up".to_string())
+                    .spawn(move || shared.warm_up(&device));
+            }
+        }
+        let mut pipelines = Self {
+            shared,
             pipelines: HashMap::default(),
         };
-        if pipelines.warm_up.is_none() {
+        if !warm_up {
             for key in Self::FIRST_FRAME {
                 pipelines.make(device, key);
             }
         }
         pipelines
+    }
+
+    pub(crate) fn layouts(&self) -> &Layouts {
+        &self.shared.layouts
     }
 
     /// The pipelines that `make()` made.
@@ -347,14 +363,15 @@ impl Pipelines {
         self.pipelines.get(&key)
     }
 
-    /// Makes the pipeline if it does not exist yet, or takes it from the threads of the warm-up. Returns true if it did.
+    /// Makes the pipeline if it does not exist yet, or takes it from the warm-up, after a wait while a thread makes it.
+    /// Returns true if it did.
     pub(crate) fn make(&mut self, device: &wgpu::Device, key: Key) -> bool {
         if self.pipelines.contains_key(&key) {
             return false;
         }
-        let pipeline = match self.warm_up.as_ref().and_then(|warm_up| warm_up.take(key)) {
-            Some(pipeline) => pipeline,
-            None => create(device, &mut self.modules, &self.layouts, self.source_over_alpha, key),
+        let pipeline = match WARM_UP.iter().position(|warm| *warm == key) {
+            Some(index) => self.shared.warm(device, index).clone(),
+            None => self.shared.create(device, key),
         };
         self.pipelines.insert(key, pipeline);
         true
@@ -364,9 +381,7 @@ impl Pipelines {
 impl Drop for Pipelines {
     fn drop(&mut self) {
         // The threads finish the pipeline that each makes, and then stop.
-        if let Some(warm_up) = &self.warm_up {
-            warm_up.stop.store(true, Ordering::Relaxed);
-        }
+        self.shared.stop.store(true, Ordering::Relaxed);
     }
 }
 
@@ -396,123 +411,47 @@ const WARM_UP: [Key; 14] = [
 /// The most threads that a warm-up starts.
 const WARM_UP_THREADS: usize = 3;
 
-/// The state of a pipeline of `WARM_UP`.
-enum Slot {
-    /// No thread has started it.
-    Waiting,
-    /// A thread of the warm-up makes it.
-    Making,
-    Made(wgpu::RenderPipeline),
-    /// The renderer took it, or makes it itself.
-    Taken,
-}
-
-/// Threads that make the pipelines of `WARM_UP` before the renderer needs them.
-///
-/// D3D12 compiles the HLSL of each shader in each process again, which takes seconds for the largest shaders of the
-/// renderer with FXC. The threads take the pipelines in order, each the first that no thread has started. Where the
-/// renderer needs a pipeline that a thread makes, it waits for that pipeline; where it needs one that no thread has
-/// started, it makes it itself, and the threads leave it out.
-struct WarmUp {
-    /// By the index in `WARM_UP`.
-    slots: Mutex<[Slot; WARM_UP.len()]>,
-    /// Signals each pipeline that a thread made or gave up.
-    changed: Condvar,
+/// What the renderer and the threads of the warm-up share.
+struct Shared {
+    layouts: Layouts,
+    /// How the pipelines of source-over blend their alpha, which the device tells.
+    source_over_alpha: SourceOverAlpha,
+    modules: Modules,
+    /// The pipelines of `WARM_UP`, by their index.
+    warmed: [OnceLock<wgpu::RenderPipeline>; WARM_UP.len()],
+    /// The index in `WARM_UP` that the next thread takes.
+    next: AtomicUsize,
     /// Set when the renderer goes: the threads then stop.
     stop: AtomicBool,
 }
 
-impl WarmUp {
-    fn start(device: &wgpu::Device, layouts: &Layouts, alpha: SourceOverAlpha) -> Arc<Self> {
-        let warm_up = Arc::new(Self {
-            slots: Mutex::new(std::array::from_fn(|_| Slot::Waiting)),
-            changed: Condvar::new(),
-            stop: AtomicBool::new(false),
-        });
-        let threads = std::thread::available_parallelism().map_or(1, |cores| cores.get().saturating_sub(1));
-        for _ in 0..threads.clamp(1, WARM_UP_THREADS) {
-            let (warm_up, device, layouts) = (warm_up.clone(), device.clone(), layouts.clone());
-            // Without the thread, the renderer makes each pipeline on first use, as it does without a warm-up.
-            let _ = std::thread::Builder::new()
-                .name("Pipeline warm-up".to_string())
-                .spawn(move || warm_up.run(&device, &layouts, alpha));
-        }
-        warm_up
-    }
-
-    fn lock(&self) -> MutexGuard<'_, [Slot; WARM_UP.len()]> {
-        self.slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Makes the pipelines that no thread has started, one after the other, until none is left.
-    fn run(&self, device: &wgpu::Device, layouts: &Layouts, alpha: SourceOverAlpha) {
-        let mut modules: Modules = std::array::from_fn(|_| None);
-        loop {
-            let index = {
-                let mut slots = self.lock();
-                let Some(index) = slots.iter().position(|slot| matches!(slot, Slot::Waiting)) else {
-                    return;
-                };
-                if self.stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                slots[index] = Slot::Making;
-                index
-            };
-            // If the thread unwinds, the slot goes back to Waiting, so that the renderer does not wait for it.
-            let mut claim = Claim {
-                warm_up: self,
-                index,
-                pipeline: None,
-            };
-            claim.pipeline = Some(create(device, &mut modules, layouts, alpha, WARM_UP[index]));
-        }
-    }
-
-    /// The pipeline of `key` if a thread made it, after a wait while a thread makes it. None if `key` is not in
-    /// `WARM_UP` or no thread started it: the caller then makes it, and the threads leave it out.
-    fn take(&self, key: Key) -> Option<wgpu::RenderPipeline> {
-        let index = WARM_UP.iter().position(|warm| *warm == key)?;
-        let mut slots = self.lock();
-        loop {
-            match std::mem::replace(&mut slots[index], Slot::Taken) {
-                Slot::Made(pipeline) => return Some(pipeline),
-                Slot::Waiting | Slot::Taken => return None,
-                Slot::Making => {
-                    slots[index] = Slot::Making;
-                    slots = self
-                        .changed
-                        .wait(slots)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                }
+impl Shared {
+    /// Makes the pipelines of `WARM_UP` that no thread has taken, one after the other, until none is left.
+    fn warm_up(&self, device: &wgpu::Device) {
+        while !self.stop.load(Ordering::Relaxed) {
+            let index = self.next.fetch_add(1, Ordering::Relaxed);
+            if index >= WARM_UP.len() {
+                return;
             }
+            self.warm(device, index);
         }
     }
-}
 
-/// A pipeline of `WARM_UP` that a thread makes. Its drop puts the pipeline into the slot, or gives the slot back if the
-/// thread unwinds before it made the pipeline.
-struct Claim<'a> {
-    warm_up: &'a WarmUp,
-    index: usize,
-    pipeline: Option<wgpu::RenderPipeline>,
-}
+    /// The pipeline of `WARM_UP` at `index`. The caller makes it if no thread has started it, else waits until the
+    /// thread that makes it is done. A thread of the warm-up that comes to it later takes it as it is.
+    fn warm(&self, device: &wgpu::Device, index: usize) -> &wgpu::RenderPipeline {
+        self.warmed[index].get_or_init(|| self.create(device, WARM_UP[index]))
+    }
 
-impl Drop for Claim<'_> {
-    fn drop(&mut self) {
-        let mut slots = self.warm_up.lock();
-        slots[self.index] = match self.pipeline.take() {
-            Some(pipeline) => Slot::Made(pipeline),
-            None => Slot::Waiting,
-        };
-        self.warm_up.changed.notify_all();
+    fn create(&self, device: &wgpu::Device, key: Key) -> wgpu::RenderPipeline {
+        create(device, &self.modules, &self.layouts, self.source_over_alpha, key)
     }
 }
 
 /// Makes the pipeline of `key`, with the shader modules of `modules`.
 fn create(
     device: &wgpu::Device,
-    modules: &mut Modules,
+    modules: &Modules,
     layouts: &Layouts,
     alpha: SourceOverAlpha,
     key: Key,
@@ -656,7 +595,7 @@ fn create(
         ),
     };
     let dual = matches!(key, Key::Rare(rare) if rare.output.dual_mode().is_some());
-    let module = modules[module as usize + usize::from(dual) * MODULES].get_or_insert_with(|| {
+    let module = modules[module as usize + usize::from(dual) * MODULES].get_or_init(|| {
         device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("compositor_renderer"),
             source: wgpu::ShaderSource::Wgsl(module.source(dual).into()),
