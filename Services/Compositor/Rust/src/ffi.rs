@@ -81,9 +81,9 @@ pub struct FfiRendererVulkanDevice {
     pub presentation_is_on_this_device: bool,
 }
 
-/// Opens the device of the renderer, or gives null after it logs why it cannot. An empty identity prefers no GPU.
-/// With `shares_textures`, the stores that the presentation shares are to be textures of the device where it can share
-/// them.
+/// Opens the device of the renderer, on the software adapter where the GPU does not work, or gives null after it logs
+/// why none opens. An empty identity prefers no GPU. With `shares_textures`, the stores that the presentation shares are
+/// to be textures of the device where it can share them.
 #[unsafe(no_mangle)]
 pub extern "C" fn compositor_renderer_gpu_device_create(
     preferred_device_identity: ak::Span<'_, u8>,
@@ -104,10 +104,10 @@ pub extern "C" fn compositor_renderer_gpu_device_create(
     }
 }
 
-/// Logs whether the device draws, as checked before or in the sandbox.
+/// Logs whether the device draws in the sandbox. Before the sandbox, `compositor_renderer_gpu_device_create` checks it.
 #[unsafe(no_mangle)]
-pub extern "C" fn compositor_renderer_gpu_device_self_check(device: &RendererGpuDevice, sandboxed: bool) {
-    renderer_device::log_self_check(&device.device, sandboxed);
+pub extern "C" fn compositor_renderer_gpu_device_self_check_in_sandbox(device: &RendererGpuDevice) {
+    renderer_device::log_self_check_in_sandbox(&device.device);
 }
 
 /// Writes the objects that C++ makes the images of the stores that the presentation shares with, and answers whether

@@ -540,7 +540,7 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
         },
     });
     args_parser.add_option(use_software_wgpu_adapter, "With wgpu_painting, paint on the software Vulkan device, such as llvmpipe", "wgpu-software-adapter");
-    args_parser.add_option(wgpu_self_check, "With wgpu_painting, check that wgpu draws, before and after the sandbox is in place", "wgpu-self-check");
+    args_parser.add_option(wgpu_self_check, "With wgpu_painting, check that wgpu still draws once the sandbox is in place", "wgpu-self-check");
     args_parser.add_option(force_fontconfig, "Force using fontconfig for font loading", "force-fontconfig");
     args_parser.add_option(collect_garbage_on_every_allocation, "Collect garbage after every JS heap allocation", "collect-garbage-on-every-allocation", 'g');
     args_parser.add_option(disable_scrollbar_painting, "Don't paint horizontal or vertical scrollbars on the main viewport", "disable-scrollbar-painting");

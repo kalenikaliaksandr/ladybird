@@ -65,7 +65,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     bool use_software_wgpu_adapter = false;
     args_parser.add_option(use_software_wgpu_adapter, "With wgpu_painting, paint on the software Vulkan device", "wgpu-software-adapter");
     bool wgpu_self_check = false;
-    args_parser.add_option(wgpu_self_check, "With wgpu_painting, check that wgpu draws, before and after the sandbox is in place", "wgpu-self-check");
+    args_parser.add_option(wgpu_self_check, "With wgpu_painting, check that wgpu still draws once the sandbox is in place", "wgpu-self-check");
     args_parser.parse(arguments);
 
     auto stats_log = TRY(Core::StatsLog::create(stats_log_directory, "ladybird-gpu"sv));
@@ -146,8 +146,9 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         // them in shared memory.
         auto shares_frames_in_gpu_memory = features.is_enabled(PlatformFeatures::Feature::GpuPainting) && !enable_test_mode && !use_software_wgpu_adapter;
         renderer_gpu_device = Compositor::RustFFI::compositor_renderer_gpu_device_create(preferred_device_identity, use_software_wgpu_adapter, shares_frames_in_gpu_memory);
-        if (renderer_gpu_device && wgpu_self_check)
-            Compositor::RustFFI::compositor_renderer_gpu_device_self_check(renderer_gpu_device, false);
+        // FIXME: Where no wgpu device opens, not even on the software adapter, Skia paints. Remove this case with Skia.
+        if (!renderer_gpu_device && stats_log)
+            stats_log->event("skia_paints_without_wgpu_device"sv, {});
 #    ifdef USE_VULKAN_DMABUF_IMAGES
         Compositor::RustFFI::FfiRendererVulkanDevice renderer_vulkan_device {};
         if (renderer_gpu_device && Compositor::RustFFI::compositor_renderer_gpu_device_vulkan_device(renderer_gpu_device, &renderer_vulkan_device)) {
@@ -223,7 +224,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     // will draw.
     if (renderer_gpu_device && wgpu_self_check) {
         Core::deferred_invoke([renderer_gpu_device] {
-            Compositor::RustFFI::compositor_renderer_gpu_device_self_check(renderer_gpu_device, true);
+            Compositor::RustFFI::compositor_renderer_gpu_device_self_check_in_sandbox(renderer_gpu_device);
         });
     }
 

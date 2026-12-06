@@ -14,8 +14,8 @@ use std::time::Duration;
 
 /// Which adapter the renderer draws with.
 pub enum AdapterChoice<'a> {
-    /// The adapter that the function accepts. Else the one that LibGfx picks when it has no preference: the last
-    /// discrete GPU, or else the first adapter.
+    /// The adapter that the function accepts. Else the last discrete GPU, as LibGfx picks when it has no preference,
+    /// or else the first adapter that does not run on the CPU.
     Default(&'a dyn Fn(&wgpu::Adapter) -> bool),
     /// The first adapter that runs on the CPU, such as llvmpipe.
     Software,
@@ -73,7 +73,7 @@ const SELF_CHECK_COLOR: [u8; 4] = [0x33, 0x66, 0x99, 0xff];
 
 impl GpuDevice {
     /// Opens a device on the adapter that `choice` names, through `open` where it is given. A system without a usable
-    /// adapter gives an error.
+    /// adapter gives an error. The process does not exit yet when the device is lost, see `exit_when_lost()`.
     pub fn create(choice: AdapterChoice<'_>, open: Option<OpenDevice<'_>>) -> Result<Self, String> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY,
@@ -87,11 +87,13 @@ impl GpuDevice {
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
 
-        let adapters = ready_now(instance.enumerate_adapters(wgpu::Backends::PRIMARY))?;
+        let mut adapters = ready_now(instance.enumerate_adapters(wgpu::Backends::PRIMARY))?;
+        let device_type = |adapter: &wgpu::Adapter| adapter.get_info().device_type;
         let adapter = match choice {
             AdapterChoice::Software => adapters
                 .into_iter()
-                .find(|adapter| adapter.get_info().device_type == wgpu::DeviceType::Cpu),
+                .find(|adapter| device_type(adapter) == wgpu::DeviceType::Cpu)
+                .ok_or("No adapter runs on the CPU")?,
             AdapterChoice::Default(is_preferred) => {
                 let index = adapters
                     .iter()
@@ -99,13 +101,17 @@ impl GpuDevice {
                     .or_else(|| {
                         adapters
                             .iter()
-                            .rposition(|adapter| adapter.get_info().device_type == wgpu::DeviceType::DiscreteGpu)
+                            .rposition(|adapter| device_type(adapter) == wgpu::DeviceType::DiscreteGpu)
                     })
-                    .unwrap_or(0);
-                adapters.into_iter().nth(index)
+                    .or_else(|| {
+                        adapters
+                            .iter()
+                            .position(|adapter| device_type(adapter) != wgpu::DeviceType::Cpu)
+                    })
+                    .ok_or("No GPU adapter fits")?;
+                adapters.swap_remove(index)
             }
         };
-        let adapter = adapter.ok_or("No GPU adapter fits")?;
 
         // Dual-source blending, where the adapter has it, lets the renderer draw LCD masks, see
         // `Renderer::supports_lcd_masks()`.
@@ -126,9 +132,14 @@ impl GpuDevice {
         device.on_uncaptured_error(Arc::new(|error: wgpu::Error| {
             let _ = writeln!(std::io::stderr(), "Compositor: wgpu error: {error}");
         }));
-        // A lost device cannot be recovered in place, so the Compositor exits and the Browser relaunches it, as it
-        // does when Skia loses its GPU context.
-        device.set_device_lost_callback(|reason, message| {
+
+        Ok(Self { adapter, device, queue })
+    }
+
+    /// Has the process exit when the device is lost. A lost device cannot be recovered in place, so the Compositor
+    /// exits and the Browser relaunches it, as it does when Skia loses its GPU context.
+    pub fn exit_when_lost(&self) {
+        self.device.set_device_lost_callback(|reason, message| {
             if reason == wgpu::DeviceLostReason::Destroyed {
                 return;
             }
@@ -140,8 +151,6 @@ impl GpuDevice {
             //         the state of other threads.
             unsafe { _Exit(1) }
         });
-
-        Ok(Self { adapter, device, queue })
     }
 
     /// Clears a small texture through a render pass and reads it back. Gives the color of each texel when they all

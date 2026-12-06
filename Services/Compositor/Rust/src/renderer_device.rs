@@ -12,9 +12,21 @@ use compositor_renderer::wgpu;
 use std::ffi::c_void;
 use std::sync::mpsc;
 
+/// What painting without a GPU needs, for the log where the software adapter does not work.
+#[cfg(target_os = "macos")]
+const SOFTWARE_ADAPTER_NEEDS: &str = "Metal has no software adapter";
+#[cfg(not(target_os = "macos"))]
+const SOFTWARE_ADAPTER_NEEDS: &str =
+    "Painting without a GPU needs the Vulkan loader and a Vulkan driver that runs on the CPU, such as lavapipe of Mesa";
+
 /// Opens the device on the GPU that `preferred_device_identity` names, as LibGfx names it, or on the one that Skia
-/// would pick without it. Logs the device that opened, or why none did. With `shares_textures`, also gives how the
-/// stores that the presentation shares are made as textures of the device, where it can share them.
+/// would pick without it. A device on a GPU that does not open, or that fails the self-check, gives way to the software
+/// adapter, which is also used alone with `use_software_adapter`. Logs the device that opened, or why none did. With
+/// `shares_textures`, also gives how the stores that the presentation shares are made as textures of the device, where
+/// it can share them; the software adapter keeps them in shared memory.
+///
+/// For tests of the fallback, `LADYBIRD_WGPU_GPU_FAILS=open` or `LADYBIRD_WGPU_GPU_FAILS=check` has the device on the
+/// GPU fail at that step.
 pub fn create(
     preferred_device_identity: &[u8],
     use_software_adapter: bool,
@@ -28,44 +40,70 @@ pub fn create(
     let is_preferred = |adapter: &wgpu::Adapter| {
         !preferred_device_identity.is_empty() && device_identity(adapter).as_deref() == Some(preferred_device_identity)
     };
-    let choice = if use_software_adapter {
-        AdapterChoice::Software
-    } else {
-        AdapterChoice::Default(&is_preferred)
-    };
-    let open: Option<OpenDevice<'_>> = if shares_textures {
-        Some(&open_device_that_shares_textures)
-    } else {
-        None
-    };
-    match GpuDevice::create(choice, open) {
-        Ok(device) => {
-            let wgpu::AdapterInfo {
-                name,
-                device_type,
-                backend,
-                driver,
-                driver_info,
-                ..
-            } = device.adapter.get_info();
-            // Metal names no driver.
-            let driver = format!("{driver} {driver_info}");
-            let driver = match driver.trim() {
-                "" => String::new(),
-                driver => format!(", {driver}"),
-            };
-            ak::warnln!("Compositor: Opened a wgpu device on {name} ({device_type:?}, {backend}{driver})");
-            // The presentation cannot be taken to import images from a GPU that runs on the CPU.
-            let shared_textures = (shares_textures && device_type != wgpu::DeviceType::Cpu)
-                .then(|| SharedTextures::new(&device, is_preferred(&device.adapter)))
-                .flatten();
-            Some((device, shared_textures))
+    if !use_software_adapter {
+        let open: Option<OpenDevice<'_>> = if shares_textures {
+            Some(&open_device_that_shares_textures)
+        } else {
+            None
+        };
+        let fails = std::env::var("LADYBIRD_WGPU_GPU_FAILS").unwrap_or_default();
+        let device = match fails.as_str() {
+            "open" => Err("Unable to open the device, as LADYBIRD_WGPU_GPU_FAILS=open".to_string()),
+            _ => GpuDevice::create(AdapterChoice::Default(&is_preferred), open),
         }
+        .and_then(|device| match fails.as_str() {
+            "check" => Err("The self-check failed, as LADYBIRD_WGPU_GPU_FAILS=check".to_string()),
+            _ => checked(device),
+        });
+        match device {
+            Ok(device) => {
+                // The presentation cannot be taken to import images from a GPU that runs on the CPU.
+                let on_cpu = device.adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+                let shared_textures = (shares_textures && !on_cpu)
+                    .then(|| SharedTextures::new(&device, is_preferred(&device.adapter)))
+                    .flatten();
+                return Some((device, shared_textures));
+            }
+            Err(error) => ak::warnln!(
+                "Compositor: The wgpu device on the GPU does not work, so the Compositor paints on the software adapter \
+                 with frames in shared memory: {error}"
+            ),
+        }
+    }
+    match GpuDevice::create(AdapterChoice::Software, None).and_then(checked) {
+        Ok(device) => Some((device, None)),
         Err(error) => {
-            ak::warnln!("Compositor: Unable to open a wgpu device, so the Compositor paints without it: {error}");
+            ak::warnln!(
+                "Compositor: The software wgpu adapter does not work, so Skia paints: {error}. {SOFTWARE_ADAPTER_NEEDS}"
+            );
             None
         }
     }
+}
+
+/// Gives the device once it passes the self-check, and has the process exit when it is lost after that. Logs the
+/// device. A device lost in the check fails the check.
+fn checked(device: GpuDevice) -> Result<GpuDevice, String> {
+    let wgpu::AdapterInfo {
+        name,
+        device_type,
+        backend,
+        driver,
+        driver_info,
+        ..
+    } = device.adapter.get_info();
+    device
+        .self_check()
+        .map_err(|error| format!("The self-check on {name} failed: {error}"))?;
+    device.exit_when_lost();
+    // Metal names no driver.
+    let driver = format!("{driver} {driver_info}");
+    let driver = match driver.trim() {
+        "" => String::new(),
+        driver => format!(", {driver}"),
+    };
+    ak::warnln!("Compositor: Opened a wgpu device on {name} ({device_type:?}, {backend}{driver})");
+    Ok(device)
 }
 
 /// Calls of C++ that wait for the GPU to finish the work submitted to the device.
@@ -177,11 +215,10 @@ fn open_device_that_shares_textures(
     None
 }
 
-pub fn log_self_check(device: &GpuDevice, sandboxed: bool) {
-    let when = if sandboxed { "in" } else { "before" };
+pub fn log_self_check_in_sandbox(device: &GpuDevice) {
     match device.self_check() {
-        Ok(texel) => ak::warnln!("Compositor: The wgpu self-check {when} the sandbox passed, read back {texel:02x?}"),
-        Err(error) => ak::warnln!("Compositor: The wgpu self-check {when} the sandbox failed: {error}"),
+        Ok(texel) => ak::warnln!("Compositor: The wgpu self-check in the sandbox passed, read back {texel:02x?}"),
+        Err(error) => ak::warnln!("Compositor: The wgpu self-check in the sandbox failed: {error}"),
     }
 }
 
