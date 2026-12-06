@@ -194,6 +194,15 @@ private:
     PresentedContext& presented_context(Web::CompositorContextId);
     ConnectionFromPresentation* presentation_if_present(PresentationId) const;
 
+    // What the page of a context draws with.
+    struct PageResources {
+        ConnectionFromWebContent& web_content_client;
+        DrawnFonts const& fonts;
+        DrawnImageFrames& image_frames;
+        OwnedCanvasSurfaces const& canvas_surfaces;
+    };
+    Optional<PageResources> page_resources(Web::CompositorContextId);
+
     // The entry points of the hosts, which the logic in Rust talks to the process, paints and presents through. None of
     // them calls back into that logic.
     static RustFFI::FfiCompositorCoreHost core_host(CompositorState&);

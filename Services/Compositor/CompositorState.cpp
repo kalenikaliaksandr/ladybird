@@ -965,6 +965,15 @@ CompositorState::PresentedContext& CompositorState::presented_context(Web::Compo
     return *context;
 }
 
+Optional<CompositorState::PageResources> CompositorState::page_resources(Web::CompositorContextId context_id)
+{
+    auto* context = presented_context_if_present(context_id);
+    if (!context)
+        return {};
+    auto& raster_targets = context->raster_targets;
+    return PageResources { context->web_content_client, raster_targets.fonts(), raster_targets.image_frames(), raster_targets.canvas_surfaces() };
+}
+
 Compositing::RustFFI::FfiRasterPainter CompositorState::begin_painting(Web::CompositorContextId context_id, Gfx::PaintingSurface& surface, RustFFI::PaintingResources resources, bool allows_lcd_text, float gain_map_headroom)
 {
     auto& context = presented_context(context_id);
@@ -996,14 +1005,19 @@ Gfx::Font const* CompositorState::font_of_glyph_run(RustFFI::FfiGlyphRun const& 
             return nullptr;
         return client->canvas_host().canvas_2d_font(Compositing::FontResourceId { run.font_id });
     }
-    auto* context = presented_context_if_present(Web::CompositorContextId { run.context_id });
-    if (!context)
-        return nullptr;
-    auto const& fonts = run.resources == RustFFI::PaintingResources::Page ? context->raster_targets.fonts() : context->raster_targets.overlay_fonts();
+    Web::CompositorContextId context_id { run.context_id };
+    auto const* fonts = [&]() -> DrawnFonts const* {
+        if (run.resources == RustFFI::PaintingResources::Overlays) {
+            auto* context = presented_context_if_present(context_id);
+            return context ? &context->raster_targets.overlay_fonts() : nullptr;
+        }
+        auto resources = page_resources(context_id);
+        return resources.has_value() ? &resources->fonts : nullptr;
+    }();
     Compositing::FontResourceId font_id { run.font_id };
-    if (!fonts.contains(font_id))
+    if (!fonts || !fonts->contains(font_id))
         return nullptr;
-    return &fonts.font(font_id);
+    return &fonts->font(font_id);
 }
 
 namespace {
@@ -1127,18 +1141,18 @@ static RustFFI::FfiColorSpace ffi_color_space_of(Gfx::ColorSpace const& color_sp
 
 u64 CompositorState::lend_image_frame_pixels(Web::CompositorContextId context_id, Compositing::ImageFrameResourceId id, u64 held_pixels_id, void* receiver, void (*receive)(void*, RustFFI::FfiImageFramePixels const*))
 {
-    auto* context = presented_context_if_present(context_id);
-    if (!context || !context->raster_targets.image_frames().contains(id))
+    auto resources = page_resources(context_id);
+    if (!resources.has_value() || !resources->image_frames.contains(id))
         return 0;
-    return lend_pixels_of_image_frame(context->raster_targets.image_frames().image_frame(id).frame(), held_pixels_id, receiver, receive);
+    return lend_pixels_of_image_frame(resources->image_frames.image_frame(id).frame(), held_pixels_id, receiver, receive);
 }
 
 bool CompositorState::image_frame_should_force_dark(Web::CompositorContextId context_id, Compositing::ImageFrameResourceId id)
 {
-    auto* context = presented_context_if_present(context_id);
-    if (!context || !context->raster_targets.image_frames().contains(id))
+    auto resources = page_resources(context_id);
+    if (!resources.has_value() || !resources->image_frames.contains(id))
         return false;
-    return context->raster_targets.image_frames().image_frame(id).should_force_dark();
+    return resources->image_frames.image_frame(id).should_force_dark();
 }
 
 u64 CompositorState::lend_pixels_of_image_frame(Gfx::DecodedImageFrame const& frame, u64 held_pixels_id, void* receiver, void (*receive)(void*, RustFFI::FfiImageFramePixels const*))
@@ -1360,13 +1374,13 @@ static LentPlanes lend_planes_of_video_surface(Gfx::VulkanContext const& vulkan_
 
 u64 CompositorState::lend_video_frame_planes(Web::CompositorContextId context_id, Media::VideoSinkHandle handle, u64 held_frame_id, void* receiver, void (*receive)(void*, RustFFI::FfiVideoFramePlanes const*))
 {
-    auto* context = presented_context_if_present(context_id);
-    if (!context)
+    auto resources = page_resources(context_id);
+    if (!resources.has_value())
         return 0;
-    auto frame = current_video_frame(context->web_content_client, handle);
+    auto frame = current_video_frame(resources->web_content_client, handle);
     if (!frame)
         return 0;
-    return lend_planes_of_video_frame(context->web_content_client, handle, *frame, held_frame_id, receiver, receive);
+    return lend_planes_of_video_frame(resources->web_content_client, handle, *frame, held_frame_id, receiver, receive);
 }
 
 u64 CompositorState::lend_held_video_frame_planes(WebContentClientId client_id, Media::VideoSinkHandle handle, u64 generation, u64 held_frame_id, void* receiver, void (*receive)(void*, RustFFI::FfiVideoFramePlanes const*))
@@ -1445,10 +1459,10 @@ u64 CompositorState::lend_planes_of_video_frame(ConnectionFromWebContent& client
 
 Gfx::PaintingSurface const* CompositorState::canvas_surface(Web::CompositorContextId context_id, Compositing::CanvasId canvas_id)
 {
-    auto* context = presented_context_if_present(context_id);
-    if (!context)
+    auto resources = page_resources(context_id);
+    if (!resources.has_value())
         return nullptr;
-    return context->raster_targets.canvas_surfaces().canvas_surface(canvas_id);
+    return resources->canvas_surfaces.canvas_surface(canvas_id);
 }
 
 bool CompositorState::context_holds_fonts(Web::CompositorContextId context_id, ReadonlySpan<u64> font_ids)
