@@ -24,7 +24,6 @@
 //!   pixel instead, which gives the area of the union of the pieces. A stroke without width draws nothing.
 //! - DrawLine: a stroke of the line with butt caps; dotted lines are dashes of no length with round caps, and dashed lines
 //!   dashes as long as their gaps, with the ends moved as the player moves them.
-//! - DrawRect: a stroke of one pixel, which is the rect grown by half a pixel without the rect shrunk by half a pixel.
 //! - DrawEllipse: the coverage of the stroke of the ellipse.
 //! - paint_scrollbar: the gutter rect, the thumb as a rounded rect, and its outline as a ring of one unit, all
 //!   antialiased.
@@ -50,7 +49,7 @@ use compositor_renderer::{
     Transform,
 };
 use libcompositing_rust::display_list::commands::{
-    DisplayListDataSpan, DisplayListPaintStyle, DisplayListPaintStyleType, DrawEllipse, DrawLine, DrawRect, FillPath,
+    DisplayListDataSpan, DisplayListPaintStyle, DisplayListPaintStyleType, DrawEllipse, DrawLine, FillPath,
     FillRoundedRectRing, PathPaintKind, PathShape, PathShapePathForm, StrokePath,
 };
 use libcompositing_rust::display_list::path_shape::{Shape, ShapeOfPath};
@@ -1447,30 +1446,6 @@ pub(super) fn ellipse(
             sampling: OverlapSampling::WherePiecesOverlap,
             margin: 0,
         },
-        out,
-    )
-}
-
-/// A stroke of one pixel around the rect: the rect grown by half a pixel, without the rect shrunk by half a pixel.
-pub(super) fn rect_outline(
-    context: &mut ShapeContext<'_>,
-    command: &DrawRect,
-    out: &mut Shapes,
-) -> Result<(), LeafFallback> {
-    let rect = command.rect;
-    if rect.width <= 0 || rect.height <= 0 {
-        return Err(LeafFallback::Shape);
-    }
-    let rect = to_gpu_float_rect(rect);
-    let outer = Rect::new(rect.x - 0.5, rect.y - 0.5, rect.width + 1.0, rect.height + 1.0);
-    let inner = Rect::new(rect.x + 0.5, rect.y + 0.5, rect.width - 1.0, rect.height - 1.0);
-    outlined(
-        context,
-        outer,
-        inner,
-        CornerRadii::default(),
-        CornerRadii::default(),
-        command.color,
         out,
     )
 }

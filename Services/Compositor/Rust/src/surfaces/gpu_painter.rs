@@ -66,7 +66,7 @@ use compositor_renderer::{
 };
 use libcompositing_rust::display_list::builder::read_command;
 use libcompositing_rust::display_list::commands::{
-    ClipMode, DisplayListCommand, DisplayListCommandType, DrawCanvas, DrawEllipse, DrawGlyphRun, DrawLine, DrawRect,
+    ClipMode, DisplayListCommand, DisplayListCommandType, DrawCanvas, DrawEllipse, DrawGlyphRun, DrawLine,
     DrawRepeatedDecodedImageFrame, DrawRepeatedTile, DrawScaledDecodedImageFrame, DrawTiledDecodedImageFrame,
     DrawVideoFrame, FillPath, FillRoundedRectRing, PaintCaret, PaintConicGradient, PaintInnerBoxShadow,
     PaintLinearGradient, PaintOuterBoxShadow, PaintPathBoxShadow, PaintRadialGradient, PaintTextShadow, ReplayClip,
@@ -2231,10 +2231,6 @@ impl<'a> GpuPainter<'a> {
             T::DrawLine => {
                 let line = command::<DrawLine>(call).ok_or(LeafFallback::Shape)?;
                 self.native_shapes(placement, |context, out| shape_draws::line(context, &line, out))
-            }
-            T::DrawRect => {
-                let rect = command::<DrawRect>(call).ok_or(LeafFallback::Shape)?;
-                self.native_shapes(placement, |context, out| shape_draws::rect_outline(context, &rect, out))
             }
             T::DrawEllipse => {
                 let ellipse = command::<DrawEllipse>(call).ok_or(LeafFallback::Shape)?;
@@ -4605,7 +4601,6 @@ fn draws_natively(command_type: DisplayListCommandType) -> bool {
             | T::StrokePath
             | T::DrawEllipse
             | T::DrawLine
-            | T::DrawRect
             | T::PaintOuterBoxShadow
             | T::PaintInnerBoxShadow
             | T::PaintPathBoxShadow
