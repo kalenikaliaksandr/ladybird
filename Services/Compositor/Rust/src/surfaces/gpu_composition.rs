@@ -330,6 +330,20 @@ impl SurfaceTexture {
     }
 }
 
+impl Drop for SurfaceTexture {
+    /// The texture of a plain surface that goes becomes a spare at the end of the frame, see
+    /// `GpuComposition::retired_textures`.
+    fn drop(&mut self) {
+        if self.shared.is_none()
+            && self.canvas_pixels.is_plain()
+            && self.pending_read_back.is_none()
+            && let Ok(mut retired) = self.composition.retired_textures.try_borrow_mut()
+        {
+            retired.push(self.texture.clone());
+        }
+    }
+}
+
 /// Why a draw went to Skia instead of the GPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fallback {
@@ -748,8 +762,12 @@ pub struct GpuComposition {
     submission_at_frame_end: Cell<FrameCounters>,
     /// The targets of the painters of the GPU that are open, outermost first.
     pub(super) painted_targets: RefCell<Vec<Rc<PaintingSurface>>>,
-    /// Textures of native layers and of copies that no painter uses now, with when they were spared.
+    /// Textures that nothing uses now, of native layers, copies and surfaces that went, with when they were spared.
     spare_textures: RefCell<Vec<(Texture, Instant)>>,
+    /// Textures of plain surfaces that went in this frame. Lists that are not rendered yet can still read them, so they
+    /// become spares at the end of the frame. So the blocks of device memory that they take stay for the textures that
+    /// come next, as those of the surfaces of each size in a resize, which would else take a new block each time.
+    retired_textures: RefCell<Vec<Texture>>,
     /// Surfaces with a texture whose memory C++ or a read back touched, see rule 11.
     memory_holders: RefCell<Vec<Weak<PaintingSurface>>>,
     /// Surfaces that got a texture of their own, see `move_textures_into_fewer_blocks()`.
@@ -905,6 +923,7 @@ impl GpuComposition {
             submission_at_frame_end: Cell::default(),
             painted_targets: RefCell::default(),
             spare_textures: RefCell::default(),
+            retired_textures: RefCell::default(),
             memory_holders: RefCell::default(),
             textured_surfaces: RefCell::default(),
             unproductive_move: Cell::new(None),
@@ -937,6 +956,9 @@ impl GpuComposition {
         // The end of a frame drops the spares that no paint took for SPARE_KEEP_TIME, so without frames they stay.
         if let Ok(mut spares) = self.spare_textures.try_borrow_mut() {
             spares.clear();
+        }
+        if let Ok(mut retired) = self.retired_textures.try_borrow_mut() {
+            retired.clear();
         }
         if let Ok(mut images) = self.images.try_borrow_mut() {
             images.release_idle();
@@ -2501,6 +2523,14 @@ impl GpuComposition {
             self.flush_painters();
         }
         self.glyphs.borrow_mut().end_frame();
+        // The draws that wait for canvases can read the textures of surfaces that went.
+        let retired = std::mem::take(&mut *self.retired_textures.borrow_mut());
+        if !retired.is_empty() {
+            self.flush_painters();
+        }
+        for texture in retired {
+            self.spare_texture(texture);
+        }
         let mut frame = std::mem::take(&mut *self.frame.borrow_mut());
         let glyphs = self.glyphs.borrow_mut().take_counters();
         frame.glyphs.add(&glyphs);
@@ -2797,7 +2827,10 @@ impl GpuComposition {
             _ => return Err(Fallback::PixelFormat),
         };
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let texture = self.renderer.borrow().create_texture(width, height);
+        // A surface of the size that went can leave its texture, whose pixels can be anything, as the surface starts with
+        // all of its texture stale. The draws that wait for canvases can read a spare, so they run first.
+        self.flush_painters();
+        let texture = self.take_texture(width, height);
         // A native backend answers at once.
         match std::pin::pin!(scope.pop()).poll(&mut Context::from_waker(Waker::noop())) {
             Poll::Ready(None) => Ok((texture, canvas_pixels)),
