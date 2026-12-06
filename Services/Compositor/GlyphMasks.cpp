@@ -500,6 +500,7 @@ void capture_mask(void* receiver, size_t index, Gfx::IntRect rect, ReadonlyBytes
     masks[index] = { true, rect, Vector<u8> { bytes } };
 }
 
+#    if defined(AK_OS_MACOS)
 // Hands masks made for some of the requests to the receiver of all requests.
 struct RequestSubset {
     ReadonlySpan<size_t> indices;
@@ -513,6 +514,7 @@ void receive_for_subset(void* receiver, size_t index, Gfx::IntRect rect, Readonl
     if (index < subset.indices.size())
         subset.receive(subset.receiver, subset.indices[index], rect, bytes);
 }
+#    endif
 
 ByteString settings_label(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, FreeTypeMaskSettings settings)
 {
@@ -587,10 +589,17 @@ u8 compare_masks(CapturedMask const& skia, CapturedMask const& ours, size_t byte
     return skia.rect.width() >= 0 && ours.rect.width() >= 0 ? differences.largest : 255;
 }
 
-// Has Skia make the masks of the requests that the producer of the platform left over, for the receiver of all requests.
+// Hands the receiver of all requests what is drawn for the requests that the producer of the platform left over.
 template<typename LeftOver>
-void make_left_over_masks_with_skia(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, Vector<LeftOver> const& left_over, void* receiver, GlyphMaskReceiver receive, bool in_color = false)
+void receive_left_over_masks([[maybe_unused]] Gfx::Font const& font, [[maybe_unused]] RustFFI::FfiGlyphRun const& run, [[maybe_unused]] Gfx::Color color, [[maybe_unused]] ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, Vector<LeftOver> const& left_over, void* receiver, GlyphMaskReceiver receive, [[maybe_unused]] bool in_color = false)
 {
+#    if defined(AK_OS_LINUX)
+    // NB: A face or a glyph that FreeType does not load draws nothing. The painter asks no masks of glyphs in color
+    //     under a matrix that turns, skews or flips.
+    for (auto const& left : left_over)
+        receive(receiver, left.request_index, {}, {});
+#    else
+    // NB: On macOS, Skia makes them, as how to draw them without Skia was not checked there.
     if (left_over.is_empty())
         return;
     Vector<RustFFI::FfiGlyphMaskRequest> subset;
@@ -601,6 +610,7 @@ void make_left_over_masks_with_skia(Gfx::Font const& font, RustFFI::FfiGlyphRun 
     }
     RequestSubset remap { indices.span(), receiver, receive };
     make_glyph_masks_with_skia(font, run, color, subset.span(), &remap, receive_for_subset, in_color);
+#    endif
 }
 
 // Makes the masks with the producer of the platform, which answers whether it made all, and with Skia, compares them,
@@ -767,8 +777,7 @@ static void count_freetype_masks(MaskKind kind, size_t requested, Vector<FreeTyp
     }
 }
 
-// Makes LCD masks with FreeType, in the order of the parts of the pixels of the surfaces that draw LCD text, and has
-// Skia make gray coverage for the glyphs that FreeType leaves over.
+// Makes LCD masks with FreeType, in the order of the parts of the pixels of the surfaces that draw LCD text.
 static void make_lcd_glyph_masks_from_freetype(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, void* receiver, GlyphMaskReceiver receive)
 {
     auto settings = freetype_settings_of_run(font, run);
@@ -776,7 +785,7 @@ static void make_lcd_glyph_masks_from_freetype(Gfx::Font const& font, RustFFI::F
     Vector<FreeTypeLeftOver> left_over;
     auto order = lcd_subpixel_order();
     bool from_bitmaps = make_lcd_glyph_masks_with_freetype(font, run, settings, order == Gfx::FontSubpixelOrder::None ? Gfx::FontSubpixelOrder::RGB : order, color, requests, receiver, receive, left_over);
-    make_left_over_masks_with_skia(font, run, color, requests, left_over, receiver, receive);
+    receive_left_over_masks(font, run, color, requests, left_over, receiver, receive);
     count_freetype_masks(from_bitmaps ? MaskKind::Bitmaps : MaskKind::Outlines, requests.size(), left_over);
     log_totals_if_due();
 }
@@ -798,8 +807,7 @@ static ByteString color_settings_label(Gfx::Font const& font, RustFFI::FfiGlyphR
     return builder.to_byte_string();
 }
 
-// Makes the masks of glyphs in color with FreeType and HarfBuzz, and those that they leave over with Skia. Answers
-// false where Skia makes all.
+// Makes the masks of glyphs in color with FreeType and HarfBuzz. Answers false where Skia makes all.
 static bool make_color_glyph_masks_from_freetype(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, void* receiver, GlyphMaskReceiver receive)
 {
     if (!freetype_makes_masks())
@@ -808,7 +816,7 @@ static bool make_color_glyph_masks_from_freetype(Gfx::Font const& font, RustFFI:
     Vector<FreeTypeLeftOver> left_over;
     if (mask_producer() == MaskProducer::Platform) {
         make_color_glyph_masks_with_freetype(font, run, color, requests, receiver, receive, left_over);
-        make_left_over_masks_with_skia(font, run, color, requests, left_over, receiver, receive, true);
+        receive_left_over_masks(font, run, color, requests, left_over, receiver, receive, true);
     } else {
         auto make_with_freetype = [&](void* masks, GlyphMaskReceiver capture) {
             make_color_glyph_masks_with_freetype(font, run, color, requests, masks, capture, left_over);
@@ -823,7 +831,7 @@ static bool make_color_glyph_masks_from_freetype(Gfx::Font const& font, RustFFI:
 
 #    endif
 
-// Makes the masks with FreeType, and those that FreeType leaves over with Skia. Answers false where Skia makes all.
+// Makes the masks with FreeType. Answers false where Skia makes all.
 static bool make_glyph_masks_from_freetype(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, void* receiver, GlyphMaskReceiver receive)
 {
     if (!freetype_makes_masks())
@@ -836,7 +844,7 @@ static bool make_glyph_masks_from_freetype(Gfx::Font const& font, RustFFI::FfiGl
     [[maybe_unused]] bool from_bitmaps = false;
     if (mask_producer() == MaskProducer::Platform) {
         from_bitmaps = make_glyph_masks_with_freetype(font, run, settings, color, requests, receiver, receive, left_over);
-        make_left_over_masks_with_skia(font, run, color, requests, left_over, receiver, receive);
+        receive_left_over_masks(font, run, color, requests, left_over, receiver, receive);
     } else {
         auto make_with_freetype = [&](void* masks, GlyphMaskReceiver capture) {
             from_bitmaps = make_glyph_masks_with_freetype(font, run, settings, color, requests, masks, capture, left_over);
@@ -896,7 +904,7 @@ static bool make_glyph_masks_from_core_text(Gfx::Font const& font, RustFFI::FfiG
     Vector<CoreTextLeftOver> left_over;
     if (mask_producer() == MaskProducer::Platform) {
         make_with_core_text(font, run, color, requests, receiver, receive, left_over);
-        make_left_over_masks_with_skia(font, run, color, requests, left_over, receiver, receive, in_color);
+        receive_left_over_masks(font, run, color, requests, left_over, receiver, receive, in_color);
     } else {
         auto make_with_platform = [&](void* masks, GlyphMaskReceiver capture) {
             make_with_core_text(font, run, color, requests, masks, capture, left_over);

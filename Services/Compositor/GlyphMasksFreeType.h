@@ -15,7 +15,7 @@
 
 namespace Compositor {
 
-// Why FreeType does not make the mask of a glyph, which Skia then makes.
+// Why FreeType does not make the mask of a glyph. On Linux, the glyph then draws nothing; on macOS, Skia makes its mask.
 enum class FreeTypeMaskFallback : u8 {
     // The typeface has no font data of its own.
     NoFontData,
