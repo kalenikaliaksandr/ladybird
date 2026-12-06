@@ -2494,6 +2494,9 @@ impl<'a> GpuPainter<'a> {
             _ => {
                 let shadow = command::<PaintTextShadow>(call).ok_or(LeafFallback::Shape)?;
                 self.native_text_shadow(&shadow, payload, state)?;
+                for draw in &self.shadow_draws {
+                    shadow_draws::renderer_draws(draw, placement.scissor)?;
+                }
             }
         }
         if self.shadow_draws.is_empty() {
