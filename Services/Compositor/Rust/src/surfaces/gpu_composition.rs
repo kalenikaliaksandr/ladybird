@@ -114,7 +114,7 @@ use libcompositing_rust::display_list::paint_data::build_paint_data;
 use libcompositing_rust::display_list::paint_source::PaintSource;
 use libgfx_rust::font::FontFacts;
 use libgfx_rust::path::Path;
-use libgfx_rust::{AffineTransform, Color, IntRect, IntSize};
+use libgfx_rust::{AffineTransform, Color, IntPoint, IntRect, IntSize};
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -1538,7 +1538,7 @@ impl GpuComposition {
         self.list_budget
     }
 
-    pub(super) fn max_texture_side(&self) -> u32 {
+    pub(crate) fn max_texture_side(&self) -> u32 {
         self.device.limits().max_texture_dimension_2d
     }
 
@@ -2379,6 +2379,33 @@ impl GpuComposition {
             height: rect.height,
         });
         frame.readback += start.elapsed();
+    }
+
+    /// Copies the pixels of `source_rect` of the source into the pixels in memory of the target at `at`, byte for byte,
+    /// under rules 2 and 3. So a target that no texture can hold gets the pixels that the GPU drew into the source.
+    pub fn copy_pixels(&self, target: &PaintingSurface, source: &PaintingSurface, source_rect: IntRect, at: IntPoint) {
+        let (dx, dy) = (at.x - source_rect.x, at.y - source_rect.y);
+        let target_rect = source_rect
+            .intersected(rect_of_size(source.size()))
+            .translated(dx, dy)
+            .intersected(rect_of_size(target.size()));
+        if target_rect.is_empty() {
+            return;
+        }
+        before_memory_is_read(source);
+        before_memory_is_written(target);
+        let (Some((from, from_stride)), Some((to, to_stride))) =
+            (self.memory_pixels(source, false), self.memory_pixels(target, true))
+        else {
+            return;
+        };
+        let (from_x, from_y) = (target_rect.x - dx, target_rect.y - dy);
+        let row_bytes = target_rect.width as usize * 4;
+        for row in 0..target_rect.height as usize {
+            let from_start = (from_y as usize + row) * from_stride + from_x as usize * 4;
+            let to_start = (target_rect.y as usize + row) * to_stride + target_rect.x as usize * 4;
+            to[to_start..to_start + row_bytes].copy_from_slice(&from[from_start..from_start + row_bytes]);
+        }
     }
 
     /// Rule 5 for a flush, and with `hands_off`, rules 5 and 7 for the submission of a frame. Submits the GPU work that

@@ -1114,11 +1114,18 @@ impl ContextPresenting {
         display_list: &Rc<DisplayList>,
         frame_inputs: &FrameInputs,
     ) {
+        let target_size = target.size();
+        if let (Some(largest_side), Some(part_side)) =
+            (env.raster.largest_surface_side(), env.raster.largest_filtered_side())
+            && (target_size.width > largest_side || target_size.height > largest_side)
+        {
+            self.paint_screenshot_in_parts(env, target, origin, display_list, frame_inputs, part_side);
+            return;
+        }
         let frame = FrameToPaint {
             display_list,
             frame_inputs,
         };
-        let target_size = target.size();
         self.with_layered_paint_state(LayeredPaintState::of_screenshot(target_size, origin), |this| {
             let live_content = this.live_content(env, frame.display_list);
             let pending_frame = PendingFrame::within(rect_of_size(target_size));
@@ -1136,6 +1143,67 @@ impl ContextPresenting {
             );
         });
         env.raster.flush(target);
+    }
+
+    /// Paints a screenshot whose target is larger than the GPU draws into, as of a tall page, in parts. Each part is
+    /// painted as a screenshot of its own, together with an overlap on each side within the target, and then copied into
+    /// the target. The overlap holds what effects near the edge of a part read past it, as a blur does, so the pixels of
+    /// the part are those that one screenshot of the whole target would give. What is painted for a part has sides of
+    /// at most `part_side`, the longest side that the GPU runs a filter over, so that the filters of a part fit as in
+    /// a smaller screenshot.
+    fn paint_screenshot_in_parts(
+        &mut self,
+        env: &PresentingEnvironment<'_>,
+        target: &Rc<PaintingSurface>,
+        origin: IntPoint,
+        display_list: &Rc<DisplayList>,
+        frame_inputs: &FrameInputs,
+        part_side: i32,
+    ) {
+        let overlap = part_side / 8;
+        // The parts on an axis: where each starts and its length, and the same of what is painted for it.
+        let parts_on_axis = |length: i32| -> Vec<(i32, i32, i32, i32)> {
+            if length <= part_side {
+                return vec![(0, length, 0, length)];
+            }
+            let step = part_side - 2 * overlap;
+            (0..length)
+                .step_by(step as usize)
+                .map(|start| {
+                    let end = (start + step).min(length);
+                    let painted_start = (start - overlap).max(0);
+                    let painted_end = (end + overlap).min(length);
+                    (start, end - start, painted_start, painted_end - painted_start)
+                })
+                .collect()
+        };
+        let target_size = target.size();
+        let rows = parts_on_axis(target_size.height);
+        for (x, width, painted_x, painted_width) in parts_on_axis(target_size.width) {
+            for &(y, height, painted_y, painted_height) in &rows {
+                let painted_size = IntSize {
+                    width: painted_width,
+                    height: painted_height,
+                };
+                let Some(painted) = env
+                    .raster
+                    .create_surface(painted_size, Some(target), true, target.pixel_range())
+                else {
+                    continue;
+                };
+                let painted_origin = IntPoint {
+                    x: origin.x + painted_x,
+                    y: origin.y + painted_y,
+                };
+                self.paint_screenshot(env, &painted, painted_origin, display_list, frame_inputs);
+                env.raster.copy_pixels(
+                    target,
+                    &painted,
+                    IntRect::new(x - painted_x, y - painted_y, width, height),
+                    IntPoint { x, y },
+                );
+            }
+        }
     }
 
     /// Runs `paint` with the state that painting through the layers reads and changes swapped for `state`, and then

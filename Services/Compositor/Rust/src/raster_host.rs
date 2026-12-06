@@ -32,7 +32,7 @@ use libcompositing_rust::host::FfiRasterPainter;
 use libcompositing_rust::ipc_types::{Core_AnonymousBuffer, Gfx_AlphaType, Web_Bindings_PredefinedColorSpace};
 use libcompositing_rust::time::MonotonicTime;
 use libcompositing_rust::webgl::ImageSource;
-use libgfx_rust::{Color, FloatRect, IntRect, IntSize};
+use libgfx_rust::{Color, FloatRect, IntPoint, IntRect, IntSize};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::NonNull;
@@ -912,6 +912,13 @@ impl RasterHost {
         self.1.as_ref()
     }
 
+    /// The longest side of a surface that the GPU draws into, or None where Skia draws into surfaces of any size.
+    pub fn largest_surface_side(&self) -> Option<i32> {
+        self.1
+            .as_ref()
+            .map(|composition| composition.max_texture_side().min(i32::MAX as u32) as i32)
+    }
+
     /// The longest side of a surface over all of which the GPU runs filters, or None where Skia draws into surfaces of
     /// any size.
     pub fn largest_filtered_side(&self) -> Option<i32> {
@@ -1003,6 +1010,20 @@ impl RasterHost {
                 composition.draw_surface(target, source, source_rect, target_rect, blend, sampling, skia_draw)
             }
             None => skia_draw(),
+        }
+    }
+
+    /// Copies the pixels of `source_rect` of the source into the target at `at`, as they are. Only where the GPU draws,
+    /// for a target larger than it draws into, see `largest_surface_side()`.
+    pub fn copy_pixels(
+        &self,
+        target: &Rc<PaintingSurface>,
+        source: &Rc<PaintingSurface>,
+        source_rect: IntRect,
+        at: IntPoint,
+    ) {
+        if let Some(composition) = &self.1 {
+            composition.copy_pixels(target, source, source_rect, at);
         }
     }
 
