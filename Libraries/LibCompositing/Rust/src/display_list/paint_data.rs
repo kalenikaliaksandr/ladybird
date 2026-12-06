@@ -31,6 +31,7 @@ use crate::display_list::commands::{
 use crate::display_list::effect_geometry::Extent;
 use crate::display_list::nested_records::{holds_nested_records, span_bytes};
 use crate::display_list::paint_source::{CompositeStep, CompositeSteps, PaintSource};
+use crate::display_list::path_shape::{Shape, ShapeOfPath};
 use crate::display_list::replay::{
     OwnSpaceClipExtent, ReplayFrame, ReplayGeometry, ReplayStep, bounds_hide, caret_is_visible_at_time,
     clip_bounds_cut_to, clip_bounds_grown_by_reach_of, composited_context_draw, moves_by_whole_pixels_only,
@@ -99,14 +100,17 @@ pub enum ClipShape<'a> {
     /// Entry 0, which clips nothing.
     Nothing,
     Rect(ReplayClip),
+    /// A path, with the simple shape that it is, if it is one.
     Path {
         path: &'a Path,
         winding_rule: WindingRule,
+        shape: Option<Shape>,
     },
     PathBytes {
         bytes: &'a [u8],
         winding_rule: WindingRule,
         mode: ClipMode,
+        shape: Option<Shape>,
     },
     /// The vertices of `PaintData::vertices` in the range, in pixels of the target.
     Polygon {
@@ -472,6 +476,11 @@ impl<'a> Builder<'a> {
                         bytes: span_bytes(payload, inline_clip.path_data),
                         winding_rule: inline_clip.path_winding_rule,
                         mode: inline_clip.mode,
+                        shape: (inline_clip.path_shape != 0)
+                            .then(|| read_command(&payload[inline_clip.path_shape as usize..]))
+                            .and_then(|shape| ShapeOfPath::read(shape, payload))
+                            .filter(|shape| shape.transform.is_none())
+                            .map(|shape| shape.shape),
                     },
                     InlineClipKind::Rect | InlineClipKind::RoundedRect => ClipShape::Rect(ReplayClip {
                         rect,
@@ -794,6 +803,7 @@ impl<'a, 'b> ListWalk<'a, 'b> {
                     ClipShape::Path {
                         path: &clip_path.path,
                         winding_rule: clip_path.fill_rule,
+                        shape: clip_path.shape,
                     },
                     finite.then(|| FloatRect::new(x, y, width, height)),
                 )

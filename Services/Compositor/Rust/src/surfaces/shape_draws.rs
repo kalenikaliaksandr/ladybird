@@ -13,11 +13,12 @@
 //!   of the edges beside them: one ring of the renderer, whose coverage is the outer coverage less the inner one, the
 //!   exact area of the ring, also where both edges cross a pixel, and nothing where an edge without width puts the
 //!   inner outline on the outer one.
-//! - FillPath with a color: the coverage of the path, with its winding rule and compositing operator. A path of rounded
-//!   rects that lie apart, see rounded_rect_paths.rs, is a fill of each rounded rect. With a gradient paint style, it
-//!   is the same coverage with the gradient, see gradient_draws.rs.
-//! - StrokePath with a color or a gradient: the coverage of the outline that `stroke_to_fill_for_rasterizer()` makes of
-//!   the stroke, in pieces that only touch where the stroker can cut them so. The rasterizer adds the coverage of the
+//! - FillPath with a color: the coverage of the path, with its winding rule and compositing operator. A path whose
+//!   record names a rect, a rounded rect or an ellipse as its shape is a fill of that shape. With a gradient paint
+//!   style, it is the same coverage with the gradient, see gradient_draws.rs.
+//! - StrokePath of a rect, a rounded rect or a circle without dashes, with a color: a ring, see `ring_of_stroke()`.
+//! - Any other StrokePath with a color or a gradient: the coverage of the outline that
+//!   `stroke_to_fill_for_rasterizer()` makes of the stroke, in pieces that only touch where the stroker can cut them so. The rasterizer adds the coverage of the
 //!   pieces, so where the strokes of two subpaths can overlap, or pieces of one stroke still overlap, as where the path
 //!   turns back on itself or its lines are shorter than the stroke is wide, the coverage takes 4 by 4 samples of each
 //!   pixel instead, which gives the area of the union of the pieces. A stroke without width draws nothing.
@@ -38,12 +39,11 @@ use crate::surfaces::canvas_state::{
 };
 use crate::surfaces::gpu_painter::LeafFallback;
 use crate::surfaces::gradient_draws::{self, Fill, GradientCache};
-use crate::surfaces::native_clips::{affine_of, mapped_rounded_rect, radii_of};
+use crate::surfaces::native_clips::{affine_of, mapped_rounded_rect, radii_of, rounded_rect_of_shape};
 use crate::surfaces::path_coverage::{
     CoverageFailure, Fills, PathCoverages, PathFill, Sampling, fill_rule_of, path_elements, projected_path,
     push_floats_key,
 };
-use crate::surfaces::rounded_rect_paths::rounded_rects_of_contours;
 use compositor_renderer::{
     AffineTransform, BlendMode, Color as GpuColor, CornerRadii, CornerRadius, Coverage, Draw, FillRule, Filter,
     Gradient, IntRect as GpuIntRect, Paint, PathElement, Pattern, Point, Rect, RoundedRect, RoundedRectRing, Texture,
@@ -51,8 +51,9 @@ use compositor_renderer::{
 };
 use libcompositing_rust::display_list::commands::{
     DisplayListDataSpan, DisplayListPaintStyle, DisplayListPaintStyleType, DrawEllipse, DrawLine, DrawRect, FillPath,
-    FillRoundedRectRing, PathPaintKind, StrokePath,
+    FillRoundedRectRing, PathPaintKind, PathShape, PathShapePathForm, StrokePath,
 };
+use libcompositing_rust::display_list::path_shape::{Shape, ShapeOfPath};
 use libcompositing_rust::host::PresentedScrollbar;
 use libgfx_rust::path::{Path, StrokeStyle};
 use libgfx_rust::{
@@ -870,20 +871,17 @@ pub(super) fn fill_path(
     if fill.draws_nothing(blend_mode) {
         return Ok(());
     }
-    let bytes = span_bytes(payload, command.path_data)?;
-    let path = Path::from_serialized_bytes(bytes);
-    // A path of rounded rects that lie apart in pixels fills each of them alone, with the same pixels. A fill with an
-    // opacity takes the coverage, which takes the opacity.
+    // A path that is a rect, a rounded rect or an ellipse fills that shape. A fill with an opacity takes the coverage,
+    // which takes the opacity.
     if antialias
         && fill.opacity() == 1.0
-        && let Some(rects) = rounded_rects_of_contours(path.verbs(), path.points(), path.conic_weights())
-        && lie_apart(&context.matrix, &rects)
+        && let Some((rect, radii)) =
+            shape_of_path(command.shape, payload).and_then(|shape| rounded_rect_of_shape(&shape.shape))
     {
-        for (rect, radii) in rects {
-            fill_shape(context, rect, radii, &fill, blend_mode, out)?;
-        }
-        return Ok(());
+        return fill_shape(context, rect, radii, &fill, blend_mode, out);
     }
+    let bytes = span_bytes(payload, command.path_data)?;
+    let path = Path::from_serialized_bytes(bytes);
     let Some(local) = path_bounds(&path) else {
         return Ok(());
     };
@@ -912,42 +910,6 @@ pub(super) fn fill_path(
         blend_mode,
     });
     Ok(())
-}
-
-/// Whether no pixel touches two of the rects under the matrix: the pixels that their bounds touch, and one pixel around
-/// them, do not meet.
-fn lie_apart(matrix: &FloatMatrix4x4, rects: &[(Rect, CornerRadii)]) -> bool {
-    if rects.len() == 1 {
-        return true;
-    }
-    let pixels: Vec<Option<[f32; 4]>> = rects
-        .iter()
-        .map(|(rect, _)| {
-            let mapped = map_rect_4x4(matrix, [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height]);
-            mapped.iter().all(|edge| edge.is_finite()).then(|| {
-                [
-                    mapped[0].floor() - 1.0,
-                    mapped[1].floor() - 1.0,
-                    mapped[2].ceil() + 1.0,
-                    mapped[3].ceil() + 1.0,
-                ]
-            })
-        })
-        .collect();
-    for (index, a) in pixels.iter().enumerate() {
-        let Some(a) = a else {
-            return false;
-        };
-        for b in &pixels[index + 1..] {
-            let Some(b) = b else {
-                return false;
-            };
-            if a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3] {
-                return false;
-            }
-        }
-    }
-    true
 }
 
 /// The most subpaths of a stroke whose bounds are compared.
@@ -1192,6 +1154,23 @@ pub(super) fn stroke_path(
         .iter()
         .map(|chunk| f32::from_ne_bytes(*chunk))
         .collect();
+    let antialias = command.should_anti_alias != ShouldAntiAlias::No;
+    if let Fill::Color(color) = fill
+        && dash_array.is_empty()
+        && antialias
+        && let Some((outer, outer_radii, inner, inner_radii)) =
+            shape_of_path(command.shape, payload).and_then(|shape| {
+                ring_of_stroke(
+                    &shape,
+                    command.thickness,
+                    command.cap_style,
+                    command.join_style,
+                    command.miter_limit,
+                )
+            })
+    {
+        return outlined(context, outer, inner, outer_radii, inner_radii, color, out);
+    }
     let mut key = vec![b's'];
     key.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
     key.extend_from_slice(bytes);
@@ -1213,9 +1192,76 @@ pub(super) fn stroke_path(
             sampling: OverlapSampling::WherePiecesOverlap,
             margin: 0,
         },
-        command.should_anti_alias != ShouldAntiAlias::No,
+        antialias,
         out,
     )
+}
+
+/// The shape of a path command of a tape that passed validation, unless it has none or has a transform.
+fn shape_of_path(shape: PathShape, payload: &[u8]) -> Option<ShapeOfPath> {
+    ShapeOfPath::read(shape, payload).filter(|shape| shape.transform.is_none())
+}
+
+/// The stroke of a rect, a rounded rect or a circle as a ring: the outer and the inner rect, each with its radii. Each is
+/// the shape grown or shrunk by half the width, whose radii grow or shrink alike, and a corner without a radius takes
+/// the join: a miter, which a right angle keeps within a limit of the square root of 2, or a round join. None for any
+/// other stroke.
+pub(super) fn ring_of_stroke(
+    shape: &ShapeOfPath,
+    thickness: f32,
+    cap_style: CapStyle,
+    join_style: JoinStyle,
+    miter_limit: f32,
+) -> Option<(Rect, CornerRadii, Rect, CornerRadii)> {
+    let half = thickness / 2.0;
+    if let Shape::Ellipse { radii, .. } = shape.shape {
+        // An outline that is not closed has caps at its ends, which meet.
+        let closed = shape.path_form == PathShapePathForm::Closed || cap_style == CapStyle::Butt;
+        if radii.width != radii.height || !closed {
+            return None;
+        }
+    }
+    let (rect, radii) = rounded_rect_of_shape(&shape.shape)?;
+    // A shape without area is stroked as a line, with caps.
+    if thickness.is_nan() || thickness <= 0.0 || rect.width <= 0.0 || rect.height <= 0.0 {
+        return None;
+    }
+    let join = match join_style {
+        JoinStyle::Miter if miter_limit >= std::f32::consts::SQRT_2 => 0.0,
+        JoinStyle::Round => half,
+        _ => -1.0,
+    };
+    let mut outer_radii = radii;
+    let mut inner_radii = radii;
+    for (outer, inner) in [
+        (&mut outer_radii.top_left, &mut inner_radii.top_left),
+        (&mut outer_radii.top_right, &mut inner_radii.top_right),
+        (&mut outer_radii.bottom_right, &mut inner_radii.bottom_right),
+        (&mut outer_radii.bottom_left, &mut inner_radii.bottom_left),
+    ] {
+        if outer.horizontal > 0.0 && outer.vertical > 0.0 {
+            *outer = CornerRadius::new(outer.horizontal + half, outer.vertical + half);
+            *inner = CornerRadius::new((inner.horizontal - half).max(0.0), (inner.vertical - half).max(0.0));
+        } else if join >= 0.0 {
+            *outer = CornerRadius::new(join, join);
+            *inner = CornerRadius::new(0.0, 0.0);
+        } else {
+            return None;
+        }
+    }
+    let outer = Rect::new(
+        rect.x - half,
+        rect.y - half,
+        rect.width + 2.0 * half,
+        rect.height + 2.0 * half,
+    );
+    let inner = Rect::new(
+        rect.x + half,
+        rect.y + half,
+        rect.width - 2.0 * half,
+        rect.height - 2.0 * half,
+    );
+    Some((outer, outer_radii, inner, inner_radii))
 }
 
 /// The stroke of the outlines of the glyphs of a run, with the initial values of SVG: miter joins of limit 4 and butt

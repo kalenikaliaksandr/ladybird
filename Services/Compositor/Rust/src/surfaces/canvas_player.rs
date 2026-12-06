@@ -2787,87 +2787,32 @@ impl CanvasPlayer {
                 self.push_shapes(composition, shapes, command.bounds);
                 Ok(Some(NativeKind::StrokeLine))
             }
-            Shape::Rect { x0, y0, x1, y1 } => {
-                let Some(color) = color else {
+            Shape::Rect { .. } | Shape::Ellipse { .. } => {
+                let ring = shape_draws::ring_of_stroke(
+                    shape,
+                    stroke.thickness,
+                    stroke.cap_style,
+                    stroke.join_style,
+                    stroke.miter_limit,
+                );
+                let (Some(color), Some((outer, outer_radii, inner, inner_radii))) = (color, ring) else {
                     return Ok(None);
                 };
-                let corner_radius = match stroke.join_style {
-                    // A miter join of a right angle is as long as the square root of 2 times the width.
-                    JoinStyle::Miter if stroke.miter_limit >= std::f32::consts::SQRT_2 => 0.0,
-                    JoinStyle::Round => half,
-                    _ => return Ok(None),
-                };
-                let rect = sorted_rect(x0, y0, x1, y1);
-                // A rect without width or height is stroked as a line, with caps.
-                if rect.width.is_nan() || rect.height.is_nan() || rect.width <= 0.0 || rect.height <= 0.0 {
-                    return Ok(None);
-                }
-                let outer = Rect::new(
-                    rect.x - half,
-                    rect.y - half,
-                    rect.width + stroke.thickness,
-                    rect.height + stroke.thickness,
-                );
-                let outer_radii = CornerRadii::uniform(corner_radius);
-                let inner = Rect::new(
-                    rect.x + half,
-                    rect.y + half,
-                    rect.width - stroke.thickness,
-                    rect.height - stroke.thickness,
-                );
                 self.push_ring(
                     composition,
                     matrix,
                     outer,
                     outer_radii,
                     inner,
+                    inner_radii,
                     color,
                     blend_mode,
                     command,
                 )?;
-                Ok(Some(NativeKind::StrokeRect))
-            }
-            Shape::Ellipse {
-                center,
-                radii,
-                rotation,
-                ..
-            } => {
-                // An outline that is not closed has caps at its ends, which meet.
-                let closed = shape.path_form == PathShapePathForm::Closed || stroke.cap_style == CapStyle::Butt;
-                if radii.width != radii.height || radii.width.is_nan() || radii.width <= 0.0 || !closed {
-                    return Ok(None);
-                }
-                let Some(color) = color else {
-                    return Ok(None);
-                };
-                let radius = radii.width;
-                let matrix = multiply(matrix, rotation_about(center, rotation));
-                let outer_radius = radius + half;
-                let outer = Rect::new(
-                    center.x - outer_radius,
-                    center.y - outer_radius,
-                    outer_radius * 2.0,
-                    outer_radius * 2.0,
-                );
-                let inner_radius = radius - half;
-                let inner = Rect::new(
-                    center.x - inner_radius,
-                    center.y - inner_radius,
-                    inner_radius * 2.0,
-                    inner_radius * 2.0,
-                );
-                self.push_ring(
-                    composition,
-                    matrix,
-                    outer,
-                    CornerRadii::uniform(outer_radius),
-                    inner,
-                    color,
-                    blend_mode,
-                    command,
-                )?;
-                Ok(Some(NativeKind::StrokeCircle))
+                Ok(Some(match shape.shape {
+                    Shape::Rect { .. } => NativeKind::StrokeRect,
+                    _ => NativeKind::StrokeCircle,
+                }))
             }
             Shape::RoundRect { .. } => Ok(None),
         }
@@ -2947,7 +2892,8 @@ impl CanvasPlayer {
         Ok(())
     }
 
-    /// Pushes the ring between `outer` and `inner` under the matrix, or `outer` alone where `inner` has no area.
+    /// Pushes the ring between `outer` and `inner`, each with its radii, under the matrix, or `outer` alone where `inner`
+    /// has no area.
     #[allow(clippy::too_many_arguments)]
     fn push_ring(
         &mut self,
@@ -2956,6 +2902,7 @@ impl CanvasPlayer {
         outer: Rect,
         outer_radii: CornerRadii,
         inner: Rect,
+        inner_radii: CornerRadii,
         color: Color,
         blend_mode: BlendMode,
         command: &Planned<'_>,
@@ -2976,9 +2923,6 @@ impl CanvasPlayer {
             self.push_shapes(composition, shapes, command.bounds);
             return Ok(());
         }
-        // The inner corners are those of the outer ones, less the width of the stroke, as for a border.
-        let width = inner.x - outer.x;
-        let inner_radii = CornerRadii::uniform((outer_radii.top_left.horizontal - width).max(0.0));
         let ring = RoundedRectRing {
             outer: RoundedRect {
                 rect: outer,

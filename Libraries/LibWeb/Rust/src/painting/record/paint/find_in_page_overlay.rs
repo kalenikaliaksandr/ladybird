@@ -8,6 +8,7 @@ use crate::css::css_pixels::CssPixels;
 use crate::layout::node_data::{NodeKind, NodeSlotId};
 use crate::layout::node_facts;
 use crate::painting::display_list::commands::ContextRef;
+use crate::painting::display_list::path_shape::{Shape, ShapeOfPath};
 use crate::painting::display_list::recorder::{FillPathParams, PaintStyleOrColor};
 use crate::painting::force_dark::ForceDarkRole;
 use crate::painting::fragment_ownership;
@@ -22,10 +23,11 @@ use crate::painting::record::{PaintPhase, PaintRecorder};
 use crate::painting::selection::SearchTextHighlights;
 use crate::painting::text_fragment;
 use crate::painting::visual_context::SpatialNodeTransforms;
+use crate::painting::visual_context::basic_shapes::traced_path;
 use crate::painting::visual_context::build::FIND_IN_PAGE_DIM_EFFECT;
 use libgfx_rust::path::Path;
 use libgfx_rust::{
-    AffineTransform, Color, CompositingAndBlendingOperator, FloatPoint, FloatRect, IntRect, ShouldAntiAlias,
+    AffineTransform, Color, CompositingAndBlendingOperator, FloatRect, FloatSize, IntRect, ShouldAntiAlias,
     WindingRule, enclosing_int_rect,
 };
 use std::collections::HashMap;
@@ -36,20 +38,19 @@ const DIM_COLOR: Color = Color::from_rgba(26, 26, 26, 64);
 // Matches are recorded in groups by visual context and by band of this height in device pixels.
 const BAND_HEIGHT: i32 = 1024;
 
-fn add_rounded_rect(path: &mut Path, rect: FloatRect, radius: f32) {
+/// The rounded rect of a hole, whose radius is at most half its width and half its height.
+fn hole_shape(rect: FloatRect, radius: f32) -> Shape {
     let radius = radius.min(rect.width / 2.0).min(rect.height / 2.0);
-    let (left, top, right, bottom) = (rect.x, rect.y, rect.x + rect.width, rect.y + rect.height);
-    let point = |x, y| FloatPoint { x, y };
-    path.move_to(point(left + radius, top));
-    path.line_to(point(right - radius, top));
-    path.arc_to(point(right, top + radius), radius, false, true);
-    path.line_to(point(right, bottom - radius));
-    path.arc_to(point(right - radius, bottom), radius, false, true);
-    path.line_to(point(left + radius, bottom));
-    path.arc_to(point(left, bottom - radius), radius, false, true);
-    path.line_to(point(left, top + radius));
-    path.arc_to(point(left + radius, top), radius, false, true);
-    path.close();
+    Shape::RoundRect {
+        x0: rect.x,
+        y0: rect.y,
+        x1: rect.x + rect.width,
+        y1: rect.y + rect.height,
+        radii: [FloatSize {
+            width: radius,
+            height: radius,
+        }; 4],
+    }
 }
 
 fn record_chunk<O: Observer>(
@@ -432,24 +433,24 @@ pub(crate) fn record_find_in_page_overlay<O: Observer>(recorder: &mut PaintRecor
         if holes.is_empty() {
             continue;
         }
-        let mut path = Path::new();
-        for hole in holes {
-            add_rounded_rect(&mut path, hole.to_float(), hole_radius as f32);
-        }
         record_chunk(recorder, &mut chunks, |recorder| {
             with_context_and_inline_transform(recorder, group.context, group.inline_transform, |recorder| {
-                recorder.recorder.fill_path_with_compositing_and_blending_operator(
-                    FillPathParams {
-                        force_dark_role: ForceDarkRole::None,
-                        path: &path,
-                        opacity: 1.0,
-                        paint_style_or_color: PaintStyleOrColor::Color(Color::from_rgb(0, 0, 0)),
-                        winding_rule: WindingRule::Nonzero,
-                        should_anti_alias: ShouldAntiAlias::Yes,
-                        shape: None,
-                    },
-                    CompositingAndBlendingOperator::DestinationOut,
-                );
+                // Each hole is a fill of its own, so that its record names its shape.
+                for hole in holes {
+                    let shape = hole_shape(hole.to_float(), hole_radius as f32);
+                    recorder.recorder.fill_path_with_compositing_and_blending_operator(
+                        FillPathParams {
+                            force_dark_role: ForceDarkRole::None,
+                            path: &traced_path(&shape),
+                            opacity: 1.0,
+                            paint_style_or_color: PaintStyleOrColor::Color(Color::from_rgb(0, 0, 0)),
+                            winding_rule: WindingRule::Nonzero,
+                            should_anti_alias: ShouldAntiAlias::Yes,
+                            shape: Some(ShapeOfPath::new(shape)),
+                        },
+                        CompositingAndBlendingOperator::DestinationOut,
+                    );
+                }
             });
         });
     }

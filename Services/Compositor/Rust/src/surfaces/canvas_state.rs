@@ -20,6 +20,7 @@
 
 use crate::raster_host::FfiCanvasState;
 use libcompositing_rust::display_list::commands::{ClipMode, ReplayClip, ReplayLayer};
+use libcompositing_rust::display_list::path_shape::Shape;
 use libgfx_rust::path::Path;
 use libgfx_rust::{CompositingAndBlendingOperator, FloatMatrix4x4, FloatPoint, FloatVector3, IntRect};
 
@@ -82,11 +83,13 @@ impl Edges {
 pub enum ClipElement<'p> {
     /// A rect, with rounded corners where `clip.corner_radii` has any.
     Rect { clip: ReplayClip, matrix: FloatMatrix4x4 },
+    /// A path, with the simple shape that it is, if it is one.
     Path {
         path: ClipPath<'p>,
         winding_rule: libgfx_rust::WindingRule,
         mode: ClipMode,
         matrix: FloatMatrix4x4,
+        shape: Option<Shape>,
     },
     /// In pixels of the offscreen, without antialiasing.
     Polygon(Vec<FloatVector3>),
@@ -105,11 +108,13 @@ impl ClipElement<'_> {
                 winding_rule,
                 mode,
                 matrix,
+                shape,
             } => ClipElement::Path {
                 path: ClipPath::Tree(path.path()),
                 winding_rule: *winding_rule,
                 mode: *mode,
                 matrix: *matrix,
+                shape: *shape,
             },
             Self::Polygon(vertices) => ClipElement::Polygon(vertices.clone()),
         }

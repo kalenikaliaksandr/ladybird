@@ -13,9 +13,9 @@
 //! - Any other rect, and a rounded rect, is a rounded rect of the renderer, antialiased, under the matrix of its push.
 //!   Under a matrix that scales by positive factors and translates, it is mapped to pixels first, as the fills of
 //!   shape_draws.rs are, so that a fill and a clip of the same shape cover the same pixels.
-//! - A path that outlines a rounded rect is that rounded rect, see rounded_rect_paths.rs. Any other path is the coverage
-//!   that the rasterizer computes for it, as for a path fill, so that a fill and a clip of one path cover the same
-//!   pixels.
+//! - A path whose record names a rect, a rounded rect or an ellipse as its shape is that rounded rect. Any other path is
+//!   the coverage that the rasterizer computes for it, as for a path fill, so that a fill and a clip of one path cover
+//!   the same pixels.
 //! - A polygon in pixels of the target is a polygon of the renderer, without antialiasing.
 //!
 //! The renderer computes up to two rounded rects in its shaders, and draws any other clip into a mask first. A clip that
@@ -28,13 +28,13 @@ use crate::surfaces::canvas_state::{
 use crate::surfaces::path_coverage::{
     PathCoverages, PathFill, fill_rule_of, path_elements, projected_path, push_floats_key, push_path_key,
 };
-use crate::surfaces::rounded_rect_paths::rounded_rect_of_path;
 use crate::surfaces::shape_draws;
 use compositor_renderer::{
     AffineTransform, ClipElement as RendererClipElement, ClipMode, ClipShape, CornerRadii, CornerRadius,
     Coverage as PathCoverage, Point, Rect, Transform,
 };
 use libcompositing_rust::display_list::commands::ClipMode as ReplayClipMode;
+use libcompositing_rust::display_list::path_shape::Shape;
 use libgfx_rust::{FloatMatrix4x4, IntRect, WindingRule};
 use std::rc::Rc;
 
@@ -315,11 +315,11 @@ fn level_clip(
             winding_rule,
             mode,
             matrix,
+            shape,
         } => {
             let mode = clip_mode(*mode);
             let geometry = path.path();
-            let rounded_rect = rounded_rect_of_path(geometry.verbs(), geometry.points(), geometry.conic_weights());
-            if let Some((rect, radii)) = rounded_rect {
+            if let Some((rect, radii)) = shape.as_ref().and_then(rounded_rect_of_shape) {
                 return Ok(LevelClip::Element(NativeElement {
                     shape: rounded_rect_shape(&normalized_perspective(matrix), rect, radii),
                     mode,
@@ -431,6 +431,41 @@ pub fn radii_of(radii: libgfx_rust::CornerRadii) -> CornerRadii {
 
 /// A rounded rect in local space under a matrix, as the renderer takes it: in pixels of the target where the matrix
 /// only scales by positive factors and translates, else under the matrix.
+/// The rect and the radii of a shape that is a rect, a rounded rect, a circle, or an ellipse that is not turned. None
+/// for any other shape, and for one with a number that is not finite, a negative radius or a rounded rect whose
+/// corners are out of order.
+pub fn rounded_rect_of_shape(shape: &Shape) -> Option<(Rect, CornerRadii)> {
+    let (x0, y0, x1, y1, radii) = match *shape {
+        Shape::Rect { x0, y0, x1, y1 } => (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1), [Default::default(); 4]),
+        Shape::RoundRect { x0, y0, x1, y1, radii } => (x0, y0, x1, y1, radii),
+        Shape::Ellipse {
+            center,
+            radii,
+            rotation,
+            ..
+        } if rotation == 0.0 || radii.width == radii.height => {
+            let (x, y, width, height) = (center.x, center.y, radii.width, radii.height);
+            (x - width, y - height, x + width, y + height, [radii; 4])
+        }
+        Shape::Ellipse { .. } | Shape::Line { .. } => return None,
+    };
+    let numbers = [x0, y0, x1, y1]
+        .into_iter()
+        .chain(radii.iter().flat_map(|radius| [radius.width, radius.height]));
+    if !numbers.clone().all(f32::is_finite) || radii.iter().any(|radius| radius.width < 0.0 || radius.height < 0.0) {
+        return None;
+    }
+    let [top_left, top_right, bottom_right, bottom_left] =
+        radii.map(|radius| CornerRadius::new(radius.width, radius.height));
+    let radii = CornerRadii {
+        top_left,
+        top_right,
+        bottom_right,
+        bottom_left,
+    };
+    (x0 <= x1 && y0 <= y1).then(|| (Rect::new(x0, y0, x1 - x0, y1 - y0), radii))
+}
+
 pub fn rounded_rect_shape(matrix: &FloatMatrix4x4, rect: Rect, radii: CornerRadii) -> NativeShape {
     let (rect, radii, transform) = mapped_rounded_rect(matrix, rect, radii);
     NativeShape::RoundedRect { rect, radii, transform }
