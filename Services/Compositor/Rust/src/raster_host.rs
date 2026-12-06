@@ -919,14 +919,6 @@ impl RasterHost {
             .map(|composition| composition.max_texture_side().min(i32::MAX as u32) as i32)
     }
 
-    /// The longest side of a surface over all of which the GPU runs filters, or None where Skia draws into surfaces of
-    /// any size.
-    pub fn largest_filtered_side(&self) -> Option<i32> {
-        self.1
-            .as_ref()
-            .map(|composition| composition.max_region_side().min(i32::MAX as u32) as i32)
-    }
-
     fn host(&self) -> *mut c_void {
         self.0.host
     }

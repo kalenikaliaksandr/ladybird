@@ -1542,11 +1542,6 @@ impl GpuComposition {
         self.device.limits().max_texture_dimension_2d
     }
 
-    /// The longest side of the region that the renderer runs a filter over, see `Renderer::max_region_side()`.
-    pub(crate) fn max_region_side(&self) -> u32 {
-        self.renderer.borrow().max_region_side()
-    }
-
     pub(super) fn glyphs(&self) -> Ref<'_, GlyphCache> {
         self.glyphs.borrow()
     }

@@ -1013,7 +1013,7 @@ pub(crate) struct Runner<'r, 'a> {
     /// The data texture of the list, and how many texels it can hold.
     pub(crate) data: &'r mut Vec<[f32; 4]>,
     pub(crate) data_capacity: usize,
-    /// The largest side of a texture of the pool.
+    /// The largest side of a texture of the device.
     pub(crate) max_side: u32,
     /// The layout of the bind groups of image draws, and the mip levels that the list makes before its passes, for
     /// image nodes that read mip levels.

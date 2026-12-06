@@ -1140,12 +1140,6 @@ impl Renderer {
         self.device.limits().max_texture_dimension_2d
     }
 
-    /// The longest side of the region that a filter, a backdrop filter or the blur of a shadow works on. A draw list
-    /// drops a filter whose region is longer.
-    pub fn max_region_side(&self) -> u32 {
-        self.max_texture_size().min(blur::MAX_POOL_SIDE)
-    }
-
     pub(crate) fn next_atlas_id(&self) -> u32 {
         self.next_atlas_id.fetch_add(1, Ordering::Relaxed)
     }
@@ -2157,7 +2151,7 @@ impl Renderer {
         let space = part_space(part, (target.width(), target.height()));
         let (x, y) = (i64::from(part.x), i64::from(part.y));
         let part_edges = [x, y, x + i64::from(target.width()), y + i64::from(target.height())];
-        let max_region_side = self.max_region_side();
+        let max_region_side = self.max_texture_size().min(blur::MAX_POOL_SIDE);
         let mut batches = Batches {
             instances: std::mem::take(&mut self.instances),
             quad_count: 0,
@@ -6029,7 +6023,7 @@ impl<'a> Batches<'a> {
                     kernels: &mut self.kernels,
                     data: &mut self.gradient_texels,
                     data_capacity: self.gradient_capacity,
-                    max_side: self.max_region_side,
+                    max_side: self.max_texture_side,
                     image_layout: &self.image_bind_group_layout,
                     mip_jobs: &mut self.mip_jobs,
                 };

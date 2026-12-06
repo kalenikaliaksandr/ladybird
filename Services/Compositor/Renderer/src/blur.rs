@@ -66,7 +66,8 @@ pub(crate) const MAX_KERNEL_TEXTURE_ROWS: u32 = 256;
 /// The sides of the textures that blurs draw into are multiples of this size.
 const POOL_SIDE_STEP: u32 = 256;
 
-/// The largest side of such a texture. The device limit can be lower.
+/// The largest side of such a texture for the regions of shadows. The device limit can be lower. A filter takes
+/// textures up to the device limit.
 pub(crate) const MAX_POOL_SIDE: u32 = 4096;
 
 /// A free texture of the pool that this many draw lists and blurs in a row did not use is dropped.
@@ -484,7 +485,7 @@ impl PooledTexture {
 /// The textures that blurs draw into, kept between draw lists. A draw list or a blur takes textures and gives them back
 /// when its passes are recorded; the GPU runs the passes of later submissions after them.
 ///
-/// The sides are multiples of POOL_SIDE_STEP up to MAX_POOL_SIDE, and a need takes a free texture that is at most
+/// The sides are multiples of POOL_SIDE_STEP, and a need takes a free texture that is at most
 /// twice as large, so that similar needs share textures. A free texture that POOL_KEEP_ROUNDS draw lists and blurs in a
 /// row did not use is dropped, and so is one that no frame took for a time, see `drop_idle()`. The free textures take
 /// at most POOL_FREE_BUDGET bytes, the oldest going first. The
