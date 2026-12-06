@@ -888,8 +888,6 @@ pub enum LeafFallback {
     GradientDegenerate,
     /// A gradient on coverage in pixels of the target, under a matrix with perspective.
     GradientPerspective,
-    /// The data of the gradient is larger than what one render holds.
-    GradientTooLarge,
     /// A shadow of a path under a matrix with perspective.
     ShadowPerspective,
     /// The blur of the shadow needs a region larger than the renderer makes.
@@ -951,14 +949,13 @@ pub enum LeafFallback {
 }
 
 impl LeafFallback {
-    const ALL: [Self; 35] = [
+    const ALL: [Self; 34] = [
         Self::ClipNotRect,
         Self::Matrix,
         Self::Perspective,
         Self::ShapePaintStyle,
         Self::GradientDegenerate,
         Self::GradientPerspective,
-        Self::GradientTooLarge,
         Self::ShadowPerspective,
         Self::ShadowTooLarge,
         Self::ShadowLargeBlur,
@@ -997,7 +994,6 @@ impl LeafFallback {
             Self::ShapePaintStyle => "shape_paint_style",
             Self::GradientDegenerate => "gradient_degenerate",
             Self::GradientPerspective => "gradient_perspective",
-            Self::GradientTooLarge => "gradient_too_large",
             Self::ShadowPerspective => "shadow_perspective",
             Self::ShadowTooLarge => "shadow_too_large",
             Self::ShadowLargeBlur => "shadow_large_blur",
@@ -2572,15 +2568,13 @@ impl<'a> GpuPainter<'a> {
         if self.shapes.draws.is_empty() {
             return Ok(None);
         }
-        // A coverage or the data of gradients larger than half of what one render holds goes to Skia.
+        // A coverage larger than half of what one render holds goes to Skia. The data of a gradient is never larger than
+        // one render holds besides the data of the clips of a list, as the renderer makes at most `MAX_KNOTS` knots, see
+        // gradient.rs of the renderer. A draw whose gradients do not fit in the list goes into a new list, see
+        // `make_room()`.
         let coverage_bytes: usize = self.shapes.draws.iter().map(|draw| draw.coverage_bytes()).sum();
-        let budget = self.composition.list_budget();
-        if coverage_bytes > budget.coverage_bytes / 2 {
+        if coverage_bytes > self.composition.list_budget().coverage_bytes / 2 {
             return Err(LeafFallback::PathRefused);
-        }
-        let gradient_texels: usize = self.shapes.draws.iter().map(|draw| draw.gradient_texels()).sum();
-        if gradient_texels > budget.gradient_texels / 2 {
-            return Err(LeafFallback::GradientTooLarge);
         }
         Ok(Some((placement.clone(), NativeDraw::Shapes)))
     }
