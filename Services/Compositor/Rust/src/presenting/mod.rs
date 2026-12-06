@@ -18,7 +18,7 @@ mod window_server;
 use crate::backing_stores::{AllocationOutcome, BackingStores, Publication, StorePublication, StoreResizeOutcome};
 use crate::frame_inputs::FrameInputs;
 use crate::host::{ContextTimer, Host, PendingFrame};
-use crate::raster_host::{PaintingResources, RasterHost, SurfaceBlend, SurfaceSampling};
+use crate::raster_host::{PaintingResources, RasterHost, SurfaceBlend, SurfaceSampling, parts_on_axis};
 use crate::remote_layers::ShowingLayer;
 use crate::surfaces::painting_surface::{PaintingSurface, PixelRange};
 use crate::surfaces::presentable_surface::PresentableSurface;
@@ -1158,26 +1158,9 @@ impl ContextPresenting {
         frame_inputs: &FrameInputs,
         part_side: i32,
     ) {
-        let overlap = part_side / 8;
-        // The parts on an axis: where each starts and its length, and the same of what is painted for it.
-        let parts_on_axis = |length: i32| -> Vec<(i32, i32, i32, i32)> {
-            if length <= part_side {
-                return vec![(0, length, 0, length)];
-            }
-            let step = part_side - 2 * overlap;
-            (0..length)
-                .step_by(step as usize)
-                .map(|start| {
-                    let end = (start + step).min(length);
-                    let painted_start = (start - overlap).max(0);
-                    let painted_end = (end + overlap).min(length);
-                    (start, end - start, painted_start, painted_end - painted_start)
-                })
-                .collect()
-        };
         let target_size = target.size();
-        let rows = parts_on_axis(target_size.height);
-        for (x, width, painted_x, painted_width) in parts_on_axis(target_size.width) {
+        let rows = parts_on_axis(target_size.height, part_side);
+        for (x, width, painted_x, painted_width) in parts_on_axis(target_size.width, part_side) {
             for &(y, height, painted_y, painted_height) in &rows {
                 let painted_size = IntSize {
                     width: painted_width,

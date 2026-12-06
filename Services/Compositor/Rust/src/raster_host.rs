@@ -1446,7 +1446,12 @@ impl RasterHost {
         if painted {
             // SAFETY: The host lends a live surface.
             let target = unsafe { PaintingSurface::retained_from_ffi(target) };
-            self.paint_staged(&target, origin, source);
+            match self.largest_surface_side() {
+                Some(side) if target.size().width > side || target.size().height > side => {
+                    self.paint_staged_in_parts(&target, origin, source, side);
+                }
+                _ => self.paint_staged(&target, origin, source),
+            }
             if let Some(composition) = &self.1 {
                 composition.make_pixels_current_to_present(&target, false);
             }
@@ -1475,6 +1480,43 @@ impl RasterHost {
         );
         if let Some(composition) = &self.1 {
             composition.count_staged_rasterization(on_gpu);
+        }
+    }
+
+    /// Paints a staged rasterization whose target is larger than the GPU draws into in parts, see `parts_on_axis()`, and
+    /// copies each part into the target, as a screenshot is painted.
+    fn paint_staged_in_parts(
+        &self,
+        target: &Rc<PaintingSurface>,
+        origin: FloatPoint,
+        source: &PaintSource<'_>,
+        part_side: i32,
+    ) {
+        // Where a part cannot be made, the target stays transparent.
+        self.clear(target, Color::TRANSPARENT);
+        let size = target.size();
+        let rows = parts_on_axis(size.height, part_side);
+        for (x, width, painted_x, painted_width) in parts_on_axis(size.width, part_side) {
+            for &(y, height, painted_y, painted_height) in &rows {
+                let painted_size = IntSize {
+                    width: painted_width,
+                    height: painted_height,
+                };
+                let Some(painted) = self.create_surface(painted_size, Some(target), false, target.pixel_range()) else {
+                    continue;
+                };
+                let painted_origin = FloatPoint {
+                    x: origin.x + painted_x as f32,
+                    y: origin.y + painted_y as f32,
+                };
+                self.paint_staged(&painted, painted_origin, source);
+                self.copy_pixels(
+                    target,
+                    &painted,
+                    IntRect::new(x - painted_x, y - painted_y, width, height),
+                    IntPoint { x, y },
+                );
+            }
         }
     }
 
@@ -1558,6 +1600,26 @@ impl RasterHost {
         // SAFETY: The host outlives this, and reads the IDs during the call.
         unsafe { (self.0.flush_canvas_2d_contexts)(self.host(), client, ak::Span::new(canvas_ids)) };
     }
+}
+
+/// The parts of a length that a target is painted in, each painted with at most `part_side` pixels, and with an overlap on
+/// each side within the target, as effects near the edge of a part read past it. Answers where each part starts and its
+/// length, and the same of what is painted for it.
+pub(crate) fn parts_on_axis(length: i32, part_side: i32) -> Vec<(i32, i32, i32, i32)> {
+    if length <= part_side {
+        return vec![(0, length, 0, length)];
+    }
+    let overlap = part_side / 8;
+    let step = part_side - 2 * overlap;
+    (0..length)
+        .step_by(step as usize)
+        .map(|start| {
+            let end = (start + step).min(length);
+            let painted_start = (start - overlap).max(0);
+            let painted_end = (end + overlap).min(length);
+            (start, end - start, painted_start, painted_end - painted_start)
+        })
+        .collect()
 }
 
 /// Paints the source into the surface through the Skia painter of the host.
