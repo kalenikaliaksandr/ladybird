@@ -45,10 +45,11 @@ pub enum ColorSpace {
     DisplayP3Linear,
 }
 
-pub const MAX_CANVAS_AREA: i64 = 16384 * 16384;
+/// See `max_canvas_2d_side` in LibCompositing/CanvasSize.h.
+pub const MAX_CANVAS_2D_SIDE: i32 = 16384;
 
 pub fn is_valid_canvas_2d_size(size: IntSize) -> bool {
-    size.width > 0 && size.height > 0 && i64::from(size.width) * i64::from(size.height) <= MAX_CANVAS_AREA
+    (1..=MAX_CANVAS_2D_SIDE).contains(&size.width) && (1..=MAX_CANVAS_2D_SIDE).contains(&size.height)
 }
 
 impl From<ColorSpace> for Web_Bindings_PredefinedColorSpace {

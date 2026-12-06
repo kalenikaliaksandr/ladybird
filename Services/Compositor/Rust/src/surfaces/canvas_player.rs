@@ -338,19 +338,16 @@ pub enum CanvasChoice {
     /// The pixels are in a color space that the native player does not take: its transfer function is neither that of
     /// sRGB nor linear.
     ColorSpace,
-    /// The surface cannot have a texture, as one larger than a texture can be.
-    NoTexture,
 }
 
 impl CanvasChoice {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 6] = [
         Self::Native,
         Self::NativeReadFrequently,
         Self::NativeOpaque,
         Self::NativeColorSpace,
         Self::SkiaMode,
         Self::ColorSpace,
-        Self::NoTexture,
     ];
 
     fn name(self) -> &'static str {
@@ -361,7 +358,6 @@ impl CanvasChoice {
             Self::NativeColorSpace => "native_color_space",
             Self::SkiaMode => "skia_mode",
             Self::ColorSpace => "color_space",
-            Self::NoTexture => "no_texture",
         }
     }
 

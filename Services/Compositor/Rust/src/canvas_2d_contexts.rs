@@ -7,7 +7,8 @@
 use crate::host::WebContentClientId;
 use crate::raster_host::RasterHost;
 use crate::surfaces::canvas_player::{CanvasChoice, CanvasCounters, CanvasPlayer, PlayerMode};
-use crate::surfaces::gpu_composition::{CanvasPixels, GpuComposition};
+use crate::surfaces::gpu_composition::{CanvasPixels, Fallback, GpuComposition};
+use crate::surfaces::painting_surface::PaintingSurface;
 use libcompositing_rust::display_list::canvas_2d::for_each_canvas_2d_command;
 use libcompositing_rust::display_list::commands::CanvasId;
 use libcompositing_rust::display_list::path_shape::payload_with_path_of_shape;
@@ -18,6 +19,7 @@ use libcompositing_rust::ipc_types::{
 use libgfx_rust::{IntRect, IntSize};
 use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
 
 const RESERVED_CANVAS_ID_COUNT: u64 = 1 << 20;
 
@@ -81,6 +83,18 @@ impl Canvas2DContexts {
             return Err("WebContent named a 2D canvas context with an ID other than the next one it reserved");
         }
         contexts.reserved_ids.start += 1;
+        // A 2D canvas is one texture of the device. WebContent refuses a canvas larger than most devices take, see
+        // `MAX_CANVAS_2D_SIDE`, and a device that takes only smaller textures refuses the canvas here.
+        if let Some(largest_side) = raster.largest_surface_side()
+            && (creation.size.width > largest_side || creation.size.height > largest_side)
+        {
+            ak::warnln!(
+                "Compositor: Refusing to create a {}x{} 2D canvas, larger than a texture of the device",
+                creation.size.width,
+                creation.size.height
+            );
+            return Ok(());
+        }
         // NB: A context that cannot be created is not a protocol violation: commands recorded for it are dropped.
         if raster.create_canvas_2d_context(
             client.0,
@@ -141,12 +155,23 @@ impl Canvas2DContexts {
                 let painting = raster.begin_canvas_2d_painting(client.0, segment.canvas_id);
                 if let Some(composition) = raster.composition() {
                     if matches!(context.player, Player::Undecided) {
-                        let (choice, pixels) = choose_player(context, mode, &painting, composition);
+                        let (choice, pixels, surface) = match choose_player(context, mode, &painting, composition) {
+                            Ok(chosen) => chosen,
+                            Err(reason) => {
+                                // The canvas ends as one that could not be created: the commands for it are dropped,
+                                // and its pixels cannot be read.
+                                ak::warnln!("Compositor: Dropping a 2D canvas that cannot have a texture: {reason:?}");
+                                painting.end_reporting_whether_video_frames_were_sampled_on_the_gpu();
+                                contexts.contexts.remove(&segment.canvas_id);
+                                raster.destroy_canvas_2d_context(client.0, segment.canvas_id);
+                                continue;
+                            }
+                        };
                         let mut counters = CanvasCounters::default();
                         counters.count_canvas(choice);
                         composition.count_canvas(&counters);
-                        context.player = match (choice.is_native(), painting.surface()) {
-                            (true, Some(surface)) => Player::Native(Box::new(CanvasPlayer::new(
+                        context.player = if choice.is_native() {
+                            Player::Native(Box::new(CanvasPlayer::new(
                                 composition,
                                 surface,
                                 client.0,
@@ -154,8 +179,9 @@ impl Canvas2DContexts {
                                 mode,
                                 pixels,
                                 choice == CanvasChoice::NativeReadFrequently,
-                            ))),
-                            _ => Player::Skia,
+                            )))
+                        } else {
+                            Player::Skia
                         };
                     }
                     if let Player::Native(player) = &mut context.player {
@@ -235,33 +261,30 @@ impl Canvas2DContexts {
     }
 }
 
-/// Which player draws a canvas, with wgpu painting, and how its pixels differ from those of other surfaces.
+/// Which player draws a canvas, with wgpu painting, how its pixels differ from those of other surfaces, and its surface.
+/// Fails where the native player would draw the canvas but its surface cannot have a texture.
 fn choose_player(
     context: &Context,
     mode: PlayerMode,
     painting: &crate::raster_host::Canvas2DPainting<'_>,
-    composition: &std::rc::Rc<GpuComposition>,
-) -> (CanvasChoice, CanvasPixels) {
+    composition: &Rc<GpuComposition>,
+) -> Result<(CanvasChoice, CanvasPixels, Rc<PaintingSurface>), Option<Fallback>> {
+    let surface = painting.surface().ok_or(None)?;
     let none = CanvasPixels::default();
     if mode == PlayerMode::Skia {
-        return (CanvasChoice::SkiaMode, none);
+        return Ok((CanvasChoice::SkiaMode, none, surface));
     }
-    let Some(surface) = painting.surface() else {
-        return (CanvasChoice::NoTexture, none);
-    };
     // The color space of the surface, as the host describes it. Only one whose transfer function is that of sRGB is
     // taken.
     let Some(pixels) = composition.canvas_pixels_of(&surface) else {
-        return (CanvasChoice::ColorSpace, none);
+        return Ok((CanvasChoice::ColorSpace, none, surface));
     };
     if pixels.opaque != !context.alpha
         || (pixels.to_xyz_d50.is_none() != (context.color_space == Web_Bindings_PredefinedColorSpace::Srgb))
     {
-        return (CanvasChoice::ColorSpace, none);
+        return Ok((CanvasChoice::ColorSpace, none, surface));
     }
-    if composition.canvas_texture_for(&surface, pixels).is_err() {
-        return (CanvasChoice::NoTexture, none);
-    }
+    composition.canvas_texture_for(&surface, pixels).map_err(Some)?;
     let choice = if context.will_read_frequently {
         CanvasChoice::NativeReadFrequently
     } else if pixels.opaque {
@@ -271,5 +294,5 @@ fn choose_player(
     } else {
         CanvasChoice::Native
     };
-    (choice, pixels)
+    Ok((choice, pixels, surface))
 }
