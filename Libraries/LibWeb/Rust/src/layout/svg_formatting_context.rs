@@ -6,6 +6,8 @@
 
 use super::*;
 use crate::layout::used_transform;
+use crate::painting::display_list::path_shape::Shape;
+use crate::painting::visual_context::basic_shapes::traced_path;
 use libgfx_rust::{FloatPoint, FloatRect, FloatSize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -1367,8 +1369,7 @@ impl SvgShapeGeometry {
         (used_rx, used_ry)
     }
 
-    fn svg_rect_path(&self, style: StyleValues<'_>) -> libgfx_rust::path::Path {
-        let mut path = libgfx_rust::path::Path::new();
+    fn svg_rect_path(&self, style: StyleValues<'_>) -> (libgfx_rust::path::Path, Option<Shape>) {
         let computed_width = style.width();
         let computed_height = style.height();
         // FIXME: to_px rounds prematurely here - we shouldn't round to fixed point CSSPixels until
@@ -1396,106 +1397,29 @@ impl SvgShapeGeometry {
         // Non-positive dimensions disable rendering. In particular, a negative width or height is
         // an invalid geometry value rather than a rectangle extending in the opposite direction.
         if width <= 0.0 || height <= 0.0 {
-            return path;
+            return (libgfx_rust::path::Path::new(), None);
         }
 
         let (rx, ry) = Self::svg_rect_corner_radii(style, width as f32, height as f32);
         let radii = FloatSize { width: rx, height: ry };
-        let corner = (rx > 0.0) && (ry > 0.0);
-        let x_axis_rotation = 0.0;
-        let large_arc_flag = false;
-        let sweep_flag = true;
-
-        // 1. perform an absolute moveto operation to location (x+rx,y);
-        path.move_to(FloatPoint {
-            x: (x + rx as f64) as f32,
-            y: y as f32,
-        });
-        // 2. perform an absolute horizontal lineto with parameter x+width-rx;
-        path.line_to(FloatPoint {
-            x: (x + width - rx as f64) as f32,
-            y: y as f32,
-        });
-        // 3. if both rx and ry are greater than zero, perform an absolute elliptical arc operation
-        //    to coordinate (x+width,y+ry), where rx and ry are used as the equivalent parameters
-        //    to the elliptical arc command, the x-axis-rotation and large-arc-flag are set to
-        //    zero, the sweep-flag is set to one;
-        if corner {
-            path.elliptical_arc_to(
-                FloatPoint {
-                    x: (x + width) as f32,
-                    y: (y + ry as f64) as f32,
-                },
-                radii,
-                x_axis_rotation,
-                large_arc_flag,
-                sweep_flag,
-            );
-        }
-        // 4. perform an absolute vertical lineto parameter y+height-ry;
-        path.line_to(FloatPoint {
-            x: (x + width) as f32,
-            y: (y + height - ry as f64) as f32,
-        });
-        // 5. if both rx and ry are greater than zero, perform an absolute elliptical arc operation
-        //    to coordinate (x+width-rx,y+height), using the same parameters as previously;
-        if corner {
-            path.elliptical_arc_to(
-                FloatPoint {
-                    x: (x + width - rx as f64) as f32,
-                    y: (y + height) as f32,
-                },
-                radii,
-                x_axis_rotation,
-                large_arc_flag,
-                sweep_flag,
-            );
-        }
-        // 6. perform an absolute horizontal lineto parameter x+rx;
-        path.line_to(FloatPoint {
-            x: (x + rx as f64) as f32,
-            y: (y + height) as f32,
-        });
-        // 7. if both rx and ry are greater than zero, perform an absolute elliptical arc operation
-        //    to coordinate (x,y+height-ry), using the same parameters as previously;
-        if corner {
-            path.elliptical_arc_to(
-                FloatPoint {
-                    x: x as f32,
-                    y: (y + height - ry as f64) as f32,
-                },
-                radii,
-                x_axis_rotation,
-                large_arc_flag,
-                sweep_flag,
-            );
-        }
-        // 8. perform an absolute vertical lineto parameter y+ry
-        path.line_to(FloatPoint {
-            x: x as f32,
-            y: (y + ry as f64) as f32,
-        });
-        // 9. if both rx and ry are greater than zero, perform an absolute elliptical arc operation
-        //    with a segment-completing close path operation, using the same parameters as
-        //    previously.
-        if corner {
-            path.elliptical_arc_to(
-                FloatPoint {
-                    x: (x + rx as f64) as f32,
-                    y: y as f32,
-                },
-                radii,
-                x_axis_rotation,
-                large_arc_flag,
-                sweep_flag,
-            );
-        }
-        path.close();
-        path
+        let (x0, y0, x1, y1) = (x as f32, y as f32, (x + width) as f32, (y + height) as f32);
+        // The path goes along the edges, and has an arc at each corner where both rx and ry are greater than zero.
+        let rounded = Shape::RoundRect {
+            x0,
+            y0,
+            x1,
+            y1,
+            radii: [radii; 4],
+        };
+        let shape = match (rx > 0.0, ry > 0.0) {
+            (true, true) => Some(rounded),
+            _ if rx == 0.0 && ry == 0.0 => Some(Shape::Rect { x0, y0, x1, y1 }),
+            _ => None,
+        };
+        (traced_path(&rounded), shape)
     }
 
-    fn svg_circle_path(&self, style: StyleValues<'_>) -> libgfx_rust::path::Path {
-        let mut path = libgfx_rust::path::Path::new();
+    fn svg_circle_path(&self, style: StyleValues<'_>) -> (libgfx_rust::path::Path, Option<Shape>) {
         let svg_reset = style.svg_reset();
         let to_px = |handle: &ComputedStyleValueHandle, basis: CssPixels| {
             handle
@@ -1514,25 +1438,13 @@ impl SvgShapeGeometry {
 
         // A zero radius disables rendering.
         if r == 0.0 {
-            return path;
+            return (libgfx_rust::path::Path::new(), None);
         }
-        let large_arc = false;
-        let sweep = true;
-        // 1. A move-to command to the point cx+r,cy;
-        path.move_to(FloatPoint { x: cx + r, y: cy });
-        // 2. arc to cx,cy+r;
-        path.arc_to(FloatPoint { x: cx, y: cy + r }, r, large_arc, sweep);
-        // 3. arc to cx-r,cy;
-        path.arc_to(FloatPoint { x: cx - r, y: cy }, r, large_arc, sweep);
-        // 4. arc to cx,cy-r;
-        path.arc_to(FloatPoint { x: cx, y: cy - r }, r, large_arc, sweep);
-        // 5. arc with a segment-completing close path operation.
-        path.arc_to(FloatPoint { x: cx + r, y: cy }, r, large_arc, sweep);
-        path
+        let shape = Shape::ellipse(FloatPoint { x: cx, y: cy }, FloatSize { width: r, height: r });
+        (traced_path(&shape), (r > 0.0).then_some(shape))
     }
 
-    fn svg_ellipse_path(&self, style: StyleValues<'_>) -> libgfx_rust::path::Path {
-        let mut path = libgfx_rust::path::Path::new();
+    fn svg_ellipse_path(&self, style: StyleValues<'_>) -> (libgfx_rust::path::Path, Option<Shape>) {
         let svg_reset = style.svg_reset();
         let computed_rx = &svg_reset.rx;
         let computed_ry = &svg_reset.ry;
@@ -1567,66 +1479,27 @@ impl SvgShapeGeometry {
             ry = rx;
         }
         if rx <= 0.0 || ry <= 0.0 {
-            return path;
+            return (libgfx_rust::path::Path::new(), None);
         }
-        let radii = FloatSize { width: rx, height: ry };
-
-        let x_axis_rotation = 0.0;
-        let large_arc = false;
-        // NB: Spec says sweep should be false, but it's wrong. https://github.com/w3c/svgwg/issues/765
-        let sweep = true;
-        // 1. A move-to command to the point cx+rx,cy;
-        path.move_to(FloatPoint { x: cx + rx, y: cy });
-        // 2. arc to cx,cy+ry;
-        path.elliptical_arc_to(
-            FloatPoint { x: cx, y: cy + ry },
-            radii,
-            x_axis_rotation,
-            large_arc,
-            sweep,
-        );
-        // 3. arc to cx-rx,cy;
-        path.elliptical_arc_to(
-            FloatPoint { x: cx - rx, y: cy },
-            radii,
-            x_axis_rotation,
-            large_arc,
-            sweep,
-        );
-        // 4. arc to cx,cy-ry;
-        path.elliptical_arc_to(
-            FloatPoint { x: cx, y: cy - ry },
-            radii,
-            x_axis_rotation,
-            large_arc,
-            sweep,
-        );
-        // 5. arc with a segment-completing close path operation.
-        path.elliptical_arc_to(
-            FloatPoint { x: cx + rx, y: cy },
-            radii,
-            x_axis_rotation,
-            large_arc,
-            sweep,
-        );
-        path
+        let shape = Shape::ellipse(FloatPoint { x: cx, y: cy }, FloatSize { width: rx, height: ry });
+        (traced_path(&shape), Some(shape))
     }
 
-    fn svg_line_path(&self, attributes: &FfiSvgAttributeFacts) -> libgfx_rust::path::Path {
-        let mut path = libgfx_rust::path::Path::new();
+    fn svg_line_path(&self, attributes: &FfiSvgAttributeFacts) -> (libgfx_rust::path::Path, Option<Shape>) {
         let viewport_width = self.viewport_width.to_float();
         let viewport_height = self.viewport_height.to_float();
-        // 1. perform an absolute moveto operation to absolute location (x1,y1)
-        path.move_to(FloatPoint {
-            x: attributes.line_x1.resolve_relative_to(viewport_width),
-            y: attributes.line_y1.resolve_relative_to(viewport_height),
-        });
-        // 2. perform an absolute lineto operation to absolute location (x2,y2)
-        path.line_to(FloatPoint {
-            x: attributes.line_x2.resolve_relative_to(viewport_width),
-            y: attributes.line_y2.resolve_relative_to(viewport_height),
-        });
-        path
+        // A moveto to (x1, y1), and a lineto to (x2, y2).
+        let shape = Shape::Line {
+            from: FloatPoint {
+                x: attributes.line_x1.resolve_relative_to(viewport_width),
+                y: attributes.line_y1.resolve_relative_to(viewport_height),
+            },
+            to: FloatPoint {
+                x: attributes.line_x2.resolve_relative_to(viewport_width),
+                y: attributes.line_y2.resolve_relative_to(viewport_height),
+            },
+        };
+        (traced_path(&shape), Some(shape))
     }
 
     fn svg_poly_path(points: Option<&[FfiFloatPoint]>, close: bool) -> libgfx_rust::path::Path {
@@ -1658,16 +1531,16 @@ impl SvgShapeGeometry {
         attributes: &FfiSvgAttributeFacts,
         style: StyleValues<'_>,
         points: Option<&[FfiFloatPoint]>,
-    ) -> libgfx_rust::path::Path {
+    ) -> (libgfx_rust::path::Path, Option<Shape>) {
         match attributes.geometry_kind {
-            SVG_GEOMETRY_KIND_PATH => self.svg_path_element_path(style),
+            SVG_GEOMETRY_KIND_PATH => (self.svg_path_element_path(style), None),
             SVG_GEOMETRY_KIND_RECT => self.svg_rect_path(style),
             SVG_GEOMETRY_KIND_CIRCLE => self.svg_circle_path(style),
             SVG_GEOMETRY_KIND_ELLIPSE => self.svg_ellipse_path(style),
             SVG_GEOMETRY_KIND_LINE => self.svg_line_path(attributes),
-            SVG_GEOMETRY_KIND_POLYLINE => Self::svg_poly_path(points, false),
-            SVG_GEOMETRY_KIND_POLYGON => Self::svg_poly_path(points, true),
-            _ => libgfx_rust::path::Path::new(),
+            SVG_GEOMETRY_KIND_POLYLINE => (Self::svg_poly_path(points, false), None),
+            SVG_GEOMETRY_KIND_POLYGON => (Self::svg_poly_path(points, true), None),
+            _ => (libgfx_rust::path::Path::new(), None),
         }
     }
 
@@ -1722,7 +1595,7 @@ impl FfiSvgGeometryElementShape {
         };
         // SAFETY: Guaranteed by the caller.
         let style = StyleValues::new(unsafe { style.view() });
-        measure(&shape_geometry.path(&self.geometry, style, Some(points)), style)
+        measure(&shape_geometry.path(&self.geometry, style, Some(points)).0, style)
     }
 }
 
@@ -1914,7 +1787,7 @@ impl<'pass> SvgFormattingContext<'pass> {
     }
 
     /// The geometry a shape element draws, in the user units of the viewport it sits in.
-    fn svg_geometry_path(&self, node: Node) -> libgfx_rust::path::Path {
+    fn svg_geometry_path(&self, node: Node) -> (libgfx_rust::path::Path, Option<Shape>) {
         let points = self.run.pass.arena().svg_points(node);
         self.shape_geometry()
             .path(self.svg_attributes(node), self.style(node), points.as_deref())
@@ -3254,7 +3127,7 @@ impl<'pass> SvgFormattingContext<'pass> {
         let points = arena.style_node_svg_points(shape);
         // SAFETY: The record the element published is retained for the pass.
         let style = StyleValues::new(unsafe { style.view() });
-        let path = self.shape_geometry().path(attributes, style, points.as_deref());
+        let (path, _) = self.shape_geometry().path(attributes, style, points.as_deref());
         // https://svgwg.org/svg2-draft/text.html#TextPathElementHrefAttribute
         // The 'transform' attribute on the referenced 'path element' element or basic shape element represents a
         // supplemental transformation relative to the current user coordinate system for the current 'text' element,
@@ -3968,8 +3841,13 @@ impl<'pass> SvgFormattingContext<'pass> {
         let mut text_segments = None;
         let mut text_children_bounding_box = SvgCssPixelRect::default();
         let mut own_character_cells = None;
+        let mut shape = None;
         let (path, glyph_cells, character_cells) = match kind {
-            NodeKind::SVGGeometryBox => (self.svg_geometry_path(graphics_box), None, None),
+            NodeKind::SVGGeometryBox => {
+                let (path, geometry_shape) = self.svg_geometry_path(graphics_box);
+                shape = geometry_shape;
+                (path, None, None)
+            }
             NodeKind::SVGTextBox if self.text_on_path_glyphs.borrow().contains_key(&graphics_box) => {
                 let (path, cells) = self
                     .text_on_path_glyphs
@@ -4023,7 +3901,7 @@ impl<'pass> SvgFormattingContext<'pass> {
         let character_cells = character_cells.map(std::sync::Arc::new);
         self.last_text_subtree_cells = character_cells.clone();
         self.update_svg_payload_of(graphics_box, |svg| {
-            svg.path = Some(std::sync::Arc::new(fragment_tree::CommittedSvgPath::new(path)));
+            svg.path = Some(std::sync::Arc::new(fragment_tree::CommittedSvgPath::new(path, shape)));
             svg.text_segments = text_segments.map(std::sync::Arc::new);
             svg.text_character_cells = character_cells;
             svg.text_own_character_cells = own_character_cells;

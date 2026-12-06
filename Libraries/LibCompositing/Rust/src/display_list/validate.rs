@@ -10,8 +10,8 @@
 //! commands of their own kind.
 
 use super::builder::{COMMAND_ALIGNMENT, HEADER_SIZE, bounding_rect_computed_from_payload, read_command, read_header};
-use super::canvas_2d_shape::{Shape, ShapeOfPath, shape_number_count};
 use super::commands::*;
+use super::path_shape::{ShapeOfPath, shape_number_count};
 use libgfx_rust::filter::Filter;
 use libgfx_rust::{
     CapStyle, Color, CompositingAndBlendingOperator, GlyphRunOrientation, GradientInterpolationMethod,
@@ -60,8 +60,8 @@ tape_enum!(Canvas2DPaintKind as u8 {
     Pattern,
 });
 tape_enum!(Canvas2DPatternRepetition as u8 { Repeat, RepeatX, RepeatY, NoRepeat });
-tape_enum!(Canvas2DShapeKind as u8 { None, Rect, RoundRect, Ellipse, Line });
-tape_enum!(Canvas2DShapePathForm as u8 { Built, Closed, FilledRect, StrokedRect });
+tape_enum!(PathShapeKind as u8 { None, Rect, RoundRect, Ellipse, Line });
+tape_enum!(PathShapePathForm as u8 { Built, Closed, FilledRect, StrokedRect });
 tape_enum!(WindingRule as i32 { Nonzero, EvenOdd });
 tape_enum!(LineStyle as u8 { Solid, Dotted, Dashed });
 tape_enum!(ScalingMode as i32 { None, Bilinear, BilinearMipmap, NearestNeighbor });
@@ -306,43 +306,34 @@ fn validate_canvas_2d_paint(payload: Payload, offset: usize) -> Result<(), Valid
 }
 
 // The shape of a fill, a stroke or a clip, whose path bytes are at `path_data_offset`.
-fn validate_canvas_2d_shape(payload: Payload, offset: usize, path_data_offset: usize) -> Result<(), ValidationError> {
-    payload.enum_at::<Canvas2DShapeKind>(offset + offset_of!(Canvas2DShape, kind))?;
-    payload.enum_at::<Canvas2DShapePathForm>(offset + offset_of!(Canvas2DShape, path_form))?;
-    payload.bool_at(offset + offset_of!(Canvas2DShape, is_counterclockwise))?;
-    payload.bool_at(offset + offset_of!(Canvas2DShape, has_transform))?;
-    let numbers_offset = offset + offset_of!(Canvas2DShape, numbers);
+fn validate_path_shape(payload: Payload, offset: usize, path_data_offset: usize) -> Result<(), ValidationError> {
+    payload.enum_at::<PathShapeKind>(offset + offset_of!(PathShape, kind))?;
+    payload.enum_at::<PathShapePathForm>(offset + offset_of!(PathShape, path_form))?;
+    payload.bool_at(offset + offset_of!(PathShape, is_counterclockwise))?;
+    payload.bool_at(offset + offset_of!(PathShape, has_transform))?;
+    let numbers_offset = offset + offset_of!(PathShape, numbers);
     let number_count = payload.array_span_at::<f32>(numbers_offset)?;
     let (_, path_size) = payload.span_at(path_data_offset)?;
-    let (numbers_start, _) = payload.span_at(numbers_offset)?;
-    let shape: Canvas2DShape = read_command(&payload.bytes[offset..]);
-    if shape.kind == Canvas2DShapeKind::None {
+    let shape: PathShape = read_command(&payload.bytes[offset..]);
+    if shape.kind == PathShapeKind::None {
         if number_count != 0 || shape.has_transform {
-            return Err("Canvas 2D draw without a shape has the numbers of one");
+            return Err("Path without a shape has the numbers of one");
         }
         return Ok(());
     }
     if number_count != shape_number_count(shape.kind) + if shape.has_transform { 6 } else { 0 } {
-        return Err("Canvas 2D shape does not have the numbers of its kind");
-    }
-    if (0..number_count).any(|index| !payload.f32_at(numbers_start + index * size_of::<f32>()).is_finite()) {
-        return Err("Canvas 2D shape has a number that is not finite");
+        return Err("Path shape does not have the numbers of its kind");
     }
     let Some(shape) = ShapeOfPath::read(shape, payload.bytes) else {
         unreachable!("the record has a shape");
     };
-    let has_negative_radius = match shape.shape {
-        Shape::Ellipse { radii, .. } => radii.width < 0.0 || radii.height < 0.0,
-        Shape::RoundRect { radii, .. } => radii.iter().any(|radius| radius.width < 0.0 || radius.height < 0.0),
-        Shape::Rect { .. } | Shape::Line { .. } => false,
-    };
-    if has_negative_radius {
-        return Err("Canvas 2D shape has a negative radius");
+    if !shape.can_be_recorded() {
+        return Err("Path shape has a number that is not finite or a negative radius");
     }
     // NB: This check is here only until the player that draws paths is gone. That player builds the path of a shape
     //     that has no path bytes, which it can only do for a shape that stands for its path.
     if path_size == 0 && !shape.stands_for_its_path() {
-        return Err("Canvas 2D shape that does not stand for its path has no path");
+        return Err("Path shape that does not stand for its path has no path");
     }
     Ok(())
 }
@@ -518,6 +509,7 @@ fn validate_command_fields(
             p.enum_at::<WindingRule>(offset_of!(FillPath, winding_rule))?;
             p.enum_at::<ShouldAntiAlias>(offset_of!(FillPath, should_anti_alias))?;
             p.enum_at::<CompositingAndBlendingOperator>(offset_of!(FillPath, compositing_and_blending_operator))?;
+            validate_path_shape(p, offset_of!(FillPath, shape), offset_of!(FillPath, path_data))?;
         }
         T::StrokePath => {
             p.enum_at::<CapStyle>(offset_of!(StrokePath, cap_style))?;
@@ -531,6 +523,7 @@ fn validate_command_fields(
                 nested,
             )?;
             p.enum_at::<ShouldAntiAlias>(offset_of!(StrokePath, should_anti_alias))?;
+            validate_path_shape(p, offset_of!(StrokePath, shape), offset_of!(StrokePath, path_data))?;
         }
         T::DrawLine => p.enum_at::<LineStyle>(offset_of!(DrawLine, style))?,
         T::DrawRect => p.bool_at(offset_of!(DrawRect, rough))?,
@@ -556,7 +549,7 @@ fn validate_command_fields(
         T::PaintScrollBar => p.bool_at(offset_of!(PaintScrollBar, vertical))?,
         T::Canvas2DFillPath => {
             p.span_at(offset_of!(Canvas2DFillPath, path_data))?;
-            validate_canvas_2d_shape(
+            validate_path_shape(
                 p,
                 offset_of!(Canvas2DFillPath, shape),
                 offset_of!(Canvas2DFillPath, path_data),
@@ -567,7 +560,7 @@ fn validate_command_fields(
         }
         T::Canvas2DStrokePath => {
             p.span_at(offset_of!(Canvas2DStrokePath, path_data))?;
-            validate_canvas_2d_shape(
+            validate_path_shape(
                 p,
                 offset_of!(Canvas2DStrokePath, shape),
                 offset_of!(Canvas2DStrokePath, path_data),
@@ -597,7 +590,7 @@ fn validate_command_fields(
         }
         T::Canvas2DClipPath => {
             p.span_at(offset_of!(Canvas2DClipPath, path_data))?;
-            validate_canvas_2d_shape(
+            validate_path_shape(
                 p,
                 offset_of!(Canvas2DClipPath, shape),
                 offset_of!(Canvas2DClipPath, path_data),
@@ -632,7 +625,21 @@ fn validate_inline_clip(payload: Payload, offset: usize) -> Result<(), Validatio
     payload.enum_at::<WindingRule>(offset + offset_of!(DisplayListInlineClip, path_winding_rule))?;
     payload.span_at(offset + offset_of!(DisplayListInlineClip, path_data))?;
     payload.bool_at(offset + offset_of!(DisplayListInlineClip, has_own_space))?;
-    Ok(())
+    let shape_offset = payload.u32_at(offset + offset_of!(DisplayListInlineClip, path_shape)) as usize;
+    if shape_offset == 0 {
+        return Ok(());
+    }
+    if shape_offset
+        .checked_add(size_of::<PathShape>())
+        .is_none_or(|end| end > payload.bytes.len())
+    {
+        return Err("Inline clip has a path shape outside its command payload");
+    }
+    validate_path_shape(
+        payload,
+        shape_offset,
+        offset + offset_of!(DisplayListInlineClip, path_data),
+    )
 }
 
 // What a run says about its records, recomputed from their payloads by the rules the builder summarizes them with.

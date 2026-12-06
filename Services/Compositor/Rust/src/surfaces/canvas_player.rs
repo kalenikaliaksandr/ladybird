@@ -94,9 +94,9 @@ use compositor_renderer::{
 use libcompositing_rust::display_list::builder::read_command;
 use libcompositing_rust::display_list::canvas_2d::for_each_canvas_2d_command;
 use libcompositing_rust::display_list::canvas_2d_recorder::MAX_PENDING_COMMANDS;
-use libcompositing_rust::display_list::canvas_2d_shape::{Shape, ShapeOfPath, payload_with_path_of_shape};
 use libcompositing_rust::display_list::commands::*;
 use libcompositing_rust::display_list::nested_records::span_bytes;
+use libcompositing_rust::display_list::path_shape::{Shape, ShapeOfPath, payload_with_path_of_shape};
 use libgfx_rust::filter::Filter as GfxFilter;
 use libgfx_rust::path::{Path, PathVerb, StrokeStyle};
 use libgfx_rust::{
@@ -2834,7 +2834,7 @@ impl CanvasPlayer {
                 ..
             } => {
                 // An outline that is not closed has caps at its ends, which meet.
-                let closed = shape.path_form == Canvas2DShapePathForm::Closed || stroke.cap_style == CapStyle::Butt;
+                let closed = shape.path_form == PathShapePathForm::Closed || stroke.cap_style == CapStyle::Butt;
                 if radii.width != radii.height || radii.width.is_nan() || radii.width <= 0.0 || !closed {
                     return Ok(None);
                 }
@@ -4716,7 +4716,7 @@ fn paint_is_opaque(paint: &Canvas2DPaint, payload: &[u8]) -> bool {
 fn local_bounds_of_path(
     payload: &[u8],
     path_data: DisplayListDataSpan,
-    shape: Canvas2DShape,
+    shape: PathShape,
     matrix: AffineTransform,
 ) -> (Option<[f32; 4]>, AffineTransform) {
     if let Some(shape) = ShapeOfPath::read(shape, payload) {
@@ -5095,7 +5095,7 @@ fn describe_command(command_type: DisplayListCommandType, payload: &[u8]) -> Str
             compositing.global_alpha, compositing.compositing_and_blending_operator
         )
     };
-    let shape = |shape: Canvas2DShape| match ShapeOfPath::read(shape, payload) {
+    let shape = |shape: PathShape| match ShapeOfPath::read(shape, payload) {
         Some(shape) => format!(
             "{:?} form {:?} transform {:?}",
             shape.shape, shape.path_form, shape.transform

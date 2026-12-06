@@ -8,8 +8,8 @@
 //! rectangle, a whole ellipse or a line. A draw records the shape with the path, so that the Compositor can draw the
 //! shape and not read the path.
 
-use libcompositing_rust::display_list::canvas_2d_shape::{Shape, ShapeOfPath};
-use libcompositing_rust::display_list::commands::Canvas2DShapePathForm;
+use libcompositing_rust::display_list::commands::PathShapePathForm;
+use libcompositing_rust::display_list::path_shape::{Shape, ShapeOfPath};
 use libgfx_rust::path::{Path, PathVerb};
 use libgfx_rust::{AffineTransform, FloatPoint, FloatSize};
 
@@ -77,17 +77,17 @@ impl PathWithShape {
         let only_closed_the_path = path_edit.operation_count == 1 && path_edit.close_count == 1;
         self.shape = match (path_edit.added_shape, self.shape) {
             (Some(shape), _) if had_nothing => Some(ShapeOfPath::new(shape))
-                .filter(|shape| shape.is_finite() && self.path.points().iter().all(is_finite_point)),
+                .filter(|shape| shape.can_be_recorded() && self.path.points().iter().all(is_finite_point)),
             (
                 None,
                 Some(
                     shape @ ShapeOfPath {
                         shape: Shape::Ellipse { .. },
-                        path_form: Canvas2DShapePathForm::Built,
+                        path_form: PathShapePathForm::Built,
                         ..
                     },
                 ),
-            ) if only_closed_the_path => Some(shape.with_path_form(Canvas2DShapePathForm::Closed)),
+            ) if only_closed_the_path => Some(shape.with_path_form(PathShapePathForm::Closed)),
             _ => self.line_shape(),
         };
         result
@@ -110,7 +110,7 @@ impl PathWithShape {
                 }),
                 ..shape
             })
-            .filter(ShapeOfPath::is_finite),
+            .filter(ShapeOfPath::can_be_recorded),
         };
     }
 
@@ -198,7 +198,7 @@ impl<'a> DrawnPath<'a> {
     pub(crate) fn with_shape(path: &'a Path, shape: ShapeOfPath) -> Self {
         Self {
             path,
-            shape: Some(shape).filter(ShapeOfPath::is_finite),
+            shape: Some(shape).filter(ShapeOfPath::can_be_recorded),
         }
     }
 

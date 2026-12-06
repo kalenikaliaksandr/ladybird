@@ -9,8 +9,8 @@ use crate::raster_host::RasterHost;
 use crate::surfaces::canvas_player::{CanvasChoice, CanvasCounters, CanvasPlayer, PlayerMode};
 use crate::surfaces::gpu_composition::{CanvasPixels, GpuComposition};
 use libcompositing_rust::display_list::canvas_2d::for_each_canvas_2d_command;
-use libcompositing_rust::display_list::canvas_2d_shape::payload_with_path_of_shape;
 use libcompositing_rust::display_list::commands::CanvasId;
+use libcompositing_rust::display_list::path_shape::payload_with_path_of_shape;
 use libcompositing_rust::display_list::validate::validate_canvas_2d_tape;
 use libcompositing_rust::ipc_types::{
     Compositing_Canvas2DCommandStreamSegment, Gfx_AlphaType, Web_Bindings_PredefinedColorSpace,

@@ -6,8 +6,8 @@
 
 //! https://html.spec.whatwg.org/multipage/canvas.html#canvasrect
 
-use libcompositing_rust::display_list::canvas_2d_shape::{Shape, ShapeOfPath};
-use libcompositing_rust::display_list::commands::Canvas2DShapePathForm;
+use libcompositing_rust::display_list::commands::PathShapePathForm;
+use libcompositing_rust::display_list::path_shape::{Shape, ShapeOfPath};
 use libgfx_rust::path::Path;
 use libgfx_rust::{FloatPoint, FloatRect, WindingRule};
 
@@ -49,7 +49,7 @@ impl<K: CanvasKind> RenderingContext2D<K> {
     /// https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-fillrect
     pub(crate) fn fill_rect(&self, _: &mut CallContext, x: f64, y: f64, w: f64, h: f64) -> WebIdlResult<()> {
         let (path, shape) = rect_path(float(x), float(y), float(w), float(h));
-        let shape = ShapeOfPath::new(shape).with_path_form(Canvas2DShapePathForm::FilledRect);
+        let shape = ShapeOfPath::new(shape).with_path_form(PathShapePathForm::FilledRect);
         self.fill_internal(DrawnPath::with_shape(&path, shape), WindingRule::EvenOdd);
         Ok(())
     }
@@ -80,7 +80,7 @@ impl<K: CanvasKind> RenderingContext2D<K> {
         //          caps, and a rectangle with both zero strokes nothing.
         let (mut path, shape) = rect_path(x, y, w, h);
         path.close();
-        let shape = ShapeOfPath::new(shape).with_path_form(Canvas2DShapePathForm::StrokedRect);
+        let shape = ShapeOfPath::new(shape).with_path_form(PathShapePathForm::StrokedRect);
         self.stroke_internal(DrawnPath::with_shape(&path, shape));
         Ok(())
     }

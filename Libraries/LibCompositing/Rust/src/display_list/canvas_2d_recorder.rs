@@ -8,8 +8,8 @@
 //! image frames and the video frames that it names, to the stream that WebContent shares between its canvases.
 
 use super::canvas_2d::{Compositing, Paint, Stroke, TapeWriter};
-use super::canvas_2d_shape::ShapeOfPath;
 use super::commands::*;
+use super::path_shape::ShapeOfPath;
 use crate::ipc_types::Web_Bindings_PredefinedColorSpace;
 use libgfx_rust::{
     AffineTransform, Color, FloatPoint, FloatRect, IntPoint, IntRect, IntSize, ScalingMode, WindingRule,

@@ -54,7 +54,8 @@ pub struct DisplayListInlineClip {
     // space above a scroll node can be clipped to a box that moves with the scroll offset this way.
     pub has_own_space: bool,
     pub space: SpatialNodeIndex,
-    pub padding: u32,
+    /// Where in the payload the `PathShape` of the path is, or 0 where the path is not a simple shape.
+    pub path_shape: u32,
 }
 ffi_bytes_fields!(DisplayListInlineClip {
     clip_rect_or_path_device_bounds,
@@ -64,7 +65,8 @@ ffi_bytes_fields!(DisplayListInlineClip {
     kind,
     mode,
     has_own_space,
-    space
+    space,
+    path_shape
 });
 pub const INLINE_CLIP_ENTRY_SIZE: usize = std::mem::size_of::<DisplayListInlineClip>();
 const _: () = assert!(INLINE_CLIP_ENTRY_SIZE == 72);
