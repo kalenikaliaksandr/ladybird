@@ -13,7 +13,7 @@ use crate::clip;
 use crate::coverage::Coverage;
 use crate::draw::{AlphaType, BlendMode, Color, Draw, Filter, Paint, Pattern, Rect, Transform};
 use crate::geometry::{Edges, invert_affine};
-use crate::instance::{self, Fitted, Instance, QuadInstance, QuadKind};
+use crate::instance::{self, Fitted, Instance, LocalOrigin, QuadInstance, QuadKind};
 
 /// The flags of a pattern in the data texture. pattern.wgsl has the same values.
 const PATTERN_BILINEAR: u32 = 1;
@@ -22,11 +22,16 @@ const PATTERN_REPEAT_Y: u32 = 4;
 const PATTERN_ALPHA_SHIFT: u32 = 3;
 
 impl<'a> Batches<'a> {
-    /// The paint of a pattern: the opacity as the color of the instance, and the first texel of the data of the
-    /// pattern plus 1 with `instance::PATTERN_PAINT`. The data of a pattern is added once for each list. Returns None
-    /// if nothing is drawn.
+    /// The paint of a pattern for draws in the local space at `origin`: the opacity as the color of the instance, and
+    /// the first texel of the data of the pattern plus 1 with `instance::PATTERN_PAINT`. The data of a pattern is added
+    /// once for each list and origin. Returns None if nothing is drawn.
     #[inline(never)]
-    pub(super) fn pattern_paint(&mut self, pattern: &'a Pattern<'a>, opacity: f32) -> Option<([f32; 4], u32)> {
+    pub(super) fn pattern_paint(
+        &mut self,
+        pattern: &'a Pattern<'a>,
+        opacity: f32,
+        origin: LocalOrigin,
+    ) -> Option<([f32; 4], u32)> {
         let source = self.plain_source(pattern.texture)?;
         // The fills load the texels of the image through a bind group of the layout of quads. Only the images of
         // patterns need one, so the first list that fills with a texture makes it.
@@ -35,11 +40,11 @@ impl<'a> Batches<'a> {
             .state
             .texel_bind_group
             .get_or_init(|| super::create_quad_bind_group(&self.device, &self.quad_bind_group_layout, &image.texture));
-        let key = std::ptr::from_ref(pattern).addr();
+        let key = (std::ptr::from_ref(pattern).addr(), origin.key());
         let header = match self.gradient_headers.get(&key) {
             Some(header) => *header,
             None => {
-                let [row_x, row_y] = to_texels(pattern)?;
+                let [row_x, row_y] = to_texels(pattern, origin)?;
                 let alpha = match source.alpha {
                     AlphaType::Premultiplied => 0,
                     AlphaType::Unpremultiplied => 1,
@@ -180,9 +185,11 @@ impl<'a> Batches<'a> {
     ) {
         let region = self.scissor;
         let target = self.draw_target;
+        let origin = LocalOrigin::of(rect, transform);
+        let (rect, transform) = (origin.rect(rect), origin.transform(transform));
         let instance = self
-            .paint(paint, 1.0)
-            .and_then(|paint| instance::fill_over(rect, radii, transform, paint, antialias, &target, region));
+            .paint(paint, 1.0, origin)
+            .and_then(|paint| instance::fill_over(rect, radii, &transform, paint, antialias, &target, region));
         // A fill that covers no pixel is a layer without content.
         let Some(instance) = instance else {
             self.erase_region();
@@ -205,7 +212,7 @@ impl<'a> Batches<'a> {
             self.dropped_draws += 1;
             return;
         }
-        let Some((color, paint)) = self.paint(paint, opacity) else {
+        let Some((color, paint)) = self.paint(paint, opacity, LocalOrigin::ZERO) else {
             self.erase_region();
             return;
         };
@@ -276,8 +283,8 @@ fn with_blend_mode<'a>(draw: &Draw<'a>, mode: BlendMode) -> Draw<'a> {
     draw
 }
 
-/// The two rows of the map from the space where a draw fills to the texels of its pattern: the inverse of the
-/// transform of the pattern. None if the transform cannot be inverted.
-fn to_texels(pattern: &Pattern<'_>) -> Option<[[f32; 3]; 2]> {
-    invert_affine(&pattern.transform).map(|rows| rows.map(|row| row.map(|value| value as f32)))
+/// The two rows of the map from the space where a draw fills, moved to `origin`, to the texels of its pattern: the
+/// inverse of the transform of the pattern. None if the transform cannot be inverted.
+fn to_texels(pattern: &Pattern<'_>, origin: LocalOrigin) -> Option<[[f32; 3]; 2]> {
+    invert_affine(&pattern.transform).map(|rows| origin.rows(rows).map(|row| row.map(|value| value as f32)))
 }

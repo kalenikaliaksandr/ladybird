@@ -18,7 +18,7 @@ use crate::blur::{self, KernelRef, KernelStyle, KernelTable};
 use crate::coverage::Coverage;
 use crate::draw::{IntRect, MaskPlacement, Rect, RoundedRect, Shadow, ShadowClip, ShadowShape, Transform};
 use crate::geometry::{Edges, intersect, outset, to_int_rect, union};
-use crate::instance::{self, Projection, Target, clamped_radii, rows_to_f32};
+use crate::instance::{self, LocalOrigin, Projection, Target, clamped_radii, rows_to_f32};
 use crate::shadow_cache::CacheKey;
 use ak::math::hypot;
 use bytemuck::{Pod, Zeroable};
@@ -574,9 +574,9 @@ pub(crate) fn plan<'a>(
     if color[3] <= 0.0 {
         return Ok(None);
     }
-    let Some(projection) = Projection::new(&shadow.transform) else {
+    if Projection::new(&shadow.transform).is_none() {
         return Ok(None);
-    };
+    }
     let target = limits.scissor;
     let (shape_bounds, style, middle) = match shadow.shape {
         ShadowShape::RoundedRect(rounded) | ShadowShape::Ring { outer: rounded, .. } => {
@@ -661,8 +661,12 @@ pub(crate) fn plan<'a>(
                 } else {
                     CLIP_OUTSIDE_ROUNDED_RECT
                 };
+                let origin = LocalOrigin::of(rounded.rect, &shadow.transform);
+                let Some(projection) = Projection::new(&origin.transform(&shadow.transform)) else {
+                    return Ok(None);
+                };
                 instance.to_local = rows_to_f32(&projection.target_to_local);
-                instance.clip = rounded.rect.edges();
+                instance.clip = origin.rect(rounded.rect).edges();
                 let (radii_x, radii_y) = clamped_radii(rounded.radii, rounded.rect).unwrap_or_default();
                 instance.clip_radii_x = radii_x;
                 instance.clip_radii_y = radii_y;
@@ -860,14 +864,10 @@ pub(crate) fn plan_analytic(shadow: &Shadow<'_>) -> Option<AnalyticShadow> {
     if shape.rect.is_empty_or_invalid() || (outer.is_some() && !matches!(clip, Some((_, true)))) {
         return None;
     }
-    // Local space moves by whole multiples of LOCAL_ORIGIN_STEP to near the shape, so that the shader computes with
-    // numbers as small as for a shape near the origin, whose local space does not move: in f32, a shape far from the
-    // origin would give other values than the same shape near it.
-    let near = |edge: f32| (f64::from(edge) / LOCAL_ORIGIN_STEP).round() * LOCAL_ORIGIN_STEP;
-    let origin = (near(shape.rect.x), near(shape.rect.y));
-    let transform = with_origin(&transform, origin);
-    let (shape, outer) = (moved(shape, origin), outer.map(|outer| moved(outer, origin)));
-    let clip = clip.map(|(rounded, inside)| (moved(rounded, origin), inside));
+    let origin = LocalOrigin::of(shape.rect, &transform);
+    let transform = origin.transform(&transform);
+    let (shape, outer) = (origin.rounded(shape), outer.map(|outer| origin.rounded(outer)));
+    let clip = clip.map(|(rounded, inside)| (origin.rounded(rounded), inside));
     Projection::new(&transform)?;
     let [left, top, right, bottom] = outer.unwrap_or(shape).rect.edges().map(f64::from);
     let (unit_x, unit_y) = unit_lengths(&transform, (0.5 * (left + right), 0.5 * (top + bottom)));
@@ -1028,34 +1028,6 @@ pub(crate) fn plan_analytic(shadow: &Shadow<'_>) -> Option<AnalyticShadow> {
         color,
         data,
     })
-}
-
-/// The step of the moves of the origin of local space of a computed shadow, see `plan_analytic()`, a power of two.
-const LOCAL_ORIGIN_STEP: f64 = 1024.0;
-
-/// The transform with the origin of local space moved to `origin`, which is in the local space of the transform: the
-/// transform times a translation by `origin`, in f64.
-fn with_origin(transform: &Transform, (x, y): (f64, f64)) -> Transform {
-    let mut moved = *transform;
-    for (row, elements) in transform.elements.iter().enumerate() {
-        let m = elements.map(f64::from);
-        moved.elements[row][3] = (m[0] * x + m[1] * y + m[3]) as f32;
-    }
-    moved
-}
-
-/// The rounded rect in a local space whose origin is at `origin`, see `with_origin()`.
-fn moved(rounded: RoundedRect, (x, y): (f64, f64)) -> RoundedRect {
-    let rect = rounded.rect;
-    RoundedRect {
-        rect: Rect::new(
-            (f64::from(rect.x) - x) as f32,
-            (f64::from(rect.y) - y) as f32,
-            rect.width,
-            rect.height,
-        ),
-        radii: rounded.radii,
-    }
 }
 
 /// The most parts of an analytic shadow: the cells of a grid of 7 by 7, see `plan_analytic()`.
@@ -1552,7 +1524,16 @@ pub(crate) fn plan_cached<'a>(
     {
         return None;
     }
-    let quad = local_rect(drawn, &instance_transform)?;
+    // The instance is in the local space of its clip, or else of its shape, near either.
+    let origin = match (clip_shape, shadow.shape) {
+        (Some((rect, _)), _) => LocalOrigin::of(rect, &instance_transform),
+        (None, ShadowShape::RoundedRect(rounded) | ShadowShape::Ring { outer: rounded, .. }) => {
+            LocalOrigin::of(rounded.rect, &instance_transform)
+        }
+        (None, _) => LocalOrigin::ZERO,
+    };
+    let moved_transform = origin.transform(&instance_transform);
+    let quad = local_rect(drawn, &moved_transform)?;
     data[2][3] = (mode | clip_kind << MODE_CLIP_SHIFT) as f32;
     let holes = clip_shape
         .filter(|_| clip_kind == CLIP_OUTSIDE_ROUNDED_RECT)
@@ -1563,9 +1544,9 @@ pub(crate) fn plan_cached<'a>(
     Some(CachedShadow {
         shape,
         clip,
-        transform: instance_transform,
+        transform: moved_transform,
         quad,
-        clip_shape,
+        clip_shape: clip_shape.map(|(rect, radii)| (origin.rect(rect), radii)),
         holes,
         color,
         data,
