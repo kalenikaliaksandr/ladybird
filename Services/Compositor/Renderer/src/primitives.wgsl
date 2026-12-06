@@ -259,8 +259,10 @@ fn shadow_value(data: u32, mode: u32, to_local_rows: array<vec3<f32>, 3>, pixel:
         let point = local.xy / local.z;
         let gradient_x = (to_local_rows[0].xy - point.x * to_local_rows[2].xy) / local.z;
         let gradient_y = (to_local_rows[1].xy - point.y * to_local_rows[2].xy) / local.z;
-        let scale = texels[2].x / vec2<f32>(length(gradient_x), length(gradient_y));
-        value = select(0.0, analytic_shadow(texels, point, scale), local.z > 0.0);
+        let lengths = vec2<f32>(length(gradient_x), length(gradient_y));
+        // The correlation of the blur along local x and along local y: the cosine of the angle between the gradients.
+        let correlation = dot(gradient_x, gradient_y) / (lengths.x * lengths.y);
+        value = select(0.0, analytic_shadow(texels, point, texels[2].x / lengths, correlation), local.z > 0.0);
     }
     if (mode & SHADOW_INVERTED) != 0u {
         value = 1.0 - value;
@@ -294,6 +296,12 @@ fn triple_box_density(t: f32) -> f32 {
     return select(far * far / 16.0, (3.0 - near * near) / 8.0, near < 1.0);
 }
 
+// The derivative of triple_box_density().
+fn triple_box_slope(t: f32) -> f32 {
+    let near = abs(t);
+    return -sign(t) * select(max(3.0 - near, 0.0) / 8.0, near / 4.0, near < 1.0);
+}
+
 // The parameter s at which the arc of a corner is `a` from the corner along x, see corner_cut().
 fn arc_parameter(a: f32, rx: f32) -> f32 {
     let m = saturate(1.0 - a / rx);
@@ -307,14 +315,16 @@ fn arc_parameter(a: f32, rx: f32) -> f32 {
 // of s where the blur of the row reaches the pixel and where the end of the row is within 3 of the pixel. The rows
 // before those reach past the pixel, so their part along x is the same, and their sum along y is exact. Larger radii
 // take more nodes: 2, 4, 6 and 8 keep the sum within 1 level of 8 bits up to radii of 1, 3 and 8, and of 128 at least.
-fn corner_cut(u: f32, v: f32, rx: f32, ry: f32) -> f32 {
+fn corner_cut(u: f32, v: f32, rx: f32, ry: f32, correlation: f32) -> f32 {
     let first = sqrt(saturate((v - 3.0) / ry));
     let last = min(sqrt(saturate((v + 3.0) / ry)), arc_parameter(u - 3.0, rx));
     let middle = clamp(arc_parameter(u + 3.0, rx), first, max(last, first));
     let half = 0.5 * (max(last, middle) - middle);
     let center = middle + half;
-    let along_x = triple_box_distribution(u);
-    var cut = along_x * (triple_box_distribution(v - ry * first * first) - triple_box_distribution(v - ry * middle * middle));
+    let along_x = vec3<f32>(triple_box_distribution(u), correlation * triple_box_density(u), correlation);
+    let ends = vec2<f32>(v - ry * first * first, v - ry * middle * middle);
+    var cut = along_x.x * (triple_box_distribution(ends.x) - triple_box_distribution(ends.y));
+    cut += along_x.y * (triple_box_density(ends.x) - triple_box_density(ends.y));
     // The nodes on [0, 1] of the pairs on either side of the center, and their weights.
     let radius = max(rx, ry);
     let pairs = 1u + u32(radius > 1.0) + u32(radius > 3.0) + u32(radius > 8.0);
@@ -338,16 +348,20 @@ fn corner_cut(u: f32, v: f32, rx: f32, ry: f32) -> f32 {
     return cut;
 }
 
-// The blurred coverage per unit of s of the rows of a corner at s, see corner_cut().
-fn corner_rows(s: f32, u: f32, v: f32, rx: f32, ry: f32, along_x: f32) -> f32 {
+// The blurred coverage per unit of s of the rows of a corner at s, see corner_cut(). `along_x` holds the profile along
+// x at u, the correlation times the density there, and the correlation.
+fn corner_rows(s: f32, u: f32, v: f32, rx: f32, ry: f32, along_x: vec3<f32>) -> f32 {
     let a = rx * (1.0 - s * sqrt(2.0 - s * s));
-    return 2.0 * ry * s * triple_box_density(v - ry * s * s) * (along_x - triple_box_distribution(u - a));
+    let t = v - ry * s * s;
+    let along = triple_box_density(t) * (along_x.x - triple_box_distribution(u - a));
+    let correlated = triple_box_slope(t) * (along_x.y - along_x.z * triple_box_density(u - a));
+    return 2.0 * ry * s * (along + correlated);
 }
 
 // The blurred coverage of a rounded rect at a local point, see SHADOW_ANALYTIC: the blur of its rect, a product of two
 // profiles, less the blur of the parts that the arcs of its corners cut off.
 // `scale` is 1 / sigma in local units along x and y.
-fn analytic_shadow(texels: array<vec4<f32>, 4>, local: vec2<f32>, scale: vec2<f32>) -> f32 {
+fn analytic_shadow(texels: array<vec4<f32>, 4>, local: vec2<f32>, scale: vec2<f32>, correlation: f32) -> f32 {
     let rect = texels[0];
     let radii_x = texels[1];
     let radii_y = texels[3];
@@ -356,16 +370,23 @@ fn analytic_shadow(texels: array<vec4<f32>, 4>, local: vec2<f32>, scale: vec2<f3
     let high = (rect.zw - local) * scale;
     let along = triple_box_distribution(low.x) + triple_box_distribution(high.x) - 1.0;
     let across = triple_box_distribution(low.y) + triple_box_distribution(high.y) - 1.0;
-    var value = along * across;
+    // Correlated axes add to the product the terms of first and second order in the correlation of the expansion of
+    // the blur of a rect, products of differences of the density, and of the edge times the density, at the edges.
+    let low_density = vec2<f32>(triple_box_density(low.x), triple_box_density(low.y));
+    let high_density = vec2<f32>(triple_box_density(high.x), triple_box_density(high.y));
+    let first = high_density - low_density;
+    let second = high * high_density + low * low_density;
+    var value = along * across + correlation * (first.x * first.y + 0.5 * correlation * second.x * second.y);
     for (var corner = 0u; corner < 4u; corner++) {
         let u = select(low.x, high.x, corner == 1u || corner == 2u);
         let v = select(low.y, high.y, corner >= 2u);
         let rx = radii_x[corner] * scale.x;
         let ry = radii_y[corner] * scale.y;
         // The part lies inside the triangle of the corner and the ends of its arc, so the blur of a pixel reaches it
-        // only if the square of 3 around the pixel reaches that triangle.
+        // only if the square of 3 around the pixel reaches that triangle. Measured from the edges of a corner, the
+        // correlation changes sign where one axis turns.
         if rx > 0.0 && ry > 0.0 && min(u, v) > -3.0 && max(u - 3.0, 0.0) * ry + max(v - 3.0, 0.0) * rx < rx * ry {
-            value -= corner_cut(u, v, rx, ry);
+            value -= corner_cut(u, v, rx, ry, select(correlation, -correlation, corner == 1u || corner == 3u));
         }
     }
     return saturate(value);
