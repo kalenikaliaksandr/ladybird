@@ -7,7 +7,7 @@
 use crate::css::computed_value_types::ComputedStyleValueHandle;
 use crate::css::style_value::BorderImageSlicePayload;
 use crate::painting::display_list::commands::FillBoxTile;
-use crate::painting::display_list::recorder::BoxGradient;
+use crate::painting::display_list::recorder::{BoxGradient, BoxImage};
 use crate::painting::paint_read::PaintRead;
 use crate::painting::record::trace::Observer;
 
@@ -237,16 +237,20 @@ fn paint_border_image_slice<O: Observer>(
         recorder.inputs.device_pixels_per_css_pixel,
         source_size,
     );
-    recorder.recorder.draw_tiled_decoded_image_frame(
-        tiling.first_tile,
-        dest_rect,
-        source_rect,
-        tiling.step,
-        frame_id,
-        scaling_mode,
-        tiling.count_x,
-        tiling.count_y,
-        force_dark_role,
+    let Some((fill_rect, tile)) = fill_box_cells_of_tiles(&tiling, dest_rect) else {
+        return;
+    };
+    recorder.recorder.fill_box_with_image(
+        fill_rect,
+        &BoxImage {
+            frame_id,
+            src_rect: Some(source_rect),
+            scaling_mode,
+            isolated_backdrop_color: None,
+            force_dark_role,
+        },
+        Some(tile),
+        CompositingAndBlendingOperator::Normal,
     );
 }
 

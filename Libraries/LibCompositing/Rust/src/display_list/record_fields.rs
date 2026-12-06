@@ -271,6 +271,7 @@ macro_rules! record_field_with_fields {
 record_field_with_fields!(
     DisplayListPaint,
     DisplayListGradient,
+    DisplayListImage,
     FillBoxTile,
     GradientInterpolationMethod,
     DisplayListGradientPaintStyle,
@@ -285,16 +286,25 @@ record_field_with_fields!(
 // Only the fields of the paint's kind are read, so only those are listed.
 impl RecordFields for DisplayListPaint {
     fn visit_record_fields(&self, visit: &mut dyn FnMut(&'static str, RecordFieldValue<'_>, bool)) {
-        let Self { kind, color, gradient } = self;
+        let Self {
+            kind,
+            color,
+            gradient_or_image,
+        } = self;
         visit("kind", kind.record_field_value(), kind.holds_neutral_value());
         match kind {
             DisplayListPaintKind::Color => visit("color", color.record_field_value(), color.holds_neutral_value()),
+            DisplayListPaintKind::Image => visit(
+                "image",
+                RecordFieldValue::ObjectInSpan(ObjectInSpan::of::<DisplayListImage>(*gradient_or_image)),
+                gradient_or_image.is_empty(),
+            ),
             DisplayListPaintKind::LinearGradient
             | DisplayListPaintKind::RadialGradient
             | DisplayListPaintKind::ConicGradient => visit(
                 "gradient",
-                RecordFieldValue::ObjectInSpan(ObjectInSpan::of::<DisplayListGradient>(*gradient)),
-                gradient.is_empty(),
+                RecordFieldValue::ObjectInSpan(ObjectInSpan::of::<DisplayListGradient>(*gradient_or_image)),
+                gradient_or_image.is_empty(),
             ),
         }
     }

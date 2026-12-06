@@ -103,15 +103,9 @@ pub(crate) fn live_content_of(command_type: DisplayListCommandType, payload: &[u
         T::DrawVideoFrame => Some(LiveContent::VideoFrame(
             read_command::<DrawVideoFrame>(payload).video_sink_handle,
         )),
-        T::DrawScaledDecodedImageFrame => Some(LiveContent::ImageFrame(
-            read_command::<DrawScaledDecodedImageFrame>(payload).frame_id,
-        )),
-        T::DrawRepeatedDecodedImageFrame => Some(LiveContent::ImageFrame(
-            read_command::<DrawRepeatedDecodedImageFrame>(payload).frame_id,
-        )),
-        T::DrawTiledDecodedImageFrame => Some(LiveContent::ImageFrame(
-            read_command::<DrawTiledDecodedImageFrame>(payload).frame_id,
-        )),
+        T::FillBox => read_command::<FillBox>(payload)
+            .image_in(payload)
+            .map(|image| LiveContent::ImageFrame(image.frame_id)),
         T::DrawCompositedContext => Some(LiveContent::CompositedContext(
             read_command::<DrawCompositedContext>(payload).child_context_id,
         )),
@@ -136,17 +130,10 @@ fn note_referenced_ids(command_type: DisplayListCommandType, payload: &[u8], ids
         T::PaintTextShadow => {
             ids.fonts.insert(read_command::<PaintTextShadow>(payload).font_id.0);
         }
-        T::DrawScaledDecodedImageFrame => {
-            ids.image_frames
-                .insert(read_command::<DrawScaledDecodedImageFrame>(payload).frame_id.0);
-        }
-        T::DrawRepeatedDecodedImageFrame => {
-            ids.image_frames
-                .insert(read_command::<DrawRepeatedDecodedImageFrame>(payload).frame_id.0);
-        }
-        T::DrawTiledDecodedImageFrame => {
-            ids.image_frames
-                .insert(read_command::<DrawTiledDecodedImageFrame>(payload).frame_id.0);
+        T::FillBox => {
+            if let Some(image) = read_command::<FillBox>(payload).image_in(payload) {
+                ids.image_frames.insert(image.frame_id.0);
+            }
         }
         T::DrawVideoFrame => {
             ids.video_sinks
@@ -173,8 +160,7 @@ fn note_referenced_ids(command_type: DisplayListCommandType, payload: &[u8], ids
                 });
             }
         }
-        T::FillBox
-        | T::PaintCaret
+        T::PaintCaret
         | T::DrawRepeatedTile
         | T::PaintOuterBoxShadow
         | T::PaintInnerBoxShadow
@@ -347,22 +333,13 @@ pub(crate) fn command_blend(
 ) -> Option<(CompositingAndBlendingOperator, bool)> {
     use DisplayListCommandType as T;
     match command_type {
-        T::FillBox => Some((
-            read_command::<FillBox>(payload).compositing_and_blending_operator,
-            false,
-        )),
-        T::DrawScaledDecodedImageFrame => {
-            let command = read_command::<DrawScaledDecodedImageFrame>(payload);
+        T::FillBox => {
+            let command = read_command::<FillBox>(payload);
             Some((
                 command.compositing_and_blending_operator,
-                command.isolated_backdrop_color.has_value,
-            ))
-        }
-        T::DrawRepeatedDecodedImageFrame => {
-            let command = read_command::<DrawRepeatedDecodedImageFrame>(payload);
-            Some((
-                command.compositing_and_blending_operator,
-                command.isolated_backdrop_color.has_value,
+                command
+                    .image_in(payload)
+                    .is_some_and(|image| image.isolated_backdrop_color.has_value),
             ))
         }
         T::DrawRepeatedTile => Some((
@@ -379,7 +356,6 @@ pub(crate) fn command_blend(
         )),
         T::DrawGlyphRun
         | T::PaintCaret
-        | T::DrawTiledDecodedImageFrame
         | T::DrawCompositedContext
         | T::DrawCanvas
         | T::DrawVideoFrame

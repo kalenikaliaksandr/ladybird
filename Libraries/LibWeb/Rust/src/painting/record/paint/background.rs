@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::painting::display_list::recorder::BoxImage;
 use crate::painting::paint_read::{GeometryRead, PaintRead};
 use crate::painting::record::trace::{Observer, Operation};
 
@@ -554,14 +555,14 @@ pub(crate) fn paint_decoded_image_frame<O: Observer>(
         recorder.inputs.device_pixels_per_css_pixel,
         frame_size,
     );
-    recorder.recorder.draw_scaled_decoded_image_frame(
+    recorder.recorder.fill_box_with_image(
         dest_rect,
+        &BoxImage {
+            force_dark_role,
+            ..BoxImage::of_frame(frame_id, scaling_mode)
+        },
         None,
-        frame_id,
-        scaling_mode,
         compositing_and_blending_operator,
-        None,
-        force_dark_role,
     );
 }
 
@@ -1090,14 +1091,17 @@ fn paint_image_layer_in_current_space<O: Observer>(
                     recorder.inputs.device_pixels_per_css_pixel,
                     frame_size,
                 );
-                recorder.recorder.draw_scaled_decoded_image_frame(
+                recorder.recorder.fill_box_with_image(
                     visible_rect.to_float(),
-                    Some(source_rect),
-                    frame_id,
-                    scaling_mode,
+                    &BoxImage {
+                        frame_id,
+                        src_rect: Some(source_rect),
+                        scaling_mode,
+                        isolated_backdrop_color: backdrop.opaque_color_under_lone_layer(),
+                        force_dark_role,
+                    },
+                    None,
                     compositing_and_blending_operator,
-                    backdrop.opaque_color_under_lone_layer(),
-                    force_dark_role,
                 );
             } else if tile_count > 1.0 {
                 let scaling_mode = to_gfx_scaling_mode(
@@ -1112,16 +1116,24 @@ fn paint_image_layer_in_current_space<O: Observer>(
                     recorder.inputs.device_pixels_per_css_pixel,
                     frame_size,
                 );
-                recorder.recorder.draw_repeated_decoded_image_frame(
-                    tile_device_rect,
-                    clip_device_rect,
-                    frame_id,
-                    scaling_mode,
-                    repeat_x,
-                    repeat_y,
+                recorder.recorder.fill_box_with_image(
+                    converter.rounded_device_rect(css_clip_rect).to_float(),
+                    &BoxImage {
+                        frame_id,
+                        src_rect: None,
+                        scaling_mode,
+                        isolated_backdrop_color: backdrop.opaque_color_under_lone_layer(),
+                        force_dark_role,
+                    },
+                    Some(FillBoxTile {
+                        rect: tile_device_rect.to_float(),
+                        spacing: FloatSize::default(),
+                        repeat: Repeat {
+                            x: repeat_x,
+                            y: repeat_y,
+                        },
+                    }),
                     compositing_and_blending_operator,
-                    backdrop.opaque_color_under_lone_layer(),
-                    force_dark_role,
                 );
             }
         }

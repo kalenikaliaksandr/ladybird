@@ -55,6 +55,7 @@ tape_enum!(DisplayListPaintKind as u8 {
     LinearGradient,
     RadialGradient,
     ConicGradient,
+    Image,
 });
 tape_enum!(DisplayListPaintStyleType as u8 { None, LinearGradient, RadialGradient, Pattern });
 tape_enum!(DisplayListGradientSpreadMethod as u8 { Pad, Repeat, Reflect });
@@ -240,16 +241,33 @@ fn validate_interpolation_method(payload: Payload, offset: usize) -> Result<(), 
         .enum_at::<HueInterpolationMethod>(offset + offset_of!(GradientInterpolationMethod, hue_interpolation_method))
 }
 
-// A color, or a gradient whose span holds one with stops, as the player reads it.
+// A color, or a gradient with stops or an image that the span holds, as the player reads it.
 fn validate_paint(payload: Payload, offset: usize) -> Result<(), ValidationError> {
     payload.enum_at::<DisplayListPaintKind>(offset + offset_of!(DisplayListPaint, kind))?;
-    let span = offset + offset_of!(DisplayListPaint, gradient);
+    let span = offset + offset_of!(DisplayListPaint, gradient_or_image);
     let kind = payload.u8_at(offset + offset_of!(DisplayListPaint, kind));
     if kind == DisplayListPaintKind::Color as u8 {
         if payload.span_at(span)?.1 != 0 {
-            return Err("Display list color paint holds a gradient");
+            return Err("Display list color paint holds a gradient or an image");
         }
         return Ok(());
+    }
+    if kind == DisplayListPaintKind::Image as u8 {
+        let image = payload
+            .object_span_at::<DisplayListImage>(span)?
+            .ok_or("Display list image paint holds no image")?;
+        validate_optional_at(
+            payload,
+            image + offset_of!(DisplayListImage, src_rect),
+            offset_of!(OptionalFloatRect, has_value),
+        )?;
+        payload.enum_at::<ScalingMode>(image + offset_of!(DisplayListImage, scaling_mode))?;
+        validate_optional_at(
+            payload,
+            image + offset_of!(DisplayListImage, isolated_backdrop_color),
+            offset_of!(OptionalColor, has_value),
+        )?;
+        return payload.bool_at(image + offset_of!(DisplayListImage, apply_force_dark));
     }
     let gradient = payload
         .object_span_at::<DisplayListGradient>(span)?
@@ -437,40 +455,6 @@ fn validate_command_fields(
             }
         }
         T::PaintCaret => p.bool_at(offset_of!(PaintCaret, should_blink))?,
-        T::DrawScaledDecodedImageFrame => {
-            validate_optional_at(
-                p,
-                offset_of!(DrawScaledDecodedImageFrame, src_rect),
-                offset_of!(OptionalFloatRect, has_value),
-            )?;
-            p.enum_at::<ScalingMode>(offset_of!(DrawScaledDecodedImageFrame, scaling_mode))?;
-            p.enum_at::<CompositingAndBlendingOperator>(offset_of!(
-                DrawScaledDecodedImageFrame,
-                compositing_and_blending_operator
-            ))?;
-            validate_optional_at(
-                p,
-                offset_of!(DrawScaledDecodedImageFrame, isolated_backdrop_color),
-                offset_of!(OptionalColor, has_value),
-            )?;
-            p.bool_at(offset_of!(DrawScaledDecodedImageFrame, apply_force_dark))?;
-        }
-        T::DrawRepeatedDecodedImageFrame => {
-            p.enum_at::<ScalingMode>(offset_of!(DrawRepeatedDecodedImageFrame, scaling_mode))?;
-            let repeat = offset_of!(DrawRepeatedDecodedImageFrame, repeat);
-            p.bool_at(repeat + offset_of!(Repeat, x))?;
-            p.bool_at(repeat + offset_of!(Repeat, y))?;
-            p.enum_at::<CompositingAndBlendingOperator>(offset_of!(
-                DrawRepeatedDecodedImageFrame,
-                compositing_and_blending_operator
-            ))?;
-            validate_optional_at(
-                p,
-                offset_of!(DrawRepeatedDecodedImageFrame, isolated_backdrop_color),
-                offset_of!(OptionalColor, has_value),
-            )?;
-            p.bool_at(offset_of!(DrawRepeatedDecodedImageFrame, apply_force_dark))?;
-        }
         T::DrawRepeatedTile => {
             nested.add(offset_of!(DrawRepeatedTile, tile))?;
             p.enum_at::<ScalingMode>(offset_of!(DrawRepeatedTile, scaling_mode))?;
@@ -479,20 +463,6 @@ fn validate_command_fields(
                 compositing_and_blending_operator
             ))?;
             validate_repeat(p, offset_of!(DrawRepeatedTile, repeat))?;
-        }
-        T::DrawTiledDecodedImageFrame => {
-            p.enum_at::<ScalingMode>(offset_of!(DrawTiledDecodedImageFrame, scaling_mode))?;
-            validate_optional_at(
-                p,
-                offset_of!(DrawTiledDecodedImageFrame, tile_count_x),
-                offset_of!(OptionalU32, has_value),
-            )?;
-            validate_optional_at(
-                p,
-                offset_of!(DrawTiledDecodedImageFrame, tile_count_y),
-                offset_of!(OptionalU32, has_value),
-            )?;
-            p.bool_at(offset_of!(DrawTiledDecodedImageFrame, apply_force_dark))?;
         }
         T::DrawCompositedContext => {
             p.enum_at::<ScalingMode>(offset_of!(DrawCompositedContext, scaling_mode))?;

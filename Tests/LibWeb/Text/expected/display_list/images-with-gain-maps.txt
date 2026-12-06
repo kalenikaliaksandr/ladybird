@@ -16,12 +16,12 @@ Layers (for a window server that shows tiles and filters what is below layers):
   composited e2 space=viewport: it holds a canvas with a layer of its own, precomposited into a surface the window server can show: it masks
 
 DisplayList:
-L0 DrawRepeatedDecodedImageFrame@s1/e0 dst_rect=[0,288 64x36] clip_rect=[0,288 256x72] frame_id=image1 scaling_mode=Bilinear repeat={x=true y=true} inline_clips=[clip=[0,288 256x72]] owner=BlockContainer<DIV>.repeated phase=background
-L0 DrawScaledDecodedImageFrame@s1/e0 dst_rect=[0,0 128x72] frame_id=image1 scaling_mode=Bilinear gain_map=32x18 owner=ImageBox<IMG> phase=foreground
-L0 DrawScaledDecodedImageFrame@s1/c0/e0 dst_rect=[-24,72 128x72] frame_id=image1 scaling_mode=Bilinear gain_map=32x18 inline_clips=[clip=[0,72 80x72]] owner=ImageBox<IMG> phase=foreground
-L0 DrawScaledDecodedImageFrame@s1/e1 dst_rect=[0,144 128x72] frame_id=image1 scaling_mode=Bilinear gain_map=32x18 owner=ImageBox<IMG> phase=foreground
+L0 FillBox@s1/e0 rect=[0,288 256x72] paint={kind=Image image={frame_id=image1 scaling_mode=Bilinear}} tile={rect=[0,288 64x36] repeat={x=true y=true}} owner=BlockContainer<DIV>.repeated phase=background
+L0 FillBox@s1/e0 rect=[0,0 128x72] paint={kind=Image image={frame_id=image1 scaling_mode=Bilinear}} gain_map=32x18 owner=ImageBox<IMG> phase=foreground
+L0 FillBox@s1/c0/e0 rect=[-24,72 128x72] paint={kind=Image image={frame_id=image1 scaling_mode=Bilinear}} gain_map=32x18 inline_clips=[clip=[0,72 80x72]] owner=ImageBox<IMG> phase=foreground
+L0 FillBox@s1/e1 rect=[0,144 128x72] paint={kind=Image image={frame_id=image1 scaling_mode=Bilinear}} gain_map=32x18 owner=ImageBox<IMG> phase=foreground
 L1 DeclareMaskContent@s1/e2 rect=[0,216 800x72] effect=e2 owner=BlockContainer<DIV>.masked phase=preamble
      FillBox@s1/e2 rect=[0,216 800x72] paint={kind=LinearGradient gradient={start_point=[400,0] end_point=[400,72] interpolation_method={rectangular_color_space=Srgb} color_stops=[rgb(0, 0, 0) 0, rgba(0, 0, 0, 0) 1]}} owner=BlockContainer<DIV>.masked phase=preamble
-L1 DrawScaledDecodedImageFrame@s1/e2 dst_rect=[0,216 128x72] frame_id=image1 scaling_mode=Bilinear gain_map=32x18 owner=ImageBox<IMG> phase=foreground
+L1 FillBox@s1/e2 rect=[0,216 128x72] paint={kind=Image image={frame_id=image1 scaling_mode=Bilinear}} gain_map=32x18 owner=ImageBox<IMG> phase=foreground
 L2 DrawCanvas@s1/e2 dst_rect=[140,216 16x16] canvas_id=canvas1 scaling_mode=Bilinear owner=CanvasBox<CANVAS> phase=foreground
 

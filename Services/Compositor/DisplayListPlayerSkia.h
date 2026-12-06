@@ -105,6 +105,8 @@ private:
     void pop();
     void push_device_space_plane_clip(ReadonlySpan<Gfx::FloatVector3> polygon_vertices);
     void fill_rect_with_color(Gfx::FloatRect const&, Color, Gfx::CompositingAndBlendingOperator);
+    void draw_image(Gfx::FloatRect const& dst, Compositing::DisplayListImage const&, Gfx::CompositingAndBlendingOperator);
+
     void paint_scrollbar(PresentedScrollbar const&);
     void draw_composited_context(Compositing::RustFFI::CompositedContextDraw const&);
     void begin_isolated_group(Compositing::RustFFI::IsolatedGroup const&);
@@ -114,6 +116,7 @@ private:
     bool begin_tile_raster(Compositing::RustFFI::TileRaster const&);
     void end_tile_raster();
     void draw_repeated_tile_raster(Compositing::RustFFI::RepeatedTileRasterDraw const&);
+    void draw_repeated_image(Compositing::RustFFI::RepeatedImageDraw const&);
     Compositing::RustFFI::VectorImageReplay begin_vector_image(Compositing::RustFFI::VectorImagePlacement const&, bool requires_direct_replay);
     void end_vector_image();
     void draw_surface(Compositing::RustFFI::SurfaceDraw const&);

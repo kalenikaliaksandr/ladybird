@@ -16,6 +16,7 @@ use crate::painting::display_list::commands::{
     VISUAL_VIEWPORT_NODE_INDEX,
 };
 use crate::painting::display_list::ids::allocate_display_list_id;
+use crate::painting::display_list::recorder::BoxImage;
 use crate::painting::display_list_resources::DisplayListResources;
 use crate::painting::force_dark::ForceDarkRole;
 use crate::painting::paint_read::{GeometryRead, PaintSource};
@@ -82,14 +83,11 @@ unsafe fn record_image(image: &FfiImageRasterization) -> (RecordedDisplayList, D
         FfiImageRasterizationKind::DecodedFrame => {
             // SAFETY: The caller keeps the frame live for the call.
             let frame = unsafe { ImageFrameHandle::retain(image.image_frame) };
-            recorder.draw_scaled_decoded_image_frame(
+            recorder.fill_box_with_image(
                 dest_rect,
+                &BoxImage::of_frame(ImageFrameResourceId(frame.id()), image.scaling_mode),
                 None,
-                ImageFrameResourceId(frame.id()),
-                image.scaling_mode,
                 CompositingAndBlendingOperator::Normal,
-                None,
-                ForceDarkRole::None,
             );
             resources.image_frames.insert(frame.id(), frame);
         }

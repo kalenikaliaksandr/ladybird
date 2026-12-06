@@ -26,8 +26,8 @@ use crate::display_list::nested_records::{holds_nested_records, span_bytes};
 use crate::display_list::placement::{enclosing_int_rect_within_extent_limit, is_finite_rect};
 use crate::display_list::storage::{ChunkIndexInList, DisplayListStorage, ListSpan};
 use crate::host::{
-    CanvasAtStart, CompositedContextDraw, IsolatedGroup, PresentedScrollbar, RepeatedTileRasterDraw, SurfaceDraw,
-    TileRaster, VectorImagePlacement, VectorImageReplay,
+    CanvasAtStart, CompositedContextDraw, IsolatedGroup, PresentedScrollbar, RepeatedImageDraw, RepeatedTileRasterDraw,
+    SurfaceDraw, TileRaster, VectorImagePlacement, VectorImageReplay,
 };
 use crate::visual_context::queries::TreeCullingScratch;
 use crate::visual_context::world_transforms::bounds_of_projected_rect_if_corners_in_front_of_eye;
@@ -75,6 +75,7 @@ pub trait ReplayPainter {
     fn begin_tile_raster(&mut self, tile: &TileRaster) -> bool;
     fn end_tile_raster(&mut self);
     fn draw_repeated_tile_raster(&mut self, draw: &RepeatedTileRasterDraw);
+    fn draw_repeated_image(&mut self, draw: &RepeatedImageDraw);
     /// Unless the painter skips the image, the replay of its records is followed by `end_vector_image`. Records replayed
     /// in place have the matrix and the clip of `ReplayCanvas::place_vector_image()`.
     fn begin_vector_image(
@@ -816,7 +817,7 @@ fn cell_raster_cache_key(cell: &FillBox, payload: &[u8], size: IntSize, raster_s
     hasher.write_u8(cell.paint.kind as u8);
     hasher.write_u32(cell.paint.color.0);
     if cell.paint.is_gradient() {
-        let mut gradient = read_command::<DisplayListGradient>(span_bytes(payload, cell.paint.gradient));
+        let mut gradient = read_command::<DisplayListGradient>(span_bytes(payload, cell.paint.gradient_or_image));
         hasher.write(span_bytes(payload, gradient.color_stops.colors));
         hasher.write(span_bytes(payload, gradient.color_stops.positions));
         gradient.color_stops = DisplayListGradientColorStops::default();
@@ -961,15 +962,26 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
                 command.paint.color = sampled_color;
             }
             match command.tile_in(payload) {
-                Some(tile) => {
-                    canvas.push_clip(&ReplayClip {
+                Some(tile) => match command.image_in(payload) {
+                    Some(image) => canvas.painter.draw_repeated_image(&RepeatedImageDraw {
                         rect: command.rect,
                         corner_radii: command.corner_radii_in(payload),
-                        mode: ClipMode::Intersect,
-                    });
-                    play_fill_box_cells(&command, &tile, payload, canvas);
-                    canvas.pop();
-                }
+                        image,
+                        cell: tile.rect,
+                        tile_step: tile.step(),
+                        repeat: tile.repeat,
+                        compositing_and_blending_operator: command.compositing_and_blending_operator,
+                    }),
+                    None => {
+                        canvas.push_clip(&ReplayClip {
+                            rect: command.rect,
+                            corner_radii: command.corner_radii_in(payload),
+                            mode: ClipMode::Intersect,
+                        });
+                        play_fill_box_cells(&command, &tile, payload, canvas);
+                        canvas.pop();
+                    }
+                },
                 None if animates_color => play_fill_box(&command, payload, canvas.painter),
                 None => canvas.painter.play_command(header.command_type, payload, payload),
             }
@@ -2630,6 +2642,7 @@ mod tests {
         }
         fn end_tile_raster(&mut self) {}
         fn draw_repeated_tile_raster(&mut self, _draw: &RepeatedTileRasterDraw) {}
+        fn draw_repeated_image(&mut self, _draw: &RepeatedImageDraw) {}
         fn begin_vector_image(
             &mut self,
             _placement: &VectorImagePlacement,

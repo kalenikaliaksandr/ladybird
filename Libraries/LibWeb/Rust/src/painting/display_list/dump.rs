@@ -1301,12 +1301,11 @@ fn gain_map_size_of_command(
     command_type: DisplayListCommandType,
     payload: &[u8],
 ) -> Option<IntSize> {
-    if command_type != DisplayListCommandType::DrawScaledDecodedImageFrame {
+    if command_type != DisplayListCommandType::FillBox {
         return None;
     }
-    gain_map_sizes
-        .get(&read_command::<DrawScaledDecodedImageFrame>(payload).frame_id.0)
-        .copied()
+    let image = read_command::<FillBox>(payload).untiled_image_in(payload)?;
+    gain_map_sizes.get(&image.frame_id.0).copied()
 }
 
 fn push_json_line(output: &mut String, value: serde_json::Value) {

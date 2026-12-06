@@ -358,7 +358,10 @@ fn write_live_content_shown_by_frame(
                     .image_frame_pixel_generation(image_frame)
                     .unwrap_or(u64::MAX),
             );
-            hasher.draws_image_with_gain_map |= command_type == DisplayListCommandType::DrawScaledDecodedImageFrame
+            hasher.draws_image_with_gain_map |= command_type == DisplayListCommandType::FillBox
+                && read_command::<crate::display_list::commands::FillBox>(payload)
+                    .untiled_image_in(payload)
+                    .is_some()
                 && live_content.image_frame_has_gain_map(image_frame);
         }
 

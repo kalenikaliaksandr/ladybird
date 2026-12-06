@@ -20,12 +20,12 @@ use crate::painting::display_list::commands::{
 use crate::painting::display_list::ffi_bytes::FfiBytes;
 use crate::painting::display_list::ids::allocate_display_list_id;
 use crate::painting::display_list::nested_records::for_each_nested_record_span;
+use crate::painting::display_list::recorder::BoxImage;
 use crate::painting::display_list::recorder::DisplayListRecorder;
 use crate::painting::display_list::summary::{
     records_blend_with_content_painted_before_them, vector_image_records_require_direct_replay,
 };
 use crate::painting::display_list_resources::DisplayListResources;
-use crate::painting::force_dark::ForceDarkRole;
 use libgfx_rust::image_frame::ImageFrameHandle;
 use libgfx_rust::{CompositingAndBlendingOperator, FloatRect, FloatSize, IntSize, MaskKind, ScalingMode};
 use smallvec::SmallVec;
@@ -82,14 +82,11 @@ impl VectorImageRecords {
     /// Records that draw `frame`, the raster of an SVG image of `size`, under a new id.
     pub(crate) fn drawing_image_frame(frame: ImageFrameHandle, size: IntSize) -> Arc<Self> {
         let mut recorder = DisplayListRecorder::new(None);
-        recorder.draw_scaled_decoded_image_frame(
+        recorder.fill_box_with_image(
             FloatRect::new(0.0, 0.0, size.width as f32, size.height as f32),
+            &BoxImage::of_frame(ImageFrameResourceId(frame.id()), ScalingMode::Bilinear),
             None,
-            ImageFrameResourceId(frame.id()),
-            ScalingMode::Bilinear,
             CompositingAndBlendingOperator::Normal,
-            None,
-            ForceDarkRole::None,
         );
         let mut resources = DisplayListResources::default();
         resources.image_frames.insert(frame.id(), frame);

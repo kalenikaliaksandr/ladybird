@@ -124,7 +124,30 @@ impl BoxGradient {
         DisplayListPaint {
             kind: self.kind,
             color: Color::TRANSPARENT,
-            gradient,
+            gradient_or_image: gradient,
+        }
+    }
+}
+
+/// An image as a fill paints it, with the backdrop color and the force-dark rule it resolves with. See
+/// `DisplayListImage`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoxImage {
+    pub frame_id: ImageFrameResourceId,
+    pub src_rect: Option<FloatRect>,
+    pub scaling_mode: ScalingMode,
+    pub isolated_backdrop_color: Option<Color>,
+    pub force_dark_role: ForceDarkRole,
+}
+
+impl BoxImage {
+    pub fn of_frame(frame_id: ImageFrameResourceId, scaling_mode: ScalingMode) -> Self {
+        Self {
+            frame_id,
+            src_rect: None,
+            scaling_mode,
+            isolated_backdrop_color: None,
+            force_dark_role: ForceDarkRole::None,
         }
     }
 }
@@ -894,6 +917,42 @@ impl DisplayListRecorder {
         );
     }
 
+    pub fn fill_box_with_image(
+        &mut self,
+        rect: FloatRect,
+        image: &BoxImage,
+        tile: Option<FillBoxTile>,
+        compositing_and_blending_operator: CompositingAndBlendingOperator,
+    ) {
+        if rect.is_empty() || image.src_rect.is_some_and(|src| src.is_empty()) {
+            return;
+        }
+        // The lone-layer backdrop paints as this element's background, so it resolves like one; the player then
+        // blends it as handed over and filters only the image.
+        let isolated_backdrop_color = image
+            .isolated_backdrop_color
+            .map(|color| self.resolve_color(color, ForceDarkRole::Background));
+        let display_list_image = DisplayListImage {
+            frame_id: image.frame_id,
+            src_rect: OptionalFloatRect::from(image.src_rect),
+            scaling_mode: image.scaling_mode,
+            isolated_backdrop_color: OptionalColor::from(isolated_backdrop_color),
+            apply_force_dark: self.force_dark_applies(image.force_dark_role),
+        };
+        self.fill_box(
+            rect,
+            CornerRadii::default(),
+            |payload| DisplayListPaint {
+                kind: DisplayListPaintKind::Image,
+                color: Color::TRANSPARENT,
+                gradient_or_image: payload.append_objects([display_list_image]),
+            },
+            tile,
+            compositing_and_blending_operator,
+            EffectNodeIndex::NONE,
+        );
+    }
+
     pub fn draw_rect(&mut self, rect: IntRect, color: Color, rough: bool, force_dark_role: ForceDarkRole) {
         if rect.is_empty() || color.alpha() == 0 {
             return;
@@ -953,81 +1012,6 @@ impl DisplayListRecorder {
                 dst_rect,
                 video_sink_handle,
                 scaling_mode,
-            },
-            &[],
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw_scaled_decoded_image_frame(
-        &mut self,
-        dst_rect: FloatRect,
-        src_rect: Option<FloatRect>,
-        frame_id: ImageFrameResourceId,
-        scaling_mode: ScalingMode,
-        compositing_and_blending_operator: CompositingAndBlendingOperator,
-        isolated_backdrop_color: Option<Color>,
-        force_dark_role: ForceDarkRole,
-    ) {
-        if dst_rect.is_empty() {
-            return;
-        }
-        if src_rect.is_some_and(|src| src.is_empty()) {
-            return;
-        }
-        // The lone-layer backdrop paints as this element's background, so it resolves like one; the player then
-        // blends it as handed over and filters only the image.
-        let isolated_backdrop_color =
-            isolated_backdrop_color.map(|color| self.resolve_color(color, ForceDarkRole::Background));
-        let apply_force_dark = self.force_dark_applies(force_dark_role);
-        self.append_command(
-            &DrawScaledDecodedImageFrame {
-                dst_rect,
-                src_rect: OptionalFloatRect::from(src_rect),
-                frame_id,
-                scaling_mode,
-                compositing_and_blending_operator,
-                isolated_backdrop_color: OptionalColor::from(isolated_backdrop_color),
-                apply_force_dark,
-            },
-            &[],
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw_repeated_decoded_image_frame(
-        &mut self,
-        dst_rect: IntRect,
-        clip_rect: IntRect,
-        frame_id: ImageFrameResourceId,
-        scaling_mode: ScalingMode,
-        repeat_x: bool,
-        repeat_y: bool,
-        compositing_and_blending_operator: CompositingAndBlendingOperator,
-        isolated_backdrop_color: Option<Color>,
-        force_dark_role: ForceDarkRole,
-    ) {
-        if dst_rect.is_empty() || clip_rect.is_empty() {
-            return;
-        }
-        // The lone-layer backdrop paints as this element's background, so it resolves like one; the player then
-        // blends it as handed over and filters only the image.
-        let isolated_backdrop_color =
-            isolated_backdrop_color.map(|color| self.resolve_color(color, ForceDarkRole::Background));
-        let apply_force_dark = self.force_dark_applies(force_dark_role);
-        self.append_command(
-            &DrawRepeatedDecodedImageFrame {
-                dst_rect,
-                clip_rect,
-                frame_id,
-                scaling_mode,
-                repeat: Repeat {
-                    x: repeat_x,
-                    y: repeat_y,
-                },
-                compositing_and_blending_operator,
-                isolated_backdrop_color: OptionalColor::from(isolated_backdrop_color),
-                apply_force_dark,
             },
             &[],
         );
@@ -1203,39 +1187,6 @@ impl DisplayListRecorder {
                 .finish_group_clipped_to(group.group, &command, group.context, clip_rect);
         }
         self.ambient_inline_clips = group.suspended_ambient_inline_clips;
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw_tiled_decoded_image_frame(
-        &mut self,
-        tile_rect: FloatRect,
-        clip_rect: IntRect,
-        src_rect: FloatRect,
-        tile_step: FloatSize,
-        frame_id: ImageFrameResourceId,
-        scaling_mode: ScalingMode,
-        tile_count_x: Option<u32>,
-        tile_count_y: Option<u32>,
-        force_dark_role: ForceDarkRole,
-    ) {
-        if tile_rect.is_empty() || clip_rect.is_empty() || src_rect.is_empty() {
-            return;
-        }
-        let apply_force_dark = self.force_dark_applies(force_dark_role);
-        self.append_command(
-            &DrawTiledDecodedImageFrame {
-                tile_rect,
-                clip_rect,
-                src_rect,
-                tile_step,
-                frame_id,
-                scaling_mode,
-                tile_count_x: OptionalU32::from(tile_count_x),
-                tile_count_y: OptionalU32::from(tile_count_y),
-                apply_force_dark,
-            },
-            &[],
-        );
     }
 
     #[allow(clippy::too_many_arguments)]

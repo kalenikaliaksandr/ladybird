@@ -21,10 +21,7 @@ pub enum DisplayListCommandType {
     DrawGlyphRun,
     FillBox,
     PaintCaret,
-    DrawScaledDecodedImageFrame,
-    DrawRepeatedDecodedImageFrame,
     DrawRepeatedTile,
-    DrawTiledDecodedImageFrame,
     DrawCompositedContext,
     DrawCanvas,
     DrawVideoFrame,
@@ -494,10 +491,7 @@ pub fn visit_command_struct<V: CommandStructVisitor>(command_type: DisplayListCo
         T::DrawGlyphRun => visitor.visit::<DrawGlyphRun>(),
         T::FillBox => visitor.visit::<FillBox>(),
         T::PaintCaret => visitor.visit::<PaintCaret>(),
-        T::DrawScaledDecodedImageFrame => visitor.visit::<DrawScaledDecodedImageFrame>(),
-        T::DrawRepeatedDecodedImageFrame => visitor.visit::<DrawRepeatedDecodedImageFrame>(),
         T::DrawRepeatedTile => visitor.visit::<DrawRepeatedTile>(),
-        T::DrawTiledDecodedImageFrame => visitor.visit::<DrawTiledDecodedImageFrame>(),
         T::DrawCompositedContext => visitor.visit::<DrawCompositedContext>(),
         T::DrawCanvas => visitor.visit::<DrawCanvas>(),
         T::DrawVideoFrame => visitor.visit::<DrawVideoFrame>(),
@@ -606,6 +600,7 @@ pub enum DisplayListPaintKind {
     LinearGradient,
     RadialGradient,
     ConicGradient,
+    Image,
 }
 ffi_enum_bytes!(DisplayListPaintKind as u8);
 
@@ -641,23 +636,47 @@ display_list_record_fields!(DisplayListGradient {
     color_stops
 });
 
-/// What a fill paints its shape with: a color, or a gradient that `gradient` holds one `DisplayListGradient` of. Only
-/// the fields of its kind are read.
+/// An image frame, or the part of it that `src_rect` holds, scaled into the box that a fill paints it in. Where
+/// `isolated_backdrop_color` holds a color, the image blends with that color, as its backdrop, under the fill's
+/// operator, and the result covers the box: the box was a lone layer over that color.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct DisplayListImage {
+    pub frame_id: ImageFrameResourceId,
+    pub src_rect: OptionalFloatRect,
+    pub scaling_mode: ScalingMode,
+    pub isolated_backdrop_color: OptionalColor,
+    pub apply_force_dark: bool,
+}
+display_list_record_fields!(DisplayListImage {
+    frame_id,
+    src_rect,
+    scaling_mode,
+    isolated_backdrop_color,
+    apply_force_dark
+});
+
+/// What a fill paints its shape with: a color, a gradient that `gradient_or_image` holds one `DisplayListGradient` of,
+/// or an image that it holds one `DisplayListImage` of. Only the fields of its kind are read.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 pub struct DisplayListPaint {
     pub kind: DisplayListPaintKind,
     pub color: Color,
-    pub gradient: DisplayListDataSpan,
+    pub gradient_or_image: DisplayListDataSpan,
 }
-ffi_bytes_fields!(DisplayListPaint { kind, color, gradient });
+ffi_bytes_fields!(DisplayListPaint {
+    kind,
+    color,
+    gradient_or_image
+});
 
 impl DisplayListPaint {
     pub const fn of_color(color: Color) -> Self {
         Self {
             kind: DisplayListPaintKind::Color,
             color,
-            gradient: DisplayListDataSpan { offset: 0, size: 0 },
+            gradient_or_image: DisplayListDataSpan { offset: 0, size: 0 },
         }
     }
 
@@ -665,8 +684,12 @@ impl DisplayListPaint {
         self.kind == DisplayListPaintKind::Color
     }
 
+    pub fn is_image(&self) -> bool {
+        self.kind == DisplayListPaintKind::Image
+    }
+
     pub fn is_gradient(&self) -> bool {
-        !self.is_color()
+        !self.is_color() && !self.is_image()
     }
 }
 
@@ -746,6 +769,16 @@ impl FillBox {
             .then(|| read_command::<FillBoxTile>(super::nested_records::span_bytes(payload, self.tile)))
     }
 
+    pub fn image_in(&self, payload: &[u8]) -> Option<DisplayListImage> {
+        self.paint.is_image().then(|| {
+            read_command::<DisplayListImage>(super::nested_records::span_bytes(payload, self.paint.gradient_or_image))
+        })
+    }
+
+    pub fn untiled_image_in(&self, payload: &[u8]) -> Option<DisplayListImage> {
+        self.tile.is_empty().then(|| self.image_in(payload)).flatten()
+    }
+
     /// Whether the fill paints its recorded color: a color that no compositor animation replaces.
     pub fn paints_recorded_color(&self) -> bool {
         self.paint.is_color() && self.background_color_animation_effect.is_none()
@@ -783,64 +816,6 @@ impl DisplayListCommand for PaintCaret {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
-pub struct DrawScaledDecodedImageFrame {
-    pub dst_rect: FloatRect,
-    pub src_rect: OptionalFloatRect,
-    pub frame_id: ImageFrameResourceId,
-    pub scaling_mode: ScalingMode,
-    pub compositing_and_blending_operator: CompositingAndBlendingOperator,
-    pub isolated_backdrop_color: OptionalColor,
-    pub apply_force_dark: bool,
-}
-display_list_record_fields!(DrawScaledDecodedImageFrame {
-    dst_rect,
-    src_rect,
-    frame_id,
-    scaling_mode,
-    compositing_and_blending_operator,
-    isolated_backdrop_color,
-    apply_force_dark
-});
-
-impl DisplayListCommand for DrawScaledDecodedImageFrame {
-    const COMMAND_TYPE: DisplayListCommandType = DisplayListCommandType::DrawScaledDecodedImageFrame;
-    fn bounding_rect(&self) -> Option<IntRect> {
-        Some(enclosing_int_rect(self.dst_rect))
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
-pub struct DrawRepeatedDecodedImageFrame {
-    pub dst_rect: IntRect,
-    pub clip_rect: IntRect,
-    pub frame_id: ImageFrameResourceId,
-    pub scaling_mode: ScalingMode,
-    pub repeat: Repeat,
-    pub compositing_and_blending_operator: CompositingAndBlendingOperator,
-    pub isolated_backdrop_color: OptionalColor,
-    pub apply_force_dark: bool,
-}
-display_list_record_fields!(DrawRepeatedDecodedImageFrame {
-    dst_rect,
-    clip_rect,
-    frame_id,
-    scaling_mode,
-    repeat,
-    compositing_and_blending_operator,
-    isolated_backdrop_color,
-    apply_force_dark
-});
-
-impl DisplayListCommand for DrawRepeatedDecodedImageFrame {
-    const COMMAND_TYPE: DisplayListCommandType = DisplayListCommandType::DrawRepeatedDecodedImageFrame;
-    fn bounding_rect(&self) -> Option<IntRect> {
-        Some(self.clip_rect)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
 pub struct DrawRepeatedTile {
     pub dst_rect: FloatRect,
     pub clip_rect: IntRect,
@@ -865,38 +840,6 @@ display_list_record_fields!(DrawRepeatedTile {
 
 impl DisplayListCommand for DrawRepeatedTile {
     const COMMAND_TYPE: DisplayListCommandType = DisplayListCommandType::DrawRepeatedTile;
-    fn bounding_rect(&self) -> Option<IntRect> {
-        Some(self.clip_rect)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
-pub struct DrawTiledDecodedImageFrame {
-    pub tile_rect: FloatRect,
-    pub clip_rect: IntRect,
-    pub src_rect: FloatRect,
-    pub tile_step: FloatSize,
-    pub frame_id: ImageFrameResourceId,
-    pub scaling_mode: ScalingMode,
-    pub tile_count_x: OptionalU32,
-    pub tile_count_y: OptionalU32,
-    pub apply_force_dark: bool,
-}
-display_list_record_fields!(DrawTiledDecodedImageFrame {
-    tile_rect,
-    clip_rect,
-    src_rect,
-    tile_step,
-    frame_id,
-    scaling_mode,
-    tile_count_x,
-    tile_count_y,
-    apply_force_dark
-});
-
-impl DisplayListCommand for DrawTiledDecodedImageFrame {
-    const COMMAND_TYPE: DisplayListCommandType = DisplayListCommandType::DrawTiledDecodedImageFrame;
     fn bounding_rect(&self) -> Option<IntRect> {
         Some(self.clip_rect)
     }

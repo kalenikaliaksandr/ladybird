@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::painting::display_list::recorder::BoxImage;
 use crate::painting::paint_read::GeometryRead;
 use crate::painting::record::trace::Observer;
 
@@ -59,14 +60,11 @@ fn paint_drag_image<O: Observer>(recorder: &mut PaintRecorder<'_, O>, drag_image
     let frame_id = recorder.register_image_frame(&drag_image.frame);
     let rect = recorder.converter.enclosing_device_rect(drag_image.rect).to_float();
     let group = recorder.recorder.begin_isolated_group();
-    recorder.recorder.draw_scaled_decoded_image_frame(
+    recorder.recorder.fill_box_with_image(
         rect,
+        &BoxImage::of_frame(frame_id, ScalingMode::Bilinear),
         None,
-        frame_id,
-        ScalingMode::Bilinear,
         CompositingAndBlendingOperator::Normal,
-        None,
-        ForceDarkRole::None,
     );
     recorder.recorder.finish_group_with_effects(
         group,
