@@ -1036,7 +1036,6 @@ fn nested_records_role_name(role: NestedRecordsRole) -> &'static str {
     match role {
         NestedRecordsRole::IsolatedGroupContent => "content",
         NestedRecordsRole::IsolatedGroupMask => "mask",
-        NestedRecordsRole::RepeatedTile => "tile",
         NestedRecordsRole::MaskContent => "mask-content",
         NestedRecordsRole::PatternTile => "pattern-tile",
         NestedRecordsRole::VectorImage => "vector-image",
@@ -1173,7 +1172,6 @@ impl RecordDump<'_> {
                 NestedRecordsRole::IsolatedGroupMask => Some("Mask:\n"),
                 NestedRecordsRole::PatternTile => Some("PatternTile:\n"),
                 NestedRecordsRole::IsolatedGroupContent
-                | NestedRecordsRole::RepeatedTile
                 | NestedRecordsRole::MaskContent
                 | NestedRecordsRole::VectorImage => None,
             };

@@ -505,19 +505,6 @@ impl DisplayListBuilder {
         group.span_from_with_size(start, bytes.len())
     }
 
-    pub fn finish_group_clipped_to<C: DisplayListCommand>(
-        &mut self,
-        mut group: OpenGroup,
-        command: &C,
-        context: ContextRef,
-        clip: IntRect,
-    ) {
-        group
-            .suspended_inline_clips
-            .push(PendingInlineClip::intersecting_device_rect(clip));
-        self.finish_group(group, command, context);
-    }
-
     pub fn finish_group<C: DisplayListCommand>(&mut self, group: OpenGroup, command: &C, context: ContextRef) {
         self.finish_group_with_inline_transform(group, command, context, None);
     }

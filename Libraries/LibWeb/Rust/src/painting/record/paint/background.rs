@@ -17,7 +17,7 @@ use crate::painting::border_radii::BorderRadii;
 use crate::painting::corner_shape::{CornerShapes, Insets, border_contour_path};
 use crate::painting::display_list::builder::PendingInlineClip;
 use crate::painting::display_list::commands::Repeat;
-use crate::painting::display_list::commands::{ContextRef, FillBoxTile, VISUAL_VIEWPORT_NODE_INDEX};
+use crate::painting::display_list::commands::{ContextRef, FillBoxTile, VISUAL_VIEWPORT_NODE_INDEX, VectorImageTile};
 use crate::painting::force_dark::ForceDarkRole;
 use crate::painting::node_painting;
 use crate::painting::paintable_data::FfiPixelBox;
@@ -1033,10 +1033,9 @@ fn paint_image_layer_in_current_space<O: Observer>(
             if inline_operator == CompositingAndBlendingOperator::Normal && tile_count == 1.0 && is_untransformed {
                 recorder
                     .recorder
-                    .paint_vector_image_records(display_list_id, dest_rect.to_float(), tile_size);
+                    .paint_vector_image_records(display_list_id, dest_rect.to_float(), tile_size, None);
                 return;
             }
-            let group = recorder.recorder.begin_repeated_tile();
             recorder.recorder.paint_vector_image_records(
                 display_list_id,
                 FloatRect::new(
@@ -1046,22 +1045,21 @@ fn paint_image_layer_in_current_space<O: Observer>(
                     geometry.list_size.height as f32,
                 ),
                 geometry.list_size,
-            );
-            recorder.recorder.finish_repeated_tile(
-                group,
-                dest_rect.to_float(),
-                clip_rect,
-                tile_size,
-                FloatSize {
-                    width: dest_rect.width as f32,
-                    height: dest_rect.height as f32,
-                },
-                scaling_mode,
-                inline_operator,
-                Repeat {
-                    x: repeat_x,
-                    y: repeat_y,
-                },
+                Some(VectorImageTile {
+                    dst_rect: dest_rect.to_float(),
+                    clip_rect,
+                    raster_size: tile_size,
+                    step: FloatSize {
+                        width: dest_rect.width as f32,
+                        height: dest_rect.height as f32,
+                    },
+                    scaling_mode,
+                    compositing_and_blending_operator: inline_operator,
+                    repeat: Repeat {
+                        x: repeat_x,
+                        y: repeat_y,
+                    },
+                }),
             );
         } else {
             let crate::painting::image_content::ImageContent::Raster(Some(frame)) = &facts.content else {

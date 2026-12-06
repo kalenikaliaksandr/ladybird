@@ -238,7 +238,13 @@ macro_rules! record_field_optional {
     };
 }
 
-record_field_optional!(OptionalFloatRect, OptionalColor, OptionalU32, OptionalAffineTransform);
+record_field_optional!(
+    OptionalFloatRect,
+    OptionalColor,
+    OptionalU32,
+    OptionalAffineTransform,
+    OptionalVectorImageTile
+);
 
 impl RecordField for DisplayListGradientColorStops {
     fn record_field_value(&self) -> RecordFieldValue<'_> {
@@ -270,6 +276,7 @@ macro_rules! record_field_with_fields {
 
 record_field_with_fields!(
     DisplayListPaint,
+    VectorImageTile,
     DisplayListGradient,
     DisplayListImage,
     FillBoxTile,

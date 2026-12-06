@@ -21,7 +21,6 @@ pub enum DisplayListCommandType {
     DrawGlyphRun,
     FillBox,
     PaintCaret,
-    DrawRepeatedTile,
     DrawCompositedContext,
     DrawCanvas,
     DrawVideoFrame,
@@ -491,7 +490,6 @@ pub fn visit_command_struct<V: CommandStructVisitor>(command_type: DisplayListCo
         T::DrawGlyphRun => visitor.visit::<DrawGlyphRun>(),
         T::FillBox => visitor.visit::<FillBox>(),
         T::PaintCaret => visitor.visit::<PaintCaret>(),
-        T::DrawRepeatedTile => visitor.visit::<DrawRepeatedTile>(),
         T::DrawCompositedContext => visitor.visit::<DrawCompositedContext>(),
         T::DrawCanvas => visitor.visit::<DrawCanvas>(),
         T::DrawVideoFrame => visitor.visit::<DrawVideoFrame>(),
@@ -811,37 +809,6 @@ impl DisplayListCommand for PaintCaret {
     const COMMAND_TYPE: DisplayListCommandType = DisplayListCommandType::PaintCaret;
     fn bounding_rect(&self) -> Option<IntRect> {
         Some(self.rect)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
-pub struct DrawRepeatedTile {
-    pub dst_rect: FloatRect,
-    pub clip_rect: IntRect,
-    pub tile_size: IntSize,
-    pub tile_step: FloatSize,
-    // Tile records paint into a raster of tile_size, with its origin at (0, 0).
-    pub tile: DisplayListDataSpan,
-    pub scaling_mode: ScalingMode,
-    pub compositing_and_blending_operator: CompositingAndBlendingOperator,
-    pub repeat: Repeat,
-}
-display_list_record_fields!(DrawRepeatedTile {
-    dst_rect,
-    clip_rect,
-    tile_size,
-    tile_step,
-    tile,
-    scaling_mode,
-    compositing_and_blending_operator,
-    repeat
-});
-
-impl DisplayListCommand for DrawRepeatedTile {
-    const COMMAND_TYPE: DisplayListCommandType = DisplayListCommandType::DrawRepeatedTile;
-    fn bounding_rect(&self) -> Option<IntRect> {
-        Some(self.clip_rect)
     }
 }
 
@@ -1298,7 +1265,51 @@ impl DisplayListCommand for DrawRect {
     }
 }
 
+/// A raster of `raster_size` pixels that a vector image paints into, drawn into `dst_rect` and again every `step` along
+/// the axes it repeats on, within `clip_rect`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct VectorImageTile {
+    pub dst_rect: FloatRect,
+    pub clip_rect: IntRect,
+    pub raster_size: IntSize,
+    pub step: FloatSize,
+    pub scaling_mode: ScalingMode,
+    pub compositing_and_blending_operator: CompositingAndBlendingOperator,
+    pub repeat: Repeat,
+}
+display_list_record_fields!(VectorImageTile {
+    dst_rect,
+    clip_rect,
+    raster_size,
+    step,
+    scaling_mode,
+    compositing_and_blending_operator,
+    repeat
+});
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct OptionalVectorImageTile {
+    pub value: VectorImageTile,
+    pub has_value: bool,
+}
+ffi_bytes_fields!(OptionalVectorImageTile { value, has_value });
+optional_value!(
+    OptionalVectorImageTile(VectorImageTile),
+    none: VectorImageTile {
+        dst_rect: FloatRect::new(0.0, 0.0, 0.0, 0.0),
+        clip_rect: IntRect::new(0, 0, 0, 0),
+        raster_size: IntSize { width: 0, height: 0 },
+        step: FloatSize { width: 0.0, height: 0.0 },
+        scaling_mode: ScalingMode::None,
+        compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+        repeat: Repeat { x: false, y: false },
+    }
+);
+
 // Paints the records an SVG image's document was recorded as, scaled from the size they were recorded at into `rect`.
+// Where `tile` holds a tile, `rect` is in the pixels of the tile's raster, and the tile is what the command draws.
 // The records name no visual context of their own and sit in this command's payload. The process that records a tape
 // leaves them out and names them by `vector_image_id` until it sends the tape, so that a tape it keeps does not hold a
 // copy of the image for each place that draws it.
@@ -1309,6 +1320,7 @@ pub struct PaintVectorImage {
     pub rect: FloatRect,
     pub recorded_size: IntSize,
     pub records: DisplayListDataSpan,
+    pub tile: OptionalVectorImageTile,
     // Whether a raster of the records can differ from replaying them in place: they draw content that changes under
     // them.
     pub requires_direct_replay: bool,
@@ -1319,6 +1331,7 @@ display_list_record_fields!(PaintVectorImage {
     rect,
     recorded_size,
     records,
+    tile,
     requires_direct_replay,
     apply_force_dark
 });
@@ -1326,7 +1339,10 @@ display_list_record_fields!(PaintVectorImage {
 impl DisplayListCommand for PaintVectorImage {
     const COMMAND_TYPE: DisplayListCommandType = DisplayListCommandType::PaintVectorImage;
     fn bounding_rect(&self) -> Option<IntRect> {
-        Some(enclosing_int_rect(self.rect))
+        Some(match self.tile.get() {
+            Some(tile) => tile.clip_rect,
+            None => enclosing_int_rect(self.rect),
+        })
     }
 }
 

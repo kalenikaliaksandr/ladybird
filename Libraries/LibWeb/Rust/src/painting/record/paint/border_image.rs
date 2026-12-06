@@ -18,7 +18,7 @@ use crate::css::css_pixels::{CssPixelRect, CssPixelSize};
 use crate::css::style_value::StyleValueData;
 use crate::layout::node_data::NodeSlotId;
 use crate::painting::display_list::commands::{
-    DisplayListGradient, ImageFrameResourceId, OptionalAffineTransform, Repeat,
+    DisplayListGradient, ImageFrameResourceId, OptionalAffineTransform, Repeat, VectorImageTile,
 };
 use crate::painting::force_dark::ForceDarkRole;
 use crate::painting::host::FfiLayerImageList;
@@ -359,7 +359,6 @@ fn paint_vector_border_image_slice<O: Observer>(
         recorder.vector_image_color_scheme(image.source.owner()),
         recorder.vector_image_classifies_for_force_dark(),
     ));
-    let group = recorder.recorder.begin_repeated_tile();
     // The tile holds the whole image, offset so that the slice fills it, and clips away the rest.
     recorder.recorder.paint_vector_image_records(
         display_list_id,
@@ -370,27 +369,26 @@ fn paint_vector_border_image_slice<O: Observer>(
             geometry.list_size.height as f32,
         ),
         geometry.list_size,
-    );
-    recorder.recorder.finish_repeated_tile(
-        group,
-        tiling.first_tile,
-        dest_rect,
-        IntSize {
-            width: tile_width,
-            height: tile_height,
-        },
-        tiling.step,
-        to_gfx_scaling_mode(
-            image_rendering,
-            (tile_width, tile_height),
-            tile_size_for_scaling(&tiling),
-        ),
-        CompositingAndBlendingOperator::Normal,
-        // NB: The clip to the piece's destination stops a repeat at either end of it.
-        Repeat {
-            x: tiling.count_x != Some(1),
-            y: tiling.count_y != Some(1),
-        },
+        Some(VectorImageTile {
+            dst_rect: tiling.first_tile,
+            clip_rect: dest_rect,
+            raster_size: IntSize {
+                width: tile_width,
+                height: tile_height,
+            },
+            step: tiling.step,
+            scaling_mode: to_gfx_scaling_mode(
+                image_rendering,
+                (tile_width, tile_height),
+                tile_size_for_scaling(&tiling),
+            ),
+            compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+            // NB: The clip to the piece's destination stops a repeat at either end of it.
+            repeat: Repeat {
+                x: tiling.count_x != Some(1),
+                y: tiling.count_y != Some(1),
+            },
+        }),
     );
 }
 

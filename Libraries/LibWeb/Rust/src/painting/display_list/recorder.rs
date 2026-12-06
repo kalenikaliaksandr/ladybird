@@ -1082,10 +1082,6 @@ impl DisplayListRecorder {
         self.force_dark = resolver;
     }
 
-    pub fn begin_repeated_tile(&mut self) -> OpenRecorderGroup {
-        self.begin_group::<DrawRepeatedTile>()
-    }
-
     fn begin_group<C: DisplayListCommand>(&mut self) -> OpenRecorderGroup {
         self.note_record_start(false);
         let suspended_ambient_inline_clips = std::mem::take(&mut self.ambient_inline_clips);
@@ -1146,47 +1142,6 @@ impl DisplayListRecorder {
             .finish_group_with_inline_transform(group.group, &command, group.context, group.inline_transform);
         self.ambient_inline_clips = group.suspended_ambient_inline_clips;
         self.enclosing_group_transform = group.outer_enclosing_group_transform;
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn finish_repeated_tile(
-        &mut self,
-        group: OpenRecorderGroup,
-        dst_rect: FloatRect,
-        clip_rect: IntRect,
-        tile_size: IntSize,
-        tile_step: FloatSize,
-        scaling_mode: ScalingMode,
-        compositing_and_blending_operator: CompositingAndBlendingOperator,
-        repeat: Repeat,
-    ) {
-        debug_assert_eq!(self.context, group.context);
-        debug_assert!(!dst_rect.is_empty() && !clip_rect.is_empty());
-        debug_assert!(tile_size.width > 0 && tile_size.height > 0);
-        debug_assert!(tile_step.width > 0.0 && tile_step.height > 0.0);
-        let command = DrawRepeatedTile {
-            dst_rect,
-            clip_rect,
-            tile_size,
-            tile_step,
-            tile: self.builder.group_content_span(&group.group),
-            scaling_mode,
-            compositing_and_blending_operator,
-            repeat,
-        };
-        // The tile repeats over the whole canvas, so its group clips it to `clip_rect`, unless a clip of the layer
-        // around it keeps it there already: clipping to the same edges twice would clip their antialiasing twice.
-        let clipped_within_clip_rect_already = group
-            .suspended_ambient_inline_clips
-            .iter()
-            .any(|clip| clip.lies_within(clip_rect.to_float()));
-        if clipped_within_clip_rect_already {
-            self.builder.finish_group(group.group, &command, group.context);
-        } else {
-            self.builder
-                .finish_group_clipped_to(group.group, &command, group.context, clip_rect);
-        }
-        self.ambient_inline_clips = group.suspended_ambient_inline_clips;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1459,24 +1414,39 @@ impl DisplayListRecorder {
     }
 
     /// Paints the records of the SVG image `vector_image_id` names, which were recorded at `recorded_size`, into
-    /// `rect`. The tape takes the records in where it is sent.
+    /// `rect`, which is in the pixels of the raster of `tile` where the image repeats in one. The tape takes the
+    /// records in where it is sent.
     pub fn paint_vector_image_records(
         &mut self,
         vector_image_id: DisplayListResourceId,
         rect: FloatRect,
         recorded_size: IntSize,
+        tile: Option<VectorImageTile>,
     ) {
-        self.append_command(
-            &PaintVectorImage {
-                vector_image_id,
-                rect,
-                recorded_size,
-                records: DisplayListDataSpan::default(),
-                requires_direct_replay: false,
-                apply_force_dark: self.force_dark.is_some(),
-            },
-            &[],
-        );
+        debug_assert!(tile.is_none_or(|tile| !tile.dst_rect.is_empty() && !tile.clip_rect.is_empty()));
+        debug_assert!(tile.is_none_or(|tile| !tile.raster_size.is_empty() && !tile.step.is_empty()));
+        let command = PaintVectorImage {
+            vector_image_id,
+            rect,
+            recorded_size,
+            records: DisplayListDataSpan::default(),
+            tile: tile.into(),
+            requires_direct_replay: false,
+            apply_force_dark: self.force_dark.is_some(),
+        };
+        // A tile repeats over the whole canvas, so its record is clipped to the tile's clip rect, unless a clip of the
+        // layer around it keeps it there already: clipping to the same edges twice would clip their antialiasing twice.
+        let clip_of_tile = tile.map(|tile| tile.clip_rect).filter(|clip_rect| {
+            !self
+                .ambient_inline_clips
+                .iter()
+                .any(|clip| clip.lies_within(clip_rect.to_float()))
+        });
+        let outer_inline_clip_count = self.ambient_inline_clips.len();
+        self.ambient_inline_clips
+            .extend(clip_of_tile.map(PendingInlineClip::intersecting_device_rect));
+        self.append_command(&command, &[]);
+        self.ambient_inline_clips.truncate(outer_inline_clip_count);
     }
 
     pub fn compositor_wheel_hit_test_target(&mut self, target: CompositorWheelHitTestTarget) {

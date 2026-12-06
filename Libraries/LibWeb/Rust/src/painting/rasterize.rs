@@ -100,6 +100,7 @@ unsafe fn record_image(image: &FfiImageRasterization) -> (RecordedDisplayList, D
                 DisplayListResourceId(vector_image.id()),
                 dest_rect,
                 image.vector_image_size,
+                None,
             );
             resources.vector_images.insert(vector_image.id(), vector_image);
         }

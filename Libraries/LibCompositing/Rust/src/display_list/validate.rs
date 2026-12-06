@@ -455,15 +455,6 @@ fn validate_command_fields(
             }
         }
         T::PaintCaret => p.bool_at(offset_of!(PaintCaret, should_blink))?,
-        T::DrawRepeatedTile => {
-            nested.add(offset_of!(DrawRepeatedTile, tile))?;
-            p.enum_at::<ScalingMode>(offset_of!(DrawRepeatedTile, scaling_mode))?;
-            p.enum_at::<CompositingAndBlendingOperator>(offset_of!(
-                DrawRepeatedTile,
-                compositing_and_blending_operator
-            ))?;
-            validate_repeat(p, offset_of!(DrawRepeatedTile, repeat))?;
-        }
         T::DrawCompositedContext => {
             p.enum_at::<ScalingMode>(offset_of!(DrawCompositedContext, scaling_mode))?;
             p.bool_at(offset_of!(DrawCompositedContext, snap_origin_if_untransformed))?;
@@ -523,6 +514,14 @@ fn validate_command_fields(
         T::DeclareMaskContent => nested.add(offset_of!(DeclareMaskContent, content))?,
         T::PaintVectorImage => {
             nested.add(offset_of!(PaintVectorImage, records))?;
+            let optional_tile = offset_of!(PaintVectorImage, tile);
+            validate_optional_at(p, optional_tile, offset_of!(OptionalVectorImageTile, has_value))?;
+            let tile = optional_tile + offset_of!(OptionalVectorImageTile, value);
+            p.enum_at::<ScalingMode>(tile + offset_of!(VectorImageTile, scaling_mode))?;
+            p.enum_at::<CompositingAndBlendingOperator>(
+                tile + offset_of!(VectorImageTile, compositing_and_blending_operator),
+            )?;
+            validate_repeat(p, tile + offset_of!(VectorImageTile, repeat))?;
             p.bool_at(offset_of!(PaintVectorImage, requires_direct_replay))?;
             p.bool_at(offset_of!(PaintVectorImage, apply_force_dark))?;
         }

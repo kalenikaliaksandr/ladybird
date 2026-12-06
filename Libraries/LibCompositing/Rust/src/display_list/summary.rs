@@ -161,7 +161,6 @@ fn note_referenced_ids(command_type: DisplayListCommandType, payload: &[u8], ids
             }
         }
         T::PaintCaret
-        | T::DrawRepeatedTile
         | T::PaintOuterBoxShadow
         | T::PaintInnerBoxShadow
         | T::PaintPathBoxShadow
@@ -342,10 +341,10 @@ pub(crate) fn command_blend(
                     .is_some_and(|image| image.isolated_backdrop_color.has_value),
             ))
         }
-        T::DrawRepeatedTile => Some((
-            read_command::<DrawRepeatedTile>(payload).compositing_and_blending_operator,
-            false,
-        )),
+        T::PaintVectorImage => read_command::<PaintVectorImage>(payload)
+            .tile
+            .get()
+            .map(|tile| (tile.compositing_and_blending_operator, false)),
         T::FillPath => Some((
             read_command::<FillPath>(payload).compositing_and_blending_operator,
             false,
@@ -369,7 +368,6 @@ pub(crate) fn command_blend(
         | T::DrawLine
         | T::BackdropFilterRegion
         | T::DrawRect
-        | T::PaintVectorImage
         | T::DeclareMaskContent
         | T::CompositorWheelHitTestTarget
         | T::CompositorWheelHitTestTargetWithCornerRadii

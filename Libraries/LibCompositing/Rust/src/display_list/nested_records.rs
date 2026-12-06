@@ -11,7 +11,6 @@ use super::commands::*;
 pub enum NestedRecordsRole {
     IsolatedGroupContent,
     IsolatedGroupMask,
-    RepeatedTile,
     MaskContent,
     PatternTile,
     VectorImage,
@@ -41,12 +40,6 @@ pub fn for_each_nested_record_span(
             if command.mask.size != 0 {
                 visit(NestedRecordsRole::IsolatedGroupMask, command.mask);
             }
-        }
-        DisplayListCommandType::DrawRepeatedTile => {
-            visit(
-                NestedRecordsRole::RepeatedTile,
-                read_command::<DrawRepeatedTile>(payload).tile,
-            );
         }
         DisplayListCommandType::DeclareMaskContent => {
             visit(

@@ -14,8 +14,8 @@ use crate::painting::display_list::chunks::{Chunk, DisplayListChunk};
 use crate::painting::display_list::commands::{
     DeclareMaskContent, DisplayListCommandHeader, DisplayListCommandRun, DisplayListCommandType, DisplayListDataSpan,
     DisplayListGradientColorStops, DisplayListGradientPaintStyle, DisplayListInlineClip, DisplayListPaintStyle,
-    DrawIsolatedGroup, DrawRepeatedTile, EffectNodeIndex, FillBox, FillPath, INLINE_CLIP_ENTRY_SIZE,
-    ImageFrameResourceId, PaintVectorImage, StrokePath,
+    DrawIsolatedGroup, EffectNodeIndex, FillBox, FillPath, INLINE_CLIP_ENTRY_SIZE, ImageFrameResourceId,
+    PaintVectorImage, StrokePath,
 };
 use crate::painting::display_list::ffi_bytes::FfiBytes;
 use crate::painting::display_list::ids::allocate_display_list_id;
@@ -192,7 +192,6 @@ fn span_field_offsets_of(command_type: DisplayListCommandType) -> SmallVec<[usiz
             offset_of!(DrawIsolatedGroup, mask),
             offset_of!(DrawIsolatedGroup, filter),
         ]),
-        DisplayListCommandType::DrawRepeatedTile => offsets.push(offset_of!(DrawRepeatedTile, tile)),
         DisplayListCommandType::DeclareMaskContent => offsets.push(offset_of!(DeclareMaskContent, content)),
         DisplayListCommandType::PaintVectorImage => offsets.push(offset_of!(PaintVectorImage, records)),
         DisplayListCommandType::FillPath => {
@@ -398,7 +397,9 @@ pub(crate) fn chunk_holding_vector_image_records(
 mod tests {
     use super::*;
     use crate::painting::display_list::builder::{DisplayListBuilder, PendingInlineClip, inline_clips_of};
-    use crate::painting::display_list::commands::{ContextRef, DisplayListResourceId, Repeat};
+    use crate::painting::display_list::commands::{
+        ContextRef, DisplayListResourceId, OptionalVectorImageTile, Repeat, VectorImageTile,
+    };
     use crate::painting::display_list::nested_records::span_bytes;
     use crate::painting::display_list::storage::{
         PackedChunkSize, packed_size_of_chunks, receive_packed_chunks, write_packed_chunks,
@@ -419,6 +420,7 @@ mod tests {
             rect: FloatRect::new(0.0, 0.0, 10.0, 10.0),
             recorded_size: IntSize { width: 10, height: 10 },
             records: DisplayListDataSpan::default(),
+            tile: OptionalVectorImageTile::none(),
             requires_direct_replay: false,
             apply_force_dark: false,
         }
@@ -477,26 +479,26 @@ mod tests {
         builder.append(&fill(Color::from_rgb(0, 0, 255)), &[], context);
         // A reference under a clip path, whose bytes sit after the command struct.
         builder.append_with_inline_clips(&reference_to(&vector_image), &[], context, &[triangle_clip()]);
-        // A reference in a tile, in the content of a masked group whose filter bytes follow the nested records.
+        // A reference that repeats in a tile, in the content of a masked group whose filter bytes follow the nested
+        // records.
         let mut group = builder.begin_group::<DrawIsolatedGroup>(vec![triangle_clip()]);
-        let tile = builder.begin_group::<DrawRepeatedTile>(Vec::new());
-        builder.append(&reference_to(&vector_image), &[], context);
-        let tile_span = builder.group_content_span(&tile);
-        builder.finish_group(
-            tile,
-            &DrawRepeatedTile {
-                dst_rect: FloatRect::new(0.0, 0.0, 10.0, 10.0),
-                clip_rect: IntRect::new(0, 0, 10, 10),
-                tile_size: IntSize { width: 10, height: 10 },
-                tile_step: FloatSize {
-                    width: 10.0,
-                    height: 10.0,
-                },
-                tile: tile_span,
-                scaling_mode: ScalingMode::Bilinear,
-                compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
-                repeat: Repeat { x: true, y: true },
+        builder.append(
+            &PaintVectorImage {
+                tile: OptionalVectorImageTile::some(VectorImageTile {
+                    dst_rect: FloatRect::new(0.0, 0.0, 10.0, 10.0),
+                    clip_rect: IntRect::new(0, 0, 10, 10),
+                    raster_size: IntSize { width: 10, height: 10 },
+                    step: FloatSize {
+                        width: 10.0,
+                        height: 10.0,
+                    },
+                    scaling_mode: ScalingMode::Bilinear,
+                    compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+                    repeat: Repeat { x: true, y: true },
+                }),
+                ..reference_to(&vector_image)
             },
+            &[],
             context,
         );
         builder.begin_group_mask(&mut group);

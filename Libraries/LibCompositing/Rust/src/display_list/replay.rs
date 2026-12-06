@@ -11,9 +11,9 @@ use crate::display_list::builder::{
 use crate::display_list::commands::{
     ClipMode, ClipNodeIndex, DisplayListCommandHeader, DisplayListCommandRun, DisplayListCommandType,
     DisplayListDataSpan, DisplayListGradient, DisplayListGradientColorStops, DisplayListPaintStyleType,
-    DrawCompositedContext, DrawIsolatedGroup, DrawRepeatedTile, EffectNodeIndex, FillBox, FillBoxTile, FillPath,
-    InlineClipKind, OptionalFloatRect, PaintCaret, PaintScrollBar, PaintVectorImage, PathPaintKind, ReplayClip,
-    ReplayLayer, ReplayMask, SpatialNodeIndex, StrokePath,
+    DrawCompositedContext, DrawIsolatedGroup, EffectNodeIndex, FillBox, FillBoxTile, FillPath, InlineClipKind,
+    OptionalFloatRect, OptionalVectorImageTile, PaintCaret, PaintScrollBar, PaintVectorImage, PathPaintKind,
+    ReplayClip, ReplayLayer, ReplayMask, SpatialNodeIndex, StrokePath,
 };
 use crate::display_list::depth_sorted_plan::{DepthSortedReplayStep, build_depth_sorted_replay_plan};
 use crate::display_list::effect_clip_plan::EffectClipPlan;
@@ -649,11 +649,25 @@ fn presented_scrollbar_with_colors(
     }
 }
 
-fn tile_raster_cache_key(tile_records: &[u8], tile_size: IntSize, raster_scale: i32) -> u64 {
+/// The key of the raster of the tile that a vector image paints into, which holds what the image paints into the tile
+/// and not where the tile repeats.
+fn vector_image_tile_raster_cache_key(
+    command: &PaintVectorImage,
+    payload: &[u8],
+    raster_size: IntSize,
+    raster_scale: i32,
+) -> u64 {
     let mut hasher = crate::fast_hash::fast_hasher();
-    hasher.write(tile_records);
-    hasher.write_i32(tile_size.width);
-    hasher.write_i32(tile_size.height);
+    hasher.write(span_bytes(payload, command.records));
+    let image_in_tile = PaintVectorImage {
+        tile: OptionalVectorImageTile::none(),
+        ..*command
+    };
+    let mut image_bytes = [0; std::mem::size_of::<PaintVectorImage>()];
+    image_in_tile.write_ffi_bytes(&mut image_bytes);
+    hasher.write(&image_bytes);
+    hasher.write_i32(raster_size.width);
+    hasher.write_i32(raster_size.height);
     hasher.write_i32(raster_scale);
     hasher.finish()
 }
@@ -945,6 +959,40 @@ fn play_fill_box_cells<Painter: ReplayPainter + ?Sized>(
     }
 }
 
+fn play_vector_image<'t, Painter: ReplayPainter + ?Sized>(
+    command: &PaintVectorImage,
+    payload: &'t [u8],
+    context: &RecordsContext<'_, 't>,
+    canvas: &mut ReplayCanvas<'_, Painter>,
+) {
+    let placement = VectorImagePlacement {
+        vector_image_id: command.vector_image_id.0,
+        rect: command.rect,
+        recorded_size: command.recorded_size,
+        raster_scale: raster_scale_to_show(
+            &canvas.matrix(),
+            command.rect.width,
+            command.rect.height,
+            command.recorded_size,
+        ),
+        apply_force_dark: command.apply_force_dark,
+    };
+    if canvas.begin_vector_image(&placement, command.requires_direct_replay) == VectorImageReplay::Skipped {
+        return;
+    }
+    let vector_image_frame = context.frame.without_scroll_offsets_or_scrollbars();
+    replay_records(
+        span_bytes(payload, command.records),
+        &RecordsContext {
+            tree: context.tree,
+            frame: &vector_image_frame,
+            to_root_matrix_of_inline_clip_space: &|_| None,
+        },
+        canvas,
+    );
+    canvas.end_vector_image();
+}
+
 fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
     header: &DisplayListCommandHeader,
     payload: &'t [u8],
@@ -1096,37 +1144,6 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
             }
             canvas.end_isolated_group();
         }
-        DisplayListCommandType::DrawRepeatedTile => {
-            let command = read_command::<DrawRepeatedTile>(payload);
-            if command.tile_size.is_empty() || command.dst_rect.is_empty() || command.tile_step.is_empty() {
-                return;
-            }
-            let tile_records = span_bytes(payload, command.tile);
-            play_repeated_tile_raster(
-                canvas,
-                command.tile_size,
-                |raster_scale| tile_raster_cache_key(tile_records, command.tile_size, raster_scale),
-                &RepeatedTileRasterDraw {
-                    dst_rect: command.dst_rect,
-                    tile_step: command.tile_step,
-                    scaling_mode: command.scaling_mode,
-                    compositing_and_blending_operator: command.compositing_and_blending_operator,
-                    repeat: command.repeat,
-                },
-                |canvas| {
-                    let tile_frame = context.frame.without_scroll_offsets();
-                    replay_records(
-                        tile_records,
-                        &RecordsContext {
-                            tree: context.tree,
-                            frame: &tile_frame,
-                            to_root_matrix_of_inline_clip_space: &|_| None,
-                        },
-                        canvas,
-                    );
-                },
-            );
-        }
         DisplayListCommandType::FillPath => {
             let command = read_command::<FillPath>(payload);
             rasterize_tile_if_pattern(command.paint_kind, &command.paint_style, payload, context, canvas);
@@ -1139,32 +1156,26 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
         }
         DisplayListCommandType::PaintVectorImage => {
             let command = read_command::<PaintVectorImage>(payload);
-            let placement = VectorImagePlacement {
-                vector_image_id: command.vector_image_id.0,
-                rect: command.rect,
-                recorded_size: command.recorded_size,
-                raster_scale: raster_scale_to_show(
-                    &canvas.matrix(),
-                    command.rect.width,
-                    command.rect.height,
-                    command.recorded_size,
-                ),
-                apply_force_dark: command.apply_force_dark,
+            let Some(tile) = command.tile.get() else {
+                play_vector_image(&command, payload, context, canvas);
+                return;
             };
-            if canvas.begin_vector_image(&placement, command.requires_direct_replay) == VectorImageReplay::Skipped {
+            if tile.raster_size.is_empty() || tile.dst_rect.is_empty() || tile.step.is_empty() {
                 return;
             }
-            let vector_image_frame = context.frame.without_scroll_offsets_or_scrollbars();
-            replay_records(
-                span_bytes(payload, command.records),
-                &RecordsContext {
-                    tree: context.tree,
-                    frame: &vector_image_frame,
-                    to_root_matrix_of_inline_clip_space: &|_| None,
-                },
+            play_repeated_tile_raster(
                 canvas,
+                tile.raster_size,
+                |raster_scale| vector_image_tile_raster_cache_key(&command, payload, tile.raster_size, raster_scale),
+                &RepeatedTileRasterDraw {
+                    dst_rect: tile.dst_rect,
+                    tile_step: tile.step,
+                    scaling_mode: tile.scaling_mode,
+                    compositing_and_blending_operator: tile.compositing_and_blending_operator,
+                    repeat: tile.repeat,
+                },
+                |canvas| play_vector_image(&command, payload, context, canvas),
             );
-            canvas.end_vector_image();
         }
         _ => canvas.painter.play_command(header.command_type, payload, payload),
     }

@@ -16,7 +16,7 @@
             await animationFrame();
 
             const displayList = internals.dumpDisplayList();
-            if (displayList.includes("DrawRepeatedTile")) {
+            if (displayList.includes(" tile={")) {
                 println(displayList);
                 return;
             }
