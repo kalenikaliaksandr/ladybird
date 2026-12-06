@@ -522,7 +522,7 @@ impl LocalOrigin {
 
 /// The 2D projective map that a 4x4 transform applies to points with z = 0.
 pub(crate) struct Projection {
-    local_to_target: Matrix3,
+    pub(crate) local_to_target: Matrix3,
     pub(crate) target_to_local: Matrix3,
 }
 

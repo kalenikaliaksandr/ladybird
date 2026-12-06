@@ -17,7 +17,7 @@ use crate::atlas::{Atlas, AtlasFormat};
 use crate::blur::{self, KernelRef, KernelStyle, KernelTable};
 use crate::coverage::Coverage;
 use crate::draw::{IntRect, MaskPlacement, Rect, RoundedRect, Shadow, ShadowClip, ShadowShape, Transform};
-use crate::geometry::{Edges, intersect, outset, to_int_rect, union};
+use crate::geometry::{Edges, apply, intersect, outset, to_int_rect, union};
 use crate::instance::{self, LocalOrigin, Projection, Target, clamped_radii, rows_to_f32};
 use crate::shadow_cache::CacheKey;
 use ak::math::hypot;
@@ -868,7 +868,7 @@ pub(crate) fn plan_analytic(shadow: &Shadow<'_>) -> Option<AnalyticShadow> {
     let transform = origin.transform(&transform);
     let (shape, outer) = (origin.rounded(shape), outer.map(|outer| origin.rounded(outer)));
     let clip = clip.map(|(rounded, inside)| (origin.rounded(rounded), inside));
-    Projection::new(&transform)?;
+    let projection = Projection::new(&transform)?;
     let [left, top, right, bottom] = outer.unwrap_or(shape).rect.edges().map(f64::from);
     let (unit_x, unit_y) = unit_lengths(&transform, (0.5 * (left + right), 0.5 * (top + bottom)));
     let sigma = blur::applied_sigma(f64::from(shadow.sigma) * (unit_x * unit_y).sqrt(), KernelStyle::Mask);
@@ -886,6 +886,16 @@ pub(crate) fn plan_analytic(shadow: &Shadow<'_>) -> Option<AnalyticShadow> {
     } else {
         blur::coverage_sigma(sigma)
     };
+    // The pixels that the blur in target pixels reaches are those around the shape, or for an inner shadow around its
+    // clip, which holds the drawn pixels.
+    let drawn = match (outer, clip) {
+        (Some(_), Some((rounded, _))) => rounded.rect,
+        _ => shape.rect,
+    };
+    let extents = (shape.rect.edges().map(f64::from), drawn.edges().map(f64::from));
+    if !close_to_affine(&projection, extents, (3.0 * sigma).ceil() + 1.0) {
+        return None;
+    }
     // The blur reaches 3 sigma.
     let edges = shape.rect.edges().map(f64::from);
     let (reach_x, reach_y) = local_reach(&transform, edges, 3.0 * continuous)?;
@@ -1028,6 +1038,98 @@ pub(crate) fn plan_analytic(shadow: &Shadow<'_>) -> Option<AnalyticShadow> {
         color,
         data,
     })
+}
+
+/// The levels, at full opacity, by which a computed shadow may differ from its blur in target pixels by the estimate of
+/// `close_to_affine()`. The scenes of steep perspective in primitives-check measure at most 5 levels for the shadows
+/// that this keeps computed, and no pixel past the reach of that blur.
+const MAX_ESTIMATED_LEVELS: f64 = 4.0;
+
+/// The levels that the estimate counts for a correlation of 1 and for a change of scale of 1 over the reach. A blur
+/// with correlation c gives a quadrant past a sharp corner a share of asin(c) / (2 pi) more, about 41 levels times c.
+/// The scenes measure the levels of the change of scale.
+const LEVELS_OF_CORRELATION: f64 = 40.0;
+const LEVELS_OF_SCALE_CHANGE: f64 = 20.0;
+
+/// True if the computed value of a shadow is close to its blur in target pixels: if LEVELS_OF_CORRELATION times the
+/// largest correlation of the local axes over the shape, plus LEVELS_OF_SCALE_CHANGE times the change of scale over the
+/// reach of the blur, stays within MAX_ESTIMATED_LEVELS, and all pixels that the blur reaches lie in front of the viewer.
+/// Other shadows take the regions of `plan()`, which blur in target pixels.
+///
+/// The shader blurs each pixel in local space, along local x and y apart, with the sigmas that the size of that pixel in
+/// local units gives. That leaves out the correlation of the two axes, the cosine of the angle between the gradients of
+/// local x and local y by target position, which a skew or a tilt about two axes gives; this takes the largest one at
+/// the corners and the middle of the shape. And it holds only while the size of a pixel changes little over the reach
+/// of the blur, which perspective changes as 1 / w of the map from target pixels to local space; this takes the change
+/// of that w over `reach`, at the pixel where it is smallest over the target bounds of `drawn` grown by `reach`, as a
+/// share of it.
+fn close_to_affine(projection: &Projection, (shape, drawn): ([f64; 4], [f64; 4]), reach: f64) -> bool {
+    let to_target = &projection.local_to_target;
+    let to_local = &projection.target_to_local;
+    let corners = |edges: [f64; 4]| {
+        [
+            (edges[0], edges[1]),
+            (edges[2], edges[1]),
+            (edges[2], edges[3]),
+            (edges[0], edges[3]),
+        ]
+    };
+    // The cosine of the angle between the gradients of local x and local y at the target point of local (x, y). The
+    // gradients are the rows of the map to local space less the local point times its row of w, over w, which the
+    // cosine leaves out.
+    let correlation = |local_x: f64, local_y: f64| {
+        let gradient_x = (
+            to_local[0][0] - local_x * to_local[2][0],
+            to_local[0][1] - local_x * to_local[2][1],
+        );
+        let gradient_y = (
+            to_local[1][0] - local_y * to_local[2][0],
+            to_local[1][1] - local_y * to_local[2][1],
+        );
+        let dot = gradient_x.0 * gradient_y.0 + gradient_x.1 * gradient_y.1;
+        let lengths = (gradient_x.0 * gradient_x.0 + gradient_x.1 * gradient_x.1)
+            * (gradient_y.0 * gradient_y.0 + gradient_y.1 * gradient_y.1);
+        dot.abs() / lengths.sqrt()
+    };
+    let has_perspective = to_local[2][0] != 0.0 || to_local[2][1] != 0.0;
+    if !has_perspective {
+        // Without perspective, the gradients are the same everywhere.
+        return LEVELS_OF_CORRELATION * correlation(0.0, 0.0) <= MAX_ESTIMATED_LEVELS;
+    }
+    let middle = (0.5 * (shape[0] + shape[2]), 0.5 * (shape[1] + shape[3]));
+    let mut largest_correlation: f64 = 0.0;
+    for (x, y) in corners(shape).into_iter().chain([middle]) {
+        let w = apply(to_target, [x, y, 1.0])[2];
+        if w.is_nan() || w <= 1e-9 {
+            return false;
+        }
+        largest_correlation = largest_correlation.max(correlation(x, y));
+    }
+    let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for (x, y) in corners(drawn) {
+        let [target_x, target_y, w] = apply(to_target, [x, y, 1.0]);
+        if w.is_nan() || w <= 1e-9 {
+            return false;
+        }
+        let (x, y) = (target_x / w, target_y / w);
+        bounds = [bounds[0].min(x), bounds[1].min(y), bounds[2].max(x), bounds[3].max(y)];
+    }
+    let grown = [
+        bounds[0] - reach,
+        bounds[1] - reach,
+        bounds[2] + reach,
+        bounds[3] + reach,
+    ];
+    // The w of the map from target pixels to local space is 1 over the w of the local point, and changes along the
+    // target as its first two entries say.
+    let w = corners(grown).map(|(x, y)| to_local[2][0] * x + to_local[2][1] * y + to_local[2][2]);
+    if !w.iter().all(|w| *w > 0.0) {
+        return false;
+    }
+    let smallest = w.into_iter().fold(f64::INFINITY, f64::min);
+    let scale_change = reach * hypot(to_local[2][0], to_local[2][1]) / smallest;
+    // NaN fails the test.
+    LEVELS_OF_CORRELATION * largest_correlation + LEVELS_OF_SCALE_CHANGE * scale_change <= MAX_ESTIMATED_LEVELS
 }
 
 /// The most parts of an analytic shadow: the cells of a grid of 7 by 7, see `plan_analytic()`.
