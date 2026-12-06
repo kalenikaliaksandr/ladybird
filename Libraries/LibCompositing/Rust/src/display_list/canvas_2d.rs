@@ -8,9 +8,9 @@
 //! reads a tape that it received.
 
 use super::builder::{append_record, append_record_with_inline_data, for_each_command};
-use super::canvas_2d_shape::ShapeOfPath;
 use super::commands::*;
 use super::ffi_bytes::FfiBytes;
+use super::path_shape::ShapeOfPath;
 use libgfx_rust::path::Path;
 use libgfx_rust::{
     AffineTransform, CapStyle, Color, CompositingAndBlendingOperator, FloatPoint, FloatRect, IntPoint, JoinStyle,
@@ -226,15 +226,10 @@ impl InlineData<'_> {
         Self::span(offset, self.bytes.len() - start)
     }
 
-    fn append_shape(&mut self, shape: Option<&ShapeOfPath>) -> Canvas2DShape {
-        let Some(shape) = shape else {
-            return Canvas2DShape::default();
-        };
-        let record = shape.record();
-        Canvas2DShape {
-            numbers: self.append_objects(record.numbers()),
-            ..record.shape
-        }
+    fn append_shape(&mut self, shape: Option<&ShapeOfPath>) -> PathShape {
+        shape.map_or_else(PathShape::default, |shape| {
+            shape.record_with(|numbers| self.append_objects(numbers))
+        })
     }
 }
 
@@ -530,7 +525,7 @@ mod tests {
                     offset: u32::try_from(path_offset).unwrap(),
                     size: u32::try_from(path_bytes.len()).unwrap(),
                 },
-                shape: Canvas2DShape::default(),
+                shape: PathShape::default(),
                 winding_rule: WindingRule::EvenOdd,
             },
             &inline_data,

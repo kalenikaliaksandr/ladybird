@@ -12,7 +12,7 @@
 //! they become points.
 
 use ak::math;
-use libcompositing_rust::display_list::canvas_2d_shape::{EllipseOutline, Shape};
+use libcompositing_rust::display_list::path_shape::{EllipseOutline, Shape};
 use libgfx_rust::{FloatPoint, FloatSize};
 
 use crate::ak_format::ak_formatted;

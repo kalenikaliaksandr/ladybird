@@ -4,8 +4,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The simple shapes that the path of a 2D canvas draw can be: a rectangle, a rounded rectangle, a whole ellipse or a
-//! line. A recorder puts the shape into the record of the draw, and a player can draw the shape and not read the path.
+//! The simple shapes that the path of a fill, a stroke or a clip can be: a rectangle, a rounded rectangle, a whole
+//! ellipse or a line. A recorder of a page or of a 2D canvas puts the shape into the record of the draw, and a player
+//! can draw the shape and not read the path.
 
 use super::builder::read_command;
 use super::commands::*;
@@ -14,10 +15,11 @@ use super::nested_records::span_bytes;
 use ak::math;
 use libgfx_rust::path::Path;
 use libgfx_rust::{AffineTransform, FloatPoint, FloatSize};
+use libipc_rust::wire::{Decode, Encode};
 use std::mem::{offset_of, size_of};
 
 /// A simple shape, in the coordinates that its path was built in.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Encode, Decode)]
 pub enum Shape {
     /// The rectangle with the opposite corners (x0, y0) and (x1, y1). Its outline starts at (x0, y0), goes to (x1, y0)
     /// first, and is closed. The rectangle can be empty, and its corners can be in any order.
@@ -44,11 +46,75 @@ pub enum Shape {
     Line { from: FloatPoint, to: FloatPoint },
 }
 
+impl Shape {
+    /// The whole outline of an ellipse that is not rotated, from its rightmost point and clockwise.
+    pub fn ellipse(center: FloatPoint, radii: FloatSize) -> Self {
+        Self::Ellipse {
+            center,
+            radii,
+            rotation: 0.0,
+            start_angle: 0.0,
+            counterclockwise: false,
+        }
+    }
+
+    /// The shape that the transform maps this one to, if the transform only scales by positive factors and translates.
+    pub fn mapped(&self, transform: &AffineTransform) -> Option<Self> {
+        let [a, b, c, d, e, f] = transform.values;
+        if b != 0.0 || c != 0.0 || a.is_nan() || d.is_nan() || a <= 0.0 || d <= 0.0 {
+            return None;
+        }
+        let point = |point: FloatPoint| FloatPoint {
+            x: a * point.x + e,
+            y: d * point.y + f,
+        };
+        let size = |size: FloatSize| FloatSize {
+            width: a * size.width,
+            height: d * size.height,
+        };
+        let corners = |x0: f32, y0: f32, x1: f32, y1: f32| (a * x0 + e, d * y0 + f, a * x1 + e, d * y1 + f);
+        Some(match *self {
+            Self::Rect { x0, y0, x1, y1 } => {
+                let (x0, y0, x1, y1) = corners(x0, y0, x1, y1);
+                Self::Rect { x0, y0, x1, y1 }
+            }
+            Self::RoundRect { x0, y0, x1, y1, radii } => {
+                let (x0, y0, x1, y1) = corners(x0, y0, x1, y1);
+                Self::RoundRect {
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    radii: radii.map(size),
+                }
+            }
+            Self::Ellipse {
+                center,
+                radii,
+                rotation,
+                start_angle,
+                counterclockwise,
+            } if rotation == 0.0 => Self::Ellipse {
+                center: point(center),
+                radii: size(radii),
+                rotation,
+                start_angle,
+                counterclockwise,
+            },
+            Self::Ellipse { .. } => return None,
+            Self::Line { from, to } => Self::Line {
+                from: point(from),
+                to: point(to),
+            },
+        })
+    }
+}
+
 /// The shape that a path is, with what a draw needs to know beside it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShapeOfPath {
     pub shape: Shape,
-    pub path_form: Canvas2DShapePathForm,
+    pub path_form: PathShapePathForm,
     /// Maps the coordinates of the shape to those of the draw, if the transformation matrix of the canvas changed
     /// after the path was built. The line style of a stroke is in the coordinates of the draw.
     pub transform: Option<AffineTransform>,
@@ -58,18 +124,18 @@ const TRANSFORM_NUMBER_COUNT: usize = 6;
 const MAX_NUMBER_COUNT: usize = 12 + TRANSFORM_NUMBER_COUNT;
 
 /// How many numbers a record holds for a shape of the kind, before those of its transform.
-pub fn shape_number_count(kind: Canvas2DShapeKind) -> usize {
+pub fn shape_number_count(kind: PathShapeKind) -> usize {
     match kind {
-        Canvas2DShapeKind::None => 0,
-        Canvas2DShapeKind::Rect | Canvas2DShapeKind::Line => 4,
-        Canvas2DShapeKind::Ellipse => 6,
-        Canvas2DShapeKind::RoundRect => 12,
+        PathShapeKind::None => 0,
+        PathShapeKind::Rect | PathShapeKind::Line => 4,
+        PathShapeKind::Ellipse => 6,
+        PathShapeKind::RoundRect => 12,
     }
 }
 
 /// The record of a shape and the numbers that its span holds: those of the shape, then those of its transform.
 pub(super) struct ShapeRecord {
-    pub(super) shape: Canvas2DShape,
+    pub(super) shape: PathShape,
     numbers: [f32; MAX_NUMBER_COUNT],
     number_count: usize,
 }
@@ -90,13 +156,22 @@ impl ShapeOfPath {
     pub fn new(shape: Shape) -> Self {
         Self {
             shape,
-            path_form: Canvas2DShapePathForm::Built,
+            path_form: PathShapePathForm::Built,
             transform: None,
         }
     }
 
-    pub fn with_path_form(self, path_form: Canvas2DShapePathForm) -> Self {
+    pub fn with_path_form(self, path_form: PathShapePathForm) -> Self {
         Self { path_form, ..self }
+    }
+
+    /// The record of the shape, with its numbers in the span that `append` puts them in.
+    pub fn record_with(&self, append: impl FnOnce(&[f32]) -> DisplayListDataSpan) -> PathShape {
+        let record = self.record();
+        PathShape {
+            numbers: append(record.numbers()),
+            ..record.shape
+        }
     }
 
     pub(super) fn record(&self) -> ShapeRecord {
@@ -110,14 +185,14 @@ impl ShapeOfPath {
         let kind = match self.shape {
             Shape::Rect { x0, y0, x1, y1 } => {
                 push(&[x0, y0, x1, y1]);
-                Canvas2DShapeKind::Rect
+                PathShapeKind::Rect
             }
             Shape::RoundRect { x0, y0, x1, y1, radii } => {
                 push(&[x0, y0, x1, y1]);
                 for radius in radii {
                     push(&[radius.width, radius.height]);
                 }
-                Canvas2DShapeKind::RoundRect
+                PathShapeKind::RoundRect
             }
             Shape::Ellipse {
                 center,
@@ -128,18 +203,18 @@ impl ShapeOfPath {
             } => {
                 push(&[center.x, center.y, radii.width, radii.height, rotation, start_angle]);
                 is_counterclockwise = counterclockwise;
-                Canvas2DShapeKind::Ellipse
+                PathShapeKind::Ellipse
             }
             Shape::Line { from, to } => {
                 push(&[from.x, from.y, to.x, to.y]);
-                Canvas2DShapeKind::Line
+                PathShapeKind::Line
             }
         };
         if let Some(transform) = self.transform {
             push(&transform.values);
         }
         ShapeRecord {
-            shape: Canvas2DShape {
+            shape: PathShape {
                 kind,
                 path_form: self.path_form,
                 is_counterclockwise,
@@ -152,7 +227,7 @@ impl ShapeOfPath {
     }
 
     /// The shape of a record of a tape that passed validation, unless the path of its draw is not a simple shape.
-    pub fn read(shape: Canvas2DShape, payload: &[u8]) -> Option<Self> {
+    pub fn read(shape: PathShape, payload: &[u8]) -> Option<Self> {
         let mut numbers = span_bytes(payload, shape.numbers)
             .as_chunks::<{ size_of::<f32>() }>()
             .0
@@ -160,14 +235,14 @@ impl ShapeOfPath {
             .map(|bytes| f32::from_ne_bytes(*bytes));
         let mut next = || numbers.next().expect("a validated shape has the numbers of its kind");
         let geometry = match shape.kind {
-            Canvas2DShapeKind::None => return None,
-            Canvas2DShapeKind::Rect => Shape::Rect {
+            PathShapeKind::None => return None,
+            PathShapeKind::Rect => Shape::Rect {
                 x0: next(),
                 y0: next(),
                 x1: next(),
                 y1: next(),
             },
-            Canvas2DShapeKind::RoundRect => Shape::RoundRect {
+            PathShapeKind::RoundRect => Shape::RoundRect {
                 x0: next(),
                 y0: next(),
                 x1: next(),
@@ -177,7 +252,7 @@ impl ShapeOfPath {
                     height: next(),
                 }),
             },
-            Canvas2DShapeKind::Ellipse => Shape::Ellipse {
+            PathShapeKind::Ellipse => Shape::Ellipse {
                 center: FloatPoint { x: next(), y: next() },
                 radii: FloatSize {
                     width: next(),
@@ -187,7 +262,7 @@ impl ShapeOfPath {
                 start_angle: next(),
                 counterclockwise: shape.is_counterclockwise,
             },
-            Canvas2DShapeKind::Line => Shape::Line {
+            PathShapeKind::Line => Shape::Line {
                 from: FloatPoint { x: next(), y: next() },
                 to: FloatPoint { x: next(), y: next() },
             },
@@ -202,9 +277,15 @@ impl ShapeOfPath {
         })
     }
 
-    /// Whether every number of the shape and of its transform is finite, which a record requires.
-    pub fn is_finite(&self) -> bool {
-        self.record().numbers().iter().all(|number| number.is_finite())
+    /// Whether a record can hold the shape: every number of it and of its transform is finite, and no radius is
+    /// negative.
+    pub fn can_be_recorded(&self) -> bool {
+        let has_negative_radius = match self.shape {
+            Shape::Ellipse { radii, .. } => radii.width < 0.0 || radii.height < 0.0,
+            Shape::RoundRect { radii, .. } => radii.iter().any(|radius| radius.width < 0.0 || radius.height < 0.0),
+            Shape::Rect { .. } | Shape::Line { .. } => false,
+        };
+        !has_negative_radius && self.record().numbers().iter().all(|number| number.is_finite())
     }
 
     /// Whether a record of the shape needs no path bytes, because `rebuilt_path` gives the path back bit for bit.
@@ -216,11 +297,11 @@ impl ShapeOfPath {
         LEAVES_OUT_PATH_BYTES
             && self.transform.is_none()
             && match (self.shape, self.path_form) {
-                (Shape::Rect { .. }, form) => form != Canvas2DShapePathForm::Closed,
+                (Shape::Rect { .. }, form) => form != PathShapePathForm::Closed,
                 (Shape::Ellipse { .. }, form) => {
-                    matches!(form, Canvas2DShapePathForm::Built | Canvas2DShapePathForm::Closed)
+                    matches!(form, PathShapePathForm::Built | PathShapePathForm::Closed)
                 }
-                (Shape::Line { .. }, form) => form == Canvas2DShapePathForm::Built,
+                (Shape::Line { .. }, form) => form == PathShapePathForm::Built,
                 (Shape::RoundRect { .. }, _) => false,
             }
     }
@@ -241,16 +322,16 @@ impl ShapeOfPath {
                     path.line_to(*corner);
                 }
                 match self.path_form {
-                    Canvas2DShapePathForm::Built => {
+                    PathShapePathForm::Built => {
                         path.close();
                         path.move_to(corners[0]);
                     }
-                    Canvas2DShapePathForm::FilledRect => path.line_to(corners[0]),
-                    Canvas2DShapePathForm::StrokedRect => {
+                    PathShapePathForm::FilledRect => path.line_to(corners[0]),
+                    PathShapePathForm::StrokedRect => {
                         path.line_to(corners[0]);
                         path.close();
                     }
-                    Canvas2DShapePathForm::Closed => return None,
+                    PathShapePathForm::Closed => return None,
                 }
             }
             Shape::Ellipse {
@@ -276,7 +357,7 @@ impl ShapeOfPath {
                     half_turn,
                 );
                 path.elliptical_arc_around_center_to(start_point, center, radii, rotation, half_turn);
-                if self.path_form == Canvas2DShapePathForm::Closed {
+                if self.path_form == PathShapePathForm::Closed {
                     path.close();
                 }
             }
@@ -362,7 +443,7 @@ impl EllipseOutline {
 fn path_and_shape_of(
     command_type: DisplayListCommandType,
     payload: &[u8],
-) -> Option<(usize, DisplayListDataSpan, Canvas2DShape)> {
+) -> Option<(usize, DisplayListDataSpan, PathShape)> {
     let (path_offset, shape_offset) = match command_type {
         DisplayListCommandType::Canvas2DFillPath => (
             offset_of!(Canvas2DFillPath, path_data),

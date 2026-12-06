@@ -17,6 +17,7 @@ use crate::painting::corner_shape::{CornerShapes, Insets, border_contour_path};
 use crate::painting::display_list::builder::PendingInlineClip;
 use crate::painting::display_list::commands::Repeat;
 use crate::painting::display_list::commands::{ContextRef, VISUAL_VIEWPORT_NODE_INDEX};
+use crate::painting::display_list::path_shape::ShapeOfPath;
 use crate::painting::force_dark::ForceDarkRole;
 use crate::painting::node_painting;
 use crate::painting::paintable_data::FfiPixelBox;
@@ -255,8 +256,8 @@ fn paint_background_layers<O: Observer>(
         .then(|| crate::painting::border_shape::BorderShape::for_paintable(recorder.source, paintable, &converter))
         .flatten()
         .map(|border_shape| {
-            let (path, fill_rule) = border_shape.background_clip_path();
-            PendingInlineClip::intersecting_path(path, fill_rule)
+            let (path, fill_rule, shape) = border_shape.background_clip_path();
+            PendingInlineClip::intersecting_path(path, fill_rule).with_path_shape(shape.map(ShapeOfPath::new))
         });
     let contour_clip = |css_rect: CssPixelRect| {
         if let Some(clip) = &border_shape_clip {

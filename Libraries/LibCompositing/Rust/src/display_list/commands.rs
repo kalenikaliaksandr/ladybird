@@ -1123,6 +1123,7 @@ pub struct FillPath {
     pub winding_rule: WindingRule,
     pub should_anti_alias: ShouldAntiAlias,
     pub compositing_and_blending_operator: CompositingAndBlendingOperator,
+    pub shape: PathShape,
 }
 display_list_record_fields!(FillPath {
     path_bounding_rect,
@@ -1133,7 +1134,8 @@ display_list_record_fields!(FillPath {
     paint_style,
     winding_rule,
     should_anti_alias,
-    compositing_and_blending_operator
+    compositing_and_blending_operator,
+    shape
 });
 
 impl DisplayListCommand for FillPath {
@@ -1159,6 +1161,7 @@ pub struct StrokePath {
     pub paint_style: DisplayListPaintStyle,
     pub thickness: f32,
     pub should_anti_alias: ShouldAntiAlias,
+    pub shape: PathShape,
 }
 display_list_record_fields!(StrokePath {
     cap_style,
@@ -1173,7 +1176,8 @@ display_list_record_fields!(StrokePath {
     color,
     paint_style,
     thickness,
-    should_anti_alias
+    should_anti_alias,
+    shape
 });
 
 impl DisplayListCommand for StrokePath {
@@ -1643,7 +1647,7 @@ display_list_record_fields!(Canvas2DCompositing {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
-pub enum Canvas2DShapeKind {
+pub enum PathShapeKind {
     /// The path is not one simple shape.
     #[default]
     None,
@@ -1652,13 +1656,13 @@ pub enum Canvas2DShapeKind {
     Ellipse,
     Line,
 }
-ffi_enum_bytes!(Canvas2DShapeKind as u8);
+ffi_enum_bytes!(PathShapeKind as u8);
 
 /// Which calls built the path that a shape stands for. Only a player that draws paths needs it, to build the same
 /// path again.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
-pub enum Canvas2DShapePathForm {
+pub enum PathShapePathForm {
     /// rect(), roundRect(), arc() or ellipse() over a whole turn, or moveTo() and lineTo().
     #[default]
     Built,
@@ -1669,18 +1673,18 @@ pub enum Canvas2DShapePathForm {
     /// strokeRect(), whose path goes around the rectangle and is then closed.
     StrokedRect,
 }
-ffi_enum_bytes!(Canvas2DShapePathForm as u8);
+ffi_enum_bytes!(PathShapePathForm as u8);
 
-/// The simple shape that the path of a 2D canvas draw is, if it is one, so that a player can draw the shape and not
-/// read the path. `display_list::canvas_2d::ShapeOfPath` tells what the numbers of each kind are.
+/// The simple shape that the path of a fill, a stroke or a clip is, if it is one, so that a player can draw the shape
+/// and not read the path. `display_list::path_shape::ShapeOfPath` tells what the numbers of each kind are.
 ///
-/// The path bytes of the draw are empty where the shape says everything about the path. They are there for a rounded
-/// rectangle and for a shape with a transform, whose paths the shape does not give back bit for bit.
+/// A 2D canvas leaves the path bytes of the draw empty where the shape says everything about the path. They are there
+/// for a rounded rectangle and for a shape with a transform, whose paths the shape does not give back bit for bit.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
-pub struct Canvas2DShape {
-    pub kind: Canvas2DShapeKind,
-    pub path_form: Canvas2DShapePathForm,
+pub struct PathShape {
+    pub kind: PathShapeKind,
+    pub path_form: PathShapePathForm,
     /// Whether the outline of an ellipse turns counterclockwise from its start angle.
     pub is_counterclockwise: bool,
     /// Whether the six numbers of a transform follow those of the shape. The transform maps the coordinates that the
@@ -1689,7 +1693,7 @@ pub struct Canvas2DShape {
     pub has_transform: bool,
     pub numbers: DisplayListDataSpan,
 }
-display_list_record_fields!(Canvas2DShape {
+display_list_record_fields!(PathShape {
     kind,
     path_form,
     is_counterclockwise,
@@ -1701,7 +1705,7 @@ display_list_record_fields!(Canvas2DShape {
 #[repr(C)]
 pub struct Canvas2DFillPath {
     pub path_data: DisplayListDataSpan,
-    pub shape: Canvas2DShape,
+    pub shape: PathShape,
     pub paint: Canvas2DPaint,
     pub winding_rule: WindingRule,
     pub compositing: Canvas2DCompositing,
@@ -1719,7 +1723,7 @@ display_list_command_drawing_no_known_rect!(Canvas2DFillPath);
 #[repr(C)]
 pub struct Canvas2DStrokePath {
     pub path_data: DisplayListDataSpan,
-    pub shape: Canvas2DShape,
+    pub shape: PathShape,
     pub paint: Canvas2DPaint,
     pub thickness: f32,
     pub cap_style: CapStyle,
@@ -1872,7 +1876,7 @@ display_list_command_drawing_no_known_rect!(Canvas2DRestore);
 #[repr(C)]
 pub struct Canvas2DClipPath {
     pub path_data: DisplayListDataSpan,
-    pub shape: Canvas2DShape,
+    pub shape: PathShape,
     pub winding_rule: WindingRule,
 }
 display_list_record_fields!(Canvas2DClipPath {
