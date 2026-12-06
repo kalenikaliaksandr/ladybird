@@ -15,6 +15,7 @@
 use crate::color_space;
 use crate::draw::Color;
 use crate::geometry::invert_affine;
+use crate::instance::LocalOrigin;
 use crate::path::{AffineTransform, Point};
 use ak::math::hypot;
 
@@ -160,9 +161,10 @@ pub struct GradientDescription<'a> {
 /// each gradient that it uses once.
 pub struct Gradient {
     prepared: Prepared,
-    /// The map from gradient space to field space, which `with_transform()` composes again. None where the gradient
-    /// draws nothing or one color.
-    field_map: Option<Affine>,
+    /// The map from gradient space to field space, which `with_transform()` composes again, and the map from the space
+    /// of the draws to field space, whose rows the texels hold in f32. None where the gradient draws nothing or one
+    /// color.
+    maps: Option<(Affine, Affine)>,
 }
 
 pub(crate) enum Prepared {
@@ -177,10 +179,10 @@ pub(crate) enum Prepared {
 impl Gradient {
     pub fn new(description: &GradientDescription<'_>) -> Self {
         match prepare(description) {
-            Some((prepared, field_map)) => Self { prepared, field_map },
+            Some((prepared, maps)) => Self { prepared, maps },
             None => Self {
                 prepared: Prepared::Nothing,
-                field_map: None,
+                maps: None,
             },
         }
     }
@@ -192,13 +194,13 @@ impl Gradient {
     pub fn with_transform(&self, transform: AffineTransform, dither_origin: [i32; 2]) -> Self {
         let nothing = Self {
             prepared: Prepared::Nothing,
-            field_map: None,
+            maps: None,
         };
-        let (Prepared::Texels(texels), Some(field_map)) = (&self.prepared, self.field_map) else {
+        let (Prepared::Texels(texels), Some((field_map, _))) = (&self.prepared, self.maps) else {
             return match self.prepared {
                 Prepared::Solid(color) => Self {
                     prepared: Prepared::Solid(color),
-                    field_map: None,
+                    maps: None,
                 },
                 _ => nothing,
             };
@@ -219,7 +221,7 @@ impl Gradient {
         texels[2][3] = (x + 8 * y) as f32;
         Self {
             prepared: Prepared::Texels(texels),
-            field_map: Some(field_map),
+            maps: Some((field_map, map)),
         }
     }
 
@@ -233,6 +235,13 @@ impl Gradient {
 
     pub(crate) fn prepared(&self) -> &Prepared {
         &self.prepared
+    }
+
+    /// The first two rows of the texels of the gradient for draws in the local space at `origin`, which take the place
+    /// of those of the texels. None where the texels have them already, or where the gradient has no texels.
+    pub(crate) fn rows_from(&self, origin: LocalOrigin) -> Option<[[f32; 3]; 2]> {
+        let (_, map) = self.maps?;
+        (origin != LocalOrigin::ZERO).then(|| origin.rows(map).map(|row| row.map(|value| value as f32)))
     }
 }
 
@@ -287,8 +296,9 @@ struct Stop {
     color: [f64; 4],
 }
 
-/// The data of the gradient, and the map from gradient space to field space where it has knots.
-fn prepare(description: &GradientDescription<'_>) -> Option<(Prepared, Option<Affine>)> {
+/// The data of the gradient, and where it has knots, the maps to field space from gradient space and from the space of
+/// the draws.
+fn prepare(description: &GradientDescription<'_>) -> Option<(Prepared, Option<(Affine, Affine)>)> {
     let mut stops = normalized_stops(description.stops);
     let ramp = Ramp::new(description.interpolation, description.linear_light);
     let (first, last) = (stops.first()?, stops.last()?);
@@ -348,7 +358,7 @@ fn prepare(description: &GradientDescription<'_>) -> Option<(Prepared, Option<Af
     }
     texels.extend(knots.iter().map(|knot| knot.color));
     texels.extend(samples.into_iter().flatten());
-    Some((Prepared::Texels(texels), Some(field.map)))
+    Some((Prepared::Texels(texels), Some((field.map, map))))
 }
 
 /// The flag of a gradient whose knots have a ramp after their colors, see gradient.wgsl, and where the flags hold the

@@ -14,7 +14,7 @@ use crate::clip::{self, Clip, ClipElement, ClipMode, ClipShape, Mechanism, Plann
 use crate::coverage::Coverage;
 use crate::draw::{
     AlphaType, BackdropFilter, BlendMode, Color, Draw, FilteredTexture, IntRect, MaskPlacement, Paint, Rect,
-    RoundedRect, RoundedRectRing, Shadow, TargetPart, Transform,
+    RoundedRect, RoundedRectRing, Shadow, TargetPart, Tiling, Transform,
 };
 use crate::filter::{self, FilterGraph, FilterInstance, FilterPass, FilterTextures, Geometry};
 use crate::frame::{self, FrameCounters, PendingFrame};
@@ -22,7 +22,7 @@ use crate::geometry::{self, Edges, union};
 use crate::gpu;
 use crate::gradient::{Gradient, Prepared};
 use crate::image::{self, ImageInstance, ImageVariant, SourceTexture};
-use crate::instance::{self, Fitted, Instance, QuadInstance, QuadKind, Target};
+use crate::instance::{self, Fitted, Instance, LocalOrigin, QuadInstance, QuadKind, Target};
 use crate::mipmap::{self, MipGenerator, MipJob, TextureState};
 use crate::pipelines::{Key, Layouts, Pipelines};
 use crate::shadow::{self, CacheRequest, JobShape, Planned, ShadowInstance, ShadowJob};
@@ -829,10 +829,11 @@ pub struct Renderer {
     /// Binds a texture of one transparent texel where a step of quads reads no alpha or mask texture.
     empty_bind_group: wgpu::BindGroup,
     /// The data texture, the texels of the frame, and the first texels of the gradients of a list, by the gradient's
-    /// address. A list adds the gradients that it draws again, even where an earlier list added them.
+    /// address and the key of the origin of the local space of its draws. A list adds the gradients that it draws
+    /// again, even where an earlier list added them.
     gradient_texture: Option<DataTexture>,
     gradient_texels: Vec<[f32; 4]>,
-    gradient_headers: HashMap<usize, u32>,
+    gradient_headers: HashMap<(usize, u64), u32>,
     /// Binds a texture of one texel where no gradient texture exists yet.
     empty_gradient_bind_group: wgpu::BindGroup,
     /// Binds a texture of one transparent texel in the layout of `Texture::bind_group`, where a shadow reads no page.
@@ -4051,7 +4052,7 @@ struct Batches<'a> {
     alpha_texture_capacity: usize,
     /// The data of the gradients of the list, and the first texel of each gradient in it, by the gradient's address.
     gradient_texels: Vec<[f32; 4]>,
-    gradient_headers: HashMap<usize, u32>,
+    gradient_headers: HashMap<(usize, u64), u32>,
     gradient_capacity: usize,
     /// The first texel of the data of the conversion of each texture whose texels the list converts, in the gradient
     /// data, by the address of the state of the texture.
@@ -4278,7 +4279,11 @@ impl<'a> Batches<'a> {
                 blend_mode,
                 antialias,
             } => {
-                let Some((color, paint)) = self.paint(paint, 1.0) else {
+                // The shaders get the values of the draw and of its paint in a local space near the shape, see
+                // `LocalOrigin`. The sides of the clip are in the local space of the caller, so the shape moves after
+                // the steps that compare it with them.
+                let origin = LocalOrigin::of(rect, &transform);
+                let Some((color, paint)) = self.paint(paint, 1.0, origin) else {
                     return;
                 };
                 let target = self.draw_target;
@@ -4289,6 +4294,7 @@ impl<'a> Batches<'a> {
                 };
                 // A rect on whole pixels covers each pixel fully or not at all, with antialiasing or without it.
                 let antialias = antialias && clip::whole_pixel_rect(rect, &transform).is_none();
+                let (rect, transform) = (origin.rect(rect), origin.transform(&transform));
                 if antialias && self.push_fill_parts(((rect, None), &transform), (color, paint), blend_mode) {
                     return;
                 }
@@ -4305,7 +4311,8 @@ impl<'a> Batches<'a> {
                 blend_mode,
             } => {
                 let mut radii = instance::clamped_radii(radii, rect);
-                let Some((color, paint)) = self.paint(paint, 1.0) else {
+                let origin = LocalOrigin::of(rect, &transform);
+                let Some((color, paint)) = self.paint(paint, 1.0, origin) else {
                     return;
                 };
                 let target = self.draw_target;
@@ -4317,6 +4324,7 @@ impl<'a> Batches<'a> {
                     radii = None;
                 }
                 let antialias = radii.is_some() || clip::whole_pixel_rect(rect, &transform).is_none();
+                let (rect, transform) = (origin.rect(rect), origin.transform(&transform));
                 if antialias && self.push_fill_parts(((rect, radii), &transform), (color, paint), blend_mode) {
                     return;
                 }
@@ -4339,6 +4347,8 @@ impl<'a> Batches<'a> {
                     return;
                 }
                 let target = self.draw_target;
+                let origin = LocalOrigin::of(destination, &transform);
+                let (destination, transform) = (origin.rect(destination), origin.transform(&transform));
                 let Some(fitted) = instance::texture(source, destination, &transform, filter, opacity, &target) else {
                     return;
                 };
@@ -4398,6 +4408,8 @@ impl<'a> Batches<'a> {
                     return;
                 }
                 let target = self.draw_target;
+                let origin = LocalOrigin::of(destination, &transform);
+                let (destination, transform) = (origin.rect(destination), origin.transform(&transform));
                 let Some(fitted) = instance::texture(source, destination, &transform, filter, opacity, &target) else {
                     return;
                 };
@@ -4426,18 +4438,23 @@ impl<'a> Batches<'a> {
                 let Some(source_texture) = self.image_source(texture) else {
                     return;
                 };
+                // As for fills: the sides of the clip are in the local space of the caller.
+                let origin = LocalOrigin::of(destination, &transform);
+                let moved_transform = origin.transform(&transform);
+                let moved_clip = clip.map(|rounded| origin.rounded(*rounded));
                 let common = image::Common {
-                    transform: &transform,
+                    transform: &moved_transform,
                     filter,
                     antialias,
-                    clip,
+                    clip: moved_clip.as_ref(),
                     target: self.draw_target,
                 };
-                if let Some(mut fitted) = image::image(source_texture, source, destination, constraint, &common) {
+                let moved_destination = origin.rect(destination);
+                if let Some(mut fitted) = image::image(source_texture, source, moved_destination, constraint, &common) {
                     if antialias && (self.clip_has_sides || clip.is_some()) {
-                        fitted
-                            .instance
-                            .widen_shape(|edges| self.widened_under_clip(edges, &transform, clip));
+                        fitted.instance.widen_shape(|edges| {
+                            origin.rect(self.widened_under_clip(origin.unmoved(edges), &transform, clip))
+                        });
                     }
                     // Only a draw with an opacity below 1 scales its color. The others, as all images of a page, keep
                     // the instance of an opaque draw, which `image::image()` made.
@@ -4452,7 +4469,7 @@ impl<'a> Batches<'a> {
                     // Only source-over draws the parts of a large antialiased image, as for fills. The parts that need
                     // no antialiasing come first, so that they form a step of simple draws.
                     if blend_mode == BlendMode::SourceOver
-                        && let Some(parts) = fitted.instance.parts(&transform, &self.draw_target)
+                        && let Some(parts) = fitted.instance.parts(&moved_transform, &self.draw_target)
                     {
                         for instance in parts.into_iter().rev().flatten() {
                             let part = Fitted {
@@ -4480,18 +4497,27 @@ impl<'a> Batches<'a> {
                 let Some(source_texture) = self.image_source(texture) else {
                     return;
                 };
+                let origin = LocalOrigin::of(area, &transform);
+                let moved_transform = origin.transform(&transform);
+                let moved_clip = clip.map(|rounded| origin.rounded(*rounded));
                 let common = image::Common {
-                    transform: &transform,
+                    transform: &moved_transform,
                     filter,
                     antialias,
-                    clip,
+                    clip: moved_clip.as_ref(),
                     target: self.draw_target,
                 };
-                if let Some(mut fitted) = image::repeated(source_texture, source, &tiling, area, &common) {
+                let moved_tiling = Tiling {
+                    tile: origin.rect(tiling.tile),
+                    ..tiling
+                };
+                if let Some(mut fitted) =
+                    image::repeated(source_texture, source, &moved_tiling, origin.rect(area), &common)
+                {
                     if antialias && (self.clip_has_sides || clip.is_some()) {
-                        fitted
-                            .instance
-                            .widen_shape(|edges| self.widened_under_clip(edges, &transform, clip));
+                        fitted.instance.widen_shape(|edges| {
+                            origin.rect(self.widened_under_clip(origin.unmoved(edges), &transform, clip))
+                        });
                     }
                     let bounds = || shadow::pixel_bounds(area, &transform, space);
                     self.push_image(texture, &fitted, blend_mode, bounds);
@@ -4901,7 +4927,7 @@ impl<'a> Batches<'a> {
             self.dropped_draws += 1;
             return;
         }
-        let Some((color, paint)) = self.paint(paint, opacity) else {
+        let Some((color, paint)) = self.paint(paint, opacity, LocalOrigin::ZERO) else {
             return;
         };
         if color[3] <= 0.0 && keeps_destination {
@@ -5242,24 +5268,24 @@ impl<'a> Batches<'a> {
     }
 
     /// Returns the premultiplied color of an instance and its paint: 0 for a solid color, or the first texel of a
-    /// gradient plus 1. Returns None if nothing is drawn, as for a gradient whose data does not fit. The common case,
-    /// a color, is inlined into the fills.
+    /// gradient plus 1. A gradient or a pattern maps the points of the local space at `origin`. Returns None if nothing
+    /// is drawn, as for a gradient whose data does not fit. The common case, a color, is inlined into the fills.
     #[inline(always)]
-    fn paint(&mut self, paint: Paint<'a>, opacity: f32) -> Option<([f32; 4], u32)> {
+    fn paint(&mut self, paint: Paint<'a>, opacity: f32, origin: LocalOrigin) -> Option<([f32; 4], u32)> {
         match paint {
             Paint::Color(color) => Some((premultiplied_with_opacity(color, opacity), 0)),
-            Paint::Gradient(gradient) => self.gradient_paint(gradient, opacity),
-            Paint::Pattern(pattern) => self.pattern_paint(pattern, opacity),
+            Paint::Gradient(gradient) => self.gradient_paint(gradient, opacity, origin),
+            Paint::Pattern(pattern) => self.pattern_paint(pattern, opacity, origin),
         }
     }
 
     #[inline(never)]
-    fn gradient_paint(&mut self, gradient: &'a Gradient, opacity: f32) -> Option<([f32; 4], u32)> {
+    fn gradient_paint(&mut self, gradient: &'a Gradient, opacity: f32, origin: LocalOrigin) -> Option<([f32; 4], u32)> {
         match gradient.prepared() {
             Prepared::Nothing => None,
             Prepared::Solid(color) => Some((color.map(|channel| channel * clamped_opacity(opacity)), 0)),
             Prepared::Texels(texels) => {
-                let header = self.gradient_header(gradient, texels)?;
+                let header = self.gradient_header(gradient, texels, origin)?;
                 Some(([clamped_opacity(opacity); 4], header + 1))
             }
         }
@@ -5277,14 +5303,20 @@ impl<'a> Batches<'a> {
         Some(header)
     }
 
-    /// The first texel of the gradient in the gradient data of the list. A gradient is added once. Returns None if
-    /// its data does not fit.
-    fn gradient_header(&mut self, gradient: &'a Gradient, texels: &[[f32; 4]]) -> Option<u32> {
-        let key = std::ptr::from_ref(gradient).addr();
+    /// The first texel of the gradient in the gradient data of the list, for draws in the local space at `origin`. A
+    /// gradient is added once for each origin. Returns None if its data does not fit.
+    fn gradient_header(&mut self, gradient: &'a Gradient, texels: &[[f32; 4]], origin: LocalOrigin) -> Option<u32> {
+        let key = (std::ptr::from_ref(gradient).addr(), origin.key());
         if let Some(header) = self.gradient_headers.get(&key) {
             return Some(*header);
         }
         let header = self.push_texels(texels)?;
+        if let Some(rows) = gradient.rows_from(origin) {
+            let first = header as usize;
+            for (texel, row) in self.gradient_texels[first..first + 2].iter_mut().zip(rows) {
+                texel[..3].copy_from_slice(&row);
+            }
+        }
         self.gradient_headers.insert(key, header);
         Some(header)
     }
@@ -5556,12 +5588,13 @@ impl<'a> Batches<'a> {
             self.add_under_cutout(&fill, inner, transform);
             return;
         }
-        let Some((color, _)) = self.paint(paint, 1.0) else {
+        let Some((color, _)) = self.paint(paint, 1.0, LocalOrigin::ZERO) else {
             return;
         };
-        // The data of the inner rounded rect, as a clip holds it for a rounded rect.
+        // The data of the inner rounded rect, as a clip holds it for a rounded rect, in the local space of the ring.
+        let origin = LocalOrigin::of(outer.rect, &transform);
         let (radii_x, radii_y) = instance::clamped_radii(inner.radii, inner.rect).unwrap_or_default();
-        let Some(first) = self.push_texels(&[inner.rect.edges(), radii_x, radii_y]) else {
+        let Some(first) = self.push_texels(&[origin.rect(inner.rect).edges(), radii_x, radii_y]) else {
             return;
         };
         // Only source-over draws the parts of the ring around its holes. The other blend modes keep one quad.
@@ -5571,11 +5604,12 @@ impl<'a> Batches<'a> {
         let radii = instance::clamped_radii(outer.radii, outer.rect);
         let target = self.draw_target;
         let space = self.space;
-        for fitted in instance::ring(outer.rect, radii, &transform, color, first, holes, &target)
+        let (rect, transform) = (origin.rect(outer.rect), origin.transform(&transform));
+        for fitted in instance::ring(rect, radii, &transform, color, first, holes, &target)
             .iter()
             .flatten()
         {
-            let bounds = || shadow::pixel_bounds(outer.rect, &transform, space);
+            let bounds = || shadow::pixel_bounds(rect, &transform, space);
             self.push_fill(fitted, blend_mode, (true, true), bounds);
         }
     }
@@ -6730,20 +6764,22 @@ impl<'a> Batches<'a> {
         let region = job.region;
         let white = [1.0; 4];
         let level_scale = 1.0 / scale as f32;
-        let to_page = |transform: &Transform| {
-            shadow::then_scale_and_translate(
-                transform,
+        // The rect in its local space near it, and the transform from there to the page.
+        let to_page = |rect: Rect, transform: &Transform| {
+            let origin = LocalOrigin::of(rect, transform);
+            let transform = shadow::then_scale_and_translate(
+                &origin.transform(transform),
                 level_scale,
                 target.x as f32 - region.x as f32 * level_scale,
                 target.y as f32 - region.y as f32 * level_scale,
-            )
+            );
+            (origin.rect(rect), transform)
         };
         match job.shape {
             JobShape::RoundedRect { rect, radii, transform } => {
                 let page = Target::whole(page_size);
-                if !subtract
-                    && let Some(fitted) = instance::fill(rect, radii, &to_page(&transform), white, 0, true, &page)
-                {
+                let (rect, transform) = to_page(rect, &transform);
+                if !subtract && let Some(fitted) = instance::fill(rect, radii, &transform, white, 0, true, &page) {
                     self.push_mask_fill(steps, false, fitted.instance);
                 }
             }
@@ -6754,7 +6790,8 @@ impl<'a> Batches<'a> {
             } => {
                 let (rect, radii) = if subtract { inner } else { outer };
                 let page = Target::whole(page_size);
-                if let Some(fitted) = instance::fill(rect, radii, &to_page(&transform), white, 0, true, &page) {
+                let (rect, transform) = to_page(rect, &transform);
+                if let Some(fitted) = instance::fill(rect, radii, &transform, white, 0, true, &page) {
                     self.push_mask_fill(steps, subtract, fitted.instance);
                 }
             }

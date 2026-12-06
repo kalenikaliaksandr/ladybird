@@ -35,7 +35,7 @@
 use crate::coverage::Coverage;
 use crate::draw::{CornerRadii, IntRect, Rect, Transform};
 use crate::geometry::{Edges, intersect};
-use crate::instance::{Projection, clamped_radii, rows_to_f32};
+use crate::instance::{LocalOrigin, Projection, clamped_radii, rows_to_f32};
 use crate::path::Point;
 use crate::shadow::{coverage_bounds, device_bounds};
 use ak::math::hypot;
@@ -165,8 +165,10 @@ pub(crate) fn plan<'a>(elements: impl IntoIterator<Item = ClipElement<'a>>, spac
         let mut element_bounds = None;
         match element.shape {
             ClipShape::RoundedRect { rect, radii, transform } => {
+                // The shader computes in the local space near the shape, see `LocalOrigin`.
+                let origin = LocalOrigin::of(rect, &transform);
                 let projection = (!rect.is_empty_or_invalid())
-                    .then(|| Projection::new(&transform))
+                    .then(|| Projection::new(&origin.transform(&transform)))
                     .flatten();
                 if let Some(projection) = projection {
                     let radii = clamped_radii(radii, rect);
@@ -197,7 +199,7 @@ pub(crate) fn plan<'a>(elements: impl IntoIterator<Item = ClipElement<'a>>, spac
                         [x[0], x[1], x[2], 0.0],
                         [y[0], y[1], y[2], 0.0],
                         [w[0], w[1], w[2], 0.0],
-                        rect.edges(),
+                        origin.rect(rect).edges(),
                         radii_x,
                         radii_y,
                     ]);

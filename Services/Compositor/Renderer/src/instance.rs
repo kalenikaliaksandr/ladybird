@@ -6,7 +6,7 @@
 
 //! The per-quad data that the shaders read, and how draws turn into it.
 
-use crate::draw::{CornerRadii, Filter, IntRect, MaskKind, Rect, Transform};
+use crate::draw::{CornerRadii, Filter, IntRect, MaskKind, Rect, RoundedRect, Transform};
 use crate::geometry::{Edges, Matrix3, apply, intersect, invert, multiply};
 use crate::shadow::ClampedRoundedRect;
 use bytemuck::{Pod, Zeroable};
@@ -374,6 +374,150 @@ pub(crate) fn singular_values(transform: &Transform) -> Option<(f64, f64)> {
     let spread = (sum * sum - 4.0 * determinant * determinant).max(0.0).sqrt();
     let (smallest, largest) = (((sum - spread) * 0.5).sqrt(), ((sum + spread) * 0.5).sqrt());
     (smallest > 0.0 && largest.is_finite()).then_some((smallest, largest))
+}
+
+/// The step between the places where the local space of a draw can start, in local units. A power of two, so that a
+/// move by whole steps keeps the bits of the coordinates.
+const LOCAL_ORIGIN_STEP: f64 = 1024.0;
+
+/// The origin of the local space in which the renderer makes the values of a draw for the shaders, in the local space
+/// of the caller. The shaders compute in f32, so a shape far from the origin of the caller would get other values than
+/// the same shape near it. See `of()`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LocalOrigin {
+    x: f32,
+    y: f32,
+}
+
+impl LocalOrigin {
+    /// The origin of the caller.
+    pub(crate) const ZERO: Self = Self { x: 0.0, y: 0.0 };
+
+    /// The origin for a shape in `rect` under `transform`. On each axis, it is the multiple of `LOCAL_ORIGIN_STEP`
+    /// nearest to the edge of the shape that is nearest to the origin of the caller, so that no point of the shape moves
+    /// farther from the origin by more than half a step; it stays 0 where the shape reaches over the origin of the
+    /// caller, or where that edge is not finite or 2^32 or more from it. It is ZERO for a transform that the move could
+    /// take past the range of f32, so that the values of the moved draw are finite where those of the draw are.
+    #[inline]
+    pub(crate) fn of(rect: Rect, transform: &Transform) -> Self {
+        // A shape within half a step of the origin of the caller keeps it. This test costs less than the steps.
+        const HALF_STEP: f32 = (LOCAL_ORIGIN_STEP / 2.0) as f32;
+        if rect.x.abs() < HALF_STEP && rect.y.abs() < HALF_STEP {
+            return Self::ZERO;
+        }
+        Self::in_steps(rect, transform)
+    }
+
+    /// Not inlined, so that the loop of the draws of a list, into which `of()` is inlined, stays small.
+    #[inline(never)]
+    fn in_steps(rect: Rect, transform: &Transform) -> Self {
+        let origin = Self {
+            x: Self::step_toward(rect.x, rect.width),
+            y: Self::step_toward(rect.y, rect.height),
+        };
+        if origin.is_zero() || !Self::can_move(transform) {
+            return Self::ZERO;
+        }
+        origin
+    }
+
+    /// The step of the axis of a shape from `low` over `size`: near its edge nearest to 0, or 0 where it reaches over
+    /// 0. A NaN edge counts as 0.
+    #[inline(always)]
+    fn step_toward(low: f32, size: f32) -> f32 {
+        let high = low + size;
+        let low_or_zero = if low > 0.0 { low } else { 0.0 };
+        Self::step_near(if high < low_or_zero { high } else { low_or_zero })
+    }
+
+    /// The multiple of the step nearest to `edge`, which is an f32 too. An edge from 2^32 on, or one that is not
+    /// finite, gets 0: there an f32 holds no part of a unit.
+    #[inline(always)]
+    fn step_near(edge: f32) -> f32 {
+        // Below 2^22, the sum of a value and 1.5 * 2^23 rounds it to a whole number, and the difference is exact.
+        const ROUND: f32 = 12_582_912.0;
+        const LIMIT: f32 = 4_294_967_296.0;
+        const STEP: f32 = LOCAL_ORIGIN_STEP as f32;
+        if edge.abs() < LIMIT {
+            ((edge * (1.0 / STEP) + ROUND) - ROUND) * STEP
+        } else {
+            0.0
+        }
+    }
+
+    /// True if the entries of the transform that multiply the origin add up to less than 2^64 in size, false for NaN.
+    /// With an origin below 2^32, each moved translation then changes by less than 2^97, which keeps a finite one inside
+    /// the range of f32: past 2^127, f32 values are 2^104 apart.
+    #[inline(always)]
+    fn can_move(transform: &Transform) -> bool {
+        const LIMIT: f32 = (1u128 << 64) as f32;
+        let sum: f32 = transform.elements.iter().map(|row| row[0].abs() + row[1].abs()).sum();
+        sum < LIMIT
+    }
+
+    #[inline]
+    fn is_zero(self) -> bool {
+        self.x == 0.0 && self.y == 0.0
+    }
+
+    /// The transform from this local space: the transform times a translation by the origin, in f64.
+    #[inline]
+    pub(crate) fn transform(self, transform: &Transform) -> Transform {
+        if self.is_zero() {
+            return *transform;
+        }
+        self.moved_transform(transform)
+    }
+
+    /// Not inlined, so that the loop of the draws of a list, into which `transform()` is inlined, stays small.
+    #[inline(never)]
+    fn moved_transform(self, transform: &Transform) -> Transform {
+        let (x, y) = (f64::from(self.x), f64::from(self.y));
+        let mut moved = *transform;
+        for (row, elements) in transform.elements.iter().enumerate() {
+            let m = elements.map(f64::from);
+            moved.elements[row][3] = (m[0] * x + m[1] * y + m[3]) as f32;
+        }
+        moved
+    }
+
+    /// The rect in this local space. Its size stays as it is.
+    #[inline]
+    pub(crate) fn rect(self, rect: Rect) -> Rect {
+        if self.is_zero() {
+            return rect;
+        }
+        // The difference of two f32 is rounded as that of their f64 values would be rounded to f32.
+        Rect::new(rect.x - self.x, rect.y - self.y, rect.width, rect.height)
+    }
+
+    /// A rect of this local space in the local space of the caller.
+    pub(crate) fn unmoved(self, rect: Rect) -> Rect {
+        Self { x: -self.x, y: -self.y }.rect(rect)
+    }
+
+    #[inline]
+    pub(crate) fn rounded(self, rounded: RoundedRect) -> RoundedRect {
+        RoundedRect {
+            rect: self.rect(rounded.rect),
+            radii: rounded.radii,
+        }
+    }
+
+    /// The rows of an affine map of points (x, y, 1) of the local space of the caller, as the same map of the points of
+    /// this local space.
+    pub(crate) fn rows<const N: usize>(self, rows: [[f64; 3]; N]) -> [[f64; 3]; N] {
+        if self.is_zero() {
+            return rows;
+        }
+        let (x, y) = (f64::from(self.x), f64::from(self.y));
+        rows.map(|[a, b, c]| [a, b, a * x + b * y + c])
+    }
+
+    /// A value that is the same for two origins only if they are the same.
+    pub(crate) fn key(self) -> u64 {
+        u64::from(self.x.to_bits()) << 32 | u64::from(self.y.to_bits())
+    }
 }
 
 /// The 2D projective map that a 4x4 transform applies to points with z = 0.
