@@ -1101,11 +1101,10 @@ impl ContextPresenting {
         frame_inputs: &FrameInputs,
     ) {
         let target_size = target.size();
-        if let (Some(largest_side), Some(part_side)) =
-            (env.raster.largest_surface_side(), env.raster.largest_filtered_side())
+        if let Some(largest_side) = env.raster.largest_surface_side()
             && (target_size.width > largest_side || target_size.height > largest_side)
         {
-            self.paint_screenshot_in_parts(env, target, origin, display_list, frame_inputs, part_side);
+            self.paint_screenshot_in_parts(env, target, origin, display_list, frame_inputs, largest_side);
             return;
         }
         let frame = FrameToPaint {
@@ -1135,8 +1134,7 @@ impl ContextPresenting {
     /// painted as a screenshot of its own, together with an overlap on each side within the target, and then copied into
     /// the target. The overlap holds what effects near the edge of a part read past it, as a blur does, so the pixels of
     /// the part are those that one screenshot of the whole target would give. What is painted for a part has sides of
-    /// at most `part_side`, the longest side that the GPU runs a filter over, so that the filters of a part fit as in
-    /// a smaller screenshot.
+    /// at most `part_side`, the longest side of a surface that the GPU draws into.
     fn paint_screenshot_in_parts(
         &mut self,
         env: &PresentingEnvironment<'_>,

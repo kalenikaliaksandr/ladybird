@@ -777,9 +777,8 @@ impl LayerTiles {
                 })
         };
 
-        // The backdrop filters of the tiles of a batch run over its scratch surface, so it is no larger than the GPU runs
-        // a filter over.
-        let largest_scratch_side = raster.largest_filtered_side();
+        // The GPU draws into the scratch surface of a batch, so it is no larger than a texture.
+        let largest_scratch_side = raster.largest_surface_side();
         let mut batches = batch_tiles_to_raster_by_cuts(shown, &tiles_to_raster);
         if let Some(largest_side) = largest_scratch_side {
             let held_part = |position_in_tiles_to_raster: usize| {
