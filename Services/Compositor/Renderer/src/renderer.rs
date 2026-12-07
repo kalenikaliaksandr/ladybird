@@ -431,6 +431,10 @@ pub(crate) enum Pipeline {
     FillAdd,
     TextureSourceOver,
     TextureReplace,
+    /// Texture draws that copy texels, see `texture_copy_fragment` in primitives.wgsl, with source-over blending and
+    /// without blending.
+    TextureCopySourceOver,
+    TextureCopy,
     /// destination + source * coverage. The second half of a texture draw with BlendMode::Source under a clip.
     TextureAdd,
     /// Texture draws through a mask, with source-over blending.
@@ -444,7 +448,12 @@ impl Pipeline {
     pub(crate) fn samples_texture(self) -> bool {
         matches!(
             self,
-            Self::TextureSourceOver | Self::TextureReplace | Self::TextureAdd | Self::MaskedTexture
+            Self::TextureSourceOver
+                | Self::TextureReplace
+                | Self::TextureCopySourceOver
+                | Self::TextureCopy
+                | Self::TextureAdd
+                | Self::MaskedTexture
         )
     }
 
@@ -463,9 +472,11 @@ impl Pipeline {
             })
         };
         match self {
-            Self::FillSourceOver | Self::TextureSourceOver | Self::MaskedTexture => Some(blend::source_over(alpha)),
+            Self::FillSourceOver | Self::TextureSourceOver | Self::TextureCopySourceOver | Self::MaskedTexture => {
+                Some(blend::source_over(alpha))
+            }
             Self::FillLcd => Some(blend::lcd(alpha)),
-            Self::FillReplace | Self::TextureReplace => None,
+            Self::FillReplace | Self::TextureReplace | Self::TextureCopy => None,
             Self::FillErase => blend(Zero, OneMinusSrcAlpha),
             Self::FillAdd | Self::TextureAdd => blend(One, One),
         }
@@ -4349,8 +4360,14 @@ impl<'a> Batches<'a> {
                 };
                 let (instance, needs_scissor) = (&fitted.instance, fitted.needs_scissor);
                 match (blend_mode, self.is_clipped()) {
+                    (BlendMode::SourceOver, false) if instance.copies_texels() => {
+                        self.push(Pipeline::TextureCopySourceOver, Some(texture), instance, needs_scissor);
+                    }
                     (BlendMode::SourceOver, _) => {
                         self.push(Pipeline::TextureSourceOver, Some(texture), instance, needs_scissor);
+                    }
+                    (BlendMode::Source, false) if instance.copies_texels() => {
+                        self.push(Pipeline::TextureCopy, Some(texture), instance, needs_scissor);
                     }
                     (BlendMode::Source, false) => {
                         self.push(Pipeline::TextureReplace, Some(texture), instance, needs_scissor);

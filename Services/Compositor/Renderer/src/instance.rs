@@ -192,6 +192,23 @@ impl Instance {
         clip_area.abs() / (scale_x * scale_y) as f32
     }
 
+    /// Whether the texture draw copies texels: each target pixel reads the nearest texel at its own place moved by
+    /// whole texels, times 1. Without a clip, `texture_copy_fragment` in primitives.wgsl then gives what
+    /// `texture_fragment` gives. The move stays far below 2^23, where adding it to a pixel position is exact.
+    pub(crate) fn copies_texels(&self) -> bool {
+        let [x, y, w] = self.to_local;
+        let whole_move = |value: f32| value.fract() == 0.0 && value.abs() < 4_194_304.0;
+        x[0] == 1.0
+            && x[1] == 0.0
+            && whole_move(x[2])
+            && y[0] == 0.0
+            && y[1] == 1.0
+            && whole_move(y[2])
+            && w == [0.0, 0.0, 1.0]
+            && self.color == [1.0; 4]
+            && self.flags == 0
+    }
+
     /// The same quad drawn in opaque white, without a gradient. Its alpha output is the coverage of each pixel.
     pub(crate) fn with_white_color(mut self) -> Self {
         self.color = [1.0; 4];

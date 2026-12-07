@@ -462,6 +462,15 @@ fn texture_fragment(input: Varyings) -> @location(0) vec4<f32> {
     return varyings.color * texture_color(varyings) * clip;
 }
 
+// A texture draw that copies texels, see `Instance::copies_texels()`: the map to texels only moves by whole texels,
+// held in the third column of its rows, and the draw has no clip, no color operations and an opacity of 1. It gives
+// the values that texture_fragment gives for such a draw.
+@fragment
+fn texture_copy_fragment(input: Varyings) -> @location(0) vec4<f32> {
+    let texel = in_target(input.position).xy + vec2<f32>(input.to_local_x.z, input.to_local_y.z);
+    return textureLoad(source_texture, vec2<i32>(floor(texel)), 0);
+}
+
 // A texture draw whose texels are multiplied by a mask: by the alpha of the texel of the mask, or with bit 2 of the
 // flags by its luminance. radii_x maps a texel of the source to a texel of the mask, as texel * xy + zw, and radii_y
 // holds the rect of texels of the mask that the draw reads.

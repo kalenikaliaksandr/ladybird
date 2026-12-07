@@ -362,15 +362,16 @@ impl Drop for Pipelines {
 /// The pipelines that the threads of the warm-up make, in this order: those that pages often draw with. First the fill
 /// of a first frame of plain content, and at once the fill with clips and rings, which takes the longest (2.6 s with
 /// FXC): a batch of borders with rounded corners and of draws under a rounded clip needs it. Then the other pipelines of
-/// a first frame: images, long runs of glyph masks, the composites of tiles and layers, and clears that do not cover the
-/// whole target. Then the pipelines that take only a few milliseconds: mip levels and blurs. Then, the most used first,
-/// those of borders with rounded corners, clips, box shadows, clipped and scaled images, and layers with opacity or
-/// filters. Last, those of clipped effects: blend modes that read the destination, and masks.
+/// a first frame: images, long runs of glyph masks, the composites of tiles and layers, clears that do not cover the
+/// whole target, and the copies of tiles at whole pixels. Then the pipelines that take only a few milliseconds: mip
+/// levels and blurs. Then, the most used first, those of borders with rounded corners, clips, box shadows, clipped and
+/// scaled images, and layers with opacity or filters. Last, those of clipped effects: blend modes that read the
+/// destination, and masks.
 ///
 /// The index after a pipeline names the pipeline before it that has the same shaders, where the two differ only in
 /// their blend state. Some drivers, and D3D12 in wgpu, compile no shader for the second one once they compiled the
 /// first one, so the second one is made only after the first one.
-const WARM_UP: [(Key, Option<usize>); 30] = [
+const WARM_UP: [(Key, Option<usize>); 32] = [
     (Key::Draw(Pipeline::FillSourceOver, false, false), None),
     (Key::Draw(Pipeline::FillSourceOver, true, true), None),
     (
@@ -382,6 +383,8 @@ const WARM_UP: [(Key, Option<usize>); 30] = [
     (Key::Draw(Pipeline::TextureSourceOver, false, false), None),
     (Key::Draw(Pipeline::FillReplace, false, false), Some(0)),
     (Key::Draw(Pipeline::TextureReplace, false, false), Some(5)),
+    (Key::Draw(Pipeline::TextureCopy, false, false), None),
+    (Key::Draw(Pipeline::TextureCopySourceOver, false, false), Some(8)),
     (Key::MipLevels, None),
     (Key::Blur(BlurPass::Blur(BlurFormat::Mask)), None),
     (Key::Blur(BlurPass::Prepare(BlurFormat::Color)), None),
@@ -451,7 +454,7 @@ const WARM_UP: [(Key, Option<usize>); 30] = [
         }),
         Some(1),
     ),
-    (Key::MaskFill(true), Some(14)),
+    (Key::MaskFill(true), Some(16)),
 ];
 
 // A pipeline that names another with the same shaders comes after that one, so that no thread waits for a pipeline that
@@ -547,6 +550,9 @@ fn create(
             let (layout, entry, module) = match pipeline {
                 Pipeline::MaskedTexture => (&layouts.masked_texture, "masked_texture_fragment", Module::Primitives),
                 Pipeline::FillLcd => (&layouts.fill, "lcd_fill_fragment", Module::LcdFills),
+                Pipeline::TextureCopy | Pipeline::TextureCopySourceOver => {
+                    (&layouts.texture, "texture_copy_fragment", Module::Primitives)
+                }
                 _ if pipeline.samples_texture() => (&layouts.texture, "texture_fragment", Module::Primitives),
                 _ => (&layouts.fill, "fill_fragment", Module::Primitives),
             };
