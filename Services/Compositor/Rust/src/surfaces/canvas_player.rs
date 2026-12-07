@@ -912,8 +912,14 @@ impl CanvasPlayer {
         if let Some(reason) = self.state.clip_fallback {
             return Err(reason);
         }
-        // Nothing is drawn where the clip leaves no pixel, but for a clear of the canvas, which the clip does not limit.
-        if self.state.scissor.is_empty() && command.command_type != DisplayListCommandType::Canvas2DClearCanvas {
+        // Nothing is drawn where the clip leaves no pixel, but for a clear of the canvas and putImageData(), which the
+        // clip does not limit.
+        if self.state.scissor.is_empty()
+            && !matches!(
+                command.command_type,
+                DisplayListCommandType::Canvas2DClearCanvas | DisplayListCommandType::Canvas2DPutImageFrame
+            )
+        {
             return Ok(());
         }
         if let Some(kind) = self.draw_in_memory(composition, painting, command) {
