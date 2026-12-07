@@ -1485,6 +1485,10 @@ impl GpuComposition {
         self.renderer.borrow().try_create_texture(width, height)
     }
 
+    pub(super) const fn spare_texture_limits() -> (usize, u64) {
+        (SPARE_TEXTURE_COUNT, SPARE_TEXTURE_BYTES)
+    }
+
     /// Keeps a texture that no draw reads now for a later take. The newest spares are kept, within the count and the
     /// bytes of spares.
     pub(super) fn spare_texture(&self, texture: Texture) {

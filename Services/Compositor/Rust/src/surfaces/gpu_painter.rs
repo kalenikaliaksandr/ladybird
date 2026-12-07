@@ -119,6 +119,8 @@ pub struct DrawList {
 }
 
 impl DrawList {
+    const RECENT_CLIPS: usize = 4;
+
     pub fn new(target: Texture) -> Self {
         let part = TargetPart {
             x: 0,
@@ -337,8 +339,7 @@ impl DrawList {
 
     /// The index of the clip in the list. A clip that one of the last draws set has its index already.
     fn clip_index(&mut self, clip: &Rc<NativeClip>) -> usize {
-        const RECENT_CLIPS: usize = 4;
-        let recent = self.clips.len().saturating_sub(RECENT_CLIPS);
+        let recent = self.clips.len().saturating_sub(Self::RECENT_CLIPS);
         if let Some(index) = self.clips[recent..].iter().rposition(|listed| Rc::ptr_eq(listed, clip)) {
             return recent + index;
         }
@@ -686,6 +687,12 @@ struct KeptLayer {
 /// The most bytes of the textures that a painter keeps for later parts of split 3D planes.
 const MOST_KEPT_LAYER_BYTES: u64 = 32 << 20;
 
+/// Queue at half of each limit so the pool has room for these textures and textures from other lists.
+const WAITING_TEXTURE_LIMITS: (usize, u64) = {
+    let (count, bytes) = GpuComposition::spare_texture_limits();
+    (count / 2, bytes / 2)
+};
+
 /// The list that the draws go to now: that of the innermost native layer that is open, or that of the target.
 fn current(lists: &mut [DrawList]) -> &mut DrawList {
     lists.last_mut().expect("a painter has the list of its target")
@@ -723,6 +730,19 @@ struct NativeLayer {
     space: Option<(LayerSpace, IntRect)>,
     /// Whether it holds a plane drawn flat, see `flat_plane()`, whose pixels are in the space of the plane.
     flat: bool,
+}
+
+impl NativeLayer {
+    fn allows_draw_to_move(&self) -> bool {
+        !self.flat
+            && self.role == LayerRole::Content
+            && self.opacity >= 1.0
+            && self.blend_mode == BlendMode::SourceOver
+            && self.filter.is_none()
+            && self.mask.is_none()
+            && self.space.is_none()
+            && !self.masked_out
+    }
 }
 
 /// The filter of a layer, as a graph of the renderer, with the space where it filters the pixels of the layer where
@@ -1215,6 +1235,7 @@ pub struct PainterCounters {
     },
     pub native_layers: u64,
     pub layer_textures_taken: u64,
+    pub lists_queued_for_textures: u64,
     /// Backdrop filters that the GPU drew in place.
     pub native_backdrops: u64,
     pub native_filters: u64,
@@ -1478,6 +1499,47 @@ impl<'a> GpuPainter<'a> {
             };
             self.lists[index].target = ListTarget::Texture(texture);
         }
+        true
+    }
+
+    /// Holds the textures that the current list reads. Queues a part when too many textures wait.
+    fn release_after_current(&mut self, textures: impl IntoIterator<Item = Texture>, reads: bool) -> bool {
+        if !reads {
+            for texture in textures {
+                self.composition.spare_texture(texture);
+            }
+            return true;
+        }
+        let list = current(&mut self.lists);
+        list.textures_to_release.extend(textures);
+        let (count, bytes) = WAITING_TEXTURE_LIMITS;
+        if list.textures_to_release.len() < count
+            && list.textures_to_release.iter().map(Texture::memory_bytes).sum::<u64>() < bytes
+        {
+            return true;
+        }
+        // A single draw can still move into the parent. Rendering it here can round its pixels again.
+        if !list.rendered
+            && self.layers.last().is_some_and(NativeLayer::allows_draw_to_move)
+            && list
+                .draws
+                .iter()
+                .filter(|draw| !matches!(draw, ListedDraw::Clear | ListedDraw::Scissor(_) | ListedDraw::Clip(_)))
+                .nth(1)
+                .is_none()
+        {
+            return true;
+        }
+        let part = list.take_for_render();
+        // Keep the budget and recent clips so the limit on draws stays the same.
+        list.used = part.used;
+        let recent = part.clips.len().saturating_sub(DrawList::RECENT_CLIPS);
+        list.clips.extend_from_slice(&part.clips[recent..]);
+        let Some(texture) = self.queue_layer(part) else {
+            return false;
+        };
+        current(&mut self.lists).target = ListTarget::Texture(texture);
+        self.counters.lists_queued_for_textures += 1;
         true
     }
 
@@ -3339,7 +3401,7 @@ impl<'a> GpuPainter<'a> {
                 },
             },
         );
-        parent.textures_to_release.push(texture);
+        self.release_after_current([texture], true);
         Ok(())
     }
 
@@ -4304,8 +4366,11 @@ impl<'a> GpuPainter<'a> {
                 opaque: false,
             })),
         );
-        parent.textures_to_release.push(filtered);
-        Ok(())
+        if self.release_after_current([filtered], true) {
+            Ok(())
+        } else {
+            Err(LayerFallback::LayerTooLarge)
+        }
     }
 
     /// The graph of the backdrop filter of a layer under perspective, in pixels of the target: its parameters scale as the
@@ -4631,21 +4696,16 @@ impl<'a> GpuPainter<'a> {
         });
         // A layer that goes into its parent with source-over and an opacity of 1 changes nothing where its one draw
         // blends with source-over: the draw goes into the parent.
-        if kept.is_none()
-            && layer.role == LayerRole::Content
-            && layer.opacity >= 1.0
-            && layer.blend_mode == BlendMode::SourceOver
-            && layer.filter.is_none()
-            && layer.mask.is_none()
-            && layer.space.is_none()
-            && !layer.masked_out
-        {
+        if kept.is_none() && layer.allows_draw_to_move() {
             let placement = self.layer_placement(&layer);
             let budget = self.composition.list_budget();
             let parent = current(&mut self.lists);
             if !placement.scissor.is_empty() && list.move_into(parent, &placement, &budget) {
-                parent.textures_to_release.extend(list.target_texture().cloned());
+                if let Some(texture) = list.target_texture() {
+                    self.composition.spare_texture(texture.clone());
+                }
                 self.counters.layers_drawn_in_parent += 1;
+                self.release_after_current([], true);
                 return;
             }
         }
@@ -4661,7 +4721,7 @@ impl<'a> GpuPainter<'a> {
             let mask = LayerMask { texture, origin, kind };
             match self.layers.last_mut() {
                 Some(below) => below.mask = Some(mask),
-                None => current(&mut self.lists).textures_to_release.push(mask.texture),
+                None => self.composition.spare_texture(mask.texture),
             }
             return;
         }
@@ -4681,22 +4741,20 @@ impl<'a> GpuPainter<'a> {
             if layer.filter.is_none() && layer.blend_mode == BlendMode::SourceOver {
                 let placement = self.layer_placement(&layer);
                 let parent = current(&mut self.lists);
-                if !placement.scissor.is_empty() && layer.opacity > 0.0 {
+                let reads = !placement.scissor.is_empty() && layer.opacity > 0.0;
+                if reads {
                     let draw = MaskedTextureDraw {
                         opacity: layer.opacity,
                         ..masked
                     };
                     parent.push(&placement, ListedDraw::MaskedTexture(Box::new(draw)));
                 }
-                parent.textures_to_release.push(texture);
-                parent.textures_to_release.push(mask.texture);
+                self.release_after_current([texture, mask.texture], reads);
                 return;
             }
             // The masked pixels go into a texture of their own, which goes into the parent with the effects.
             let Some((masked_texture, part)) = self.composition.take_layer_part(layer.bounds, self.size) else {
-                let parent = current(&mut self.lists);
-                parent.textures_to_release.push(texture);
-                parent.textures_to_release.push(mask.texture);
+                self.release_after_current([texture, mask.texture], false);
                 return;
             };
             let mut list = DrawList::of_part(masked_texture.clone(), part);
@@ -4726,7 +4784,8 @@ impl<'a> GpuPainter<'a> {
                 .native_placement()
                 .unwrap_or_else(|_| Placement::rect(layer.bounds));
             let parent = current(&mut self.lists);
-            if !placement.scissor.is_empty() && layer.opacity > 0.0 {
+            let reads = !placement.scissor.is_empty() && layer.opacity > 0.0;
+            if reads {
                 parent.push_filter(
                     &placement,
                     FilterDraw {
@@ -4742,13 +4801,14 @@ impl<'a> GpuPainter<'a> {
                     },
                 );
             }
-            parent.textures_to_release.push(texture);
             self.counters.native_filters += 1;
+            self.release_after_current([texture], reads);
             return;
         }
         let placement = self.layer_placement(&layer);
         let parent = current(&mut self.lists);
-        if !layer.bounds.is_empty() && layer.opacity > 0.0 {
+        let reads = !layer.bounds.is_empty() && layer.opacity > 0.0;
+        if reads {
             parent.push(
                 &placement,
                 ListedDraw::Texture(Box::new(TextureDraw {
@@ -4772,7 +4832,7 @@ impl<'a> GpuPainter<'a> {
                 origin,
             });
         } else {
-            parent.textures_to_release.push(texture);
+            self.release_after_current([texture], reads);
         }
     }
 
@@ -4790,11 +4850,11 @@ impl<'a> GpuPainter<'a> {
     ) {
         self.counters.native_filters += 1;
         if layer.opacity <= 0.0 {
-            current(&mut self.lists).textures_to_release.push(texture);
+            self.composition.spare_texture(texture);
             return;
         }
         let Some((filtered, part)) = self.composition.take_layer_part(output, self.size) else {
-            current(&mut self.lists).textures_to_release.push(texture);
+            self.composition.spare_texture(texture);
             return;
         };
         let mut list = DrawList::of_part(filtered.clone(), part);
@@ -4819,7 +4879,8 @@ impl<'a> GpuPainter<'a> {
             .native_placement()
             .unwrap_or_else(|_| Placement::rect(self.clip.bounds.to_int_rect()));
         let parent = current(&mut self.lists);
-        if !placement.scissor.is_empty() {
+        let reads = !placement.scissor.is_empty();
+        if reads {
             parent.push(
                 &placement,
                 ListedDraw::Texture(Box::new(TextureDraw {
@@ -4836,7 +4897,7 @@ impl<'a> GpuPainter<'a> {
                 })),
             );
         }
-        parent.textures_to_release.push(filtered);
+        self.release_after_current([filtered], reads);
     }
 
     /// Where a layer without a filter goes into its parent: within its bounds, through the clip that it was pushed
@@ -5074,8 +5135,8 @@ impl GpuPainter<'_> {
             Ok(placement) => placement,
             Err(fallback) => {
                 self.counters.clip_fallbacks[fallback as usize] += 1;
-                current(&mut self.lists).textures_to_release.push(texture);
                 self.give_up(GiveUp::Leaf(LeafFallback::ClipNotRect), row);
+                self.composition.spare_texture(texture);
                 return;
             }
         };
@@ -5083,7 +5144,8 @@ impl GpuPainter<'_> {
             placement: Ok(placement.clone()),
             ..clip
         };
-        if !placement.scissor.is_empty() {
+        let reads = !placement.scissor.is_empty();
+        if reads {
             let (x, y) = origin;
             self.image_draws.clear();
             self.image_draws.push(ImageDraw {
@@ -5106,7 +5168,7 @@ impl GpuPainter<'_> {
                 return;
             }
         }
-        current(&mut self.lists).textures_to_release.push(texture);
+        self.release_after_current([texture], reads);
     }
 
     /// The bounds of what the items draw, in units of the plane that `into_plane` maps into, with a unit around them,
