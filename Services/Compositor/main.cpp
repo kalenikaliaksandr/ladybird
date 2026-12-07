@@ -155,7 +155,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         // runs on the CPU.
         auto paints_on_software_adapter = use_software_wgpu_adapter || !features.is_enabled(PlatformFeatures::Feature::GpuPainting);
 #    ifdef AK_OS_MACOS
-        // FIXME: macOS has no software adapter, so tests paint on the GPU there.
+        // macOS has no software adapter, so tests paint on the GPU there.
         if (enable_test_mode && !use_software_wgpu_adapter)
             paints_on_software_adapter = false;
 #    endif
