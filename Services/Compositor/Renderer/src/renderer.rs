@@ -357,8 +357,8 @@ pub struct MemoryReport {
     pub pool_in_use: u64,
     /// The textures of the data of draw lists: gradients and clips, coverage bytes of paths, and kernels of blurs.
     pub data_textures: u64,
-    /// The vertex buffers of instances, of the passes of blurs and filters, and the buffer of the origins of parts of
-    /// targets.
+    /// The vertex buffers of instances and of the passes of blurs and filters, including the pool of mapped buffers.
+    /// Also includes the buffer of the origins of parts of targets.
     pub instance_buffers: u64,
     /// The textures of planes of video frames that the pool keeps for the next frames.
     pub video_planes: u64,
@@ -841,6 +841,8 @@ pub struct Renderer {
     /// The work that is not submitted yet, see frame.rs. The arrays of instances, values and texels below hold the
     /// data of its draw lists and blurs, and the buffers and textures next to them hold that data once it is flushed.
     frame: PendingFrame,
+    frame_data_in_place: bool,
+    first_instance_buffers: FirstInstanceBuffers,
     /// Buffers and textures of the data of the pending frame that larger ones replaced, see rule 3 of frame.rs.
     replaced: Vec<Replaced>,
     /// The pages of atlases with changes that are not recorded yet, see rule 6 of frame.rs.
@@ -849,8 +851,7 @@ pub struct Renderer {
     /// `reserve_frame_resources()`.
     image_buffers: Vec<wgpu::Buffer>,
     images: Vec<ImageInstance>,
-    /// Each holds INSTANCES_PER_BUFFER instances, the first at least FIRST_INSTANCE_ENTRIES. The renderer keeps the ones
-    /// that the last frame used.
+    /// Each holds INSTANCES_PER_BUFFER instances, the first at least FIRST_INSTANCE_ENTRIES.
     instance_buffers: Vec<wgpu::Buffer>,
     instances: Vec<Instance>,
     /// Each holds QUADS_PER_BUFFER quad instances, the first at least FIRST_INSTANCE_ENTRIES.
@@ -910,6 +911,15 @@ pub struct Renderer {
     atlas_bytes: Arc<AtlasBytes>,
     live_textures: Arc<AtomicU32>,
     last_stats: RenderStats,
+}
+
+/// The first sizes to take from the pool in the next frame.
+#[derive(Default)]
+struct FirstInstanceBuffers {
+    /// Entry counts for instances, quads, images and shadows.
+    entries: [usize; 4],
+    blur_bytes: u64,
+    filter_bytes: u64,
 }
 
 /// A buffer or texture of the data of the pending frame that a larger one replaced. The passes recorded before still
@@ -1071,6 +1081,7 @@ impl Renderer {
             if radv { PageWrites::Copies } else { PageWrites::Draws },
         );
 
+        let device_type = device.adapter_info().device_type;
         Self {
             device: device.clone(),
             queue: queue.clone(),
@@ -1082,6 +1093,9 @@ impl Renderer {
             image_bind_group_layout,
             mip_generator,
             frame: PendingFrame::new(device, radv),
+            frame_data_in_place: device.features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
+                && matches!(device_type, wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu),
+            first_instance_buffers: FirstInstanceBuffers::default(),
             replaced: Vec::new(),
             atlas_pages: Vec::new(),
             image_buffers: Vec::new(),
@@ -1111,7 +1125,7 @@ impl Renderer {
             clip_bind_group,
             empty_gradient_texture,
             empty_view,
-            long_quad_run: match device.adapter_info().device_type {
+            long_quad_run: match device_type {
                 wgpu::DeviceType::Cpu => LONG_QUAD_RUN_ON_CPU,
                 _ => LONG_QUAD_RUN,
             },
@@ -1142,6 +1156,25 @@ impl Renderer {
     pub fn set_shadow_cache(&mut self, enabled: bool) {
         if let Some(cache) = &mut self.shadow_cache {
             cache.enabled = enabled;
+        }
+    }
+
+    /// Turns writes into mapped vertex buffers on or off for checks and measurements. A new renderer uses them
+    /// on integrated and CPU adapters that have the feature. This flushes before changing how it writes instances.
+    pub fn set_frame_data_in_place(&mut self, enabled: bool) {
+        if !self
+            .device
+            .features()
+            .contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
+        {
+            return;
+        }
+        self.flush();
+        if self.frame_data_in_place != enabled {
+            self.clear_instance_buffers();
+            self.frame.instance_buffers.clear();
+            self.first_instance_buffers = FirstInstanceBuffers::default();
+            self.frame_data_in_place = enabled;
         }
     }
 
@@ -1385,17 +1418,20 @@ impl Renderer {
             pool_free: self.pool.free_bytes(),
             pool_in_use: self.pool.in_use_bytes(),
             data_textures: data_textures + replaced_textures,
-            instance_buffers: buffer_bytes(&self.instance_buffers)
-                + buffer_bytes(&self.quad_buffers)
-                + buffer_bytes(&self.image_buffers)
-                + buffer_bytes(&self.shadow_buffers)
-                + [&self.blur_buffer, &self.filter_buffer]
-                    .into_iter()
-                    .flatten()
-                    .map(wgpu::Buffer::size)
-                    .sum::<u64>()
-                + replaced_buffers
-                + self.origins.buffer.size(),
+            instance_buffers: self.origins.buffer.size().saturating_add(if self.frame_data_in_place {
+                self.frame.instance_buffers.bytes()
+            } else {
+                buffer_bytes(&self.instance_buffers)
+                    + buffer_bytes(&self.quad_buffers)
+                    + buffer_bytes(&self.image_buffers)
+                    + buffer_bytes(&self.shadow_buffers)
+                    + [&self.blur_buffer, &self.filter_buffer]
+                        .into_iter()
+                        .flatten()
+                        .map(wgpu::Buffer::size)
+                        .sum::<u64>()
+                    + replaced_buffers
+            }),
             video_planes: self.video.as_ref().map_or(0, VideoConverter::pool_bytes),
             shadow_cache: self.shadow_cache.as_ref().map_or(0, ShadowCache::page_bytes),
             shadow_scratch: self.shadow_cache.as_ref().map_or(0, ShadowCache::scratch_bytes),
@@ -1448,17 +1484,14 @@ impl Renderer {
         self.flush();
         let before = self.memory_report();
         self.frame.staging.trim();
+        self.frame.instance_buffers.clear();
         self.readback_buffer = None;
         self.pool.trim();
         self.gradient_texture = None;
         self.kernel_texture = None;
         self.alpha_textures.clear();
-        self.instance_buffers.clear();
-        self.quad_buffers.clear();
-        self.image_buffers.clear();
-        self.shadow_buffers.clear();
-        self.blur_buffer = None;
-        self.filter_buffer = None;
+        self.clear_instance_buffers();
+        self.first_instance_buffers = FirstInstanceBuffers::default();
         if let Some(video) = &mut self.video {
             video.trim();
         }
@@ -1474,6 +1507,15 @@ impl Renderer {
         self.drop_arrays();
         let after = self.memory_report();
         (before, before.minus(&after))
+    }
+
+    fn clear_instance_buffers(&mut self) {
+        self.instance_buffers.clear();
+        self.quad_buffers.clear();
+        self.image_buffers.clear();
+        self.shadow_buffers.clear();
+        self.blur_buffer = None;
+        self.filter_buffer = None;
     }
 
     /// Makes group 0 of lists without masks again, after its data texture or the page of the cache of shadows changed.
@@ -1552,7 +1594,7 @@ impl Renderer {
         };
         let texel = size_of::<[f32; 4]>() as u64;
         let data_bytes = |data: &DataTexture| mipmap::texture_bytes(&data.texture);
-        let buffer_bytes = |buffer: &Option<wgpu::Buffer>| buffer.as_ref().map_or(0, wgpu::Buffer::size);
+        let buffer_bytes = |buffer: &Option<wgpu::Buffer>, first| buffer.as_ref().map_or(first, wgpu::Buffer::size);
         let gradients = (
             self.gradient_texels.len() as u64 * texel,
             self.gradient_texture.as_ref().map_or(0, data_bytes),
@@ -1581,19 +1623,21 @@ impl Renderer {
         }
         let blurs = (
             size_of_val(self.blur_instances.as_slice()) as u64,
-            buffer_bytes(&self.blur_buffer),
+            buffer_bytes(&self.blur_buffer, self.first_instance_buffers.blur_bytes),
             FIRST_BUFFER_SIZE,
         );
         if !keeps(&mut self.data_needed.blurs, blurs) {
             self.blur_buffer = None;
+            self.first_instance_buffers.blur_bytes = 0;
         }
         let filters = (
             size_of_val(self.filter_instances.as_slice()) as u64,
-            buffer_bytes(&self.filter_buffer),
+            buffer_bytes(&self.filter_buffer, self.first_instance_buffers.filter_bytes),
             FIRST_BUFFER_SIZE,
         );
         if !keeps(&mut self.data_needed.filters, filters) {
             self.filter_buffer = None;
+            self.first_instance_buffers.filter_bytes = 0;
         }
         let instance_buffers = [
             (
@@ -1619,9 +1663,14 @@ impl Renderer {
         ];
         let instances = instance_buffers
             .iter()
-            .filter(|(buffers, ..)| !buffers.is_empty())
-            .fold((0, 0, 0), |sums, (buffers, used, size)| {
-                let held: u64 = buffers.iter().map(wgpu::Buffer::size).sum();
+            .zip(self.first_instance_buffers.entries)
+            .filter(|((buffers, ..), first)| !buffers.is_empty() || *first > 0)
+            .fold((0, 0, 0), |sums, ((buffers, used, size), first)| {
+                let held = if buffers.is_empty() {
+                    (first * size) as u64
+                } else {
+                    buffers.iter().map(wgpu::Buffer::size).sum()
+                };
                 (
                     sums.0 + *used as u64,
                     sums.1 + held,
@@ -1633,6 +1682,7 @@ impl Renderer {
             self.quad_buffers.clear();
             self.image_buffers.clear();
             self.shadow_buffers.clear();
+            self.first_instance_buffers.entries = [0; 4];
         }
         let (used, held) = self.array_bytes();
         if !keeps(&mut self.data_needed.arrays, (used, held, KEPT_ARRAY_BYTES)) {
@@ -2056,9 +2106,8 @@ impl Renderer {
     /// even where no work is pending.
     pub fn flush_with(&mut self, last: impl IntoIterator<Item = wgpu::CommandBuffer>) -> Option<wgpu::SubmissionIndex> {
         self.record_atlas_uploads();
-        // The passes of the new regions of the cache of shadows read the data of the frame, and go into the command
-        // buffer of the data after it: each command buffer takes a pool of command buffers of wgpu while the GPU runs
-        // it, which keeps the command buffers of the driver that it made.
+        // The early encoder holds copies of frame data and the passes that make new regions of the cache of shadows.
+        // The passes read the data of the frame and go after its copies.
         let regions = self.take_shadow_regions();
         let data = self.write_frame_data(regions.is_some());
         let data = self.record_shadow_regions(data, regions);
@@ -2066,13 +2115,17 @@ impl Renderer {
         let mut command_buffers: Vec<wgpu::CommandBuffer> = first.into_iter().chain(data).chain(work).collect();
         command_buffers.extend(last);
         if command_buffers.is_empty() {
+            self.frame.instance_buffers.return_taken();
+            self.end_frame_data(false);
             return None;
         }
         self.frame.staging.unmap_written();
+        self.frame.instance_buffers.unmap_taken();
         let submission = self.queue.submit(command_buffers);
         self.frame.staging.map_again();
+        self.frame.instance_buffers.map_again();
         self.frame.counters.submissions += 1;
-        self.end_frame_data();
+        self.end_frame_data(true);
         if let Some(cache) = &mut self.shadow_cache {
             cache.end_frame();
         }
@@ -2724,8 +2777,21 @@ impl Renderer {
         let max_gradient_rows = self.max_gradient_texture_rows();
         let max_alpha_rows = self.max_alpha_texture_rows();
         let device = &self.device;
-        let counters = &mut self.frame.counters;
-        for (kind, (buffers, count, per_buffer, size, label)) in [
+        let frame = &mut self.frame;
+        let mut create = |size, label: &str| {
+            if self.frame_data_in_place {
+                frame.instance_buffers.take(device, &mut frame.counters, size, label)
+            } else {
+                frame.counters.buffers_made += 1;
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            }
+        };
+        for (kind, ((buffers, count, per_buffer, size, label), first)) in [
             (
                 &mut self.instance_buffers,
                 self.instances.len(),
@@ -2756,56 +2822,48 @@ impl Renderer {
             ),
         ]
         .into_iter()
+        .zip(self.first_instance_buffers.entries)
         .enumerate()
         {
-            let mut create = |entries: usize| {
-                counters.buffers_made += 1;
-                device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some(label),
-                    size: (entries * size) as u64,
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                })
-            };
             // The first buffer holds as many as the frame needs, in powers of two, the others `per_buffer` each.
             let first_entries = count
                 .min(per_buffer)
                 .next_power_of_two()
-                .clamp(FIRST_INSTANCE_ENTRIES, per_buffer);
+                .clamp(FIRST_INSTANCE_ENTRIES, per_buffer)
+                .max(first);
             if count > 0
                 && let Some(first) = buffers.first_mut()
                 && (first.size() as usize) < count.min(per_buffer) * size
             {
-                let old = std::mem::replace(first, create(first_entries));
+                let old = std::mem::replace(first, create((first_entries * size) as u64, label));
                 self.replaced.push(Replaced::Instances(kind, old));
             }
             while buffers.len() < count.div_ceil(per_buffer) {
                 let entries = if buffers.is_empty() { first_entries } else { per_buffer };
-                buffers.push(create(entries));
+                buffers.push(create((entries * size) as u64, label));
             }
         }
         let blur_bytes = size_of_val(self.blur_instances.as_slice()) as u64;
         if let Some(old) = grow_buffer(
-            device,
-            counters,
             &mut self.blur_buffer,
             blur_bytes,
-            "compositor_renderer blurs",
+            self.first_instance_buffers.blur_bytes,
+            |size| create(size, "compositor_renderer blurs"),
         ) {
             self.replaced.push(Replaced::Blurs(old));
         }
         let filter_bytes = size_of_val(self.filter_instances.as_slice()) as u64;
         if let Some(old) = grow_buffer(
-            device,
-            counters,
             &mut self.filter_buffer,
             filter_bytes,
-            "compositor_renderer filters",
+            self.first_instance_buffers.filter_bytes,
+            |size| create(size, "compositor_renderer filters"),
         ) {
             self.replaced.push(Replaced::Filters(old));
         }
 
         // Textures grow in powers of two, so that data that grows a little does not make new ones each time.
+        let counters = &mut frame.counters;
         let rows = self.gradient_texels.len().div_ceil(GRADIENT_TEXTURE_WIDTH as usize) as u32;
         if rows > 0
             && self
@@ -2877,9 +2935,8 @@ impl Renderer {
         }
     }
 
-    /// Records the copies of the frame's data into the buffers and textures that its passes read, into an encoder of
-    /// its own whose command buffer goes before the work of the frame. Returns None where the frame has no data, unless
-    /// `always`.
+    /// Writes the data of the frame. Copies go into an encoder before the work of the frame. The first copy makes
+    /// the encoder. With `always`, the encoder is also made for the passes of the cache of shadows.
     fn write_frame_data(&mut self, always: bool) -> Option<wgpu::CommandEncoder> {
         if self.frame_data_is_empty() && self.replaced.is_empty() && !always {
             return None;
@@ -2888,9 +2945,8 @@ impl Renderer {
         let mut writer = DataWriter {
             device: &self.device,
             frame: &mut self.frame,
-            encoder: self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("compositor_renderer frame data"),
-            }),
+            encoder: None,
+            in_place: self.frame_data_in_place,
         };
         let instance_data: [&[u8]; 4] = [
             bytemuck::cast_slice(&self.instances),
@@ -2921,7 +2977,7 @@ impl Renderer {
             ),
         ] {
             for (buffer, chunk) in buffers.iter().zip(data.chunks(per_buffer)) {
-                writer.buffer(buffer, chunk);
+                writer.vertex_buffer(buffer, chunk);
             }
         }
         let blur_instances: &[u8] = bytemuck::cast_slice(&self.blur_instances);
@@ -2931,10 +2987,10 @@ impl Renderer {
         let gradient_row = GRADIENT_TEXTURE_WIDTH * size_of::<[f32; 4]>() as u32;
         let kernel_row = KERNEL_TEXTURE_WIDTH * size_of::<[f32; 4]>() as u32;
         if let Some(buffer) = &self.blur_buffer {
-            writer.buffer(buffer, blur_instances);
+            writer.vertex_buffer(buffer, blur_instances);
         }
         if let Some(buffer) = &self.filter_buffer {
-            writer.buffer(buffer, filter_instances);
+            writer.vertex_buffer(buffer, filter_instances);
         }
         if let Some(texture) = &self.gradient_texture {
             writer.texel_rows(&texture.texture, gradient_row, gradient_texels);
@@ -2955,9 +3011,9 @@ impl Renderer {
         for replaced in &self.replaced {
             match replaced {
                 // The bytes that fit, which are those of the passes recorded with it.
-                Replaced::Instances(kind, buffer) => writer.buffer(buffer, instance_data[*kind]),
-                Replaced::Blurs(buffer) => writer.buffer(buffer, blur_instances),
-                Replaced::Filters(buffer) => writer.buffer(buffer, filter_instances),
+                Replaced::Instances(kind, buffer) => writer.vertex_buffer(buffer, instance_data[*kind]),
+                Replaced::Blurs(buffer) => writer.vertex_buffer(buffer, blur_instances),
+                Replaced::Filters(buffer) => writer.vertex_buffer(buffer, filter_instances),
                 Replaced::Gradients(texture) => writer.texel_rows(texture, gradient_row, gradient_texels),
                 Replaced::Kernels(texture) => writer.texel_rows(texture, kernel_row, kernel_texels),
                 Replaced::Alphas(index, texture) => {
@@ -2967,24 +3023,63 @@ impl Renderer {
                 }
             }
         }
-        Some(writer.encoder)
+        if always {
+            writer.encoder();
+        }
+        writer.encoder
     }
 
-    /// Empties the arrays of the frame's data after a flush, and drops the buffers of instances that a larger frame
-    /// needed before.
-    fn end_frame_data(&mut self) {
-        self.drop_idle_frame_data();
-        for (buffers, count, per_buffer) in [
-            (&mut self.instance_buffers, self.instances.len(), INSTANCES_PER_BUFFER),
-            (&mut self.quad_buffers, self.quads.len(), QUADS_PER_BUFFER),
-            (&mut self.image_buffers, self.images.len(), IMAGES_PER_BUFFER),
+    /// Empties the arrays of the frame's data after a flush. In-place buffers go back to the pool. The first size
+    /// of each kind stays for the next frame.
+    fn end_frame_data(&mut self, submitted: bool) {
+        if submitted {
+            self.drop_idle_frame_data();
+        }
+        for ((buffers, count, per_buffer, size), first) in [
+            (
+                &mut self.instance_buffers,
+                self.instances.len(),
+                INSTANCES_PER_BUFFER,
+                size_of::<Instance>(),
+            ),
+            (
+                &mut self.quad_buffers,
+                self.quads.len(),
+                QUADS_PER_BUFFER,
+                size_of::<QuadInstance>(),
+            ),
+            (
+                &mut self.image_buffers,
+                self.images.len(),
+                IMAGES_PER_BUFFER,
+                size_of::<ImageInstance>(),
+            ),
             (
                 &mut self.shadow_buffers,
                 self.shadow_instances.len(),
                 SHADOWS_PER_BUFFER,
+                size_of::<ShadowInstance>(),
             ),
-        ] {
-            buffers.truncate(count.div_ceil(per_buffer).max(1));
+        ]
+        .into_iter()
+        .zip(&mut self.first_instance_buffers.entries)
+        {
+            if self.frame_data_in_place {
+                if let Some(buffer) = buffers.first() {
+                    *first = buffer.size() as usize / size;
+                }
+                buffers.clear();
+            } else if submitted {
+                buffers.truncate(count.div_ceil(per_buffer).max(1));
+            }
+        }
+        if self.frame_data_in_place {
+            if let Some(buffer) = self.blur_buffer.take() {
+                self.first_instance_buffers.blur_bytes = buffer.size();
+            }
+            if let Some(buffer) = self.filter_buffer.take() {
+                self.first_instance_buffers.filter_bytes = buffer.size();
+            }
         }
         self.instances.clear();
         self.quads.clear();
@@ -3934,38 +4029,56 @@ fn list_data_bytes(
 /// Makes the buffer at least `bytes` large, in powers of two, where it is smaller. Returns the buffer that a new one
 /// replaced.
 fn grow_buffer(
-    device: &wgpu::Device,
-    counters: &mut FrameCounters,
     buffer: &mut Option<wgpu::Buffer>,
     bytes: u64,
-    label: &str,
+    first: u64,
+    create: impl FnOnce(u64) -> wgpu::Buffer,
 ) -> Option<wgpu::Buffer> {
     if bytes == 0 || buffer.as_ref().is_some_and(|buffer| buffer.size() >= bytes) {
         return None;
     }
-    counters.buffers_made += 1;
-    buffer.replace(device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size: bytes.next_power_of_two().max(FIRST_BUFFER_SIZE),
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    }))
+    buffer.replace(create(bytes.next_power_of_two().max(FIRST_BUFFER_SIZE).max(first)))
 }
 
-/// Records copies of the data of the frame through staging buffers.
+/// Writes instances into mapped buffers and records copies through staging buffers.
 struct DataWriter<'r> {
     device: &'r wgpu::Device,
     frame: &'r mut PendingFrame,
-    encoder: wgpu::CommandEncoder,
+    encoder: Option<wgpu::CommandEncoder>,
+    in_place: bool,
 }
 
 impl DataWriter<'_> {
+    fn encoder(&mut self) -> &mut wgpu::CommandEncoder {
+        self.encoder.get_or_insert_with(|| {
+            self.frame.counters.early_encoders = self.frame.counters.early_encoders.saturating_add(1);
+            self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("compositor_renderer frame data"),
+            })
+        })
+    }
+
+    /// Writes the bytes that fit into the start of a vertex buffer.
+    fn vertex_buffer(&mut self, buffer: &wgpu::Buffer, bytes: &[u8]) {
+        if !self.in_place {
+            self.buffer(buffer, bytes);
+            return;
+        }
+        let size = bytes.len().min(buffer.size() as usize);
+        if size > 0
+            && let Ok(mut view) = buffer.get_mapped_range_mut(..size as u64)
+        {
+            view.slice(..).copy_from_slice(&bytes[..size]);
+            self.frame.counters.in_place_bytes = self.frame.counters.in_place_bytes.saturating_add(size as u64);
+        }
+    }
+
     /// Writes the bytes that fit into the start of the buffer, in parts that fit a staging buffer.
     fn buffer(&mut self, buffer: &wgpu::Buffer, bytes: &[u8]) {
         let size = bytes.len().min(buffer.size() as usize);
-        let frame = &mut *self.frame;
-        let part_size = frame.staging.max_write();
+        let part_size = self.frame.staging.max_write();
         for (index, part) in bytes[..size].chunks(part_size).enumerate() {
+            let frame = &mut *self.frame;
             let staged = frame
                 .staging
                 .write(self.device, &mut frame.counters, part.len() as u64, |mut staging| {
@@ -3975,8 +4088,13 @@ impl DataWriter<'_> {
                 return;
             };
             frame.counters.copies += 1;
-            self.encoder
-                .copy_buffer_to_buffer(&staging, offset, buffer, (index * part_size) as u64, part.len() as u64);
+            self.encoder().copy_buffer_to_buffer(
+                &staging,
+                offset,
+                buffer,
+                (index * part_size) as u64,
+                part.len() as u64,
+            );
         }
     }
 
@@ -4002,7 +4120,7 @@ impl DataWriter<'_> {
                 return;
             };
             frame.counters.copies += 1;
-            self.encoder.copy_buffer_to_texture(
+            self.encoder().copy_buffer_to_texture(
                 wgpu::TexelCopyBufferInfo {
                     buffer: &staging,
                     layout: wgpu::TexelCopyBufferLayout {

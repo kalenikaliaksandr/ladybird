@@ -182,7 +182,8 @@ impl GpuDevice {
         // `Renderer::supports_lcd_masks()`.
         let descriptor = wgpu::DeviceDescriptor {
             label: Some("Compositor"),
-            required_features: adapter.features() & wgpu::Features::DUAL_SOURCE_BLENDING,
+            required_features: adapter.features()
+                & (wgpu::Features::DUAL_SOURCE_BLENDING | wgpu::Features::MAPPABLE_PRIMARY_BUFFERS),
             required_limits: limits(&adapter),
             memory_hints: memory_hints(),
             ..Default::default()

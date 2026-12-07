@@ -465,7 +465,9 @@ impl Counter for FrameCounters {
         self.render_passes += other.render_passes;
         self.origin_flushes = self.origin_flushes.saturating_add(other.origin_flushes);
         self.copies += other.copies;
+        self.early_encoders = self.early_encoders.saturating_add(other.early_encoders);
         self.staging_bytes += other.staging_bytes;
+        self.in_place_bytes = self.in_place_bytes.saturating_add(other.in_place_bytes);
         self.buffers_made += other.buffers_made;
         self.data_textures_made += other.data_textures_made;
     }
@@ -475,7 +477,9 @@ impl Counter for FrameCounters {
         self.render_passes.write_json("render_passes", json);
         self.origin_flushes.write_json("origin_flushes", json);
         self.copies.write_json("staging_copies", json);
+        self.early_encoders.write_json("early_encoders", json);
         self.staging_bytes.write_json("staging_bytes", json);
+        self.in_place_bytes.write_json("in_place_bytes", json);
         self.buffers_made.write_json("buffers_made", json);
         self.data_textures_made.write_json("data_textures_made", json);
     }
@@ -3392,7 +3396,9 @@ fn counters_between(earlier: &FrameCounters, later: &FrameCounters) -> FrameCoun
         render_passes: later.render_passes - earlier.render_passes,
         origin_flushes: later.origin_flushes - earlier.origin_flushes,
         copies: later.copies - earlier.copies,
+        early_encoders: later.early_encoders - earlier.early_encoders,
         staging_bytes: later.staging_bytes - earlier.staging_bytes,
+        in_place_bytes: later.in_place_bytes - earlier.in_place_bytes,
         buffers_made: later.buffers_made - earlier.buffers_made,
         data_textures_made: later.data_textures_made - earlier.data_textures_made,
         shadow_region_passes: later.shadow_region_passes - earlier.shadow_region_passes,

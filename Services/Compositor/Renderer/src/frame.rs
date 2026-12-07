@@ -17,9 +17,9 @@
 //!    that buffer into the texture at the place of the call.
 //! 3. The data of the draw lists and blurs (instances, coverage bytes, gradient data and kernels) goes
 //!    into arrays that grow through the frame. Each list has its own range of them, so no list changes the data of
-//!    another. The flush copies the arrays into the buffers and textures that the passes read, in a command buffer
-//!    that comes before the one of the frame. A buffer or texture that the frame outgrows is replaced, and the flush
-//!    also fills the old one, for the passes that were recorded with it.
+//!    another. The flush writes instances into mapped vertex buffers where the renderer uses them. Other data goes
+//!    through staging buffers, with copies in a command buffer before the one of the frame. The flush also fills
+//!    each buffer or texture that the frame outgrows, for the passes that were recorded with it.
 //! 4. A draw list into the target of the render pass that was recorded last continues that pass, unless it needs
 //!    passes of its own first. Any other work ends the pass.
 //! 5. A draw list that only clears its whole target records no pass: the next draw list into that target begins its
@@ -32,7 +32,7 @@
 //!    a texture between queue families.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 const LIST_LABEL: &str = "compositor_renderer draw list";
@@ -41,9 +41,10 @@ const LIST_LABEL: &str = "compositor_renderer draw list";
 /// that a submission reads waits for the GPU before the next write, so each submission in flight holds at least one.
 const CHUNK_SIZE: u64 = 256 << 10;
 
-/// Staging buffers that no write used for this long are dropped, and the free ones take at most STAGING_FREE_BUDGET
-/// bytes, the oldest going first. A time, not a number of flushes, as a caller can flush many times in a frame.
+/// Free staging and instance buffers that no write used for this long are dropped. A caller can flush many times in
+/// a frame, so the limit is a time.
 const STAGING_KEEP_TIME: Duration = Duration::from_secs(2);
+/// The byte limit of each pool of free buffers. The oldest go first to keep the sizes of recent writes.
 const STAGING_FREE_BUDGET: u64 = 8 << 20;
 
 /// The most bytes that one write into a staging buffer takes, where the device allows buffers that large. Larger
@@ -72,8 +73,12 @@ pub struct FrameCounters {
     pub origin_flushes: u64,
     /// Copies recorded from staging buffers into textures and buffers.
     pub copies: u64,
+    /// Flushes that made an encoder before the frame's encoder.
+    pub early_encoders: u64,
     /// Bytes written into staging buffers.
     pub staging_bytes: u64,
+    /// Bytes written into mapped vertex buffers.
+    pub in_place_bytes: u64,
     /// Buffers that the renderer made: staging buffers, buffers of instances and the buffers of read backs.
     pub buffers_made: u64,
     /// Textures that the renderer made for the data of its passes: the data, kernel and coverage textures.
@@ -228,6 +233,150 @@ impl StagingRing {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InstanceBufferState {
+    Free,
+    Taken,
+    InFlight,
+}
+
+enum MapResult {
+    Pending,
+    Ready,
+    Failed,
+}
+
+struct InstanceBuffer {
+    buffer: wgpu::Buffer,
+    state: InstanceBufferState,
+    last_used: Instant,
+    map_result: Arc<AtomicU8>,
+}
+
+/// Vertex buffers that the CPU fills while mapped and the GPU reads after the flush unmaps them.
+#[derive(Default)]
+pub(crate) struct InstanceBufferPool {
+    buffers: Vec<InstanceBuffer>,
+}
+
+impl InstanceBufferPool {
+    /// Takes a mapped buffer of this size for the pending frame.
+    pub(crate) fn take(
+        &mut self,
+        device: &wgpu::Device,
+        counters: &mut FrameCounters,
+        size: u64,
+        label: &str,
+    ) -> wgpu::Buffer {
+        self.reclaim();
+        let now = Instant::now();
+        if let Some(entry) = self
+            .buffers
+            .iter_mut()
+            .find(|entry| entry.state == InstanceBufferState::Free && entry.buffer.size() == size)
+        {
+            entry.state = InstanceBufferState::Taken;
+            entry.last_used = now;
+            return entry.buffer.clone();
+        }
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::VERTEX,
+            mapped_at_creation: true,
+        });
+        counters.buffers_made = counters.buffers_made.saturating_add(1);
+        self.buffers.push(InstanceBuffer {
+            buffer: buffer.clone(),
+            state: InstanceBufferState::Taken,
+            last_used: now,
+            map_result: Arc::new(AtomicU8::new(MapResult::Pending as u8)),
+        });
+        buffer
+    }
+
+    pub(crate) fn unmap_taken(&mut self) {
+        for entry in &self.buffers {
+            if entry.state == InstanceBufferState::Taken {
+                entry.buffer.unmap();
+            }
+        }
+    }
+
+    pub(crate) fn map_again(&mut self) {
+        for entry in &mut self.buffers {
+            if entry.state == InstanceBufferState::Taken {
+                entry.state = InstanceBufferState::InFlight;
+                let map_result = entry.map_result.clone();
+                map_result.store(MapResult::Pending as u8, Ordering::Release);
+                entry.buffer.map_async(wgpu::MapMode::Write, .., move |result| {
+                    let result = if result.is_ok() {
+                        MapResult::Ready
+                    } else {
+                        MapResult::Failed
+                    };
+                    map_result.store(result as u8, Ordering::Release);
+                });
+            }
+        }
+        self.trim_free();
+    }
+
+    /// Gives back the buffers of a frame that was not submitted. They are still mapped.
+    pub(crate) fn return_taken(&mut self) {
+        for entry in &mut self.buffers {
+            if entry.state == InstanceBufferState::Taken {
+                entry.state = InstanceBufferState::Free;
+            }
+        }
+        self.trim_free();
+    }
+
+    fn reclaim(&mut self) {
+        self.buffers.retain_mut(|entry| {
+            if entry.state == InstanceBufferState::InFlight {
+                let result = entry.map_result.load(Ordering::Acquire);
+                if result == MapResult::Failed as u8 {
+                    return false;
+                }
+                if result == MapResult::Ready as u8 {
+                    entry.state = InstanceBufferState::Free;
+                }
+            }
+            true
+        });
+    }
+
+    fn trim_free(&mut self) {
+        self.reclaim();
+        let now = Instant::now();
+        self.buffers.retain(|entry| {
+            entry.state != InstanceBufferState::Free || now.duration_since(entry.last_used) < STAGING_KEEP_TIME
+        });
+        self.buffers.sort_by_key(|entry| std::cmp::Reverse(entry.last_used));
+        let mut free_bytes = 0u64;
+        self.buffers.retain(|entry| {
+            if entry.state != InstanceBufferState::Free {
+                return true;
+            }
+            free_bytes = free_bytes.saturating_add(entry.buffer.size());
+            free_bytes <= STAGING_FREE_BUDGET
+        });
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.buffers
+            .iter()
+            .map(|entry| entry.buffer.size())
+            .fold(0, u64::saturating_add)
+    }
+
+    /// Drops the pool after a flush. wgpu keeps the buffers in flight until the GPU is done with them.
+    pub(crate) fn clear(&mut self) {
+        self.buffers.clear();
+    }
+}
+
 /// The render pass that the frame recorded last, or the clear that waits for one.
 enum Pass {
     None,
@@ -252,6 +401,7 @@ pub(crate) struct PendingFrame {
     /// Command buffers of the caller that go first in the submission.
     first: Vec<wgpu::CommandBuffer>,
     pub(crate) staging: StagingRing,
+    pub(crate) instance_buffers: InstanceBufferPool,
     pub(crate) counters: FrameCounters,
     /// See `begin_render_pass()`.
     pub(crate) clear_alone: bool,
@@ -264,6 +414,7 @@ impl PendingFrame {
             encoder: None,
             first: Vec::new(),
             staging: StagingRing::new(device),
+            instance_buffers: InstanceBufferPool::default(),
             counters: FrameCounters::default(),
             clear_alone,
         }
