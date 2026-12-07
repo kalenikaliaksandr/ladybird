@@ -12,16 +12,16 @@
 //! light into CIE XYZ with the D50 white point, which ICC.1 calls the profile connection space. This model covers the
 //! CICP code points of ITU-T H.273 and the common ICC profiles. It cannot express:
 //! - profiles with lookup tables: the AToB and BToA tags of ICC.1 (lutAToBType, lutBToAType, lut8Type, lut16Type);
-//! - profiles whose three channels have different tone curves;
 //! - profiles of other color models than RGB, such as gray or CMYK.
 //!
 //! A caller falls back to another renderer for these.
 //!
 //! The conversion happens when a draw reads the texels: the texels are filtered as they are stored, and the filtered
-//! color is converted, as Skia does. A conversion keeps values outside of 0 to 1 until the target clamps them.
+//! color is converted.
 
 use crate::geometry::{Matrix3, apply, invert, multiply};
 use ak::math::pow;
+use std::sync::Arc;
 
 /// The color space of the pixels of an image or a video frame.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -49,13 +49,12 @@ pub enum TransferFunction {
     /// display whose peak is `peak` cd/m^2, scaled so that `white` cd/m^2 maps to 1. The OOTF reads the luminance of
     /// the BT.2020 primaries.
     Hlg { white: f32, peak: f32, system_gamma: f32 },
-    /// Samples of the curve at evenly spaced encoded values from 0 to 1, as a curveType tag of ICC.1 with a table holds
-    /// them. Values between samples are interpolated linearly. Encoded values outside of 0 to 1 count as 0 or 1. It
-    /// has from 2 to `MAX_TABLE_SAMPLES` samples.
-    Table(Vec<f32>),
+    /// One table for each of red, green and blue. Each has 2 to `MAX_TABLE_SAMPLES` samples, spaced evenly from 0 to 1.
+    /// Values between samples are interpolated linearly. Encoded values outside of 0 to 1 count as 0 or 1.
+    Table([Arc<[f32]>; 3]),
 }
 
-/// The most samples of a `TransferFunction::Table`.
+/// The most samples per channel, to limit the payload to 1,024 texels per channel.
 pub const MAX_TABLE_SAMPLES: usize = 4096;
 
 /// The parametric curve of ICC.1, section 10.18: linear = c * x + f for x < d, and (a * x + b)^g + e otherwise.
@@ -138,9 +137,9 @@ const TABLE: f32 = 3.0;
 pub(crate) const CONVERSION_TEXELS: usize = 6;
 
 /// The data of the conversion from the color space to linear light in the primaries whose map to XYZ D50 is
-/// `destination_to_xyz_d50`, see source_color.wgsl: a header, two texels of parameters of the transfer function, the
-/// rows of the matrix, and the samples of a table. Returns None if the color space has a value that is not finite, a
-/// matrix that cannot be inverted, or a table of the wrong length.
+/// `destination_to_xyz_d50`, see source_color.wgsl. The header and two transfer texels come before the three matrix
+/// rows. For tables, the transfer texels hold the offsets from the header and the sample counts, in RGB order.
+/// The samples follow the matrix, four per texel. Equal tables share an offset.
 pub(crate) fn conversion_texels(
     to_xyz_d50: &[[f32; 3]; 3],
     transfer: &TransferFunction,
@@ -184,22 +183,33 @@ pub(crate) fn conversion_texels(
                 0.0,
             ]);
         }
-        TransferFunction::Table(samples) => {
-            if !(2..=MAX_TABLE_SAMPLES).contains(&samples.len()) {
-                return None;
-            }
-            texels.push([TABLE, samples.len() as f32, 0.0, 0.0]);
+        TransferFunction::Table(_) => {
+            texels.push([TABLE, 0.0, 0.0, 0.0]);
             texels.push([0.0; 4]);
             texels.push([0.0; 4]);
         }
     }
     texels.extend(to_destination.map(|row| [row[0] as f32, row[1] as f32, row[2] as f32, 0.0]));
-    if let TransferFunction::Table(samples) = transfer {
-        texels.extend(
-            samples
-                .chunks(4)
-                .map(|chunk| std::array::from_fn(|i| chunk.get(i).copied().unwrap_or(0.0))),
-        );
+    if let TransferFunction::Table(tables) = transfer {
+        for (channel, samples) in tables.iter().enumerate() {
+            if !(2..=MAX_TABLE_SAMPLES).contains(&samples.len()) {
+                return None;
+            }
+            texels[2][channel] = samples.len() as f32;
+            if let Some(previous) = tables[..channel]
+                .iter()
+                .position(|table| Arc::ptr_eq(table, samples) || table == samples)
+            {
+                texels[1][channel] = texels[1][previous];
+                continue;
+            }
+            texels[1][channel] = texels.len() as f32;
+            texels.extend(
+                samples
+                    .chunks(4)
+                    .map(|chunk| std::array::from_fn(|i| chunk.get(i).copied().unwrap_or(0.0))),
+            );
+        }
     }
     texels.iter().flatten().all(|value| value.is_finite()).then_some(texels)
 }

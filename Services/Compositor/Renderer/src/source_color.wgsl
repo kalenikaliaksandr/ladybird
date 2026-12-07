@@ -86,12 +86,10 @@ fn source_to_linear(color: vec3<f32>, header: u32) -> vec3<f32> {
             linear = scene * pow(max(luminance, 0.0), first.y) * first.x;
         }
         case TRANSFER_TABLE: {
-            let count = u32(head.y);
-            let samples = header + 6u;
             linear = vec3<f32>(
-                table_curve(color.r, samples, count),
-                table_curve(color.g, samples, count),
-                table_curve(color.b, samples, count),
+                table_curve(color.r, header + u32(first.x), u32(second.x)),
+                table_curve(color.g, header + u32(first.y), u32(second.y)),
+                table_curve(color.b, header + u32(first.z), u32(second.z)),
             );
         }
         default: {

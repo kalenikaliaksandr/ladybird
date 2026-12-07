@@ -1917,11 +1917,11 @@ impl<'a> Runner<'_, 'a> {
         // data of the conversion in the data texture.
         let conversion = match texture.state().conversion.as_deref() {
             Some(conversion) => {
-                let header = self.data.len() as u32;
-                self.data.extend_from_slice(conversion);
-                if self.data.len() > self.data_capacity {
+                if conversion.len() > self.data_capacity.saturating_sub(self.data.len()) {
                     return Err(DoesNotFit);
                 }
+                let header = self.data.len() as u32;
+                self.data.extend_from_slice(conversion);
                 header + 1
             }
             None => 0,

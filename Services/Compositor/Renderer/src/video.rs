@@ -573,7 +573,7 @@ fn parameters(frame: &VideoFrame<'_>, layout: PlaneLayout) -> Result<Parameters,
         let ColorSpace::Rgb { to_xyz_d50, transfer } = frame.color_space else {
             return Err(FrameError::Invalid);
         };
-        // The texels of a table do not fit the parameters.
+        // A tone map has room for only the six fixed conversion texels.
         if matches!(transfer, TransferFunction::Table(_)) {
             return Err(FrameError::Invalid);
         }
