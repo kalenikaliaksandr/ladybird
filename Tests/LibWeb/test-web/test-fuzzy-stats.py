@@ -65,6 +65,7 @@ def run_case(binary, source, root, name, write_stats):
         {
             "test": TEST,
             "mode": "Ref",
+            "painter": "skia-cpu",
             "reference": (root / REFERENCE).as_uri(),
             "run": 1,
             "width": 800,

@@ -58,7 +58,7 @@ void Application::create_platform_arguments(Core::ArgsParser& args_parser)
         .argument_mode = Core::ArgsParser::OptionArgumentMode::Required,
         .help_string = "Require a painter for the run",
         .long_name = "painter",
-        .value_name = "default|software|metal|gpu|any",
+        .value_name = "default|software|metal|gpu|reference|any",
         .accept_value = [&](StringView value) {
             if (value == "default"sv)
                 painter_requirement = PainterRequirement::Default;
@@ -68,6 +68,8 @@ void Application::create_platform_arguments(Core::ArgsParser& args_parser)
                 painter_requirement = PainterRequirement::Metal;
             else if (value == "gpu"sv)
                 painter_requirement = PainterRequirement::GPU;
+            else if (value == "reference"sv)
+                painter_requirement = PainterRequirement::Reference;
             else if (value == "any"sv)
                 painter_requirement = PainterRequirement::Any;
             else

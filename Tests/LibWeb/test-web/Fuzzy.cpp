@@ -68,6 +68,28 @@ bool fuzzy_budget_fits(FuzzyMatch const& budget, FuzzyDifference const& differen
         && difference.pixels_above(min(budget.color_value_error.maximum_value, NumericLimits<u8>::max())) <= budget.second_tier->max_pixels;
 }
 
+static void report_fuzzy_mismatch(URL::URL const& test_url, FuzzyMatch const& match, FuzzyDifference const& difference, StringView suffix)
+{
+    auto maximum_error = difference.largest();
+    auto pixel_error_count = difference.pixels_above(0);
+    if (auto const& second_tier = match.second_tier; second_tier.has_value()) {
+        auto first_tier_maximum = match.color_value_error.maximum_value;
+        auto first_tier_pixels = match.pixel_error_count.maximum_value;
+        auto pixels_above_first_tier = difference.pixels_above(min(first_tier_maximum, NumericLimits<u8>::max()));
+        if (maximum_error > second_tier->max_difference)
+            warnln("{}: Fuzzy mismatch: maximum error {} is above {}{}", test_url, maximum_error, second_tier->max_difference, suffix);
+        if (pixel_error_count > first_tier_pixels)
+            warnln("{}: Fuzzy mismatch: pixel error count {} is above {}{}", test_url, pixel_error_count, first_tier_pixels, suffix);
+        if (pixels_above_first_tier > second_tier->max_pixels)
+            warnln("{}: Fuzzy mismatch: {} pixels have an error above {}, the limit is {}{}", test_url, pixels_above_first_tier, first_tier_maximum, second_tier->max_pixels, suffix);
+    } else {
+        if (!match.color_value_error.contains(maximum_error))
+            warnln("{}: Fuzzy mismatch: maximum error {} is outside {}{}", test_url, maximum_error, match.color_value_error, suffix);
+        if (!match.pixel_error_count.contains(pixel_error_count))
+            warnln("{}: Fuzzy mismatch: pixel error count {} is outside {}{}", test_url, pixel_error_count, match.pixel_error_count, suffix);
+    }
+}
+
 // https://web-platform-tests.org/writing-tests/reftests.html#fuzzy-matching
 bool fuzzy_screenshot_match(
     URL::URL const& test_url,
@@ -76,6 +98,7 @@ bool fuzzy_screenshot_match(
     Gfx::Bitmap const& bitmap_b,
     ReadonlySpan<FuzzyMatch> fuzzy_matches,
     bool should_match,
+    Optional<FuzzyBudget const&> painter_budget,
     FuzzyDifference* difference)
 {
     auto diff = fuzzy_difference(bitmap_a, bitmap_b);
@@ -103,26 +126,15 @@ bool fuzzy_screenshot_match(
     auto matches = fuzzy_match.has_value() && fuzzy_budget_fits(*fuzzy_match, *diff);
     if (matches || !should_match)
         return matches;
+    if (painter_budget.has_value() && fuzzy_budget_fits(painter_budget->match, *diff))
+        return true;
 
-    auto pixel_error_count = diff->pixels_above(0);
-    if (!fuzzy_match.has_value()) {
-        warnln("{}: Screenshot mismatch: pixel error count {}, with maximum error {}. (No fuzzy config defined)", test_url, pixel_error_count, maximum_error);
-    } else if (auto const& second_tier = fuzzy_match->second_tier; second_tier.has_value()) {
-        auto first_tier_maximum = fuzzy_match->color_value_error.maximum_value;
-        auto first_tier_pixels = fuzzy_match->pixel_error_count.maximum_value;
-        auto pixels_above_first_tier = diff->pixels_above(min(first_tier_maximum, NumericLimits<u8>::max()));
-        if (maximum_error > second_tier->max_difference)
-            warnln("{}: Fuzzy mismatch: maximum error {} is above {}", test_url, maximum_error, second_tier->max_difference);
-        if (pixel_error_count > first_tier_pixels)
-            warnln("{}: Fuzzy mismatch: pixel error count {} is above {}", test_url, pixel_error_count, first_tier_pixels);
-        if (pixels_above_first_tier > second_tier->max_pixels)
-            warnln("{}: Fuzzy mismatch: {} pixels have an error above {}, the limit is {}", test_url, pixels_above_first_tier, first_tier_maximum, second_tier->max_pixels);
-    } else {
-        if (!fuzzy_match->color_value_error.contains(maximum_error))
-            warnln("{}: Fuzzy mismatch: maximum error {} is outside {}", test_url, maximum_error, fuzzy_match->color_value_error);
-        if (!fuzzy_match->pixel_error_count.contains(pixel_error_count))
-            warnln("{}: Fuzzy mismatch: pixel error count {} is outside {}", test_url, pixel_error_count, fuzzy_match->pixel_error_count);
-    }
+    if (fuzzy_match.has_value())
+        report_fuzzy_mismatch(test_url, *fuzzy_match, *diff, {});
+    else if (!painter_budget.has_value())
+        warnln("{}: Screenshot mismatch: pixel error count {}, with maximum error {}. (No fuzzy config defined)", test_url, diff->pixels_above(0), maximum_error);
+    if (painter_budget.has_value())
+        report_fuzzy_mismatch(test_url, painter_budget->match, *diff, ByteString::formatted(" ({})", painter_budget->source));
 
     return false;
 }

@@ -7,6 +7,7 @@
 #pragma once
 
 #include <AK/Array.h>
+#include <AK/ByteString.h>
 #include <AK/Error.h>
 #include <AK/Optional.h>
 #include <AK/String.h>
@@ -35,6 +36,11 @@ struct FuzzyMatch {
     Optional<FuzzyTier> second_tier;
 };
 
+struct FuzzyBudget {
+    FuzzyMatch match;
+    ByteString source;
+};
+
 struct FuzzyDifference {
     Array<u64, 256> counts {};
 
@@ -51,6 +57,7 @@ bool fuzzy_screenshot_match(
     Gfx::Bitmap const&,
     ReadonlySpan<FuzzyMatch>,
     bool should_match,
+    Optional<FuzzyBudget const&> painter_budget,
     FuzzyDifference* difference = nullptr);
 ErrorOr<FuzzyMatch> parse_fuzzy_match(Optional<URL::URL const&> reference, String const&);
 ErrorOr<FuzzyRange> parse_fuzzy_range(String const&);

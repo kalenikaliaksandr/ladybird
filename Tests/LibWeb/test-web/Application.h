@@ -21,6 +21,7 @@ enum class PainterRequirement {
     Software,
     Metal,
     GPU,
+    Reference,
     Any,
 };
 
