@@ -15,13 +15,13 @@
 
 use crate::coverage::{Coverage, TILE_BYTES, TileRun};
 use crate::draw::IntRect;
-use crate::flatten::DevicePath;
+use crate::flatten::{BuildRefusal, DevicePath};
 use vello_common::fearless_simd::Level;
 use vello_common::flatten::{self, FlattenCtx, Line};
 use vello_common::geometry::RectU16;
 use vello_common::kurbo::Affine;
 use vello_common::peniko::Fill;
-use vello_common::strip;
+use vello_common::strip::{self, Strip};
 use vello_common::tile::{MAX_LINES_PER_PATH, Tile, Tiles};
 
 pub use crate::flatten::DEFAULT_TOLERANCE;
@@ -40,6 +40,18 @@ pub const DEFAULT_MAX_LINES: usize = 1 << 18;
 /// The most lines with a part left of the clip rect that can reach one row of tiles. The strip generator adds the
 /// winding of each such line to a 16-bit sum per row, once per line and row.
 pub const MAX_LINES_LEFT_OF_CLIP_PER_ROW: u32 = i16::MAX as u32;
+
+/// The most tiles that the lines of one fill can reach, as `tile_count_estimate()` counts them before the strip
+/// generator makes them. A fill that reaches more covers no pixel. The strip generator makes at most about half the
+/// estimate, each tile of 8 bytes: a fill of lines that reach some 16 million tiles took 0.4 seconds and 130 MiB at its
+/// peak. The tiles grow with the lengths of the edges of a fill, and the fills of the tests of LibWeb and of the
+/// benchmark pages reach at most 211,478.
+pub const MAX_TILES: u64 = 1 << 24;
+
+/// The most bytes that each scratch buffer of the rasterizer keeps from one fill for the next. A buffer that a larger
+/// fill made larger is given back when the fill ends, so that one very large fill does not keep its memory for as long
+/// as the rasterizer lives.
+const MOST_RETAINED_SCRATCH_BYTES: usize = 4 << 20;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Point {
@@ -118,7 +130,9 @@ pub enum FillRule {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FillRefusal {
     /// After flattening and after dropping the lines that cannot change a pixel of the clip rect, the path has more
-    /// lines than the limit of `PathRasterizer::set_max_lines()`.
+    /// lines than the limit of `PathRasterizer::set_max_lines()`. The flattening stops once the lines are more than the
+    /// limit, so `lines` can be less than all the lines of the path. One curve alone that needs more lines than the
+    /// limit also refuses the fill.
     TooManyLines { lines: usize, limit: usize },
     /// More than `MAX_LINES_LEFT_OF_CLIP_PER_ROW` lines with a part left of the clip rect reach the row of tiles that
     /// starts at pixel row `4 * row` of the clip rect.
@@ -213,8 +227,8 @@ impl PathRasterizer {
     }
 
     /// Writes the coverage of the path in the pixels of the clip rect into `out`. Open subpaths close with a line, as
-    /// fills do. A path or transform with a value that is not finite draws nothing. A clip rect is cut to at most
-    /// `MAX_CLIP_SIZE` pixels on each side.
+    /// fills do. A path or transform with a value that is not finite draws nothing, as do lines that reach more than
+    /// `MAX_TILES` tiles. A clip rect is cut to at most `MAX_CLIP_SIZE` pixels on each side.
     ///
     /// The fill is refused, and `out` is empty, in two cases:
     /// - The path has more lines than the limit of `set_max_lines()`, `DEFAULT_MAX_LINES` by default.
@@ -228,13 +242,26 @@ impl PathRasterizer {
         clip: IntRect,
         out: &mut Coverage,
     ) -> Result<(), FillRefusal> {
+        let result = self.fill_in_strips(path, transform, fill_rule, clip, out);
+        self.give_back_scratch_memory();
+        result
+    }
+
+    fn fill_in_strips(
+        &mut self,
+        path: impl IntoIterator<Item = PathElement>,
+        transform: &AffineTransform,
+        fill_rule: FillRule,
+        clip: IntRect,
+        out: &mut Coverage,
+    ) -> Result<(), FillRefusal> {
         let clip = IntRect {
             width: clip.width.min(MAX_CLIP_SIZE),
             height: clip.height.min(MAX_CLIP_SIZE),
             ..clip
         };
         out.reset(clip);
-        if clip.width <= 0 || clip.height <= 0 || !self.path.build(path, transform, clip) {
+        if clip.width <= 0 || clip.height <= 0 || !self.build_path(path, transform, clip)? {
             return Ok(());
         }
         let (width, height) = (clip.width as u16, clip.height as u16);
@@ -253,6 +280,9 @@ impl PathRasterizer {
             });
         }
         self.check_lines_left_of_clip(height)?;
+        if self.reaches_too_many_tiles(width, height) {
+            return Ok(());
+        }
         self.tiles
             .make_tiles_analytic_aa(self.level, &self.lines, width, height);
         self.tiles.sort_tiles();
@@ -315,7 +345,10 @@ impl PathRasterizer {
         if result.is_ok() {
             out.take_means_of_samples(&samples);
         }
-        self.samples = samples;
+        let samples_bytes = samples.strips.capacity() * size_of::<Strip>() + samples.alphas.capacity();
+        if samples_bytes <= MOST_RETAINED_SCRATCH_BYTES {
+            self.samples = samples;
+        }
         result
     }
 
@@ -323,9 +356,23 @@ impl PathRasterizer {
     /// elsewhere, as a fill without antialiasing is drawn for `shape-rendering: crispEdges`. A center that lies exactly
     /// on an edge is inside at an edge on the right or the bottom of the shape, and outside at an edge on its left or
     /// top, as for `Draw::FillRect` without antialiasing. The curves become lines as for `fill()`. The fill is refused
-    /// only for too many lines, see `set_max_lines()`. Tiles that all their rows cover are runs of the strips, as in
-    /// `fill()`. It takes 1.1 to 1.8 times the time of `fill()` for the same paths.
+    /// only for too many lines, see `set_max_lines()`. Lines that reach more than `MAX_TILES` tiles draw nothing, which
+    /// bounds the crossings of the lines with the rows of pixels. Tiles that all their rows cover are runs of the
+    /// strips, as in `fill()`. It takes 1.1 to 1.8 times the time of `fill()` for the same paths.
     pub fn fill_aliased(
+        &mut self,
+        path: impl IntoIterator<Item = PathElement>,
+        transform: &AffineTransform,
+        fill_rule: FillRule,
+        clip: IntRect,
+        out: &mut Coverage,
+    ) -> Result<(), FillRefusal> {
+        let result = self.fill_by_pixel_centers(path, transform, fill_rule, clip, out);
+        self.give_back_scratch_memory();
+        result
+    }
+
+    fn fill_by_pixel_centers(
         &mut self,
         path: impl IntoIterator<Item = PathElement>,
         transform: &AffineTransform,
@@ -339,7 +386,7 @@ impl PathRasterizer {
             ..clip
         };
         out.reset(clip);
-        if clip.width <= 0 || clip.height <= 0 || !self.path.build(path, transform, clip) {
+        if clip.width <= 0 || clip.height <= 0 || !self.build_path(path, transform, clip)? {
             return Ok(());
         }
         let (width, height) = (clip.width as usize, clip.height as usize);
@@ -358,6 +405,9 @@ impl PathRasterizer {
                 lines: self.lines.len(),
                 limit: self.max_lines,
             });
+        }
+        if self.reaches_too_many_tiles(width as u16, height as u16) {
+            return Ok(());
         }
         self.edges.clear();
         for line in &self.lines {
@@ -534,6 +584,49 @@ impl PathRasterizer {
         }
     }
 
+    /// Builds the path in device space. False where a value is not finite, and the path draws nothing.
+    fn build_path(
+        &mut self,
+        path: impl IntoIterator<Item = PathElement>,
+        transform: &AffineTransform,
+        clip: IntRect,
+    ) -> Result<bool, FillRefusal> {
+        match self.path.build(path, transform, clip, self.max_lines) {
+            Ok(()) => Ok(true),
+            Err(BuildRefusal::NotFinite) => Ok(false),
+            Err(BuildRefusal::TooManyLines) => Err(FillRefusal::TooManyLines {
+                lines: self.max_lines + 1,
+                limit: self.max_lines,
+            }),
+        }
+    }
+
+    /// Whether the lines reach more than `MAX_TILES` tiles, see `tile_count_estimate()`.
+    fn reaches_too_many_tiles(&self, width: u16, height: u16) -> bool {
+        let tiles = tile_count_estimate(&self.lines, width, height);
+        tiles > MAX_TILES
+    }
+
+    /// Gives back the memory of the scratch buffers that a fill made larger than `MOST_RETAINED_SCRATCH_BYTES`.
+    fn give_back_scratch_memory(&mut self) {
+        self.path.give_back_memory();
+        if self.tiles.len() as usize * size_of::<Tile>() > MOST_RETAINED_SCRATCH_BYTES {
+            self.tiles = Tiles::new(self.level, 0, 0);
+        }
+        give_back(&mut self.lines);
+        give_back(&mut self.line_count_changes);
+        give_back(&mut self.edges);
+        give_back(&mut self.active);
+        give_back(&mut self.crossings);
+        give_back(&mut self.row_values);
+        for spans in &mut self.spans {
+            give_back(spans);
+        }
+        give_back(&mut self.reached);
+        give_back(&mut self.full);
+        give_back(&mut self.runs);
+    }
+
     /// Counts, for each row of tiles, the lines with a part left of the clip rect that reach the row. A line adds to
     /// the 16-bit winding sum of a row only if it has a part left of the clip rect in that row, and at most once. So
     /// with at most `MAX_LINES_LEFT_OF_CLIP_PER_ROW` such lines in each row, no partial sum can overflow, in any order
@@ -573,4 +666,46 @@ impl PathRasterizer {
         }
         Ok(())
     }
+}
+
+/// Empties a scratch buffer that holds more than `MOST_RETAINED_SCRATCH_BYTES`, and gives its memory back down to that.
+pub(crate) fn give_back<T>(buffer: &mut Vec<T>) {
+    let most = MOST_RETAINED_SCRATCH_BYTES / size_of::<T>().max(1);
+    if buffer.capacity() > most {
+        buffer.clear();
+        buffer.shrink_to(most);
+    }
+}
+
+/// The most tiles that the strip generator can make of the lines in a clip rect of the size, in pixels. A line that is
+/// wholly right of, above, below or left of the clip rect makes none. Any other line makes at most one tile for each
+/// column of tiles that it crosses, and one more for each row of tiles, as the tiles of two rows meet in one column;
+/// this counts two more for each row.
+fn tile_count_estimate(lines: &[Line], width: u16, height: u16) -> u64 {
+    let (tile_width, tile_height) = (f32::from(Tile::WIDTH), f32::from(Tile::HEIGHT));
+    let columns = f32::from(width.div_ceil(Tile::WIDTH));
+    let rows = f32::from(height.div_ceil(Tile::HEIGHT));
+    lines
+        .iter()
+        .map(|line| {
+            let (left, right) = (
+                line.p0.x.min(line.p1.x) / tile_width,
+                line.p0.x.max(line.p1.x) / tile_width,
+            );
+            let (top, bottom) = (
+                line.p0.y.min(line.p1.y) / tile_height,
+                line.p0.y.max(line.p1.y) / tile_height,
+            );
+            if left > columns || right < 0.0 {
+                return 0;
+            }
+            // The casts saturate.
+            let crossed_rows = (bottom.ceil().min(rows) - top.floor().max(0.0)).max(0.0) as u64;
+            let crossed_columns = (right.floor().min(columns) - left.floor().max(0.0)).max(0.0) as u64 + 1;
+            if crossed_rows == 0 {
+                return 0;
+            }
+            2 * crossed_rows + crossed_columns
+        })
+        .sum()
 }

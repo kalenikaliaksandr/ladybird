@@ -28,9 +28,15 @@
 //!   larger, by 2/3 of the tolerance on average. Each point between two chords moves out by the area between the curve
 //!   and those chords, divided by their lengths. The lines then cut the curve, and on average they keep its area. The
 //!   ends of a curve stay where they are, because the elements before and after it share them.
+//!
+//! The build counts the lines that the strip generator keeps, and stops as soon as they are more than the limit, so
+//! that a path that the rasterizer refuses takes no more memory and time than the limit. The lines that it drops, those
+//! wholly right of, above or below the clip rect, only move its pen. So a run of such lines that one such line can
+//! replace becomes that one line, and a subpath that has no other lines is left out. The strip generator then keeps
+//! the same lines in the same order.
 
 use crate::draw::IntRect;
-use crate::path::{AffineTransform, PathElement, Point};
+use crate::path::{AffineTransform, PathElement, Point, give_back};
 use vello_common::kurbo::{self, CubicBez, PathEl, Vec2};
 
 /// The default tolerance: the largest distance in pixels between a curve and the chords of its lines, before they move.
@@ -76,6 +82,15 @@ struct Mark {
     point: DevicePoint,
 }
 
+/// Why `DevicePath::build()` made no path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BuildRefusal {
+    /// A value of the path or of the transform is not finite.
+    NotFinite,
+    /// More lines than the limit reach the clip rect, or one curve alone needs more lines than the limit.
+    TooManyLines,
+}
+
 #[derive(Debug)]
 pub(crate) struct DevicePath {
     pub elements: Vec<PathEl>,
@@ -93,6 +108,22 @@ pub(crate) struct DevicePath {
     marks: Vec<Mark>,
     /// The displacement of each point of `marks`.
     moves: Vec<Vec2>,
+    /// The width and the height of the clip rect, by which the strip generator drops lines.
+    clip_width: f64,
+    clip_height: f64,
+    /// The most lines that the strip generator can keep, and those that it keeps of the elements so far.
+    max_lines: usize,
+    kept_lines: usize,
+    /// Set once the lines are more than `max_lines`.
+    too_many_lines: bool,
+    /// The end of the last element.
+    pen: DevicePoint,
+    /// Where the last element is a line that the strip generator drops, the point that the line starts at.
+    dropped_line_from: Option<DevicePoint>,
+    /// The index of the move of the subpath that is built now, and the lines of the subpath that the strip generator
+    /// keeps.
+    subpath_start: usize,
+    subpath_kept_lines: usize,
 }
 
 impl Default for DevicePath {
@@ -108,21 +139,39 @@ impl Default for DevicePath {
             chain: Vec::new(),
             marks: Vec::new(),
             moves: Vec::new(),
+            clip_width: 0.0,
+            clip_height: 0.0,
+            max_lines: 0,
+            kept_lines: 0,
+            too_many_lines: false,
+            pen: DevicePoint::ZERO,
+            dropped_line_from: None,
+            subpath_start: 0,
+            subpath_kept_lines: 0,
         }
     }
 }
 
 impl DevicePath {
-    /// Returns false if a value is not finite.
+    /// Builds the elements of the path, of which the strip generator keeps at most `max_lines` lines, see the module
+    /// comment.
     pub fn build(
         &mut self,
         path: impl IntoIterator<Item = PathElement>,
         transform: &AffineTransform,
         clip: IntRect,
-    ) -> bool {
+        max_lines: usize,
+    ) -> Result<(), BuildRefusal> {
         self.elements.clear();
         self.pieces.clear();
         self.chain.clear();
+        self.clip_width = f64::from(clip.width);
+        self.clip_height = f64::from(clip.height);
+        self.max_lines = max_lines;
+        self.kept_lines = 0;
+        self.too_many_lines = false;
+        self.subpath_start = 0;
+        self.subpath_kept_lines = 0;
         self.left = -GUARD;
         self.top = -GUARD;
         self.right = f64::from(clip.width) + GUARD;
@@ -131,7 +180,7 @@ impl DevicePath {
         let AffineTransform { a, b, c, d, e, f } = *transform;
         let [a, b, c, d, e, f] = [a, b, c, d, e, f].map(f64::from);
         if ![a, b, c, d, e, f].iter().all(|value| value.is_finite()) {
-            return false;
+            return Err(BuildRefusal::NotFinite);
         }
         let (e, f) = (e - f64::from(clip.x), f - f64::from(clip.y));
         let map = |point: Point| {
@@ -141,23 +190,30 @@ impl DevicePath {
 
         let mut start = DevicePoint::new(e, f);
         let mut current = start;
-        self.elements.push(PathEl::MoveTo(self.clamp(start)));
+        self.move_to(self.clamp(start));
         for element in path {
+            if self.too_many_lines {
+                return Err(BuildRefusal::TooManyLines);
+            }
             match element {
                 PathElement::MoveTo(point) => {
-                    let Some(point) = map(point) else { return false };
+                    let Some(point) = map(point) else {
+                        return Err(BuildRefusal::NotFinite);
+                    };
                     self.line(current, start);
-                    self.elements.push(PathEl::MoveTo(self.clamp(point)));
+                    self.move_to(self.clamp(point));
                     (start, current) = (point, point);
                 }
                 PathElement::LineTo(point) => {
-                    let Some(point) = map(point) else { return false };
+                    let Some(point) = map(point) else {
+                        return Err(BuildRefusal::NotFinite);
+                    };
                     self.line(current, point);
                     current = point;
                 }
                 PathElement::QuadTo(control, point) => {
                     let (Some(control), Some(point)) = (map(control), map(point)) else {
-                        return false;
+                        return Err(BuildRefusal::NotFinite);
                     };
                     self.curve([current, control, point, point], false);
                     self.flush_chain();
@@ -165,7 +221,7 @@ impl DevicePath {
                 }
                 PathElement::ConicTo(control, point, weight) => {
                     let (Some(control), Some(point), true) = (map(control), map(point), weight.is_finite()) else {
-                        return false;
+                        return Err(BuildRefusal::NotFinite);
                     };
                     self.conic([current, control, point], f64::from(weight));
                     self.flush_chain();
@@ -174,7 +230,7 @@ impl DevicePath {
                 PathElement::CubicTo(control1, control2, point) => {
                     let (Some(control1), Some(control2), Some(point)) = (map(control1), map(control2), map(point))
                     else {
-                        return false;
+                        return Err(BuildRefusal::NotFinite);
                     };
                     self.curve([current, control1, control2, point], true);
                     self.flush_chain();
@@ -188,7 +244,70 @@ impl DevicePath {
         }
         // The strip generator also closes subpaths, but it only knows the clamped start.
         self.line(current, start);
-        true
+        self.end_subpath();
+        if self.too_many_lines {
+            return Err(BuildRefusal::TooManyLines);
+        }
+        Ok(())
+    }
+
+    /// Gives back the memory of the scratch buffers that a large path made large, see `path::give_back()`.
+    pub fn give_back_memory(&mut self) {
+        give_back(&mut self.elements);
+        give_back(&mut self.pieces);
+        give_back(&mut self.chain);
+        give_back(&mut self.marks);
+        give_back(&mut self.moves);
+    }
+
+    /// Starts a subpath at the point, after the end of the subpath before it.
+    fn move_to(&mut self, point: DevicePoint) {
+        self.end_subpath();
+        self.subpath_start = self.elements.len();
+        self.subpath_kept_lines = 0;
+        self.elements.push(PathEl::MoveTo(point));
+        self.pen = point;
+        self.dropped_line_from = None;
+    }
+
+    /// Leaves the subpath that is built now out where the strip generator keeps none of its lines.
+    fn end_subpath(&mut self) {
+        if self.subpath_kept_lines == 0 {
+            self.elements.truncate(self.subpath_start);
+        }
+    }
+
+    /// Whether the strip generator drops the line: it lies wholly right of, above or below the clip rect, where it
+    /// changes no pixel, as `vello_common::flatten` tests it.
+    fn is_dropped(&self, from: DevicePoint, to: DevicePoint) -> bool {
+        (from.x > self.clip_width && to.x > self.clip_width)
+            || (from.y < 0.0 && to.y < 0.0)
+            || (from.y > self.clip_height && to.y > self.clip_height)
+    }
+
+    /// Adds a line from the pen to the point, see the module comment.
+    fn line_to(&mut self, to: DevicePoint) {
+        let from = self.pen;
+        self.pen = to;
+        if !self.is_dropped(from, to) {
+            self.elements.push(PathEl::LineTo(to));
+            self.dropped_line_from = None;
+            self.kept_lines += 1;
+            self.subpath_kept_lines += 1;
+            self.too_many_lines |= self.kept_lines > self.max_lines;
+            return;
+        }
+        match self.dropped_line_from {
+            Some(run_from) if self.is_dropped(run_from, to) => {
+                if let Some(last) = self.elements.last_mut() {
+                    *last = PathEl::LineTo(to);
+                }
+            }
+            _ => {
+                self.elements.push(PathEl::LineTo(to));
+                self.dropped_line_from = Some(from);
+            }
+        }
     }
 
     fn contains(&self, point: DevicePoint) -> bool {
@@ -216,7 +335,7 @@ impl DevicePath {
             return;
         }
         if self.contains(from) && self.contains(to) {
-            self.elements.push(PathEl::LineTo(to));
+            self.line_to(to);
             return;
         }
         let delta = to - from;
@@ -237,9 +356,9 @@ impl DevicePath {
         }
         cuts[..count].sort_by(f64::total_cmp);
         for t in &cuts[..count] {
-            self.elements.push(PathEl::LineTo(self.clamp(from + delta * *t)));
+            self.line_to(self.clamp(from + delta * *t));
         }
-        self.elements.push(PathEl::LineTo(self.clamp(to)));
+        self.line_to(self.clamp(to));
     }
 
     /// Adds a quadratic curve (`points[2]` is the end, `points[3]` is not used) or a cubic curve from the end of the last
@@ -314,7 +433,14 @@ impl DevicePath {
         let lines = (0.5 * total / tolerance.sqrt()).ceil();
         if !(lines >= 2.0 && lines.is_finite()) {
             self.chain.clear();
-            self.elements.push(PathEl::LineTo(end));
+            self.line_to(end);
+            return;
+        }
+        // No real curve inside the guard box needs this many lines: a whole circle as large as the box needs some
+        // thousands.
+        if lines > self.max_lines as f64 {
+            self.chain.clear();
+            self.too_many_lines = true;
             return;
         }
         let lines = lines as usize;
@@ -370,20 +496,20 @@ impl DevicePath {
             moves[index] += shift * 0.5;
             moves[index + 1] += shift * 0.5;
         }
-        for index in 1..marks.len() - 1 {
-            let mut shift = moves[index];
+        for index in 1..self.marks.len() - 1 {
+            let mut shift = self.moves[index];
             let length_squared = shift.hypot2();
             if length_squared > tolerance * tolerance {
                 shift *= tolerance / length_squared.sqrt();
             }
-            let point = marks[index].point + shift;
+            let point = self.marks[index].point + shift;
             let point = DevicePoint::new(
                 point.x.clamp(self.left, self.right),
                 point.y.clamp(self.top, self.bottom),
             );
-            self.elements.push(PathEl::LineTo(point));
+            self.line_to(point);
         }
-        self.elements.push(PathEl::LineTo(end));
+        self.line_to(end);
         self.chain.clear();
     }
 
