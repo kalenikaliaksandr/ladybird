@@ -5210,15 +5210,21 @@ impl<'a> Batches<'a> {
         rect: IntRect,
         mut push: impl FnMut(&mut Self, IntRect, u32, u32),
     ) {
-        let mut x = rect.x;
-        while let Some((texture, first_column, columns)) = self.append_alpha_columns(bytes) {
+        let mut x = i64::from(rect.x);
+        while !bytes.is_empty() {
+            let (Ok(left), Some((texture, first_column, columns))) =
+                (i32::try_from(x), self.append_alpha_columns(bytes))
+            else {
+                self.dropped_draws = self.dropped_draws.saturating_add(1);
+                break;
+            };
             push(
                 self,
-                IntRect::new(x, rect.y, columns as i32, rect.height),
+                IntRect::new(left, rect.y, columns as i32, rect.height),
                 texture,
                 first_column,
             );
-            x += columns as i32;
+            x += columns as i64;
             bytes = &bytes[columns * 4..];
         }
     }
@@ -6074,18 +6080,19 @@ impl<'a> Batches<'a> {
         let mut shelves: Vec<Shelves> = Vec::new();
         let mut places = Vec::new();
         let mut placed_texels = 0;
+        let mut alpha_left = self.free_alpha_bytes();
         for (index, region) in requests {
             let (region_width, region_height) = ((region[2] - region[0]) as u32, (region[3] - region[1]) as u32);
             placed_texels += u64::from(region_width) * u64::from(region_height);
             let in_region = |rect: IntRect| geometry::intersect(edges_of(rect), region).is_some();
-            let needed: usize = self.clips[index]
+            let needed = self.clips[index]
                 .planned
                 .coverages
                 .iter()
                 .map(|(coverage, _)| coverage.alpha_bytes(in_region))
-                .sum();
+                .fold(0, usize::saturating_add);
             let mut placed = None;
-            if placed_texels <= MAX_CLIP_MASK_TEXELS && needed <= self.free_alpha_bytes() {
+            if placed_texels <= MAX_CLIP_MASK_TEXELS && needed <= alpha_left {
                 placed = shelves
                     .iter_mut()
                     .enumerate()
@@ -6103,6 +6110,7 @@ impl<'a> Batches<'a> {
             };
             match placed {
                 Some((page, (x, y))) => {
+                    alpha_left -= needed;
                     let offset = (x as i32 - region[0] as i32, y as i32 - region[1] as i32);
                     let shapes = self.gradient_texels[header as usize][1];
                     self.gradient_texels[header as usize] = clip::mask_header(shapes, page, offset);
@@ -6166,6 +6174,7 @@ impl<'a> Batches<'a> {
             let page_size = pages[page].texture.size();
             let place = place_of(region, offset);
             let mut steps = std::mem::take(&mut pages[page].steps);
+            let dropped_before = self.dropped_draws;
             steps.push(MaskStep::Scissor(place));
             for (coverage, mode) in coverages {
                 let pipeline = match mode {
@@ -6194,6 +6203,11 @@ impl<'a> Batches<'a> {
                 }
             }
             pages[page].steps = steps;
+            if self.dropped_draws != dropped_before
+                && let Some(header) = self.clips[index].header
+            {
+                self.gradient_texels[header as usize] = clip::NOTHING_HEADER;
+            }
         }
         pages
     }
@@ -6759,31 +6773,28 @@ impl<'a> Batches<'a> {
 
         let jobs = std::mem::take(&mut self.shadow_jobs);
         let mut placed_jobs = Vec::new();
+        let mut alpha_left = self.free_alpha_bytes();
         for (index, job) in jobs.iter().enumerate() {
             if shared_with[index].is_some() {
                 continue;
             }
+            let needed = match job.shape {
+                JobShape::Coverage(coverage) => coverage.alpha_bytes(|_| true),
+                _ => 0,
+            };
             match (places[index], job.needs_staging(), stagings[index]) {
-                (Some(place), false, _) => placed_jobs.push((job, place, None)),
-                (Some(place), true, Some(staging)) => placed_jobs.push((job, place, Some(staging))),
+                (Some(place), needs_staging, staging)
+                    if (!needs_staging || staging.is_some()) && needed <= alpha_left =>
+                {
+                    alpha_left -= needed;
+                    placed_jobs.push((job, place, staging));
+                }
                 _ => {
                     places[index] = None;
                     self.hide_shadow(job.instance);
                 }
             }
         }
-        // A job of coverage needs room for its coverage bytes.
-        placed_jobs.retain(|(job, _, _)| {
-            let JobShape::Coverage(coverage) = job.shape else {
-                return true;
-            };
-            let fits = coverage.alpha_bytes(|_| true) <= self.free_alpha_bytes();
-            if !fits {
-                self.hide_shadow(job.instance);
-            }
-            fits
-        });
-
         // The instances of shared jobs read the region of the first job.
         for (index, job) in jobs.iter().enumerate() {
             if let Some(first) = shared_with[index] {
