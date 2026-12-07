@@ -873,7 +873,7 @@ fn hide_tiles_covered_by_opaque_tiles_above(
         if covers_layers_below {
             let opaque_rects_in_frame = shown
                 .iter()
-                .filter(|tile| tile.coverage.is_opaque())
+                .filter(|tile| tile.is_opaque_where_frame_shows_it)
                 .map(|tile| (compositing.rect_in_frame(tile.part_of_cell_needed, viewport_rect), ()));
             opaque_rects_in_frame_above.extend(
                 joined_rects_of_grid_given_row_by_row(opaque_rects_in_frame)
@@ -1392,18 +1392,49 @@ impl ContextPresenting {
                 let content_hash = extended_range_headroom.map_or(tile.content_hash, |headroom| {
                     tile.content_hash_with_gain_map_headroom(headroom)
                 });
+                let clear_color = clear_color_of_layer(stack, tile.layer_index, surface_clear_color);
                 let coverage = self
                     .layers
                     .tiles
                     .current_coverage(content_hash, part_of_cell_needed)
                     .unwrap_or_else(|| {
-                        tile_keying.coverage_of_tile(
-                            &band_tile_keys.tile_keys,
-                            tile,
-                            part_of_cell_needed,
-                            clear_color_of_layer(stack, tile.layer_index, surface_clear_color),
-                        )
+                        tile_keying.coverage_of_tile(&band_tile_keys.tile_keys, tile, part_of_cell_needed, clear_color)
                     });
+                // A tile whose part reaches past the frame can be opaque where the frame shows it, and so hide the
+                // tiles below it there. Nothing is below the base layer. The part is cut to the frame along one axis
+                // at a time, which frames that scroll along the other one show again.
+                let is_opaque_where_frame_shows_it = coverage.is_opaque()
+                    || (tile.layer_index != stack.base_layer
+                        && compositing_of_layers
+                            .binary_search_by_key(&tile.layer_index, |compositing| compositing.layer_index)
+                            .ok()
+                            .is_some_and(|position| {
+                                let compositing = &compositing_of_layers[position];
+                                let SpaceToFrame::Offset(offset) = compositing.space_to_frame else {
+                                    return false;
+                                };
+                                let shown = compositing
+                                    .rect_in_frame(part_of_cell_needed, rect_of_raster_shown)
+                                    .translated(-offset.x, -offset.y);
+                                let part = part_of_cell_needed;
+                                !shown.is_empty()
+                                    && [
+                                        IntRect::new(shown.x, part.y, shown.width, part.height),
+                                        IntRect::new(part.x, shown.y, part.width, shown.height),
+                                    ]
+                                    .into_iter()
+                                    .filter(|cut_part| *cut_part != part)
+                                    .any(|cut_part| {
+                                        self.layers.tiles.is_opaque_over(content_hash, cut_part, |cut_part| {
+                                            tile_keying.coverage_of_tile(
+                                                &band_tile_keys.tile_keys,
+                                                tile,
+                                                cut_part,
+                                                clear_color,
+                                            )
+                                        })
+                                    })
+                            }));
                 shown_tiles_by_layer[tile.layer_index.0].push(TileShownInFrame {
                     coord: tile.coord,
                     content_hash,
@@ -1413,6 +1444,7 @@ impl ContextPresenting {
                     cuts: tile.cuts.clone(),
                     raster_margin_in_device_pixels: tile.raster_margin_in_device_pixels,
                     coverage,
+                    is_opaque_where_frame_shows_it,
                 });
             }
             if frame_shows_too_many_tiles {
