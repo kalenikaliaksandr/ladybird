@@ -12,6 +12,7 @@
 #include <Compositor/Sandbox.h>
 #include <Compositor/SkiaBackendContext.h>
 #include <Compositor/VideoFrameSkia.h>
+#include <LibCompositing/Types.h>
 #include <LibCore/ArgsParser.h>
 #include <LibCore/CrashHandler.h>
 #include <LibCore/EventLoop.h>
@@ -28,6 +29,24 @@
 #include <LibIPC/SingleServer.h>
 #include <LibMain/Main.h>
 #include <LibPlatformFeatures/ProcessFeatures.h>
+
+static Compositing::AdapterType adapter_type_from_rust(Compositor::RustFFI::FfiRendererAdapterType type)
+{
+    using Compositor::RustFFI::FfiRendererAdapterType;
+    switch (type) {
+    case FfiRendererAdapterType::Other:
+        return Compositing::AdapterType::Other;
+    case FfiRendererAdapterType::IntegratedGpu:
+        return Compositing::AdapterType::IntegratedGPU;
+    case FfiRendererAdapterType::DiscreteGpu:
+        return Compositing::AdapterType::DiscreteGPU;
+    case FfiRendererAdapterType::VirtualGpu:
+        return Compositing::AdapterType::VirtualGPU;
+    case FfiRendererAdapterType::Cpu:
+        return Compositing::AdapterType::CPU;
+    }
+    VERIFY_NOT_REACHED();
+}
 
 ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
@@ -240,9 +259,21 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     }
 #endif
 
+    auto skia_painter = skia_backend_context ? Compositing::Painter::SkiaOnGPU : Compositing::Painter::SkiaOnCPU;
     auto client = TRY(IPC::take_over_accepted_client_from_system_server<Compositor::ConnectionFromClient>(
         mach_server_name, move(skia_backend_context), renderer_gpu_device, enable_test_mode));
     client->async_gpu_device_reported(move(gpu_device_identity), gpu_render_node);
+
+    if (renderer_gpu_device) {
+        Compositor::RustFFI::compositor_renderer_gpu_device_adapter_info(renderer_gpu_device, client.ptr(),
+            [](void* context, ReadonlyBytes name, ReadonlyBytes backend, Compositor::RustFFI::FfiRendererAdapterType adapter_type, ReadonlyBytes driver, ReadonlyBytes driver_info) {
+                auto& client = *static_cast<Compositor::ConnectionFromClient*>(context);
+                client.async_painter_reported(Compositing::Painter::Wgpu, StringView { name }, StringView { backend },
+                    adapter_type_from_rust(adapter_type), StringView { driver }, StringView { driver_info });
+            });
+    } else {
+        client->async_painter_reported(skia_painter, ""sv, ""sv, Compositing::AdapterType::Other, ""sv, ""sv);
+    }
 
     // The sandbox is in place for every thread by now. The check runs again from the event loop, where the renderer
     // will draw.

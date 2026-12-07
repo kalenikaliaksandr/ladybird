@@ -1,3 +1,4 @@
+#include <LibCompositing/Types.h>
 #include <LibGfx/DrmRenderNode.h>
 #include <LibGfx/GpuDeviceIdentity.h>
 
@@ -6,4 +7,7 @@ endpoint CompositorControlClient
     // Sent once at startup: the GPU that decoders must output to for their frames to be shown without a copy, and the
     // render node through which other processes reach it, where the system has them.
     gpu_device_reported(Optional<Gfx::GpuDeviceIdentity> identity, Optional<Gfx::DrmRenderNode> render_node) =|
+
+    // Sent once at startup. The strings are empty for Skia.
+    painter_reported(Compositing::Painter painter, String adapter_name, String backend, Compositing::AdapterType adapter_type, String driver, String driver_info) =|
 }

@@ -30,4 +30,10 @@ void CompositorClient::gpu_device_reported(Optional<Gfx::GpuDeviceIdentity> iden
         on_gpu_device_reported(move(identity), render_node);
 }
 
+void CompositorClient::painter_reported(Compositing::Painter painter, String adapter_name, String backend, Compositing::AdapterType adapter_type, String driver, String driver_info)
+{
+    if (on_painter_reported)
+        on_painter_reported(painter, move(adapter_name), move(backend), adapter_type, move(driver), move(driver_info));
+}
+
 }

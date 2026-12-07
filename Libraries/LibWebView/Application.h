@@ -82,6 +82,15 @@ namespace WebView {
 struct ApplicationSettingsObserver;
 struct ApplicationPermissionManagerObserver;
 
+struct CompositorPainter {
+    Compositing::Painter painter;
+    String adapter_name;
+    String backend;
+    Compositing::AdapterType adapter_type;
+    String driver;
+    String driver_info;
+};
+
 class WEBVIEW_API Application : public DevTools::DevToolsDelegate {
     AK_MAKE_NONCOPYABLE(Application);
 
@@ -318,6 +327,7 @@ public:
     void notify_compositor_presented_bitmap_ready_to_paint(Web::CompositorContextId, i32 bitmap_id);
 
     Function<void()> on_compositor_process_death;
+    Function<void(CompositorPainter const&)> on_compositor_painter_reported;
 
     virtual Optional<ViewImplementation&> active_web_view() const { return {}; }
     virtual Optional<ViewImplementation&> activate_tab_with_url(URL::URL const&, URL::ExcludeFragment) const { return {}; }
@@ -411,6 +421,8 @@ public:
     void dump_cookies() const;
     void crash_compositor_process();
     bool has_compositor_process() const { return m_compositor_client; }
+    Optional<pid_t> compositor_pid() const;
+    Optional<CompositorPainter> const& compositor_painter() const { return m_compositor_painter; }
 
     FileDownloader& file_downloader() { return m_file_downloader; }
 
@@ -691,6 +703,7 @@ private:
     OwnPtr<RequestServerManager> m_request_server_manager;
     OwnPtr<ImageDecoderManager> m_image_decoder_manager;
     RefPtr<CompositorClient> m_compositor_client;
+    Optional<CompositorPainter> m_compositor_painter;
     u64 m_compositor_generation { 0 };
     RefPtr<CompositorPresentationClient> m_compositor_presentation_client;
     u64 m_compositor_presentation_id { 0 };
