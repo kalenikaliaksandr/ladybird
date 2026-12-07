@@ -51,6 +51,7 @@ void Application::create_platform_arguments(Core::ArgsParser& args_parser)
 {
     args_parser.add_option(test_root_path, "Path containing the tests to run", "test-path", 0, "path");
     args_parser.add_option(results_directory, "Directory to store test results", "results-dir", 'R', "path");
+    args_parser.add_option(write_fuzzy_stats, "Write statistics for differing screenshots to fuzzy-stats.json", "write-fuzzy-stats");
     args_parser.add_option(test_concurrency, "Maximum number of tests to run at once", "test-concurrency", 'j', "jobs");
     args_parser.add_option(test_globs, "Only run tests matching the given glob", "filter", 'f', "glob");
     args_parser.add_option(Core::ArgsParser::Option {

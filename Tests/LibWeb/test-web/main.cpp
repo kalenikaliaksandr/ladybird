@@ -64,6 +64,7 @@ static HashMap<WebView::ViewImplementation const*, size_t> s_view_index_by_view;
 
 static RefPtr<Core::Promise<Empty>> s_all_tests_complete;
 static Vector<ByteString> s_skipped_tests;
+static Vector<JsonValue> s_fuzzy_stats;
 static Vector<ByteString> s_loaded_from_http_server;
 static Vector<ByteString> s_loaded_from_https_server;
 static Vector<ByteString> s_frame_rate_capped;
@@ -441,6 +442,14 @@ static ByteString describe_painter(WebView::CompositorPainter const& painter)
         painter.backend, driver.is_empty() ? ""sv : ", "sv, driver);
 }
 
+static ErrorOr<void> write_fuzzy_stats()
+{
+    auto path = LexicalPath::join(Application::the().results_directory, "fuzzy-stats.json"sv).string();
+    auto file = TRY(Core::File::open(path, Core::File::OpenMode::Write | Core::File::OpenMode::Truncate));
+    auto json = JsonArray(move(s_fuzzy_stats)).serialized();
+    return file->write_until_depleted(json.bytes());
+}
+
 static ErrorOr<void> generate_result_files(ReadonlySpan<Test> tests, ReadonlySpan<TestCompletion> non_passing_tests, ReadonlySpan<PainterReport> painter_reports)
 {
     auto& app = Application::the();
@@ -794,6 +803,45 @@ static ErrorOr<void> write_screenshot_failure_results(Test& test, Gfx::Bitmap co
     return {};
 }
 
+static bool compare_screenshots(Test const& test, URL::URL const& test_url, URL::URL const& reference_url, bool should_match)
+{
+    auto& app = Application::the();
+    auto const& actual = *test.actual_screenshot;
+    auto const& expected = *test.expectation_screenshot;
+    FuzzyDifference difference;
+    auto matched = fuzzy_screenshot_match(test_url, reference_url, actual, expected, test.fuzzy_matches, should_match,
+        app.write_fuzzy_stats ? &difference : nullptr);
+
+    if (!app.write_fuzzy_stats)
+        return matched;
+
+    auto total_pixels = difference.pixels_above(0);
+    if (total_pixels == 0)
+        return matched;
+
+    JsonObject record;
+    record.set("test"sv, test.relative_path.view());
+    record.set("mode"sv, test_mode_to_string(test.mode));
+    if (test.mode == TestMode::Ref) {
+        record.set("reference"sv, reference_url.serialize());
+    } else {
+        auto png_path = LexicalPath::relative_path(test.expectation_path, app.test_root_path).release_value();
+        record.set("reference"sv, png_path.view());
+    }
+    record.set("run"sv, test.run_index);
+    record.set("width"sv, actual.width());
+    record.set("height"sv, actual.height());
+    record.set("matched"sv, matched);
+    record.set("maxDifference"sv, difference.largest());
+    record.set("totalPixels"sv, total_pixels);
+    record.set("pixelsAbove1"sv, difference.pixels_above(1));
+    record.set("pixelsAbove2"sv, difference.pixels_above(2));
+    record.set("pixelsAbove3"sv, difference.pixels_above(3));
+    record.set("pixelsAbove8"sv, difference.pixels_above(8));
+    s_fuzzy_stats.append(move(record));
+    return matched;
+}
+
 enum class WriteFailureResults {
     No,
     Yes,
@@ -805,8 +853,7 @@ static ErrorOr<bool> compare_current_ref_test_expectation(Test& test, URL::URL c
 
     auto const& expectation = test.ref_test_expectations[test.ref_test_expectation_index];
     auto should_match = expectation.type == RefTestExpectationType::Match;
-    auto screenshot_matches = fuzzy_screenshot_match(test_url, expectation.url, *test.actual_screenshot,
-        *test.expectation_screenshot, test.fuzzy_matches, should_match);
+    auto screenshot_matches = compare_screenshots(test, test_url, expectation.url, should_match);
     if (should_match == screenshot_matches)
         return true;
 
@@ -987,9 +1034,7 @@ static void run_screenshot_test(TestWebView& view, TestRunContext& context, Test
                 auto frame = TRY(decoder->frame(0));
                 test.expectation_screenshot = move(frame.image);
 
-                auto const& expected = *test.expectation_screenshot;
-                auto screenshot_matches = fuzzy_screenshot_match(url, url, actual, expected, test.fuzzy_matches, true);
-                if (screenshot_matches)
+                if (compare_screenshots(test, url, url, true))
                     return TestResult::Pass;
             }
         }
@@ -1733,6 +1778,11 @@ static ErrorOr<int> run_tests(Core::AnonymousBuffer const& theme, Web::DevicePix
     }
 
     display.print_run_complete(tests, non_passing_tests, tests_remaining);
+
+    if (app.write_fuzzy_stats) {
+        if (auto result = write_fuzzy_stats(); result.is_error())
+            warnln("Failed to write fuzzy stats: {}", result.error());
+    }
 
     if (app.dump_gc_graph) {
         for (auto& view : views) {

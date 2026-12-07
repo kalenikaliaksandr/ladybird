@@ -75,6 +75,7 @@ public:
     bool shuffle { false };
     bool run_ui_process_session_history_tests { false };
     bool verify_style { false };
+    bool write_fuzzy_stats { false };
     int per_test_timeout_in_seconds { 30 };
 
     u8 verbosity { 0 };
