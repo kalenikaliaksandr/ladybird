@@ -220,53 +220,53 @@ fn clip_rect_or_rounded_rect(bounds: Edges, whole: bool, matrix: &FloatMatrix4x4
     }
 }
 
-/// The bounds of a layer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LayerBounds {
-    /// The layer has these bounds, or draws nothing where they are empty.
-    Known(Edges),
-    /// The bounds are not known.
-    Unknown,
-}
-
 /// The bounds of a layer under a clip of `clip` and the matrix: the pixels that `reads` answers for the clip, where it
 /// has a filter, in pixels of the target, or None where the filter reads none, cut to its content bounds. Under a clip
-/// that is not whole, the bounds of the clip take the place of the clip.
+/// that is not whole, the bounds of the clip take the place of the clip. The layer draws nothing where they are empty.
 pub fn layer_bounds(
     layer: &ReplayLayer,
     clip: Edges,
     device: &FloatMatrix4x4,
     reads: impl FnOnce(Edges) -> Option<Edges>,
-) -> LayerBounds {
+) -> Edges {
     // The paint has nothing to draw where its alpha rounds to 0.
     if layer.opacity < 1.0 && round_to_int(layer.opacity.clamp(0.0, 1.0) * 255.0) == 0 {
-        return LayerBounds::Known(Edges::EMPTY);
+        return Edges::EMPTY;
     }
     if clip.is_empty() {
-        return LayerBounds::Known(Edges::EMPTY);
+        return Edges::EMPTY;
     }
     if !device.elements.iter().flatten().all(|value| value.is_finite()) || !device.is_invertible() {
-        return LayerBounds::Known(Edges::EMPTY);
+        return Edges::EMPTY;
     }
-    let Some(mut bounds) = reads(clip).filter(|read| !read.is_empty()) else {
-        return LayerBounds::Known(Edges::EMPTY);
+    let Some(bounds) = reads(clip).filter(|read| !read.is_empty()) else {
+        return Edges::EMPTY;
     };
-    if layer.content_bounds.has_value {
-        match content_bounds_under(device, layer) {
-            Some(known) => {
-                bounds = bounds.intersected(known);
-                if bounds.is_empty() {
-                    return LayerBounds::Known(Edges::EMPTY);
+    if !layer.content_bounds.has_value {
+        return bounds;
+    }
+    match content_bounds_under(device, layer) {
+        Some(known) => bounds.intersected(known),
+        // Under perspective, the content draws nothing outside the bounds without the content bounds either, so these
+        // bounds give the same pixels where the blend mode leaves the pixels below transparent pixels of the layer as
+        // they are.
+        None if keeps_destination_under_transparent(layer.blend_mode) => bounds,
+        // Other blend modes change the pixels below the transparent pixels of the layer within its bounds: these are the
+        // pixels that the content projects to, cut at the plane of the viewer.
+        None => {
+            let content = layer.content_bounds.value;
+            let rect = make_xywh(content.x, content.y, content.width, content.height);
+            let projected = projected_content_bounds(device, layer).unwrap_or_else(|| {
+                let mapped = map_rect_4x4(device, rect);
+                if mapped[0] < mapped[2] {
+                    round_out(mapped)
+                } else {
+                    Edges::EMPTY
                 }
-            }
-            // Under perspective, the content draws nothing outside the bounds without the content bounds either,
-            // so these bounds give the same pixels where the blend mode leaves the pixels below transparent pixels
-            // of the layer as they are.
-            None if keeps_destination_under_transparent(layer.blend_mode) => {}
-            None => return LayerBounds::Unknown,
+            });
+            bounds.intersected(projected)
         }
     }
-    LayerBounds::Known(bounds)
 }
 
 /// The content bounds of a layer opened under the matrix, mapped and rounded out, in pixels of the target, or under

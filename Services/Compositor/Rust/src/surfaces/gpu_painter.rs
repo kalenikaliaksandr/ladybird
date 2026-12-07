@@ -39,9 +39,7 @@
 //! draw directly for LCD text go into the target where there is such a background.
 
 use crate::raster_host::{FfiCanvasState, FfiGlyphRun, GlyphMaskFormat, GlyphRunDrawing, PaintingResources};
-use crate::surfaces::canvas_state::{
-    self, ClipElement, ClipPath, Edges, LayerBounds, MatrixClass, normalized_perspective,
-};
+use crate::surfaces::canvas_state::{self, ClipElement, ClipPath, Edges, MatrixClass, normalized_perspective};
 use crate::surfaces::filter_graphs::{self, FilterSpace, OwnedGraph};
 use crate::surfaces::glyph_masks::{
     GLYPH_RECORD_SIZE, GlyphCache, MOST_GLYPHS_OF_A_RUN, PlacedMask, RunFallback, RunMatrix, RunToPlace,
@@ -1093,8 +1091,6 @@ pub enum LayerFallback {
     /// The matrix does more than scale by positive factors and translate, where the parameters of a filter map, and the
     /// filter does more than change each pixel alone.
     FilterMatrix,
-    /// Only Skia knows the bounds of the layer or the clip around it, as under perspective.
-    LayerBounds,
     /// No texture can hold what the layer holds, as for the layer of a wide filter.
     LayerTooLarge,
     /// A backdrop filter whose blur mirrors at an edge outside the target.
@@ -1103,11 +1099,10 @@ pub enum LayerFallback {
 }
 
 impl LayerFallback {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 6] = [
         Self::FilterGraph,
         Self::FilterLargeBlur,
         Self::FilterMatrix,
-        Self::LayerBounds,
         Self::LayerTooLarge,
         Self::BackdropEdge,
         Self::ClipNotRect,
@@ -1118,7 +1113,6 @@ impl LayerFallback {
             Self::FilterGraph => "filter_graph",
             Self::FilterLargeBlur => "filter_large_blur",
             Self::FilterMatrix => "filter_matrix",
-            Self::LayerBounds => "layer_bounds",
             Self::LayerTooLarge => "layer_too_large",
             Self::BackdropEdge => "backdrop_edge",
             Self::ClipNotRect => "clip_not_rect",
@@ -2000,11 +1994,7 @@ impl<'a> GpuPainter<'a> {
         let plain = !has_effects && layer.backdrop_filter_bytes_size == 0;
         let bounds = canvas_state::layer_bounds(layer, self.clip.bounds, &normalized_perspective(&self.matrix), Some);
         let content = canvas_state::layer_content_bounds(&self.matrix, layer);
-        let held = match bounds {
-            LayerBounds::Known(bounds) => Some(bounds.to_int_rect()),
-            LayerBounds::Unknown => None,
-        }
-        .filter(|held| {
+        let held = Some(bounds.to_int_rect()).filter(|held| {
             !held.is_empty()
                 && gpu_composition::rect_of_size(self.size).contains_rect(*held)
                 && content.is_none_or(|content| Edges::of(*held).intersected(content).to_int_rect() == *held)
@@ -3635,7 +3625,7 @@ impl<'a> GpuPainter<'a> {
         // give its result within the clip.
         // NB: Skia clips the layer of a filter to what the filter reads, within the content bounds.
         let bounds = match &filter {
-            None if known_bounds.is_some() => LayerBounds::Known(known_bounds.unwrap_or(Edges::EMPTY)),
+            None if known_bounds.is_some() => known_bounds.unwrap_or(Edges::EMPTY),
             Some(graph) => {
                 canvas_state::layer_bounds(layer, self.clip.bounds, &normalized_perspective(&self.matrix), |clip| {
                     let edges = [clip.left, clip.top, clip.right, clip.bottom].map(i64::from);
@@ -3651,9 +3641,6 @@ impl<'a> GpuPainter<'a> {
                 })
             }
             None => canvas_state::layer_bounds(layer, self.clip.bounds, &normalized_perspective(&self.matrix), Some),
-        };
-        let LayerBounds::Known(bounds) = bounds else {
-            return Err(LayerFallback::LayerBounds);
         };
         // Under a clip that is not one rect, the layer is composited through the clip, which the renderer must take.
         let mut through_clip = false;
@@ -3724,12 +3711,9 @@ impl<'a> GpuPainter<'a> {
             })
         };
         let bounds = if self.clip.bounds.is_empty() {
-            LayerBounds::Known(Edges::EMPTY)
+            Edges::EMPTY
         } else {
             canvas_state::layer_bounds(layer, clip, &matrix, reads)
-        };
-        let LayerBounds::Known(bounds) = bounds else {
-            return Err(LayerFallback::LayerBounds);
         };
         let mut through_clip = false;
         if !bounds.is_empty() && !self.clip.whole {
