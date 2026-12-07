@@ -306,51 +306,55 @@ fn filtered_color(varyings: Varyings) -> vec4<f32> {
     let pixel = vec3<f32>(varyings.position.xy, 1.0);
     let w = dot(varyings.to_local_w, pixel);
     let point = vec2<f32>(dot(varyings.texel_x, pixel), dot(varyings.texel_y, pixel)) / w;
-    var level = 0u;
-    var weight = 0.0;
+    var taps = Taps(1u, vec2<f32>(0.0), 0u, 0.0);
     if (flags & MIPMAPS) != 0u {
         // Skia reads one level, or mixes two levels next to each other with the weight of the second.
-        level = u32(varyings.sampling.z) % OPACITY_STEP;
-        weight = varyings.sampling.w;
+        taps.level = u32(varyings.sampling.z) % OPACITY_STEP;
+        taps.weight = varyings.sampling.w;
         if any(varyings.to_local_w.xy != vec2<f32>(0.0)) {
-            return footprint_color(varyings, point, w, level);
+            taps = footprint_taps(varyings, point, w, taps.level);
         }
     }
-    var color = sample_level(varyings, point, level);
-    if weight > 0.0 {
-        color = mix(color, sample_level(varyings, point, level + 1u), weight);
+    // Each call of sample_level() adds a copy of its long code to the shader. All taps use these two calls: with more
+    // calls, the software adapter of Direct3D 12 drew nothing for some draws.
+    var color = vec4<f32>(0.0);
+    for (var tap = 0u; tap < taps.count; tap++) {
+        let at = point + taps.span * ((f32(tap) + 0.5) / f32(taps.count) - 0.5);
+        var tap_color = sample_level(varyings, at, taps.level);
+        if taps.weight > 0.0 {
+            tap_color = mix(tap_color, sample_level(varyings, at, taps.level + 1u), taps.weight);
+        }
+        color += tap_color;
     }
-    return color;
+    return color / f32(taps.count);
 }
 
-// The most taps along the longer axis of the footprint of a pixel, see footprint_color().
+// The taps of the filter at a pixel: `count` taps over `span` in texel space, centered on the point, each from level
+// `level`, mixed with the next level by `weight`.
+struct Taps {
+    count: u32,
+    span: vec2<f32>,
+    level: u32,
+    weight: f32,
+}
+
+// The most taps along the longer axis of the footprint of a pixel, see footprint_taps().
 const MOST_TAPS: u32 = 8u;
 
-// The filtered texels at the pixel under perspective, which changes the footprint of a pixel in texels over the draw,
-// and makes it long and narrow where the draw is seen at a low angle. The color is the mean of taps along the longer
-// axis of the footprint, up to MOST_TAPS, each from the level that image.rs chooses for a draw whose pixels span the
-// length of one tap: half a level finer than log2 of that length, down to the deepest level, `deepest`.
-fn footprint_color(varyings: Varyings, point: vec2<f32>, w: f32, deepest: u32) -> vec4<f32> {
+// The taps at the pixel under perspective, which changes the footprint of a pixel in texels over the draw, and makes it
+// long and narrow where the draw is seen at a low angle. The taps lie along the longer axis of the footprint, up to
+// MOST_TAPS, each from the level that image.rs chooses for a draw whose pixels span the length of one tap: half a level
+// finer than log2 of that length, down to the deepest level, `deepest`.
+fn footprint_taps(varyings: Varyings, point: vec2<f32>, w: f32, deepest: u32) -> Taps {
     // The distances in texels that the pixel spans along x and along y.
     let along_x = (vec2<f32>(varyings.texel_x.x, varyings.texel_y.x) - point * varyings.to_local_w.x) / w;
     let along_y = (vec2<f32>(varyings.texel_x.y, varyings.texel_y.y) - point * varyings.to_local_w.y) / w;
     let longer = select(along_y, along_x, length(along_x) >= length(along_y));
     let major = max(length(longer), 1e-6);
     let minor = max(abs(along_x.x * along_y.y - along_x.y * along_y.x) / major, 1e-6);
-    let taps = u32(clamp(ceil(major / minor), 1.0, f32(MOST_TAPS)));
-    let chosen = clamp(log2(major / f32(taps)) - 0.5, 0.0, f32(deepest));
-    let level = u32(floor(chosen));
-    let weight = chosen - floor(chosen);
-    var color = vec4<f32>(0.0);
-    for (var tap = 0u; tap < taps; tap++) {
-        let at = point + longer * ((f32(tap) + 0.5) / f32(taps) - 0.5);
-        var tap_color = sample_level(varyings, at, level);
-        if weight > 0.0 {
-            tap_color = mix(tap_color, sample_level(varyings, at, level + 1u), weight);
-        }
-        color += tap_color;
-    }
-    return color / f32(taps);
+    let count = u32(clamp(ceil(major / minor), 1.0, f32(MOST_TAPS)));
+    let chosen = clamp(log2(major / f32(count)) - 0.5, 0.0, f32(deepest));
+    return Taps(count, longer, u32(floor(chosen)), chosen - floor(chosen));
 }
 
 // The opacity of a draw in levels is stored times this value in sampling.z, above its first mip level, as in image.rs.

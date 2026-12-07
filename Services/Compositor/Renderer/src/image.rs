@@ -582,7 +582,7 @@ pub(crate) fn mip_level_count(width: u32, height: u32) -> u32 {
 /// level. This is the choice of Skia's CPU raster backend: one level for the whole draw, from the longer of the two
 /// distances in texels that one pixel spans along x and along y, half a level finer than log2 of that distance. Under a
 /// transform with perspective, these distances change over the draw, and the shader chooses for each pixel, see
-/// footprint_color() in images.wgsl.
+/// footprint_taps() in images.wgsl.
 fn mip_level(target_to_texel: &Matrix3, texture: SourceTexture) -> Option<(u32, f32)> {
     let m = target_to_texel;
     if has_perspective(m) || m[2][2] == 0.0 {
