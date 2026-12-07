@@ -89,20 +89,6 @@ fn vertex_main(@builtin(vertex_index) vertex: u32, input: ShadowInput) -> Varyin
     );
 }
 
-// The distribution function of the sum of three uniform variables on [-1, 1], whose variance is 1: a piecewise cubic,
-// and the integral of three box blurs of continuous width.
-fn triple_box_distribution(t: f32) -> f32 {
-    let distance = abs(t);
-    var tail = 0.0;
-    if distance < 1.0 {
-        tail = 0.5 - (3.0 * distance - distance * distance * distance / 3.0) / 8.0;
-    } else if distance < 3.0 {
-        let rest = 3.0 - distance;
-        tail = rest * rest * rest / 48.0;
-    }
-    return select(1.0 - tail, tail, t < 0.0);
-}
-
 // The blurred coverage of the span from `low` to `high` at `position`, for a blur of `sigma`.
 fn span_profile(position: f32, low: f32, high: f32, sigma: f32) -> f32 {
     return triple_box_distribution((position - low) / sigma) - triple_box_distribution((position - high) / sigma);
@@ -121,13 +107,12 @@ fn fragment_main(input: Varyings) -> @location(0) vec4<f32> {
     }
     var value: f32;
     if (flags & 3u) == KIND_RECT {
-        // Skia samples the profiles at the pixel centers.
         let sigma = bitcast<f32>(varyings.params.y);
         let center = varyings.position.xy;
         let shape = varyings.shape;
         value = span_profile(center.x, shape.x, shape.z, sigma) * span_profile(center.y, shape.y, shape.w, sigma);
     } else {
-        let position = pixel - varyings.origin + varyings.mask_offset;
+        let position = vec2<f32>(pixel - varyings.origin + varyings.mask_offset) + 0.5;
         value = read_region(mask_texture, mask_sampler, position, varyings.mask_rect, vec2<u32>(varyings.params.y)).r;
     }
     let clip = flags >> CLIP_SHIFT;

@@ -1189,8 +1189,6 @@ const KEY_CLIP: u64 = 4;
 /// The mode of a shadow that the fill pipelines draw, in its data. primitives.wgsl has the same values. The value is
 /// taken from 1: an inner shadow.
 const MODE_INVERTED: u32 = 1;
-/// The region is read at whole texels, without filtering.
-const MODE_EXACT: u32 = 2;
 /// The shader computes the value, see `plan_analytic()`, and reads no region.
 const MODE_ANALYTIC: u32 = 4;
 /// The clip, as CLIP_* above, in the bits from here up.
@@ -1488,9 +1486,6 @@ pub(crate) fn plan_cached<'a>(
             data[1] = [1.0, 0.0, -origin.0, f64::from(scale)].map(|value| value as f32);
             data[2] = [0.0, 1.0, -origin.1, 0.0].map(|value| value as f32);
             data[3] = [anchor_x, anchor_y, shift_x, shift_y].map(|value| value as f32);
-            if scale == 1 {
-                mode |= MODE_EXACT;
-            }
             // The pixels that the shadow draws. An inner shadow draws inside its box only.
             let outer = match shadow.shape {
                 ShadowShape::Ring { outer, .. } => outer,
@@ -1546,9 +1541,6 @@ pub(crate) fn plan_cached<'a>(
         let region = shape.job.region;
         data[1] = [1.0, 0.0, -(region.x as f32), shape.job.scale as f32];
         data[2] = [0.0, 1.0, -(region.y as f32), 0.0];
-        if shape.job.scale == 1 {
-            mode |= MODE_EXACT;
-        }
     }
     // The instance of a shape in target pixels is in target pixels too, unless a rounded rect clips it.
     let mut instance_transform = if is_rounded_rect {

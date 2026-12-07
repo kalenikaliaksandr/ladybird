@@ -189,7 +189,7 @@ fn prepare_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
 @fragment
 fn output_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
     let position = vec2<i32>(floor(varyings.position.xy)) - varyings.origin + varyings.offset;
-    let value = read_region(source, bilinear_sampler, position, varyings.source_rect, varyings.params.xy);
+    let value = read_region(source, bilinear_sampler, vec2<f32>(position) + 0.5, varyings.source_rect, varyings.params.xy);
     if varyings.params.z != 0u {
         return varyings.color * value.r;
     }

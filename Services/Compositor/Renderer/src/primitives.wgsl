@@ -61,10 +61,9 @@ const COLOR_QUAD: u32 = 8u;
 //   2: 1 / sigma in target pixels; then in w the mode
 //   3: the radii along y of the corners
 const SHADOW: u32 = 16u;
-// The mode of a shadow, as in shadow.rs: 1 minus the value, as for an inner shadow; a region read at whole texels; a
-// value that the shader computes; and the clip from SHADOW_CLIP_SHIFT up.
+// The mode bits in shadow.rs tell whether the shader computes the value and whether to subtract it from 1.
+// The clip starts at SHADOW_CLIP_SHIFT.
 const SHADOW_INVERTED: u32 = 1u;
-const SHADOW_EXACT: u32 = 2u;
 const SHADOW_ANALYTIC: u32 = 4u;
 const SHADOW_CLIP_SHIFT: u32 = 3u;
 // The clips of shadows, as in shadow.rs.
@@ -224,21 +223,6 @@ fn fill_color(varyings: Varyings, clip: f32) -> vec4<f32> {
     return painted.color * painted.coverage;
 }
 
-// The value of a region of shadow_page at a position in pixels of full resolution from its top-left corner, as
-// read_region() of region.wgsl gives it: the texel at the position, or the value filtered from a level of `scale`
-// pixels per texel, where the edge texels repeat past their centers.
-fn shadow_region(position: vec2<f32>, place: vec4<f32>, scale: f32, exact: bool) -> f32 {
-    if exact {
-        let texel = vec2<i32>(floor(position) + place.xy);
-        if any(texel < vec2<i32>(place.xy)) || any(texel >= vec2<i32>(place.zw)) {
-            return 0.0;
-        }
-        return textureLoad(shadow_page, texel, 0).r;
-    }
-    let point = clamp(position / scale + place.xy, place.xy + 0.5, place.zw - 0.5);
-    return textureSampleLevel(shadow_page, shadow_sampler, point / vec2<f32>(textureDimensions(shadow_page)), 0.0).r;
-}
-
 // The value of a shadow at a pixel, see SHADOW: the value that the shader computes or that its region holds, times a
 // clip by coverage. `mode` is the w of texel 2 of its data. Both kinds read texels 0 to 3, which are loaded at once.
 fn shadow_value(data: u32, mode: u32, to_local_rows: array<vec3<f32>, 3>, pixel: vec2<f32>) -> f32 {
@@ -250,7 +234,7 @@ fn shadow_value(data: u32, mode: u32, to_local_rows: array<vec3<f32>, 3>, pixel:
         let stretch = texels[3];
         var position = vec2<f32>(dot(map_x.xyz, vec3<f32>(pixel, 1.0)), dot(map_y.xyz, vec3<f32>(pixel, 1.0)));
         position -= clamp(position - stretch.xy, vec2<f32>(0.0), stretch.zw);
-        value = shadow_region(position, texels[0], map_x.w, (mode & SHADOW_EXACT) != 0u);
+        value = read_region(shadow_page, shadow_sampler, position, vec4<i32>(texels[0]), vec2<u32>(u32(map_x.w))).r;
     } else if ANALYTIC_SHADOWS {
         // The blur has the sigma of the data in target pixels across the edges at each pixel: in local units, the sigma
         // times the length of the gradient of local x, or of local y, by target position. A pixel that maps behind
@@ -269,24 +253,12 @@ fn shadow_value(data: u32, mode: u32, to_local_rows: array<vec3<f32>, 3>, pixel:
     }
     let clip = mode >> SHADOW_CLIP_SHIFT;
     if clip == SHADOW_INSIDE_COVERAGE || clip == SHADOW_OUTSIDE_COVERAGE {
-        let clip_place = clip_texel(data + 4u);
-        let texel = vec2<i32>(floor(pixel) + clip_texel(data + 5u).xy);
-        var coverage = 0.0;
-        if all(texel >= vec2<i32>(clip_place.xy)) && all(texel < vec2<i32>(clip_place.zw)) {
-            coverage = textureLoad(shadow_page, texel, 0).r;
-        }
+        let clip_place = vec4<i32>(clip_texel(data + 4u));
+        let texel = vec2<i32>(floor(pixel)) + vec2<i32>(clip_texel(data + 5u).xy);
+        let coverage = load_in_region(shadow_page, texel, clip_place).r;
         value *= select(1.0 - coverage, coverage, clip == SHADOW_INSIDE_COVERAGE);
     }
     return value;
-}
-
-// The distribution function of the sum of three uniform variables on [-1, 1], whose variance is 1: a piecewise cubic.
-// It is the profile of an edge under a blur by three boxes of continuous width, which approximates a Gaussian blur.
-fn triple_box_distribution(t: f32) -> f32 {
-    let near = abs(t);
-    let far = max(3.0 - near, 0.0);
-    let tail = select(far * far * far / 48.0, 0.5 - (3.0 * near - near * near * near / 3.0) / 8.0, near < 1.0);
-    return select(1.0 - tail, tail, t < 0.0);
 }
 
 // The density of the same sum, the derivative of triple_box_distribution().

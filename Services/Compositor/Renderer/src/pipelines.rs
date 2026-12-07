@@ -105,16 +105,21 @@ impl Module {
         const LCD: &str = include_str!("lcd.wgsl");
         const SAMPLING: &str = include_str!("image_sampling.wgsl");
         const PATTERN: &str = include_str!("pattern.wgsl");
-        const PRIMITIVES: &str = include_str!("primitives.wgsl");
+        const PRIMITIVES: &str = concat!(
+            include_str!("region.wgsl"),
+            include_str!("shadow_profile.wgsl"),
+            include_str!("primitives.wgsl")
+        );
         const QUAD_COVERAGE: &str = include_str!("quad_coverage.wgsl");
         const QUADS: &str = include_str!("quads.wgsl");
         const REGION: &str = include_str!("region.wgsl");
+        const SHADOW_PROFILE: &str = include_str!("shadow_profile.wgsl");
         const SOURCE_COLOR: &str = include_str!("source_color.wgsl");
         match self {
             Self::Primitives => &[COVERAGE, CLIP, PRIMITIVES, QUAD_COVERAGE, GRADIENT, COLORS],
             Self::Quads => &[COVERAGE, CLIP, QUADS, QUAD_COVERAGE, GRADIENT],
             Self::Images => &[COVERAGE, CLIP, SAMPLING, IMAGES],
-            Self::Shadows => &[COVERAGE, CLIP, REGION, include_str!("shadow.wgsl")],
+            Self::Shadows => &[COVERAGE, CLIP, REGION, SHADOW_PROFILE, include_str!("shadow.wgsl")],
             Self::LcdFills => &[
                 LCD,
                 COVERAGE,
