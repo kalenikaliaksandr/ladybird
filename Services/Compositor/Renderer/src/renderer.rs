@@ -116,8 +116,8 @@ const ORIGIN_SIZE: u64 = 16;
 const SHADOW_PAGE_BINDING: u32 = ORIGIN_BINDING + 1;
 const SHADOW_SAMPLER_BINDING: u32 = ORIGIN_BINDING + 2;
 
-/// The most parts of targets with an origin other than (0, 0) that one frame draws into, see `TargetOrigins`.
-const MAX_ORIGINS: usize = 63;
+/// The most nonzero origins in one frame. At 256 bytes per slot, 256 slots including (0, 0) take 64 KiB.
+const MAX_ORIGINS: usize = 255;
 
 /// At most four views per live texture use 160,000 of the 262,144 D3D12 views at this limit. Draw lists use the rest.
 const MAX_LIVE_TEXTURES: u32 = 40_000;
@@ -2181,6 +2181,7 @@ impl Renderer {
         self.record_atlas_uploads();
         // A frame holds the origins of a few parts. A list into another part goes into a new frame.
         if self.origins.slot(part).is_none() {
+            self.frame.counters.origin_flushes = self.frame.counters.origin_flushes.saturating_add(1);
             self.flush();
         }
         let texture_edges = [

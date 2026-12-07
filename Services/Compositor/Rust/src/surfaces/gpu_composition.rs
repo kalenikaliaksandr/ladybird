@@ -475,6 +475,7 @@ impl Counter for FrameCounters {
     fn add(&mut self, other: &Self) {
         self.submissions += other.submissions;
         self.render_passes += other.render_passes;
+        self.origin_flushes = self.origin_flushes.saturating_add(other.origin_flushes);
         self.copies += other.copies;
         self.staging_bytes += other.staging_bytes;
         self.buffers_made += other.buffers_made;
@@ -484,6 +485,7 @@ impl Counter for FrameCounters {
     fn write_json(&self, _: &str, json: &mut String) {
         self.submissions.write_json("submissions", json);
         self.render_passes.write_json("render_passes", json);
+        self.origin_flushes.write_json("origin_flushes", json);
         self.copies.write_json("staging_copies", json);
         self.staging_bytes.write_json("staging_bytes", json);
         self.buffers_made.write_json("buffers_made", json);
@@ -3331,6 +3333,7 @@ fn counters_between(earlier: &FrameCounters, later: &FrameCounters) -> FrameCoun
     FrameCounters {
         submissions: later.submissions - earlier.submissions,
         render_passes: later.render_passes - earlier.render_passes,
+        origin_flushes: later.origin_flushes - earlier.origin_flushes,
         copies: later.copies - earlier.copies,
         staging_bytes: later.staging_bytes - earlier.staging_bytes,
         buffers_made: later.buffers_made - earlier.buffers_made,
