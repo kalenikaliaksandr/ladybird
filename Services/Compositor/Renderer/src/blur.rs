@@ -45,8 +45,8 @@ const FILTER_LEVEL_SIGMA: f64 = 3.0;
 /// A larger sigma counts as this one. Its kernel reaches about 1410 texels.
 pub(crate) const MAX_SIGMA: f64 = 500.0;
 
-/// Skia's mask filter draws the shape without a blur at this sigma and below.
-const MASK_MINIMUM_SIGMA: f64 = 1.0 / 3.0;
+/// At this sigma and below, the sampled Gaussian changes an 8-bit channel by less than half a level.
+const MINIMUM_SIGMA: f64 = 0.25;
 
 /// The most taps on either side of the center that a pass accepts. The selected kernels need at most 33 for shadows
 /// and 18 for filters, including kernels at full resolution.
@@ -79,18 +79,9 @@ const _: () = {
     assert!(MAX_POOL_SIDE.is_multiple_of(POOL_SIDE_STEP));
 };
 
-/// How a blur treats a small sigma.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum KernelStyle {
-    /// As Skia's mask filter, which box shadows use: no blur at sigma 1/3 and below.
-    Mask,
-    /// As Skia's blur image filter, which text shadows and filters use.
-    Image,
-}
-
-/// The sigma in texels that a blur applies, or 0 for none. A sigma that is not a positive number blurs nothing.
-pub(crate) fn applied_sigma(sigma: f64, style: KernelStyle) -> f64 {
-    if sigma.is_nan() || sigma <= 0.0 || (style == KernelStyle::Mask && sigma <= MASK_MINIMUM_SIGMA) {
+/// The sigma in target texels that a blur applies, or 0 if the blur is too small to see or the sigma is NaN.
+pub(crate) fn applied_sigma(sigma: f64) -> f64 {
+    if sigma.is_nan() || sigma <= MINIMUM_SIGMA {
         return 0.0;
     }
     sigma.min(MAX_SIGMA)

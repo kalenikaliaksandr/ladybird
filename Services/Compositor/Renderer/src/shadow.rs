@@ -14,7 +14,7 @@
 //! the draw list reads the region where the shadow is in its paint order.
 
 use crate::atlas::{Atlas, AtlasFormat};
-use crate::blur::{self, KernelRef, KernelStyle, KernelTable};
+use crate::blur::{self, KernelRef, KernelTable};
 use crate::coverage::Coverage;
 use crate::draw::{IntRect, MaskPlacement, Rect, RoundedRect, Shadow, ShadowClip, ShadowShape, Transform};
 use crate::geometry::{Edges, apply, intersect, outset, to_int_rect, union};
@@ -585,13 +585,13 @@ pub(crate) fn plan<'a>(
         return Ok(None);
     }
     let target = limits.scissor;
-    let (shape_bounds, style, middle) = match shadow.shape {
+    let (shape_bounds, middle) = match shadow.shape {
         ShadowShape::RoundedRect(rounded) | ShadowShape::Ring { outer: rounded, .. } => {
             let Some(bounds) = device_bounds(rounded.rect, &shadow.transform, target) else {
                 return Ok(None);
             };
             let [left, top, right, bottom] = rounded.rect.edges().map(f64::from);
-            (bounds, KernelStyle::Mask, (0.5 * (left + right), 0.5 * (top + bottom)))
+            (bounds, (0.5 * (left + right), 0.5 * (top + bottom)))
         }
         ShadowShape::Coverage(coverage) => {
             let Some(bounds) = coverage_bounds(coverage) else {
@@ -601,7 +601,7 @@ pub(crate) fn plan<'a>(
                 0.5 * (bounds[0] + bounds[2]) as f64,
                 0.5 * (bounds[1] + bounds[3]) as f64,
             );
-            (bounds, KernelStyle::Mask, middle)
+            (bounds, middle)
         }
         ShadowShape::Masks { atlas, masks } => {
             if atlas.format() != AtlasFormat::Mask {
@@ -614,10 +614,10 @@ pub(crate) fn plan<'a>(
                 0.5 * (bounds[0] + bounds[2]) as f64,
                 0.5 * (bounds[1] + bounds[3]) as f64,
             );
-            (bounds, KernelStyle::Image, middle)
+            (bounds, middle)
         }
     };
-    let sigma = blur::applied_sigma(device_sigma(&shadow.transform, shadow.sigma, middle), style);
+    let sigma = blur::applied_sigma(device_sigma(&shadow.transform, shadow.sigma, middle));
     let scale = blur::level_scale(sigma);
     // A rect whose sides stay parallel to the target has a closed form, whose profile reaches 3 sigma. Other shapes
     // are blurred with a kernel.
@@ -873,7 +873,7 @@ pub(crate) fn plan_analytic(shadow: &Shadow<'_>) -> Option<AnalyticShadow> {
     let projection = Projection::new(&transform)?;
     let [left, top, right, bottom] = outer.unwrap_or(shape).rect.edges().map(f64::from);
     let (unit_x, unit_y) = unit_lengths(&transform, (0.5 * (left + right), 0.5 * (top + bottom)));
-    let sigma = blur::applied_sigma(f64::from(shadow.sigma) * (unit_x * unit_y).sqrt(), KernelStyle::Mask);
+    let sigma = blur::applied_sigma(f64::from(shadow.sigma) * (unit_x * unit_y).sqrt());
     if sigma <= 0.0 {
         return None;
     }
@@ -1410,7 +1410,7 @@ pub(crate) fn plan_cached<'a>(
             let frame = in_target(rounded.rect, radii, &transform)?;
             // As `device_sigma()`: the geometric mean of the lengths of the local units.
             let lengths = (frame.scale.0 * frame.scale.1).sqrt();
-            let sigma = blur::applied_sigma(f64::from(shadow.sigma) * lengths, KernelStyle::Mask);
+            let sigma = blur::applied_sigma(f64::from(shadow.sigma) * lengths);
             if sigma <= 0.0 {
                 return None;
             }
@@ -1509,7 +1509,7 @@ pub(crate) fn plan_cached<'a>(
                 0.5 * (bounds[0] + bounds[2]) as f64,
                 0.5 * (bounds[1] + bounds[3]) as f64,
             );
-            let sigma = blur::applied_sigma(device_sigma(&transform, shadow.sigma, middle), KernelStyle::Mask);
+            let sigma = blur::applied_sigma(device_sigma(&transform, shadow.sigma, middle));
             let (request, reach) = content_request(
                 JobShape::Coverage(coverage),
                 bounds,
@@ -1530,7 +1530,7 @@ pub(crate) fn plan_cached<'a>(
                 0.5 * (bounds[0] + bounds[2]) as f64,
                 0.5 * (bounds[1] + bounds[3]) as f64,
             );
-            let sigma = blur::applied_sigma(device_sigma(&transform, shadow.sigma, middle), KernelStyle::Image);
+            let sigma = blur::applied_sigma(device_sigma(&transform, shadow.sigma, middle));
             let shape = JobShape::Masks { atlas, masks };
             let (request, reach) = content_request(shape, bounds, sigma, KEY_MASKS, kernels, hasher())?;
             let drawn = intersect(outset(bounds, reach, reach), scissor)?;

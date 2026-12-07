@@ -618,11 +618,9 @@ pub enum Draw<'a> {
         /// As for `DrawTexture`.
         opacity: f32,
     },
-    /// Draws the coverage of the shape, blurred, in the color with source-over blending, as Skia's mask filter of the
-    /// normal blur style draws it: Skia's kernels (see blur.rs), with transparent pixels around the shape. At a sigma of
-    /// 1/3 of a target pixel or less, the shape is drawn without a blur. The blurred coverage of a rect whose sides are
-    /// parallel to the target follows the closed form that Skia uses for it. `ShadowShape::Masks` follows Skia's blur
-    /// image filter instead, as a text shadow does: it blurs at every sigma above zero.
+    /// Draws the blurred coverage of the shape in the given color with source-over blending. The blur reads transparent
+    /// pixels outside the shape. A large rect with sides parallel to the target can use a closed form for its blurred
+    /// coverage. At very small sigma the renderer draws the shape without a blur.
     ///
     /// The renderer makes the blurred coverage of the shadows of a list in passes before the list, so a shadow costs
     /// no break of the draw list.

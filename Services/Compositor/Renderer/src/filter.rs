@@ -27,9 +27,7 @@
 //! - a chain such as grayscale() blur() contrast(): 1 + 4 passes, and 1 more where the composite does not apply the
 //!   last one; two color matrices next to each other cost 1 pass.
 
-use crate::blur::{
-    self, BlurEdge, BlurFormat, BlurInstance, BlurPass, KernelStyle, KernelTable, PooledTexture, TexturePool,
-};
+use crate::blur::{self, BlurEdge, BlurFormat, BlurInstance, BlurPass, KernelTable, PooledTexture, TexturePool};
 use crate::draw::{AlphaType, BlendMode, Color, Filter, IntRect, Rect};
 use crate::geometry::{self, Edges, intersect, outset, to_int_rect};
 use crate::mipmap::{ImageBindings, MipJob};
@@ -114,7 +112,7 @@ pub enum FilterNode<'a> {
         foreground: FilterInput,
         k: [f32; 4],
     },
-    /// The blur of Skia's blur image filter. A sigma that is not a positive number does not blur that axis.
+    /// Blurs each axis with the kernel from blur.rs. An axis skips the blur pass at very small sigma.
     Blur {
         input: FilterInput,
         sigma_x: f32,
@@ -446,7 +444,7 @@ fn within(a: Option<Edges>, b: Option<Edges>) -> Option<Edges> {
 
 /// The texels that a blur of the sigma reads on either side along one axis, as the passes of `blur.rs` read them.
 fn blur_reach(sigma: f32, kernels: &mut KernelTable) -> Option<i64> {
-    let sigma = blur::applied_sigma(f64::from(sigma), KernelStyle::Image);
+    let sigma = blur::applied_sigma(f64::from(sigma));
     if sigma <= 0.0 {
         return Some(0);
     }
@@ -1717,8 +1715,8 @@ impl<'a> Runner<'_, 'a> {
         shadow: Option<((i64, i64), Color)>,
     ) -> Result<Option<Image<'a>>, DoesNotFit> {
         let (offset, tint) = shadow.map_or(((0, 0), None), |(offset, color)| (offset, Some(color)));
-        let sigma_x = blur::applied_sigma(f64::from(sigma.0), KernelStyle::Image);
-        let sigma_y = blur::applied_sigma(f64::from(sigma.1), KernelStyle::Image);
+        let sigma_x = blur::applied_sigma(f64::from(sigma.0));
+        let sigma_y = blur::applied_sigma(f64::from(sigma.1));
         let scale = (blur::filter_level_scale(sigma_x), blur::filter_level_scale(sigma_y));
         let mut kernel_for = |sigma: f64, scale: u32| {
             if sigma > 0.0 {
