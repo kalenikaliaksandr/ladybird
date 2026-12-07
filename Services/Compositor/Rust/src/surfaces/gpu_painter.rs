@@ -901,13 +901,13 @@ const MOST_FLAT_PLANES_OPEN: u32 = 4;
 /// The longest side of a part of a clip that `GpuPainter::leaf_in_parts()` splits further.
 const SMALLEST_LEAF_PART_SIDE: i32 = 256;
 
-/// The most levels of items that the painter draws one inside the other, see `GpuPainter::items()`: an offscreen, a
-/// plane drawn flat and the raster of a tile each open a level inside the level of the item that draws them. The
-/// painter walks the levels on the stack of the thread, so a level past this gives the paint up, as an item that the
-/// GPU cannot draw does. A level takes 6.5 KiB of stack through an offscreen and 12.1 KiB through the raster of a
-/// tile, so all levels take less than 2 MiB of the 8 MiB of the main thread. The tests of LibWeb open at most 15
-/// levels, and the benchmark pages at most 8.
-const MOST_NESTED_LEVELS: u32 = 128;
+/// The stack to leave for one more level and its leaf draws, path rasterization, and calls into the host and wgpu.
+/// At least twice the largest drop from a level's entry measured with stack probes in LibWeb Ref and Screenshot tests
+/// with Rust optimizations on and off.
+const STACK_HEADROOM_FOR_LEVEL: usize = 256 * 1024;
+
+/// The most levels of items that can be open where the bounds of the stack are unknown.
+const MOST_NESTED_LEVELS_WITHOUT_STACK_BOUNDS: u32 = 128;
 
 /// Why a paint went to Skia whole, without a painter of the GPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -937,7 +937,7 @@ pub enum GiveUp {
     Leaf(LeafFallback),
     Layer(LayerFallback),
     NotNative,
-    /// The items nest deeper than `MOST_NESTED_LEVELS`.
+    /// The stack may run out if the painter draws another level.
     TooDeep,
 }
 
@@ -1359,7 +1359,8 @@ pub struct GpuPainter<'a> {
     flat_request: Option<(GiveUp, usize)>,
     /// The flat planes that are open, one inside the other.
     flat_planes_open: u32,
-    /// The levels of items that are open, one inside the other, with those of the painters that opened this one.
+    lowest_stack_address: Option<usize>,
+    /// Where the stack bounds are unknown, the open levels of this painter and the painters that opened it.
     levels_open: u32,
     /// The layers that earlier parts of split 3D planes kept.
     kept_layers: Vec<KeptLayer>,
@@ -1430,6 +1431,7 @@ impl<'a> GpuPainter<'a> {
             given_up: None,
             flat_request: None,
             flat_planes_open: 0,
+            lowest_stack_address: ak::stack::lowest_address_of_this_thread(),
             levels_open: 0,
             kept_layers: Vec::new(),
             counters: PainterCounters {
@@ -1624,13 +1626,22 @@ impl<'a> GpuPainter<'a> {
 
     /// Draws items whose clips go up to the entry `base`, into the pixels of the level. An item under perspective that
     /// the GPU cannot draw through its matrix starts a plane that is drawn flat, see `flat_plane()`. Gives the paint up
-    /// where the level is deeper than `MOST_NESTED_LEVELS`.
+    /// where the stack may run out.
     fn items(&mut self, data: &PaintData<'_>, items: &[Item<'_>], base: u32, level: &Level) {
-        if self.levels_open >= MOST_NESTED_LEVELS {
+        let too_deep = match self.lowest_stack_address {
+            Some(lowest_address) => {
+                let marker = 0u8;
+                (&raw const marker as usize).saturating_sub(lowest_address) < STACK_HEADROOM_FOR_LEVEL
+            }
+            None => self.levels_open >= MOST_NESTED_LEVELS_WITHOUT_STACK_BOUNDS,
+        };
+        if too_deep {
             self.give_up(GiveUp::TooDeep, items.first().map_or(0, |item| row_of(&item.draw)));
             return;
         }
-        self.levels_open += 1;
+        if self.lowest_stack_address.is_none() {
+            self.levels_open += 1;
+        }
         let mut index = 0;
         while index < items.len() && self.given_up.is_none() {
             let item = &items[index];
@@ -1648,7 +1659,9 @@ impl<'a> GpuPainter<'a> {
                 None => index + 1,
             };
         }
-        self.levels_open -= 1;
+        if self.lowest_stack_address.is_none() {
+            self.levels_open -= 1;
+        }
     }
 
     /// Whether the draws go into pixels in a space of their own: those of a layer in a space of its own, see
@@ -2295,7 +2308,9 @@ impl<'a> GpuPainter<'a> {
         );
         current(&mut painter.lists).draws.push(ListedDraw::Clear);
         painter.target_is_transparent = true;
-        painter.levels_open = self.levels_open;
+        if painter.lowest_stack_address.is_none() {
+            painter.levels_open = self.levels_open;
+        }
         self.count_native(row, 2);
         let level = Level {
             to_space: native.part.map(|part| FloatMatrix4x4 {
