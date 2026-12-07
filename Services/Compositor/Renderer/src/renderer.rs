@@ -2121,44 +2121,57 @@ impl Renderer {
         if self.origins.slot(part).is_none() {
             self.flush();
         }
-        let (mut load, mut clear_index) = leading_clear(draws, space);
+        let texture_edges = [
+            i64::from(part.x),
+            i64::from(part.y),
+            i64::from(part.x) + i64::from(target.width()),
+            i64::from(part.y) + i64::from(target.height()),
+        ];
+        let mut leading = leading_clear(draws, space, texture_edges);
         // Where a clear must not share a render pass with draws, see frame::begin_render_pass(), a list into a small
         // texture draws its clear, and the clear that waits for its target, as a fill, which costs less than a render
         // pass of its own there. A larger texture gets the render pass, which costs less than the fill there.
         let mut first_clear = None;
         let texels = u64::from(target.width()) * u64::from(target.height());
         if self.frame.clear_alone && texels <= MAX_FILLED_CLEAR_TEXELS {
-            if let (wgpu::LoadOp::Clear(_), Some(index)) = (load, clear_index)
-                && index + 1 < draws.len()
+            let draws_more = leading
+                .skipped
+                .iter()
+                .flatten()
+                .max()
+                .is_some_and(|last| last + 1 < draws.len());
+            if let wgpu::LoadOp::Clear(color) = leading.load
+                && (draws_more || leading.outside_fill.is_some())
             {
-                (load, clear_index) = (wgpu::LoadOp::Load, None);
+                (leading.load, first_clear) = (wgpu::LoadOp::Load, Some(color));
             }
-            if matches!(load, wgpu::LoadOp::Load) {
-                first_clear = self.frame.take_clear_of(&target.texture);
+            if matches!(leading.load, wgpu::LoadOp::Load) {
+                let waiting = self.frame.take_clear_of(&target.texture);
+                first_clear = first_clear.or(waiting);
             }
         }
         let frame_had_data = !self.frame_data_is_empty();
-        let mut list = self.plan(target, part, draws, (clear_index, first_clear));
+        let mut list = self.plan(target, part, draws, (leading, first_clear));
         // A list that drops draws can have found the textures of the frame's data full of the data of earlier lists. It
         // is planned again on a new frame, where it has as much room as a list alone.
         if list.batches.dropped_draws > 0 && frame_had_data {
             self.abandon(list);
             self.flush();
-            list = self.plan(target, part, draws, (clear_index, first_clear));
+            list = self.plan(target, part, draws, (leading, first_clear));
         }
         let origin_offset = self.origins.slot(part).unwrap_or(0);
-        self.record(target, (part, origin_offset), load, list);
+        self.record(target, (part, origin_offset), leading.load, list);
     }
 
     /// Plans a draw list: puts its instances and data at the end of the arrays of the frame, and plans the passes that
-    /// make the regions of its shadows, the masks of its clips and its filters. Skips the draw at `skipped`, and begins
-    /// with a clear to `first_clear`, a premultiplied color.
+    /// make the regions of its shadows, the masks of its clips and its filters. Begins with a clear to `first_clear`, a
+    /// premultiplied color, and skips the draws that `leading` or that clear do in their place.
     fn plan<'a>(
         &mut self,
         target: &Texture,
         part: TargetPart,
         draws: &[Draw<'a>],
-        (skipped, first_clear): (Option<usize>, Option<wgpu::Color>),
+        (leading, first_clear): (Leading, Option<wgpu::Color>),
     ) -> PlannedList<'a> {
         // The cache of shadows makes its page before the first list that draws a shadow, and a larger one before the
         // first such list of a frame after its page was too small.
@@ -2228,8 +2241,8 @@ impl Renderer {
             dual_source: self.dual_source,
             transparent_from: None,
         };
-        if let Some(Draw::Clear(color)) = skipped.and_then(|index| draws.get(index))
-            && color.premultiplied()[3] == 0.0
+        if let wgpu::LoadOp::Clear(color) = leading.load
+            && color.a == 0.0
         {
             batches.transparent_from = Some(batches.work_so_far());
         }
@@ -2240,6 +2253,9 @@ impl Renderer {
             if color.a == 0.0 {
                 batches.transparent_from = Some(batches.work_so_far());
             }
+        }
+        if let Some((covered, color)) = leading.outside_fill {
+            batches.add_clear_outside(covered, color.premultiplied());
         }
         let (mut index, mut run_end) = (0, 0);
         while index < draws.len() {
@@ -2258,7 +2274,7 @@ impl Renderer {
                 index = end;
                 continue;
             }
-            if Some(index) != skipped {
+            if !leading.skipped.contains(&Some(index)) {
                 batches.add(&draws[index]);
             }
             index += 1;
@@ -3738,22 +3754,79 @@ struct PlannedList<'a> {
     marks: DataMarks,
 }
 
-/// The clear that a draw list begins with, as the load operation of its first pass, and the index of that draw. A
-/// scissor rect that covers the whole target can come before the clear.
-fn leading_clear(draws: &[Draw], space: Edges) -> (wgpu::LoadOp<wgpu::Color>, Option<usize>) {
+/// What the load operation of the first pass of a draw list does in place of draws at the start of the list.
+#[derive(Clone, Copy)]
+struct Leading {
+    load: wgpu::LoadOp<wgpu::Color>,
+    /// The indices of those draws.
+    skipped: [Option<usize>; 2],
+    /// Where the pass clears to the color of a fill that covers a part of the texture: the pixels of the fill, and the
+    /// color of the clear of the list, which the other pixels of the texture get from fills.
+    outside_fill: Option<(Edges, Color)>,
+}
+
+/// The clear that a draw list begins with, as the load operation of its first pass. A scissor rect that covers the
+/// whole target can come before the clear. Where the first draw after the clear fills at least half of the pixels of
+/// the texture, whose pixels are `texture_edges`, fully with one opaque color, the pass clears to that color in place
+/// of both draws, and the pixels outside the fill get the color of the clear from fills, see
+/// `Batches::add_clear_outside()`.
+fn leading_clear(draws: &[Draw], space: Edges, texture_edges: Edges) -> Leading {
     let (index, color) = match draws {
         [Draw::Clear(color), ..] => (0, *color),
         [Draw::SetScissor(rect), Draw::Clear(color), ..] if clamp_to_space(*rect, space) == space => (1, *color),
-        _ => return (wgpu::LoadOp::Load, None),
+        _ => {
+            return Leading {
+                load: wgpu::LoadOp::Load,
+                skipped: [None; 2],
+                outside_fill: None,
+            };
+        }
     };
-    let [red, green, blue, alpha] = color.premultiplied().map(f64::from);
-    let color = wgpu::Color {
-        r: red,
-        g: green,
-        b: blue,
-        a: alpha,
+    let load = |color: Color| {
+        let [red, green, blue, alpha] = color.premultiplied().map(f64::from);
+        wgpu::LoadOp::Clear(wgpu::Color {
+            r: red,
+            g: green,
+            b: blue,
+            a: alpha,
+        })
     };
-    (wgpu::LoadOp::Clear(color), Some(index))
+    let area = |edges: Edges| (edges[2] - edges[0]) * (edges[3] - edges[1]);
+    let mut scissor = space;
+    for (fill_index, draw) in draws.iter().enumerate().skip(index + 1) {
+        match *draw {
+            Draw::SetScissor(rect) => scissor = clamp_to_space(rect, space),
+            Draw::SetClip(None) => {}
+            Draw::FillRect {
+                rect,
+                transform,
+                paint: Paint::Color(fill_color),
+                blend_mode: BlendMode::SourceOver | BlendMode::Source,
+                ..
+            } if fill_color.alpha == 255 => {
+                // A rect on whole pixels covers each pixel inside it fully.
+                let covered = clip::whole_pixel_rect(rect, &transform)
+                    .and_then(|edges| geometry::intersect(edges, scissor))
+                    .and_then(|edges| geometry::intersect(edges, texture_edges));
+                if let Some(covered) = covered
+                    && 2 * area(covered) >= area(texture_edges)
+                {
+                    return Leading {
+                        load: load(fill_color),
+                        skipped: [Some(index), Some(fill_index)],
+                        outside_fill: (covered != texture_edges).then_some((covered, color)),
+                    };
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    Leading {
+        load: load(color),
+        skipped: [Some(index), None],
+        outside_fill: None,
+    }
 }
 
 /// The bytes of the data that a list added to the arrays of the frame, which the flush writes for it.
@@ -4277,6 +4350,25 @@ impl<'a> Batches<'a> {
         if let Some(fitted) = instance::fill(rect, None, &Transform::IDENTITY, premultiplied, 0, false, &target) {
             self.push_fill(&fitted, BlendMode::Source, (false, false), || None);
         }
+    }
+
+    /// Fills the pixels of the texture outside `covered` with the premultiplied color, as the clear of a list gives them
+    /// before a fill of `covered`, see `leading_clear()`.
+    fn add_clear_outside(&mut self, covered: Edges, premultiplied: [f32; 4]) {
+        let [left, top, right, bottom] = self.part;
+        let bands = [
+            [left, top, right, covered[1]],
+            [left, covered[3], right, bottom],
+            [left, covered[1], covered[0], covered[3]],
+            [covered[2], covered[1], right, covered[3]],
+        ];
+        for band in bands.into_iter().filter(|band| band[0] < band[2] && band[1] < band[3]) {
+            self.requested_scissor = band;
+            self.update_scissor();
+            self.add_clear(premultiplied);
+        }
+        self.requested_scissor = self.space;
+        self.update_scissor();
     }
 
     /// Always inlined into the loop of `Renderer::plan()`, which glyph masks make hot.
