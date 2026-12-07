@@ -1508,16 +1508,24 @@ impl GpuComposition {
         }
     }
 
-    /// Drops all glyph masks where the atlas is over its budget, after the draws that read them ran.
+    /// Makes room in the glyph atlases after the draws that read them run.
     fn evict_glyph_masks_if_over_budget(&self) {
-        if self.glyphs.borrow().needs_eviction() {
-            self.flush_painters();
-            self.glyphs.borrow_mut().evict(&self.renderer.borrow());
+        let evicts_unused = self.glyphs.borrow().needs_unused_eviction();
+        if !evicts_unused && !self.glyphs.borrow().needs_eviction() {
+            return;
+        }
+        // Canvas draws can wait across frames and read masks from earlier runs.
+        self.flush_painters();
+        let mut glyphs = self.glyphs.borrow_mut();
+        if evicts_unused {
+            glyphs.evict_unused();
+        }
+        if glyphs.needs_eviction() {
+            glyphs.evict(&self.renderer.borrow());
         }
     }
 
-    /// Places the masks of a glyph run, see `GlyphCache::place()`. Drops all masks first where the atlas is over its
-    /// budget, after the draws that read them ran.
+    /// Places the masks of a glyph run, see `GlyphCache::place()`. Makes room in the atlases first outside a page paint.
     pub(super) fn place_glyph_run(
         &self,
         request: &FfiGlyphRun,
@@ -2681,8 +2689,11 @@ impl GpuComposition {
     }
 
     fn glyph_atlas_json(&self) -> String {
-        let (pages, page_bytes, mask_bytes, masks) = self.glyphs.borrow().usage();
-        format!("{{\"pages\":{pages},\"page_bytes\":{page_bytes},\"mask_bytes\":{mask_bytes},\"masks\":{masks}}}")
+        let (pages, page_bytes, mask_bytes, masks, run_fonts, strikes) = self.glyphs.borrow().usage();
+        format!(
+            "{{\"pages\":{pages},\"page_bytes\":{page_bytes},\"mask_bytes\":{mask_bytes},\"masks\":{masks},\
+             \"run_fonts\":{run_fonts},\"strikes\":{strikes}}}"
+        )
     }
 
     fn coverage_cache_json(&self) -> String {

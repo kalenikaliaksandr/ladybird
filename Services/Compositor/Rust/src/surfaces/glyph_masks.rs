@@ -61,8 +61,8 @@ use crate::surfaces::gpu_composition::counters;
 use ak::FastHasher;
 use compositor_renderer::{Atlas, AtlasFormat, AtlasLocation, AtlasRegion, Renderer};
 use libgfx_rust::{Color, FloatPoint, GlyphRunOrientation, IntRect};
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::hash::BuildHasherDefault;
 use std::ops::Range;
@@ -70,8 +70,14 @@ use std::time::{Duration, Instant};
 
 type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 
-/// The bytes of the pages of an atlas above which all masks are dropped before the next run.
+/// The page budget of each atlas. Pages above 16 MiB can cause an eviction.
 pub const ATLAS_BUDGET_BYTES: u64 = 16 << 20;
+
+/// Start eviction at three quarters of the mask budget to leave room for more runs.
+const ATLAS_EVICTION_TRIGGER_BYTES: u64 = ATLAS_BUDGET_BYTES * 3 / 4;
+
+/// Keep at most half the mask budget after eviction to leave room before the next one.
+const ATLAS_EVICTION_TARGET_BYTES: u64 = ATLAS_BUDGET_BYTES / 2;
 
 /// A mask that is larger on a side is not kept, and the runs that draw its glyph fall back.
 const LARGEST_MASK_SIDE: i32 = 1024;
@@ -212,8 +218,15 @@ struct RunFont {
     ascent: f32,
     mask_color_key: GlyphMaskColorKey,
     strike: u32,
-    /// For a strike of a matrix that turns, skews or flips: the frame in which a run last drew with it.
-    last_frame: Option<u64>,
+    transformed: bool,
+    /// The frame in which a run last drew with the font.
+    last_frame: u64,
+}
+
+impl RunFont {
+    fn expires_at_frame_end(&self, frame: u64) -> bool {
+        self.transformed && frame.saturating_sub(self.last_frame) >= TRANSFORMED_STRIKE_FRAMES
+    }
 }
 
 /// What names the font of a run in a painting. Font ids are those of a context and of its kind of resources, and
@@ -304,6 +317,8 @@ pub struct GlyphCounters {
     pub making: Duration,
     pub uploading: Duration,
     pub evictions: u64,
+    /// Run fonts dropped to make room for masks.
+    pub unused_run_fonts_evicted: u64,
     /// Strikes that no font of a context draws with any more, and their masks, which were dropped.
     pub forgotten_strikes: u64,
     pub forgotten_masks: u64,
@@ -387,9 +402,14 @@ impl GlyphCache {
         std::mem::take(&mut self.counters)
     }
 
-    /// The pages of the atlases, their bytes, the bytes of the masks in them, and the masks.
-    pub fn usage(&self) -> (usize, u64, u64, usize) {
-        let atlases = [&self.atlas, &self.lcd_atlas, &self.color_atlas];
+    /// The atlases in GlyphMaskFormat order.
+    fn atlases(&self) -> [&Atlas; 3] {
+        [&self.atlas, &self.lcd_atlas, &self.color_atlas]
+    }
+
+    /// The pages of the atlases, their bytes, the bytes of the masks in them, the masks, run fonts and strikes.
+    pub fn usage(&self) -> (usize, u64, u64, usize, usize, usize) {
+        let atlases = self.atlases();
         let (bytes, used) = atlases
             .iter()
             .map(|atlas| atlas_bytes(atlas))
@@ -401,16 +421,73 @@ impl GlyphCache {
             bytes,
             used,
             self.glyphs.len(),
+            self.run_fonts.len(),
+            self.strikes.len(),
         )
     }
 
-    /// Whether the masks must be dropped before the next run, because an atlas is over its budget or no strike index
-    /// is left. Draws that read the atlases must run first.
-    pub fn needs_eviction(&self) -> bool {
-        [&self.atlas, &self.lcd_atlas, &self.color_atlas]
+    /// Whether dropping unused run fonts can make room before the next run.
+    pub fn needs_unused_eviction(&self) -> bool {
+        let usage = self.atlases().map(atlas_bytes);
+        usage
             .iter()
-            .any(|atlas| atlas_bytes(atlas).0 > ATLAS_BUDGET_BYTES)
-            || self.next_strike >= STRIKE_COUNT
+            .any(|&(pages, used)| pages > ATLAS_BUDGET_BYTES || used > ATLAS_EVICTION_TRIGGER_BYTES)
+            && usage.iter().any(|&(_, used)| used > ATLAS_EVICTION_TARGET_BYTES)
+            && self.run_fonts.values().any(|font| font.last_frame < self.frame)
+    }
+
+    /// Drops the oldest unused run fonts until every atlas is at the target or no unused font remains.
+    /// Draws that read the atlases must run first.
+    pub fn evict_unused(&mut self) {
+        let atlases = self.atlases();
+        let mut used = atlases.map(|atlas| atlas_bytes(atlas).1);
+        let texel_bytes = atlases.map(|atlas| atlas_texel_bytes(atlas.format()));
+        // Count each strike's bytes once. Its masks go only when its last user goes.
+        let mut strikes: FastMap<_, _> = self
+            .strikes
+            .values()
+            .map(|strike| (strike.index, (strike.users, [0; 3])))
+            .collect();
+        for (&key, slot) in &self.glyphs {
+            if let GlyphSlot::Mask { mask, .. } = slot
+                && let Some((_, bytes)) = strikes.get_mut(&strike_index(key))
+            {
+                let atlas = mask.format as usize;
+                let rect = mask.location.rect;
+                bytes[atlas] += rect.width as u64 * rect.height as u64 * texel_bytes[atlas];
+            }
+        }
+        let evicted = self
+            .unused_run_fonts()
+            .into_iter()
+            .take_while(|(_, font)| {
+                if used.iter().all(|&bytes| bytes <= ATLAS_EVICTION_TARGET_BYTES) {
+                    return false;
+                }
+                if font.drawing == GlyphRunDrawing::Masks
+                    && let Some((users, bytes)) = strikes.get_mut(&font.strike)
+                {
+                    *users = users.saturating_sub(1);
+                    if *users == 0 {
+                        for (used, &bytes) in used.iter_mut().zip(bytes.iter()) {
+                            *used = used.saturating_sub(bytes);
+                        }
+                    }
+                }
+                true
+            })
+            .map(|(key, _)| key);
+        self.evict_run_fonts(evicted);
+    }
+
+    /// Whether an atlas is still over both budgets or no strike index is left.
+    pub fn needs_eviction(&self) -> bool {
+        self.next_strike >= STRIKE_COUNT
+            || self
+                .atlases()
+                .map(atlas_bytes)
+                .iter()
+                .any(|&(pages, used)| pages > ATLAS_BUDGET_BYTES && used > ATLAS_EVICTION_TRIGGER_BYTES)
     }
 
     /// Drops all masks and starts new atlases, and where no strike index is left, also the strikes.
@@ -515,9 +592,7 @@ impl GlyphCache {
             canvas_text: request.canvas_text,
         };
         if let Some(font) = self.run_fonts.get_mut(&key) {
-            if font.last_frame.is_some() {
-                font.last_frame = Some(self.frame);
-            }
+            font.last_frame = self.frame;
             return *font;
         }
         let mut answer = FfiGlyphRunFont::default();
@@ -533,7 +608,8 @@ impl GlyphCache {
             ascent: answer.ascent,
             mask_color_key: answer.mask_color_key,
             strike: 0,
-            last_frame: (!upright).then_some(self.frame),
+            transformed: !upright,
+            last_frame: self.frame,
         };
         if font.drawing == GlyphRunDrawing::Masks {
             font.strike = match self.strikes.get_mut(&answer.strike) {
@@ -800,17 +876,13 @@ impl GlyphCache {
         self.release_strikes(&released);
     }
 
-    /// Starts the next frame. Drops the strikes of matrices that turn, skew or flip that no run drew with for
-    /// `TRANSFORMED_STRIKE_FRAMES` frames, with their masks, see rule 6. Draws that read the atlas must run first.
+    /// Drops expired transformed strikes and starts the next frame.
+    /// Draws that read the atlases must run first.
     pub fn end_frame(&mut self) {
-        self.frame += 1;
-        self.transformed_masks_in_frame = 0;
         let mut released = Vec::new();
         let frame = self.frame;
         self.run_fonts.retain(|_, font| {
-            let keeps = font
-                .last_frame
-                .is_none_or(|last| last + TRANSFORMED_STRIKE_FRAMES >= frame);
+            let keeps = !font.expires_at_frame_end(frame);
             if !keeps && font.drawing == GlyphRunDrawing::Masks {
                 released.push(font.strike);
             }
@@ -819,15 +891,40 @@ impl GlyphCache {
         let forgotten_before = self.counters.forgotten_strikes;
         self.release_strikes(&released);
         self.counters.transformed_strikes_dropped += self.counters.forgotten_strikes - forgotten_before;
+        self.frame = self.frame.saturating_add(1);
+        self.transformed_masks_in_frame = 0;
     }
 
     /// Whether `end_frame()` can drop masks, so that the draws that read the atlas must run first.
     pub fn drops_masks_at_frame_end(&self) -> bool {
-        let frame = self.frame + 1;
-        self.run_fonts.values().any(|font| {
-            font.last_frame
-                .is_some_and(|last| last + TRANSFORMED_STRIKE_FRAMES < frame)
-        })
+        self.run_fonts
+            .values()
+            .any(|font| font.expires_at_frame_end(self.frame))
+    }
+
+    /// The run fonts that the current frame did not use, from oldest to newest.
+    fn unused_run_fonts(&self) -> Vec<(RunFontKey, RunFont)> {
+        let mut unused: Vec<_> = self
+            .run_fonts
+            .iter()
+            .filter(|(_, font)| font.last_frame < self.frame)
+            .map(|(key, font)| (*key, *font))
+            .collect();
+        unused.sort_unstable_by_key(|(_, font)| font.last_frame);
+        unused
+    }
+
+    fn evict_run_fonts(&mut self, keys: impl Iterator<Item = RunFontKey>) {
+        let mut released = Vec::new();
+        for key in keys {
+            if let Some(font) = self.run_fonts.remove(&key) {
+                self.counters.unused_run_fonts_evicted = self.counters.unused_run_fonts_evicted.saturating_add(1);
+                if font.drawing == GlyphRunDrawing::Masks {
+                    released.push(font.strike);
+                }
+            }
+        }
+        self.release_strikes(&released);
     }
 
     /// Takes one user from each of the strikes, and drops the strikes that no run font uses any more, with their masks.
@@ -835,12 +932,17 @@ impl GlyphCache {
         if released.is_empty() {
             return;
         }
-        let mut forgotten = Vec::new();
+        let mut releases = FastMap::<u32, u32>::default();
+        for &index in released {
+            let count = releases.entry(index).or_default();
+            *count = count.saturating_add(1);
+        }
+        let mut forgotten = HashSet::<_, BuildHasherDefault<FastHasher>>::default();
         self.strikes.retain(|_, strike| {
-            let releases = released.iter().filter(|index| **index == strike.index).count() as u32;
+            let releases = releases.get(&strike.index).copied().unwrap_or_default();
             strike.users = strike.users.saturating_sub(releases);
             if strike.users == 0 {
-                forgotten.push(strike.index);
+                forgotten.insert(strike.index);
             }
             strike.users > 0
         });
@@ -850,7 +952,7 @@ impl GlyphCache {
         self.counters.forgotten_strikes += forgotten.len() as u64;
         let mut freed = 0;
         self.glyphs.retain(|key, slot| {
-            if !forgotten.contains(&((key >> STRIKE_SHIFT) as u32 & (STRIKE_COUNT - 1))) {
+            if !forgotten.contains(&strike_index(*key)) {
                 return true;
             }
             if let GlyphSlot::Mask { mask, region } = std::mem::replace(slot, GlyphSlot::Empty) {
@@ -865,6 +967,10 @@ impl GlyphCache {
         });
         self.counters.forgotten_masks += freed;
     }
+}
+
+fn strike_index(key: u64) -> u32 {
+    (key >> STRIKE_SHIFT) as u32 & (STRIKE_COUNT - 1)
 }
 
 /// Has the host make the masks of the requests, see `make_glyph_masks` of `FfiRasterHost`.
@@ -959,11 +1065,15 @@ fn mask_color(color: Color, font: &RunFont) -> Color {
 }
 
 /// The bytes of the pages of an atlas, and of the masks in them.
-fn atlas_bytes(atlas: &Atlas) -> (u64, u64) {
-    let bytes_per_texel = match atlas.format() {
+fn atlas_texel_bytes(format: AtlasFormat) -> u64 {
+    match format {
         AtlasFormat::Mask => 1,
         AtlasFormat::LcdMask | AtlasFormat::Color => 4,
-    };
+    }
+}
+
+fn atlas_bytes(atlas: &Atlas) -> (u64, u64) {
+    let bytes_per_texel = atlas_texel_bytes(atlas.format());
     (0..atlas.page_count())
         .filter_map(|page| atlas.page_usage(page))
         .fold((0, 0), |(bytes, used), usage| {
