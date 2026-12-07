@@ -12,7 +12,7 @@
 //! same rect or rounded rect, so that both cover the same pixels.
 
 use crate::draw::{AlphaType, Filter, Rect, RoundedRect, SourceConstraint, Tiling, Transform};
-use crate::geometry::{Matrix3, multiply};
+use crate::geometry::{Matrix3, apply, multiply};
 use crate::instance::{self, Fitted, Projection, Target, clamped_radii, rows_to_f32};
 use ak::math::{hypot, log2};
 use bytemuck::{Pod, Zeroable};
@@ -483,6 +483,13 @@ fn build(
                 flags |= MIPMAPS;
                 sampling[2] += level as f32;
                 sampling[3] = weight;
+            } else if whole_texture && has_perspective(&target_to_texel) {
+                // Under perspective, the shader chooses the level for each pixel, down to the deepest one.
+                let deepest = deepest_mip_level_of_quad(&projection, &target_to_texel, quad, texture);
+                if deepest > 0 {
+                    flags |= MIPMAPS;
+                    sampling[2] += deepest as f32;
+                }
             }
         }
     }
@@ -524,6 +531,47 @@ fn on_texel_centers(target_to_texel: &Matrix3) -> bool {
     *w == [0.0, 0.0, 1.0] && along_axes && whole(x[2]) && whole(y[2])
 }
 
+/// The deepest mip level that a draw under perspective reads: that of the longest distance in texels that a pixel spans
+/// at a corner of its quad in front of the viewer, see `mip_level()`, where the spans are longest, as they grow with the
+/// distance from the viewer. 0 where it reads only the base level.
+fn deepest_mip_level_of_quad(
+    projection: &Projection,
+    target_to_texel: &Matrix3,
+    quad: [f32; 4],
+    texture: SourceTexture,
+) -> u32 {
+    let m = target_to_texel;
+    let mut longest: f64 = 0.0;
+    for (x, y) in [(0, 1), (2, 1), (2, 3), (0, 3)] {
+        let local = [f64::from(quad[x]), f64::from(quad[y]), 1.0];
+        let [target_x, target_y, w] = apply(&projection.local_to_target, local);
+        if w.is_nan() || w <= 1e-9 {
+            continue;
+        }
+        let (target_x, target_y) = (target_x / w, target_y / w);
+        let [texel_x, texel_y, q] = apply(m, [target_x, target_y, 1.0]);
+        let (texel_x, texel_y) = (texel_x / q, texel_y / q);
+        // The distances in texels along x and along y of the pixel: the columns of the Jacobian of the map.
+        let along_x = hypot((m[0][0] - texel_x * m[2][0]) / q, (m[1][0] - texel_y * m[2][0]) / q);
+        let along_y = hypot((m[0][1] - texel_x * m[2][1]) / q, (m[1][1] - texel_y * m[2][1]) / q);
+        longest = longest.max(along_x).max(along_y);
+    }
+    // As `mip_level_of_span()`, but a span past the coarsest level reads that level.
+    let level = log2(longest) - 0.5;
+    let count = mip_level_count(texture.width, texture.height);
+    if level.is_nan() || level <= 0.0 {
+        0
+    } else if level >= f64::from(count) {
+        count
+    } else {
+        level.ceil() as u32
+    }
+}
+
+fn has_perspective(target_to_texel: &Matrix3) -> bool {
+    target_to_texel[2][0] != 0.0 || target_to_texel[2][1] != 0.0
+}
+
 /// The number of mip levels below the base level of a texture: the base level halves, rounded down, until its longer
 /// side is 1.
 pub(crate) fn mip_level_count(width: u32, height: u32) -> u32 {
@@ -532,11 +580,12 @@ pub(crate) fn mip_level_count(width: u32, height: u32) -> u32 {
 
 /// Returns the first mip level to read and the weight of the level after it, or None if the draw reads only the base
 /// level. This is the choice of Skia's CPU raster backend: one level for the whole draw, from the longer of the two
-/// distances in texels that one pixel spans along x and along y, half a level finer than log2 of that distance. A
-/// transform with perspective reads the base level.
+/// distances in texels that one pixel spans along x and along y, half a level finer than log2 of that distance. Under a
+/// transform with perspective, these distances change over the draw, and the shader chooses for each pixel, see
+/// footprint_color() in images.wgsl.
 fn mip_level(target_to_texel: &Matrix3, texture: SourceTexture) -> Option<(u32, f32)> {
     let m = target_to_texel;
-    if m[2][0] != 0.0 || m[2][1] != 0.0 || m[2][2] == 0.0 {
+    if has_perspective(m) || m[2][2] == 0.0 {
         return None;
     }
     let w = m[2][2];

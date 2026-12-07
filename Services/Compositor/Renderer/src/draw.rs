@@ -293,9 +293,10 @@ pub enum Filter {
     #[default]
     Nearest,
     Bilinear,
-    /// Bilinear in the two mip levels nearest to the scale of the draw, mixed linearly. Only `DrawImage` with
-    /// `SourceConstraint::Fast` and `DrawImageRepeated` of a whole texture read mip levels, and not under a transform
-    /// with perspective. `DrawImage` with `SourceConstraint::Strict` and `DrawTexture` filter as `Bilinear`.
+    /// Bilinear in the two mip levels nearest to the scale of the draw, mixed linearly, or under a transform with
+    /// perspective, at each pixel, a few such taps along the longer axis of its footprint. Only `DrawImage` with `SourceConstraint::Fast` and `DrawImageRepeated` of
+    /// a whole texture read mip levels. `DrawImage` with `SourceConstraint::Strict` and `DrawTexture` filter as
+    /// `Bilinear`.
     BilinearMipmap,
 }
 
