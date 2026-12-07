@@ -89,6 +89,7 @@ enum class WgpuAdapter {
     Default,
     // The software adapter, which runs on the CPU, such as llvmpipe or WARP.
     Software,
+    Hardware,
 };
 
 enum class WgpuSelfCheck {

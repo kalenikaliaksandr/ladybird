@@ -84,9 +84,13 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     args_parser.add_option(drm_format_modifiers, "The DRM format modifiers the presentation can import from that GPU", "drm-format-modifiers", 0, "hex,...");
     bool use_software_wgpu_adapter = false;
     args_parser.add_option(use_software_wgpu_adapter, "With wgpu_painting, paint on the software adapter, which runs on the CPU", "wgpu-software-adapter");
+    bool use_hardware_wgpu_adapter = false;
+    args_parser.add_option(use_hardware_wgpu_adapter, "With wgpu_painting, paint on a GPU adapter also where GPU painting is off, as in tests", "wgpu-hardware-adapter");
     bool wgpu_self_check = false;
     args_parser.add_option(wgpu_self_check, "With wgpu_painting, check that wgpu still draws once the sandbox is in place", "wgpu-self-check");
     args_parser.parse(arguments);
+    if (use_software_wgpu_adapter && use_hardware_wgpu_adapter)
+        return Error::from_string_literal("--wgpu-software-adapter and --wgpu-hardware-adapter are mutually exclusive");
 
     auto stats_log = TRY(Core::StatsLog::create(stats_log_directory, "ladybird-gpu"sv));
 
@@ -170,9 +174,8 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         }
 #    endif
         auto preferred_device_identity = preferred_renderer_device.has_value() ? preferred_renderer_device->bytes.bytes() : ReadonlyBytes {};
-        // Without GPU painting, as in tests and with --force-cpu-painting, wgpu paints on its software adapter, which
-        // runs on the CPU.
-        auto paints_on_software_adapter = use_software_wgpu_adapter || !features.is_enabled(PlatformFeatures::Feature::GpuPainting);
+        // Without GPU painting, wgpu defaults to its software adapter.
+        auto paints_on_software_adapter = use_software_wgpu_adapter || (!use_hardware_wgpu_adapter && !features.is_enabled(PlatformFeatures::Feature::GpuPainting));
 #    ifdef AK_OS_MACOS
         // macOS has no software adapter, so tests paint on the GPU there.
         if (enable_test_mode && !use_software_wgpu_adapter)

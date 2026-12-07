@@ -293,6 +293,10 @@ Use a test-root-relative path under `Screenshot/input/` or `Ref/input/` as the k
 Use `*` for the default budget for Screenshot tests in that section. Write `key=value` without spaces around `=`,
 using either fuzzy budget form described in [Ref](#ref) as the value.
 
+To run tests on a real GPU, use `test-web --enable-features=wgpu_painting --painter=gpu`. Vulkan and DX12 GPU
+adapters use budgets of the `gpu` kind. There are no `gpu` budgets yet, so differences from the stored pictures
+fail when they exceed the test's own fuzzy budget.
+
 On a non-reference painter, a Screenshot comparison or a Ref match can pass within the applicable painter budget
 or the test's own fuzzy budget. A per-test painter budget replaces `*`. The reference painter and Ref mismatch
 comparisons use the test's own fuzzy budget.

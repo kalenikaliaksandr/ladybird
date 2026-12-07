@@ -588,6 +588,8 @@ ErrorOr<NonnullRefPtr<WebView::CompositorClient>> launch_compositor_process(Byte
     auto const& browser_options = WebView::Application::browser_options();
     if (browser_options.wgpu_adapter == WebView::WgpuAdapter::Software)
         arguments.append("--wgpu-software-adapter"sv);
+    else if (browser_options.wgpu_adapter == WebView::WgpuAdapter::Hardware)
+        arguments.append("--wgpu-hardware-adapter"sv);
     if (browser_options.wgpu_self_check == WebView::WgpuSelfCheck::Yes)
         arguments.append("--wgpu-self-check"sv);
     if (auto gpu_device = WebView::Application::the().platform_presentation_gpu_device(); gpu_device.has_value()) {

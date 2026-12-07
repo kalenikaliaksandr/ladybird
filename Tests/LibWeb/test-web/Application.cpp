@@ -22,6 +22,7 @@
 #include <LibWebView/TestTranslator.h>
 #include <LibWebView/WebContentPage.h>
 #include <errno.h>
+#include <stdlib.h>
 
 namespace TestWeb {
 
@@ -109,6 +110,20 @@ void Application::create_platform_arguments(Core::ArgsParser& args_parser)
 
 void Application::create_platform_options(WebView::BrowserOptions& browser_options, WebView::RequestServerOptions& request_server_options, WebView::WebContentOptions& web_content_options)
 {
+    if (painter_requirement == PainterRequirement::GPU) {
+        if (browser_options.wgpu_adapter == WebView::WgpuAdapter::Software) {
+            warnln("test-web: --painter=gpu cannot be combined with --wgpu-software-adapter");
+            exit(1);
+        }
+        browser_options.wgpu_adapter = WebView::WgpuAdapter::Hardware;
+    } else if (painter_requirement == PainterRequirement::Software) {
+        if (browser_options.wgpu_adapter == WebView::WgpuAdapter::Hardware) {
+            warnln("test-web: --painter=software cannot be combined with --wgpu-hardware-adapter");
+            exit(1);
+        }
+        browser_options.wgpu_adapter = WebView::WgpuAdapter::Software;
+    }
+
     if (verify_style) {
         // NB: The style engine checks what it installed against a cold computation of the document.
         MUST(Core::Environment::set("LIBWEB_STYLE_SELFCHECK"sv, "1"sv, Core::Environment::Overwrite::Yes));

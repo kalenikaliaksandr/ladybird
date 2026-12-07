@@ -36,6 +36,8 @@ def run_case(binary, source, root, name, painter=None):
     wpt = source / "Tests/LibWeb/Text/input/wpt-import"
     env["PYTHONPATH"] = os.pathsep.join((str(wpt), str(wpt / "_wpttools")))
     options = [] if painter is None else [f"--painter={painter}"]
+    if painter == "gpu":
+        options.append("--disable-features=wgpu_painting")
     process = subprocess.run(
         [
             str(binary),
@@ -55,7 +57,7 @@ def run_case(binary, source, root, name, painter=None):
     )
     print(f"{name} (exit {process.returncode}):\n{process.stdout}{process.stderr}", flush=True)
 
-    should_fail = painter == "software"
+    should_fail = painter in ("software", "gpu")
     assert (process.returncode != 0) == should_fail, f"{name}: unexpected exit status {process.returncode}"
     assert ("wrong painter" in process.stderr) == should_fail, process.stderr
 
@@ -92,6 +94,7 @@ def main():
         create_test_root(source, root)
         run_case(args.test_web.resolve(), source, root, "default")
         run_case(args.test_web.resolve(), source, root, "software", "software")
+        run_case(args.test_web.resolve(), source, root, "gpu-without-wgpu", "gpu")
         run_case(args.test_web.resolve(), source, root, "any", "any")
 
 

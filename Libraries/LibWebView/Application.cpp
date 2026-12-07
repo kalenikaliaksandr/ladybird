@@ -375,6 +375,7 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
     bool disable_sandbox = false;
     bool force_video_decoder_server = false;
     bool use_software_wgpu_adapter = false;
+    bool use_hardware_wgpu_adapter = false;
     bool wgpu_self_check = false;
     Vector<ByteString> content_blocker_list_paths;
     Optional<StringView> resource_substitution_map_path;
@@ -540,6 +541,7 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
         },
     });
     args_parser.add_option(use_software_wgpu_adapter, "With wgpu_painting, paint on the software adapter, such as llvmpipe or WARP", "wgpu-software-adapter");
+    args_parser.add_option(use_hardware_wgpu_adapter, "With wgpu_painting, paint on a GPU adapter also where GPU painting is off, as in tests", "wgpu-hardware-adapter");
     args_parser.add_option(wgpu_self_check, "With wgpu_painting, check that wgpu still draws once the sandbox is in place", "wgpu-self-check");
     args_parser.add_option(force_fontconfig, "Force using fontconfig for font loading", "force-fontconfig");
     args_parser.add_option(collect_garbage_on_every_allocation, "Collect garbage after every JS heap allocation", "collect-garbage-on-every-allocation", 'g');
@@ -580,6 +582,8 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
     args_parser.parse(m_arguments);
     if (private_window && !new_window)
         return Error::from_string_literal("--private requires --new-window");
+    if (use_software_wgpu_adapter && use_hardware_wgpu_adapter)
+        return Error::from_string_literal("--wgpu-software-adapter and --wgpu-hardware-adapter are mutually exclusive");
 
     m_stats_log = TRY(Core::StatsLog::create(stats_log_directory, "ladybird"sv));
 
@@ -620,6 +624,12 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
 
     m_explicit_content_blocker_list_paths = move(content_blocker_list_paths);
 
+    auto wgpu_adapter = WgpuAdapter::Default;
+    if (use_software_wgpu_adapter)
+        wgpu_adapter = WgpuAdapter::Software;
+    else if (use_hardware_wgpu_adapter)
+        wgpu_adapter = WgpuAdapter::Hardware;
+
     m_browser_options = {
         .urls = {},
         .raw_urls = move(raw_urls),
@@ -641,7 +651,7 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
         .enable_content_blocker = disable_content_blocker ? EnableContentBlocker::No : EnableContentBlocker::Yes,
         .disable_sandbox = disable_sandbox ? DisableSandbox::Yes : DisableSandbox::No,
         .force_video_decoder_server = force_video_decoder_server ? ForceVideoDecoderServer::Yes : ForceVideoDecoderServer::No,
-        .wgpu_adapter = use_software_wgpu_adapter ? WgpuAdapter::Software : WgpuAdapter::Default,
+        .wgpu_adapter = wgpu_adapter,
         .wgpu_self_check = wgpu_self_check ? WgpuSelfCheck::Yes : WgpuSelfCheck::No,
     };
 
@@ -2157,7 +2167,7 @@ static ErrorOr<void> write_cached_system_facts(ByteString const& path, SystemFac
 
 Application::CompositorLaunch Application::prepare_platform_features()
 {
-    // Test results must not depend on the machine's GPU, and test mode paints on the CPU regardless of what it has.
+    // Test mode starts the Compositor without waiting for the system probe.
     if (m_web_content_options.is_test_mode == IsTestMode::Yes) {
         reevaluate_platform_features();
         return CompositorLaunch::Now;
