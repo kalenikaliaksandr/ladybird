@@ -392,14 +392,22 @@ enum class Channels : u8 {
     Vertical,
 };
 
-// Loads the glyph, synthesizes, moves and renders it in the slot of the face. False where FreeType cannot.
-bool render_glyph(FT_Face face, RunRaster const& raster, RustFFI::FfiGlyphMaskRequest request, Channels channels)
+enum class Rendered : u8 {
+    Yes,
+    // FreeType cannot load or render the glyph.
+    No,
+    // The glyph is larger than a mask can be, so FreeType does not render it.
+    TooLarge,
+};
+
+// Loads the glyph, synthesizes, moves and renders it in the slot of the face.
+Rendered render_glyph(FT_Face face, RunRaster const& raster, RustFFI::FfiGlyphMaskRequest request, Channels channels)
 {
     if (FT_Load_Glyph(face, request.glyph_id, raster.load_flags) != 0)
-        return false;
+        return Rendered::No;
     auto* slot = face->glyph;
     if (slot->format != FT_GLYPH_FORMAT_OUTLINE)
-        return false;
+        return Rendered::No;
     auto* outline = &slot->outline;
     if (raster.embolden != 0) {
         // FreeType grows the outline to the right and up, so it is moved back by half of the growth to grow on all sides.
@@ -415,12 +423,18 @@ bool render_glyph(FT_Face face, RunRaster const& raster, RustFFI::FfiGlyphMaskRe
 #ifdef FT_OUTLINE_OVERLAP
     outline->flags &= ~FT_OUTLINE_OVERLAP;
 #endif
+    // FreeType renders an outline of any size, so the pixels of its box are counted first. The box of the control
+    // points holds all pixels with coverage.
+    FT_BBox box;
+    FT_Outline_Get_CBox(outline, &box);
+    if (((box.xMax + 63) >> 6) - (box.xMin >> 6) > largest_mask_side || ((box.yMax + 63) >> 6) - (box.yMin >> 6) > largest_mask_side)
+        return Rendered::TooLarge;
     auto mode = FT_RENDER_MODE_NORMAL;
     if (channels == Channels::Horizontal)
         mode = FT_RENDER_MODE_LCD;
     else if (channels == Channels::Vertical)
         mode = FT_RENDER_MODE_LCD_V;
-    return FT_Render_Glyph(slot, mode) == 0;
+    return FT_Render_Glyph(slot, mode) == 0 ? Rendered::Yes : Rendered::No;
 }
 
 // Hands the rendered glyph of the slot to the receiver, as coverage adjusted by the table, cut to the pixels that it
@@ -748,11 +762,17 @@ bool make_masks(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, FreeType
         return false;
     }
     for (size_t i = 0; i < requests.size(); ++i) {
-        if (!render_glyph(face, *raster, requests[i], channels)) {
+        switch (render_glyph(face, *raster, requests[i], channels)) {
+        case Rendered::Yes:
+            receive_rendered_glyph(face->glyph, *raster, channels, swaps_parts, i, receiver, receive);
+            break;
+        case Rendered::No:
             left_over.append({ i, FreeTypeMaskFallback::GlyphNotLoaded });
-            continue;
+            break;
+        case Rendered::TooLarge:
+            receive(receiver, i, { 0, 0, -1, -1 }, {});
+            break;
         }
-        receive_rendered_glyph(face->glyph, *raster, channels, swaps_parts, i, receiver, receive);
     }
     return false;
 }
