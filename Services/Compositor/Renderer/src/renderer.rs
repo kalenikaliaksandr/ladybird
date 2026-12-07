@@ -4348,6 +4348,7 @@ impl<'a> Batches<'a> {
                 filter,
                 opacity,
                 blend_mode,
+                opaque,
             } => {
                 if Arc::ptr_eq(&texture.state, &self.target) || texture.is_converted() {
                     return;
@@ -4359,6 +4360,16 @@ impl<'a> Batches<'a> {
                     return;
                 };
                 let (instance, needs_scissor) = (&fitted.instance, fitted.needs_scissor);
+                let replaces_as_source_over = blend_mode == BlendMode::SourceOver
+                    && opaque
+                    && filter == crate::draw::Filter::Nearest
+                    && opacity >= 1.0
+                    && !self.is_clipped();
+                let blend_mode = if replaces_as_source_over {
+                    BlendMode::Source
+                } else {
+                    blend_mode
+                };
                 match (blend_mode, self.is_clipped()) {
                     (BlendMode::SourceOver, false) if instance.copies_texels() => {
                         self.push(Pipeline::TextureCopySourceOver, Some(texture), instance, needs_scissor);

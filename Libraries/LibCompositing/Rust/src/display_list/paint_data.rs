@@ -1206,6 +1206,7 @@ impl<'a, 'b> ListWalk<'a, 'b> {
                     target_rect,
                     clips,
                     target_to_surface,
+                    opaque,
                 } => {
                     let filtered = target_to_surface.is_some() || !moves_by_whole_pixels_only(&self.builder.matrix(0));
                     let draw = ItemDraw::SurfacePixels(SurfaceDraw {
@@ -1213,6 +1214,7 @@ impl<'a, 'b> ListWalk<'a, 'b> {
                         source_rect,
                         target_rect,
                         filtered,
+                        opaque,
                     });
                     self.composite_draw(draw, steps, &clips, target_to_surface);
                 }

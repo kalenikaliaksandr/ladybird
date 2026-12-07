@@ -2409,6 +2409,7 @@ impl<Painter: ReplayPainter + ?Sized> CompositingInsideEffects<'_, '_, Painter> 
         target_rect: IntRect,
         clips: CompositeClipsOfRaster<'_>,
         target_to_surface: Option<AffineTransform>,
+        opaque: bool,
     ) {
         let filtered = target_to_surface.is_some() || !moves_by_whole_pixels_only(&self.canvas_matrix_of_raster_pixels);
         self.draw_at_raster_pixels_inside_innermost_effect(clips, target_to_surface, |painter| {
@@ -2417,6 +2418,7 @@ impl<Painter: ReplayPainter + ?Sized> CompositingInsideEffects<'_, '_, Painter> 
                 source_rect,
                 target_rect,
                 filtered,
+                opaque,
             });
         });
     }
@@ -2572,12 +2574,14 @@ pub fn composite_inside_effects<Painter: ReplayPainter + ?Sized>(
                 target_rect,
                 clips,
                 target_to_surface,
+                opaque,
             } => compositing.draw_raster(
                 surface,
                 source_rect,
                 target_rect,
                 steps.clips_of(&clips),
                 target_to_surface,
+                opaque,
             ),
             CompositeStep::FillRect {
                 rect,

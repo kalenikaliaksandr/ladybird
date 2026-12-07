@@ -2248,6 +2248,7 @@ impl ContextPresenting {
                     match draw {
                         TileDraw::TileSurface {
                             surface,
+                            every_pixel_is_opaque,
                             rect_in_layer_space,
                             rect_in_surface,
                             ..
@@ -2257,6 +2258,7 @@ impl ContextPresenting {
                             rect_in_layer_space.translated(layer_to_frame_offset.x, layer_to_frame_offset.y),
                             clips_of_layer,
                             layer_to_frame_transform,
+                            every_pixel_is_opaque,
                         ),
                         TileDraw::FillOfJoinedOneColorTiles {
                             rect_in_layer_space,

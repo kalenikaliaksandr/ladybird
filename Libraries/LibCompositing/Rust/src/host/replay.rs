@@ -71,7 +71,8 @@ pub struct CompositedContextDraw {
 /// Pixels of a surface of the compositor, such as a tile of a layer, drawn without resampling where the two rects have
 /// one size and the painter's matrix only translates by whole pixels: those of `source_rect`, over `target_rect`.
 /// Drawn `filtered`, they are sampled bilinearly, as a tile of a layer that the frame composites through a transform
-/// is, never past `source_rect` and without antialiasing its edges, so that tiles meet without seams.
+/// is, never past `source_rect` and without antialiasing its edges, so that tiles meet without seams. Where every
+/// pixel of `source_rect` is `opaque`, a painter can draw the pixels without blending them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 pub struct SurfaceDraw {
@@ -79,6 +80,7 @@ pub struct SurfaceDraw {
     pub source_rect: IntRect,
     pub target_rect: IntRect,
     pub filtered: bool,
+    pub opaque: bool,
 }
 
 /// A group of records that is composited as one: inside `clip_rect`, with the opacity, the blend mode and the filter.

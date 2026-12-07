@@ -3132,6 +3132,7 @@ impl CanvasPlayer {
                 filter: Filter::Nearest,
                 opacity: 1.0,
                 blend_mode: BlendMode::Source,
+                opaque: false,
             }],
         );
         Ok(copy)

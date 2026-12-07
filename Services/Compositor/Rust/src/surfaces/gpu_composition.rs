@@ -1827,6 +1827,7 @@ impl GpuComposition {
                         filter: Filter::Nearest,
                         opacity: 1.0,
                         blend_mode: BlendMode::Source,
+                        opaque: false,
                     }],
                 );
             }
@@ -2753,6 +2754,7 @@ impl GpuComposition {
                         filter: draw.filter,
                         opacity: 1.0,
                         blend_mode,
+                        opaque: false,
                     },
                 ],
             );

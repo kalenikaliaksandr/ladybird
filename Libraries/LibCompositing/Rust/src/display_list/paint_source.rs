@@ -71,6 +71,8 @@ pub enum CompositeStep {
         target_rect: IntRect,
         clips: CompositeStepClips,
         target_to_surface: Option<AffineTransform>,
+        /// Every pixel of `source_rect` of the surface is opaque.
+        opaque: bool,
     },
     FillRect {
         rect: IntRect,
@@ -111,6 +113,7 @@ impl CompositeSteps {
         target_rect: IntRect,
         clips: CompositeClipsOfRaster<'_>,
         target_to_surface: Option<AffineTransform>,
+        opaque: bool,
     ) {
         let clips = self.clips(clips);
         self.steps.push(CompositeStep::DrawRaster {
@@ -119,6 +122,7 @@ impl CompositeSteps {
             target_rect,
             clips,
             target_to_surface,
+            opaque,
         });
     }
 

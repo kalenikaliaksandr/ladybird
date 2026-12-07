@@ -527,6 +527,9 @@ pub enum Draw<'a> {
         /// Multiplies the texels. It is rounded to 8 bits.
         opacity: f32,
         blend_mode: BlendMode,
+        /// Every texel of `source` is opaque. A draw with source-over then replaces the pixels where it reads the
+        /// nearest texel and no clip takes coverage, which gives the same pixels without blending.
+        opaque: bool,
     },
     /// Draws the coverage of a path with the paint. The pixels of the coverage are at their place in its clip rect, in
     /// target pixels. `opacity` multiplies the paint. The coverage of each pixel is its coverage for the blend mode.

@@ -501,6 +501,8 @@ struct TextureDraw {
     filter: Filter,
     opacity: f32,
     blend_mode: BlendMode,
+    /// See `Draw::DrawTexture`.
+    opaque: bool,
 }
 
 /// A texture multiplied by a mask, see `Draw::DrawMaskedTexture`.
@@ -609,6 +611,7 @@ impl ListedDraw {
                 filter: draw.filter,
                 opacity: draw.opacity,
                 blend_mode: draw.blend_mode,
+                opaque: draw.opaque,
             },
             Self::Glyphs { .. }
             | Self::Images(_)
@@ -1930,6 +1933,7 @@ impl<'a> GpuPainter<'a> {
                         filter: Filter::Nearest,
                         opacity: layer.opacity,
                         blend_mode: shape_draws::blend_mode_of_operator(layer.blend_mode),
+                        opaque: false,
                     })),
                 );
             }
@@ -2368,6 +2372,7 @@ impl<'a> GpuPainter<'a> {
                         filter: planned.filter,
                         opacity: 1.0,
                         blend_mode: BlendMode::SourceOver,
+                        opaque: draw.opaque,
                     }))),
                 )))
             }
@@ -4079,6 +4084,7 @@ impl<'a> GpuPainter<'a> {
                     filter: Filter::Bilinear,
                     opacity: 1.0,
                     blend_mode: BlendMode::SourceOver,
+                    opaque: false,
                 })),
             );
         }
@@ -4116,6 +4122,7 @@ impl<'a> GpuPainter<'a> {
                 filter: Filter::Bilinear,
                 opacity: 1.0,
                 blend_mode: BlendMode::SourceOver,
+                opaque: false,
             })),
         );
         parent.textures_to_release.push(filtered);
@@ -4514,6 +4521,7 @@ impl<'a> GpuPainter<'a> {
                     filter: Filter::Nearest,
                     opacity: layer.opacity,
                     blend_mode: layer.blend_mode,
+                    opaque: false,
                 })),
             );
         }
@@ -4575,6 +4583,7 @@ impl<'a> GpuPainter<'a> {
                     filter: Filter::Bilinear,
                     opacity: layer.opacity,
                     blend_mode: layer.blend_mode,
+                    opaque: false,
                 })),
             );
         }
