@@ -687,10 +687,11 @@ struct KeptLayer {
 /// The most bytes of the textures that a painter keeps for later parts of split 3D planes.
 const MOST_KEPT_LAYER_BYTES: u64 = 32 << 20;
 
-/// Queue at half of each limit so the pool has room for these textures and textures from other lists.
+/// Queue when as many textures wait as the pool keeps, or at half of its bytes, which leaves room for textures from
+/// other lists. A lower count queues the lists of pages with a few small layers in every frame and frees no memory.
 const WAITING_TEXTURE_LIMITS: (usize, u64) = {
     let (count, bytes) = GpuComposition::spare_texture_limits();
-    (count / 2, bytes / 2)
+    (count, bytes / 2)
 };
 
 /// The list that the draws go to now: that of the innermost native layer that is open, or that of the target.
