@@ -8,6 +8,7 @@
 #include <AK/InsertionSort.h>
 #include <AK/Math.h>
 #include <AK/NeverDestroyed.h>
+#include <AK/QuickSort.h>
 #include <Compositor/GlyphMasksColr.h>
 #include <LibGfx/Rect.h>
 
@@ -23,6 +24,26 @@ namespace Compositor {
 // The colors of a line are also taken at only 256 steps, which cannot show more stops than that. The color lines of
 // Noto Color Emoji have at most 13 stops.
 static constexpr u32 most_color_stops = 256;
+
+// The bounds below were measured against the glyphs of Noto Color Emoji at 255 pixels, the largest size that is drawn
+// from masks: they open at most 6 groups at once, need at most 8.7 MB of layers and coverages, and paint at most 11.3
+// million pixels.
+
+// The most groups of a glyph that can be open at once, past the layer that the glyph is painted into. A glyph that
+// opens more gets no mask. HarfBuzz nests paints up to 64 deep.
+static constexpr size_t most_open_groups = 32;
+
+// The most bytes that the layers of the open groups and the coverages of the clips of a glyph can take together. A
+// layer takes 16 bytes and a coverage 1 byte for each pixel of the clip that it opens in. A glyph that needs more gets
+// no mask.
+static constexpr u64 most_live_bytes = 64 * MiB;
+
+// The most pixels that the paints of a glyph can fill, clip and blend, as a bound on the time that the glyph takes:
+// about a second at the bound. A glyph that needs more gets no mask.
+static constexpr u64 most_painted_pixels = 64 * MiB;
+
+// The most bytes of layers and coverages that are kept from one glyph for the next. Larger buffers go back.
+static constexpr u64 most_spare_bytes = 4 * MiB;
 
 namespace {
 
@@ -43,10 +64,15 @@ Pixel premultiplied(hb_color_t color)
     return { hb_color_get_red(color) / 255.0f * alpha, hb_color_get_green(color) / 255.0f * alpha, hb_color_get_blue(color) / 255.0f * alpha, alpha };
 }
 
-// A group that is painted into, as large as the canvas. Its pixels outside `dirty` are transparent.
+// A group that is painted into, which holds the pixels of `bounds`: those of the clip that the group opened in. Its
+// pixels outside `dirty` are transparent, as are those outside its bounds.
 struct Layer {
     Vector<Pixel> pixels;
+    Gfx::IntRect bounds;
     Gfx::IntRect dirty;
+
+    Pixel& pixel_at(int x, int y) { return pixels[(y - bounds.y()) * bounds.width() + (x - bounds.x())]; }
+    Pixel pixel_or_transparent_at(int x, int y) const { return bounds.contains(x, y) ? pixels[(y - bounds.y()) * bounds.width() + (x - bounds.x())] : Pixel {}; }
 };
 
 // A clip, with its coverage kept for its bounds only. A full clip covers all of its bounds and keeps no coverage.
@@ -75,9 +101,26 @@ struct Canvas {
     Vector<FT_Vector> points;
     Vector<OutlineTag> tags;
     Vector<OutlineIndex> contour_ends;
-    // Set where the glyph goes past a bound. The glyph then gets no mask.
+    // Set where the glyph goes past a bound. Nothing more is painted, and the glyph gets no mask.
     bool past_bound { false };
+    // The bytes of the layers of the open groups and of the coverages of the clips, and the pixels that the paints of
+    // the glyph took so far.
+    u64 live_bytes { 0 };
+    u64 painted_pixels { 0 };
 };
+
+// Counts the pixels of the rect into those that the glyph paints. False once the glyph is past a bound, where the
+// pixels are not painted.
+bool take_pixels(Canvas& canvas, Gfx::IntRect rect)
+{
+    if (canvas.past_bound)
+        return false;
+    if (!rect.is_empty())
+        canvas.painted_pixels += static_cast<u64>(rect.width()) * static_cast<u64>(rect.height());
+    if (canvas.painted_pixels > most_painted_pixels)
+        canvas.past_bound = true;
+    return !canvas.past_bound;
+}
 
 Canvas& canvas_of(void* data)
 {
@@ -171,9 +214,15 @@ void push_outline_clip(Canvas& canvas)
         auto bottom = height - static_cast<int>(box.yMin >> 6);
         clip.bounds = Gfx::IntRect { left, top, right - left, bottom - top }.intersected(parent.bounds);
     }
+    auto bytes = clip.bounds.is_empty() ? 0 : static_cast<u64>(clip.bounds.width()) * static_cast<u64>(clip.bounds.height());
+    if (canvas.live_bytes + bytes > most_live_bytes)
+        canvas.past_bound = true;
+    if (!take_pixels(canvas, clip.bounds))
+        clip.bounds = {};
     if (!clip.bounds.is_empty()) {
         auto width = clip.bounds.width();
         clip.coverage.resize_and_keep_capacity(static_cast<size_t>(width) * clip.bounds.height());
+        canvas.live_bytes += clip.coverage.size();
         FT_Outline_Translate(&outline, -clip.bounds.x() * 64, -(height - clip.bounds.bottom()) * 64);
         FT_Bitmap bitmap {};
         bitmap.rows = clip.bounds.height();
@@ -204,18 +253,20 @@ void fill(Canvas& canvas, PaintAt paint_at)
 {
     auto const& clip = canvas.clips.last();
     auto& layer = canvas.layers.last();
-    auto width = canvas.size.width();
-    for (int y = clip.bounds.top(); y < clip.bounds.bottom(); ++y) {
-        for (int x = clip.bounds.left(); x < clip.bounds.right(); ++x) {
+    auto area = clip.bounds.intersected(layer.bounds);
+    if (!take_pixels(canvas, area) || area.is_empty())
+        return;
+    for (int y = area.top(); y < area.bottom(); ++y) {
+        for (int x = area.left(); x < area.right(); ++x) {
             auto coverage = clip.coverage_at(x, y);
             if (coverage == 0)
                 continue;
             auto source = paint_at(x + 0.5f, y + 0.5f) * (coverage / 255.0f);
-            auto& destination = layer.pixels[y * width + x];
+            auto& destination = layer.pixel_at(x, y);
             destination = source + destination * (1 - source.a);
         }
     }
-    layer.dirty.unite(clip.bounds);
+    layer.dirty.unite(area);
 }
 
 // The colors of a color line, premultiplied, at even steps from its first stop to its last, and how it extends.
@@ -291,6 +342,8 @@ Optional<ColorLine> read_color_line(Canvas& canvas, hb_color_line_t* color_line)
 template<typename PositionAt>
 void fill_gradient(Canvas& canvas, hb_color_line_t* color_line, PositionAt position_at)
 {
+    if (canvas.past_bound)
+        return;
     auto line = read_color_line(canvas, color_line);
     auto inverse = canvas.transforms.last().inverse();
     if (!line.has_value() || !inverse.has_value())
@@ -411,27 +464,41 @@ void pop_clip(hb_paint_funcs_t*, void* data, void*)
     if (canvas.clips.size() <= 1)
         return;
     auto clip = canvas.clips.take_last();
+    canvas.live_bytes -= clip.coverage.size();
     canvas.spare_coverages.append(move(clip.coverage));
 }
 
+// Opens a group in a layer of the pixels of the current clip, as nothing inside the group paints outside the clip. Past
+// a bound, the layer holds no pixels.
 void push_group(hb_paint_funcs_t*, void* data, void*)
 {
     auto& canvas = canvas_of(data);
     Layer layer;
+    layer.bounds = canvas.clips.last().bounds.intersected({ {}, canvas.size });
+    auto bytes = static_cast<u64>(layer.bounds.width()) * static_cast<u64>(layer.bounds.height()) * sizeof(Pixel);
+    if (layer.bounds.is_empty())
+        bytes = 0;
+    if (canvas.layers.size() > most_open_groups || canvas.live_bytes + bytes > most_live_bytes)
+        canvas.past_bound = true;
+    if (canvas.past_bound) {
+        layer.bounds = {};
+        bytes = 0;
+    }
     if (!canvas.spare_layers.is_empty())
         layer.pixels = canvas.spare_layers.take_last();
-    layer.pixels.resize_and_keep_capacity(static_cast<size_t>(canvas.size.width()) * canvas.size.height());
+    layer.pixels.resize_and_keep_capacity(bytes / sizeof(Pixel));
+    canvas.live_bytes += bytes;
     canvas.layers.append(move(layer));
 }
 
 // Clears the pixels of the layer that hold paint, and keeps the layer for later.
 void release_layer(Canvas& canvas, Layer& layer)
 {
-    auto width = canvas.size.width();
     for (int y = layer.dirty.top(); y < layer.dirty.bottom(); ++y) {
         for (int x = layer.dirty.left(); x < layer.dirty.right(); ++x)
-            layer.pixels[y * width + x] = {};
+            layer.pixel_at(x, y) = {};
     }
+    canvas.live_bytes -= layer.pixels.size() * sizeof(Pixel);
     canvas.spare_layers.append(move(layer.pixels));
 }
 
@@ -620,14 +687,16 @@ void pop_group(hb_paint_funcs_t*, void* data, hb_paint_composite_mode_t mode, vo
     auto& destination = canvas.layers.last();
     // NB: Modes other than source-over change the destination where the source is transparent too.
     auto area = mode == HB_PAINT_COMPOSITE_MODE_SRC_OVER ? source.dirty : source.dirty.united(destination.dirty);
-    auto width = canvas.size.width();
-    for (int y = area.top(); y < area.bottom(); ++y) {
-        for (int x = area.left(); x < area.right(); ++x) {
-            auto& pixel = destination.pixels[y * width + x];
-            pixel = composite(source.pixels[y * width + x], pixel, mode);
+    area.intersect(destination.bounds);
+    if (take_pixels(canvas, area) && !area.is_empty()) {
+        for (int y = area.top(); y < area.bottom(); ++y) {
+            for (int x = area.left(); x < area.right(); ++x) {
+                auto& pixel = destination.pixel_at(x, y);
+                pixel = composite(source.pixel_or_transparent_at(x, y), pixel, mode);
+            }
         }
+        destination.dirty.unite(area);
     }
-    destination.dirty.unite(area);
     release_layer(canvas, source);
 }
 
@@ -675,6 +744,8 @@ bool paint_color_glyph(FT_Library library, hb_font_t* font, u32 glyph_id, Gfx::A
     canvas.library = library;
     canvas.size = size;
     canvas.past_bound = false;
+    canvas.live_bytes = 0;
+    canvas.painted_pixels = 0;
     canvas.transforms.clear_with_capacity();
     canvas.transforms.append(transform);
     canvas.clips.clear_with_capacity();
@@ -699,7 +770,7 @@ bool paint_color_glyph(FT_Library library, hb_font_t* font, u32 glyph_id, Gfx::A
     bgra.resize_and_keep_capacity(static_cast<size_t>(size.width()) * size.height() * 4);
     for (int y = base.dirty.top(); y < base.dirty.bottom(); ++y) {
         for (int x = base.dirty.left(); x < base.dirty.right(); ++x) {
-            auto const& pixel = base.pixels[y * size.width() + x];
+            auto const& pixel = base.pixel_at(x, y);
             auto* out = &bgra[(static_cast<size_t>(y) * size.width() + x) * 4];
             out[3] = to_byte(pixel.a);
             out[0] = min(out[3], to_byte(pixel.b));
@@ -708,11 +779,16 @@ bool paint_color_glyph(FT_Library library, hb_font_t* font, u32 glyph_id, Gfx::A
         }
     }
     release_layer(canvas, base);
-    // NB: The buffers of glyphs far larger than text is drawn at are not kept.
-    if (size.width() * size.height() > 512 * 512) {
-        canvas.spare_layers.clear();
-        canvas.spare_coverages.clear();
-    }
+    // Only the smallest spare buffers are kept, up to a bound on their bytes, so a large glyph keeps no memory.
+    quick_sort(canvas.spare_layers, [](auto const& a, auto const& b) { return a.capacity() < b.capacity(); });
+    quick_sort(canvas.spare_coverages, [](auto const& a, auto const& b) { return a.capacity() < b.capacity(); });
+    u64 kept_bytes = 0;
+    auto keep = [&](u64 bytes) {
+        kept_bytes += bytes;
+        return kept_bytes <= most_spare_bytes;
+    };
+    canvas.spare_layers.remove_all_matching([&](auto const& pixels) { return !keep(pixels.capacity() * sizeof(Pixel)); });
+    canvas.spare_coverages.remove_all_matching([&](auto const& coverage) { return !keep(coverage.capacity()); });
     return !canvas.past_bound;
 }
 
