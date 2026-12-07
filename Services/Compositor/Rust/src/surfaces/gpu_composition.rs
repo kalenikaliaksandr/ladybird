@@ -845,8 +845,26 @@ const SPARE_TEXTURE_COUNT: usize = 32;
 const SPARE_TEXTURE_BYTES: u64 = 64 << 20;
 const SPARE_KEEP_TIME: Duration = Duration::from_secs(5);
 
-/// The sides and the origins of the textures of native layers are multiples of this, see `take_layer_part()`.
+/// The sides and the origins of the textures of native layers are multiples of this, see `layer_part()`.
 const LAYER_TEXTURE_STEP: u32 = 64;
+
+/// Where a layer texture lies, and the smallest and largest sides that it can have.
+#[derive(Clone, Copy)]
+pub(super) struct LayerPart {
+    pub part: TargetPart,
+    width: u32,
+    height: u32,
+    max_width: u32,
+    max_height: u32,
+}
+
+impl LayerPart {
+    pub fn memory_bytes(self) -> u64 {
+        u64::from(self.width)
+            * u64::from(self.height)
+            * u64::from(compositor_renderer::TEXTURE_FORMAT.block_copy_size(None).unwrap_or(4))
+    }
+}
 
 /// The bytes of the textures of the surfaces of 2D canvases that native players keep at most, see
 /// `GpuComposition::keep_canvas_textures_within_budget()`.
@@ -1346,17 +1364,19 @@ impl GpuComposition {
         self.take_texture(size.width.max(1) as u32, size.height.max(1) as u32)
     }
 
-    /// A texture that holds the pixels of `bounds` of a target of `size`, whose pixels can be anything, and where it
-    /// lies in that target, see `Renderer::render_part()`. It starts at a multiple of `LAYER_TEXTURE_STEP` where it fits,
-    /// so that the parts of a frame have few origins. A spare texture that is a little larger is taken where there is
-    /// one, as layers whose bounds change in each frame, as in an animation, would make a texture in each frame. Else the
-    /// sides of a new texture are multiples of the step where the target is large enough. Bounds that reach past the
-    /// target, as those of the layer of a filter, get a part that holds them whole, past the edges of the target. None
-    /// where a texture cannot hold them.
+    /// Decides a part and takes its texture for a list that goes into the queue at once.
     pub(super) fn take_layer_part(&self, bounds: IntRect, size: IntSize) -> Option<(Texture, TargetPart)> {
+        let part = self.layer_part(bounds, size)?;
+        Some((self.take_layer_part_texture(part)?, part.part))
+    }
+
+    /// Decides where a texture holds the pixels of `bounds` in a target of `size`, see `Renderer::render_part()`.
+    /// Its origin and sides are multiples of `LAYER_TEXTURE_STEP` where it fits, so that a frame has few origins.
+    /// Bounds that reach past the target get a part that holds them whole. None where a texture cannot hold them.
+    pub(super) fn layer_part(&self, bounds: IntRect, size: IntSize) -> Option<LayerPart> {
         let (whole_width, whole_height) = (size.width.max(1) as u32, size.height.max(1) as u32);
         if !bounds.is_empty() && !rect_of_size(size).contains_rect(bounds) {
-            return self.take_part_past_target(bounds, whole_width, whole_height);
+            return self.layer_part_past_target(bounds, whole_width, whole_height);
         }
         // The first pixel and the pixel past the end of the bounds on an axis, and where a texture starts at the step.
         let axis = |start: i32, length: i32, whole: u32| {
@@ -1371,25 +1391,30 @@ impl GpuComposition {
             side(aligned_x, end_x, whole_width),
             side(aligned_y, end_y, whole_height),
         );
-        let texture = self.take_spare_layer_texture(width, height, whole_width, whole_height)?;
+        let max_side = self.max_texture_side();
+        if width > max_side || height > max_side {
+            return None;
+        }
         // A texture that does not fit past the start lies against the far edge of the target, and still holds the
         // bounds.
-        let part = TargetPart {
-            x: aligned_x.min(whole_width - texture.width()) as i32,
-            y: aligned_y.min(whole_height - texture.height()) as i32,
-            width: whole_width,
-            height: whole_height,
-        };
-        Some((texture, part))
+        let x = aligned_x.min(whole_width - width);
+        let y = aligned_y.min(whole_height - height);
+        Some(LayerPart {
+            part: TargetPart {
+                x: x as i32,
+                y: y as i32,
+                width: whole_width,
+                height: whole_height,
+            },
+            width,
+            height,
+            max_width: whole_width - x,
+            max_height: whole_height - y,
+        })
     }
 
     /// A part for bounds that reach past the target, which starts at a multiple of `LAYER_TEXTURE_STEP` before them.
-    fn take_part_past_target(
-        &self,
-        bounds: IntRect,
-        whole_width: u32,
-        whole_height: u32,
-    ) -> Option<(Texture, TargetPart)> {
+    fn layer_part_past_target(&self, bounds: IntRect, whole_width: u32, whole_height: u32) -> Option<LayerPart> {
         let max_side = self.max_texture_side();
         let step = i64::from(LAYER_TEXTURE_STEP);
         let axis = |start: i32, length: i32| {
@@ -1399,20 +1424,30 @@ impl GpuComposition {
         };
         let (x, width) = axis(bounds.x, bounds.width)?;
         let (y, height) = axis(bounds.y, bounds.height)?;
-        let texture = self.take_spare_layer_texture(width, height, max_side, max_side)?;
-        Some((
-            texture,
-            TargetPart {
+        Some(LayerPart {
+            part: TargetPart {
                 x,
                 y,
                 width: whole_width,
                 height: whole_height,
             },
-        ))
+            width,
+            height,
+            max_width: max_side,
+            max_height: max_side,
+        })
     }
 
-    /// A spare texture of at least the size and at most twice its texels, within the largest sides given, or a new one.
-    fn take_spare_layer_texture(&self, width: u32, height: u32, max_width: u32, max_height: u32) -> Option<Texture> {
+    /// Takes a spare texture of at least the size and at most twice its texels, within the sides of the part,
+    /// or a new texture of the decided size. The pixels can be anything.
+    pub(super) fn take_layer_part_texture(&self, part: LayerPart) -> Option<Texture> {
+        let LayerPart {
+            width,
+            height,
+            max_width,
+            max_height,
+            ..
+        } = part;
         let texels = |width: u32, height: u32| u64::from(width) * u64::from(height);
         let mut spares = self.spare_textures.borrow_mut();
         let fitting = spares
@@ -1480,6 +1515,9 @@ impl GpuComposition {
         if list.is_empty() {
             return;
         }
+        let Some(target) = list.target_texture() else {
+            return;
+        };
         let glyphs = self.glyphs.borrow();
         let elements: Vec<Vec<ClipElement<'_>>> = list
             .clips
@@ -1492,7 +1530,7 @@ impl GpuComposition {
         let filters = list.renderer_filters(&graphs);
         let patterns = list.renderer_patterns();
         self.render_part(
-            &list.target,
+            target,
             list.part,
             &list.draws(&glyphs, &clips, &shadows, &filters, &patterns),
         );
