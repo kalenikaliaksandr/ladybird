@@ -265,7 +265,7 @@ impl GradientCache {
             dither: spec.dither,
         }));
         self.counters.making += start.elapsed();
-        let bytes = data_texels(&gradient) * TEXEL_BYTES + key.len();
+        let bytes = gradient.data_texels() * TEXEL_BYTES + key.len();
         self.counters.made_bytes += bytes as u64;
         self.bytes += bytes;
         self.entries.insert(
@@ -287,7 +287,7 @@ impl GradientCache {
         let [a, b, c, d, e, f] = transform.map(|value| value as f32);
         let placed = gradient.with_transform(AffineTransform { a, b, c, d, e, f }, dither_origin);
         self.counters.placements += 1;
-        self.counters.placed_bytes += (data_texels(&placed) * TEXEL_BYTES) as u64;
+        self.counters.placed_bytes += (placed.data_texels() * TEXEL_BYTES) as u64;
         Rc::new(placed)
     }
 
@@ -322,15 +322,6 @@ impl GradientCache {
 
     pub fn take_counters(&mut self) -> GradientCounters {
         std::mem::take(&mut self.counters)
-    }
-}
-
-/// The texels that the data of the gradient takes in the data texture of a draw list: a header, the positions of the
-/// knots four to a texel, and their colors.
-pub fn data_texels(gradient: &Gradient) -> usize {
-    match gradient.knot_count() {
-        0 => 0,
-        knots => 3 + knots.div_ceil(4) + knots,
     }
 }
 

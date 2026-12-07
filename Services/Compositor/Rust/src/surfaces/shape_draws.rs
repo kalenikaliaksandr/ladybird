@@ -204,7 +204,7 @@ impl ShapeDraw {
     pub fn gradient_texels(&self) -> usize {
         match self.paint() {
             Some(ShapePaint::Color(_) | ShapePaint::Pattern(_)) => 0,
-            Some(ShapePaint::Gradient(gradient)) => gradient_draws::data_texels(gradient),
+            Some(ShapePaint::Gradient(gradient)) => gradient.data_texels(),
             None => RING_DATA_TEXELS,
         }
     }

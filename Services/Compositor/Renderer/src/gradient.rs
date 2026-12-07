@@ -172,7 +172,7 @@ pub(crate) enum Prepared {
     Nothing,
     /// The gradient has one color everywhere, premultiplied as the color of a solid fill, from 0 to 1.
     Solid([f32; 4]),
-    /// The texels that the shaders read: a header, the knot positions and the knot colors. See gradient.wgsl.
+    /// The texels that the shaders read: a header, the knot positions and colors, and an optional ramp.
     Texels(Vec<[f32; 4]>),
 }
 
@@ -229,6 +229,14 @@ impl Gradient {
     pub fn knot_count(&self) -> usize {
         match &self.prepared {
             Prepared::Texels(texels) => texels[1][3] as usize,
+            Prepared::Nothing | Prepared::Solid(_) => 0,
+        }
+    }
+
+    /// The texels that a draw list uploads for this gradient, or zero for a solid or empty gradient.
+    pub fn data_texels(&self) -> usize {
+        match &self.prepared {
+            Prepared::Texels(texels) => texels.len(),
             Prepared::Nothing | Prepared::Solid(_) => 0,
         }
     }
