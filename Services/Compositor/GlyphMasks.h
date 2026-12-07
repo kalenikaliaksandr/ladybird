@@ -25,6 +25,12 @@ constexpr int largest_mask_side = 2048;
 // weighted as the luminance of Rec. 709, and the top 3 bits of that, as the glyph cache of the Rust core keys masks.
 unsigned luminance_class_of(Gfx::Color);
 
+// The coverage of a mask for each coverage that a rasterizer renders, by the luminance class of the color of the text,
+// for the default text contrast and gamma of surfaces, which tests use. Dark text gets thinner and light text gets
+// thicker, so that text keeps its weight where it is blended with its background in sRGB. The table was measured
+// against the masks of Skia.
+extern u8 const default_text_coverage[8][256];
+
 // Makes the masks of the glyphs of such a run that is drawn from masks: the coverage of each glyph alone, in the color,
 // which is opaque except for LCD masks, at a whole pixel plus the quarters of a pixel that the request asks for. On
 // Linux, FreeType makes them, with HarfBuzz for glyphs in color, see GlyphMasksFreeType.h; on macOS, CoreText, see
