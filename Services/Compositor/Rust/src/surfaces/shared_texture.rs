@@ -541,13 +541,17 @@ mod vulkan {
     /// decoder hands a frame over in the general layout, released to the external queue family, and the barrier puts
     /// the images in the layout of sampled textures.
     pub fn acquire_video_planes(device: &wgpu::Device, textures: &[wgpu::Texture; 2]) -> Option<wgpu::CommandBuffer> {
-        // SAFETY: Reading the handles leaves the device and the textures as they were.
-        let images = unsafe {
-            [
-                textures[0].as_hal::<wgpu::hal::api::Vulkan>()?.raw_handle(),
-                textures[1].as_hal::<wgpu::hal::api::Vulkan>()?.raw_handle(),
-            ]
+        // NB: Each guard of `as_hal()` holds a lock of the device, which a second guard must not take while the first
+        //     lives. So each handle is read alone, and its guard goes before the next one is taken.
+        let image_of = |texture: &wgpu::Texture| {
+            // SAFETY: Reading the handle leaves the device and the texture as they were.
+            unsafe {
+                texture
+                    .as_hal::<wgpu::hal::api::Vulkan>()
+                    .map(|texture| texture.raw_handle())
+            }
         };
+        let images = [image_of(&textures[0])?, image_of(&textures[1])?];
         // SAFETY: As above.
         let hal_device = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }?;
         let raw_device = hal_device.raw_device().clone();
