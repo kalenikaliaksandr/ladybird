@@ -10,7 +10,9 @@
 //! whole pixels. The host makes the masks here. On Linux, FreeType renders the outline of each glyph, and the host adjusts
 //! its coverage by the luminance class of the color. On macOS, CoreGraphics draws each glyph alone in black, and the host
 //! adjusts its coverage by a class of the color; FreeType renders the fonts that come from fontconfig, as on Linux. These
-//! give the masks that Skia draws, except for a synthetic bold.
+//! give the masks that Skia draws, except for a synthetic bold. On Windows, DirectWrite renders each glyph alone, and
+//! the host adjusts its coverage by the luminance class of the color; Skia makes the masks of the fonts of tests, which
+//! it draws with FreeType there.
 //! Elsewhere, Skia draws one glyph alone into a small surface, as it draws it in a run. So the GPU blends the same
 //! coverage at the same pixels. One atlas of the renderer holds the masks of the whole Compositor.
 //!

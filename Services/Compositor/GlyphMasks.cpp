@@ -15,7 +15,7 @@
 #include <LibGfx/Font/Font.h>
 #include <LibGfx/Rect.h>
 
-#if (defined(AK_OS_LINUX) && defined(USE_FONTCONFIG)) || defined(AK_OS_MACOS)
+#if (defined(AK_OS_LINUX) && defined(USE_FONTCONFIG)) || defined(AK_OS_MACOS) || defined(AK_OS_WINDOWS)
 #    include <AK/Array.h>
 #    include <AK/ByteString.h>
 #    include <AK/HashMap.h>
@@ -35,6 +35,8 @@
 #    include <Compositor/GlyphMasksCoreText.h>
 #    include <Compositor/GlyphMasksFreeType.h>
 #    include <LibCompositing/DisplayList/DisplayListResources.h>
+#elif defined(AK_OS_WINDOWS)
+#    include <Compositor/GlyphMasksDirectWrite.h>
 #endif
 
 #include <core/SkCanvas.h>
@@ -54,6 +56,8 @@ static constexpr float largest_text_size_drawn_from_masks = 255;
 #if (defined(AK_OS_LINUX) && defined(USE_FONTCONFIG)) || defined(AK_OS_MACOS)
 static bool freetype_makes_masks();
 static FreeTypeMaskSettings freetype_settings_of_run(Gfx::Font const&, RustFFI::FfiGlyphRun const&);
+#elif defined(AK_OS_WINDOWS)
+static bool direct_write_makes_masks();
 #endif
 
 // The font that the glyphs of the run are drawn with: as the Skia player of a page sets it up, or for the text of a 2D
@@ -104,8 +108,9 @@ RustFFI::FfiGlyphRunFont describe_glyph_run_font(Gfx::Font const& font, RustFFI:
         return result;
     }
 #if defined(AK_OS_WINDOWS)
-    // NB: How Skia places glyphs under a matrix that turns, skews or flips was only measured on Linux and macOS.
-    if (!is_upright) {
+    // NB: How Skia places glyphs under a matrix that turns, skews or flips was only measured on Linux and macOS, so such
+    //     runs are drawn from masks only where DirectWrite makes them.
+    if (!is_upright && !direct_write_makes_masks()) {
         result.drawing = RustFFI::GlyphRunDrawing::UnmeasuredPlacement;
         return result;
     }
@@ -141,8 +146,9 @@ RustFFI::FfiGlyphRunFont describe_glyph_run_font(Gfx::Font const& font, RustFFI:
     else
         result.mask_color_key = freetype_makes_masks() ? RustFFI::GlyphMaskColorKey::Luminance : RustFFI::GlyphMaskColorKey::Rgb;
 #elif defined(AK_OS_WINDOWS)
-    // NB: Only the masks of FreeType and CoreText were measured to depend on a class of the color alone.
-    result.mask_color_key = RustFFI::GlyphMaskColorKey::Rgb;
+    // NB: The masks of DirectWrite depend on the luminance class of the color. Those that Skia draws were not measured
+    //     to depend on a class of the color alone.
+    result.mask_color_key = direct_write_makes_masks() ? RustFFI::GlyphMaskColorKey::Luminance : RustFFI::GlyphMaskColorKey::Rgb;
 #else
     result.mask_color_key = RustFFI::GlyphMaskColorKey::Luminance;
 #endif
@@ -286,12 +292,13 @@ static void make_glyph_masks_with_skia(Gfx::Font const& font, RustFFI::FfiGlyphR
     }
 }
 
-#if (defined(AK_OS_LINUX) && defined(USE_FONTCONFIG)) || defined(AK_OS_MACOS)
+#if (defined(AK_OS_LINUX) && defined(USE_FONTCONFIG)) || defined(AK_OS_MACOS) || defined(AK_OS_WINDOWS)
 // Masks come from the producer of the platform: FreeType on Linux, CoreText on macOS, and FreeType for the fonts of
-// fontconfig on macOS, which tests use. Where LADYBIRD_GLYPH_MASKS is "skia", they come from Skia; where it is
-// "differential", both make each mask, the masks of the platform are drawn, and how they differ is logged. On Linux,
-// where LADYBIRD_GLYPH_MASKS_LCD_DUMP_DIR names a directory, FreeType also makes masks of three channels for LCD text,
-// which are compared with those of one channel, and the first of them are written to the directory.
+// fontconfig on macOS, which tests use, and DirectWrite on Windows, where Skia makes those of the fonts of tests. Where
+// LADYBIRD_GLYPH_MASKS is "skia", they come from Skia; where it is "differential", both make each mask, the masks of
+// the platform are drawn, and how they differ is logged. On Linux, where LADYBIRD_GLYPH_MASKS_LCD_DUMP_DIR names a
+// directory, FreeType also makes masks of three channels for LCD text, which are compared with those of one channel,
+// and the first of them are written to the directory.
 
 namespace {
 
@@ -301,6 +308,11 @@ using PlatformMaskFallback = CoreTextMaskFallback;
 constexpr StringView platform_producer = "core_text"sv;
 constexpr Array<StringView, to_underlying(CoreTextMaskFallback::Count)> fallback_names { "no_font"sv, "face_not_loaded"sv, "color_glyphs_transformed"sv };
 constexpr StringView color_classes_name = "by_color_class"sv;
+#    elif defined(AK_OS_WINDOWS)
+using PlatformMaskFallback = DirectWriteMaskFallback;
+constexpr StringView platform_producer = "direct_write"sv;
+constexpr Array<StringView, to_underlying(DirectWriteMaskFallback::Count)> fallback_names { "no_font_data"sv, "face_not_loaded"sv, "glyph_not_rendered"sv };
+constexpr StringView color_classes_name = "by_luminance_class"sv;
 #    else
 using PlatformMaskFallback = FreeTypeMaskFallback;
 constexpr StringView platform_producer = "freetype"sv;
@@ -374,12 +386,16 @@ struct GlyphMaskTotals {
     // The masks that FreeType makes for the fonts of fontconfig, and those that it leaves to Skia.
     u64 masks_from_freetype { 0 };
     u64 masks_left_by_freetype { 0 };
-#    else
+#    elif defined(AK_OS_LINUX)
     // Of all masks, those of fonts with glyphs in color and those of faces of bitmaps only, by who made them.
     u64 color_masks_from_platform { 0 };
     u64 color_masks_left_to_skia { 0 };
     u64 bitmap_masks_from_platform { 0 };
     u64 bitmap_masks_left_to_skia { 0 };
+#    else
+    // The runs of the fonts of tests, which Skia draws with FreeType, and the masks of those runs.
+    u64 runs_of_test_fonts { 0 };
+    u64 masks_of_test_fonts { 0 };
 #    endif
     // In the differential mode, the time that each producer took for the masks of runs that the platform made whole.
     AK::Duration platform_time;
@@ -412,9 +428,11 @@ void log_totals()
     builder.append('}');
 #    if defined(AK_OS_MACOS)
     builder.appendff(",\"masks_from_freetype\":{},\"masks_left_by_freetype\":{}", totals.masks_from_freetype, totals.masks_left_by_freetype);
-#    else
+#    elif defined(AK_OS_LINUX)
     builder.appendff(",\"color_masks\":{{\"from_freetype\":{},\"left_to_skia\":{}}},\"bitmap_masks\":{{\"from_freetype\":{},\"left_to_skia\":{}}}",
         totals.color_masks_from_platform, totals.color_masks_left_to_skia, totals.bitmap_masks_from_platform, totals.bitmap_masks_left_to_skia);
+#    else
+    builder.appendff(",\"test_fonts\":{{\"runs\":{},\"masks\":{}}}", totals.runs_of_test_fonts, totals.masks_of_test_fonts);
 #    endif
     if (totals.timed_masks > 0) {
         builder.appendff(",\"timed_masks\":{},\"{}_us_per_mask\":{:.3},\"skia_us_per_mask\":{:.3}", totals.timed_masks, platform_producer,
@@ -500,7 +518,7 @@ void capture_mask(void* receiver, size_t index, Gfx::IntRect rect, ReadonlyBytes
     masks[index] = { true, rect, Vector<u8> { bytes } };
 }
 
-#    if defined(AK_OS_MACOS)
+#    if defined(AK_OS_MACOS) || defined(AK_OS_WINDOWS)
 // Hands masks made for some of the requests to the receiver of all requests.
 struct RequestSubset {
     ReadonlySpan<size_t> indices;
@@ -516,6 +534,7 @@ void receive_for_subset(void* receiver, size_t index, Gfx::IntRect rect, Readonl
 }
 #    endif
 
+#    if !defined(AK_OS_WINDOWS)
 ByteString settings_label(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, FreeTypeMaskSettings settings)
 {
     StringBuilder builder;
@@ -543,6 +562,7 @@ ByteString settings_label(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run
         builder.append("+transformed"sv);
     return builder.to_byte_string();
 }
+#    endif
 
 // Compares two masks of a glyph with the bytes per pixel, and answers the largest difference of a byte, or 255 where
 // only one could be made.
@@ -599,7 +619,7 @@ void receive_left_over_masks([[maybe_unused]] Gfx::Font const& font, [[maybe_unu
     for (auto const& left : left_over)
         receive(receiver, left.request_index, {}, {});
 #    else
-    // NB: On macOS, Skia makes them, as how to draw them without Skia was not checked there.
+    // NB: On macOS and Windows, Skia makes them, as how to draw them without Skia was not checked there.
     if (left_over.is_empty())
         return;
     Vector<RustFFI::FfiGlyphMaskRequest> subset;
@@ -719,6 +739,9 @@ void check_lcd_masks(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, Fre
 
 }
 
+#endif
+
+#if (defined(AK_OS_LINUX) && defined(USE_FONTCONFIG)) || defined(AK_OS_MACOS)
 // FreeType makes the masks, but where LADYBIRD_GLYPH_MASKS is "skia". On macOS, it makes those of the fonts that come
 // from fontconfig, as Skia draws them with FreeType.
 static bool freetype_makes_masks()
@@ -920,6 +943,60 @@ static bool make_glyph_masks_from_core_text(Gfx::Font const& font, RustFFI::FfiG
     return true;
 }
 #    endif
+#elif defined(AK_OS_WINDOWS)
+// DirectWrite makes the masks where the fonts are those of the platform, which they are unless tests ask for the fonts
+// of fontconfig, which Skia draws with FreeType.
+static bool direct_write_makes_masks()
+{
+    return mask_producer() != MaskProducer::Skia && font_rasterizer() == FontRasterizer::Platform;
+}
+
+static ByteString direct_write_settings_label(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run)
+{
+    StringBuilder builder;
+    builder.append(run.canvas_text ? "canvas"sv : "page"sv);
+    if (font.synthesis().bold)
+        builder.append("+bold"sv);
+    if (font.synthesis().oblique_angle != 0)
+        builder.append("+oblique"sv);
+    if (run.matrix_skew_x != 0 || run.matrix_skew_y != 0 || run.matrix_scale_x <= 0 || run.matrix_scale_y <= 0)
+        builder.append("+transformed"sv);
+    else if (run.matrix_scale_x != 1 || run.matrix_scale_y != 1)
+        builder.append("+scaled"sv);
+    return builder.to_byte_string();
+}
+
+// Makes the masks with DirectWrite, and those that DirectWrite leaves over with Skia. Answers false where Skia makes
+// all.
+static bool make_glyph_masks_from_direct_write(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, void* receiver, GlyphMaskReceiver receive)
+{
+    auto& totals = ::Compositor::totals();
+    if (!direct_write_makes_masks()) {
+        if (font_rasterizer() == FontRasterizer::FreeType) {
+            ++totals.runs_of_test_fonts;
+            totals.masks_of_test_fonts += requests.size();
+            log_totals_if_due();
+        }
+        return false;
+    }
+    ++totals.runs;
+    Vector<DirectWriteLeftOver> left_over;
+    if (mask_producer() == MaskProducer::Platform) {
+        make_glyph_masks_with_direct_write(font, run, color, requests, receiver, receive, left_over);
+        receive_left_over_masks(font, run, color, requests, left_over, receiver, receive);
+    } else {
+        auto make_with_platform = [&](void* masks, GlyphMaskReceiver capture) {
+            make_glyph_masks_with_direct_write(font, run, color, requests, masks, capture, left_over);
+            return left_over.is_empty();
+        };
+        make_glyph_masks_differentially(font, run, color, requests, false, luminance_class_of(color), direct_write_settings_label(font, run), "DirectWrite"sv, make_with_platform, receiver, receive);
+    }
+    for (auto const& left : left_over)
+        ++totals.masks_left_to_skia[to_underlying(left.reason)];
+    totals.masks_from_platform += requests.size() - left_over.size();
+    log_totals_if_due();
+    return true;
+}
 #endif
 
 u8 const default_text_coverage[8][256] = {
@@ -944,7 +1021,7 @@ unsigned luminance_class_of(Gfx::Color color)
 
 void log_glyph_mask_totals_before_exit()
 {
-#if (defined(AK_OS_LINUX) && defined(USE_FONTCONFIG)) || defined(AK_OS_MACOS)
+#if (defined(AK_OS_LINUX) && defined(USE_FONTCONFIG)) || defined(AK_OS_MACOS) || defined(AK_OS_WINDOWS)
     if (checks_masks() && totals().changes != totals().changes_logged)
         log_totals();
 #endif
@@ -977,6 +1054,9 @@ void make_glyph_masks(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, Gf
     if (make_glyph_masks_from_core_text(font, run, color, requests, false, receiver, receive))
         return;
     if (make_glyph_masks_from_freetype(font, run, color, requests, receiver, receive))
+        return;
+#elif defined(AK_OS_WINDOWS)
+    if (make_glyph_masks_from_direct_write(font, run, color, requests, receiver, receive))
         return;
 #endif
     make_glyph_masks_with_skia(font, run, color, requests, receiver, receive);

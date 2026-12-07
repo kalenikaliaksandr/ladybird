@@ -104,6 +104,11 @@ if (APPLE)
 endif()
 
 if (WIN32)
+    # On Windows, DirectWrite makes the glyph masks that the GPU painter draws, and FreeType renders those of a synthetic
+    # bold.
+    find_package(Freetype REQUIRED)
+    target_sources(compositorservice PRIVATE GlyphMasksDirectWrite.cpp)
+    target_link_libraries(compositorservice PRIVATE Freetype::Freetype dwrite)
     target_link_libraries(compositorservice PRIVATE LibThreading dxgi)
     ladybird_windows_bin(Compositor CONSOLE)
 

@@ -367,7 +367,8 @@ pub enum GlyphRunDrawing {
     Paths,
     /// With LCD antialiasing that no mask is made for: on macOS, text with subpixel antialiased font smoothing.
     SubpixelAntialiasing,
-    /// At places that were not measured: on Windows, under a matrix that turns, skews or flips.
+    /// At places that were not measured: on Windows, under a matrix that turns, skews or flips, where Skia makes the
+    /// masks.
     UnmeasuredPlacement,
 }
 
@@ -590,7 +591,8 @@ pub struct FfiRasterHost {
     /// Answers the `Gfx::Font` that the run draws with, lent for the call, or null where the host holds none.
     pub glyph_run_gfx_font: unsafe extern "C" fn(*mut c_void, *const FfiGlyphRun) -> *const c_void,
     /// Makes the masks of glyphs of a run that Skia draws from masks, as Skia draws each glyph alone in the color,
-    /// which is opaque except for LCD masks: with FreeType on Linux, and with Skia elsewhere and for glyphs in color.
+    /// which is opaque except for LCD masks: with FreeType on Linux, CoreText on macOS and DirectWrite on Windows, and
+    /// with Skia elsewhere and for glyphs in color.
     /// Hands each mask to the receiver with the index of its request, the rect it covers next to the pixel that the
     /// glyph is placed at, and its pixels row after row, with the bytes per pixel of the format that `glyph_run_font`
     /// answered. A mask of one byte per pixel can also stand for an LCD mask, as gray coverage. A rect with a negative
