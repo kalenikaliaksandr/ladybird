@@ -4,13 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-// Makes a mip level from the level above it, as Skia's CPU raster backend makes mip levels. Along an axis where the
-// level above has an even size, texel i of the new level takes texels 2i and 2i + 1 with the weights 1 and 1. Where
-// the size is odd, it takes texels 2i, 2i + 1 and 2i + 2 with the weights 1, 2 and 1. Where the size is 1, it takes
-// that texel. Each channel of 8 bits is the weighted sum divided by the sum of the weights, rounded down. The channels
-// are mixed as they are, premultiplied or not.
-
 @group(0) @binding(0) var above: texture_2d<f32>;
+@group(0) @binding(1) var linear_clamp: sampler;
 
 @vertex
 fn vertex_main(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4<f32> {
@@ -20,6 +15,14 @@ fn vertex_main(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4<f3
     return vec4<f32>(x, y, 0.0, 1.0);
 }
 
+// The normalized center of the new texel is the center of its footprint in the level above.
+@fragment
+fn fragment_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let size = max(textureDimensions(above) / 2u, vec2<u32>(1u));
+    return textureSampleLevel(above, linear_clamp, position.xy / vec2<f32>(size), 0.0);
+}
+
+// Filter image nodes keep their weighted mip levels and round each channel down.
 // The weights of the taps 2i, 2i + 1 and 2i + 2 along an axis whose size in the level above is `size`.
 fn axis_weights(size: i32) -> vec3<f32> {
     if size == 1 {
@@ -32,7 +35,7 @@ fn axis_weights(size: i32) -> vec3<f32> {
 }
 
 @fragment
-fn fragment_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+fn filter_fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let texel = vec2<i32>(floor(position.xy));
     let size = vec2<i32>(textureDimensions(above));
     let weights_x = axis_weights(size.x);

@@ -6,10 +6,8 @@
 
 //! The instances of image draws, and how `Draw::DrawImage` and `Draw::DrawImageRepeated` turn into them.
 //!
-//! An image draw samples its texels in the shader with loads, not with a sampler, so that it can read only the texels
-//! that the draw allows, wrap the taps of a filter at the seams of repeated copies, and mix the mip levels with the
-//! weights that Skia uses. Its coverage comes from the same functions and the same values as that of a fill of the
-//! same rect or rounded rect, so that both cover the same pixels.
+//! The shader samples within the source rect of the draw. Its coverage comes from the same functions and values as
+//! that of a fill of the same rect or rounded rect.
 
 use crate::draw::{AlphaType, Filter, Rect, RoundedRect, SourceConstraint, Tiling, Transform};
 use crate::geometry::{Matrix3, apply, multiply};
@@ -67,12 +65,11 @@ pub(crate) const CONVERSION_SHIFT: u32 = 12;
 /// this value. Both are whole numbers, which a float holds exactly. images.wgsl has the same values.
 const OPACITY_STEP: f32 = 16.0;
 
-/// The variants of the image pipelines, see SIMPLE_ONLY and SIMPLE_MIPMAPS in images.wgsl. A variant draws the draws of
+/// The variants of the image pipelines, see SIMPLE_ONLY in images.wgsl. A variant draws the draws of
 /// those before it too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum ImageVariant {
     Simple,
-    SimpleMipmaps,
     General,
 }
 
@@ -81,7 +78,7 @@ pub(crate) enum ImageVariant {
 enum AxisMode {
     /// The filter repeats the edge texels. Texel space is the space of the texture.
     Clamp = 0,
-    /// The copies touch, and the filter reads the texels of the next copy.
+    /// The copies touch.
     Repeat = 1,
     /// The copies have gaps between them, and the filter reads transparent texels past each copy.
     RepeatWithGaps = 2,
@@ -153,9 +150,8 @@ impl ImageInstance {
     }
 
     /// The variant of the image pipelines that can draw it: a simple one, see SIMPLE_ONLY in images.wgsl, for a draw
-    /// read with the clamp mode on both axes, without a conversion, under a map without perspective, without a rounded
-    /// rect of its own, not erasing, and antialiased only under a map that keeps the axes; the one of them that also
-    /// reads mip levels for a draw that does; else the general one.
+    /// with clamp on both axes, no conversion, no perspective, no rounded clip of its own and no erasing. If the
+    /// draw uses antialiasing, its map must keep the axes.
     pub(crate) fn variant(&self) -> ImageVariant {
         let modes = (self.flags >> MODE_SHIFT) & 15;
         let [x, y, w] = self.to_local;
@@ -165,10 +161,10 @@ impl ImageInstance {
             && self.flags & (CLIP | ERASE) == 0
             && (self.flags & ANTIALIAS == 0 || keeps_axes)
             && self.flags >> CONVERSION_SHIFT == 0;
-        match (simple, self.flags & MIPMAPS != 0) {
-            (false, _) => ImageVariant::General,
-            (true, false) => ImageVariant::Simple,
-            (true, true) => ImageVariant::SimpleMipmaps,
+        if simple {
+            ImageVariant::Simple
+        } else {
+            ImageVariant::General
         }
     }
 
@@ -465,14 +461,7 @@ fn build(
 
     // A draw is opaque unless `ImageInstance::with_opacity()` says otherwise.
     let mut sampling = [period[0] as f32, period[1] as f32, OPACITY_STEP * 255.0, 0.0];
-    // A map that puts each pixel center on a texel center makes every filter read that texel alone: the weights of the
-    // other taps are 0, and a texel rounds to itself. The nearest filter reads it with one load.
-    let filter = if modes == (AxisMode::Clamp, AxisMode::Clamp) && on_texel_centers(&target_to_texel) {
-        Filter::Nearest
-    } else {
-        common.filter
-    };
-    match filter {
+    match common.filter {
         Filter::Nearest => {}
         Filter::Bilinear => flags |= BILINEAR,
         Filter::BilinearMipmap => {
@@ -518,17 +507,6 @@ fn build(
         instance,
         needs_scissor,
     })
-}
-
-/// True if the map from target pixels to texels puts each pixel center on a texel center: it moves by whole texels and
-/// turns or mirrors at most, along the axes, and the f32 values of the shaders keep that exactly.
-fn on_texel_centers(target_to_texel: &Matrix3) -> bool {
-    let [x, y, w] = target_to_texel;
-    let unit = |value: f64| value.abs() == 1.0;
-    let whole = |value: f64| value.fract() == 0.0 && value.abs() < f64::from(1u32 << 23);
-    let along_axes = (unit(x[0]) && x[1] == 0.0 && y[0] == 0.0 && unit(y[1]))
-        || (x[0] == 0.0 && unit(x[1]) && unit(y[0]) && y[1] == 0.0);
-    *w == [0.0, 0.0, 1.0] && along_axes && whole(x[2]) && whole(y[2])
 }
 
 /// The deepest mip level that a draw under perspective reads: that of the longest distance in texels that a pixel spans

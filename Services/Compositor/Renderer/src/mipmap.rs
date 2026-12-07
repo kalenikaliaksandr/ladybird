@@ -16,6 +16,7 @@ use crate::draw::AlphaType;
 use crate::frame;
 use crate::gpu;
 use crate::image::mip_level_count;
+use crate::pipelines::{Key, Pipelines};
 use crate::renderer::{LiveTexture, TEXTURE_FORMAT};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -38,6 +39,7 @@ pub(crate) struct TextureState {
 #[derive(Debug)]
 struct Mips {
     levels: Option<MipLevels>,
+    filter_levels: Option<MipLevels>,
     /// The bind group of image draws: the base level, then the levels below it that are made, or the base level
     /// again.
     bind_group: Option<wgpu::BindGroup>,
@@ -52,11 +54,25 @@ struct MipLevels {
     made: u32,
 }
 
+/// Image draws and filter graphs use different filters to make their mip levels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum MipKind {
+    Image,
+    Filter,
+}
+
 /// Levels that a draw list makes before its draws run: `range` of the levels of `levels`.
 pub(crate) struct MipJob {
     base: wgpu::Texture,
     levels: wgpu::Texture,
     range: std::ops::Range<u32>,
+    kind: MipKind,
+}
+
+impl MipJob {
+    pub(crate) fn pipeline(&self) -> Key {
+        Key::MipLevels(self.kind)
+    }
 }
 
 impl TextureState {
@@ -67,6 +83,7 @@ impl TextureState {
             version: AtomicU64::new(0),
             mips: Mutex::new(Mips {
                 levels: None,
+                filter_levels: None,
                 bind_group: None,
             }),
             texel_bind_group: OnceLock::new(),
@@ -87,6 +104,7 @@ impl TextureState {
             conversion,
             mips: Mutex::new(Mips {
                 levels: None,
+                filter_levels: None,
                 bind_group,
             }),
             ..Self::new(self.live.clone())
@@ -101,19 +119,34 @@ impl TextureState {
     /// The bytes of the mip levels that the texture holds now.
     pub(crate) fn mip_bytes(&self) -> u64 {
         let mips = self.mips.lock().unwrap_or_else(PoisonError::into_inner);
-        mips.levels.as_ref().map_or(0, |levels| texture_bytes(&levels.texture))
+        [&mips.levels, &mips.filter_levels]
+            .into_iter()
+            .flatten()
+            .map(|levels| texture_bytes(&levels.texture))
+            .sum()
     }
 }
 
 /// Makes mip levels with render passes, see `Key::MipLevels`.
 pub(crate) struct MipGenerator {
     pub(crate) layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
 }
 
 impl MipGenerator {
-    pub(crate) fn new(device: &wgpu::Device) -> Self {
-        let layout = gpu::bind_group_layout(device, "compositor_renderer mip level", &[gpu::texture_entry(0, false)]);
-        Self { layout }
+    pub(crate) fn new(device: &wgpu::Device, sampler: &wgpu::Sampler) -> Self {
+        let layout = gpu::bind_group_layout(
+            device,
+            "compositor_renderer mip level",
+            &[
+                gpu::texture_entry(0, true),
+                gpu::sampler_entry(1, wgpu::SamplerBindingType::Filtering),
+            ],
+        );
+        Self {
+            layout,
+            sampler: sampler.clone(),
+        }
     }
 
     /// Records the render passes of the jobs. Returns the number of levels made.
@@ -121,21 +154,19 @@ impl MipGenerator {
         &self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
-        pipeline: Option<&wgpu::RenderPipeline>,
+        pipelines: &Pipelines,
         jobs: &[MipJob],
     ) -> u32 {
-        let Some(pipeline) = pipeline else {
-            return 0;
-        };
         let mut made = 0;
         for job in jobs {
+            let pipeline = pipelines.get(job.pipeline()).unwrap();
             for level in job.range.clone() {
                 let above = match level {
                     0 => job.base.create_view(&wgpu::TextureViewDescriptor::default()),
                     _ => level_view(&job.levels, level - 1),
                 };
                 let label = "compositor_renderer mip level";
-                let bind_group = gpu::texture_bind_group(device, label, &self.layout, &above, None);
+                let bind_group = gpu::texture_bind_group(device, label, &self.layout, &above, Some(&self.sampler));
                 let target = level_view(&job.levels, level);
                 let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
                 let mut pass = frame::begin_render_pass(encoder, label, &target, clear, false);
@@ -149,32 +180,137 @@ impl MipGenerator {
     }
 }
 
-/// Returns the bind group of image draws from `texture`, with the levels below the base level down to level
-/// `deepest`, which the draw list makes first unless they are up to date. With `deepest` 0, the draw reads only the
-/// base level.
-pub(crate) fn image_bind_group(
-    device: &wgpu::Device,
-    image_layout: &wgpu::BindGroupLayout,
-    texture: &wgpu::Texture,
-    state: &TextureState,
-    deepest: u32,
-    jobs: &mut Vec<MipJob>,
-) -> wgpu::BindGroup {
-    let mut mips = state.mips.lock().unwrap_or_else(PoisonError::into_inner);
-    let needed = deepest.min(mip_level_count(texture.width(), texture.height()));
-    let version = state.version.load(Ordering::Relaxed);
-    let up_to_date = |levels: &MipLevels| levels.version == version && levels.made >= needed;
-    if needed == 0 || mips.levels.as_ref().is_some_and(up_to_date) {
-        return mips
-            .bind_group
+/// The layout and shared samplers of image draws.
+#[derive(Clone)]
+pub(crate) struct ImageBindings {
+    pub(crate) layout: wgpu::BindGroupLayout,
+    samplers: [wgpu::Sampler; 4],
+}
+
+impl ImageBindings {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
+        let layout = gpu::bind_group_layout(
+            device,
+            "compositor_renderer image",
+            &[
+                gpu::texture_entry(0, true),
+                gpu::texture_entry(1, true),
+                gpu::sampler_entry(2, wgpu::SamplerBindingType::Filtering),
+                gpu::sampler_entry(3, wgpu::SamplerBindingType::Filtering),
+                gpu::sampler_entry(4, wgpu::SamplerBindingType::Filtering),
+                gpu::sampler_entry(5, wgpu::SamplerBindingType::Filtering),
+            ],
+        );
+        use wgpu::AddressMode::{ClampToEdge, Repeat};
+        let samplers = [
+            (ClampToEdge, ClampToEdge),
+            (Repeat, ClampToEdge),
+            (ClampToEdge, Repeat),
+            (Repeat, Repeat),
+        ]
+        .map(|(address_mode_u, address_mode_v)| {
+            device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("compositor_renderer image"),
+                address_mode_u,
+                address_mode_v,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                ..Default::default()
+            })
+        });
+        Self { layout, samplers }
+    }
+
+    /// The bind group of image draws, with mip levels down to `deepest`. The draw list makes any levels it needs.
+    pub(crate) fn for_texture(
+        &self,
+        device: &wgpu::Device,
+        texture: &wgpu::Texture,
+        state: &TextureState,
+        deepest: u32,
+        jobs: &mut Vec<MipJob>,
+    ) -> wgpu::BindGroup {
+        let mut mips = state.mips.lock().unwrap_or_else(PoisonError::into_inner);
+        let needed = deepest.min(mip_level_count(texture.width(), texture.height()));
+        let version = state.version.load(Ordering::Relaxed);
+        if prepare_levels(device, texture, &mut mips.levels, version, needed, MipKind::Image, jobs) {
+            let levels = &mips.levels.as_ref().unwrap().texture;
+            let view = levels.create_view(&wgpu::TextureViewDescriptor {
+                mip_level_count: Some(needed),
+                ..Default::default()
+            });
+            mips.bind_group = Some(self.bind_group(device, texture, &view));
+        }
+        mips.bind_group
             .get_or_insert_with(|| {
                 let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-                create_image_bind_group(device, image_layout, texture, &view)
+                self.bind_group(device, texture, &view)
             })
-            .clone();
+            .clone()
+    }
+
+    /// The bind group of image draws with a view of the mip levels, or of the base level if it has no mip levels.
+    pub(crate) fn bind_group(
+        &self,
+        device: &wgpu::Device,
+        texture: &wgpu::Texture,
+        levels: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        let base = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let resources = [
+            (0, wgpu::BindingResource::TextureView(&base)),
+            (1, wgpu::BindingResource::TextureView(levels)),
+            (2, wgpu::BindingResource::Sampler(&self.samplers[0])),
+            (3, wgpu::BindingResource::Sampler(&self.samplers[1])),
+            (4, wgpu::BindingResource::Sampler(&self.samplers[2])),
+            (5, wgpu::BindingResource::Sampler(&self.samplers[3])),
+        ];
+        gpu::bind_group(device, "compositor_renderer image", &self.layout, &resources)
+    }
+}
+
+/// The mip levels of a filter image, which the draw list makes before the filter runs.
+pub(crate) fn filter_levels(
+    device: &wgpu::Device,
+    texture: &wgpu::Texture,
+    state: &TextureState,
+    needed: u32,
+    jobs: &mut Vec<MipJob>,
+) -> Option<wgpu::Texture> {
+    let mut mips = state.mips.lock().unwrap_or_else(PoisonError::into_inner);
+    let version = state.version.load(Ordering::Relaxed);
+    prepare_levels(
+        device,
+        texture,
+        &mut mips.filter_levels,
+        version,
+        needed,
+        MipKind::Filter,
+        jobs,
+    );
+    mips.filter_levels.as_ref().map(|levels| levels.texture.clone())
+}
+
+/// Adds a job for the missing levels. Returns true if the view of the made levels must change.
+fn prepare_levels(
+    device: &wgpu::Device,
+    texture: &wgpu::Texture,
+    cached: &mut Option<MipLevels>,
+    version: u64,
+    needed: u32,
+    kind: MipKind,
+    jobs: &mut Vec<MipJob>,
+) -> bool {
+    if needed == 0
+        || cached
+            .as_ref()
+            .is_some_and(|levels| levels.version == version && levels.made >= needed)
+    {
+        return false;
     }
     // Levels made from the current texels stay, and the job makes those below them.
-    let (levels, first) = match mips.levels.take() {
+    let (levels, first) = match cached.take() {
         Some(levels) if levels.version == version => (levels.texture, levels.made),
         Some(levels) => (levels.texture, 0),
         None => (create_levels(device, texture), 0),
@@ -183,42 +319,14 @@ pub(crate) fn image_bind_group(
         base: texture.clone(),
         levels: levels.clone(),
         range: first..needed,
+        kind,
     });
-    let view = levels.create_view(&wgpu::TextureViewDescriptor {
-        mip_level_count: Some(needed),
-        ..Default::default()
-    });
-    let bind_group = create_image_bind_group(device, image_layout, texture, &view);
-    mips.bind_group = Some(bind_group.clone());
-    mips.levels = Some(MipLevels {
+    *cached = Some(MipLevels {
         texture: levels,
         version,
         made: needed,
     });
-    bind_group
-}
-
-/// The texture of the levels below the base level of a texture, whose levels from the top are made or will be made
-/// by the jobs of the list, see `image_bind_group()`, or None where the texture has none.
-pub(crate) fn levels_texture(state: &TextureState) -> Option<wgpu::Texture> {
-    let mips = state.mips.lock().unwrap_or_else(PoisonError::into_inner);
-    mips.levels.as_ref().map(|levels| levels.texture.clone())
-}
-
-/// The bind group of image draws from a texture, with a view of its levels below the base level, or of its base level
-/// where it has none.
-pub(crate) fn create_image_bind_group(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    texture: &wgpu::Texture,
-    levels: &wgpu::TextureView,
-) -> wgpu::BindGroup {
-    let base = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let resources = [
-        (0, wgpu::BindingResource::TextureView(&base)),
-        (1, wgpu::BindingResource::TextureView(levels)),
-    ];
-    gpu::bind_group(device, "compositor_renderer image", layout, &resources)
+    true
 }
 
 /// A texture for the levels below the base level of `texture`. Its base level is level 1 of the texture.

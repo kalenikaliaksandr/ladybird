@@ -16,6 +16,7 @@ use crate::filter::{FilterInstance, FilterPipeline};
 use crate::gpu;
 use crate::image::{ImageInstance, ImageVariant};
 use crate::instance::{Instance, QuadInstance};
+use crate::mipmap::MipKind;
 use crate::renderer::{ImagePipeline, LONG_QUAD_RUN_PIPELINE, MaskQuads, Pipeline, TEXTURE_FORMAT};
 use crate::shadow::ShadowInstance;
 use std::collections::HashMap;
@@ -39,7 +40,7 @@ pub(crate) enum Key {
     Rare(RareKey),
     Filter(FilterPipeline),
     Blur(BlurPass),
-    MipLevels,
+    MipLevels(MipKind),
     Video,
 }
 
@@ -371,7 +372,7 @@ impl Drop for Pipelines {
 /// The index after a pipeline names the pipeline before it that has the same shaders, where the two differ only in
 /// their blend state. Some drivers, and D3D12 in wgpu, compile no shader for the second one once they compiled the
 /// first one, so the second one is made only after the first one.
-const WARM_UP: [(Key, Option<usize>); 32] = [
+const WARM_UP: [(Key, Option<usize>); 30] = [
     (Key::Draw(Pipeline::FillSourceOver, false, false), None),
     (Key::Draw(Pipeline::FillSourceOver, true, true), None),
     (
@@ -385,7 +386,7 @@ const WARM_UP: [(Key, Option<usize>); 32] = [
     (Key::Draw(Pipeline::TextureReplace, false, false), Some(5)),
     (Key::Draw(Pipeline::TextureCopy, false, false), None),
     (Key::Draw(Pipeline::TextureCopySourceOver, false, false), Some(8)),
-    (Key::MipLevels, None),
+    (Key::MipLevels(MipKind::Image), None),
     (Key::Blur(BlurPass::Blur(BlurFormat::Mask)), None),
     (Key::Blur(BlurPass::Prepare(BlurFormat::Color)), None),
     (Key::Blur(BlurPass::Blur(BlurFormat::Color)), None),
@@ -396,14 +397,6 @@ const WARM_UP: [(Key, Option<usize>); 32] = [
     (Key::Image(ImagePipeline::SourceOver, true, ImageVariant::Simple), None),
     (Key::Shadow(false), None),
     (Key::Draw(Pipeline::TextureSourceOver, true, false), None),
-    (
-        Key::Image(ImagePipeline::SourceOver, true, ImageVariant::SimpleMipmaps),
-        None,
-    ),
-    (
-        Key::Image(ImagePipeline::SourceOver, false, ImageVariant::SimpleMipmaps),
-        None,
-    ),
     (
         Key::Rare(RareKey {
             program: Program::FilteredTexture,
@@ -665,14 +658,17 @@ fn create(
                 &[][..],
             )
         }
-        Key::MipLevels => {
-            let target = replace(TEXTURE_FORMAT);
+        Key::MipLevels(kind) => {
+            let entry = match kind {
+                MipKind::Image => "fragment_main",
+                MipKind::Filter => "filter_fragment",
+            };
             (
                 Module::MipLevels,
                 &layouts.mip_levels,
                 None,
-                "fragment_main",
-                target,
+                entry,
+                replace(TEXTURE_FORMAT),
                 &[][..],
             )
         }
@@ -719,19 +715,12 @@ pub(crate) fn constants(clipped: bool, rings: bool) -> &'static [(&'static str, 
     }
 }
 
-/// The override constants of the fragment stage of an image pipeline, see CLIPPED in clip.wgsl, and SIMPLE_ONLY and
-/// SIMPLE_MIPMAPS in images.wgsl.
+/// The override constants of an image pipeline, see CLIPPED in clip.wgsl and SIMPLE_ONLY in images.wgsl.
 fn image_constants(clipped: bool, image_variant: ImageVariant) -> &'static [(&'static str, f64)] {
-    const WITHOUT_CLIP: [&[(&str, f64)]; 3] = [
-        &[("CLIPPED", 0.0), ("SIMPLE_ONLY", 1.0), ("SIMPLE_MIPMAPS", 0.0)],
-        &[("CLIPPED", 0.0), ("SIMPLE_ONLY", 1.0)],
-        &[("CLIPPED", 0.0)],
-    ];
-    const WITH_CLIP: [&[(&str, f64)]; 3] = [
-        &[("SIMPLE_ONLY", 1.0), ("SIMPLE_MIPMAPS", 0.0)],
-        &[("SIMPLE_ONLY", 1.0)],
-        &[],
-    ];
-    let constants = if clipped { WITH_CLIP } else { WITHOUT_CLIP };
-    constants[image_variant as usize]
+    match (clipped, image_variant) {
+        (false, ImageVariant::Simple) => &[("CLIPPED", 0.0), ("SIMPLE_ONLY", 1.0)],
+        (true, ImageVariant::Simple) => &[("SIMPLE_ONLY", 1.0)],
+        (false, ImageVariant::General) => &[("CLIPPED", 0.0)],
+        (true, ImageVariant::General) => &[],
+    }
 }

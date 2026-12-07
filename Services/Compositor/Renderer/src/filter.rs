@@ -1015,9 +1015,7 @@ pub(crate) struct Runner<'r, 'a> {
     pub(crate) data_capacity: usize,
     /// The largest side of a texture of the device.
     pub(crate) max_side: u32,
-    /// The layout of the bind groups of image draws, and the mip levels that the list makes before its passes, for
-    /// image nodes that read mip levels.
-    pub(crate) image_layout: &'r wgpu::BindGroupLayout,
+    /// The mip levels that the list makes before its image nodes run.
     pub(crate) mip_jobs: &'r mut Vec<MipJob>,
 }
 
@@ -1938,15 +1936,13 @@ impl<'a> Runner<'_, 'a> {
         let mut second = None;
         if let Some((first, weight)) = level {
             let deepest = first + u32::from(weight > 0.0);
-            mipmap::image_bind_group(
+            if let Some(levels) = mipmap::filter_levels(
                 self.device,
-                self.image_layout,
                 texture.wgpu_texture(),
                 texture.state(),
                 deepest,
                 self.mip_jobs,
-            );
-            if let Some(levels) = mipmap::levels_texture(texture.state()) {
+            ) {
                 let view = levels.create_view(&wgpu::TextureViewDescriptor {
                     mip_level_count: Some(deepest),
                     ..Default::default()
