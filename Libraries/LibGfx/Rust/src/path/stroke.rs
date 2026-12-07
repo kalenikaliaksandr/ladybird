@@ -38,6 +38,14 @@ const SMALLEST_HALF_TURN_COSINE_OF_A_SECTOR: f64 = 0.1;
 /// There, 1 + the cosine of the turn is 1/4096.
 const SMALLEST_HALF_TURN_COSINE_OF_A_MITER: f64 = 0.011_048_543_456_039_806;
 
+/// The most dashes that a dash pattern can cut one path into, as `dash_count_estimate()` counts them before any dash
+/// is made. The stroke of a path that its pattern would cut into more dashes covers nothing, as the other painter of
+/// the Compositor draws it. Each dash costs a polyline and the pieces of its stroke: a line of 960,000 dashes took the
+/// Compositor 1.9 seconds and some 500 MB. No real page comes near this. Dashes of one pixel with gaps of one pixel
+/// along all four sides of a screen of 3840 by 2160 pixels are 6,000, and the strokes of the tests of LibWeb and of the
+/// benchmark pages have at most 797 dashes.
+const MOST_DASHES: f64 = 1_000_000.0;
+
 pub struct StrokeStyle<'a> {
     pub thickness: f32,
     pub cap_style: CapStyle,
@@ -84,22 +92,34 @@ fn stroke(geometry: &PathGeometry, style: &StrokeStyle, for_rasterizer: bool) ->
         for_rasterizer,
         overlaps: false,
     };
-    let dash_pattern = dash_pattern(style);
-    // The caps of two dashes reach each other across a gap shorter than the stroke is wide.
-    if let Some(pattern) = &dash_pattern
-        && style.cap_style != CapStyle::Butt
-        && pattern.iter().skip(1).step_by(2).any(|gap| *gap < 2.0 * half_thickness)
-    {
-        stroker.overlaps = true;
-    }
-    for subpath in subpaths_of(geometry) {
-        match &dash_pattern {
-            Some(pattern) => {
-                for dash in dashes_of(&subpath, pattern, f64::from(style.dash_offset)) {
-                    stroker.stroke(&dash);
+    let subpaths = subpaths_of(geometry);
+    match dash_pattern(style) {
+        Some(pattern) => {
+            // A pattern that cuts the path into too many dashes, or into dashes too short to place along it, strokes
+            // nothing.
+            let dashes = dash_count_estimate(&subpaths, &pattern);
+            if dashes.is_nan() || dashes > MOST_DASHES {
+                return (PathGeometry::new(), false);
+            }
+            // The caps of two dashes reach each other across a gap shorter than the stroke is wide.
+            if style.cap_style != CapStyle::Butt
+                && pattern.iter().skip(1).step_by(2).any(|gap| *gap < 2.0 * half_thickness)
+            {
+                stroker.overlaps = true;
+            }
+            for subpath in &subpaths {
+                let Some(dashes) = dashes_of(subpath, &pattern, f64::from(style.dash_offset)) else {
+                    return (PathGeometry::new(), false);
+                };
+                for dash in &dashes {
+                    stroker.stroke(dash);
                 }
             }
-            None => stroker.stroke(&subpath),
+        }
+        None => {
+            for subpath in &subpaths {
+                stroker.stroke(subpath);
+            }
         }
     }
     let overlaps = stroker.overlaps;
@@ -222,11 +242,33 @@ fn dash_pattern(style: &StrokeStyle) -> Option<Vec<f64>> {
     (total > 0.0 && f64::from(style.dash_offset).is_finite()).then_some(pattern)
 }
 
+/// The most dashes that the pattern can cut the subpaths into. The pattern starts over at the start of each
+/// subpath, so each subpath can have the dashes of one more cycle of the pattern than its length holds. A length
+/// that is not a number gives a count that is not a number.
+fn dash_count_estimate(subpaths: &[Polyline], pattern: &[f64]) -> f64 {
+    let total: f64 = pattern.iter().sum();
+    let dashes_per_cycle = (pattern.len() / 2) as f64;
+    subpaths
+        .iter()
+        .filter(|subpath| subpath.points.len() >= 2)
+        .map(|subpath| {
+            let length: f64 = subpath
+                .points
+                .windows(2)
+                .map(|pair| pair[0].point.distance_to(pair[1].point))
+                .sum();
+            (length / total + 1.0) * dashes_per_cycle
+        })
+        .sum()
+}
+
 /// The dashes of a subpath. The pattern starts over at the start of each subpath, at the offset. A dash
 /// that runs through the start of a closed subpath is one dash. A subpath that goes nowhere has no dashes.
-fn dashes_of(subpath: &Polyline, pattern: &[f64], offset: f64) -> Vec<Polyline> {
+/// None where the lengths of the pattern are too short to move along the subpath at the precision of the
+/// distance travelled.
+fn dashes_of(subpath: &Polyline, pattern: &[f64], offset: f64) -> Option<Vec<Polyline>> {
     if subpath.points.len() < 2 {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let total: f64 = pattern.iter().sum();
     let mut index = 0;
@@ -248,8 +290,16 @@ fn dashes_of(subpath: &Polyline, pattern: &[f64], offset: f64) -> Vec<Polyline> 
         let (from, to) = (pair[0], pair[1]);
         let length = from.point.distance_to(to.point);
         let mut travelled = 0.0;
+        // The steps in a row that move no further along the line. Where a whole cycle of the pattern moves no
+        // further, the next cycles do not either.
+        let mut steps_in_place = 0;
         while length - travelled > remaining {
-            travelled += remaining;
+            let next = travelled + remaining;
+            steps_in_place = if next == travelled { steps_in_place + 1 } else { 0 };
+            if steps_in_place >= pattern.len() {
+                return None;
+            }
+            travelled = next;
             let fraction = travelled / length;
             let direction = unit(from.outgoing.lerp(to.incoming, fraction));
             let point = PolylinePoint {
@@ -282,10 +332,12 @@ fn dashes_of(subpath: &Polyline, pattern: &[f64], offset: f64) -> Vec<Polyline> 
         last.last_mut().expect("a dash has points").outgoing = first[0].outgoing;
         last.extend(first.into_iter().skip(1));
     }
-    dashes
-        .into_iter()
-        .map(|points| Polyline { points, closed: false })
-        .collect()
+    Some(
+        dashes
+            .into_iter()
+            .map(|points| Polyline { points, closed: false })
+            .collect(),
+    )
 }
 
 struct Stroker<'a> {
