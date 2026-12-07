@@ -633,20 +633,6 @@ pub enum Draw<'a> {
     /// under a transparent source, such as SourceIn, changes all those pixels. Nothing is drawn if the texture is the
     /// target of the list.
     DrawFiltered(&'a FilteredTexture<'a>),
-    /// Draws a draw as a layer that holds only that draw composites, with the blend mode of the draw, over all the
-    /// pixels inside the scissor rect and the clip. A 2D canvas draws this way with the operators that change pixels
-    /// outside the shape: copy, source-in, source-out, destination-in and destination-atop.
-    ///
-    /// Each pixel gets blend(source * coverage, destination), mixed with the destination by the coverage of the clip.
-    /// So the coverage of the shape scales the source before the blend, and a pixel that the shape does not cover
-    /// gets blend(transparent, destination), which is transparent for these five blend modes. Without this, a draw
-    /// mixes the blended color with the destination by the coverage of the shape, and leaves the other pixels alone.
-    ///
-    /// The draw is a `FillRect`, a `FillRoundedRect` or a `FillCoverage`, with any paint. With `BlendMode::Source`, it
-    /// can also be a `DrawImage` or a `DrawTexture`. With a blend mode other than the five, the draw is drawn as it
-    /// is. Any other draw draws nothing. The four modes other than Source use the blending of the GPU where the clip
-    /// is only a scissor rect; under another clip they read the destination, see `Draw`.
-    Layered(&'a Draw<'a>),
     /// Filters the pixels that the list drew before it, as the `backdrop-filter` property does: the list breaks, the
     /// renderer reads the backdrop over the base color, runs the graph on it, and draws the result over the pixels
     /// inside the region with source-over, under the scissor rect and the clip. Past the edges of the target, the

@@ -4,16 +4,13 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! What a draw list does for the draws that a 2D canvas adds to those of a page: fills with a pattern, and draws that
-//! are composited as a layer.
+//! What a draw list does for fills with a pattern.
 
 use super::{Batches, RareInstance, RareSource};
-use crate::blend::{self, Output, Program, Route};
-use crate::clip;
-use crate::coverage::Coverage;
-use crate::draw::{AlphaType, BlendMode, Color, Draw, Filter, Paint, Pattern, Rect, Transform};
+use crate::blend::{Output, Program};
+use crate::draw::{AlphaType, BlendMode, Filter, Pattern};
 use crate::geometry::{Edges, invert_affine};
-use crate::instance::{self, Fitted, Instance, LocalOrigin, QuadInstance, QuadKind};
+use crate::instance::{self, Fitted, Instance, LocalOrigin};
 
 /// The flags of a pattern in the data texture. pattern.wgsl has the same values.
 const PATTERN_BILINEAR: u32 = 1;
@@ -94,186 +91,6 @@ impl<'a> Batches<'a> {
             );
         }
     }
-}
-
-impl<'a> Batches<'a> {
-    /// Adds a draw that is composited as a layer, see `Draw::Layered`.
-    pub(super) fn add_layered(&mut self, draw: &Draw<'a>) {
-        let Some(mode) = blend_mode_of(draw) else {
-            return;
-        };
-        match mode {
-            // The source replaces all pixels: out = source * coverage, mixed with the destination by the coverage c
-            // of the clip. The erase leaves destination * (1 - c), and Plus adds source * coverage * c.
-            BlendMode::Source => {
-                self.erase_region();
-                self.add(&with_blend_mode(draw, BlendMode::Plus));
-            }
-            BlendMode::SourceIn | BlendMode::SourceOut | BlendMode::DestinationIn | BlendMode::DestinationAtop => {
-                match *draw {
-                    Draw::FillRect {
-                        rect,
-                        transform,
-                        paint,
-                        antialias,
-                        ..
-                    } => self.add_layered_fill(rect, None, &transform, paint, antialias, mode),
-                    Draw::FillRoundedRect {
-                        rect,
-                        radii,
-                        transform,
-                        paint,
-                        ..
-                    } => {
-                        let radii = instance::clamped_radii(radii, rect);
-                        self.add_layered_fill(rect, radii, &transform, paint, true, mode);
-                    }
-                    Draw::FillCoverage {
-                        coverage,
-                        paint,
-                        opacity,
-                        ..
-                    } => self.add_layered_coverage(coverage, paint, opacity, mode),
-                    _ => {}
-                }
-            }
-            _ => self.add(draw),
-        }
-    }
-
-    /// Makes every pixel inside the scissor rect and the clip transparent: what a layer without content leaves with
-    /// the blend modes of `Draw::Layered`.
-    fn erase_region(&mut self) {
-        let [left, top, right, bottom] = self.space.map(|edge| edge as f32);
-        self.add(&Draw::FillRect {
-            rect: Rect::new(left, top, right - left, bottom - top),
-            transform: Transform::IDENTITY,
-            paint: Paint::Color(Color::default()),
-            blend_mode: BlendMode::Clear,
-            antialias: false,
-        });
-    }
-
-    /// How the draws of a layer with the blend mode reach the target: through dual-source blending where the device
-    /// has it, or else through a copy of the destination, with the header of the draw. The layer changes every pixel
-    /// inside the scissor rect. Returns None if the draw draws nothing.
-    fn layer_route(&mut self, mode: BlendMode) -> Option<(Output, Option<u32>)> {
-        if let (Route::Dual(output), true) = (blend::route(mode), self.dual_source) {
-            return Some((output, None));
-        }
-        let header = self.read_destination(Some(self.scissor), mode)?;
-        Some((Output::ReadsDestination, Some(header)))
-    }
-
-    /// Adds a fill of a rect or a rounded rect that is composited as a layer: one quad over the scissor rect, whose
-    /// shader gives the pixels around the shape a transparent source. `radii` must be clamped already.
-    fn add_layered_fill(
-        &mut self,
-        rect: Rect,
-        radii: Option<([f32; 4], [f32; 4])>,
-        transform: &Transform,
-        paint: Paint<'a>,
-        antialias: bool,
-        mode: BlendMode,
-    ) {
-        let region = self.scissor;
-        let target = self.draw_target;
-        let origin = LocalOrigin::of(rect, transform);
-        let (rect, transform) = (origin.rect(rect), origin.transform(transform));
-        let instance = self
-            .paint(paint, 1.0, origin)
-            .and_then(|paint| instance::fill_over(rect, radii, &transform, paint, antialias, &target, region));
-        // A fill that covers no pixel is a layer without content.
-        let Some(instance) = instance else {
-            self.erase_region();
-            return;
-        };
-        let source = match self.pattern {
-            Some(texture) if instance.has_pattern() => RareSource::Pattern(texture),
-            _ => RareSource::Fill,
-        };
-        if let Some((output, header)) = self.layer_route(mode) {
-            let instance = RareInstance::Shape(&instance);
-            self.push_rare(Program::LayerFill, output, source, header, instance, true);
-        }
-    }
-
-    /// Adds path coverage that is composited as a layer: its quads, as `add_coverage()` adds them, and solid quads in
-    /// a transparent color over the pixels of the scissor rect around them.
-    fn add_layered_coverage(&mut self, coverage: &Coverage, paint: Paint<'a>, opacity: f32, mode: BlendMode) {
-        if coverage.alpha_bytes(|_| true) > self.free_alpha_bytes() {
-            self.dropped_draws += 1;
-            return;
-        }
-        let Some((color, paint)) = self.paint(paint, opacity, LocalOrigin::ZERO) else {
-            self.erase_region();
-            return;
-        };
-        let Some((output, header)) = self.layer_route(mode) else {
-            return;
-        };
-        // The image of a pattern takes the place of the mask.
-        let mask = self.pattern.filter(|_| paint & instance::PATTERN_PAINT != 0);
-        let target = self.draw_target;
-        let push = |batches: &mut Self, quad: Option<QuadInstance>, alpha_texture: Option<u32>| {
-            if let Some(quad) = quad {
-                let source = RareSource::Quads { alpha_texture, mask };
-                batches.push_rare(
-                    Program::LayerQuads,
-                    output,
-                    source,
-                    header,
-                    RareInstance::Quad(&quad),
-                    false,
-                );
-            }
-        };
-        self.add_coverage_quads(
-            coverage,
-            (0, 0),
-            Self::place_in_scissor,
-            |batches, (rect, kind, source, inside), texture| {
-                push(
-                    batches,
-                    QuadInstance::new(rect, kind, source, color, paint, &target, inside),
-                    texture,
-                );
-            },
-        );
-        // The pixels that no quad of the coverage covers hold nothing of the layer.
-        let mut uncovered = Vec::new();
-        clip::uncovered_rects(coverage, self.scissor, &mut uncovered);
-        for rect in uncovered {
-            let transparent = QuadInstance::new(rect, QuadKind::Solid, 0, [0.0; 4], 0, &target, true);
-            push(self, transparent, None);
-        }
-    }
-}
-
-/// The blend mode of a draw that `Draw::Layered` takes.
-fn blend_mode_of(draw: &Draw<'_>) -> Option<BlendMode> {
-    match *draw {
-        Draw::FillRect { blend_mode, .. }
-        | Draw::FillRoundedRect { blend_mode, .. }
-        | Draw::FillCoverage { blend_mode, .. }
-        | Draw::DrawImage { blend_mode, .. }
-        | Draw::DrawTexture { blend_mode, .. } => Some(blend_mode),
-        _ => None,
-    }
-}
-
-/// The same draw with another blend mode.
-fn with_blend_mode<'a>(draw: &Draw<'a>, mode: BlendMode) -> Draw<'a> {
-    let mut draw = *draw;
-    match &mut draw {
-        Draw::FillRect { blend_mode, .. }
-        | Draw::FillRoundedRect { blend_mode, .. }
-        | Draw::FillCoverage { blend_mode, .. }
-        | Draw::DrawImage { blend_mode, .. }
-        | Draw::DrawTexture { blend_mode, .. } => *blend_mode = mode,
-        _ => {}
-    }
-    draw
 }
 
 /// The two rows of the map from the space where a draw fills, moved to `origin`, to the texels of its pattern: the

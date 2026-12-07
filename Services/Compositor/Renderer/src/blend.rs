@@ -246,10 +246,6 @@ pub(crate) enum Program {
     PatternFill,
     /// `QuadInstance`s with a pattern.
     PatternQuads,
-    /// `Instance`s of fills that are composited as a layer, see `Draw::Layered` and layer_fills.wgsl.
-    LayerFill,
-    /// `QuadInstance`s that are composited as a layer.
-    LayerQuads,
 }
 
 impl Program {
@@ -268,7 +264,6 @@ impl Program {
             (Self::ConvertedImage, true) => "converted_destination_fragment",
             (Self::PatternFill | Self::PatternQuads, false) => "pattern_fragment",
             (Self::PatternFill | Self::PatternQuads, true) => "pattern_destination_fragment",
-            (Self::LayerFill | Self::LayerQuads, _) => "layer_destination_fragment",
         }
     }
 }
@@ -282,8 +277,6 @@ impl Program {
         match (self, output.reads()) {
             (Self::PatternFill, _) => Module::PatternFills,
             (Self::PatternQuads, _) => Module::PatternQuads,
-            (Self::LayerFill, _) => Module::LayerFills,
-            (Self::LayerQuads, _) => Module::LayerQuads,
             (Self::Fill | Self::Texture | Self::FilteredTexture, true) => Module::PrimitivesDestination,
             (Self::Quads, true) => Module::QuadsDestination,
             (Self::Image, true) => Module::ImagesDestination,

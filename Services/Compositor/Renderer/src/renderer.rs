@@ -3644,10 +3644,7 @@ impl Renderer {
                     current_alpha_texture = None;
                     current_mask = None;
                     current_image_bind_group = None;
-                    let pattern_layout = matches!(
-                        program,
-                        Program::PatternFill | Program::PatternQuads | Program::LayerFill | Program::LayerQuads,
-                    );
+                    let pattern_layout = matches!(program, Program::PatternFill | Program::PatternQuads);
                     if pattern_layout {
                         let texture = match source {
                             RareSource::Pattern(texture) => Some(*texture),
@@ -3697,12 +3694,10 @@ impl Renderer {
                     }
                     let (buffers, per_buffer, bound): (&[wgpu::Buffer], usize, fn(usize) -> BoundBuffer) = match program
                     {
-                        Program::Fill
-                        | Program::Texture
-                        | Program::FilteredTexture
-                        | Program::PatternFill
-                        | Program::LayerFill => (&self.instance_buffers, INSTANCES_PER_BUFFER, BoundBuffer::Instances),
-                        Program::Quads | Program::PatternQuads | Program::LayerQuads => {
+                        Program::Fill | Program::Texture | Program::FilteredTexture | Program::PatternFill => {
+                            (&self.instance_buffers, INSTANCES_PER_BUFFER, BoundBuffer::Instances)
+                        }
+                        Program::Quads | Program::PatternQuads => {
                             (&self.quad_buffers, QUADS_PER_BUFFER, BoundBuffer::Quads)
                         }
                         Program::Image | Program::ConvertedImage => {
@@ -4958,7 +4953,6 @@ impl<'a> Batches<'a> {
                     }
                 }
             }
-            Draw::Layered(draw) => self.add_layered(draw),
             Draw::DrawFiltered(filtered) => self.add_filtered(filtered),
             Draw::BackdropFilter(backdrop) => self.add_backdrop(backdrop),
         }

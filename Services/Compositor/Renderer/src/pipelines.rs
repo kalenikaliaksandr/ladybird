@@ -57,16 +57,13 @@ pub(crate) enum Module {
     /// Images in another color space than sRGB, see source_color.rs.
     ConvertedImages,
     /// The entry points of the draws that read the destination, see blend.rs. The pipelines that the renderer makes at
-    /// start leave them out, so that they cost nothing at start. The modules of patterns and of layers hold all their
-    /// entry points.
+    /// start leave them out, so that they cost nothing at start. The modules of patterns hold all their entry points.
     PrimitivesDestination,
     QuadsDestination,
     ImagesDestination,
     ConvertedImagesDestination,
     PatternFills,
     PatternQuads,
-    LayerFills,
-    LayerQuads,
     Blurs,
     Filters,
     MipLevels,
@@ -203,31 +200,6 @@ impl Module {
                 SAMPLING,
                 PATTERN,
                 include_str!("pattern_quads.wgsl"),
-            ],
-            Self::LayerFills => &[
-                COVERAGE,
-                CLIP,
-                BLEND,
-                DESTINATION,
-                PRIMITIVES,
-                QUAD_COVERAGE,
-                GRADIENT,
-                COLORS,
-                SAMPLING,
-                PATTERN,
-                include_str!("layer_fills.wgsl"),
-            ],
-            Self::LayerQuads => &[
-                COVERAGE,
-                CLIP,
-                BLEND,
-                DESTINATION,
-                QUADS,
-                QUAD_COVERAGE,
-                GRADIENT,
-                SAMPLING,
-                PATTERN,
-                include_str!("layer_quads.wgsl"),
             ],
             Self::Blurs => &[REGION, BLUR],
             Self::Filters => &[BLEND, COLORS, SAMPLING, FILTER],
@@ -620,10 +592,10 @@ fn create(
         Key::Rare(rare) => {
             let (layout, instances, rings) = match rare.program {
                 Program::Fill => (&layouts.fill, Instance::LAYOUT, true),
-                Program::PatternFill | Program::LayerFill => (&layouts.pattern_fills, Instance::LAYOUT, false),
+                Program::PatternFill => (&layouts.pattern_fills, Instance::LAYOUT, false),
                 Program::Texture | Program::FilteredTexture => (&layouts.texture, Instance::LAYOUT, false),
                 Program::Quads => (&layouts.quads, QuadInstance::LAYOUT, true),
-                Program::PatternQuads | Program::LayerQuads => (&layouts.pattern_quads, QuadInstance::LAYOUT, true),
+                Program::PatternQuads => (&layouts.pattern_quads, QuadInstance::LAYOUT, true),
                 Program::Image | Program::ConvertedImage => (&layouts.images, ImageInstance::LAYOUT, true),
             };
             (

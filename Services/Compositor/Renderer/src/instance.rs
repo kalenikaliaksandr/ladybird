@@ -959,42 +959,6 @@ pub(crate) fn analytic_shadow(
     }
 }
 
-/// Makes the instance of a fill whose quad covers `region` of the target, (left, top, right, bottom) in pixels, in place
-/// of the shape alone: a fill that the list composites as a layer, see `Draw::Layered`, which also changes the pixels
-/// around its shape. The GPU must apply the scissor rect to it. Returns None if the fill covers no pixel: the rect is
-/// empty, or the transform cannot be inverted. Also None where a corner of the region maps behind the viewer.
-pub(crate) fn fill_over(
-    rect: Rect,
-    radii: Option<([f32; 4], [f32; 4])>,
-    transform: &Transform,
-    (color, paint): ([f32; 4], u32),
-    antialias: bool,
-    target: &Target,
-    region: Edges,
-) -> Option<Instance> {
-    if rect.is_empty_or_invalid() {
-        return None;
-    }
-    let projection = Projection::new(transform)?;
-    let mut quad = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-    for (x, y) in [(0, 1), (2, 1), (2, 3), (0, 3)] {
-        let [local_x, local_y, w] = apply(&projection.target_to_local, [region[x] as f64, region[y] as f64, 1.0]);
-        if w.is_nan() || w <= 1e-9 {
-            return None;
-        }
-        quad = [
-            quad[0].min(local_x / w),
-            quad[1].min(local_y / w),
-            quad[2].max(local_x / w),
-            quad[3].max(local_y / w),
-        ];
-    }
-    let antialias_flag = if antialias { FILTERED_OR_ANTIALIASED } else { 0 };
-    let quads = (quad.map(|value| value as f32), rect.edges());
-    let flags = antialias_flag | paint << PAINT_SHIFT;
-    Some(projection.instance(target, quads, radii.unwrap_or_default(), color, flags))
-}
-
 /// Makes the instances of a ring: fills of the outer rounded rect, whose shader takes away the inner rounded rect. The
 /// data of the inner one starts at texel `inner` of the data texture. `radii` must be clamped already, and the color is
 /// the paint.

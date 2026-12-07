@@ -830,7 +830,7 @@ pub(super) fn canvas_fill(
 }
 
 /// The fill of an image draw of `source` of the texture into `destination` with the opacity, as a pattern without
-/// repeat, for the draws that only a shape takes. None where a side of the source has no length.
+/// repeat. None where a side of the source has no length.
 pub(super) fn image_fill(texture: &Texture, source: FloatRect, destination: FloatRect, opacity: f32) -> Option<Fill> {
     if !(source.width > 0.0 && source.height > 0.0) {
         return None;

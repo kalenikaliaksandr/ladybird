@@ -44,13 +44,11 @@
 //!   `CanvasPlayer::shadow_of_path()`. Other shadows, and filters, go through a layer that holds the draw, past the clip
 //!   and the edges of the canvas too, see `CanvasPlayer::draw_through_layer()`.
 //! - drawImage() of an image frame, of a canvas or of a frame of a video: an image rect with the strict constraint and
-//!   without antialiasing, with the global alpha in 8 bits. A canvas drawn onto itself is copied first. With the
-//!   operators that change the pixels outside the shape other than copy, the image is the pattern of its rect. A frame
-//!   of a video goes into a canvas in another color space converted to it.
+//!   without antialiasing, with the global alpha in 8 bits. A canvas drawn onto itself is copied first. A frame of a
+//!   video goes into a canvas in another color space converted to it.
 //! - putImageData(): the pixels go into the texture as Skia premultiplies them. getImageData() reads the asked rect
 //!   straight from the texture where only the texture holds the current pixels.
-//! - Every operator of the canvas: those that change the pixels outside the shape as a layer, see `Draw::Layered`, and
-//!   those that read the destination as the renderer draws them.
+//! - Operators that change pixels outside the shape composite through a layer.
 //!
 //! The textures of canvases take at most a budget, past which the canvases that played least recently go back to
 //! memory, see `GpuComposition::keep_canvas_textures_within_budget()`.
@@ -257,8 +255,6 @@ pub enum Reason {
     Text,
     Shadow,
     Filter,
-    /// copy, source-in, source-out, destination-in and destination-atop, which change pixels outside the shape.
-    OperatorLayered,
     Video,
     PutImageData,
     /// The renderer does not take the clip, as a mask too large.
@@ -280,11 +276,10 @@ pub enum Reason {
 }
 
 impl Reason {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 13] = [
         Self::Text,
         Self::Shadow,
         Self::Filter,
-        Self::OperatorLayered,
         Self::Video,
         Self::PutImageData,
         Self::Clip,
@@ -302,7 +297,6 @@ impl Reason {
             Self::Text => "text",
             Self::Shadow => "shadow",
             Self::Filter => "filter",
-            Self::OperatorLayered => "operator_layered",
             Self::Video => "video",
             Self::PutImageData => "put_image_data",
             Self::Clip => "clip",
@@ -442,7 +436,7 @@ pub struct CanvasCounters {
     renders: u64,
     /// Canvases that went back to memory, as the textures of canvases took more than their budget.
     texture_evictions: u64,
-    /// Draws with a filter or a shadow that went through a layer, see `CanvasPlayer::draw_through_layer()`.
+    /// Draws that went through a layer, see `CanvasPlayer::draw_through_layer()`.
     through_layers: u64,
     /// Rects that script read straight from the texture, and their bytes.
     rect_reads: u64,
@@ -607,8 +601,6 @@ struct PendingDraw {
     leaf: Leaf,
     scissor: IntRect,
     clip: Option<Rc<NativeClip>>,
-    /// Whether the draw composites as a layer that holds it alone, over all pixels of the clip, see `Draw::Layered`.
-    layered: bool,
 }
 
 impl PendingDraw {
@@ -845,7 +837,6 @@ impl CanvasPlayer {
             },
             scissor: rect,
             clip: None,
-            layered: false,
         };
         self.push(composition, draw, rect);
     }
@@ -947,22 +938,17 @@ impl CanvasPlayer {
             {
                 self.draw_through_layer(composition, painting, command, &compositing)?
             }
-            // Where the direct draws do not take an operator that changes the pixels outside the shape, as for text or
-            // a shape of several draws, the draw goes through a layer, as the Skia player draws it.
             Some(compositing) if changes_pixels_outside_shape(compositing.compositing_and_blending_operator) => {
-                match self.native_leaves(composition, painting, command) {
-                    Err(Reason::OperatorLayered) => {
-                        self.draw_through_layer(composition, painting, command, &compositing)?
-                    }
+                self.draw_through_layer(composition, painting, command, &compositing)?
+            }
+            // A shadow that the direct draws do not make, as that of glyphs in color, goes through a layer.
+            Some(compositing) if compositing.has_shadow => {
+                match self.native_leaves(composition, painting, command, None) {
+                    Err(Reason::Shadow) => self.draw_through_layer(composition, painting, command, &compositing)?,
                     other => other?,
                 }
             }
-            // A shadow that the direct draws do not make, as that of glyphs in color, goes through a layer.
-            Some(compositing) if compositing.has_shadow => match self.native_leaves(composition, painting, command) {
-                Err(Reason::Shadow) => self.draw_through_layer(composition, painting, command, &compositing)?,
-                other => other?,
-            },
-            _ => self.native_leaves(composition, painting, command)?,
+            _ => self.native_leaves(composition, painting, command, None)?,
         };
         self.counters.native[kind as usize] += 1;
         if differential && self.list.borrow().pushes > pushes_before {
@@ -1014,14 +1000,11 @@ impl CanvasPlayer {
             payload: &payload,
             ..*command
         };
-        self.native_leaves(composition, painting, &inner).map(Some)
+        self.native_leaves(composition, painting, &inner, None).map(Some)
     }
 
-    /// Draws a draw with a filter, with a shadow that `shadow_of_path()` and `shadow_of_glyphs()` do not make, or with
-    /// an operator that changes the pixels outside the shape that the direct draws do not take, as the Skia player
-    /// draws it: the draw alone, with its global alpha, goes into a layer, which composites with the operator of the
-    /// draw. For the operators that change the pixels outside the shape, that changes every pixel of the clip, as
-    /// Skia's layer does.
+    /// Draws a command with a filter, a shadow that needs a layer, or an operator that changes pixels outside the
+    /// shape. The draw goes into a layer with its global alpha. The operator composites the layer over the clip.
     ///
     /// A draw with a filter or a shadow goes into a layer of its own, see `draw_into_layer()`, which holds the pixels
     /// that the composites read, as Skia's layer of a filter holds them: past the clip and past the edges of the canvas
@@ -1055,7 +1038,7 @@ impl CanvasPlayer {
         };
         let moves_by_fraction = fraction != [0.0, 0.0];
         if filter.is_none() && shadow.is_none() {
-            return self.draw_through_clip_layer(composition, painting, command, blend_mode);
+            return self.draw_through_clip_layer(composition, painting, command, blend_mode, None);
         }
         let reason = if filter.is_some() {
             Reason::Filter
@@ -1143,8 +1126,15 @@ impl CanvasPlayer {
                 },
                 scissor,
                 clip: clip.clone(),
-                layered: false,
             };
+        if let (None, Some(node)) = (&filter, shadow)
+            && changes_pixels_outside_shape(compositing.compositing_and_blending_operator)
+        {
+            let draw = composite(layer, whole_layer, region, LayerGraph::Shadow(node), true);
+            return self
+                .draw_through_clip_layer(composition, painting, command, blend_mode, Some(draw))
+                .map(|_| NativeKind::WithShadow);
+        }
         self.counters.through_layers += 1;
         match (filter, shadow) {
             (Some(graph), None) => {
@@ -1155,7 +1145,7 @@ impl CanvasPlayer {
             (None, Some(node)) => {
                 let draw = composite(layer, whole_layer, region, LayerGraph::Shadow(node), true);
                 self.push(composition, draw, output);
-                self.native_leaves_without_shadow(composition, painting, command, false)?;
+                self.native_leaves_without_shadow(composition, painting, command)?;
                 Ok(NativeKind::WithShadow)
             }
             (Some(graph), Some(node)) => {
@@ -1279,7 +1269,7 @@ impl CanvasPlayer {
             bounds,
             ..*command
         };
-        let drawn = self.native_leaves(composition, painting, &inner);
+        let drawn = self.native_leaves(composition, painting, &inner, None);
         match drawn {
             Ok(_) => self.render_pending(composition),
             Err(_) => self.drop_pending(composition),
@@ -1315,15 +1305,14 @@ impl CanvasPlayer {
         list.budget_clip = None;
     }
 
-    /// Draws a draw with an operator that changes the pixels outside the shape, which the direct draws do not take,
-    /// through a layer of the size of the canvas that holds it in the pixels that it can touch within the clip, which
-    /// then composites as it is, see `draw_through_layer()`.
+    /// Draws into a layer that composites over the clip after the shadow, if any.
     fn draw_through_clip_layer(
         &mut self,
         composition: &Rc<GpuComposition>,
         painting: &Canvas2DPainting<'_>,
         command: &Planned<'_>,
         blend_mode: BlendMode,
+        shadow: Option<PendingDraw>,
     ) -> Result<NativeKind, Reason> {
         let region = command
             .bounds
@@ -1352,7 +1341,7 @@ impl CanvasPlayer {
             ..*command
         };
         if region.is_empty() {
-            return self.native_leaves_without_shadow(composition, painting, command, true);
+            return Ok(draw_kind_of(command.command_type));
         }
         self.render_pending(composition);
         let layer = composition.take_layer_texture(self.size).ok_or(Reason::Clip)?;
@@ -1364,7 +1353,16 @@ impl CanvasPlayer {
             ],
         );
         self.list.borrow_mut().layer_target = Some(layer.clone());
-        let drawn = self.native_leaves(composition, painting, &inner);
+        let clip = self.state.clip.clone();
+        // The coverage of the clip applies when a layer of shapes composites.
+        if matches!(
+            command.command_type,
+            DisplayListCommandType::Canvas2DFillPath | DisplayListCommandType::Canvas2DStrokePath
+        ) {
+            self.state.clip = None;
+        }
+        let drawn = self.native_leaves(composition, painting, &inner, Some(blend_mode));
+        self.state.clip = clip;
         match drawn {
             Ok(_) => self.render_pending(composition),
             Err(_) => self.drop_pending(composition),
@@ -1377,6 +1375,9 @@ impl CanvasPlayer {
                 return Err(reason);
             }
         };
+        if let Some(shadow) = shadow {
+            self.push(composition, shadow, region);
+        }
         let draw = PendingDraw {
             leaf: Leaf::Filtered {
                 layer,
@@ -1388,7 +1389,6 @@ impl CanvasPlayer {
             },
             scissor: self.state.scissor,
             clip: self.state.clip.clone(),
-            layered: false,
         };
         self.push(composition, draw, region);
         self.counters.through_layers += 1;
@@ -1429,18 +1429,13 @@ impl CanvasPlayer {
         IntRect::new(bounds.x - MARGIN, bounds.y - MARGIN, bounds.width, bounds.height)
     }
 
-    /// Draws a draw without its shadow, as `native_leaves()` does. With `skips_draw`, draws nothing: a draw through a
-    /// layer, see `draw_through_layer()`, whose clip leaves no pixel.
+    /// Draws a draw without its shadow, as `native_leaves()` does.
     fn native_leaves_without_shadow(
         &mut self,
         composition: &Rc<GpuComposition>,
         painting: &Canvas2DPainting<'_>,
         command: &Planned<'_>,
-        skips_draw: bool,
     ) -> Result<NativeKind, Reason> {
-        if skips_draw {
-            return Ok(NativeKind::WithShadow);
-        }
         let without_shadow = payload_with_compositing(command.command_type, command.payload, |without| {
             without.has_shadow = false;
         })
@@ -1449,7 +1444,7 @@ impl CanvasPlayer {
             payload: &without_shadow,
             ..*command
         };
-        self.native_leaves(composition, painting, &inner)
+        self.native_leaves(composition, painting, &inner, None)
     }
 
     /// The graph of the filter of a draw, see `draw_through_layer()`.
@@ -1490,6 +1485,7 @@ impl CanvasPlayer {
         composition: &Rc<GpuComposition>,
         painting: &Canvas2DPainting<'_>,
         command: &Planned<'_>,
+        layer_operator: Option<BlendMode>,
     ) -> Result<NativeKind, Reason> {
         let payload = command.payload;
         match command.command_type {
@@ -1521,7 +1517,6 @@ impl CanvasPlayer {
                         leaf: Leaf::Clear(GpuColor::from_argb(clear.color.0)),
                         scissor: whole,
                         clip: None,
-                        layered: false,
                     },
                     whole,
                 );
@@ -1530,7 +1525,9 @@ impl CanvasPlayer {
             DisplayListCommandType::Canvas2DDrawGlyphRuns => self.glyph_runs(composition, painting, command),
             DisplayListCommandType::Canvas2DPutImageFrame => self.put_image_data(composition, painting, command),
             DisplayListCommandType::Canvas2DFillPath => self.fill_path(composition, painting, command),
-            DisplayListCommandType::Canvas2DStrokePath => self.stroke_path(composition, painting, command),
+            DisplayListCommandType::Canvas2DStrokePath => {
+                self.stroke_path(composition, painting, command, layer_operator.is_none())
+            }
             DisplayListCommandType::Canvas2DDrawImageFrame => {
                 let draw = read_command::<Canvas2DDrawImageFrame>(payload);
                 let blend_mode = native_blend_mode(draw.compositing.compositing_and_blending_operator);
@@ -1549,6 +1546,7 @@ impl CanvasPlayer {
                     draw.compositing.global_alpha,
                     blend_mode,
                     command.bounds,
+                    layer_operator,
                 )?;
                 Ok(NativeKind::DrawImage)
             }
@@ -1583,6 +1581,7 @@ impl CanvasPlayer {
                     draw.compositing.global_alpha,
                     blend_mode,
                     command.bounds,
+                    layer_operator,
                 )?;
                 // The texture of the sink takes the next frame that a canvas draws, so the draw renders now.
                 self.render_pending(composition);
@@ -1620,10 +1619,12 @@ impl CanvasPlayer {
                     draw.compositing.global_alpha,
                     blend_mode,
                     command.bounds,
+                    layer_operator,
                 )?;
                 // Skia draws a canvas without alpha with source-over and no global alpha as a copy of its bytes, whatever
                 // alpha they hold, see `CanvasPixels::opaque`.
                 if source_is_opaque
+                    && layer_operator != Some(BlendMode::Source)
                     && blend_mode == BlendMode::SourceOver
                     && draw.compositing.global_alpha >= 1.0
                     && let Some(PendingDraw {
@@ -2153,10 +2154,6 @@ impl CanvasPlayer {
     ) -> Result<NativeKind, Reason> {
         let draw = read_command::<Canvas2DDrawGlyphRuns>(command.payload);
         let blend_mode = native_blend_mode(draw.compositing.compositing_and_blending_operator);
-        // The glyphs would composite as one layer.
-        if is_layered(blend_mode) {
-            return Err(Reason::OperatorLayered);
-        }
         let matrix = self.state.matrix;
         if !takes_masks(&draw, &self.state) {
             return self.glyph_outlines(composition, painting, command, &draw, blend_mode);
@@ -2259,7 +2256,6 @@ impl CanvasPlayer {
                 },
                 scissor: self.state.scissor,
                 clip: self.state.clip.clone(),
-                layered: false,
             };
             self.push(composition, draw, command.bounds);
         }
@@ -2614,18 +2610,9 @@ impl CanvasPlayer {
             }
         };
         let shadow = self.shadow_of_path(composition, command)?;
-        if is_layered(blend_mode) {
-            self.push_layered_shapes(composition, shapes, command.bounds)?;
-        } else {
-            let kind = self.push_shadow(composition, shadow, command.bounds).unwrap_or(kind);
-            self.push_shapes(composition, shapes, command.bounds);
-            return Ok(if kind == NativeKind::WithShadow {
-                kind
-            } else {
-                paint_kind.unwrap_or(kind)
-            });
-        }
-        Ok(paint_kind.unwrap_or(kind))
+        let shadow_kind = self.push_shadow(composition, shadow, command.bounds);
+        self.push_shapes(composition, shapes, command.bounds);
+        Ok(shadow_kind.or(paint_kind).unwrap_or(kind))
     }
 
     fn stroke_path(
@@ -2633,6 +2620,7 @@ impl CanvasPlayer {
         composition: &Rc<GpuComposition>,
         painting: &Canvas2DPainting<'_>,
         command: &Planned<'_>,
+        use_fast_paths: bool,
     ) -> Result<NativeKind, Reason> {
         let stroke = read_command::<Canvas2DStrokePath>(command.payload);
         let blend_mode = native_blend_mode(stroke.compositing.compositing_and_blending_operator);
@@ -2664,8 +2652,8 @@ impl CanvasPlayer {
         // The width of a stroke is in the coordinates of the draw, so a shape that a transform maps to them is stroked
         // as its path, which is in those coordinates.
         let shape = ShapeOfPath::read(stroke.shape, command.payload).filter(|shape| shape.transform.is_none());
-        if !has_dashes
-            && !is_layered(blend_mode)
+        if use_fast_paths
+            && !has_dashes
             && !stroke.compositing.has_shadow
             && let Some(shape) = shape
         {
@@ -2676,7 +2664,8 @@ impl CanvasPlayer {
         }
         let bytes = span_bytes(command.payload, stroke.path_data);
         let path = Path::from_serialized_bytes(bytes);
-        if !has_dashes
+        if use_fast_paths
+            && !has_dashes
             && blend_mode == BlendMode::SourceOver
             && !stroke.compositing.has_shadow
             && matches!(stroke.cap_style, CapStyle::Butt | CapStyle::Square)
@@ -2689,15 +2678,9 @@ impl CanvasPlayer {
         }
         let shapes = self.stroke_outline(composition, &stroke, bytes, dash_array, fill, blend_mode)?;
         let shadow = self.shadow_of_path(composition, command)?;
-        if is_layered(blend_mode) {
-            self.push_layered_shapes(composition, shapes, command.bounds)?;
-        } else if let Some(kind) = self.push_shadow(composition, shadow, command.bounds) {
-            self.push_shapes(composition, shapes, command.bounds);
-            return Ok(kind);
-        } else {
-            self.push_shapes(composition, shapes, command.bounds);
-        }
-        Ok(paint_kind.unwrap_or(NativeKind::StrokePath))
+        let shadow_kind = self.push_shadow(composition, shadow, command.bounds);
+        self.push_shapes(composition, shapes, command.bounds);
+        Ok(shadow_kind.or(paint_kind).unwrap_or(NativeKind::StrokePath))
     }
 
     /// The coverage of the outline that LibGfx makes of a stroke of the path, filled with the fill, as shape draws. A
@@ -2902,7 +2885,6 @@ impl CanvasPlayer {
             },
             scissor: self.state.scissor,
             clip: self.state.clip.clone(),
-            layered: false,
         };
         self.push(composition, draw, region);
         Ok(())
@@ -2956,16 +2938,11 @@ impl CanvasPlayer {
             leaf: Leaf::Ring(ring),
             scissor: self.state.scissor,
             clip: self.state.clip.clone(),
-            layered: false,
         };
         self.push(composition, draw, command.bounds);
         Ok(())
     }
 
-    /// Pushes an image draw. With source-in, source-out, destination-in and destination-atop, which the renderer does
-    /// not take for an image, the image is the pattern of the rect that it covers, which the layer of the operator
-    /// takes, see `Draw::Layered`. The pattern filters linearly: an image without smoothing goes so only where it maps
-    /// texel for pixel.
     #[allow(clippy::too_many_arguments)]
     fn push_image(
         &mut self,
@@ -2977,20 +2954,22 @@ impl CanvasPlayer {
         global_alpha: f32,
         blend_mode: BlendMode,
         bounds: IntRect,
+        layer_operator: Option<BlendMode>,
     ) -> Result<(), Reason> {
-        // As the Skia player sets the alpha of the paint, which drops the fraction.
+        // The global alpha of an image is in 8 bits.
         let opacity = f32::from((global_alpha * 255.0) as u8) / 255.0;
-        if is_layered(blend_mode) && blend_mode != BlendMode::Source {
-            return self.push_image_as_pattern(
+        if layer_operator.is_some_and(|mode| mode != BlendMode::Source)
+            && self.push_image_as_pattern(
                 composition,
                 &texture,
                 source,
                 destination,
                 scaling_mode,
                 opacity,
-                blend_mode,
                 bounds,
-            );
+            )?
+        {
+            return Ok(());
         }
         let draw = PendingDraw {
             leaf: Leaf::Image {
@@ -3004,14 +2983,17 @@ impl CanvasPlayer {
                 is_layer: false,
             },
             scissor: self.state.scissor,
-            clip: self.state.clip.clone(),
-            layered: is_layered(blend_mode),
+            clip: self
+                .state
+                .clip
+                .clone()
+                .filter(|_| layer_operator != Some(BlendMode::Source)),
         };
         self.push(composition, draw, bounds);
         Ok(())
     }
 
-    /// See `push_image()`.
+    /// Draws an image into a layer with the sampling of a pattern, if the image takes it.
     #[allow(clippy::too_many_arguments)]
     fn push_image_as_pattern(
         &mut self,
@@ -3021,9 +3003,9 @@ impl CanvasPlayer {
         destination: FloatRect,
         scaling_mode: libgfx_rust::ScalingMode,
         opacity: f32,
-        blend_mode: BlendMode,
         bounds: IntRect,
-    ) -> Result<(), Reason> {
+    ) -> Result<bool, Reason> {
+        let blend_mode = BlendMode::SourceOver;
         let matrix = self.state.matrix;
         let [left, top, right, bottom] = map_rect(
             matrix,
@@ -3041,7 +3023,7 @@ impl CanvasPlayer {
         // A rect of whole pixels has the same pixels with antialiasing and without, so its coverage can carry the
         // opacity of the image.
         if (!smooth && !texel_for_pixel) || (opacity < 1.0 && !whole_pixels) || texture.is_converted() {
-            return Err(Reason::OperatorLayered);
+            return Ok(false);
         }
         let destination = sorted_rect(destination.x, destination.y, destination.right(), destination.bottom());
         let fill = gradient_draws::image_fill(texture, source, destination, opacity).ok_or(Reason::Geometry)?;
@@ -3071,7 +3053,7 @@ impl CanvasPlayer {
             });
             path.close();
             let Some(local) = shape_draws::path_bounds(&path) else {
-                return Ok(());
+                return Ok(false);
             };
             let mut key = vec![b'f'];
             key.extend_from_slice(&path.serialize_to_bytes());
@@ -3102,7 +3084,16 @@ impl CanvasPlayer {
                 });
             }
         }
-        self.push_layered_shapes(composition, shapes, bounds)
+        if shapes.draws.len() != 1 {
+            return Ok(false);
+        }
+        let draw = PendingDraw {
+            leaf: Leaf::Shape(shapes.draws.remove(0)),
+            scissor: self.state.scissor,
+            clip: None,
+        };
+        self.push(composition, draw, bounds);
+        Ok(true)
     }
 
     /// The texture of a canvas whose pixels are `pixels` as an image draw into this canvas reads it: a canvas in another
@@ -3187,7 +3178,6 @@ impl CanvasPlayer {
                 leaf: Leaf::Shape(draw),
                 scissor: self.state.scissor,
                 clip: self.state.clip.clone(),
-                layered: false,
             };
             self.push(composition, draw, bounds);
         }
@@ -3389,32 +3379,9 @@ impl CanvasPlayer {
             leaf: Leaf::Shadow(shadow?),
             scissor: self.state.scissor,
             clip: self.state.clip.clone(),
-            layered: false,
         };
         self.push(composition, draw, bounds);
         Some(NativeKind::WithShadow)
-    }
-
-    /// Pushes the one draw of a shape with an operator that changes the pixels outside the shape, as a layer. A shape
-    /// of more draws, or of none, which would still change the pixels of the clip, is left to Skia.
-    fn push_layered_shapes(
-        &mut self,
-        composition: &Rc<GpuComposition>,
-        mut shapes: Shapes,
-        bounds: IntRect,
-    ) -> Result<(), Reason> {
-        if shapes.draws.len() != 1 {
-            return Err(Reason::OperatorLayered);
-        }
-        let draw = shapes.draws.remove(0);
-        let draw = PendingDraw {
-            leaf: Leaf::Shape(draw),
-            scissor: self.state.scissor,
-            clip: self.state.clip.clone(),
-            layered: true,
-        };
-        self.push(composition, draw, bounds);
-        Ok(())
     }
 
     /// Adds a draw to the list, which renders first where the draw would take it past its budget.
@@ -3741,18 +3708,10 @@ fn render_draws(
             _ => None,
         })
         .collect();
-    // The draws that composite as layers, which the layered draws borrow.
-    let inner: Vec<Option<Draw<'_>>> = pending
-        .iter()
-        .zip(&patterns)
-        .map(|(draw, pattern)| draw.layered.then(|| leaf_draw(&draw.leaf, pattern.as_ref())))
-        .collect();
     let mut draws = Vec::with_capacity(pending.len() * 2);
     let mut scissor = None;
     let mut clip_index = None;
-    for ((((draw, pattern), inner), shadow), filtered) in
-        pending.iter().zip(&patterns).zip(&inner).zip(&shadows).zip(&filtered)
-    {
+    for (((draw, pattern), shadow), filtered) in pending.iter().zip(&patterns).zip(&shadows).zip(&filtered) {
         let draw_scissor = shape_draws::to_gpu_int_rect(draw.scissor);
         if scissor != Some(draw_scissor) {
             draws.push(Draw::SetScissor(Some(draw_scissor)));
@@ -3791,10 +3750,7 @@ fn render_draws(
             }));
             continue;
         }
-        draws.push(match inner {
-            Some(inner) => Draw::Layered(inner),
-            None => leaf_draw(&draw.leaf, pattern.as_ref()),
-        });
+        draws.push(leaf_draw(&draw.leaf, pattern.as_ref()));
     }
     composition.render(&texture, &draws);
     drop(draws);
@@ -4413,26 +4369,8 @@ fn takes_masks(draw: &Canvas2DDrawGlyphRuns, state: &DrawState) -> bool {
     draw.paint.kind == Canvas2DPaintKind::Color && upright && scale.is_finite() && scale > 0.0
 }
 
-/// The blend mode of the renderer for an operator of the canvas, see the module comment. The operators that change
-/// the pixels outside the shape draw as a layer, see `is_layered()`. The renderer blends clear, plus-lighter and
-/// plus-darker as the blenders that the Skia player makes of them. An image draws as a layer only with copy, so the other
-/// operators that change the pixels outside the shape draw an image as the pattern of a rect, see
-/// `CanvasPlayer::push_image()`.
 fn native_blend_mode(operator: CompositingAndBlendingOperator) -> BlendMode {
     shape_draws::blend_mode_of_operator(operator)
-}
-
-/// Whether a draw with the blend mode changes the pixels outside its shape: copy, source-in, source-out,
-/// destination-in and destination-atop, which the Skia player draws as a layer.
-fn is_layered(blend_mode: BlendMode) -> bool {
-    matches!(
-        blend_mode,
-        BlendMode::Source
-            | BlendMode::SourceIn
-            | BlendMode::SourceOut
-            | BlendMode::DestinationIn
-            | BlendMode::DestinationAtop
-    )
 }
 
 /// Whether a draw only adds to the pixels below it with source-over: a fill, a stroke, text or an image, but not a
