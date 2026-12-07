@@ -100,6 +100,8 @@ RustFFI::GpuBackend CompositorState::gpu_backend([[maybe_unused]] RefPtr<Gfx::Sk
     backend.shared_stores_need_the_same_adapter = true;
     if (skia_backend_context)
         backend.adapter_luid = skia_backend_context->direct3d_context().adapter_luid();
+    else if (auto* renderer_direct3d_context = direct3d_context_of_renderer_device())
+        backend.adapter_luid = renderer_direct3d_context->adapter_luid();
 #endif
     return backend;
 }
@@ -1093,6 +1095,14 @@ bool CompositorState::create_store(Web::CompositorContextId context_id, RustFFI:
 #elif defined(AK_OS_MACOS)
     if (store.renderer_texture)
         new_store.renderer_image = renderer_image_of(move(store.renderer_texture));
+#elif defined(USE_DIRECTX)
+    if (store.renderer_texture) {
+        new_store.renderer_image = {
+            .image = reinterpret_cast<u64>(store.renderer_texture->resource()),
+            .owner = &store.renderer_texture.release_nonnull().leak_ref(),
+            .release = [](void* texture) { static_cast<Gfx::D3DSharedTexture*>(texture)->unref(); },
+        };
+    }
 #endif
     return true;
 }

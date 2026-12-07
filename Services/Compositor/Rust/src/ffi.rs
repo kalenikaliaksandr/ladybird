@@ -189,6 +189,38 @@ pub extern "C" fn compositor_renderer_gpu_device_metal_device_of_video_frames(
     true
 }
 
+/// The Direct3D 12 objects of the device of the renderer, which C++ makes the textures of stores with, and of which it
+/// takes a reference each.
+#[cfg(windows)]
+#[repr(C)]
+pub struct FfiRendererDirect3DDevice {
+    /// The `IDXGIAdapter1` of the device.
+    pub adapter: *mut c_void,
+    /// The `ID3D12Device`.
+    pub device: *mut c_void,
+    /// The `ID3D12CommandQueue` that wgpu submits to.
+    pub queue: *mut c_void,
+}
+
+/// Writes the objects that C++ makes the textures of the stores that the presentation shares with, and answers
+/// whether those stores are to be textures of the device.
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_renderer_gpu_device_direct3d_device(
+    device: &RendererGpuDevice,
+    direct3d_device: &mut FfiRendererDirect3DDevice,
+) -> bool {
+    let Some(written) = device
+        .shared_textures
+        .as_ref()
+        .and_then(|shared_textures| shared_textures.direct3d_device(&device.device))
+    else {
+        return false;
+    };
+    *direct3d_device = written;
+    true
+}
+
 /// Has `callback` called with `argument` from a later `compositor_renderer_gpu_device_poll()`, once the GPU is done with
 /// the work submitted to the device so far.
 ///

@@ -151,14 +151,9 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         }
 #    endif
         auto preferred_device_identity = preferred_renderer_device.has_value() ? preferred_renderer_device->bytes.bytes() : ReadonlyBytes {};
-#    ifdef USE_DIRECTX
-        // FIXME: Present frames from GPU memory on Windows too, once the stores can be textures of the device.
-        auto shares_frames_in_gpu_memory = false;
-#    else
         // Frames are presented from GPU memory where Skia would paint on the GPU. Test mode and the software device keep
         // them in shared memory.
         auto shares_frames_in_gpu_memory = features.is_enabled(PlatformFeatures::Feature::GpuPainting) && !enable_test_mode && !use_software_wgpu_adapter;
-#    endif
         renderer_gpu_device = Compositor::RustFFI::compositor_renderer_gpu_device_create(preferred_device_identity, use_software_wgpu_adapter, shares_frames_in_gpu_memory);
         // FIXME: Where no wgpu device opens, not even on the software adapter, Skia paints. Remove this case with Skia.
         if (!renderer_gpu_device && stats_log)
@@ -173,6 +168,13 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         }
         if (renderer_gpu_device && Compositor::RustFFI::compositor_renderer_gpu_device_vulkan_device_of_video_frames(renderer_gpu_device, &renderer_vulkan_device))
             Compositor::sample_video_surfaces_on_renderer_device(renderer_vulkan_device);
+#    endif
+#    ifdef USE_DIRECTX
+        Compositor::RustFFI::FfiRendererDirect3DDevice renderer_direct3d_device {};
+        if (renderer_gpu_device && Compositor::RustFFI::compositor_renderer_gpu_device_direct3d_device(renderer_gpu_device, &renderer_direct3d_device)) {
+            Compositor::make_shared_gpu_backing_stores_on_renderer_device(renderer_direct3d_device);
+            warnln("Compositor: Frames are presented from GPU memory of the wgpu device");
+        }
 #    endif
 #    ifdef AK_OS_MACOS
         Compositor::RustFFI::FfiRendererMetalDevice renderer_metal_device {};
