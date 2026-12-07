@@ -3844,7 +3844,12 @@ impl<'a> GpuPainter<'a> {
     /// GPU opens a native layer, whose texture starts with the backdrop filter of the texture of the parent, see
     /// `BackdropFilter::source`.
     fn open_backdrop_layer(&mut self, layer: &ReplayLayer) -> Result<Option<Level>, LayerFallback> {
-        let graph = self.backdrop_graph(layer)?;
+        let projected = MatrixClass::of(&self.matrix) == MatrixClass::Perspective;
+        let graph = if projected {
+            self.projected_backdrop_graph(layer)?
+        } else {
+            self.backdrop_graph(layer)?
+        };
         let filter = self.layer_filter(layer)?;
         // The texture of the layer starts with the backdrop in pixels of the target.
         if filter.as_ref().is_some_and(|filter| filter.space.is_some()) {
@@ -3855,6 +3860,31 @@ impl<'a> GpuPainter<'a> {
             to_gpu_rect(layer.backdrop_region.to_float()),
             native_clips::radii_of(layer.backdrop_corner_radii),
         );
+        // Under perspective, the region clips the filtered backdrop as it projects.
+        let projected_region = if projected {
+            let region = ClipElement::Rect {
+                clip: ReplayClip {
+                    rect: layer.backdrop_region.to_float(),
+                    corner_radii: layer.backdrop_corner_radii,
+                    mode: ClipMode::Intersect,
+                },
+                matrix: self.matrix,
+            };
+            let max_texture_side = self.composition.max_texture_side();
+            let placement = native_clips::chain_clip(
+                self.clip.bounds,
+                std::slice::from_ref(&region),
+                &mut self.composition.coverages().borrow_mut(),
+                max_texture_side,
+            )
+            .placement;
+            Some(placement.map_err(|reason| {
+                self.counters.clip_fallbacks[reason as usize] += 1;
+                LayerFallback::ClipNotRect
+            })?)
+        } else {
+            None
+        };
         // Inside a native layer, Skia reads the backdrop from the pixels of the layer alone.
         let backdrop = self.backdrop_bounds();
         // NB: Skia sizes such a layer by the clip, without content bounds.
@@ -3872,12 +3902,29 @@ impl<'a> GpuPainter<'a> {
             return Ok(None);
         };
         let held = self.layers.last().expect("the layer is open").bounds;
+        let (placement, region) = match projected_region {
+            Some(placement) => {
+                let scissor = placement.scissor.intersected(held);
+                let region = RoundedRect {
+                    rect: to_gpu_rect(scissor.to_float()),
+                    radii: Default::default(),
+                };
+                (
+                    Placement {
+                        scissor,
+                        clip: placement.clip,
+                    },
+                    region,
+                )
+            }
+            None => (Placement::rect(held), RoundedRect { rect, radii }),
+        };
         current(&mut self.lists).push_filter(
-            &Placement::rect(held),
+            &placement,
             FilterDraw {
                 graph,
                 kind: FilterDrawKind::Backdrop {
-                    region: RoundedRect { rect, radii },
+                    region,
                     base_color: GpuColor::from_argb(layer.backdrop_base_color.0),
                     backdrop,
                     source: Some((parent, parent_rect.x, parent_rect.y)),
@@ -4025,9 +4072,19 @@ impl<'a> GpuPainter<'a> {
         // Inside a native layer, Skia reads the backdrop from the pixels of the layer alone.
         let backdrop = self.backdrop_bounds();
         let base_color = GpuColor::from_argb(layer.backdrop_base_color.0);
-        if let Ok(graph) = self.backdrop_graph_in(layer, FilterSpace::PIXELS, None)
-            && graph.is_pointwise()
-        {
+        let matrix = normalized_perspective(&self.matrix);
+        let pointwise = self
+            .backdrop_graph_in(layer, FilterSpace::PIXELS, None)
+            .ok()
+            .filter(OwnedGraph::is_pointwise);
+        // Under perspective, other graphs filter the backdrop in pixels of the target too, see
+        // `projected_backdrop_graph()`.
+        let graph = match pointwise {
+            Some(graph) => Some(graph),
+            None if MatrixClass::of(&matrix) == MatrixClass::Perspective => Some(self.projected_backdrop_graph(layer)?),
+            None => None,
+        };
+        if let Some(graph) = graph {
             self.make_room(&placement, &NativeDraw::Images);
             current(&mut self.lists).push_filter(
                 &placement,
@@ -4045,10 +4102,6 @@ impl<'a> GpuPainter<'a> {
                 },
             );
             return Ok(());
-        }
-        let matrix = normalized_perspective(&self.matrix);
-        if MatrixClass::of(&matrix) == MatrixClass::Perspective {
-            return Err(LayerFallback::FilterMatrix);
         }
         let space = LayerSpace::of(&matrix).ok_or(LayerFallback::FilterMatrix)?;
         let edge = if layer.backdrop_blur_edge.has_value {
@@ -4162,6 +4215,64 @@ impl<'a> GpuPainter<'a> {
         );
         parent.textures_to_release.push(filtered);
         Ok(())
+    }
+
+    /// The graph of the backdrop filter of a layer under perspective, in pixels of the target: its parameters scale as the
+    /// projection scales a unit at the middle of the region, see `projected_filter_space()`, and its blurs mirror at the
+    /// edge of the replay as it projects, cut to the target. The perspective of a blur of the backdrop is not kept.
+    fn projected_backdrop_graph(&self, layer: &ReplayLayer) -> Result<OwnedGraph, LayerFallback> {
+        let space = self
+            .projected_filter_space(layer.backdrop_region.to_float())
+            .ok_or(LayerFallback::FilterMatrix)?;
+        let edge = layer.backdrop_blur_edge.has_value.then(|| {
+            let edge = layer.backdrop_blur_edge.value;
+            let mapped = canvas_state::map_rect_4x4(
+                &self.matrix,
+                [edge.x, edge.y, edge.x + edge.width, edge.y + edge.height],
+            );
+            let target = Edges::of(gpu_composition::rect_of_size(self.size));
+            let rounded = if mapped[0] < mapped[2] && mapped[1] < mapped[3] {
+                canvas_state::round_out(mapped).intersected(target)
+            } else {
+                Edges::EMPTY
+            };
+            if rounded.is_empty() {
+                Rect::new(0.0, 0.0, 0.0, 0.0)
+            } else {
+                to_gpu_rect(rounded.to_int_rect().to_float())
+            }
+        });
+        self.backdrop_graph_in(layer, space, edge)
+    }
+
+    /// How the parameters of a filter map into pixels of the target near the middle of a rect, under a matrix with
+    /// perspective: by the mean of the lengths that the projection gives to the units there, without a turn, as the
+    /// renderer scales the blur of a shadow under perspective. None where the middle is not in front of the viewer.
+    fn projected_filter_space(&self, rect: FloatRect) -> Option<FilterSpace> {
+        let m = self.matrix.elements.map(|row| row.map(f64::from));
+        let (x, y) = (
+            f64::from(rect.x) + f64::from(rect.width) / 2.0,
+            f64::from(rect.y) + f64::from(rect.height) / 2.0,
+        );
+        let w = m[3][0] * x + m[3][1] * y + m[3][3];
+        if w.is_nan() || w <= 0.0 {
+            return None;
+        }
+        let target_x = (m[0][0] * x + m[0][1] * y + m[0][3]) / w;
+        let target_y = (m[1][0] * x + m[1][1] * y + m[1][3]) / w;
+        // The Jacobian of the projection at the middle.
+        let a = (m[0][0] - target_x * m[3][0]) / w;
+        let b = (m[0][1] - target_x * m[3][1]) / w;
+        let c = (m[1][0] - target_y * m[3][0]) / w;
+        let d = (m[1][1] - target_y * m[3][1]) / w;
+        let scale = (a * d - b * c).abs().sqrt();
+        (scale > 0.0 && scale.is_finite()).then_some(FilterSpace {
+            scale_x: scale as f32,
+            scale_y: scale as f32,
+            axes: [1.0, 0.0, 0.0, 1.0],
+            translate_x: (target_x - scale * x) as f32,
+            translate_y: (target_y - scale * y) as f32,
+        })
     }
 
     /// The edge where a blur of the backdrop filter of a turned or skewed box mirrors, in pixels of its space, as the
