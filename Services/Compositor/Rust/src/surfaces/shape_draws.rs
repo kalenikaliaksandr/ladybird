@@ -30,8 +30,8 @@
 //!
 //! Rects and rounded rects under a matrix that scales by positive factors and translates are mapped to pixels on the
 //! CPU, as the clips of native_clips.rs are, so that a fill, a ring and a clip of the same shape cover the same
-//! pixels. A shape with a part behind the viewer is left to Skia, except a rect of a color, see
-//! `fill_rect_behind_viewer()`.
+//! pixels. A shape with a part behind the viewer fails, except a rect of a color, see `fill_rect_behind_viewer()`, and
+//! the painter draws its plane flat, see `GpuPainter::flat_plane()`.
 
 use crate::surfaces::canvas_state::{
     is_scale_translate, map_rect_4x4, map_rect_scale_translate, normalized_perspective, projected_corners, round_to_int,
@@ -299,7 +299,7 @@ pub(super) fn placing(matrix: &FloatMatrix4x4, rect: Rect) -> Result<Placing, Le
     if is_scale_translate(&device) && m[0][0] > 0.0 && m[1][1] > 0.0 {
         return Ok(Placing::Pixels { matrix: device });
     }
-    // A shape with a part behind the viewer is drawn by Skia, which cuts it at the plane of the viewer.
+    // A shape with a part behind the viewer is drawn in a flat plane, which is cut at the plane of the viewer.
     let [left, top, right, bottom] = [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height];
     for (x, y) in [(left, top), (right, top), (left, bottom), (right, bottom)] {
         let w = matrix.map_vector4([x, y, 0.0, 1.0])[3];
@@ -845,7 +845,7 @@ fn fill_of_path(
     };
     // The coverage is in pixels of the target, where a gradient takes no perspective.
     if affine_of(&context.matrix).is_none() {
-        return Err(LeafFallback::GradientPerspective);
+        return Err(LeafFallback::Perspective);
     }
     Ok(fill)
 }

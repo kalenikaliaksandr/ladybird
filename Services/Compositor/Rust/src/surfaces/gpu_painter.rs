@@ -21,6 +21,9 @@
 //!    layer whose filter moves or spreads pixels under a matrix that skews, or turns and scales the axes apart, has its
 //!    pixels in a space of its own, see `LayerSpace`, and so does a backdrop filter that does so under a matrix that
 //!    turns or skews, see `draw_turned_backdrop()`.
+//! 3. An item under perspective that the GPU cannot draw through its matrix, and the items after it in the same plane,
+//!    draw into a texture in the space of the plane, which goes into its parent as one image under the perspective,
+//!    see `GpuPainter::flat_plane()` and flat_planes.rs.
 //!
 //! The painter renders nothing before the paint ends. A list that is done, or that holds what one render can hold, goes
 //! into a queue, in the order in which the lists must render, and the queue renders when the paint ends. So at the
@@ -41,6 +44,7 @@
 use crate::raster_host::{FfiCanvasState, FfiGlyphRun, GlyphMaskFormat, GlyphRunDrawing, PaintingResources};
 use crate::surfaces::canvas_state::{self, ClipElement, ClipPath, Edges, MatrixClass, normalized_perspective};
 use crate::surfaces::filter_graphs::{self, FilterSpace, OwnedGraph};
+use crate::surfaces::flat_planes::{self, FlatRaster, Plane};
 use crate::surfaces::glyph_masks::{
     GLYPH_RECORD_SIZE, GlyphCache, MOST_GLYPHS_OF_A_RUN, PlacedMask, RunFallback, RunMatrix, RunToPlace,
 };
@@ -63,6 +67,7 @@ use compositor_renderer::{
     TargetPart, Texture, Tiling, Transform,
 };
 use libcompositing_rust::display_list::builder::read_command;
+use libcompositing_rust::display_list::commands::command_bounding_rect_computed_from_payload;
 use libcompositing_rust::display_list::commands::{
     ClipMode, DisplayListCommand, DisplayListCommandType, DrawCanvas, DrawEllipse, DrawGlyphRun, DrawLine,
     DrawRepeatedDecodedImageFrame, DrawRepeatedTile, DrawScaledDecodedImageFrame, DrawTiledDecodedImageFrame,
@@ -687,6 +692,8 @@ struct NativeLayer {
     /// Where its pixels are in a space of their own, see `LayerSpace`: the space, and the pixels of the space where the
     /// result of the filter is drawn.
     space: Option<(LayerSpace, IntRect)>,
+    /// Whether it holds a plane drawn flat, see `flat_plane()`, whose pixels are in the space of the plane.
+    flat: bool,
 }
 
 /// The filter of a layer, as a graph of the renderer, with the space where it filters the pixels of the layer where
@@ -839,6 +846,9 @@ struct NativeTile {
 /// The most bytes that the part of a raster of a tile larger than a texture takes.
 const MOST_TILE_PART_BYTES: u64 = 64 << 20;
 
+/// The most flat planes that are open one inside the other, see `GpuPainter::flat_plane()`.
+const MOST_FLAT_PLANES_OPEN: u32 = 4;
+
 /// The longest side of a part of a clip that `GpuPainter::leaf_in_parts()` splits further.
 const SMALLEST_LEAF_PART_SIDE: i32 = 256;
 
@@ -883,17 +893,14 @@ pub enum LeafFallback {
     ClipNotRect,
     /// The matrix does more than scale and translate.
     Matrix,
-    /// The matrix has perspective, where the rasterizer of paths does not take it, or a corner of the shape is behind
-    /// the viewer.
+    /// The draw does not take the matrix with perspective, as the rasterizer of paths, the blur of a shadow of a path or a
+    /// gradient on coverage do not, or a corner of the shape is behind the viewer. The painter draws the plane of such a
+    /// draw flat, see `flat_plane()`.
     Perspective,
     /// The shape is filled or stroked with a pattern.
     ShapePaintStyle,
     /// A repeating gradient has no size, where it takes the average of its colors.
     GradientDegenerate,
-    /// A gradient on coverage in pixels of the target, under a matrix with perspective.
-    GradientPerspective,
-    /// A shadow of a path under a matrix with perspective.
-    ShadowPerspective,
     /// The blur of the shadow needs a region larger than the renderer makes, or its regions take more than one render
     /// holds, also in the smallest part of the clip, see `GpuPainter::leaf_in_parts()`.
     ShadowTooLarge,
@@ -957,14 +964,12 @@ pub enum LeafFallback {
 }
 
 impl LeafFallback {
-    const ALL: [Self; 35] = [
+    const ALL: [Self; 33] = [
         Self::ClipNotRect,
         Self::Matrix,
         Self::Perspective,
         Self::ShapePaintStyle,
         Self::GradientDegenerate,
-        Self::GradientPerspective,
-        Self::ShadowPerspective,
         Self::ShadowTooLarge,
         Self::ShadowLargeBlur,
         Self::PathRefused,
@@ -1002,8 +1007,6 @@ impl LeafFallback {
             Self::Perspective => "perspective",
             Self::ShapePaintStyle => "shape_paint_style",
             Self::GradientDegenerate => "gradient_degenerate",
-            Self::GradientPerspective => "gradient_perspective",
-            Self::ShadowPerspective => "shadow_perspective",
             Self::ShadowTooLarge => "shadow_too_large",
             Self::ShadowLargeBlur => "shadow_large_blur",
             Self::PathRefused => "path_refused",
@@ -1206,6 +1209,13 @@ pub struct PainterCounters {
     /// Rasters of tiles that the GPU painted, and those that came from the cache instead.
     pub tile_rasters: u64,
     pub tile_raster_hits: u64,
+    /// Planes under perspective drawn flat, see `GpuPainter::flat_plane()`, and the textures of such planes that have a
+    /// lower scale than the near end of what they hold asks.
+    pub flat_planes: u64,
+    pub flat_planes_lowered: u64,
+    /// Bands of planes drawn flat whose texture could not hold them at the scale of their near end, see
+    /// `flat_planes::Plane::bands()`.
+    pub flat_plane_bands: u64,
 }
 }
 
@@ -1282,6 +1292,11 @@ pub struct GpuPainter<'a> {
     next_tile_skipped: bool,
     /// Set once the paint is given up, with the row of the first item that the GPU could not draw.
     given_up: Option<(GiveUp, usize)>,
+    /// Set where the item that is drawn now asks to be drawn in a flat plane, see `flat_plane()`, with why the GPU
+    /// could not draw it, and its row.
+    flat_request: Option<(GiveUp, usize)>,
+    /// The flat planes that are open, one inside the other.
+    flat_planes_open: u32,
     /// The layers that earlier parts of split 3D planes kept.
     kept_layers: Vec<KeptLayer>,
     pub counters: PainterCounters,
@@ -1349,6 +1364,8 @@ impl<'a> GpuPainter<'a> {
             next_tile: None,
             next_tile_skipped: false,
             given_up: None,
+            flat_request: None,
+            flat_planes_open: 0,
             kept_layers: Vec::new(),
             counters: PainterCounters {
                 paints: 1,
@@ -1478,17 +1495,42 @@ impl<'a> GpuPainter<'a> {
         self.serials
     }
 
-    /// Draws items whose clips go up to the entry `base`, into the pixels of the level.
+    /// Draws items whose clips go up to the entry `base`, into the pixels of the level. An item under perspective that
+    /// the GPU cannot draw through its matrix starts a plane that is drawn flat, see `flat_plane()`.
     fn items(&mut self, data: &PaintData<'_>, items: &[Item<'_>], base: u32, level: &Level) {
-        for item in items {
+        let mut index = 0;
+        while index < items.len() {
             if self.given_up.is_some() {
                 return;
             }
+            let item = &items[index];
+            let clips_not_taken = self.counters.clip_fallbacks;
             match item.draw {
-                ItemDraw::Offscreen(index) => self.offscreen(data, item, index, base, level),
+                ItemDraw::Offscreen(offscreen) => self.offscreen(data, item, offscreen, base, level),
                 _ => self.leaf(data, item, base, level),
             }
+            index = match self.flat_request.take() {
+                Some(reason) => {
+                    // The plane takes the clips of the item that asked for it.
+                    self.counters.clip_fallbacks = clips_not_taken;
+                    self.flat_plane(data, items, index, (base, level), reason)
+                }
+                None => index + 1,
+            };
         }
+    }
+
+    /// Whether the draws go into pixels in a space of their own: those of a layer in a space of its own, see
+    /// `LayerSpace`, or of a plane drawn flat.
+    fn in_space_of_layer(&self) -> bool {
+        self.layers.iter().any(|native| native.space.is_some() || native.flat)
+    }
+
+    /// Whether a draw or an offscreen that the GPU cannot draw under the matrix that is set now asks for a flat plane
+    /// instead of giving the paint up: the matrix has perspective, and fewer than `MOST_FLAT_PLANES_OPEN` flat planes are
+    /// open, as for planes flattened into planes.
+    fn draws_flat(&self) -> bool {
+        MatrixClass::of(&self.matrix) == MatrixClass::Perspective && self.flat_planes_open < MOST_FLAT_PLANES_OPEN
     }
 
     /// The clips of the chain from the entry up to `base`, outermost first, under the matrices of the level.
@@ -1545,10 +1587,13 @@ impl<'a> GpuPainter<'a> {
                             let m = &to_space.elements;
                             vertices
                                 .iter()
-                                .map(|vertex| libgfx_rust::FloatVector3 {
-                                    x: m[0][0] * vertex.x + m[0][1] * vertex.y + m[0][3],
-                                    y: m[1][0] * vertex.x + m[1][1] * vertex.y + m[1][3],
-                                    z: vertex.z,
+                                .map(|vertex| {
+                                    let w = m[3][0] * vertex.x + m[3][1] * vertex.y + m[3][3];
+                                    libgfx_rust::FloatVector3 {
+                                        x: (m[0][0] * vertex.x + m[0][1] * vertex.y + m[0][3]) / w,
+                                        y: (m[1][0] * vertex.x + m[1][1] * vertex.y + m[1][3]) / w,
+                                        z: vertex.z,
+                                    }
                                 })
                                 .collect()
                         }
@@ -1616,6 +1661,7 @@ impl<'a> GpuPainter<'a> {
                 self.push_native(&placement, draw);
             }
             Ok(None) => self.count_native(row, 1),
+            Err(reason) if self.draws_flat() => self.flat_request = Some((GiveUp::Leaf(reason), row)),
             Err(reason) if self.draws_in_parts(reason) => self.leaf_in_parts(data, item, base, level, row),
             Err(reason) => self.give_up(GiveUp::Leaf(reason), row),
         }
@@ -1755,6 +1801,11 @@ impl<'a> GpuPainter<'a> {
     ) {
         let content = match opened {
             Ok(content) => content,
+            // A layer that reads the backdrop reads pixels that a flat plane does not hold.
+            Err(reason) if self.draws_flat() && !reads_backdrop(offscreen) => {
+                self.flat_request = Some((GiveUp::Layer(reason), row));
+                return;
+            }
             Err(reason) => {
                 self.give_up(GiveUp::Layer(reason), row);
                 return;
@@ -2613,7 +2664,7 @@ impl<'a> GpuPainter<'a> {
         //     of that space.
         let target = gpu_composition::rect_of_size(self.size);
         let target = match self.layers.last() {
-            Some(layer) if self.layers.iter().any(|native| native.space.is_some()) => layer.bounds,
+            Some(layer) if self.in_space_of_layer() => layer.bounds,
             Some(layer) => target.united(layer.bounds),
             None => target,
         };
@@ -2822,6 +2873,18 @@ impl<'a> GpuPainter<'a> {
                 let command = command::<DrawRepeatedDecodedImageFrame>(call).ok_or(LeafFallback::Shape)?;
                 let blend_mode = shape_draws::blend_mode_of_operator(command.compositing_and_blending_operator);
                 let force_dark = self.image_forces_dark(command.apply_force_dark, command.frame_id.0, blend_mode)?;
+                // The draw fills the clip, which is a rect in pixels of the target. A pixel of margin keeps every pixel
+                // of the clip inside the area. This fails before any draw goes into the list.
+                let area = if in_pixels {
+                    Rect::new(
+                        (clip.x - 1) as f32,
+                        (clip.y - 1) as f32,
+                        (clip.width + 2) as f32,
+                        (clip.height + 2) as f32,
+                    )
+                } else {
+                    image_draws::local_area_of_clip(&self.matrix, clip).ok_or(LeafFallback::Perspective)?
+                };
                 // As for a scaled image, over a fill of the clip with the opaque backdrop color.
                 if command.isolated_backdrop_color.has_value {
                     let color = command.isolated_backdrop_color.value;
@@ -2839,18 +2902,6 @@ impl<'a> GpuPainter<'a> {
                     });
                     self.push_native(&place_clip(clip), NativeDraw::Shapes);
                 }
-                // The draw fills the clip, which is a rect in pixels of the target. A pixel of margin keeps every pixel
-                // of the clip inside the area.
-                let area = if in_pixels {
-                    Rect::new(
-                        (clip.x - 1) as f32,
-                        (clip.y - 1) as f32,
-                        (clip.width + 2) as f32,
-                        (clip.height + 2) as f32,
-                    )
-                } else {
-                    image_draws::local_area_of_clip(&self.matrix, clip).ok_or(LeafFallback::Perspective)?
-                };
                 let texture = self.image_frame_texture(command.frame_id.0)?;
                 let tile = image_draws::first_copy_from_origin(
                     place(command.dst_rect.to_float()),
@@ -3849,7 +3900,7 @@ impl<'a> GpuPainter<'a> {
     /// The graph of the backdrop filter of a layer, in pixels of the target.
     fn backdrop_graph(&self, layer: &ReplayLayer) -> Result<OwnedGraph, LayerFallback> {
         // Inside a layer with a space of its own, the edge of the blur is not in pixels of the target.
-        if self.layers.iter().any(|native| native.space.is_some()) {
+        if self.in_space_of_layer() {
             return Err(LayerFallback::FilterMatrix);
         }
         let space = self.filter_space().ok_or(LayerFallback::FilterMatrix)?;
@@ -3943,7 +3994,7 @@ impl<'a> GpuPainter<'a> {
         layer: &ReplayLayer,
         (base, chain): (Edges, &[ClipElement<'_>]),
     ) -> Result<(), LayerFallback> {
-        if self.layers.iter().any(|native| native.space.is_some()) {
+        if self.in_space_of_layer() {
             return Err(LayerFallback::FilterMatrix);
         }
         let region = ClipElement::Rect {
@@ -4175,9 +4226,7 @@ impl<'a> GpuPainter<'a> {
         if layer.filter_bytes_size == 0 {
             return Ok(None);
         }
-        // SAFETY: The replay keeps the bytes of the filter alive during the paint.
-        let bytes = unsafe { ak::slice_from_raw_parts(layer.filter_bytes, layer.filter_bytes_size) };
-        let filter = GfxFilter::deserialize(bytes).ok_or(LayerFallback::FilterGraph)?;
+        let filter = filter_of_layer(layer).ok_or(LayerFallback::FilterGraph)?;
         let image = |frame_id| self.image_frame_texture(frame_id).ok();
         let checked = |graph: OwnedGraph, space: Option<LayerSpace>| {
             if graph.largest_sigma().is_nan() || graph.largest_sigma() > filter_graphs::LARGEST_MEASURED_SIGMA {
@@ -4340,6 +4389,7 @@ impl<'a> GpuPainter<'a> {
             origin: (part.x, part.y),
             through_clip,
             space,
+            flat: false,
         });
     }
 
@@ -4633,6 +4683,359 @@ impl<'a> GpuPainter<'a> {
         let list = self.lists.last().expect("a painter has the list of its target");
         (list.target.clone(), list.texture_rect())
     }
+}
+
+/// Planes under perspective that the painter draws flat, see flat_planes.rs.
+impl GpuPainter<'_> {
+    /// Draws flat the plane of `items[start]`, an item under perspective that the GPU could not draw through its matrix,
+    /// for `reason`. The items after it that join the plane, see `joins_plane()`, are drawn with it, in order: their
+    /// draws go into a texture in the space of the plane, which goes into the level as one image under the perspective,
+    /// through the clip above the plane. The items before it in the plane keep their draws through the perspective,
+    /// which are drawn before the image, so the order of all draws stays. Answers the index of the first item after the
+    /// plane.
+    fn flat_plane(
+        &mut self,
+        data: &PaintData<'_>,
+        items: &[Item<'_>],
+        start: usize,
+        (base, level): (u32, &Level),
+        (reason, row): (GiveUp, usize),
+    ) -> usize {
+        let first = &items[start];
+        // NB: A layer of a part of a split 3D plane goes into its parent through the polygon of the part, which lies
+        //     above its clips, see paint_data.rs.
+        if is_on_polygon(data, first) {
+            self.give_up(reason, row);
+            return start + 1;
+        }
+        let matrix = canvas_state::mapped(level.to_space.as_ref(), &data.transforms[first.transform as usize]);
+        let Some(plane) = Plane::of(&matrix) else {
+            // A plane that is seen edge-on shows nothing.
+            self.count_native(row, 1);
+            return start + 1;
+        };
+        let into_plane = canvas_state::space_inside(&plane.to_plane(), level.to_space.as_ref());
+        let above = clip_above_plane(data, first.clip, base, &into_plane);
+        let mut end = start + 1;
+        while end < items.len() && joins_plane(data, &items[end], base, &into_plane, above) {
+            end += 1;
+        }
+        let run = &items[start..end];
+        let clip = self.chain_clip(data, above, base, level);
+        // The pixels around the clip too, so that the filters of the image at the edges of the clip read the plane.
+        let edges = clip.bounds;
+        let shown = [edges.left, edges.top, edges.right, edges.bottom].map(f64::from);
+        let shown = [shown[0] - 2.0, shown[1] - 2.0, shown[2] + 2.0, shown[3] + 2.0];
+        let part = if edges.is_empty() {
+            Vec::new()
+        } else {
+            plane.visible_part(shown, self.plane_content_bounds(data, run, &into_plane))
+        };
+        let most_side = flat_planes::MOST_SIDE.min(self.composition.max_texture_side() as i32);
+        let Some(raster) = plane.raster(&part, most_side, flat_planes::MOST_TEXELS) else {
+            // No part of the plane is in front of the viewer within the clip.
+            for item in run {
+                self.count_native(row_of(&item.draw), 1);
+            }
+            return end;
+        };
+        self.counters.flat_planes += 1;
+        // A part that a texture cannot hold at the scale of its near end, as one that comes near the viewer, goes in
+        // bands of its distance, each at the scale of its own near end, see `Plane::bands()`.
+        let bands = if raster.lowered { plane.bands(&part) } else { Vec::new() };
+        if bands.is_empty() {
+            self.draw_flat_part(data, run, (above, base, level), raster, None, row);
+            return end;
+        }
+        for band in bands {
+            let Some(raster) = plane.raster(&band.part, most_side, flat_planes::MOST_TEXELS) else {
+                continue;
+            };
+            self.counters.flat_plane_bands += 1;
+            let region = plane.band_region(&band, shown);
+            self.draw_flat_part(data, run, (above, base, level), raster, Some(region), row);
+            if self.given_up.is_some() {
+                break;
+            }
+        }
+        end
+    }
+
+    /// Draws the items of a flat plane into a texture of the raster, which goes into the level as one image under the
+    /// perspective, through the clip above the plane, and only within `region` where it is given: a convex polygon in
+    /// pixels of the level.
+    fn draw_flat_part(
+        &mut self,
+        data: &PaintData<'_>,
+        run: &[Item<'_>],
+        (above, base, level): (u32, u32, &Level),
+        raster: FlatRaster,
+        region: Option<Vec<[f64; 2]>>,
+        row: usize,
+    ) {
+        self.counters.flat_planes_lowered += u64::from(raster.lowered);
+        let bounds = IntRect::new(0, 0, raster.width, raster.height);
+        // Room around the texture, so that planes of sizes near this one take the same spare textures.
+        let max_side = self.composition.max_texture_side() as i32;
+        let room = |side: i32| (side.saturating_add(255) / 256 * 256).min(max_side);
+        let room = IntSize {
+            width: room(raster.width),
+            height: room(raster.height),
+        };
+        let Some((texture, part)) = self.composition.take_layer_part(bounds, room) else {
+            self.give_up(GiveUp::Layer(LayerFallback::LayerTooLarge), row);
+            return;
+        };
+        let mut list = DrawList::of_part(texture.clone(), part);
+        list.draws.push(ListedDraw::Clear);
+        self.lists.push(list);
+        self.layers.push(NativeLayer {
+            bounds,
+            layer_bounds: bounds,
+            opacity: 1.0,
+            blend_mode: BlendMode::SourceOver,
+            filter: None,
+            role: LayerRole::Content,
+            mask: None,
+            masked_out: false,
+            texture,
+            origin: (part.x, part.y),
+            through_clip: false,
+            space: None,
+            flat: true,
+        });
+        let inside = Level {
+            bounds: Edges::of(bounds),
+            to_space: Some(canvas_state::space_inside(&raster.to_space, level.to_space.as_ref())),
+            mask_rect: None,
+            serial: self.next_serial(),
+        };
+        self.flat_planes_open += 1;
+        self.items(data, run, above, &inside);
+        self.flat_planes_open -= 1;
+        if self.given_up.is_some() {
+            return;
+        }
+        let layer = self.layers.pop().expect("the plane is open");
+        let mut list = self.lists.pop().expect("the plane has a list of its own");
+        if !list.drew {
+            self.counters.layers_without_pixels += 1;
+            let mut textures = list.did_render();
+            textures.push(layer.texture);
+            for texture in textures {
+                self.composition.spare_texture(texture);
+            }
+            return;
+        }
+        self.queue(list);
+        let mut elements = self.chain_elements(data, above, base, level);
+        if let Some(region) = region {
+            let vertices = region.iter().map(|&[x, y]| libgfx_rust::FloatVector3 {
+                x: x as f32,
+                y: y as f32,
+                z: 0.0,
+            });
+            elements.push(ClipElement::Polygon(vertices.collect()));
+        }
+        let max_texture_side = self.composition.max_texture_side();
+        let clip = native_clips::chain_clip(
+            level.bounds,
+            &elements,
+            &mut self.composition.coverages().borrow_mut(),
+            max_texture_side,
+        );
+        let placement = match clip.placement {
+            Ok(placement) => placement,
+            Err(fallback) => {
+                self.counters.clip_fallbacks[fallback as usize] += 1;
+                current(&mut self.lists).textures_to_release.push(layer.texture);
+                self.give_up(GiveUp::Leaf(LeafFallback::ClipNotRect), row);
+                return;
+            }
+        };
+        self.clip = ChainClip {
+            placement: Ok(placement.clone()),
+            ..clip
+        };
+        if !placement.scissor.is_empty() {
+            let (x, y) = layer.origin;
+            self.image_draws.clear();
+            self.image_draws.push(ImageDraw {
+                texture: layer.texture.clone(),
+                shape: ImageShape::Rect {
+                    source: to_gpu_rect(bounds.translated(-x, -y).to_float()),
+                    destination: to_gpu_rect(bounds.to_float()),
+                    constraint: SourceConstraint::Fast,
+                },
+                transform: Transform {
+                    elements: raster.to_parent.elements,
+                },
+                // The far end of the plane is minified, where mip levels keep it from aliasing.
+                filter: Filter::BilinearMipmap,
+                antialias: false,
+                blend_mode: BlendMode::SourceOver,
+            });
+            self.push_native(&placement, NativeDraw::Images);
+        }
+        current(&mut self.lists).textures_to_release.push(layer.texture);
+    }
+
+    /// The bounds of what the items draw, in units of the plane that `into_plane` maps into, with a unit around them,
+    /// or None where an item draws where no bounds tell.
+    fn plane_content_bounds(
+        &self,
+        data: &PaintData<'_>,
+        items: &[Item<'_>],
+        into_plane: &FloatMatrix4x4,
+    ) -> Option<[f64; 4]> {
+        let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        for item in items {
+            let rect = self.local_bounds_of_item(data, item)?;
+            let m = canvas_state::mapped(Some(into_plane), &data.transforms[item.transform as usize]).elements;
+            let w = f64::from(m[3][3]);
+            if m[3][0] != 0.0 || m[3][1] != 0.0 || w.is_nan() || w <= 0.0 {
+                return None;
+            }
+            for (x, y) in [
+                (rect.x, rect.y),
+                (rect.x + rect.width, rect.y),
+                (rect.x, rect.y + rect.height),
+                (rect.x + rect.width, rect.y + rect.height),
+            ] {
+                let (x, y) = (f64::from(x), f64::from(y));
+                let plane_x = (f64::from(m[0][0]) * x + f64::from(m[0][1]) * y + f64::from(m[0][3])) / w;
+                let plane_y = (f64::from(m[1][0]) * x + f64::from(m[1][1]) * y + f64::from(m[1][3])) / w;
+                bounds = [
+                    bounds[0].min(plane_x),
+                    bounds[1].min(plane_y),
+                    bounds[2].max(plane_x),
+                    bounds[3].max(plane_y),
+                ];
+            }
+        }
+        let [left, top, right, bottom] = bounds;
+        bounds
+            .iter()
+            .all(|edge| edge.is_finite())
+            .then_some([left - 1.0, top - 1.0, right + 1.0, bottom + 1.0])
+    }
+
+    /// The bounds of what an item draws in its local space, where they are known. Those of an offscreen with a filter
+    /// reach as far as the filter moves or spreads pixels.
+    fn local_bounds_of_item(&self, data: &PaintData<'_>, item: &Item<'_>) -> Option<FloatRect> {
+        let (content, layer) = match item.draw {
+            ItemDraw::Command {
+                command_type, payload, ..
+            } => return command_bounding_rect_computed_from_payload(command_type, payload).map(|rect| rect.to_float()),
+            ItemDraw::FillRect(fill) => return Some(fill.rect.to_float()),
+            ItemDraw::FillRectWithRoundedCorners(fill) => return Some(fill.rect.to_float()),
+            ItemDraw::Scrollbar(scrollbar) => return Some(united(scrollbar.gutter_rect, scrollbar.thumb_rect)),
+            ItemDraw::CompositedContext(draw) => return Some(draw.dst_rect),
+            ItemDraw::SurfacePixels(draw) => return Some(draw.target_rect.to_float()),
+            ItemDraw::Offscreen(index) => match data.offscreens[index as usize].kind {
+                OffscreenKind::Layer(layer) if layer.content_bounds.has_value => (layer.content_bounds.value, layer),
+                OffscreenKind::MaskedContent { mask, .. } => return Some(mask.rect.to_float()),
+                OffscreenKind::Group { group, .. } => (
+                    group.clip_rect,
+                    ReplayLayer {
+                        filter_bytes: group.filter_bytes,
+                        filter_bytes_size: group.filter_bytes_size,
+                        ..plain_layer()
+                    },
+                ),
+                _ => return None,
+            },
+        };
+        if layer.filter_bytes_size == 0 {
+            return Some(content);
+        }
+        let filter = filter_of_layer(&layer)?;
+        let image = |frame_id| self.image_frame_texture(frame_id).ok();
+        let graph = filter_graphs::graph_of(&filter, FilterSpace::PIXELS, None, &image)?;
+        if graph.draws_without_source() {
+            return None;
+        }
+        let (reach_x, reach_y) = graph.largest_reach();
+        let (reach_x, reach_y) = (reach_x as f32, reach_y as f32);
+        Some(FloatRect::new(
+            content.x - reach_x,
+            content.y - reach_y,
+            content.width + 2.0 * reach_x,
+            content.height + 2.0 * reach_y,
+        ))
+    }
+}
+
+/// Whether the item draws a layer of a part of a split 3D plane through the polygon of the part.
+fn is_on_polygon(data: &PaintData<'_>, item: &Item<'_>) -> bool {
+    matches!(item.draw, ItemDraw::Offscreen(index) if data.offscreens[index as usize].clip != item.clip)
+}
+
+/// Whether the offscreen reads the pixels below it, as a backdrop filter does.
+fn reads_backdrop(offscreen: &Offscreen<'_>) -> bool {
+    match offscreen.kind {
+        OffscreenKind::Layer(layer) => layer.backdrop_filter_bytes_size != 0,
+        OffscreenKind::MaskedContent { backdrop, .. } => {
+            backdrop.is_some_and(|backdrop| backdrop.backdrop_filter_bytes_size != 0)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the matrix maps into the plane that `into_plane` maps into without perspective.
+fn is_in_plane(into_plane: &FloatMatrix4x4, matrix: &FloatMatrix4x4) -> bool {
+    MatrixClass::of(&canvas_state::mapped(Some(into_plane), matrix)) != MatrixClass::Perspective
+}
+
+/// The innermost clip of the chain from `entry` up to `base` that is not in the plane that `into_plane` maps into: the
+/// clips below it are drawn in the plane with the draws, and it and those above it apply where the plane goes into its
+/// level. A polygon of a part of a split 3D plane is in pixels of the target, not in a plane.
+fn clip_above_plane(data: &PaintData<'_>, entry: u32, base: u32, into_plane: &FloatMatrix4x4) -> u32 {
+    let mut at = entry;
+    while at != base && at != 0 {
+        let clip = &data.clips[at as usize];
+        let in_plane = match clip.shape {
+            ClipShape::Nothing => true,
+            ClipShape::Polygon { .. } => false,
+            _ => is_in_plane(into_plane, &data.transforms[clip.transform as usize]),
+        };
+        if !in_plane {
+            break;
+        }
+        at = clip.parent;
+    }
+    at
+}
+
+/// Whether an item joins the plane of a flat plane, see `GpuPainter::flat_plane()`: its matrix maps into the plane
+/// without perspective, the clips of its chain above the plane start at `above`, and it does not read the pixels below
+/// it, which the texture of the plane does not hold.
+fn joins_plane(data: &PaintData<'_>, item: &Item<'_>, base: u32, into_plane: &FloatMatrix4x4, above: u32) -> bool {
+    if is_on_polygon(data, item) {
+        return false;
+    }
+    if let ItemDraw::Offscreen(index) = item.draw
+        && reads_backdrop(&data.offscreens[index as usize])
+    {
+        return false;
+    }
+    is_in_plane(into_plane, &data.transforms[item.transform as usize])
+        && clip_above_plane(data, item.clip, base, into_plane) == above
+}
+
+/// The filter of a layer, where the bytes of its filter hold one.
+fn filter_of_layer(layer: &ReplayLayer) -> Option<GfxFilter> {
+    // SAFETY: The replay keeps the bytes of the filter alive during the paint.
+    let bytes = unsafe { ak::slice_from_raw_parts(layer.filter_bytes, layer.filter_bytes_size) };
+    GfxFilter::deserialize(bytes)
+}
+
+fn united(a: FloatRect, b: FloatRect) -> FloatRect {
+    let left = a.x.min(b.x);
+    let top = a.y.min(b.y);
+    let right = (a.x + a.width).max(b.x + b.width);
+    let bottom = (a.y + a.height).max(b.y + b.height);
+    FloatRect::new(left, top, right - left, bottom - top)
 }
 
 fn intersect_int_rects(a: IntRect, b: IntRect) -> IntRect {

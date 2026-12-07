@@ -506,7 +506,7 @@ pub(super) fn path_box_shadow(
     }
     // The coverage of the paths is in pixels of the target, where the blur takes no perspective.
     if affine_of(&context.matrix).is_none() {
-        return Err(LeafFallback::ShadowPerspective);
+        return Err(LeafFallback::Perspective);
     }
     let shape_bytes = span_bytes(payload, command.shape_path_data)?;
     let (shadow_bytes, spread) = if !command.spread_shadow_shape_path_data.is_empty() {

@@ -200,7 +200,7 @@ impl Fill {
         let to_draw = match matrix {
             None => fill.to_local,
             Some(matrix) => {
-                let m = affine_of(matrix).ok_or(LeafFallback::GradientPerspective)?;
+                let m = affine_of(matrix).ok_or(LeafFallback::Perspective)?;
                 let to_pixels = [m.a, m.b, m.c, m.d, m.e, m.f].map(f64::from);
                 concat(to_pixels, fill.to_local)
             }

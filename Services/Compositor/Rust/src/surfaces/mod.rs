@@ -8,6 +8,7 @@ pub mod canvas_memory_draws;
 pub mod canvas_player;
 pub mod canvas_state;
 pub mod filter_graphs;
+pub mod flat_planes;
 pub mod glyph_masks;
 pub mod gpu_composition;
 pub mod gpu_painter;

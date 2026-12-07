@@ -19,6 +19,7 @@
 //!   `projected_content_bounds()`.
 
 use crate::raster_host::FfiCanvasState;
+use crate::surfaces::flat_planes;
 use libcompositing_rust::display_list::commands::{ClipMode, ReplayClip, ReplayLayer};
 use libcompositing_rust::display_list::path_shape::Shape;
 use libgfx_rust::path::Path;
@@ -418,9 +419,13 @@ fn shape_bounds(before: Edges, shape: Option<[f32; 4]>) -> Edges {
 
 /// A matrix in pixels of the target mapped into a space of a layer: `to_space * matrix`. The space only scales where the
 /// matrix of the layer did, so terms that come out within float error of 0 are 0, which keeps such a matrix one that
-/// only scales and translates.
+/// only scales and translates. The space of a plane drawn flat has perspective, see flat_planes.rs.
 fn in_space(to_space: &FloatMatrix4x4, matrix: &FloatMatrix4x4) -> FloatMatrix4x4 {
-    let mut result = to_space.multiplied(*matrix);
+    let mut result = if flat_planes::has_perspective(to_space) {
+        flat_planes::in_plane_space(to_space, matrix)
+    } else {
+        to_space.multiplied(*matrix)
+    };
     let m = &mut result.elements;
     let largest = m[0][0].abs().max(m[1][1].abs()).max(m[0][1].abs()).max(m[1][0].abs());
     for (row, column) in [(0, 1), (1, 0), (0, 0), (1, 1)] {
