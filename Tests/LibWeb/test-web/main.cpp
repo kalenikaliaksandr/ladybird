@@ -21,6 +21,8 @@
 #include <AK/ByteBuffer.h>
 #include <AK/Enumerate.h>
 #include <AK/Function.h>
+#include <AK/JsonArray.h>
+#include <AK/JsonObject.h>
 #include <AK/LexicalPath.h>
 #include <AK/NumberFormat.h>
 #include <AK/Platform.h>
@@ -44,6 +46,7 @@
 #include <LibGfx/ImageFormats/ImageDecoder.h>
 #include <LibGfx/ImageFormats/PNGWriter.h>
 #include <LibGfx/SystemTheme.h>
+#include <LibPlatformFeatures/ProcessFeatures.h>
 #include <LibURL/Parser.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/HTML/SelectedFile.h>
@@ -74,6 +77,11 @@ struct TestRunContext {
 };
 
 static TestRunContext* s_run_context { nullptr };
+
+struct PainterReport {
+    WebView::CompositorPainter painter;
+    pid_t pid;
+};
 
 Vector<ViewDisplayState>& view_states() { return s_view_display_states; }
 size_t total_tests() { return s_run_context ? s_run_context->total_tests : 0; }
@@ -392,7 +400,48 @@ window.PDFViewerApplication.initializedPromise.then(async () => {
 });
 )"_string;
 
-static ErrorOr<void> generate_result_files(ReadonlySpan<Test> tests, ReadonlySpan<TestCompletion> non_passing_tests)
+static StringView painter_name(Compositing::Painter painter)
+{
+    switch (painter) {
+    case Compositing::Painter::SkiaOnCPU:
+        return "Skia on the CPU"sv;
+    case Compositing::Painter::SkiaOnGPU:
+        return "Skia on the GPU"sv;
+    case Compositing::Painter::Wgpu:
+        return "wgpu"sv;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+static StringView adapter_type_name(Compositing::AdapterType adapter_type)
+{
+    switch (adapter_type) {
+    case Compositing::AdapterType::Other:
+        return "Other"sv;
+    case Compositing::AdapterType::IntegratedGPU:
+        return "IntegratedGPU"sv;
+    case Compositing::AdapterType::DiscreteGPU:
+        return "DiscreteGPU"sv;
+    case Compositing::AdapterType::VirtualGPU:
+        return "VirtualGPU"sv;
+    case Compositing::AdapterType::CPU:
+        return "CPU"sv;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+static ByteString describe_painter(WebView::CompositorPainter const& painter)
+{
+    auto name = painter_name(painter.painter);
+    if (painter.painter != Compositing::Painter::Wgpu)
+        return name;
+
+    auto driver = ByteString::formatted("{} {}", painter.driver, painter.driver_info).trim_whitespace();
+    return ByteString::formatted("{} on {} ({}, {}{}{})", name, painter.adapter_name, adapter_type_name(painter.adapter_type),
+        painter.backend, driver.is_empty() ? ""sv : ", "sv, driver);
+}
+
+static ErrorOr<void> generate_result_files(ReadonlySpan<Test> tests, ReadonlySpan<TestCompletion> non_passing_tests, ReadonlySpan<PainterReport> painter_reports)
 {
     auto& app = Application::the();
     auto& display = Display::the();
@@ -412,6 +461,20 @@ static ErrorOr<void> generate_result_files(ReadonlySpan<Test> tests, ReadonlySpa
     js.appendff("  \"generatedAt\": {},\n", generated_at.seconds_since_epoch());
     js.appendff("  \"invocationCommandLine\": {},\n", JsonValue(app.invocation_command_line).serialized());
     js.appendff("  \"hasLogs\": {},\n", has_helper_logs ? "true" : "false");
+
+    JsonArray painters;
+    for (auto const& report : painter_reports) {
+        auto const& painter = report.painter;
+        JsonObject entry;
+        entry.set("painter"sv, painter_name(painter.painter));
+        entry.set("adapterName"sv, painter.adapter_name);
+        entry.set("backend"sv, painter.backend);
+        entry.set("adapterType"sv, adapter_type_name(painter.adapter_type));
+        entry.set("driver"sv, painter.driver);
+        entry.set("driverInfo"sv, painter.driver_info);
+        TRY(painters.append(move(entry)));
+    }
+    js.appendff("  \"painters\": {},\n", painters.serialized());
     js.append("  \"tests\": [\n"sv);
 
     bool first = true;
@@ -784,6 +847,10 @@ static void run_ref_test(TestWebView& view, TestRunContext& context, Test& test,
         if (test.actual_screenshot) {
             // The reference has finished loading; take another screenshot and move on to handling the result.
             view.take_screenshot()->when_resolved([&view, &context, test_index, url](RefPtr<Gfx::Bitmap const> screenshot) {
+                if (!Application::the().compositor_painter().has_value()) {
+                    view.on_test_complete({ test_index, TestResult::Crashed });
+                    return;
+                }
                 auto& test = context.tests[test_index];
                 test.expectation_screenshot = move(screenshot);
                 view.reset_zoom();
@@ -829,6 +896,10 @@ static void run_ref_test(TestWebView& view, TestRunContext& context, Test& test,
         } else {
             // When the test initially finishes, we take a screenshot and request the reference test metadata.
             view.take_screenshot()->when_resolved([&view, &context, test_index](RefPtr<Gfx::Bitmap const> screenshot) {
+                if (!Application::the().compositor_painter().has_value()) {
+                    view.on_test_complete({ test_index, TestResult::Crashed });
+                    return;
+                }
                 context.tests[test_index].actual_screenshot = move(screenshot);
                 view.reset_zoom();
                 if (!context.tests[test_index].actual_screenshot) {
@@ -976,6 +1047,10 @@ static void run_screenshot_test(TestWebView& view, TestRunContext& context, Test
     view.on_test_finish = [&view, &context, test_index, on_test_complete = move(on_test_complete)](auto const&) {
         // Take a screenshot of the rendered test page.
         view.take_screenshot()->when_resolved([&view, &context, test_index, on_test_complete = move(on_test_complete)](RefPtr<Gfx::Bitmap const> screenshot) {
+            if (!Application::the().compositor_painter().has_value()) {
+                view.on_test_complete({ test_index, TestResult::Crashed });
+                return;
+            }
             context.tests[test_index].actual_screenshot = move(screenshot);
             view.reset_zoom();
             // Load reference test metadata for fuzzy matching config.
@@ -1207,6 +1282,49 @@ static bool test_run_was_stopped()
     return s_all_tests_complete && s_all_tests_complete->is_rejected();
 }
 
+static bool painter_meets_requirement(WebView::CompositorPainter const& painter, PainterRequirement requirement)
+{
+    switch (requirement) {
+    case PainterRequirement::SkiaOnCPU:
+        return painter.painter == Compositing::Painter::SkiaOnCPU;
+    case PainterRequirement::Software:
+        return painter.painter == Compositing::Painter::Wgpu && painter.adapter_type == Compositing::AdapterType::CPU;
+    case PainterRequirement::Metal:
+        return painter.painter == Compositing::Painter::Wgpu && painter.backend == "metal"sv;
+    case PainterRequirement::GPU:
+        return painter.painter == Compositing::Painter::Wgpu && painter.adapter_type != Compositing::AdapterType::CPU;
+    case PainterRequirement::Any:
+        return true;
+    case PainterRequirement::Default:
+        break;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+static StringView painter_requirement_description(PainterRequirement requirement)
+{
+    switch (requirement) {
+    case PainterRequirement::SkiaOnCPU:
+        return "Skia on the CPU"sv;
+    case PainterRequirement::Software:
+#if defined(AK_OS_LINUX)
+        return "wgpu on the software adapter (lavapipe)"sv;
+#elif defined(AK_OS_WINDOWS)
+        return "wgpu on the software adapter (WARP)"sv;
+#else
+        return "wgpu on the software adapter"sv;
+#endif
+    case PainterRequirement::Metal:
+        return "wgpu on the Metal backend"sv;
+    case PainterRequirement::GPU:
+        return "wgpu on a GPU adapter"sv;
+    case PainterRequirement::Default:
+    case PainterRequirement::Any:
+        break;
+    }
+    VERIFY_NOT_REACHED();
+}
+
 static ErrorOr<int> run_tests(Core::AnonymousBuffer const& theme, Web::DevicePixelSize window_size)
 {
     auto& app = Application::the();
@@ -1308,6 +1426,50 @@ static ErrorOr<int> run_tests(Core::AnonymousBuffer const& theme, Web::DevicePix
 
     TestRunCapture test_run_capture;
 
+    auto required_painter = app.painter_requirement;
+    if (required_painter == PainterRequirement::Default) {
+        if (!app.platform_features_for(WebView::FeatureProcess::Compositor).is_enabled(PlatformFeatures::Feature::WgpuPainting)) {
+            required_painter = PainterRequirement::SkiaOnCPU;
+        } else {
+#if defined(AK_OS_MACOS)
+            required_painter = PainterRequirement::Metal;
+#else
+            required_painter = PainterRequirement::Software;
+#endif
+        }
+    }
+
+    Optional<ByteString> wrong_painter_reason;
+    auto check_painter = [&](PainterReport const& report) {
+        if (wrong_painter_reason.has_value() || painter_meets_requirement(report.painter, required_painter))
+            return;
+
+        wrong_painter_reason = ByteString::formatted("wrong painter: Compositor process {} paints with {}.", report.pid, describe_painter(report.painter));
+        test_run_capture.restore_stderr();
+        warnln("test-web: {}", *wrong_painter_reason);
+        warnln("test-web: this run requires {}. See helper-process-logs.html for the reason.", painter_requirement_description(required_painter));
+        warnln("test-web: pass --painter=any to compare all the same.");
+        try_write_harness_status(*wrong_painter_reason);
+        s_all_tests_complete->reject(Error::from_string_literal("Wrong painter"));
+        Core::EventLoop::current().quit(1);
+    };
+
+    Vector<PainterReport> painter_reports;
+    bool check_painter_reports = false;
+    app.on_compositor_painter_reported = [&](WebView::CompositorPainter const& painter) {
+        painter_reports.append({ painter, app.compositor_pid().value() });
+        if (app.verbosity >= Application::VERBOSITY_LEVEL_LOG_TEST_OUTPUT)
+            test_run_capture.write_to_original_stderr(ByteString::formatted("Painter: {}\n", describe_painter(painter)));
+        if (check_painter_reports)
+            check_painter(painter_reports.last());
+    };
+    if (auto const& painter = app.compositor_painter(); painter.has_value())
+        app.on_compositor_painter_reported(*painter);
+    ScopeGuard clear_compositor_hooks = [&] {
+        app.on_compositor_process_death = {};
+        app.on_compositor_painter_reported = {};
+    };
+
     for (size_t i = 0; i < concurrency; ++i) {
         auto view = TestWebView::create(theme, window_size);
         view->on_load_finish = [&, i](auto const&) { initial_load_tracker.mark_ready(i); };
@@ -1363,6 +1525,29 @@ static ErrorOr<int> run_tests(Core::AnonymousBuffer const& theme, Web::DevicePix
     Vector<TestCompletion> non_passing_tests;
     bool fail_fast_triggered = false;
 
+    if (!app.compositor_painter().has_value()) {
+        bool painter_report_timed_out = false;
+        auto painter_report_timer = Core::Timer::create_single_shot(AK::Duration::from_seconds(app.per_test_timeout_in_seconds), [&] {
+            painter_report_timed_out = true;
+        });
+        painter_report_timer->start();
+        Core::EventLoop::current().spin_until([&] {
+            return app.compositor_painter().has_value() || painter_report_timed_out;
+        });
+        painter_report_timer->stop();
+    }
+    bool const received_initial_painter = app.compositor_painter().has_value();
+    if (received_initial_painter) {
+        for (auto const& report : painter_reports)
+            check_painter(report);
+        check_painter_reports = true;
+    } else {
+        test_run_capture.restore_stderr();
+        warnln("test-web: timed out waiting for the Compositor to report its painter");
+        s_all_tests_complete->reject(Error::from_string_literal("Timed out waiting for the Compositor painter"));
+        Core::EventLoop::current().quit(1);
+    }
+
     // If the Compositor dies, it takes the rendering pipeline of every in-flight test with it. So, fail all those as
     // Crashed, not Pass. WebView::Application restarts the Compositor afterwards, so subsequent tests still run.
     app.on_compositor_process_death = [&]() {
@@ -1374,9 +1559,9 @@ static ErrorOr<int> run_tests(Core::AnonymousBuffer const& theme, Web::DevicePix
             }
         }
     };
-    ScopeGuard clear_compositor_death_hook = [&] { app.on_compositor_process_death = {}; };
-
     for (auto [view_id, view] : enumerate(views)) {
+        if (test_run_was_stopped())
+            break;
         set_ui_callbacks_for_tests(*view, context, test_run_capture);
         view->clear_content_blockers();
 
@@ -1532,7 +1717,10 @@ static ErrorOr<int> run_tests(Core::AnonymousBuffer const& theme, Web::DevicePix
     display.clear_live_display();
 
     bool const test_run_stopped_early = result_or_rejection.is_error() || tests_remaining > 0;
-    if (result_or_rejection.is_error()) {
+    bool const painter_check_failed = !received_initial_painter || wrong_painter_reason.has_value();
+    if (wrong_painter_reason.has_value()) {
+        try_write_harness_status(*wrong_painter_reason);
+    } else if (result_or_rejection.is_error()) {
         auto reason = ByteString::formatted("test run stopped early: {}", result_or_rejection.error());
         log_active_test_views(reason);
         try_write_harness_status(reason);
@@ -1560,8 +1748,8 @@ static ErrorOr<int> run_tests(Core::AnonymousBuffer const& theme, Web::DevicePix
     bool has_helper_output = test_run_capture.write_helper_process_output();
 
     // Generate result files (JSON data and HTML index)
-    if (app.quiet || app.verbosity < Application::VERBOSITY_LEVEL_LOG_TEST_OUTPUT || !non_passing_tests.is_empty() || has_helper_output || test_run_stopped_early) {
-        if (auto result = generate_result_files(tests, non_passing_tests); result.is_error())
+    if (app.quiet || app.verbosity < Application::VERBOSITY_LEVEL_LOG_TEST_OUTPUT || !non_passing_tests.is_empty() || has_helper_output || test_run_stopped_early || painter_check_failed) {
+        if (auto result = generate_result_files(tests, non_passing_tests, painter_reports); result.is_error())
             warnln("Failed to generate result files: {}", result.error());
         else
             outln("Results: file://{}/index.html", app.results_directory);
@@ -1571,6 +1759,8 @@ static ErrorOr<int> run_tests(Core::AnonymousBuffer const& theme, Web::DevicePix
     if (crashed_worker_count > 0)
         warnln("test-web: {} worker(s) crashed, see the helper process logs", crashed_worker_count);
 
+    if (painter_check_failed)
+        return 1;
     return display.fail_count + display.timeout_count + display.crashed_count + tests_remaining + crashed_worker_count;
 }
 

@@ -15,6 +15,15 @@
 
 namespace TestWeb {
 
+enum class PainterRequirement {
+    Default,
+    SkiaOnCPU,
+    Software,
+    Metal,
+    GPU,
+    Any,
+};
+
 class Application : public WebView::Application {
     WEB_VIEW_APPLICATION(Application)
 
@@ -53,6 +62,7 @@ public:
     Optional<ByteString> downloads_directory;
     size_t test_concurrency { 1 };
     Vector<ByteString> test_globs;
+    PainterRequirement painter_requirement { PainterRequirement::Default };
 
     ByteString python_executable_path;
     String invocation_command_line;

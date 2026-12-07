@@ -53,6 +53,27 @@ void Application::create_platform_arguments(Core::ArgsParser& args_parser)
     args_parser.add_option(results_directory, "Directory to store test results", "results-dir", 'R', "path");
     args_parser.add_option(test_concurrency, "Maximum number of tests to run at once", "test-concurrency", 'j', "jobs");
     args_parser.add_option(test_globs, "Only run tests matching the given glob", "filter", 'f', "glob");
+    args_parser.add_option(Core::ArgsParser::Option {
+        .argument_mode = Core::ArgsParser::OptionArgumentMode::Required,
+        .help_string = "Require a painter for the run",
+        .long_name = "painter",
+        .value_name = "default|software|metal|gpu|any",
+        .accept_value = [&](StringView value) {
+            if (value == "default"sv)
+                painter_requirement = PainterRequirement::Default;
+            else if (value == "software"sv)
+                painter_requirement = PainterRequirement::Software;
+            else if (value == "metal"sv)
+                painter_requirement = PainterRequirement::Metal;
+            else if (value == "gpu"sv)
+                painter_requirement = PainterRequirement::GPU;
+            else if (value == "any"sv)
+                painter_requirement = PainterRequirement::Any;
+            else
+                return false;
+            return true;
+        },
+    });
     args_parser.add_option(python_executable_path, "Path to python3", "python-executable", 'P', "path");
     args_parser.add_option(dump_gc_graph, "Dump GC graph", "dump-gc-graph", 'G');
     args_parser.add_option(fail_fast, "Abort on first failure/timeout/crash (offers debugger attach on timeout)", "fail-fast");
