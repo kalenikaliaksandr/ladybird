@@ -259,12 +259,25 @@ once the page loads, the layout tree will be dumped automatically.
 ### Ref
 
 Reference or "ref" tests compare a screenshot of the test page with one of a reference page. The test passes if the two
-are identical. These are ideal for testing visual effects such as background images or shadows. If you're finding it
-difficult to recreate the effect in the reference page, (such as for SVG or canvas,) consider using a Screenshot test
-instead.
+are identical or within the test's fuzzy budget. These tests are ideal for visual effects such as background images
+or shadows. If you're finding it difficult to recreate the effect in the reference page, (such as for SVG or canvas,)
+consider using a Screenshot test instead.
 
 Each Ref test includes a special `<link rel="match" href="../expected/my-test-ref.html" />` tag, which the test runner
 uses to locate the reference page. In this way, multiple tests can use the same reference.
+
+A test can allow pixel differences with `<meta name="fuzzy" content="...">`. For each pixel, the comparison uses the
+largest absolute difference across its red, green, blue, and alpha channels. Identical images always match.
+
+- A two-part budget gives the allowed ranges for the largest difference and the number of differing pixels.
+  For example, `0-2;0-200` allows up to 200 pixels to differ by up to 2. A single number denotes an exact value,
+  so `2;200` requires a largest difference of 2 and exactly 200 differing pixels.
+- A four-part budget gives two pairs of limits. `1;*;3;5000` allows any number of differing pixels, of which
+  at most 5,000 may differ by more than 1. No pixel may differ by more than 3. Each limit can be written as
+  `N` or `0-N`, and `*` or `0-*` means unlimited. The first difference limit must be smaller than the second.
+
+In either form, each pair can use the names `maxDifference` and `totalPixels`. For example,
+`maxDifference=1;totalPixels=*;maxDifference=3;totalPixels=5000` gives the same two-tier budget.
 
 ### Screenshot
 
