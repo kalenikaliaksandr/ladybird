@@ -1277,6 +1277,9 @@ impl GpuComposition {
         let start = Instant::now();
         // NB: The painter asks whether the target starts transparent before the check copies it.
         let mut painter = GpuPainter::begin(self, target, target_state, context_id, resources, allows_lcd_text);
+        if matches!(source, PaintSource::Composite { .. }) {
+            painter.replace_opaque_fills();
+        }
         let before = self
             .paint_check
             .as_ref()

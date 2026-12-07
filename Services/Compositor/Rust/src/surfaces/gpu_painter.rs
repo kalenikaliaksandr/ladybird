@@ -1250,6 +1250,9 @@ pub struct GpuPainter<'a> {
     context_id: u64,
     resources: PaintingResources,
     allows_lcd_text: bool,
+    /// Whether the paint composites the rasters of a frame. Its fills of one opaque color, as those of one-color tiles,
+    /// replace the pixels that they cover, see `native_draw()`.
+    replaces_opaque_fills: bool,
     /// The pixels of the target that the items of the target draw into.
     base: Level,
     /// The matrix and the clip of the item or the offscreen that is drawn now, and the map into the space of the
@@ -1294,6 +1297,12 @@ pub struct GpuPainter<'a> {
 }
 
 impl<'a> GpuPainter<'a> {
+    /// Has the paint replace the pixels under its fills of one opaque color, for a paint that composites the rasters of
+    /// a frame, see `replaces_opaque_fills`.
+    pub fn replace_opaque_fills(&mut self) {
+        self.replaces_opaque_fills = true;
+    }
+
     /// Opens a painter on the target, whose texture holds its current pixels, and whose canvas has `target_state`: a
     /// matrix that only scales and translates, and a clip of one rect.
     pub fn begin(
@@ -1321,6 +1330,7 @@ impl<'a> GpuPainter<'a> {
             context_id,
             resources,
             allows_lcd_text,
+            replaces_opaque_fills: false,
             base: Level {
                 bounds: Edges {
                     left: 0,
@@ -2281,9 +2291,24 @@ impl<'a> GpuPainter<'a> {
         }
         match call {
             ItemDraw::FillRect(fill_rect) => {
-                let blend_mode = shape_draws::blend_mode_of_operator(fill_rect.compositing_and_blending_operator);
+                let mut blend_mode = shape_draws::blend_mode_of_operator(fill_rect.compositing_and_blending_operator);
                 let rect = fill_rect.rect.to_float();
                 let color = fill_rect.color;
+                // An opaque color covers each pixel of a rect at whole pixels fully, so without a clip that takes
+                // coverage, replacing the pixels gives what source-over gives, without blending.
+                let at_whole_pixels = state.is_scale_translate
+                    && state.scale_x == 1.0
+                    && state.scale_y == 1.0
+                    && state.translate_x.fract() == 0.0
+                    && state.translate_y.fract() == 0.0;
+                if self.replaces_opaque_fills
+                    && blend_mode == BlendMode::SourceOver
+                    && color.alpha() == 255
+                    && placement.clip.is_none()
+                    && at_whole_pixels
+                {
+                    blend_mode = BlendMode::Source;
+                }
                 self.native_shapes(&placement, |context, out| {
                     shape_draws::fill_rect(context, rect, &Fill::Color(color), blend_mode, true, out)
                 })
