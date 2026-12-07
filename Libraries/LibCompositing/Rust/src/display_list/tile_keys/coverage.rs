@@ -75,11 +75,17 @@ enum WhatOneFillDoesWithinArea {
 }
 
 /// The rect that a gradient fills with source-over, where every color of its stops is opaque and every number that
-/// places it is finite, so that each pixel inside the rect is opaque. None for any other record.
+/// places it is finite, so that each pixel inside the rect is opaque. None for any other record, and for a gradient
+/// that has no size: a radial one whose ending shape has no width or no height, or a linear or conic one whose stops
+/// repeat after a length that is not above 0. A painter can fill such a gradient with the average of its colors, or
+/// draw nothing of it.
 fn rect_of_opaque_gradient(header: &DisplayListCommandHeader, payload: &[u8]) -> Option<IntRect> {
     let (rect, stops, operator, numbers) = match header.command_type {
         DisplayListCommandType::PaintLinearGradient => {
             let gradient = read_command::<PaintLinearGradient>(payload);
+            if gradient.repeat_length.is_nan() || gradient.repeat_length <= 0.0 {
+                return None;
+            }
             (
                 gradient.gradient_rect,
                 gradient.color_stops,
@@ -93,6 +99,9 @@ fn rect_of_opaque_gradient(header: &DisplayListCommandHeader, payload: &[u8]) ->
         }
         DisplayListCommandType::PaintRadialGradient => {
             let gradient = read_command::<PaintRadialGradient>(payload);
+            if gradient.size.width <= 0 || gradient.size.height <= 0 {
+                return None;
+            }
             (
                 gradient.rect,
                 gradient.color_stops,
@@ -102,6 +111,9 @@ fn rect_of_opaque_gradient(header: &DisplayListCommandHeader, payload: &[u8]) ->
         }
         DisplayListCommandType::PaintConicGradient => {
             let gradient = read_command::<PaintConicGradient>(payload);
+            if gradient.repeat_length.is_nan() || gradient.repeat_length <= 0.0 {
+                return None;
+            }
             (
                 gradient.rect,
                 gradient.color_stops,
