@@ -2197,43 +2197,57 @@ impl CanvasPlayer {
             draws_lcd_text: false,
         };
         let mut masks = Vec::new();
-        let mut first = 0usize;
-        for run in runs.as_chunks::<{ size_of::<Canvas2DGlyphRun>() }>().0 {
-            let run = read_command::<Canvas2DGlyphRun>(run);
-            let count = usize::try_from(run.glyph_count).map_err(|_| Reason::Text)?;
-            if count > MOST_GLYPHS_OF_A_RUN {
-                return Err(Reason::Text);
+        let mut retried = false;
+        'place: loop {
+            let evictions = composition.glyphs().evictions();
+            let mut glyphs = glyphs;
+            for run in runs.as_chunks::<{ size_of::<Canvas2DGlyphRun>() }>().0 {
+                let run = read_command::<Canvas2DGlyphRun>(run);
+                let count = usize::try_from(run.glyph_count).map_err(|_| Reason::Text)?;
+                if count > MOST_GLYPHS_OF_A_RUN {
+                    return Err(Reason::Text);
+                }
+                let Some((run_glyphs, rest)) = glyphs.split_at_checked(count * GLYPH_RECORD_SIZE) else {
+                    return Err(Reason::Text);
+                };
+                glyphs = rest;
+                if run_glyphs.is_empty() {
+                    continue;
+                }
+                let request = self
+                    .glyph_request(run.font_id.0)
+                    .with_matrix(state.scale_x, state.scale_y, 0.0, 0.0);
+                let to_place = RunToPlace {
+                    glyphs: run_glyphs,
+                    scale: 1.0,
+                    translation: FloatPoint {
+                        x: draw.translation.x / horizontal_scale,
+                        y: draw.translation.y,
+                    },
+                    // The masks depend on the color as Skia sees it, in sRGB.
+                    color: match self.pixels.to_xyz_d50 {
+                        Some(to_xyz_d50) => color_in_srgb(color, to_xyz_d50, self.pixels.linear),
+                        None => color,
+                    },
+                    state: &state,
+                    matrix: None,
+                    alpha_of_color: false,
+                    snaps_baseline: false,
+                };
+                let placed = composition.place_glyph_run(&request, &to_place, &mut masks);
+                if composition.glyphs().evictions() != evictions {
+                    if retried {
+                        return self.glyph_outlines(composition, painting, command, &draw, blend_mode);
+                    }
+                    masks.clear();
+                    retried = true;
+                    continue 'place;
+                }
+                if placed.is_err() {
+                    return self.glyph_outlines(composition, painting, command, &draw, blend_mode);
+                }
             }
-            let Some(run_glyphs) = glyphs.get(first * GLYPH_RECORD_SIZE..(first + count) * GLYPH_RECORD_SIZE) else {
-                return Err(Reason::Text);
-            };
-            first += count;
-            if count == 0 {
-                continue;
-            }
-            let request =
-                self.glyph_request(run.font_id.0)
-                    .with_matrix(matrix.a() * horizontal_scale, matrix.d(), 0.0, 0.0);
-            let to_place = RunToPlace {
-                glyphs: run_glyphs,
-                scale: 1.0,
-                translation: FloatPoint {
-                    x: draw.translation.x / horizontal_scale,
-                    y: draw.translation.y,
-                },
-                // The masks depend on the color as Skia sees it, in sRGB.
-                color: match self.pixels.to_xyz_d50 {
-                    Some(to_xyz_d50) => color_in_srgb(color, to_xyz_d50, self.pixels.linear),
-                    None => color,
-                },
-                state: &state,
-                matrix: None,
-                alpha_of_color: false,
-                snaps_baseline: false,
-            };
-            if composition.place_glyph_run(&request, &to_place, &mut masks).is_err() {
-                return self.glyph_outlines(composition, painting, command, &draw, blend_mode);
-            }
+            break;
         }
         let shadow = self.shadow_of_glyphs(&draw.compositing, color, &masks)?;
         let kind = self
