@@ -156,12 +156,7 @@ impl StagingRing {
 
     /// A mapped buffer with `size` free bytes, which may be a new one.
     fn chunk_with_room(&mut self, device: &wgpu::Device, counters: &mut FrameCounters, size: u64) -> usize {
-        for chunk in &mut self.chunks {
-            if chunk.state == ChunkState::InFlight && chunk.mapped_again.load(Ordering::Acquire) {
-                chunk.state = ChunkState::Mapped;
-                chunk.used = 0;
-            }
-        }
+        self.take_back_mapped();
         let fits = |chunk: &Chunk| chunk.state == ChunkState::Mapped && chunk.buffer.size() - chunk.used >= size;
         if let Some(index) = self.chunks.iter().position(fits) {
             return index;
@@ -182,6 +177,16 @@ impl StagingRing {
         self.chunks.len() - 1
     }
 
+    /// Makes the buffers that the GPU is done with free again.
+    fn take_back_mapped(&mut self) {
+        for chunk in &mut self.chunks {
+            if chunk.state == ChunkState::InFlight && chunk.mapped_again.load(Ordering::Acquire) {
+                chunk.state = ChunkState::Mapped;
+                chunk.used = 0;
+            }
+        }
+    }
+
     /// Unmaps the buffers that the pending frame wrote, before the submission that reads them.
     pub(crate) fn unmap_written(&mut self) {
         for chunk in &mut self.chunks {
@@ -196,6 +201,8 @@ impl StagingRing {
     /// After the submission: maps the buffers that it reads again, for later frames, and drops the free buffers that
     /// are too old or over the budget.
     pub(crate) fn map_again(&mut self) {
+        // Frames that write no staging buffer must also free the ones from earlier frames.
+        self.take_back_mapped();
         for chunk in &mut self.chunks {
             if chunk.state == ChunkState::InFlight && chunk.used > 0 {
                 chunk.used = 0;
