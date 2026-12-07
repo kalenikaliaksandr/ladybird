@@ -432,9 +432,8 @@ impl PendingFrame {
         load: wgpu::LoadOp<wgpu::Color>,
     ) -> wgpu::RenderPass<'static> {
         self.settle(device);
-        let clear_alone = self.clear_alone;
-        self.counters.render_passes += 1 + u64::from(clear_alone && matches!(load, wgpu::LoadOp::Clear(_)));
-        begin_render_pass(self.encoder(device), LIST_LABEL, view, load, clear_alone).forget_lifetime()
+        self.counters.render_passes += 1;
+        begin(self.encoder(device), LIST_LABEL, view, load).forget_lifetime()
     }
 
     /// Whether the frame holds no work: no encoder, no pass or clear that waits, and no command buffer of the caller.
@@ -468,7 +467,8 @@ pub(crate) fn is_radv(device: &wgpu::Device) -> bool {
 /// With `clear_alone`, a clear goes into a render pass of its own, and the returned pass loads. On radv, a draw that
 /// blends with the destination right after the clear of its render pass can read texels from before the clear, when
 /// other render passes came before it in the same submission. At the end of a render pass that only clears, radv
-/// flushes the color caches, so the draws of the next pass see the clear.
+/// flushes the color caches, so the draws of the next pass see the clear. The fault was seen on targets of up to 9216
+/// texels only. So draw lists into larger targets clear in the pass of their draws, see `Renderer::render_part()`.
 pub(crate) fn begin_render_pass<'e>(
     encoder: &'e mut wgpu::CommandEncoder,
     label: &str,

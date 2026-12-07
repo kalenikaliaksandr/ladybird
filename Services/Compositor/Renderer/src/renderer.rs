@@ -93,8 +93,8 @@ const MAX_CLIP_MASK_TEXELS: u64 = 16 << 20;
 const CLIP_GROUP: u32 = 0;
 
 /// The most texels of a texture whose clear a draw list draws as a fill where clears cannot share a render pass with
-/// draws, see `Renderer::render_part()`. For more texels, the fill costs more GPU time than a render pass of its own
-/// for the clear.
+/// draws, see `Renderer::render_part()`. The fault that this avoids was seen on textures of up to 9216 texels, so a
+/// larger texture clears in the pass of its draws.
 const MAX_FILLED_CLEAR_TEXELS: u64 = 1 << 17;
 
 /// A buffer of a read back that is larger than this is not kept for the next read back.
@@ -2129,8 +2129,8 @@ impl Renderer {
         ];
         let mut leading = leading_clear(draws, space, texture_edges);
         // Where a clear must not share a render pass with draws, see frame::begin_render_pass(), a list into a small
-        // texture draws its clear, and the clear that waits for its target, as a fill, which costs less than a render
-        // pass of its own there. A larger texture gets the render pass, which costs less than the fill there.
+        // texture draws its clear, and the clear that waits for its target, as a fill. A larger texture clears in the
+        // pass of its draws.
         let mut first_clear = None;
         let texels = u64::from(target.width()) * u64::from(target.height());
         if self.frame.clear_alone && texels <= MAX_FILLED_CLEAR_TEXELS {
