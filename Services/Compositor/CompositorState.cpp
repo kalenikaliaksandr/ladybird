@@ -77,8 +77,11 @@ CompositorState::CompositorState(RefPtr<Gfx::SkiaBackendContext> skia_backend_co
     , m_core(RustFFI::compositor_core_create(core_host(*this), raster_host(*this), scrollbars_always_shown, gpu_backend(m_skia_backend_context), renderer_gpu_device))
 {
 #ifdef USE_DIRECTX
-    if (m_skia_backend_context) {
-        auto fence = Direct3DCompletionFence::create(m_skia_backend_context->direct3d_context(), [this] {
+    // With wgpu painting, the fence is signaled on the queue of the renderer, which submits the work of the frames
+    // shown from its textures.
+    RefPtr<Gfx::Direct3DContext> direct3d_context = m_skia_backend_context ? &m_skia_backend_context->direct3d_context() : direct3d_context_of_renderer_device();
+    if (direct3d_context) {
+        auto fence = Direct3DCompletionFence::create(direct3d_context.release_nonnull(), [this] {
             check_gpu_completions();
         });
         if (fence.is_error())

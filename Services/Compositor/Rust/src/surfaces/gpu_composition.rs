@@ -43,8 +43,9 @@
 //! 9. What needs the results of the GPU submits first: a read back of rules 2 and 3 and of the painters, a flush of a
 //!    surface, after which C++ reads it, and the submission of a frame, after which the presentation is told that the
 //!    frame is done once the GPU is done with that submission. Where the device can export sync files, the submission
-//!    of a frame signals a semaphore, which C++ waits for as a file, see `FrameSignal` in shared_texture.rs. Else C++
-//!    polls the device until wgpu reports that the work is done.
+//!    of a frame signals a semaphore, which C++ waits for as a file, see `FrameSignal` in shared_texture.rs. On
+//!    Direct3D 12, C++ signals a fence on the queue after the submission, and waits for it. Else C++ polls the device
+//!    until wgpu reports that the work is done.
 //! 10. A paint into a tile does not submit, nor does any other work: a frame that rasters tiles is one submission
 //!     too, besides those of rule 9. A submission after each paint into a tile lets the GPU draw a tile while the CPU
 //!     paints the next one, but each submission takes GPU time of its own, which costs more than the earlier start

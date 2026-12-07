@@ -43,7 +43,8 @@
 //! texture is in the common state while the presentation reads it: the hand-off has wgpu put it in the state of a
 //! texture that is presented, which is the common state on Direct3D 12, at the end of the pending frame of the
 //! renderer. wgpu tracks that state, so the take-back needs no command: the next GPU work on the texture moves it out of
-//! the common state. No `FrameSignal` exists: C++ polls the device until wgpu reports that the work of a frame is done.
+//! the common state. C++ learns that the GPU is done with a frame from a fence that it signals on the queue of wgpu
+//! after each submission of a frame, see Direct3DCompletionFence.cpp, so no `FrameSignal` exists.
 //!
 //! C++ also makes textures over the planes of the video frames that a hardware decoder hands over, on the device of the
 //! renderer, whether or not the stores are textures, see `wrap_video_plane()`: on macOS over the planes of their
@@ -1116,7 +1117,8 @@ mod dx12 {
             None
         }
 
-        /// Frames have no signal of their own on Direct3D 12.
+        /// C++ signals a fence of its own on the queue after the submission of each frame, see
+        /// Direct3DCompletionFence.cpp, so frames have no signal here.
         pub fn frame_signal(&self, _: &wgpu::Device) -> Option<FrameSignal> {
             None
         }
