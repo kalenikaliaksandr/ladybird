@@ -70,6 +70,11 @@ const LONG_QUAD_RUN_ON_CPU: usize = 64;
 /// dual-source blending costs more GPU time than the change of pipeline.
 const LCD_JOIN_PIXELS: f32 = 16384.0;
 
+/// A fill of one opaque color with source-over of at least this many target pixels replaces the pixels, see
+/// `Batches::add()`. A smaller one keeps source-over, and so the step of the fills and quads around it: for fewer
+/// pixels, the changes of pipeline cost more GPU time than the blending.
+const MIN_REPLACING_FILL_PIXELS: f32 = 16384.0;
+
 /// The most pages of regions that the shadows of one draw list fill, each a texture of the pool for the shapes and
 /// another for the pass between the two axes, and the most texels of regions in all pages. As the pages round their
 /// sides up and the pool can give larger textures, they take at most about 4 * MAX_SHADOW_TEXELS bytes. The shadows
@@ -4315,12 +4320,26 @@ impl<'a> Batches<'a> {
                     rect
                 };
                 // A rect on whole pixels covers each pixel fully or not at all, with antialiasing or without it.
-                let antialias = antialias && clip::whole_pixel_rect(rect, &transform).is_none();
+                let whole = clip::whole_pixel_rect(rect, &transform).is_some();
+                let antialias = antialias && !whole;
                 let (rect, transform) = (origin.rect(rect), origin.transform(&transform));
                 if antialias && self.push_fill_parts(((rect, None), &transform), (color, paint), blend_mode) {
                     return;
                 }
                 if let Some(fitted) = instance::fill(rect, None, &transform, color, paint, antialias, &target) {
+                    // One opaque color over whole pixels, where no clip takes coverage, gives each pixel that color
+                    // with source-over, so the fill can replace the pixels, which reads nothing of the target.
+                    let blend_mode = if blend_mode == BlendMode::SourceOver
+                        && whole
+                        && paint == 0
+                        && color[3] >= 1.0
+                        && !self.is_clipped()
+                        && fitted.instance.pixel_area(&target) >= MIN_REPLACING_FILL_PIXELS
+                    {
+                        BlendMode::Source
+                    } else {
+                        blend_mode
+                    };
                     let bounds = || shadow::pixel_bounds(rect, &transform, space);
                     self.push_fill(&fitted, blend_mode, (antialias, false), bounds);
                 }
