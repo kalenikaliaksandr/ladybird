@@ -28,6 +28,12 @@ struct FilterInput {
 @group(0) @binding(0) var input0: texture_2d<f32>;
 @group(0) @binding(1) var bilinear_sampler: sampler;
 @group(1) @binding(0) var input1: texture_2d<f32>;
+// The image entry point binds the image group at group 0.
+@group(0) @binding(1) var image_mips: texture_2d<f32>;
+@group(0) @binding(2) var linear_clamp: sampler;
+@group(0) @binding(3) var linear_repeat_x: sampler;
+@group(0) @binding(4) var linear_repeat_y: sampler;
+@group(0) @binding(5) var linear_repeat_xy: sampler;
 // The data of the list: color operations and the lattices of turbulence. The binding is the one of the gradient
 // texture, whose bind group layout the passes share.
 @group(2) @binding(2) var data: texture_2d<f32>;
@@ -295,8 +301,7 @@ fn turbulence_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
 // filter. The low 2 bits of params.y are the alpha type of the texture (0 premultiplied, 1 unpremultiplied, 2 opaque),
 // and the bits above them the first texel of the data of the conversion of its color space plus 1, or 0 for sRGB.
 // extra holds the edges of the rect from the origin, as (left, top, right, bottom), which are antialiased. With mip
-// levels, params.z is the first level to read plus 1 and params.w the bits of the weight of the next level, and the
-// second input holds the levels below the base level of the texture, from level 1 on.
+// levels, params.z is the first level to read and params.w the bits of the weight of the next level.
 @fragment
 fn image_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
     // The part of the pixel inside the rect.
@@ -311,77 +316,27 @@ fn image_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
     let rect = vec4<f32>(varyings.rect0);
     let alpha_type = varyings.params.y & 3u;
     let conversion = varyings.params.y >> 2u;
-    // As image draws: one level, or two mixed, and the filtered color is not rounded.
+    let modes = vec2<u32>(CLAMP);
+    let period = vec2<f32>(0.0);
     var color: vec4<f32>;
-    if varyings.params.z == 0u {
-        color = image_texel(point, rect, varyings.params.x != 0u);
+    if varyings.params.x != 0u {
+        color = linear_color(
+            input0, image_mips, point, rect, modes, period, alpha_type, varyings.params.z, bitcast<f32>(varyings.params.w),
+        );
     } else {
-        let first = varyings.params.z - 1u;
-        let weight = bitcast<f32>(varyings.params.w);
-        color = image_level(point, rect, first);
-        if weight > 0.0 {
-            color = mix(color, image_level(point, rect, first + 1u), weight);
-        }
-    }
-    if alpha_type == 2u {
-        color.a = 1.0;
+        color = nearest_color(input0, point, rect, modes, period, alpha_type);
     }
     if conversion != 0u {
         // The conversion reads the color without premultiplication, and its result is clamped as for image draws.
-        if alpha_type != 1u {
+        if alpha_type != UNPREMULTIPLIED {
             color = vec4<f32>(select(vec3<f32>(0.0), color.rgb / color.a, color.a > 0.0), color.a);
         }
         let linear = source_to_linear(color.rgb, conversion - 1u);
         let srgb = select(linear_to_srgb(linear), linear, conversion_texel(conversion - 1u).w > 0.5);
         return clamp(vec4<f32>(srgb * color.a, color.a), vec4<f32>(0.0), vec4<f32>(1.0)) * coverage;
     }
-    if alpha_type == 1u {
+    if alpha_type == UNPREMULTIPLIED {
         color = vec4<f32>(color.rgb * color.a, color.a);
     }
     return color * coverage;
-}
-
-// The texel of the base level of the texture of an image node at `point`: the nearest one, or bilinear filtered.
-fn image_texel(point: vec2<f32>, rect: vec4<f32>, bilinear: bool) -> vec4<f32> {
-    if bilinear {
-        return image_level(point, rect, 0u);
-    }
-    // As image draws do, a point where two texels meet takes the texel before it, see nearest.wgsl.
-    return textureLoad(input0, clamp(nearest_indices(point), vec2<i32>(rect.xy), vec2<i32>(rect.zw) - 1), 0);
-}
-
-// The bilinear filter of a level of the texture of an image node at `point`, in texels of the base level, whose texels
-// `rect` the draw may read. A level has the size of the level above, halved and rounded down, so positions scale by
-// the ratio of the sizes. As image draws do, the four texels around the point are loaded, those past the texels repeat
-// the edge, and their weights are in floats.
-fn image_level(point: vec2<f32>, rect: vec4<f32>, level: u32) -> vec4<f32> {
-    var position = point;
-    var texels = vec4<i32>(rect);
-    if level > 0u {
-        let level_size = vec2<i32>(textureDimensions(input1, level - 1u));
-        position = point * vec2<f32>(level_size) / vec2<f32>(textureDimensions(input0));
-        texels = vec4<i32>(vec2<i32>(0), level_size);
-    }
-    // Texel centers are at half-integers, so the first tap is the texel center at or before the point.
-    let shifted = position - 0.5;
-    let first = floor(shifted);
-    let fraction = shifted - first;
-    let low = clamp(vec2<i32>(first), texels.xy, texels.zw - 1);
-    let high = clamp(vec2<i32>(first) + 1, texels.xy, texels.zw - 1);
-    var top_left: vec4<f32>;
-    var top_right: vec4<f32>;
-    var bottom_left: vec4<f32>;
-    var bottom_right: vec4<f32>;
-    if level > 0u {
-        top_left = textureLoad(input1, low, level - 1u);
-        top_right = textureLoad(input1, vec2<i32>(high.x, low.y), level - 1u);
-        bottom_left = textureLoad(input1, vec2<i32>(low.x, high.y), level - 1u);
-        bottom_right = textureLoad(input1, high, level - 1u);
-    } else {
-        top_left = textureLoad(input0, low, 0);
-        top_right = textureLoad(input0, vec2<i32>(high.x, low.y), 0);
-        bottom_left = textureLoad(input0, vec2<i32>(low.x, high.y), 0);
-        bottom_right = textureLoad(input0, high, 0);
-    }
-    return mix(mix(top_left, top_right, fraction.x), mix(bottom_left, bottom_right, fraction.x), fraction.y);
 }

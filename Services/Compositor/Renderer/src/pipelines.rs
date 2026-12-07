@@ -16,7 +16,6 @@ use crate::filter::{FilterInstance, FilterPipeline};
 use crate::gpu;
 use crate::image::{ImageInstance, ImageVariant};
 use crate::instance::{Instance, QuadInstance};
-use crate::mipmap::MipKind;
 use crate::renderer::{ImagePipeline, LONG_QUAD_RUN_PIPELINE, MaskQuads, Pipeline, TEXTURE_FORMAT};
 use crate::shadow::ShadowInstance;
 use std::collections::HashMap;
@@ -40,7 +39,7 @@ pub(crate) enum Key {
     Rare(RareKey),
     Filter(FilterPipeline),
     Blur(BlurPass),
-    MipLevels(MipKind),
+    MipLevels,
     Video,
 }
 
@@ -107,7 +106,7 @@ impl Module {
         const IMAGES: &str = include_str!("images.wgsl");
         const IMAGES_CONVERTED: &str = include_str!("images_converted.wgsl");
         const LCD: &str = include_str!("lcd.wgsl");
-        const NEAREST: &str = include_str!("nearest.wgsl");
+        const SAMPLING: &str = include_str!("image_sampling.wgsl");
         const PATTERN: &str = include_str!("pattern.wgsl");
         const PRIMITIVES: &str = include_str!("primitives.wgsl");
         const QUAD_COVERAGE: &str = include_str!("quad_coverage.wgsl");
@@ -117,7 +116,7 @@ impl Module {
         match self {
             Self::Primitives => &[COVERAGE, CLIP, PRIMITIVES, QUAD_COVERAGE, GRADIENT, COLORS],
             Self::Quads => &[COVERAGE, CLIP, QUADS, QUAD_COVERAGE, GRADIENT],
-            Self::Images => &[COVERAGE, CLIP, NEAREST, IMAGES],
+            Self::Images => &[COVERAGE, CLIP, SAMPLING, IMAGES],
             Self::Shadows => &[COVERAGE, CLIP, REGION, include_str!("shadow.wgsl")],
             Self::LcdFills => &[
                 LCD,
@@ -138,7 +137,7 @@ impl Module {
                 GRADIENT,
                 include_str!("lcd_quads.wgsl"),
             ],
-            Self::ConvertedImages => &[COVERAGE, CLIP, NEAREST, IMAGES, SOURCE_COLOR, IMAGES_CONVERTED],
+            Self::ConvertedImages => &[COVERAGE, CLIP, SAMPLING, IMAGES, SOURCE_COLOR, IMAGES_CONVERTED],
             Self::PrimitivesDestination => &[
                 COVERAGE,
                 CLIP,
@@ -165,7 +164,7 @@ impl Module {
                 CLIP,
                 BLEND,
                 DESTINATION,
-                NEAREST,
+                SAMPLING,
                 IMAGES,
                 include_str!("images_destination.wgsl"),
             ],
@@ -174,7 +173,7 @@ impl Module {
                 CLIP,
                 BLEND,
                 DESTINATION,
-                NEAREST,
+                SAMPLING,
                 IMAGES,
                 SOURCE_COLOR,
                 IMAGES_CONVERTED,
@@ -189,6 +188,7 @@ impl Module {
                 QUAD_COVERAGE,
                 GRADIENT,
                 COLORS,
+                SAMPLING,
                 PATTERN,
                 include_str!("pattern_fills.wgsl"),
             ],
@@ -200,6 +200,7 @@ impl Module {
                 QUADS,
                 QUAD_COVERAGE,
                 GRADIENT,
+                SAMPLING,
                 PATTERN,
                 include_str!("pattern_quads.wgsl"),
             ],
@@ -212,6 +213,7 @@ impl Module {
                 QUAD_COVERAGE,
                 GRADIENT,
                 COLORS,
+                SAMPLING,
                 PATTERN,
                 include_str!("layer_fills.wgsl"),
             ],
@@ -223,11 +225,12 @@ impl Module {
                 QUADS,
                 QUAD_COVERAGE,
                 GRADIENT,
+                SAMPLING,
                 PATTERN,
                 include_str!("layer_quads.wgsl"),
             ],
             Self::Blurs => &[REGION, BLUR],
-            Self::Filters => &[BLEND, COLORS, NEAREST, FILTER],
+            Self::Filters => &[BLEND, COLORS, SAMPLING, FILTER],
             Self::MipLevels => &[include_str!("mipmap.wgsl")],
             Self::Video => &[SOURCE_COLOR, include_str!("video.wgsl")],
         }
@@ -249,6 +252,8 @@ pub(crate) struct Layouts {
     pub(crate) quads: wgpu::PipelineLayout,
     /// Group 1 is the base level and the mip levels of the image.
     pub(crate) images: wgpu::PipelineLayout,
+    pub(crate) pattern_fills: wgpu::PipelineLayout,
+    pub(crate) pattern_quads: wgpu::PipelineLayout,
     /// Group 1 is the page of the region of a shadow, group 2 the page of its clip.
     pub(crate) shadows: wgpu::PipelineLayout,
     /// The passes of blurs read a texture, and the passes along an axis also the kernels.
@@ -256,6 +261,7 @@ pub(crate) struct Layouts {
     pub(crate) blur_copy: wgpu::PipelineLayout,
     /// Two inputs and the data texture.
     pub(crate) filters: wgpu::PipelineLayout,
+    pub(crate) filter_images: wgpu::PipelineLayout,
     pub(crate) mip_levels: wgpu::PipelineLayout,
     pub(crate) video: wgpu::PipelineLayout,
     /// The bind group of the pass of video frames, see video.rs.
@@ -386,7 +392,7 @@ const WARM_UP: [(Key, Option<usize>); 30] = [
     (Key::Draw(Pipeline::TextureReplace, false, false), Some(5)),
     (Key::Draw(Pipeline::TextureCopy, false, false), None),
     (Key::Draw(Pipeline::TextureCopySourceOver, false, false), Some(8)),
-    (Key::MipLevels(MipKind::Image), None),
+    (Key::MipLevels, None),
     (Key::Blur(BlurPass::Blur(BlurFormat::Mask)), None),
     (Key::Blur(BlurPass::Prepare(BlurFormat::Color)), None),
     (Key::Blur(BlurPass::Blur(BlurFormat::Color)), None),
@@ -614,11 +620,10 @@ fn create(
         Key::Rare(rare) => {
             let (layout, instances, rings) = match rare.program {
                 Program::Fill => (&layouts.fill, Instance::LAYOUT, true),
-                Program::PatternFill | Program::LayerFill => (&layouts.fill, Instance::LAYOUT, false),
+                Program::PatternFill | Program::LayerFill => (&layouts.pattern_fills, Instance::LAYOUT, false),
                 Program::Texture | Program::FilteredTexture => (&layouts.texture, Instance::LAYOUT, false),
-                Program::Quads | Program::PatternQuads | Program::LayerQuads => {
-                    (&layouts.quads, QuadInstance::LAYOUT, true)
-                }
+                Program::Quads => (&layouts.quads, QuadInstance::LAYOUT, true),
+                Program::PatternQuads | Program::LayerQuads => (&layouts.pattern_quads, QuadInstance::LAYOUT, true),
                 Program::Image | Program::ConvertedImage => (&layouts.images, ImageInstance::LAYOUT, true),
             };
             (
@@ -633,9 +638,14 @@ fn create(
         Key::Filter(pipeline) => {
             let blend = (pipeline == FilterPipeline::CopyOver).then(|| crate::blend::source_over(alpha));
             let instances = Some(FilterInstance::LAYOUT);
+            let layout = if pipeline == FilterPipeline::Image {
+                &layouts.filter_images
+            } else {
+                &layouts.filters
+            };
             (
                 Module::Filters,
-                &layouts.filters,
+                layout,
                 instances,
                 pipeline.entry(),
                 (TEXTURE_FORMAT, blend),
@@ -658,20 +668,14 @@ fn create(
                 &[][..],
             )
         }
-        Key::MipLevels(kind) => {
-            let entry = match kind {
-                MipKind::Image => "fragment_main",
-                MipKind::Filter => "filter_fragment",
-            };
-            (
-                Module::MipLevels,
-                &layouts.mip_levels,
-                None,
-                entry,
-                replace(TEXTURE_FORMAT),
-                &[][..],
-            )
-        }
+        Key::MipLevels => (
+            Module::MipLevels,
+            &layouts.mip_levels,
+            None,
+            "fragment_main",
+            replace(TEXTURE_FORMAT),
+            &[][..],
+        ),
         Key::Video => (
             Module::Video,
             &layouts.video,

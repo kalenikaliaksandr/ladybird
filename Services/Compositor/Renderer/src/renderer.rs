@@ -836,6 +836,7 @@ pub struct Renderer {
     bilinear_sampler: wgpu::Sampler,
     pipelines: Pipelines,
     image_bindings: ImageBindings,
+    empty_image_bind_group: wgpu::BindGroup,
     mip_generator: MipGenerator,
     /// The work that is not submitted yet, see frame.rs. The arrays of instances, values and texels below hold the
     /// data of its draw lists and blurs, and the buffers and textures next to them hold that data once it is flushed.
@@ -1029,10 +1030,25 @@ impl Renderer {
             masked_texture: masked_texture_layout,
             quads: quad_layout,
             images: image_layout,
+            pattern_fills: gpu::pipeline_layout(
+                device,
+                "compositor_renderer pattern fills",
+                &[clip, texture, &image_bindings.layout, quads],
+            ),
+            pattern_quads: gpu::pipeline_layout(
+                device,
+                "compositor_renderer pattern quads",
+                &[clip, quads, &image_bindings.layout],
+            ),
             shadows: shadow_layout,
             blur: gpu::pipeline_layout(device, "compositor_renderer blur", &[texture, gradients]),
             blur_copy: gpu::pipeline_layout(device, "compositor_renderer blur copy", &[texture]),
             filters: gpu::pipeline_layout(device, "compositor_renderer filters", &[texture, texture, gradients]),
+            filter_images: gpu::pipeline_layout(
+                device,
+                "compositor_renderer filter images",
+                &[&image_bindings.layout, texture, gradients],
+            ),
             mip_levels: gpu::pipeline_layout(device, "compositor_renderer mip levels", &[&mip_generator.layout]),
             video: gpu::pipeline_layout(device, "compositor_renderer video", &[&video_planes]),
             video_planes,
@@ -1047,6 +1063,7 @@ impl Renderer {
         let empty_texture = create_byte_texture(device, "compositor_renderer empty", 1, 1);
         let empty_bind_group = create_quad_bind_group(device, &quad_bind_group_layout, &empty_texture);
         let empty_view = empty_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let empty_image_bind_group = image_bindings.bind_group(device, &empty_texture, &empty_view);
         let empty_texture_bind_group = gpu::texture_bind_group(
             device,
             "compositor_renderer empty",
@@ -1085,6 +1102,7 @@ impl Renderer {
             bilinear_sampler,
             pipelines,
             image_bindings,
+            empty_image_bind_group,
             mip_generator,
             frame: PendingFrame::new(device, radv),
             frame_data_in_place: device.features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
@@ -2323,7 +2341,6 @@ impl Renderer {
             zeros_under_shapes: self.frame.clear_alone,
             device: self.device.clone(),
             image_bindings: self.image_bindings.clone(),
-            quad_bind_group_layout: self.quad_bind_group_layout.clone(),
             target: target.state.clone(),
             last_mask_color: (Color::default(), 0, [0.0; 4]),
             steps: Vec::new(),
@@ -2433,13 +2450,12 @@ impl Renderer {
             ..
         } = list;
         if !batches.mip_jobs.is_empty() {
-            for job in &batches.mip_jobs {
-                self.pipelines.make(&self.device, job.pipeline());
-            }
+            self.pipelines.make(&self.device, Key::MipLevels);
             self.frame.settle(&self.device);
             let encoder = self.frame.encoder(&self.device);
+            let pipeline = self.pipelines.get(Key::MipLevels);
             self.mip_generator
-                .encode(&self.device, encoder, &self.pipelines, &batches.mip_jobs);
+                .encode(&self.device, encoder, pipeline, &batches.mip_jobs);
         }
         for page in shadow_passes.pages {
             for texture in [page.mask, page.temp].into_iter().flatten() {
@@ -2575,9 +2591,10 @@ impl Renderer {
             let clear_alone = self.frame.clear_alone;
             let mut encoder = self.frame.take_encoder(&self.device);
             // The mip levels that the draws read are made first, then the regions of the shadows.
+            let mip_pipeline = self.pipelines.get(Key::MipLevels);
             stats.mip_levels_made =
                 self.mip_generator
-                    .encode(&self.device, &mut encoder, &self.pipelines, &batches.mip_jobs);
+                    .encode(&self.device, &mut encoder, mip_pipeline, &batches.mip_jobs);
             let (shadow_passes_recorded, shadow_draw_calls) = self.encode_shadow_passes(&mut encoder, &shadow_passes);
             // Then the masks of the clips, one pass per page.
             for page in &clip_pages {
@@ -3627,6 +3644,27 @@ impl Renderer {
                     current_alpha_texture = None;
                     current_mask = None;
                     current_image_bind_group = None;
+                    let pattern_layout = matches!(
+                        program,
+                        Program::PatternFill | Program::PatternQuads | Program::LayerFill | Program::LayerQuads,
+                    );
+                    if pattern_layout {
+                        let texture = match source {
+                            RareSource::Pattern(texture) => Some(*texture),
+                            RareSource::Quads { mask, .. } => *mask,
+                            _ => None,
+                        };
+                        let bind_group = texture.map(|texture| {
+                            self.image_bindings.for_texture(
+                                &self.device,
+                                &texture.texture,
+                                &texture.state,
+                                0,
+                                &mut Vec::new(),
+                            )
+                        });
+                        pass.set_bind_group(2, bind_group.as_ref().unwrap_or(&self.empty_image_bind_group), &[]);
+                    }
                     match source {
                         RareSource::Filtered(job) => {
                             let Some(bind_group) = bindings.filtered(*job, *program) else {
@@ -3634,28 +3672,27 @@ impl Renderer {
                             };
                             pass.set_bind_group(1, bind_group, &[]);
                         }
-                        RareSource::Fill => {
+                        RareSource::Fill | RareSource::Pattern(_) => {
                             pass.set_bind_group(1, &self.empty_texture_bind_group, &[]);
-                            pass.set_bind_group(2, &self.empty_bind_group, &[]);
+                            if !pattern_layout {
+                                pass.set_bind_group(2, &self.empty_bind_group, &[]);
+                            }
                             pass.set_bind_group(3, &self.empty_bind_group, &[]);
                         }
                         RareSource::Texture(texture) => pass.set_bind_group(1, &texture.bind_group, &[]),
-                        RareSource::Pattern(texture) => {
-                            let image = texture.texel_bind_group().unwrap_or(&self.empty_bind_group);
-                            pass.set_bind_group(1, &self.empty_texture_bind_group, &[]);
-                            pass.set_bind_group(2, image, &[]);
-                            pass.set_bind_group(3, &self.empty_bind_group, &[]);
-                        }
                         RareSource::Image(bind_group) => pass.set_bind_group(1, bind_group, &[]),
                         RareSource::Quads { alpha_texture, mask } => {
                             let alpha = alpha_texture
                                 .and_then(|index| self.alpha_textures.get(index as usize))
                                 .map_or(&self.empty_bind_group, |texture| &texture.bind_group);
                             pass.set_bind_group(1, alpha, &[]);
-                            let mask = mask
-                                .and_then(Texture::texel_bind_group)
-                                .unwrap_or(&self.empty_bind_group);
-                            pass.set_bind_group(2, mask, &[]);
+                            pass.set_bind_group(1, alpha, &[]);
+                            if !pattern_layout {
+                                let mask = mask
+                                    .and_then(Texture::texel_bind_group)
+                                    .unwrap_or(&self.empty_bind_group);
+                                pass.set_bind_group(2, mask, &[]);
+                            }
                         }
                     }
                     let (buffers, per_buffer, bound): (&[wgpu::Buffer], usize, fn(usize) -> BoundBuffer) = match program
@@ -3729,6 +3766,7 @@ impl Renderer {
             });
         let shadow_passes = &list.shadow_passes;
         let others = [
+            (!list.batches.mip_jobs.is_empty(), Key::MipLevels),
             (
                 !shadow_passes.prepares.is_empty(),
                 Key::Blur(BlurPass::Prepare(BlurFormat::Mask)),
@@ -3741,11 +3779,7 @@ impl Renderer {
         let others = others.into_iter().filter_map(|(needed, key)| needed.then_some(key));
         // Steps in a row often share a pipeline, and a key compares faster than a lookup.
         let (mut made, mut last) = (0, None);
-        for key in steps
-            .chain(mask_steps)
-            .chain(list.batches.mip_jobs.iter().map(MipJob::pipeline))
-            .chain(others)
-        {
+        for key in steps.chain(mask_steps).chain(others) {
             if last != Some(key) {
                 made += u32::from(self.pipelines.make(device, key));
                 last = Some(key);
@@ -4316,8 +4350,6 @@ struct Batches<'a> {
     mip_jobs: Vec<MipJob>,
     device: wgpu::Device,
     image_bindings: ImageBindings,
-    /// For the bind group of the image of a pattern, see `pattern_paint()`.
-    quad_bind_group_layout: wgpu::BindGroupLayout,
     /// The state of the target, which no draw may read.
     target: Arc<TextureState>,
     /// The color and the bits of the opacity of the last glyph mask, and its premultiplied color, see `mask_color()`.
@@ -6365,6 +6397,7 @@ impl<'a> Batches<'a> {
                     data: &mut self.gradient_texels,
                     data_capacity: self.gradient_capacity,
                     max_side: self.max_texture_side,
+                    image_bindings: &self.image_bindings,
                     mip_jobs: &mut self.mip_jobs,
                 };
                 let result = match job.kind {

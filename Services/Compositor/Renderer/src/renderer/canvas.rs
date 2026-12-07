@@ -33,13 +33,6 @@ impl<'a> Batches<'a> {
         origin: LocalOrigin,
     ) -> Option<([f32; 4], u32)> {
         let source = self.plain_source(pattern.texture)?;
-        // The fills load the texels of the image through a bind group of the layout of quads. Only the images of
-        // patterns need one, so the first list that fills with a texture makes it.
-        let image = &pattern.texture;
-        image
-            .state
-            .texel_bind_group
-            .get_or_init(|| super::create_quad_bind_group(&self.device, &self.quad_bind_group_layout, &image.texture));
         let key = (std::ptr::from_ref(pattern).addr(), origin.key());
         let header = match self.gradient_headers.get(&key) {
             Some(header) => *header,

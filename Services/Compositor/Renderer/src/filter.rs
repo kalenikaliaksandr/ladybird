@@ -32,8 +32,7 @@ use crate::blur::{
 };
 use crate::draw::{AlphaType, BlendMode, Color, Filter, IntRect, Rect};
 use crate::geometry::{self, Edges, intersect, outset, to_int_rect};
-use crate::gpu;
-use crate::mipmap::{self, MipJob};
+use crate::mipmap::{ImageBindings, MipJob};
 use crate::path::AffineTransform;
 use crate::pipelines::{Key, Pipelines};
 use crate::renderer::Texture;
@@ -853,8 +852,7 @@ pub(crate) struct FilterPass<'a> {
 pub(crate) struct FilterTextures {
     pub(crate) textures: Vec<PooledTexture>,
     uses: Vec<usize>,
-    /// Bind groups in the layout of `Texture::bind_group` that passes read, such as the mip levels of the texture of an
-    /// image node.
+    /// Bind groups of the image nodes.
     pub(crate) bind_groups: Vec<wgpu::BindGroup>,
 }
 
@@ -1015,6 +1013,7 @@ pub(crate) struct Runner<'r, 'a> {
     pub(crate) data_capacity: usize,
     /// The largest side of a texture of the device.
     pub(crate) max_side: u32,
+    pub(crate) image_bindings: &'r ImageBindings,
     /// The mip levels that the list makes before its image nodes run.
     pub(crate) mip_jobs: &'r mut Vec<MipJob>,
 }
@@ -1930,30 +1929,19 @@ impl<'a> Runner<'_, 'a> {
         // distance in texels that one pixel spans.
         let whole = readable == [0, 0, i64::from(texture.width()), i64::from(texture.height())];
         let span = f64::from(scale.0.abs().max(scale.1.abs()));
-        let level = (filter == Filter::BilinearMipmap && whole)
+        let (first, weight) = (filter == Filter::BilinearMipmap && whole)
             .then(|| crate::image::mip_level_of_span(span, texture.width(), texture.height()))
-            .flatten();
-        let mut second = None;
-        if let Some((first, weight)) = level {
-            let deepest = first + u32::from(weight > 0.0);
-            if let Some(levels) = mipmap::filter_levels(
-                self.device,
-                texture.wgpu_texture(),
-                texture.state(),
-                deepest,
-                self.mip_jobs,
-            ) {
-                let view = levels.create_view(&wgpu::TextureViewDescriptor {
-                    mip_level_count: Some(deepest),
-                    ..Default::default()
-                });
-                let label = "compositor_renderer filter mip levels";
-                let bind_group =
-                    gpu::texture_bind_group(self.device, label, self.texture_layout, &view, Some(self.sampler));
-                self.textures.bind_groups.push(bind_group);
-                second = Some((self.textures.bind_groups.len() - 1, first, weight));
-            }
-        }
+            .flatten()
+            .unwrap_or_default();
+        let bind_group = self.image_bindings.for_texture(
+            self.device,
+            texture.wgpu_texture(),
+            texture.state(),
+            first + u32::from(weight > 0.0),
+            self.mip_jobs,
+        );
+        let input = placed(Input::Bound(self.textures.bind_groups.len()), readable, (0, 0));
+        self.textures.bind_groups.push(bind_group);
         // From a point of filter space to a point of the texture, as image draws map it, so that both take the same
         // texel where a point lies between two.
         let to_texel = |source: f32, destination: f32, source_length: f32, destination_length: f32| {
@@ -1971,11 +1959,6 @@ impl<'a> Runner<'_, 'a> {
             AlphaType::Unpremultiplied => 1,
             AlphaType::Opaque => 2,
         };
-        // params.z is the first level to read plus 1, or 0 for the base level alone; params.w the weight of the next.
-        let (levels_input, first, weight) = match second {
-            Some((index, first, weight)) => (Input::Bound(index), first + 1, weight),
-            None => (Input::None, 0, 0.0f32),
-        };
         let params = [
             u32::from(filter != Filter::Nearest),
             alpha | conversion << 2,
@@ -1988,12 +1971,10 @@ impl<'a> Runner<'_, 'a> {
             destination.x + destination.width - bounds[0] as f32,
             destination.y + destination.height - bounds[1] as f32,
         ];
-        let input = placed(Input::Texture(texture), readable, (0, 0));
-        let levels = placed(levels_input, readable, (0, 0));
         self.draw(
             FilterPipeline::Image,
             bounds,
-            [Some(&input), second.is_some().then_some(&levels)],
+            [Some(&input), None],
             params,
             values,
             edges,

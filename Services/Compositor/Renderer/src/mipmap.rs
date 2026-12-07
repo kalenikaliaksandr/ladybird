@@ -16,7 +16,6 @@ use crate::draw::AlphaType;
 use crate::frame;
 use crate::gpu;
 use crate::image::mip_level_count;
-use crate::pipelines::{Key, Pipelines};
 use crate::renderer::{LiveTexture, TEXTURE_FORMAT};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -30,8 +29,7 @@ pub(crate) struct TextureState {
     /// Grows each time the texels change, so that mip levels made before are made again.
     version: AtomicU64,
     mips: Mutex<Mips>,
-    /// The texture in the layout that the fill and quad pipelines load texels through: for the pages of atlases, made
-    /// with the page, and for the image of a pattern, made by the first list that fills with it.
+    /// The bind group that fills and quads use to read a page of an atlas.
     pub(crate) texel_bind_group: OnceLock<wgpu::BindGroup>,
     live: Arc<LiveTexture>,
 }
@@ -39,7 +37,6 @@ pub(crate) struct TextureState {
 #[derive(Debug)]
 struct Mips {
     levels: Option<MipLevels>,
-    filter_levels: Option<MipLevels>,
     /// The bind group of image draws: the base level, then the levels below it that are made, or the base level
     /// again.
     bind_group: Option<wgpu::BindGroup>,
@@ -54,25 +51,11 @@ struct MipLevels {
     made: u32,
 }
 
-/// Image draws and filter graphs use different filters to make their mip levels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum MipKind {
-    Image,
-    Filter,
-}
-
 /// Levels that a draw list makes before its draws run: `range` of the levels of `levels`.
 pub(crate) struct MipJob {
     base: wgpu::Texture,
     levels: wgpu::Texture,
     range: std::ops::Range<u32>,
-    kind: MipKind,
-}
-
-impl MipJob {
-    pub(crate) fn pipeline(&self) -> Key {
-        Key::MipLevels(self.kind)
-    }
 }
 
 impl TextureState {
@@ -83,7 +66,6 @@ impl TextureState {
             version: AtomicU64::new(0),
             mips: Mutex::new(Mips {
                 levels: None,
-                filter_levels: None,
                 bind_group: None,
             }),
             texel_bind_group: OnceLock::new(),
@@ -104,7 +86,6 @@ impl TextureState {
             conversion,
             mips: Mutex::new(Mips {
                 levels: None,
-                filter_levels: None,
                 bind_group,
             }),
             ..Self::new(self.live.clone())
@@ -119,11 +100,7 @@ impl TextureState {
     /// The bytes of the mip levels that the texture holds now.
     pub(crate) fn mip_bytes(&self) -> u64 {
         let mips = self.mips.lock().unwrap_or_else(PoisonError::into_inner);
-        [&mips.levels, &mips.filter_levels]
-            .into_iter()
-            .flatten()
-            .map(|levels| texture_bytes(&levels.texture))
-            .sum()
+        mips.levels.as_ref().map_or(0, |levels| texture_bytes(&levels.texture))
     }
 }
 
@@ -154,12 +131,14 @@ impl MipGenerator {
         &self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
-        pipelines: &Pipelines,
+        pipeline: Option<&wgpu::RenderPipeline>,
         jobs: &[MipJob],
     ) -> u32 {
+        let Some(pipeline) = pipeline else {
+            return 0;
+        };
         let mut made = 0;
         for job in jobs {
-            let pipeline = pipelines.get(job.pipeline()).unwrap();
             for level in job.range.clone() {
                 let above = match level {
                     0 => job.base.create_view(&wgpu::TextureViewDescriptor::default()),
@@ -180,7 +159,7 @@ impl MipGenerator {
     }
 }
 
-/// The layout and shared samplers of image draws.
+/// The layout and samplers of images and patterns.
 #[derive(Clone)]
 pub(crate) struct ImageBindings {
     pub(crate) layout: wgpu::BindGroupLayout,
@@ -234,20 +213,39 @@ impl ImageBindings {
         let mut mips = state.mips.lock().unwrap_or_else(PoisonError::into_inner);
         let needed = deepest.min(mip_level_count(texture.width(), texture.height()));
         let version = state.version.load(Ordering::Relaxed);
-        if prepare_levels(device, texture, &mut mips.levels, version, needed, MipKind::Image, jobs) {
-            let levels = &mips.levels.as_ref().unwrap().texture;
-            let view = levels.create_view(&wgpu::TextureViewDescriptor {
-                mip_level_count: Some(needed),
-                ..Default::default()
-            });
-            mips.bind_group = Some(self.bind_group(device, texture, &view));
+        let up_to_date = |levels: &MipLevels| levels.version == version && levels.made >= needed;
+        if needed == 0 || mips.levels.as_ref().is_some_and(up_to_date) {
+            return mips
+                .bind_group
+                .get_or_insert_with(|| {
+                    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                    self.bind_group(device, texture, &view)
+                })
+                .clone();
         }
-        mips.bind_group
-            .get_or_insert_with(|| {
-                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-                self.bind_group(device, texture, &view)
-            })
-            .clone()
+        // Levels made from the current texels stay, and the job makes those below them.
+        let (levels, first) = match mips.levels.take() {
+            Some(levels) if levels.version == version => (levels.texture, levels.made),
+            Some(levels) => (levels.texture, 0),
+            None => (create_levels(device, texture), 0),
+        };
+        jobs.push(MipJob {
+            base: texture.clone(),
+            levels: levels.clone(),
+            range: first..needed,
+        });
+        let view = levels.create_view(&wgpu::TextureViewDescriptor {
+            mip_level_count: Some(needed),
+            ..Default::default()
+        });
+        let bind_group = self.bind_group(device, texture, &view);
+        mips.bind_group = Some(bind_group.clone());
+        mips.levels = Some(MipLevels {
+            texture: levels,
+            version,
+            made: needed,
+        });
+        bind_group
     }
 
     /// The bind group of image draws with a view of the mip levels, or of the base level if it has no mip levels.
@@ -268,65 +266,6 @@ impl ImageBindings {
         ];
         gpu::bind_group(device, "compositor_renderer image", &self.layout, &resources)
     }
-}
-
-/// The mip levels of a filter image, which the draw list makes before the filter runs.
-pub(crate) fn filter_levels(
-    device: &wgpu::Device,
-    texture: &wgpu::Texture,
-    state: &TextureState,
-    needed: u32,
-    jobs: &mut Vec<MipJob>,
-) -> Option<wgpu::Texture> {
-    let mut mips = state.mips.lock().unwrap_or_else(PoisonError::into_inner);
-    let version = state.version.load(Ordering::Relaxed);
-    prepare_levels(
-        device,
-        texture,
-        &mut mips.filter_levels,
-        version,
-        needed,
-        MipKind::Filter,
-        jobs,
-    );
-    mips.filter_levels.as_ref().map(|levels| levels.texture.clone())
-}
-
-/// Adds a job for the missing levels. Returns true if the view of the made levels must change.
-fn prepare_levels(
-    device: &wgpu::Device,
-    texture: &wgpu::Texture,
-    cached: &mut Option<MipLevels>,
-    version: u64,
-    needed: u32,
-    kind: MipKind,
-    jobs: &mut Vec<MipJob>,
-) -> bool {
-    if needed == 0
-        || cached
-            .as_ref()
-            .is_some_and(|levels| levels.version == version && levels.made >= needed)
-    {
-        return false;
-    }
-    // Levels made from the current texels stay, and the job makes those below them.
-    let (levels, first) = match cached.take() {
-        Some(levels) if levels.version == version => (levels.texture, levels.made),
-        Some(levels) => (levels.texture, 0),
-        None => (create_levels(device, texture), 0),
-    };
-    jobs.push(MipJob {
-        base: texture.clone(),
-        levels: levels.clone(),
-        range: first..needed,
-        kind,
-    });
-    *cached = Some(MipLevels {
-        texture: levels,
-        version,
-        made: needed,
-    });
-    true
 }
 
 /// A texture for the levels below the base level of `texture`. Its base level is level 1 of the texture.
