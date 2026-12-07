@@ -151,10 +151,18 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         }
 #    endif
         auto preferred_device_identity = preferred_renderer_device.has_value() ? preferred_renderer_device->bytes.bytes() : ReadonlyBytes {};
+        // Without GPU painting, as in tests and with --force-cpu-painting, wgpu paints on its software adapter, which
+        // runs on the CPU.
+        auto paints_on_software_adapter = use_software_wgpu_adapter || !features.is_enabled(PlatformFeatures::Feature::GpuPainting);
+#    ifdef AK_OS_MACOS
+        // FIXME: macOS has no software adapter, so tests paint on the GPU there.
+        if (enable_test_mode && !use_software_wgpu_adapter)
+            paints_on_software_adapter = false;
+#    endif
         // Frames are presented from GPU memory where Skia would paint on the GPU. Test mode and the software device keep
         // them in shared memory.
-        auto shares_frames_in_gpu_memory = features.is_enabled(PlatformFeatures::Feature::GpuPainting) && !enable_test_mode && !use_software_wgpu_adapter;
-        renderer_gpu_device = Compositor::RustFFI::compositor_renderer_gpu_device_create(preferred_device_identity, use_software_wgpu_adapter, shares_frames_in_gpu_memory);
+        auto shares_frames_in_gpu_memory = features.is_enabled(PlatformFeatures::Feature::GpuPainting) && !enable_test_mode && !paints_on_software_adapter;
+        renderer_gpu_device = Compositor::RustFFI::compositor_renderer_gpu_device_create(preferred_device_identity, paints_on_software_adapter, shares_frames_in_gpu_memory);
         // FIXME: Where no wgpu device opens, not even on the software adapter, Skia paints. Remove this case with Skia.
         if (!renderer_gpu_device && stats_log)
             stats_log->event("skia_paints_without_wgpu_device"sv, {});
