@@ -2372,7 +2372,7 @@ impl<'a> GpuPainter<'a> {
                 })
             }
             ItemDraw::SurfacePixels(draw) => {
-                // SAFETY: The replay keeps the surface alive during the call.
+                // SAFETY: The surface is a tile of a layer of the frame, which keeps its tiles until the paint ends.
                 let source = unsafe { PaintingSurface::retained_from_ffi(draw.surface.cast_const().cast()) };
                 if self.composition.is_target_of_open_painter(&source) {
                     return Err(LeafFallback::SourceIsTarget);
@@ -2421,7 +2421,8 @@ impl<'a> GpuPainter<'a> {
                 if draw.surface.is_null() {
                     return Ok(None);
                 }
-                // SAFETY: The replay keeps the surface alive during the call.
+                // SAFETY: The build of the paint data resolves each child context once, and the child keeps the surface
+                //         that it resolved to until it is resolved again. Nothing resolves it before the paint ends.
                 let source = unsafe { PaintingSurface::retained_from_ffi(draw.surface.cast_const().cast()) };
                 if self.composition.is_target_of_open_painter(&source) {
                     return Err(LeafFallback::SourceIsTarget);
@@ -3983,7 +3984,7 @@ impl<'a> GpuPainter<'a> {
         space: FilterSpace,
         edge: Option<Rect>,
     ) -> Result<OwnedGraph, LayerFallback> {
-        // SAFETY: The replay keeps the bytes of the filter alive during the call.
+        // SAFETY: The bytes are in what the paint source borrows, as its tree or its records, until the paint ends.
         let bytes = unsafe { ak::slice_from_raw_parts(layer.backdrop_filter_bytes, layer.backdrop_filter_bytes_size) };
         let filter = GfxFilter::deserialize(bytes).ok_or(LayerFallback::FilterGraph)?;
         let image = |frame_id| self.image_frame_texture(frame_id).ok();
@@ -5136,7 +5137,7 @@ fn joins_plane(data: &PaintData<'_>, item: &Item<'_>, base: u32, into_plane: &Fl
 
 /// The filter of a layer, where the bytes of its filter hold one.
 fn filter_of_layer(layer: &ReplayLayer) -> Option<GfxFilter> {
-    // SAFETY: The replay keeps the bytes of the filter alive during the paint.
+    // SAFETY: The bytes are in what the paint source borrows, as its tree or its records, until the paint ends.
     let bytes = unsafe { ak::slice_from_raw_parts(layer.filter_bytes, layer.filter_bytes_size) };
     GfxFilter::deserialize(bytes)
 }

@@ -33,11 +33,11 @@ use crate::display_list::nested_records::{holds_nested_records, span_bytes};
 use crate::display_list::paint_source::{CompositeStep, CompositeSteps, PaintSource};
 use crate::display_list::path_shape::{Shape, ShapeOfPath};
 use crate::display_list::replay::{
-    OwnSpaceClipExtent, ReplayFrame, ReplayGeometry, ReplayStep, bounds_hide, caret_is_visible_at_time,
-    clip_bounds_cut_to, clip_bounds_grown_by_reach_of, composited_context_draw, moves_by_whole_pixels_only,
-    own_space_clip_extent, pattern_tile_raster, placed_vector_image, presented_scrollbar, repeated_tile_raster,
-    replay_mask_of, resolved_fill_rect, resolved_fill_rect_with_rounded_corners, return_replay_scratch_storage,
-    take_replay_scratch_storage, vector_image_placement, visible_rect_of,
+    OwnSpaceClipExtent, ReplayFrame, ReplayGeometry, ReplayStep, ResolvedCompositedContext, bounds_hide,
+    caret_is_visible_at_time, clip_bounds_cut_to, clip_bounds_grown_by_reach_of, composited_context_draw,
+    moves_by_whole_pixels_only, own_space_clip_extent, pattern_tile_raster, placed_vector_image, presented_scrollbar,
+    repeated_tile_raster, replay_mask_of, resolved_fill_rect, resolved_fill_rect_with_rounded_corners,
+    return_replay_scratch_storage, take_replay_scratch_storage, vector_image_placement, visible_rect_of,
 };
 use crate::host::{
     CanvasAtStart, CompositedContextDraw, IsolatedGroup, PresentedScrollbar, ResolvedFillRect,
@@ -272,6 +272,10 @@ struct Builder<'a> {
     /// The transform of each draw space, by its node.
     space_transforms: HashMap<u32, u32>,
     identity: Option<u32>,
+    /// The frame of each child context that the records draw, resolved once for the whole build. A resolve can paint
+    /// the child into a new surface and drop the surface that the child held before. The painter draws only after the
+    /// build, so all draws of a child must name the one surface that the child keeps until the paint ends.
+    composited_contexts: HashMap<u64, Option<ResolvedCompositedContext>>,
 }
 
 impl<'a> Builder<'a> {
@@ -299,6 +303,7 @@ impl<'a> Builder<'a> {
             target_scope: 0,
             space_transforms: HashMap::new(),
             identity: None,
+            composited_contexts: HashMap::new(),
         }
     }
 
@@ -531,10 +536,20 @@ impl<'a> Builder<'a> {
                 command(None)
             }
             T::PaintScrollBar => ItemDraw::Scrollbar(presented_scrollbar(frame, payload)),
-            T::DrawCompositedContext => match composited_context_draw(tree, frame, payload, &matrix, visible_rect) {
-                Some(draw) => ItemDraw::CompositedContext(draw),
-                None => return,
-            },
+            T::DrawCompositedContext => {
+                let resolved = &mut self.composited_contexts;
+                let resolve = |child_context_id, destination_rect| {
+                    *resolved.entry(child_context_id).or_insert_with(|| {
+                        frame
+                            .composited_contexts
+                            .resolve(child_context_id, destination_rect, &matrix, visible_rect)
+                    })
+                };
+                match composited_context_draw(tree, payload, resolve) {
+                    Some(draw) => ItemDraw::CompositedContext(draw),
+                    None => return,
+                }
+            }
             T::DrawIsolatedGroup => {
                 self.isolated_group(tree, payload, at, frame);
                 return;

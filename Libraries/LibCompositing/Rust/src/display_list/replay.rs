@@ -935,14 +935,12 @@ pub(crate) fn presented_scrollbar(frame: &ReplayFrame<'_>, payload: &[u8]) -> Pr
     }
 }
 
-/// The draw of the frame of another context that the record draws under `matrix`, where the clips leave it
-/// `visible_rect`, or None where the context shows nothing there.
+/// The draw of the frame of another context that the record draws, or None where the context shows nothing there.
+/// `resolve` gives the frame of the child context for the rect that the record draws it into.
 pub(crate) fn composited_context_draw(
     tree: &VisualContextTree,
-    frame: &ReplayFrame<'_>,
     payload: &[u8],
-    matrix: &FloatMatrix4x4,
-    visible_rect: IntRect,
+    resolve: impl FnOnce(u64, FloatRect) -> Option<ResolvedCompositedContext>,
 ) -> Option<CompositedContextDraw> {
     let command = read_command::<DrawCompositedContext>(payload);
     let mut dst_rect = command.dst_rect;
@@ -953,10 +951,7 @@ pub(crate) fn composited_context_draw(
         dst_rect.x = dst_rect.x.round();
         dst_rect.y = dst_rect.y.round();
     }
-    let resolved_context =
-        frame
-            .composited_contexts
-            .resolve(command.child_context_id.0, dst_rect, matrix, visible_rect)?;
+    let resolved_context = resolve(command.child_context_id.0, dst_rect)?;
     let (content_rect, held_rect) = (resolved_context.content_rect, resolved_context.held_content_rect);
     if resolved_context.surface.is_null() || content_rect.is_empty() || held_rect.is_empty() {
         return None;
@@ -1066,9 +1061,14 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
             .painter
             .paint_scrollbar(&presented_scrollbar(context.frame, payload)),
         DisplayListCommandType::DrawCompositedContext => {
-            if let Some(draw) =
-                composited_context_draw(tree, context.frame, payload, &canvas.matrix(), canvas.visible_rect())
-            {
+            let (matrix, visible_rect) = (canvas.matrix(), canvas.visible_rect());
+            let resolve = |child_context_id, destination_rect| {
+                context
+                    .frame
+                    .composited_contexts
+                    .resolve(child_context_id, destination_rect, &matrix, visible_rect)
+            };
+            if let Some(draw) = composited_context_draw(tree, payload, resolve) {
                 canvas.painter.draw_composited_context(&draw);
             }
         }
