@@ -280,7 +280,7 @@ impl VideoTextures {
                     Ok(texture) if created => texture,
                     Err(ImageError::TooLarge) => return Err(VideoFallback::TooLarge),
                     Err(ImageError::Invalid) => return Err(VideoFallback::Format),
-                    Ok(_) => return Err(VideoFallback::TextureCreationFailed),
+                    Ok(_) | Err(ImageError::TooManyTextures) => return Err(VideoFallback::TextureCreationFailed),
                 };
                 self.counters.new_textures += 1;
                 texture

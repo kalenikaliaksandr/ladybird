@@ -16,9 +16,9 @@ use crate::draw::AlphaType;
 use crate::frame;
 use crate::gpu;
 use crate::image::mip_level_count;
-use crate::renderer::TEXTURE_FORMAT;
+use crate::renderer::{LiveTexture, TEXTURE_FORMAT};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// What the clones of a texture share beyond the texture itself.
 #[derive(Debug)]
@@ -32,6 +32,7 @@ pub(crate) struct TextureState {
     /// The texture in the layout that the fill and quad pipelines load texels through: for the pages of atlases, made
     /// with the page, and for the image of a pattern, made by the first list that fills with it.
     pub(crate) texel_bind_group: OnceLock<wgpu::BindGroup>,
+    live: Arc<LiveTexture>,
 }
 
 #[derive(Debug)]
@@ -39,7 +40,7 @@ struct Mips {
     levels: Option<MipLevels>,
     /// The bind group of image draws: the base level, then the levels below it that are made, or the base level
     /// again.
-    bind_group: wgpu::BindGroup,
+    bind_group: Option<wgpu::BindGroup>,
 }
 
 /// The texture of the levels below the base level, the version of the texels that they were made from, and how many
@@ -59,25 +60,36 @@ pub(crate) struct MipJob {
 }
 
 impl TextureState {
-    pub(crate) fn new(alpha: AlphaType, bind_group: wgpu::BindGroup) -> Self {
+    pub(crate) fn new(live: Arc<LiveTexture>) -> Self {
         Self {
-            alpha,
+            alpha: AlphaType::Premultiplied,
             conversion: None,
             version: AtomicU64::new(0),
             mips: Mutex::new(Mips {
                 levels: None,
-                bind_group,
+                bind_group: None,
             }),
             texel_bind_group: OnceLock::new(),
+            live,
         }
     }
 
     /// A state with another alpha type and conversion, for a texture that no draw read yet.
     pub(crate) fn with_source(&self, alpha: AlphaType, conversion: Option<Box<[[f32; 4]]>>) -> Self {
-        let mips = self.mips.lock().unwrap_or_else(PoisonError::into_inner);
+        let bind_group = self
+            .mips
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .bind_group
+            .clone();
         Self {
+            alpha,
             conversion,
-            ..Self::new(alpha, mips.bind_group.clone())
+            mips: Mutex::new(Mips {
+                levels: None,
+                bind_group,
+            }),
+            ..Self::new(self.live.clone())
         }
     }
 
@@ -153,7 +165,13 @@ pub(crate) fn image_bind_group(
     let version = state.version.load(Ordering::Relaxed);
     let up_to_date = |levels: &MipLevels| levels.version == version && levels.made >= needed;
     if needed == 0 || mips.levels.as_ref().is_some_and(up_to_date) {
-        return mips.bind_group.clone();
+        return mips
+            .bind_group
+            .get_or_insert_with(|| {
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                create_image_bind_group(device, image_layout, texture, &view)
+            })
+            .clone();
     }
     // Levels made from the current texels stay, and the job makes those below them.
     let (levels, first) = match mips.levels.take() {
@@ -170,13 +188,14 @@ pub(crate) fn image_bind_group(
         mip_level_count: Some(needed),
         ..Default::default()
     });
-    mips.bind_group = create_image_bind_group(device, image_layout, texture, &view);
+    let bind_group = create_image_bind_group(device, image_layout, texture, &view);
+    mips.bind_group = Some(bind_group.clone());
     mips.levels = Some(MipLevels {
         texture: levels,
         version,
         made: needed,
     });
-    mips.bind_group.clone()
+    bind_group
 }
 
 /// The texture of the levels below the base level of a texture, whose levels from the top are made or will be made

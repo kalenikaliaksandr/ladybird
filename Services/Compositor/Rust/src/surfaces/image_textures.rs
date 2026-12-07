@@ -48,6 +48,9 @@ pub const UNUSED_TEXTURE_KEEP_TIME: Duration = Duration::from_secs(5);
 /// recently go.
 pub const IMAGE_TEXTURE_BUDGET_BYTES: u64 = 256 << 20;
 
+/// Above this count, image textures are evicted to leave room for other textures in the view heap.
+const IMAGE_TEXTURE_BUDGET_COUNT: usize = 16_384;
+
 /// A frame whose texture would take more falls back to Skia, so that one image cannot push out all others.
 const LARGEST_IMAGE_BYTES: u64 = IMAGE_TEXTURE_BUDGET_BYTES / 4;
 
@@ -94,6 +97,14 @@ impl ImageEntry {
     /// Whether the entry holds GPU memory, which `release()` gives back.
     fn holds_textures(&self) -> bool {
         self.texture.is_ok() || !self.parts.is_empty()
+    }
+
+    fn textures(&self) -> impl Iterator<Item = &Texture> {
+        self.texture
+            .as_ref()
+            .ok()
+            .into_iter()
+            .chain(self.parts.iter().map(|(texture, _)| texture))
     }
 }
 
@@ -242,7 +253,8 @@ impl ImageTextures {
         let start = Instant::now();
         if in_parts {
             self.entries.remove(&key);
-            self.make_room(bytes, run_waiting_draws);
+            let count = width.div_ceil(max_side) as usize * height.div_ceil(max_side) as usize;
+            self.make_room(bytes, count, run_waiting_draws);
             *parts = make_parts(
                 renderer,
                 device,
@@ -284,7 +296,7 @@ impl ImageTextures {
             }
             None => {
                 self.entries.remove(&key);
-                self.make_room(bytes, run_waiting_draws);
+                self.make_room(bytes, 1, run_waiting_draws);
                 let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
                 let texture = renderer
                     .borrow_mut()
@@ -298,7 +310,7 @@ impl ImageTextures {
                     Ok(texture) if created => texture,
                     Err(ImageError::TooLarge) => return Err(ImageFallback::TooLarge),
                     Err(ImageError::Invalid) => return Err(ImageFallback::Missing),
-                    Ok(_) => return Err(ImageFallback::TextureCreationFailed),
+                    Ok(_) | Err(ImageError::TooManyTextures) => return Err(ImageFallback::TextureCreationFailed),
                 };
                 self.counters.uploads += 1;
                 texture
@@ -309,33 +321,43 @@ impl ImageTextures {
         Ok(texture)
     }
 
-    /// Drops the textures drawn least recently, but none drawn in the current frame, until `bytes` more fit the budget.
-    fn make_room(&mut self, bytes: u64, run_waiting_draws: &dyn Fn()) {
-        let mut used = self.usage().1;
-        if used + bytes <= IMAGE_TEXTURE_BUDGET_BYTES {
+    /// Drops the textures drawn least recently until the new textures fit both budgets or only current-frame
+    /// textures remain.
+    fn make_room(&mut self, bytes: u64, count: usize, run_waiting_draws: &dyn Fn()) {
+        let (mut used_count, mut used_bytes) = self.usage();
+        let fits = |used_count, used_bytes| {
+            used_count + count <= IMAGE_TEXTURE_BUDGET_COUNT && used_bytes + bytes <= IMAGE_TEXTURE_BUDGET_BYTES
+        };
+        if fits(used_count, used_bytes) {
             return;
         }
-        // The memory of a texture goes once no draw that waits holds it.
-        run_waiting_draws();
         self.eviction_order.clear();
         self.eviction_order.extend(
             self.entries
                 .iter()
-                .filter(|(_, entry)| entry.texture.is_ok() && entry.last_drawn <= self.frame_start)
+                .filter(|(_, entry)| entry.holds_textures() && entry.last_drawn <= self.frame_start)
                 .map(|(key, entry)| (entry.last_drawn, *key)),
         );
+        if self.eviction_order.is_empty() {
+            return;
+        }
+        // The memory of a texture goes once no draw that waits holds it.
+        run_waiting_draws();
         self.eviction_order.sort_unstable_by_key(|(last_drawn, _)| *last_drawn);
         for (_, key) in &self.eviction_order {
-            if used + bytes <= IMAGE_TEXTURE_BUDGET_BYTES {
-                break;
-            }
             let Some(entry) = self.entries.remove(key) else {
                 continue;
             };
-            let freed = entry.texture.map_or(0, |texture| texture.memory_bytes());
-            used -= freed;
+            let (freed_count, freed_bytes) = entry.textures().fold((0, 0), |(count, bytes), texture| {
+                (count + 1, bytes + texture.memory_bytes())
+            });
+            used_count -= freed_count;
+            used_bytes -= freed_bytes;
             self.counters.evictions += 1;
-            self.counters.evicted_bytes += freed;
+            self.counters.evicted_bytes += freed_bytes;
+            if fits(used_count, used_bytes) {
+                break;
+            }
         }
     }
 
@@ -410,14 +432,7 @@ impl ImageTextures {
     pub fn usage(&self) -> (usize, u64) {
         self.entries
             .values()
-            .flat_map(|entry| {
-                entry
-                    .texture
-                    .as_ref()
-                    .ok()
-                    .into_iter()
-                    .chain(entry.parts.iter().map(|part| &part.0))
-            })
+            .flat_map(ImageEntry::textures)
             .fold((0, 0), |(count, bytes), texture| {
                 (count + 1, bytes + texture.memory_bytes())
             })

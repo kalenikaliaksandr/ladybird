@@ -119,6 +119,9 @@ const SHADOW_SAMPLER_BINDING: u32 = ORIGIN_BINDING + 2;
 /// The most parts of targets with an origin other than (0, 0) that one frame draws into, see `TargetOrigins`.
 const MAX_ORIGINS: usize = 63;
 
+/// At most four views per live texture use 160,000 of the 262,144 D3D12 views at this limit. Draw lists use the rest.
+const MAX_LIVE_TEXTURES: u32 = 40_000;
+
 const _: () = {
     let limits = wgpu::Limits::downlevel_webgl2_defaults();
     assert!(CLIP_GROUP < limits.max_bind_groups);
@@ -184,6 +187,16 @@ pub struct Texture {
     view: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
     state: Arc<TextureState>,
+}
+
+/// One live texture, shared by its handles even when they have different color conversions.
+#[derive(Debug)]
+pub(crate) struct LiveTexture(Arc<AtomicU32>);
+
+impl Drop for LiveTexture {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Texture {
@@ -355,6 +368,8 @@ pub struct MemoryReport {
     /// The textures of the pages of the atlases that the renderer made, and the copies of their texels in CPU memory.
     pub atlas_pages: u64,
     pub atlas_copies: u64,
+    /// Live wrapped textures, including textures that the caller made.
+    pub live_textures: u32,
     /// CPU memory: the arrays of the data of the frame, which keep their capacity from frame to frame.
     pub cpu_arrays: u64,
     /// The pipelines that the renderer made, a count.
@@ -395,6 +410,7 @@ impl MemoryReport {
             shadow_scratch: self.shadow_scratch.saturating_sub(other.shadow_scratch),
             atlas_pages: self.atlas_pages.saturating_sub(other.atlas_pages),
             atlas_copies: self.atlas_copies.saturating_sub(other.atlas_copies),
+            live_textures: self.live_textures.saturating_sub(other.live_textures),
             cpu_arrays: self.cpu_arrays.saturating_sub(other.cpu_arrays),
             pipelines: self.pipelines.saturating_sub(other.pipelines),
         }
@@ -409,6 +425,8 @@ pub enum ImageError {
     /// A side is larger than `Renderer::max_texture_size()`. The renderer cannot hold the image in one texture, so it
     /// must be drawn another way.
     TooLarge,
+    /// The renderer already holds the maximum number of live textures.
+    TooManyTextures,
 }
 
 /// The GPU did not finish a read back, for example because the device was lost.
@@ -890,6 +908,7 @@ pub struct Renderer {
     next_atlas_id: AtomicU32,
     /// The bytes of the pages of the atlases that the renderer made, see `MemoryReport`.
     atlas_bytes: Arc<AtlasBytes>,
+    live_textures: Arc<AtomicU32>,
     last_stats: RenderStats,
 }
 
@@ -1106,6 +1125,7 @@ impl Renderer {
             dual_source: device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING),
             next_atlas_id: AtomicU32::new(0),
             atlas_bytes: Arc::default(),
+            live_textures: Arc::default(),
             last_stats: RenderStats::default(),
         }
     }
@@ -1153,8 +1173,23 @@ impl Renderer {
         &self.atlas_bytes
     }
 
-    /// Each side must be from 1 to `max_texture_dimension_2d` of the device limits.
+    /// Each side must be from 1 to `max_texture_dimension_2d` of the device limits. This does not check the live
+    /// texture limit. Use it for bounded internal allocations.
     pub fn create_texture(&self, width: u32, height: u32) -> Texture {
+        self.create_texture_with_count(width, height, self.count_texture())
+    }
+
+    /// Makes a texture if its sides and the number of live textures fit the limits.
+    pub fn try_create_texture(&self, width: u32, height: u32) -> Option<Texture> {
+        let max_side = self.max_texture_size();
+        if width == 0 || height == 0 || width > max_side || height > max_side {
+            return None;
+        }
+        let live = self.try_count_texture()?;
+        Some(self.create_texture_with_count(width, height, live))
+    }
+
+    fn create_texture_with_count(&self, width: u32, height: u32, live: LiveTexture) -> Texture {
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_SRC
@@ -1166,7 +1201,7 @@ impl Renderer {
             TEXTURE_FORMAT,
             usage,
         );
-        self.wrap_texture(texture)
+        self.wrap_texture_with_count(texture, live)
     }
 
     /// Makes a texture that holds decoded pixels: BGRA, 8 bits per channel, with the alpha type and the color space
@@ -1192,6 +1227,7 @@ impl Renderer {
         if width > self.max_texture_size() || height > self.max_texture_size() {
             return Err(ImageError::TooLarge);
         }
+        let live = self.try_count_texture().ok_or(ImageError::TooManyTextures)?;
         let conversion = source_color::conversion_to_srgb(color_space).map_err(|_| ImageError::Invalid)?;
         let usage =
             wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
@@ -1203,7 +1239,7 @@ impl Renderer {
             usage,
         );
         let texture = self
-            .wrap_texture(texture)
+            .wrap_texture_with_count(texture, live)
             .with_source(alpha, conversion.map(Vec::into_boxed_slice));
         self.upload(
             &texture,
@@ -1238,6 +1274,7 @@ impl Renderer {
     /// that `create_image()` refuses, is `ImageError::Invalid`. So is a frame with a tone map whose color space is sRGB
     /// or has a table, or whose encoding cannot be inverted.
     pub fn create_video_frame(&mut self, frame: &VideoFrame<'_>) -> Result<Texture, ImageError> {
+        let live = self.try_count_texture().ok_or(ImageError::TooManyTextures)?;
         let conversion = video::output_conversion(frame, self.max_texture_size()).map_err(image_error)?;
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::TEXTURE_BINDING
@@ -1251,7 +1288,7 @@ impl Renderer {
             usage,
         );
         let texture = self
-            .wrap_texture(texture)
+            .wrap_texture_with_count(texture, live)
             .with_source(AlphaType::Opaque, conversion.map(Vec::into_boxed_slice));
         self.convert_video_frame(&texture, frame)?;
         Ok(texture)
@@ -1364,6 +1401,7 @@ impl Renderer {
             shadow_scratch: self.shadow_cache.as_ref().map_or(0, ShadowCache::scratch_bytes),
             atlas_pages: self.atlas_bytes.textures.load(Ordering::Relaxed),
             atlas_copies: self.atlas_bytes.copies.load(Ordering::Relaxed),
+            live_textures: self.live_textures(),
             cpu_arrays: self.array_bytes().1,
             pipelines: self.pipelines.count() as u32,
         }
@@ -1621,7 +1659,8 @@ impl Renderer {
                     AtlasFormat::LcdMask => ("compositor_renderer LCD mask atlas", wgpu::TextureFormat::Rgba8Unorm),
                     _ => ("compositor_renderer mask atlas", wgpu::TextureFormat::R8Unorm),
                 };
-                self.wrap_texture(create_mask_texture(&self.device, label, texel_format, (width, height)))
+                let texture = create_mask_texture(&self.device, label, texel_format, (width, height));
+                self.wrap_texture_with_count(texture, self.count_texture())
             }
         };
         self.make_texel_bind_group(&texture);
@@ -1646,11 +1685,12 @@ impl Renderer {
         {
             return None;
         }
+        let live = self.try_count_texture()?;
         let size = (source.width(), source.height());
         let label = "compositor_renderer moved texture";
         let new_texture = gpu::texture(&self.device, label, size, source.format(), source.usage());
         let new_texture = self
-            .wrap_texture(new_texture)
+            .wrap_texture_with_count(new_texture, live)
             .with_source(texture.state.alpha, texture.state.conversion.clone());
         if texture.texel_bind_group().is_some() {
             self.make_texel_bind_group(&new_texture);
@@ -1710,8 +1750,13 @@ impl Renderer {
     }
 
     /// Makes a texture that the renderer can use of one made elsewhere, as one that wraps an image of the backend. It must
-    /// have `TEXTURE_FORMAT` and the usages of the textures that `create_texture()` makes.
-    pub fn wrap_texture(&self, texture: wgpu::Texture) -> Texture {
+    /// have `TEXTURE_FORMAT` and the usages of the textures that `create_texture()` makes. None at the texture limit.
+    pub fn wrap_texture(&self, texture: wgpu::Texture) -> Option<Texture> {
+        let live = self.try_count_texture()?;
+        Some(self.wrap_texture_with_count(texture, live))
+    }
+
+    fn wrap_texture_with_count(&self, texture: wgpu::Texture, live: LiveTexture) -> Texture {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = gpu::texture_bind_group(
             &self.device,
@@ -1720,14 +1765,31 @@ impl Renderer {
             &view,
             Some(&self.bilinear_sampler),
         );
-        let image_bind_group =
-            mipmap::create_image_bind_group(&self.device, &self.image_bind_group_layout, &texture, &view);
         Texture {
             texture,
             view,
             bind_group,
-            state: Arc::new(TextureState::new(AlphaType::Premultiplied, image_bind_group)),
+            state: Arc::new(TextureState::new(Arc::new(live))),
         }
+    }
+
+    /// The number of live wrapped textures, see `MemoryReport::live_textures`.
+    pub fn live_textures(&self) -> u32 {
+        self.live_textures.load(Ordering::Relaxed)
+    }
+
+    fn count_texture(&self) -> LiveTexture {
+        self.live_textures.fetch_add(1, Ordering::Relaxed);
+        LiveTexture(self.live_textures.clone())
+    }
+
+    fn try_count_texture(&self) -> Option<LiveTexture> {
+        self.live_textures
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (count < MAX_LIVE_TEXTURES).then(|| count + 1)
+            })
+            .ok()?;
+        Some(LiveTexture(self.live_textures.clone()))
     }
 
     /// Writes pixels into a rect of the texture. Row y of the rect starts at `pixels[y * stride]`. The pixels are

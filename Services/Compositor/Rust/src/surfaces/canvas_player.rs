@@ -1158,10 +1158,12 @@ impl CanvasPlayer {
             }
             (Some(graph), Some(node)) => {
                 // The filtered draw, in pixels of the canvas past its edges too, see `Renderer::render_part()`.
-                let filtered = composition.take_layer_texture(IntSize {
-                    width: filtered_region.width,
-                    height: filtered_region.height,
-                });
+                let filtered = composition
+                    .take_layer_texture(IntSize {
+                        width: filtered_region.width,
+                        height: filtered_region.height,
+                    })
+                    .ok_or(Reason::Filter)?;
                 let part = compositor_renderer::TargetPart {
                     x: filtered_region.x,
                     y: filtered_region.y,
@@ -1236,7 +1238,7 @@ impl CanvasPlayer {
             width: region.width,
             height: region.height,
         };
-        let layer = composition.take_layer_texture(size);
+        let layer = composition.take_layer_texture(size).ok_or(Reason::Geometry)?;
         composition.render(&layer, &[Draw::SetScissor(None), Draw::Clear(GpuColor::default())]);
         if empty {
             return Ok((layer, region, draw_kind_of(command.command_type)));
@@ -1351,7 +1353,7 @@ impl CanvasPlayer {
             return self.native_leaves_without_shadow(composition, painting, command, true);
         }
         self.render_pending(composition);
-        let layer = composition.take_layer_texture(self.size);
+        let layer = composition.take_layer_texture(self.size).ok_or(Reason::Clip)?;
         composition.render(
             &layer,
             &[
@@ -2405,7 +2407,9 @@ impl CanvasPlayer {
             Canvas2DPaintKind::Pattern if paint.pattern_has_image => {
                 match self.image_texture(composition, painting, paint.pattern_image_id.0) {
                     // A pattern draws the texels of the color space of the canvas alone.
-                    Ok(texture) if texture.is_converted() => Some(self.pattern_copy_of(composition, texture)),
+                    Ok(texture) if texture.is_converted() => {
+                        Some(self.pattern_copy_of(composition, texture).ok_or(Reason::Image)?)
+                    }
                     Ok(texture) => Some(texture),
                     Err(ImageFallback::Missing) => return Ok(None),
                     Err(_) => return Err(Reason::Image),
@@ -2443,7 +2447,7 @@ impl CanvasPlayer {
 
     /// A copy of an image texture in another color space than that of the canvas, converted to it, which a pattern
     /// draws. The copies of the last few such images are kept.
-    fn pattern_copy_of(&self, composition: &Rc<GpuComposition>, texture: Texture) -> Texture {
+    fn pattern_copy_of(&self, composition: &Rc<GpuComposition>, texture: Texture) -> Option<Texture> {
         let mut copies = self.pattern_copies.borrow_mut();
         if let Some(index) = copies
             .iter()
@@ -2452,13 +2456,13 @@ impl CanvasPlayer {
             let entry = copies.remove(index);
             let copy = entry.1.clone();
             copies.push(entry);
-            return copy;
+            return Some(copy);
         }
         let (width, height) = (texture.width(), texture.height());
         let copy = composition.take_layer_texture(IntSize {
             width: width as i32,
             height: height as i32,
-        });
+        })?;
         let whole = Rect::new(0.0, 0.0, width as f32, height as f32);
         composition.render(
             &copy,
@@ -2480,7 +2484,7 @@ impl CanvasPlayer {
             copies.remove(0);
         }
         copies.push((texture, copy.clone()));
-        copy
+        Some(copy)
     }
 
     fn fill_path(
@@ -2863,7 +2867,7 @@ impl CanvasPlayer {
         if layers_waiting >= MOST_WAITING_LAYERS {
             self.render_pending(composition);
         }
-        let layer = composition.take_layer_texture(self.size);
+        let layer = composition.take_layer_texture(self.size).ok_or(Reason::Geometry)?;
         let scissor = shape_draws::to_gpu_int_rect(region);
         let mut draws = vec![Draw::SetScissor(Some(scissor)), Draw::Clear(GpuColor::default())];
         draws.extend(shapes.draws.iter().map(|draw| draw.as_draw(None)));
@@ -3120,7 +3124,9 @@ impl CanvasPlayer {
         let copy = match &self.copy_of_itself {
             Some(copy) => copy.clone(),
             None => {
-                let copy = composition.take_layer_texture(self.surface.size());
+                let copy = composition
+                    .take_layer_texture(self.surface.size())
+                    .ok_or(Reason::SourceCanvas)?;
                 self.copy_of_itself = Some(copy.clone());
                 copy
             }

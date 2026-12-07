@@ -1340,7 +1340,7 @@ impl GpuComposition {
     }
 
     /// A texture of the size, whose pixels can be anything.
-    pub(super) fn take_layer_texture(&self, size: IntSize) -> Texture {
+    pub(super) fn take_layer_texture(&self, size: IntSize) -> Option<Texture> {
         self.take_texture(size.width.max(1) as u32, size.height.max(1) as u32)
     }
 
@@ -1369,7 +1369,7 @@ impl GpuComposition {
             side(aligned_x, end_x, whole_width),
             side(aligned_y, end_y, whole_height),
         );
-        let texture = self.take_spare_layer_texture(width, height, whole_width, whole_height);
+        let texture = self.take_spare_layer_texture(width, height, whole_width, whole_height)?;
         // A texture that does not fit past the start lies against the far edge of the target, and still holds the
         // bounds.
         let part = TargetPart {
@@ -1397,7 +1397,7 @@ impl GpuComposition {
         };
         let (x, width) = axis(bounds.x, bounds.width)?;
         let (y, height) = axis(bounds.y, bounds.height)?;
-        let texture = self.take_spare_layer_texture(width, height, max_side, max_side);
+        let texture = self.take_spare_layer_texture(width, height, max_side, max_side)?;
         Some((
             texture,
             TargetPart {
@@ -1410,7 +1410,7 @@ impl GpuComposition {
     }
 
     /// A spare texture of at least the size and at most twice its texels, within the largest sides given, or a new one.
-    fn take_spare_layer_texture(&self, width: u32, height: u32, max_width: u32, max_height: u32) -> Texture {
+    fn take_spare_layer_texture(&self, width: u32, height: u32, max_width: u32, max_height: u32) -> Option<Texture> {
         let texels = |width: u32, height: u32| u64::from(width) * u64::from(height);
         let mut spares = self.spare_textures.borrow_mut();
         let fitting = spares
@@ -1427,25 +1427,25 @@ impl GpuComposition {
             .min_by_key(|(_, (texture, _))| texels(texture.width(), texture.height()))
             .map(|(index, _)| index);
         match fitting {
-            Some(index) => spares.swap_remove(index).0,
+            Some(index) => Some(spares.swap_remove(index).0),
             None => {
                 drop(spares);
-                self.renderer.borrow().create_texture(width, height)
+                self.renderer.borrow().try_create_texture(width, height)
             }
         }
     }
 
     /// A spare texture of the size, or a new one.
-    fn take_texture(&self, width: u32, height: u32) -> Texture {
+    fn take_texture(&self, width: u32, height: u32) -> Option<Texture> {
         let mut spares = self.spare_textures.borrow_mut();
         if let Some(index) = spares
             .iter()
             .position(|(texture, _)| texture.width() == width && texture.height() == height)
         {
-            return spares.swap_remove(index).0;
+            return Some(spares.swap_remove(index).0);
         }
         drop(spares);
-        self.renderer.borrow().create_texture(width, height)
+        self.renderer.borrow().try_create_texture(width, height)
     }
 
     /// Keeps a texture that no draw reads now for a later take. The newest spares are kept, within the count and the
@@ -2171,8 +2171,8 @@ impl GpuComposition {
         let mut overlay = None;
         if !rect.is_empty()
             && let Some((pixels, stride, _)) = self.memory_pixels_of_any_kind(surface, false)
+            && let Some(texture) = self.take_texture(size.0, size.1)
         {
-            let texture = self.take_texture(size.0, size.1);
             let first = rect.y as usize * stride + rect.x as usize * 4;
             self.upload_pixels(&texture, rect, &pixels[first..], stride);
             overlay = Some((texture, rect));
@@ -2596,11 +2596,13 @@ impl GpuComposition {
         if has_stats_log {
             let json = format!(
                 "{{\"ended_by\":\"{ended_by}\",\"frame\":{},\"total\":{},\"glyph_atlas\":{},\"image_textures\":{},\
+                 \"live_textures\":{},\
                  \"path_coverage_cache\":{},\"gradient_cache\":{},\"contents_for_skia\":{}}}",
                 frame.to_json(),
                 total.to_json(),
                 self.glyph_atlas_json(),
                 self.image_textures_json(),
+                self.renderer.borrow().live_textures(),
                 self.coverage_cache_json(),
                 self.gradient_cache_json(),
                 self.contents_for_skia.borrow().last_asked.len()
@@ -2877,8 +2879,11 @@ impl GpuComposition {
         self.flush_painters();
         let texture = self.take_texture(width, height);
         // A native backend answers at once.
-        match std::pin::pin!(scope.pop()).poll(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(None) => Ok((texture, canvas_pixels)),
+        match (
+            texture,
+            std::pin::pin!(scope.pop()).poll(&mut Context::from_waker(Waker::noop())),
+        ) {
+            (Some(texture), Poll::Ready(None)) => Ok((texture, canvas_pixels)),
             _ => Err(Fallback::TextureCreationFailed),
         }
     }

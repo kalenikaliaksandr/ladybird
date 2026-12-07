@@ -4622,10 +4622,12 @@ impl<'a> GpuPainter<'a> {
                 return;
             }
             // The masked pixels go into a texture of their own, which goes into the parent with the effects.
-            let (texture, part) = self
-                .composition
-                .take_layer_part(layer.bounds, self.size)
-                .expect("a texture holds the bounds that the texture of the layer holds");
+            let Some((texture, part)) = self.composition.take_layer_part(layer.bounds, self.size) else {
+                let parent = current(&mut self.lists);
+                parent.textures_to_release.push(layer.texture);
+                parent.textures_to_release.push(mask.texture);
+                return;
+            };
             let mut list = DrawList::of_part(texture.clone(), part);
             list.draws.push(ListedDraw::Clear);
             list.push(

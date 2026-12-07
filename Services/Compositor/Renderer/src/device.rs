@@ -58,12 +58,11 @@ pub fn memory_hints() -> wgpu::MemoryHints {
 /// A 2D renderer needs no compute and no storage buffers, so it asks for what WebGL 2 has. Only its textures can be as
 /// large as the adapter allows. D3D12 makes one shader-visible heap for `max_non_sampler_bindings` views as it opens the
 /// device, and wgpu's default of 1,000,000 views took 28.5 MiB of video memory on a Radeon RX 9070 XT. A bind group
-/// holds its views in the heap while it lives, a few for each texture and list of the renderer, so 65,536 views leave
-/// room for tens of thousands of textures; all scenes of the check harness draw with 2,048. Other backends do not use
-/// this limit.
+/// holds its views in the heap while it lives. A heap of 262,144 views holds the views of up to 40,000 textures
+/// and leaves room for draw lists. Other backends do not use this limit.
 pub fn limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
     wgpu::Limits {
-        max_non_sampler_bindings: 65_536,
+        max_non_sampler_bindings: 262_144,
         ..wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits())
     }
 }

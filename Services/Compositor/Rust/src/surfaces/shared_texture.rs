@@ -326,7 +326,7 @@ mod vulkan {
                 Poll::Pending => return Err("wgpu did not answer at once".to_string()),
             }
             Ok((
-                renderer.wrap_texture(texture),
+                renderer.wrap_texture(texture).ok_or("too many live textures")?,
                 SharedTexture {
                     image: raw_image,
                     is_handed_off: false,
@@ -809,7 +809,8 @@ mod metal {
                 Poll::Ready(Some(error)) => return Err(error.to_string()),
                 Poll::Pending => return Err("wgpu did not answer at once".to_string()),
             }
-            Ok((renderer.wrap_texture(texture), SharedTexture { is_handed_off: false }))
+            let texture = renderer.wrap_texture(texture).ok_or("too many live textures")?;
+            Ok((texture, SharedTexture { is_handed_off: false }))
         }
 
         /// Hands the texture to the presentation. Metal needs no command for it: the caller submits the GPU work that
@@ -1095,7 +1096,8 @@ mod dx12 {
                 Poll::Ready(Some(error)) => return Err(error.to_string()),
                 Poll::Pending => return Err("wgpu did not answer at once".to_string()),
             }
-            Ok((renderer.wrap_texture(texture), SharedTexture { is_handed_off: false }))
+            let texture = renderer.wrap_texture(texture).ok_or("too many live textures")?;
+            Ok((texture, SharedTexture { is_handed_off: false }))
         }
 
         /// Hands the texture to the presentation: puts it in the common state at the end of the pending frame of the
