@@ -852,6 +852,14 @@ const MOST_FLAT_PLANES_OPEN: u32 = 4;
 /// The longest side of a part of a clip that `GpuPainter::leaf_in_parts()` splits further.
 const SMALLEST_LEAF_PART_SIDE: i32 = 256;
 
+/// The most levels of items that the painter draws one inside the other, see `GpuPainter::items()`: an offscreen, a
+/// plane drawn flat and the raster of a tile each open a level inside the level of the item that draws them. The
+/// painter walks the levels on the stack of the thread, so a level past this gives the paint up, as an item that the
+/// GPU cannot draw does. A level takes 6.5 KiB of stack through an offscreen and 12.1 KiB through the raster of a
+/// tile, so all levels take less than 2 MiB of the 8 MiB of the main thread. The tests of LibWeb open at most 15
+/// levels, and the benchmark pages at most 8.
+const MOST_NESTED_LEVELS: u32 = 128;
+
 /// Why a paint went to Skia whole, without a painter of the GPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WholeSkiaPaint {
@@ -880,10 +888,12 @@ pub enum GiveUp {
     Leaf(LeafFallback),
     Layer(LayerFallback),
     NotNative,
+    /// The items nest deeper than `MOST_NESTED_LEVELS`.
+    TooDeep,
 }
 
 impl GiveUp {
-    const OTHER_NAMES: [&str; 1] = ["not_native"];
+    const OTHER_NAMES: [&str; 2] = ["not_native", "too_deep"];
 }
 
 /// Why the GPU could not draw a call that it can draw in other states.
@@ -1226,6 +1236,7 @@ impl PainterCounters {
             GiveUp::Leaf(reason) => self.leaf_fallbacks[reason as usize] += 1,
             GiveUp::Layer(reason) => self.layer_fallbacks[reason as usize] += 1,
             GiveUp::NotNative => self.other_give_ups[0] += 1,
+            GiveUp::TooDeep => self.other_give_ups[1] += 1,
         }
         self.given_up_by_row[row] += 1;
         self.given_up += time;
@@ -1297,6 +1308,8 @@ pub struct GpuPainter<'a> {
     flat_request: Option<(GiveUp, usize)>,
     /// The flat planes that are open, one inside the other.
     flat_planes_open: u32,
+    /// The levels of items that are open, one inside the other, with those of the painters that opened this one.
+    levels_open: u32,
     /// The layers that earlier parts of split 3D planes kept.
     kept_layers: Vec<KeptLayer>,
     pub counters: PainterCounters,
@@ -1366,6 +1379,7 @@ impl<'a> GpuPainter<'a> {
             given_up: None,
             flat_request: None,
             flat_planes_open: 0,
+            levels_open: 0,
             kept_layers: Vec::new(),
             counters: PainterCounters {
                 paints: 1,
@@ -1496,13 +1510,16 @@ impl<'a> GpuPainter<'a> {
     }
 
     /// Draws items whose clips go up to the entry `base`, into the pixels of the level. An item under perspective that
-    /// the GPU cannot draw through its matrix starts a plane that is drawn flat, see `flat_plane()`.
+    /// the GPU cannot draw through its matrix starts a plane that is drawn flat, see `flat_plane()`. Gives the paint up
+    /// where the level is deeper than `MOST_NESTED_LEVELS`.
     fn items(&mut self, data: &PaintData<'_>, items: &[Item<'_>], base: u32, level: &Level) {
+        if self.levels_open >= MOST_NESTED_LEVELS {
+            self.give_up(GiveUp::TooDeep, items.first().map_or(0, |item| row_of(&item.draw)));
+            return;
+        }
+        self.levels_open += 1;
         let mut index = 0;
-        while index < items.len() {
-            if self.given_up.is_some() {
-                return;
-            }
+        while index < items.len() && self.given_up.is_none() {
             let item = &items[index];
             let clips_not_taken = self.counters.clip_fallbacks;
             match item.draw {
@@ -1518,6 +1535,7 @@ impl<'a> GpuPainter<'a> {
                 None => index + 1,
             };
         }
+        self.levels_open -= 1;
     }
 
     /// Whether the draws go into pixels in a space of their own: those of a layer in a space of its own, see
@@ -2170,6 +2188,7 @@ impl<'a> GpuPainter<'a> {
         );
         current(&mut painter.lists).draws.push(ListedDraw::Clear);
         painter.target_is_transparent = true;
+        painter.levels_open = self.levels_open;
         self.count_native(row, 2);
         let level = Level {
             to_space: native.part.map(|part| FloatMatrix4x4 {
