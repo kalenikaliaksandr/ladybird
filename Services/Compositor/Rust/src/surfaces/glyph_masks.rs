@@ -79,6 +79,9 @@ const ATLAS_EVICTION_TRIGGER_BYTES: u64 = ATLAS_BUDGET_BYTES * 3 / 4;
 /// Keep at most half the mask budget after eviction to leave room before the next one.
 const ATLAS_EVICTION_TARGET_BYTES: u64 = ATLAS_BUDGET_BYTES / 2;
 
+/// Start dropping unused run fonts above 4096 to limit the cost of fonts at many scales.
+const MOST_RUN_FONTS: usize = 4096;
+
 /// A mask that is larger on a side is not kept, and the runs that draw its glyph fall back.
 const LARGEST_MASK_SIDE: i32 = 1024;
 
@@ -317,7 +320,7 @@ pub struct GlyphCounters {
     pub making: Duration,
     pub uploading: Duration,
     pub evictions: u64,
-    /// Run fonts dropped to make room for masks.
+    /// Run fonts dropped to make room for masks or to limit the number of run fonts.
     pub unused_run_fonts_evicted: u64,
     /// Strikes that no font of a context draws with any more, and their masks, which were dropped.
     pub forgotten_strikes: u64,
@@ -876,7 +879,7 @@ impl GlyphCache {
         self.release_strikes(&released);
     }
 
-    /// Drops expired transformed strikes and starts the next frame.
+    /// Drops expired transformed strikes and limits the number of unused run fonts. Starts the next frame.
     /// Draws that read the atlases must run first.
     pub fn end_frame(&mut self) {
         let mut released = Vec::new();
@@ -891,15 +894,21 @@ impl GlyphCache {
         let forgotten_before = self.counters.forgotten_strikes;
         self.release_strikes(&released);
         self.counters.transformed_strikes_dropped += self.counters.forgotten_strikes - forgotten_before;
+        if self.run_fonts.len() > MOST_RUN_FONTS {
+            let excess = self.run_fonts.len() - MOST_RUN_FONTS * 3 / 4;
+            let unused = self.unused_run_fonts();
+            self.evict_run_fonts(unused.into_iter().take(excess).map(|(key, _)| key));
+        }
         self.frame = self.frame.saturating_add(1);
         self.transformed_masks_in_frame = 0;
     }
 
     /// Whether `end_frame()` can drop masks, so that the draws that read the atlas must run first.
     pub fn drops_masks_at_frame_end(&self) -> bool {
+        let over_limit = self.run_fonts.len() > MOST_RUN_FONTS;
         self.run_fonts
             .values()
-            .any(|font| font.expires_at_frame_end(self.frame))
+            .any(|font| font.expires_at_frame_end(self.frame) || (over_limit && font.last_frame < self.frame))
     }
 
     /// The run fonts that the current frame did not use, from oldest to newest.
