@@ -83,10 +83,10 @@
 //! rules 2 and 3 then finish, see `start_canvas_read_back()`.
 
 use crate::backing_stores::RendererImage;
+use crate::color_spaces::resolve_color_space;
 use crate::raster_host::{
-    ColorSpaceKind, FfiCanvasState, FfiColorSpace, FfiGlyphRun, FfiGlyphRunFont, FfiImageFramePixels, FfiRasterHost,
-    FfiSurfacePixels, FfiVideoFramePlanes, GlyphRunDrawing, PaintingResources, SurfaceBlend, SurfaceSampling, lend,
-    paint_through_host,
+    FfiCanvasState, FfiColorSpace, FfiGlyphRun, FfiGlyphRunFont, FfiImageFramePixels, FfiRasterHost, FfiSurfacePixels,
+    FfiVideoFramePlanes, GlyphRunDrawing, PaintingResources, SurfaceBlend, SurfaceSampling, lend, paint_through_host,
 };
 use crate::surfaces::canvas_player::{CanvasCounters, CanvasDrawList, render_canvas_draw_list};
 use crate::surfaces::glyph_masks::{GLYPH_RECORD_SIZE, GlyphCache, GlyphCounters, PlacedMask, RunFallback, RunToPlace};
@@ -96,7 +96,7 @@ use crate::surfaces::gpu_painter::{
 use crate::surfaces::gradient_draws::{GradientCache, GradientCounters};
 use crate::surfaces::image_draws::scale_translate_transform;
 use crate::surfaces::image_textures::{
-    IMAGE_TEXTURE_BUDGET_BYTES, ImageCounters, ImageFallback, ImageTextures, renderer_color_space,
+    IMAGE_TEXTURE_BUDGET_BYTES, ImageCounters, ImageFallback, ImageKey, ImageTextures,
 };
 use crate::surfaces::native_clips::NativeClip;
 use crate::surfaces::paint_check::PaintCheck;
@@ -157,11 +157,16 @@ impl CanvasPixels {
     /// The pixels as the host describes them, or None for a color space whose transfer function is neither that of sRGB
     /// nor linear.
     fn of(pixels: &FfiSurfacePixels) -> Option<Self> {
-        let transfer = &pixels.color_space.transfer;
-        let (to_xyz_d50, linear) = match pixels.color_space.kind {
-            ColorSpaceKind::Srgb => (None, false),
-            ColorSpaceKind::Parametric if has_srgb_curve(transfer) => (Some(pixels.color_space.to_xyz_d50), false),
-            ColorSpaceKind::Parametric if has_linear_curve(transfer) => (Some(pixels.color_space.to_xyz_d50), true),
+        let (to_xyz_d50, linear) = match resolve_color_space(&pixels.color_space, false)? {
+            ColorSpace::Srgb => (None, false),
+            ColorSpace::Rgb {
+                to_xyz_d50,
+                transfer: TransferFunction::Parametric(curve),
+            } if has_srgb_curve(&curve) => (Some(to_xyz_d50), false),
+            ColorSpace::Rgb {
+                to_xyz_d50,
+                transfer: TransferFunction::Parametric(curve),
+            } if has_linear_curve(&curve) => (Some(to_xyz_d50), true),
             _ => return None,
         };
         Some(Self {
@@ -171,9 +176,18 @@ impl CanvasPixels {
         })
     }
 
-    /// The transfer function of the color space, or None for that of sRGB.
-    pub fn transfer(&self) -> Option<TransferFunction> {
-        self.linear.then_some(TransferFunction::Parametric(LINEAR_CURVE))
+    pub fn color_space(&self) -> ColorSpace {
+        let Some(to_xyz_d50) = self.to_xyz_d50 else {
+            return ColorSpace::Srgb;
+        };
+        ColorSpace::Rgb {
+            to_xyz_d50,
+            transfer: TransferFunction::Parametric(if self.linear {
+                LINEAR_CURVE
+            } else {
+                ParametricCurve::SRGB
+            }),
+        }
     }
 
     pub fn same_color_space(&self, other: &Self) -> bool {
@@ -181,19 +195,15 @@ impl CanvasPixels {
     }
 }
 
-/// The color space in which the renderer reads pixels whose map to XYZ D50 is `source` and whose curve is `transfer`,
-/// so that an image draw into a target whose map is `target` (None for sRGB), with the curve of sRGB, converts them to
-/// the target: the renderer converts to sRGB, so the map is that of sRGB times the inverse of that of the target times
-/// that of the source. None where nothing converts, as the source is in the color space of the target.
-pub fn color_space_into(
-    source: Option<[[f32; 3]; 3]>,
-    transfer: Option<TransferFunction>,
-    target: Option<[[f32; 3]; 3]>,
-) -> Option<ColorSpace> {
+/// The color space the renderer uses to draw the source into a target with sRGB encoding and the given map to XYZ D50.
+/// The new map is the sRGB map times the inverse target map times the source map. A missing target means sRGB.
+pub fn color_space_into(source: ColorSpace, target: Option<[[f32; 3]; 3]>) -> Option<ColorSpace> {
     let srgb = compositor_renderer::srgb_to_xyz_d50();
     let widen = |matrix: [[f32; 3]; 3]| matrix.map(|row| row.map(f64::from));
-    let source = source.map_or(srgb, widen);
-    let transfer = transfer.unwrap_or(TransferFunction::Parametric(ParametricCurve::SRGB));
+    let (source, transfer) = match source {
+        ColorSpace::Srgb => (srgb, TransferFunction::Parametric(ParametricCurve::SRGB)),
+        ColorSpace::Rgb { to_xyz_d50, transfer } => (widen(to_xyz_d50), transfer),
+    };
     let map = match target {
         Some(target) => multiply3(&multiply3(&srgb, &invert3(&widen(target))?), &source),
         None => source,
@@ -205,36 +215,11 @@ pub fn color_space_into(
             .zip(srgb.iter().flatten())
             .all(|(value, srgb)| (value - srgb).abs() < 1e-6)
     {
-        return None;
+        return Some(ColorSpace::Srgb);
     }
     Some(ColorSpace::Rgb {
         to_xyz_d50: map.map(|row| row.map(|value| value as f32)),
         transfer,
-    })
-}
-
-/// The color space of the host in which the renderer reads pixels of `color_space`, so that an image draw converts them
-/// into a target whose map to XYZ D50 is `target`, see `color_space_into()`. None where the renderer cannot.
-fn ffi_color_space_into(color_space: &FfiColorSpace, target: [[f32; 3]; 3]) -> Option<FfiColorSpace> {
-    let (source, transfer) = match renderer_color_space(color_space)? {
-        ColorSpace::Srgb => (None, None),
-        ColorSpace::Rgb { to_xyz_d50, transfer } => (Some(to_xyz_d50), Some(transfer)),
-    };
-    let ColorSpace::Rgb { to_xyz_d50, transfer } = color_space_into(source, transfer, Some(target))? else {
-        return None;
-    };
-    let (kind, values) = match transfer {
-        TransferFunction::Parametric(curve) => (
-            ColorSpaceKind::Parametric,
-            [curve.g, curve.a, curve.b, curve.c, curve.d, curve.e, curve.f],
-        ),
-        // The other curves keep their parameters.
-        _ => (color_space.kind, color_space.transfer),
-    };
-    Some(FfiColorSpace {
-        kind,
-        to_xyz_d50,
-        transfer: values,
     })
 }
 
@@ -268,20 +253,23 @@ const LINEAR_CURVE: ParametricCurve = ParametricCurve {
     f: 0.0,
 };
 
-/// Whether the parameters of a parametric curve are those of linear light, as Skia writes them.
-pub fn has_linear_curve(transfer: &[f32; 7]) -> bool {
-    transfer
+fn curve_parameters(ParametricCurve { g, a, b, c, d, e, f }: ParametricCurve) -> [f32; 7] {
+    [g, a, b, c, d, e, f]
+}
+
+/// Whether the parameters of a parametric curve are those of linear light.
+pub fn has_linear_curve(curve: &ParametricCurve) -> bool {
+    curve_parameters(*curve)
         .iter()
-        .zip([1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        .zip(curve_parameters(LINEAR_CURVE))
         .all(|(value, expected)| (value - expected).abs() <= 1e-4)
 }
 
-/// Whether the parameters of a parametric curve are those of the curve of sRGB, as Skia writes them.
-pub fn has_srgb_curve(transfer: &[f32; 7]) -> bool {
-    const SRGB: [f32; 7] = [2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045, 0.0, 0.0];
-    transfer
+/// Whether the parameters of a parametric curve are those of sRGB.
+pub fn has_srgb_curve(curve: &ParametricCurve) -> bool {
+    curve_parameters(*curve)
         .iter()
-        .zip(SRGB)
+        .zip(curve_parameters(ParametricCurve::SRGB))
         .all(|(value, expected)| (value - expected).abs() <= 1e-3 * expected.abs().max(1.0))
 }
 
@@ -1630,7 +1618,7 @@ impl GpuComposition {
         // SAFETY: The host outlives this, and calls the receiver only before it returns.
         let pixels_id = unsafe {
             lend(
-                |pixels| texture = Some(self.draw_lent_image(context_id, frame_id, pixels)),
+                |pixels| texture = Some(self.draw_lent_image(context_id, frame_id, pixels, None)),
                 |receiver, receive| {
                     (self.host.lend_image_frame_pixels)(self.host.host, context_id, frame_id, held, receiver, receive)
                 },
@@ -1642,10 +1630,31 @@ impl GpuComposition {
         texture.unwrap_or_else(|| self.images.borrow_mut().draw_held(context_id, frame_id))
     }
 
-    fn draw_lent_image(&self, key: u64, frame_id: u64, pixels: &FfiImageFramePixels) -> Result<Texture, ImageFallback> {
+    fn draw_lent_image(
+        &self,
+        context_id: u64,
+        frame_id: u64,
+        pixels: &FfiImageFramePixels,
+        target: Option<[[f32; 3]; 3]>,
+    ) -> Result<Texture, ImageFallback> {
+        let color_space = resolve_color_space(&pixels.color_space, true);
+        let color_space = match target {
+            Some(target) => Some(
+                color_space_into(color_space.ok_or(ImageFallback::ColorSpace)?, Some(target))
+                    .ok_or(ImageFallback::ColorSpace)?,
+            ),
+            None => color_space,
+        };
         let flush_painters = || self.flush_painters();
         let mut images = self.images.borrow_mut();
-        images.draw_lent(&self.renderer, &self.device, key, frame_id, pixels, &flush_painters)
+        images.draw_lent(
+            &self.renderer,
+            &self.device,
+            ImageKey { context_id, frame_id },
+            pixels,
+            color_space,
+            &flush_painters,
+        )
     }
 
     fn draw_lent_video(&self, key: u64, sink: u64, frame: &FfiVideoFramePlanes) -> Result<Texture, VideoFallback> {
@@ -1947,7 +1956,10 @@ impl GpuComposition {
     /// Another handle to the texture of the surface of a 2D canvas in another color space, through which image draws
     /// convert its pixels to sRGB. None where the renderer takes no such color space.
     pub(super) fn canvas_pixels_as_srgb(&self, surface: &PaintingSurface, pixels: CanvasPixels) -> Option<Texture> {
-        let color_space = color_space_into(pixels.to_xyz_d50, pixels.transfer(), None)?;
+        let color_space = color_space_into(pixels.color_space(), None)?;
+        if color_space == ColorSpace::Srgb {
+            return None;
+        }
         match &*surface.gpu_side().borrow() {
             GpuSide::Texture(side) => side.texture.with_color_space(&color_space).ok(),
             _ => None,
@@ -2335,19 +2347,11 @@ impl GpuComposition {
             };
         let held = self.images.borrow().held_pixels_id(key, frame_id);
         let mut texture = None;
-        let mut on_lent = |pixels: &FfiImageFramePixels| {
-            texture = Some(match target_to_xyz_d50 {
-                Some(target) => match ffi_color_space_into(&pixels.color_space, target) {
-                    Some(color_space) => {
-                        self.draw_lent_image(key, frame_id, &FfiImageFramePixels { color_space, ..*pixels })
-                    }
-                    None => Err(ImageFallback::ColorSpace),
-                },
-                None => self.draw_lent_image(key, frame_id, pixels),
-            });
+        let on_lent = |pixels: &FfiImageFramePixels| {
+            texture = Some(self.draw_lent_image(key, frame_id, pixels, target_to_xyz_d50));
         };
         // SAFETY: `lend_pixels` hands the receiver to the host, which calls it only before it returns.
-        let pixels_id = unsafe { lend(&mut on_lent, |receiver, receive| lend_pixels(held, receiver, receive)) };
+        let pixels_id = unsafe { lend(on_lent, |receiver, receive| lend_pixels(held, receiver, receive)) };
         if pixels_id == 0 {
             return Err(ImageFallback::Missing);
         }

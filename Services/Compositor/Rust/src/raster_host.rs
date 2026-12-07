@@ -433,7 +433,7 @@ pub struct FfiImageFramePixels {
     pub color_space: FfiColorSpace,
 }
 
-/// The kind of transfer function of a color space.
+/// The kind of description of a color space.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ColorSpaceKind {
@@ -448,10 +448,13 @@ pub enum ColorSpaceKind {
     Hlg,
     /// A color space that has no description here.
     Other,
+    /// The bytes of an ICC profile.
+    Icc,
 }
 
-/// A color space as the renderer converts it to sRGB: a transfer function, and the map from linear light to XYZ D50.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// A color space from the host. For ICC, the host lends the bytes only for the call that passes this value.
+/// The receiver resolves them into owned data during that call.
+#[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 pub struct FfiColorSpace {
     pub kind: ColorSpaceKind,
@@ -460,6 +463,8 @@ pub struct FfiColorSpace {
     /// g, a, b, c, d, e and f of the parametric curve. For PQ, a is the luminance in cd/m² that maps to 1. For HLG, a
     /// is that luminance, b is the luminance of the peak, and c is the system gamma.
     pub transfer: [f32; 7],
+    pub icc_data: *const u8,
+    pub icc_size: usize,
 }
 
 /// A plane of a video frame in memory: row r starts at `data + r * stride`.
@@ -567,6 +572,7 @@ pub struct FfiRasterHost {
     /// Writes where the pixels of the surface are in memory, where Skia paints them on the CPU in 8-bit BGRA with
     /// premultiplied alpha in sRGB, and answers false for any other surface. Where the second argument is set, Skia is
     /// told first that the pixels change.
+    /// Any ICC bytes are lent only during this call. The caller requires a predefined color space.
     pub surface_pixels: unsafe extern "C" fn(*const PaintingSurface, bool, *mut FfiSurfacePixels) -> bool,
     /// Writes the matrix and the clip that draws into the surface go through.
     pub surface_canvas_state: unsafe extern "C" fn(*const PaintingSurface, *mut FfiCanvasState),
@@ -691,7 +697,7 @@ pub struct FfiRasterHost {
     /// Arguments: the context, an image frame that its page draws, the identity of the pixels of the frame that the
     /// caller holds, or 0, and a receiver. Answers the identity of the pixels that the frame has now, or 0 where the
     /// context holds no such frame. Where that identity differs from the one given, hands the receiver the pixels,
-    /// which stay valid only until the receiver returns.
+    /// which stay valid only until the receiver returns. This includes the bytes of an ICC profile.
     pub lend_image_frame_pixels: unsafe extern "C" fn(
         *mut c_void,
         u64,
@@ -706,7 +712,7 @@ pub struct FfiRasterHost {
     /// Arguments: the context, a video sink that its page draws, the identity of the frame that the caller holds, or 0,
     /// and a receiver. Answers the identity of the frame that the sink shows now, or 0 where it shows none. Where that
     /// identity differs from the one given, hands the receiver the frame, which stays valid only until the receiver
-    /// returns.
+    /// returns. This includes any ICC bytes.
     pub lend_video_frame_planes: unsafe extern "C" fn(
         *mut c_void,
         u64,

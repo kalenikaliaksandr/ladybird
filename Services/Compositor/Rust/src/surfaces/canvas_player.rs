@@ -65,9 +65,10 @@
 //! Skia also draws each command that the native player draws, and the pixels of both are compared, see
 //! `CanvasPlayer::compare_with_skia()`.
 
+use crate::color_spaces::resolve_color_space;
 use crate::raster_host::{
-    Canvas2DPainting, ColorSpaceKind, FfiCanvasState, FfiGlyphRun, FfiImageFramePixels, GlyphMaskFormat,
-    ImageFramePixelFormat, PaintingResources, lend,
+    Canvas2DPainting, FfiCanvasState, FfiGlyphRun, FfiImageFramePixels, GlyphMaskFormat, ImageFramePixelFormat,
+    PaintingResources, lend,
 };
 use crate::surfaces::canvas_memory_draws::{
     MemoryBlend, MemoryDraw, MemorySource, color_of_clear, premultiplied_color,
@@ -87,9 +88,10 @@ use crate::surfaces::path_coverage::{PathFill, fill_rule_of, path_elements};
 use crate::surfaces::shadow_draws::{self, ShadowDraw, ShadowDrawClip, ShadowDrawShape};
 use crate::surfaces::shape_draws::{self, OverlapSampling, RING_DATA_TEXELS, ShapeContext, ShapeDraw, Shapes};
 use compositor_renderer::{
-    BlendMode, Clip, ClipElement, ClipMode, Color as GpuColor, CornerRadii, CornerRadius, Draw, Filter, FilterGraph,
-    FilterInput, FilterNode, FilteredTexture, IntRect as GpuIntRect, MaskPlacement, Paint, Rect, RoundedRect,
-    RoundedRectRing, SourceConstraint, Texture, Transform, premultiply_rgba_to_bgra, unpremultiply_bgra_to_rgba,
+    BlendMode, Clip, ClipElement, ClipMode, Color as GpuColor, ColorSpace, CornerRadii, CornerRadius, Draw, Filter,
+    FilterGraph, FilterInput, FilterNode, FilteredTexture, IntRect as GpuIntRect, MaskPlacement, Paint, Rect,
+    RoundedRect, RoundedRectRing, SourceConstraint, Texture, TransferFunction, Transform, premultiply_rgba_to_bgra,
+    unpremultiply_bgra_to_rgba,
 };
 use libcompositing_rust::display_list::builder::read_command;
 use libcompositing_rust::display_list::canvas_2d::for_each_canvas_2d_command;
@@ -1568,13 +1570,7 @@ impl CanvasPlayer {
                         texture.in_linear_light(&target).map_err(|_| Reason::Video)?
                     }
                     Some(target) => {
-                        let (source, transfer) = match color_space {
-                            compositor_renderer::ColorSpace::Srgb => (None, None),
-                            compositor_renderer::ColorSpace::Rgb { to_xyz_d50, transfer } => {
-                                (Some(to_xyz_d50), Some(transfer))
-                            }
-                        };
-                        let into_canvas = color_space_into(source, transfer, Some(target)).unwrap_or_default();
+                        let into_canvas = color_space_into(color_space, Some(target)).ok_or(Reason::Video)?;
                         texture.with_color_space(&into_canvas).map_err(|_| Reason::Video)?
                     }
                 };
@@ -1662,23 +1658,23 @@ impl CanvasPlayer {
         let mut lent = None;
         let on_lent = |pixels: &FfiImageFramePixels| {
             // The pixels go in as they are where they are in the color space of the canvas.
-            let same_color_space = match canvas.to_xyz_d50 {
-                None => pixels.color_space.kind == ColorSpaceKind::Srgb,
-                Some(to_xyz_d50) => {
-                    pixels.color_space.kind == ColorSpaceKind::Parametric
-                        && if canvas.linear {
-                            has_linear_curve(&pixels.color_space.transfer)
-                        } else {
-                            has_srgb_curve(&pixels.color_space.transfer)
-                        }
-                        && pixels
-                            .color_space
-                            .to_xyz_d50
-                            .iter()
-                            .flatten()
-                            .zip(to_xyz_d50.iter().flatten())
-                            .all(|(a, b)| (a - b).abs() < 1e-4)
+            let same_color_space = match (canvas.to_xyz_d50, resolve_color_space(&pixels.color_space, false)) {
+                (None, Some(ColorSpace::Srgb)) => true,
+                (
+                    Some(target),
+                    Some(ColorSpace::Rgb {
+                        to_xyz_d50,
+                        transfer: TransferFunction::Parametric(curve),
+                    }),
+                ) => {
+                    let same_curve = if canvas.linear {
+                        has_linear_curve(&curve)
+                    } else {
+                        has_srgb_curve(&curve)
+                    };
+                    same_curve && same_color_matrix(&to_xyz_d50, &target)
                 }
+                _ => false,
             };
             if pixels.format != ImageFramePixelFormat::Rgba8888Unpremultiplied
                 || !same_color_space
@@ -2074,7 +2070,8 @@ impl CanvasPlayer {
             };
             let size = IntRect::new(0, 0, pixels.size.width, pixels.size.height);
             if canvas.linear
-                || !is_in_color_space(&pixels.color_space, canvas.to_xyz_d50)
+                || !resolve_color_space(&pixels.color_space, true)
+                    .is_some_and(|space| is_in_color_space(&space, canvas.to_xyz_d50))
                 || !size.contains_rect(part)
                 || pixels.stride < pixels.size.width as usize * 4
             {
@@ -3117,16 +3114,15 @@ impl CanvasPlayer {
         }
         if let (Some(target), true) = (self.pixels.to_xyz_d50, self.pixels.linear) {
             // Into linear light, through the texels converted to sRGB.
-            let in_srgb = match color_space_into(pixels.to_xyz_d50, pixels.transfer(), None) {
-                Some(color_space) => texture
+            let in_srgb = match color_space_into(pixels.color_space(), None).ok_or(Reason::SourceCanvas)? {
+                ColorSpace::Srgb => texture,
+                color_space => texture
                     .with_color_space(&color_space)
                     .map_err(|_| Reason::SourceCanvas)?,
-                None => texture,
             };
             return in_srgb.in_linear_light(&target).map_err(|_| Reason::SourceCanvas);
         }
-        let color_space = color_space_into(pixels.to_xyz_d50, pixels.transfer(), self.pixels.to_xyz_d50)
-            .ok_or(Reason::SourceCanvas)?;
+        let color_space = color_space_into(pixels.color_space(), self.pixels.to_xyz_d50).ok_or(Reason::SourceCanvas)?;
         texture.with_color_space(&color_space).map_err(|_| Reason::SourceCanvas)
     }
 
@@ -4248,24 +4244,27 @@ fn texel_for_pixel(matrix: AffineTransform, source: FloatRect, destination: Floa
 }
 
 /// Whether pixels in the color space are in that of a canvas whose map to XYZ D50 is `to_xyz_d50`, None for sRGB.
-fn is_in_color_space(color_space: &crate::raster_host::FfiColorSpace, to_xyz_d50: Option<[[f32; 3]; 3]>) -> bool {
-    let same_matrix = |matrix: [[f32; 3]; 3]| {
-        color_space
-            .to_xyz_d50
-            .iter()
-            .flatten()
-            .zip(matrix.iter().flatten())
-            .all(|(a, b)| (a - b).abs() < 1e-4)
-    };
-    let parametric_srgb_curve = color_space.kind == ColorSpaceKind::Parametric && has_srgb_curve(&color_space.transfer);
-    match to_xyz_d50 {
-        None => {
-            color_space.kind == ColorSpaceKind::Srgb
-                || (parametric_srgb_curve
-                    && same_matrix(compositor_renderer::srgb_to_xyz_d50().map(|row| row.map(|value| value as f32))))
+fn is_in_color_space(color_space: &ColorSpace, target: Option<[[f32; 3]; 3]>) -> bool {
+    match color_space {
+        ColorSpace::Srgb => target.is_none(),
+        ColorSpace::Rgb {
+            to_xyz_d50,
+            transfer: TransferFunction::Parametric(curve),
+        } if has_srgb_curve(curve) => {
+            let target = target
+                .unwrap_or_else(|| compositor_renderer::srgb_to_xyz_d50().map(|row| row.map(|value| value as f32)));
+            same_color_matrix(to_xyz_d50, &target)
         }
-        Some(to_xyz_d50) => parametric_srgb_curve && same_matrix(to_xyz_d50),
+        _ => false,
     }
+}
+
+fn same_color_matrix(source: &[[f32; 3]; 3], target: &[[f32; 3]; 3]) -> bool {
+    source
+        .iter()
+        .flatten()
+        .zip(target.iter().flatten())
+        .all(|(a, b)| (a - b).abs() < 1e-4)
 }
 
 /// The bytes of the rows of a rect of pixels whose rows are `stride` bytes apart.

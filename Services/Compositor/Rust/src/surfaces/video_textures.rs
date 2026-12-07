@@ -31,9 +31,9 @@
 //! A texture goes when the context no longer draws its sink, and when the context ends.
 
 use crate::backing_stores::{FfiRendererImage, RendererImage};
-use crate::raster_host::{ColorSpaceKind, FfiVideoFramePlanes, FfiVideoPlane};
+use crate::color_spaces::resolve_color_space;
+use crate::raster_host::{FfiVideoFramePlanes, FfiVideoPlane};
 use crate::surfaces::gpu_composition::counters;
-use crate::surfaces::image_textures::renderer_color_space;
 use ak::FastHasher;
 use compositor_renderer::{
     ChromaSiting, ColorSpace, ImageError, ParametricCurve, Plane, Renderer, Texture, ToneMap, TransferFunction,
@@ -432,7 +432,7 @@ fn matrix_of(code: u8) -> YuvMatrix {
 /// The color space of the R'G'B' values of the frame, and the tone map of a frame of PQ or HLG, as the player converts
 /// them. None where the renderer has no such color space.
 fn color_of(frame: &FfiVideoFramePlanes) -> Option<(ColorSpace, Option<ToneMap>)> {
-    let space = &frame.color_space;
+    let mut color_space = resolve_color_space(&frame.color_space, false)?;
     // The light of the brightest pixel of the content, which the player takes as 1000 cd/m² where the frame does not
     // tell it.
     let peak = if frame.peak_luminance > 0.0 {
@@ -440,29 +440,27 @@ fn color_of(frame: &FfiVideoFramePlanes) -> Option<(ColorSpace, Option<ToneMap>)
     } else {
         1000.0
     };
-    match space.kind {
-        ColorSpaceKind::Pq => {
+    let tone_map = match &mut color_space {
+        ColorSpace::Rgb {
+            transfer: TransferFunction::Pq { white },
+            ..
+        } => {
             // The player puts SDR white at 100 cd/m², and encodes the mapped light as SDR video is encoded.
             const WHITE: f32 = 100.0;
-            let color_space = ColorSpace::Rgb {
-                to_xyz_d50: space.to_xyz_d50,
-                transfer: TransferFunction::Pq { white: WHITE },
-            };
-            let tone_map = ToneMap {
+            *white = WHITE;
+            Some(ToneMap {
                 headroom: ak::math::log2(peak / WHITE),
                 encoding: ParametricCurve::gamma(2.4),
-            };
-            Some((color_space, Some(tone_map)))
+            })
         }
-        ColorSpaceKind::Hlg => {
-            let color_space = renderer_color_space(space)?;
-            let white = space.transfer[1];
-            let tone_map = ToneMap {
-                headroom: ak::math::log2(peak / white),
-                encoding: ParametricCurve::SRGB,
-            };
-            Some((color_space, Some(tone_map)))
-        }
-        _ => Some((renderer_color_space(space)?, None)),
-    }
+        ColorSpace::Rgb {
+            transfer: TransferFunction::Hlg { white, .. },
+            ..
+        } => Some(ToneMap {
+            headroom: ak::math::log2(peak / *white),
+            encoding: ParametricCurve::SRGB,
+        }),
+        _ => None,
+    };
+    Some((color_space, tone_map))
 }

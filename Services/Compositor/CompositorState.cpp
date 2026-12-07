@@ -1157,7 +1157,7 @@ void CompositorState::set_drawn_resources(Web::CompositorContextId context_id, R
     raster_targets.raster_cache().keep_only_layer_filters(resources.layer_filter_cache_keys);
 }
 
-// How the renderer that draws through wgpu converts pixels of the color space into sRGB.
+// The color space of the pixels. The caller lends ICC bytes while the color space owns them.
 static RustFFI::FfiColorSpace ffi_color_space_of(Gfx::ColorSpace const& color_space)
 {
     return color_space.data().visit(
@@ -1166,7 +1166,14 @@ static RustFFI::FfiColorSpace ffi_color_space_of(Gfx::ColorSpace const& color_sp
             return RustFFI::compositor_color_space_of_code_points(to_underlying(cicp.color_primaries), to_underlying(cicp.transfer_characteristics));
         },
         [](NonnullRefPtr<Gfx::ColorSpace::ICCProfile const> const& icc_profile) {
-            return RustFFI::compositor_color_space_of_icc_profile(icc_profile->bytes());
+            auto bytes = icc_profile->bytes();
+            return RustFFI::FfiColorSpace {
+                .kind = RustFFI::ColorSpaceKind::Icc,
+                .to_xyz_d50 = {},
+                .transfer = {},
+                .icc_data = bytes.data(),
+                .icc_size = bytes.size(),
+            };
         });
 }
 

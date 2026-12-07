@@ -28,12 +28,10 @@
 //!   the page shows holds their pixels already, and they are those that a frame that changes the same content reads
 //!   next, as a card under the pointer.
 
-use crate::raster_host::{ColorSpaceKind, FfiColorSpace, FfiImageFramePixels, ImageFramePixelFormat};
+use crate::raster_host::{FfiImageFramePixels, ImageFramePixelFormat};
 use crate::surfaces::gpu_composition::counters;
 use ak::FastHasher;
-use compositor_renderer::{
-    AlphaType, ColorSpace, ImageError, ParametricCurve, Renderer, Texture, TransferFunction, wgpu,
-};
+use compositor_renderer::{AlphaType, ColorSpace, ImageError, Renderer, Texture, wgpu};
 use libgfx_rust::IntRect;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -70,9 +68,9 @@ pub enum ImageFallback {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct ImageKey {
-    context_id: u64,
-    frame_id: u64,
+pub(super) struct ImageKey {
+    pub context_id: u64,
+    pub frame_id: u64,
 }
 
 /// Where the cache holds a texture, see `ImageTextures::textures()`.
@@ -168,18 +166,25 @@ impl ImageTextures {
 
     /// Puts pixels that the host lent into the texture of the frame, and answers the texture. `run_waiting_draws` runs
     /// the draws that wait in painters, which borrows the renderer.
-    pub fn draw_lent(
+    pub(super) fn draw_lent(
         &mut self,
         renderer: &RefCell<Renderer>,
         device: &wgpu::Device,
-        context_id: u64,
-        frame_id: u64,
+        key: ImageKey,
         pixels: &FfiImageFramePixels,
+        color_space: Option<ColorSpace>,
         run_waiting_draws: &dyn Fn(),
     ) -> Result<Texture, ImageFallback> {
-        let key = ImageKey { context_id, frame_id };
         let mut parts = Vec::new();
-        let texture = self.fill(renderer, device, key, pixels, run_waiting_draws, &mut parts);
+        let texture = self.fill(
+            renderer,
+            device,
+            key,
+            pixels,
+            color_space.as_ref(),
+            run_waiting_draws,
+            &mut parts,
+        );
         self.clock += 1;
         self.counters.draws += u64::from(texture.is_ok() || !parts.is_empty());
         self.entries.insert(
@@ -188,7 +193,7 @@ impl ImageTextures {
                 pixels_id: pixels.id,
                 texture: texture.clone(),
                 parts,
-                color_space: renderer_color_space(&pixels.color_space).unwrap_or_default(),
+                color_space: color_space.unwrap_or_default(),
                 last_drawn: self.clock,
                 drawn_at: Instant::now(),
             },
@@ -204,12 +209,14 @@ impl ImageTextures {
             .map_or_else(Vec::new, |entry| entry.parts.clone())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fill(
         &mut self,
         renderer: &RefCell<Renderer>,
         device: &wgpu::Device,
         key: ImageKey,
         pixels: &FfiImageFramePixels,
+        color_space: Option<&ColorSpace>,
         run_waiting_draws: &dyn Fn(),
         parts: &mut Vec<(Texture, IntRect)>,
     ) -> Result<Texture, ImageFallback> {
@@ -224,7 +231,7 @@ impl ImageTextures {
             F::Rgbx8888 => (AlphaType::Opaque, true),
             F::Other => return Err(ImageFallback::Format),
         };
-        let color_space = renderer_color_space(&pixels.color_space).ok_or(ImageFallback::ColorSpace)?;
+        let color_space = color_space.ok_or(ImageFallback::ColorSpace)?;
         let (Ok(width), Ok(height)) = (u32::try_from(pixels.size.width), u32::try_from(pixels.size.height)) else {
             return Err(ImageFallback::Missing);
         };
@@ -261,7 +268,7 @@ impl ImageTextures {
                 (width, height),
                 max_side,
                 alpha,
-                &color_space,
+                color_space,
                 data,
                 stride,
             )?;
@@ -279,7 +286,7 @@ impl ImageTextures {
                     texture.width() == width
                         && texture.height() == height
                         && texture.alpha_type() == alpha
-                        && entry.color_space == color_space
+                        && &entry.color_space == color_space
                 })
                 .cloned()
         });
@@ -300,7 +307,7 @@ impl ImageTextures {
                 let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
                 let texture = renderer
                     .borrow_mut()
-                    .create_image(width, height, alpha, &color_space, data, stride);
+                    .create_image(width, height, alpha, color_space, data, stride);
                 // A native backend answers at once.
                 let created = matches!(
                     std::pin::pin!(scope.pop()).poll(&mut Context::from_waker(Waker::noop())),
@@ -477,27 +484,6 @@ fn make_parts(
         }
     }
     Ok(parts)
-}
-
-/// The color space of the renderer that converts to sRGB as Skia converts from the color space that the host describes,
-/// or None where the renderer has no such color space.
-pub fn renderer_color_space(color_space: &FfiColorSpace) -> Option<ColorSpace> {
-    let [g, a, b, c, d, e, f] = color_space.transfer;
-    let transfer = match color_space.kind {
-        ColorSpaceKind::Srgb => return Some(ColorSpace::Srgb),
-        ColorSpaceKind::Parametric => TransferFunction::Parametric(ParametricCurve { g, a, b, c, d, e, f }),
-        ColorSpaceKind::Pq => TransferFunction::Pq { white: a },
-        ColorSpaceKind::Hlg => TransferFunction::Hlg {
-            white: a,
-            peak: b,
-            system_gamma: c,
-        },
-        ColorSpaceKind::Other => return None,
-    };
-    Some(ColorSpace::Rgb {
-        to_xyz_d50: color_space.to_xyz_d50,
-        transfer,
-    })
 }
 
 /// A copy of the rows of pixels with the first and the third byte of each pixel swapped, without padding.
