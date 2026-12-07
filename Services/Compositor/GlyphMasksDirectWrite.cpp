@@ -516,7 +516,10 @@ void make_painted_mask(FT_Library library, hb_font_t* hb_font, u32 glyph_id, Gfx
             return;
         }
         Gfx::AffineTransform matrix { font_matrix.a(), font_matrix.b(), font_matrix.c(), font_matrix.d(), font_matrix.e() - canvas.x(), font_matrix.f() - canvas.y() };
-        paint_color_glyph(library, hb_font, glyph_id, matrix, color, canvas.size(), pixels);
+        if (!paint_color_glyph(library, hb_font, glyph_id, matrix, color, canvas.size(), pixels)) {
+            receive(receiver, index, { 0, 0, -1, -1 }, {});
+            return;
+        }
         auto covered = covered_part(pixels, canvas.size(), 4);
         bool touches_edge = !covered.is_empty() && (covered.left() == 0 || covered.top() == 0 || covered.right() == canvas.width() || covered.bottom() == canvas.height());
         if (!touches_edge || margin >= 32) {

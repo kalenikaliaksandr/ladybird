@@ -18,6 +18,12 @@
 
 namespace Compositor {
 
+// The most stops that a color line can have. A glyph with a longer color line gets no mask. The stops are sorted by
+// insertion, in a time that grows with the square of their number, once for each gradient that paints with the line.
+// The colors of a line are also taken at only 256 steps, which cannot show more stops than that. The color lines of
+// Noto Color Emoji have at most 13 stops.
+static constexpr u32 most_color_stops = 256;
+
 namespace {
 
 // A premultiplied color, with channels from 0 to 1.
@@ -69,6 +75,8 @@ struct Canvas {
     Vector<FT_Vector> points;
     Vector<OutlineTag> tags;
     Vector<OutlineIndex> contour_ends;
+    // Set where the glyph goes past a bound. The glyph then gets no mask.
+    bool past_bound { false };
 };
 
 Canvas& canvas_of(void* data)
@@ -235,11 +243,15 @@ struct ColorLine {
 };
 
 // https://learn.microsoft.com/en-us/typography/opentype/spec/colr#color-lines
-Optional<ColorLine> read_color_line(hb_color_line_t* color_line)
+Optional<ColorLine> read_color_line(Canvas& canvas, hb_color_line_t* color_line)
 {
     auto count = hb_color_line_get_color_stops(color_line, 0, nullptr, nullptr);
     if (count == 0)
         return {};
+    if (count > most_color_stops) {
+        canvas.past_bound = true;
+        return {};
+    }
     Vector<hb_color_stop_t, 16> stops;
     stops.resize(count);
     hb_color_line_get_color_stops(color_line, 0, &count, stops.data());
@@ -279,7 +291,7 @@ Optional<ColorLine> read_color_line(hb_color_line_t* color_line)
 template<typename PositionAt>
 void fill_gradient(Canvas& canvas, hb_color_line_t* color_line, PositionAt position_at)
 {
-    auto line = read_color_line(color_line);
+    auto line = read_color_line(canvas, color_line);
     auto inverse = canvas.transforms.last().inverse();
     if (!line.has_value() || !inverse.has_value())
         return;
@@ -655,13 +667,14 @@ bool has_colr_glyph(hb_font_t* font, u32 glyph_id)
     return hb_ot_color_glyph_has_paint(face, glyph_id) || hb_ot_color_glyph_get_layers(face, glyph_id, 0, nullptr, nullptr) > 0;
 }
 
-void paint_color_glyph(FT_Library library, hb_font_t* font, u32 glyph_id, Gfx::AffineTransform const& transform, Gfx::Color foreground, Gfx::IntSize size, Vector<u8>& bgra)
+bool paint_color_glyph(FT_Library library, hb_font_t* font, u32 glyph_id, Gfx::AffineTransform const& transform, Gfx::Color foreground, Gfx::IntSize size, Vector<u8>& bgra)
 {
     // NB: The GPU painter makes masks on one thread only, so one canvas serves all glyphs.
     static NeverDestroyed<Canvas> scratch;
     auto& canvas = *scratch;
     canvas.library = library;
     canvas.size = size;
+    canvas.past_bound = false;
     canvas.transforms.clear_with_capacity();
     canvas.transforms.append(transform);
     canvas.clips.clear_with_capacity();
@@ -700,6 +713,7 @@ void paint_color_glyph(FT_Library library, hb_font_t* font, u32 glyph_id, Gfx::A
         canvas.spare_layers.clear();
         canvas.spare_coverages.clear();
     }
+    return !canvas.past_bound;
 }
 
 }

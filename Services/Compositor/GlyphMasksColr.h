@@ -24,7 +24,8 @@ bool has_colr_glyph(hb_font_t*, u32 glyph_id);
 // Paints a glyph on the CPU into premultiplied BGRA pixels of the size, row by row: the paint graph of the glyph in the
 // COLR table where it has one, as HarfBuzz walks it, and else the outline of the glyph in the foreground color. The
 // matrix maps font units, with y up, to the pixels, with y down. FreeType renders the coverage of the outlines and clip
-// rectangles. The palette is the default one.
-void paint_color_glyph(FT_Library, hb_font_t*, u32 glyph_id, Gfx::AffineTransform const&, Gfx::Color foreground, Gfx::IntSize, Vector<u8>& bgra);
+// rectangles. The palette is the default one. Answers false where the glyph goes past a bound of the painter, as one
+// with too many stops in a color line, and then the pixels are not the glyph.
+bool paint_color_glyph(FT_Library, hb_font_t*, u32 glyph_id, Gfx::AffineTransform const&, Gfx::Color foreground, Gfx::IntSize, Vector<u8>& bgra);
 
 }
