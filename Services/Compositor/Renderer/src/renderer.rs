@@ -1653,6 +1653,22 @@ impl Renderer {
         Some(new_texture)
     }
 
+    /// Whether an allocation that the allocator report of the device names `label` can hold a texture that a move into
+    /// new memory replaces: a texture of `create_texture()` or `create_texture_like()`, an image with its mip levels,
+    /// or a page of an atlas or of the cache of shadows. The pool of blurs shares its label with that page.
+    pub fn may_hold_texture_that_moves(label: &str) -> bool {
+        matches!(
+            label,
+            "compositor_renderer texture"
+                | "compositor_renderer moved texture"
+                | "compositor_renderer image"
+                | "compositor_renderer mip levels"
+                | "compositor_renderer mask atlas"
+                | "compositor_renderer LCD mask atlas"
+                | "compositor_renderer blur"
+        )
+    }
+
     /// Moves the page of the cache of shadows into new memory, see `create_texture_like()`. The next flush copies it.
     pub fn move_shadow_page(&mut self) {
         if self.shadow_cache.as_mut().is_some_and(ShadowCache::move_page) {

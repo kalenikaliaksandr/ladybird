@@ -776,9 +776,9 @@ pub struct GpuComposition {
     memory_holders: RefCell<Vec<Weak<PaintingSurface>>>,
     /// Surfaces that got a texture of their own, see `move_textures_into_fewer_blocks()`.
     textured_surfaces: RefCell<Vec<Weak<PaintingSurface>>>,
-    /// After a move of textures that gave no block back, the bytes of the blocks of the allocator and of the room in
-    /// them that no resource used.
-    unproductive_move: Cell<Option<(u64, u64)>>,
+    /// After a move of textures, or a move that did not copy as it would give no block back, the bytes of the blocks of
+    /// the allocator and of the room in them that no resource used.
+    blocks_after_move: Cell<Option<(u64, u64)>>,
     /// The number of the next sweep of rule 11, and when the last one ran.
     next_memory_sweep: Cell<u64>,
     memory_swept_at: Cell<Instant>,
@@ -930,7 +930,7 @@ impl GpuComposition {
             retired_textures: RefCell::default(),
             memory_holders: RefCell::default(),
             textured_surfaces: RefCell::default(),
-            unproductive_move: Cell::new(None),
+            blocks_after_move: Cell::new(None),
             next_memory_sweep: Cell::new(0),
             memory_swept_at: Cell::new(Instant::now()),
             submissions_at_idle_check: Cell::new(0),
@@ -975,15 +975,20 @@ impl GpuComposition {
     /// first, and gives a block back to the device only when nothing is left in it. So after the textures of a burst of
     /// frames went, a few small textures that the last frames made can hold whole blocks. The new textures go into the
     /// blocks with room, and the blocks that held only moved textures go back. Where the new textures take a new block,
-    /// nothing moves, as the old ones would keep their blocks. Runs at idle only: with no painter open and no GPU work
-    /// pending, which a submission here would hand to the presentation out of order, see rule 8.
+    /// nothing moves, as the old ones would keep their blocks. Nothing moves either where each block either took a new
+    /// texture or holds something that does not move, as no block would go back: the copies would wake an idle GPU
+    /// for nothing. Runs at idle only: with no painter open and no GPU work pending, which a submission here would hand
+    /// to the presentation out of order, see rule 8.
     fn move_textures_into_fewer_blocks(&self) {
-        let Some((reserved, slack)) = self.allocator_blocks() else {
+        let Some(blocks_before) = self.device.generate_allocator_report() else {
             return;
         };
-        // After a move that gave no block back, the next one waits for other blocks or for more room.
+        let reserved = blocks_before.total_reserved_bytes;
+        let slack = reserved.saturating_sub(blocks_before.total_allocated_bytes);
+        // After a move, the next one waits for other blocks or for more room: a move right after a move finds the same
+        // blocks.
         let waits_for_room = self
-            .unproductive_move
+            .blocks_after_move
             .get()
             .is_some_and(|(reserved_after, slack_after)| {
                 reserved == reserved_after && slack < slack_after + MOVE_TEXTURES_AGAIN_AT_GROWTH
@@ -1047,13 +1052,13 @@ impl GpuComposition {
             };
             new_textures[*index] = renderer.create_texture_like(texture);
         }
-        if self
-            .allocator_blocks()
-            .is_none_or(|(reserved_now, _)| reserved_now > reserved)
-        {
+        let gives_block_back = self.device.generate_allocator_report().is_some_and(|blocks_after| {
+            blocks_after.total_reserved_bytes <= reserved && move_gives_block_back(&blocks_before, &blocks_after)
+        });
+        if !gives_block_back {
             drop(new_textures);
             drop(renderer);
-            self.unproductive_move.set(self.allocator_blocks());
+            self.blocks_after_move.set(Some((reserved, slack)));
             return;
         }
         let (mut moved, mut moved_bytes) = (0, 0);
@@ -1088,9 +1093,8 @@ impl GpuComposition {
         // The old textures go once the GPU is done with the copies, which the wait lets wgpu see.
         self.wait_for_gpu_work();
         self.renderer.borrow_mut().release_idle();
-        let (reserved_after, slack_after) = self.allocator_blocks().unwrap_or((reserved, slack));
-        self.unproductive_move
-            .set((reserved_after >= reserved).then_some((reserved_after, slack_after)));
+        self.blocks_after_move
+            .set(Some(self.allocator_blocks().unwrap_or((reserved, slack))));
         let mut frame = self.frame.borrow_mut();
         frame.moved_textures += moved;
         frame.moved_texture_bytes += moved_bytes;
@@ -3300,6 +3304,25 @@ fn draw_filtered(
         filter: Filter::Bilinear,
         replaces_every_pixel: false,
     })
+}
+
+/// Whether a move of textures gives a block of the allocator back, as the reports before and after the new textures
+/// were made tell: a block that took none of the new textures, and whose allocations all hold textures that move, is
+/// empty once the old textures go. Only new textures came in between, so a block that took one holds more allocations.
+fn move_gives_block_back(before: &wgpu::AllocatorReport, after: &wgpu::AllocatorReport) -> bool {
+    before.blocks.len() == after.blocks.len()
+        && before
+            .blocks
+            .iter()
+            .zip(&after.blocks)
+            .any(|(block_before, block_after)| {
+                let allocations = &before.allocations[block_before.allocations.clone()];
+                !allocations.is_empty()
+                    && block_after.allocations.len() == allocations.len()
+                    && allocations
+                        .iter()
+                        .all(|allocation| Renderer::may_hold_texture_that_moves(&allocation.name))
+            })
 }
 
 fn counters_between(earlier: &FrameCounters, later: &FrameCounters) -> FrameCounters {
