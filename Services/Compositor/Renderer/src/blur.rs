@@ -4,28 +4,24 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Gaussian blurs on the GPU with the kernels of Skia's CPU raster backend, and the textures that their passes use.
+//! Gaussian blurs on the GPU and the textures that their passes use.
 //!
-//! The kernels come from black-box measurements of Skia's output. Below sigma 2, Skia's blur image filter applies a
-//! sampled Gaussian with a radius of ceil(3 * sigma). From sigma 2 on, its image filter and its mask filter apply three
-//! box blurs of d = floor(sigma * 3 * sqrt(2 * pi) / 4 + 0.5) texels, as the SVG specification describes: for an odd d,
-//! three boxes centered on the texel; for an even d, two boxes of d texels half a texel left and right of the center,
-//! and one centered box of d + 1 texels. Below sigma 2, Skia's mask filter applies a kernel that is a little narrower
-//! than a Gaussian. The renderer applies the sampled Gaussian there too.
+//! At full resolution below sigma 2, the kernel is a sampled Gaussian with a radius of ceil(3 * sigma).
+//! From sigma 2 on, it is the convolution of three boxes, as described in the SVG specification.
+//! Let d = floor(sigma * 3 * sqrt(2 * pi) / 4 + 0.5). If d is odd, all three boxes have width d and are centered on
+//! the texel. If d is even, two boxes of width d are centered half a texel to each side, and one centered box has
+//! width d + 1.
 //!
 //! A blur pass applies the kernel of one axis, whose weights the renderer computes on the CPU and puts into a texture of
 //! floats. It loads the center texel, and takes each two taps next to each other with one bilinear sample between
 //! them, at the point where the filter gives each tap its weight. A pass over a region reads transparent texels outside
 //! it.
 //!
-//! The number of taps grows with sigma. So from sigma 2 * LEVEL_SIGMA on, a blur of a shadow runs at a coarser level,
-//! where each texel is the average of `scale` texels along the axis, and where sigma is still at least LEVEL_SIGMA
-//! texels; a blur of a filter does so from 2 * FILTER_LEVEL_SIGMA on. Each axis has its own scale. The result is read
-//! back with bilinear filtering. The averaging and the filtering blur too, so the kernel of the level has the variance
-//! of Skia's kernel minus theirs. It is three boxes of a width that need not be a whole number, so that it keeps the
-//! shape of Skia's kernel. Against Skia's kernel at full resolution, a blur at a level stays within 1 level of 8 bits
-//! for impulses, steps and boxes from LEVEL_SIGMA texels on, and within 2 from FILTER_LEVEL_SIGMA (see
-//! primitives-check).
+//! Each axis runs at the coarsest power-of-two scale where sigma is at least 6 texels for shadows or 3 for filters.
+//! The first coarser level starts at sigma 12 for shadows or 6 for filters, measured at full resolution. At a coarser
+//! level, each texel is the average of `scale` input texels along the axis. The result is read with bilinear filtering.
+//! The kernel uses three boxes of fractional width. Its variance is the variance of the full-resolution kernel minus
+//! the variance from averaging and filtering. The coarser levels can change pixel values by a few 8-bit levels.
 
 use crate::draw::IntRect;
 use crate::gpu;
@@ -42,10 +38,9 @@ const BOX_SIGMA: f64 = 2.0;
 /// A blur of a shadow runs at the coarsest level where sigma is still at least this many texels of the level.
 const LEVEL_SIGMA: f64 = 6.0;
 
-/// The same for the blurs of filters. A shadow keeps finer levels: each draw of a shadow reads its region again, also in
-/// later frames from the cache, and a region at a level costs a filtered read, while the passes of a filter run each
-/// time that it draws.
-const FILTER_LEVEL_SIGMA: f64 = 4.0;
+/// A filter or backdrop blur runs at the coarsest level where sigma is still at least this many texels of the level.
+/// The first coarser level starts at a sigma of 6 texels at full resolution.
+const FILTER_LEVEL_SIGMA: f64 = 3.0;
 
 /// A larger sigma counts as this one. Its kernel reaches about 1410 texels.
 pub(crate) const MAX_SIGMA: f64 = 500.0;
@@ -53,8 +48,8 @@ pub(crate) const MAX_SIGMA: f64 = 500.0;
 /// Skia's mask filter draws the shape without a blur at this sigma and below.
 const MASK_MINIMUM_SIGMA: f64 = 1.0 / 3.0;
 
-/// The most taps on either side of the center that a pass applies. The kernels below sigma 2 * LEVEL_SIGMA at full
-/// resolution, and those of the levels, have at most 36.
+/// The most taps on either side of the center that a pass accepts. The selected kernels need at most 33 for shadows
+/// and 18 for filters, including kernels at full resolution.
 pub(crate) const MAX_RADIUS: u32 = 48;
 
 /// The width of the texture of kernel weights, in texels of four 32-bit floats. blur.wgsl has the same value.
@@ -126,8 +121,8 @@ fn level_kernel(sigma: f64, scale: u32) -> Vec<f64> {
     if scale == 1 {
         return full_kernel(sigma);
     }
-    // A level is only used from sigma 2 * LEVEL_SIGMA on, where Skia applies three boxes. A box of n texels has a
-    // variance of (n^2 - 1) / 12, and the variances of the boxes add up.
+    // At a coarser level, the full-resolution kernel is three boxes. A box of n texels has a variance of
+    // (n^2 - 1) / 12. The variances of the boxes add up.
     let variance: f64 = box_widths(sigma)
         .iter()
         .map(|width| (width * width - 1) as f64 / 12.0)
