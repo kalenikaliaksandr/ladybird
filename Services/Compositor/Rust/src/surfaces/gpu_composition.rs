@@ -2689,10 +2689,10 @@ impl GpuComposition {
     }
 
     fn glyph_atlas_json(&self) -> String {
-        let (pages, page_bytes, mask_bytes, masks, run_fonts, strikes) = self.glyphs.borrow().usage();
+        let (pages, page_bytes, mask_bytes, masks, run_fonts, strikes, next_strike) = self.glyphs.borrow().usage();
         format!(
             "{{\"pages\":{pages},\"page_bytes\":{page_bytes},\"mask_bytes\":{mask_bytes},\"masks\":{masks},\
-             \"run_fonts\":{run_fonts},\"strikes\":{strikes}}}"
+             \"run_fonts\":{run_fonts},\"strikes\":{strikes},\"next_strike\":{next_strike}}}"
         )
     }
 

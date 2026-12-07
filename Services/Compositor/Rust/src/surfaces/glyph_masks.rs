@@ -343,6 +343,7 @@ pub struct GlyphCache {
     run_fonts: HashMap<RunFontKey, RunFont, BuildHasherDefault<FastHasher>>,
     strikes: HashMap<[u32; STRIKE_WORDS], Strike, BuildHasherDefault<FastHasher>>,
     next_strike: u32,
+    free_strike_indices: Vec<u32>,
     glyphs: FastMap<u64, GlyphSlot>,
     counters: GlyphCounters,
     /// How many times all masks were dropped, which makes the masks placed before invalid.
@@ -367,6 +368,7 @@ impl GlyphCache {
             run_fonts: HashMap::default(),
             strikes: HashMap::default(),
             next_strike: 0,
+            free_strike_indices: Vec::new(),
             glyphs: FastMap::default(),
             counters: GlyphCounters::default(),
             evictions: 0,
@@ -410,8 +412,8 @@ impl GlyphCache {
         [&self.atlas, &self.lcd_atlas, &self.color_atlas]
     }
 
-    /// The pages of the atlases, their bytes, the bytes of the masks in them, the masks, run fonts and strikes.
-    pub fn usage(&self) -> (usize, u64, u64, usize, usize, usize) {
+    /// The pages of the atlases, their bytes, the bytes of the masks in them, the masks, run fonts, strikes and next index.
+    pub fn usage(&self) -> (usize, u64, u64, usize, usize, usize, u32) {
         let atlases = self.atlases();
         let (bytes, used) = atlases
             .iter()
@@ -426,6 +428,7 @@ impl GlyphCache {
             self.glyphs.len(),
             self.run_fonts.len(),
             self.strikes.len(),
+            self.next_strike,
         )
     }
 
@@ -485,12 +488,16 @@ impl GlyphCache {
 
     /// Whether an atlas is still over both budgets or no strike index is left.
     pub fn needs_eviction(&self) -> bool {
-        self.next_strike >= STRIKE_COUNT
+        self.no_strike_index_left()
             || self
                 .atlases()
                 .map(atlas_bytes)
                 .iter()
                 .any(|&(pages, used)| pages > ATLAS_BUDGET_BYTES && used > ATLAS_EVICTION_TRIGGER_BYTES)
+    }
+
+    fn no_strike_index_left(&self) -> bool {
+        self.free_strike_indices.is_empty() && self.next_strike >= STRIKE_COUNT
     }
 
     /// Drops all masks and starts new atlases, and where no strike index is left, also the strikes.
@@ -499,9 +506,10 @@ impl GlyphCache {
         self.lcd_atlas = renderer.create_atlas(AtlasFormat::LcdMask);
         self.color_atlas = renderer.create_atlas(AtlasFormat::Color);
         self.glyphs.clear();
-        if self.next_strike >= STRIKE_COUNT {
+        if self.no_strike_index_left() {
             self.run_fonts.clear();
             self.strikes.clear();
+            self.free_strike_indices.clear();
             self.next_strike = 0;
         }
         self.counters.evictions += 1;
@@ -523,7 +531,7 @@ impl GlyphCache {
         run: &RunToPlace<'_>,
         placed: &mut Vec<PlacedMask>,
     ) -> Result<bool, RunFallback> {
-        let font = self.run_font(host, request, run.state.draws_lcd_text);
+        let font = self.run_font(host, request, run.state.draws_lcd_text)?;
         match font.drawing {
             GlyphRunDrawing::Masks => {}
             GlyphRunDrawing::Nothing => return Ok(false),
@@ -579,7 +587,12 @@ impl GlyphCache {
     }
 
     /// How the host draws the glyphs of runs of the font, as it answered for the same font before, or from the host.
-    fn run_font(&mut self, host: &FfiRasterHost, request: &FfiGlyphRun, draws_lcd_text: bool) -> RunFont {
+    fn run_font(
+        &mut self,
+        host: &FfiRasterHost,
+        request: &FfiGlyphRun,
+        draws_lcd_text: bool,
+    ) -> Result<RunFont, RunFallback> {
         let key = RunFontKey {
             context_id: request.context_id,
             resources: request.resources,
@@ -596,7 +609,7 @@ impl GlyphCache {
         };
         if let Some(font) = self.run_fonts.get_mut(&key) {
             font.last_frame = self.frame;
-            return *font;
+            return Ok(*font);
         }
         let mut answer = FfiGlyphRunFont::default();
         // SAFETY: The host outlives the cache, reads the run during the call, and writes the answer.
@@ -621,19 +634,26 @@ impl GlyphCache {
                     strike.index
                 }
                 None => {
-                    let index = self.next_strike;
-                    self.next_strike += 1;
+                    let index = if let Some(index) = self.free_strike_indices.pop() {
+                        index
+                    } else if self.next_strike < STRIKE_COUNT {
+                        let index = self.next_strike;
+                        self.next_strike += 1;
+                        index
+                    } else {
+                        // A page paint can take the last index before it ends.
+                        return Err(RunFallback::Mask);
+                    };
                     self.strikes.insert(answer.strike, Strike { index, users: 1 });
                     index
                 }
             };
         }
-        // NB: The host can hold the font later. A strike index runs out only after the run that takes the last one, see
-        //     `needs_eviction()`.
+        // NB: The host can hold the font later.
         if font.drawing != GlyphRunDrawing::UnknownFont {
             self.run_fonts.insert(key, font);
         }
-        font
+        Ok(font)
     }
 
     /// Finds the pixel and the mask of each glyph of the run, and requests the masks that are missing.
@@ -974,6 +994,7 @@ impl GlyphCache {
             }
             false
         });
+        self.free_strike_indices.extend(forgotten);
         self.counters.forgotten_masks += freed;
     }
 }
