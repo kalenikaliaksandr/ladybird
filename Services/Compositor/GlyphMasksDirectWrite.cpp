@@ -10,9 +10,11 @@
 #include <AK/NonnullOwnPtr.h>
 #include <AK/NumericLimits.h>
 #include <AK/ScopeGuard.h>
+#include <Compositor/GlyphMasksColr.h>
 #include <Compositor/GlyphMasksDirectWrite.h>
 #include <LibGfx/AffineTransform.h>
 #include <LibGfx/Font/Font.h>
+#include <LibGfx/Font/FontTable.h>
 #include <LibGfx/Font/Typeface.h>
 #include <LibGfx/Rect.h>
 
@@ -324,6 +326,10 @@ Gfx::IntRect covered_part(ReadonlyBytes pixels, Gfx::IntSize size, size_t bytes_
 void receive_covered_part(ReadonlyBytes pixels, Gfx::IntRect rect, size_t bytes_per_pixel, u8 const* coverage, size_t index, void* receiver, GlyphMaskReceiver receive)
 {
     auto covered = covered_part(pixels, rect.size(), bytes_per_pixel);
+    if (covered.width() > largest_mask_side || covered.height() > largest_mask_side) {
+        receive(receiver, index, { 0, 0, -1, -1 }, {});
+        return;
+    }
     if (covered.is_empty()) {
         receive(receiver, index, {}, {});
         return;
@@ -490,7 +496,37 @@ void render_emboldened_glyph(FT_Library library, hb_font_t* hb_font, u16 glyph, 
     receive_covered_part(pixels, { left, -(bottom + height), width, height }, 1, coverage, index, receiver, receive);
 }
 
-// FreeType renders the outlines of glyphs of a synthetic bold.
+// Paints the glyph into pixels around its extents, again with a larger margin where paint reaches an edge, and hands
+// its mask to the receiver. The matrix maps font units to pixels around the origin of the glyph.
+void make_painted_mask(FT_Library library, hb_font_t* hb_font, u32 glyph_id, Gfx::AffineTransform const& font_matrix, Gfx::Color color, size_t index, void* receiver, GlyphMaskReceiver receive)
+{
+    hb_glyph_extents_t extents {};
+    if (!hb_font_get_glyph_extents(hb_font, glyph_id, &extents) || extents.width == 0 || extents.height == 0) {
+        receive(receiver, index, {}, {});
+        return;
+    }
+    // NB: The extents run up from the top of the glyph.
+    Gfx::FloatRect extents_rect { static_cast<float>(extents.x_bearing), static_cast<float>(extents.y_bearing + extents.height), static_cast<float>(extents.width), static_cast<float>(-extents.height) };
+    auto bounds = Gfx::enclosing_int_rect(font_matrix.map(extents_rect));
+    auto& pixels = pixel_scratch();
+    for (int margin = 2;; margin *= 4) {
+        auto canvas = bounds.inflated(2 * margin, 2 * margin);
+        if (canvas.width() > largest_mask_side + 2 * margin || canvas.height() > largest_mask_side + 2 * margin) {
+            receive(receiver, index, { 0, 0, -1, -1 }, {});
+            return;
+        }
+        Gfx::AffineTransform matrix { font_matrix.a(), font_matrix.b(), font_matrix.c(), font_matrix.d(), font_matrix.e() - canvas.x(), font_matrix.f() - canvas.y() };
+        paint_color_glyph(library, hb_font, glyph_id, matrix, color, canvas.size(), pixels);
+        auto covered = covered_part(pixels, canvas.size(), 4);
+        bool touches_edge = !covered.is_empty() && (covered.left() == 0 || covered.top() == 0 || covered.right() == canvas.width() || covered.bottom() == canvas.height());
+        if (!touches_edge || margin >= 32) {
+            receive_covered_part(pixels, canvas, 4, nullptr, index, receiver, receive);
+            return;
+        }
+    }
+}
+
+// FreeType renders the outlines of glyphs of a synthetic bold, and the outlines and clips of glyphs in color.
 FT_Library freetype_library()
 {
     static FT_Library const library = [] {
@@ -572,6 +608,54 @@ void make_glyph_masks_with_direct_write(Gfx::Font const& font, RustFFI::FfiGlyph
         transform.dy = request.subpixel_y * 0.25f;
         if (!render_glyph(face, size, request.glyph_id, transform, settings, coverage, i, receiver, receive))
             left_over.append({ i, DirectWriteMaskFallback::GlyphNotRendered });
+    }
+}
+
+void make_color_glyph_masks_with_direct_write(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, void* receiver, GlyphMaskReceiver receive, Vector<DirectWriteLeftOver>& left_over)
+{
+    auto leave_all = [&](DirectWriteMaskFallback reason) {
+        for (size_t i = 0; i < requests.size(); ++i)
+            left_over.append({ i, reason });
+    };
+    if (run.matrix_skew_x != 0 || run.matrix_skew_y != 0 || !(run.matrix_scale_x > 0) || !(run.matrix_scale_y > 0)) {
+        leave_all(DirectWriteMaskFallback::ColorGlyphsTransformed);
+        return;
+    }
+    auto size = font.pixel_size() * run.scale;
+    if (!(size > 0)) {
+        for (size_t i = 0; i < requests.size(); ++i)
+            receive(receiver, i, {}, {});
+        return;
+    }
+    auto* library = freetype_library();
+    if (!library) {
+        leave_all(DirectWriteMaskFallback::FaceNotLoaded);
+        return;
+    }
+    // HarfBuzz reads the paint graphs and the outlines in font units, with the variations of the font.
+    auto* hb_font = create_font_in_units(font);
+    ScopeGuard destroy_hb_font = [&] { hb_font_destroy(hb_font); };
+    auto* hb_face = hb_font_get_face(hb_font);
+    bool has_bitmaps = Gfx::face_has_table(hb_face, Gfx::FourCC { "CBDT" }) || Gfx::face_has_table(hb_face, Gfx::FourCC { "sbix" });
+
+    // Font units, y up, to pixels around the origin of the glyph, y down.
+    auto units_per_em = static_cast<float>(hb_face_get_upem(hb_face));
+    auto x_scale = size / units_per_em * run.matrix_scale_x;
+    auto y_scale = size / units_per_em * run.matrix_scale_y;
+    auto skew = synthetic_skew(font);
+    for (size_t i = 0; i < requests.size(); ++i) {
+        auto const& request = requests[i];
+        if (has_bitmaps && !has_colr_glyph(hb_font, request.glyph_id)) {
+            auto* blob = hb_ot_color_glyph_reference_png(hb_font, request.glyph_id);
+            bool has_bitmap = hb_blob_get_length(blob) > 0;
+            hb_blob_destroy(blob);
+            if (has_bitmap) {
+                left_over.append({ i, DirectWriteMaskFallback::ColorBitmaps });
+                continue;
+            }
+        }
+        Gfx::AffineTransform font_matrix { x_scale, 0, -skew * x_scale, -y_scale, request.subpixel_x * 0.25f, request.subpixel_y * 0.25f };
+        make_painted_mask(library, hb_font, request.glyph_id, font_matrix, color.with_alpha(255), i, receiver, receive);
     }
 }
 

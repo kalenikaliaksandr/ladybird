@@ -37,6 +37,7 @@
 #    include <LibCompositing/DisplayList/DisplayListResources.h>
 #elif defined(AK_OS_WINDOWS)
 #    include <Compositor/GlyphMasksDirectWrite.h>
+#    include <LibGfx/Font/FontTable.h>
 #endif
 
 #include <core/SkCanvas.h>
@@ -311,7 +312,7 @@ constexpr StringView color_classes_name = "by_color_class"sv;
 #    elif defined(AK_OS_WINDOWS)
 using PlatformMaskFallback = DirectWriteMaskFallback;
 constexpr StringView platform_producer = "direct_write"sv;
-constexpr Array<StringView, to_underlying(DirectWriteMaskFallback::Count)> fallback_names { "no_font_data"sv, "face_not_loaded"sv, "glyph_not_rendered"sv };
+constexpr Array<StringView, to_underlying(DirectWriteMaskFallback::Count)> fallback_names { "no_font_data"sv, "face_not_loaded"sv, "glyph_not_rendered"sv, "color_glyphs_transformed"sv, "color_bitmaps"sv };
 constexpr StringView color_classes_name = "by_luminance_class"sv;
 #    else
 using PlatformMaskFallback = FreeTypeMaskFallback;
@@ -393,6 +394,9 @@ struct GlyphMaskTotals {
     u64 bitmap_masks_from_platform { 0 };
     u64 bitmap_masks_left_to_skia { 0 };
 #    else
+    // Of all masks, those of fonts with glyphs in color, by who made them.
+    u64 color_masks_from_platform { 0 };
+    u64 color_masks_left_to_skia { 0 };
     // The runs of the fonts of tests, which Skia draws with FreeType, and the masks of those runs.
     u64 runs_of_test_fonts { 0 };
     u64 masks_of_test_fonts { 0 };
@@ -432,7 +436,8 @@ void log_totals()
     builder.appendff(",\"color_masks\":{{\"from_freetype\":{},\"left_to_skia\":{}}},\"bitmap_masks\":{{\"from_freetype\":{},\"left_to_skia\":{}}}",
         totals.color_masks_from_platform, totals.color_masks_left_to_skia, totals.bitmap_masks_from_platform, totals.bitmap_masks_left_to_skia);
 #    else
-    builder.appendff(",\"test_fonts\":{{\"runs\":{},\"masks\":{}}}", totals.runs_of_test_fonts, totals.masks_of_test_fonts);
+    builder.appendff(",\"color_masks\":{{\"from_direct_write\":{},\"left_to_skia\":{}}},\"test_fonts\":{{\"runs\":{},\"masks\":{}}}",
+        totals.color_masks_from_platform, totals.color_masks_left_to_skia, totals.runs_of_test_fonts, totals.masks_of_test_fonts);
 #    endif
     if (totals.timed_masks > 0) {
         builder.appendff(",\"timed_masks\":{},\"{}_us_per_mask\":{:.3},\"skia_us_per_mask\":{:.3}", totals.timed_masks, platform_producer,
@@ -951,10 +956,18 @@ static bool direct_write_makes_masks()
     return mask_producer() != MaskProducer::Skia && font_rasterizer() == FontRasterizer::Platform;
 }
 
-static ByteString direct_write_settings_label(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run)
+static ByteString direct_write_settings_label(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, bool in_color)
 {
     StringBuilder builder;
-    builder.append(run.canvas_text ? "canvas"sv : "page"sv);
+    if (in_color) {
+        builder.append("color"sv);
+        for (auto tag : { "COLR"sv, "CBDT"sv, "sbix"sv, "SVG "sv }) {
+            if (Gfx::face_has_table(font.typeface().harfbuzz_typeface(), Gfx::FourCC { tag.characters_without_null_termination() }))
+                builder.appendff("+{}", tag.trim_whitespace());
+        }
+    } else {
+        builder.append(run.canvas_text ? "canvas"sv : "page"sv);
+    }
     if (font.synthesis().bold)
         builder.append("+bold"sv);
     if (font.synthesis().oblique_angle != 0)
@@ -966,9 +979,9 @@ static ByteString direct_write_settings_label(Gfx::Font const& font, RustFFI::Ff
     return builder.to_byte_string();
 }
 
-// Makes the masks with DirectWrite, and those that DirectWrite leaves over with Skia. Answers false where Skia makes
-// all.
-static bool make_glyph_masks_from_direct_write(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, void* receiver, GlyphMaskReceiver receive)
+// Makes the masks with DirectWrite, or with HarfBuzz for glyphs in color, and those that are left over with Skia.
+// Answers false where Skia makes all.
+static bool make_glyph_masks_from_direct_write(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, bool in_color, void* receiver, GlyphMaskReceiver receive)
 {
     auto& totals = ::Compositor::totals();
     if (!direct_write_makes_masks()) {
@@ -980,20 +993,26 @@ static bool make_glyph_masks_from_direct_write(Gfx::Font const& font, RustFFI::F
         return false;
     }
     ++totals.runs;
+    auto* make_with_direct_write = in_color ? make_color_glyph_masks_with_direct_write : make_glyph_masks_with_direct_write;
     Vector<DirectWriteLeftOver> left_over;
     if (mask_producer() == MaskProducer::Platform) {
-        make_glyph_masks_with_direct_write(font, run, color, requests, receiver, receive, left_over);
-        receive_left_over_masks(font, run, color, requests, left_over, receiver, receive);
+        make_with_direct_write(font, run, color, requests, receiver, receive, left_over);
+        receive_left_over_masks(font, run, color, requests, left_over, receiver, receive, in_color);
     } else {
         auto make_with_platform = [&](void* masks, GlyphMaskReceiver capture) {
-            make_glyph_masks_with_direct_write(font, run, color, requests, masks, capture, left_over);
+            make_with_direct_write(font, run, color, requests, masks, capture, left_over);
             return left_over.is_empty();
         };
-        make_glyph_masks_differentially(font, run, color, requests, false, luminance_class_of(color), direct_write_settings_label(font, run), "DirectWrite"sv, make_with_platform, receiver, receive);
+        auto color_class = in_color ? 0 : luminance_class_of(color);
+        make_glyph_masks_differentially(font, run, color, requests, in_color, color_class, direct_write_settings_label(font, run, in_color), "DirectWrite"sv, make_with_platform, receiver, receive);
     }
     for (auto const& left : left_over)
         ++totals.masks_left_to_skia[to_underlying(left.reason)];
     totals.masks_from_platform += requests.size() - left_over.size();
+    if (in_color) {
+        totals.color_masks_from_platform += requests.size() - left_over.size();
+        totals.color_masks_left_to_skia += left_over.size();
+    }
     log_totals_if_due();
     return true;
 }
@@ -1030,13 +1049,16 @@ void log_glyph_mask_totals_before_exit()
 void make_glyph_masks(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, Gfx::Color color, ReadonlySpan<RustFFI::FfiGlyphMaskRequest> requests, void* receiver, GlyphMaskReceiver receive)
 {
     // Each glyph of a font with glyphs in color is drawn alone, and the mask keeps its pixels: by CoreText on macOS, by
-    // FreeType and HarfBuzz on Linux, and by Skia elsewhere.
+    // FreeType and HarfBuzz on Linux, by HarfBuzz and FreeType on Windows, and by Skia elsewhere.
     if (font_has_color_glyphs(font)) {
 #if defined(AK_OS_MACOS)
         if (make_glyph_masks_from_core_text(font, run, color, requests, true, receiver, receive))
             return;
 #elif defined(AK_OS_LINUX) && defined(USE_FONTCONFIG)
         if (make_color_glyph_masks_from_freetype(font, run, color, requests, receiver, receive))
+            return;
+#elif defined(AK_OS_WINDOWS)
+        if (make_glyph_masks_from_direct_write(font, run, color, requests, true, receiver, receive))
             return;
 #endif
         make_glyph_masks_with_skia(font, run, color, requests, receiver, receive, true);
@@ -1056,7 +1078,7 @@ void make_glyph_masks(Gfx::Font const& font, RustFFI::FfiGlyphRun const& run, Gf
     if (make_glyph_masks_from_freetype(font, run, color, requests, receiver, receive))
         return;
 #elif defined(AK_OS_WINDOWS)
-    if (make_glyph_masks_from_direct_write(font, run, color, requests, receiver, receive))
+    if (make_glyph_masks_from_direct_write(font, run, color, requests, false, receiver, receive))
         return;
 #endif
     make_glyph_masks_with_skia(font, run, color, requests, receiver, receive);
