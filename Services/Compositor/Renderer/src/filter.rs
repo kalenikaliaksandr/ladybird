@@ -1175,7 +1175,7 @@ impl<'a> Runner<'_, 'a> {
                 Some(mirror) => (mirror, BlurEdge::Mirror),
                 None => (edges, BlurEdge::Clamp),
             };
-            self.prepare(&image, edge, rect, BlurFormat::Color, (1, 1), color);
+            self.prepare(&image, edge, rect, BlurFormat::Color, (1, 1), color)?;
             self.done_with(&image);
             image = Image {
                 colors: image.colors,
@@ -1199,7 +1199,7 @@ impl<'a> Runner<'_, 'a> {
                 BlurFormat::Color,
                 (1, 1),
                 [0.0; 4],
-            );
+            )?;
             self.done_with(&image);
             image = Image {
                 colors: image.colors,
@@ -1233,7 +1233,7 @@ impl<'a> Runner<'_, 'a> {
         format: BlurFormat,
         scale: (u32, u32),
         base: [f32; 4],
-    ) {
+    ) -> Result<(), DoesNotFit> {
         // A pass into a texture of one byte per texel keeps the alpha alone.
         let alpha_only = format == BlurFormat::Mask;
         let level = [
@@ -1243,10 +1243,10 @@ impl<'a> Runner<'_, 'a> {
             (rect[3] - rect[1] + i64::from(scale.1) - 1) / i64::from(scale.1),
         ];
         let mut instance = BlurInstance::new(
-            to_int_rect(level),
+            to_int_rect(level).ok_or(DoesNotFit)?,
             self.pass_size(),
             [(rect[0] - image.origin.0) as i32, (rect[1] - image.origin.1) as i32],
-            to_int_rect(shift(source, -image.origin.0, -image.origin.1)),
+            to_int_rect(shift(source, -image.origin.0, -image.origin.1)).ok_or(DoesNotFit)?,
             blur::prepare_params(edge, alpha_only, scale),
             base,
         );
@@ -1261,6 +1261,7 @@ impl<'a> Runner<'_, 'a> {
             instance: self.push_blur_instance(instance),
         };
         self.push_draw(draw);
+        Ok(())
     }
 
     /// An image that holds all texels of `rect`, transparent where the image is: the image itself if it does, else a
@@ -1295,7 +1296,7 @@ impl<'a> Runner<'_, 'a> {
         let target = self.begin(rect, BlurFormat::Color, [0.0; 4])?;
         if let Some(output) = intersect(image.rect, rect) {
             let instance = BlurInstance::new(
-                to_int_rect(shift(output, -rect[0], -rect[1])),
+                to_int_rect(shift(output, -rect[0], -rect[1])).ok_or(DoesNotFit)?,
                 self.pass_size(),
                 [(output[0] - level.corner.0) as i32, (output[1] - level.corner.1) as i32],
                 level.place,
@@ -1784,9 +1785,9 @@ impl<'a> Runner<'_, 'a> {
         };
         let base = image.clamp.map_or([0.0; 4], |(_, color)| color);
         let mut current = self.begin(level, format, [0.0; 4])?;
-        self.prepare(&image, (source, edge), read, format, scale, base);
+        self.prepare(&image, (source, edge), read, format, scale, base)?;
         self.done_with(&image);
-        let place = to_int_rect(shift(level, -level[0], -level[1]));
+        let place = to_int_rect(shift(level, -level[0], -level[1])).ok_or(DoesNotFit)?;
         for (kernel, vertical) in [(kernel_x, false), (kernel_y, true)] {
             let Some(kernel) = kernel else {
                 continue;
@@ -1831,7 +1832,7 @@ impl<'a> Runner<'_, 'a> {
         // The written texels, moved by the shadow, in texels of the result.
         if let Some(output) = intersect(shift(written, offset.0, offset.1), bounds) {
             let instance = BlurInstance::new(
-                to_int_rect(shift(output, -bounds[0], -bounds[1])),
+                to_int_rect(shift(output, -bounds[0], -bounds[1])).ok_or(DoesNotFit)?,
                 self.pass_size(),
                 [
                     (output[0] - offset.0 - read[0]) as i32,

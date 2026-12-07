@@ -30,15 +30,19 @@ pub(crate) fn outset(edges: Edges, x: i64, y: i64) -> Edges {
     [edges[0] - x, edges[1] - y, edges[2] + x, edges[3] + y]
 }
 
-/// The rect of edges whose values fit i32.
+/// The rect if its corners and sides fit i32. The edges are already whole pixels.
 #[inline]
-pub(crate) fn to_int_rect(edges: Edges) -> IntRect {
-    IntRect::new(
-        edges[0] as i32,
-        edges[1] as i32,
-        (edges[2] - edges[0]) as i32,
-        (edges[3] - edges[1]) as i32,
-    )
+pub(crate) fn to_int_rect([left, top, right, bottom]: Edges) -> Option<IntRect> {
+    let left = i32::try_from(left).ok()?;
+    let top = i32::try_from(top).ok()?;
+    let right = i32::try_from(right).ok()?;
+    let bottom = i32::try_from(bottom).ok()?;
+    Some(IntRect::new(
+        left,
+        top,
+        right.checked_sub(left)?,
+        bottom.checked_sub(top)?,
+    ))
 }
 
 /// A 3x3 matrix, row by row, that maps a column vector.

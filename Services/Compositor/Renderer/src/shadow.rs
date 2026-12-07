@@ -107,8 +107,8 @@ impl ShadowInstance {
             (place.x + place.width) as f32,
             (place.y + place.height) as f32,
         ];
-        self.params[2] = (place.x - clip_region.x) as u32;
-        self.params[3] = (place.y - clip_region.y) as u32;
+        self.params[2] = place.x.wrapping_sub(clip_region.x) as u32;
+        self.params[3] = place.y.wrapping_sub(clip_region.y) as u32;
     }
 
     pub(crate) fn set_draw_clip(&mut self, clip: u32) {
@@ -264,11 +264,18 @@ pub(crate) struct ShadowJob<'a> {
 impl ShadowJob<'_> {
     /// The size of the region at its level.
     pub(crate) fn level_size(&self) -> (u32, u32) {
-        let scale = self.scale as i32;
         (
-            (self.region.width + scale - 1) as u32 / self.scale,
-            (self.region.height + scale - 1) as u32 / self.scale,
+            (self.region.width as u32).div_ceil(self.scale),
+            (self.region.height as u32).div_ceil(self.scale),
         )
+    }
+
+    /// Whether the region at its level and any region at full resolution fit the largest side.
+    fn fits_region(&self, side: u32) -> bool {
+        let (width, height) = self.level_size();
+        width <= side
+            && height <= side
+            && (!self.needs_staging() || (self.region.width as u32 <= side && self.region.height as u32 <= side))
     }
 
     /// True if the shape is drawn at full resolution and then averaged down to the level.
@@ -698,7 +705,7 @@ pub(crate) fn plan<'a>(
             }
         }
     }
-    let drawn_rect = to_int_rect(drawn);
+    let drawn_rect = to_int_rect(drawn).ok_or(Dropped)?;
     let clip_x = |x: i64| limits.target.clip_x(x as f64) as f32;
     let clip_y = |y: i64| limits.target.clip_y(y as f64) as f32;
     instance.clip_rect = [clip_x(drawn[0]), clip_y(drawn[1]), clip_x(drawn[2]), clip_y(drawn[3])];
@@ -706,7 +713,7 @@ pub(crate) fn plan<'a>(
 
     let mut jobs = [None, None];
     if let Some((coverage, clip_drawn)) = clip_coverage {
-        let region = to_int_rect(clip_drawn);
+        let region = to_int_rect(clip_drawn).ok_or(Dropped)?;
         if region.width as u32 > limits.max_region_side || region.height as u32 > limits.max_region_side {
             return Err(Dropped);
         }
@@ -745,15 +752,13 @@ pub(crate) fn plan<'a>(
     };
     let whole = outset(shape_bounds, reach, reach);
     let cut = union(drawn, input);
-    let area = |edges: Edges| (edges[2] - edges[0]) * (edges[3] - edges[1]);
-    let whole_is_cheap = area(whole) <= 2 * area(cut) || area(whole) <= SMALL_REGION_TEXELS * i64::from(scale * scale);
-    let in_range = whole.iter().all(|edge| i32::try_from(*edge).is_ok());
-    let (region, input) = if whole_is_cheap && in_range {
-        (whole, shape_bounds)
-    } else {
-        (cut, input)
+    let area = |edges: Edges| i128::from(edges[2] - edges[0]) * i128::from(edges[3] - edges[1]);
+    let whole_is_cheap =
+        area(whole) <= 2 * area(cut) || area(whole) <= i128::from(SMALL_REGION_TEXELS) * i128::from(scale).pow(2);
+    let (region, input) = match to_int_rect(whole) {
+        Some(region) if whole_is_cheap => (region, shape_bounds),
+        _ => (to_int_rect(cut).ok_or(Dropped)?, input),
     };
-    let region = to_int_rect(region);
     let (shape, needs_scissor) = match shadow.shape {
         ShadowShape::RoundedRect(rounded) => (
             JobShape::RoundedRect {
@@ -783,10 +788,7 @@ pub(crate) fn plan<'a>(
         instance: 0,
         is_clip: false,
     };
-    let (level_width, level_height) = job.level_size();
-    let staging_too_large = job.needs_staging()
-        && (region.width as u32 > limits.max_region_side || region.height as u32 > limits.max_region_side);
-    if level_width > limits.max_region_side || level_height > limits.max_region_side || staging_too_large {
+    if !job.fits_region(limits.max_region_side) {
         return Err(Dropped);
     }
     instance.mask_offset = [drawn_rect.x - region.x, drawn_rect.y - region.y];
@@ -1307,15 +1309,12 @@ fn content_request<'a>(
     let scale = blur::level_scale(sigma);
     let kernel = kernels.kernel(sigma, scale)?;
     let reach = i64::from(blur::reach(kernel, scale));
-    let region = outset(bounds, reach, reach);
-    if !region.iter().all(|edge| i32::try_from(*edge).is_ok()) {
-        return None;
-    }
+    let region = to_int_rect(outset(bounds, reach, reach))?;
     let (hash, length) = content_hash(&shape, bounds, hasher);
     let key = [kind | u64::from(scale) << 8, sigma.to_bits(), hash, length, 0, 0, 0, 0];
     let job = ShadowJob {
         shape,
-        region: to_int_rect(region),
+        region,
         scale,
         kernel: Some(kernel),
         needs_scissor: false,
@@ -1479,7 +1478,7 @@ pub(crate) fn plan_cached<'a>(
                     radii: small_radii,
                     transform: Transform::IDENTITY,
                 },
-                region: to_int_rect(region),
+                region: to_int_rect(region)?,
                 scale,
                 kernel: Some(kernel),
                 needs_scissor: false,
@@ -1538,12 +1537,15 @@ pub(crate) fn plan_cached<'a>(
             (request, drawn)
         }
     };
+    if !shape.job.fits_region(limits.max_region_side) {
+        return None;
+    }
     let is_rounded_rect = matches!(shadow.shape, ShadowShape::RoundedRect(_) | ShadowShape::Ring { .. });
     if !is_rounded_rect {
         // Coverage and masks are in target pixels, and read their region at whole pixels unless it is at a level.
         let region = shape.job.region;
-        data[1] = [1.0, 0.0, -region.x as f32, shape.job.scale as f32];
-        data[2] = [0.0, 1.0, -region.y as f32, 0.0];
+        data[1] = [1.0, 0.0, -(region.x as f32), shape.job.scale as f32];
+        data[2] = [0.0, 1.0, -(region.y as f32), 0.0];
         if shape.job.scale == 1 {
             mode |= MODE_EXACT;
         }
@@ -1590,19 +1592,20 @@ pub(crate) fn plan_cached<'a>(
                     if inside {
                         drawn = intersect(drawn, bounds)?;
                     }
-                    if !bounds.iter().all(|edge| i32::try_from(*edge).is_ok()) {
-                        return None;
-                    }
+                    let region = to_int_rect(bounds)?;
                     let (hash, length) = content_hash(&JobShape::Coverage(coverage), bounds, hasher());
                     let job = ShadowJob {
                         shape: JobShape::Coverage(coverage),
-                        region: to_int_rect(bounds),
+                        region,
                         scale: 1,
                         kernel: Some(kernels.kernel(0.0, 1)?),
                         needs_scissor: false,
                         instance: 0,
                         is_clip: false,
                     };
+                    if !job.fits_region(limits.max_region_side) {
+                        return None;
+                    }
                     let key = [KEY_CLIP, 0, hash, length, 0, 0, 0, 0];
                     clip = Some(CacheRequest { key, job });
                     if inside {

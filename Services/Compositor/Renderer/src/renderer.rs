@@ -5171,7 +5171,7 @@ impl<'a> Batches<'a> {
     fn add_coverage_quads(
         &mut self,
         coverage: &Coverage,
-        offset: (i32, i32),
+        offset: (i64, i64),
         place: impl Fn(&Self, IntRect) -> Option<bool>,
         mut push: impl FnMut(&mut Self, (IntRect, QuadKind, u32, bool), Option<u32>),
     ) {
@@ -5179,7 +5179,13 @@ impl<'a> Batches<'a> {
             let Some(rect) = coverage.target_rect(&quad) else {
                 continue;
             };
-            let rect = IntRect::new(rect.x + offset.0, rect.y + offset.1, rect.width, rect.height);
+            let (Ok(x), Ok(y)) = (
+                i32::try_from(i64::from(rect.x) + offset.0),
+                i32::try_from(i64::from(rect.y) + offset.1),
+            ) else {
+                continue;
+            };
+            let rect = IntRect::new(x, y, rect.width, rect.height);
             let Some(inside) = place(self, rect) else {
                 continue;
             };
@@ -6184,7 +6190,7 @@ impl<'a> Batches<'a> {
                 let overlapping = |_: &Self, rect: IntRect| overlaps(rect, place).then_some(false);
                 self.add_coverage_quads(
                     coverage,
-                    offset,
+                    (i64::from(offset.0), i64::from(offset.1)),
                     overlapping,
                     |batches, (rect, kind, source, _), texture| {
                         let instance = page_quad(rect, kind, source, [1.0; 4], page_size);
@@ -6452,7 +6458,7 @@ impl<'a> Batches<'a> {
         else {
             return false;
         };
-        let limits = shadow::Limits::new(self.scissor, self.space, self.max_region_side);
+        let limits = shadow::Limits::new(self.scissor, self.space, cache.max_region_side());
         let Some(planned) = shadow::plan_cached(shadow, &limits, &mut self.kernels, || cache.hasher()) else {
             return false;
         };
@@ -6476,7 +6482,12 @@ impl<'a> Batches<'a> {
         data[0] = edges(shape_place);
         if let Some((place, region)) = clip_place {
             data[4] = edges(place);
-            data[5] = [(place.x - region.x) as f32, (place.y - region.y) as f32, 0.0, 0.0];
+            data[5] = [
+                (i64::from(place.x) - i64::from(region.x)) as f32,
+                (i64::from(place.y) - i64::from(region.y)) as f32,
+                0.0,
+                0.0,
+            ];
         }
         let first = self.gradient_texels.len() as u32;
         self.gradient_texels.extend_from_slice(&data[..texels]);
@@ -7022,7 +7033,10 @@ impl<'a> Batches<'a> {
                 if subtract {
                     return;
                 }
-                let offset = (target.x - region.x, target.y - region.y);
+                let offset = (
+                    i64::from(target.x) - i64::from(region.x),
+                    i64::from(target.y) - i64::from(region.y),
+                );
                 let overlapping = |_: &Self, rect: IntRect| overlaps(rect, target).then_some(false);
                 self.add_coverage_quads(
                     coverage,
@@ -7043,12 +7057,13 @@ impl<'a> Batches<'a> {
                         continue;
                     };
                     let size = mask.location.rect;
-                    let rect = IntRect::new(
-                        mask.x - region.x + target.x,
-                        mask.y - region.y + target.y,
-                        size.width,
-                        size.height,
-                    );
+                    let (Ok(x), Ok(y)) = (
+                        i32::try_from(i64::from(mask.x) - i64::from(region.x) + i64::from(target.x)),
+                        i32::try_from(i64::from(mask.y) - i64::from(region.y) + i64::from(target.y)),
+                    ) else {
+                        continue;
+                    };
+                    let rect = IntRect::new(x, y, size.width, size.height);
                     if !overlaps(rect, target) {
                         continue;
                     }
