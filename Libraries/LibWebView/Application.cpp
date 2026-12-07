@@ -2461,12 +2461,18 @@ void Application::relaunch_compositor_process(bool counts_as_crash)
     if (counts_as_crash) {
         constexpr size_t max_compositor_restart_count = 3;
         if (m_compositor_restart_count >= max_compositor_restart_count) {
-            if (!m_platform_feature_decisions->is_enabled(PlatformFeatures::Feature::GpuPainting)) {
+            // Each step paints with less of what crashed: first on the CPU instead of the GPU, then without wgpu, which
+            // on the CPU runs the same renderer as on the GPU.
+            if (m_platform_feature_decisions->is_enabled(PlatformFeatures::Feature::GpuPainting)) {
+                warnln("Compositor process crashed repeatedly while painting on the GPU, painting on the CPU instead");
+                m_feature_runtime_failures.set(PlatformFeatures::Feature::GpuPainting, "The Compositor crashed repeatedly while painting on the GPU"_string);
+            } else if (m_platform_feature_decisions->is_enabled(PlatformFeatures::Feature::WgpuPainting)) {
+                warnln("Compositor process crashed repeatedly while painting through wgpu, painting without it instead");
+                m_feature_runtime_failures.set(PlatformFeatures::Feature::WgpuPainting, "The Compositor crashed repeatedly while painting through wgpu"_string);
+            } else {
                 warnln("Compositor process crashed repeatedly, crashing Browser");
                 VERIFY_NOT_REACHED();
             }
-            warnln("Compositor process crashed repeatedly while painting on the GPU, painting on the CPU instead");
-            m_feature_runtime_failures.set(PlatformFeatures::Feature::GpuPainting, "The Compositor crashed repeatedly while painting on the GPU"_string);
             reevaluate_platform_features();
             m_compositor_restart_count = 0;
         }
