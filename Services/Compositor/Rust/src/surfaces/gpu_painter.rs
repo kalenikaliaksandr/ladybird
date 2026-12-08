@@ -3318,15 +3318,14 @@ impl<'a> GpuPainter<'a> {
             }
             DisplayListCommandType::DrawTiledDecodedImageFrame => {
                 let command = command::<DrawTiledDecodedImageFrame>(call).ok_or(LeafFallback::Shape)?;
-                if command.apply_force_dark {
-                    return Err(LeafFallback::ImageForceDark);
-                }
                 if !state.is_scale_translate {
                     return Err(LeafFallback::Matrix);
                 }
                 let Some(copies) = image_draws::tile_copies(&command, state, clip)? else {
                     return Ok(None);
                 };
+                let blend_mode = BlendMode::SourceOver;
+                let force_dark = self.image_forces_dark(command.apply_force_dark, command.frame_id.0, blend_mode)?;
                 let texture = self.image_frame_texture(command.frame_id.0)?;
                 let filter = image_draws::filter_of(command.scaling_mode);
                 for destination in copies.rects() {
@@ -3340,8 +3339,12 @@ impl<'a> GpuPainter<'a> {
                         transform: Transform::IDENTITY,
                         filter,
                         antialias: true,
-                        blend_mode: BlendMode::SourceOver,
+                        blend_mode,
                     });
+                }
+                if force_dark {
+                    self.draw_images_forced_dark(&place_clip(copies.scissor), blend_mode)?;
+                    return Ok(None);
                 }
                 return Ok(Some((copies.scissor, NativeDraw::Images)));
             }
@@ -3592,11 +3595,13 @@ impl<'a> GpuPainter<'a> {
     /// the target with the blend mode.
     fn draw_images_forced_dark(&mut self, placement: &Placement, blend_mode: BlendMode) -> Result<(), LeafFallback> {
         let mut bounds = placement.scissor;
-        if let Some(ImageDraw {
-            shape: ImageShape::Rect { destination, .. },
-            transform,
-            ..
-        }) = self.image_draws.first()
+        if let [
+            ImageDraw {
+                shape: ImageShape::Rect { destination, .. },
+                transform,
+                ..
+            },
+        ] = self.image_draws.as_slice()
             && let Some(affine) = native_clips::affine_of(&FloatMatrix4x4 {
                 elements: transform.elements,
             })
