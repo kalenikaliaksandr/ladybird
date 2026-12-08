@@ -366,7 +366,7 @@ impl Stroker<'_> {
         }
         if points.len() < 2 {
             if let Some(point) = points.first() {
-                self.add_dot(point.point);
+                self.add_dot(point.point, point.outgoing);
             }
             return;
         }
@@ -580,18 +580,25 @@ impl Stroker<'_> {
         }
     }
 
-    /// A polyline that goes nowhere: round caps make it a circle, and square caps a square along the x axis.
-    fn add_dot(&mut self, point: Point) {
+    /// A circle or a square at a zero-length dash or subpath. Without a direction, the square is horizontal.
+    fn add_dot(&mut self, point: Point, direction: Point) {
         match self.style.cap_style {
             CapStyle::Butt => {}
             CapStyle::Round => self.add_circle(point, self.half_thickness),
             CapStyle::Square => {
-                let half = self.half_thickness;
+                let direction = if direction == Point::default() || !direction.x.is_finite() || !direction.y.is_finite()
+                {
+                    Point::new(1.0, 0.0)
+                } else {
+                    direction
+                };
+                let along = direction.scaled(self.half_thickness);
+                let across = normal(direction).scaled(self.half_thickness);
                 self.add_convex_polygon(&[
-                    Point::new(point.x - half, point.y - half),
-                    Point::new(point.x + half, point.y - half),
-                    Point::new(point.x + half, point.y + half),
-                    Point::new(point.x - half, point.y + half),
+                    point.minus(along).minus(across),
+                    point.plus(along).minus(across),
+                    point.plus(along).plus(across),
+                    point.minus(along).plus(across),
                 ]);
             }
         }
