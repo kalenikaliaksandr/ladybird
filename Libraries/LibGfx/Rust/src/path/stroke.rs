@@ -20,8 +20,8 @@
 //! makes no miter where the path turns back to within 1.27 degrees of its direction, whatever the limit, as
 //! the painter draws such a join. The union of its pieces is the same area otherwise. Some pieces can still
 //! overlap, as where the lines at a corner are too short for the bands to meet within them, a round join is a
-//! whole circle, or the caps of dashes reach each other. There, the bands are not cut, and it tells that some
-//! pieces overlap.
+//! whole circle, or the caps of dashes or of the two ends of a subpath reach each other. There, the bands are
+//! not cut, and it tells that some pieces overlap.
 
 use super::curves::{Curve, Point};
 use super::geometry::{PathElement, PathGeometry};
@@ -111,6 +111,9 @@ fn stroke(geometry: &PathGeometry, style: &StrokeStyle, for_rasterizer: bool) ->
                 let Some(dashes) = dashes_of(subpath, &pattern, f64::from(style.dash_offset)) else {
                     return (PathGeometry::new(), false);
                 };
+                if let [first, .., last] = dashes.as_slice() {
+                    stroker.note_ends(first.points[0].point, last.points[last.points.len() - 1].point);
+                }
                 for dash in &dashes {
                     stroker.stroke(dash);
                 }
@@ -416,8 +419,17 @@ impl Stroker<'_> {
         if polyline.closed {
             self.add_join(first.point, last.incoming, first.outgoing);
         } else {
+            self.note_ends(first.point, last.point);
             self.add_cap(first.point, first.outgoing.scaled(-1.0));
             self.add_cap(last.point, last.incoming);
+        }
+    }
+
+    /// Notes that pieces overlap where two open ends are nearer than the stroke is wide: their caps reach each
+    /// other.
+    fn note_ends(&mut self, start: Point, end: Point) {
+        if self.style.cap_style != CapStyle::Butt && start.distance_to(end) < 2.0 * self.half_thickness {
+            self.overlaps |= self.for_rasterizer;
         }
     }
 
