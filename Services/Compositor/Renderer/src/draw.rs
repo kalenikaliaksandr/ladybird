@@ -295,7 +295,7 @@ pub enum Filter {
     Bilinear,
     /// Bilinear in the two mip levels nearest to the scale of the draw, mixed linearly, or under a transform with
     /// perspective, at each pixel, a few such taps along the longer axis of its footprint. Only `DrawImage` with `SourceConstraint::Fast` and `DrawImageRepeated` of
-    /// a whole texture read mip levels. `DrawImage` with `SourceConstraint::Strict` and `DrawTexture` filter as
+    /// a whole texture read mip levels. `DrawImage` with a strict source and `DrawTexture` filter as
     /// `Bilinear`.
     BilinearMipmap,
 }
@@ -314,11 +314,13 @@ pub enum AlphaType {
 }
 
 /// Which texels an image draw may read.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum SourceConstraint {
     /// Only the texels that the source rect touches. Past the edge of those texels, filters repeat the edge texels.
     #[default]
     Strict,
+    /// Only the texels touched by the given rect, independent of the drawn source rect.
+    Subset(Rect),
     /// Any texel of the texture. Filters at the edge of the source rect read the texels next to it.
     Fast,
 }

@@ -97,7 +97,7 @@ use crate::surfaces::gpu_painter::{
 use crate::surfaces::gradient_draws::{GradientCache, GradientCounters};
 use crate::surfaces::image_draws::scale_translate_transform;
 use crate::surfaces::image_textures::{
-    IMAGE_TEXTURE_BUDGET_BYTES, ImageCounters, ImageFallback, ImageKey, ImageSlot, ImageTextures,
+    IMAGE_TEXTURE_BUDGET_BYTES, ImageCounters, ImageFallback, ImageKey, ImagePart, ImageSlot, ImageTextures,
 };
 use crate::surfaces::native_clips::NativeClip;
 use crate::surfaces::paint_check::PaintCheck;
@@ -893,6 +893,10 @@ const CANVAS_IMAGES_KEY: u64 = 1 << 63;
 const CANVAS_IMAGES_CONVERTED_KEY: u64 = 1 << 62;
 /// How long the texture of the frame of a video that 2D canvases drew stays after their last draw of it.
 const CANVAS_VIDEO_KEEP_TIME: Duration = Duration::from_secs(2);
+
+fn canvas_image_key(client: u64, converted: bool) -> u64 {
+    CANVAS_IMAGES_KEY | client | if converted { CANVAS_IMAGES_CONVERTED_KEY } else { 0 }
+}
 
 /// How much GPU work the draws of canvases pile up before it is submitted where no frame submits it.
 const PILED_UP_STAGING_BYTES: u64 = 64 << 20;
@@ -1843,6 +1847,7 @@ impl GpuComposition {
             None => color_space,
         };
         let flush_painters = || self.flush_painters();
+        let part_border = u32::from(context_id & CANVAS_IMAGES_KEY != 0);
         let mut images = self.images.borrow_mut();
         images.draw_lent(
             &self.renderer,
@@ -1850,6 +1855,7 @@ impl GpuComposition {
             ImageKey { context_id, frame_id },
             pixels,
             color_space,
+            part_border,
             &flush_painters,
         )
     }
@@ -1862,7 +1868,7 @@ impl GpuComposition {
 
     /// The textures of the parts of an image frame with a side longer than a texture can be, with the pixels of the frame
     /// that each holds, after `image_frame_texture()` answered `TooLarge` for it. Empty where it has none.
-    pub(super) fn image_frame_parts(&self, context_id: u64, frame_id: u64) -> Vec<(Texture, IntRect)> {
+    pub(super) fn image_frame_parts(&self, context_id: u64, frame_id: u64) -> Vec<ImagePart> {
         self.images.borrow().parts(context_id, frame_id)
     }
 
@@ -2535,13 +2541,7 @@ impl GpuComposition {
     ) -> Result<Texture, ImageFallback> {
         // The frames of the canvases of a client share the cache with those of pages, under a key that no context has,
         // and those of canvases in another color space under another.
-        let key = CANVAS_IMAGES_KEY
-            | client
-            | if target_to_xyz_d50.is_some() {
-                CANVAS_IMAGES_CONVERTED_KEY
-            } else {
-                0
-            };
+        let key = canvas_image_key(client, target_to_xyz_d50.is_some());
         let held = self.images.borrow().held_pixels_id(key, frame_id);
         let mut texture = None;
         let on_lent = |pixels: &FfiImageFramePixels| {
@@ -2553,6 +2553,12 @@ impl GpuComposition {
             return Err(ImageFallback::Missing);
         }
         texture.unwrap_or_else(|| self.images.borrow_mut().draw_held(key, frame_id))
+    }
+
+    pub(super) fn canvas_image_parts(&self, client: u64, frame_id: u64, converted: bool) -> Vec<ImagePart> {
+        self.images
+            .borrow()
+            .parts(canvas_image_key(client, converted), frame_id)
     }
 
     /// Drops the textures of the image frames that the 2D canvases of the client drew.

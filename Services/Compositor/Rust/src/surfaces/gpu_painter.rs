@@ -3271,7 +3271,8 @@ impl<'a> GpuPainter<'a> {
                     }
                 }
                 let Some(texture) = texture else {
-                    let whole = parts.iter().fold(Rect::new(0.0, 0.0, 0.0, 0.0), |whole, (_, rect)| {
+                    let whole = parts.iter().fold(Rect::new(0.0, 0.0, 0.0, 0.0), |whole, part| {
+                        let rect = part.rect;
                         let right = whole.width.max((rect.x + rect.width) as f32);
                         let bottom = whole.height.max((rect.y + rect.height) as f32);
                         Rect::new(0.0, 0.0, right, bottom)
@@ -3293,7 +3294,8 @@ impl<'a> GpuPainter<'a> {
                         ]
                         .iter()
                         .all(|edge| edge.fract() == 0.0);
-                    for (texture, rect) in parts {
+                    for part in parts {
+                        let rect = part.rect;
                         let left = source.x.max(rect.x as f32);
                         let top = source.y.max(rect.y as f32);
                         let right = (source.x + source.width).min((rect.x + rect.width) as f32);
@@ -3302,7 +3304,7 @@ impl<'a> GpuPainter<'a> {
                             continue;
                         }
                         self.image_draws.push(ImageDraw {
-                            texture,
+                            texture: part.texture,
                             shape: ImageShape::Rect {
                                 source: Rect::new(
                                     left - rect.x as f32,

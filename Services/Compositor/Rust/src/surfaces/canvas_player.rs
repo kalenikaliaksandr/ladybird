@@ -544,6 +544,7 @@ enum Leaf {
         destination: Rect,
         transform: Transform,
         filter: Filter,
+        constraint: SourceConstraint,
         opacity: f32,
         blend_mode: BlendMode,
         /// Whether the texture is a layer of the player, which goes back to the spares of the composition after the
@@ -827,6 +828,7 @@ impl CanvasPlayer {
                 destination: pixels,
                 transform: Transform::IDENTITY,
                 filter: Filter::Nearest,
+                constraint: SourceConstraint::Strict,
                 opacity: 1.0,
                 blend_mode: BlendMode::SourceOver,
                 is_layer: true,
@@ -1531,6 +1533,10 @@ impl CanvasPlayer {
                     Ok(texture) => texture,
                     // The Skia player draws nothing without the frame.
                     Err(ImageFallback::Missing) => return Ok(NativeKind::DrawImage),
+                    Err(ImageFallback::TooLarge) => {
+                        self.push_image_parts(composition, &draw, command.bounds, layer_operator)?;
+                        return Ok(NativeKind::DrawImage);
+                    }
                     Err(_) => return Err(Reason::Image),
                 };
                 self.push_image(
@@ -2875,6 +2881,7 @@ impl CanvasPlayer {
                 destination: rect,
                 transform: Transform::IDENTITY,
                 filter: Filter::Nearest,
+                constraint: SourceConstraint::Strict,
                 opacity: f32::from(color.alpha()) / 255.0,
                 blend_mode: BlendMode::SourceOver,
                 is_layer: true,
@@ -2974,6 +2981,7 @@ impl CanvasPlayer {
                 destination: Rect::new(destination.x, destination.y, destination.width, destination.height),
                 transform: transform_of(self.state.matrix),
                 filter: crate::surfaces::image_draws::filter_of(scaling_mode),
+                constraint: SourceConstraint::Strict,
                 opacity,
                 blend_mode,
                 is_layer: false,
@@ -2986,6 +2994,99 @@ impl CanvasPlayer {
                 .filter(|_| layer_operator != Some(BlendMode::Source)),
         };
         self.push(composition, draw, bounds);
+        Ok(())
+    }
+
+    fn push_image_parts(
+        &mut self,
+        composition: &Rc<GpuComposition>,
+        draw: &Canvas2DDrawImageFrame,
+        bounds: IntRect,
+        layer_operator: Option<BlendMode>,
+    ) -> Result<(), Reason> {
+        let target = self.pixels.to_xyz_d50;
+        let mut parts =
+            composition.canvas_image_parts(self.client, draw.frame_id.0, target.is_some() && !self.pixels.linear);
+        if parts.is_empty() {
+            return Err(Reason::Image);
+        }
+        if let Some(target) = target.filter(|_| self.pixels.linear) {
+            for part in &mut parts {
+                part.texture = part.texture.in_linear_light(&target).map_err(|_| Reason::Image)?;
+            }
+        }
+        let source = draw.src_rect;
+        let blend_mode = native_blend_mode(draw.compositing.compositing_and_blending_operator);
+        if let Some(part) = parts.iter().find(|part| {
+            let rect = part.rect;
+            source.x >= rect.x as f32
+                && source.y >= rect.y as f32
+                && source.right() <= rect.right() as f32
+                && source.bottom() <= rect.bottom() as f32
+        }) {
+            let local = FloatRect::new(
+                source.x - part.rect.x as f32 + part.inset[0] as f32,
+                source.y - part.rect.y as f32 + part.inset[1] as f32,
+                source.width,
+                source.height,
+            );
+            return self.push_image(
+                composition,
+                part.texture.clone(),
+                local,
+                draw.dst_rect,
+                draw.scaling_mode,
+                draw.compositing.global_alpha,
+                blend_mode,
+                bounds,
+                layer_operator,
+            );
+        }
+        let filter = crate::surfaces::image_draws::filter_of(draw.scaling_mode);
+        let destination = draw.dst_rect;
+        let place_x = |x: f32| destination.x + (x - source.x) / source.width * destination.width;
+        let place_y = |y: f32| destination.y + (y - source.y) / source.height * destination.height;
+        let transform = transform_of(self.state.matrix);
+        let opacity = f32::from((draw.compositing.global_alpha * 255.0) as u8) / 255.0;
+        let clip = self
+            .state
+            .clip
+            .clone()
+            .filter(|_| layer_operator != Some(BlendMode::Source));
+        for part in parts {
+            let rect = part.rect;
+            let left = source.x.max(rect.x as f32);
+            let top = source.y.max(rect.y as f32);
+            let right = source.right().min(rect.right() as f32);
+            let bottom = source.bottom().min(rect.bottom() as f32);
+            if left >= right || top >= bottom {
+                continue;
+            }
+            let origin_x = rect.x as f32 - part.inset[0] as f32;
+            let origin_y = rect.y as f32 - part.inset[1] as f32;
+            let (x, y) = (place_x(left), place_y(top));
+            let draw = PendingDraw {
+                leaf: Leaf::Image {
+                    texture: part.texture,
+                    source: Rect::new(left - origin_x, top - origin_y, right - left, bottom - top),
+                    destination: Rect::new(x, y, place_x(right) - x, place_y(bottom) - y),
+                    transform,
+                    filter,
+                    constraint: SourceConstraint::Subset(Rect::new(
+                        source.x - origin_x,
+                        source.y - origin_y,
+                        source.width,
+                        source.height,
+                    )),
+                    opacity,
+                    blend_mode,
+                    is_layer: false,
+                },
+                scissor: self.state.scissor,
+                clip: clip.clone(),
+            };
+            self.push(composition, draw, bounds);
+        }
         Ok(())
     }
 
@@ -3789,6 +3890,7 @@ fn leaf_draw<'a>(leaf: &'a Leaf, pattern: Option<&'a compositor_renderer::Patter
             destination,
             transform,
             filter,
+            constraint,
             opacity,
             blend_mode,
             ..
@@ -3798,7 +3900,7 @@ fn leaf_draw<'a>(leaf: &'a Leaf, pattern: Option<&'a compositor_renderer::Patter
             destination: *destination,
             transform: *transform,
             filter: *filter,
-            constraint: SourceConstraint::Strict,
+            constraint: *constraint,
             antialias: false,
             clip: None,
             opacity: *opacity,

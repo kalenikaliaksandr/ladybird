@@ -297,8 +297,12 @@ pub(crate) fn image(
     if source.is_empty_or_invalid() || destination.is_empty_or_invalid() {
         return None;
     }
-    // Skia keeps a rect as its edges in floats, and a strict source reads the texels that those edges touch.
-    let strict_edges = intersection(source.edges().map(f64::from), texture.rect());
+    // A strict source reads the texels its edges touch.
+    let strict_bounds = match constraint {
+        SourceConstraint::Strict => Some(source),
+        SourceConstraint::Subset(bounds) => Some(bounds),
+        SourceConstraint::Fast => None,
+    };
     let uncut = to_f64(source);
     let destination = to_f64(destination);
     let scale = [
@@ -315,12 +319,11 @@ pub(crate) fn image(
         to_destination(source[2], 0),
         to_destination(source[3], 1),
     ];
-    let readable = match constraint {
-        SourceConstraint::Strict => {
-            let edges = strict_edges?;
-            [edges[0].floor(), edges[1].floor(), edges[2].ceil(), edges[3].ceil()]
-        }
-        SourceConstraint::Fast => texture.rect(),
+    let readable = if let Some(bounds) = strict_bounds {
+        let edges = intersection(bounds.edges().map(f64::from), texture.rect())?;
+        [edges[0].floor(), edges[1].floor(), edges[2].ceil(), edges[3].ceil()]
+    } else {
+        texture.rect()
     };
     // The map from local space to texel space.
     let local_to_texel = [
@@ -329,12 +332,13 @@ pub(crate) fn image(
         [0.0, 0.0, 1.0],
     ];
     // As Skia does, a strict source is drawn without mipmaps, whose levels would mix in texels past its edge.
-    let common = match (constraint, common.filter) {
-        (SourceConstraint::Strict, Filter::BilinearMipmap) => &Common {
+    let common = if strict_bounds.is_some() && common.filter == Filter::BilinearMipmap {
+        &Common {
             filter: Filter::Bilinear,
             ..*common
-        },
-        _ => common,
+        }
+    } else {
+        common
     };
     let modes = (AxisMode::Clamp, AxisMode::Clamp);
     build(

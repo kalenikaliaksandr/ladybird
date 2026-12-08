@@ -77,13 +77,22 @@ pub(super) struct ImageKey {
 #[derive(Clone, Copy)]
 pub struct ImageSlot(ImageKey);
 
+#[derive(Clone)]
+pub(super) struct ImagePart {
+    pub texture: Texture,
+    /// The area of the image that the part draws.
+    pub rect: IntRect,
+    /// The position of that area in the texture, after any border texels.
+    pub inset: [u32; 2],
+}
+
 struct ImageEntry {
     /// The identity of the pixels that the texture holds, or that could not go into a texture.
     pixels_id: u64,
     texture: Result<Texture, ImageFallback>,
     /// For a frame with a side longer than a texture can be, which has no texture: textures of parts of it, each with the
     /// pixels of the frame that it holds.
-    parts: Vec<(Texture, IntRect)>,
+    parts: Vec<ImagePart>,
     /// The color space that the texture converts from.
     color_space: ColorSpace,
     /// The value of the clock at the last draw, and the time of that draw.
@@ -102,7 +111,7 @@ impl ImageEntry {
             .as_ref()
             .ok()
             .into_iter()
-            .chain(self.parts.iter().map(|(texture, _)| texture))
+            .chain(self.parts.iter().map(|part| &part.texture))
     }
 }
 
@@ -160,12 +169,13 @@ impl ImageTextures {
         entry.last_drawn = self.clock;
         entry.drawn_at = Instant::now();
         let texture = entry.texture.clone();
-        self.counters.draws += u64::from(texture.is_ok());
+        self.counters.draws += u64::from(texture.is_ok() || !entry.parts.is_empty());
         texture
     }
 
     /// Puts pixels that the host lent into the texture of the frame, and answers the texture. `run_waiting_draws` runs
     /// the draws that wait in painters, which borrows the renderer.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_lent(
         &mut self,
         renderer: &RefCell<Renderer>,
@@ -173,6 +183,7 @@ impl ImageTextures {
         key: ImageKey,
         pixels: &FfiImageFramePixels,
         color_space: Option<ColorSpace>,
+        part_border: u32,
         run_waiting_draws: &dyn Fn(),
     ) -> Result<Texture, ImageFallback> {
         let mut parts = Vec::new();
@@ -182,6 +193,7 @@ impl ImageTextures {
             key,
             pixels,
             color_space.as_ref(),
+            part_border,
             run_waiting_draws,
             &mut parts,
         );
@@ -203,7 +215,7 @@ impl ImageTextures {
 
     /// The textures of the parts of a frame with a side longer than a texture can be, see `ImageEntry::parts`, after a
     /// draw of the frame took its texture.
-    pub fn parts(&self, context_id: u64, frame_id: u64) -> Vec<(Texture, IntRect)> {
+    pub(super) fn parts(&self, context_id: u64, frame_id: u64) -> Vec<ImagePart> {
         self.entries
             .get(&ImageKey { context_id, frame_id })
             .map_or_else(Vec::new, |entry| entry.parts.clone())
@@ -217,8 +229,9 @@ impl ImageTextures {
         key: ImageKey,
         pixels: &FfiImageFramePixels,
         color_space: Option<&ColorSpace>,
+        part_border: u32,
         run_waiting_draws: &dyn Fn(),
-        parts: &mut Vec<(Texture, IntRect)>,
+        parts: &mut Vec<ImagePart>,
     ) -> Result<Texture, ImageFallback> {
         use ImageFramePixelFormat as F;
         let (alpha, red_first) = match pixels.format {
@@ -260,13 +273,18 @@ impl ImageTextures {
         let start = Instant::now();
         if in_parts {
             self.entries.remove(&key);
-            let count = width.div_ceil(max_side) as usize * height.div_ceil(max_side) as usize;
+            let step = max_side - 2 * part_border;
+            let (columns, rows) = (width.div_ceil(step), height.div_ceil(step));
+            let count = columns as usize * rows as usize;
+            let bytes = u64::from(width + 2 * part_border * (columns - 1))
+                * u64::from(height + 2 * part_border * (rows - 1))
+                * 4;
             self.make_room(bytes, count, run_waiting_draws);
             *parts = make_parts(
                 renderer,
                 device,
                 (width, height),
-                max_side,
+                (step, part_border),
                 alpha,
                 color_space,
                 data,
@@ -409,11 +427,7 @@ impl ImageTextures {
             }
             released += 1;
             released_bytes += entry.texture.as_ref().map_or(0, Texture::memory_bytes);
-            released_bytes += entry
-                .parts
-                .iter()
-                .map(|(texture, _)| texture.memory_bytes())
-                .sum::<u64>();
+            released_bytes += entry.parts.iter().map(|part| part.texture.memory_bytes()).sum::<u64>();
             false
         });
         self.counters.released += released;
@@ -446,29 +460,37 @@ impl ImageTextures {
     }
 }
 
-/// The textures of the parts of a frame of `width` by `height` pixels, each at most `max_side` on a side, with the pixels
-/// of the frame that each holds.
+/// The textures of the parts of a frame. A border holds the adjacent pixels across a seam.
 #[allow(clippy::too_many_arguments)]
 fn make_parts(
     renderer: &RefCell<Renderer>,
     device: &wgpu::Device,
     (width, height): (u32, u32),
-    max_side: u32,
+    (step, border): (u32, u32),
     alpha: AlphaType,
     color_space: &ColorSpace,
     data: &[u8],
     stride: usize,
-) -> Result<Vec<(Texture, IntRect)>, ImageFallback> {
+) -> Result<Vec<ImagePart>, ImageFallback> {
     let mut parts = Vec::new();
-    for y in (0..height).step_by(max_side as usize) {
-        for x in (0..width).step_by(max_side as usize) {
-            let (part_width, part_height) = ((width - x).min(max_side), (height - y).min(max_side));
-            let first = y as usize * stride + x as usize * 4;
+    for y in (0..height).step_by(step as usize) {
+        for x in (0..width).step_by(step as usize) {
+            let (part_width, part_height) = ((width - x).min(step), (height - y).min(step));
+            let (left, top) = (x.saturating_sub(border), y.saturating_sub(border));
+            let (right, bottom) = (
+                (x + part_width + border).min(width),
+                (y + part_height + border).min(height),
+            );
+            let first = top as usize * stride + left as usize * 4;
             let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-            let texture =
-                renderer
-                    .borrow_mut()
-                    .create_image(part_width, part_height, alpha, color_space, &data[first..], stride);
+            let texture = renderer.borrow_mut().create_image(
+                right - left,
+                bottom - top,
+                alpha,
+                color_space,
+                &data[first..],
+                stride,
+            );
             // A native backend answers at once.
             let created = matches!(
                 std::pin::pin!(scope.pop()).poll(&mut Context::from_waker(Waker::noop())),
@@ -480,7 +502,11 @@ fn make_parts(
                 _ => return Err(ImageFallback::TextureCreationFailed),
             };
             let rect = IntRect::new(x as i32, y as i32, part_width as i32, part_height as i32);
-            parts.push((texture, rect));
+            parts.push(ImagePart {
+                texture,
+                rect,
+                inset: [x - left, y - top],
+            });
         }
     }
     Ok(parts)
