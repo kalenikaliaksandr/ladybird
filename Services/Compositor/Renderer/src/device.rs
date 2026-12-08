@@ -228,10 +228,21 @@ impl GpuDevice {
         let texture = gpu::texture(&self.device, "Self-check", (SIZE, SIZE), format, usage);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bytes_per_row = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let mut readback_usage = wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ;
+        // On Vulkan both mapping usages put this buffer in the upload heap. This avoids opening a read-back
+        // block that the allocator keeps after the check.
+        if self.device.adapter_info().backend == wgpu::Backend::Vulkan
+            && self
+                .device
+                .features()
+                .contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
+        {
+            readback_usage |= wgpu::BufferUsages::MAP_WRITE;
+        }
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Self-check"),
             size: u64::from(bytes_per_row * SIZE),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            usage: readback_usage,
             mapped_at_creation: false,
         });
 
