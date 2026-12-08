@@ -265,10 +265,10 @@ fn dash_count_estimate(subpaths: &[Polyline], pattern: &[f64]) -> f64 {
         .sum()
 }
 
-/// The dashes of a subpath. The pattern starts over at the start of each subpath, at the offset. A dash
-/// that runs through the start of a closed subpath is one dash. A subpath that goes nowhere has no dashes.
-/// None where the lengths of the pattern are too short to move along the subpath at the precision of the
-/// distance travelled.
+/// The dashes of a subpath. The pattern starts over at the start of each subpath, at the offset, also where
+/// the subpath is closed: a dash that ends at its start and a dash that starts there are two dashes. A
+/// subpath that goes nowhere has no dashes. None where the lengths of the pattern are too short to move
+/// along the subpath at the precision of the distance travelled.
 fn dashes_of(subpath: &Polyline, pattern: &[f64], offset: f64) -> Option<Vec<Polyline>> {
     if subpath.points.len() < 2 {
         return Some(Vec::new());
@@ -331,15 +331,7 @@ fn dashes_of(subpath: &Polyline, pattern: &[f64], offset: f64) -> Option<Vec<Pol
             dash.push(to);
         }
     }
-    let ends_in_dash = current.is_some();
     dashes.extend(current);
-
-    if subpath.closed && starts_in_dash && ends_in_dash && dashes.len() > 1 {
-        let first = dashes.remove(0);
-        let last = dashes.last_mut().expect("there is more than one dash");
-        last.last_mut().expect("a dash has points").outgoing = first[0].outgoing;
-        last.extend(first.into_iter().skip(1));
-    }
     Some(
         dashes
             .into_iter()
