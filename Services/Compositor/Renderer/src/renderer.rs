@@ -959,9 +959,8 @@ struct DataMarks {
 }
 
 impl Renderer {
-    /// Makes a renderer that draws with the device. Threads make the pipelines that pages often need, see
-    /// pipelines.rs, and this returns before they are done: a list waits only for the pipelines that it uses and that a
-    /// thread still makes.
+    /// Makes a renderer that draws with the device and starts its pipeline warm-up where enabled, see pipelines.rs.
+    /// A list waits only for the pipelines that it uses.
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let texture_bind_group_layout = gpu::bind_group_layout(
             device,

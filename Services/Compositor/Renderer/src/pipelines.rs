@@ -6,9 +6,8 @@
 
 //! The render pipelines of the renderer and their shader modules.
 //!
-//! As the renderer starts, threads make the pipelines that pages often need, see `WARM_UP`. The renderer makes each
-//! other pipeline before the first list that uses it records its passes, and a shader module with the first pipeline
-//! that needs it.
+//! During warm-up, threads make the pipelines that pages often need, see `WARM_UP`. The renderer makes pipelines
+//! on demand as well, and makes each shader module with the first pipeline that needs it.
 
 use crate::blend::{Output, Program, RareKey, SourceOverAlpha};
 use crate::blur::{BlurFormat, BlurInstance, BlurPass};
@@ -280,10 +279,16 @@ pub(crate) struct Pipelines {
 }
 
 impl Pipelines {
-    /// Starts the threads that make the pipelines of `WARM_UP`, and returns at once.
+    /// Starts the threads that make the pipelines of `WARM_UP`. On a Vulkan software adapter each draw makes the
+    /// pipelines it needs, so the renderer holds memory only for the pipelines that it used.
     pub(crate) fn new(device: &wgpu::Device, layouts: Layouts, source_over_alpha: SourceOverAlpha) -> Self {
-        let threads = std::thread::available_parallelism().map_or(1, |cores| cores.get().saturating_sub(1));
-        let threads = threads.clamp(1, WARM_UP_THREADS);
+        let adapter = device.adapter_info();
+        let threads = if adapter.backend == wgpu::Backend::Vulkan && adapter.device_type == wgpu::DeviceType::Cpu {
+            0
+        } else {
+            let threads = std::thread::available_parallelism().map_or(1, |cores| cores.get().saturating_sub(1));
+            threads.clamp(1, WARM_UP_THREADS)
+        };
         let shared = Arc::new(Shared {
             layouts,
             source_over_alpha,
