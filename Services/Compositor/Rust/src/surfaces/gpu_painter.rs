@@ -44,7 +44,7 @@
 use crate::raster_host::{FfiCanvasState, FfiGlyphRun, GlyphMaskFormat, GlyphRunDrawing, PaintingResources};
 use crate::surfaces::canvas_state::{self, ClipElement, ClipPath, Edges, MatrixClass, normalized_perspective};
 use crate::surfaces::filter_graphs::{self, FilterSpace, OwnedGraph};
-use crate::surfaces::flat_planes::{self, FlatRaster, Plane};
+use crate::surfaces::flat_planes::{self, Band, FlatRaster, Plane};
 use crate::surfaces::glyph_masks::{
     GLYPH_RECORD_SIZE, GlyphCache, MOST_GLYPHS_OF_A_RUN, PlacedMask, RunFallback, RunMatrix, RunToPlace,
 };
@@ -881,6 +881,35 @@ struct Level {
     serial: u64,
 }
 
+#[derive(Clone, Copy)]
+struct ItemRun<'p> {
+    items: &'p [Item<'p>],
+    base: u32,
+    level: Level,
+}
+
+#[derive(Clone, Copy)]
+struct FlatRun<'p> {
+    run: ItemRun<'p>,
+    above: u32,
+    row: usize,
+}
+
+type PaintWork<'a, 'p> = Vec<PaintTask<'a, 'p>>;
+type ResumePaint<'a, 'p> = Box<dyn FnOnce(&mut GpuPainter<'a>, &mut PaintWork<'a, 'p>) + 'p>;
+
+enum PaintTask<'a, 'p> {
+    Resume(ResumePaint<'a, 'p>),
+    EnterTile(Box<PaintTile<'a>>),
+    CloseTile,
+}
+
+struct PaintTile<'a> {
+    painter: GpuPainter<'a>,
+    native: NativeTile,
+    key: Option<TileRasterKey>,
+}
+
 /// The raster of a tile on the GPU, see tile_rasters.rs.
 #[derive(Clone)]
 struct NativeTile {
@@ -938,12 +967,10 @@ pub enum GiveUp {
     Leaf(LeafFallback),
     Layer(LayerFallback),
     NotNative,
-    /// The stack may run out if the painter draws another level.
-    TooDeep,
 }
 
 impl GiveUp {
-    const OTHER_NAMES: [&str; 2] = ["not_native", "too_deep"];
+    const OTHER_NAMES: [&str; 1] = ["not_native"];
 }
 
 /// Why the GPU could not draw a call that it can draw in other states.
@@ -1288,7 +1315,6 @@ impl PainterCounters {
             GiveUp::Leaf(reason) => self.leaf_fallbacks[reason as usize] += 1,
             GiveUp::Layer(reason) => self.layer_fallbacks[reason as usize] += 1,
             GiveUp::NotNative => self.other_give_ups[0] += 1,
-            GiveUp::TooDeep => self.other_give_ups[1] += 1,
         }
         self.given_up_by_row[row] += 1;
         self.given_up += time;
@@ -1616,8 +1642,41 @@ impl<'a> GpuPainter<'a> {
 
     /// Draws the items of the paint, or gives the paint up.
     pub fn paint(&mut self, data: &PaintData<'_>) {
+        let mut work = Vec::new();
         let base = self.base;
-        self.items(data, &data.items, 0, &base);
+        self.items(data, &data.items, 0, &base, &mut work);
+        if !work.is_empty() {
+            self.resume_paint(work);
+        }
+    }
+
+    /// The innermost suspended call adds its work first. Reverse each new group so its first task runs next.
+    #[cold]
+    fn resume_paint(&mut self, mut work: PaintWork<'a, '_>) {
+        let mut tiles = Vec::new();
+        work.reverse();
+        while let Some(task) = work.pop() {
+            let start = work.len();
+            match task {
+                PaintTask::EnterTile(mut tile) => {
+                    tile.painter.levels_open = 0;
+                    tiles.push(tile);
+                }
+                PaintTask::Resume(resume) => {
+                    let painter = tiles.last_mut().map_or_else(|| &mut *self, |tile| &mut tile.painter);
+                    if painter.given_up.is_none() {
+                        resume(painter, &mut work);
+                    }
+                }
+                PaintTask::CloseTile => {
+                    let tile = tiles.pop().expect("the tile painter is open");
+                    let parent = tiles.last_mut().map_or_else(|| &mut *self, |tile| &mut tile.painter);
+                    let PaintTile { painter, native, key } = *tile;
+                    parent.finish_tile(painter, native, key);
+                }
+            }
+            work[start..].reverse();
+        }
     }
 
     fn next_serial(&mut self) -> u64 {
@@ -1625,10 +1684,16 @@ impl<'a> GpuPainter<'a> {
         self.serials
     }
 
-    /// Draws items whose clips go up to the entry `base`, into the pixels of the level. An item under perspective that
-    /// the GPU cannot draw through its matrix starts a plane that is drawn flat, see `flat_plane()`. Gives the paint up
-    /// where the stack may run out.
-    fn items(&mut self, data: &PaintData<'_>, items: &[Item<'_>], base: u32, level: &Level) {
+    /// Draws items whose clips go up to `base`. Where the stack is low, the walk continues after unwinding.
+    fn items<'p>(
+        &mut self,
+        data: &'p PaintData<'p>,
+        items: &'p [Item<'p>],
+        base: u32,
+        level: &Level,
+        work: &mut PaintWork<'a, 'p>,
+    ) {
+        let level = *level;
         let too_deep = match self.lowest_stack_address {
             Some(lowest_address) => {
                 let marker = 0u8;
@@ -1636,33 +1701,74 @@ impl<'a> GpuPainter<'a> {
             }
             None => self.levels_open >= MOST_NESTED_LEVELS_WITHOUT_STACK_BOUNDS,
         };
+        let run = ItemRun { items, base, level };
         if too_deep {
-            self.give_up(GiveUp::TooDeep, items.first().map_or(0, |item| row_of(&item.draw)));
+            work.push(PaintTask::Resume(Box::new(move |painter, work| {
+                painter.items_from(data, run, 0, work);
+            })));
             return;
         }
         if self.lowest_stack_address.is_none() {
             self.levels_open += 1;
         }
-        let mut index = 0;
-        while index < items.len() && self.given_up.is_none() {
-            let item = &items[index];
-            let clips_not_taken = self.counters.clip_fallbacks;
-            match item.draw {
-                ItemDraw::Offscreen(offscreen) => self.offscreen(data, item, offscreen, base, level),
-                _ => self.leaf(data, item, base, level),
-            }
-            index = match self.flat_request.take() {
-                Some(reason) => {
-                    // The plane takes the clips of the item that asked for it.
-                    self.counters.clip_fallbacks = clips_not_taken;
-                    self.flat_plane(data, items, index, (base, level), reason)
-                }
-                None => index + 1,
-            };
-        }
+        self.items_from(data, run, 0, work);
         if self.lowest_stack_address.is_none() {
             self.levels_open -= 1;
         }
+    }
+
+    fn items_from<'p>(
+        &mut self,
+        data: &'p PaintData<'p>,
+        run: ItemRun<'p>,
+        mut index: usize,
+        work: &mut PaintWork<'a, 'p>,
+    ) {
+        let start = work.len();
+        while index < run.items.len() && self.given_up.is_none() {
+            let item = &run.items[index];
+            let clips_not_taken = self.counters.clip_fallbacks;
+            match item.draw {
+                ItemDraw::Offscreen(offscreen) => self.offscreen(data, item, offscreen, run.base, &run.level, work),
+                _ => self.leaf(data, item, run.base, &run.level, work),
+            }
+            if work.len() != start {
+                work.push(PaintTask::Resume(Box::new(move |painter, work| {
+                    if let Some(next) = painter.after_item(data, run, index, clips_not_taken, work) {
+                        painter.items_from(data, run, next, work);
+                    }
+                })));
+                return;
+            }
+            let Some(next) = self.after_item(data, run, index, clips_not_taken, work) else {
+                return;
+            };
+            index = next;
+        }
+    }
+
+    fn after_item<'p>(
+        &mut self,
+        data: &'p PaintData<'p>,
+        run: ItemRun<'p>,
+        index: usize,
+        clips_not_taken: [u64; ClipFallback::ALL.len()],
+        work: &mut PaintWork<'a, 'p>,
+    ) -> Option<usize> {
+        let Some(reason) = self.flat_request.take() else {
+            return Some(index + 1);
+        };
+        // The plane takes the clips of the item that asked for it.
+        self.counters.clip_fallbacks = clips_not_taken;
+        let start = work.len();
+        let next = self.flat_plane(data, run.items, index, (run.base, &run.level), reason, work);
+        if work.len() != start {
+            work.push(PaintTask::Resume(Box::new(move |painter, work| {
+                painter.items_from(data, run, next, work);
+            })));
+            return None;
+        }
+        Some(next)
     }
 
     /// Whether the draws go into pixels in a space of their own: those of a layer in a space of its own, see
@@ -1769,7 +1875,14 @@ impl<'a> GpuPainter<'a> {
     }
 
     /// Draws one item that is not an offscreen.
-    fn leaf(&mut self, data: &PaintData<'_>, item: &Item<'_>, base: u32, level: &Level) {
+    fn leaf<'p>(
+        &mut self,
+        data: &'p PaintData<'p>,
+        item: &'p Item<'p>,
+        base: u32,
+        level: &Level,
+        work: &mut PaintWork<'a, 'p>,
+    ) {
         self.matrix = canvas_state::mapped(level.to_space.as_ref(), &data.transforms[item.transform as usize]);
         self.clip = self.chain_clip(data, item.clip, base, level);
         self.at_base =
@@ -1786,12 +1899,24 @@ impl<'a> GpuPainter<'a> {
                 return;
             }
             if let Some(tile_raster) = tile_raster {
-                self.raster_tile(data, tile_raster);
+                let start = work.len();
+                self.raster_tile(data, tile_raster, work);
                 if self.given_up.is_some() {
+                    return;
+                }
+                if work.len() != start {
+                    let level = *level;
+                    work.push(PaintTask::Resume(Box::new(move |painter, _| {
+                        painter.finish_leaf(data, item, base, &level, row);
+                    })));
                     return;
                 }
             }
         }
+        self.finish_leaf(data, item, base, level, row);
+    }
+
+    fn finish_leaf(&mut self, data: &PaintData<'_>, item: &Item<'_>, base: u32, level: &Level, row: usize) {
         if let ItemDraw::FillRect(fill) = &item.draw {
             self.note_opaque_text_background(fill);
         }
@@ -1893,14 +2018,22 @@ impl<'a> GpuPainter<'a> {
     }
 
     /// Draws an offscreen into the items around it: its items into a texture of its own, which then goes into the parent.
-    fn offscreen(&mut self, data: &PaintData<'_>, item: &Item<'_>, index: u32, base: u32, level: &Level) {
+    fn offscreen<'p>(
+        &mut self,
+        data: &'p PaintData<'p>,
+        item: &Item<'p>,
+        index: u32,
+        base: u32,
+        level: &Level,
+        work: &mut PaintWork<'a, 'p>,
+    ) {
         let offscreen = &data.offscreens[index as usize];
         self.matrix = canvas_state::mapped(level.to_space.as_ref(), &data.transforms[item.transform as usize]);
         self.clip = self.chain_clip(data, item.clip, base, level);
         self.to_space = level.to_space;
         let row = row_of_offscreen(&data.offscreens[index as usize].kind);
         match offscreen.kind {
-            OffscreenKind::Layer(layer) => self.layer(data, item, index, &layer, base, level),
+            OffscreenKind::Layer(layer) => self.layer(data, item, index, &layer, (base, level), work),
             OffscreenKind::MaskedContent { mask, backdrop, pixels } => {
                 let opened = match backdrop.filter(|backdrop| backdrop.backdrop_filter_bytes_size != 0) {
                     Some(backdrop) => self.open_backdrop_layer(
@@ -1918,9 +2051,9 @@ impl<'a> GpuPainter<'a> {
                     data,
                     offscreen,
                     opened,
-                    pixels.map(|pixels| (pixels, mask_rect)),
-                    None,
+                    (pixels.map(|pixels| (pixels, mask_rect)), None),
                     row,
+                    work,
                 );
             }
             OffscreenKind::Group { group, mask } => {
@@ -1934,7 +2067,14 @@ impl<'a> GpuPainter<'a> {
                 let opened = self
                     .layer_filter(&layer)
                     .and_then(|filter| self.open_layer(&layer, filter, LayerRole::Content, row));
-                self.in_layer(data, offscreen, opened, mask.map(|mask| (mask, None)), None, row);
+                self.in_layer(
+                    data,
+                    offscreen,
+                    opened,
+                    (mask.map(|mask| (mask, None)), None),
+                    row,
+                    work,
+                );
             }
             OffscreenKind::ForceDarkVectorImage => {
                 // The filter changes each pixel by itself alone, so it filters pixels of the target under any matrix.
@@ -1943,7 +2083,7 @@ impl<'a> GpuPainter<'a> {
                     space: None,
                 };
                 let opened = self.open_layer(&plain_layer(), Some(filter), LayerRole::Content, row);
-                self.in_layer(data, offscreen, opened, None, None, row);
+                self.in_layer(data, offscreen, opened, (None, None), row, work);
             }
             OffscreenKind::MaskPixels { .. } | OffscreenKind::TileRaster(_) => {
                 unreachable!("the pixels of a mask and the raster of a tile are not drawn by an item")
@@ -1954,14 +2094,14 @@ impl<'a> GpuPainter<'a> {
     /// Draws the items of an offscreen into a native layer that opened at the level, or none where the layer holds no
     /// pixels, and the items of the pixels of its mask into the layer of its mask. Then closes both. `kept` is the index
     /// of a layer of a part of a split 3D plane, whose texture the painter keeps for later parts where it can.
-    fn in_layer(
+    fn in_layer<'p>(
         &mut self,
-        data: &PaintData<'_>,
-        offscreen: &Offscreen<'_>,
+        data: &'p PaintData<'p>,
+        offscreen: &'p Offscreen<'p>,
         opened: Result<Option<Level>, LayerFallback>,
-        mask: Option<(u32, Option<FloatRect>)>,
-        kept: Option<u32>,
+        (mask, kept): (Option<(u32, Option<FloatRect>)>, Option<u32>),
         row: usize,
+        work: &mut PaintWork<'a, 'p>,
     ) {
         if self.given_up.is_some() {
             return;
@@ -1982,8 +2122,27 @@ impl<'a> GpuPainter<'a> {
         let Some(content) = content else {
             return;
         };
-        let (matrix, clip) = (self.matrix, self.clip.clone());
-        self.items(data, &offscreen.items, offscreen.clip, &content);
+        let state = (self.matrix, self.clip.clone());
+        let start = work.len();
+        self.items(data, &offscreen.items, offscreen.clip, &content, work);
+        if work.len() != start {
+            work.push(PaintTask::Resume(Box::new(move |painter, work| {
+                painter.after_layer_content(data, content, mask, kept, state, work);
+            })));
+        } else {
+            self.after_layer_content(data, content, mask, kept, state, work);
+        }
+    }
+
+    fn after_layer_content<'p>(
+        &mut self,
+        data: &'p PaintData<'p>,
+        content: Level,
+        mask: Option<(u32, Option<FloatRect>)>,
+        kept: Option<u32>,
+        state: (FloatMatrix4x4, ChainClip),
+        work: &mut PaintWork<'a, 'p>,
+    ) {
         if self.given_up.is_some() {
             return;
         }
@@ -2020,32 +2179,47 @@ impl<'a> GpuPainter<'a> {
                     serial: self.next_serial(),
                     ..mask_level
                 };
-                self.items(data, &pixels.items, pixels.clip, &mask_level);
-                if self.given_up.is_some() {
-                    return;
+                let start = work.len();
+                self.items(data, &pixels.items, pixels.clip, &mask_level, work);
+                if work.len() != start {
+                    work.push(PaintTask::Resume(Box::new(move |painter, _| {
+                        painter.finish_layer_mask(state, kept);
+                    })));
+                } else {
+                    self.finish_layer_mask(state, kept);
                 }
-                let layer = self.layers.pop().expect("the layer of the mask is open");
-                self.close_layer(layer, None);
-                if self.given_up.is_some() {
-                    return;
-                }
+                return;
             }
         }
-        (self.matrix, self.clip) = (matrix, clip);
-        let layer = self.layers.pop().expect("the layer of the content is open");
-        self.close_layer(layer, kept);
+        self.finish_layer_content(state, kept);
+    }
+
+    fn finish_layer_mask(&mut self, state: (FloatMatrix4x4, ChainClip), kept: Option<u32>) {
+        if self.given_up.is_none() {
+            let layer = self.layers.pop().expect("the layer of the mask is open");
+            self.close_layer(layer, None);
+        }
+        self.finish_layer_content(state, kept);
+    }
+
+    fn finish_layer_content(&mut self, state: (FloatMatrix4x4, ChainClip), kept: Option<u32>) {
+        if self.given_up.is_none() {
+            (self.matrix, self.clip) = state;
+            let layer = self.layers.pop().expect("the layer of the content is open");
+            self.close_layer(layer, kept);
+        }
     }
 
     /// Draws a layer: in place where only a backdrop filter or the opaque text background makes it, else into a native
     /// layer that goes into its parent.
-    fn layer(
+    fn layer<'p>(
         &mut self,
-        data: &PaintData<'_>,
-        item: &Item<'_>,
+        data: &'p PaintData<'p>,
+        item: &Item<'p>,
         index: u32,
         layer: &ReplayLayer,
-        base: u32,
-        level: &Level,
+        (base, level): (u32, &Level),
+        work: &mut PaintWork<'a, 'p>,
     ) {
         let offscreen = &data.offscreens[index as usize];
         let row = row_of_offscreen(&data.offscreens[index as usize].kind);
@@ -2072,8 +2246,13 @@ impl<'a> GpuPainter<'a> {
                 self.counters.calls_by_class[0] += 1;
             }
             self.plain_levels += 1;
-            self.items(data, &offscreen.items, base, level);
-            self.plain_levels -= 1;
+            let start = work.len();
+            self.items(data, &offscreen.items, base, level, work);
+            if work.len() != start {
+                work.push(PaintTask::Resume(Box::new(|painter, _| painter.plain_levels -= 1)));
+            } else {
+                self.plain_levels -= 1;
+            }
             return;
         }
         if let Some(held) = self.layer_in_place(item, offscreen, (layer, has_effects), level) {
@@ -2090,8 +2269,13 @@ impl<'a> GpuPainter<'a> {
                 serial: self.next_serial(),
             };
             self.layer_in_place = Some(held);
-            self.items(data, &offscreen.items, offscreen.clip, &inside);
-            self.layer_in_place = None;
+            let start = work.len();
+            self.items(data, &offscreen.items, offscreen.clip, &inside, work);
+            if work.len() != start {
+                work.push(PaintTask::Resume(Box::new(|painter, _| painter.layer_in_place = None)));
+            } else {
+                self.layer_in_place = None;
+            }
             return;
         }
         // NB: A layer that the builder made for a part of a split 3D plane is drawn through the polygon of the part, above
@@ -2147,7 +2331,7 @@ impl<'a> GpuPainter<'a> {
             self.layer_filter(layer)
                 .and_then(|filter| self.open_layer(layer, filter, LayerRole::Content, row))
         };
-        self.in_layer(data, offscreen, opened, None, kept_bounds.map(|_| index), row);
+        self.in_layer(data, offscreen, opened, (None, kept_bounds.map(|_| index)), row, work);
     }
 
     /// The pixels of a layer whose items the painter draws into the target, as if they were drawn into the layer and the
@@ -2214,7 +2398,7 @@ impl<'a> GpuPainter<'a> {
 
     /// Paints the raster of a tile that the command that is drawn now draws, or takes it from the cache, see
     /// tile_rasters.rs.
-    fn raster_tile(&mut self, data: &PaintData<'_>, index: u32) {
+    fn raster_tile<'p>(&mut self, data: &'p PaintData<'p>, index: u32, work: &mut PaintWork<'a, 'p>) {
         let raster_offscreen = &data.offscreens[index as usize];
         let OffscreenKind::TileRaster(tile) = raster_offscreen.kind else {
             unreachable!("a command draws the raster of a tile");
@@ -2330,7 +2514,18 @@ impl<'a> GpuPainter<'a> {
             }),
             ..painter.base
         };
-        painter.items(data, &raster_offscreen.items, raster_offscreen.clip, &level);
+        let start = work.len();
+        painter.items(data, &raster_offscreen.items, raster_offscreen.clip, &level, work);
+        if work.len() != start {
+            let tile = PaintTile { painter, native, key };
+            work.insert(start, PaintTask::EnterTile(Box::new(tile)));
+            work.push(PaintTask::CloseTile);
+        } else {
+            self.finish_tile(painter, native, key);
+        }
+    }
+
+    fn finish_tile(&mut self, painter: GpuPainter<'a>, native: NativeTile, key: Option<TileRasterKey>) {
         let closed = painter.close();
         self.counters.add(&closed.counters);
         if let Some((give_up, row)) = closed.given_up {
@@ -5029,20 +5224,21 @@ impl<'a> GpuPainter<'a> {
 }
 
 /// Planes under perspective that the painter draws flat, see flat_planes.rs.
-impl GpuPainter<'_> {
+impl<'a> GpuPainter<'a> {
     /// Draws flat the plane of `items[start]`, an item under perspective that the GPU could not draw through its matrix,
     /// for `reason`. The items after it that join the plane, see `joins_plane()`, are drawn with it, in order: their
     /// draws go into a texture in the space of the plane, which goes into the level as one image under the perspective,
     /// through the clip above the plane. The items before it in the plane keep their draws through the perspective,
     /// which are drawn before the image, so the order of all draws stays. Answers the index of the first item after the
     /// plane.
-    fn flat_plane(
+    fn flat_plane<'p>(
         &mut self,
-        data: &PaintData<'_>,
-        items: &[Item<'_>],
+        data: &'p PaintData<'p>,
+        items: &'p [Item<'p>],
         start: usize,
         (base, level): (u32, &Level),
         (reason, row): (GiveUp, usize),
+        work: &mut PaintWork<'a, 'p>,
     ) -> usize {
         let first = &items[start];
         // NB: A layer of a part of a split 3D plane goes into its parent through the polygon of the part, which lies
@@ -5086,36 +5282,66 @@ impl GpuPainter<'_> {
         // A part that a texture cannot hold at the scale of its near end, as one that comes near the viewer, goes in
         // bands of its distance, each at the scale of its own near end, see `Plane::bands()`.
         let bands = if raster.lowered { plane.bands(&part) } else { Vec::new() };
+        let run = FlatRun {
+            run: ItemRun {
+                items: run,
+                base,
+                level: *level,
+            },
+            above,
+            row,
+        };
         if bands.is_empty() {
-            self.draw_flat_part(data, run, (above, base, level), raster, None, row);
-            return end;
+            self.draw_flat_part(data, run, raster, None, work);
+        } else {
+            self.draw_flat_bands(data, run, plane, bands.into_iter(), shown, work);
         }
-        for band in bands {
+        end
+    }
+
+    fn draw_flat_bands<'p>(
+        &mut self,
+        data: &'p PaintData<'p>,
+        run: FlatRun<'p>,
+        plane: Plane,
+        mut bands: std::vec::IntoIter<Band>,
+        shown: [f64; 4],
+        work: &mut PaintWork<'a, 'p>,
+    ) {
+        let most_side = flat_planes::MOST_SIDE.min(self.composition.max_texture_side() as i32);
+        while let Some(band) = bands.next() {
             let Some(raster) = plane.raster(&band.part, most_side, flat_planes::MOST_TEXELS) else {
                 continue;
             };
             self.counters.flat_plane_bands += 1;
             let region = plane.band_region(&band, shown);
-            self.draw_flat_part(data, run, (above, base, level), raster, Some(region), row);
+            let start = work.len();
+            self.draw_flat_part(data, run, raster, Some(region), work);
             if self.given_up.is_some() {
-                break;
+                return;
+            }
+            if work.len() != start {
+                work.push(PaintTask::Resume(Box::new(move |painter, work| {
+                    painter.draw_flat_bands(data, run, plane, bands, shown, work);
+                })));
+                return;
             }
         }
-        end
     }
 
     /// Draws the items of a flat plane into a texture of the raster, which goes into the level as one image under the
     /// perspective, through the clip above the plane, and only within `region` where it is given: a convex polygon in
     /// pixels of the level.
-    fn draw_flat_part(
+    fn draw_flat_part<'p>(
         &mut self,
-        data: &PaintData<'_>,
-        run: &[Item<'_>],
-        (above, base, level): (u32, u32, &Level),
+        data: &'p PaintData<'p>,
+        context: FlatRun<'p>,
         raster: FlatRaster,
         region: Option<Vec<[f64; 2]>>,
-        row: usize,
+        work: &mut PaintWork<'a, 'p>,
     ) {
+        let FlatRun { run, above, row } = context;
+        let level = run.level;
         self.counters.flat_planes_lowered += u64::from(raster.lowered);
         let bounds = IntRect::new(0, 0, raster.width, raster.height);
         // Room around the texture, so that planes of sizes near this one take the same spare textures.
@@ -5152,7 +5378,24 @@ impl GpuPainter<'_> {
             serial: self.next_serial(),
         };
         self.flat_planes_open += 1;
-        self.items(data, run, above, &inside);
+        let start = work.len();
+        self.items(data, run.items, above, &inside, work);
+        if work.len() != start {
+            work.push(PaintTask::Resume(Box::new(move |painter, _| {
+                painter.finish_flat_part(data, context, raster, region);
+            })));
+        } else {
+            self.finish_flat_part(data, context, raster, region);
+        }
+    }
+
+    fn finish_flat_part(
+        &mut self,
+        data: &PaintData<'_>,
+        context: FlatRun<'_>,
+        raster: FlatRaster,
+        region: Option<Vec<[f64; 2]>>,
+    ) {
         self.flat_planes_open -= 1;
         if self.given_up.is_some() {
             return;
@@ -5172,7 +5415,9 @@ impl GpuPainter<'_> {
         let Some(texture) = self.queue_layer(list) else {
             return;
         };
-        let mut elements = self.chain_elements(data, above, base, level);
+        let FlatRun { run, above, row } = context;
+        let bounds = IntRect::new(0, 0, raster.width, raster.height);
+        let mut elements = self.chain_elements(data, above, run.base, &run.level);
         if let Some(region) = region {
             let vertices = region.iter().map(|&[x, y]| libgfx_rust::FloatVector3 {
                 x: x as f32,
@@ -5183,7 +5428,7 @@ impl GpuPainter<'_> {
         }
         let max_texture_side = self.composition.max_texture_side();
         let clip = native_clips::chain_clip(
-            level.bounds,
+            run.level.bounds,
             &elements,
             &mut self.composition.coverages().borrow_mut(),
             max_texture_side,
