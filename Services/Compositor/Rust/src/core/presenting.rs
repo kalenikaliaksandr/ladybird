@@ -252,10 +252,8 @@ impl CompositorCore {
                 }
             }
         }
-        // Each call in which the renderer of wgpu submitted work starts the timer of its idle memory again, so that it
-        // fires once the frames stop, as the cleanup of Skia does a second after its last flush.
         if let Some(composition) = gpu_composition::main_composition()
-            && composition.submitted_since_idle_check()
+            && composition.needs_idle_release()
         {
             self.host.schedule(Timer::RendererIdle, RENDERER_IDLE_TIME);
         }

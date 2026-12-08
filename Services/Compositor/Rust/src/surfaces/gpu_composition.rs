@@ -329,6 +329,7 @@ impl Drop for SurfaceTexture {
             && let Ok(mut retired) = self.composition.retired_textures.try_borrow_mut()
         {
             retired.push(self.texture.clone());
+            self.composition.retired_since_idle_check.set(true);
         }
     }
 }
@@ -776,8 +777,10 @@ pub struct GpuComposition {
     /// The number of the next sweep of rule 11, and when the last one ran.
     next_memory_sweep: Cell<u64>,
     memory_swept_at: Cell<Instant>,
-    /// The submissions of the renderer at the last `submitted_since_idle_check()`.
+    /// The renderer's submission count at the last idle check.
     submissions_at_idle_check: Cell<u64>,
+    retired_since_idle_check: Cell<bool>,
+    idle_release_scheduled: Cell<bool>,
     glyphs: RefCell<GlyphCache>,
     images: RefCell<ImageTextures>,
     videos: RefCell<VideoTextures>,
@@ -946,6 +949,8 @@ impl GpuComposition {
             next_memory_sweep: Cell::new(0),
             memory_swept_at: Cell::new(Instant::now()),
             submissions_at_idle_check: Cell::new(0),
+            retired_since_idle_check: Cell::new(false),
+            idle_release_scheduled: Cell::new(false),
             contents_for_skia: RefCell::default(),
             paint_check: PaintCheck::from_environment(),
             work_since_submission: Cell::new((0, 0, 0)),
@@ -953,19 +958,27 @@ impl GpuComposition {
         }
     }
 
-    /// Whether the renderer submitted work since the last call, which then starts the timer of `release_idle()` again.
-    pub fn submitted_since_idle_check(&self) -> bool {
+    /// Whether a submission or a surface retired after the last frame starts the idle timer again.
+    pub fn needs_idle_release(&self) -> bool {
         let Ok(renderer) = self.renderer.try_borrow() else {
             return false;
         };
         let submissions = renderer.frame_counters().submissions;
-        self.submissions_at_idle_check.replace(submissions) != submissions
+        let submitted = self.submissions_at_idle_check.replace(submissions) != submissions;
+        let retired = self.retired_since_idle_check.replace(false);
+        let schedules =
+            submitted || (retired && !self.idle_release_scheduled.get() && !self.retired_textures.borrow().is_empty());
+        if schedules {
+            self.idle_release_scheduled.set(true);
+        }
+        schedules
     }
 
     /// Gives back the memory of the renderer that frames make again cheaply, see `Renderer::release_idle()`, the spare
     /// textures, and the image textures that the last frame did not read, see image_textures.rs, once the renderer
     /// submitted no work for a while. Where work is pending, the renderer gives back nothing and submits nothing.
     pub fn release_idle(&self) {
+        self.idle_release_scheduled.set(false);
         if let Ok(mut renderer) = self.renderer.try_borrow_mut() {
             renderer.release_idle();
         }
