@@ -1942,20 +1942,17 @@ impl<'a> GpuPainter<'a> {
         self.next_tile_skipped = false;
     }
 
-    /// Whether the draw of the leaf failed only because what it needs within its clip is too large: its shadows or its
-    /// coverage take more than one render holds, or its clip needs a larger mask than the renderer makes.
+    /// Whether a smaller clip can bring the leaf within a render's limits.
     fn draws_in_parts(&self, reason: LeafFallback) -> bool {
         match reason {
-            LeafFallback::ShadowTooLarge | LeafFallback::CoverageTooLarge => true,
+            LeafFallback::ShadowTooLarge | LeafFallback::CoverageTooLarge | LeafFallback::ImageTileCount => true,
             LeafFallback::ClipNotRect => matches!(self.clip.placement, Err(ClipFallback::MaskTooLarge)),
             _ => false,
         }
     }
 
-    /// Draws a leaf for which `draws_in_parts()` holds in parts of its clip. The regions of shadows, the coverage of
-    /// shapes and the masks of clips grow with the clip, so each part draws the leaf within the part as one render holds
-    /// it. A part that still does not fit is split in two along its longer side, down to `SMALLEST_LEAF_PART_SIDE`. The
-    /// parts do not overlap, so each pixel gets the draw once.
+    /// Draws a leaf in parts of its clip. A part that does not fit is split in two along its longer side. The parts do
+    /// not overlap, so each pixel gets the draw once.
     fn leaf_in_parts(&mut self, data: &PaintData<'_>, item: &Item<'_>, base: u32, level: &Level, row: usize) {
         let elements = self.chain_elements(data, item.clip, base, level);
         let shadow_clip = self.clip.placement.as_ref().ok().map(|placement| placement.scissor);
@@ -1989,7 +1986,7 @@ impl<'a> GpuPainter<'a> {
                 Err(reason)
                     if self.draws_in_parts(reason)
                         && (part.right - part.left).max(part.bottom - part.top)
-                            > if reason == LeafFallback::ShadowTooLarge {
+                            > if matches!(reason, LeafFallback::ShadowTooLarge | LeafFallback::ImageTileCount) {
                                 1
                             } else {
                                 SMALLEST_LEAF_PART_SIDE
