@@ -719,9 +719,11 @@ pub(super) fn text_shadow(
         }
         let sigma = sigma_of(layer.blur_radius);
         let device_sigma = sigma * scale;
-        if device_sigma.is_nan() || device_sigma > LARGEST_SIGMA {
-            return Err(LeafFallback::ShadowLargeBlur);
-        }
+        let device_sigma = if device_sigma > 0.0 {
+            device_sigma.min(LARGEST_SIGMA)
+        } else {
+            0.0
+        };
         let reach = blur_reach(device_sigma);
         let translation = FloatPoint {
             x: command.translation.x + layer.offset.x,
