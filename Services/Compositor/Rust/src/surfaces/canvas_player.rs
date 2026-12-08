@@ -1064,10 +1064,10 @@ impl CanvasPlayer {
                 let [left, top, right, bottom] = edges(output);
                 let (dx, dy) = (f64::from(dx), f64::from(dy));
                 [
-                    (left as f64 - dx).floor() as i64 - reach,
-                    (top as f64 - dy).floor() as i64 - reach,
-                    (right as f64 - dx).ceil() as i64 + reach,
-                    (bottom as f64 - dy).ceil() as i64 + reach,
+                    ((left as f64 - dx).floor() as i64).saturating_sub(reach),
+                    ((top as f64 - dy).floor() as i64).saturating_sub(reach),
+                    ((right as f64 - dx).ceil() as i64).saturating_add(reach),
+                    ((bottom as f64 - dy).ceil() as i64).saturating_add(reach),
                 ]
             }
             _ => unreachable!("a shadow is a drop shadow alone"),
@@ -1101,8 +1101,9 @@ impl CanvasPlayer {
         let max_side = composition.max_texture_side() as i32;
         if region.width > max_side
             || region.height > max_side
-            || filtered_region.width > max_side
-            || filtered_region.height > max_side
+            || (filter.is_some()
+                && shadow.is_some()
+                && (filtered_region.width > max_side || filtered_region.height > max_side))
         {
             return Err(reason);
         }
@@ -3298,6 +3299,9 @@ impl CanvasPlayer {
             return Ok(None);
         }
         let sigma = shadow.blur / 2.0;
+        if sigma > shadow_draws::LARGEST_SIGMA {
+            return Err(Reason::Shadow);
+        }
         let margin = (3.0 * sigma).ceil().clamp(0.0, 4096.0) as i32 + 1;
         let moved = multiply(
             AffineTransform::new(1.0, 0.0, 0.0, 1.0, shadow.offset_x, shadow.offset_y),
@@ -4056,11 +4060,9 @@ fn filtered_color(graph: &FilterGraph<'_>, color: Color) -> Option<Color> {
     Some(Color::from_rgba(r, g, b, a))
 }
 
-/// The drop shadow alone of the shadow of a draw, as the Skia player makes its layer: the offset and the blur in pixels
-/// of the canvas, with a sigma of half the blur. The renderer moves the shadow by whole pixels, where Skia moves it by
-/// the fraction too, which a blur of less than a pixel leaves visible. With `splits_offset`, the node moves by the whole
-/// pixels of the offset, and its fraction is answered, by which the draw moves into its layer. Else a shadow whose
-/// offset has a fraction and whose blur is less than a pixel is refused.
+/// The shadow filter uses the offset in canvas pixels and a sigma of half the blur.
+/// With `splits_offset`, the draw moves by the fraction before rasterizing into the layer.
+/// Otherwise the shadow filter shifts the sampled pixels of the filtered draw.
 fn shadow_node(
     compositing: &Canvas2DCompositing,
     splits_offset: bool,
@@ -4068,16 +4070,13 @@ fn shadow_node(
     let shadow = compositing.shadow;
     let sigma = shadow.blur / 2.0;
     if !(shadow.offset_x.is_finite() && shadow.offset_y.is_finite() && sigma.is_finite() && sigma >= 0.0)
-        || sigma > filter_graphs::LARGEST_MEASURED_SIGMA
+        || sigma > compositor_renderer::MAX_FILTER_SIGMA
     {
         return Err(Reason::Shadow);
     }
-    let whole_offset = shadow.offset_x == shadow.offset_x.round() && shadow.offset_y == shadow.offset_y.round();
     let (dx, dy, fraction) = if splits_offset {
         let (dx, dy) = (shadow.offset_x.floor(), shadow.offset_y.floor());
         (dx, dy, [shadow.offset_x - dx, shadow.offset_y - dy])
-    } else if !whole_offset && sigma < 1.0 {
-        return Err(Reason::Shadow);
     } else {
         (shadow.offset_x, shadow.offset_y, [0.0, 0.0])
     };

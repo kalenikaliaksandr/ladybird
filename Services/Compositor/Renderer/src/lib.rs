@@ -33,6 +33,7 @@ mod source_color;
 mod video;
 
 pub use atlas::{Atlas, AtlasFormat, AtlasLocation, AtlasRegion, PageUsage};
+pub use blur::MAX_FILTER_SIGMA;
 pub use clip::{Clip, ClipElement, ClipMode, ClipShape};
 pub use coverage::{Coverage, CoverageOp, CoverageQuad};
 pub use draw::{

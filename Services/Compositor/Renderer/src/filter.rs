@@ -410,6 +410,50 @@ fn round_offset(value: f32) -> i64 {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct ShadowOffset {
+    whole: (i64, i64),
+    fraction: [f32; 2],
+}
+
+impl ShadowOffset {
+    fn fractional(dx: f32, dy: f32) -> Self {
+        let split = |value: f32| {
+            let floor = value.floor();
+            if floor.abs() < 1e9 {
+                (floor as i64, value - floor)
+            } else {
+                (0, 0.0)
+            }
+        };
+        let ((x, fx), (y, fy)) = (split(dx), split(dy));
+        Self {
+            whole: (x, y),
+            fraction: [fx, fy],
+        }
+    }
+
+    fn source(self, output: Edges) -> Edges {
+        let [left, top, right, bottom] = shift(output, -self.whole.0, -self.whole.1);
+        [
+            left - i64::from(self.fraction[0] != 0.0),
+            top - i64::from(self.fraction[1] != 0.0),
+            right,
+            bottom,
+        ]
+    }
+
+    fn output(self, source: Edges) -> Edges {
+        let [left, top, right, bottom] = shift(source, self.whole.0, self.whole.1);
+        [
+            left,
+            top,
+            right + i64::from(self.fraction[0] != 0.0),
+            bottom + i64::from(self.fraction[1] != 0.0),
+        ]
+    }
+}
+
 /// A rect rounded out to whole pixels, or None if it is empty or not finite.
 fn round_out(rect: Rect) -> Option<Edges> {
     if rect.is_empty_or_invalid() {
@@ -444,7 +488,7 @@ fn within(a: Option<Edges>, b: Option<Edges>) -> Option<Edges> {
 
 /// The texels that a blur of the sigma reads on either side along one axis, as the passes of `blur.rs` read them.
 fn blur_reach(sigma: f32, kernels: &mut KernelTable) -> Option<i64> {
-    let sigma = blur::applied_sigma(f64::from(sigma));
+    let sigma = blur::applied_filter_sigma(sigma);
     if sigma <= 0.0 {
         return Some(0);
     }
@@ -547,7 +591,7 @@ pub(crate) fn geometry(
                 let (x, y) = (blur_reach(sigma_x, kernels)?, blur_reach(sigma_y, kernels)?);
                 wants(
                     input,
-                    Some(outset(shift(needed, -round_offset(dx), -round_offset(dy)), x, y)),
+                    Some(outset(ShadowOffset::fractional(dx, dy).source(needed), x, y)),
                 );
             }
             FilterNode::Morphology {
@@ -652,7 +696,7 @@ pub(crate) fn geometry(
                 ..
             } => {
                 let (x, y) = (blur_reach(sigma_x, kernels)?, blur_reach(sigma_y, kernels)?);
-                input_valid(input).map(|rect| outset(shift(rect, round_offset(dx), round_offset(dy)), x, y))
+                input_valid(input).map(|rect| outset(ShadowOffset::fractional(dx, dy).output(rect), x, y))
             }
             FilterNode::Morphology {
                 input,
@@ -1579,7 +1623,11 @@ impl<'a> Runner<'_, 'a> {
                 let Some(image) = self.resolve(graph, image, needed)? else {
                     return Ok(None);
                 };
-                let shadow = ((round_offset(dx), round_offset(dy)), color);
+                let offset = ShadowOffset {
+                    whole: (round_offset(dx), round_offset(dy)),
+                    ..Default::default()
+                };
+                let shadow = (offset, color);
                 let input = self.share(&image);
                 let result = self.blur(graph, input, bounds, (sigma_x, sigma_y), Some(shadow))?;
                 // The input over its shadow, in the last pass, which made the shadow.
@@ -1605,7 +1653,7 @@ impl<'a> Runner<'_, 'a> {
                 ..
             } => match first {
                 Some(image) => {
-                    let shadow = ((round_offset(dx), round_offset(dy)), color);
+                    let shadow = (ShadowOffset::fractional(dx, dy), color);
                     self.blur(graph, image, bounds, (sigma_x, sigma_y), Some(shadow))
                 }
                 None => Ok(None),
@@ -1713,11 +1761,11 @@ impl<'a> Runner<'_, 'a> {
         image: Image<'a>,
         bounds: Edges,
         sigma: (f32, f32),
-        shadow: Option<((i64, i64), Color)>,
+        shadow: Option<(ShadowOffset, Color)>,
     ) -> Result<Option<Image<'a>>, DoesNotFit> {
-        let (offset, tint) = shadow.map_or(((0, 0), None), |(offset, color)| (offset, Some(color)));
-        let sigma_x = blur::applied_sigma(f64::from(sigma.0));
-        let sigma_y = blur::applied_sigma(f64::from(sigma.1));
+        let (offset, tint) = shadow.map_or((ShadowOffset::default(), None), |(offset, color)| (offset, Some(color)));
+        let sigma_x = blur::applied_filter_sigma(sigma.0);
+        let sigma_y = blur::applied_filter_sigma(sigma.1);
         let scale = (blur::filter_level_scale(sigma_x), blur::filter_level_scale(sigma_y));
         let mut kernel_for = |sigma: f64, scale: u32| {
             if sigma > 0.0 {
@@ -1733,10 +1781,7 @@ impl<'a> Runner<'_, 'a> {
         };
         let (reach_x, reach_y) = (reach(kernel_x, scale.0), reach(kernel_y, scale.1));
         // The rect of filter space that the result shows, before the shadow moves it.
-        let written = intersect(
-            shift(bounds, -offset.0, -offset.1),
-            outset(image.bounds, reach_x, reach_y),
-        );
+        let written = intersect(offset.source(bounds), outset(image.bounds, reach_x, reach_y));
         // A mirror waits for the prepare pass, which applies it; color operations apply first.
         let image = match written {
             Some(written) if !image.colors.is_empty() || image.level.is_some() => {
@@ -1754,7 +1799,7 @@ impl<'a> Runner<'_, 'a> {
         };
         // The texels of a coarser level start at multiples of its scale in filter space, so that the blur gives the same
         // values wherever the bounds begin: in a part of a target, they begin at another place than in the target.
-        let read = outset(written, reach_x, reach_y);
+        let read = offset.source(offset.output(outset(written, reach_x, reach_y)));
         let read = [
             read[0] - read[0].rem_euclid(i64::from(scale.0)),
             read[1] - read[1].rem_euclid(i64::from(scale.1)),
@@ -1807,7 +1852,7 @@ impl<'a> Runner<'_, 'a> {
             current = next;
         }
         // A blur that is not a shadow leaves its level for the pass or the draw that reads it, see `Image::level`.
-        if tint.is_none() && offset == (0, 0) {
+        if tint.is_none() {
             let Some(output) = intersect(written, bounds) else {
                 self.done_with(&current);
                 return Ok(None);
@@ -1826,18 +1871,23 @@ impl<'a> Runner<'_, 'a> {
         }
         let result = self.begin(bounds, BlurFormat::Color, [0.0; 4])?;
         // The written texels, moved by the shadow, in texels of the result.
-        if let Some(output) = intersect(shift(written, offset.0, offset.1), bounds) {
+        if let Some(output) = intersect(offset.output(written), bounds) {
             let instance = BlurInstance::new(
                 to_int_rect(shift(output, -bounds[0], -bounds[1])).ok_or(DoesNotFit)?,
                 self.pass_size(),
                 [
-                    (output[0] - offset.0 - read[0]) as i32,
-                    (output[1] - offset.1 - read[1]) as i32,
+                    (output[0] - offset.whole.0 - read[0]) as i32,
+                    (output[1] - offset.whole.1 - read[1]) as i32,
                 ],
                 place,
                 blur::output_params(scale, tint.is_some()),
                 tint.map_or([0.0; 4], Color::premultiplied),
             );
+            let instance = if offset.fraction != [0.0; 2] {
+                instance.with_output_fraction(offset.fraction)
+            } else {
+                instance
+            };
             let draw = FilterDraw::BlurOutput {
                 input: current.input,
                 instance: self.push_blur_instance(instance),

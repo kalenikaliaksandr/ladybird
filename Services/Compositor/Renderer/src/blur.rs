@@ -45,6 +45,9 @@ const FILTER_LEVEL_SIGMA: f64 = 3.0;
 /// A larger sigma counts as this one. Its kernel reaches about 1410 texels.
 pub(crate) const MAX_SIGMA: f64 = 500.0;
 
+/// Filters can use a coarser level and larger work textures than the shadow cache.
+pub const MAX_FILTER_SIGMA: f32 = 768.0;
+
 /// At this sigma and below, the sampled Gaussian changes an 8-bit channel by less than half a level.
 const MINIMUM_SIGMA: f64 = 0.25;
 
@@ -85,6 +88,14 @@ pub(crate) fn applied_sigma(sigma: f64) -> f64 {
         return 0.0;
     }
     sigma.min(MAX_SIGMA)
+}
+
+pub(crate) fn applied_filter_sigma(sigma: f32) -> f64 {
+    let sigma = f64::from(sigma);
+    if sigma.is_nan() || sigma <= MINIMUM_SIGMA {
+        return 0.0;
+    }
+    sigma.min(f64::from(MAX_FILTER_SIGMA))
 }
 
 /// The factor by which the level of a blur is coarser than full resolution along an axis, a power of two. An axis
@@ -348,6 +359,12 @@ pub(crate) struct BlurInstance {
 }
 
 impl BlurInstance {
+    pub(crate) fn with_output_fraction(mut self, fraction: [f32; 2]) -> Self {
+        self.texels[..2].copy_from_slice(&fraction.map(|value| value.to_bits() as i32));
+        self.params[3] = 1;
+        self
+    }
+
     /// The attributes in field order. Their shader locations must match `BlurInput` in blur.wgsl.
     const ATTRIBUTES: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![
         0 => Float32x4,

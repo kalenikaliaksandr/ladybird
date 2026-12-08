@@ -17,11 +17,12 @@ struct BlurInput {
     @location(3) source_rect: vec4<i32>,
     // Blur: the first texel of the kernel in kernel_texture, the radius, and 1 for a vertical pass.
     // Prepare: the edge mode, 1 to keep only the alpha, and the scales along x and y.
-    // Output: the scales of the region along x and y, and 1 to tint the coverage with the color.
+    // Output: the scales along x and y, 1 to tint the coverage, and 1 for a fractional offset.
     @location(4) params: vec4<u32>,
     // Output: the premultiplied color of the tint. Prepare: the premultiplied color that the source is read over.
     @location(5) color: vec4<f32>,
     // Prepare: the source texels that hold the image, as (left, top, right, bottom). Outside them, it is transparent.
+    // Output with a fractional offset: the first two components hold the fraction as floats.
     @location(6) texels: vec4<i32>,
 }
 
@@ -188,8 +189,18 @@ fn prepare_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
 // Writes a blurred region into the target. A region of coverage is drawn in the tint color.
 @fragment
 fn output_fragment(varyings: Varyings) -> @location(0) vec4<f32> {
-    let position = vec2<i32>(floor(varyings.position.xy)) - varyings.origin + varyings.offset;
-    let value = read_region(source, bilinear_sampler, vec2<f32>(position) + 0.5, varyings.source_rect, varyings.params.xy);
+    let position = source_position(varyings);
+    var point = vec2<f32>(position) + 0.5;
+    if varyings.params.w != 0u {
+        point -= bitcast<vec2<f32>>(varyings.texels.xy);
+        let region = varyings.source_rect;
+        let low = vec2<f32>(region.xy) + 0.5;
+        let high = vec2<f32>(region.zw) - 0.5;
+        let texel = point / vec2<f32>(varyings.params.xy) + vec2<f32>(region.xy);
+        let value = textureSampleLevel(source, bilinear_sampler, clamp(texel, low, high) / vec2<f32>(textureDimensions(source)), 0.0);
+        return varyings.color * value.r;
+    }
+    let value = read_region(source, bilinear_sampler, point, varyings.source_rect, varyings.params.xy);
     if varyings.params.z != 0u {
         return varyings.color * value.r;
     }
