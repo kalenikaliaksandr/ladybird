@@ -83,6 +83,7 @@ pub(crate) enum PlacementFailure {
     Refused,
     Grow,
     Pressure,
+    BatchFull,
 }
 
 /// The new regions of the pending frame, which the flush makes.
@@ -412,7 +413,7 @@ impl ShadowCache {
                 return Err(if self.retry_placement {
                     PlacementFailure::Grow
                 } else {
-                    PlacementFailure::Refused
+                    PlacementFailure::BatchFull
                 });
             }
         }
@@ -423,7 +424,7 @@ impl ShadowCache {
         let scratch_full = if self.retry_scratch {
             PlacementFailure::Pressure
         } else {
-            PlacementFailure::Refused
+            PlacementFailure::BatchFull
         };
         let scratch = self
             .new
@@ -518,8 +519,11 @@ impl ShadowCache {
                 return Err(PlacementFailure::Grow);
             }
         }
+        if page.width < self.max_page_side as i32 {
+            self.grow_to = self.grow_to.max((page.width as u32 * 2).min(self.max_page_side));
+        }
         self.start_over = true;
-        Err(PlacementFailure::Refused)
+        Err(PlacementFailure::BatchFull)
     }
 
     fn recent_entries(&self) -> impl Iterator<Item = &Entry> {

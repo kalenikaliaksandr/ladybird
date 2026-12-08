@@ -467,6 +467,7 @@ impl Counter for FrameCounters {
         self.origin_flushes = self.origin_flushes.saturating_add(other.origin_flushes);
         self.shadow_pressure_retries += other.shadow_pressure_retries;
         self.shadow_growth_retries += other.shadow_growth_retries;
+        self.shadow_list_breaks += other.shadow_list_breaks;
         self.shadow_page_growths += other.shadow_page_growths;
         self.copies += other.copies;
         self.early_encoders = self.early_encoders.saturating_add(other.early_encoders);
@@ -482,6 +483,7 @@ impl Counter for FrameCounters {
         self.origin_flushes.write_json("origin_flushes", json);
         self.shadow_pressure_retries.write_json("shadow_pressure_retries", json);
         self.shadow_growth_retries.write_json("shadow_growth_retries", json);
+        self.shadow_list_breaks.write_json("shadow_list_breaks", json);
         self.shadow_page_growths.write_json("shadow_page_growths", json);
         self.copies.write_json("staging_copies", json);
         self.early_encoders.write_json("early_encoders", json);
@@ -3418,6 +3420,7 @@ fn counters_between(earlier: &FrameCounters, later: &FrameCounters) -> FrameCoun
         origin_flushes: later.origin_flushes - earlier.origin_flushes,
         shadow_pressure_retries: later.shadow_pressure_retries - earlier.shadow_pressure_retries,
         shadow_growth_retries: later.shadow_growth_retries - earlier.shadow_growth_retries,
+        shadow_list_breaks: later.shadow_list_breaks - earlier.shadow_list_breaks,
         shadow_page_growths: later.shadow_page_growths - earlier.shadow_page_growths,
         copies: later.copies - earlier.copies,
         early_encoders: later.early_encoders - earlier.early_encoders,

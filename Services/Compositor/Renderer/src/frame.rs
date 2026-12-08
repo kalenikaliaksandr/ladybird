@@ -75,6 +75,8 @@ pub struct FrameCounters {
     pub shadow_pressure_retries: u64,
     /// Lists retried because their regions needed a larger shadow cache page.
     pub shadow_growth_retries: u64,
+    /// Submissions of a list prefix when its shadow regions filled the cache or scratch textures.
+    pub shadow_list_breaks: u64,
     /// Times the shadow cache page grew.
     pub shadow_page_growths: u64,
     /// Copies recorded from staging buffers into textures and buffers.

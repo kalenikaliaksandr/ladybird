@@ -344,6 +344,44 @@ pub struct RenderStats {
     pub filter_texture_bytes: u64,
 }
 
+impl RenderStats {
+    fn add_segment(&mut self, segment: Self) {
+        macro_rules! sum {
+            ($($field:ident),* $(,)?) => { $(self.$field += segment.$field;)* };
+        }
+        sum!(
+            draw_calls,
+            pipeline_changes,
+            instances,
+            quads,
+            upload_bytes,
+            gradients,
+            alpha_textures,
+            dropped_draws,
+            image_instances,
+            mip_levels_made,
+            passes,
+            shadows,
+            shadow_regions,
+            shadow_passes,
+            untileable_shadows,
+            cached_shadows,
+            cache_regions_placed,
+            clips,
+            clip_masks,
+            clip_mask_bytes,
+            destination_breaks,
+            destination_copies,
+            destination_copy_bytes,
+            pipelines_made,
+            filters,
+            filter_passes,
+            filter_texture_bytes,
+        );
+        self.blur_texture_bytes = self.blur_texture_bytes.max(segment.blur_texture_bytes);
+    }
+}
+
 /// The bytes of memory that the renderer holds, by kind, see `Renderer::memory_report()`, or that `Renderer::trim()`
 /// and `Renderer::release_idle()` gave back. The textures that the caller made are not in it; the pages of its atlases
 /// are.
@@ -2268,20 +2306,44 @@ impl Renderer {
                 first_clear = first_clear.or(waiting);
             }
         }
-        let frame_had_data = !self.frame_data_is_empty();
-        let mut list = self.plan(target, part, draws, (leading, first_clear), true);
-        // A list that drops draws can have found the textures of the frame's data full of the data of earlier lists. It
-        // is planned again on a new frame, where it has as much room as a list alone.
-        let shadow_retry = list.batches.shadow_retry;
-        if shadow_retry.is_some() || (list.batches.dropped_draws > 0 && frame_had_data) {
-            self.frame.counters.shadow_pressure_retries += u64::from(shadow_retry == Some(PlacementFailure::Pressure));
-            self.frame.counters.shadow_growth_retries += u64::from(shadow_retry == Some(PlacementFailure::Grow));
-            self.abandon(list);
-            self.flush();
-            list = self.plan(target, part, draws, (leading, first_clear), false);
+        let mut start = ListStart {
+            leading,
+            first_clear,
+            scissor: None,
+            clip: None,
+        };
+        let mut draws = draws;
+        let mut retry = true;
+        self.last_stats = RenderStats::default();
+        loop {
+            let frame_had_data = !self.frame_data_is_empty();
+            let list = self.plan(target, part, draws, start, retry);
+            let reason = list.batches.shadow_retry;
+            // Earlier lists can leave too little room for this one. Retry once with a fresh batch.
+            if retry
+                && (matches!(reason, Some(PlacementFailure::Pressure | PlacementFailure::Grow))
+                    || (list.batches.dropped_draws > 0 && frame_had_data))
+            {
+                self.frame.counters.shadow_pressure_retries += u64::from(reason == Some(PlacementFailure::Pressure));
+                self.frame.counters.shadow_growth_retries += u64::from(reason == Some(PlacementFailure::Grow));
+                self.abandon(list);
+                self.flush();
+                retry = false;
+                continue;
+            }
+            let consumed = list.consumed;
+            let origin_offset = self.origins.slot(part).unwrap_or(0);
+            self.record(target, (part, origin_offset), start.leading.load, list);
+            if consumed == draws.len() {
+                break;
+            }
+            start.continue_after(&draws[..consumed]);
+            draws = &draws[consumed..];
+            if self.flush().is_some() {
+                self.frame.counters.shadow_list_breaks += 1;
+            }
+            retry = false;
         }
-        let origin_offset = self.origins.slot(part).unwrap_or(0);
-        self.record(target, (part, origin_offset), leading.load, list);
     }
 
     /// Plans a draw list: puts its instances and data at the end of the arrays of the frame, and plans the passes that
@@ -2292,9 +2354,15 @@ impl Renderer {
         target: &Texture,
         part: TargetPart,
         draws: &[Draw<'a>],
-        (leading, first_clear): (Leading, Option<wgpu::Color>),
+        start: ListStart<'a>,
         retry_shadow_placement: bool,
     ) -> PlannedList<'a> {
+        let ListStart {
+            leading,
+            first_clear,
+            scissor,
+            clip,
+        } = start;
         // The cache of shadows makes its page before the first list that draws a shadow, and a larger one before the
         // first such list of a frame after its page was too small.
         if let Some(cache) = self.shadow_cache.as_mut()
@@ -2381,6 +2449,12 @@ impl Renderer {
         if let Some((covered, color)) = leading.outside_fill {
             batches.add_clear_outside(covered, color.premultiplied());
         }
+        if scissor.is_some() {
+            batches.add(&Draw::SetScissor(scissor));
+        }
+        if clip.is_some() {
+            batches.set_clip(clip);
+        }
         let (mut index, mut run_end) = (0, 0);
         while index < draws.len() {
             if index >= run_end {
@@ -2434,6 +2508,7 @@ impl Renderer {
             blur_instances,
             filter_instances,
             marks,
+            consumed: index,
         }
     }
 
@@ -2492,6 +2567,7 @@ impl Renderer {
             blur_instances,
             filter_instances,
             marks,
+            ..
         } = list;
         let mut stats = RenderStats {
             instances: (batches.instances.len() - marks.instances) as u32 - batches.quad_count,
@@ -2718,7 +2794,7 @@ impl Renderer {
             self.pool.release(texture);
         }
         stats.blur_texture_bytes = self.pool.end_round();
-        self.last_stats = stats;
+        self.last_stats.add_segment(stats);
     }
 
     /// Puts the arrays of the frame that a planned list took back into the renderer.
@@ -3966,6 +4042,33 @@ struct PlannedList<'a> {
     blur_instances: Vec<BlurInstance>,
     filter_instances: Vec<FilterInstance>,
     marks: DataMarks,
+    consumed: usize,
+}
+
+#[derive(Clone, Copy)]
+struct ListStart<'a> {
+    leading: Leading,
+    first_clear: Option<wgpu::Color>,
+    scissor: Option<IntRect>,
+    clip: Option<&'a Clip<'a>>,
+}
+
+impl<'a> ListStart<'a> {
+    fn continue_after(&mut self, prefix: &[Draw<'a>]) {
+        self.leading = Leading {
+            load: wgpu::LoadOp::Load,
+            skipped: [None; 2],
+            outside_fill: None,
+        };
+        self.first_clear = None;
+        for draw in prefix {
+            match *draw {
+                Draw::SetScissor(scissor) => self.scissor = scissor,
+                Draw::SetClip(clip) => self.clip = clip,
+                _ => {}
+            }
+        }
+    }
 }
 
 /// What the load operation of the first pass of a draw list does in place of draws at the start of the list.
@@ -4959,6 +5062,7 @@ impl<'a> Batches<'a> {
                     || self.add_fill_shadow(shadow)
                     || self.shadow_retry.is_some()
                     || (axis_aligned && self.add_analytic_shadow(shadow))
+                    || shadow::is_invisible(shadow, self.scissor, &mut self.kernels)
                 {
                     return;
                 }
@@ -6630,6 +6734,7 @@ impl<'a> Batches<'a> {
         };
         let texels = if planned.clip.is_some() { 6 } else { 4 };
         if planned.shape.is_some() && self.gradient_texels.len() + texels > self.gradient_capacity {
+            self.shadow_retry = Some(PlacementFailure::BatchFull);
             return false;
         }
         let mut data = planned.data;
@@ -6740,7 +6845,11 @@ impl<'a> Batches<'a> {
         let kernel = job.kernel?;
         let side = cache.max_region_side();
         // The shape is drawn now, so its coverage bytes must fit now.
-        if job.cache_alpha_bytes(side) > self.free_alpha_bytes() {
+        let bytes = job.cache_alpha_bytes(side);
+        if bytes > self.free_alpha_bytes() {
+            if bytes <= self.alpha_texture_capacity * MAX_ALPHA_TEXTURES {
+                self.shadow_retry = Some(PlacementFailure::BatchFull);
+            }
             return None;
         }
         let chunks = job.chunks(side);

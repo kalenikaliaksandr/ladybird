@@ -958,6 +958,12 @@ fn plan_raster<'a>(
     }))
 }
 
+pub(crate) fn is_invisible(shadow: &Shadow<'_>, scissor: Edges, kernels: &mut KernelTable) -> bool {
+    shadow.color.alpha == 0
+        || Projection::new(&shadow.transform).is_none()
+        || matches!(plan_raster(shadow, scissor, kernels), Ok(None))
+}
+
 /// Plans one shadow: its instance, and the jobs whose regions the instance reads. Returns None if the shadow draws
 /// nothing.
 pub(crate) fn plan<'a>(
