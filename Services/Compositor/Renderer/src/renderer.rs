@@ -7009,7 +7009,8 @@ impl<'a> Batches<'a> {
         }
 
         // The shapes. Within a page, the regions do not overlap, so the draws of all jobs can be batched: first what is
-        // added, then what is subtracted. A job whose shape reaches past its region gets a scissor rect.
+        // added, then what is subtracted. A ring's hole can reach past its region.
+        let needs_scissor = |job: &ShadowJob<'_>| job.needs_scissor || matches!(job.shape, JobShape::Ring { .. });
         for (page_index, page) in pages.iter_mut().enumerate() {
             let mut steps = std::mem::take(&mut page.steps);
             // Where each job of the page draws its shape, at which scale, and whether it needs a scissor rect.
@@ -7027,11 +7028,11 @@ impl<'a> Batches<'a> {
                 }
             }
             for subtract in [false, true] {
-                for (job, target, scale) in on_page.iter().filter(|(job, _, _)| !job.needs_scissor) {
+                for (job, target, scale) in on_page.iter().filter(|(job, _, _)| !needs_scissor(job)) {
                     self.draw_job_shape(&mut steps, job, *target, *scale, page.size, subtract);
                 }
             }
-            for (job, target, scale) in on_page.iter().filter(|(job, _, _)| job.needs_scissor) {
+            for (job, target, scale) in on_page.iter().filter(|(job, _, _)| needs_scissor(job)) {
                 steps.push(MaskStep::Scissor(*target));
                 for subtract in [false, true] {
                     self.draw_job_shape(&mut steps, job, *target, *scale, page.size, subtract);
