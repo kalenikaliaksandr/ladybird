@@ -33,7 +33,7 @@ use bytemuck::Zeroable;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 mod canvas;
@@ -824,6 +824,13 @@ fn must_bind<T: PartialEq>(bound: Option<Option<T>>, wanted: Option<T>) -> bool 
     }
 }
 
+struct PaintLayers {
+    limit: u64,
+    spares_at_start: u64,
+    bytes: u64,
+    allocations: Vec<(Weak<LiveTexture>, u64)>,
+}
+
 /// Draws lists of rects, rounded rects, textures, images, path coverage, masks, shadows and filters into textures,
 /// under clips.
 ///
@@ -881,6 +888,7 @@ pub struct Renderer {
     /// Binds a texture of one transparent texel in the layout of `Texture::bind_group`, where a shadow reads no page.
     empty_texture_bind_group: wgpu::BindGroup,
     pool: TexturePool,
+    paint_layers: Option<PaintLayers>,
     /// The kernels of the blurs of the frame, and the texture that holds them.
     kernels: KernelTable,
     kernel_texture: Option<DataTexture>,
@@ -1127,6 +1135,7 @@ impl Renderer {
             empty_gradient_bind_group,
             empty_texture_bind_group,
             pool: TexturePool::default(),
+            paint_layers: None,
             kernels: KernelTable::default(),
             kernel_texture: None,
             blur_instances: Vec::new(),
@@ -1220,6 +1229,69 @@ impl Renderer {
         }
         let live = self.try_count_texture()?;
         Some(self.create_texture_with_count(width, height, live))
+    }
+
+    /// Reserves room for layer targets and filter scratch within one paint. The root and its possible copy are extra
+    /// to the layers. Each side can keep its existing spares and the input and output of a filter.
+    pub fn begin_paint_memory(&mut self, spares: u64, root: u64) -> u64 {
+        let working = root.min(spares);
+        let layer_limit = 3 * spares + 2 * working;
+        let filter_limit = 2 * (spares + blur::POOL_FREE_BUDGET) + 2 * working;
+        self.paint_layers = Some(PaintLayers {
+            limit: layer_limit,
+            spares_at_start: spares,
+            bytes: spares,
+            allocations: Vec::new(),
+        });
+        self.pool.begin_paint(filter_limit);
+        layer_limit + filter_limit + 2 * root + 4
+    }
+
+    pub fn end_paint_memory(&mut self) {
+        self.paint_layers = None;
+        self.pool.end_paint();
+    }
+
+    pub fn paint_layer_fits(&self, bytes: u64) -> bool {
+        self.paint_layers
+            .as_ref()
+            .is_none_or(|paint| bytes <= paint.limit - paint.bytes)
+    }
+
+    pub fn largest_paint_layer(&self) -> u64 {
+        self.paint_layers
+            .as_ref()
+            .map_or(u64::MAX, |paint| (paint.limit - paint.spares_at_start) / 2)
+    }
+
+    pub fn try_create_layer_texture(&mut self, width: u32, height: u32) -> Option<Texture> {
+        let bytes = u64::from(width) * u64::from(height) * u64::from(TEXTURE_FORMAT.block_copy_size(None)?);
+        if !self.paint_layer_fits(bytes) {
+            return None;
+        }
+        let texture = self.try_create_texture(width, height)?;
+        if let Some(paint) = &mut self.paint_layers {
+            paint.bytes += bytes;
+            paint.allocations.push((texture.state().allocation(), bytes));
+        }
+        Some(texture)
+    }
+
+    /// Flushes the queued work and waits for it before forgetting allocations whose last handle was dropped.
+    pub fn retire_paint_memory(&mut self) -> bool {
+        self.flush();
+        if let Err(error) = self.device.poll(wgpu::PollType::wait_indefinitely()) {
+            ak::warnln!("Compositor: Waiting for paint textures failed: {error}");
+            return false;
+        }
+        if let Some(paint) = &mut self.paint_layers {
+            paint
+                .allocations
+                .retain(|(allocation, _)| allocation.strong_count() != 0);
+            paint.bytes = paint.spares_at_start + paint.allocations.iter().map(|(_, bytes)| bytes).sum::<u64>();
+        }
+        self.pool.retire_paint();
+        true
     }
 
     fn create_texture_with_count(&self, width: u32, height: u32, live: LiveTexture) -> Texture {
@@ -2264,10 +2336,25 @@ impl Renderer {
         };
         let mut draws = draws;
         let mut retry = true;
+        let mut retry_filter = true;
+        let mut segment = draws.len();
         self.last_stats = RenderStats::default();
         loop {
             let frame_had_data = !self.frame_data_is_empty();
-            let list = self.plan(target, part, draws, start, retry);
+            let filter_refusals = self.pool.paint_refusals();
+            let list = self.plan(target, part, &draws[..segment], start, retry);
+            let refusals = self.pool.paint_refusals() - filter_refusals;
+            if refusals != 0 && (retry_filter || list.batches.filter_jobs.len() > 1) {
+                if !retry_filter {
+                    segment = list.consumed / 2;
+                }
+                self.abandon(list);
+                self.pool.trim();
+                self.retire_paint_memory();
+                self.frame.counters.filter_memory_waits += 1;
+                retry_filter = false;
+                continue;
+            }
             let reason = list.batches.shadow_retry;
             // Earlier lists can leave too little room for this one. Retry once with a fresh batch.
             if retry
@@ -2282,6 +2369,7 @@ impl Renderer {
                 continue;
             }
             let consumed = list.consumed;
+            self.frame.counters.filters_over_memory_limit += refusals;
             let origin_offset = self.origins.slot(part).unwrap_or(0);
             self.record(target, (part, origin_offset), start.leading.load, list);
             if consumed == draws.len() {
@@ -2289,6 +2377,8 @@ impl Renderer {
             }
             start.continue_after(&draws[..consumed]);
             draws = &draws[consumed..];
+            segment = draws.len();
+            retry_filter = true;
             if self.flush().is_some() {
                 self.frame.counters.shadow_list_breaks += 1;
             }
@@ -6239,6 +6329,7 @@ impl<'a> Batches<'a> {
                     continue;
                 }
                 let start = passes.len();
+                let refusals = resources.pool.paint_refusals();
                 let mut runner = filter::Runner {
                     device: resources.device,
                     pool: resources.pool,
@@ -6287,9 +6378,16 @@ impl<'a> Batches<'a> {
                         )
                     }
                 };
-                job.passes = start..passes.len();
+                job.passes = start..runner.passes.len();
                 match result {
                     Ok(result) => job.result = result,
+                    Err(_) if runner.pool.paint_refusals() > refusals => {
+                        runner.passes.truncate(start);
+                        job.passes = start..start;
+                        if let FilterKind::Layer { draw, source, .. } = job.kind {
+                            job.result = layer_filter_source(draw, source);
+                        }
+                    }
                     Err(filter::DoesNotFit) => self.dropped_draws += 1,
                 }
             }
@@ -6833,11 +6931,7 @@ fn run_layer<'a>(
     draw: &'a FilteredTexture<'a>,
     (source, covered): (Edges, Edges),
 ) -> Result<Option<filter::Image<'a>>, filter::DoesNotFit> {
-    let origin = (
-        i64::from(draw.x) - i64::from(draw.source.x),
-        i64::from(draw.y) - i64::from(draw.source.y),
-    );
-    let source = (source[0] < source[2]).then(|| filter::placed(filter::Input::Texture(draw.texture), source, origin));
+    let source = layer_filter_source(draw, source);
     let applies_colors = blend::keeps_destination_under_transparent(draw.blend_mode);
     let result = match runner.run(graph, geometry, source.as_ref(), applies_colors)? {
         // The draw reads the texels of the source, which are transparent outside their rect.
@@ -6847,6 +6941,14 @@ fn run_layer<'a>(
         None => runner.begin(covered, BlurFormat::Color, [0.0; 4])?,
     };
     runner.filled(result, covered).map(Some)
+}
+
+fn layer_filter_source<'a>(draw: &'a FilteredTexture<'a>, source: Edges) -> Option<filter::Image<'a>> {
+    let origin = (
+        i64::from(draw.x) - i64::from(draw.source.x),
+        i64::from(draw.y) - i64::from(draw.source.y),
+    );
+    (source[0] < source[2]).then(|| filter::placed(filter::Input::Texture(draw.texture), source, origin))
 }
 
 /// Runs the graph of a backdrop filter on the backdrop over the base color, which the first pass that reads it applies.

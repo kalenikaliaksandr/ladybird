@@ -69,7 +69,7 @@ pub(crate) const MAX_POOL_SIDE: u32 = 4096;
 const POOL_KEEP_ROUNDS: u64 = 60;
 
 /// The free textures of the pool take at most this many bytes. The oldest go first.
-const POOL_FREE_BUDGET: u64 = 24 << 20;
+pub(crate) const POOL_FREE_BUDGET: u64 = 24 << 20;
 
 const _: () = {
     let limits = wgpu::Limits::downlevel_webgl2_defaults();
@@ -454,6 +454,7 @@ pub(crate) struct PooledTexture {
     /// The same view in the image draw layout, used to draw a backdrop filter result.
     pub(crate) image_bind_group: Option<wgpu::BindGroup>,
     format: BlurFormat,
+    paint_counted: bool,
 }
 
 impl PooledTexture {
@@ -486,9 +487,50 @@ pub(crate) struct TexturePool {
     /// The bytes of the textures given out and not yet given back, and the most at once since the last round.
     in_use_bytes: u64,
     peak_in_use_bytes: u64,
+    paint: Option<PaintPool>,
+}
+
+struct PaintPool {
+    limit: u64,
+    allocated: u64,
+    refusals: u64,
+    under_pressure: bool,
 }
 
 impl TexturePool {
+    pub(crate) fn begin_paint(&mut self, limit: u64) {
+        for (texture, ..) in &mut self.free {
+            texture.paint_counted = true;
+        }
+        self.paint = Some(PaintPool {
+            limit,
+            allocated: self.free_bytes(),
+            refusals: 0,
+            under_pressure: false,
+        });
+    }
+
+    pub(crate) fn paint_refusals(&self) -> u64 {
+        self.paint.as_ref().map_or(0, |paint| paint.refusals)
+    }
+
+    pub(crate) fn retire_paint(&mut self) {
+        let allocated = self.free_bytes() + self.in_use_bytes;
+        if let Some(paint) = &mut self.paint {
+            paint.allocated = allocated;
+            paint.under_pressure = true;
+            for (texture, ..) in &mut self.free {
+                texture.paint_counted = true;
+            }
+        }
+    }
+
+    pub(crate) fn end_paint(&mut self) {
+        if self.paint.take().is_some_and(|paint| paint.under_pressure) {
+            self.end_round();
+        }
+    }
+
     /// A texture of the format with at least the size, which the caller gives back with `release()`.
     pub(crate) fn acquire(
         &mut self,
@@ -499,6 +541,30 @@ impl TexturePool {
         width: u32,
         height: u32,
     ) -> PooledTexture {
+        self.acquire_impl(device, layout, sampler, format, (width, height), false)
+            .expect("an allocation outside the paint filter pool")
+    }
+
+    pub(crate) fn acquire_filter(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        format: BlurFormat,
+        size: (u32, u32),
+    ) -> Option<PooledTexture> {
+        self.acquire_impl(device, layout, sampler, format, size, true)
+    }
+
+    fn acquire_impl(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        format: BlurFormat,
+        (width, height): (u32, u32),
+        filter: bool,
+    ) -> Option<PooledTexture> {
         let (width, height) = (pool_side(width), pool_side(height));
         let area = u64::from(width) * u64::from(height);
         // The smallest free texture that fits and is at most twice as large.
@@ -509,17 +575,42 @@ impl TexturePool {
             .filter(|(_, (texture, _, _))| {
                 let (free_width, free_height) = texture.size();
                 let free_area = u64::from(free_width) * u64::from(free_height);
-                texture.format == format && free_width >= width && free_height >= height && free_area <= 2 * area
+                texture.format == format
+                    && free_width >= width
+                    && free_height >= height
+                    && free_area <= 2 * area
+                    && (!filter
+                        || texture.paint_counted
+                        || self
+                            .paint
+                            .as_ref()
+                            .is_none_or(|paint| texture.bytes() <= paint.limit.saturating_sub(paint.allocated)))
             })
             .min_by_key(|(_, (texture, _, _))| texture.bytes())
             .map(|(index, _)| index);
-        let texture = match found {
+        let mut texture = match found {
             Some(index) => self.free.swap_remove(index).0,
-            None => create_pooled_texture(device, layout, sampler, format, (width, height), POOL_USAGES),
+            None => {
+                if filter && let Some(paint) = &mut self.paint {
+                    let bytes = area * format.bytes_per_texel();
+                    if bytes > paint.limit.saturating_sub(paint.allocated) {
+                        paint.refusals += 1;
+                        return None;
+                    }
+                }
+                create_pooled_texture(device, layout, sampler, format, (width, height), POOL_USAGES)
+            }
         };
+        if filter
+            && !texture.paint_counted
+            && let Some(paint) = &mut self.paint
+        {
+            paint.allocated += texture.bytes();
+            texture.paint_counted = true;
+        }
         self.in_use_bytes += texture.bytes();
         self.peak_in_use_bytes = self.peak_in_use_bytes.max(self.in_use_bytes);
-        texture
+        Some(texture)
     }
 
     pub(crate) fn release(&mut self, texture: PooledTexture) {
@@ -533,10 +624,15 @@ impl TexturePool {
         let round = self.round;
         self.free.retain(|(_, last_use, _)| round - last_use < POOL_KEEP_ROUNDS);
         self.free.sort_by_key(|(_, last_use, _)| std::cmp::Reverse(*last_use));
+        let budget = self
+            .paint
+            .as_ref()
+            .filter(|paint| paint.under_pressure)
+            .map_or(POOL_FREE_BUDGET, |paint| paint.limit);
         let mut bytes = 0;
         self.free.retain(|(texture, _, _)| {
             bytes += texture.bytes();
-            bytes <= POOL_FREE_BUDGET
+            bytes <= budget
         });
         self.round += 1;
         let peak = self.peak_in_use_bytes;
@@ -598,6 +694,7 @@ pub(crate) fn create_pooled_texture(
         bind_group,
         image_bind_group: None,
         format,
+        paint_counted: false,
     }
 }
 

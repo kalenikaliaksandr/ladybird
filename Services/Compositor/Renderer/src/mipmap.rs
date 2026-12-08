@@ -18,7 +18,7 @@ use crate::gpu;
 use crate::image::mip_level_count;
 use crate::renderer::{LiveTexture, TEXTURE_FORMAT};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 /// What the clones of a texture share beyond the texture itself.
 #[derive(Debug)]
@@ -59,6 +59,10 @@ pub(crate) struct MipJob {
 }
 
 impl TextureState {
+    pub(crate) fn allocation(&self) -> Weak<LiveTexture> {
+        Arc::downgrade(&self.live)
+    }
+
     pub(crate) fn new(live: Arc<LiveTexture>) -> Self {
         Self {
             alpha: AlphaType::Premultiplied,

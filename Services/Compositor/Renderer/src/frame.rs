@@ -69,6 +69,8 @@ pub struct FrameCounters {
     pub submissions: u64,
     /// Render passes recorded: those of draw lists, of their passes before them, of blurs and of clears.
     pub render_passes: u64,
+    pub filter_memory_waits: u64,
+    pub filters_over_memory_limit: u64,
     /// Flushes because the pending frame has no slot for another target origin.
     pub origin_flushes: u64,
     /// Lists retried because earlier lists pinned regions in the shadow cache.

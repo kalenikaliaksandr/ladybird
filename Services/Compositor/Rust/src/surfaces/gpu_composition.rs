@@ -469,6 +469,8 @@ impl Counter for FrameCounters {
         self.shadow_pressure_retries += other.shadow_pressure_retries;
         self.shadow_growth_retries += other.shadow_growth_retries;
         self.shadow_list_breaks += other.shadow_list_breaks;
+        self.filter_memory_waits += other.filter_memory_waits;
+        self.filters_over_memory_limit += other.filters_over_memory_limit;
         self.shadow_page_growths += other.shadow_page_growths;
         self.copies += other.copies;
         self.early_encoders = self.early_encoders.saturating_add(other.early_encoders);
@@ -485,6 +487,9 @@ impl Counter for FrameCounters {
         self.shadow_pressure_retries.write_json("shadow_pressure_retries", json);
         self.shadow_growth_retries.write_json("shadow_growth_retries", json);
         self.shadow_list_breaks.write_json("shadow_list_breaks", json);
+        self.filter_memory_waits.write_json("filter_memory_waits", json);
+        self.filters_over_memory_limit
+            .write_json("filters_over_memory_limit", json);
         self.shadow_page_growths.write_json("shadow_page_growths", json);
         self.copies.write_json("staging_copies", json);
         self.early_encoders.write_json("early_encoders", json);
@@ -770,6 +775,7 @@ pub struct GpuComposition {
     pub(super) painted_targets: RefCell<Vec<Rc<PaintingSurface>>>,
     /// Textures that nothing uses now, of native layers, copies and surfaces that went, with when they were spared.
     spare_textures: RefCell<Vec<(Texture, Instant)>>,
+    omitted_layer: RefCell<Option<Texture>>,
     /// Textures of plain surfaces that went in this frame. Lists that are not rendered yet can still read them, so they
     /// become spares at the end of the frame. So the blocks of device memory that they take stay for the textures that
     /// come next, as those of the surfaces of each size in a resize, which would else take a new block each time.
@@ -949,6 +955,7 @@ impl GpuComposition {
             submission_at_frame_end: Cell::default(),
             painted_targets: RefCell::default(),
             spare_textures: RefCell::default(),
+            omitted_layer: RefCell::default(),
             retired_textures: RefCell::default(),
             memory_holders: RefCell::default(),
             textured_surfaces: RefCell::default(),
@@ -1331,6 +1338,15 @@ impl GpuComposition {
         self.make_texture_current(target, true, false);
         target_texture_is_current(target);
         let start = Instant::now();
+        let owns_memory = self.painted_targets.borrow().is_empty();
+        let memory_limit = if owns_memory {
+            let bytes = Self::texture_of(target).map_or(0, |texture| texture.memory_bytes());
+            self.renderer
+                .borrow_mut()
+                .begin_paint_memory(SPARE_TEXTURE_BYTES, bytes)
+        } else {
+            0
+        };
         // NB: The painter asks whether the target starts transparent before the check copies it.
         let mut painter = GpuPainter::begin(self, target, target_state, context_id, resources, allows_lcd_text);
         let before = self
@@ -1340,6 +1356,11 @@ impl GpuComposition {
         let data = build_paint_data(source, painter.canvas_at_start());
         painter.paint(&data);
         let (mut counters, given_up) = painter.finish();
+        if owns_memory {
+            self.renderer.borrow_mut().end_paint_memory();
+            self.omitted_layer.borrow_mut().take();
+            counters.paint_texture_limit = memory_limit;
+        }
         if let Some((give_up, row)) = given_up {
             counters.count_give_up(give_up, row, start.elapsed());
             if let Some(check) = &self.paint_check {
@@ -1394,12 +1415,6 @@ impl GpuComposition {
     /// A texture of the size, whose pixels can be anything.
     pub(super) fn take_layer_texture(&self, size: IntSize) -> Option<Texture> {
         self.take_texture(size.width.max(1) as u32, size.height.max(1) as u32)
-    }
-
-    /// Decides a part and takes its texture for a list that goes into the queue at once.
-    pub(super) fn take_layer_part(&self, bounds: IntRect, size: IntSize) -> Option<(Texture, TargetPart)> {
-        let part = self.layer_part(bounds, size)?;
-        Some((self.take_layer_part_texture(part)?, part.part))
     }
 
     /// Decides where a texture holds the pixels of `bounds` in a target of `size`, see `Renderer::render_part()`.
@@ -1499,9 +1514,76 @@ impl GpuComposition {
             Some(index) => Some(spares.swap_remove(index).0),
             None => {
                 drop(spares);
-                self.renderer.borrow().try_create_texture(width, height)
+                self.renderer.borrow_mut().try_create_layer_texture(width, height)
             }
         }
+    }
+
+    pub(super) fn paint_layer_fits(&self, part: LayerPart) -> bool {
+        self.renderer.borrow().paint_layer_fits(part.memory_bytes())
+    }
+
+    pub(super) fn largest_paint_layer(&self) -> u64 {
+        self.renderer.borrow().largest_paint_layer()
+    }
+
+    pub(super) fn retire_paint_memory(&self) -> bool {
+        self.spare_textures.borrow_mut().clear();
+        let start = Instant::now();
+        let retired = self.renderer.borrow_mut().retire_paint_memory();
+        let mut frame = self.frame.borrow_mut();
+        frame.gpu_waits += 1;
+        frame.gpu_wait += start.elapsed();
+        retired
+    }
+
+    pub(super) fn omitted_layer(&self) -> Texture {
+        let mut omitted = self.omitted_layer.borrow_mut();
+        omitted
+            .get_or_insert_with(|| {
+                let texture = self.renderer.borrow().create_texture(1, 1);
+                self.render(&texture, &[Draw::Clear(compositor_renderer::Color::default())]);
+                texture
+            })
+            .clone()
+    }
+
+    fn is_omitted_layer(&self, texture: &Texture) -> bool {
+        self.omitted_layer
+            .borrow()
+            .as_ref()
+            .is_some_and(|omitted| omitted.ptr_eq(texture))
+    }
+
+    pub(super) fn copy_paint_target(&self, texture: &Texture) -> Option<Texture> {
+        let renderer = self.renderer.borrow();
+        let copy = renderer
+            .create_texture_like(texture)
+            .or_else(|| renderer.try_create_texture(texture.width(), texture.height()))?;
+        drop(renderer);
+        self.copy_paint_texels(texture, &copy);
+        Some(copy)
+    }
+
+    pub(super) fn copy_paint_texels(&self, source: &Texture, target: &Texture) {
+        if self.renderer.borrow_mut().copy_texels(source, target) {
+            self.frame.borrow_mut().texture_copies += 1;
+            return;
+        }
+        let whole = compositor_renderer::Rect::new(0.0, 0.0, source.width() as f32, source.height() as f32);
+        self.render(
+            target,
+            &[Draw::DrawTexture {
+                texture: source,
+                source: whole,
+                destination: whole,
+                transform: Transform::IDENTITY,
+                filter: Filter::Nearest,
+                opacity: 1.0,
+                blend_mode: BlendMode::Source,
+                opaque: false,
+            }],
+        );
     }
 
     /// A spare texture of the size, or a new one.
@@ -1524,6 +1606,9 @@ impl GpuComposition {
     /// Keeps a texture that no draw reads now for a later take. The newest spares are kept, within the count and the
     /// bytes of spares.
     pub(super) fn spare_texture(&self, texture: Texture) {
+        if self.is_omitted_layer(&texture) {
+            return;
+        }
         let mut spares = self.spare_textures.borrow_mut();
         spares.push((texture, Instant::now()));
         if spares.len() > SPARE_TEXTURE_COUNT || spare_texture_bytes(&spares) > SPARE_TEXTURE_BYTES {
@@ -1554,6 +1639,9 @@ impl GpuComposition {
         let Some(target) = list.target_texture() else {
             return;
         };
+        if self.is_omitted_layer(target) {
+            return;
+        }
         let glyphs = self.glyphs.borrow();
         let elements: Vec<Vec<ClipElement<'_>>> = list
             .clips
@@ -3437,6 +3525,8 @@ fn counters_between(earlier: &FrameCounters, later: &FrameCounters) -> FrameCoun
         shadow_pressure_retries: later.shadow_pressure_retries - earlier.shadow_pressure_retries,
         shadow_growth_retries: later.shadow_growth_retries - earlier.shadow_growth_retries,
         shadow_list_breaks: later.shadow_list_breaks - earlier.shadow_list_breaks,
+        filter_memory_waits: later.filter_memory_waits - earlier.filter_memory_waits,
+        filters_over_memory_limit: later.filters_over_memory_limit - earlier.filters_over_memory_limit,
         shadow_page_growths: later.shadow_page_growths - earlier.shadow_page_growths,
         copies: later.copies - earlier.copies,
         early_encoders: later.early_encoders - earlier.early_encoders,

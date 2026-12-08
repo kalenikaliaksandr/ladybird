@@ -25,10 +25,9 @@
 //!    draw into a texture in the space of the plane, which goes into its parent as one image under the perspective,
 //!    see `GpuPainter::flat_plane()` and flat_planes.rs.
 //!
-//! The painter renders nothing before the paint ends. A list that is done, or that holds what one render can hold, goes
-//! into a queue, in the order in which the lists must render, and the queue renders when the paint ends. So at the
-//! first item that the GPU cannot draw, the painter gives the paint up without a change to any texture, see
-//! `GpuPainter::give_up()`. The composition then has Skia paint the whole target, see `GpuComposition::paint()`.
+//! Finished lists queue in paint order. At the texture limit, the painter can run a prefix and wait for it. If that
+//! prefix writes the target, it writes to a copy. The painter updates the target only when the paint succeeds, so a
+//! paint that gives up leaves the original pixels available, see `GpuComposition::paint()`.
 //!
 //! The raster of a tile goes into a texture of its own, which a painter of the GPU on a surface of its own paints, see
 //! tile_rasters.rs. Its queue goes into the queue of the painter of the target. Where that painter gives its paint up,
@@ -314,15 +313,27 @@ impl DrawList {
         }
     }
 
-    /// Takes the texture at the first use. On failure, answers the row of the layer.
-    fn take_target(&mut self, composition: &GpuComposition, counters: &mut PainterCounters) -> Result<Texture, usize> {
-        match &self.target {
-            ListTarget::Texture(texture) => Ok(texture.clone()),
-            ListTarget::Layer { part, row } => {
-                let texture = composition.take_layer_part_texture(*part).ok_or(*row)?;
-                counters.layer_textures_taken += 1;
-                self.target = ListTarget::Texture(texture.clone());
-                Ok(texture)
+    fn replace_target(&mut self, from: &Texture, to: &Texture) {
+        let replace = |texture: &mut Texture| {
+            if texture.ptr_eq(from) {
+                *texture = to.clone();
+            }
+        };
+        if let ListTarget::Texture(texture) = &mut self.target {
+            replace(texture);
+        }
+        for draw in &mut self.draws {
+            if let ListedDraw::Texture(draw) = draw {
+                replace(&mut draw.texture);
+            }
+        }
+        for draw in &mut self.filter_draws {
+            if let FilterDrawKind::Backdrop {
+                source: Some((texture, ..)),
+                ..
+            } = &mut draw.kind
+            {
+                replace(texture);
             }
         }
     }
@@ -705,6 +716,7 @@ struct Closed {
     given_up: Option<(GiveUp, usize)>,
     /// The lists to render, in their order.
     renders: Vec<DrawList>,
+    staged_target: Option<Texture>,
     /// The rasters of tiles that the queue paints, which the cache takes once they are rendered.
     rastered_tiles: Vec<(TileRasterKey, Rc<PaintingSurface>)>,
 }
@@ -1305,6 +1317,10 @@ pub struct PainterCounters {
     /// Bands of planes drawn flat whose texture could not hold them at the scale of their near end, see
     /// `flat_planes::Plane::bands()`.
     pub flat_plane_bands: u64,
+    pub paint_texture_limit: u64,
+    pub paint_texture_waits: u64,
+    pub layers_over_memory_limit: u64,
+    pub layers_omitted_under_pressure: u64,
 }
 }
 
@@ -1335,6 +1351,8 @@ pub struct GpuPainter<'a> {
     lists: Vec<DrawList>,
     /// The lists that render when the paint ends, in their order.
     renders: Vec<DrawList>,
+    staged_target: Option<Texture>,
+    paints_tile: bool,
     /// The rasters of tiles that the queue paints, which go into the cache once they are rendered.
     rastered_tiles: Vec<(TileRasterKey, Rc<PaintingSurface>)>,
     /// The matrix and the clip of the canvas of the target, which the paint starts from.
@@ -1416,6 +1434,8 @@ impl<'a> GpuPainter<'a> {
             target: target.clone(),
             lists: vec![DrawList::new(target_texture)],
             renders: Vec::new(),
+            staged_target: None,
+            paints_tile: false,
             rastered_tiles: Vec::new(),
             target_state,
             size: target.size(),
@@ -1479,14 +1499,22 @@ impl<'a> GpuPainter<'a> {
     /// of the paint, and why it was given up, with the row of the first call that the GPU could not draw.
     pub fn finish(self) -> (PainterCounters, Option<(GiveUp, usize)>) {
         let composition = self.composition;
+        let target = self.target.clone();
         let Closed {
             counters,
             given_up,
             renders,
             rastered_tiles,
+            staged_target,
         } = self.close();
         for mut list in renders {
             composition.render_list(&mut list);
+        }
+        if given_up.is_none()
+            && let Some(staged) = staged_target
+        {
+            let target = GpuComposition::texture_of(&target).expect("the paint has a target");
+            composition.copy_paint_texels(&staged, &target);
         }
         let mut tile_rasters = composition.tile_rasters().borrow_mut();
         for (key, surface) in rastered_tiles {
@@ -1515,6 +1543,7 @@ impl<'a> GpuPainter<'a> {
             counters: self.counters,
             given_up: self.given_up,
             renders: std::mem::take(&mut self.renders),
+            staged_target: self.staged_target,
             rastered_tiles: std::mem::take(&mut self.rastered_tiles),
         }
     }
@@ -1574,8 +1603,9 @@ impl<'a> GpuPainter<'a> {
 
     /// Takes the target before the textures that the list reads go back to the spares.
     fn queue_layer(&mut self, mut list: DrawList) -> Option<Texture> {
-        match list.take_target(self.composition, &mut self.counters) {
+        match self.take_target(list.target.clone()) {
             Ok(texture) => {
+                list.target = ListTarget::Texture(texture.clone());
                 self.queue(list);
                 Some(texture)
             }
@@ -1589,9 +1619,74 @@ impl<'a> GpuPainter<'a> {
         }
     }
 
+    fn take_target(&mut self, target: ListTarget) -> Result<Texture, usize> {
+        match target {
+            ListTarget::Texture(texture) => Ok(texture),
+            ListTarget::Layer { part, row } => {
+                let texture = self.take_layer_part_texture(part).ok_or(row)?;
+                self.counters.layer_textures_taken += 1;
+                Ok(texture)
+            }
+        }
+    }
+
+    fn take_layer_part(&mut self, bounds: IntRect) -> Option<(Texture, TargetPart)> {
+        let part = self.composition.layer_part(bounds, self.size)?;
+        Some((self.take_layer_part_texture(part)?, part.part))
+    }
+
+    fn take_layer_part_texture(&mut self, part: LayerPart) -> Option<Texture> {
+        if let Some(texture) = self.composition.take_layer_part_texture(part) {
+            return Some(texture);
+        }
+        if self.composition.paint_layer_fits(part) {
+            return None;
+        }
+        if self.retire_lists() {
+            if let Some(texture) = self.composition.take_layer_part_texture(part) {
+                return Some(texture);
+            }
+            if self.composition.paint_layer_fits(part) {
+                return None;
+            }
+        }
+        self.counters.layers_omitted_under_pressure += 1;
+        Some(self.composition.omitted_layer())
+    }
+
+    /// Runs work whose inputs are ready. If its prefix writes the root, run it into a copy until the paint succeeds.
+    fn retire_lists(&mut self) -> bool {
+        if self.staged_target.is_none()
+            && !self.paints_tile
+            && let Some(target) = GpuComposition::texture_of(&self.target)
+            && self
+                .renders
+                .iter()
+                .any(|list| !list.is_empty() && list.target_texture().is_some_and(|texture| texture.ptr_eq(&target)))
+        {
+            let Some(copy) = self.composition.copy_paint_target(&target) else {
+                return false;
+            };
+            for list in self.renders.iter_mut().chain(&mut self.lists) {
+                list.replace_target(&target, &copy);
+            }
+            self.staged_target = Some(copy);
+        }
+        for mut list in self.renders.drain(..) {
+            self.composition.render_list(&mut list);
+        }
+        self.counters.paint_texture_waits += 1;
+        self.composition.retire_paint_memory()
+    }
+
     /// Queues a list that has its target texture. The textures that it reads go back to the spares at once: a list
     /// that takes one of them later goes into the queue later, and so renders after this one.
     fn queue(&mut self, mut list: DrawList) {
+        if let Some(copy) = &self.staged_target
+            && let Some(target) = GpuComposition::texture_of(&self.target)
+        {
+            list.replace_target(&target, copy);
+        }
         for texture in std::mem::take(&mut list.textures_to_release) {
             self.composition.spare_texture(texture);
         }
@@ -1599,7 +1694,7 @@ impl<'a> GpuPainter<'a> {
     }
 
     /// Gives the paint up at a call that the GPU cannot draw, see the docs at the top. Drops the queue, the draws, the
-    /// layers and the raster of a tile of the paint. No texture changed.
+    /// layers and the raster of a tile of the paint. The original target keeps its pixels.
     fn give_up(&mut self, give_up: GiveUp, row: usize) {
         if self.given_up.is_some() {
             return;
@@ -2494,6 +2589,7 @@ impl<'a> GpuPainter<'a> {
             self.resources,
             false,
         );
+        painter.paints_tile = true;
         current(&mut painter.lists).draws.push(ListedDraw::Clear);
         painter.target_is_transparent = true;
         if painter.lowest_stack_address.is_none() {
@@ -3625,10 +3721,7 @@ impl<'a> GpuPainter<'a> {
         if bounds.is_empty() {
             return Ok(());
         }
-        let (texture, part) = self
-            .composition
-            .take_layer_part(bounds, self.size)
-            .ok_or(LeafFallback::ImageTooLarge)?;
+        let (texture, part) = self.take_layer_part(bounds).ok_or(LeafFallback::ImageTooLarge)?;
         for draw in &mut self.image_draws {
             draw.blend_mode = BlendMode::SourceOver;
         }
@@ -4114,10 +4207,12 @@ impl<'a> GpuPainter<'a> {
         let part = if texture_bounds.is_empty() {
             None
         } else {
-            Some(
-                self.layer_part(texture_bounds, content, layer)
-                    .ok_or(LayerFallback::LayerTooLarge)?,
-            )
+            let part = self.layer_part(texture_bounds, content, layer);
+            if filter.is_some() && Self::layer_exceeds_memory(part, self.composition.largest_paint_layer()) {
+                self.counters.layers_over_memory_limit += 1;
+                return self.open_layer_with_bounds(layer, None, role, row, known_bounds);
+            }
+            Some(part.ok_or(LayerFallback::LayerTooLarge)?)
         };
         let Some(part) = part else {
             // Skia makes no layer, and empties the clip, so nothing inside draws.
@@ -4126,7 +4221,7 @@ impl<'a> GpuPainter<'a> {
         };
         self.open_native_layer(texture_bounds, part, layer, through_clip, filter, None, role, row);
         Ok(Some(Level {
-            bounds,
+            bounds: bounds.intersected(Edges::of(part.0)),
             to_space: self.to_space,
             mask_rect: None,
             serial: self.next_serial(),
@@ -4205,10 +4300,13 @@ impl<'a> GpuPainter<'a> {
         let part = if texture_bounds.is_empty() || output.is_empty() {
             None
         } else {
-            Some(
-                self.layer_part(texture_bounds, content, layer)
-                    .ok_or(LayerFallback::LayerTooLarge)?,
-            )
+            let part = self.layer_part(texture_bounds, content, layer);
+            let limit = self.composition.largest_paint_layer();
+            if Self::layer_exceeds_memory(part, limit) || !self.filter_part_fits(output.to_int_rect(), limit) {
+                self.counters.layers_over_memory_limit += 1;
+                return self.open_layer(layer, None, role, row);
+            }
+            Some(part.ok_or(LayerFallback::LayerTooLarge)?)
         };
         let Some(part) = part else {
             self.counters.empty_layers += 1;
@@ -4225,7 +4323,7 @@ impl<'a> GpuPainter<'a> {
             row,
         );
         Ok(Some(Level {
-            bounds,
+            bounds: bounds.intersected(Edges::of(part.0)),
             to_space: Some(canvas_state::space_inside(
                 &LayerSpace::as_matrix(space.to_space),
                 self.to_space.as_ref(),
@@ -4553,11 +4651,13 @@ impl<'a> GpuPainter<'a> {
         } else {
             source.to_int_rect()
         };
-        let (backdrop_texture, backdrop_part) = self
-            .composition
-            .take_layer_part(source, self.size)
-            .ok_or(LayerFallback::LayerTooLarge)?;
-        let Some((filtered, filtered_part)) = self.composition.take_layer_part(output, self.size) else {
+        let limit = self.composition.largest_paint_layer();
+        if !self.filter_part_fits(source, limit) || !self.filter_part_fits(output, limit) {
+            self.counters.layers_over_memory_limit += 1;
+            return Ok(());
+        }
+        let (backdrop_texture, backdrop_part) = self.take_layer_part(source).ok_or(LayerFallback::LayerTooLarge)?;
+        let Some((filtered, filtered_part)) = self.take_layer_part(output) else {
             self.composition.spare_texture(backdrop_texture);
             return Err(LayerFallback::LayerTooLarge);
         };
@@ -4859,6 +4959,16 @@ impl<'a> GpuPainter<'a> {
         Some((held, self.composition.layer_part(held, self.size)?))
     }
 
+    fn layer_exceeds_memory(part: Option<(IntRect, LayerPart)>, limit: u64) -> bool {
+        part.is_none_or(|(_, part)| part.memory_bytes() > limit)
+    }
+
+    fn filter_part_fits(&self, bounds: IntRect, limit: u64) -> bool {
+        self.composition
+            .layer_part(bounds, self.size)
+            .is_some_and(|part| part.memory_bytes() <= limit)
+    }
+
     /// Opens a layer and its draw list for the part decided by `layer_part()`. The list takes its texture at first use.
     #[allow(clippy::too_many_arguments)]
     fn open_native_layer(
@@ -5007,7 +5117,7 @@ impl<'a> GpuPainter<'a> {
                 return;
             }
             // The masked pixels go into a texture of their own, which goes into the parent with the effects.
-            let Some((masked_texture, part)) = self.composition.take_layer_part(layer.bounds, self.size) else {
+            let Some((masked_texture, part)) = self.take_layer_part(layer.bounds) else {
                 self.release_after_current([texture, mask.texture], false);
                 return;
             };
@@ -5107,7 +5217,7 @@ impl<'a> GpuPainter<'a> {
             self.composition.spare_texture(texture);
             return;
         }
-        let Some((filtered, part)) = self.composition.take_layer_part(output, self.size) else {
+        let Some((filtered, part)) = self.take_layer_part(output) else {
             self.composition.spare_texture(texture);
             return;
         };
@@ -5210,9 +5320,11 @@ impl<'a> GpuPainter<'a> {
 
     /// The texture that the draws go to now, and the pixels of the target of the painter that it holds.
     fn current_target_texture(&mut self) -> Option<(Texture, IntRect)> {
-        let list = self.lists.last_mut()?;
-        match list.take_target(self.composition, &mut self.counters) {
+        let target = self.lists.last()?.target.clone();
+        match self.take_target(target) {
             Ok(texture) => {
+                let list = self.lists.last_mut().expect("there is a target list");
+                list.target = ListTarget::Texture(texture.clone());
                 let part = list.part;
                 let rect = IntRect::new(part.x, part.y, texture.width() as i32, texture.height() as i32);
                 Some((texture, rect))

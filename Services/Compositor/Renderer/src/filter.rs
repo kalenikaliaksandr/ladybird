@@ -1039,7 +1039,8 @@ impl<'a> Runner<'_, 'a> {
             None => {
                 let texture = self
                     .pool
-                    .acquire(self.device, self.texture_layout, self.sampler, format, width, height);
+                    .acquire_filter(self.device, self.texture_layout, self.sampler, format, (width, height))
+                    .ok_or(DoesNotFit)?;
                 self.textures.add(texture)
             }
         };
