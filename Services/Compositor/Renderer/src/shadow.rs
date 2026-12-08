@@ -4,207 +4,26 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Blurred shadows: how `Draw::Shadow` turns into the regions that the passes before a draw list blur, and into the
-//! instances that draw them in the list.
-//!
-//! A shadow either has a closed form, or it is a job. The closed form covers a rect whose sides stay parallel to the
-//! target, as Skia draws it: its blurred coverage is the product of one profile along x and one along y, and the
-//! profile is the distribution function of the sum of three uniform variables of variance sigma^2 / 3, a piecewise
-//! cubic. A job draws the shape into a region of a texture of the pool, blurs the region along x and then along y, and
-//! the draw list reads the region where the shadow is in its paint order.
+//! Plans the closed form, the computed coverage, and the cache regions of shadows.
 
 use crate::atlas::{Atlas, AtlasFormat};
 use crate::blur::{self, KernelRef, KernelTable};
 use crate::coverage::Coverage;
 use crate::draw::{IntRect, MaskPlacement, Rect, RoundedRect, Shadow, ShadowClip, ShadowShape, Transform};
 use crate::geometry::{Edges, apply, edges_of, intersect, outset, to_int_rect, union};
-use crate::instance::{self, LocalOrigin, Projection, Target, clamped_radii, rows_to_f32};
+use crate::instance::{LocalOrigin, Projection, clamped_radii};
 use crate::shadow_cache::{CacheKey, SCRATCH_SIDE, ShadowCache};
 use ak::math::hypot;
-use bytemuck::{Pod, Zeroable};
 use std::hash::Hasher;
 
 /// A region of at most this many texels at its level is made whole, even where the drawn pixels need only a part.
 const SMALL_REGION_TEXELS: i64 = 256 * 256;
 
-/// One shadow drawn in a draw list. The shaders read it as a vertex buffer that steps once per instance.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub(crate) struct ShadowInstance {
-    /// The quad to draw, in clip space, as (left, top, right, bottom).
-    clip_rect: [f32; 4],
-    /// The top-left corner of the region in target pixels.
-    mask_origin: [i32; 2],
-    /// The region of the job in its page, in texels of its level, as (left, top, right, bottom).
-    mask_rect: [i32; 4],
-    /// Rows of the map from a target pixel position to a local point of the clip, in homogeneous form.
-    to_local: [[f32; 3]; 3],
-    /// A rounded rect clip: its rect as (left, top, right, bottom) in local space. A clip by coverage: its region in
-    /// its page.
-    clip: [f32; 4],
-    clip_radii_x: [f32; 4],
-    clip_radii_y: [f32; 4],
-    /// Premultiplied RGBA.
-    color: [f32; 4],
-    /// Clip kind, level scale, and the offset from a target pixel to its texel in the page of a coverage clip.
-    params: [u32; 4],
-    /// The clip of the draw, see clip.wgsl.
-    draw_clip: u32,
-}
-
-// Clip kinds in shadow.wgsl and primitives.wgsl.
+// Clip kinds in primitives.wgsl.
 const CLIP_INSIDE_ROUNDED_RECT: u32 = 1;
 const CLIP_OUTSIDE_ROUNDED_RECT: u32 = 2;
 const CLIP_INSIDE_COVERAGE: u32 = 3;
 const CLIP_OUTSIDE_COVERAGE: u32 = 4;
-
-impl ShadowInstance {
-    /// The attributes in field order. Their shader locations must match `ShadowInput` in shadow.wgsl.
-    const ATTRIBUTES: [wgpu::VertexAttribute; 12] = wgpu::vertex_attr_array![
-        0 => Float32x4,
-        1 => Sint32x2,
-
-        2 => Sint32x4,
-        3 => Float32x3,
-        4 => Float32x3,
-        5 => Float32x3,
-        6 => Float32x4,
-        7 => Float32x4,
-        8 => Float32x4,
-
-        9 => Float32x4,
-        10 => Uint32x4,
-        instance::CLIP_LOCATION => Uint32,
-    ];
-
-    pub(crate) const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
-        array_stride: size_of::<Self>() as u64,
-        step_mode: wgpu::VertexStepMode::Instance,
-        attributes: &Self::ATTRIBUTES,
-    };
-
-    /// Sets where the region of the job of the instance is.
-    pub(crate) fn set_mask_place(&mut self, place: IntRect) {
-        self.mask_rect = [place.x, place.y, place.x + place.width, place.y + place.height];
-    }
-
-    /// Sets where the region of the clip by coverage of the instance is.
-    pub(crate) fn set_clip_place(&mut self, clip_region: IntRect, place: IntRect) {
-        self.clip = [
-            place.x as f32,
-            place.y as f32,
-            (place.x + place.width) as f32,
-            (place.y + place.height) as f32,
-        ];
-        self.params[2] = place.x.wrapping_sub(clip_region.x) as u32;
-        self.params[3] = place.y.wrapping_sub(clip_region.y) as u32;
-    }
-
-    pub(crate) fn set_draw_clip(&mut self, clip: u32) {
-        self.draw_clip = clip;
-    }
-
-    /// Makes the instance draw nothing, for a job that did not fit.
-    pub(crate) fn hide(&mut self) {
-        self.color = [0.0; 4];
-    }
-
-    /// Takes the places of the regions, and the color, of the instance of which this one is a part.
-    pub(crate) fn follow(&mut self, main: &ShadowInstance) {
-        self.mask_rect = main.mask_rect;
-        self.clip = main.clip;
-        self.params[2] = main.params[2];
-        self.params[3] = main.params[3];
-        self.color = main.color;
-    }
-
-    /// The same instance over the target pixels of `edges`, which lie inside its quad. Without `clipped`, it leaves out
-    /// its clip, which must give 1 at those pixels.
-    fn part(&self, edges: Edges, target: &Target, clipped: bool) -> Self {
-        let clip_x = |x: i64| target.clip_x(x as f64) as f32;
-        let clip_y = |y: i64| target.clip_y(y as f64) as f32;
-        let mut part = *self;
-        part.clip_rect = [clip_x(edges[0]), clip_y(edges[1]), clip_x(edges[2]), clip_y(edges[3])];
-        if !clipped {
-            part.params[0] = 0;
-        }
-        part
-    }
-}
-
-/// The most parts of a shadow outside a rounded rect, see `parts_outside()`.
-pub(crate) const MAX_PARTS: usize = 16;
-
-/// The parts of a shadow outside a rounded rect: rects of target pixels, and for each whether it takes the coverage of
-/// the clip. A shadow whose quad is `drawn` draws nothing where the rounded rect covers pixels fully, `holes` of
-/// `clip::covered_pixels()`, so the parts leave those out. Past `near`, the pixels of the rounded rect with 1 pixel
-/// around them, the clip leaves each pixel whole, so the parts there take no coverage of the clip, which costs the
-/// most. The rects do not overlap and hold all other pixels of `drawn`.
-fn parts_outside(drawn: Edges, near: Edges, holes: [Edges; 2]) -> ([Option<(Edges, bool)>; MAX_PARTS], usize) {
-    let mut parts = [None; MAX_PARTS];
-    let mut count = 0;
-    let mut add = |edges: Edges, clipped: bool| {
-        if let Some(edges) = intersect(edges, drawn)
-            && count < MAX_PARTS
-        {
-            parts[count] = Some((edges, clipped));
-            count += 1;
-        }
-    };
-    // The bands of `drawn` around `near`.
-    add([drawn[0], drawn[1], drawn[2], near[1]], false);
-    add([drawn[0], near[3], drawn[2], drawn[3]], false);
-    add([drawn[0], near[1], near[0], near[3]], false);
-    add([near[2], near[1], drawn[2], near[3]], false);
-    // `near` without the holes, in rows between the edges of the holes, each row in spans between them.
-    let Some(near) = intersect(near, drawn) else {
-        return (parts, count);
-    };
-    let holes = holes.map(|hole| intersect(hole, near));
-    let mut rows = [near[1], near[3], near[3], near[3], near[3], near[3]];
-    for (index, hole) in holes.iter().enumerate() {
-        if let Some(hole) = hole {
-            rows[2 + 2 * index] = hole[1];
-            rows[3 + 2 * index] = hole[3];
-        }
-    }
-    rows.sort_unstable();
-    for row in rows.windows(2) {
-        let (top, bottom) = (row[0], row[1]);
-        if top == bottom {
-            continue;
-        }
-        let mut covered = holes.map(|hole| {
-            hole.filter(|hole| hole[1] <= top && hole[3] >= bottom)
-                .map(|hole| [hole[0], hole[2]])
-        });
-        if covered[1] < covered[0] {
-            covered.swap(0, 1);
-        }
-        let mut left = near[0];
-        for [start, end] in covered.into_iter().flatten() {
-            if start > left {
-                add([left, top, start, bottom], true);
-            }
-            left = left.max(end);
-        }
-        if left < near[2] {
-            add([left, top, near[2], bottom], true);
-        }
-    }
-    (parts, count)
-}
-
-// The attributes must cover the struct exactly, the struct must fit the vertex limits of every device, and the
-// locations must stay below the one of the clip.
-const _: () = {
-    let limits = wgpu::Limits::downlevel_webgl2_defaults();
-    assert!(ShadowInstance::ATTRIBUTES[11].offset == std::mem::offset_of!(ShadowInstance, draw_clip) as u64);
-    assert!(size_of::<ShadowInstance>() == std::mem::offset_of!(ShadowInstance, draw_clip) + size_of::<u32>());
-    assert!(size_of::<ShadowInstance>() as u32 <= limits.max_vertex_buffer_array_stride);
-    assert!(ShadowInstance::ATTRIBUTES.len() as u32 - 1 <= instance::CLIP_LOCATION);
-    assert!(11 <= limits.max_inter_stage_shader_variables);
-};
 
 /// A rect and the radii that `clamped_radii()` gives for it.
 pub(crate) type ClampedRoundedRect = (Rect, Option<([f32; 4], [f32; 4])>);
@@ -237,10 +56,6 @@ pub(crate) struct ShadowJob<'a> {
     pub(crate) kernel: Option<KernelRef>,
     /// True if the draws of the shape can reach past the region, so that they need a scissor rect.
     pub(crate) needs_scissor: bool,
-    /// The index of the instance that reads the region.
-    pub(crate) instance: u32,
-    /// True if the region is the clip of the instance rather than its shadow.
-    pub(crate) is_clip: bool,
 }
 
 impl ShadowJob<'_> {
@@ -319,42 +134,6 @@ impl ShadowJob<'_> {
         let (width, height) = self.level_size();
         self.fits_region(side) || (width.max(height) <= side && self.chunks(side).is_some())
     }
-
-    /// The bits of all that the region of the job holds, with the position of the shape taken from the corner of
-    /// the region, so that the same shape at another whole-pixel position gives the same key. None for a job whose
-    /// region depends on more, such as a region that cuts the shape, and under perspective.
-    pub(crate) fn sharing_key(&self) -> Option<Vec<u64>> {
-        if self.needs_scissor || self.is_clip {
-            return None;
-        }
-        let JobShape::RoundedRect { rect, radii, transform } = self.shape else {
-            return None;
-        };
-        let m = transform.elements.map(|row| row.map(f64::from));
-        let kernel = self.kernel.map_or(u64::MAX, |kernel| {
-            u64::from(kernel.first_texel) << 32 | u64::from(kernel.radius)
-        });
-        // The relative position only describes this job without perspective.
-        if !transform.is_affine() {
-            return None;
-        }
-        let mut key = vec![
-            u64::from(self.scale),
-            kernel,
-            self.region.width as u64,
-            self.region.height as u64,
-        ];
-        // The linear part of the transform, and where the corner of the first rect lands from the corner of the
-        // region.
-        key.extend([m[0][0], m[0][1], m[1][0], m[1][1]].map(f64::to_bits));
-        let (x, y) = (f64::from(rect.x), f64::from(rect.y));
-        key.push((m[0][0] * x + m[0][1] * y + m[0][3] - f64::from(self.region.x)).to_bits());
-        key.push((m[1][0] * x + m[1][1] * y + m[1][3] - f64::from(self.region.y)).to_bits());
-        key.extend([rect.width, rect.height].map(|value| u64::from(value.to_bits())));
-        let (radii_x, radii_y) = radii.unwrap_or_default();
-        key.extend(radii_x.iter().chain(&radii_y).map(|value| u64::from(value.to_bits())));
-        Some(key)
-    }
 }
 
 pub(crate) fn mask_in_region(mask: &MaskPlacement, region: Edges) -> bool {
@@ -362,46 +141,8 @@ pub(crate) fn mask_in_region(mask: &MaskPlacement, region: Edges) -> bool {
     intersect(edges_of(IntRect::new(mask.x, mask.y, rect.width, rect.height)), region).is_some()
 }
 
-/// The instance of a shadow, and the jobs whose regions it reads, if any. A shadow outside a rounded rect can be drawn
-/// in parts, see `Outside::parts()`: the first part takes the place of the instance, and the others follow it, see
-/// `ShadowInstance::follow()`.
-pub(crate) struct Planned<'a> {
-    pub(crate) instance: ShadowInstance,
-    pub(crate) jobs: [Option<ShadowJob<'a>>; 2],
-    pub(crate) outside: Option<Outside>,
-}
-
-/// The pixels of a shadow outside a rounded rect: those that it draws, those of the rounded rect with 1 pixel around
-/// them, and those that the rounded rect covers fully.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Outside {
-    drawn: Edges,
-    near: Edges,
-    holes: [Edges; 2],
-}
-
-impl Outside {
-    /// The parts of the last instance of `instances`, see `parts_outside()`: the first in its place, and the others
-    /// after it. Returns the number of others.
-    pub(crate) fn parts(&self, instances: &mut Vec<ShadowInstance>, target: &Target) -> usize {
-        let (rects, count) = parts_outside(self.drawn, self.near, self.holes);
-        let Some(&main) = instances.last() else {
-            return 0;
-        };
-        for (index, (edges, clipped)) in rects[..count].iter().flatten().enumerate() {
-            let part = main.part(*edges, target, *clipped);
-            if index == 0 {
-                *instances.last_mut().expect("the instance") = part;
-            } else {
-                instances.push(part);
-            }
-        }
-        count.saturating_sub(1)
-    }
-}
-
 /// A shadow that does not fit: its kernel or its region is too large.
-pub(crate) struct Dropped;
+struct Dropped;
 
 /// The pixels that a rect under the transform touches, with one more pixel around them for antialiasing, cut to
 /// `limit`. A rect with a corner behind the viewer touches all of `limit`.
@@ -579,26 +320,6 @@ pub(crate) fn then_scale_and_translate(transform: &Transform, scale: f32, offset
     result
 }
 
-/// The limits that a draw list gives to the shadows that it plans.
-pub(crate) struct Limits {
-    /// The scissor rect, as edges.
-    pub(crate) scissor: Edges,
-    /// The space of the draws of the list, which maps target pixels to clip space.
-    pub(crate) target: Target,
-    /// The largest side of a region at its level.
-    pub(crate) max_region_side: u32,
-}
-
-impl Limits {
-    pub(crate) fn new(scissor: Edges, space: Edges, max_region_side: u32) -> Self {
-        Self {
-            scissor,
-            target: Target::of_space(space),
-            max_region_side,
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 enum RasterClip<'a> {
     RoundedRect(ClampedRoundedRect),
@@ -679,8 +400,6 @@ impl<'a> RasterShadow<'a> {
                 scale: self.scale,
                 kernel: self.kernel,
                 needs_scissor: cut,
-                instance: 0,
-                is_clip: false,
             };
             let fits = job.fits_cache(side)
                 && clip.is_none_or(|clip| {
@@ -696,7 +415,10 @@ impl<'a> RasterShadow<'a> {
         };
         let preferred = if matches!(self.shape, JobShape::RoundedRect { transform, .. } if !transform.scales_and_translates())
         {
-            self.job(side).ok().flatten().map(|job| (job.region, job.needs_scissor))
+            self.rounded_job(side)
+                .ok()
+                .flatten()
+                .map(|job| (job.region, job.needs_scissor))
         } else {
             to_int_rect(whole).map(|region| (region, false))
         };
@@ -781,7 +503,7 @@ impl<'a> RasterShadow<'a> {
     }
 
     /// Keep a small region whole so it can be reused. A cut keeps a halo of input past the drawn pixels.
-    fn job(&self, side: u32) -> Result<Option<ShadowJob<'a>>, Dropped> {
+    fn rounded_job(&self, side: u32) -> Result<Option<ShadowJob<'a>>, Dropped> {
         if self.closed_form.is_some() {
             return Err(Dropped);
         }
@@ -807,8 +529,6 @@ impl<'a> RasterShadow<'a> {
             scale: self.scale,
             kernel: self.kernel,
             needs_scissor: input != Some(self.bounds),
-            instance: 0,
-            is_clip: false,
         };
         if !job.fits_region(side) {
             return Err(Dropped);
@@ -824,8 +544,6 @@ fn coverage_clip_job(coverage: &Coverage, bounds: Edges, region: Edges) -> Optio
         scale: 1,
         kernel: None,
         needs_scissor: bounds != region,
-        instance: 0,
-        is_clip: true,
     })
 }
 
@@ -962,68 +680,6 @@ pub(crate) fn is_invisible(shadow: &Shadow<'_>, scissor: Edges, kernels: &mut Ke
     shadow.color.alpha == 0
         || Projection::new(&shadow.transform).is_none()
         || matches!(plan_raster(shadow, scissor, kernels), Ok(None))
-}
-
-/// Plans one shadow: its instance, and the jobs whose regions the instance reads. Returns None if the shadow draws
-/// nothing.
-pub(crate) fn plan<'a>(
-    shadow: &'a Shadow<'a>,
-    limits: &Limits,
-    kernels: &mut KernelTable,
-) -> Result<Option<Planned<'a>>, Dropped> {
-    let color = shadow.color.premultiplied();
-    if color[3] <= 0.0 || Projection::new(&shadow.transform).is_none() {
-        return Ok(None);
-    }
-    let Some(raster) = plan_raster(shadow, limits.scissor, kernels)? else {
-        return Ok(None);
-    };
-    let drawn = raster.drawn;
-    let mut instance = ShadowInstance::zeroed();
-    instance.color = color;
-    let clip_kind = match raster.clip {
-        Some((_, RasterClip::Coverage(_, _, None))) | None => 0,
-        Some((kind, _)) => kind,
-    };
-    let mut outside = None;
-    if let Some((kind, RasterClip::RoundedRect((rect, radii)))) = raster.clip {
-        let transform = &shadow.transform;
-        let origin = LocalOrigin::of(rect, transform);
-        let Some(projection) = Projection::new(&origin.transform(transform)) else {
-            return Ok(None);
-        };
-        instance.to_local = rows_to_f32(&projection.target_to_local);
-        instance.clip = origin.rect(rect).edges();
-        let (radii_x, radii_y) = radii.unwrap_or_default();
-        instance.clip_radii_x = radii_x;
-        instance.clip_radii_y = radii_y;
-        if kind == CLIP_OUTSIDE_ROUNDED_RECT {
-            outside = device_bounds(rect, transform, NO_LIMIT)
-                .zip(crate::clip::covered_pixels(rect, radii_x, radii_y, transform));
-        }
-    }
-    instance = instance.part(drawn, &limits.target, true);
-    let mut jobs = [None, None];
-    if let Some((_, RasterClip::Coverage(coverage, bounds, Some(used)))) = raster.clip {
-        let job = coverage_clip_job(coverage, bounds, used).ok_or(Dropped)?;
-        if !job.fits_region(limits.max_region_side) {
-            return Err(Dropped);
-        }
-        jobs[1] = Some(job);
-    }
-
-    let outside = outside.map(|(near, holes)| Outside { drawn, near, holes });
-    let Some(job) = raster.job(limits.max_region_side)? else {
-        return Ok(None);
-    };
-    instance.mask_origin = [job.region.x, job.region.y];
-    instance.params = [clip_kind | (u32::from(raster.inverted) << 8), job.scale, 0, 0];
-    jobs[0] = Some(job);
-    Ok(Some(Planned {
-        instance,
-        jobs,
-        outside,
-    }))
 }
 
 /// A shadow whose value the fill pipelines compute, see `plan_analytic()`.
@@ -1604,8 +1260,6 @@ fn stretched_request<'a>(
         scale,
         kernel: Some(kernel),
         needs_scissor: false,
-        instance: 0,
-        is_clip: false,
     };
     data[1] = [1.0, 0.0, -origin.0, f64::from(scale)].map(|value| value as f32);
     data[2] = [0.0, 1.0, -origin.1, 0.0].map(|value| value as f32);

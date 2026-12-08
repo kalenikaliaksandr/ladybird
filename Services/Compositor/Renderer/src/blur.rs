@@ -475,8 +475,7 @@ impl PooledTexture {
 /// twice as large, so that similar needs share textures. A free texture that POOL_KEEP_ROUNDS draw lists and blurs in a
 /// row did not use is dropped, and so is one that no frame took for a time, see `drop_idle()`. The free textures take
 /// at most POOL_FREE_BUDGET bytes, the oldest going first. The
-/// textures in use have limits of their own: a draw list takes at most MAX_SHADOW_PAGES pages of two textures each,
-/// with at most MAX_SHADOW_TEXELS texels of regions, and a blur two textures for the texels that it reads.
+/// textures in use have limits of their own. A blur takes two textures for the texels that it reads.
 #[derive(Default)]
 pub(crate) struct TexturePool {
     /// The free textures, with the round and the time at which they were given back.

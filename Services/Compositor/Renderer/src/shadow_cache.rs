@@ -14,8 +14,7 @@
 //! along y into the page, or back into the first scratch texture, from which each region is then copied into the page,
 //! see `PageWrites`. See `Renderer::record_shadow_regions()`.
 //!
-//! A region holds what the job of the shadow in shadow.rs makes, so a shadow from the cache gives the pixels of a
-//! shadow whose list makes its own region. Its key holds all that its texels depend on, see shadow.rs.
+//! The key of a region describes its shape, placement and blur, see shadow.rs.
 //!
 //! The page starts at FIRST_PAGE_SIDE. When a new region does not fit, the regions that no pending list reads go,
 //! the least recently used first. A region wider than the page requests a larger page. Where
@@ -24,8 +23,7 @@
 //! before it makes new regions, and the regions keep their places. A large page goes when recent use fits a small
 //! page again, or when the renderer is idle.
 //! The scratch textures are made by the first flush that makes new regions, and go once no frame made new regions for
-//! SCRATCH_KEEP_TIME, or at `trim()` and `Renderer::release_idle()`. The new regions of a frame fit one scratch
-//! texture.
+//! SCRATCH_KEEP_TIME, or at `trim()` and `Renderer::release_idle()`. Large inputs reuse scratch space in chunks.
 
 use crate::blur::{self, BlurFormat, BlurInstance, PooledTexture};
 use crate::draw::IntRect;

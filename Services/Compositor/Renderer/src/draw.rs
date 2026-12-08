@@ -621,8 +621,7 @@ pub enum Draw<'a> {
     /// pixels outside the shape. A large rect with sides parallel to the target can use a closed form for its blurred
     /// coverage. At very small sigma the renderer draws the shape without a blur.
     ///
-    /// The renderer makes the blurred coverage of the shadows of a list in passes before the list, so a shadow costs
-    /// no break of the draw list.
+    /// The fill pipelines either sample a cached blur or compute the coverage at each pixel.
     Shadow(&'a Shadow<'a>),
     /// Draws a texture through a filter graph with the opacity and the blend mode, as the `filter` property draws a
     /// layer: the graph runs over the pixels that the draw can touch, those of the scissor rect and the clip, in passes

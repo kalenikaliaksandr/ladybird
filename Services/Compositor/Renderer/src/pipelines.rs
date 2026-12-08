@@ -16,7 +16,6 @@ use crate::gpu;
 use crate::image::{ImageInstance, ImageVariant};
 use crate::instance::{Instance, QuadInstance};
 use crate::renderer::{ImagePipeline, LONG_QUAD_RUN_PIPELINE, MaskQuads, Pipeline, TEXTURE_FORMAT};
-use crate::shadow::ShadowInstance;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -29,9 +28,8 @@ pub(crate) enum Key {
     /// fills for batches with rings, see primitives.wgsl. Texture draws have no rings.
     Draw(Pipeline, bool, bool),
     Image(ImagePipeline, bool, ImageVariant),
-    Shadow(bool),
-    /// Fills into pages of one byte per texel, drawn over what the page holds, or with true subtracted from it.
-    MaskFill(bool),
+    /// Fills over pages of one byte per texel.
+    MaskFill,
     /// Quads into pages of one byte per texel.
     MaskQuads(MaskQuads),
     /// The pipelines of blend modes, see blend.rs.
@@ -49,7 +47,6 @@ pub(crate) enum Module {
     Primitives,
     Quads,
     Images,
-    Shadows,
     /// Fills and quads of the pipelines of LCD masks, see lcd.wgsl. Only a device with dual-source blending makes them.
     LcdFills,
     LcdQuads,
@@ -117,7 +114,6 @@ impl Module {
             Self::Primitives => &[COVERAGE, CLIP, PRIMITIVES, QUAD_COVERAGE, GRADIENT, COLORS],
             Self::Quads => &[COVERAGE, CLIP, QUADS, QUAD_COVERAGE, GRADIENT],
             Self::Images => &[COVERAGE, CLIP, SAMPLING, IMAGES],
-            Self::Shadows => &[COVERAGE, CLIP, REGION, include_str!("shadow.wgsl")],
             Self::LcdFills => &[
                 LCD,
                 COVERAGE,
@@ -230,7 +226,6 @@ pub(crate) struct Layouts {
     pub(crate) pattern_fills: wgpu::PipelineLayout,
     pub(crate) pattern_quads: wgpu::PipelineLayout,
     /// Group 1 is the page of the region of a shadow, group 2 the page of its clip.
-    pub(crate) shadows: wgpu::PipelineLayout,
     /// The passes of blurs read a texture, and the passes along an axis also the kernels.
     pub(crate) blur: wgpu::PipelineLayout,
     pub(crate) blur_copy: wgpu::PipelineLayout,
@@ -359,7 +354,7 @@ impl Drop for Pipelines {
 /// The index after a pipeline names the pipeline before it that has the same shaders, where the two differ only in
 /// their blend state. Some drivers, and D3D12 in wgpu, compile no shader for the second one once they compiled the
 /// first one, so the second one is made only after the first one.
-const WARM_UP: [(Key, Option<usize>); 30] = [
+const WARM_UP: [(Key, Option<usize>); 28] = [
     (Key::Draw(Pipeline::FillSourceOver, false, false), None),
     (Key::Draw(Pipeline::FillSourceOver, true, true), None),
     (
@@ -379,10 +374,9 @@ const WARM_UP: [(Key, Option<usize>); 30] = [
     (Key::Blur(BlurPass::Blur(BlurFormat::Color)), None),
     (Key::Draw(Pipeline::FillSourceOver, false, true), None),
     (Key::Draw(Pipeline::FillSourceOver, true, false), None),
-    (Key::MaskFill(false), None),
+    (Key::MaskFill, None),
     (Key::MaskQuads(MaskQuads::Multiply), None),
     (Key::Image(ImagePipeline::SourceOver, true, ImageVariant::Simple), None),
-    (Key::Shadow(false), None),
     (Key::Draw(Pipeline::TextureSourceOver, true, false), None),
     (
         Key::Rare(RareKey {
@@ -434,7 +428,6 @@ const WARM_UP: [(Key, Option<usize>); 30] = [
         }),
         Some(1),
     ),
-    (Key::MaskFill(true), Some(16)),
 ];
 
 // A pipeline that names another with the same shaders comes after that one, so that no thread waits for a pipeline that
@@ -554,32 +547,8 @@ fn create(
             (TEXTURE_FORMAT, pipeline.blend(alpha)),
             image_constants(clipped, image_variant),
         ),
-        Key::Shadow(clipped) => (
-            Module::Shadows,
-            &layouts.shadows,
-            Some(ShadowInstance::LAYOUT),
-            "fragment_main",
-            (TEXTURE_FORMAT, Pipeline::FillSourceOver.blend(alpha)),
-            constants(clipped, true),
-        ),
-        Key::MaskFill(subtract) => {
-            // The shapes of shadows are drawn in white into a page of one byte per texel, which takes the red
-            // channel, with source-over blending. The inner part of a ring is subtracted. See
-            // `MaskQuads::blend()` for the factors of source-over in a page.
-            let blend = if subtract {
-                let component = wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::One,
-                    dst_factor: wgpu::BlendFactor::One,
-                    operation: wgpu::BlendOperation::ReverseSubtract,
-                };
-                Some(wgpu::BlendState {
-                    color: component,
-                    alpha: component,
-                })
-            } else {
-                MaskQuads::Over.blend()
-            };
-            let target = (wgpu::TextureFormat::R8Unorm, blend);
+        Key::MaskFill => {
+            let target = (wgpu::TextureFormat::R8Unorm, MaskQuads::Over.blend());
             let instances = Some(Instance::LAYOUT);
             (
                 Module::Primitives,

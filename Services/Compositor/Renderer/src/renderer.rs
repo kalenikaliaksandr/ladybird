@@ -25,7 +25,7 @@ use crate::image::{self, ImageInstance, ImageVariant, SourceTexture};
 use crate::instance::{self, Fitted, Instance, LocalOrigin, QuadInstance, QuadKind, Target};
 use crate::mipmap::{self, ImageBindings, MipGenerator, MipJob, TextureState};
 use crate::pipelines::{Key, Layouts, Pipelines};
-use crate::shadow::{self, CacheRequest, JobShape, Planned, ShadowInstance, ShadowJob};
+use crate::shadow::{self, CacheRequest, JobShape, ShadowJob};
 use crate::shadow_cache::{NewRegions, PageWrites, PlacementFailure, ShadowCache, ShadowCacheCounters};
 use crate::source_color::{self, ColorSpace};
 use crate::video::{self, VideoConverter, VideoFrame};
@@ -51,7 +51,6 @@ const MIN_SIMPLE_STEP_PIXELS: f32 = 32768.0;
 const INSTANCES_PER_BUFFER: usize = 4096;
 const QUADS_PER_BUFFER: usize = 8192;
 const IMAGES_PER_BUFFER: usize = 4096;
-const SHADOWS_PER_BUFFER: usize = 4096;
 
 /// The first buffer of each kind of instances holds this many at first, and grows in powers of two up to the number of
 /// one buffer: 40 KiB of instances, where a full buffer takes 640 KiB.
@@ -74,13 +73,6 @@ const LCD_JOIN_PIXELS: f32 = 16384.0;
 /// `Batches::add()`. A smaller one keeps source-over, and so the step of the fills and quads around it: for fewer
 /// pixels, the changes of pipeline cost more GPU time than the blending.
 const MIN_REPLACING_FILL_PIXELS: f32 = 16384.0;
-
-/// The most pages of regions that the shadows of one draw list fill, each a texture of the pool for the shapes and
-/// another for the pass between the two axes, and the most texels of regions in all pages. As the pages round their
-/// sides up and the pool can give larger textures, they take at most about 4 * MAX_SHADOW_TEXELS bytes. The shadows
-/// whose regions do not fit are not drawn.
-const MAX_SHADOW_PAGES: usize = 8;
-const MAX_SHADOW_TEXELS: u64 = 16 << 20;
 
 /// The most pages of masks of clips that one draw list fills, and the most texels of their regions in all pages. A
 /// page is a texture of the pool with one byte per texel, at most blur::MAX_POOL_SIDE texels wide and high, so the
@@ -309,15 +301,11 @@ pub struct RenderStats {
     pub image_instances: u32,
     /// Mip levels that the draw list made before its draws.
     pub mip_levels_made: u32,
-    /// Render passes, including the one of the draws and those of the mip levels and the shadows before it.
+    /// Render passes of the draws, mip levels, clip masks and filters of the list.
     pub passes: u32,
-    /// Instances of the shadow pipeline: shadows drawn in the list.
+    /// Shadows drawn by the fill pipelines.
     pub shadows: u32,
-    /// Regions that the passes before the list made for its shadows: blurred shapes, and clips.
-    pub shadow_regions: u32,
-    /// The render passes among `passes` that made those regions.
-    pub shadow_passes: u32,
-    /// Shadows whose blur halo cannot fit in the cache scratch textures.
+    /// Untileable shadow inputs, kept in the statistics for existing readers.
     pub untileable_shadows: u32,
     /// Shadows that the fill pipelines drew from the cache of regions of shadows, and the regions that the list placed
     /// in the cache, which the next flush makes. See shadow_cache.rs.
@@ -362,8 +350,6 @@ impl RenderStats {
             mip_levels_made,
             passes,
             shadows,
-            shadow_regions,
-            shadow_passes,
             untileable_shadows,
             cached_shadows,
             cache_regions_placed,
@@ -602,8 +588,6 @@ enum Step<'a> {
         variant: ImageVariant,
         instances: Range<u32>,
     },
-    /// A range of shadow instances. Each reads the page of its region and the page of its clip, see `ShadowPages`.
-    Shadows { clipped: bool, instances: Range<u32> },
     /// A range of instances of a pipeline that the renderer makes on first use. An instance of a draw that reads the
     /// destination holds the header of the draw in place of its clip.
     Rare {
@@ -678,13 +662,11 @@ impl<'a> RareSource<'a> {
 pub(crate) enum MaskStep {
     /// Limits the following draws to a rect of the page.
     Scissor(IntRect),
-    /// Fills of rects and rounded rects in white, drawn over the page with source-over, or subtracted from it.
-    Fills { subtract: bool, instances: Range<u32> },
+    /// Fills of rects and rounded rects in white, drawn over the page with source-over.
+    Fills { instances: Range<u32> },
     Quads {
         pipeline: MaskQuads,
         alpha_texture: Option<u32>,
-        /// The bind group of the page of a mask atlas that the quads read, see `TextureState::texel_bind_group`.
-        mask: Option<wgpu::BindGroup>,
         instances: Range<u32>,
     },
 }
@@ -808,30 +790,6 @@ impl ClipSide {
     }
 }
 
-/// A texture of the pool that holds regions of shadows at one level, and another one for the pass between the two
-/// axes of their blurs.
-struct ShadowPage {
-    size: (u32, u32),
-    shelves: Shelves,
-    mask: Option<PooledTexture>,
-    temp: Option<PooledTexture>,
-    steps: Vec<MaskStep>,
-}
-
-/// Where the region of a job is: its page and its rect in texels of the page.
-#[derive(Clone, Copy, Debug)]
-struct Place {
-    page: usize,
-    rect: IntRect,
-}
-
-/// The pages of the regions that each shadow instance reads: its job and its clip, or None.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ShadowPages {
-    mask: Option<u32>,
-    clip: Option<u32>,
-}
-
 /// A texture that holds coverage bytes of paths, in rows of ALPHA_TEXTURE_WIDTH bytes, or gradient data, in rows of
 /// GRADIENT_TEXTURE_WIDTH texels.
 struct DataTexture {
@@ -844,7 +802,6 @@ enum BoundBuffer {
     Instances(usize),
     Quads(usize),
     Images(usize),
-    Shadows(usize),
 }
 
 /// Returns true if a binding must be set: nothing is bound yet, or the step needs another one than is bound. `None`
@@ -920,9 +877,6 @@ pub struct Renderer {
     /// The instances of the passes of blurs, and the buffer that holds them.
     blur_instances: Vec<BlurInstance>,
     blur_buffer: Option<wgpu::Buffer>,
-    /// Each holds SHADOWS_PER_BUFFER shadow instances, the first at least FIRST_INSTANCE_ENTRIES.
-    shadow_buffers: Vec<wgpu::Buffer>,
-    shadow_instances: Vec<ShadowInstance>,
     /// The cache of the regions of shadows, see shadow_cache.rs. A list that is planned holds it.
     shadow_cache: Option<ShadowCache>,
     /// Group 0 of the pipelines that draw: the data texture, the pages of masks and the copy of the destination.
@@ -956,8 +910,8 @@ pub struct Renderer {
 /// The first sizes to take from the pool in the next frame.
 #[derive(Default)]
 struct FirstInstanceBuffers {
-    /// Entry counts for instances, quads, images and shadows.
-    entries: [usize; 4],
+    /// Entry counts for instances, quads and images.
+    entries: [usize; 3],
     blur_bytes: u64,
     filter_bytes: u64,
 }
@@ -965,7 +919,7 @@ struct FirstInstanceBuffers {
 /// A buffer or texture of the data of the pending frame that a larger one replaced. The passes recorded before still
 /// read it, so the flush writes the data that fits into it too.
 enum Replaced {
-    /// The first buffer of a kind of instances: 0 instances, 1 quads, 2 images, 3 shadows.
+    /// The first buffer of a kind of instances: 0 instances, 1 quads, 2 images.
     Instances(usize, wgpu::Buffer),
     Blurs(wgpu::Buffer),
     Filters(wgpu::Buffer),
@@ -988,7 +942,6 @@ struct DataMarks {
     instances: usize,
     quads: usize,
     images: usize,
-    shadows: usize,
     blurs: usize,
     filters: usize,
     gradient_texels: usize,
@@ -1058,7 +1011,6 @@ impl Renderer {
         let masked_texture_layout =
             gpu::pipeline_layout(device, "compositor_renderer masked texture", &[clip, texture, texture]);
         let quad_layout = gpu::pipeline_layout(device, "compositor_renderer quads", &[clip, quads, quads]);
-        let shadow_layout = gpu::pipeline_layout(device, "compositor_renderer shadows", &[clip, texture, texture]);
         let image_bindings = ImageBindings::new(device);
         let image_layout = gpu::pipeline_layout(device, "compositor_renderer images", &[clip, &image_bindings.layout]);
         let mip_generator = MipGenerator::new(device, &bilinear_sampler);
@@ -1079,7 +1031,7 @@ impl Renderer {
                 "compositor_renderer pattern quads",
                 &[clip, quads, &image_bindings.layout],
             ),
-            shadows: shadow_layout,
+
             blur: gpu::pipeline_layout(device, "compositor_renderer blur", &[texture, gradients]),
             blur_copy: gpu::pipeline_layout(device, "compositor_renderer blur copy", &[texture]),
             filters: gpu::pipeline_layout(device, "compositor_renderer filters", &[texture, texture, gradients]),
@@ -1169,8 +1121,6 @@ impl Renderer {
             kernel_texture: None,
             blur_instances: Vec::new(),
             blur_buffer: None,
-            shadow_buffers: Vec::new(),
-            shadow_instances: Vec::new(),
             shadow_cache: Some(shadow_cache),
             clip_bind_group_layout,
             clip_bind_group,
@@ -1464,7 +1414,6 @@ impl Renderer {
                 buffer_bytes(&self.instance_buffers)
                     + buffer_bytes(&self.quad_buffers)
                     + buffer_bytes(&self.image_buffers)
-                    + buffer_bytes(&self.shadow_buffers)
                     + [&self.blur_buffer, &self.filter_buffer]
                         .into_iter()
                         .flatten()
@@ -1553,7 +1502,6 @@ impl Renderer {
         self.instance_buffers.clear();
         self.quad_buffers.clear();
         self.image_buffers.clear();
-        self.shadow_buffers.clear();
         self.blur_buffer = None;
         self.filter_buffer = None;
     }
@@ -1598,7 +1546,6 @@ impl Renderer {
             bytes(&self.instances),
             bytes(&self.quads),
             bytes(&self.images),
-            bytes(&self.shadow_instances),
             bytes(&self.blur_instances),
             bytes(&self.filter_instances),
             bytes(&self.gradient_texels),
@@ -1613,7 +1560,6 @@ impl Renderer {
         self.instances = Vec::new();
         self.quads = Vec::new();
         self.images = Vec::new();
-        self.shadow_instances = Vec::new();
         self.blur_instances = Vec::new();
         self.filter_instances = Vec::new();
         self.gradient_texels = Vec::new();
@@ -1695,11 +1641,6 @@ impl Renderer {
                 size_of_val(self.images.as_slice()),
                 size_of::<ImageInstance>(),
             ),
-            (
-                &self.shadow_buffers,
-                size_of_val(self.shadow_instances.as_slice()),
-                size_of::<ShadowInstance>(),
-            ),
         ];
         let instances = instance_buffers
             .iter()
@@ -1721,8 +1662,7 @@ impl Renderer {
             self.instance_buffers.clear();
             self.quad_buffers.clear();
             self.image_buffers.clear();
-            self.shadow_buffers.clear();
-            self.first_instance_buffers.entries = [0; 4];
+            self.first_instance_buffers.entries = [0; 3];
         }
         let (used, held) = self.array_bytes();
         if !keeps(&mut self.data_needed.arrays, (used, held, KEPT_ARRAY_BYTES)) {
@@ -2347,7 +2287,7 @@ impl Renderer {
     }
 
     /// Plans a draw list: puts its instances and data at the end of the arrays of the frame, and plans the passes that
-    /// make the regions of its shadows, the masks of its clips and its filters. Begins with a clear to `first_clear`, a
+    /// make the masks of its clips and its filters. Begins with a clear to `first_clear`, a
     /// premultiplied color, and skips the draws that `leading` or that clear do in their place.
     fn plan<'a>(
         &mut self,
@@ -2392,13 +2332,9 @@ impl Renderer {
             conversion_headers: HashMap::new(),
             images: std::mem::take(&mut self.images),
             mip_jobs: Vec::new(),
-            shadow_instances: std::mem::take(&mut self.shadow_instances),
-            shadow_jobs: Vec::new(),
-            shadow_parts: Vec::new(),
             shadow_cache: self.shadow_cache.take(),
             shadow_retry: None,
             cached_shadows: 0,
-            untileable_shadows: 0,
             analytic_shadows: 0,
             cache_regions_placed: 0,
             kernels: std::mem::take(&mut self.kernels),
@@ -2481,13 +2417,12 @@ impl Renderer {
             index += 1;
         }
         let mut blur_instances = std::mem::take(&mut self.blur_instances);
-        let mut resources = ShadowResources {
+        let mut resources = RegionResources {
             device: &self.device,
             pool: &mut self.pool,
             texture_layout: &self.texture_bind_group_layout,
             sampler: &self.bilinear_sampler,
         };
-        let shadow_passes = batches.place_shadows(&mut resources, &mut blur_instances);
         let clip_pages = batches.place_clips(&mut resources);
         let mut filter_textures = FilterTextures::default();
         let mut filter_passes = Vec::new();
@@ -2501,7 +2436,7 @@ impl Renderer {
         );
         PlannedList {
             batches,
-            shadow_passes,
+
             clip_pages,
             filter_textures,
             filter_passes,
@@ -2517,7 +2452,7 @@ impl Renderer {
     fn abandon(&mut self, list: PlannedList<'_>) {
         let PlannedList {
             mut batches,
-            shadow_passes,
+
             clip_pages,
             filter_textures,
             blur_instances,
@@ -2531,11 +2466,6 @@ impl Renderer {
             let pipeline = self.pipelines.get(Key::MipLevels);
             self.mip_generator
                 .encode(&self.device, encoder, pipeline, &batches.mip_jobs);
-        }
-        for page in shadow_passes.pages {
-            for texture in [page.mask, page.temp].into_iter().flatten() {
-                self.pool.release(texture);
-            }
         }
         for page in clip_pages {
             self.pool.release(page.texture);
@@ -2560,7 +2490,7 @@ impl Renderer {
         let pipelines_made = self.prepare_pipelines(&list);
         let PlannedList {
             mut batches,
-            shadow_passes,
+
             clip_pages,
             filter_textures,
             filter_passes,
@@ -2578,13 +2508,8 @@ impl Renderer {
             gradients: batches.gradient_headers.len() as u32,
             dropped_draws: batches.dropped_draws,
             image_instances: (batches.images.len() - marks.images) as u32,
-            shadows: (batches.shadow_instances.len() - marks.shadows - shadow_part_instances(&batches.shadow_parts))
-                as u32
-                + batches.cached_shadows
-                + batches.analytic_shadows,
-            shadow_regions: shadow_passes.regions,
+            shadows: batches.cached_shadows + batches.analytic_shadows,
             cached_shadows: batches.cached_shadows,
-            untileable_shadows: batches.untileable_shadows,
             cache_regions_placed: batches.cache_regions_placed,
             clips: batches.clips.len() as u32,
             clip_masks: batches.clips.iter().filter(|clip| clip.page.is_some()).count() as u32,
@@ -2645,10 +2570,7 @@ impl Renderer {
             .map(|job| job.passes.end)
             .max()
             .unwrap_or(0);
-        let has_passes_before = !batches.mip_jobs.is_empty()
-            || shadow_passes.pages.iter().any(|page| page.mask.is_some())
-            || !clip_pages.is_empty()
-            || layer_passes > 0;
+        let has_passes_before = !batches.mip_jobs.is_empty() || !clip_pages.is_empty() || layer_passes > 0;
         self.frame.begin_list(&self.device, &target.texture, !has_passes_before);
         let recording = filter::Recording {
             pipelines: &self.pipelines,
@@ -2667,12 +2589,11 @@ impl Renderer {
         if has_passes_before {
             let clear_alone = self.frame.clear_alone;
             let mut encoder = self.frame.take_encoder(&self.device);
-            // The mip levels that the draws read are made first, then the regions of the shadows.
+            // The mip levels that the draws read are made first.
             let mip_pipeline = self.pipelines.get(Key::MipLevels);
             stats.mip_levels_made =
                 self.mip_generator
                     .encode(&self.device, &mut encoder, mip_pipeline, &batches.mip_jobs);
-            let (shadow_passes_recorded, shadow_draw_calls) = self.encode_shadow_passes(&mut encoder, &shadow_passes);
             // Then the masks of the clips, one pass per page.
             for page in &clip_pages {
                 let mut pass = blur::begin_pass(
@@ -2683,9 +2604,7 @@ impl Renderer {
                 );
                 stats.draw_calls += self.encode_mask_steps(&mut pass, &page.steps);
             }
-            stats.draw_calls += shadow_draw_calls;
-            stats.shadow_passes = shadow_passes_recorded;
-            stats.passes = stats.mip_levels_made + shadow_passes_recorded + clip_pages.len() as u32;
+            stats.passes = stats.mip_levels_made + clip_pages.len() as u32;
             // Then the graphs of the layers with filters.
             stats.draw_calls += recording.record(&mut encoder, &filter_passes[..layer_passes]);
             self.frame.put_encoder(encoder);
@@ -2696,7 +2615,6 @@ impl Renderer {
             clip_group: list_clip_group.as_ref().unwrap_or(&self.clip_bind_group),
             origin_offset,
             part: PartOfTarget::new(part, batches.space, (target.width(), target.height())),
-            shadow_passes: &shadow_passes,
             filter_jobs: &batches.filter_jobs,
             filter_textures: &filter_textures,
         };
@@ -2778,11 +2696,6 @@ impl Renderer {
             self.frame.keep_open(&target.texture, pass);
         }
         // The textures of the pool can go to the next list: the GPU runs its passes after these.
-        for page in shadow_passes.pages {
-            for texture in [page.mask, page.temp].into_iter().flatten() {
-                self.pool.release(texture);
-            }
-        }
         for page in clip_pages {
             self.pool.release(page.texture);
         }
@@ -2811,7 +2724,6 @@ impl Renderer {
         self.gradient_texels = std::mem::take(&mut batches.gradient_texels);
         self.gradient_headers = std::mem::take(&mut batches.gradient_headers);
         self.images = std::mem::take(&mut batches.images);
-        self.shadow_instances = std::mem::take(&mut batches.shadow_instances);
         self.shadow_cache = batches.shadow_cache.take();
         if let Some(cache) = &self.shadow_cache
             && cache.counters.growths != self.frame.counters.shadow_page_growths
@@ -2829,7 +2741,6 @@ impl Renderer {
         self.instances.is_empty()
             && self.quads.is_empty()
             && self.images.is_empty()
-            && self.shadow_instances.is_empty()
             && self.blur_instances.is_empty()
             && self.filter_instances.is_empty()
             && self.gradient_texels.is_empty()
@@ -2843,7 +2754,6 @@ impl Renderer {
             instances: self.instances.len(),
             quads: self.quads.len(),
             images: self.images.len(),
-            shadows: self.shadow_instances.len(),
             blurs: self.blur_instances.len(),
             filters: self.filter_instances.len(),
             gradient_texels: self.gradient_texels.len(),
@@ -2906,13 +2816,6 @@ impl Renderer {
                 IMAGES_PER_BUFFER,
                 size_of::<ImageInstance>(),
                 "compositor_renderer images",
-            ),
-            (
-                &mut self.shadow_buffers,
-                self.shadow_instances.len(),
-                SHADOWS_PER_BUFFER,
-                size_of::<ShadowInstance>(),
-                "compositor_renderer shadows",
             ),
         ]
         .into_iter()
@@ -3042,11 +2945,10 @@ impl Renderer {
             encoder: None,
             in_place: self.frame_data_in_place,
         };
-        let instance_data: [&[u8]; 4] = [
+        let instance_data: [&[u8]; 3] = [
             bytemuck::cast_slice(&self.instances),
             bytemuck::cast_slice(&self.quads),
             bytemuck::cast_slice(&self.images),
-            bytemuck::cast_slice(&self.shadow_instances),
         ];
         for (buffers, data, per_buffer) in [
             (
@@ -3063,11 +2965,6 @@ impl Renderer {
                 &self.image_buffers,
                 instance_data[2],
                 IMAGES_PER_BUFFER * size_of::<ImageInstance>(),
-            ),
-            (
-                &self.shadow_buffers,
-                instance_data[3],
-                SHADOWS_PER_BUFFER * size_of::<ShadowInstance>(),
             ),
         ] {
             for (buffer, chunk) in buffers.iter().zip(data.chunks(per_buffer)) {
@@ -3148,12 +3045,6 @@ impl Renderer {
                 IMAGES_PER_BUFFER,
                 size_of::<ImageInstance>(),
             ),
-            (
-                &mut self.shadow_buffers,
-                self.shadow_instances.len(),
-                SHADOWS_PER_BUFFER,
-                size_of::<ShadowInstance>(),
-            ),
         ]
         .into_iter()
         .zip(&mut self.first_instance_buffers.entries)
@@ -3178,7 +3069,6 @@ impl Renderer {
         self.instances.clear();
         self.quads.clear();
         self.images.clear();
-        self.shadow_instances.clear();
         self.blur_instances.clear();
         self.filter_instances.clear();
         self.gradient_texels.clear();
@@ -3205,7 +3095,7 @@ impl Renderer {
         let chunks = new.chunks.iter().flat_map(|(steps, _)| steps);
         for step in new.shapes.iter().chain(&new.staged_shapes).chain(zeros).chain(chunks) {
             match step {
-                MaskStep::Fills { subtract, .. } => self.pipelines.make(device, Key::MaskFill(*subtract)),
+                MaskStep::Fills { .. } => self.pipelines.make(device, Key::MaskFill),
                 MaskStep::Quads { pipeline, .. } => self.pipelines.make(device, Key::MaskQuads(*pipeline)),
                 MaskStep::Scissor(_) => false,
             };
@@ -3370,81 +3260,10 @@ impl Renderer {
         self.frame.counters.shadow_region_passes += passes;
     }
 
-    /// Records the passes that make the regions of the shadows of a list: the shapes, the averages of the shapes that
-    /// need a coarser level, and the blurs along x and along y. Returns the number of passes and of draw calls.
-    fn encode_shadow_passes(&self, encoder: &mut wgpu::CommandEncoder, passes: &ShadowPasses) -> (u32, u32) {
-        let clear_alone = self.frame.clear_alone;
-        let mut pass_count = 0;
-        let mut draw_calls = 0;
-        for page in &passes.pages {
-            let Some(mask) = &page.mask else {
-                continue;
-            };
-            let mut pass = blur::begin_pass(
-                encoder,
-                "compositor_renderer shadow shapes",
-                &mask.view,
-                (true, clear_alone),
-            );
-            pass_count += 1;
-            draw_calls += self.encode_mask_steps(&mut pass, &page.steps);
-        }
-        let Some(blur_buffer) = &self.blur_buffer else {
-            return (pass_count, draw_calls);
-        };
-        let kernel_bind_group = self
-            .kernel_texture
-            .as_ref()
-            .map_or(&self.empty_gradient_bind_group, |texture| &texture.bind_group);
-        for (target, runs) in &passes.prepares {
-            let Some(mask) = &passes.pages[*target].mask else {
-                continue;
-            };
-            let mut pass = blur::begin_pass(encoder, "compositor_renderer shadow levels", &mask.view, (false, false));
-            pass_count += 1;
-            let Some(pipeline) = self.pipelines.get(Key::Blur(BlurPass::Prepare(BlurFormat::Mask))) else {
-                continue;
-            };
-            pass.set_pipeline(pipeline);
-            pass.set_vertex_buffer(0, blur_buffer.slice(..));
-            for (source, instances) in runs {
-                let Some(source) = &passes.pages[*source].mask else {
-                    continue;
-                };
-                pass.set_bind_group(0, &source.bind_group, &[]);
-                pass.draw(0..6, instances.clone());
-                draw_calls += 1;
-            }
-        }
-        // Along x from the page into its second texture, then along y back.
-        for (page, horizontal, vertical) in &passes.blurs {
-            let page = &passes.pages[*page];
-            let (Some(mask), Some(temp)) = (&page.mask, &page.temp) else {
-                continue;
-            };
-            for (source, target, instances, clear) in [(mask, temp, horizontal, true), (temp, mask, vertical, false)] {
-                // The blur pipelines do not blend, so their draws do not read what the clear wrote.
-                let mut pass =
-                    blur::begin_pass(encoder, "compositor_renderer shadow blur", &target.view, (clear, false));
-                pass_count += 1;
-                let Some(pipeline) = self.pipelines.get(Key::Blur(BlurPass::Blur(BlurFormat::Mask))) else {
-                    continue;
-                };
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &source.bind_group, &[]);
-                pass.set_bind_group(1, kernel_bind_group, &[]);
-                pass.set_vertex_buffer(0, blur_buffer.slice(..));
-                pass.draw(0..6, instances.clone());
-                draw_calls += 1;
-            }
-        }
-        (pass_count, draw_calls)
-    }
-
     /// Records the draws into a page of one byte per texel. Returns the number of draw calls.
     fn encode_mask_steps(&self, pass: &mut wgpu::RenderPass<'_>, steps: &[MaskStep]) -> u32 {
         let mut draw_calls = 0;
-        let mut bound_fills = None;
+        let mut bound_fills = false;
         let mut bound_quads = None;
         // The draws into a page have no clip. Group 0 gives the shapes of clips their data.
         pass.set_bind_group(CLIP_GROUP, &self.clip_bind_group, &[0]);
@@ -3453,16 +3272,16 @@ impl Renderer {
                 MaskStep::Scissor(rect) => {
                     pass.set_scissor_rect(rect.x as u32, rect.y as u32, rect.width as u32, rect.height as u32);
                 }
-                MaskStep::Fills { subtract, instances } => {
-                    if bound_fills != Some(*subtract) {
-                        let Some(pipeline) = self.pipelines.get(Key::MaskFill(*subtract)) else {
+                MaskStep::Fills { instances } => {
+                    if !bound_fills {
+                        let Some(pipeline) = self.pipelines.get(Key::MaskFill) else {
                             continue;
                         };
                         pass.set_pipeline(pipeline);
                         pass.set_bind_group(1, &self.empty_texture_bind_group, &[]);
                         pass.set_bind_group(2, &self.empty_bind_group, &[]);
                         pass.set_bind_group(3, &self.empty_bind_group, &[]);
-                        bound_fills = Some(*subtract);
+                        bound_fills = true;
                         bound_quads = None;
                     }
                     // A step never spans two buffers, see Batches::push_mask_fill().
@@ -3475,7 +3294,6 @@ impl Renderer {
                 MaskStep::Quads {
                     pipeline,
                     alpha_texture,
-                    mask,
                     instances,
                 } => {
                     if bound_quads != Some(*pipeline) {
@@ -3484,13 +3302,13 @@ impl Renderer {
                         };
                         pass.set_pipeline(render_pipeline);
                         bound_quads = Some(*pipeline);
-                        bound_fills = None;
+                        bound_fills = false;
                     }
                     let alpha = alpha_texture
                         .and_then(|index| self.alpha_textures.get(index as usize))
                         .map_or(&self.empty_bind_group, |texture| &texture.bind_group);
                     pass.set_bind_group(1, alpha, &[]);
-                    pass.set_bind_group(2, mask.as_ref().unwrap_or(&self.empty_bind_group), &[]);
+                    pass.set_bind_group(2, &self.empty_bind_group, &[]);
                     // A step never spans two buffers, see Batches::push_mask_quad().
                     let buffer = instances.start as usize / QUADS_PER_BUFFER;
                     pass.set_vertex_buffer(0, self.quad_buffers[buffer].slice(..));
@@ -3521,7 +3339,6 @@ impl Renderer {
         let mut current_alpha_texture = None;
         let mut current_mask = None;
         let mut current_image_bind_group = None;
-        let mut current_shadow_pages = None;
         let mut current_buffer = None;
         // Every pipeline reads the clips of its instances with group 0, which the list binds once. A new pass starts
         // with the scissor rect of the pass before. A pass that a list into another part of the texture began has the
@@ -3677,54 +3494,6 @@ impl Renderer {
                     pass.draw(0..6, instances.start - first..instances.end - first);
                     draw_calls += 1;
                 }
-                Step::Shadows { clipped, instances } => {
-                    let key = Key::Shadow(*clipped);
-                    if current_pipeline != Some(key) {
-                        let Some(pipeline) = self.pipelines.get(key) else {
-                            continue;
-                        };
-                        pass.set_pipeline(pipeline);
-                        pipeline_changes += 1;
-                        current_pipeline = Some(key);
-                        current_group1 = None;
-                        current_alpha_texture = None;
-                        current_mask = None;
-                        current_shadow_pages = None;
-                    }
-                    // A step never spans two buffers, see Batches::push_shadow().
-                    let buffer = instances.start as usize / SHADOWS_PER_BUFFER;
-                    if current_buffer != Some(BoundBuffer::Shadows(buffer)) {
-                        pass.set_vertex_buffer(0, self.shadow_buffers[buffer].slice(..));
-                        current_buffer = Some(BoundBuffer::Shadows(buffer));
-                    }
-                    let first = (buffer * SHADOWS_PER_BUFFER) as u32;
-                    // Each run of instances that read the same pages is one draw.
-                    let shadow_passes = bindings.shadow_passes;
-                    let mut start = instances.start;
-                    while start < instances.end {
-                        let pages = shadow_passes.instance_pages[start as usize];
-                        let mut end = start + 1;
-                        while end < instances.end && shadow_passes.instance_pages[end as usize] == pages {
-                            end += 1;
-                        }
-                        if current_shadow_pages != Some(pages) {
-                            pass.set_bind_group(
-                                1,
-                                shadow_passes.page_bind_group(pages.mask, &self.empty_texture_bind_group),
-                                &[],
-                            );
-                            pass.set_bind_group(
-                                2,
-                                shadow_passes.page_bind_group(pages.clip, &self.empty_texture_bind_group),
-                                &[],
-                            );
-                            current_shadow_pages = Some(pages);
-                        }
-                        pass.draw(0..6, start - first..end - first);
-                        draw_calls += 1;
-                        start = end;
-                    }
-                }
                 Step::Rare {
                     pipeline: (program, output),
                     source,
@@ -3828,7 +3597,7 @@ impl Renderer {
     }
 
     /// Makes the pipelines that a planned list uses and that do not exist yet: those of its steps, of the passes of
-    /// its shadows, clips and filters, and of its mip levels. Returns how many it made.
+    /// its clips and filters, and of its mip levels. Returns how many it made.
     fn prepare_pipelines(&mut self, list: &PlannedList<'_>) -> u32 {
         let device = &self.device;
         let steps = list.batches.steps.iter().filter_map(|step| match step {
@@ -3845,7 +3614,6 @@ impl Renderer {
                 variant,
                 ..
             } => Some(Key::Image(*pipeline, *clipped, *variant)),
-            Step::Shadows { clipped, .. } => Some(Key::Shadow(*clipped)),
             Step::Rare {
                 pipeline: (program, output),
                 clipped,
@@ -3857,30 +3625,19 @@ impl Renderer {
             })),
             Step::Scissor(_) | Step::CopyDestination(_) | Step::Backdrop(_) => None,
         });
-        let shadow_steps = list.shadow_passes.pages.iter().flat_map(|page| &page.steps);
-        let mask_steps = shadow_steps
-            .chain(list.clip_pages.iter().flat_map(|page| &page.steps))
+        let mask_steps = list
+            .clip_pages
+            .iter()
+            .flat_map(|page| &page.steps)
             .filter_map(|step| match step {
-                MaskStep::Fills { subtract, .. } => Some(Key::MaskFill(*subtract)),
+                MaskStep::Fills { .. } => Some(Key::MaskFill),
                 MaskStep::Quads { pipeline, .. } => Some(Key::MaskQuads(*pipeline)),
                 MaskStep::Scissor(_) => None,
             });
-        let shadow_passes = &list.shadow_passes;
-        let others = [
-            (!list.batches.mip_jobs.is_empty(), Key::MipLevels),
-            (
-                !shadow_passes.prepares.is_empty(),
-                Key::Blur(BlurPass::Prepare(BlurFormat::Mask)),
-            ),
-            (
-                !shadow_passes.blurs.is_empty(),
-                Key::Blur(BlurPass::Blur(BlurFormat::Mask)),
-            ),
-        ];
-        let others = others.into_iter().filter_map(|(needed, key)| needed.then_some(key));
         // Steps in a row often share a pipeline, and a key compares faster than a lookup.
         let (mut made, mut last) = (0, None);
-        for key in steps.chain(mask_steps).chain(others) {
+        let mip_levels = (!list.batches.mip_jobs.is_empty()).then_some(Key::MipLevels);
+        for key in steps.chain(mask_steps).chain(mip_levels) {
             if last != Some(key) {
                 made += u32::from(self.pipelines.make(device, key));
                 last = Some(key);
@@ -4035,7 +3792,6 @@ fn part_space(part: TargetPart, size: (u32, u32)) -> Edges {
 /// A draw list that `Renderer::plan()` planned, with the arrays of the frame that it took.
 struct PlannedList<'a> {
     batches: Batches<'a>,
-    shadow_passes: ShadowPasses,
     clip_pages: Vec<ClipPage>,
     filter_textures: FilterTextures,
     filter_passes: Vec<FilterPass<'a>>,
@@ -4158,11 +3914,6 @@ fn list_data_bytes(
     let mut bytes = added(batches.instances.len(), marks.instances, size_of::<Instance>())
         + added(batches.quads.len(), marks.quads, size_of::<QuadInstance>())
         + added(batches.images.len(), marks.images, size_of::<ImageInstance>())
-        + added(
-            batches.shadow_instances.len(),
-            marks.shadows,
-            size_of::<ShadowInstance>(),
-        )
         + added(blur_instances.len(), marks.blurs, size_of::<BlurInstance>())
         + added(filter_instances.len(), marks.filters, size_of::<FilterInstance>())
         + added(batches.gradient_texels.len(), marks.gradient_texels, texel)
@@ -4495,17 +4246,11 @@ struct Batches<'a> {
     /// The first texel of the data of the conversion of each texture whose texels the list converts, in the gradient
     /// data, by the address of the state of the texture.
     conversion_headers: HashMap<usize, u32>,
-    /// The instances that draw the shadows of the list, and the jobs that make the regions that they read.
-    shadow_instances: Vec<ShadowInstance>,
-    shadow_jobs: Vec<ShadowJob<'a>>,
-    /// The instances of shadows that have parts, see `shadow::Planned`, and the instances of their other parts.
-    shadow_parts: Vec<(u32, std::ops::Range<u32>)>,
     /// The cache of shadows of the renderer while it plans the list, see `add_fill_shadow()`. The shadows of the list
     /// that the fill pipelines draw from it, and the regions that the list placed in it.
     shadow_cache: Option<ShadowCache>,
     shadow_retry: Option<PlacementFailure>,
     cached_shadows: u32,
-    untileable_shadows: u32,
     /// The shadows whose value the fill pipelines compute, see `add_analytic_shadow()`.
     analytic_shadows: u32,
     cache_regions_placed: u32,
@@ -4556,7 +4301,7 @@ struct Batches<'a> {
     dual_source: bool,
     /// Where the list cleared its target to transparent, see `work_so_far()`. Until the list draws more, a draw that
     /// blends with the destination sees transparent pixels, and blends as with source-over.
-    transparent_from: Option<[usize; 5]>,
+    transparent_from: Option<[usize; 4]>,
 }
 
 impl FilterJob<'_> {
@@ -4610,7 +4355,6 @@ struct ListBindings<'b, 'a> {
     clip_group: &'b wgpu::BindGroup,
     origin_offset: u32,
     part: PartOfTarget,
-    shadow_passes: &'b ShadowPasses,
     filter_jobs: &'b [FilterJob<'a>],
     filter_textures: &'b FilterTextures,
 }
@@ -4636,49 +4380,23 @@ impl ListBindings<'_, '_> {
     }
 }
 
-/// What the placing of the regions of shadows needs of the renderer.
-struct ShadowResources<'r> {
+/// The texture pool and its device resources.
+struct RegionResources<'r> {
     device: &'r wgpu::Device,
     pool: &'r mut TexturePool,
     texture_layout: &'r wgpu::BindGroupLayout,
     sampler: &'r wgpu::Sampler,
 }
 
-/// Runs of instances of a pass, each with the page that it reads.
-type SourceRuns = Vec<(usize, Range<u32>)>;
-
-/// The passes that make the regions of the shadows of a list.
-#[derive(Default)]
-struct ShadowPasses {
-    pages: Vec<ShadowPage>,
-    /// For each shadow instance, the pages that it reads.
-    instance_pages: Vec<ShadowPages>,
-    /// For each page that gets averages of shapes at full resolution: the instances of the prepare pipeline, by the
-    /// page that they read.
-    prepares: Vec<(usize, SourceRuns)>,
-    /// For each page with blurs: the instances of the pass along x and of the pass along y.
-    blurs: Vec<(usize, Range<u32>, Range<u32>)>,
-    regions: u32,
-}
-
-impl ShadowPasses {
-    fn page_bind_group<'b>(&'b self, page: Option<u32>, empty: &'b wgpu::BindGroup) -> &'b wgpu::BindGroup {
-        page.and_then(|page| self.pages.get(page as usize))
-            .and_then(|page| page.mask.as_ref())
-            .map_or(empty, |texture| &texture.bind_group)
-    }
-}
-
 impl<'a> Batches<'a> {
     /// The counts of the steps and of the instances of each kind so far: where they are the same at a later point, the
     /// list drew nothing in between, as each draw adds an instance, also one that joins the last step.
-    fn work_so_far(&self) -> [usize; 5] {
+    fn work_so_far(&self) -> [usize; 4] {
         [
             self.steps.len(),
             self.instances.len(),
             self.quads.len(),
             self.images.len(),
-            self.shadow_instances.len(),
         ]
     }
 
@@ -5066,45 +4784,7 @@ impl<'a> Batches<'a> {
                 {
                     return;
                 }
-                let limits = shadow::Limits::new(self.scissor, space, self.max_region_side);
-                match shadow::plan(shadow, &limits, &mut self.kernels) {
-                    Ok(None) => {}
-                    Err(shadow::Dropped) => self.dropped_draws += 1,
-                    Ok(Some(Planned {
-                        mut instance,
-                        jobs,
-                        outside,
-                    })) => {
-                        if let Some(scissor) = geometry::to_int_rect(self.scissor)
-                            && let Some(cache) = &self.shadow_cache
-                            && shadow::shadow_cache_requirements(
-                                shadow,
-                                scissor,
-                                cache.max_region_side(),
-                                self.alpha_texture_capacity * MAX_ALPHA_TEXTURES / 2,
-                            )
-                            .is_some_and(|requirements| !requirements.fits && !requirements.can_split)
-                        {
-                            self.untileable_shadows += 1;
-                        }
-                        let index = self.shadow_instances.len() as u32;
-                        instance.set_draw_clip(self.clip_value());
-                        self.shadow_instances.push(instance);
-                        let count = outside.map_or(0, |outside| {
-                            outside.parts(&mut self.shadow_instances, &limits.target) as u32
-                        });
-                        for mut job in jobs.into_iter().flatten() {
-                            job.instance = index;
-                            self.shadow_jobs.push(job);
-                        }
-                        for part in index..=index + count {
-                            self.push_shadow(part);
-                        }
-                        if count > 0 {
-                            self.shadow_parts.push((index, index + 1..index + 1 + count));
-                        }
-                    }
-                }
+                self.dropped_draws += 1;
             }
             Draw::DrawFiltered(filtered) => self.add_filtered(filtered),
             Draw::BackdropFilter(backdrop) => self.add_backdrop(backdrop),
@@ -5635,11 +5315,10 @@ impl<'a> Batches<'a> {
     ) -> Option<(Output, Option<u32>)> {
         // Over transparent pixels, a blend mode of the colors gives the source, as source-over does.
         if blend::is_source_over_on_transparent(mode)
-            && let Some([steps, instances, quads, images, shadows]) = self.transparent_from
+            && let Some([steps, instances, quads, images]) = self.transparent_from
             && self.instances.len() == instances
             && self.quads.len() == quads
             && self.images.len() == images
-            && self.shadow_instances.len() == shadows
             && self
                 .steps
                 .get(steps..)
@@ -6347,8 +6026,8 @@ impl<'a> Batches<'a> {
     /// Places the regions of the masks of the clips into pages, writes into the data of each clip where its region is,
     /// and records the draws that make the masks: first the shapes of the clip, then each path multiplies the region
     /// by its coverage. A clip whose region or coverage bytes do not fit leaves nothing to draw.
-    fn place_clips(&mut self, resources: &mut ShadowResources<'_>) -> Vec<ClipPage> {
-        // The regions, from the highest to the lowest, as for shadows.
+    fn place_clips(&mut self, resources: &mut RegionResources<'_>) -> Vec<ClipPage> {
+        // The regions, from the highest to the lowest.
         let mut requests: Vec<(usize, Edges)> = self
             .clips
             .iter()
@@ -6461,7 +6140,7 @@ impl<'a> Batches<'a> {
                 pages[page].texture.size(),
             );
             let mut steps = std::mem::take(&mut pages[page].steps);
-            self.push_mask_quad(&mut steps, MaskQuads::ClipShapes, shapes, None, None);
+            self.push_mask_quad(&mut steps, MaskQuads::ClipShapes, shapes, None);
             pages[page].steps = steps;
         }
         // Then each path multiplies the region by its coverage, inside the region.
@@ -6488,7 +6167,7 @@ impl<'a> Batches<'a> {
                     overlapping,
                     |batches, (rect, kind, source, _), texture| {
                         let instance = page_quad(rect, kind, source, [1.0; 4], page_size);
-                        batches.push_mask_quad(&mut steps, pipeline, instance, texture, None);
+                        batches.push_mask_quad(&mut steps, pipeline, instance, texture);
                     },
                 );
                 // Outside the coverage of a path that the clip intersects with, the clip has no coverage.
@@ -6498,7 +6177,7 @@ impl<'a> Batches<'a> {
                     for rect in &uncovered {
                         let rect = IntRect::new(rect.x + offset.0, rect.y + offset.1, rect.width, rect.height);
                         let instance = page_quad(rect, QuadKind::Solid, 0, [0.0; 4], page_size);
-                        self.push_mask_quad(&mut steps, pipeline, instance, None, None);
+                        self.push_mask_quad(&mut steps, pipeline, instance, None);
                     }
                 }
             }
@@ -6517,7 +6196,7 @@ impl<'a> Batches<'a> {
     /// the instances that draw the results. A graph that does not fit draws nothing.
     fn place_filters(
         &mut self,
-        resources: &mut ShadowResources<'_>,
+        resources: &mut RegionResources<'_>,
         textures: &mut FilterTextures,
         passes: &mut Vec<FilterPass<'a>>,
         instances: &mut Vec<FilterInstance>,
@@ -6870,7 +6549,7 @@ impl<'a> Batches<'a> {
                 let target = IntRect::new(0, 0, region.width, region.height);
                 let mut steps = vec![MaskStep::Scissor(target)];
                 let chunk = ShadowJob { region, ..*job };
-                self.draw_cache_shape(&mut steps, &chunk, target, 1, second);
+                self.draw_job_shape(&mut steps, &chunk, target, 1, second);
                 if steps.len() == 1 {
                     continue;
                 }
@@ -6905,7 +6584,7 @@ impl<'a> Batches<'a> {
             if job.needs_scissor {
                 taken.push(MaskStep::Scissor(target));
             }
-            self.draw_cache_shape(&mut taken, job, target, scale, target_size);
+            self.draw_job_shape(&mut taken, job, target, scale, target_size);
             if job.needs_scissor {
                 taken.push(MaskStep::Scissor(IntRect::new(
                     0,
@@ -6956,22 +6635,6 @@ impl<'a> Batches<'a> {
         Some(place.page)
     }
 
-    fn draw_cache_shape(
-        &mut self,
-        steps: &mut Vec<MaskStep>,
-        job: &ShadowJob<'a>,
-        target: IntRect,
-        scale: u32,
-        target_size: (u32, u32),
-    ) {
-        match job.shape {
-            JobShape::Masks { atlas, masks } => {
-                self.draw_masks_as_columns(steps, atlas, masks, job.region, target, target_size);
-            }
-            _ => self.draw_job_shape(steps, job, target, scale, target_size),
-        }
-    }
-
     /// Draws glyph masks into a scratch texture of the cache as columns of coverage bytes, as path coverage is drawn,
     /// from the copies of their atlas pages in memory. The passes of the cache run before the work of the frame, which
     /// holds the uploads of the frame into the atlas pages, so they cannot read the pages. The bytes are those that the
@@ -7009,326 +6672,9 @@ impl<'a> Batches<'a> {
                 let rect = IntRect::new(x, y + band as i32, width as i32, rows as i32);
                 self.add_alpha_columns(&columns, rect, |batches, part, texture, first_column| {
                     let quad = page_quad(part, QuadKind::AlphaColumns, first_column, [1.0; 4], target_size);
-                    batches.push_mask_quad(steps, MaskQuads::Over, quad, Some(texture), None);
+                    batches.push_mask_quad(steps, MaskQuads::Over, quad, Some(texture));
                 });
             }
-        }
-    }
-
-    /// Adds the shadow instance to the last step if that step is a step of shadows that ends just before it, and if the
-    /// instance goes into the same instance buffer. A shadow draws only inside its scissor rect, see shadow::plan().
-    fn push_shadow(&mut self, index: u32) {
-        self.emit_state(false);
-        let clipped = self.is_clipped();
-        let starts_buffer = (index as usize).is_multiple_of(SHADOWS_PER_BUFFER);
-        if !starts_buffer
-            && let Some(Step::Shadows {
-                clipped: last_clipped,
-                instances,
-            }) = self.steps.last_mut()
-            && instances.end == index
-        {
-            *last_clipped |= clipped;
-            instances.end = index + 1;
-            return;
-        }
-        self.steps.push(Step::Shadows {
-            clipped,
-            instances: index..index + 1,
-        });
-    }
-
-    /// Places the regions of the jobs of the shadows into pages, and records what the passes before the list do: the
-    /// instances that draw the shapes into the pages, which go into the instance buffers of the list, and the
-    /// instances of the passes of blurs. A job that does not fit is not drawn, nor the shadow that reads it.
-    fn place_shadows(
-        &mut self,
-        resources: &mut ShadowResources<'_>,
-        blur_instances: &mut Vec<BlurInstance>,
-    ) -> ShadowPasses {
-        let mut passes = ShadowPasses {
-            instance_pages: vec![ShadowPages { mask: None, clip: None }; self.shadow_instances.len()],
-            ..ShadowPasses::default()
-        };
-        if self.shadow_jobs.is_empty() {
-            return passes;
-        }
-        // Jobs that make the same region share it: the same shape at the same place in its region, with the same
-        // blur. Cards in a list cast such shadows.
-        let mut shared_with: Vec<Option<usize>> = vec![None; self.shadow_jobs.len()];
-        let mut first_with_key: HashMap<Vec<u64>, usize> = HashMap::new();
-        for (index, job) in self.shadow_jobs.iter().enumerate() {
-            if let Some(key) = job.sharing_key() {
-                match first_with_key.entry(key) {
-                    std::collections::hash_map::Entry::Occupied(first) => shared_with[index] = Some(*first.get()),
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        entry.insert(index);
-                    }
-                }
-            }
-        }
-        // Each job needs a region at its level, and a job that averages its shape down needs one at full resolution
-        // too. Rows of similar heights fill a page best, so the regions are placed from the highest to the lowest.
-        let mut requests = Vec::new();
-        for (index, job) in self.shadow_jobs.iter().enumerate() {
-            if shared_with[index].is_some() {
-                continue;
-            }
-            let (width, height) = job.level_size();
-            requests.push((job.scale, height, width, index, false));
-            if job.needs_staging() {
-                requests.push((1, job.region.height as u32, job.region.width as u32, index, true));
-            }
-        }
-        requests
-            .sort_by_key(|&(scale, height, width, _, _)| (scale, std::cmp::Reverse(height), std::cmp::Reverse(width)));
-        let mut places: Vec<Option<Place>> = vec![None; self.shadow_jobs.len()];
-        let mut stagings: Vec<Option<Place>> = vec![None; self.shadow_jobs.len()];
-        let mut pages: Vec<ShadowPage> = Vec::new();
-        let mut placed_texels = 0;
-        let mut start = 0;
-        while start < requests.len() {
-            let scale = requests[start].0;
-            let end = requests[start..]
-                .iter()
-                .position(|request| request.0 != scale)
-                .map_or(requests.len(), |offset| start + offset);
-            let group = &requests[start..end];
-            let area: u64 = group
-                .iter()
-                .map(|request| u64::from(request.1) * u64::from(request.2))
-                .sum();
-            let widest = group.iter().map(|request| request.2).max().unwrap_or(1);
-            // Pages are about as wide as a square that holds the area, with room for the gaps at the ends of the
-            // rows, and only as high as their rows reach.
-            let width = blur::pool_side((area as f64 * 1.2).sqrt().ceil() as u32)
-                .max(blur::pool_side(widest))
-                .min(self.max_region_side);
-            let first_page = pages.len();
-            let mut current: Option<usize> = None;
-            for &(_, height, width_of_request, job, staging) in group {
-                placed_texels += u64::from(width_of_request) * u64::from(height);
-                if placed_texels > MAX_SHADOW_TEXELS {
-                    continue;
-                }
-                let mut placed =
-                    current.and_then(|page| Some((page, pages[page].shelves.allocate(width_of_request, height)?)));
-                if placed.is_none() && pages.len() < MAX_SHADOW_PAGES {
-                    pages.push(ShadowPage {
-                        size: (width, self.max_region_side),
-                        shelves: Shelves::new(width, self.max_region_side),
-                        mask: None,
-                        temp: None,
-                        steps: Vec::new(),
-                    });
-                    let page = pages.len() - 1;
-                    current = Some(page);
-                    placed = pages[page]
-                        .shelves
-                        .allocate(width_of_request, height)
-                        .map(|corner| (page, corner));
-                }
-                if let Some((page, (x, y))) = placed {
-                    let place = Place {
-                        page,
-                        rect: IntRect::new(x as i32, y as i32, width_of_request as i32, height as i32),
-                    };
-                    if staging {
-                        stagings[job] = Some(place);
-                    } else {
-                        places[job] = Some(place);
-                    }
-                }
-            }
-            for page in &mut pages[first_page..] {
-                page.size.1 = blur::pool_side(page.shelves.used_height()).min(self.max_region_side);
-            }
-            start = end;
-        }
-
-        let jobs = std::mem::take(&mut self.shadow_jobs);
-        let mut placed_jobs = Vec::new();
-        let mut alpha_left = self.free_alpha_bytes();
-        for (index, job) in jobs.iter().enumerate() {
-            if shared_with[index].is_some() {
-                continue;
-            }
-            let needed = match job.shape {
-                JobShape::Coverage(coverage) => coverage.alpha_bytes(|_| true),
-                _ => 0,
-            };
-            match (places[index], job.needs_staging(), stagings[index]) {
-                (Some(place), needs_staging, staging)
-                    if (!needs_staging || staging.is_some()) && needed <= alpha_left =>
-                {
-                    alpha_left -= needed;
-                    placed_jobs.push((job, place, staging));
-                }
-                _ => {
-                    places[index] = None;
-                    self.hide_shadow(job.instance);
-                }
-            }
-        }
-        // The instances of shared jobs read the region of the first job.
-        for (index, job) in jobs.iter().enumerate() {
-            if let Some(first) = shared_with[index] {
-                match places[first] {
-                    Some(place) => {
-                        self.shadow_instances[job.instance as usize].set_mask_place(place.rect);
-                        passes.instance_pages[job.instance as usize].mask = Some(place.page as u32);
-                    }
-                    None => self.hide_shadow(job.instance),
-                }
-            }
-        }
-        for (job, place, staging) in &placed_jobs {
-            let pages_of_instance = &mut passes.instance_pages[job.instance as usize];
-            let instance = &mut self.shadow_instances[job.instance as usize];
-            if job.is_clip {
-                instance.set_clip_place(job.region, place.rect);
-                pages_of_instance.clip = Some(place.page as u32);
-            } else {
-                instance.set_mask_place(place.rect);
-                pages_of_instance.mask = Some(place.page as u32);
-            }
-            for used in [Some(*place), *staging].into_iter().flatten() {
-                let page = &mut pages[used.page];
-                if page.mask.is_none() {
-                    let mask = resources.pool.acquire(
-                        resources.device,
-                        resources.texture_layout,
-                        resources.sampler,
-                        BlurFormat::Mask,
-                        page.size.0,
-                        page.size.1,
-                    );
-                    // The pool can give a larger texture, whose size the instances of the page map to.
-                    page.size = mask.size();
-                    page.mask = Some(mask);
-                }
-            }
-            if job.kernel.is_some() && pages[place.page].temp.is_none() {
-                let page = &mut pages[place.page];
-                page.temp = Some(resources.pool.acquire(
-                    resources.device,
-                    resources.texture_layout,
-                    resources.sampler,
-                    BlurFormat::Mask,
-                    page.size.0,
-                    page.size.1,
-                ));
-            }
-        }
-        // The other parts of a shadow read the regions of its instance.
-        for (main, parts) in &self.shadow_parts {
-            let (main_instance, main_pages) = (
-                self.shadow_instances[*main as usize],
-                passes.instance_pages[*main as usize],
-            );
-            for part in parts.clone() {
-                self.shadow_instances[part as usize].follow(&main_instance);
-                passes.instance_pages[part as usize] = main_pages;
-            }
-        }
-
-        // The shapes of the regions of a page.
-        for (page_index, page) in pages.iter_mut().enumerate() {
-            let mut steps = std::mem::take(&mut page.steps);
-            // Where each job of the page draws its shape, at which scale, and whether it needs a scissor rect.
-            let on_page: Vec<_> = placed_jobs
-                .iter()
-                .filter_map(|(job, place, staging)| {
-                    let target = staging.unwrap_or(*place);
-                    let scale = if staging.is_some() { 1 } else { job.scale };
-                    (target.page == page_index).then_some((*job, target.rect, scale))
-                })
-                .collect();
-            if self.zeros_under_shapes {
-                for (_, target, _) in &on_page {
-                    self.push_mask_zero(&mut steps, *target, page.size);
-                }
-            }
-            for (job, target, scale) in on_page.iter().filter(|(job, _, _)| !job.needs_scissor) {
-                self.draw_job_shape(&mut steps, job, *target, *scale, page.size);
-            }
-            for (job, target, scale) in on_page.iter().filter(|(job, _, _)| job.needs_scissor) {
-                steps.push(MaskStep::Scissor(*target));
-                self.draw_job_shape(&mut steps, job, *target, *scale, page.size);
-            }
-            page.steps = steps;
-        }
-
-        // The averages of the shapes that were drawn at full resolution, by target page and source page.
-        let mut prepares: Vec<(usize, usize, BlurInstance)> = placed_jobs
-            .iter()
-            .filter_map(|(job, place, staging)| {
-                let staging = (*staging)?;
-                let instance = BlurInstance::new(
-                    place.rect,
-                    pages[place.page].size,
-                    [staging.rect.x, staging.rect.y],
-                    staging.rect,
-                    blur::prepare_params(BlurEdge::Transparent, false, (job.scale, job.scale)),
-                    [0.0; 4],
-                );
-                Some((place.page, staging.page, instance))
-            })
-            .collect();
-        prepares.sort_by_key(|(target, source, _)| (*target, *source));
-        for (target, source, instance) in prepares {
-            let index = blur_instances.len() as u32;
-            blur_instances.push(instance);
-            match passes.prepares.last_mut() {
-                Some((last_target, runs)) if *last_target == target => match runs.last_mut() {
-                    Some((last_source, range)) if *last_source == source => range.end = index + 1,
-                    _ => runs.push((source, index..index + 1)),
-                },
-                _ => passes.prepares.push((target, vec![(source, index..index + 1)])),
-            }
-        }
-
-        // The blurs along x, then along y, of each page.
-        for (page_index, page) in pages.iter().enumerate() {
-            let blurred: Vec<_> = placed_jobs
-                .iter()
-                .filter(|(job, place, _)| place.page == page_index && job.kernel.is_some())
-                .collect();
-            if blurred.is_empty() {
-                continue;
-            }
-            // The pass along x draws into the second texture, the pass along y back into the first.
-            let target_sizes = [page.temp.as_ref().map_or(page.size, PooledTexture::size), page.size];
-            let mut ranges = [0..0, 0..0];
-            for (axis, range) in ranges.iter_mut().enumerate() {
-                let first = blur_instances.len() as u32;
-                for (job, place, _) in &blurred {
-                    if let Some(kernel) = job.kernel {
-                        blur_instances.push(BlurInstance::new(
-                            place.rect,
-                            target_sizes[axis],
-                            [place.rect.x, place.rect.y],
-                            place.rect,
-                            blur::blur_params(kernel, axis == 1),
-                            [0.0; 4],
-                        ));
-                    }
-                }
-                *range = first..blur_instances.len() as u32;
-            }
-            let [horizontal, vertical] = ranges;
-            passes.blurs.push((page_index, horizontal, vertical));
-        }
-        passes.regions = placed_jobs.len() as u32;
-        passes.pages = pages;
-        self.shadow_jobs = jobs;
-        passes
-    }
-
-    fn hide_shadow(&mut self, instance: u32) {
-        if let Some(instance) = self.shadow_instances.get_mut(instance as usize) {
-            instance.hide();
-            self.dropped_draws += 1;
         }
     }
 
@@ -7340,7 +6686,7 @@ impl<'a> Batches<'a> {
     /// of its own. After this draw, the shapes read what a draw wrote.
     fn push_mask_zero(&mut self, steps: &mut Vec<MaskStep>, rect: IntRect, page_size: (u32, u32)) {
         let quad = page_quad(rect, QuadKind::Solid, 0, [0.0; 4], page_size);
-        self.push_mask_quad(steps, MaskQuads::Multiply, quad, None, None);
+        self.push_mask_quad(steps, MaskQuads::Multiply, quad, None);
     }
 
     /// Adds the shape of a job to its region at the given scale.
@@ -7371,7 +6717,7 @@ impl<'a> Batches<'a> {
                 let page = Target::whole(page_size);
                 let (rect, transform) = to_page(rect, &transform);
                 if let Some(fitted) = instance::fill(rect, radii, &transform, white, 0, true, &page) {
-                    self.push_mask_fill(steps, false, fitted.instance);
+                    self.push_mask_fill(steps, fitted.instance);
                 }
             }
             JobShape::Coverage(coverage) => {
@@ -7386,52 +6732,28 @@ impl<'a> Batches<'a> {
                     overlapping,
                     |batches, (rect, kind, source, _), texture| {
                         let instance = page_quad(rect, kind, source, white, page_size);
-                        batches.push_mask_quad(steps, MaskQuads::Over, instance, texture, None);
+                        batches.push_mask_quad(steps, MaskQuads::Over, instance, texture);
                     },
                 );
             }
             JobShape::Masks { atlas, masks } => {
-                for mask in masks {
-                    let Some(texture) = atlas.texture_for(mask.location) else {
-                        continue;
-                    };
-                    let size = mask.location.rect;
-                    let (Ok(x), Ok(y)) = (
-                        i32::try_from(i64::from(mask.x) - i64::from(region.x) + i64::from(target.x)),
-                        i32::try_from(i64::from(mask.y) - i64::from(region.y) + i64::from(target.y)),
-                    ) else {
-                        continue;
-                    };
-                    let rect = IntRect::new(x, y, size.width, size.height);
-                    if !overlaps(rect, target) {
-                        continue;
-                    }
-                    // Pages are at most 4096 texels wide and high, so each position fits 16 bits.
-                    let source = size.x as u32 | (size.y as u32) << 16;
-                    let instance = page_quad(rect, QuadKind::Mask, source, white, page_size);
-                    self.push_mask_quad(steps, MaskQuads::Over, instance, None, texture.texel_bind_group());
-                }
+                self.draw_masks_as_columns(steps, atlas, masks, region, target, page_size);
             }
         }
     }
 
-    fn push_mask_fill(&mut self, steps: &mut Vec<MaskStep>, subtract: bool, instance: Instance) {
+    fn push_mask_fill(&mut self, steps: &mut Vec<MaskStep>, instance: Instance) {
         let index = self.instances.len() as u32;
         self.instances.push(instance);
         let starts_buffer = (index as usize).is_multiple_of(INSTANCES_PER_BUFFER);
         if !starts_buffer
-            && let Some(MaskStep::Fills {
-                subtract: last_subtract,
-                instances,
-            }) = steps.last_mut()
-            && *last_subtract == subtract
+            && let Some(MaskStep::Fills { instances }) = steps.last_mut()
             && instances.end == index
         {
             instances.end = index + 1;
             return;
         }
         steps.push(MaskStep::Fills {
-            subtract,
             instances: index..index + 1,
         });
     }
@@ -7443,7 +6765,6 @@ impl<'a> Batches<'a> {
         pipeline: MaskQuads,
         quad: Option<QuadInstance>,
         alpha_texture: Option<u32>,
-        mask: Option<&wgpu::BindGroup>,
     ) {
         let Some(quad) = quad else {
             return;
@@ -7455,25 +6776,19 @@ impl<'a> Batches<'a> {
             && let Some(MaskStep::Quads {
                 pipeline: last_pipeline,
                 alpha_texture: last_alpha_texture,
-                mask: last_mask,
                 instances,
             }) = steps.last_mut()
             && *last_pipeline == pipeline
             && instances.end == index
             && (alpha_texture.is_none() || last_alpha_texture.is_none() || *last_alpha_texture == alpha_texture)
-            && (mask.is_none() || last_mask.is_none() || last_mask.as_ref() == mask)
         {
             *last_alpha_texture = last_alpha_texture.or(alpha_texture);
-            if last_mask.is_none() {
-                *last_mask = mask.cloned();
-            }
             instances.end = index + 1;
             return;
         }
         steps.push(MaskStep::Quads {
             pipeline,
             alpha_texture,
-            mask: mask.cloned(),
             instances: index..index + 1,
         });
     }
@@ -7524,11 +6839,6 @@ fn run_backdrop<'a>(
     let result = runner.run(graph, geometry, Some(&source), false);
     runner.done_with(&source);
     result
-}
-
-/// The instances of the parts of shadows that follow the instance of their shadow.
-fn shadow_part_instances(parts: &[(u32, std::ops::Range<u32>)]) -> usize {
-    parts.iter().map(|(_, range)| range.len()).sum()
 }
 
 /// A quad that covers `rect` of a page of the size, without a paint and without a cut.

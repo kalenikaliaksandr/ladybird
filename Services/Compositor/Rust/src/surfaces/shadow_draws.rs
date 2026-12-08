@@ -27,9 +27,8 @@
 //! fills of shape_draws.rs are, so that the edge where a shadow stops is the edge of the fill of the box, and the
 //! sigma is scaled as the renderer scales it under such a matrix. Paths are coverage in pixels, as path fills are.
 //!
-//! The renderer blurs the shapes of all shadows of a draw list in a few passes before the list, and shapes that are
-//! alike share one region, see `Draw::Shadow`. A rect without radii that is large enough for its blur needs no region.
-//! A blur wider than the renderer draws is drawn by Skia, see `LARGEST_SIGMA`.
+//! The fill pipelines sample cached coverage or compute it, see `Draw::Shadow`. The producer limits blur width,
+//! see `LARGEST_SIGMA`.
 
 use crate::surfaces::gpu_painter::LeafFallback;
 use crate::surfaces::native_clips::{affine_of, mapped_rounded_rect, radii_of};
@@ -49,8 +48,7 @@ use libgfx_rust::path::{Path, StrokeStyle};
 use libgfx_rust::{CapStyle, Color, FloatMatrix4x4, FloatPoint, IntPoint, IntRect, JoinStyle, WindingRule};
 use std::rc::Rc;
 
-/// The longest side of a region of a blur that the renderer makes, see `MAX_POOL_SIDE` in blur.rs of the renderer. A
-/// shadow that needs a larger one is drawn by Skia.
+/// The longest side that the painter budgets for a single shadow region.
 const LONGEST_REGION_SIDE: i64 = 4096;
 
 /// The shape of a shadow, holding what it reads.

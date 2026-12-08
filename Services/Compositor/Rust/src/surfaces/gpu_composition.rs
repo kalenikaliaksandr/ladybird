@@ -587,12 +587,9 @@ struct Counters {
     renders: u64,
     render_passes_of_lists: u64,
     gradients_uploaded: u64,
-    /// The shadows that they drew, the renders with shadows, the regions and the passes that they made for them, and
-    /// the sum of the most bytes of blur pages in use at once in each render.
+    /// The shadows, the renders with shadows, and the sum of the peak blur texture bytes of each render.
     shadows: u64,
     renders_with_shadows: u64,
-    shadow_regions: u64,
-    shadow_passes: u64,
     untileable_shadows: u64,
     blur_page_bytes: u64,
     /// Draws that the renderer dropped, as what they needed did not fit.
@@ -3130,8 +3127,6 @@ impl GpuComposition {
         frame.gradients_uploaded += u64::from(stats.gradients);
         frame.shadows += u64::from(stats.shadows);
         frame.renders_with_shadows += u64::from(stats.shadows > 0);
-        frame.shadow_regions += u64::from(stats.shadow_regions);
-        frame.shadow_passes += u64::from(stats.shadow_passes);
         frame.untileable_shadows += u64::from(stats.untileable_shadows);
         frame.blur_page_bytes += stats.blur_texture_bytes;
         frame.dropped_draws += u64::from(stats.dropped_draws);
