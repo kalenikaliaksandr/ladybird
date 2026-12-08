@@ -295,7 +295,12 @@ fn dashes_of(subpath: &Polyline, pattern: &[f64], offset: f64) -> Option<Vec<Pol
         let mut steps_in_place = 0;
         while length - travelled > remaining {
             let next = travelled + remaining;
-            steps_in_place = if next == travelled { steps_in_place + 1 } else { 0 };
+            // The first step can finish an interval that reached the end of the previous line.
+            steps_in_place = if next == travelled && remaining == pattern[index] {
+                steps_in_place + 1
+            } else {
+                0
+            };
             if steps_in_place >= pattern.len() {
                 return None;
             }
