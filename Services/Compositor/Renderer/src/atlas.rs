@@ -219,6 +219,11 @@ impl Atlas {
         self.pages.len()
     }
 
+    /// The textures of the pages, in page order.
+    pub fn page_textures(&self) -> impl Iterator<Item = &Texture> {
+        self.pages.iter().map(|page| &page.texture)
+    }
+
     pub fn page_usage(&self, page: usize) -> Option<PageUsage> {
         let page = self.pages.get(page)?;
         Some(PageUsage {
@@ -409,13 +414,12 @@ impl Renderer {
         }
     }
 
-    /// Moves the pages of the atlas into new memory, see `create_texture_like()`. The regions stay where they are.
-    pub fn move_atlas_pages(&mut self, atlas: &mut Atlas) {
-        for index in 0..atlas.pages.len() {
-            let texture = &atlas.pages[index].texture;
-            let (width, height) = (texture.width(), texture.height());
-            self.grow_page(atlas, index, width, height);
-        }
+    /// Installs a replacement for an idle page. Its texels, size and regions stay the same.
+    pub fn replace_atlas_page(&mut self, atlas: &mut Atlas, index: usize, texture: Texture) {
+        let page = &mut atlas.pages[index];
+        assert!(self.copy_texels(&page.texture, &texture));
+        page.texels.lock().unwrap_or_else(PoisonError::into_inner).texture = texture.wgpu_texture().clone();
+        page.texture = texture;
     }
 
     /// Makes the page larger, or a page of the same size in new memory, and copies its texels into the new texture.

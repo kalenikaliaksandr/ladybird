@@ -59,7 +59,7 @@ use crate::raster_host::{
 };
 use crate::surfaces::gpu_composition::counters;
 use ak::FastHasher;
-use compositor_renderer::{Atlas, AtlasFormat, AtlasLocation, AtlasRegion, Renderer};
+use compositor_renderer::{Atlas, AtlasFormat, AtlasLocation, AtlasRegion, Renderer, Texture};
 use libgfx_rust::{Color, FloatPoint, GlyphRunOrientation, IntRect};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -382,11 +382,19 @@ impl GlyphCache {
         }
     }
 
-    /// Moves the pages of the atlases into new memory, see `Renderer::move_atlas_pages()`.
-    pub fn move_atlas_pages(&mut self, renderer: &mut Renderer) {
-        renderer.move_atlas_pages(&mut self.atlas);
-        renderer.move_atlas_pages(&mut self.lcd_atlas);
-        renderer.move_atlas_pages(&mut self.color_atlas);
+    /// The textures of the pages, with their atlas and page indices.
+    pub fn page_textures(&self) -> impl Iterator<Item = ((usize, usize), &Texture)> {
+        self.atlases().into_iter().enumerate().flat_map(|(atlas, pages)| {
+            pages
+                .page_textures()
+                .enumerate()
+                .map(move |(page, texture)| ((atlas, page), texture))
+        })
+    }
+
+    pub fn replace_page(&mut self, renderer: &mut Renderer, (atlas, page): (usize, usize), texture: Texture) {
+        let atlases = [&mut self.atlas, &mut self.lcd_atlas, &mut self.color_atlas];
+        renderer.replace_atlas_page(atlases[atlas], page, texture);
     }
 
     /// The atlas of the masks of one channel.

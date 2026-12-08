@@ -37,19 +37,12 @@ pub struct GpuDevice {
 /// How the allocator of wgpu takes device memory, for `GpuDevice::create()` and for callers that open the device in
 /// another way.
 ///
-/// The allocator takes blocks of device memory for each memory type and places resources in them. It keeps the last
-/// block of each type that it used, also when the block is empty, and wgpu puts a small buffer into two types as it
-/// opens the device. A resource larger than a block gets memory of its own. With this range, the first block of a type
-/// has 4 MiB, the second 8 MiB and each later one 16 MiB; the blocks of the types that the CPU writes have half that,
-/// but at least 4 MiB. So an idle device holds 8 MiB of blocks, where blocks of 16 MiB held 24 MiB.
-///
-/// Larger blocks keep more room that no resource uses: a few small resources hold a large block after a frame with
-/// much data or a resize. Smaller blocks cost time where textures of the size of a window come and go, because the
-/// kernel fills each new block with zeros; from the third block on, a block of 16 MiB holds three textures of a window
-/// of 1280x900.
+/// The allocator keeps the last block of each memory type, even when it is empty. Fixed 4 MiB blocks limit how much
+/// room a small texture can keep and let the next frame replace a released block with one of the same size.
+/// A resource larger than a block gets memory of its own.
 pub fn memory_hints() -> wgpu::MemoryHints {
     wgpu::MemoryHints::Manual {
-        suballocated_device_memory_block_size: (4 << 20)..(16 << 20),
+        suballocated_device_memory_block_size: (4 << 20)..(4 << 20),
     }
 }
 

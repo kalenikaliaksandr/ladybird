@@ -447,6 +447,7 @@ pub(crate) enum BlurPass {
 
 /// A texture of the pool, which passes draw into and read from.
 pub(crate) struct PooledTexture {
+    pub(crate) allocation_id: u64,
     pub(crate) texture: wgpu::Texture,
     pub(crate) view: wgpu::TextureView,
     /// The texture with the bilinear sampler, in the layout of `Texture::bind_group`.
@@ -679,16 +680,12 @@ pub(crate) fn create_pooled_texture(
     (width, height): (u32, u32),
     usage: wgpu::TextureUsages,
 ) -> PooledTexture {
-    let texture = gpu::texture(
-        device,
-        "compositor_renderer blur",
-        (width, height),
-        format.texture_format(),
-        usage,
-    );
+    let (label, allocation_id) = gpu::texture_allocation_name("compositor_renderer blur");
+    let texture = gpu::texture(device, &label, (width, height), format.texture_format(), usage);
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     let bind_group = gpu::texture_bind_group(device, "compositor_renderer blur", layout, &view, Some(sampler));
     PooledTexture {
+        allocation_id,
         texture,
         view,
         bind_group,

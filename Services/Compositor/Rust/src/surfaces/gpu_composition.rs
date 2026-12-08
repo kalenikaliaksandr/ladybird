@@ -97,7 +97,7 @@ use crate::surfaces::gpu_painter::{
 use crate::surfaces::gradient_draws::{GradientCache, GradientCounters};
 use crate::surfaces::image_draws::scale_translate_transform;
 use crate::surfaces::image_textures::{
-    IMAGE_TEXTURE_BUDGET_BYTES, ImageCounters, ImageFallback, ImageKey, ImageTextures,
+    IMAGE_TEXTURE_BUDGET_BYTES, ImageCounters, ImageFallback, ImageKey, ImageSlot, ImageTextures,
 };
 use crate::surfaces::native_clips::NativeClip;
 use crate::surfaces::paint_check::PaintCheck;
@@ -784,9 +784,6 @@ pub struct GpuComposition {
     memory_holders: RefCell<Vec<Weak<PaintingSurface>>>,
     /// Surfaces that got a texture of their own, see `move_textures_into_fewer_blocks()`.
     textured_surfaces: RefCell<Vec<Weak<PaintingSurface>>>,
-    /// After a move of textures, or a move that did not copy as it would give no block back, the bytes of the blocks of
-    /// the allocator and of the room in them that no resource used.
-    blocks_after_move: Cell<Option<(u64, u64)>>,
     /// The number of the next sweep of rule 11, and when the last one ran.
     next_memory_sweep: Cell<u64>,
     memory_swept_at: Cell<Instant>,
@@ -881,11 +878,14 @@ const CANVAS_TEXTURE_BUDGET_BYTES: u64 = 512 << 20;
 /// How often the sweep of rule 11 runs at most.
 const MEMORY_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
-/// The room in the blocks of the allocator that no resource uses at which an idle composition moves its textures into
-/// fewer blocks: the largest block, see `device::memory_hints()`. And how much that room must grow after a move that
-/// gave no block back before the next one.
-const MOVE_TEXTURES_AT_SLACK: u64 = 16 << 20;
-const MOVE_TEXTURES_AGAIN_AT_GROWTH: u64 = 4 << 20;
+/// Keep the allocator's smallest block of slack, in addition to the blocks that it keeps empty.
+const IDLE_BLOCK_SLACK: u64 = 4 << 20;
+
+enum IdleTextureOwner {
+    Surface(Rc<PaintingSurface>),
+    Image(ImageSlot),
+    GlyphPage(usize, usize),
+}
 
 /// The bit of the key in the cache of image textures for the frames that 2D canvases draw, which no context id has.
 const CANVAS_IMAGES_KEY: u64 = 1 << 63;
@@ -959,7 +959,6 @@ impl GpuComposition {
             retired_textures: RefCell::default(),
             memory_holders: RefCell::default(),
             textured_surfaces: RefCell::default(),
-            blocks_after_move: Cell::new(None),
             next_memory_sweep: Cell::new(0),
             memory_swept_at: Cell::new(Instant::now()),
             submissions_at_idle_check: Cell::new(0),
@@ -1009,46 +1008,55 @@ impl GpuComposition {
         self.move_textures_into_fewer_blocks();
     }
 
-    /// Moves the textures that live on into new memory, where the blocks of device memory of the allocator hold much
-    /// room that no resource uses, as after a resize. The allocator puts new resources into its newest block with room
-    /// first, and gives a block back to the device only when nothing is left in it. So after the textures of a burst of
-    /// frames went, a few small textures that the last frames made can hold whole blocks. The new textures go into the
-    /// blocks with room, and the blocks that held only moved textures go back. Where the new textures take a new block,
-    /// nothing moves, as the old ones would keep their blocks. Nothing moves either where each block either took a new
-    /// texture or holds something that does not move, as no block would go back: the copies would wake an idle GPU
-    /// for nothing. Runs at idle only: with no painter open and no GPU work pending, which a submission here would hand
-    /// to the presentation out of order, see rule 8.
+    /// Reclaims whole allocator blocks while no frame can read the textures that move.
     fn move_textures_into_fewer_blocks(&self) {
-        let Some(blocks_before) = self.device.generate_allocator_report() else {
-            return;
-        };
-        let reserved = blocks_before.total_reserved_bytes;
-        let slack = reserved.saturating_sub(blocks_before.total_allocated_bytes);
-        // After a move, the next one waits for other blocks or for more room: a move right after a move finds the same
-        // blocks.
-        let waits_for_room = self
-            .blocks_after_move
-            .get()
-            .is_some_and(|(reserved_after, slack_after)| {
-                reserved == reserved_after && slack < slack_after + MOVE_TEXTURES_AGAIN_AT_GROWTH
-            });
-        if waits_for_room
-            || slack < MOVE_TEXTURES_AT_SLACK
-            || !self.painted_targets.borrow().is_empty()
-            || self.renderer.borrow().has_pending_work()
-        {
+        if !self.painted_targets.borrow().is_empty() || self.renderer.borrow().has_pending_work() {
             return;
         }
-        let start = Instant::now();
-        let canvas_surfaces: Vec<*const PaintingSurface> = self
-            .canvas_draw_lists
-            .borrow()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .filter_map(|list| list.try_borrow().ok().map(|list| Rc::as_ptr(list.surface())))
-            .collect();
-        // A store is a texture that C++ made, and the texture of a canvas belongs to its native player.
-        let surfaces: Vec<(Rc<PaintingSurface>, Texture)> = self
+        let canvases = self.canvas_draw_lists.borrow();
+        let mut canvas_surfaces = Vec::new();
+        for list in canvases.iter().filter_map(Weak::upgrade) {
+            let Ok(list) = list.try_borrow() else { return };
+            if !list.is_empty() {
+                return;
+            }
+            canvas_surfaces.push(Rc::as_ptr(list.surface()));
+        }
+        drop(canvases);
+
+        // A dropped spare may still be held by the last submission.
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        loop {
+            let Some(before) = self.device.generate_allocator_report() else {
+                return;
+            };
+            let empty: u64 = before
+                .blocks
+                .iter()
+                .filter(|block| block.allocations.is_empty())
+                .map(|block| block.size)
+                .sum();
+            if before
+                .total_reserved_bytes
+                .saturating_sub(before.total_allocated_bytes + empty)
+                <= IDLE_BLOCK_SLACK
+                || !self.move_texture_block(&before, &canvas_surfaces)
+            {
+                return;
+            }
+            if self
+                .device
+                .generate_allocator_report()
+                .is_none_or(|after| after.total_reserved_bytes >= before.total_reserved_bytes)
+            {
+                return;
+            }
+        }
+    }
+
+    /// The owners whose texture can be replaced without changing what the next frame reads.
+    fn idle_textures(&self, canvas_surfaces: &[*const PaintingSurface]) -> HashMap<u64, (IdleTextureOwner, Texture)> {
+        let surfaces = self
             .textured_surfaces
             .borrow()
             .iter()
@@ -1065,89 +1073,146 @@ impl GpuComposition {
                     }
                     _ => return None,
                 };
-                Some((surface, texture))
+                Some((IdleTextureOwner::Surface(surface), texture))
             })
-            .collect();
-        let images = self.images.borrow().textures();
-        // The largest are made first, so that the smaller ones fill what room is left between them.
-        let mut order: Vec<(u64, usize)> = surfaces
-            .iter()
-            .map(|(_, texture)| texture)
-            .chain(images.iter().map(|(_, texture)| texture))
-            .map(Texture::memory_bytes)
-            .enumerate()
-            .map(|(index, bytes)| (bytes, index))
-            .collect();
-        if order.is_empty() {
-            return;
-        }
-        order.sort_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
-        let mut renderer = self.renderer.borrow_mut();
-        let mut new_textures: Vec<Option<Texture>> = vec![None; order.len()];
-        for (_, index) in &order {
-            let texture = match surfaces.get(*index) {
-                Some((_, texture)) => texture,
-                None => &images[*index - surfaces.len()].1,
-            };
-            new_textures[*index] = renderer.create_texture_like(texture);
-        }
-        let gives_block_back = self.device.generate_allocator_report().is_some_and(|blocks_after| {
-            blocks_after.total_reserved_bytes <= reserved && move_gives_block_back(&blocks_before, &blocks_after)
-        });
-        if !gives_block_back {
-            drop(new_textures);
-            drop(renderer);
-            self.blocks_after_move.set(Some((reserved, slack)));
-            return;
-        }
-        let (mut moved, mut moved_bytes) = (0, 0);
-        let mut new_textures = new_textures.into_iter();
-        for ((surface, texture), new_texture) in surfaces.iter().zip(new_textures.by_ref()) {
-            let Some(new_texture) = new_texture else {
-                continue;
-            };
-            if let GpuSide::Texture(side) = &mut *surface.gpu_side().borrow_mut()
-                && Texture::ptr_eq(&side.texture, texture)
-                && renderer.copy_texels(texture, &new_texture)
-            {
-                moved += 1;
-                moved_bytes += new_texture.memory_bytes();
-                side.texture = new_texture;
-            }
-        }
-        for ((slot, texture), new_texture) in images.iter().zip(new_textures) {
-            if let Some(new_texture) = new_texture
-                && renderer.copy_texels(texture, &new_texture)
-            {
-                moved += 1;
-                moved_bytes += new_texture.memory_bytes();
-                self.images.borrow_mut().replace_texture(*slot, new_texture);
-            }
-        }
-        self.glyphs.borrow_mut().move_atlas_pages(&mut renderer);
-        renderer.move_shadow_page();
-        drop(renderer);
-        drop(surfaces);
-        drop(images);
-        // The old textures go once the GPU is done with the copies, which the wait lets wgpu see.
-        self.wait_for_gpu_work();
-        self.renderer.borrow_mut().release_idle();
-        self.blocks_after_move
-            .set(Some(self.allocator_blocks().unwrap_or((reserved, slack))));
-        let mut frame = self.frame.borrow_mut();
-        frame.moved_textures += moved;
-        frame.moved_texture_bytes += moved_bytes;
-        frame.texture_moving += start.elapsed();
+            .collect::<Vec<_>>();
+        let glyphs = self.glyphs.borrow();
+        surfaces
+            .into_iter()
+            .chain(
+                self.images
+                    .borrow()
+                    .textures()
+                    .into_iter()
+                    .map(|(slot, texture)| (IdleTextureOwner::Image(slot), texture)),
+            )
+            .chain(
+                glyphs
+                    .page_textures()
+                    .map(|((atlas, page), texture)| (IdleTextureOwner::GlyphPage(atlas, page), texture.clone())),
+            )
+            .filter_map(|(owner, texture)| Some((texture.allocation_id()?, (owner, texture))))
+            .collect()
     }
 
-    /// The bytes of the blocks of device memory of the allocator, and of the room in them that no resource uses. None
-    /// where the device has no such blocks, as on Metal, where each resource has memory of its own.
-    fn allocator_blocks(&self) -> Option<(u64, u64)> {
-        let report = self.device.generate_allocator_report()?;
-        Some((
-            report.total_reserved_bytes,
-            report.total_reserved_bytes.saturating_sub(report.total_allocated_bytes),
-        ))
+    /// Tries one block at a time. The allocator searches its blocks for every new texture.
+    /// Keep the replacements only when they leave their source block empty.
+    fn move_texture_block(&self, before: &wgpu::AllocatorReport, canvas_surfaces: &[*const PaintingSurface]) -> bool {
+        let start = Instant::now();
+        let mut textures = self.idle_textures(canvas_surfaces);
+        let mip_owners: HashMap<_, _> = textures
+            .values()
+            .filter_map(|(_, texture)| Some((texture.mip_allocation_id()?, texture.clone())))
+            .collect();
+        let mut renderer = self.renderer.borrow_mut();
+        let shadow_page = renderer.shadow_page_allocation_id();
+        let mut candidates = Vec::new();
+        for block in &before.blocks {
+            let allocations = &before.allocations[block.allocations.clone()];
+            if allocations.is_empty() {
+                continue;
+            }
+            let ids: Option<Vec<_>> = allocations
+                .iter()
+                .map(|allocation| {
+                    let id = Renderer::texture_allocation_id(&allocation.name)?;
+                    (Some(id) == shadow_page || textures.contains_key(&id) || mip_owners.contains_key(&id))
+                        .then_some((id, allocation.size))
+                })
+                .collect();
+            if let Some(mut ids) = ids {
+                let drops_shadow = ids.iter().any(|(id, _)| Some(*id) == shadow_page);
+                let drops_mips = ids.iter().any(|(id, _)| {
+                    mip_owners.contains_key(id)
+                        || textures
+                            .get(id)
+                            .is_some_and(|(_, texture)| texture.mip_allocation_id().is_some())
+                });
+                let used: u64 = ids.iter().map(|(_, size)| *size).sum();
+                ids.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
+                candidates.push((drops_shadow, drops_mips, std::cmp::Reverse(block.size), used, ids));
+            }
+        }
+        // Try blocks that keep the cached shadows and mip levels first. Then favor more bytes back and fewer bytes to copy.
+        candidates.sort_by_key(|(drops_shadow, drops_mips, size, used, _)| (*drops_shadow, *drops_mips, *size, *used));
+        for (drops_shadow, _, std::cmp::Reverse(block_size), _, ids) in candidates {
+            let anchor = ids[0].0;
+            let replacements: Option<Vec<_>> = ids
+                .iter()
+                .filter(|(id, _)| textures.contains_key(id))
+                .map(|(id, _)| Some((*id, renderer.create_texture_like(&textures.get(id)?.1)?)))
+                .collect();
+            let Some(replacements) = replacements else {
+                let _ = self.device.poll(wgpu::PollType::Poll);
+                continue;
+            };
+            let saves_block = self.device.generate_allocator_report().is_some_and(|after| {
+                let grows_by = after.total_reserved_bytes.saturating_sub(before.total_reserved_bytes);
+                grows_by < block_size
+                    && after.blocks.iter().any(|block| {
+                        let allocations = &after.allocations[block.allocations.clone()];
+                        allocations.len() == ids.len()
+                            && allocations
+                                .iter()
+                                .any(|allocation| Renderer::texture_allocation_id(&allocation.name) == Some(anchor))
+                    })
+            });
+            if !saves_block {
+                drop(replacements);
+                let _ = self.device.poll(wgpu::PollType::Poll);
+                continue;
+            }
+            let mut moved_bytes = 0;
+            let moved = replacements.len() as u64;
+            for (id, replacement) in replacements {
+                let (owner, old) = textures.remove(&id).expect("a replacement has an owner");
+                moved_bytes += replacement.memory_bytes();
+                match owner {
+                    IdleTextureOwner::Surface(surface) => {
+                        let GpuSide::Texture(side) = &mut *surface.gpu_side().borrow_mut() else {
+                            unreachable!("the idle surface still holds its texture");
+                        };
+                        assert!(renderer.copy_texels(&old, &replacement));
+                        side.texture = replacement;
+                    }
+                    IdleTextureOwner::Image(slot) => {
+                        assert!(renderer.copy_texels(&old, &replacement));
+                        self.images.borrow_mut().replace_texture(slot, replacement);
+                    }
+                    IdleTextureOwner::GlyphPage(atlas, page) => {
+                        self.glyphs
+                            .borrow_mut()
+                            .replace_page(&mut renderer, (atlas, page), replacement);
+                    }
+                }
+            }
+            if drops_shadow {
+                renderer.release_shadow_page();
+            }
+            for (id, _) in &ids {
+                if let Some(texture) = mip_owners.get(id) {
+                    texture.release_mip_levels();
+                }
+            }
+            drop(renderer);
+            drop(mip_owners);
+            drop(textures);
+            if moved > 0 {
+                self.wait_for_gpu_work();
+                let mut renderer = self.renderer.borrow_mut();
+                renderer.release_idle();
+                // The copies finished here. They need no further idle callback.
+                self.submissions_at_idle_check
+                    .set(renderer.frame_counters().submissions);
+            }
+            let _ = self.device.poll(wgpu::PollType::Poll);
+            let mut frame = self.frame.borrow_mut();
+            frame.moved_textures += moved;
+            frame.moved_texture_bytes += moved_bytes;
+            frame.texture_moving += start.elapsed();
+            return true;
+        }
+        false
     }
 
     /// Clears what the clip of the surface's canvas holds. `skia_clear` clears memory through the Skia canvas, which
@@ -3496,25 +3561,6 @@ fn draw_filtered(
         filter: Filter::Bilinear,
         replaces_every_pixel: false,
     })
-}
-
-/// Whether a move of textures gives a block of the allocator back, as the reports before and after the new textures
-/// were made tell: a block that took none of the new textures, and whose allocations all hold textures that move, is
-/// empty once the old textures go. Only new textures came in between, so a block that took one holds more allocations.
-fn move_gives_block_back(before: &wgpu::AllocatorReport, after: &wgpu::AllocatorReport) -> bool {
-    before.blocks.len() == after.blocks.len()
-        && before
-            .blocks
-            .iter()
-            .zip(&after.blocks)
-            .any(|(block_before, block_after)| {
-                let allocations = &before.allocations[block_before.allocations.clone()];
-                !allocations.is_empty()
-                    && block_after.allocations.len() == allocations.len()
-                    && allocations
-                        .iter()
-                        .all(|allocation| Renderer::may_hold_texture_that_moves(&allocation.name))
-            })
 }
 
 fn counters_between(earlier: &FrameCounters, later: &FrameCounters) -> FrameCounters {

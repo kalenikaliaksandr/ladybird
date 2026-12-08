@@ -179,6 +179,7 @@ pub struct Texture {
     view: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
     state: Arc<TextureState>,
+    allocation: Option<(u64, &'static str)>,
 }
 
 /// One live texture, shared by its handles even when they have different color conversions.
@@ -195,6 +196,21 @@ impl Texture {
     /// Whether both are handles to the same texture.
     pub fn ptr_eq(&self, other: &Texture) -> bool {
         self.texture == other.texture
+    }
+
+    /// The ID in the allocator report, for textures that the renderer made and can move.
+    pub fn allocation_id(&self) -> Option<u64> {
+        self.allocation.map(|(id, _)| id)
+    }
+
+    /// The allocation of the mip levels, if a draw has made them.
+    pub fn mip_allocation_id(&self) -> Option<u64> {
+        self.state.mip_allocation_id()
+    }
+
+    /// Drops only the mip levels. The texels of the base level stay.
+    pub fn release_mip_levels(&self) {
+        self.state.release_mip_levels();
     }
 
     pub fn width(&self) -> u32 {
@@ -1299,14 +1315,13 @@ impl Renderer {
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_SRC
             | wgpu::TextureUsages::COPY_DST;
-        let texture = gpu::texture(
-            &self.device,
+        self.make_movable_texture(
             "compositor_renderer texture",
             (width, height),
             TEXTURE_FORMAT,
             usage,
-        );
-        self.wrap_texture_with_count(texture, live)
+            live,
+        )
     }
 
     /// Makes a texture that holds decoded pixels: BGRA, 8 bits per channel, with the alpha type and the color space
@@ -1336,15 +1351,14 @@ impl Renderer {
         let conversion = source_color::conversion_to_srgb(color_space).map_err(|_| ImageError::Invalid)?;
         let usage =
             wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
-        let texture = gpu::texture(
-            &self.device,
-            "compositor_renderer image",
-            (width, height),
-            TEXTURE_FORMAT,
-            usage,
-        );
         let texture = self
-            .wrap_texture_with_count(texture, live)
+            .make_movable_texture(
+                "compositor_renderer image",
+                (width, height),
+                TEXTURE_FORMAT,
+                usage,
+                live,
+            )
             .with_source(alpha, conversion.map(Vec::into_boxed_slice));
         self.upload(
             &texture,
@@ -1771,8 +1785,10 @@ impl Renderer {
                     AtlasFormat::LcdMask => ("compositor_renderer LCD mask atlas", wgpu::TextureFormat::Rgba8Unorm),
                     _ => ("compositor_renderer mask atlas", wgpu::TextureFormat::R8Unorm),
                 };
-                let texture = create_mask_texture(&self.device, label, texel_format, (width, height));
-                self.wrap_texture_with_count(texture, self.count_texture())
+                let usage = wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST;
+                self.make_movable_texture(label, (width, height), texel_format, usage, self.count_texture())
             }
         };
         self.make_texel_bind_group(&texture);
@@ -1797,12 +1813,11 @@ impl Renderer {
         {
             return None;
         }
+        let (_, label) = texture.allocation?;
         let live = self.try_count_texture()?;
         let size = (source.width(), source.height());
-        let label = "compositor_renderer moved texture";
-        let new_texture = gpu::texture(&self.device, label, size, source.format(), source.usage());
         let new_texture = self
-            .wrap_texture_with_count(new_texture, live)
+            .make_movable_texture(label, size, source.format(), source.usage(), live)
             .with_source(texture.state.alpha, texture.state.conversion.clone());
         if texture.texel_bind_group().is_some() {
             self.make_texel_bind_group(&new_texture);
@@ -1810,23 +1825,25 @@ impl Renderer {
         Some(new_texture)
     }
 
-    /// Whether an allocation that the allocator report of the device names `label` can hold a texture that a move into
-    /// new memory replaces: a texture of `create_texture()` or `create_texture_like()`, an image with its mip levels,
-    /// or a page of an atlas or of the cache of shadows. The pool of blurs shares its label with that page.
-    pub fn may_hold_texture_that_moves(label: &str) -> bool {
-        matches!(
-            label,
-            "compositor_renderer texture"
-                | "compositor_renderer moved texture"
-                | "compositor_renderer image"
-                | "compositor_renderer mip levels"
-                | "compositor_renderer mask atlas"
-                | "compositor_renderer LCD mask atlas"
-                | "compositor_renderer blur"
-        )
+    /// Reads the ID at the end of a texture allocation name.
+    pub fn texture_allocation_id(name: &str) -> Option<u64> {
+        name.rsplit_once(" #")?.1.parse().ok()
     }
 
-    /// Moves the page of the cache of shadows into new memory, see `create_texture_like()`. The next flush copies it.
+    /// The allocation of the shadow cache page. Scratch textures have their own IDs.
+    pub fn shadow_page_allocation_id(&self) -> Option<u64> {
+        self.shadow_cache.as_ref()?.page().map(|page| page.allocation_id)
+    }
+
+    /// Gives back the cached shadow regions where their page keeps a block alive.
+    pub fn release_shadow_page(&mut self) {
+        if let Some(cache) = &mut self.shadow_cache {
+            cache.trim();
+            self.update_clip_bind_group();
+        }
+    }
+
+    /// Moves the page of the cache of shadows into new memory. The next flush copies it.
     pub fn move_shadow_page(&mut self) {
         if self.shadow_cache.as_mut().is_some_and(ShadowCache::move_page) {
             self.update_clip_bind_group();
@@ -1868,6 +1885,21 @@ impl Renderer {
         Some(self.wrap_texture_with_count(texture, live))
     }
 
+    fn make_movable_texture(
+        &self,
+        label: &'static str,
+        size: (u32, u32),
+        format: wgpu::TextureFormat,
+        usage: wgpu::TextureUsages,
+        live: LiveTexture,
+    ) -> Texture {
+        let (name, id) = gpu::texture_allocation_name(label);
+        let texture = gpu::texture(&self.device, &name, size, format, usage);
+        let mut texture = self.wrap_texture_with_count(texture, live);
+        texture.allocation = Some((id, label));
+        texture
+    }
+
     fn wrap_texture_with_count(&self, texture: wgpu::Texture, live: LiveTexture) -> Texture {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = gpu::texture_bind_group(
@@ -1882,6 +1914,7 @@ impl Renderer {
             view,
             bind_group,
             state: Arc::new(TextureState::new(Arc::new(live))),
+            allocation: None,
         }
     }
 

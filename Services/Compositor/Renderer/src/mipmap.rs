@@ -46,6 +46,7 @@ struct Mips {
 /// of them are made, from the top.
 #[derive(Debug)]
 struct MipLevels {
+    id: u64,
     texture: wgpu::Texture,
     version: u64,
     made: u32,
@@ -99,6 +100,22 @@ impl TextureState {
     /// Tells that the texels change, so that the next draw that reads mip levels makes them again.
     pub(crate) fn texels_change(&self) {
         self.version.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn mip_allocation_id(&self) -> Option<u64> {
+        self.mips
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .levels
+            .as_ref()
+            .map(|levels| levels.id)
+    }
+
+    pub(crate) fn release_mip_levels(&self) {
+        let mut mips = self.mips.lock().unwrap_or_else(PoisonError::into_inner);
+        if mips.levels.take().is_some() {
+            mips.bind_group = None;
+        }
     }
 
     /// The bytes of the mip levels that the texture holds now.
@@ -228,10 +245,13 @@ impl ImageBindings {
                 .clone();
         }
         // Levels made from the current texels stay, and the job makes those below them.
-        let (levels, first) = match mips.levels.take() {
-            Some(levels) if levels.version == version => (levels.texture, levels.made),
-            Some(levels) => (levels.texture, 0),
-            None => (create_levels(device, texture), 0),
+        let (levels, first, id) = match mips.levels.take() {
+            Some(levels) if levels.version == version => (levels.texture, levels.made, levels.id),
+            Some(levels) => (levels.texture, 0, levels.id),
+            None => {
+                let (levels, id) = create_levels(device, texture);
+                (levels, 0, id)
+            }
         };
         jobs.push(MipJob {
             base: texture.clone(),
@@ -245,6 +265,7 @@ impl ImageBindings {
         let bind_group = self.bind_group(device, texture, &view);
         mips.bind_group = Some(bind_group.clone());
         mips.levels = Some(MipLevels {
+            id,
             texture: levels,
             version,
             made: needed,
@@ -282,10 +303,11 @@ impl ImageBindings {
 }
 
 /// A texture for the levels below the base level of `texture`. Its base level is level 1 of the texture.
-fn create_levels(device: &wgpu::Device, texture: &wgpu::Texture) -> wgpu::Texture {
+fn create_levels(device: &wgpu::Device, texture: &wgpu::Texture) -> (wgpu::Texture, u64) {
     let (width, height) = (texture.width(), texture.height());
-    device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("compositor_renderer mip levels"),
+    let (label, id) = gpu::texture_allocation_name("compositor_renderer mip levels");
+    let levels = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(&label),
         size: wgpu::Extent3d {
             width: (width / 2).max(1),
             height: (height / 2).max(1),
@@ -297,7 +319,8 @@ fn create_levels(device: &wgpu::Device, texture: &wgpu::Texture) -> wgpu::Textur
         format: TEXTURE_FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
-    })
+    });
+    (levels, id)
 }
 
 fn level_view(texture: &wgpu::Texture, level: u32) -> wgpu::TextureView {

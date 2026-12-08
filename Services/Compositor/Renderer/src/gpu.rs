@@ -6,6 +6,16 @@
 
 //! Makes the wgpu objects of the renderer, with the descriptor fields that are the same for all of them.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_TEXTURE_ALLOCATION: AtomicU64 = AtomicU64::new(1);
+
+/// Gives an allocation a name that the allocator report can trace to its owner.
+pub(crate) fn texture_allocation_name(name: &str) -> (String, u64) {
+    let id = NEXT_TEXTURE_ALLOCATION.fetch_add(1, Ordering::Relaxed);
+    (format!("{name} #{id}"), id)
+}
+
 /// A pipeline that draws triangles into one target of `format` with `blend`, from the entry point "vertex_main" and the
 /// fragment entry point `entry` of the module, with the override constants of the fragment stage. The vertex stage
 /// reads one buffer of instances, or none. The entry point is the label.
