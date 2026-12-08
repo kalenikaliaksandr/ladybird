@@ -2738,11 +2738,9 @@ impl<'a> GpuPainter<'a> {
             let (width, height) = requirements.level_size;
             let texels = 2 * u64::from(width) * u64::from(height)
                 + requirements.clip.map_or(0, area)
-                + if requirements.staging {
-                    area(requirements.source)
-                } else {
-                    0
-                };
+                + requirements
+                    .staging
+                    .map_or(0, |(width, height)| u64::from(width) * u64::from(height));
             draw.cache_cost = Some((requirements.upload_bytes, texels));
         }
         let texels: u64 = self

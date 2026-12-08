@@ -938,10 +938,10 @@ enum Replaced {
 
 /// The work of the cache of shadows that a flush records, see `Renderer::take_shadow_regions()`: the page before it
 /// grew, which the flush copies into the new page, and the new regions of the frame with the ranges of the blur
-/// instances of their passes: the averages, the blurs along x and the blurs along y.
+/// instances of their passes: the averages, the blurs along x and y, and the chunk averages.
 struct RegionWork {
     old_page: Option<PooledTexture>,
-    new: Option<(NewRegions, [std::ops::Range<u32>; 3])>,
+    new: Option<(NewRegions, [std::ops::Range<u32>; 4])>,
 }
 
 /// The lengths of the arrays of the frame's data when a draw list began, so that its statistics count its own data.
@@ -3126,14 +3126,15 @@ impl Renderer {
         };
         let device = &self.device;
         let zeros = new.zeros.iter().chain(&new.staged_zeros);
-        for step in new.shapes.iter().chain(&new.staged_shapes).chain(zeros) {
+        let chunks = new.chunks.iter().flat_map(|(steps, _)| steps);
+        for step in new.shapes.iter().chain(&new.staged_shapes).chain(zeros).chain(chunks) {
             match step {
                 MaskStep::Fills { subtract, .. } => self.pipelines.make(device, Key::MaskFill(*subtract)),
                 MaskStep::Quads { pipeline, .. } => self.pipelines.make(device, Key::MaskQuads(*pipeline)),
                 MaskStep::Scissor(_) => false,
             };
         }
-        if !new.prepares.is_empty() {
+        if !new.prepares.is_empty() || !new.chunks.is_empty() {
             self.pipelines
                 .make(device, Key::Blur(BlurPass::Prepare(BlurFormat::Mask)));
         }
@@ -3143,11 +3144,14 @@ impl Renderer {
         let prepares = start..start + new.prepares.len() as u32;
         let horizontal = prepares.end..prepares.end + new.horizontal.len() as u32;
         let vertical = horizontal.end..horizontal.end + new.vertical.len() as u32;
+        let chunks = vertical.end..vertical.end + new.chunks.len() as u32;
         let instances = new.prepares.iter().chain(&new.horizontal).chain(&new.vertical);
         self.blur_instances.extend(instances.copied());
+        self.blur_instances
+            .extend(new.chunks.iter().map(|(_, instance)| *instance));
         Some(RegionWork {
             old_page,
-            new: Some((new, [prepares, horizontal, vertical])),
+            new: Some((new, [prepares, horizontal, vertical, chunks])),
         })
     }
 
@@ -3181,7 +3185,7 @@ impl Renderer {
                 old_page.texture.size(),
             );
         }
-        let Some((new, [prepares, horizontal, vertical])) = work.new else {
+        let Some((new, [prepares, horizontal, vertical, chunks])) = work.new else {
             return;
         };
         let copies = cache.page_writes == PageWrites::Copies;
@@ -3231,6 +3235,25 @@ impl Renderer {
                 pass.draw(0..6, prepares);
             }
             passes += 1;
+        }
+        if let Some(pipeline) = self.pipelines.get(Key::Blur(BlurPass::Prepare(BlurFormat::Mask))) {
+            for ((steps, _), index) in new.chunks.iter().zip(chunks) {
+                let mut pass = blur::begin_pass(
+                    encoder,
+                    "compositor_renderer shadow chunk",
+                    &second.view,
+                    (true, clear_alone),
+                );
+                self.encode_mask_steps(&mut pass, steps);
+                drop(pass);
+                let mut pass =
+                    blur::begin_pass(encoder, "compositor_renderer shadow level", &first.view, (false, false));
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &second.bind_group, &[]);
+                pass.set_vertex_buffer(0, blur_buffer.slice(..));
+                pass.draw(0..6, index..index + 1);
+                passes += 2;
+            }
         }
         // Along x from the first scratch texture into the second. Then along y into the page, whose other regions stay,
         // or back into the first scratch texture, whose shapes the blur along x has read.
@@ -6715,13 +6738,14 @@ impl<'a> Batches<'a> {
         }
         let job = &request.job;
         let kernel = job.kernel?;
+        let side = cache.max_region_side();
         // The shape is drawn now, so its coverage bytes must fit now.
-        if job.alpha_bytes() > self.free_alpha_bytes() {
+        if job.cache_alpha_bytes(side) > self.free_alpha_bytes() {
             return None;
         }
-        let staging = job
-            .needs_staging()
-            .then_some((job.region.width as u32, job.region.height as u32));
+        let chunks = job.chunks(side);
+        let staging =
+            (job.needs_staging() && chunks.is_none()).then_some((job.region.width as u32, job.region.height as u32));
         let place = match cache.place(request.key, job.level_size(), staging) {
             Ok(place) => place,
             Err(reason) => {
@@ -6731,53 +6755,66 @@ impl<'a> Batches<'a> {
         };
         let page_size = cache.page()?.size();
         let (first, second) = (cache.scratch_size(), cache.scratch_size());
-        // A shape at full resolution goes into the second texture, which a pass averages into the first.
-        let (target, scale) = match place.staging {
-            Some(staging) => (staging, 1),
-            None => (place.scratch, job.scale),
-        };
-        let target_size = if place.staging.is_some() { second } else { first };
-        if self.zeros_under_shapes {
-            let zeros = if place.staging.is_some() {
-                &mut cache.new.staged_zeros
-            } else {
-                &mut cache.new.zeros
-            };
-            let mut taken = std::mem::take(zeros);
-            self.push_mask_zero(&mut taken, target, target_size);
-            *zeros = taken;
-        }
-        let steps = if place.staging.is_some() {
-            &mut cache.new.staged_shapes
-        } else {
-            &mut cache.new.shapes
-        };
-        let mut taken = std::mem::take(steps);
-        if job.needs_scissor {
-            taken.push(MaskStep::Scissor(target));
-        }
-        match job.shape {
-            JobShape::Masks { atlas, masks } => {
-                self.draw_masks_as_columns(&mut taken, atlas, masks, job.region, target, target_size);
+        if let Some(chunks) = chunks {
+            let params = blur::prepare_params(BlurEdge::Transparent, false, (job.scale, job.scale));
+            for (region, (x, y)) in chunks {
+                let target = IntRect::new(0, 0, region.width, region.height);
+                let mut steps = vec![MaskStep::Scissor(target)];
+                let chunk = ShadowJob { region, ..*job };
+                self.draw_cache_shape(&mut steps, &chunk, target, 1, second);
+                if steps.len() == 1 {
+                    continue;
+                }
+                let (width, height) = chunk.level_size();
+                let level = IntRect::new(place.scratch.x + x, place.scratch.y + y, width as i32, height as i32);
+                let prepare = BlurInstance::new(level, first, [0, 0], target, params, [0.0; 4]);
+                cache.new.chunks.push((steps, prepare));
             }
-            _ => self.draw_job_shape(&mut taken, job, target, scale, target_size),
+        } else {
+            // A shape at full resolution goes into the second texture, which a pass averages into the first.
+            let (target, scale) = match place.staging {
+                Some(staging) => (staging, 1),
+                None => (place.scratch, job.scale),
+            };
+            let target_size = if place.staging.is_some() { second } else { first };
+            if self.zeros_under_shapes {
+                let zeros = if place.staging.is_some() {
+                    &mut cache.new.staged_zeros
+                } else {
+                    &mut cache.new.zeros
+                };
+                let mut taken = std::mem::take(zeros);
+                self.push_mask_zero(&mut taken, target, target_size);
+                *zeros = taken;
+            }
+            let steps = if place.staging.is_some() {
+                &mut cache.new.staged_shapes
+            } else {
+                &mut cache.new.shapes
+            };
+            let mut taken = std::mem::take(steps);
+            if job.needs_scissor {
+                taken.push(MaskStep::Scissor(target));
+            }
+            self.draw_cache_shape(&mut taken, job, target, scale, target_size);
+            if job.needs_scissor {
+                taken.push(MaskStep::Scissor(IntRect::new(
+                    0,
+                    0,
+                    target_size.0 as i32,
+                    target_size.1 as i32,
+                )));
+            }
+            *steps = taken;
+            if let Some(staging) = place.staging {
+                let params = blur::prepare_params(BlurEdge::Transparent, false, (job.scale, job.scale));
+                let prepare =
+                    BlurInstance::new(place.scratch, first, [staging.x, staging.y], staging, params, [0.0; 4]);
+                cache.new.prepares.push(prepare);
+            }
         }
-        if job.needs_scissor {
-            taken.push(MaskStep::Scissor(IntRect::new(
-                0,
-                0,
-                target_size.0 as i32,
-                target_size.1 as i32,
-            )));
-        }
-        *steps = taken;
         let new = &mut cache.new;
         let corner = |rect: IntRect| [rect.x, rect.y];
-        if let Some(staging) = place.staging {
-            let params = blur::prepare_params(BlurEdge::Transparent, false, (job.scale, job.scale));
-            let prepare = BlurInstance::new(place.scratch, first, corner(staging), staging, params, [0.0; 4]);
-            new.prepares.push(prepare);
-        }
         let params = blur::blur_params(kernel, false);
         let horizontal = BlurInstance::new(
             place.scratch,
@@ -6808,6 +6845,22 @@ impl<'a> Batches<'a> {
         }
         self.cache_regions_placed += 1;
         Some(place.page)
+    }
+
+    fn draw_cache_shape(
+        &mut self,
+        steps: &mut Vec<MaskStep>,
+        job: &ShadowJob<'a>,
+        target: IntRect,
+        scale: u32,
+        target_size: (u32, u32),
+    ) {
+        match job.shape {
+            JobShape::Masks { atlas, masks } => {
+                self.draw_masks_as_columns(steps, atlas, masks, job.region, target, target_size);
+            }
+            _ => self.draw_job_shape(steps, job, target, scale, target_size),
+        }
     }
 
     /// Draws glyph masks into a scratch texture of the cache as columns of coverage bytes, as path coverage is drawn,

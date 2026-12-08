@@ -102,6 +102,8 @@ pub(crate) struct NewRegions {
     /// The averages of the shapes at full resolution, into the first texture; the blurs along x, from the first texture
     /// into the second; and the blurs along y, from the second texture into the page, or back into the first texture.
     pub(crate) prepares: Vec<BlurInstance>,
+    /// Chunks reuse the second scratch texture after the other prepares.
+    pub(crate) chunks: Vec<(Vec<MaskStep>, BlurInstance)>,
     pub(crate) horizontal: Vec<BlurInstance>,
     pub(crate) vertical: Vec<BlurInstance>,
     /// With `PageWrites::Copies`, the copies of the blurred regions: from their rect in the first scratch texture to
@@ -119,6 +121,7 @@ impl NewRegions {
             zeros: Vec::new(),
             staged_zeros: Vec::new(),
             prepares: Vec::new(),
+            chunks: Vec::new(),
             horizontal: Vec::new(),
             vertical: Vec::new(),
             copies: Vec::new(),

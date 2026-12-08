@@ -245,7 +245,11 @@ pub(crate) struct ShadowJob<'a> {
 
 impl ShadowJob<'_> {
     pub(crate) fn alpha_bytes(&self) -> usize {
-        let region = edges_of(self.region);
+        self.alpha_bytes_in(self.region)
+    }
+
+    fn alpha_bytes_in(&self, region: IntRect) -> usize {
+        let region = edges_of(region);
         match self.shape {
             JobShape::Coverage(coverage) => coverage.alpha_bytes(|rect| intersect(edges_of(rect), region).is_some()),
             JobShape::Masks { atlas, masks } => masks
@@ -276,6 +280,44 @@ impl ShadowJob<'_> {
     /// True if the shape is drawn at full resolution and then averaged down to the level.
     pub(crate) fn needs_staging(&self) -> bool {
         self.scale > 1 && matches!(self.shape, JobShape::Coverage(_) | JobShape::Masks { .. })
+    }
+
+    pub(crate) fn chunks(&self, side: u32) -> Option<impl Iterator<Item = (IntRect, (i32, i32))> + use<>> {
+        let scale = self.scale as i32;
+        if side < self.scale
+            || !self.needs_staging()
+            || self.region.width.max(self.region.height) <= side as i32
+            || self
+                .kernel
+                .is_none_or(|kernel| 2 * blur::reach(kernel, self.scale) + self.scale < side)
+        {
+            return None;
+        }
+        let step = (side / self.scale * self.scale) as i32;
+        let region = self.region;
+        Some((0..region.height).step_by(step as usize).flat_map(move |y| {
+            (0..region.width).step_by(step as usize).map(move |x| {
+                let chunk = IntRect::new(
+                    region.x + x,
+                    region.y + y,
+                    step.min(region.width - x),
+                    step.min(region.height - y),
+                );
+                (chunk, (x / scale, y / scale))
+            })
+        }))
+    }
+
+    pub(crate) fn cache_alpha_bytes(&self, side: u32) -> usize {
+        self.chunks(side).map_or_else(
+            || self.alpha_bytes(),
+            |chunks| chunks.map(|(region, _)| self.alpha_bytes_in(region)).sum(),
+        )
+    }
+
+    fn fits_cache(&self, side: u32) -> bool {
+        let (width, height) = self.level_size();
+        self.fits_region(side) || (width.max(height) <= side && self.chunks(side).is_some())
     }
 
     /// The bits of all that the region of the job holds, with the position of the shape taken from the corner of
@@ -585,7 +627,7 @@ pub struct ShadowCacheRequirements {
     pub reach: u32,
     pub level_size: (u32, u32),
     pub clip: Option<IntRect>,
-    pub staging: bool,
+    pub staging: Option<(u32, u32)>,
     pub upload_bytes: usize,
     pub fits: bool,
     pub can_split: bool,
@@ -611,10 +653,13 @@ pub fn shadow_cache_requirements(
         reach: raster.reach as u32,
         level_size: job.level_size(),
         clip: clip.map(|job| job.region),
-        staging: job.needs_staging(),
-        upload_bytes: job.alpha_bytes() + clip.map_or(0, |job| job.alpha_bytes()),
+        staging: job.needs_staging().then_some((
+            (job.region.width as u32).min(side),
+            (job.region.height as u32).min(side),
+        )),
+        upload_bytes: job.cache_alpha_bytes(side) + clip.map_or(0, |job| job.alpha_bytes()),
         fits,
-        can_split: !job.needs_staging() || raster.reach * 2 < i64::from(side),
+        can_split: !job.needs_staging() || job.chunks(side).is_some() || raster.reach * 2 < i64::from(side),
     })
 }
 
@@ -637,7 +682,7 @@ impl<'a> RasterShadow<'a> {
                 instance: 0,
                 is_clip: false,
             };
-            let fits = job.fits_region(side)
+            let fits = job.fits_cache(side)
                 && clip.is_none_or(|clip| {
                     let (w, h) = job.level_size();
                     let mut scratch = guillotiere::AtlasAllocator::new(guillotiere::size2(side as i32, side as i32));
@@ -646,7 +691,7 @@ impl<'a> RasterShadow<'a> {
                             .allocate(guillotiere::size2(clip.region.width, clip.region.height))
                             .is_some()
                 })
-                && job.alpha_bytes() + clip.map_or(0, |clip| clip.alpha_bytes()) <= alpha_bytes;
+                && job.cache_alpha_bytes(side) + clip.map_or(0, |clip| clip.alpha_bytes()) <= alpha_bytes;
             ((job, clip), fits)
         };
         let preferred = if matches!(self.shape, JobShape::RoundedRect { transform, .. } if !transform.scales_and_translates())
@@ -732,7 +777,7 @@ impl<'a> RasterShadow<'a> {
             data[2] = [0.0, 1.0, -(job.region.y as f32), 0.0];
             (CacheRequest { key, job }, mode)
         };
-        shape.job.fits_region(side).then_some((shape, mode))
+        shape.job.fits_cache(side).then_some((shape, mode))
     }
 
     /// Keep a small region whole so it can be reused. A cut keeps a halo of input past the drawn pixels.
