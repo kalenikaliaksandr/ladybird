@@ -1470,7 +1470,7 @@ impl CanvasPlayer {
         let image = |frame_id: u64| self.image_texture(composition, painting, frame_id).ok();
         let graph = filter_graphs::graph_of(&filter, space, None, &image).ok_or(Reason::Filter)?;
         let sigma = graph.largest_sigma();
-        if sigma.is_nan() || sigma > filter_graphs::LARGEST_MEASURED_SIGMA {
+        if sigma.is_nan() || sigma > compositor_renderer::MAX_FILTER_SIGMA {
             return Err(Reason::Filter);
         }
         Ok(graph)
