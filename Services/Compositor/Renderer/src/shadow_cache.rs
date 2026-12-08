@@ -17,13 +17,12 @@
 //! A region holds what the job of the shadow in shadow.rs makes, so a shadow from the cache gives the pixels of a
 //! shadow whose list makes its own region. Its key holds all that its texels depend on, see shadow.rs.
 //!
-//! The page is made on first use with a side of FIRST_PAGE_SIDE, and kept until `trim()`. When a new region does not
-//! fit into the page, the regions that no list of the pending frame reads go, the least recently used first. Where
+//! The page starts at FIRST_PAGE_SIDE. When a new region does not fit, the regions that no pending list reads go,
+//! the least recently used first. A region wider than the page requests a larger page. Where
 //! the regions of the last RECENT_FRAMES frames take more than half of the page, the page also doubles its side, up to
 //! PAGE_SIDE, before the first list of the next frame that reads it: the flush copies the old page into the new one
-//! before it makes new regions, and the regions keep their places. A shadow whose region does not fit, as when the
-//! regions of one frame take more than the page, has its region made by its list in that frame, as without the
-//! cache.
+//! before it makes new regions, and the regions keep their places. A large page goes when recent use fits a small
+//! page again, or when the renderer is idle.
 //! The scratch textures are made by the first flush that makes new regions, and go once no frame made new regions for
 //! SCRATCH_KEEP_TIME, or at `trim()` and `Renderer::release_idle()`. The new regions of a frame fit one scratch
 //! texture.
@@ -61,6 +60,7 @@ struct Entry {
     allocation: AllocId,
     /// The number of the last frame that read the region.
     last_use: u64,
+    last_list: u64,
 }
 
 /// What the cache did since the renderer was made.
@@ -74,6 +74,15 @@ pub struct ShadowCacheCounters {
     pub evictions: u64,
     /// Regions that did not fit the page or the scratch textures of the frame.
     pub refused: u64,
+    /// Times an existing page was replaced by a larger one.
+    pub growths: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlacementFailure {
+    Refused,
+    Grow,
+    Pressure,
 }
 
 /// The new regions of the pending frame, which the flush makes.
@@ -174,8 +183,8 @@ pub(crate) struct ShadowCache {
     scratch: Option<[PooledTexture; 2]>,
     /// The page before it grew, which the next flush copies into the new page first.
     old_page: Option<PooledTexture>,
-    /// Set when a new region did not fit a page that can grow, see `make_page()`.
-    grows: bool,
+    /// The side requested for the next page, or zero.
+    grow_to: u32,
     /// Whether a list of the pending frame reads the page or placed a region in it, which keeps the page as it is.
     read_in_frame: bool,
     /// When a flush last made new regions.
@@ -184,6 +193,8 @@ pub(crate) struct ShadowCache {
     entries: HashMap<CacheKey, Entry>,
     /// The number of the pending frame, which grows at each flush. The regions that it reads are not evicted.
     frame: u64,
+    list: u64,
+    retry_placement: bool,
     /// The keys of the hash of the texels of shapes, random for each renderer.
     hash_keys: RandomState,
     /// Set when the room of the page is in pieces, see `allocate()`.
@@ -212,12 +223,14 @@ impl ShadowCache {
             page: None,
             scratch: None,
             old_page: None,
-            grows: false,
+            grow_to: 0,
             read_in_frame: false,
             scratch_used_at: Instant::now(),
             allocator: AtlasAllocator::new(size2(1, 1)),
             entries: HashMap::new(),
             frame: 0,
+            list: 0,
+            retry_placement: false,
             hash_keys: RandomState::new(),
             start_over: false,
             new: NewRegions::new(1),
@@ -225,17 +238,20 @@ impl ShadowCache {
         }
     }
 
-    /// Makes the page if it does not exist yet, or a larger page where the last one was too small and no list of the
-    /// pending frame reads it yet. Returns true if the page changed, which the bind groups that hold it must follow.
-    pub(crate) fn make_page(&mut self) -> bool {
+    pub(crate) fn begin_list(&mut self, retry_placement: bool) -> bool {
+        self.list += 1;
+        self.retry_placement = retry_placement;
+        self.make_page()
+    }
+
+    /// Makes or grows the page before any pending list reads it. Returns true if the bind group must change.
+    fn make_page(&mut self) -> bool {
         let side = match &self.page {
-            None => FIRST_PAGE_SIDE.min(self.max_page_side),
-            Some(page) if self.grows && !self.read_in_frame && self.old_page.is_none() => {
-                (page.size().0 * 2).min(self.max_page_side)
-            }
+            None => self.grow_to.max(FIRST_PAGE_SIDE.min(self.max_page_side)),
+            Some(_) if self.grow_to != 0 && !self.read_in_frame && self.old_page.is_none() => self.grow_to,
             Some(_) => return false,
         };
-        self.grows = false;
+        self.grow_to = 0;
         // The passes draw into the page, or it only takes copies from the scratch textures. A page that grows is copied
         // into the next one.
         let usage = match self.page_writes {
@@ -248,7 +264,8 @@ impl ShadowCache {
         match self.page.replace(page) {
             Some(old) => {
                 self.allocator.grow(size2(side as i32, side as i32));
-                self.old_page = Some(old);
+                self.old_page = (!self.entries.is_empty()).then_some(old);
+                self.counters.growths += 1;
             }
             None => {
                 self.allocator = AtlasAllocator::new(size2(side as i32, side as i32));
@@ -260,6 +277,10 @@ impl ShadowCache {
 
     pub(crate) fn page(&self) -> Option<&PooledTexture> {
         self.page.as_ref()
+    }
+
+    fn has_large_page(&self) -> bool {
+        self.page.as_ref().is_some_and(|page| page.size().0 > FIRST_PAGE_SIDE)
     }
 
     /// Makes a new page of the same size, into which the next flush copies the page and its regions, where no list of
@@ -319,93 +340,125 @@ impl ShadowCache {
     /// The place of the region of the key if the cache holds it, which the pending frame then reads.
     pub(crate) fn find(&mut self, key: &CacheKey) -> Option<IntRect> {
         let frame = self.frame;
-        self.read_in_frame = true;
         let entry = self.entries.get_mut(key)?;
         entry.last_use = frame;
+        entry.last_list = self.list;
+        self.read_in_frame = true;
         self.counters.hits += 1;
         Some(entry.place)
     }
 
     /// Places a new region of `size` texels, and the shape at full resolution of `staging` texels if it has one. Makes
-    /// room in the page where needed. Returns None if the region does not fit the page or the scratch textures.
-    pub(crate) fn place(&mut self, key: CacheKey, size: (u32, u32), staging: Option<(u32, u32)>) -> Option<NewPlace> {
-        self.read_in_frame = true;
-        let placed = self.try_place(size, staging);
-        match placed {
-            Some((place, allocation)) => {
+    /// room in the page where needed.
+    pub(crate) fn place(
+        &mut self,
+        key: CacheKey,
+        size: (u32, u32),
+        staging: Option<(u32, u32)>,
+    ) -> Result<NewPlace, PlacementFailure> {
+        match self.try_place(size, staging) {
+            Ok((place, allocation)) => {
                 self.entries.insert(
                     key,
                     Entry {
                         place: place.page,
                         allocation,
                         last_use: self.frame,
+                        last_list: self.list,
                     },
                 );
                 self.counters.made += 1;
-                Some(place)
+                self.read_in_frame = true;
+                Ok(place)
             }
-            None => {
-                self.counters.refused += 1;
-                None
+            Err(reason) => {
+                self.counters.refused += u64::from(reason == PlacementFailure::Refused);
+                Err(reason)
             }
         }
     }
 
-    fn try_place(&mut self, (width, height): (u32, u32), staging: Option<(u32, u32)>) -> Option<(NewPlace, AllocId)> {
+    fn try_place(
+        &mut self,
+        (width, height): (u32, u32),
+        staging: Option<(u32, u32)>,
+    ) -> Result<(NewPlace, AllocId), PlacementFailure> {
         let side = self.max_region_side();
-        if width == 0 || height == 0 || width > side || height > side {
-            return None;
+        let fits = |(w, h): (u32, u32)| w.min(h) > 0 && w.max(h) <= side;
+        if !fits((width, height)) || staging.is_some_and(|size| !fits(size)) {
+            return Err(PlacementFailure::Refused);
+        }
+        let required = width.max(height);
+        if required > self.allocator.size().width as u32 {
+            self.grow_to = self.grow_to.max(required.next_power_of_two().min(self.max_page_side));
+            // Check that the larger page has room beside the regions the list already uses.
+            if self.read_in_frame && self.grow_to < self.max_page_side {
+                let mut grown = self.allocator.clone();
+                grown.grow(size2(self.grow_to as i32, self.grow_to as i32));
+                for entry in self.entries.values().filter(|entry| entry.last_list != self.list) {
+                    grown.deallocate(entry.allocation);
+                }
+                if grown.allocate(size2(width as i32, height as i32)).is_none() {
+                    self.grow_to = (self.grow_to * 2).min(self.max_page_side);
+                }
+            }
+            if !self.make_page() {
+                return Err(if self.retry_placement {
+                    PlacementFailure::Grow
+                } else {
+                    PlacementFailure::Refused
+                });
+            }
         }
         let rect_at = |corner: guillotiere::Point, (width, height): (u32, u32)| {
             IntRect::new(corner.x, corner.y, width as i32, height as i32)
         };
         // The scratch textures first, so that a region that does not fit them evicts nothing from the page.
-        let scratch = self.new.places.allocate(size2(width as i32, height as i32))?;
+        let scratch = self
+            .new
+            .places
+            .allocate(size2(width as i32, height as i32))
+            .ok_or(PlacementFailure::Refused)?;
         let staged = match staging {
             Some(size) => match self.new.staging.allocate(size2(size.0 as i32, size.1 as i32)) {
                 Some(allocation) => Some((allocation.id, rect_at(allocation.rectangle.min, size))),
                 None => {
                     self.new.places.deallocate(scratch.id);
-                    return None;
+                    return Err(PlacementFailure::Refused);
                 }
             },
             None => None,
         };
-        let Some(allocation) = self.allocate(width, height) else {
+        let allocation = self.allocate(width, height).inspect_err(|_| {
             self.new.places.deallocate(scratch.id);
             if let Some((id, _)) = staged {
                 self.new.staging.deallocate(id);
             }
-            return None;
-        };
+        })?;
         let place = NewPlace {
             page: rect_at(allocation.rectangle.min, (width, height)),
             scratch: rect_at(scratch.rectangle.min, (width, height)),
             staging: staged.map(|(_, rect)| rect),
         };
-        Some((place, allocation.id))
+        Ok((place, allocation.id))
     }
 
     /// Allocates room in the page. Where none is left, drops the regions that the pending frame does not read, the
     /// least recently used first, until the room is there and a quarter of the page is free again, so that the next new
     /// regions do not sort the regions again.
-    fn allocate(&mut self, width: u32, height: u32) -> Option<guillotiere::Allocation> {
+    fn allocate(&mut self, width: u32, height: u32) -> Result<guillotiere::Allocation, PlacementFailure> {
         let size = size2(width as i32, height as i32);
         if let Some(allocation) = self.allocator.allocate(size) {
-            return Some(allocation);
+            return Ok(allocation);
         }
         // A page that can grow, and whose regions that the last RECENT_FRAMES frames read take more than half of it,
         // grows before the next frame reads it. Regions that this frame does not read go now, so that this frame
         // draws its shadows from the cache where they fit.
         let page = self.allocator.size();
-        if page.width < self.max_page_side as i32 {
-            let recent: i64 = self
-                .entries
-                .values()
-                .filter(|entry| entry.last_use + RECENT_FRAMES >= self.frame)
-                .map(|entry| i64::from(entry.place.width) * i64::from(entry.place.height))
-                .sum();
-            self.grows |= recent * 2 > i64::from(page.width) * i64::from(page.height);
+        if page.width < self.max_page_side as i32
+            && self.recent_texels() * 2 > i64::from(page.width) * i64::from(page.height)
+        {
+            self.grow_to = self.grow_to.max((page.width as u32 * 2).min(self.max_page_side));
         }
         let mut evictable: Vec<(u64, CacheKey)> = self
             .entries
@@ -425,21 +478,49 @@ impl ShadowCache {
             if freed >= quarter
                 && let Some(allocation) = self.allocator.allocate(size)
             {
-                return Some(allocation);
+                return Ok(allocation);
             }
         }
         if let Some(allocation) = self.allocator.allocate(size) {
-            return Some(allocation);
+            return Ok(allocation);
         }
         // The allocator merges a freed rect only with free rects of the same cut, so after many evictions its free
         // room can stay in pieces: with one region of 312 by 312 texels left in a page of 2048, a region of 314 did not
         // fit. Without regions that the pending frame reads, it starts over now; else after the frame.
         if self.entries.is_empty() {
             self.allocator.clear();
-            return self.allocator.allocate(size);
+            return self.allocator.allocate(size).ok_or(PlacementFailure::Refused);
+        }
+        if self.retry_placement {
+            if self.grow_to != 0 {
+                return Err(PlacementFailure::Grow);
+            }
+            if self
+                .entries
+                .values()
+                .any(|entry| entry.last_use == self.frame && entry.last_list != self.list)
+            {
+                return Err(PlacementFailure::Pressure);
+            }
+            if page.width < self.max_page_side as i32 {
+                self.grow_to = (page.width as u32 * 2).min(self.max_page_side);
+                return Err(PlacementFailure::Grow);
+            }
         }
         self.start_over = true;
-        None
+        Err(PlacementFailure::Refused)
+    }
+
+    fn recent_entries(&self) -> impl Iterator<Item = &Entry> {
+        self.entries
+            .values()
+            .filter(|entry| self.frame - entry.last_use <= RECENT_FRAMES)
+    }
+
+    fn recent_texels(&self) -> i64 {
+        self.recent_entries()
+            .map(|entry| i64::from(entry.place.width) * i64::from(entry.place.height))
+            .sum()
     }
 
     /// Takes the new regions of the pending frame, for the flush to record their passes.
@@ -450,7 +531,7 @@ impl ShadowCache {
 
     /// Ends the pending frame, after the flush. Drops all regions where the room of the page is in pieces, see
     /// `allocate()`, and the scratch textures where no frame made new regions for SCRATCH_KEEP_TIME.
-    pub(crate) fn end_frame(&mut self) {
+    pub(crate) fn end_frame(&mut self) -> bool {
         self.frame += 1;
         self.read_in_frame = false;
         if self.scratch_used_at.elapsed() >= SCRATCH_KEEP_TIME {
@@ -461,7 +542,18 @@ impl ShadowCache {
             self.counters.evictions += self.entries.len() as u64;
             self.entries.clear();
             self.allocator.clear();
+        } else if self.grow_to == 0
+            && self.has_large_page()
+            && self.recent_texels() * 2 <= i64::from(FIRST_PAGE_SIDE).pow(2)
+            && self
+                .recent_entries()
+                .all(|entry| entry.place.width.max(entry.place.height) <= FIRST_PAGE_SIDE as i32)
+        {
+            self.counters.evictions += self.entries.len() as u64;
+            self.trim();
+            return true;
         }
+        false
     }
 
     /// The bytes of the page, and of the page before it grew until the flush copies it.
@@ -474,9 +566,14 @@ impl ShadowCache {
         self.scratch.iter().flatten().map(PooledTexture::bytes).sum()
     }
 
-    /// Drops the scratch textures. The pending frame must have no new regions.
-    pub(crate) fn drop_scratch(&mut self) {
+    /// Drops the scratch textures and a large page, keeping the side needed when draws resume.
+    pub(crate) fn release_idle(&mut self) {
         self.scratch = None;
+        if self.has_large_page() {
+            let side = self.grow_to.max(self.allocator.size().width as u32);
+            self.trim();
+            self.grow_to = side;
+        }
     }
 
     /// Drops the textures and all regions. The pending frame must have no new regions.
@@ -484,7 +581,7 @@ impl ShadowCache {
         self.page = None;
         self.scratch = None;
         self.old_page = None;
-        self.grows = false;
+        self.grow_to = 0;
         self.entries.clear();
         self.allocator = AtlasAllocator::new(size2(1, 1));
         self.new = NewRegions::new(1);

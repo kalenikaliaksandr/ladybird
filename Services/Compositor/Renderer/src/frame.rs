@@ -71,6 +71,12 @@ pub struct FrameCounters {
     pub render_passes: u64,
     /// Flushes because the pending frame has no slot for another target origin.
     pub origin_flushes: u64,
+    /// Lists retried because earlier lists pinned regions in the shadow cache.
+    pub shadow_pressure_retries: u64,
+    /// Lists retried because their regions needed a larger shadow cache page.
+    pub shadow_growth_retries: u64,
+    /// Times the shadow cache page grew.
+    pub shadow_page_growths: u64,
     /// Copies recorded from staging buffers into textures and buffers.
     pub copies: u64,
     /// Flushes that made an encoder before the frame's encoder.

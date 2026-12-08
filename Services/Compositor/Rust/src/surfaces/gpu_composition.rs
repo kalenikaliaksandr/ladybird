@@ -465,6 +465,9 @@ impl Counter for FrameCounters {
         self.submissions += other.submissions;
         self.render_passes += other.render_passes;
         self.origin_flushes = self.origin_flushes.saturating_add(other.origin_flushes);
+        self.shadow_pressure_retries += other.shadow_pressure_retries;
+        self.shadow_growth_retries += other.shadow_growth_retries;
+        self.shadow_page_growths += other.shadow_page_growths;
         self.copies += other.copies;
         self.early_encoders = self.early_encoders.saturating_add(other.early_encoders);
         self.staging_bytes += other.staging_bytes;
@@ -477,6 +480,9 @@ impl Counter for FrameCounters {
         self.submissions.write_json("submissions", json);
         self.render_passes.write_json("render_passes", json);
         self.origin_flushes.write_json("origin_flushes", json);
+        self.shadow_pressure_retries.write_json("shadow_pressure_retries", json);
+        self.shadow_growth_retries.write_json("shadow_growth_retries", json);
+        self.shadow_page_growths.write_json("shadow_page_growths", json);
         self.copies.write_json("staging_copies", json);
         self.early_encoders.write_json("early_encoders", json);
         self.staging_bytes.write_json("staging_bytes", json);
@@ -3408,6 +3414,9 @@ fn counters_between(earlier: &FrameCounters, later: &FrameCounters) -> FrameCoun
         submissions: later.submissions - earlier.submissions,
         render_passes: later.render_passes - earlier.render_passes,
         origin_flushes: later.origin_flushes - earlier.origin_flushes,
+        shadow_pressure_retries: later.shadow_pressure_retries - earlier.shadow_pressure_retries,
+        shadow_growth_retries: later.shadow_growth_retries - earlier.shadow_growth_retries,
+        shadow_page_growths: later.shadow_page_growths - earlier.shadow_page_growths,
         copies: later.copies - earlier.copies,
         early_encoders: later.early_encoders - earlier.early_encoders,
         staging_bytes: later.staging_bytes - earlier.staging_bytes,

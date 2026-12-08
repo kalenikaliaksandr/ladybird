@@ -26,7 +26,7 @@ use crate::instance::{self, Fitted, Instance, LocalOrigin, QuadInstance, QuadKin
 use crate::mipmap::{self, ImageBindings, MipGenerator, MipJob, TextureState};
 use crate::pipelines::{Key, Layouts, Pipelines};
 use crate::shadow::{self, CacheRequest, JobShape, Planned, ShadowInstance, ShadowJob};
-use crate::shadow_cache::{NewRegions, PageWrites, ShadowCache, ShadowCacheCounters};
+use crate::shadow_cache::{NewRegions, PageWrites, PlacementFailure, ShadowCache, ShadowCacheCounters};
 use crate::source_color::{self, ColorSpace};
 use crate::video::{self, VideoConverter, VideoFrame};
 use bytemuck::Zeroable;
@@ -1456,8 +1456,8 @@ impl Renderer {
         self.release(true)
     }
 
-    /// Gives back what `trim()` gives back, but the page of the cache of shadows and its regions, which take GPU time
-    /// to make again. For a caller whose frames stopped: call it once no frame came for about a second, from a timer
+    /// Gives back what `trim()` gives back, but keeps a small shadow cache page and its regions. For a caller whose
+    /// frames stopped: call it once no frame came for about a second, from a timer
     /// that each flush starts again. The first frame after it makes the buffers and textures that it needs again.
     /// Unlike `trim()`, it submits nothing: where work is pending, which the next flush submits with the command buffers
     /// of the caller, it gives back nothing.
@@ -1499,7 +1499,7 @@ impl Renderer {
             if with_cache {
                 cache.trim();
             } else {
-                cache.drop_scratch();
+                cache.release_idle();
             }
         }
         // Group 0 of lists without masks held the data texture and the page of the cache.
@@ -2126,8 +2126,8 @@ impl Renderer {
         self.frame.instance_buffers.map_again();
         self.frame.counters.submissions += 1;
         self.end_frame_data(true);
-        if let Some(cache) = &mut self.shadow_cache {
-            cache.end_frame();
+        if self.shadow_cache.as_mut().is_some_and(ShadowCache::end_frame) {
+            self.update_clip_bind_group();
         }
         Some(submission)
     }
@@ -2267,13 +2267,16 @@ impl Renderer {
             }
         }
         let frame_had_data = !self.frame_data_is_empty();
-        let mut list = self.plan(target, part, draws, (leading, first_clear));
+        let mut list = self.plan(target, part, draws, (leading, first_clear), true);
         // A list that drops draws can have found the textures of the frame's data full of the data of earlier lists. It
         // is planned again on a new frame, where it has as much room as a list alone.
-        if list.batches.dropped_draws > 0 && frame_had_data {
+        let shadow_retry = list.batches.shadow_retry;
+        if shadow_retry.is_some() || (list.batches.dropped_draws > 0 && frame_had_data) {
+            self.frame.counters.shadow_pressure_retries += u64::from(shadow_retry == Some(PlacementFailure::Pressure));
+            self.frame.counters.shadow_growth_retries += u64::from(shadow_retry == Some(PlacementFailure::Grow));
             self.abandon(list);
             self.flush();
-            list = self.plan(target, part, draws, (leading, first_clear));
+            list = self.plan(target, part, draws, (leading, first_clear), false);
         }
         let origin_offset = self.origins.slot(part).unwrap_or(0);
         self.record(target, (part, origin_offset), leading.load, list);
@@ -2288,13 +2291,15 @@ impl Renderer {
         part: TargetPart,
         draws: &[Draw<'a>],
         (leading, first_clear): (Leading, Option<wgpu::Color>),
+        retry_shadow_placement: bool,
     ) -> PlannedList<'a> {
         // The cache of shadows makes its page before the first list that draws a shadow, and a larger one before the
         // first such list of a frame after its page was too small.
         if let Some(cache) = self.shadow_cache.as_mut()
             && draws.iter().any(|draw| matches!(draw, Draw::Shadow(_)))
-            && cache.make_page()
+            && cache.begin_list(retry_shadow_placement)
         {
+            self.frame.counters.shadow_page_growths = cache.counters.growths;
             self.update_clip_bind_group();
         }
         let marks = self.data_marks();
@@ -2321,6 +2326,7 @@ impl Renderer {
             shadow_jobs: Vec::new(),
             shadow_parts: Vec::new(),
             shadow_cache: self.shadow_cache.take(),
+            shadow_retry: None,
             cached_shadows: 0,
             analytic_shadows: 0,
             cache_regions_placed: 0,
@@ -2391,6 +2397,9 @@ impl Renderer {
             }
             if !leading.skipped.contains(&Some(index)) {
                 batches.add(&draws[index]);
+                if batches.shadow_retry.is_some() {
+                    break;
+                }
             }
             index += 1;
         }
@@ -2724,6 +2733,12 @@ impl Renderer {
         self.images = std::mem::take(&mut batches.images);
         self.shadow_instances = std::mem::take(&mut batches.shadow_instances);
         self.shadow_cache = batches.shadow_cache.take();
+        if let Some(cache) = &self.shadow_cache
+            && cache.counters.growths != self.frame.counters.shadow_page_growths
+        {
+            self.frame.counters.shadow_page_growths = cache.counters.growths;
+            self.update_clip_bind_group();
+        }
         self.kernels = std::mem::take(&mut batches.kernels);
         self.blur_instances = blur_instances;
         self.filter_instances = filter_instances;
@@ -4358,6 +4373,7 @@ struct Batches<'a> {
     /// The cache of shadows of the renderer while it plans the list, see `add_fill_shadow()`. The shadows of the list
     /// that the fill pipelines draw from it, and the regions that the list placed in it.
     shadow_cache: Option<ShadowCache>,
+    shadow_retry: Option<PlacementFailure>,
     cached_shadows: u32,
     /// The shadows whose value the fill pipelines compute, see `add_analytic_shadow()`.
     analytic_shadows: u32,
@@ -4913,6 +4929,7 @@ impl<'a> Batches<'a> {
                 let axis_aligned = shadow.transform.scales_and_translates();
                 if (!axis_aligned && self.add_analytic_shadow(shadow))
                     || self.add_fill_shadow(shadow)
+                    || self.shadow_retry.is_some()
                     || (axis_aligned && self.add_analytic_shadow(shadow))
                 {
                     return;
@@ -6687,7 +6704,13 @@ impl<'a> Batches<'a> {
         let staging = job
             .needs_staging()
             .then_some((job.region.width as u32, job.region.height as u32));
-        let place = cache.place(request.key, job.level_size(), staging)?;
+        let place = match cache.place(request.key, job.level_size(), staging) {
+            Ok(place) => place,
+            Err(reason) => {
+                self.shadow_retry = (reason != PlacementFailure::Refused).then_some(reason);
+                return None;
+            }
+        };
         let page_size = cache.page()?.size();
         let (first, second) = (cache.scratch_size(), cache.scratch_size());
         // A shape at full resolution goes into the second texture, which a pass averages into the first.
