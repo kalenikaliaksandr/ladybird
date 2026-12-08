@@ -899,14 +899,18 @@ impl Drop for SharedMemory {
 
 /// The entry points, and the renderer that composites surfaces through wgpu where the Compositor has a wgpu device.
 #[derive(Clone)]
-pub struct RasterHost(FfiRasterHost, Option<Rc<GpuComposition>>);
+pub struct RasterHost(
+    FfiRasterHost,
+    Option<Rc<GpuComposition>>,
+    Option<(Rc<PaintingSurface>, FfiCanvasState)>,
+);
 
 impl RasterHost {
     /// # Safety
     ///
     /// `ffi.host` must outlive the `RasterHost`, and none of its entry points may call back into the core.
     pub unsafe fn new(ffi: FfiRasterHost) -> Self {
-        Self(ffi, None)
+        Self(ffi, None, None)
     }
 
     /// Has clears and draws of a surface into another go through wgpu on the device where they can, and with
@@ -914,7 +918,7 @@ impl RasterHost {
     pub fn compositing_through(self, device: &GpuDevice, shared_textures: Option<SharedTextures>) -> Self {
         let composition = Rc::new(GpuComposition::new(device, shared_textures, self.0));
         crate::surfaces::gpu_composition::set_main_composition(&composition);
-        Self(self.0, Some(composition))
+        Self(self.0, Some(composition), None)
     }
 
     pub fn composition(&self) -> Option<&Rc<GpuComposition>> {
@@ -977,11 +981,71 @@ impl RasterHost {
         unsafe { (self.0.surface_clip_rect)(Rc::as_ptr(surface), rect) };
     }
 
+    pub(crate) fn with_canvas_clip<T>(
+        &self,
+        surface: &Rc<PaintingSurface>,
+        clip: IntRect,
+        paint: impl FnOnce() -> T,
+    ) -> T {
+        let save_count = self.save(surface);
+        self.clip_rect(surface, clip);
+        let result = paint();
+        self.restore_to_count(surface, save_count);
+        result
+    }
+
+    /// Carries a clip of an untransformed surface in device pixels. A fallback applies it to the canvas.
+    pub(crate) fn with_composite_clip<T>(
+        &self,
+        surface: &Rc<PaintingSurface>,
+        clip: IntRect,
+        paint: impl FnOnce(&Self) -> T,
+    ) -> T {
+        if let Some(composition) = &self.1 {
+            let mut state = self
+                .composite_state(surface)
+                .unwrap_or_else(|| composition.canvas_state(surface));
+            if state.is_scale_translate
+                && state.clip_is_rect
+                && state.scale_x == 1.0
+                && state.scale_y == 1.0
+                && state.translate_x == 0.0
+                && state.translate_y == 0.0
+            {
+                state.device_clip = state.device_clip.intersected(clip);
+                return paint(&Self(self.0, self.1.clone(), Some((surface.clone(), state))));
+            }
+        }
+        self.with_canvas_clip(surface, clip, || paint(self))
+    }
+
+    pub(crate) fn composite_state(&self, surface: &Rc<PaintingSurface>) -> Option<FfiCanvasState> {
+        self.2
+            .as_ref()
+            .filter(|(target, _)| Rc::ptr_eq(target, surface))
+            .map(|(_, state)| *state)
+    }
+
+    pub(crate) fn with_composite_clip_on_canvas<T>(
+        &self,
+        surface: &Rc<PaintingSurface>,
+        paint: impl FnOnce() -> T,
+    ) -> T {
+        match self.composite_state(surface) {
+            Some(state) => self.with_canvas_clip(surface, state.device_clip, paint),
+            None => paint(),
+        }
+    }
+
     pub fn clear(&self, surface: &Rc<PaintingSurface>, color: Color) {
-        // SAFETY: The surface is live.
-        let skia_clear = || unsafe { (self.0.surface_clear)(Rc::as_ptr(surface), color) };
+        let skia_clear = || {
+            self.with_composite_clip_on_canvas(surface, || {
+                // SAFETY: The surface is live.
+                unsafe { (self.0.surface_clear)(Rc::as_ptr(surface), color) };
+            });
+        };
         match &self.1 {
-            Some(composition) => composition.clear(surface, color, skia_clear),
+            Some(composition) => composition.clear(surface, color, self.composite_state(surface), skia_clear),
             None => skia_clear(),
         }
     }
@@ -995,21 +1059,32 @@ impl RasterHost {
         blend: SurfaceBlend,
         sampling: SurfaceSampling,
     ) -> bool {
-        // SAFETY: Both surfaces are live.
-        let skia_draw = || unsafe {
-            (self.0.surface_draw_surface)(
-                Rc::as_ptr(target),
-                Rc::as_ptr(source),
+        let skia_draw = || {
+            self.with_composite_clip_on_canvas(target, || {
+                // SAFETY: Both surfaces are live.
+                unsafe {
+                    (self.0.surface_draw_surface)(
+                        Rc::as_ptr(target),
+                        Rc::as_ptr(source),
+                        source_rect,
+                        target_rect,
+                        blend,
+                        sampling,
+                    )
+                }
+            })
+        };
+        match &self.1 {
+            Some(composition) => composition.draw_surface(
+                target,
+                source,
                 source_rect,
                 target_rect,
                 blend,
                 sampling,
-            )
-        };
-        match &self.1 {
-            Some(composition) => {
-                composition.draw_surface(target, source, source_rect, target_rect, blend, sampling, skia_draw)
-            }
+                self.composite_state(target),
+                skia_draw,
+            ),
             None => skia_draw(),
         }
     }
@@ -1063,7 +1138,9 @@ impl RasterHost {
         source: &PaintSource<'_>,
     ) -> bool {
         match &self.1 {
-            Some(composition) => composition.paint(context_id.0, surface, resources, allows_lcd_text, content, source),
+            Some(composition) => {
+                composition.paint(context_id.0, surface, resources, allows_lcd_text, content, source, self)
+            }
             None => {
                 paint_through_host(&self.0, context_id.0, surface, resources, allows_lcd_text, source);
                 false

@@ -65,8 +65,8 @@
 //! in memory, which apply rules 2 and 3. A use of the canvas only for its matrix, its clip and its save stack does not
 //! go through them, and neither does the Skia clear of rule 4, which this module tracks itself.
 //!
-//! A GPU draw takes the matrix and the clip from the Skia canvas of the target, so both sides always draw with the same
-//! state. A draw that the GPU cannot do as Skia does falls back to Skia, under rules 2 and 3.
+//! A GPU draw takes the matrix and the clip of the target. An untransformed frame can pass its clip in device pixels.
+//! If a draw falls back, the host applies that clip to the canvas under rules 2 and 3.
 //!
 //! A painting goes through a painter of the GPU, see gpu_painter.rs, which makes all lists of GPU draws of the paint
 //! before it renders them, when the paint ends. Where the painter gives the paint up, no texture changed, and Skia
@@ -86,7 +86,8 @@ use crate::backing_stores::RendererImage;
 use crate::color_spaces::resolve_color_space;
 use crate::raster_host::{
     FfiCanvasState, FfiColorSpace, FfiGlyphRun, FfiGlyphRunFont, FfiImageFramePixels, FfiRasterHost, FfiSurfacePixels,
-    FfiVideoFramePlanes, GlyphRunDrawing, PaintingResources, SurfaceBlend, SurfaceSampling, lend, paint_through_host,
+    FfiVideoFramePlanes, GlyphRunDrawing, PaintingResources, RasterHost, SurfaceBlend, SurfaceSampling, lend,
+    paint_through_host,
 };
 use crate::surfaces::canvas_player::{CanvasCounters, CanvasDrawList, render_canvas_draw_list};
 use crate::surfaces::glyph_masks::{GLYPH_RECORD_SIZE, GlyphCache, GlyphCounters, PlacedMask, RunFallback, RunToPlace};
@@ -1144,17 +1145,23 @@ impl GpuComposition {
 
     /// Clears what the clip of the surface's canvas holds. `skia_clear` clears memory through the Skia canvas, which
     /// does not track the pixels.
-    pub fn clear(self: &Rc<Self>, surface: &Rc<PaintingSurface>, color: Color, skia_clear: impl FnOnce()) {
+    pub fn clear(
+        self: &Rc<Self>,
+        surface: &Rc<PaintingSurface>,
+        color: Color,
+        state: Option<FfiCanvasState>,
+        skia_clear: impl FnOnce(),
+    ) {
         self.flush_painters();
         // A clear of every pixel leaves the texture current without an upload, so it goes to the texture alone where
         // the surface has or can have one. A painting of the GPU that comes next then uploads nothing.
-        let state = self.canvas_state(surface);
+        let state = state.unwrap_or_else(|| self.canvas_state(surface));
         let clears_every_pixel = state.clip_is_rect && state.device_clip == rect_of_size(surface.size());
         if clears_every_pixel
             && current_pixels(surface) != Some(CurrentPixels::InTexture)
             && self.ensure_texture(surface).is_ok()
         {
-            match self.clear_texture(surface, color) {
+            match self.clear_texture(surface, color, &state) {
                 Ok(()) => {
                     texture_alone_is_current(surface);
                     return;
@@ -1165,7 +1172,7 @@ impl GpuComposition {
         let current = current_pixels(surface);
         let mut cleared_texture = false;
         if matches!(current, Some(CurrentPixels::InTexture | CurrentPixels::InBoth)) {
-            match self.clear_texture(surface, color) {
+            match self.clear_texture(surface, color, &state) {
                 Ok(()) => cleared_texture = true,
                 Err(reason) => self.count_fallback(reason),
             }
@@ -1196,10 +1203,13 @@ impl GpuComposition {
         target_rect: IntRect,
         blend: SurfaceBlend,
         sampling: SurfaceSampling,
+        state: Option<FfiCanvasState>,
         skia_draw: impl FnOnce() -> bool,
     ) -> bool {
         self.flush_painters();
-        let Err(reason) = self.draw_surface_on_gpu(target, source, source_rect, target_rect, blend, sampling) else {
+        let state = state.unwrap_or_else(|| self.canvas_state(target));
+        let Err(reason) = self.draw_surface_on_gpu(target, source, source_rect, target_rect, blend, sampling, &state)
+        else {
             return true;
         };
         self.count_fallback(reason);
@@ -1213,6 +1223,7 @@ impl GpuComposition {
     /// Paints the source into the surface through a painter of the GPU, or through Skia where the GPU cannot paint into
     /// it, and counts and times it. Where the painter gives the paint up, Skia paints the whole surface. `content` names what the paint draws, as the content hash of a tile: a paint of a content whose last
     /// paint the GPU gave up goes to Skia at once. Answers whether the painter of the GPU painted it.
+    #[allow(clippy::too_many_arguments)]
     pub fn paint(
         self: &Rc<Self>,
         context_id: u64,
@@ -1221,6 +1232,7 @@ impl GpuComposition {
         allows_lcd_text: bool,
         content: Option<u128>,
         source: &PaintSource<'_>,
+        raster: &RasterHost,
     ) -> bool {
         let activity = match resources {
             PaintingResources::Page => Activity::PagePaint,
@@ -1239,7 +1251,12 @@ impl GpuComposition {
             Some(content) if self.contents_for_skia.borrow_mut().contains((context_id, content)) => {
                 Err(WholeSkiaPaint::Remembered)
             }
-            _ => self.state_to_paint_on_gpu(surface),
+            _ => self.state_to_paint_on_gpu(surface, raster.composite_state(surface)),
+        };
+        let paint_on_canvas = || {
+            raster.with_composite_clip_on_canvas(surface, || {
+                paint_through_host(&self.host, context_id, surface, resources, allows_lcd_text, source);
+            });
         };
         let on_gpu = match target_state {
             Ok(state) => {
@@ -1249,13 +1266,13 @@ impl GpuComposition {
                         self.contents_for_skia.borrow_mut().insert((context_id, content));
                     }
                     skia_start = Instant::now();
-                    paint_through_host(&self.host, context_id, surface, resources, allows_lcd_text, source);
+                    paint_on_canvas();
                 }
                 on_gpu
             }
             Err(reason) => {
                 self.frame.borrow_mut().painter.whole_skia_paints[reason as usize] += 1;
-                paint_through_host(&self.host, context_id, surface, resources, allows_lcd_text, source);
+                paint_on_canvas();
                 false
             }
         };
@@ -1285,8 +1302,12 @@ impl GpuComposition {
     }
 
     /// The matrix and the clip of the canvas of the surface, where a painter of the GPU can paint into it.
-    fn state_to_paint_on_gpu(self: &Rc<Self>, surface: &Rc<PaintingSurface>) -> Result<FfiCanvasState, WholeSkiaPaint> {
-        let state = self.canvas_state(surface);
+    fn state_to_paint_on_gpu(
+        self: &Rc<Self>,
+        surface: &Rc<PaintingSurface>,
+        state: Option<FfiCanvasState>,
+    ) -> Result<FfiCanvasState, WholeSkiaPaint> {
+        let state = state.unwrap_or_else(|| self.canvas_state(surface));
         if !state.is_scale_translate || !state.clip_is_rect {
             return Err(WholeSkiaPaint::TargetState);
         }
@@ -2797,6 +2818,7 @@ impl GpuComposition {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_surface_on_gpu(
         self: &Rc<Self>,
         target: &Rc<PaintingSurface>,
@@ -2805,12 +2827,12 @@ impl GpuComposition {
         target_rect: IntRect,
         blend: SurfaceBlend,
         sampling: SurfaceSampling,
+        state: &FfiCanvasState,
     ) -> Result<(), Fallback> {
         if Rc::ptr_eq(target, source) {
             return Err(Fallback::SameSurface);
         }
-        let state = self.canvas_state(target);
-        let Some(draw) = plan_surface_draw(&state, source.size(), source_rect, target_rect, target.size(), sampling)?
+        let Some(draw) = plan_surface_draw(state, source.size(), source_rect, target_rect, target.size(), sampling)?
         else {
             return Ok(());
         };
@@ -2852,9 +2874,8 @@ impl GpuComposition {
         Ok(())
     }
 
-    fn clear_texture(&self, surface: &PaintingSurface, color: Color) -> Result<(), Fallback> {
-        let state = self.canvas_state(surface);
-        let Some(clip) = clip_of(&state)? else {
+    fn clear_texture(&self, surface: &PaintingSurface, color: Color, state: &FfiCanvasState) -> Result<(), Fallback> {
+        let Some(clip) = clip_of(state)? else {
             return Ok(());
         };
         let mut gpu_side = surface.gpu_side().borrow_mut();
@@ -3092,7 +3113,7 @@ impl GpuComposition {
         ))
     }
 
-    pub(super) fn canvas_state(&self, surface: &PaintingSurface) -> FfiCanvasState {
+    pub(crate) fn canvas_state(&self, surface: &PaintingSurface) -> FfiCanvasState {
         let mut state = FfiCanvasState::default();
         // SAFETY: The surface is live, and the host writes the state.
         unsafe { (self.host.surface_canvas_state)(surface, &raw mut state) };

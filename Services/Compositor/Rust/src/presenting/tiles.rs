@@ -412,42 +412,39 @@ impl LayerTiles {
         let SpaceToFrame::Offset(composite_offset) = compositing.space_to_frame else {
             unreachable!("the frame holds the layers of spaces it composites through a transform");
         };
-        let save_count = raster.save(target);
-        if let Some(composite_clip) = compositing.composite_clip {
-            raster.clip_rect(target, composite_clip);
-        }
-        for draw in self.draws_reaching_into(compositing, area_in_frame) {
-            match draw {
-                TileDraw::TileSurface {
-                    surface,
-                    rect_in_layer_space,
-                    rect_in_surface,
-                    ..
-                } => {
-                    raster.draw_surface(
-                        target,
-                        surface.painting_surface(),
+        let copy = |raster: &RasterHost| {
+            for draw in self.draws_reaching_into(compositing, area_in_frame) {
+                match draw {
+                    TileDraw::TileSurface {
+                        surface,
+                        rect_in_layer_space,
                         rect_in_surface,
-                        rect_in_layer_space.translated(composite_offset.x, composite_offset.y),
-                        SurfaceBlend::Source,
-                        sampling,
-                    );
-                }
-                TileDraw::FillOfJoinedOneColorTiles {
-                    rect_in_layer_space,
-                    color,
-                } => {
-                    let save_count = raster.save(target);
-                    raster.clip_rect(
-                        target,
-                        rect_in_layer_space.translated(composite_offset.x, composite_offset.y),
-                    );
-                    raster.clear(target, color);
-                    raster.restore_to_count(target, save_count);
+                        ..
+                    } => {
+                        raster.draw_surface(
+                            target,
+                            surface.painting_surface(),
+                            rect_in_surface,
+                            rect_in_layer_space.translated(composite_offset.x, composite_offset.y),
+                            SurfaceBlend::Source,
+                            sampling,
+                        );
+                    }
+                    TileDraw::FillOfJoinedOneColorTiles {
+                        rect_in_layer_space,
+                        color,
+                    } => {
+                        let rect = rect_in_layer_space.translated(composite_offset.x, composite_offset.y);
+                        raster.with_composite_clip(target, rect, |raster| raster.clear(target, color));
+                    }
                 }
             }
+        };
+        if let Some(clip) = compositing.composite_clip {
+            raster.with_composite_clip(target, clip, copy);
+        } else {
+            copy(raster);
         }
-        raster.restore_to_count(target, save_count);
     }
 
     /// Drops the tiles of the layers that left the stack, whose pixels stay in the pool for a while.

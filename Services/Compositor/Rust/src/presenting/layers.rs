@@ -2045,71 +2045,97 @@ impl ContextPresenting {
         if frame.frame_inputs.raster_to_frame.is_none() {
             damage_rect = layer_update.damage_grown_over_what_composited_effects_read(damage_rect);
         }
-        let raster = env.raster;
-        let save_count = raster.save(surface);
-        raster.clip_rect(surface, damage_rect);
-        // The layers, and what is painted straight from the list, are in the pixels of the raster. The overlays are in
-        // those of the frame.
-        let save_count_outside_raster_to_frame = raster.save(surface);
-        if frame.frame_inputs.raster_to_frame.is_some() {
-            // The layers can leave pixels of the frame uncovered at its edges.
-            raster.clear(surface, frame.surface_clear_color());
-        }
-        let (damage_rect_in_raster, sampling) =
-            draw_from_pixels_of_raster(raster, surface, frame.frame_inputs.raster_to_frame, damage_rect);
-        if let Some(base_layer_compositing) = layer_update
-            .layers
-            .compositing_of_layers
-            .first()
-            .filter(|base_layer_compositing| base_layer_compositing.is_held_by_frame())
-        {
-            if self.layer_overlay.hides_layer(&base_layer_compositing.identity) {
-                raster.clear(surface, frame.surface_clear_color());
-            } else if self.layers.tiles.has_layer(&base_layer_compositing.identity) {
-                // The base layer replaces what is below it, and nothing is below it outside its composite clip. Plans
-                // clip no base layer, but the compositor does not trust a plan from WebContent.
-                if base_layer_compositing.composite_clip.is_some() {
-                    raster.clear(surface, frame.surface_clear_color());
-                }
-                self.layers
-                    .tiles
-                    .copy_into(raster, surface, damage_rect_in_raster, base_layer_compositing, sampling);
-            }
-        }
-        self.composite_layers_above_base_of_stack(
-            env,
-            surface,
-            frame,
-            damage_rect_in_raster,
-            &layer_update.layers,
-            &layer_update.composited_filter_read_reach_by_layer,
-            LayersToComposite::HeldByFrame,
-        );
+        let raster_to_frame = frame.frame_inputs.raster_to_frame;
+        let raster_transform_is_identity = self.raster_transform() == FloatMatrix4x4::identity();
+        let uses_device_clip = raster_to_frame.is_none() && raster_transform_is_identity;
         let window_server_shows_layers = layer_update.shown_by_window_server();
-        if !window_server_shows_layers {
-            let selection_painting_straight = ReplaySelection {
-                allows_lcd_text: layer_update.frame_allows_lcd_text,
-                ..Default::default()
-            };
-            for &rect_painted_straight in rects_painted_straight {
-                let damaged_rect_painted_straight = rect_painted_straight.intersected(damage_rect_in_raster);
-                if damaged_rect_painted_straight.is_empty() {
-                    continue;
-                }
-                let save_count = raster.save(surface);
-                raster.clip_rect(surface, damaged_rect_painted_straight);
+        let paint = |raster: &RasterHost| {
+            let env = &PresentingEnvironment { raster, ..env.clone() };
+            // The layers, and what is painted straight from the list, are in the pixels of the raster. The overlays are in
+            // those of the frame.
+            let save_count_outside_raster_to_frame = raster_to_frame.map(|_| raster.save(surface));
+            if raster_to_frame.is_some() {
+                // The layers can leave pixels of the frame uncovered at its edges.
                 raster.clear(surface, frame.surface_clear_color());
-                self.apply_raster_transform(raster, surface);
-                replay_into(env, surface, frame, selection_painting_straight);
+            }
+            let (damage_rect_in_raster, sampling) =
+                draw_from_pixels_of_raster(raster, surface, raster_to_frame, damage_rect);
+            if let Some(base_layer_compositing) = layer_update
+                .layers
+                .compositing_of_layers
+                .first()
+                .filter(|base_layer_compositing| base_layer_compositing.is_held_by_frame())
+            {
+                if self.layer_overlay.hides_layer(&base_layer_compositing.identity) {
+                    raster.clear(surface, frame.surface_clear_color());
+                } else if self.layers.tiles.has_layer(&base_layer_compositing.identity) {
+                    // The base layer replaces what is below it, and nothing is below it outside its composite clip. Plans
+                    // clip no base layer, but the compositor does not trust a plan from WebContent.
+                    if base_layer_compositing.composite_clip.is_some() {
+                        raster.clear(surface, frame.surface_clear_color());
+                    }
+                    self.layers.tiles.copy_into(
+                        raster,
+                        surface,
+                        damage_rect_in_raster,
+                        base_layer_compositing,
+                        sampling,
+                    );
+                }
+            }
+            self.composite_layers_above_base_of_stack(
+                env,
+                surface,
+                frame,
+                damage_rect_in_raster,
+                &layer_update.layers,
+                &layer_update.composited_filter_read_reach_by_layer,
+                LayersToComposite::HeldByFrame,
+            );
+            if !window_server_shows_layers {
+                let selection_painting_straight = ReplaySelection {
+                    allows_lcd_text: layer_update.frame_allows_lcd_text,
+                    ..Default::default()
+                };
+                for &rect_painted_straight in rects_painted_straight {
+                    let damaged_rect_painted_straight = rect_painted_straight.intersected(damage_rect_in_raster);
+                    if damaged_rect_painted_straight.is_empty() {
+                        continue;
+                    }
+                    let paint_straight = |raster: &RasterHost| {
+                        raster.clear(surface, frame.surface_clear_color());
+                        if !raster_transform_is_identity {
+                            self.apply_raster_transform(raster, surface);
+                        }
+                        replay_into(
+                            &PresentingEnvironment { raster, ..env.clone() },
+                            surface,
+                            frame,
+                            selection_painting_straight,
+                        );
+                    };
+                    if uses_device_clip {
+                        raster.with_composite_clip(surface, damaged_rect_painted_straight, paint_straight);
+                    } else {
+                        raster.with_canvas_clip(surface, damaged_rect_painted_straight, || paint_straight(raster));
+                    }
+                }
+            }
+            if let Some(save_count) = save_count_outside_raster_to_frame {
                 raster.restore_to_count(surface, save_count);
             }
+            if !window_server_shows_layers && paints_ui_overlays {
+                if !raster_transform_is_identity {
+                    self.apply_raster_transform(raster, surface);
+                }
+                self.paint_overlays(env, surface, frame.frame_inputs);
+            }
+        };
+        if uses_device_clip {
+            env.raster.with_composite_clip(surface, damage_rect, paint);
+        } else {
+            env.raster.with_canvas_clip(surface, damage_rect, || paint(env.raster));
         }
-        raster.restore_to_count(surface, save_count_outside_raster_to_frame);
-        if !window_server_shows_layers && paints_ui_overlays {
-            self.apply_raster_transform(raster, surface);
-            self.paint_overlays(env, surface, frame.frame_inputs);
-        }
-        raster.restore_to_count(surface, save_count);
         if !window_server_shows_layers {
             self.layers.window_server.did_paint_compositor_overlays_into_store();
         }
@@ -2127,7 +2153,7 @@ impl ContextPresenting {
         painted: &PaintedLayers,
     ) {
         let raster = env.raster;
-        let save_count = raster.save(surface);
+        let save_count = painted.raster_to_frame.map(|_| raster.save(surface));
         let (damage_rect_in_raster, sampling) =
             draw_from_pixels_of_raster(raster, surface, painted.raster_to_frame, damage_rect);
         if let Some(base_layer_compositing) = painted
@@ -2151,7 +2177,9 @@ impl ContextPresenting {
             &[],
             LayersToComposite::ShownByWindowServer,
         );
-        raster.restore_to_count(surface, save_count);
+        if let Some(save_count) = save_count {
+            raster.restore_to_count(surface, save_count);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -64,6 +64,7 @@ impl NestedContexts for NoCompositedContexts {
 }
 
 /// What presenting a frame of a context works with besides the context's own state.
+#[derive(Clone)]
 pub struct PresentingEnvironment<'a> {
     pub context_id: CompositorContextId,
     /// The remote layer that shows the context, if one does.
