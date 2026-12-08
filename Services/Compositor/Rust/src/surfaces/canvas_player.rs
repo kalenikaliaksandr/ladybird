@@ -263,8 +263,6 @@ pub enum Reason {
     Image,
     /// The canvas drawn cannot have a texture.
     SourceCanvas,
-    /// A stroke with a subpath whose segments have no length, which Skia leaves out and LibGfx caps.
-    StrokeDegenerate,
     /// A stroke whose width or dashes are not numbers.
     StrokeGeometry,
     /// The rasterizer refused the path, or its coverage is larger than one render holds.
@@ -276,7 +274,7 @@ pub enum Reason {
 }
 
 impl Reason {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 12] = [
         Self::Text,
         Self::Shadow,
         Self::Filter,
@@ -285,7 +283,6 @@ impl Reason {
         Self::Clip,
         Self::Image,
         Self::SourceCanvas,
-        Self::StrokeDegenerate,
         Self::StrokeGeometry,
         Self::PathRefused,
         Self::Geometry,
@@ -302,7 +299,6 @@ impl Reason {
             Self::Clip => "clip",
             Self::Image => "image",
             Self::SourceCanvas => "source_canvas",
-            Self::StrokeDegenerate => "stroke_degenerate",
             Self::StrokeGeometry => "stroke_geometry",
             Self::PathRefused => "path_refused",
             Self::Geometry => "geometry",
@@ -2697,7 +2693,7 @@ impl CanvasPlayer {
         let path = Path::from_serialized_bytes(bytes);
         let pruned;
         let (path, bytes) = if stroke.cap_style != CapStyle::Butt && has_subpath_without_length(&path) {
-            pruned = pruned_for_stroking(&path).ok_or(Reason::StrokeDegenerate)?;
+            pruned = pruned_for_stroking(&path);
             (Path::from_serialized_bytes(&pruned), &pruned[..])
         } else {
             (path, bytes)
@@ -3235,13 +3231,13 @@ impl CanvasPlayer {
         let stroke = read_command::<Canvas2DStrokePath>(payload);
         let bytes = span_bytes(payload, stroke.path_data);
         let pruned;
-        let bytes =
-            if stroke.cap_style != CapStyle::Butt && has_subpath_without_length(&Path::from_serialized_bytes(bytes)) {
-                pruned = pruned_for_stroking(&Path::from_serialized_bytes(bytes)).ok_or(Reason::StrokeDegenerate)?;
-                &pruned[..]
-            } else {
-                bytes
-            };
+        let path = Path::from_serialized_bytes(bytes);
+        let bytes = if stroke.cap_style != CapStyle::Butt && has_subpath_without_length(&path) {
+            pruned = pruned_for_stroking(&path);
+            &pruned[..]
+        } else {
+            bytes
+        };
         let dash_array: Vec<f32> = span_bytes(payload, stroke.dash_array)
             .as_chunks::<4>()
             .0
@@ -4716,9 +4712,8 @@ fn has_subpath_without_length(path: &Path) -> bool {
 }
 
 /// The bytes of the path without its segments that have no length, and without the subpaths that are left with no
-/// segment, as the Skia player prunes a path before it strokes it, see Canvas2DCommandPlayer.cpp. None where the path
-/// has more points or weights than its verbs take.
-fn pruned_for_stroking(path: &Path) -> Option<Vec<u8>> {
+/// segment. The path has validated counts and pruning keeps at most the original number of entries.
+fn pruned_for_stroking(path: &Path) -> Vec<u8> {
     let (verbs, points, weights) = (path.verbs(), path.points(), path.conic_weights());
     let mut kept_verbs = Vec::with_capacity(verbs.len());
     let mut kept_points = Vec::with_capacity(points.len());
@@ -4728,11 +4723,11 @@ fn pruned_for_stroking(path: &Path) -> Option<Vec<u8>> {
     let mut subpath_has_segments = false;
     for &verb in verbs {
         let count = verb.stored_point_count();
-        let stored = points.get(next_point..next_point + count)?;
+        let stored = &points[next_point..next_point + count];
         next_point += count;
         let weight = if verb == PathVerb::Conic {
             next_weight += 1;
-            Some(*weights.get(next_weight - 1)?)
+            Some(weights[next_weight - 1])
         } else {
             None
         };
@@ -4768,9 +4763,9 @@ fn pruned_for_stroking(path: &Path) -> Option<Vec<u8>> {
     // four bytes, the points and the weights, all little-endian.
     let serialized = path.serialize_to_bytes();
     let mut bytes = Vec::with_capacity(16 + kept_verbs.len().next_multiple_of(4) + kept_points.len() * 8);
-    bytes.extend_from_slice(serialized.get(..4)?);
+    bytes.extend_from_slice(&serialized[..4]);
     for count in [kept_verbs.len(), kept_points.len(), kept_weights.len()] {
-        bytes.extend_from_slice(&u32::try_from(count).ok()?.to_le_bytes());
+        bytes.extend_from_slice(&(count as u32).to_le_bytes());
     }
     bytes.extend(kept_verbs.iter().map(|verb| *verb as u8));
     bytes.resize(16 + kept_verbs.len().next_multiple_of(4), 0);
@@ -4781,7 +4776,7 @@ fn pruned_for_stroking(path: &Path) -> Option<Vec<u8>> {
     for weight in &kept_weights {
         bytes.extend_from_slice(&weight.to_le_bytes());
     }
-    Some(bytes)
+    bytes
 }
 
 /// Splits the draws of a batch into stretches that go to Skia, see the module comment, and plans the draws inside them
