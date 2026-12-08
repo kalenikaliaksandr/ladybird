@@ -6369,7 +6369,7 @@ impl<'a> Batches<'a> {
                     let filter::Input::Pooled(index) = result.input else {
                         continue;
                     };
-                    let texture = &textures.textures[index];
+                    let texture = &mut textures.textures[index];
                     let (width, height) = texture.size();
                     let source = SourceTexture {
                         width,
@@ -6396,11 +6396,11 @@ impl<'a> Batches<'a> {
                     let index = job.instance as usize;
                     instance.set_draw_clip(self.images[index].draw_clip());
                     self.images[index] = instance;
-                    job.image_bind_group = Some(self.image_bindings.bind_group(
-                        resources.device,
-                        &texture.texture,
-                        &texture.view,
-                    ));
+                    let bind_group = texture.image_bind_group.get_or_insert_with(|| {
+                        self.image_bindings
+                            .bind_group_from_views(resources.device, &texture.view, &texture.view)
+                    });
+                    job.image_bind_group = Some(bind_group.clone());
                 }
             }
         }

@@ -451,6 +451,8 @@ pub(crate) struct PooledTexture {
     pub(crate) view: wgpu::TextureView,
     /// The texture with the bilinear sampler, in the layout of `Texture::bind_group`.
     pub(crate) bind_group: wgpu::BindGroup,
+    /// The same view in the image draw layout, used to draw a backdrop filter result.
+    pub(crate) image_bind_group: Option<wgpu::BindGroup>,
     format: BlurFormat,
 }
 
@@ -594,6 +596,7 @@ pub(crate) fn create_pooled_texture(
         texture,
         view,
         bind_group,
+        image_bind_group: None,
         format,
     }
 }

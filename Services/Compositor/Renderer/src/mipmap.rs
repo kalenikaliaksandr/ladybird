@@ -256,8 +256,17 @@ impl ImageBindings {
         levels: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
         let base = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.bind_group_from_views(device, &base, levels)
+    }
+
+    pub(crate) fn bind_group_from_views(
+        &self,
+        device: &wgpu::Device,
+        base: &wgpu::TextureView,
+        levels: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
         let resources = [
-            (0, wgpu::BindingResource::TextureView(&base)),
+            (0, wgpu::BindingResource::TextureView(base)),
             (1, wgpu::BindingResource::TextureView(levels)),
             (2, wgpu::BindingResource::Sampler(&self.samplers[0])),
             (3, wgpu::BindingResource::Sampler(&self.samplers[1])),
