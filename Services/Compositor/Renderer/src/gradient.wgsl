@@ -79,7 +79,7 @@ fn conical_position(point: vec2<f32>, params: vec4<f32>) -> FieldPosition {
         // At a double root, as at the tip of a cone, rounding can make the discriminant a little negative, which is
         // taken as zero.
         let discriminant = b * b - a * c;
-        if discriminant < -1e-5 * max(b * b, abs(a * c)) {
+        if discriminant < -1e-6 * max(b * b, abs(a * c)) {
             return FieldPosition(0.0, false);
         }
         // q is b plus the root of the same sign, so that no digits cancel. The roots are then q / a and c / q.
