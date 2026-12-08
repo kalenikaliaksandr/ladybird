@@ -219,6 +219,12 @@ impl Instance {
         self
     }
 
+    /// The ring bit of a shadow quad tells the shader to read its alpha columns.
+    pub(crate) fn with_shadow(mut self, data: u32, coverage: bool) -> Self {
+        self.flags = SHADOW | data << PAINT_SHIFT | if coverage { RING } else { 0 };
+        self
+    }
+
     /// The same draw over the quad `edges` in local space, which must lie inside its quad.
     pub(crate) fn with_quad(mut self, edges: [f32; 4]) -> Self {
         self.quad = edges;

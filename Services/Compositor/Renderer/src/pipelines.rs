@@ -113,13 +113,12 @@ impl Module {
         const QUAD_COVERAGE: &str = include_str!("quad_coverage.wgsl");
         const QUADS: &str = include_str!("quads.wgsl");
         const REGION: &str = include_str!("region.wgsl");
-        const SHADOW_PROFILE: &str = include_str!("shadow_profile.wgsl");
         const SOURCE_COLOR: &str = include_str!("source_color.wgsl");
         match self {
             Self::Primitives => &[COVERAGE, CLIP, PRIMITIVES, QUAD_COVERAGE, GRADIENT, COLORS],
             Self::Quads => &[COVERAGE, CLIP, QUADS, QUAD_COVERAGE, GRADIENT],
             Self::Images => &[COVERAGE, CLIP, SAMPLING, IMAGES],
-            Self::Shadows => &[COVERAGE, CLIP, REGION, SHADOW_PROFILE, include_str!("shadow.wgsl")],
+            Self::Shadows => &[COVERAGE, CLIP, REGION, include_str!("shadow.wgsl")],
             Self::LcdFills => &[
                 LCD,
                 COVERAGE,

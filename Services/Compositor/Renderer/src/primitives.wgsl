@@ -64,6 +64,7 @@ const SHADOW: u32 = 16u;
 // The mode bits in shadow.rs tell whether the shader computes the value and whether to subtract it from 1.
 // The clip starts at SHADOW_CLIP_SHIFT.
 const SHADOW_INVERTED: u32 = 1u;
+const SHADOW_CLOSED_FORM: u32 = 2u;
 const SHADOW_ANALYTIC: u32 = 4u;
 const SHADOW_CLIP_SHIFT: u32 = 3u;
 // The clips of shadows, as in shadow.rs.
@@ -169,9 +170,9 @@ fn fill_painted(varyings: Varyings, draw_clip: f32) -> Painted {
     // The coverage that the inner rounded rect of a ring takes away.
     var inner = 0.0;
     if RINGS && (varyings.flags & SHADOW) != 0u {
-        let mode = u32(clip_texel(paint + 2u).w);
-        outside = (mode >> SHADOW_CLIP_SHIFT) == SHADOW_OUTSIDE_ROUNDED_RECT;
-        clip *= shadow_value(paint, mode, to_local_rows, varyings.position.xy);
+        let header = clip_texel(paint + 2u);
+        outside = (u32(header.w) >> SHADOW_CLIP_SHIFT) == SHADOW_OUTSIDE_ROUNDED_RECT;
+        clip *= shadow_value(paint, header, to_local_rows, varyings);
         paint = 0u;
     } else if RINGS && (varyings.flags & RING) != 0u {
         inner = ring_inner(paint - 1u, to_local_rows, varyings.position.xy);
@@ -224,9 +225,24 @@ fn fill_color(varyings: Varyings, clip: f32) -> vec4<f32> {
 }
 
 // The value of a shadow at a pixel, see SHADOW: the value that the shader computes or that its region holds, times a
-// clip by coverage. `mode` is the w of texel 2 of its data. Both kinds read texels 0 to 3, which are loaded at once.
-fn shadow_value(data: u32, mode: u32, to_local_rows: array<vec3<f32>, 3>, pixel: vec2<f32>) -> f32 {
-    let texels = array<vec4<f32>, 4>(clip_texel(data), clip_texel(data + 1u), clip_texel(data + 2u), clip_texel(data + 3u));
+// clip by coverage. `header` is texel 2. Closed forms use target edges in texel 0 and sigma in header.x.
+fn shadow_value(data: u32, header: vec4<f32>, to_local_rows: array<vec3<f32>, 3>, varyings: Varyings) -> f32 {
+    let mode = u32(header.w);
+    let pixel = varyings.position.xy;
+    let shape = clip_texel(data);
+    let clip = mode >> SHADOW_CLIP_SHIFT;
+    if (mode & SHADOW_CLOSED_FORM) != 0u {
+        let edge = (pixel.xyxy - shape) / header.x;
+        var value = (triple_box_distribution(edge.x) - triple_box_distribution(edge.z)) *
+            (triple_box_distribution(edge.y) - triple_box_distribution(edge.w));
+        if (varyings.flags & RING) != 0u {
+            let offset = vec2<u32>(vec2<i32>(floor(pixel)) - vec2<i32>(varyings.rect.xy));
+            let coverage = whole_pixel_coverage(ALPHA_COLUMNS, offset, vec2<u32>(varyings.rect.zw));
+            value *= select(1.0 - coverage, coverage, clip == SHADOW_INSIDE_COVERAGE);
+        }
+        return value;
+    }
+    let texels = array<vec4<f32>, 4>(shape, clip_texel(data + 1u), header, clip_texel(data + 3u));
     var value: f32;
     if (mode & SHADOW_ANALYTIC) == 0u {
         let map_x = texels[1];
@@ -251,7 +267,6 @@ fn shadow_value(data: u32, mode: u32, to_local_rows: array<vec3<f32>, 3>, pixel:
     if (mode & SHADOW_INVERTED) != 0u {
         value = 1.0 - value;
     }
-    let clip = mode >> SHADOW_CLIP_SHIFT;
     if clip == SHADOW_INSIDE_COVERAGE || clip == SHADOW_OUTSIDE_COVERAGE {
         let clip_place = vec4<i32>(clip_texel(data + 4u));
         let texel = vec2<i32>(floor(pixel)) + vec2<i32>(clip_texel(data + 5u).xy);

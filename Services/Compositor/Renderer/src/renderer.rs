@@ -4367,7 +4367,7 @@ struct Batches<'a> {
     shadow_jobs: Vec<ShadowJob<'a>>,
     /// The instances of shadows that have parts, see `shadow::Planned`, and the instances of their other parts.
     shadow_parts: Vec<(u32, std::ops::Range<u32>)>,
-    /// The cache of shadows of the renderer while it plans the list, see `add_cached_shadow()`. The shadows of the list
+    /// The cache of shadows of the renderer while it plans the list, see `add_fill_shadow()`. The shadows of the list
     /// that the fill pipelines draw from it, and the regions that the list placed in it.
     shadow_cache: Option<ShadowCache>,
     cached_shadows: u32,
@@ -4922,7 +4922,7 @@ impl<'a> Batches<'a> {
                 self.push_any_quad(route, (rect, kind, source, inside), color, 0, None, Some(texture));
             }
             Draw::Shadow(shadow) => {
-                if self.add_analytic_shadow(shadow) || self.add_cached_shadow(shadow) {
+                if self.add_analytic_shadow(shadow) || self.add_fill_shadow(shadow) {
                     return;
                 }
                 let limits = shadow::Limits::new(self.scissor, space, self.max_region_side);
@@ -6559,68 +6559,43 @@ impl<'a> Batches<'a> {
         let first = self.gradient_texels.len() as u32;
         self.gradient_texels.extend_from_slice(&planned.data);
         let target = self.draw_target;
-        let mut fitted_parts = [None; shadow::MAX_ANALYTIC_PARTS];
-        let mut count = 0;
         instance::analytic_shadow(
             (planned.quad, &planned.parts),
             planned.clip_shape,
             &planned.transform,
             (planned.color, first),
             &target,
-            |fitted| {
-                fitted_parts[count] = Some(*fitted);
-                count += 1;
-            },
+            |fitted| self.push_shadow_fill(&fitted.instance, fitted.needs_scissor, None),
         );
-        for fitted in fitted_parts.iter().flatten() {
-            self.push_draw(
-                Pipeline::FillSourceOver,
-                None,
-                (None, None),
-                &fitted.instance,
-                fitted.needs_scissor,
-                true,
-            );
-        }
         self.analytic_shadows += 1;
         true
     }
 
-    /// Adds a shadow that the fill pipelines draw from regions of the cache of shadows, see shadow_cache.rs, in the batch
-    /// of the fills around it. Returns false if the cache does not serve the shadow or its regions do not fit, which
-    /// leaves it to `shadow::plan()`.
+    /// Adds a closed form or cached shadow to the batch of fills around it.
     #[inline(never)]
-    fn add_cached_shadow(&mut self, shadow: &'a Shadow<'a>) -> bool {
-        let Some(cache) = self
-            .shadow_cache
-            .as_ref()
-            .filter(|cache| cache.enabled && cache.page().is_some())
-        else {
-            return false;
-        };
-        let limits = shadow::Limits::new(self.scissor, self.space, cache.max_region_side());
-        let Some(planned) = shadow::plan_cached(shadow, &limits, &mut self.kernels, || cache.hasher()) else {
+    fn add_fill_shadow(&mut self, shadow: &'a Shadow<'a>) -> bool {
+        let cache = self.shadow_cache.as_ref();
+        let Some(planned) = shadow::plan_fill(shadow, self.scissor, &mut self.kernels, cache) else {
             return false;
         };
         let texels = if planned.clip.is_some() { 6 } else { 4 };
-        if self.gradient_texels.len() + texels > self.gradient_capacity {
+        if planned.shape.is_some() && self.gradient_texels.len() + texels > self.gradient_capacity {
             return false;
         }
-        let Some(shape_place) = self.cache_region(&planned.shape) else {
-            return false;
-        };
-        let clip_place = match &planned.clip {
-            Some(request) => match self.cache_region(request) {
-                Some(place) => Some((place, request.job.region)),
-                None => return false,
-            },
-            None => None,
-        };
+        let mut data = planned.data;
         let edges =
             |place: IntRect| [place.x, place.y, place.x + place.width, place.y + place.height].map(|edge| edge as f32);
-        let mut data = planned.data;
-        data[0] = edges(shape_place);
-        if let Some((place, region)) = clip_place {
+        if let Some(shape) = &planned.shape {
+            let Some(place) = self.cache_region(shape) else {
+                return false;
+            };
+            data[0] = edges(place);
+        }
+        if let Some(request) = &planned.clip {
+            let Some(place) = self.cache_region(request) else {
+                return false;
+            };
+            let region = request.job.region;
             data[4] = edges(place);
             data[5] = [
                 (i64::from(place.x) - i64::from(region.x)) as f32,
@@ -6629,29 +6604,72 @@ impl<'a> Batches<'a> {
                 0.0,
             ];
         }
-        let first = self.gradient_texels.len() as u32;
-        self.gradient_texels.extend_from_slice(&data[..texels]);
-        let target = self.draw_target;
-        let parts = instance::shadow(
-            planned.quad,
-            (planned.clip_shape, planned.holes),
-            &planned.transform,
-            planned.color,
-            first,
-            &target,
-        );
-        for fitted in parts.iter().flatten() {
-            self.push_draw(
-                Pipeline::FillSourceOver,
-                None,
-                (None, None),
-                &fitted.instance,
-                fitted.needs_scissor,
-                true,
+        let Some(first) = self.push_texels(&data[..texels]) else {
+            return true;
+        };
+        if let Some((coverage, region, inside)) = planned.clip_path {
+            self.add_shadow_path(coverage, region, inside, planned.color, first);
+        } else {
+            let parts = instance::shadow(
+                planned.quad,
+                (planned.clip_shape, planned.holes),
+                &planned.transform,
+                planned.color,
+                first,
+                &self.draw_target,
             );
+            for fitted in parts.into_iter().flatten() {
+                self.push_shadow_fill(&fitted.instance, fitted.needs_scissor, None);
+            }
         }
-        self.cached_shadows += 1;
+        self.cached_shadows += u32::from(planned.shape.is_some());
+        self.analytic_shadows += u32::from(planned.shape.is_none());
         true
+    }
+
+    fn push_shadow_fill(&mut self, instance: &Instance, needs_scissor: bool, alpha: Option<u32>) {
+        self.push_draw(
+            Pipeline::FillSourceOver,
+            None,
+            (alpha, None),
+            instance,
+            needs_scissor,
+            true,
+        );
+    }
+
+    fn add_shadow_path(&mut self, coverage: &Coverage, region: Edges, inside: bool, color: [f32; 4], data: u32) {
+        if coverage.alpha_bytes(|_| true) > self.free_alpha_bytes() {
+            self.dropped_draws += 1;
+            return;
+        }
+        let target = Target {
+            scissor: Some(region),
+            ..self.draw_target
+        };
+        let push = |batches: &mut Self, rect, kind, source, alpha: Option<u32>| {
+            if let Some(instance) = instance::quad(rect, kind, source, color, 0, &target, false) {
+                let instance = instance.with_shadow(data, alpha.is_some());
+                batches.push_shadow_fill(&instance, false, alpha);
+            }
+        };
+        self.add_coverage_quads(
+            coverage,
+            (0, 0),
+            |_, rect| geometry::intersect(edges_of(rect), region).is_some().then_some(false),
+            |batches, (rect, kind, source, _), alpha| {
+                if inside || alpha.is_some() {
+                    push(batches, rect, kind, source, alpha);
+                }
+            },
+        );
+        if !inside {
+            let mut uncovered = Vec::new();
+            clip::uncovered_rects(coverage, region, &mut uncovered);
+            for rect in uncovered {
+                push(self, rect, QuadKind::Solid, 0, None);
+            }
+        }
     }
 
     /// The place in the page of the cache of the region that a shadow reads: where the cache holds it, or a new place,
