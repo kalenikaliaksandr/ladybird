@@ -384,9 +384,8 @@ pub struct MaskPlacement {
 pub enum ShadowShape<'a> {
     /// A rounded rect in local space, antialiased.
     RoundedRect(RoundedRect),
-    /// What lies inside `outer` and outside `inner`, both in local space, as an inner box shadow blurs it. The
-    /// coverage of a pixel is that of `outer` minus that of `inner`, which is exact where `inner` lies inside `outer`.
-    Ring { outer: RoundedRect, inner: RoundedRect },
+    /// An inner box shadow inside a rounded rect clip, with a hole and draw bounds in local space.
+    Inset { bounds: Rect, hole: RoundedRect },
     /// The coverage of a path, at its place in target pixels. The transform does not apply to it.
     Coverage(&'a Coverage),
     /// Regions of a mask atlas, such as glyphs, at whole target pixels, blurred as one mask. The transform does not

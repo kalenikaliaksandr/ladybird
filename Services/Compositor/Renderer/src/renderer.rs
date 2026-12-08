@@ -1160,17 +1160,6 @@ impl Renderer {
         self.last_stats
     }
 
-    /// Turns the cache of the regions of shadows on or off, see shadow_cache.rs. It is on in a new renderer. Without it,
-    /// each list makes the regions of its shadows, which gives the same pixels within a level; for checks and
-    /// measurements, and for a device on which the cache must stay off. A renderer whose cache is off from the start
-    /// makes no texture for it. A cache that is turned off later keeps its textures and its regions until `trim()`, and
-    /// reads them again once it is on.
-    pub fn set_shadow_cache(&mut self, enabled: bool) {
-        if let Some(cache) = &mut self.shadow_cache {
-            cache.enabled = enabled;
-        }
-    }
-
     /// Turns writes into mapped vertex buffers on or off for checks and measurements. A new renderer uses them
     /// on integrated and CPU adapters that have the feature. This flushes before changing how it writes instances.
     pub fn set_frame_data_in_place(&mut self, enabled: bool) {
@@ -2303,7 +2292,7 @@ impl Renderer {
     ) -> PlannedList<'a> {
         // The cache of shadows makes its page before the first list that draws a shadow, and a larger one before the
         // first such list of a frame after its page was too small.
-        if let Some(cache) = self.shadow_cache.as_mut().filter(|cache| cache.enabled)
+        if let Some(cache) = self.shadow_cache.as_mut()
             && draws.iter().any(|draw| matches!(draw, Draw::Shadow(_)))
             && cache.make_page()
         {
@@ -4922,7 +4911,11 @@ impl<'a> Batches<'a> {
                 self.push_any_quad(route, (rect, kind, source, inside), color, 0, None, Some(texture));
             }
             Draw::Shadow(shadow) => {
-                if self.add_analytic_shadow(shadow) || self.add_fill_shadow(shadow) {
+                let axis_aligned = shadow.transform.scales_and_translates();
+                if (!axis_aligned && self.add_analytic_shadow(shadow))
+                    || self.add_fill_shadow(shadow)
+                    || (axis_aligned && self.add_analytic_shadow(shadow))
+                {
                     return;
                 }
                 let limits = shadow::Limits::new(self.scissor, space, self.max_region_side);
@@ -6547,7 +6540,7 @@ impl<'a> Batches<'a> {
     }
 
     /// Adds a shadow whose value the fill pipelines compute, see `shadow::plan_analytic()`, in the batch of the fills
-    /// around it. Returns false if it is not such a shadow, which leaves it to the cache and to `shadow::plan()`.
+    /// around it.
     #[inline(never)]
     fn add_analytic_shadow(&mut self, shadow: &'a Shadow<'a>) -> bool {
         let Some(planned) = shadow::plan_analytic(shadow) else {

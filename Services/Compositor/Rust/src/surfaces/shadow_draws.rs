@@ -8,8 +8,7 @@
 //! radius, divided as whole numbers, as the player divides it.
 //!
 //! - PaintOuterBoxShadow: the shadow rect with its radii, blurred, outside the rounded rect of the box.
-//! - PaintInnerBoxShadow: the outer shadow rect without the inner shadow rect, blurred, inside the rounded rect of the
-//!   box. The outer shadow rect reaches past the blur around the inner one, so the coverage of the ring is exact.
+//! - PaintInnerBoxShadow: the inverse of the blurred hole, inside the rounded rect of the box.
 //! - PaintPathBoxShadow: the shape of the shadow moved by the offset, blurred, outside the shape of the box. For an
 //!   inner shadow: a rect that reaches past the blur around the shape, without the moved shape of the shadow, blurred,
 //!   inside the shape of the box. A path that outlines a rounded rect is that rounded rect, as for a fill of the path,
@@ -41,7 +40,7 @@ use crate::surfaces::shape_draws::{
 };
 use compositor_renderer::{
     Atlas, BlendMode, Color as GpuColor, CornerRadii, Coverage, CoverageOp, Draw, FillRule, MaskPlacement, PathElement,
-    Point, Rect, RoundedRect, Shadow, ShadowClip, ShadowShape, Transform,
+    Point, Rect, RoundedRect, Shadow, ShadowClip, ShadowShape, Transform, effective_shadow_sigma,
 };
 use libcompositing_rust::display_list::commands::{
     PaintInnerBoxShadow, PaintOuterBoxShadow, PaintPathBoxShadow, PaintTextShadow, TextShadowLayer,
@@ -58,9 +57,9 @@ const LONGEST_REGION_SIDE: i64 = 4096;
 #[derive(Clone, Debug)]
 pub enum ShadowDrawShape {
     RoundedRect(RoundedRect),
-    Ring {
-        outer: RoundedRect,
-        inner: RoundedRect,
+    Inset {
+        bounds: Rect,
+        hole: RoundedRect,
     },
     Coverage(Rc<Coverage>),
     /// Masks of the atlas of glyphs.
@@ -112,9 +111,9 @@ impl ShadowDraw {
     pub fn as_shadow<'a>(&'a self, atlas: &'a Atlas) -> Shadow<'a> {
         let shape = match &self.shape {
             ShadowDrawShape::RoundedRect(rounded) => ShadowShape::RoundedRect(*rounded),
-            ShadowDrawShape::Ring { outer, inner } => ShadowShape::Ring {
-                outer: *outer,
-                inner: *inner,
+            ShadowDrawShape::Inset { bounds, hole } => ShadowShape::Inset {
+                bounds: *bounds,
+                hole: *hole,
             },
             ShadowDrawShape::Coverage(coverage) => ShadowShape::Coverage(coverage),
             ShadowDrawShape::Masks(masks) => ShadowShape::Masks { atlas, masks },
@@ -232,9 +231,8 @@ impl ShadowDraw {
             })
         };
         match &self.shape {
-            ShadowDrawShape::RoundedRect(rounded) | ShadowDrawShape::Ring { outer: rounded, .. } => {
-                of_rect(rounded.rect)
-            }
+            ShadowDrawShape::RoundedRect(rounded) => of_rect(rounded.rect),
+            ShadowDrawShape::Inset { bounds, .. } => of_rect(*bounds),
             ShadowDrawShape::Coverage(coverage) => {
                 let clip = coverage.clip();
                 let (x, y) = (i64::from(clip.x), i64::from(clip.y));
@@ -365,7 +363,7 @@ pub(super) fn unblurred_outer_box_shadow(
 }
 
 /// An inner box shadow without a blur: the box without the inner shadow rect.
-pub(super) fn unblurred_inner_box_shadow(
+fn unblurred_inner_box_shadow(
     context: &mut ShapeContext<'_>,
     command: &PaintInnerBoxShadow,
     out: &mut Shapes,
@@ -407,21 +405,33 @@ pub(super) fn outer_box_shadow(
 pub(super) fn inner_box_shadow(
     context: &mut ShapeContext<'_>,
     command: &PaintInnerBoxShadow,
+    shapes: &mut Shapes,
     out: &mut Vec<ShadowDraw>,
 ) -> Result<(), LeafFallback> {
     if command.color.alpha() == 0 {
         return Ok(());
     }
+    if is_unblurred(command.blur_radius) || command.inner_shadow_rect.is_empty() {
+        return unblurred_inner_box_shadow(context, command, shapes);
+    }
     let placing = BoxPlacing::new(context, to_gpu_float_rect(command.outer_shadow_rect))?;
+    let bounds = placing.rounded(command.outer_shadow_rect, Default::default()).rect;
     let draw = placing.draw(
-        ShadowDrawShape::Ring {
-            outer: placing.rounded(command.outer_shadow_rect, command.content_corner_radii),
-            inner: placing.rounded(command.inner_shadow_rect, command.inner_shadow_corner_radii),
+        ShadowDrawShape::Inset {
+            bounds,
+            hole: placing.rounded(command.inner_shadow_rect, command.inner_shadow_corner_radii),
         },
         sigma_of(command.blur_radius),
         command.color,
         ShadowDrawClip::InsideRoundedRect(placing.rounded(command.device_content_rect, command.content_corner_radii)),
     );
+    let middle = (
+        0.5 * (f64::from(bounds.x) + f64::from(bounds.x + bounds.width)),
+        0.5 * (f64::from(bounds.y) + f64::from(bounds.y + bounds.height)),
+    );
+    if !draw.device_sigma.is_nan() && effective_shadow_sigma(&draw.transform, draw.sigma, middle) == 0.0 {
+        return unblurred_inner_box_shadow(context, command, shapes);
+    }
     checked(draw, context, out)
 }
 

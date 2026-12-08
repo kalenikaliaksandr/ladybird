@@ -2678,14 +2678,13 @@ impl<'a> GpuPainter<'a> {
             }
             T::PaintInnerBoxShadow => {
                 let shadow = command::<PaintInnerBoxShadow>(call).ok_or(LeafFallback::Shape)?;
-                if shadow_draws::is_unblurred(shadow.blur_radius) {
-                    return self.native_shapes(placement, |context, out| {
-                        shadow_draws::unblurred_inner_box_shadow(context, &shadow, out)
-                    });
-                }
-                self.with_shape_context(placement, |context, _, out| {
-                    shadow_draws::inner_box_shadow(context, &shadow, out)
+                self.shapes.clear();
+                self.with_shape_context(placement, |context, shapes, out| {
+                    shadow_draws::inner_box_shadow(context, &shadow, shapes, out)
                 })?;
+                if !self.shapes.draws.is_empty() {
+                    return self.finish_shapes(placement);
+                }
             }
             T::PaintPathBoxShadow => {
                 let shadow = command::<PaintPathBoxShadow>(call).ok_or(LeafFallback::Shape)?;
@@ -2847,6 +2846,10 @@ impl<'a> GpuPainter<'a> {
         }
         self.shapes.clear();
         self.with_shape_context(placement, |context, shapes, _| build(context, shapes))?;
+        self.finish_shapes(placement)
+    }
+
+    fn finish_shapes(&self, placement: &Placement) -> Result<Option<(Placement, NativeDraw)>, LeafFallback> {
         if self.shapes.draws.is_empty() {
             return Ok(None);
         }

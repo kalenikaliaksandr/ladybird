@@ -54,6 +54,7 @@ pub use pixels::{premultiply_rgba_to_bgra, unpremultiply_bgra_to_rgba};
 pub use renderer::{
     ImageError, MemoryReport, PendingReadBack, ReadbackError, RenderStats, Renderer, TEXTURE_FORMAT, Texture,
 };
+pub use shadow::effective_shadow_sigma;
 pub use shadow_cache::ShadowCacheCounters;
 pub use source_color::{
     Chromaticities, ColorSpace, MAX_TABLE_SAMPLES, ParametricCurve, TransferFunction, srgb_to_xyz_d50, to_xyz_d50_of,

@@ -407,12 +407,11 @@ fn bounds_with_margin(rect: Rect, transform: &Transform, limit: Edges, margin: i
     Some(edges)
 }
 
-/// The sigma of a blur in target pixels for a sigma in local units, as Skia's mask filter scales it: by the geometric
-/// mean of the lengths that the transform gives to the local x and y units. Under a transform with perspective, the
-/// lengths are those at `middle`.
-pub(crate) fn device_sigma(transform: &Transform, sigma: f32, middle: (f64, f64)) -> f64 {
+/// The sigma applied in target pixels, or zero when no blur is applied. Under perspective, the scale is at `middle`
+/// in local space.
+pub fn effective_shadow_sigma(transform: &Transform, sigma: f32, middle: (f64, f64)) -> f64 {
     let (unit_x, unit_y) = unit_lengths(transform, middle);
-    f64::from(sigma) * (unit_x * unit_y).sqrt()
+    blur::applied_sigma(f64::from(sigma) * (unit_x * unit_y).sqrt())
 }
 
 /// The lengths in target pixels that the transform gives to the local x and y units: at the origin, or at `middle` under
@@ -690,11 +689,16 @@ fn plan_raster<'a>(
             let (rect, radii) = clamped(rounded);
             JobShape::RoundedRect { rect, radii, transform }
         }
-        ShadowShape::Ring { outer, inner } => JobShape::Ring {
-            outer: clamped(outer),
-            inner: clamped(inner),
-            transform,
-        },
+        ShadowShape::Inset { bounds, hole } => {
+            let ShadowClip::InsideRoundedRect(clip) = shadow.clip else {
+                return Ok(None);
+            };
+            JobShape::Ring {
+                outer: (bounds, clamped_radii(clip.radii, bounds)),
+                inner: clamped(hole),
+                transform,
+            }
+        }
         ShadowShape::Coverage(coverage) => JobShape::Coverage(coverage),
         ShadowShape::Masks { atlas, masks } if atlas.format() == AtlasFormat::Mask => JobShape::Masks { atlas, masks },
         ShadowShape::Masks { .. } => return Ok(None),
@@ -710,7 +714,7 @@ fn plan_raster<'a>(
     }) else {
         return Ok(None);
     };
-    let sigma = blur::applied_sigma(device_sigma(&shadow.transform, shadow.sigma, middle));
+    let sigma = effective_shadow_sigma(&transform, shadow.sigma, middle);
     let scale = blur::level_scale(sigma);
     // A rect whose sides stay parallel to the target has a closed form, whose profile reaches 3 sigma. Other shapes
     // are blurred with a kernel.
@@ -875,11 +879,7 @@ pub(crate) struct AnalyticShadow {
 }
 
 /// Plans a shadow whose value the fill pipelines compute at each pixel, with no region and no pass: a rounded rect with
-/// any radii, with no clip or with a rounded rect as its clip, and an inner shadow, a ring whose outer rounded rect
-/// covers the blur of every pixel inside the clip, as 1 minus the value of its inner rounded rect. Only under a
-/// transform that is not a scale and a translation: such a transform changes the pixels of a shadow with each angle,
-/// so a region would be made again in each frame. Under a scale and a translation, a region of the cache, made once,
-/// costs less to draw. Returns None for the other shadows, and for those that draw nothing.
+/// any radii, with no clip or with a rounded rect as its clip. An inner shadow uses 1 minus the value of its hole.
 ///
 /// The blur is applied in local space along the local axes. At each pixel, the sigma of each axis is the one that gives
 /// the sigma in target pixels of `plan()` across the edges of that axis, see primitives.wgsl. Under a transform that
@@ -893,12 +893,12 @@ pub(crate) struct AnalyticShadow {
 pub(crate) fn plan_analytic(shadow: &Shadow<'_>) -> Option<AnalyticShadow> {
     let transform = shadow.transform;
     let color = shadow.color.premultiplied();
-    if transform.scales_and_translates() || color[3] <= 0.0 {
+    if color[3] <= 0.0 {
         return None;
     }
-    let (shape, outer) = match shadow.shape {
+    let (shape, inset) = match shadow.shape {
         ShadowShape::RoundedRect(rounded) => (rounded, None),
-        ShadowShape::Ring { outer, inner } => (inner, Some(outer)),
+        ShadowShape::Inset { bounds, hole } => (hole, Some(bounds)),
         ShadowShape::Coverage(_) | ShadowShape::Masks { .. } => return None,
     };
     let clip = match shadow.clip {
@@ -913,16 +913,18 @@ pub(crate) fn plan_analytic(shadow: &Shadow<'_>) -> Option<AnalyticShadow> {
         ShadowClip::OutsideRoundedRect(rounded) => Some((rounded, false)),
         ShadowClip::InsideCoverage(_) | ShadowClip::OutsideCoverage(_) => return None,
     };
-    // An inner shadow needs its clip inside the box, which keeps it away from the outer rounded rect.
-    if shape.rect.is_empty_or_invalid() || (outer.is_some() && !matches!(clip, Some((_, true)))) {
+    if shape.rect.is_empty_or_invalid() || (inset.is_some() && !matches!(clip, Some((_, true)))) {
         return None;
     }
     let origin = LocalOrigin::of(shape.rect, &transform);
     let transform = origin.transform(&transform);
-    let (shape, outer) = (origin.rounded(shape), outer.map(|outer| origin.rounded(outer)));
+    let shape = origin.rounded(shape);
     let clip = clip.map(|(rounded, inside)| (origin.rounded(rounded), inside));
     let projection = Projection::new(&transform)?;
-    let [left, top, right, bottom] = outer.unwrap_or(shape).rect.edges().map(f64::from);
+    let [left, top, right, bottom] = inset
+        .map_or(shape.rect, |bounds| origin.rect(bounds))
+        .edges()
+        .map(f64::from);
     let (unit_x, unit_y) = unit_lengths(&transform, (0.5 * (left + right), 0.5 * (top + bottom)));
     let sigma = blur::applied_sigma(f64::from(shadow.sigma) * (unit_x * unit_y).sqrt());
     if sigma <= 0.0 {
@@ -933,7 +935,7 @@ pub(crate) fn plan_analytic(shadow: &Shadow<'_>) -> Option<AnalyticShadow> {
     let width = f64::from(shape.rect.width) * unit_x;
     let height = f64::from(shape.rect.height) * unit_y;
     let closed_form =
-        outer.is_none() && clamped_radii(shape.radii, shape.rect).is_none() && has_closed_form(width, height, sigma);
+        inset.is_none() && clamped_radii(shape.radii, shape.rect).is_none() && has_closed_form(width, height, sigma);
     let continuous = if closed_form {
         sigma
     } else {
@@ -941,7 +943,7 @@ pub(crate) fn plan_analytic(shadow: &Shadow<'_>) -> Option<AnalyticShadow> {
     };
     // The pixels that the blur in target pixels reaches are those around the shape, or for an inner shadow around its
     // clip, which holds the drawn pixels.
-    let drawn = match (outer, clip) {
+    let drawn = match (inset, clip) {
         (Some(_), Some((rounded, _))) => rounded.rect,
         _ => shape.rect,
     };
@@ -973,7 +975,7 @@ pub(crate) fn plan_analytic(shadow: &Shadow<'_>) -> Option<AnalyticShadow> {
             clip_edges[3] + pixel_y,
         ];
         if is_inside {
-            quad = if outer.is_some() {
+            quad = if inset.is_some() {
                 grown
             } else {
                 intersect_f64(quad, grown)?
@@ -984,45 +986,6 @@ pub(crate) fn plan_analytic(shadow: &Shadow<'_>) -> Option<AnalyticShadow> {
     }
     if !quad.iter().all(|edge| edge.is_finite()) || !(quad[0] < quad[2] && quad[1] < quad[3]) {
         return None;
-    }
-    if let Some(outer) = outer {
-        // The outer rounded rect must cover the blur of each pixel of the quad: the quad grown by the reach. Both are
-        // convex, so the corners of the grown quad must lie inside the outer rounded rect.
-        let (radii_x, radii_y) = clamped_radii(outer.radii, outer.rect).unwrap_or_default();
-        let [left, top, right, bottom] = outer.rect.edges().map(f64::from);
-        let grown = [
-            quad[0] - reach_x,
-            quad[1] - reach_y,
-            quad[2] + reach_x,
-            quad[3] + reach_y,
-        ];
-        let corners = [
-            (grown[0], grown[1]),
-            (grown[2], grown[1]),
-            (grown[2], grown[3]),
-            (grown[0], grown[3]),
-        ];
-        let covers = corners.iter().enumerate().all(|(corner, &(x, y))| {
-            let (rx, ry) = (f64::from(radii_x[corner]), f64::from(radii_y[corner]));
-            // The middle of the arc of the corner, and how far the point lies past it toward the corner.
-            let middle_x = if corner == 0 || corner == 3 {
-                left + rx
-            } else {
-                right - rx
-            };
-            let middle_y = if corner < 2 { top + ry } else { bottom - ry };
-            let past_x = if corner == 0 || corner == 3 {
-                middle_x - x
-            } else {
-                x - middle_x
-            };
-            let past_y = if corner < 2 { middle_y - y } else { y - middle_y };
-            let in_arc = past_x <= 0.0 || past_y <= 0.0 || (past_x / rx).powi(2) + (past_y / ry).powi(2) <= 1.0;
-            x >= left && x <= right && y >= top && y <= bottom && in_arc
-        });
-        if !covers {
-            return None;
-        }
     }
     // The quad is cut along every edge of the rect of the clip grown by the reach of a pixel, and of the boxes inside
     // it, into a grid. Neighbor cells share whole edges, which the GPU then rasterizes without gaps or overlaps, also
@@ -1076,7 +1039,7 @@ pub(crate) fn plan_analytic(shadow: &Shadow<'_>) -> Option<AnalyticShadow> {
         Some((_, false)) => CLIP_OUTSIDE_ROUNDED_RECT,
         None => 0,
     };
-    let mode = MODE_ANALYTIC | if outer.is_some() { MODE_INVERTED } else { 0 } | clip_kind << MODE_CLIP_SHIFT;
+    let mode = MODE_ANALYTIC | if inset.is_some() { MODE_INVERTED } else { 0 } | clip_kind << MODE_CLIP_SHIFT;
     let data = [
         shape.rect.edges(),
         radii_x,
@@ -1476,7 +1439,7 @@ pub(crate) fn plan_fill<'a>(
 ) -> Option<FillShadow<'a>> {
     let color = shadow.color.premultiplied();
     let transform = shadow.transform;
-    let is_rounded_rect = matches!(shadow.shape, ShadowShape::RoundedRect(_) | ShadowShape::Ring { .. });
+    let is_rounded_rect = matches!(shadow.shape, ShadowShape::RoundedRect(_) | ShadowShape::Inset { .. });
     if color[3] <= 0.0 || (is_rounded_rect && !transform.scales_and_translates()) {
         return None;
     }
@@ -1487,7 +1450,7 @@ pub(crate) fn plan_fill<'a>(
         data[2][0] = raster.sigma as f32;
         (None, MODE_CLOSED_FORM)
     } else {
-        let cache = cache.filter(|cache| cache.enabled && cache.page().is_some())?;
+        let cache = cache.filter(|cache| cache.page().is_some())?;
         let (shape, mode) = raster.cache_request(cache, &transform, &mut data, kernels)?;
         (Some(shape), mode)
     };
@@ -1528,9 +1491,7 @@ pub(crate) fn plan_fill<'a>(
     // The instance is in the local space of its clip, or else of its shape, near either.
     let origin = match (clip_shape, shadow.shape) {
         (Some((rect, _)), _) => LocalOrigin::of(rect, &instance_transform),
-        (None, ShadowShape::RoundedRect(rounded) | ShadowShape::Ring { outer: rounded, .. }) => {
-            LocalOrigin::of(rounded.rect, &instance_transform)
-        }
+        (None, ShadowShape::RoundedRect(rounded)) => LocalOrigin::of(rounded.rect, &instance_transform),
         (None, _) => LocalOrigin::ZERO,
     };
     let moved_transform = origin.transform(&instance_transform);

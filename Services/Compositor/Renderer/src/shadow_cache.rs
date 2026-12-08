@@ -165,7 +165,6 @@ struct Maker {
 }
 
 pub(crate) struct ShadowCache {
-    pub(crate) enabled: bool,
     pub(crate) page_writes: PageWrites,
     maker: Maker,
     /// The largest side of the page and the side of the scratch textures, for the limits of the device.
@@ -202,7 +201,6 @@ impl ShadowCache {
         page_writes: PageWrites,
     ) -> Self {
         Self {
-            enabled: true,
             page_writes,
             maker: Maker {
                 device: device.clone(),
