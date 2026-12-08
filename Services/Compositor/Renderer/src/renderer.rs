@@ -790,11 +790,21 @@ impl ClipSide {
     }
 }
 
-/// A texture that holds coverage bytes of paths, in rows of ALPHA_TEXTURE_WIDTH bytes, or gradient data, in rows of
-/// GRADIENT_TEXTURE_WIDTH texels.
+/// A texture that holds coverage bytes, gradient data or blur kernels.
 struct DataTexture {
     texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
+    uploaded: Vec<u8>,
+}
+
+impl DataTexture {
+    fn new(texture: wgpu::Texture, bind_group: wgpu::BindGroup) -> Self {
+        Self {
+            texture,
+            bind_group,
+            uploaded: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2888,7 +2898,7 @@ impl Renderer {
                 &self.origins.buffer,
                 (shadow_page, &self.bilinear_sampler),
             );
-            if let Some(old) = self.gradient_texture.replace(DataTexture { texture, bind_group }) {
+            if let Some(old) = self.gradient_texture.replace(DataTexture::new(texture, bind_group)) {
                 self.replaced.push(Replaced::Gradients(old.texture));
             }
         }
@@ -2905,7 +2915,7 @@ impl Renderer {
             counters.data_textures_made += 1;
             let texture = create_byte_texture(device, "compositor_renderer alphas", ALPHA_TEXTURE_WIDTH, height);
             let bind_group = create_quad_bind_group(device, &self.quad_bind_group_layout, &texture);
-            let alpha_texture = DataTexture { texture, bind_group };
+            let alpha_texture = DataTexture::new(texture, bind_group);
             if index < self.alpha_textures.len() {
                 let old = std::mem::replace(&mut self.alpha_textures[index], alpha_texture);
                 self.replaced.push(Replaced::Alphas(index, old.texture));
@@ -2926,7 +2936,7 @@ impl Renderer {
             counters.data_textures_made += 1;
             let texture = create_gradient_texture(device, KERNEL_TEXTURE_WIDTH, height);
             let bind_group = create_gradient_bind_group(device, &self.gradient_bind_group_layout, &texture);
-            if let Some(old) = self.kernel_texture.replace(DataTexture { texture, bind_group }) {
+            if let Some(old) = self.kernel_texture.replace(DataTexture::new(texture, bind_group)) {
                 self.replaced.push(Replaced::Kernels(old.texture));
             }
         }
@@ -2983,18 +2993,18 @@ impl Renderer {
         if let Some(buffer) = &self.filter_buffer {
             writer.vertex_buffer(buffer, filter_instances);
         }
-        if let Some(texture) = &self.gradient_texture {
-            writer.texel_rows(&texture.texture, gradient_row, gradient_texels);
+        if let Some(texture) = &mut self.gradient_texture {
+            writer.data_texture(texture, gradient_row, gradient_texels);
         }
         for (texture, bytes) in self
             .alpha_textures
-            .iter()
+            .iter_mut()
             .zip(&self.alpha_bytes[..self.used_alpha_textures])
         {
-            writer.texel_rows(&texture.texture, ALPHA_TEXTURE_WIDTH, bytes);
+            writer.data_texture(texture, ALPHA_TEXTURE_WIDTH, bytes);
         }
-        if let Some(texture) = &self.kernel_texture {
-            writer.texel_rows(&texture.texture, kernel_row, kernel_texels);
+        if let Some(texture) = &mut self.kernel_texture {
+            writer.data_texture(texture, kernel_row, kernel_texels);
         }
         if !self.origins.used.is_empty() {
             writer.buffer(&self.origins.buffer, &self.origins.bytes());
@@ -3005,8 +3015,12 @@ impl Renderer {
                 Replaced::Instances(kind, buffer) => writer.vertex_buffer(buffer, instance_data[*kind]),
                 Replaced::Blurs(buffer) => writer.vertex_buffer(buffer, blur_instances),
                 Replaced::Filters(buffer) => writer.vertex_buffer(buffer, filter_instances),
-                Replaced::Gradients(texture) => writer.texel_rows(texture, gradient_row, gradient_texels),
-                Replaced::Kernels(texture) => writer.texel_rows(texture, kernel_row, kernel_texels),
+                Replaced::Gradients(texture) => {
+                    writer.texel_rows(texture, gradient_row, gradient_texels);
+                }
+                Replaced::Kernels(texture) => {
+                    writer.texel_rows(texture, kernel_row, kernel_texels);
+                }
                 Replaced::Alphas(index, texture) => {
                     if let Some(bytes) = self.alpha_bytes[..self.used_alpha_textures].get(*index) {
                         writer.texel_rows(texture, ALPHA_TEXTURE_WIDTH, bytes);
@@ -4008,9 +4022,23 @@ impl DataWriter<'_> {
         }
     }
 
+    /// Uploads changed data. Keep a copy of small uploads with their texture so that a later frame can reuse the rows.
+    fn data_texture(&mut self, texture: &mut DataTexture, row_size: u32, bytes: &[u8]) {
+        const MAX_CACHED_BYTES: usize = 32 * 1024;
+        if bytes.is_empty() || texture.uploaded == bytes {
+            return;
+        }
+        if self.texel_rows(&texture.texture, row_size, bytes) && bytes.len() <= MAX_CACHED_BYTES {
+            texture.uploaded.clear();
+            texture.uploaded.extend_from_slice(bytes);
+        } else {
+            texture.uploaded = Vec::new();
+        }
+    }
+
     /// Writes the bytes that fit into the first rows of the texture, in rows of `row_size` bytes, in bands of rows that
-    /// fit a staging buffer. The last row is filled up with zeros.
-    fn texel_rows(&mut self, texture: &wgpu::Texture, row_size: u32, bytes: &[u8]) {
+    /// fit a staging buffer. The last row is filled up with zeros. Answers whether all copies were recorded.
+    fn texel_rows(&mut self, texture: &wgpu::Texture, row_size: u32, bytes: &[u8]) -> bool {
         let rows = bytes.len().div_ceil(row_size as usize).min(texture.height() as usize);
         let row_size = row_size as usize;
         let band_rows = (self.frame.staging.max_write() / row_size).max(1);
@@ -4027,7 +4055,7 @@ impl DataWriter<'_> {
                     staging.slice(band.len()..size).fill(0);
                 });
             let Some((staging, offset)) = staged else {
-                return;
+                return false;
             };
             frame.counters.copies += 1;
             self.encoder().copy_buffer_to_texture(
@@ -4056,6 +4084,7 @@ impl DataWriter<'_> {
                 },
             );
         }
+        true
     }
 }
 
