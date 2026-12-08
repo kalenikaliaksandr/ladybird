@@ -1798,7 +1798,7 @@ impl<'a> GpuPainter<'a> {
         let drawn = if matches!(self.clip.placement, Err(ClipFallback::MaskTooLarge)) {
             Err(LeafFallback::ClipNotRect)
         } else {
-            self.native_draw(&item.draw)
+            self.native_draw(&item.draw, None)
         };
         if self.given_up.is_some() {
             return;
@@ -1833,6 +1833,7 @@ impl<'a> GpuPainter<'a> {
     /// parts do not overlap, so each pixel gets the draw once.
     fn leaf_in_parts(&mut self, data: &PaintData<'_>, item: &Item<'_>, base: u32, level: &Level, row: usize) {
         let elements = self.chain_elements(data, item.clip, base, level);
+        let shadow_clip = self.clip.placement.as_ref().ok().map(|placement| placement.scissor);
         let max_texture_side = self.composition.max_texture_side();
         let mut parts = vec![self.clip.bounds];
         while let Some(part) = parts.pop() {
@@ -1848,7 +1849,7 @@ impl<'a> GpuPainter<'a> {
             let drawn = if matches!(self.clip.placement, Err(ClipFallback::MaskTooLarge)) {
                 Err(LeafFallback::ClipNotRect)
             } else {
-                self.native_draw(&item.draw)
+                self.native_draw(&item.draw, shadow_clip)
             };
             if self.given_up.is_some() {
                 return;
@@ -1862,7 +1863,12 @@ impl<'a> GpuPainter<'a> {
                 Ok(None) => {}
                 Err(reason)
                     if self.draws_in_parts(reason)
-                        && (part.right - part.left).max(part.bottom - part.top) > SMALLEST_LEAF_PART_SIDE =>
+                        && (part.right - part.left).max(part.bottom - part.top)
+                            > if reason == LeafFallback::ShadowTooLarge {
+                                1
+                            } else {
+                                SMALLEST_LEAF_PART_SIDE
+                            } =>
                 {
                     let (width, height) = (part.right - part.left, part.bottom - part.top);
                     let (first, second) = if width >= height {
@@ -2426,7 +2432,11 @@ impl<'a> GpuPainter<'a> {
     }
 
     /// The draw of an item, with where it lands, or None where it draws nothing. Fails where the GPU cannot draw it.
-    fn native_draw(&mut self, draw: &ItemDraw<'_>) -> Result<Option<(Placement, NativeDraw)>, LeafFallback> {
+    fn native_draw(
+        &mut self,
+        draw: &ItemDraw<'_>,
+        shadow_clip: Option<IntRect>,
+    ) -> Result<Option<(Placement, NativeDraw)>, LeafFallback> {
         let call = draw;
         if let ItemDraw::Command {
             command_type: DisplayListCommandType::BackdropFilterRegion,
@@ -2499,7 +2509,7 @@ impl<'a> GpuPainter<'a> {
                     | DisplayListCommandType::PaintTextShadow),
                 payload,
                 ..
-            } => self.native_shadows(call, command_type, payload, &placement, &state),
+            } => self.native_shadows(call, command_type, payload, &placement, &state, shadow_clip),
             &ItemDraw::Command {
                 command_type, payload, ..
             } => self.native_shape_command(call, command_type, payload, &placement),
@@ -2658,6 +2668,7 @@ impl<'a> GpuPainter<'a> {
         payload: &[u8],
         placement: &Placement,
         state: &FfiCanvasState,
+        shadow_clip: Option<IntRect>,
     ) -> Result<Option<(Placement, NativeDraw)>, LeafFallback> {
         use DisplayListCommandType as T;
         if placement.scissor.is_empty() {
@@ -2689,28 +2700,57 @@ impl<'a> GpuPainter<'a> {
             T::PaintPathBoxShadow => {
                 let shadow = command::<PaintPathBoxShadow>(call).ok_or(LeafFallback::Shape)?;
                 self.with_shape_context(placement, |context, _, out| {
+                    context.scissor = shadow_clip.unwrap_or(context.scissor);
                     shadow_draws::path_box_shadow(context, &shadow, payload, out)
                 })?;
             }
             _ => {
                 let shadow = command::<PaintTextShadow>(call).ok_or(LeafFallback::Shape)?;
-                self.native_text_shadow(&shadow, payload, state)?;
-                for draw in &self.shadow_draws {
-                    shadow_draws::renderer_draws(draw, placement.scissor)?;
-                }
+                let state = FfiCanvasState {
+                    device_clip: shadow_clip.unwrap_or(state.device_clip),
+                    ..*state
+                };
+                self.native_text_shadow(&shadow, payload, &state)?;
             }
         }
         if self.shadow_draws.is_empty() {
             return Ok(None);
         }
-        // Regions larger than half of what one render holds are drawn in parts, see `leaf_in_parts()`.
+        let budget = self.composition.list_budget();
+        let glyphs = self.composition.glyphs();
+        let clip = placement.scissor;
+        for draw in &mut self.shadow_draws {
+            let Some(requirements) = compositor_renderer::shadow_cache_requirements(
+                &draw.as_shadow(glyphs.atlas()),
+                shape_draws::to_gpu_int_rect(clip),
+                self.composition.max_texture_side(),
+                budget.coverage_bytes,
+            ) else {
+                continue;
+            };
+            if !requirements.fits {
+                if requirements.can_split && clip.width.max(clip.height) > 1 {
+                    return Err(LeafFallback::ShadowTooLarge);
+                }
+                continue;
+            }
+            let area = |rect: compositor_renderer::IntRect| rect.width as u64 * rect.height as u64;
+            let (width, height) = requirements.level_size;
+            let texels = 2 * u64::from(width) * u64::from(height)
+                + requirements.clip.map_or(0, area)
+                + if requirements.staging {
+                    area(requirements.source)
+                } else {
+                    0
+                };
+            draw.cache_cost = Some((requirements.upload_bytes, texels));
+        }
         let texels: u64 = self
             .shadow_draws
             .iter()
             .map(|shadow| shadow.region_texels(placement.scissor))
             .sum();
         let coverage_bytes: usize = self.shadow_draws.iter().map(ShadowDraw::coverage_bytes).sum();
-        let budget = self.composition.list_budget();
         if texels > budget.shadow_texels / 2 || coverage_bytes > budget.coverage_bytes / 2 {
             return Err(LeafFallback::ShadowTooLarge);
         }

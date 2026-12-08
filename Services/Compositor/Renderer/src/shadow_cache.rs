@@ -42,7 +42,7 @@ const PAGE_SIDE: u32 = 2048;
 const FIRST_PAGE_SIDE: u32 = 512;
 
 /// The side of each scratch texture, at most: the texels of new regions that one frame makes. 1 MiB of texels each.
-const SCRATCH_SIDE: u32 = 1024;
+pub(crate) const SCRATCH_SIDE: u32 = 1024;
 
 /// A page grows where the regions that this many frames read take more than half of it, see `ShadowCache::allocate()`.
 /// Regions that come back every few frames, as those of shapes at a few sub-pixel places in a resize, then stay.
@@ -195,6 +195,7 @@ pub(crate) struct ShadowCache {
     frame: u64,
     list: u64,
     retry_placement: bool,
+    retry_scratch: bool,
     /// The keys of the hash of the texels of shapes, random for each renderer.
     hash_keys: RandomState,
     /// Set when the room of the page is in pieces, see `allocate()`.
@@ -231,6 +232,7 @@ impl ShadowCache {
             frame: 0,
             list: 0,
             retry_placement: false,
+            retry_scratch: false,
             hash_keys: RandomState::new(),
             start_over: false,
             new: NewRegions::new(1),
@@ -241,6 +243,7 @@ impl ShadowCache {
     pub(crate) fn begin_list(&mut self, retry_placement: bool) -> bool {
         self.list += 1;
         self.retry_placement = retry_placement;
+        self.retry_scratch = retry_placement && !self.new.is_empty();
         self.make_page()
     }
 
@@ -414,17 +417,22 @@ impl ShadowCache {
             IntRect::new(corner.x, corner.y, width as i32, height as i32)
         };
         // The scratch textures first, so that a region that does not fit them evicts nothing from the page.
+        let scratch_full = if self.retry_scratch {
+            PlacementFailure::Pressure
+        } else {
+            PlacementFailure::Refused
+        };
         let scratch = self
             .new
             .places
             .allocate(size2(width as i32, height as i32))
-            .ok_or(PlacementFailure::Refused)?;
+            .ok_or(scratch_full)?;
         let staged = match staging {
             Some(size) => match self.new.staging.allocate(size2(size.0 as i32, size.1 as i32)) {
                 Some(allocation) => Some((allocation.id, rect_at(allocation.rectangle.min, size))),
                 None => {
                     self.new.places.deallocate(scratch.id);
-                    return Err(PlacementFailure::Refused);
+                    return Err(scratch_full);
                 }
             },
             None => None,

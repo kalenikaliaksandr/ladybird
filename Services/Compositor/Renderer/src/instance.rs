@@ -873,7 +873,7 @@ pub(crate) fn fill(
 pub(crate) fn shadow(
     quad: [f32; 4],
     (clip, holes): (Option<ClampedRoundedRect>, Option<[Edges; 2]>),
-    transform: &Transform,
+    (transform, target_quad): (&Transform, bool),
     color: [f32; 4],
     data: u32,
     target: &Target,
@@ -885,6 +885,12 @@ pub(crate) fn shadow(
         (rect.edges(), radii.unwrap_or_default())
     });
     let flags = SHADOW | data << PAINT_SHIFT | if clip.is_some() { FILTERED_OR_ANTIALIASED } else { 0 };
+    if target_quad {
+        let pixels = Projection::new(&Transform::IDENTITY).unwrap();
+        let mut instance = pixels.instance(target, (quad, rect), (radii_x, radii_y), color, flags);
+        instance.to_local = rows_to_f32(&projection.target_to_local);
+        return pixels.cut_parts(target, [(quad, instance)]);
+    }
     let instance = projection.instance(target, (quad, rect), (radii_x, radii_y), color, flags);
     let empty = [0.0; 4];
     // The box of whole pixels 1 pixel past the bounds of the clip, for a clip outside a rounded rect.

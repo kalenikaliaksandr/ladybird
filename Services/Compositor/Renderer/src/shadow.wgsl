@@ -89,7 +89,8 @@ fn fragment_main(input: Varyings) -> @location(0) vec4<f32> {
     }
     let position = vec2<f32>(pixel - varyings.mask_origin) + 0.5;
     var value = read_region(mask_texture, mask_sampler, position, varyings.mask_rect, vec2<u32>(varyings.params.y)).r;
-    let clip = varyings.params.x;
+    let clip = varyings.params.x & 255u;
+    value = select(value, 1.0 - value, (varyings.params.x & 256u) != 0u);
     if clip == CLIP_INSIDE_ROUNDED_RECT || clip == CLIP_OUTSIDE_ROUNDED_RECT {
         let to_local_rows = array<vec3<f32>, 3>(varyings.to_local_x, varyings.to_local_y, varyings.to_local_w);
         let shape = Shape(to_local_rows, varyings.clip, varyings.clip_radii_x, varyings.clip_radii_y);

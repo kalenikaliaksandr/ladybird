@@ -18,7 +18,7 @@ use crate::draw::{
 };
 use crate::filter::{self, FilterGraph, FilterInstance, FilterPass, FilterTextures, Geometry};
 use crate::frame::{self, FrameCounters, PendingFrame};
-use crate::geometry::{self, Edges, union};
+use crate::geometry::{self, Edges, edges_of, union};
 use crate::gpu;
 use crate::gradient::{Gradient, Prepared};
 use crate::image::{self, ImageInstance, ImageVariant, SourceTexture};
@@ -317,6 +317,8 @@ pub struct RenderStats {
     pub shadow_regions: u32,
     /// The render passes among `passes` that made those regions.
     pub shadow_passes: u32,
+    /// Shadows whose blur halo cannot fit in the cache scratch textures.
+    pub untileable_shadows: u32,
     /// Shadows that the fill pipelines drew from the cache of regions of shadows, and the regions that the list placed
     /// in the cache, which the next flush makes. See shadow_cache.rs.
     pub cached_shadows: u32,
@@ -2328,6 +2330,7 @@ impl Renderer {
             shadow_cache: self.shadow_cache.take(),
             shadow_retry: None,
             cached_shadows: 0,
+            untileable_shadows: 0,
             analytic_shadows: 0,
             cache_regions_placed: 0,
             kernels: std::mem::take(&mut self.kernels),
@@ -2505,6 +2508,7 @@ impl Renderer {
                 + batches.analytic_shadows,
             shadow_regions: shadow_passes.regions,
             cached_shadows: batches.cached_shadows,
+            untileable_shadows: batches.untileable_shadows,
             cache_regions_placed: batches.cache_regions_placed,
             clips: batches.clips.len() as u32,
             clip_masks: batches.clips.iter().filter(|clip| clip.page.is_some()).count() as u32,
@@ -4375,6 +4379,7 @@ struct Batches<'a> {
     shadow_cache: Option<ShadowCache>,
     shadow_retry: Option<PlacementFailure>,
     cached_shadows: u32,
+    untileable_shadows: u32,
     /// The shadows whose value the fill pipelines compute, see `add_analytic_shadow()`.
     analytic_shadows: u32,
     cache_regions_placed: u32,
@@ -4943,6 +4948,18 @@ impl<'a> Batches<'a> {
                         jobs,
                         outside,
                     })) => {
+                        if let Some(scissor) = geometry::to_int_rect(self.scissor)
+                            && let Some(cache) = &self.shadow_cache
+                            && shadow::shadow_cache_requirements(
+                                shadow,
+                                scissor,
+                                cache.max_region_side(),
+                                self.alpha_texture_capacity * MAX_ALPHA_TEXTURES / 2,
+                            )
+                            .is_some_and(|requirements| !requirements.fits && !requirements.can_split)
+                        {
+                            self.untileable_shadows += 1;
+                        }
                         let index = self.shadow_instances.len() as u32;
                         instance.set_draw_clip(self.clip_value());
                         self.shadow_instances.push(instance);
@@ -6584,7 +6601,8 @@ impl<'a> Batches<'a> {
     #[inline(never)]
     fn add_fill_shadow(&mut self, shadow: &'a Shadow<'a>) -> bool {
         let cache = self.shadow_cache.as_ref();
-        let Some(planned) = shadow::plan_fill(shadow, self.scissor, &mut self.kernels, cache) else {
+        let alpha_bytes = self.alpha_texture_capacity * MAX_ALPHA_TEXTURES / 2;
+        let Some(planned) = shadow::plan_fill(shadow, self.scissor, &mut self.kernels, cache, alpha_bytes) else {
             return false;
         };
         let texels = if planned.clip.is_some() { 6 } else { 4 };
@@ -6622,7 +6640,7 @@ impl<'a> Batches<'a> {
             let parts = instance::shadow(
                 planned.quad,
                 (planned.clip_shape, planned.holes),
-                &planned.transform,
+                (&planned.transform, planned.target_quad),
                 planned.color,
                 first,
                 &self.draw_target,
@@ -6698,7 +6716,7 @@ impl<'a> Batches<'a> {
         let job = &request.job;
         let kernel = job.kernel?;
         // The shape is drawn now, so its coverage bytes must fit now.
-        if job_alpha_bytes(job) > self.free_alpha_bytes() {
+        if job.alpha_bytes() > self.free_alpha_bytes() {
             return None;
         }
         let staging = job
@@ -6735,14 +6753,22 @@ impl<'a> Batches<'a> {
             &mut cache.new.shapes
         };
         let mut taken = std::mem::take(steps);
-        for subtract in [false, true] {
-            match job.shape {
-                JobShape::Masks { atlas, masks } if !subtract => {
-                    self.draw_masks_as_columns(&mut taken, atlas, masks, job.region, target, target_size);
-                }
-                JobShape::Masks { .. } => {}
-                _ => self.draw_job_shape(&mut taken, job, target, scale, target_size, subtract),
+        if job.needs_scissor {
+            taken.push(MaskStep::Scissor(target));
+        }
+        match job.shape {
+            JobShape::Masks { atlas, masks } => {
+                self.draw_masks_as_columns(&mut taken, atlas, masks, job.region, target, target_size);
             }
+            _ => self.draw_job_shape(&mut taken, job, target, scale, target_size),
+        }
+        if job.needs_scissor {
+            taken.push(MaskStep::Scissor(IntRect::new(
+                0,
+                0,
+                target_size.0 as i32,
+                target_size.1 as i32,
+            )));
         }
         *steps = taken;
         let new = &mut cache.new;
@@ -6798,9 +6824,12 @@ impl<'a> Batches<'a> {
         target_size: (u32, u32),
     ) {
         let (mut texels, mut columns) = (Vec::new(), Vec::new());
+        let bounds = edges_of(region);
         for mask in masks {
             texels.clear();
-            if !atlas.read_rows(mask.location, |row| texels.extend_from_slice(row)) {
+            if !shadow::mask_in_region(mask, bounds)
+                || !atlas.read_rows(mask.location, |row| texels.extend_from_slice(row))
+            {
                 continue;
             }
             let (width, height) = (mask.location.rect.width as usize, mask.location.rect.height as usize);
@@ -7041,9 +7070,7 @@ impl<'a> Batches<'a> {
             }
         }
 
-        // The shapes. Within a page, the regions do not overlap, so the draws of all jobs can be batched: first what is
-        // added, then what is subtracted. A ring's hole can reach past its region.
-        let needs_scissor = |job: &ShadowJob<'_>| job.needs_scissor || matches!(job.shape, JobShape::Ring { .. });
+        // The shapes of the regions of a page.
         for (page_index, page) in pages.iter_mut().enumerate() {
             let mut steps = std::mem::take(&mut page.steps);
             // Where each job of the page draws its shape, at which scale, and whether it needs a scissor rect.
@@ -7060,16 +7087,12 @@ impl<'a> Batches<'a> {
                     self.push_mask_zero(&mut steps, *target, page.size);
                 }
             }
-            for subtract in [false, true] {
-                for (job, target, scale) in on_page.iter().filter(|(job, _, _)| !needs_scissor(job)) {
-                    self.draw_job_shape(&mut steps, job, *target, *scale, page.size, subtract);
-                }
+            for (job, target, scale) in on_page.iter().filter(|(job, _, _)| !job.needs_scissor) {
+                self.draw_job_shape(&mut steps, job, *target, *scale, page.size);
             }
-            for (job, target, scale) in on_page.iter().filter(|(job, _, _)| needs_scissor(job)) {
+            for (job, target, scale) in on_page.iter().filter(|(job, _, _)| job.needs_scissor) {
                 steps.push(MaskStep::Scissor(*target));
-                for subtract in [false, true] {
-                    self.draw_job_shape(&mut steps, job, *target, *scale, page.size, subtract);
-                }
+                self.draw_job_shape(&mut steps, job, *target, *scale, page.size);
             }
             page.steps = steps;
         }
@@ -7158,8 +7181,7 @@ impl<'a> Batches<'a> {
         self.push_mask_quad(steps, MaskQuads::Multiply, quad, None, None);
     }
 
-    /// Adds the draws of the shape of a job into `target`, a rect of texels of a page at the level of `scale`: the
-    /// parts that are added, or with `subtract` those that are subtracted.
+    /// Adds the shape of a job to its region at the given scale.
     fn draw_job_shape(
         &mut self,
         steps: &mut Vec<MaskStep>,
@@ -7167,7 +7189,6 @@ impl<'a> Batches<'a> {
         target: IntRect,
         scale: u32,
         page_size: (u32, u32),
-        subtract: bool,
     ) {
         let region = job.region;
         let white = [1.0; 4];
@@ -7187,26 +7208,11 @@ impl<'a> Batches<'a> {
             JobShape::RoundedRect { rect, radii, transform } => {
                 let page = Target::whole(page_size);
                 let (rect, transform) = to_page(rect, &transform);
-                if !subtract && let Some(fitted) = instance::fill(rect, radii, &transform, white, 0, true, &page) {
+                if let Some(fitted) = instance::fill(rect, radii, &transform, white, 0, true, &page) {
                     self.push_mask_fill(steps, false, fitted.instance);
                 }
             }
-            JobShape::Ring {
-                outer,
-                inner,
-                transform,
-            } => {
-                let (rect, radii) = if subtract { inner } else { outer };
-                let page = Target::whole(page_size);
-                let (rect, transform) = to_page(rect, &transform);
-                if let Some(fitted) = instance::fill(rect, radii, &transform, white, 0, true, &page) {
-                    self.push_mask_fill(steps, subtract, fitted.instance);
-                }
-            }
             JobShape::Coverage(coverage) => {
-                if subtract {
-                    return;
-                }
                 let offset = (
                     i64::from(target.x) - i64::from(region.x),
                     i64::from(target.y) - i64::from(region.y),
@@ -7223,9 +7229,6 @@ impl<'a> Batches<'a> {
                 );
             }
             JobShape::Masks { atlas, masks } => {
-                if subtract {
-                    return;
-                }
                 for mask in masks {
                     let Some(texture) = atlas.texture_for(mask.location) else {
                         continue;
@@ -7366,13 +7369,6 @@ fn shadow_part_instances(parts: &[(u32, std::ops::Range<u32>)]) -> usize {
     parts.iter().map(|(_, range)| range.len()).sum()
 }
 
-/// The quads of a coverage with coverage bytes that have pixels in the region (left, top, right, bottom).
-/// The rect as edges.
-fn edges_of(rect: IntRect) -> Edges {
-    let (x, y) = (i64::from(rect.x), i64::from(rect.y));
-    [x, y, x + i64::from(rect.width), y + i64::from(rect.height)]
-}
-
 /// A quad that covers `rect` of a page of the size, without a paint and without a cut.
 fn page_quad(
     rect: IntRect,
@@ -7382,20 +7378,6 @@ fn page_quad(
     page_size: (u32, u32),
 ) -> Option<QuadInstance> {
     QuadInstance::new(rect, kind, source, color, 0, &Target::whole(page_size), false)
-}
-
-/// The coverage bytes that the shape of a job of the cache of shadows takes in the alpha textures: those of a path
-/// coverage, and those of glyph masks, which go there as columns of 4 bytes, see `Batches::draw_masks_as_columns()`.
-fn job_alpha_bytes(job: &ShadowJob<'_>) -> usize {
-    match job.shape {
-        JobShape::Coverage(coverage) => coverage.alpha_bytes(|_| true),
-        JobShape::Masks { atlas, masks } => masks
-            .iter()
-            .filter(|mask| atlas.texture_for(mask.location).is_some())
-            .map(|mask| mask.location.rect.width as usize * 4 * (mask.location.rect.height as usize).div_ceil(4))
-            .sum(),
-        JobShape::RoundedRect { .. } | JobShape::Ring { .. } => 0,
-    }
 }
 
 /// Returns true if the two rects share pixels.

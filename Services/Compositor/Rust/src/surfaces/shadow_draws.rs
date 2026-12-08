@@ -84,6 +84,7 @@ pub struct ShadowDraw {
     pub sigma: f32,
     pub color: GpuColor,
     pub clip: ShadowDrawClip,
+    pub cache_cost: Option<(usize, u64)>,
     /// The sigma in pixels of the target, which tells how far the blur reaches.
     pub device_sigma: f32,
 }
@@ -135,6 +136,9 @@ impl ShadowDraw {
     }
 
     pub fn coverage_bytes(&self) -> usize {
+        if let Some((bytes, _)) = self.cache_cost {
+            return bytes;
+        }
         let shape = match &self.shape {
             ShadowDrawShape::Coverage(coverage) => coverage.alphas().len(),
             _ => 0,
@@ -150,6 +154,9 @@ impl ShadowDraw {
 
     /// About how many texels of regions the shadow takes in the passes before a list, at most, see `bounds()`.
     pub fn region_texels(&self, scissor: IntRect) -> u64 {
+        if let Some((_, texels)) = self.cache_cost {
+            return texels;
+        }
         self.region(scissor).map_or(0, |(width, height, scale)| {
             let staging = matches!(self.shape, ShadowDrawShape::Coverage(_) | ShadowDrawShape::Masks(_)) && scale > 1;
             let level = (width / scale + 1) * (height / scale + 1);
@@ -309,6 +316,7 @@ impl BoxPlacing {
             sigma: self.scale.map_or(sigma, |scale| sigma * scale),
             color: gpu_color(color),
             clip,
+            cache_cost: None,
             device_sigma,
         }
     }
@@ -683,9 +691,14 @@ pub(super) fn path_box_shadow(
         sigma,
         color: gpu_color(command.color),
         clip,
+        cache_cost: None,
         device_sigma,
     };
-    checked(draw, context, out)
+    if device_sigma.is_nan() || device_sigma > LARGEST_SIGMA {
+        return Err(LeafFallback::ShadowLargeBlur);
+    }
+    out.push(draw);
+    Ok(())
 }
 
 /// What a text shadow needs of the painter: the masks of the glyphs of the run at a translation, with the rect of a
@@ -734,6 +747,7 @@ pub(super) fn text_shadow(
             sigma: device_sigma,
             color: gpu_color(layer.color),
             clip: ShadowDrawClip::None,
+            cache_cost: None,
             device_sigma,
         });
     }

@@ -3320,6 +3320,7 @@ impl CanvasPlayer {
             sigma,
             color,
             clip: ShadowDrawClip::None,
+            cache_cost: None,
             device_sigma: sigma,
         };
         shadow_draws::renderer_draws(&draw, self.state.scissor).map_err(|_| Reason::Shadow)?;
@@ -3362,6 +3363,7 @@ impl CanvasPlayer {
             sigma,
             color: shadow_color,
             clip: ShadowDrawClip::None,
+            cache_cost: None,
             device_sigma: sigma,
         };
         shadow_draws::renderer_draws(&draw, self.state.scissor).map_err(|_| Reason::Shadow)?;

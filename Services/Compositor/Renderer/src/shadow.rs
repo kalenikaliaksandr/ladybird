@@ -17,9 +17,9 @@ use crate::atlas::{Atlas, AtlasFormat};
 use crate::blur::{self, KernelRef, KernelTable};
 use crate::coverage::Coverage;
 use crate::draw::{IntRect, MaskPlacement, Rect, RoundedRect, Shadow, ShadowClip, ShadowShape, Transform};
-use crate::geometry::{Edges, apply, intersect, outset, to_int_rect, union};
+use crate::geometry::{Edges, apply, edges_of, intersect, outset, to_int_rect, union};
 use crate::instance::{self, LocalOrigin, Projection, Target, clamped_radii, rows_to_f32};
-use crate::shadow_cache::{CacheKey, ShadowCache};
+use crate::shadow_cache::{CacheKey, SCRATCH_SIDE, ShadowCache};
 use ak::math::hypot;
 use bytemuck::{Pod, Zeroable};
 use std::hash::Hasher;
@@ -218,12 +218,6 @@ pub(crate) enum JobShape<'a> {
         radii: Option<([f32; 4], [f32; 4])>,
         transform: Transform,
     },
-    /// The first rounded rect minus the second one.
-    Ring {
-        outer: ClampedRoundedRect,
-        inner: ClampedRoundedRect,
-        transform: Transform,
-    },
     Coverage(&'a Coverage),
     Masks {
         atlas: &'a Atlas,
@@ -237,7 +231,7 @@ pub(crate) struct ShadowJob<'a> {
     pub(crate) shape: JobShape<'a>,
     /// The region in target pixels.
     pub(crate) region: IntRect,
-    /// The level of the blur, see blur.rs. Rounded rects and rings are drawn at the level. Coverage and masks are drawn
+    /// The level of the blur, see blur.rs. Rounded rects are drawn at the level. Coverage and masks are drawn
     /// at full resolution into a region of their own, which a prepare pass averages down to the level.
     pub(crate) scale: u32,
     pub(crate) kernel: Option<KernelRef>,
@@ -250,6 +244,19 @@ pub(crate) struct ShadowJob<'a> {
 }
 
 impl ShadowJob<'_> {
+    pub(crate) fn alpha_bytes(&self) -> usize {
+        let region = edges_of(self.region);
+        match self.shape {
+            JobShape::Coverage(coverage) => coverage.alpha_bytes(|rect| intersect(edges_of(rect), region).is_some()),
+            JobShape::Masks { atlas, masks } => masks
+                .iter()
+                .filter(|mask| mask_in_region(mask, region) && atlas.texture_for(mask.location).is_some())
+                .map(|mask| mask.location.rect.width as usize * 4 * (mask.location.rect.height as usize).div_ceil(4))
+                .sum(),
+            _ => 0,
+        }
+    }
+
     /// The size of the region at its level.
     pub(crate) fn level_size(&self) -> (u32, u32) {
         (
@@ -278,21 +285,14 @@ impl ShadowJob<'_> {
         if self.needs_scissor || self.is_clip {
             return None;
         }
-        let (shapes, count, transform) = match self.shape {
-            JobShape::RoundedRect { rect, radii, transform } => ([(rect, radii); 2], 1, transform),
-            JobShape::Ring {
-                outer,
-                inner,
-                transform,
-            } => ([outer, inner], 2, transform),
-            JobShape::Coverage(_) | JobShape::Masks { .. } => return None,
+        let JobShape::RoundedRect { rect, radii, transform } = self.shape else {
+            return None;
         };
-        let rounded_rects = &shapes[..count];
         let m = transform.elements.map(|row| row.map(f64::from));
         let kernel = self.kernel.map_or(u64::MAX, |kernel| {
             u64::from(kernel.first_texel) << 32 | u64::from(kernel.radius)
         });
-        // Under perspective, the shadows of rounded rects are analytic, see `plan_analytic()`.
+        // The relative position only describes this job without perspective.
         if !transform.is_affine() {
             return None;
         }
@@ -305,19 +305,19 @@ impl ShadowJob<'_> {
         // The linear part of the transform, and where the corner of the first rect lands from the corner of the
         // region.
         key.extend([m[0][0], m[0][1], m[1][0], m[1][1]].map(f64::to_bits));
-        let origin = rounded_rects[0].0;
-        let (x, y) = (f64::from(origin.x), f64::from(origin.y));
+        let (x, y) = (f64::from(rect.x), f64::from(rect.y));
         key.push((m[0][0] * x + m[0][1] * y + m[0][3] - f64::from(self.region.x)).to_bits());
         key.push((m[1][0] * x + m[1][1] * y + m[1][3] - f64::from(self.region.y)).to_bits());
-        for (rect, radii) in rounded_rects {
-            key.push(rounded_rects.len() as u64);
-            key.extend([f64::from(rect.x) - x, f64::from(rect.y) - y].map(f64::to_bits));
-            key.extend([rect.width, rect.height].map(|value| u64::from(value.to_bits())));
-            let (radii_x, radii_y) = radii.unwrap_or_default();
-            key.extend(radii_x.iter().chain(&radii_y).map(|value| u64::from(value.to_bits())));
-        }
+        key.extend([rect.width, rect.height].map(|value| u64::from(value.to_bits())));
+        let (radii_x, radii_y) = radii.unwrap_or_default();
+        key.extend(radii_x.iter().chain(&radii_y).map(|value| u64::from(value.to_bits())));
         Some(key)
     }
+}
+
+pub(crate) fn mask_in_region(mask: &MaskPlacement, region: Edges) -> bool {
+    let rect = mask.location.rect;
+    intersect(edges_of(IntRect::new(mask.x, mask.y, rect.width, rect.height)), region).is_some()
 }
 
 /// The instance of a shadow, and the jobs whose regions it reads, if any. A shadow outside a rounded rect can be drawn
@@ -565,6 +565,7 @@ enum RasterClip<'a> {
 
 struct RasterShadow<'a> {
     shape: JobShape<'a>,
+    inverted: bool,
     bounds: Edges,
     drawn: Edges,
     clip: Option<(u32, RasterClip<'a>)>,
@@ -575,43 +576,135 @@ struct RasterShadow<'a> {
     closed_form: Option<[f64; 4]>,
 }
 
+type CacheJobs<'a> = (ShadowJob<'a>, Option<ShadowJob<'a>>);
+
+/// The space for a shadow and its coverage clip in a new batch of cached regions.
+pub struct ShadowCacheRequirements {
+    pub source: IntRect,
+    pub scale: u32,
+    pub reach: u32,
+    pub level_size: (u32, u32),
+    pub clip: Option<IntRect>,
+    pub staging: bool,
+    pub upload_bytes: usize,
+    pub fits: bool,
+    pub can_split: bool,
+}
+
+/// The cache requirements of a shadow that uses a finite region in target pixels.
+pub fn shadow_cache_requirements(
+    shadow: &Shadow<'_>,
+    scissor: IntRect,
+    max_side: u32,
+    alpha_bytes: usize,
+) -> Option<ShadowCacheRequirements> {
+    let rounded = matches!(shadow.shape, ShadowShape::RoundedRect(_) | ShadowShape::Inset { .. });
+    if rounded && (shadow.transform.scales_and_translates() || plan_analytic(shadow).is_some()) {
+        return None;
+    }
+    let raster = plan_raster(shadow, edges_of(scissor), &mut KernelTable::default()).ok()??;
+    let side = SCRATCH_SIDE.min(max_side);
+    let ((job, clip), fits) = raster.cache_jobs(side, alpha_bytes)?;
+    Some(ShadowCacheRequirements {
+        source: job.region,
+        scale: raster.scale,
+        reach: raster.reach as u32,
+        level_size: job.level_size(),
+        clip: clip.map(|job| job.region),
+        staging: job.needs_staging(),
+        upload_bytes: job.alpha_bytes() + clip.map_or(0, |job| job.alpha_bytes()),
+        fits,
+        can_split: !job.needs_staging() || raster.reach * 2 < i64::from(side),
+    })
+}
+
 impl<'a> RasterShadow<'a> {
+    fn cache_jobs(&self, side: u32, alpha_bytes: usize) -> Option<(CacheJobs<'a>, bool)> {
+        let whole = outset(self.bounds, self.reach, self.reach);
+        let make = |region, cut| {
+            let clip = match self.clip {
+                Some((_, RasterClip::Coverage(coverage, bounds, used))) => {
+                    if cut { used } else { Some(bounds) }.and_then(|region| coverage_clip_job(coverage, bounds, region))
+                }
+                _ => None,
+            };
+            let job = ShadowJob {
+                shape: self.shape,
+                region,
+                scale: self.scale,
+                kernel: self.kernel,
+                needs_scissor: cut,
+                instance: 0,
+                is_clip: false,
+            };
+            let fits = job.fits_region(side)
+                && clip.is_none_or(|clip| {
+                    let (w, h) = job.level_size();
+                    let mut scratch = guillotiere::AtlasAllocator::new(guillotiere::size2(side as i32, side as i32));
+                    scratch.allocate(guillotiere::size2(w as i32, h as i32)).is_some()
+                        && scratch
+                            .allocate(guillotiere::size2(clip.region.width, clip.region.height))
+                            .is_some()
+                })
+                && job.alpha_bytes() + clip.map_or(0, |clip| clip.alpha_bytes()) <= alpha_bytes;
+            ((job, clip), fits)
+        };
+        let preferred = if matches!(self.shape, JobShape::RoundedRect { transform, .. } if !transform.scales_and_translates())
+        {
+            self.job(side).ok().flatten().map(|job| (job.region, job.needs_scissor))
+        } else {
+            to_int_rect(whole).map(|region| (region, false))
+        };
+        if let Some((region, cut)) = preferred {
+            let made = make(region, cut);
+            if made.1 {
+                return Some(made);
+            }
+        }
+        // Keep the sample grid of the whole shadow when a part cuts its region.
+        let scale = i64::from(self.scale);
+        let Some(cut) = intersect(whole, outset(self.drawn, self.reach, self.reach)) else {
+            return self
+                .inverted
+                .then(|| make(IntRect::new(self.drawn[0] as i32, self.drawn[1] as i32, 1, 1), true));
+        };
+        let aligned = std::array::from_fn(|i| {
+            let anchor = whole[i % 2];
+            let edge = cut[i] - anchor;
+            let edge = if i < 2 { edge } else { edge + scale - 1 };
+            anchor + edge.div_euclid(scale) * scale
+        });
+        Some(make(to_int_rect(intersect(whole, aligned)?)?, true))
+    }
+
     fn cache_request(
         &self,
         cache: &ShadowCache,
         transform: &Transform,
         data: &mut [[f32; 4]; 6],
         kernels: &mut KernelTable,
+        job: Option<ShadowJob<'a>>,
     ) -> Option<(CacheRequest<'a>, u32)> {
         let side = cache.max_region_side();
+        let mode = if self.inverted { MODE_INVERTED } else { 0 };
         let stretch = match self.shape {
-            JobShape::RoundedRect { rect, radii, .. } => Some(((rect, radii), 0)),
-            JobShape::Ring { inner, .. }
-                if self.kernel.is_some()
-                    && matches!(self.clip, Some((CLIP_INSIDE_ROUNDED_RECT, _)))
-                    && !inner.0.is_empty_or_invalid() =>
-            {
-                // An inner shadow is 1 minus the blurred coverage of its inner rounded rect.
-                // The outer rounded rect only bounds the drawn pixels.
-                Some((inner, MODE_INVERTED))
-            }
-            JobShape::Ring { .. } => return None,
-            JobShape::Coverage(_) | JobShape::Masks { .. } => None,
+            JobShape::RoundedRect { rect, radii, .. } if transform.scales_and_translates() => Some((rect, radii)),
+            _ => None,
         };
-        let (shape, mode) = if let Some(((rect, radii), mode)) = stretch {
+        let (shape, mode) = if let Some((rect, radii)) = stretch {
             (
                 stretched_request(self, in_target(rect, radii, transform)?, radii, data)?,
                 mode,
             )
         } else {
-            let mut job = self.job(true, side).ok()??;
+            let mut job = job?;
             if job.kernel.is_none() {
                 job.kernel = Some(kernels.kernel(0.0, 1)?);
             }
-            let kind = if matches!(job.shape, JobShape::Coverage(_)) {
-                KEY_COVERAGE
-            } else {
-                KEY_MASKS
+            let kind = match job.shape {
+                JobShape::Coverage(_) => KEY_COVERAGE,
+                JobShape::Masks { .. } => KEY_MASKS,
+                JobShape::RoundedRect { .. } => KEY_TRANSFORMED,
             };
             let (hash, length) = content_hash(&job.shape, self.bounds, cache.hasher());
             let key = [
@@ -619,34 +712,48 @@ impl<'a> RasterShadow<'a> {
                 self.sigma.to_bits(),
                 hash,
                 length,
-                0,
-                0,
+                if job.needs_scissor || kind == KEY_TRANSFORMED {
+                    key_pair(
+                        i64::from(job.region.x) - self.bounds[0],
+                        i64::from(job.region.y) - self.bounds[1],
+                    )
+                } else {
+                    0
+                },
+                if job.needs_scissor || kind == KEY_TRANSFORMED {
+                    key_pair(i64::from(job.region.width), i64::from(job.region.height))
+                } else {
+                    0
+                },
                 0,
                 0,
             ];
             data[1] = [1.0, 0.0, -(job.region.x as f32), job.scale as f32];
             data[2] = [0.0, 1.0, -(job.region.y as f32), 0.0];
-            (CacheRequest { key, job }, 0)
+            (CacheRequest { key, job }, mode)
         };
         shape.job.fits_region(side).then_some((shape, mode))
     }
 
     /// Keep a small region whole so it can be reused. A cut keeps a halo of input past the drawn pixels.
-    fn job(&self, whole_only: bool, side: u32) -> Result<Option<ShadowJob<'a>>, Dropped> {
+    fn job(&self, side: u32) -> Result<Option<ShadowJob<'a>>, Dropped> {
         if self.closed_form.is_some() {
             return Err(Dropped);
         }
         let whole = outset(self.bounds, self.reach, self.reach);
-        let Some(input) = intersect(self.bounds, outset(self.drawn, self.reach, self.reach)) else {
+        let input = intersect(self.bounds, outset(self.drawn, self.reach, self.reach));
+        if input.is_none() && !self.inverted {
             return Ok(None);
-        };
-        let cut = union(self.drawn, input);
+        }
+        let cut = input.map_or(
+            [self.drawn[0], self.drawn[1], self.drawn[0] + 1, self.drawn[1] + 1],
+            |input| union(self.drawn, input),
+        );
         let area = |edges: Edges| i128::from(edges[2] - edges[0]) * i128::from(edges[3] - edges[1]);
         let whole_is_cheap = area(whole) <= 2 * area(cut)
             || area(whole) <= i128::from(SMALL_REGION_TEXELS) * i128::from(self.scale).pow(2);
         let (region, input) = match to_int_rect(whole) {
-            Some(region) if whole_only || whole_is_cheap => (region, self.bounds),
-            _ if whole_only => return Err(Dropped),
+            Some(region) if whole_is_cheap => (region, Some(self.bounds)),
             _ => (to_int_rect(cut).ok_or(Dropped)?, input),
         };
         let job = ShadowJob {
@@ -654,7 +761,7 @@ impl<'a> RasterShadow<'a> {
             region,
             scale: self.scale,
             kernel: self.kernel,
-            needs_scissor: input != self.bounds,
+            needs_scissor: input != Some(self.bounds),
             instance: 0,
             is_clip: false,
         };
@@ -689,25 +796,27 @@ fn plan_raster<'a>(
             let (rect, radii) = clamped(rounded);
             JobShape::RoundedRect { rect, radii, transform }
         }
-        ShadowShape::Inset { bounds, hole } => {
-            let ShadowClip::InsideRoundedRect(clip) = shadow.clip else {
+        ShadowShape::Inset { hole, .. } => {
+            if !matches!(shadow.clip, ShadowClip::InsideRoundedRect(_)) {
                 return Ok(None);
-            };
-            JobShape::Ring {
-                outer: (bounds, clamped_radii(clip.radii, bounds)),
-                inner: clamped(hole),
-                transform,
             }
+            let (rect, radii) = clamped(hole);
+            JobShape::RoundedRect { rect, radii, transform }
         }
         ShadowShape::Coverage(coverage) => JobShape::Coverage(coverage),
         ShadowShape::Masks { atlas, masks } if atlas.format() == AtlasFormat::Mask => JobShape::Masks { atlas, masks },
         ShadowShape::Masks { .. } => return Ok(None),
     };
+    let inset = match shadow.shape {
+        ShadowShape::Inset { bounds, .. } => Some(bounds),
+        _ => None,
+    };
     let center = |[left, top, right, bottom]: [f64; 4]| (0.5 * (left + right), 0.5 * (top + bottom));
     let device = |bounds: Option<Edges>| bounds.map(|bounds| (bounds, center(bounds.map(|x| x as f64))));
     let Some((bounds, middle)) = (match shape {
-        JobShape::RoundedRect { rect, .. } | JobShape::Ring { outer: (rect, _), .. } => {
-            device_bounds(rect, &transform, scissor).map(|bounds| (bounds, center(rect.edges().map(f64::from))))
+        JobShape::RoundedRect { rect, .. } => {
+            let outer = inset.unwrap_or(rect);
+            device_bounds(outer, &transform, scissor).map(|bounds| (bounds, center(outer.edges().map(f64::from))))
         }
         JobShape::Coverage(coverage) => device(coverage_bounds(coverage)),
         JobShape::Masks { atlas, masks } => device(masks_bounds(atlas, masks)),
@@ -723,7 +832,7 @@ fn plan_raster<'a>(
             rect,
             radii: None,
             transform,
-        } if sigma > 0.0 => {
+        } if sigma > 0.0 && inset.is_none() => {
             axis_aligned(rect, &transform).filter(|rect| has_closed_form(rect[2] - rect[0], rect[3] - rect[1], sigma))
         }
         _ => None,
@@ -786,8 +895,13 @@ fn plan_raster<'a>(
             }
         }
     };
+    let bounds = match shadow.shape {
+        ShadowShape::Inset { hole, .. } => device_bounds(hole.rect, &transform, scissor).unwrap_or(bounds),
+        _ => bounds,
+    };
     Ok(Some(RasterShadow {
         shape,
+        inverted: inset.is_some(),
         bounds,
         drawn,
         clip,
@@ -848,11 +962,11 @@ pub(crate) fn plan<'a>(
     }
 
     let outside = outside.map(|(near, holes)| Outside { drawn, near, holes });
-    let Some(job) = raster.job(false, limits.max_region_side)? else {
+    let Some(job) = raster.job(limits.max_region_side)? else {
         return Ok(None);
     };
     instance.mask_origin = [job.region.x, job.region.y];
-    instance.params = [clip_kind, job.scale, 0, 0];
+    instance.params = [clip_kind | (u32::from(raster.inverted) << 8), job.scale, 0, 0];
     jobs[0] = Some(job);
     Ok(Some(Planned {
         instance,
@@ -1064,8 +1178,7 @@ const MAX_SCALE_CHANGE: f64 = 0.085;
 
 /// True if the computed value of a shadow is close to its blur in target pixels: if the correlation of the local axes
 /// stays within MAX_CORRELATION over the shape, the scale changes by at most MAX_SCALE_CHANGE over the reach of the
-/// blur, and all pixels that the blur reaches lie in front of the viewer. Other shadows take the regions of `plan()`,
-/// which blur in target pixels.
+/// blur, and all pixels that the blur reaches lie in front of the viewer. Other shadows blur in target pixels.
 ///
 /// The shader blurs each pixel in local space with the sigmas along local x and y that the size of that pixel in local
 /// units gives. The correlation of the two axes, the cosine of the angle between the gradients of local x and local y
@@ -1199,6 +1312,7 @@ const KEY_COVERAGE: u64 = 2;
 const KEY_MASKS: u64 = 3;
 /// The coverage of a clip, without a blur.
 const KEY_CLIP: u64 = 4;
+const KEY_TRANSFORMED: u64 = 5;
 
 /// The mode of a shadow that the fill pipelines draw, in its data. primitives.wgsl has the same values. The value is
 /// taken from 1: an inner shadow.
@@ -1219,6 +1333,7 @@ pub(crate) struct FillShadow<'a> {
     pub(crate) transform: Transform,
     /// The quad to draw, in local space, and the rounded rect of a clip in local space.
     pub(crate) quad: [f32; 4],
+    pub(crate) target_quad: bool,
     pub(crate) clip_shape: Option<ClampedRoundedRect>,
     /// For a clip outside a rounded rect: the pixels that it covers fully, see `instance::shadow()`.
     pub(crate) holes: Option<[Edges; 2]>,
@@ -1295,6 +1410,10 @@ fn stretch(low: f64, high: f64, corners: (f64, f64), scale: u32, radius: u32) ->
 }
 
 /// Two 32-bit values in one number of a key.
+fn key_pair(x: i64, y: i64) -> u64 {
+    u64::from(x as u32) << 32 | u64::from(y as u32)
+}
+
 fn pack(high: f32, low: f32) -> u64 {
     u64::from(high.to_bits()) << 32 | u64::from(low.to_bits())
 }
@@ -1347,7 +1466,20 @@ fn content_hash(shape: &JobShape<'_>, bounds: Edges, mut hasher: impl Hasher) ->
                 }
             }
         }
-        JobShape::RoundedRect { .. } | JobShape::Ring { .. } => {}
+        JobShape::RoundedRect { rect, radii, transform } => {
+            for value in [rect.x, rect.y, rect.width, rect.height]
+                .into_iter()
+                .chain(transform.elements.into_iter().flatten())
+            {
+                hasher.write_u32(value.to_bits());
+                length += 4;
+            }
+            let (x, y) = radii.unwrap_or_default();
+            for value in x.into_iter().chain(y) {
+                hasher.write_u32(value.to_bits());
+                length += 4;
+            }
+        }
     }
     (hasher.finish(), length)
 }
@@ -1436,14 +1568,22 @@ pub(crate) fn plan_fill<'a>(
     scissor: Edges,
     kernels: &mut KernelTable,
     cache: Option<&ShadowCache>,
+    alpha_bytes: usize,
 ) -> Option<FillShadow<'a>> {
     let color = shadow.color.premultiplied();
     let transform = shadow.transform;
     let is_rounded_rect = matches!(shadow.shape, ShadowShape::RoundedRect(_) | ShadowShape::Inset { .. });
-    if color[3] <= 0.0 || (is_rounded_rect && !transform.scales_and_translates()) {
+    let target_quad = is_rounded_rect && !transform.scales_and_translates();
+    if color[3] <= 0.0 {
         return None;
     }
     let raster = plan_raster(shadow, scissor, kernels).ok()??;
+    let (job, clip_job) = if !is_rounded_rect || target_quad {
+        let ((job, clip), fits) = raster.cache_jobs(cache?.max_region_side(), alpha_bytes)?;
+        fits.then_some((Some(job), clip))?
+    } else {
+        (None, None)
+    };
     let mut data = [[0.0; 4]; 6];
     let (shape, mode) = if let Some(rect) = raster.closed_form {
         data[0] = rect.map(|edge| edge as f32);
@@ -1451,7 +1591,7 @@ pub(crate) fn plan_fill<'a>(
         (None, MODE_CLOSED_FORM)
     } else {
         let cache = cache.filter(|cache| cache.page().is_some())?;
-        let (shape, mode) = raster.cache_request(cache, &transform, &mut data, kernels)?;
+        let (shape, mode) = raster.cache_request(cache, &transform, &mut data, kernels, job)?;
         (Some(shape), mode)
     };
     let mut instance_transform = if is_rounded_rect {
@@ -1477,14 +1617,39 @@ pub(crate) fn plan_fill<'a>(
         Some((_, RasterClip::Coverage(..))) if mode == MODE_CLOSED_FORM => {}
         Some((_, RasterClip::Coverage(coverage, bounds, _))) => {
             let cache = cache?;
-            let mut job = coverage_clip_job(coverage, bounds, bounds)?;
-            job.kernel = Some(kernels.kernel(0.0, 1)?);
-            if !job.fits_region(cache.max_region_side()) {
+            if let Some(mut job) = clip_job.or_else(|| {
+                (is_rounded_rect && !target_quad)
+                    .then(|| coverage_clip_job(coverage, bounds, bounds))
+                    .flatten()
+            }) {
+                if !job.fits_region(cache.max_region_side()) {
+                    return None;
+                }
+                job.kernel = Some(kernels.kernel(0.0, 1)?);
+                let (hash, length) = content_hash(&job.shape, bounds, cache.hasher());
+                let region = job.region;
+                let key = [
+                    KEY_CLIP,
+                    0,
+                    hash,
+                    length,
+                    if job.needs_scissor {
+                        key_pair(i64::from(region.x) - bounds[0], i64::from(region.y) - bounds[1])
+                    } else {
+                        0
+                    },
+                    if job.needs_scissor {
+                        key_pair(i64::from(region.width), i64::from(region.height))
+                    } else {
+                        0
+                    },
+                    0,
+                    0,
+                ];
+                clip = Some(CacheRequest { key, job });
+            } else if clip_kind == CLIP_INSIDE_COVERAGE {
                 return None;
             }
-            let (hash, length) = content_hash(&job.shape, bounds, cache.hasher());
-            let key = [KEY_CLIP, 0, hash, length, 0, 0, 0, 0];
-            clip = Some(CacheRequest { key, job });
         }
         None => {}
     }
@@ -1495,10 +1660,20 @@ pub(crate) fn plan_fill<'a>(
         (None, _) => LocalOrigin::ZERO,
     };
     let moved_transform = origin.transform(&instance_transform);
-    let quad = local_rect(raster.drawn, &moved_transform)?;
+    let quad = if target_quad {
+        raster.drawn.map(|edge| edge as f32)
+    } else {
+        local_rect(raster.drawn, &moved_transform)?
+    };
+    let clip_kind = if matches!(raster.clip, Some((CLIP_OUTSIDE_COVERAGE, _))) && clip.is_none() && clip_path.is_none()
+    {
+        0
+    } else {
+        clip_kind
+    };
     data[2][3] = (mode | clip_kind << MODE_CLIP_SHIFT) as f32;
     let holes = clip_shape
-        .filter(|_| clip_kind == CLIP_OUTSIDE_ROUNDED_RECT)
+        .filter(|_| !target_quad && clip_kind == CLIP_OUTSIDE_ROUNDED_RECT)
         .and_then(|(rect, radii)| {
             let (radii_x, radii_y) = radii.unwrap_or_default();
             crate::clip::covered_pixels(rect, radii_x, radii_y, &instance_transform)
@@ -1509,6 +1684,7 @@ pub(crate) fn plan_fill<'a>(
         clip_path,
         transform: moved_transform,
         quad,
+        target_quad,
         clip_shape: clip_shape.map(|(rect, radii)| (origin.rect(rect), radii)),
         holes,
         color,

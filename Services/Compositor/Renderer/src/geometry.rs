@@ -12,6 +12,11 @@ use crate::path::AffineTransform;
 /// Edges of a rect of pixels as (left, top, right, bottom). Wide, so that outsets do not overflow.
 pub(crate) type Edges = [i64; 4];
 
+pub(crate) fn edges_of(rect: IntRect) -> Edges {
+    let (x, y) = (i64::from(rect.x), i64::from(rect.y));
+    [x, y, x + i64::from(rect.width), y + i64::from(rect.height)]
+}
+
 /// The pixels in both, or None.
 #[inline]
 pub(crate) fn intersect(a: Edges, b: Edges) -> Option<Edges> {
