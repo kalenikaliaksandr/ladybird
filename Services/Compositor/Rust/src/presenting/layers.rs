@@ -25,12 +25,12 @@ use super::tiles::{
 };
 use super::window_server::{WhyMediaIsReplayed, WindowServerLayers};
 use super::{
-    ContextPresenting, FrameToPaint, NestedContexts, PresentingEnvironment, apply_raster_to_frame,
-    apply_raster_transform, composite_inside_effects_of_frame, inflated, replay_into, replay_with_scroll_offsets,
+    ContextPresenting, FrameToPaint, NestedContexts, PresentingEnvironment, composite_inside_effects_of_frame,
+    inflated, replay_into, replay_with_scroll_offsets,
 };
 use crate::layer_plan::LayerPlan;
-use crate::raster_host::{LiveContent, RasterHost, SurfaceSampling};
-use crate::surfaces::painting_surface::PaintingSurface;
+use crate::raster_host::{LiveContent, SurfaceSampling};
+use crate::surfaces::painting_surface::{PaintingSurface, TargetState};
 use crate::window_server::PlannedSublayer;
 use libcompositing_rust::display_list::commands::{
     CanvasId, CompositorContextId, EffectNodeIndex, ImageFrameResourceId, SpatialNodeIndex, VideoSinkHandle,
@@ -62,7 +62,7 @@ use libcompositing_rust::visual_context::{
     EntriesWorkedOutAsRead, SpatialNodeTransforms, VisualContextTree, WorldTransformsWorkedOutAsRead,
 };
 use libgfx_rust::{
-    AffineTransform, Color, CornerRadii, FloatMatrix4x4, FloatPoint, IntPoint, IntRect, multiply_affine,
+    AffineTransform, Color, CornerRadii, FloatMatrix4x4, FloatPoint, FloatSize, IntPoint, IntRect, multiply_affine,
 };
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -703,24 +703,31 @@ fn space_to_frame_through(raster_to_frame: AffineTransform, space_to_frame: Spac
     })
 }
 
-/// Has what is drawn into the surface next go from the pixels of the raster to those of the frame, through
-/// `raster_to_frame` where the frame has one, and answers `damage_rect` of the frame in the pixels of the raster, and
-/// how tiles are sampled there.
-fn draw_from_pixels_of_raster(
-    raster: &RasterHost,
-    surface: &Rc<PaintingSurface>,
+fn raster_composite_state(
+    state: TargetState,
     raster_to_frame: Option<AffineTransform>,
     damage_rect: IntRect,
-) -> (IntRect, SurfaceSampling) {
+) -> (TargetState, IntRect, SurfaceSampling) {
     match raster_to_frame {
-        Some(raster_to_frame) => {
-            apply_raster_to_frame(raster, surface, raster_to_frame);
+        Some(transform) => {
+            debug_assert!(transform.b() == 0.0 && transform.c() == 0.0);
+            let state = state.transformed(
+                FloatSize {
+                    width: transform.a(),
+                    height: transform.d(),
+                },
+                FloatPoint {
+                    x: transform.e(),
+                    y: transform.f(),
+                },
+            );
             (
-                SpaceToFrame::Transform(raster_to_frame).rect_in_space(damage_rect),
+                state,
+                SpaceToFrame::Transform(transform).rect_in_space(damage_rect),
                 SurfaceSampling::Linear,
             )
         }
-        None => (damage_rect, SurfaceSampling::Nearest),
+        None => (state, damage_rect, SurfaceSampling::Nearest),
     }
 }
 
@@ -2024,7 +2031,6 @@ impl ContextPresenting {
         frame: &FrameToPaint<'_>,
         layer_update: &mut LayerUpdate,
     ) -> Vec<IntRect> {
-        let raster = env.raster;
         let viewport_rect = self.raster_rect();
         let (raster_scale, raster_translation) = (self.raster_scale, self.raster_translation);
         let surface_clear_color = frame.surface_clear_color();
@@ -2061,8 +2067,7 @@ impl ContextPresenting {
                     .as_ref()
                     .expect("a painted layer the frame shows has tile keys")
             };
-            // Replays the records within `record_spans`, or the whole list, into a target whose origin is that of the
-            // layer's space.
+            // Replays the records within `record_spans`, or the whole list, into a target in the layer's space.
             let replay = |target: &Rc<PaintingSurface>, record_spans: Option<&[ListSpan]>, gain_map_headroom| {
                 let geometry = &live_stack.geometry_by_space[raster_space_index.0]
                     .as_ref()
@@ -2079,8 +2084,10 @@ impl ContextPresenting {
                     effect_geometry_shared_among_replays: Some(&effect_geometry_by_raster_space[raster_space_index.0]),
                     ..ReplaySelection::default()
                 };
-                apply_raster_transform(raster, target, raster_scale, raster_translation);
-                replay_with_scroll_offsets(env, target, frame, selection, geometry.raster_scroll_offsets());
+                let state = target.target_state().transformed(raster_scale, raster_translation);
+                target.with_target_state(state, || {
+                    replay_with_scroll_offsets(env, target, frame, selection, geometry.raster_scroll_offsets());
+                });
             };
             if let LayerContent::OwnSurface { record_span } = layer.content {
                 if compositing.presentation == LayerPresentation::ShownByWindowServer {
@@ -2173,70 +2180,73 @@ impl ContextPresenting {
         if frame.frame_inputs.raster_to_frame.is_none() {
             damage_rect = layer_update.damage_grown_over_what_composited_effects_read(damage_rect);
         }
+        let raster_to_frame = frame.frame_inputs.raster_to_frame;
+        let window_server_shows_layers = layer_update.shown_by_window_server();
         let raster = env.raster;
-        let save_count = raster.save(surface);
-        raster.clip_rect(surface, damage_rect);
+        let state = surface.target_state().clipped(damage_rect);
+        if raster_to_frame.is_some() {
+            surface.with_target_state(state, || raster.clear(surface, frame.surface_clear_color()));
+        }
         // The layers, and what is painted straight from the list, are in the pixels of the raster. The overlays are in
         // those of the frame.
-        let save_count_outside_raster_to_frame = raster.save(surface);
-        if frame.frame_inputs.raster_to_frame.is_some() {
-            // The layers can leave pixels of the frame uncovered at its edges.
-            raster.clear(surface, frame.surface_clear_color());
-        }
-        let (damage_rect_in_raster, sampling) =
-            draw_from_pixels_of_raster(raster, surface, frame.frame_inputs.raster_to_frame, damage_rect);
-        if let Some(base_layer_compositing) = layer_update
-            .layers
-            .compositing_of_layers
-            .first()
-            .filter(|base_layer_compositing| base_layer_compositing.is_held_by_frame())
-        {
-            if self.layer_overlay.hides_layer(&base_layer_compositing.identity) {
-                raster.clear(surface, frame.surface_clear_color());
-            } else if self.layers.tiles.has_layer(&base_layer_compositing.identity) {
-                // The base layer replaces what is below it. Clear any pixels left outside a clipped base layer.
-                if base_layer_compositing.composite_clip.is_some() {
+        let (raster_state, damage_rect_in_raster, sampling) =
+            raster_composite_state(state, raster_to_frame, damage_rect);
+        surface.with_target_state(raster_state, || {
+            if let Some(base_layer_compositing) = layer_update
+                .layers
+                .compositing_of_layers
+                .first()
+                .filter(|base_layer_compositing| base_layer_compositing.is_held_by_frame())
+            {
+                if self.layer_overlay.hides_layer(&base_layer_compositing.identity) {
                     raster.clear(surface, frame.surface_clear_color());
+                } else if self.layers.tiles.has_layer(&base_layer_compositing.identity) {
+                    // The base layer replaces what is below it. Clear any pixels left outside a clipped base layer.
+                    if base_layer_compositing.composite_clip.is_some() {
+                        raster.clear(surface, frame.surface_clear_color());
+                    }
+                    self.layers.tiles.copy_into(
+                        raster,
+                        surface,
+                        damage_rect_in_raster,
+                        base_layer_compositing,
+                        sampling,
+                    );
                 }
-                self.layers
-                    .tiles
-                    .copy_into(raster, surface, damage_rect_in_raster, base_layer_compositing, sampling);
             }
-        }
-        self.composite_layers_above_base_of_stack(
-            env,
-            surface,
-            frame,
-            damage_rect_in_raster,
-            &layer_update.layers,
-            &layer_update.composited_filter_read_reach_by_layer,
-            LayersToComposite::HeldByFrame,
-        );
-        let window_server_shows_layers = layer_update.shown_by_window_server();
-        if !window_server_shows_layers {
-            let selection_painting_straight = ReplaySelection {
-                allows_lcd_text: layer_update.frame_allows_lcd_text,
-                ..Default::default()
-            };
-            for &rect_painted_straight in rects_painted_straight {
-                let damaged_rect_painted_straight = rect_painted_straight.intersected(damage_rect_in_raster);
-                if damaged_rect_painted_straight.is_empty() {
-                    continue;
+            self.composite_layers_above_base_of_stack(
+                env,
+                surface,
+                frame,
+                damage_rect_in_raster,
+                &layer_update.layers,
+                &layer_update.composited_filter_read_reach_by_layer,
+                LayersToComposite::HeldByFrame,
+            );
+            if !window_server_shows_layers {
+                let selection_painting_straight = ReplaySelection {
+                    allows_lcd_text: layer_update.frame_allows_lcd_text,
+                    ..Default::default()
+                };
+                for &rect_painted_straight in rects_painted_straight {
+                    let damaged_rect_painted_straight = rect_painted_straight.intersected(damage_rect_in_raster);
+                    if damaged_rect_painted_straight.is_empty() {
+                        continue;
+                    }
+                    let state = raster_state.clipped(damaged_rect_painted_straight);
+                    surface.with_target_state(state, || {
+                        raster.clear(surface, frame.surface_clear_color());
+                        let state = state.transformed(self.raster_scale, self.raster_translation);
+                        surface
+                            .with_target_state(state, || replay_into(env, surface, frame, selection_painting_straight));
+                    });
                 }
-                let save_count = raster.save(surface);
-                raster.clip_rect(surface, damaged_rect_painted_straight);
-                raster.clear(surface, frame.surface_clear_color());
-                self.apply_raster_transform(raster, surface);
-                replay_into(env, surface, frame, selection_painting_straight);
-                raster.restore_to_count(surface, save_count);
             }
-        }
-        raster.restore_to_count(surface, save_count_outside_raster_to_frame);
+        });
         if !window_server_shows_layers && paints_ui_overlays {
-            self.apply_raster_transform(raster, surface);
-            self.paint_overlays(env, surface, frame.frame_inputs);
+            let state = state.transformed(self.raster_scale, self.raster_translation);
+            surface.with_target_state(state, || self.paint_overlays(env, surface, frame.frame_inputs));
         }
-        raster.restore_to_count(surface, save_count);
         if !window_server_shows_layers {
             self.layers.window_server.did_paint_compositor_overlays_into_store();
         }
@@ -2254,31 +2264,35 @@ impl ContextPresenting {
         painted: &PaintedLayers,
     ) {
         let raster = env.raster;
-        let save_count = raster.save(surface);
-        let (damage_rect_in_raster, sampling) =
-            draw_from_pixels_of_raster(raster, surface, painted.raster_to_frame, damage_rect);
-        if let Some(base_layer_compositing) = painted
-            .compositing_of_layers
-            .first()
-            .filter(|base_layer_compositing| !base_layer_compositing.is_held_by_frame())
-        {
-            raster.clear(surface, frame.surface_clear_color());
-            if !self.layer_overlay.hides_layer(&base_layer_compositing.identity) {
-                self.layers
-                    .tiles
-                    .copy_into(raster, surface, damage_rect_in_raster, base_layer_compositing, sampling);
+        let (state, damage_rect_in_raster, sampling) =
+            raster_composite_state(surface.target_state(), painted.raster_to_frame, damage_rect);
+        surface.with_target_state(state, || {
+            if let Some(base_layer_compositing) = painted
+                .compositing_of_layers
+                .first()
+                .filter(|base_layer_compositing| !base_layer_compositing.is_held_by_frame())
+            {
+                raster.clear(surface, frame.surface_clear_color());
+                if !self.layer_overlay.hides_layer(&base_layer_compositing.identity) {
+                    self.layers.tiles.copy_into(
+                        raster,
+                        surface,
+                        damage_rect_in_raster,
+                        base_layer_compositing,
+                        sampling,
+                    );
+                }
             }
-        }
-        self.composite_layers_above_base_of_stack(
-            env,
-            surface,
-            frame,
-            damage_rect_in_raster,
-            painted,
-            &[],
-            LayersToComposite::ShownByWindowServer,
-        );
-        raster.restore_to_count(surface, save_count);
+            self.composite_layers_above_base_of_stack(
+                env,
+                surface,
+                frame,
+                damage_rect_in_raster,
+                painted,
+                &[],
+                LayersToComposite::ShownByWindowServer,
+            );
+        });
     }
 
     #[allow(clippy::too_many_arguments)]

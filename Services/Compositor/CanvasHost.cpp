@@ -8,6 +8,7 @@
 #include <Compositor/Canvas2DCommandPlayer.h>
 #include <Compositor/CanvasHost.h>
 #include <Compositor/CanvasSurfaceRegistry.h>
+#include <Compositor/CompositorCoreRustFFI.h>
 #include <Compositor/OpenGLContext.h>
 #include <Compositor/PaintingSurface.h>
 #include <Compositor/SkiaBackendContext.h>
@@ -391,8 +392,7 @@ Gfx::ShareableBitmap CanvasHost::read_back_surface(Gfx::PaintingSurface& surface
         return {};
 
     auto bitmap = bitmap_or_error.release_value();
-    surface.flush();
-    surface.read_into_bitmap(*bitmap, clipped_rect.location(), color_space);
+    surface.read_pixels(*bitmap, clipped_rect.location(), color_space);
     return Gfx::ShareableBitmap { move(bitmap), Gfx::ShareableBitmap::ConstructWithKnownGoodBitmap };
 }
 
@@ -409,8 +409,7 @@ Optional<Gfx::IntSize> CanvasHost::read_back_surface_into(Gfx::PaintingSurface& 
     auto bitmap = Gfx::Bitmap::create_wrapper(format, alpha_type, clipped_rect.size(), pitch, pixels.data());
     if (bitmap.is_error())
         return {};
-    surface.flush();
-    surface.read_into_bitmap(*bitmap.value(), clipped_rect.location(), color_space);
+    surface.read_pixels(*bitmap.value(), clipped_rect.location(), color_space);
     return clipped_rect.size();
 }
 

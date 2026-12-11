@@ -12,6 +12,7 @@
 #include <AK/GenericShorthands.h>
 #include <AK/Math.h>
 #include <Compositor/Canvas2DCommandPlayer.h>
+#include <Compositor/CompositorCoreRustFFI.h>
 #include <Compositor/FontSkia.h>
 #include <Compositor/PaintingSurface.h>
 #include <Compositor/SkiaBackendContext.h>
@@ -52,7 +53,7 @@ ErrorOr<NonnullOwnPtr<Canvas2DCommandPlayer>> Canvas2DCommandPlayer::create(RefP
 Canvas2DCommandPlayer::Canvas2DCommandPlayer(NonnullRefPtr<Gfx::PaintingSurface> surface, Gfx::ColorSpace const& color_space, Resolvers resolvers)
     : m_color_space(color_space)
     , m_surface(move(surface))
-    , m_initial_save_count(m_surface->canvas().save())
+    , m_initial_save_count(m_surface->host_canvas().save())
     , m_resolvers(move(resolvers))
 {
 }
@@ -142,7 +143,7 @@ sk_sp<SkImageFilter> Canvas2DCommandPlayer::image_filter_from(Canvas2DCompositin
 
 SkColorSpace* Canvas2DCommandPlayer::surface_color_space() const
 {
-    return m_surface->sk_surface().imageInfo().colorSpace();
+    return m_surface->host_view(RustFFI::SurfaceAccess::Write).imageInfo().colorSpace();
 }
 
 Optional<SkPaint> Canvas2DCommandPlayer::paint_from(Canvas2DPaint const& style, Canvas2DCompositing const& compositing) const
@@ -450,7 +451,7 @@ void Canvas2DCommandPlayer::play_command(Canvas2DFillPath const& command)
     if (!paint.has_value())
         return;
     paint->setAntiAlias(true);
-    draw_with_compositing(m_surface->canvas(), *paint, command.compositing, { .bounds = path.getBounds(), .is_one_path = true }, [&](SkCanvas& canvas, SkPaint const& paint) {
+    draw_with_compositing(m_surface->host_canvas(), *paint, command.compositing, { .bounds = path.getBounds(), .is_one_path = true }, [&](SkCanvas& canvas, SkPaint const& paint) {
         canvas.drawPath(path, paint);
     });
 }
@@ -473,7 +474,7 @@ void Canvas2DCommandPlayer::play_command(Canvas2DStrokePath const& command)
     paint->setStrokeJoin(Gfx::to_skia_join(command.join_style));
     paint->setStrokeMiter(command.miter_limit);
     paint->setPathEffect(SkDashPathEffect::Make({ dash_array.data(), dash_array.size() }, command.dash_offset));
-    draw_with_compositing(m_surface->canvas(), *paint, command.compositing, { .bounds = path.getBounds(), .is_one_path = true }, [&](SkCanvas& canvas, SkPaint const& paint) {
+    draw_with_compositing(m_surface->host_canvas(), *paint, command.compositing, { .bounds = path.getBounds(), .is_one_path = true }, [&](SkCanvas& canvas, SkPaint const& paint) {
         canvas.drawPath(path, paint);
     });
 }
@@ -546,7 +547,7 @@ void Canvas2DCommandPlayer::play_command(Canvas2DDrawGlyphRuns const& command)
     // NB: Not drawTextBlob(). Skia caches a drawn SkTextBlob once per subpixel origin, and finds a cached entry by
     //     scanning every entry of that blob. Canvas text is often redrawn at moving fractional positions, which
     //     piles up thousands of entries per blob and makes each draw scan all of them.
-    draw_with_compositing(m_surface->canvas(), *paint, command.compositing, { .bounds = glyph_bounds }, [&](SkCanvas& canvas, SkPaint const& paint) {
+    draw_with_compositing(m_surface->host_canvas(), *paint, command.compositing, { .bounds = glyph_bounds }, [&](SkCanvas& canvas, SkPaint const& paint) {
         auto draw_runs = [&](SkPaint const& run_paint) {
             for (auto const& run : skia_runs)
                 canvas.drawGlyphs({ run.glyph_ids.data(), run.glyph_ids.size() }, { run.glyph_positions.data(), run.glyph_positions.size() }, Gfx::to_skia_point(command.translation), run.font, run_paint);
@@ -573,7 +574,7 @@ void Canvas2DCommandPlayer::play_command(Canvas2DDrawGlyphRuns const& command)
 
 void Canvas2DCommandPlayer::clear_rect(Gfx::FloatRect const& rect, Gfx::Color color)
 {
-    auto& canvas = m_surface->canvas();
+    auto& canvas = m_surface->host_canvas();
     canvas.save();
     canvas.clipRect(Gfx::to_skia_rect(rect));
     SkPaint paint;
@@ -608,7 +609,7 @@ void Canvas2DCommandPlayer::play_command(Canvas2DDrawCanvas const& command)
     if (!source_surface)
         return;
 
-    auto image = source_surface->sk_image_snapshot<sk_sp<SkImage>>();
+    auto image = source_surface->host_view(RustFFI::SurfaceAccess::Read).makeImageSnapshot();
     if (!image)
         return;
     draw_image(*image, command.dst_rect, command.src_rect, command.scaling_mode, command.compositing);
@@ -652,7 +653,7 @@ void Canvas2DCommandPlayer::draw_image(SkImage const& image, Gfx::FloatRect cons
     paint.setImageFilter(image_filter_from(compositing));
     paint.setAlpha(static_cast<u8>(compositing.global_alpha * 255));
 
-    draw_with_compositing(m_surface->canvas(), paint, compositing, { .bounds = Gfx::to_skia_rect(dst_rect) }, [&](SkCanvas& canvas, SkPaint const& paint) {
+    draw_with_compositing(m_surface->host_canvas(), paint, compositing, { .bounds = Gfx::to_skia_rect(dst_rect) }, [&](SkCanvas& canvas, SkPaint const& paint) {
         canvas.drawImageRect(
             &image,
             Gfx::to_skia_rect(src_rect),
@@ -663,31 +664,32 @@ void Canvas2DCommandPlayer::draw_image(SkImage const& image, Gfx::FloatRect cons
     });
 }
 
+// NB: The commands that change the state of the canvas touch no pixels, so they do not need to make the pixels in memory current.
 void Canvas2DCommandPlayer::play_command(Canvas2DSetTransform const& command)
 {
-    m_surface->canvas().setMatrix(Gfx::to_skia_matrix(command.transform));
+    m_surface->host_view(RustFFI::SurfaceAccess::Draw).getCanvas()->setMatrix(Gfx::to_skia_matrix(command.transform));
 }
 
 void Canvas2DCommandPlayer::play_command(Canvas2DSave const&)
 {
-    m_surface->canvas().save();
+    m_surface->host_view(RustFFI::SurfaceAccess::Draw).getCanvas()->save();
 }
 
 void Canvas2DCommandPlayer::play_command(Canvas2DRestore const&)
 {
-    m_surface->canvas().restore();
+    m_surface->host_view(RustFFI::SurfaceAccess::Draw).getCanvas()->restore();
 }
 
 void Canvas2DCommandPlayer::play_command(Canvas2DClipPath const& command)
 {
     auto path = path_from(command.path_data);
     path.setFillType(Gfx::to_skia_path_fill_type(command.winding_rule));
-    m_surface->canvas().clipPath(path, SkClipOp::kIntersect, true);
+    m_surface->host_view(RustFFI::SurfaceAccess::Draw).getCanvas()->clipPath(path, SkClipOp::kIntersect, true);
 }
 
 void Canvas2DCommandPlayer::play_command(Canvas2DReset const&)
 {
-    auto& canvas = m_surface->canvas();
+    auto& canvas = *m_surface->host_view(RustFFI::SurfaceAccess::Draw).getCanvas();
     canvas.restoreToCount(m_initial_save_count);
     canvas.save();
 }
@@ -714,7 +716,7 @@ void Canvas2DCommandPlayer::play_command(Canvas2DClearCanvas const& command)
     }
 
     for (int y = 0; y < size.height(); y += strip_height)
-        m_surface->write_from_bitmap(*strip, { 0, y }, m_color_space);
+        m_surface->write_host_pixels(*strip, { 0, y }, m_color_space);
 }
 
 // https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-putimagedata
@@ -725,7 +727,7 @@ void Canvas2DCommandPlayer::play_command(Canvas2DPutImageFrame const& command)
     auto const* frame = m_resolvers.image_frame(command.frame_id.value());
     if (!frame)
         return;
-    m_surface->write_from_bitmap(*frame->bitmap_sharing_pixels(), command.position, frame->color_space());
+    m_surface->write_host_pixels(*frame->bitmap_sharing_pixels(), command.position, frame->color_space());
 }
 
 }
