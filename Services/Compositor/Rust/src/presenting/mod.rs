@@ -77,6 +77,7 @@ impl NestedContexts for NoCompositedContexts {
 }
 
 /// What presenting a frame of a context works with besides the context's own state.
+#[derive(Clone)]
 pub struct PresentingEnvironment<'a> {
     pub context_id: CompositorContextId,
     /// The remote layer that shows the context, if one does.
@@ -1445,7 +1446,7 @@ impl ContextPresenting {
             frame_inputs,
             frame_damage.layers,
         );
-        env.raster.flush(&surface);
+        env.raster.flush_surface_drawn_by_parent(&surface);
         self.surface_drawn_by_parent = Some(surface);
         self.presented_frame = Some(pending_frame.viewport_rect);
         self.pending_present_frame = None;
@@ -1637,10 +1638,12 @@ impl ContextPresenting {
         target: &Rc<PaintingSurface>,
         frame_inputs: &FrameInputs,
     ) {
-        frame_inputs.overlays.with_paint_source(|source| {
-            env.raster
-                .paint(env.context_id, target, PaintingResources::Overlays, false, source);
-        });
+        if !frame_inputs.overlays.bounds.is_empty() {
+            frame_inputs.overlays.with_paint_source(|source| {
+                env.raster
+                    .paint(env.context_id, target, PaintingResources::Overlays, false, source);
+            });
+        }
         let Some(layer_overlay_frame) = self.layer_overlay.latest_frame() else {
             return;
         };
