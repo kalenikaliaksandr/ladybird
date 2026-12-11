@@ -20,6 +20,11 @@ ConnectionFromClient::ConnectionFromClient(NonnullOwnPtr<IPC::Transport> transpo
     : IPC::ConnectionFromClient<CompositorControlClientEndpoint, CompositorControlServerEndpoint>(*this, move(transport), 1)
     , m_compositor_state(CompositorState::create(move(skia_backend_context), renderer_gpu_device, scrollbars_always_shown))
 {
+#ifdef USE_VULKAN_DMABUF_IMAGES
+    m_compositor_state->on_video_surface_cannot_be_imported = [this] {
+        async_gpu_device_reported({}, {});
+    };
+#endif
 }
 
 void ConnectionFromClient::die()
