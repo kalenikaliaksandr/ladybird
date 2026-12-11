@@ -1457,10 +1457,11 @@ void CompositorState::hand_off_once_gpu_work_is_scheduled(u64 token)
         return;
 #if defined(AK_OS_MACOS) || (defined(AK_OS_WINDOWS) && defined(USE_DIRECTX))
     auto& event_loop = Core::EventLoop::current();
-    auto deliver = [self = NonnullRefPtr { *this }, &event_loop, token] {
-        event_loop.deferred_invoke([self, token] {
-            RustFFI::compositor_core_frame_ready_for_hand_off(self->m_core, token, now_nanoseconds());
-        });
+    // The reference count is not atomic. The callback moves a reference to the event loop so its own thread does not copy or drop it.
+    auto deliver = [&event_loop, delivery = Function<void()>([self = NonnullRefPtr { *this }, token] {
+        RustFFI::compositor_core_frame_ready_for_hand_off(self->m_core, token, now_nanoseconds());
+    })]() mutable {
+        event_loop.deferred_invoke(move(delivery));
     };
 #endif
 #ifdef AK_OS_MACOS
