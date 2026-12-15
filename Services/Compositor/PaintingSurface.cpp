@@ -57,6 +57,12 @@ struct PaintingSurface::Impl {
     bool is_drawn_outside_skia { false };
     Optional<GrSurfaceOrigin> origin_of_wrapped_texture {};
     sk_sp<SkImage> image_borrowing_wrapped_texture {};
+#ifdef USE_VULKAN_DMABUF_IMAGES
+    // Skia does not own the wrapped image, so an image that borrows its texture keeps it alive.
+    RefPtr<VulkanImage> wrapped_vulkan_image {};
+#endif
+
+    sk_sp<SkImage> make_image_borrowing_wrapped_texture();
 };
 
 static sk_sp<SkImage> image_with_colors_multiplied_by_alpha(SkImage& image, SkiaBackendContext* context)
@@ -135,30 +141,51 @@ static void release_vulkan_image(void* context)
     image->unref();
 }
 
-NonnullRefPtr<PaintingSurface> PaintingSurface::create_from_vkimage(NonnullRefPtr<SkiaBackendContext> context, NonnullRefPtr<VulkanImage> vulkan_image, Origin origin, TextAntialiasing text_antialiasing)
+static GrVkImageInfo skia_image_info_of(VulkanImage const& vulkan_image)
 {
-    IntSize size(vulkan_image->info.extent.width, vulkan_image->info.extent.height);
-    GrVkImageInfo info = {
-        .fImage = vulkan_image->image,
+    return {
+        .fImage = vulkan_image.image,
         .fAlloc = {}, // we're managing the memory ourselves
-        .fImageTiling = vulkan_image->info.tiling,
-        .fImageLayout = vulkan_image->info.layout,
-        .fFormat = vulkan_image->info.format,
-        .fImageUsageFlags = vulkan_image->info.usage,
+        .fImageTiling = vulkan_image.info.tiling,
+        .fImageLayout = vulkan_image.info.layout,
+        .fFormat = vulkan_image.info.format,
+        .fImageUsageFlags = vulkan_image.info.usage,
         .fSampleCount = 1,
         .fLevelCount = 1,
         .fCurrentQueueFamily = VK_QUEUE_FAMILY_IGNORED,
         .fProtected = skgpu::Protected::kNo,
         .fYcbcrConversionInfo = {},
-        .fSharingMode = vulkan_image->info.sharing_mode,
+        .fSharingMode = vulkan_image.info.sharing_mode,
     };
-    GrBackendRenderTarget rt = GrBackendRenderTargets::MakeVk(size.width(), size.height(), info);
+}
+
+NonnullRefPtr<PaintingSurface> PaintingSurface::create_from_vkimage(NonnullRefPtr<SkiaBackendContext> context, NonnullRefPtr<VulkanImage> vulkan_image, Origin origin, TextAntialiasing text_antialiasing)
+{
+    IntSize size(vulkan_image->info.extent.width, vulkan_image->info.extent.height);
+    GrBackendRenderTarget rt = GrBackendRenderTargets::MakeVk(size.width(), size.height(), skia_image_info_of(*vulkan_image));
     // Note, we're implicitly giving Skia a reference to vulkan_image. It will eventually be released by the callback function.
     vulkan_image->ref();
     auto properties = Compositor::skia_text_surface_properties(SkSurfaceProps::kDefault_Flag, text_antialiasing == TextAntialiasing::LCD);
     sk_sp<SkSurface> surface = SkSurfaces::WrapBackendRenderTarget(context->sk_context(), rt, origin_to_sk_origin(origin), vk_format_to_sk_color_type(vulkan_image->info.format),
         SkColorSpace::MakeSRGB(), &properties, release_vulkan_image, vulkan_image.ptr());
     return adopt_impl(size, make<Impl>(context, surface, nullptr, true));
+}
+
+ErrorOr<NonnullRefPtr<PaintingSurface>> PaintingSurface::create_from_vkimage_also_drawn_from(NonnullRefPtr<SkiaBackendContext> context, NonnullRefPtr<VulkanImage> vulkan_image, Origin origin)
+{
+    IntSize size(vulkan_image->info.extent.width, vulkan_image->info.extent.height);
+    auto backend_texture = GrBackendTextures::MakeVk(size.width(), size.height(), skia_image_info_of(*vulkan_image));
+    // Note, we're implicitly giving Skia a reference to vulkan_image. It will eventually be released by the callback function,
+    // which is guaranteed to be invoked even if wrapping fails.
+    vulkan_image->ref();
+    sk_sp<SkSurface> surface = SkSurfaces::WrapBackendTexture(context->sk_context(), backend_texture, origin_to_sk_origin(origin),
+        /* sampleCnt */ 1, vk_format_to_sk_color_type(vulkan_image->info.format), SkColorSpace::MakeSRGB(), nullptr, release_vulkan_image, vulkan_image.ptr());
+    if (!surface)
+        return Error::from_string_literal("Failed to wrap shared Vulkan image in a Skia surface");
+    auto impl = make<Impl>(context, surface, nullptr, true);
+    impl->origin_of_wrapped_texture = origin_to_sk_origin(origin);
+    impl->wrapped_vulkan_image = move(vulkan_image);
+    return adopt_impl(size, move(impl));
 }
 #endif
 
@@ -424,13 +451,20 @@ void PaintingSurface::notify_content_will_change()
     surface_impl.surface->notifyContentWillChange(surface_impl.is_drawn_outside_skia ? SkSurface::kRetain_ContentChangeMode : SkSurface::kDiscard_ContentChangeMode);
 }
 
-static sk_sp<SkImage> image_borrowing_texture_of(SkSurface& surface, GrSurfaceOrigin origin)
+sk_sp<SkImage> PaintingSurface::Impl::make_image_borrowing_wrapped_texture()
 {
-    auto texture = SkSurfaces::GetBackendTexture(&surface, SkSurfaces::BackendHandleAccess::kFlushRead);
+    auto texture = SkSurfaces::GetBackendTexture(surface.get(), SkSurfaces::BackendHandleAccess::kFlushRead);
     if (!texture.isValid())
         return nullptr;
-    auto image_info = surface.imageInfo();
-    return SkImages::BorrowTextureFrom(surface.recordingContext(), texture, origin, image_info.colorType(), image_info.alphaType(), image_info.refColorSpace());
+    SkImages::TextureReleaseProc release_texture = nullptr;
+    SkImages::ReleaseContext release_context = nullptr;
+#ifdef USE_VULKAN_DMABUF_IMAGES
+    wrapped_vulkan_image->ref();
+    release_texture = release_vulkan_image;
+    release_context = wrapped_vulkan_image.ptr();
+#endif
+    auto image_info = surface->imageInfo();
+    return SkImages::BorrowTextureFrom(surface->recordingContext(), texture, *origin_of_wrapped_texture, image_info.colorType(), image_info.alphaType(), image_info.refColorSpace(), release_texture, release_context);
 }
 
 template<>
@@ -438,7 +472,7 @@ sk_sp<SkImage> PaintingSurface::sk_image_snapshot() const
 {
     auto& surface_impl = impl();
     if (surface_impl.is_drawn_outside_skia && surface_impl.origin_of_wrapped_texture.has_value() && !surface_impl.image_borrowing_wrapped_texture)
-        surface_impl.image_borrowing_wrapped_texture = image_borrowing_texture_of(*surface_impl.surface, *surface_impl.origin_of_wrapped_texture);
+        surface_impl.image_borrowing_wrapped_texture = surface_impl.make_image_borrowing_wrapped_texture();
     auto snapshot = surface_impl.image_borrowing_wrapped_texture ? surface_impl.image_borrowing_wrapped_texture : surface_impl.surface->makeImageSnapshot();
     if (!surface_impl.holds_unpremultiplied_pixels || !snapshot)
         return snapshot;
