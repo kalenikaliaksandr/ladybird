@@ -106,6 +106,7 @@ private:
 #endif
 #if defined(USE_VULKAN_DMABUF_IMAGES)
     bool allocate_vkimage_color_buffer(ColorBuffer&, Gfx::IntSize, Gfx::PaintingSurface::Origin);
+    bool hand_sync_file_of_drawing_to_skia();
 #endif
 #if defined(USE_DIRECTX)
     bool allocate_d3d_color_buffer(ColorBuffer&, Gfx::IntSize, Gfx::PaintingSurface::Origin);

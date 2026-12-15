@@ -89,6 +89,15 @@ static void terminate_display_without_contexts(EGLDisplay display)
     if (!eglTerminate(display))
         dbgln("Compositor: Failed to terminate the EGL display: {:#x}", eglGetError());
 }
+
+static void wait_for_fence_and_destroy_it(EGLDisplay display, EGLSync& fence)
+{
+    if (fence == EGL_NO_SYNC)
+        return;
+    eglClientWaitSync(display, fence, 0, EGL_FOREVER);
+    eglDestroySync(display, fence);
+    fence = EGL_NO_SYNC;
+}
 #endif
 
 struct OpenGLContext::ColorBuffer {
@@ -149,6 +158,9 @@ struct OpenGLContext::Impl {
         PFNEGLQUERYDMABUFFORMATSEXTPROC query_dma_buf_formats { nullptr };
         PFNEGLQUERYDMABUFMODIFIERSEXTPROC query_dma_buf_modifiers { nullptr };
     } ext_procs;
+    // Whether Skia waits on the GPU for a sync file of the drawing, in place of a wait on the CPU.
+    bool hands_sync_files_of_drawing_to_skia { false };
+    EGLSync fence_of_last_flushed_drawing { EGL_NO_SYNC };
 #endif
 };
 
@@ -208,6 +220,9 @@ void OpenGLContext::free_surface_resources()
 
     for (auto& color_buffer : m_impl->color_buffers)
         free_color_buffer(color_buffer);
+#    ifdef USE_VULKAN_DMABUF_IMAGES
+    wait_for_fence_and_destroy_it(m_impl->display, m_impl->fence_of_last_flushed_drawing);
+#    endif
     wait_for_copy_out_of_upload_color_buffer();
     free_color_buffer(m_impl->upload_color_buffer);
     m_impl->upload_color_buffer_size = {};
@@ -444,8 +459,13 @@ OwnPtr<OpenGLContext> OpenGLContext::create(RefPtr<Gfx::SkiaBackendContext> skia
 #    ifdef USE_VULKAN_DMABUF_IMAGES
     PFNEGLQUERYDMABUFFORMATSEXTPROC pfn_egl_query_dma_buf_formats_ext = nullptr;
     PFNEGLQUERYDMABUFMODIFIERSEXTPROC pfn_egl_query_dma_buf_modifiers_ext = nullptr;
+    bool hands_sync_files_of_drawing_to_skia = false;
 
     if (!use_cpu_painting_surface) {
+        auto const* display_extensions = eglQueryString(display, EGL_EXTENSIONS);
+        auto can_export_sync_files = display_extensions && StringView { display_extensions, strlen(display_extensions) }.split_view(' ').contains_slow("EGL_ANDROID_native_fence_sync"sv);
+        hands_sync_files_of_drawing_to_skia = can_export_sync_files && skia_backend_context->can_wait_on_gpu_for_sync_files();
+
         pfn_egl_query_dma_buf_formats_ext = reinterpret_cast<PFNEGLQUERYDMABUFFORMATSEXTPROC>(eglGetProcAddress("eglQueryDmaBufFormatsEXT"));
         if (!pfn_egl_query_dma_buf_formats_ext) {
             dbgln("eglQueryDmaBufFormatsEXT unavailable");
@@ -484,6 +504,7 @@ OwnPtr<OpenGLContext> OpenGLContext::create(RefPtr<Gfx::SkiaBackendContext> skia
                                                              .query_dma_buf_formats = pfn_egl_query_dma_buf_formats_ext,
                                                              .query_dma_buf_modifiers = pfn_egl_query_dma_buf_modifiers_ext,
                                                          },
+                                                         .hands_sync_files_of_drawing_to_skia = hands_sync_files_of_drawing_to_skia,
 #    endif
                                                      },
         webgl_version, drawing_buffer_options);
@@ -918,8 +939,32 @@ void OpenGLContext::make_current()
 #ifdef ENABLE_WEBGL
     allocate_painting_surface_if_needed();
     eglMakeCurrent(m_impl->display, EGL_NO_SURFACE, EGL_NO_SURFACE, m_impl->context);
+#    ifdef USE_VULKAN_DMABUF_IMAGES
+    // NB: Nothing else keeps a page from drawing frames faster than the GPU finishes them, so the page only draws
+    //     more once the GPU has finished what was flushed last.
+    wait_for_fence_and_destroy_it(m_impl->display, m_impl->fence_of_last_flushed_drawing);
+#    endif
 #endif
 }
+
+#ifdef USE_VULKAN_DMABUF_IMAGES
+bool OpenGLContext::hand_sync_file_of_drawing_to_skia()
+{
+    auto fence = eglCreateSync(m_impl->display, EGL_SYNC_NATIVE_FENCE_ANDROID, nullptr);
+    if (fence == EGL_NO_SYNC)
+        return false;
+    // NB: The fence has no sync file until it is flushed.
+    glFlush();
+    auto sync_file = eglDupNativeFenceFDANDROID(m_impl->display, fence);
+    if (sync_file == EGL_NO_NATIVE_FENCE_FD_ANDROID) {
+        eglDestroySync(m_impl->display, fence);
+        return false;
+    }
+    m_impl->fence_of_last_flushed_drawing = fence;
+    drawing_buffer_surface()->set_sync_file_of_drawing_outside_skia(sync_file);
+    return true;
+}
+#endif
 
 void OpenGLContext::flush_drawing_buffer()
 {
@@ -946,9 +991,14 @@ void OpenGLContext::flush_drawing_buffer()
         return;
     }
     glFinish();
+#    elif defined(USE_VULKAN_DMABUF_IMAGES)
+    if (!m_impl->uses_cpu_painting_surface && m_impl->hands_sync_files_of_drawing_to_skia) {
+        if (hand_sync_file_of_drawing_to_skia())
+            return;
+        m_impl->hands_sync_files_of_drawing_to_skia = false;
+    }
+    glFinish();
 #    else
-    // FIXME: CPU sync for now, but it would be better to export a fence and have Skia wait for it before reading from a
-    //        shared surface
     glFinish();
 #    endif
 
@@ -1157,11 +1207,7 @@ bool OpenGLContext::copy_image_into_bound_texture([[maybe_unused]] SkImage const
 void OpenGLContext::wait_for_copy_out_of_upload_color_buffer()
 {
 #ifdef ENABLE_WEBGL
-    if (m_impl->upload_copy_fence == EGL_NO_SYNC)
-        return;
-    eglClientWaitSync(m_impl->display, m_impl->upload_copy_fence, 0, EGL_FOREVER);
-    eglDestroySync(m_impl->display, m_impl->upload_copy_fence);
-    m_impl->upload_copy_fence = EGL_NO_SYNC;
+    wait_for_fence_and_destroy_it(m_impl->display, m_impl->upload_copy_fence);
 #endif
 }
 

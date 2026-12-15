@@ -9,7 +9,7 @@
 #ifdef USE_VULKAN
 
 #    include <AK/Error.h>
-#    include <AK/Span.h>
+#    include <AK/Vector.h>
 #    include <LibGfx/DrmRenderNode.h>
 #    include <LibGfx/GpuDeviceIdentity.h>
 #    include <vulkan/vulkan.h>
@@ -31,7 +31,7 @@ struct VulkanContext {
     VkDevice logical_device { VK_NULL_HANDLE };
     VkQueue graphics_queue { VK_NULL_HANDLE };
     uint32_t graphics_queue_family { 0 };
-    ReadonlySpan<char const*> enabled_device_extensions;
+    Vector<char const*> enabled_device_extensions;
     bool can_sample_through_ycbcr_conversion { false };
 #    ifdef USE_VULKAN_DMABUF_IMAGES
     VkCommandPool command_pool { VK_NULL_HANDLE };
@@ -40,6 +40,8 @@ struct VulkanContext {
     Optional<DrmRenderNode> render_node;
     struct
     {
+        // Null on a device whose semaphores cannot wait for a sync file.
+        PFN_vkImportSemaphoreFdKHR import_semaphore_fd { nullptr };
         PFN_vkGetMemoryFdKHR get_memory_fd { nullptr };
         PFN_vkGetMemoryFdPropertiesKHR get_memory_fd_properties { nullptr };
         PFN_vkGetImageDrmFormatModifierPropertiesEXT get_image_drm_format_modifier_properties { nullptr };

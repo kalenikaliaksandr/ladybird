@@ -69,6 +69,11 @@ public:
     // Flushes the work drawn into every surface.
     void flush_and_submit_async(Function<void()>&&);
     void check_async_work_completion();
+#ifdef USE_VULKAN_DMABUF_IMAGES
+    bool can_wait_on_gpu_for_sync_files();
+    // The work submitted next starts on the GPU only once the sync file has signaled. Takes the file descriptor.
+    void wait_on_gpu_for_sync_file(int fd);
+#endif
     // Purges the resources nothing uses once no work was flushed for a while, as after a flush.
     void purge_unused_resources_once_idle();
     size_t resource_cache_bytes() const;

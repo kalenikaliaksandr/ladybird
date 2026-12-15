@@ -30,6 +30,7 @@
 #ifdef USE_VULKAN
 #    include <Compositor/SkiaVulkanMemoryAllocator.h>
 #    include <gpu/MutableTextureState.h>
+#    include <gpu/ganesh/vk/GrVkBackendSemaphore.h>
 #    include <gpu/ganesh/vk/GrVkDirectContext.h>
 #    include <gpu/vk/VulkanBackendContext.h>
 #    include <gpu/vk/VulkanExtensions.h>
@@ -38,6 +39,12 @@
 
 template<>
 constexpr bool AllocatedWithSystemAllocator<skgpu::VulkanExtensions> = true;
+#endif
+
+#ifdef USE_VULKAN_DMABUF_IMAGES
+#    include <errno.h>
+#    include <poll.h>
+#    include <unistd.h>
 #endif
 
 #ifdef AK_OS_MACOS
@@ -87,6 +94,52 @@ void SkiaBackendContext::check_async_work_completion()
     if (auto* context = sk_context())
         context->checkAsyncWorkCompletion();
 }
+
+#ifdef USE_VULKAN_DMABUF_IMAGES
+bool SkiaBackendContext::can_wait_on_gpu_for_sync_files()
+{
+    return vulkan_context().ext_procs.import_semaphore_fd != nullptr;
+}
+
+// Takes the file descriptor only when it returns a semaphore.
+static VkSemaphore semaphore_waiting_for_sync_file(VulkanContext const& vulkan, int fd)
+{
+    VkSemaphoreCreateInfo semaphore_info {};
+    semaphore_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    VkSemaphore semaphore = VK_NULL_HANDLE;
+    if (vkCreateSemaphore(vulkan.logical_device, &semaphore_info, nullptr, &semaphore) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
+
+    VkImportSemaphoreFdInfoKHR import_info {};
+    import_info.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR;
+    import_info.semaphore = semaphore;
+    import_info.flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
+    import_info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+    import_info.fd = fd;
+    if (vulkan.ext_procs.import_semaphore_fd(vulkan.logical_device, &import_info) != VK_SUCCESS) {
+        vkDestroySemaphore(vulkan.logical_device, semaphore, nullptr);
+        return VK_NULL_HANDLE;
+    }
+    return semaphore;
+}
+
+void SkiaBackendContext::wait_on_gpu_for_sync_file(int fd)
+{
+    auto const& vulkan = vulkan_context();
+    auto semaphore = semaphore_waiting_for_sync_file(vulkan, fd);
+    if (semaphore == VK_NULL_HANDLE) {
+        // The GPU cannot wait for the sync file without a semaphore, so the wait is on the CPU.
+        pollfd sync_file { .fd = fd, .events = POLLIN, .revents = 0 };
+        while (poll(&sync_file, 1, -1) < 0 && errno == EINTR) { }
+        close(fd);
+        return;
+    }
+
+    auto backend_semaphore = GrBackendSemaphores::MakeVk(semaphore);
+    if (!sk_context()->wait(1, &backend_semaphore, true))
+        vkDestroySemaphore(vulkan.logical_device, semaphore, nullptr);
+}
+#endif
 
 #ifdef USE_VULKAN
 // The external queue family only reaches the same device and driver. Anything else takes the foreign one, which not

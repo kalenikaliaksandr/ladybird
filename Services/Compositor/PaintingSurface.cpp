@@ -31,6 +31,7 @@
 #    include <LibGfx/VulkanImage.h>
 #    include <gpu/ganesh/vk/GrVkBackendSurface.h>
 #    include <gpu/ganesh/vk/GrVkTypes.h>
+#    include <unistd.h>
 #elif defined(USE_DIRECTX)
 #    include <AK/Windows.h>
 #    include <LibGfx/D3DSharedTexture.h>
@@ -60,9 +61,11 @@ struct PaintingSurface::Impl {
 #ifdef USE_VULKAN_DMABUF_IMAGES
     // Skia does not own the wrapped image, so an image that borrows its texture keeps it alive.
     RefPtr<VulkanImage> wrapped_vulkan_image {};
+    int sync_file_of_drawing_outside_skia { -1 };
 #endif
 
     sk_sp<SkImage> make_image_borrowing_wrapped_texture();
+    void wait_on_gpu_for_drawing_outside_skia();
 };
 
 static sk_sp<SkImage> image_with_colors_multiplied_by_alpha(SkImage& image, SkiaBackendContext* context)
@@ -91,6 +94,10 @@ static sk_sp<SkImage> image_with_colors_multiplied_by_alpha(SkImage& image, Skia
 void PaintingSurface::destroy_impl(void* impl)
 {
     auto* surface_impl = static_cast<PaintingSurface::Impl*>(impl);
+#ifdef USE_VULKAN_DMABUF_IMAGES
+    if (surface_impl->sync_file_of_drawing_outside_skia >= 0)
+        close(surface_impl->sync_file_of_drawing_outside_skia);
+#endif
     // NB: The surface may draw into the pixels of the bitmap, so it goes first.
     surface_impl->surface = nullptr;
     delete surface_impl;
@@ -187,7 +194,23 @@ ErrorOr<NonnullRefPtr<PaintingSurface>> PaintingSurface::create_from_vkimage_als
     impl->wrapped_vulkan_image = move(vulkan_image);
     return adopt_impl(size, move(impl));
 }
+
+void PaintingSurface::set_sync_file_of_drawing_outside_skia(int fd)
+{
+    auto& sync_file = impl().sync_file_of_drawing_outside_skia;
+    if (sync_file >= 0)
+        close(sync_file);
+    sync_file = fd;
+}
 #endif
+
+void PaintingSurface::Impl::wait_on_gpu_for_drawing_outside_skia()
+{
+#ifdef USE_VULKAN_DMABUF_IMAGES
+    if (sync_file_of_drawing_outside_skia >= 0)
+        context->wait_on_gpu_for_sync_file(exchange(sync_file_of_drawing_outside_skia, -1));
+#endif
+}
 
 #ifdef USE_DIRECTX
 static void release_d3d_texture(void* context)
@@ -325,6 +348,7 @@ PixelRange PaintingSurface::pixel_range() const
 
 void PaintingSurface::read_into_bitmap(Bitmap& bitmap, IntPoint source_position, ColorSpace const& color_space) const
 {
+    impl().wait_on_gpu_for_drawing_outside_skia();
     auto color_type = to_skia_color_type(bitmap.format());
     auto alpha_type = to_skia_alpha_type(bitmap.format(), bitmap.alpha_type());
     auto image_info = SkImageInfo::Make(bitmap.width(), bitmap.height(), color_type, alpha_type, skia_color_space_of_pixels(color_space));
@@ -471,6 +495,7 @@ template<>
 sk_sp<SkImage> PaintingSurface::sk_image_snapshot() const
 {
     auto& surface_impl = impl();
+    surface_impl.wait_on_gpu_for_drawing_outside_skia();
     if (surface_impl.is_drawn_outside_skia && surface_impl.origin_of_wrapped_texture.has_value() && !surface_impl.image_borrowing_wrapped_texture)
         surface_impl.image_borrowing_wrapped_texture = surface_impl.make_image_borrowing_wrapped_texture();
     auto snapshot = surface_impl.image_borrowing_wrapped_texture ? surface_impl.image_borrowing_wrapped_texture : surface_impl.surface->makeImageSnapshot();

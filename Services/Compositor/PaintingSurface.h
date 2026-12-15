@@ -78,6 +78,9 @@ public:
     // Over the image as one that is drawn from as well as into, so that a snapshot of the surface shares the image
     // instead of copying it.
     static ErrorOr<NonnullRefPtr<PaintingSurface>> create_from_vkimage_also_drawn_from(NonnullRefPtr<SkiaBackendContext>, NonnullRefPtr<VulkanImage>, Origin);
+    // Takes a sync file that signals once the GPU has finished what was drawn into the surface outside Skia. Skia
+    // waits for it on the GPU before it next reads the surface.
+    void set_sync_file_of_drawing_outside_skia(int fd);
 #endif
 
 #ifdef USE_DIRECTX
