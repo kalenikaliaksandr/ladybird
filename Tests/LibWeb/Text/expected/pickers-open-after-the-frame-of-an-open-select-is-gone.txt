@@ -1,0 +1,7 @@
+select: open=true
+file: open=true
+file: file1.txt
+select: open=true
+color: open=true
+select: open=true
+date: open=true

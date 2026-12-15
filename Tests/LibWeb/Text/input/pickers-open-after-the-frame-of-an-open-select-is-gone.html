@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<input id="file" type="file" accept="text/plain">
+<input id="color" type="color">
+<input id="date" type="date">
+<script src="include.js"></script>
+<script>
+    function showPicker(input) {
+        internals.dispatchUserActivatedEvent(input, new Event("mousedown"));
+        input.showPicker();
+        println(`${input.type}: open=${input.matches(":open")}`);
+    }
+
+    async function leaveASelectOpenInARemovedFrame() {
+        const frame = document.createElement("iframe");
+        frame.srcdoc = "<select><option>A</option><option>B</option></select>";
+        const loaded = new Promise(resolve => frame.onload = resolve);
+        document.body.append(frame);
+        await loaded;
+        const select = frame.contentDocument.querySelector("select");
+        internals.sendKey(select, "Space");
+        println(`select: open=${select.matches(":open")}`);
+        frame.remove();
+    }
+
+    promiseTest(async () => {
+        await leaveASelectOpenInARemovedFrame();
+        const picked = new Promise(resolve => file.addEventListener("change", resolve, { once: true }));
+        showPicker(file);
+        await picked;
+        println(`file: ${file.files[0].name}`);
+
+        for (const input of [color, date]) {
+            await leaveASelectOpenInARemovedFrame();
+            showPicker(input);
+            // The UI dismisses these pickers asynchronously.
+            while (input.matches(":open"))
+                await new Promise(resolve => requestAnimationFrame(resolve));
+        }
+    });
+</script>

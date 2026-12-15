@@ -700,6 +700,8 @@ private:
 
     void on_pending_dialog_closed();
     void close_pending_dialog_of_discarded_page();
+    void close_abandoned_select_dropdown();
+    void close_select_dropdown();
     void finish_discarding();
 
     GC::Ref<PageClient> m_client;

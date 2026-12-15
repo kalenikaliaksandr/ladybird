@@ -1536,6 +1536,7 @@ void Page::on_pending_dialog_closed()
 
 void Page::did_request_color_picker(GC::Weak<HTML::HTMLInputElement> target, Color current_color)
 {
+    close_abandoned_select_dropdown();
     if (m_pending_non_blocking_dialog == PendingNonBlockingDialog::None) {
         m_pending_non_blocking_dialog = PendingNonBlockingDialog::ColorPicker;
         m_value_before_color_picker = target ? Optional<Utf16String> { target->value() } : OptionalNone {};
@@ -1568,6 +1569,7 @@ void Page::color_picker_update(Optional<Color> picked_color, HTML::ColorPickerUp
 
 void Page::did_request_date_picker(GC::Weak<HTML::HTMLInputElement> target, Utf16String input_type, Utf16String value, Utf16String minimum, Utf16String maximum)
 {
+    close_abandoned_select_dropdown();
     if (m_pending_non_blocking_dialog == PendingNonBlockingDialog::None) {
         m_pending_non_blocking_dialog = PendingNonBlockingDialog::DatePicker;
         m_pending_non_blocking_dialog_target = move(target);
@@ -1599,6 +1601,7 @@ void Page::date_picker_closed(Optional<Utf16String> picked_value)
 
 void Page::did_request_file_picker(GC::Weak<HTML::HTMLInputElement> target, HTML::FileFilter const& accepted_file_types, HTML::AllowMultipleFiles allow_multiple_files)
 {
+    close_abandoned_select_dropdown();
     if (m_pending_non_blocking_dialog == PendingNonBlockingDialog::None) {
         m_pending_non_blocking_dialog = PendingNonBlockingDialog::FilePicker;
         m_pending_non_blocking_dialog_target = move(target);
@@ -1629,16 +1632,7 @@ bool Page::did_request_select_dropdown(HTML::HTMLElement& target, Vector<HTML::S
     CSSPixelRect rect;
     DOM::RustFFI::rust_dom_element_bounding_client_rect(&target, &rect);
 
-    // A picker left pending by a select that's gone, or by one in a document that's no longer fully active, blocks
-    // nothing: That select can't take the choice.
-    if (m_pending_non_blocking_dialog == PendingNonBlockingDialog::Select) {
-        auto pending_target = m_pending_non_blocking_dialog_target.ptr();
-        if (!pending_target || !pending_target->document().is_fully_active()) {
-            m_pending_non_blocking_dialog = PendingNonBlockingDialog::None;
-            m_pending_non_blocking_dialog_target = nullptr;
-            m_select_dropdown_items.clear();
-        }
-    }
+    close_abandoned_select_dropdown();
 
     // The select whose picker shows sends its options again when they change.
     bool updates_the_picker = m_pending_non_blocking_dialog == PendingNonBlockingDialog::Select && m_pending_non_blocking_dialog_target.ptr().ptr() == &target;
@@ -1666,8 +1660,23 @@ bool Page::did_request_select_dropdown(HTML::HTMLElement& target, Vector<HTML::S
 
 void Page::close_select_dropdown_of(HTML::HTMLElement const& select)
 {
-    if (m_pending_non_blocking_dialog != PendingNonBlockingDialog::Select || m_pending_non_blocking_dialog_target.ptr().ptr() != &select)
+    if (m_pending_non_blocking_dialog == PendingNonBlockingDialog::Select && m_pending_non_blocking_dialog_target.ptr().ptr() == &select)
+        close_select_dropdown();
+}
+
+// A picker left pending by a select that's gone, or by one in a document that's no longer fully active, blocks no other
+// dialog: That select can't take the choice.
+void Page::close_abandoned_select_dropdown()
+{
+    if (m_pending_non_blocking_dialog != PendingNonBlockingDialog::Select)
         return;
+    auto target = m_pending_non_blocking_dialog_target.ptr();
+    if (!target || !target->document().is_fully_active())
+        close_select_dropdown();
+}
+
+void Page::close_select_dropdown()
+{
     m_pending_non_blocking_dialog = PendingNonBlockingDialog::None;
     m_pending_non_blocking_dialog_target = nullptr;
     m_select_dropdown_items.clear();
