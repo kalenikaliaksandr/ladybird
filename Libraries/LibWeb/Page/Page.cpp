@@ -1607,6 +1607,9 @@ void Page::did_request_file_picker(GC::Weak<HTML::HTMLInputElement> target, HTML
         m_pending_non_blocking_dialog_target = move(target);
 
         m_client->page_did_request_file_picker(accepted_file_types, allow_multiple_files);
+    } else if (target && target.ptr() != m_pending_non_blocking_dialog_target.ptr()) {
+        // NB: Another dialog is showing, so no picker opens for this input, as if the user had dismissed it.
+        target->did_select_files({});
     }
 }
 

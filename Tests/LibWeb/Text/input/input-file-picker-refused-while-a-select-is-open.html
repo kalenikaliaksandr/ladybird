@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<select id="select"><option>A</option><option>B</option></select>
+<input id="file" type="file" accept="text/plain">
+<script src="include.js"></script>
+<script>
+    promiseTest(async () => {
+        internals.sendKey(select, "Space");
+        println(`select: open=${select.matches(":open")}`);
+
+        const canceled = new Promise(resolve => file.addEventListener("cancel", resolve, { once: true }));
+        internals.dispatchUserActivatedEvent(file, new Event("mousedown"));
+        file.showPicker();
+        println(`file: open=${file.matches(":open")}`);
+        const event = await canceled;
+        println(`file: ${event.type} bubbles=${event.bubbles} files=${file.files.length}`);
+
+        internals.chooseSelectPickerItem("B");
+        println(`select: value=${select.value}`);
+        const picked = new Promise(resolve => file.addEventListener("change", resolve, { once: true }));
+        internals.dispatchUserActivatedEvent(file, new Event("mousedown"));
+        file.showPicker();
+        await picked;
+        println(`file: ${file.files[0].name}`);
+    });
+</script>

@@ -1,0 +1,5 @@
+select: open=true
+file: open=false
+file: cancel bubbles=true files=0
+select: value=B
+file: file1.txt
