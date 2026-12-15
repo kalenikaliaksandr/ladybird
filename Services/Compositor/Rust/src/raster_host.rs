@@ -290,6 +290,8 @@ pub struct FfiRasterHost {
     pub update_video_sinks:
         unsafe extern "C" fn(*mut c_void, *mut c_void, unsafe extern "C" fn(*mut c_void, ak::Span<'_, u64>)),
     pub context_video_sinks_require_updates: unsafe extern "C" fn(*mut c_void, u64) -> bool,
+    /// Whether the GPU is more than one frame behind what a WebGL context of the WebContent client has drawn.
+    pub gpu_is_behind_on_webgl_frames: unsafe extern "C" fn(*mut c_void, u64) -> bool,
     pub set_maximum_display_refresh_rate: unsafe extern "C" fn(*mut c_void, f64),
 
     pub shared_memory_mapper: FfiSharedMemoryMapper,
@@ -855,6 +857,11 @@ impl RasterHost {
     pub fn context_video_sinks_require_updates(&self, context_id: CompositorContextId) -> bool {
         // SAFETY: The host outlives this.
         unsafe { (self.0.context_video_sinks_require_updates)(self.host(), context_id.0) }
+    }
+
+    pub fn gpu_is_behind_on_webgl_frames(&self, client: WebContentClientId) -> bool {
+        // SAFETY: The host outlives this.
+        unsafe { (self.0.gpu_is_behind_on_webgl_frames)(self.host(), client.0) }
     }
 
     pub fn set_maximum_display_refresh_rate(&self, refresh_rate: f64) {

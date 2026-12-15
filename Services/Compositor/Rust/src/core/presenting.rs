@@ -1251,6 +1251,11 @@ impl CompositorCore {
         self.present_current_frame(parent_context_id, now);
     }
 
+    fn gpu_is_behind_on_webgl_frames_of(&self, context: &RefCell<ContextState>) -> bool {
+        let web_content_client_id = context.borrow().web_content_client_id();
+        self.raster.gpu_is_behind_on_webgl_frames(web_content_client_id)
+    }
+
     fn post_rendering_opportunity(
         &self,
         context: &RefCell<ContextState>,
@@ -1299,7 +1304,9 @@ impl CompositorCore {
         // INTEROP: Like Chromium's missed BeginFrame delivery, reuse a recent display tick when a context requests its
         //          next opportunity after the tick has already happened. This keeps heavy frames from waiting an extra
         //          tick.
-        if let Some(frame_time) = self.raster.most_recent_tick_time(display_id, now, display_refresh_rate) {
+        if !self.gpu_is_behind_on_webgl_frames_of(context)
+            && let Some(frame_time) = self.raster.most_recent_tick_time(display_id, now, display_refresh_rate)
+        {
             let delivery = presenting
                 .borrow_mut()
                 .rendering_opportunity_request
@@ -1394,8 +1401,17 @@ impl CompositorCore {
                 }
                 frame_interval
             };
+            let waits_for_rendering_opportunity =
+                presenting.borrow().rendering_opportunity_request.is_requested() && context_is_on_tick_display;
             let rendering_opportunity =
-                deliver_requested_tick(&mut presenting.borrow_mut().rendering_opportunity_request);
+                if waits_for_rendering_opportunity && self.gpu_is_behind_on_webgl_frames_of(context) {
+                    // The opportunity waits for a later tick, so that the page does not draw frames faster than the
+                    // GPU finishes them.
+                    self.raster.request_vsync(display_id, display_refresh_rate);
+                    None
+                } else {
+                    deliver_requested_tick(&mut presenting.borrow_mut().rendering_opportunity_request)
+                };
             if let Some(frame_interval) = rendering_opportunity {
                 self.post_rendering_opportunity(
                     context,

@@ -60,6 +60,9 @@ public:
 
     void set_size(Gfx::IntSize const&);
 
+    // Whether the GPU is still drawing what the context flushed before its last flush.
+    bool gpu_is_more_than_one_flush_behind() const;
+
     RefPtr<Gfx::PaintingSurface> drawing_buffer_surface();
     RefPtr<Gfx::PaintingSurface> presented_surface();
     // Null where the window server cannot show the presented buffer as it is.

@@ -342,6 +342,15 @@ Optional<Gfx::IntSize> CanvasHost::read_back_webgl_drawing_buffer(Compositing::C
     return read_back_surface_into(*surface, rect, Gfx::AlphaType::Premultiplied, {}, pixels);
 }
 
+bool CanvasHost::gpu_is_behind_on_webgl_frames() const
+{
+    for (auto const& context : m_contexts) {
+        if (auto const* gl_context = context.value.get_pointer<WebGLContext>(); gl_context && (*gl_context)->gpu_is_more_than_one_flush_behind())
+            return true;
+    }
+    return false;
+}
+
 Optional<RetainedVideoFrame> CanvasHost::held_video_frame(Media::VideoSinkHandle handle, u64 generation) const
 {
     return m_video_frame_holds.held_frame(handle, generation);

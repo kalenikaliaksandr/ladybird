@@ -1763,6 +1763,9 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
             }
             receive(receiver, contexts_with_new_video_frames.span()); },
         .context_video_sinks_require_updates = [](void* host, u64 context_id) { return state_of(host).context_video_sinks_require_updates(Context { context_id }); },
+        .gpu_is_behind_on_webgl_frames = [](void* host, u64 client_id) {
+            auto* client = state_of(host).web_content_client_if_present(WebContentClientId { client_id });
+            return client && client->canvas_host().gpu_is_behind_on_webgl_frames(); },
         .set_maximum_display_refresh_rate = [](void* host, double refresh_rate) { state_of(host).set_maximum_display_refresh_rate(refresh_rate); },
         .shared_memory_mapper = {
             .map = [](Core::Handle::NativeType descriptor, u64 size, u8** data, size_t* data_size) -> void* {

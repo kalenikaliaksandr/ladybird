@@ -160,7 +160,8 @@ struct OpenGLContext::Impl {
     } ext_procs;
     // Whether Skia waits on the GPU for a sync file of the drawing, in place of a wait on the CPU.
     bool hands_sync_files_of_drawing_to_skia { false };
-    EGLSync fence_of_last_flushed_drawing { EGL_NO_SYNC };
+    // The fences of the last two flushes of drawing, the older one first.
+    Array<EGLSync, 2> fences_of_flushed_drawing { EGL_NO_SYNC, EGL_NO_SYNC };
 #endif
 };
 
@@ -221,7 +222,8 @@ void OpenGLContext::free_surface_resources()
     for (auto& color_buffer : m_impl->color_buffers)
         free_color_buffer(color_buffer);
 #    ifdef USE_VULKAN_DMABUF_IMAGES
-    wait_for_fence_and_destroy_it(m_impl->display, m_impl->fence_of_last_flushed_drawing);
+    for (auto& fence : m_impl->fences_of_flushed_drawing)
+        wait_for_fence_and_destroy_it(m_impl->display, fence);
 #    endif
     wait_for_copy_out_of_upload_color_buffer();
     free_color_buffer(m_impl->upload_color_buffer);
@@ -940,9 +942,9 @@ void OpenGLContext::make_current()
     allocate_painting_surface_if_needed();
     eglMakeCurrent(m_impl->display, EGL_NO_SURFACE, EGL_NO_SURFACE, m_impl->context);
 #    ifdef USE_VULKAN_DMABUF_IMAGES
-    // NB: Nothing else keeps a page from drawing frames faster than the GPU finishes them, so the page only draws
-    //     more once the GPU has finished what was flushed last.
-    wait_for_fence_and_destroy_it(m_impl->display, m_impl->fence_of_last_flushed_drawing);
+    // NB: A page whose drawing does not follow its rendering opportunities can draw frames faster than the GPU
+    //     finishes them, so the page only draws more once the GPU is at most one flush behind.
+    wait_for_fence_and_destroy_it(m_impl->display, m_impl->fences_of_flushed_drawing[0]);
 #    endif
 #endif
 }
@@ -960,7 +962,8 @@ bool OpenGLContext::hand_sync_file_of_drawing_to_skia()
         eglDestroySync(m_impl->display, fence);
         return false;
     }
-    m_impl->fence_of_last_flushed_drawing = fence;
+    VERIFY(m_impl->fences_of_flushed_drawing[0] == EGL_NO_SYNC);
+    m_impl->fences_of_flushed_drawing = { m_impl->fences_of_flushed_drawing[1], fence };
     drawing_buffer_surface()->set_sync_file_of_drawing_outside_skia(sync_file);
     return true;
 }
@@ -1208,6 +1211,16 @@ void OpenGLContext::wait_for_copy_out_of_upload_color_buffer()
 {
 #ifdef ENABLE_WEBGL
     wait_for_fence_and_destroy_it(m_impl->display, m_impl->upload_copy_fence);
+#endif
+}
+
+bool OpenGLContext::gpu_is_more_than_one_flush_behind() const
+{
+#ifdef USE_VULKAN_DMABUF_IMAGES
+    auto fence = m_impl->fences_of_flushed_drawing[0];
+    return fence != EGL_NO_SYNC && eglClientWaitSync(m_impl->display, fence, 0, 0) == EGL_TIMEOUT_EXPIRED;
+#else
+    return false;
 #endif
 }
 
