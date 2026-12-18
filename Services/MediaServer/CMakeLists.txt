@@ -1,6 +1,6 @@
 import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME mediaserver_service FEATURES allocator)
-# The crate calls into the C++ decoders, event loop and transports through their C interfaces.
-target_link_libraries(mediaserver_service INTERFACE LibCore LibIPC LibMediaCodecs)
+# The crate calls into the C++ decoders, media vocabulary, event loop and transports through their C interfaces.
+target_link_libraries(mediaserver_service INTERFACE LibCore LibIPC LibMedia LibMediaCodecs)
 if (APPLE)
     # The AudioToolbox decoder calls the framework directly.
     target_link_libraries(mediaserver_service INTERFACE "-framework AudioToolbox")
@@ -9,7 +9,7 @@ test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME mediaserver_service
     ENVIRONMENT "LADYBIRD_BUILD_DIRECTORY=${CMAKE_BINARY_DIR}" "LADYBIRD_LIBRARY_DIRECTORY=$<TARGET_LINKER_FILE_DIR:LibMediaCodecs>"
         "LADYBIRD_LINKS_AK=1")
 # The unit tests call into the C++ decoders, and so link what the executable does.
-add_dependencies(mediaserver_service-test LibCore LibIPC LibMediaCodecs)
+add_dependencies(mediaserver_service-test LibCore LibIPC LibMedia LibMediaCodecs)
 if (TARGET LibAudioTestSupport)
     add_dependencies(mediaserver_service-test LibAudioTestSupport)
 endif()

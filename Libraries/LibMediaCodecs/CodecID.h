@@ -8,8 +8,8 @@
 
 #include <AK/Array.h>
 #include <AK/Format.h>
+#include <LibMedia/VocabularyRustFFI.h>
 #include <LibMediaCodecs/TrackType.h>
-#include <LibMediaCodecs/VocabularyRustFFI.h>
 
 namespace Media {
 

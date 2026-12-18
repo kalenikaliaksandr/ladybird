@@ -7,51 +7,16 @@
 #include <AK/Checked.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/YUVData.h>
+#include <LibMedia/FramePlaneLayout.h>
 #include <RustFFI.h>
 
 #include <cstddef>
 
 namespace Gfx {
 
-static ErrorOr<size_t> checked_plane_size(Gfx::IntSize size, size_t component_size)
-{
-    Checked<size_t> plane_size = static_cast<size_t>(size.width());
-    plane_size *= static_cast<size_t>(size.height());
-    plane_size *= component_size;
-    if (plane_size.has_overflow())
-        return Error::from_string_literal("YUVData plane size overflow");
-    return plane_size.value();
-}
-
-ErrorOr<YUVData::PlaneSizes> YUVData::plane_sizes(IntSize size, u8 bit_depth, Media::Subsampling subsampling)
-{
-    if (size.is_empty())
-        return Error::from_string_literal("YUVData size is empty");
-    if (bit_depth == 0 || bit_depth > 12)
-        return Error::from_string_literal("Invalid YUVData bit depth");
-
-    auto component_size = bit_depth <= 8 ? 1 : 2;
-    auto y_buffer_size = TRY(checked_plane_size(size, component_size));
-    auto uv_size = subsampling.subsampled_size(size);
-    auto uv_buffer_size = TRY(checked_plane_size(uv_size, component_size));
-
-    Checked<size_t> total_size = y_buffer_size;
-    total_size += uv_buffer_size;
-    total_size += uv_buffer_size;
-    if (total_size.has_overflow())
-        return Error::from_string_literal("YUVData total size overflow");
-
-    return PlaneSizes {
-        .y = y_buffer_size,
-        .u = uv_buffer_size,
-        .v = uv_buffer_size,
-        .total = total_size.value(),
-    };
-}
-
 ErrorOr<YUVData> YUVData::create(IntSize size, u8 bit_depth, Media::Subsampling subsampling, Media::CodingIndependentCodePoints cicp, Bytes y_data, Bytes u_data, Bytes v_data, Optional<AlphaPlane> alpha_plane)
 {
-    auto sizes = TRY(plane_sizes(size, bit_depth, subsampling));
+    auto sizes = TRY(Media::frame_plane_sizes(size, bit_depth, subsampling));
     if (y_data.size() != sizes.y || u_data.size() != sizes.u || v_data.size() != sizes.v)
         return Error::from_string_literal("YUVData plane data size mismatch");
     if (alpha_plane.has_value() && alpha_plane->data.size() != sizes.y)

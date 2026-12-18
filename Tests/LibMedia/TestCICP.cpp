@@ -5,9 +5,9 @@
  */
 
 #include <AK/String.h>
+#include <LibMedia/Subsampling.h>
 #include <LibMediaCodecs/Color/CodingIndependentCodePoints.h>
 #include <LibMediaCodecs/Color/ColorMetadata.h>
-#include <LibMediaCodecs/Subsampling.h>
 #include <LibTest/TestCase.h>
 
 TEST_CASE(adopt_specified_values_ignores_reserved_and_unspecified_values)

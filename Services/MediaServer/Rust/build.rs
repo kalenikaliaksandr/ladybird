@@ -20,7 +20,7 @@ const ENDPOINTS: [(&str, &str); 6] = [
 ];
 
 // The libraries with the C++ that the service calls into, by what follows "liblagom-" in their names.
-const CPP_LIBRARIES: [&str; 4] = ["mediacodecs", "ipc", "core", "ak"];
+const CPP_LIBRARIES: [&str; 5] = ["mediacodecs", "media", "ipc", "core", "ak"];
 
 // The library of Tests/AudioServer with the C++ AudioServer that the tests of the audio outputs play through.
 const CPP_AUDIO_TEST_SUPPORT_LIBRARY: &str = "audiotestsupport";

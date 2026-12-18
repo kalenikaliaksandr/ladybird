@@ -10,7 +10,7 @@
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/VideoSurfaceImage.h>
 #include <LibGfx/YUVData.h>
-#include <LibMediaCodecs/Limits.h>
+#include <LibMedia/Limits.h>
 
 #include <CoreVideo/CoreVideo.h>
 

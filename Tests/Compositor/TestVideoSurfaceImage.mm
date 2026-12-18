@@ -15,7 +15,8 @@
 #include <LibGfx/Color.h>
 #include <LibGfx/MetalContext.h>
 #include <LibGfx/VideoSurfaceImage.h>
-#include <LibMediaCodecs/RustProcessState.h>
+#include <LibMedia/FramePlaneLayout.h>
+#include <LibMedia/RustProcessState.h>
 #include <LibMediaCodecs/VideoFramePool.h>
 #include <LibMediaCodecs/VideoSurface.h>
 #include <LibTest/TestCase.h>

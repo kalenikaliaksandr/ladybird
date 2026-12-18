@@ -9,6 +9,7 @@
 #include <Compositor/VideoFrameSkia.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/YUVData.h>
+#include <LibMedia/FramePlaneLayout.h>
 #include <LibTest/TestCase.h>
 
 #include <core/SkYUVAPixmaps.h>
@@ -20,7 +21,7 @@ struct AllocatedPlanes {
 
 static ErrorOr<AllocatedPlanes> allocate_yuv_data(Gfx::IntSize size, u8 bit_depth, Media::Subsampling subsampling, Media::CodingIndependentCodePoints cicp)
 {
-    auto sizes = TRY(Gfx::YUVData::plane_sizes(size, bit_depth, subsampling));
+    auto sizes = TRY(Media::frame_plane_sizes(size, bit_depth, subsampling));
     auto storage = TRY(FixedArray<u8>::create(sizes.total));
 
     auto y_data = storage.span().slice(0, sizes.y);

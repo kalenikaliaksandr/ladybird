@@ -42,7 +42,7 @@ if (BUILD_SHARED_LIBS AND (APPLE OR LINUX))
 endif()
 
 target_sources(TestLibGfx PRIVATE ${TEST_SOURCES})
-target_link_libraries(TestLibGfx PRIVATE LibGfx LibImageDecoders LibIPC LibThreading harfbuzz)
+target_link_libraries(TestLibGfx PRIVATE LibGfx LibImageDecoders LibIPC LibMedia LibThreading harfbuzz)
 set_property(SOURCE TestSharedFontProvider.cpp APPEND PROPERTY COMPILE_DEFINITIONS LADYBIRD_SOURCE_DIR="${LADYBIRD_SOURCE_DIR}")
 
 # These tests install their own process-wide Fontconfig configuration.

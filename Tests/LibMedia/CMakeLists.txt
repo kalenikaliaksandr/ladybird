@@ -22,7 +22,7 @@ target_sources(TestLibMedia PRIVATE ${TEST_SOURCES})
 # The Rust Vulkan decoder, through which TestCompositor decodes the frames it draws.
 if (LINUX AND USE_VULKAN_DMABUF_IMAGES)
     import_rust_crate(MANIFEST_PATH RustDemuxer/Cargo.toml CRATE_NAME libmedia_test_demuxer FEATURES allocator)
-    target_link_libraries(libmedia_test_demuxer INTERFACE LibAudio LibCore LibIPC LibMediaCodecs)
+    target_link_libraries(libmedia_test_demuxer INTERFACE LibAudio LibCore LibIPC LibMedia LibMediaCodecs)
 endif()
 
 target_link_libraries(TestLibMedia PRIVATE LibAudio LibFileSystem LibGfx LibIPC LibMedia LibMediaCodecs LibThreading)

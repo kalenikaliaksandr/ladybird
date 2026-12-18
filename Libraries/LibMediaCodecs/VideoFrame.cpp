@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibMedia/FramePlaneLayout.h>
 #include <LibMediaCodecs/VideoFrame.h>
 
 namespace Media {

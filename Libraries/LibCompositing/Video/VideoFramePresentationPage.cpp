@@ -7,7 +7,7 @@
 #include <LibCompositing/Video/VideoFramePresentationPage.h>
 #include <LibIPC/Decoder.h>
 #include <LibIPC/Encoder.h>
-#include <LibMediaCodecs/Limits.h>
+#include <LibMedia/Limits.h>
 
 namespace Compositing {
 

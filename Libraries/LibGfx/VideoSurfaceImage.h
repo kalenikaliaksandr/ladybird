@@ -14,8 +14,8 @@
 #    include <LibCore/IOSurface.h>
 #    include <LibGfx/Color.h>
 #    include <LibGfx/Forward.h>
+#    include <LibMedia/Subsampling.h>
 #    include <LibMediaCodecs/Color/CodingIndependentCodePoints.h>
-#    include <LibMediaCodecs/Subsampling.h>
 
 namespace Gfx {
 

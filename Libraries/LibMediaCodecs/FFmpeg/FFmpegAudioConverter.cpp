@@ -7,10 +7,10 @@
 #include <AK/NonnullOwnPtr.h>
 #include <AK/ScopeGuard.h>
 #include <LibAudio/SampleSpecification.h>
+#include <LibMedia/Limits.h>
 #include <LibMediaCodecs/FFmpeg/FFmpegAudioConverter.h>
 #include <LibMediaCodecs/FFmpeg/FFmpegChannelLayout.h>
 #include <LibMediaCodecs/FFmpeg/FFmpegHelpers.h>
-#include <LibMediaCodecs/Limits.h>
 
 extern "C" {
 #include <libswresample/swresample.h>

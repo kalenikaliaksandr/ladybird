@@ -1,7 +1,7 @@
 import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME screencaptureserver_service FEATURES allocator)
 # The crate calls into the C++ event loop and transports, and into the media library for the frames it makes, through
 # their C interfaces.
-target_link_libraries(screencaptureserver_service INTERFACE LibCore LibIPC LibMediaCodecs)
+target_link_libraries(screencaptureserver_service INTERFACE LibCore LibIPC LibMedia LibMediaCodecs)
 test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME screencaptureserver_service
     ENVIRONMENT "LADYBIRD_BUILD_DIRECTORY=${CMAKE_BINARY_DIR}" "LADYBIRD_LIBRARY_DIRECTORY=$<TARGET_LINKER_FILE_DIR:LibMediaCodecs>")
 add_dependencies(screencaptureserver_service-test LibCore LibIPC LibMediaCodecs)

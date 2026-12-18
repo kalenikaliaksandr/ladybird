@@ -9,7 +9,7 @@ use std::error::Error;
 
 // The libraries with the C++ that the crate calls into, also through the crates it depends on, by what follows
 // "liblagom-" in their names.
-const CPP_LIBRARIES: [&str; 4] = ["mediacodecs", "ipc", "core", "ak"];
+const CPP_LIBRARIES: [&str; 5] = ["mediacodecs", "media", "ipc", "core", "ak"];
 
 // The unit tests link the C++ libraries from LADYBIRD_LIBRARY_DIRECTORY, or else from LADYBIRD_BUILD_DIRECTORY's lib
 // directory. When LADYBIRD_BUILD_DIRECTORY is unset or empty, the tests that call into C++ are left out.

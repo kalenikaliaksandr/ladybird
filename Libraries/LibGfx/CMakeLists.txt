@@ -74,7 +74,7 @@ compile_ipc(Size.ipc SizeCodecs.h)
 
 ladybird_lib(LibGfx gfx)
 
-target_link_libraries(LibGfx PRIVATE LibCore LibCrypto LibFileSystem LibTextCodec LibIPC LibUnicode)
+target_link_libraries(LibGfx PRIVATE LibCore LibCrypto LibFileSystem LibTextCodec LibIPC LibMedia LibUnicode)
 
 target_link_libraries(LibGfx PRIVATE JPEG::JPEG harfbuzz)
 
@@ -97,7 +97,7 @@ endif()
 
 if (APPLE)
     target_link_libraries(LibGfx PRIVATE "-framework Metal" "-framework Accelerate" "-framework CoreFoundation" "-framework CoreGraphics" "-framework CoreText")
-    # VideoSurfaceImage.mm reads the limits of video frames from LibMediaCodecs/VocabularyRustFFI.h.
+    # VideoSurfaceImage.mm reads the limits of video frames from LibMedia/VocabularyRustFFI.h.
     add_dependencies(LibGfx libmedia_vocabulary_headers-ffi-headers)
 endif()
 

@@ -6,6 +6,7 @@
 
 #include <AK/Debug.h>
 #include <LibGfx/YUVData.h>
+#include <LibMedia/FramePlaneLayout.h>
 #include <LibMediaCodecs/VideoSurface.h>
 
 #include "VideoFramePool.h"

@@ -11,8 +11,8 @@
 #include <AK/NonnullRefPtr.h>
 #include <AK/Platform.h>
 #include <LibGfx/Size.h>
+#include <LibMedia/Subsampling.h>
 #include <LibMediaCodecs/Export.h>
-#include <LibMediaCodecs/Subsampling.h>
 
 #ifdef AK_OS_MACOS
 #    include <LibCore/IOSurface.h>

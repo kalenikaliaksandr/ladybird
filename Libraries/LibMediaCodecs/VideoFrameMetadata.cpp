@@ -4,61 +4,11 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/Checked.h>
-#include <LibGfx/YUVData.h>
 #include <LibIPC/Decoder.h>
 #include <LibIPC/Encoder.h>
-#include <LibMediaCodecs/Limits.h>
+#include <LibMedia/Limits.h>
 
 #include "VideoFrameMetadata.h"
-
-namespace Media {
-
-ErrorOr<FramePlaneLayout> frame_plane_layout(Gfx::IntSize size, u8 bit_depth, Subsampling subsampling, bool has_alpha)
-{
-    constexpr size_t PLANE_ALIGNMENT = 64;
-
-    auto plane_sizes = TRY(Gfx::YUVData::plane_sizes(size, bit_depth, subsampling));
-    if (video_frame_exceeds_limits(size.width(), size.height()))
-        return Error::from_string_literal("Video frame is larger than the frame size limit");
-
-    auto u_offset = align_up_to(plane_sizes.y, PLANE_ALIGNMENT);
-    auto v_offset = align_up_to(u_offset + plane_sizes.u, PLANE_ALIGNMENT);
-    Checked<size_t> checked_total_byte_count = v_offset;
-    checked_total_byte_count += plane_sizes.v;
-    size_t alpha_offset = 0;
-    size_t alpha_size = 0;
-    if (has_alpha && !checked_total_byte_count.has_overflow()) {
-        alpha_offset = align_up_to(checked_total_byte_count.value(), PLANE_ALIGNMENT);
-        alpha_size = plane_sizes.y;
-        checked_total_byte_count = alpha_offset;
-        checked_total_byte_count += alpha_size;
-    }
-    if (checked_total_byte_count.has_overflow())
-        return Error::from_string_literal("Video frame plane layout overflows");
-
-    return FramePlaneLayout {
-        .y_size = plane_sizes.y,
-        .u_offset = u_offset,
-        .u_size = plane_sizes.u,
-        .v_offset = v_offset,
-        .v_size = plane_sizes.v,
-        .alpha_offset = alpha_offset,
-        .alpha_size = alpha_size,
-        .total_byte_count = checked_total_byte_count.value(),
-    };
-}
-
-}
-
-bool ladybird_media_frame_plane_layout(i32 width, i32 height, u8 bit_depth, bool subsampling_x, bool subsampling_y, bool has_alpha, Media::FramePlaneLayout* layout)
-{
-    auto layout_or_error = Media::frame_plane_layout({ width, height }, bit_depth, { subsampling_x, subsampling_y }, has_alpha);
-    if (layout_or_error.is_error())
-        return false;
-    *layout = layout_or_error.release_value();
-    return true;
-}
 
 namespace Media {
 

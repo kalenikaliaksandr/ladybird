@@ -13,8 +13,8 @@
 #include <LibGfx/Color.h>
 #include <LibGfx/Forward.h>
 #include <LibGfx/Size.h>
+#include <LibMedia/Subsampling.h>
 #include <LibMediaCodecs/Color/CodingIndependentCodePoints.h>
-#include <LibMediaCodecs/Subsampling.h>
 
 namespace Gfx {
 
@@ -22,20 +22,12 @@ namespace Gfx {
 // The owner of the planes must keep them alive for as long as the view is used.
 class YUVData final {
 public:
-    struct PlaneSizes {
-        size_t y;
-        size_t u;
-        size_t v;
-        size_t total;
-    };
-
     // Must be the size of the luma plane.
     struct AlphaPlane {
         Bytes data;
         AlphaType type;
     };
 
-    static ErrorOr<PlaneSizes> plane_sizes(IntSize size, u8 bit_depth, Media::Subsampling);
     static ErrorOr<YUVData> create(IntSize size, u8 bit_depth, Media::Subsampling, Media::CodingIndependentCodePoints, Bytes y_data, Bytes u_data, Bytes v_data, Optional<AlphaPlane> = {});
 
     IntSize size() const { return m_size; }

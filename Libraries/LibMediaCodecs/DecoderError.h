@@ -10,9 +10,9 @@
 #include <AK/Error.h>
 #include <AK/Format.h>
 #include <AK/SourceLocation.h>
+#include <LibMedia/VocabularyRustFFI.h>
 #include <LibMediaCodecs/Export.h>
 #include <LibMediaCodecs/Forward.h>
-#include <LibMediaCodecs/VocabularyRustFFI.h>
 #include <errno.h>
 
 namespace Media {

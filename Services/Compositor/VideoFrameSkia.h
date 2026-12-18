@@ -13,8 +13,8 @@
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/ColorSpace.h>
 #include <LibGfx/Forward.h>
+#include <LibMedia/Subsampling.h>
 #include <LibMediaCodecs/Color/CodingIndependentCodePoints.h>
-#include <LibMediaCodecs/Subsampling.h>
 
 class GrBackendTexture;
 class GrDirectContext;

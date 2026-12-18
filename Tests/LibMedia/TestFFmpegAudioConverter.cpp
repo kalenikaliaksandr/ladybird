@@ -6,10 +6,10 @@
 
 #include <AK/NonnullOwnPtr.h>
 #include <LibAudio/SampleSpecification.h>
+#include <LibMedia/Limits.h>
 #include <LibMediaCodecs/AudioBlock.h>
 #include <LibMediaCodecs/FFmpeg/FFmpegAudioConverter.h>
 #include <LibMediaCodecs/FFmpeg/FFmpegChannelLayout.h>
-#include <LibMediaCodecs/Limits.h>
 #include <LibTest/TestCase.h>
 
 TEST_CASE(blocks_outside_the_sample_rate_range_are_refused)

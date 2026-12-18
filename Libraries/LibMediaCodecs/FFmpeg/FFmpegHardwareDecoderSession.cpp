@@ -5,10 +5,10 @@
  */
 
 #include <AK/ScopeGuard.h>
+#include <LibMedia/Limits.h>
 #include <LibMediaCodecs/FFmpeg/FFmpegHardwareDecoderSession.h>
 #include <LibMediaCodecs/FFmpeg/FFmpegHardwareHelpers.h>
 #include <LibMediaCodecs/FFmpeg/FFmpegHelpers.h>
-#include <LibMediaCodecs/Limits.h>
 
 namespace FFMPEG_ABI_NAMESPACE {
 

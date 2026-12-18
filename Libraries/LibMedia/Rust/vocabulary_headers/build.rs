@@ -109,7 +109,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         config,
         &source_paths(&manifest_dir, &SOURCES),
         &out_dir,
-        Path::new("LibMediaCodecs/VocabularyRustFFI.h"),
+        Path::new("LibMedia/VocabularyRustFFI.h"),
     );
 
     generate_ffmpeg_shim_header(&manifest_dir, &out_dir);

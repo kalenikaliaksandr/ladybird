@@ -7,6 +7,7 @@
 #include <AK/ByteBuffer.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/YUVData.h>
+#include <LibMedia/FramePlaneLayout.h>
 #include <LibTest/TestCase.h>
 
 namespace {
@@ -61,7 +62,7 @@ TEST_CASE(biplanar_conversion_matches_planar_conversion)
                 biplanar_luma.bytes().fill(PADDING_BYTE);
                 biplanar_chroma.bytes().fill(PADDING_BYTE);
 
-                auto plane_sizes = MUST(Gfx::YUVData::plane_sizes(size, bit_depth, subsampling));
+                auto plane_sizes = MUST(Media::frame_plane_sizes(size, bit_depth, subsampling));
                 auto planar_luma = MUST(ByteBuffer::create_zeroed(plane_sizes.y));
                 auto planar_blue_chroma = MUST(ByteBuffer::create_zeroed(plane_sizes.u));
                 auto planar_red_chroma = MUST(ByteBuffer::create_zeroed(plane_sizes.v));

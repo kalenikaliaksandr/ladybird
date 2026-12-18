@@ -14,8 +14,8 @@
 #include <LibGfx/Forward.h>
 #include <LibGfx/Size.h>
 #include <LibGfx/YUVData.h>
+#include <LibMedia/Subsampling.h>
 #include <LibMediaCodecs/Color/ColorMetadata.h>
-#include <LibMediaCodecs/Subsampling.h>
 
 namespace Compositor {
 

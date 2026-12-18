@@ -5,7 +5,7 @@
  */
 
 #include <AK/Atomic.h>
-#include <LibMediaCodecs/RustProcessState.h>
+#include <LibMedia/RustProcessState.h>
 
 u64 ladybird_media_process_next_video_frame_id()
 {

@@ -6,4 +6,4 @@
 
 #pragma once
 
-#include <LibMediaCodecs/VocabularyRustFFI.h>
+#include <LibMedia/VocabularyRustFFI.h>

@@ -7,7 +7,7 @@
 #pragma once
 
 #include <AK/Types.h>
-#include <LibMediaCodecs/VocabularyRustFFI.h>
+#include <LibMedia/VocabularyRustFFI.h>
 
 namespace Media {
 

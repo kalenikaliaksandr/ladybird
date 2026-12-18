@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibMediaCodecs/Limits.h>
+#include <LibMedia/Limits.h>
 #include <LibWebView/CookieJar.h>
 #include <LibWebView/DisplayCaptureManager.h>
 #include <LibWebView/GamepadManager.h>

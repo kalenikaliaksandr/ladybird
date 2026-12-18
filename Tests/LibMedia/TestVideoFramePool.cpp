@@ -13,7 +13,8 @@
 #include <LibCore/System.h>
 #include <LibIPC/Decoder.h>
 #include <LibIPC/Encoder.h>
-#include <LibMediaCodecs/Limits.h>
+#include <LibMedia/FramePlaneLayout.h>
+#include <LibMedia/Limits.h>
 #include <LibMediaCodecs/VideoFrameMetadata.h>
 #include <LibMediaCodecs/VideoFramePool.h>
 #include <LibMediaCodecs/VideoSurface.h>
