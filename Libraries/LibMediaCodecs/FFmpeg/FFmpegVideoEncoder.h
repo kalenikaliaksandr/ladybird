@@ -19,7 +19,7 @@
 namespace Media::FFmpeg {
 
 // Encodes each picture before the next arrives, using only earlier frames as references. Produces keyframes on request.
-// Takes 8-bit 4:2:0 frames in shared memory.
+// Takes 8-bit 4:2:0 frames in shared memory and, on macOS, in biplanar surfaces.
 class MEDIACODECS_API FFmpegVideoEncoder final {
     AK_ALLOC_WITH_KMALLOC;
 
