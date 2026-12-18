@@ -457,6 +457,10 @@ public:
     decltype(Hub::View::on_cancel_permission_prompt) on_cancel_permission_prompt;
     decltype(Hub::View::on_request_paste_confirmation) on_request_paste_confirmation;
     decltype(Hub::View::on_cancel_paste_confirmation) on_cancel_paste_confirmation;
+    // Has the user choose a monitor or a window to share in the browser's own picker, and calls back with what the user
+    // chose, or with nothing once the user cancels. A choice that is withdrawn gets no answer.
+    Function<void(u64 choice_id, ScreenCapture::SelectionOptions, Function<void(Optional<WebView::DisplayCaptureChoice>)> on_answer)> on_request_display_capture_choice;
+    decltype(Hub::View::on_withdraw_display_capture_choice) on_withdraw_display_capture_choice;
     decltype(Hub::View::on_request_passkey_choice) on_request_passkey_choice;
     decltype(Hub::View::on_request_security_key_prompt) on_request_security_key_prompt;
     decltype(Hub::View::on_update_phone_prompt) on_update_phone_prompt;

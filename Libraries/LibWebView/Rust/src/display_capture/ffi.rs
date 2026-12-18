@@ -13,8 +13,8 @@ use crate::ffi_bytes::FfiBytes;
 use crate::rust_panic::abort_on_panic;
 
 use super::{
-    AskingDocument, Command, Denial, DisplayCapture, DocumentId, Request, SelectionFailure, Source, SurfaceKind,
-    SurfaceKinds,
+    AskingDocument, Choice, Command, Denial, DisplayCapture, DocumentId, Request, SelectionFailure, Source,
+    SourcePicker, SurfaceKind, SurfaceKinds,
 };
 
 #[repr(u8)]
@@ -84,6 +84,22 @@ impl From<FfiDisplayCaptureSelectionFailure> for SelectionFailure {
     }
 }
 
+#[repr(u8)]
+#[derive(Clone, Copy)]
+pub enum FfiDisplayCaptureSourcePicker {
+    Server,
+    Browser,
+}
+
+impl From<FfiDisplayCaptureSourcePicker> for SourcePicker {
+    fn from(picker: FfiDisplayCaptureSourcePicker) -> Self {
+        match picker {
+            FfiDisplayCaptureSourcePicker::Server => Self::Server,
+            FfiDisplayCaptureSourcePicker::Browser => Self::Browser,
+        }
+    }
+}
+
 /// A request, see display_capture::Request and display_capture::AskingDocument.
 #[repr(C)]
 pub struct FfiDisplayCaptureRequest {
@@ -101,6 +117,7 @@ pub struct FfiDisplayCaptureRequest {
     pub tab_has_user_attention: bool,
     pub offer_monitors: bool,
     pub offer_windows: bool,
+    pub picker: FfiDisplayCaptureSourcePicker,
 }
 
 #[repr(u8)]
@@ -108,13 +125,17 @@ pub struct FfiDisplayCaptureRequest {
 pub enum FfiDisplayCaptureCommandKind {
     StartSelection,
     CancelSelection,
+    RequestChoice,
+    WithdrawChoice,
+    UseChosenSource,
     EndSession,
     Grant,
     Deny,
     TabSharingChanged,
 }
 
-/// A command, see display_capture::Command, with the fields that its kind has, and 0 or false in the others.
+/// A command, see display_capture::Command, with the fields that its kind has, and 0, false or no bytes in the others.
+/// The label is lent for the call that the command is handed to.
 #[repr(C)]
 pub struct FfiDisplayCaptureCommand {
     pub kind: FfiDisplayCaptureCommandKind,
@@ -127,6 +148,8 @@ pub struct FfiDisplayCaptureCommand {
     pub offer_windows: bool,
     pub surface_kind: FfiDisplayCaptureSurfaceKind,
     pub denial: FfiDisplayCaptureDenial,
+    pub native_handle: u64,
+    pub label: FfiBytes,
 }
 
 impl FfiDisplayCaptureCommand {
@@ -142,6 +165,8 @@ impl FfiDisplayCaptureCommand {
             offer_windows: false,
             surface_kind: FfiDisplayCaptureSurfaceKind::Monitor,
             denial: FfiDisplayCaptureDenial::Failed,
+            native_handle: 0,
+            label: FfiBytes::from_slice(&[]),
         }
     }
 
@@ -163,6 +188,36 @@ impl FfiDisplayCaptureCommand {
                 renderer,
                 session,
                 ..Self::new(Kind::CancelSelection)
+            },
+            Command::RequestChoice {
+                tab,
+                session,
+                surface_kinds,
+            } => Self {
+                tab,
+                session,
+                offer_monitors: surface_kinds.monitors,
+                offer_windows: surface_kinds.windows,
+                ..Self::new(Kind::RequestChoice)
+            },
+            Command::WithdrawChoice { tab, session } => Self {
+                tab,
+                session,
+                ..Self::new(Kind::WithdrawChoice)
+            },
+            Command::UseChosenSource {
+                renderer,
+                session,
+                kind,
+                native_handle,
+                ref label,
+            } => Self {
+                renderer,
+                session,
+                surface_kind: kind.into(),
+                native_handle,
+                label: FfiBytes::from_slice(label.as_bytes()),
+                ..Self::new(Kind::UseChosenSource)
             },
             Command::EndSession { renderer, session } => Self {
                 renderer,
@@ -209,7 +264,7 @@ type OnSharedSource =
 type OnSession = unsafe extern "C" fn(ctx: *mut c_void, session: u64);
 
 /// # Safety
-/// `on_command` must be safe to call with `ctx`.
+/// `on_command` must be safe to call with `ctx`, and copies the label of a command if it keeps it.
 unsafe fn report_commands(commands: &[Command], ctx: *mut c_void, on_command: OnCommand) {
     for command in commands {
         let ffi_command = FfiDisplayCaptureCommand::from_command(command);
@@ -254,6 +309,7 @@ pub unsafe extern "C" fn display_capture_request(
                 monitors: request.offer_monitors,
                 windows: request.offer_windows,
             },
+            picker: request.picker.into(),
         };
         let Ok(commands) = machine.request(request) else {
             return false;
@@ -262,6 +318,53 @@ pub unsafe extern "C" fn display_capture_request(
         unsafe { report_commands(&commands, ctx, on_command) };
         true
     })
+}
+
+/// # Safety
+/// `label` must lend its bytes for the call, and `on_command` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn display_capture_choice_made(
+    machine: &mut DisplayCapture,
+    tab: u64,
+    session: u64,
+    kind: FfiDisplayCaptureSurfaceKind,
+    native_handle: u64,
+    label: FfiBytes,
+    ctx: *mut c_void,
+    on_command: OnCommand,
+) {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends the bytes.
+        let label = unsafe { label.to_string_lossy() };
+        let commands = machine.choice_made(
+            tab,
+            session,
+            Choice {
+                kind: kind.into(),
+                native_handle,
+                label,
+            },
+        );
+        // SAFETY: The caller says so.
+        unsafe { report_commands(&commands, ctx, on_command) };
+    });
+}
+
+/// # Safety
+/// `on_command` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn display_capture_choice_cancelled(
+    machine: &mut DisplayCapture,
+    tab: u64,
+    session: u64,
+    ctx: *mut c_void,
+    on_command: OnCommand,
+) {
+    abort_on_panic(|| {
+        let commands = machine.choice_cancelled(tab, session);
+        // SAFETY: The caller says so.
+        unsafe { report_commands(&commands, ctx, on_command) };
+    });
 }
 
 /// # Safety

@@ -7,6 +7,7 @@
 #include <Hub/Application.h>
 #include <Hub/ConnectionFromUI.h>
 #include <Hub/View.h>
+#include <LibWebView/DisplayCaptureManager.h>
 #include <LibWebView/PageHost.h>
 #include <LibWebView/PageTranslation.h>
 
@@ -278,6 +279,21 @@ void View::forward_callbacks_to_ui(bool is_tab)
             m_pending_permission_answers.set(answer_id, move(on_outcome));
             push_state_to_ui();
             ui->async_view_request_permission(view_id(), answer_id, request);
+        };
+
+        on_request_display_capture_choice = [this](u64 choice_id, ScreenCapture::SelectionOptions options) {
+            auto* ui = ConnectionFromUI::the();
+            if (!ui) {
+                WebView::DisplayCaptureManager::the().display_capture_choice_answered(view_id(), choice_id, {});
+                return;
+            }
+            push_state_to_ui();
+            ui->async_view_request_display_capture_choice(view_id(), choice_id, options);
+        };
+
+        on_withdraw_display_capture_choice = [this](u64 choice_id) {
+            if (auto* ui = ConnectionFromUI::the())
+                ui->async_view_withdraw_display_capture_choice(view_id(), choice_id);
         };
 
         on_request_security_key_prompt = [this](WebView::SecurityKeyPromptKind kind, String const& rp_id, ReadonlyBytes qr_code, Function<void()> on_cancel) {

@@ -4,12 +4,14 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Endian.h>
 #include <LibWebCommon/PermissionsPolicy/PermissionsPolicy.h>
 #include <LibWebCommon/SecureContexts/AbstractOperations.h>
 #include <LibWebView/CanonicalDocument.h>
 #include <LibWebView/CanonicalNavigable.h>
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/DisplayCaptureManager.h>
+#include <LibWebView/HelperProcess.h>
 #include <LibWebView/ScreenCaptureServerControlClient.h>
 #include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentClient.h>
@@ -18,11 +20,19 @@
 
 namespace WebView {
 
-using Commands = Vector<FFI::FfiDisplayCaptureCommand>;
+// A command of the state machine, with a copy of the label that the state machine lends only for the call that hands
+// the command over.
+struct DisplayCaptureCommand {
+    FFI::FfiDisplayCaptureCommand ffi;
+    String label;
+};
+
+using Commands = Vector<DisplayCaptureCommand>;
 
 static void collect_command(void* commands, FFI::FfiDisplayCaptureCommand const* command)
 {
-    static_cast<Commands*>(commands)->append(*command);
+    auto label = String::from_utf8_with_replacement_character(StringView { command->label.data, command->label.length });
+    static_cast<Commands*>(commands)->append({ *command, move(label) });
 }
 
 DisplayCaptureManager& DisplayCaptureManager::the()
@@ -158,6 +168,35 @@ static Optional<FFI::FfiDisplayCaptureRequest> asking_document_facts(WebContentP
     return facts;
 }
 
+// Where the user selects a source. ScreenCaptureKit captures only what its own picker selected, in the process that showed
+// it, so on macOS the server shows the system's picker. On Windows the browser shows its own, as the sandboxed server can
+// neither list the windows of the desktop nor make a capture item. Synthetic sources are selected in the server, unless
+// a test has the browser's picker answer the tab's next request.
+static FFI::FfiDisplayCaptureSourcePicker source_picker_for(WebContentPage& page)
+{
+    auto* view = page.view_if_exists();
+    auto tab_view = view ? view->tab_view() : Optional<ViewImplementation&> {};
+    if (tab_view.has_value() && tab_view->has_next_display_capture_choice_for_testing())
+        return FFI::FfiDisplayCaptureSourcePicker::Browser;
+    if (screen_capture_server_uses_synthetic_sources())
+        return FFI::FfiDisplayCaptureSourcePicker::Server;
+#if defined(AK_OS_WINDOWS)
+    return FFI::FfiDisplayCaptureSourcePicker::Browser;
+#else
+    return FFI::FfiDisplayCaptureSourcePicker::Server;
+#endif
+}
+
+// The server's backend reads the handle of a chosen source as eight bytes, least significant first. A synthetic source
+// is no source of the platform, and needs none.
+static ByteBuffer platform_payload_of_chosen_source(u64 native_handle)
+{
+    if (screen_capture_server_uses_synthetic_sources())
+        return {};
+    LittleEndian<u64> handle = native_handle;
+    return MUST(ByteBuffer::copy(&handle, sizeof(handle)));
+}
+
 void DisplayCaptureManager::did_request_display_capture(WebContentPage& page, u64 request_id, Web::HTML::CrossProcessId document_id, ScreenCapture::SelectionOptions options)
 {
     auto& renderer = page.client();
@@ -170,11 +209,24 @@ void DisplayCaptureManager::did_request_display_capture(WebContentPage& page, u6
     request.request_id = request_id;
     request.offer_monitors = options.offer_monitors;
     request.offer_windows = options.offer_windows;
+    request.picker = source_picker_for(page);
 
     Commands commands;
     if (!FFI::display_capture_request(&m_machine, &request, &commands, collect_command)) {
         renderer.did_misbehave("did_request_display_capture"sv, "no kind of surface is offered"sv);
         return;
+    }
+    carry_out(commands);
+}
+
+void DisplayCaptureManager::display_capture_choice_answered(u64 view_id, u64 choice_id, Optional<DisplayCaptureChoice> const& choice)
+{
+    Commands commands;
+    if (choice.has_value()) {
+        auto label = choice->label.bytes();
+        FFI::display_capture_choice_made(&m_machine, view_id, choice_id, ffi_surface_kind(choice->kind), choice->native_handle, { label.data(), label.size() }, &commands, collect_command);
+    } else {
+        FFI::display_capture_choice_cancelled(&m_machine, view_id, choice_id, &commands, collect_command);
     }
     carry_out(commands);
 }
@@ -266,20 +318,54 @@ Vector<u64> DisplayCaptureManager::live_sessions_of(WebContentPage const& page) 
 
 void DisplayCaptureManager::carry_out(Commands const& commands)
 {
-    for (auto const& command : commands) {
+    for (auto const& collected_command : commands) {
+        auto const& command = collected_command.ffi;
         auto* renderer = renderer_with_child_id(command.renderer);
+        // NB: The renderer asked for the request just now, or its pages would have closed and taken the request with
+        //     them, so it is gone only if its connection closed while the commands were carried out, with its server.
+        auto forget_server_of_renderer_that_is_gone = [&] {
+            Commands server_gone_commands;
+            FFI::display_capture_server_gone(&m_machine, command.renderer, &server_gone_commands, collect_command);
+            carry_out(server_gone_commands);
+        };
         switch (command.kind) {
         case FFI::FfiDisplayCaptureCommandKind::StartSelection: {
-            // NB: The renderer asked for the request just now, so it is gone only if its connection closed while the
-            //     commands were carried out, with its server.
             if (!renderer) {
-                Commands server_gone_commands;
-                FFI::display_capture_server_gone(&m_machine, command.renderer, &server_gone_commands, collect_command);
-                carry_out(server_gone_commands);
+                forget_server_of_renderer_that_is_gone();
                 break;
             }
             if (auto result = renderer->start_display_capture_selection(command.session, { .offer_monitors = command.offer_monitors, .offer_windows = command.offer_windows }); result.is_error()) {
                 warnln("Unable to start a display capture selection: {}", result.error());
+                selection_failed(*renderer, command.session, ScreenCapture::SelectionFailure::Failed);
+            }
+            break;
+        }
+        case FFI::FfiDisplayCaptureCommandKind::RequestChoice: {
+            // NB: A tab without a view is closing, and there is nobody to ask.
+            auto tab_view = ViewImplementation::find_view_by_id(command.tab);
+            if (!tab_view.has_value()) {
+                display_capture_choice_answered(command.tab, command.session, {});
+                break;
+            }
+            tab_view->request_display_capture_choice(command.session, { .offer_monitors = command.offer_monitors, .offer_windows = command.offer_windows });
+            break;
+        }
+        case FFI::FfiDisplayCaptureCommandKind::WithdrawChoice:
+            if (auto tab_view = ViewImplementation::find_view_by_id(command.tab); tab_view.has_value())
+                tab_view->withdraw_display_capture_choice(command.session);
+            break;
+        case FFI::FfiDisplayCaptureCommandKind::UseChosenSource: {
+            if (!renderer) {
+                forget_server_of_renderer_that_is_gone();
+                break;
+            }
+            ScreenCapture::ChosenSource source {
+                .kind = surface_kind(command.surface_kind),
+                .label = collected_command.label,
+                .platform_payload = platform_payload_of_chosen_source(command.native_handle),
+            };
+            if (auto result = renderer->use_chosen_display_capture_source(command.session, move(source)); result.is_error()) {
+                warnln("Unable to hand a ScreenCaptureServer the display that the user chose: {}", result.error());
                 selection_failed(*renderer, command.session, ScreenCapture::SelectionFailure::Failed);
             }
             break;

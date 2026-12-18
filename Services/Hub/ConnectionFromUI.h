@@ -190,6 +190,7 @@ private:
     virtual void set_private_force_dark_for_host(String host, Optional<bool> enabled) override;
     virtual void view_answer(u64 view_id, u64 answer_id, bool answer) override;
     virtual void view_answer_permission_request(u64 view_id, u64 answer_id, Web::Permissions::PromptOutcome outcome) override;
+    virtual void view_answer_display_capture_choice(u64 view_id, u64 choice_id, Optional<WebView::DisplayCaptureChoice> choice) override;
     virtual void view_answer_passkey_choice(u64 view_id, u64 answer_id, Optional<u32> index) override;
     virtual void view_answer_pin(u64 view_id, u64 answer_id, Optional<String> pin) override;
     virtual void destroy_view(u64 view_id) override;

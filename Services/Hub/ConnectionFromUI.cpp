@@ -18,6 +18,7 @@
 #include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/CrashReportStore.h>
 #include <LibWebView/DefaultBrowser.h>
+#include <LibWebView/DisplayCaptureManager.h>
 #include <LibWebView/ExtensionActions.h>
 #include <LibWebView/ExtensionMenus.h>
 #include <LibWebView/ExtensionPlaces.h>
@@ -194,6 +195,12 @@ void ConnectionFromUI::view_answer_permission_request(u64 view_id, u64 answer_id
         view->did_get_permission_answer(answer_id, outcome);
         view->push_state_to_ui();
     }
+}
+
+void ConnectionFromUI::view_answer_display_capture_choice(u64 view_id, u64 choice_id, Optional<WebView::DisplayCaptureChoice> choice)
+{
+    if (find_view(view_id))
+        WebView::DisplayCaptureManager::the().display_capture_choice_answered(view_id, choice_id, choice);
 }
 
 void ConnectionFromUI::view_answer_passkey_choice(u64 view_id, u64 answer_id, Optional<u32> index)
