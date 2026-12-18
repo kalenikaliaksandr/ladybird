@@ -62,6 +62,7 @@
 #include <LibWebView/CrashReport.h>
 #include <LibWebView/CrashReportOutbox.h>
 #include <LibWebView/CrashReportStore.h>
+#include <LibWebView/DisplayCaptureManager.h>
 #include <LibWebView/ExtensionBackgroundPage.h>
 #include <LibWebView/ExtensionContentScripts.h>
 #include <LibWebView/ExtensionCookies.h>
@@ -2854,6 +2855,10 @@ ErrorOr<void> Application::launch_services()
         // Only an attached DevTools has anyone to tell, and the lookup below isn't free on a page's write path.
         if (m_devtools)
             notify_devtools_of_storage_change(jar, change);
+    };
+    DisplayCaptureManager::the().on_tab_sharing_change = [](u64 view_id) {
+        if (auto view = ViewImplementation::find_view_by_id(view_id); view.has_value())
+            view->update_display_sharing({});
     };
 
     m_default_session->permission_manager = PermissionManager::create_for_ordinary_session(LexicalPath::join(profile().paths().config, "Permissions.json"sv).string());

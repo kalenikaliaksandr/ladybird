@@ -1786,6 +1786,12 @@ void ConnectionFromUI::view_toggle_page_mute_state(u64 view_id)
     }
 }
 
+void ConnectionFromUI::view_stop_sharing_display(u64 view_id)
+{
+    if (auto* view = find_view(view_id))
+        view->stop_sharing_display();
+}
+
 void ConnectionFromUI::view_take_and_save_screenshot(u64 view_id, WebView::ViewImplementation::ScreenshotType screenshot_type)
 {
     if (auto* view = find_view(view_id)) {

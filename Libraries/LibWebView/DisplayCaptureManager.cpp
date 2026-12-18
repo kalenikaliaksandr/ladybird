@@ -243,11 +243,11 @@ void DisplayCaptureManager::stop_sharing(u64 view_id)
     carry_out(commands);
 }
 
-Vector<DisplayCaptureManager::SharedSource> DisplayCaptureManager::sources_shared_by(u64 view_id) const
+Vector<ScreenCapture::SourceDescription> DisplayCaptureManager::sources_shared_by(u64 view_id) const
 {
-    Vector<SharedSource> sources;
+    Vector<ScreenCapture::SourceDescription> sources;
     FFI::display_capture_for_each_source_shared_by(&m_machine, view_id, &sources, [](void* sources, u64, FFI::FfiDisplayCaptureSurfaceKind kind, FFI::FfiBytes label) {
-        static_cast<Vector<SharedSource>*>(sources)->append({
+        static_cast<Vector<ScreenCapture::SourceDescription>*>(sources)->append({
             .kind = surface_kind(kind),
             .label = String::from_utf8_with_replacement_character(StringView { label.data, label.length }),
         });
