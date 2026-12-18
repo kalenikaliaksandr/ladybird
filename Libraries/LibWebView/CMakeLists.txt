@@ -33,6 +33,7 @@ set(SOURCES
     CrashReportReview.cpp
     CrashReportStore.cpp
     CrashReportSubmission.cpp
+    DisplayCaptureManager.cpp
     DownloadSegmentation.cpp
     DownloadStore.cpp
     Extension.cpp
@@ -105,6 +106,7 @@ set(SOURCES
     RecordingNotificationBackend.cpp
     RequestServerManager.cpp
     RequestServerSiteBindings.cpp
+    ScreenCaptureServerControlClient.cpp
     SearchEngine.cpp
     ServiceWorkerCacheStorage.cpp
     ServiceWorkerCacheStore.cpp
@@ -192,6 +194,8 @@ compile_ipc(UIProcessServer.ipc UIProcessServerEndpoint.h)
 compile_ipc(UIProcessClient.ipc UIProcessClientEndpoint.h)
 compile_ipc(../../Services/VideoDecoderServer/VideoDecoderServerControl.ipc ../../Services/VideoDecoderServer/VideoDecoderServerControlEndpoint.h)
 compile_ipc(../../Services/VideoDecoderServer/VideoDecoderServerControlClient.ipc ../../Services/VideoDecoderServer/VideoDecoderServerControlClientEndpoint.h)
+compile_ipc(../../Services/ScreenCaptureServer/ScreenCaptureServerControl.ipc ../../Services/ScreenCaptureServer/ScreenCaptureServerControlEndpoint.h)
+compile_ipc(../../Services/ScreenCaptureServer/ScreenCaptureServerControlClient.ipc ../../Services/ScreenCaptureServer/ScreenCaptureServerControlClientEndpoint.h)
 
 set(GENERATED_SOURCES
     ${GENERATED_SOURCES}
@@ -203,6 +207,8 @@ set(GENERATED_SOURCES
     ../../Services/ImageDecoder/ImageDecoderControlEndpoint.h
     ../../Services/RequestServer/RequestClientEndpoint.h
     ../../Services/RequestServer/RequestServerEndpoint.h
+    ../../Services/ScreenCaptureServer/ScreenCaptureServerControlClientEndpoint.h
+    ../../Services/ScreenCaptureServer/ScreenCaptureServerControlEndpoint.h
     ../../Services/VideoDecoderServer/VideoDecoderServerControlClientEndpoint.h
     ../../Services/VideoDecoderServer/VideoDecoderServerControlEndpoint.h
     UIProcessClientEndpoint.h
