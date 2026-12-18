@@ -855,7 +855,7 @@ fn frames_carry_their_size_colour_and_capture_time() {
         assert!(!frame.metadata.timestamp.is_negative());
         assert_eq!(
             frame.metadata.duration,
-            Duration::from_seconds_f64(synthetic_backend::DEFAULT_FRAME_RATE.recip())
+            Duration::from_seconds_f64(crate::frame_rate::DEFAULT_FRAME_RATE.recip())
         );
         assert_eq!(frame.colors(), [color, color]);
     }
