@@ -1,0 +1,4 @@
+received a video track
+the other end shows it at 320x180
+the other end shows the monitor: true
+no session once the track stops: true

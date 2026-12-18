@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script>
+    // A display capture track that a connection sends shows on the other end of it as what was captured.
+    promiseTest(async () => {
+        internals.setAutoplayPolicy("allow-audio-and-video");
+        await httpTestServer().withLock("display-capture", async () => {
+            internals.grantTransientActivation();
+            const stream = await navigator.mediaDevices.getDisplayMedia({ video: { width: { max: 320 } } });
+            const [track] = stream.getVideoTracks();
+
+            const a = new RTCPeerConnection();
+            const b = new RTCPeerConnection();
+            a.onicecandidate = event => event.candidate && b.addIceCandidate(event.candidate).catch(() => {});
+            b.onicecandidate = event => event.candidate && a.addIceCandidate(event.candidate).catch(() => {});
+            const received = new Promise(resolve => b.addEventListener("track", event => resolve(event.track), { once: true }));
+            a.addTrack(track, stream);
+            await a.setLocalDescription(await a.createOffer());
+            await b.setRemoteDescription(a.localDescription);
+            await b.setLocalDescription(await b.createAnswer());
+            await a.setRemoteDescription(b.localDescription);
+            const remote = await received;
+            println(`received a ${remote.kind} track`);
+
+            const video = document.createElement("video");
+            video.muted = true;
+            document.body.appendChild(video);
+            video.srcObject = new MediaStream([remote]);
+            await video.play();
+            await waitForCondition(() => video.videoWidth > 0);
+            println(`the other end shows it at ${video.videoWidth}x${video.videoHeight}`);
+
+            // The synthetic monitor is sRGB (0, 120, 215).
+            const canvas = document.createElement("canvas");
+            canvas.width = 32;
+            canvas.height = 18;
+            const context = canvas.getContext("2d", { willReadFrequently: true });
+            const isTheColorOfTheMonitor = () => {
+                context.drawImage(video, 0, 0, canvas.width, canvas.height);
+                const [red, green, blue] = context.getImageData(16, 9, 1, 1).data;
+                return red < 40 && green > 90 && green < 150 && blue > 180;
+            };
+            println(`the other end shows the monitor: ${await waitForCondition(isTheColorOfTheMonitor)}`);
+
+            a.close();
+            b.close();
+            track.stop();
+            println(`no session once the track stops: ${await waitForCondition(() => internals.displayCaptureSessionCount() === 0)}`);
+        });
+    });
+</script>

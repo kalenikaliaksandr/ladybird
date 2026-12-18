@@ -47,6 +47,8 @@ protected:
     virtual void did_gain_first_track() { }
     virtual void did_lose_last_track() { }
 
+    Vector<GC::Weak<MediaStreamTrack>> const& tracks() const { return m_tracks; }
+
 private:
     Vector<GC::Weak<MediaStreamTrack>> m_tracks;
     Optional<Media::VideoFrame> m_latest_frame;
