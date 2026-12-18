@@ -4,9 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! What the renderer asks of the server. The renderer may be compromised, so it is held to what it was granted: naming
-//! a session that Hub never granted it, or a stream or frame that it was never given, closes its connection. Naming one
-//! that has ended since is a race that the renderer cannot avoid, which it is answered for as for any other failure.
+//! What the renderer asks of the server. The renderer may be compromised, so it is held to what it could have been
+//! granted: naming a session that this server is still selecting a source for or selected none for, or a stream or
+//! frame that it was never given, closes its connection. Naming a session that has ended since is a race that the
+//! renderer cannot avoid, which it is answered for as for any other failure. So is naming a session that this server
+//! never started: as Hub never uses a session id twice, the session was granted on a server that has gone since, which
+//! this one replaced before the renderer opened the session.
 
 use super::{
     MAX_STREAMS_PER_SESSION, Service, Session, SessionEndReason, Stream, StreamSinkToService, session_end_reason_for,
@@ -67,11 +70,10 @@ impl Service {
             let state = &mut *state;
             state.newest_stream_id = Some(stream_id);
             match state.sessions.get_mut(&session_id) {
-                None => return Err(Misbehavior("open_stream: Hub never started the session")),
                 Some(Session::Selecting(_) | Session::NotSelected) => {
                     return Err(Misbehavior("open_stream: Hub granted the session to no renderer"));
                 }
-                Some(Session::Ended) => Opening::Failed(ScreenCapture_StreamOpenFailure::SessionEnded),
+                None | Some(Session::Ended) => Opening::Failed(ScreenCapture_StreamOpenFailure::SessionEnded),
                 Some(Session::Selected(session)) if session.stream_ids.len() >= MAX_STREAMS_PER_SESSION => {
                     Opening::Failed(ScreenCapture_StreamOpenFailure::TooManyStreams)
                 }

@@ -81,8 +81,8 @@ struct LentFrame {
 }
 
 struct State {
-    // Every session that Hub started, including those that ended, so that the renderer cannot name one that Hub never
-    // started without being found out.
+    // Every session that Hub started, including those that are over, so that Hub starting one again is found out, and
+    // so is the renderer naming one that no source was selected for.
     sessions: HashMap<u64, Session>,
     streams: HashMap<u64, Stream>,
     newest_stream_id: Option<u64>,
