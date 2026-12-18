@@ -1,0 +1,23 @@
+#include <AK/Time.h>
+#include <LibMediaCodecs/VideoFrameMetadata.h>
+#include <LibMediaCodecs/VideoFramePixels.h>
+#include <LibMediaCodecs/VideoSurface.h>
+#include <LibScreenCapture/ScreenCaptureTypes.h>
+
+// What the ScreenCaptureServer tells the renderer it captures for. Nothing here names a source.
+endpoint ScreenCaptureClient
+{
+    stream_opened(u64 stream_id, ScreenCapture::SurfaceKind kind) =|
+    stream_open_failed(u64 stream_id, ScreenCapture::StreamOpenFailure failure) =|
+
+    // The pixels are lent to the renderer until it releases the frame, and the server lends a stream only a few frames
+    // at a time, dropping the frames it captures meanwhile. A source can change size, so each frame has a size of its
+    // own. The frame was captured at the time given, by the monotonic clock that the processes of the system share.
+    frame_captured(u64 stream_id, u64 frame_id, Media::VideoFrameMetadata metadata, Media::VideoFramePixels pixels, MonotonicTime captured_at) =|
+    // A muted source shows nothing for now, such as a window that is minimized, and the stream has no frames until
+    // the source is unmuted.
+    stream_muted_changed(u64 stream_id, bool muted) =|
+    // The stream's session ended. The frames that the renderer still holds of the stream need no release, and their
+    // pixels are not written again.
+    stream_ended(u64 stream_id) =|
+}

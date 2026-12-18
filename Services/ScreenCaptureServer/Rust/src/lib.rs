@@ -1,0 +1,26 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The ScreenCaptureServer, which captures monitors and windows for one renderer. Hub has the user select each source,
+//! and the renderer gets the frames of the sources that Hub grants it.
+
+#![cfg_attr(not(test), deny(clippy::arithmetic_side_effects))]
+
+#[cfg(feature = "allocator")]
+extern crate ladybird_allocator;
+
+#[path = "../../../../Libraries/RustDemangle.rs"]
+mod rust_demangle;
+
+#[path = "../../../../Libraries/RustPanic.rs"]
+mod rust_panic;
+
+pub mod backend;
+mod entry;
+pub mod ipc_types;
+pub mod scaling;
+pub mod service;
+pub mod synthetic_backend;
