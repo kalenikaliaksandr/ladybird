@@ -6,9 +6,10 @@
 
 //! The sessions and streams of the server, which live on the event loop of its main thread.
 //!
-//! Hub starts each session with a selection of a source, and grants the session to the renderer once the selection
-//! succeeds. The renderer then opens streams of the session's source, whose frames the server lends it. A session ends
-//! once, however it ends, and both Hub and the renderer hear of it.
+//! Hub starts each session with a selection of a source, or with a source that the user chose elsewhere, which the
+//! session takes as if it were selected. Hub grants the session to the renderer once the selection succeeds. The
+//! renderer then opens streams of the session's source, whose frames the server lends it. A session ends once, however
+//! it ends, and both Hub and the renderer hear of it.
 
 mod hub;
 mod renderer;

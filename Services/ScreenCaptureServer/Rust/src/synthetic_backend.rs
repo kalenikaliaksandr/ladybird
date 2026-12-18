@@ -6,12 +6,13 @@
 
 //! Sources that need no screen, which a headless browser and the tests capture: a monitor and a window of different
 //! sizes, each filled with a colour of its own. Tests choose what each selection yields, and mute, resize and end the
-//! sources that were selected.
+//! sources that were selected. A source that the user chose elsewhere is the synthetic one of its kind, by the label
+//! that it was chosen by.
 
 use crate::backend::{
-    Backend, CaptureStream, CompletedSelection, FRAME_STORAGE_PER_STREAM, OpenStreamError, PendingSelection,
-    SelectedSource, SelectionCompletion, SelectionError, SelectionOptions, SourceEnd, StreamConfiguration, StreamSink,
-    SurfaceKind, SyntheticSelection, TestHooks,
+    Backend, CaptureStream, ChosenSource, CompletedSelection, FRAME_STORAGE_PER_STREAM, OpenStreamError,
+    PendingSelection, SelectedSource, SelectionCompletion, SelectionError, SelectionOptions, SourceEnd,
+    StreamConfiguration, StreamSink, SurfaceKind, SyntheticSelection, TestHooks,
 };
 use crate::frame_rate::frame_interval;
 use crate::scaling::scaled_frame_size;
@@ -180,7 +181,30 @@ impl Backend for SyntheticBackend {
             completion(Err(SelectionError::Failed));
             return Box::new(CompletedSelection);
         }
-        completion(Ok(Box::new(SyntheticSource::new(kind, self.clock.clone()))));
+        let label = match kind {
+            SurfaceKind::Monitor => MONITOR_LABEL,
+            SurfaceKind::Window => WINDOW_LABEL,
+        };
+        completion(Ok(Box::new(SyntheticSource::new(
+            kind,
+            label.to_string(),
+            self.clock.clone(),
+        ))));
+        Box::new(CompletedSelection)
+    }
+
+    // NB: The payload names a source of the platform, of which there is none here.
+    fn use_chosen_source(
+        &mut self,
+        source: &ChosenSource,
+        completion: SelectionCompletion,
+    ) -> Box<dyn PendingSelection> {
+        let label = String::from_utf8_lossy(source.label.as_bytes()).into_owned();
+        completion(Ok(Box::new(SyntheticSource::new(
+            source.kind,
+            label,
+            self.clock.clone(),
+        ))));
         Box::new(CompletedSelection)
     }
 
@@ -290,18 +314,20 @@ impl SourceShared {
 
 struct SyntheticSource {
     kind: SurfaceKind,
+    label: String,
     shared: Arc<SourceShared>,
     clock: FrameClock,
 }
 
 impl SyntheticSource {
-    fn new(kind: SurfaceKind, clock: FrameClock) -> Self {
+    fn new(kind: SurfaceKind, label: String, clock: FrameClock) -> Self {
         let (size, color) = match kind {
             SurfaceKind::Monitor => (MONITOR_SIZE, MONITOR_COLOR),
             SurfaceKind::Window => (WINDOW_SIZE, WINDOW_COLOR),
         };
         Self {
             kind,
+            label,
             shared: Arc::new(SourceShared {
                 color,
                 state: Mutex::new(SourceState {
@@ -322,11 +348,7 @@ impl SelectedSource for SyntheticSource {
     }
 
     fn label(&self) -> String {
-        match self.kind {
-            SurfaceKind::Monitor => MONITOR_LABEL,
-            SurfaceKind::Window => WINDOW_LABEL,
-        }
-        .to_string()
+        self.label.clone()
     }
 
     fn open_stream(

@@ -6,19 +6,21 @@
 
 //! The seam between the service and a platform's way of capturing the screen.
 //!
-//! A backend has the user select a source, and captures that source as streams of frames. A selected source belongs
-//! to this process: it may hold an object of the platform that cannot be sent anywhere, so the service and its peers
-//! only ever name a source by the session that it was selected for.
+//! A backend has the user select a source, or takes one that the user chose in the browser's own picker, and captures
+//! that source as streams of frames. A selected source belongs to this process: it may hold an object of the platform
+//! that cannot be sent anywhere, so the service and its peers only ever name a source by the session that it was
+//! selected for.
 
 use crate::ipc_types::{
-    ScreenCapture_SelectionOptions, ScreenCapture_SourceEnd, ScreenCapture_StreamConfiguration,
-    ScreenCapture_SurfaceKind, ScreenCapture_SyntheticSelection,
+    ScreenCapture_ChosenSource, ScreenCapture_SelectionOptions, ScreenCapture_SourceEnd,
+    ScreenCapture_StreamConfiguration, ScreenCapture_SurfaceKind, ScreenCapture_SyntheticSelection,
 };
 use ak::time::MonotonicTime;
 use libmedia_rust::video_frame::VideoFrame;
 use std::any::Any;
 use std::sync::Arc;
 
+pub type ChosenSource = ScreenCapture_ChosenSource;
 pub type SelectionOptions = ScreenCapture_SelectionOptions;
 pub type SourceEnd = ScreenCapture_SourceEnd;
 pub type StreamConfiguration = ScreenCapture_StreamConfiguration;
@@ -53,6 +55,13 @@ pub trait Backend {
         options: &SelectionOptions,
         completion: SelectionCompletion,
     ) -> Box<dyn PendingSelection>;
+
+    /// Takes a source that the user chose outside this process, as select_source() takes the one that the user selects,
+    /// and with the same completion. A backend whose platform captures only what its own picker selected refuses it.
+    fn use_chosen_source(&mut self, _: &ChosenSource, completion: SelectionCompletion) -> Box<dyn PendingSelection> {
+        completion(Err(SelectionError::NotAvailable));
+        Box::new(CompletedSelection)
+    }
 
     /// What tests script the backend with, which only the synthetic backend has.
     fn test_hooks(&mut self) -> Option<&mut dyn TestHooks> {
