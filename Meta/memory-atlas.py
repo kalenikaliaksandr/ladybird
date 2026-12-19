@@ -1998,6 +1998,147 @@ def path_of_frame(frame: Frame, depth: int) -> str:
     return frame.name()
 
 
+# What the bytes of a stack are, from the plumbing frames between the allocator and the site: the innermost of them that
+# a rule matches decides, with the rules tried in order for each frame. A function pattern matches the start of the
+# qualified name of a function, and a file pattern the file of an inlined frame whose name is short.
+KINDS: list[tuple[str, str, Optional[str], Optional[str]]] = [
+    (
+        "string/utf16",
+        "The data of AK's UTF-16 strings (Utf16String, Utf16FlyString), also those that Rust makes. -one-byte and "
+        "-two-byte tell the storage: one byte per code unit when no code unit is above U+00FF, else two. The storage "
+        "is told by the line that calls create_uninitialized() in a C++ frame, or by a Rust function that makes only "
+        "one-byte strings; read from the source of this checkout.",
+        r"(AK::Detail::Utf16StringData::|AK::Utf16String\b|AK::Utf16FlyString\b|AK::Utf16StringBase\b|ladybird_utf16_|"
+        r"<*ak::Utf16(Fly)?String\b)",
+        r"AK/Utf16(String|FlyString|StringBase|StringData)\.(h|cpp)$",
+    ),
+    (
+        "string/utf8",
+        "The data of AK's UTF-8 strings (String, FlyString), also those that Rust makes.",
+        r"(AK::Detail::(StringData|StringBase)\b|AK::String\b|AK::FlyString\b|ladybird_string_|<*ak::(Fly)?String\b)",
+        r"AK/(String|FlyString|StringBase|StringData)\.(h|cpp)$",
+    ),
+    ("string/byte-string", "The data of AK's ByteString.", r"AK::(ByteString|ByteStringImpl)\b", r"AK/ByteString"),
+    (
+        "string/rust",
+        "Rust's String, whose buffer is a vector of bytes.",
+        r"(<*alloc::string::|<*alloc::fmt::format|<*alloc::str::|<str as alloc::)",
+        None,
+    ),
+    ("string/c++", "Strings of the C++ standard library.", r"std::(__cxx11::)?basic_string", None),
+    (
+        "hash-table",
+        "The tables of hash maps and sets: AK's HashTable and HashMap, Rust's hashbrown, the index of an indexmap, and "
+        "the C++ standard library's unordered containers.",
+        r"(AK::(Ordered)?Hash(Table|Map)\b|<*hashbrown::|<*std::collections::hash|<*indexmap::map::core::raw|"
+        r"std::(_Hashtable|__detail::_Hashtable|unordered_))",
+        r"AK/Hash(Table|Map)\.h$",
+    ),
+    (
+        "byte-buffer",
+        "Byte buffers: AK's ByteBuffer and CircularBuffer, and the String builders that grow one.",
+        r"AK::(Detail::)?(ByteBuffer|CircularBuffer)\b",
+        r"AK/(ByteBuffer|CircularBuffer)\.h$",
+    ),
+    (
+        "vector",
+        "Growable vectors and arrays: AK's Vector, FixedArray and the segments of a Queue; Rust's Vec (a String's "
+        "buffer counts as string/rust), boxed and shared slices, a SmallVec that spilled to the heap and ThinVec; the "
+        "C++ standard library's vector and deque; operator new[].",
+        r"(AK::(Detail::)?(Vector|FixedArray|Queue|Bitmap)\b|<*alloc::(raw_vec|vec|collections::vec_deque|slice)::|"
+        r"<*alloc::(boxed::Box|sync::Arc|rc::Rc)<\[|<\[|<*smallvec::|<*thin_vec::|std::(vector|deque|_Vector_base)|"
+        r"(.*::)?operator new\[\])",
+        r"AK/(Vector|FixedArray|Queue|Bitmap)\.h$",
+    ),
+    (
+        "boxed-object",
+        "One object on the heap: operator new of a class or of the whole program, AK's make, adopt and reference "
+        "counts, the closures of AK::Function; Rust's Box, Arc and Rc.",
+        r"((.*::)?operator new|AK::(make|try_make|adopt_own|adopt_nonnull_own_or_enomem|adopt_ref|make_ref_counted|"
+        r"Function|OwnPtr|NonnullOwnPtr|RefPtr|NonnullRefPtr|RefCounted|AtomicRefCounted)\b|"
+        r"<*alloc::(boxed|sync|rc)::|std::(make_shared|make_unique|__shared))",
+        r"AK/(Function|OwnPtr|NonnullOwnPtr|RefPtr|NonnullRefPtr|RefCounted)\.h$",
+    ),
+]
+KIND_RULES = [
+    (
+        name,
+        re.compile(function_pattern) if function_pattern else None,
+        re.compile(file_pattern) if file_pattern else None,
+    )
+    for name, _, function_pattern, file_pattern in KINDS
+]
+# The kind of a stack without a frame that a rule matches, by its heap partition.
+PARTITION_KINDS = {"String": "string", "ArrayBuffer": "byte-buffer", "Buffer": "byte-buffer", "Layout": "boxed-object"}
+OTHER_KINDS = {
+    "string": "Stacks of the String heap partition whose frames do not tell the type of string.",
+    "unknown": (
+        "Stacks without a plumbing frame that tells the container: its code was inlined into the site, as in most "
+        "Rust code here, whose frames carry no inlining information, or the site calls the allocator itself."
+    ),
+    "unresolved": OTHER_AREAS["unresolved"],
+}
+RUST_STRING = re.compile(next(pattern for name, _, pattern, _ in KINDS if name == "string/rust") or "")
+ONE_BYTE_UTF16_RUST = re.compile(r"<*ak::Utf16(Fly)?String>::(try_from_ascii|from_ascii|from_short_ascii|from_latin1)")
+source_line_cache: dict[tuple[str, int], str] = {}
+
+
+def source_line(path: str, line: int) -> str:
+    key = (path, line)
+    if key not in source_line_cache:
+        text = read_text(str(LADYBIRD_SOURCE_DIR / path)) if path and not path.startswith("/") else None
+        lines = text.splitlines() if text else []
+        source_line_cache[key] = lines[line - 1] if 0 < line <= len(lines) else ""
+    return source_line_cache[key]
+
+
+def utf16_storage(frames: list[Frame]) -> str:
+    """Which storage a UTF-16 string has, from the frames between the allocator and the site."""
+    for index, frame in enumerate(frames):
+        if ONE_BYTE_UTF16_RUST.match(frame.name()):
+            return "-one-byte"
+        if frame.name().endswith("Utf16StringData::create_uninitialized") and index + 1 < len(frames):
+            caller = frames[index + 1]
+            text = source_line(caller.path, caller.line)
+            if "StorageType::Latin1" in text:
+                return "-one-byte"
+            if "StorageType::UTF16" in text:
+                return "-two-byte"
+    return ""
+
+
+def kind_of(row: SampleRow) -> str:
+    if row.kind() != "stack":
+        return "unresolved"
+    site = site_of(row)
+    plumbing = []
+    for frame in row.frames:
+        if frame is site:
+            break
+        plumbing.append(frame)
+    kind = None
+    for frame in plumbing:
+        name = frame.name()
+        for rule, function_rule, file_rule in KIND_RULES:
+            if (function_rule and function_rule.match(name)) or (file_rule and file_rule.search(frame.path)):
+                kind = rule
+                break
+        if kind is not None:
+            break
+    if kind == "vector" and any(RUST_STRING.match(frame.name()) for frame in plumbing):
+        kind = "string/rust"
+    if kind == "string/utf16":
+        kind += utf16_storage(plumbing)
+    if kind is None:
+        kind = PARTITION_KINDS.get(row.partition, "unknown")
+    return kind
+
+
+def kind_explanation(kind: str) -> str:
+    base = kind.removesuffix("-one-byte").removesuffix("-two-byte")
+    return next((explanation for name, explanation, _, _ in KINDS if name == base), OTHER_KINDS.get(kind, ""))
+
+
 def path_label(row: SampleRow, depth: int) -> str:
     label = row_label(row)
     if label is not None:
@@ -2043,7 +2184,14 @@ def format_size(value: float) -> str:
     return f"{value:.0f} B"
 
 
-def group_table(groups: dict[str, Group], total: float, top: int, label: str, inclusive: bool = False) -> list[str]:
+def group_table(
+    groups: dict[str, Group],
+    total: float,
+    top: int,
+    label: str,
+    inclusive: bool = False,
+    kinds: Optional[dict[str, dict[str, float]]] = None,
+) -> list[str]:
     # NB: Rows of other figures than the one shown, such as freed allocations for live bytes, have no samples here.
     ranked = sorted(
         ((key, group) for key, group in groups.items() if group.samples or group.bytes), key=lambda item: -item[1].bytes
@@ -2059,11 +2207,13 @@ def group_table(groups: dict[str, Group], total: float, top: int, label: str, in
                 f"{100 * group.bytes / total:.1f}%" if total else "-",
                 mib(standard_error(group.variance)),
                 "*" if group.samples < 5 else "",
-                key,
             ]
+            + ([main_kind(kinds.get(key, {}))] if kinds is not None else [])
+            + [key]
         )
     # NB: The label column goes last, unpadded, since a label can be long.
-    numbers = format_table(["MiB", "count", "average", "share", "SE MiB", "<5"], [row[:-1] for row in rows], 0)
+    headers = ["MiB", "count", "average", "share", "SE MiB", "<5"] + (["kind"] if kinds is not None else [])
+    numbers = format_table(headers, [row[:-1] for row in rows], 0)
     width = max(len(line) for line in numbers)
     lines = [f"{line.ljust(width)}  {key}" for line, key in zip(numbers, [label] + [row[-1] for row in rows])]
     if len(ranked) > top:
@@ -2071,6 +2221,27 @@ def group_table(groups: dict[str, Group], total: float, top: int, label: str, in
         rest = "" if inclusive else f", {mib(sum(group.bytes for _, group in ranked[top:]))} MiB"
         lines.append(f"({len(ranked) - top} more{rest})")
     return lines
+
+
+def main_kind(kinds: dict[str, float]) -> str:
+    """The kind with the most bytes, marked + when other kinds hold more than a quarter of the bytes."""
+    if not kinds:
+        return ""
+    kind, value = max(kinds.items(), key=lambda item: item[1])
+    total = sum(kinds.values())
+    return kind + ("+" if total > 0 and value < 0.75 * total else "")
+
+
+def kinds_by_key(
+    rows: list[SampleRow], metric: str, key_of: Callable[[SampleRow], list[str]]
+) -> dict[str, dict[str, float]]:
+    result: dict[str, dict[str, float]] = {}
+    for row in rows:
+        kind = kind_of(row)
+        for key in key_of(row):
+            kinds = result.setdefault(key, {})
+            kinds[kind] = kinds.get(kind, 0) + row.figures[metric][0]
+    return result
 
 
 def command_stacks(arguments: argparse.Namespace) -> None:
@@ -2110,7 +2281,7 @@ def command_stacks(arguments: argparse.Namespace) -> None:
                 f"\n{mib(figures[0])} MiB, {figures[1]:.0f} allocations of {format_size(average)}, "
                 f"{100 * figures[0] / total:.1f}%, SE {mib(standard_error(figures[3]))} MiB"
                 f"{' (fewer than 5 samples)' if figures[2] < 5 else ''}; {row.process}, thread {row.thread or '?'}, "
-                f"{row.partition or '?'} partition, area {area_of(row)}"
+                f"{row.partition or '?'} partition, area {area_of(row)}, kind {kind_of(row)}"
             )
             label = row_label(row)
             if label is not None:
@@ -2135,6 +2306,8 @@ def command_stacks(arguments: argparse.Namespace) -> None:
             return [site_label(row)]
         if by == "path":
             return [path_label(row, arguments.path_depth)]
+        if by == "kind":
+            return [kind_of(row)]
         if by == "frame":
             return sorted({frame.name() for frame in row.frames})
         if by == "module":
@@ -2144,7 +2317,21 @@ def command_stacks(arguments: argparse.Namespace) -> None:
             return [area_of(row)]
         raise SystemExit(f"Unknown grouping {by}")
 
-    print("\n".join(group_table(group_rows(rows, metric, key_of), total, arguments.top, by, inclusive=by == "frame")))
+    kinds = kinds_by_key(rows, metric, key_of) if by in ("site", "path") else None
+    print(
+        "\n".join(
+            group_table(
+                group_rows(rows, metric, key_of), total, arguments.top, by, inclusive=by == "frame", kinds=kinds
+            )
+        )
+    )
+    if kinds is not None:
+        print(
+            "\nkind is the kind of most of the bytes of the row (see --by kind), with + when other kinds hold more than a "
+            "quarter of them."
+        )
+    if by == "kind":
+        print_kind_rules()
     if by == "path":
         print(
             f"\nA path is the namespace or module of the site, cut to {arguments.path_depth} components (--path-depth); "
@@ -2165,6 +2352,18 @@ def command_stacks(arguments: argparse.Namespace) -> None:
             print(f"  - {name}: {explanation}")
         for name, explanation in OTHER_AREAS.items():
             print(f"  - {name}: {explanation}")
+
+
+def print_kind_rules() -> None:
+    print(
+        "\nThe kind of a stack comes from the plumbing frames between the allocator and the site: the innermost one "
+        "that a rule matches decides. A stack without such a frame has the kind of its heap partition (String: string, "
+        "ArrayBuffer and Buffer: byte-buffer, Layout: boxed-object), or unknown."
+    )
+    for name, explanation, _, _ in KINDS:
+        print(f"  - {name}: {explanation}")
+    for name, explanation in OTHER_KINDS.items():
+        print(f"  - {name}: {explanation}")
 
 
 SCHEMA = """
@@ -2983,6 +3182,9 @@ def command_explain(arguments: argparse.Namespace) -> None:
     first = parts[0].partition(".")[0]
     if first in ROLES.values() or first == "render-zygote":
         parts = parts[1:]
+    if parts == ["kind"]:
+        print_kind_rules()
+        return
     for length in range(len(parts), -1, -1):
         key = "/".join(parts[:length])
         if key in EXPLANATIONS:
@@ -3074,7 +3276,9 @@ def main() -> None:
     stacks.add_argument("--phase")
     stacks.add_argument("--process", help="A process of the tree, such as render; default: all processes")
     stacks.add_argument("--metric", choices=FIGURE_SETS, default="live")
-    stacks.add_argument("--by", choices=["site", "path", "frame", "stack", "thread", "area", "module"], default="site")
+    stacks.add_argument(
+        "--by", choices=["site", "path", "kind", "frame", "stack", "thread", "area", "module"], default="site"
+    )
     stacks.add_argument(
         "--path-depth", type=int, default=3, help="Components of the namespace or module path with --by path"
     )
