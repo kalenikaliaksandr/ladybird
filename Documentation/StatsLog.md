@@ -221,6 +221,33 @@ Every process reports:
 The heaps of other threads are not reachable from the main thread. mimalloc keys are omitted without mimalloc, and
 `malloc` without glibc 2.33.
 
+A process that samples allocations (see [Allocation sampling](#allocation-sampling)) adds `allocations`:
+
+| Key of `allocations` | Content |
+| --- | --- |
+| `mean_interval_bytes`, `maximum_depth`, `large_allocation_bytes` | The settings; allocations of at least `large_allocation_bytes` are always sampled |
+| `started_ns` | When sampling started, on the clock of `time_ns`; older allocations are not sampled |
+| `samples`, `large_samples`, `sampled_frees` | Samples taken, those of them of large allocations, and frees of sampled allocations |
+| `untracked_samples` | Samples that the table of live samples had no room for; they count in the cumulative figures only |
+| `overflowed_samples` | Samples whose stack the tables had no room for; they count in the row whose `stack` is -1 |
+| `skipped_nested_allocations` | Allocations that the profiler made while taking a sample, which are not sampled |
+| `live_bytes`, `live_count`, `live_samples` | Weighted usable bytes and weighted count of the live sampled allocations, and their samples |
+| `maximum_live_bytes` | The highest `live_bytes` seen at a sample |
+| `high_water_bytes`, `high_water_ns`, `high_water_copies` | `live_bytes` when the peak figures were last copied, when that was, and how many copies there were |
+| `own_bytes`, `own_mappings` | Memory that the profiler maps for its tables, and `[start, size]` of each mapping |
+| `columns` | The names of the fields of a row of `rows` |
+| `stacks` | Call stacks as arrays of return addresses minus one, innermost first, starting at the caller of the `ak_k*` function |
+| `rows` | Per call stack, thread name and heap partition: `stack` (an index into `stacks`, or -1), `thread`, `partition`, and four figures each for `live`, `cumulative` and `peak` |
+| `rest` | The number of rows left out of `rows`, then the same twelve figures summed over them |
+
+The four figures are weighted usable bytes, weighted count, the number of samples behind them, and an unbiased
+estimate of the variance of the bytes in square bytes, from which the standard error of a sum of rows follows.
+`live` are the allocations that are still live, `cumulative` all sampled allocations since sampling started, and
+`peak` the live figures at the last copy: a copy is taken when `live_bytes` passes `high_water_bytes` by 4 % and at
+least 256 KiB, at most four times a second, so `maximum_live_bytes` can be higher. `rows` keeps the 1000 rows with
+the most live bytes, the 1000 with the most peak bytes and the 1000 with the most cumulative bytes, ordered by live
+bytes; the rest are summed in `rest`. Addresses are those of the process; resolve them with its mappings.
+
 WebContent adds:
 
 | Key of `data` | Content |

@@ -209,6 +209,130 @@ void StatsLog::take_snapshot(StringView request_line)
     write_record(move(record));
 }
 
+static constexpr Array partition_names { "General"sv, "ArrayBuffer"sv, "Buffer"sv, "Layout"sv, "String"sv };
+
+// What the allocation sampler knows, for a snapshot. The table keeps the rows with the most live, peak or cumulative
+// bytes, and adds up the others in `rest`.
+static void add_allocation_samples(JsonObject& data)
+{
+    auto state = AK::AllocationSampler::state();
+    if (!state.running)
+        return;
+
+    struct SampledRow {
+        AK::AllocationSampler::Row row;
+        bool is_kept { false };
+    };
+    Vector<SampledRow> rows;
+    rows.ensure_capacity(state.rows);
+    AK::AllocationSampler::for_each_row([](auto const& row, void* context) { static_cast<Vector<SampledRow>*>(context)->append({ row }); }, &rows);
+
+    using Figures = AK::AllocationSampler::Figures;
+    static constexpr size_t rows_kept_per_metric = 1000;
+    Vector<size_t> order;
+    order.ensure_capacity(rows.size());
+    for (size_t i = 0; i < rows.size(); ++i)
+        order.unchecked_append(i);
+    for (auto figures_of : { +[](AK::AllocationSampler::Row const& row) { return row.live; }, +[](AK::AllocationSampler::Row const& row) { return row.peak; }, +[](AK::AllocationSampler::Row const& row) { return row.cumulative; } }) {
+        quick_sort(order, [&](size_t a, size_t b) { return figures_of(rows[a].row).bytes > figures_of(rows[b].row).bytes; });
+        for (size_t i = 0; i < min(order.size(), rows_kept_per_metric); ++i) {
+            if (figures_of(rows[order[i]].row).bytes > 0)
+                rows[order[i]].is_kept = true;
+        }
+    }
+
+    auto add = [](Figures& total, Figures const& figures) {
+        total.bytes += figures.bytes;
+        total.count += figures.count;
+        total.samples += figures.samples;
+        total.variance += figures.variance;
+    };
+    auto figures_json = [](JsonArray& array, Figures const& figures) {
+        array.must_append(figures.bytes);
+        array.must_append(static_cast<double>(figures.count) / AK::AllocationSampler::count_scale);
+        array.must_append(figures.samples);
+        array.must_append(static_cast<double>(figures.variance) * AK::AllocationSampler::variance_scale);
+    };
+
+    HashMap<ByteString, size_t> stack_indices;
+    JsonArray stacks;
+    JsonArray table;
+    Figures rest_live, rest_cumulative, rest_peak;
+    size_t rest_rows = 0;
+    quick_sort(order, [&](size_t a, size_t b) { return rows[a].row.live.bytes > rows[b].row.live.bytes; });
+    for (auto index : order) {
+        auto const& [row, is_kept] = rows[index];
+        if (!is_kept) {
+            add(rest_live, row.live);
+            add(rest_cumulative, row.cumulative);
+            add(rest_peak, row.peak);
+            ++rest_rows;
+            continue;
+        }
+        i64 stack_index = -1;
+        if (!row.is_overflow) {
+            ByteString key { ReadonlyBytes { reinterpret_cast<u8 const*>(row.frames.data()), row.frames.size() * sizeof(FlatPtr) } };
+            stack_index = stack_indices.ensure(key, [&] {
+                JsonArray frames;
+                for (auto frame : row.frames)
+                    frames.must_append(frame);
+                stacks.must_append(move(frames));
+                return stacks.size() - 1;
+            });
+        }
+        JsonArray entry;
+        entry.must_append(stack_index);
+        entry.must_append(String::from_utf8_with_replacement_character(row.thread_name));
+        entry.must_append(partition_names[to_underlying(row.partition)]);
+        figures_json(entry, row.live);
+        figures_json(entry, row.cumulative);
+        figures_json(entry, row.peak);
+        table.must_append(move(entry));
+    }
+
+    JsonObject allocations;
+    allocations.set("mean_interval_bytes"sv, state.mean_interval);
+    allocations.set("maximum_depth"sv, state.maximum_depth);
+    allocations.set("large_allocation_bytes"sv, state.large_allocation_size);
+    allocations.set("started_ns"sv, state.started_ns);
+    allocations.set("samples"sv, state.samples);
+    allocations.set("large_samples"sv, state.large_samples);
+    allocations.set("sampled_frees"sv, state.sampled_frees);
+    allocations.set("untracked_samples"sv, state.untracked_samples);
+    allocations.set("overflowed_samples"sv, state.overflowed_samples);
+    allocations.set("skipped_nested_allocations"sv, state.skipped_nested_allocations);
+    allocations.set("live_bytes"sv, state.live_bytes);
+    allocations.set("live_count"sv, static_cast<double>(state.live_count) / AK::AllocationSampler::count_scale);
+    allocations.set("live_samples"sv, state.live_samples);
+    allocations.set("maximum_live_bytes"sv, state.maximum_live_bytes);
+    allocations.set("high_water_bytes"sv, state.high_water_bytes);
+    allocations.set("high_water_ns"sv, state.high_water_ns);
+    allocations.set("high_water_copies"sv, state.high_water_copies);
+    allocations.set("own_bytes"sv, state.own_bytes);
+    JsonArray own_mappings;
+    AK::AllocationSampler::for_each_own_mapping([](FlatPtr start, size_t size, void* context) {
+        JsonArray mapping;
+        mapping.must_append(start);
+        mapping.must_append(size);
+        static_cast<JsonArray*>(context)->must_append(move(mapping));
+    },
+        &own_mappings);
+    allocations.set("own_mappings"sv, move(own_mappings));
+    JsonArray columns;
+    for (auto column : { "stack"sv, "thread"sv, "partition"sv, "live_bytes"sv, "live_count"sv, "live_samples"sv, "live_variance"sv, "cumulative_bytes"sv, "cumulative_count"sv, "cumulative_samples"sv, "cumulative_variance"sv, "peak_bytes"sv, "peak_count"sv, "peak_samples"sv, "peak_variance"sv })
+        columns.must_append(column);
+    allocations.set("columns"sv, move(columns));
+    allocations.set("stacks"sv, move(stacks));
+    allocations.set("rows"sv, move(table));
+    JsonArray rest;
+    rest.must_append(rest_rows);
+    figures_json(rest, rest_live);
+    figures_json(rest, rest_cumulative);
+    figures_json(rest, rest_peak);
+    allocations.set("rest"sv, move(rest));
+    data.set("allocations"sv, move(allocations));
+}
+
 void StatsLog::add_process_memory([[maybe_unused]] JsonObject& data)
 {
 #ifdef HAVE_MIMALLOC
@@ -249,7 +373,6 @@ void StatsLog::add_process_memory([[maybe_unused]] JsonObject& data)
         Totals heap;
         HashMap<size_t, Totals>* size_classes { nullptr };
     };
-    static constexpr Array partition_names { "General"sv, "ArrayBuffer"sv, "Buffer"sv, "Layout"sv, "String"sv };
     HashMap<size_t, Totals> size_classes;
     JsonObject heaps;
     auto add_page = [](size_t block_size, size_t committed, size_t used, void* context) {
@@ -299,6 +422,7 @@ void StatsLog::add_process_memory([[maybe_unused]] JsonObject& data)
     malloc.set("releasable_top"sv, info.keepcost);
     data.set("malloc"sv, move(malloc));
 #endif
+    add_allocation_samples(data);
 }
 
 void StatsLog::release_process_memory_for_floor()
