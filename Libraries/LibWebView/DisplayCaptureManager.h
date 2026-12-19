@@ -16,6 +16,12 @@
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
 
+#if defined(AK_OS_LINUX)
+#    include <AK/HashMap.h>
+#    include <AK/OwnPtr.h>
+#    include <LibWebView/ScreenCastPortal.h>
+#endif
+
 namespace WebView {
 
 namespace FFI {
@@ -24,8 +30,9 @@ struct DisplayCapture;
 
 }
 
-// What the user chose in the browser's own picker, as the UI says: the platform's handle of a monitor or a window, such
-// as an HMONITOR or an HWND on Windows, and what it is called.
+// What the user chose in the browser's own picker, as the UI says, or through the desktop's ScreenCast portal: the
+// platform's handle of a monitor or a window, such as an HMONITOR or an HWND on Windows or the node of PipeWire that the
+// portal names on Linux, and what it is called, which the portal does not say.
 struct DisplayCaptureChoice {
     ScreenCapture::SurfaceKind kind { ScreenCapture::SurfaceKind::Monitor };
     u64 native_handle { 0 };
@@ -75,7 +82,20 @@ private:
 
     void carry_out(Vector<DisplayCaptureCommand> const&);
 
+#if defined(AK_OS_LINUX)
+    void choose_through_screen_cast_portal(u64 view_id, u64 choice_id, ScreenCapture::SelectionOptions);
+    void screen_cast_choice_answered(u64 view_id, u64 choice_id, ScreenCastPortal::Answer);
+    bool keep_screen_cast_session(u64 session_id, NonnullRefPtr<ScreenCastSession>);
+    void source_taken_back(u64 session_id);
+#endif
+
     FFI::DisplayCapture& m_machine;
+
+#if defined(AK_OS_LINUX)
+    OwnPtr<ScreenCastPortal> m_screen_cast_portal;
+    // What the portal answered a choice with, from its answer until the server is handed the chosen source.
+    HashMap<u64, ScreenCastChoice> m_screen_cast_choices;
+#endif
 };
 
 }

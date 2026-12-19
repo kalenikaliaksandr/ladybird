@@ -1274,4 +1274,126 @@ fn what_is_kept_for_a_chosen_source_is_kept_until_hub_forgets_its_session() {
     assert!(is_still_kept(&is_kept));
     machine.session_ended(RENDERER, 1);
     assert!(!is_still_kept(&is_kept));
+
+    // The system takes the source back, and the server confirms that Hub ended the session.
+    let mut machine = machine_handing_over_a_chosen_window(9);
+    let (kept, is_kept) = kept_thing();
+    machine.keep_for_chosen_source(1, kept).unwrap();
+    machine.source_selected(RENDERER, 1, window());
+    machine.source_taken_back(1);
+    assert!(is_still_kept(&is_kept));
+    machine.session_ended(RENDERER, 1);
+    assert!(!is_still_kept(&is_kept));
+}
+
+unsafe extern "C" fn count_release(counter: *mut std::ffi::c_void) {
+    // SAFETY: The tests hand over a counter that outlives the machine.
+    unsafe { *counter.cast::<u32>() += 1 };
+}
+
+#[test]
+fn what_hub_keeps_through_the_c_abi_is_released_once_the_machine_lets_go_of_it() {
+    let mut machine = machine_handing_over_a_chosen_window(1);
+    let mut releases = 0u32;
+    let counter = (&raw mut releases).cast();
+    // SAFETY: The counter outlives the machine, which releases it on this thread.
+    unsafe {
+        assert!(!ffi::display_capture_keep_for_chosen_source(
+            &mut machine,
+            2,
+            counter,
+            count_release
+        ));
+        assert_eq!(*counter.cast::<u32>(), 1);
+        assert!(ffi::display_capture_keep_for_chosen_source(
+            &mut machine,
+            1,
+            counter,
+            count_release
+        ));
+        assert_eq!(*counter.cast::<u32>(), 1);
+        machine.selection_failed(RENDERER, 1, SelectionFailure::Failed);
+        assert_eq!(*counter.cast::<u32>(), 2);
+    }
+}
+
+#[test]
+fn a_choice_that_the_desktop_cannot_offer_or_fails_is_denied_for_its_reason() {
+    for (failure, denial) in [
+        (ChoiceFailure::NotAvailable, Denial::NotAvailable),
+        (ChoiceFailure::Failed, Denial::Failed),
+    ] {
+        let mut machine = DisplayCapture::new();
+        machine
+            .request(request_through_browser_picker(
+                RENDERER,
+                PAGE,
+                3,
+                Some(document(DOCUMENT, TAB)),
+            ))
+            .unwrap();
+        assert_eq!(machine.choice_failed(OTHER_TAB, 1, failure), vec![]);
+        assert_eq!(
+            machine.choice_failed(TAB, 1, failure),
+            vec![deny(RENDERER, PAGE, 3, denial)]
+        );
+        assert!(!machine.is_selecting());
+        assert_eq!(machine.choice_failed(TAB, 1, failure), vec![]);
+        assert_eq!(machine.choice_made(TAB, 1, chosen_window()), vec![]);
+    }
+}
+
+#[test]
+fn a_source_that_the_system_takes_back_ends_its_session_and_no_other() {
+    let mut machine = machine_handing_over_a_chosen_window(1);
+    machine.source_selected(RENDERER, 1, window());
+    let other_session = granted_session(&mut machine, 2, DOCUMENT, TAB);
+    assert_eq!(
+        machine.source_taken_back(1),
+        vec![
+            Command::EndSession {
+                renderer: RENDERER,
+                session: 1,
+            },
+            Command::TabSharingChanged { tab: TAB },
+        ]
+    );
+    assert_eq!(shared_by(&machine, TAB), vec![(other_session, monitor())]);
+    // A session that ends already, or is over, or was never there, has no source to take back.
+    assert_eq!(machine.source_taken_back(1), vec![]);
+    assert_eq!(machine.session_ended(RENDERER, 1), vec![]);
+    assert_eq!(machine.source_taken_back(1), vec![]);
+    assert_eq!(machine.source_taken_back(99), vec![]);
+    assert_eq!(live_sessions(&machine, RENDERER, PAGE), vec![other_session]);
+}
+
+#[test]
+fn a_source_taken_back_while_the_server_takes_it_is_cancelled_and_denied_as_failed() {
+    let mut machine = machine_handing_over_a_chosen_window(4);
+    assert_eq!(
+        machine.source_taken_back(1),
+        vec![Command::CancelSelection {
+            renderer: RENDERER,
+            session: 1,
+        }]
+    );
+    assert!(machine.is_selecting());
+    assert_eq!(
+        machine.selection_failed(RENDERER, 1, SelectionFailure::CancelledByHub),
+        vec![deny(RENDERER, PAGE, 4, Denial::Failed)]
+    );
+
+    // A server that took the source before it heard that Hub gave up has it ended, and the request is still denied.
+    let mut machine = machine_handing_over_a_chosen_window(5);
+    machine.source_taken_back(1);
+    assert_eq!(
+        machine.source_selected(RENDERER, 1, window()),
+        vec![
+            Command::EndSession {
+                renderer: RENDERER,
+                session: 1,
+            },
+            deny(RENDERER, PAGE, 5, Denial::Failed),
+        ]
+    );
 }

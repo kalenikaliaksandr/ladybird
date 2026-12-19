@@ -167,10 +167,11 @@ static Optional<FFI::FfiDisplayCaptureRequest> asking_document_facts(WebContentP
     return facts;
 }
 
-// Where the user selects a source. ScreenCaptureKit captures only what its own picker selected, in the process that showed
-// it, so on macOS the server shows the system's picker. On Windows the browser shows its own, as the sandboxed server can
-// neither list the windows of the desktop nor make a capture item. Synthetic sources are selected in the server, unless
-// a test has the browser's picker answer the tab's next request.
+// Where the user selects a source. ScreenCaptureKit captures only what its own picker selected, in the process that
+// showed it, so on macOS the server shows the system's picker. On Windows the browser shows its own, as the sandboxed
+// server can neither list the windows of the desktop nor make a capture item, and on Linux the browser has the
+// desktop's ScreenCast portal ask the user, which the sandboxed server cannot reach. Synthetic sources are selected in
+// the server, unless a test has the browser's picker answer the tab's next request.
 static FFI::FfiDisplayCaptureSourcePicker source_picker_for(WebContentPage& page)
 {
     auto* view = page.view_if_exists();
@@ -179,7 +180,7 @@ static FFI::FfiDisplayCaptureSourcePicker source_picker_for(WebContentPage& page
         return FFI::FfiDisplayCaptureSourcePicker::Browser;
     if (screen_capture_server_uses_synthetic_sources())
         return FFI::FfiDisplayCaptureSourcePicker::Server;
-#if defined(AK_OS_WINDOWS)
+#if defined(AK_OS_WINDOWS) || defined(AK_OS_LINUX)
     return FFI::FfiDisplayCaptureSourcePicker::Browser;
 #else
     return FFI::FfiDisplayCaptureSourcePicker::Server;
@@ -350,10 +351,24 @@ void DisplayCaptureManager::carry_out(Commands const& commands)
                 display_capture_choice_answered(command.tab, command.session, {});
                 break;
             }
-            tab_view->request_display_capture_choice(command.session, { .offer_monitors = command.offer_monitors, .offer_windows = command.offer_windows });
+            ScreenCapture::SelectionOptions options { .offer_monitors = command.offer_monitors, .offer_windows = command.offer_windows };
+#if defined(AK_OS_LINUX)
+            // Tests never reach the desktop: the tab's own picker answers them as they set it up.
+            if (!screen_capture_server_uses_synthetic_sources() && !tab_view->has_next_display_capture_choice_for_testing()) {
+                choose_through_screen_cast_portal(command.tab, command.session, options);
+                break;
+            }
+#endif
+            tab_view->request_display_capture_choice(command.session, options);
             break;
         }
         case FFI::FfiDisplayCaptureCommandKind::WithdrawChoice:
+#if defined(AK_OS_LINUX)
+            if (m_screen_cast_portal && m_screen_cast_portal->is_choosing(command.session)) {
+                m_screen_cast_portal->withdraw(command.session);
+                break;
+            }
+#endif
             if (auto tab_view = ViewImplementation::find_view_by_id(command.tab); tab_view.has_value())
                 tab_view->withdraw_display_capture_choice(command.session);
             break;
@@ -367,12 +382,22 @@ void DisplayCaptureManager::carry_out(Commands const& commands)
                 selection_failed(*renderer, command.session, ScreenCapture::SelectionFailure::Failed);
                 break;
             }
+            Optional<IPC::File> platform_file;
+#if defined(AK_OS_LINUX)
+            if (auto choice = m_screen_cast_choices.take(command.session); choice.has_value()) {
+                if (!keep_screen_cast_session(command.session, choice->session)) {
+                    selection_failed(*renderer, command.session, ScreenCapture::SelectionFailure::Failed);
+                    break;
+                }
+                platform_file = move(choice->pipewire_remote);
+            }
+#endif
             ScreenCapture::ChosenSource source {
                 .kind = surface_kind(command.surface_kind),
                 .label = collected_command.label,
                 .platform_payload = platform_payload.release_value(),
             };
-            if (auto result = renderer->use_chosen_display_capture_source(command.session, move(source), {}); result.is_error()) {
+            if (auto result = renderer->use_chosen_display_capture_source(command.session, move(source), move(platform_file)); result.is_error()) {
                 warnln("Unable to hand a ScreenCaptureServer the display that the user chose: {}", result.error());
                 selection_failed(*renderer, command.session, ScreenCapture::SelectionFailure::Failed);
             }
@@ -401,5 +426,58 @@ void DisplayCaptureManager::carry_out(Commands const& commands)
         }
     }
 }
+
+#if defined(AK_OS_LINUX)
+void DisplayCaptureManager::choose_through_screen_cast_portal(u64 view_id, u64 choice_id, ScreenCapture::SelectionOptions options)
+{
+    if (!m_screen_cast_portal)
+        m_screen_cast_portal = make<ScreenCastPortal>();
+    m_screen_cast_portal->choose(choice_id, options, [this, view_id, choice_id](ScreenCastPortal::Answer answer) {
+        screen_cast_choice_answered(view_id, choice_id, move(answer));
+    });
+}
+
+void DisplayCaptureManager::screen_cast_choice_answered(u64 view_id, u64 choice_id, ScreenCastPortal::Answer answer)
+{
+    if (answer.is_error()) {
+        if (answer.error() == ScreenCastFailure::CancelledByUser) {
+            display_capture_choice_answered(view_id, choice_id, {});
+            return;
+        }
+        auto failure = answer.error() == ScreenCastFailure::NotAvailable ? FFI::FfiDisplayCaptureChoiceFailure::NotAvailable : FFI::FfiDisplayCaptureChoiceFailure::Failed;
+        Commands commands;
+        FFI::display_capture_choice_failed(&m_machine, view_id, choice_id, failure, &commands, collect_command);
+        carry_out(commands);
+        return;
+    }
+    auto choice = answer.release_value();
+    DisplayCaptureChoice chosen { .kind = choice.kind, .native_handle = choice.node_id, .label = {} };
+    m_screen_cast_choices.set(choice_id, move(choice));
+    display_capture_choice_answered(view_id, choice_id, chosen);
+    // A choice that the server was not handed, such as one of a kind that the page did not offer, lets go of its session.
+    m_screen_cast_choices.remove(choice_id);
+}
+
+// Hub keeps the session of the portal for as long as the state machine keeps the session that the source was chosen for,
+// and ends that session when the desktop closes its session.
+bool DisplayCaptureManager::keep_screen_cast_session(u64 session_id, NonnullRefPtr<ScreenCastSession> session)
+{
+    session->on_closed_by_desktop = [this, session_id] {
+        source_taken_back(session_id);
+    };
+    return FFI::display_capture_keep_for_chosen_source(&m_machine, session_id, &session.leak_ref(), [](void* kept) {
+        auto session = adopt_ref(*static_cast<ScreenCastSession*>(kept));
+        session->on_closed_by_desktop = nullptr;
+        session->close();
+    });
+}
+
+void DisplayCaptureManager::source_taken_back(u64 session_id)
+{
+    Commands commands;
+    FFI::display_capture_source_taken_back(&m_machine, session_id, &commands, collect_command);
+    carry_out(commands);
+}
+#endif
 
 }

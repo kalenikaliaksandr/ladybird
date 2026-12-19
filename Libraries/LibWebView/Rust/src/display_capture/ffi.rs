@@ -14,8 +14,8 @@ use crate::rust_panic::abort_on_panic;
 
 use super::chosen_sources::prepare_chosen_source;
 use super::{
-    AskingDocument, Choice, Command, Denial, DisplayCapture, DocumentId, Request, SelectionFailure, Source,
-    SourcePicker, SurfaceKind, SurfaceKinds,
+    AskingDocument, Choice, ChoiceFailure, Command, Denial, DisplayCapture, DocumentId, Request, SelectionFailure,
+    Source, SourcePicker, SurfaceKind, SurfaceKinds,
 };
 
 #[repr(u8)]
@@ -81,6 +81,22 @@ impl From<FfiDisplayCaptureSelectionFailure> for SelectionFailure {
             FfiDisplayCaptureSelectionFailure::CancelledByHub => Self::CancelledByHub,
             FfiDisplayCaptureSelectionFailure::NotAvailable => Self::NotAvailable,
             FfiDisplayCaptureSelectionFailure::Failed => Self::Failed,
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy)]
+pub enum FfiDisplayCaptureChoiceFailure {
+    NotAvailable,
+    Failed,
+}
+
+impl From<FfiDisplayCaptureChoiceFailure> for ChoiceFailure {
+    fn from(failure: FfiDisplayCaptureChoiceFailure) -> Self {
+        match failure {
+            FfiDisplayCaptureChoiceFailure::NotAvailable => Self::NotAvailable,
+            FfiDisplayCaptureChoiceFailure::Failed => Self::Failed,
         }
     }
 }
@@ -264,6 +280,21 @@ type OnSharedSource =
     unsafe extern "C" fn(ctx: *mut c_void, session: u64, kind: FfiDisplayCaptureSurfaceKind, label: FfiBytes);
 type OnSession = unsafe extern "C" fn(ctx: *mut c_void, session: u64);
 type OnPlatformPayload = unsafe extern "C" fn(ctx: *mut c_void, platform_payload: FfiBytes);
+type ReleaseKeptObject = unsafe extern "C" fn(object: *mut c_void);
+
+/// An object of the C++ side that the machine keeps for a chosen source, and hands back to be released once it lets go
+/// of it.
+struct KeptObject {
+    object: *mut c_void,
+    release: ReleaseKeptObject,
+}
+
+impl Drop for KeptObject {
+    fn drop(&mut self) {
+        // SAFETY: Whoever handed the object over said that this may be called with it once.
+        unsafe { (self.release)(self.object) };
+    }
+}
 
 /// # Safety
 /// `on_command` must be safe to call with `ctx`, and copies the label of a command if it keeps it.
@@ -384,6 +415,60 @@ pub unsafe extern "C" fn display_capture_prepare_chosen_source(
         unsafe { on_payload(ctx, FfiBytes::from_slice(&prepared.platform_payload)) };
         true
     })
+}
+
+/// Keeps the object for the session, as display_capture::DisplayCapture::keep_for_chosen_source() keeps what the
+/// platform needs kept for a chosen source, and calls `release` with it once the machine lets go of it. That is at once,
+/// returning false, if the session takes no chosen source.
+///
+/// # Safety
+/// `release` must be safe to call with `object` once, during this call or any later one into the machine.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn display_capture_keep_for_chosen_source(
+    machine: &mut DisplayCapture,
+    session: u64,
+    object: *mut c_void,
+    release: ReleaseKeptObject,
+) -> bool {
+    abort_on_panic(|| {
+        machine
+            .keep_for_chosen_source(session, Box::new(KeptObject { object, release }))
+            .is_ok()
+    })
+}
+
+/// # Safety
+/// `on_command` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn display_capture_choice_failed(
+    machine: &mut DisplayCapture,
+    tab: u64,
+    session: u64,
+    failure: FfiDisplayCaptureChoiceFailure,
+    ctx: *mut c_void,
+    on_command: OnCommand,
+) {
+    abort_on_panic(|| {
+        let commands = machine.choice_failed(tab, session, failure.into());
+        // SAFETY: The caller says so.
+        unsafe { report_commands(&commands, ctx, on_command) };
+    });
+}
+
+/// # Safety
+/// `on_command` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn display_capture_source_taken_back(
+    machine: &mut DisplayCapture,
+    session: u64,
+    ctx: *mut c_void,
+    on_command: OnCommand,
+) {
+    abort_on_panic(|| {
+        let commands = machine.source_taken_back(session);
+        // SAFETY: The caller says so.
+        unsafe { report_commands(&commands, ctx, on_command) };
+    });
 }
 
 /// # Safety
