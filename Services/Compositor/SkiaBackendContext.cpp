@@ -5,6 +5,10 @@
  */
 
 #include <AK/AnyOf.h>
+#include <AK/ByteString.h>
+#include <AK/HashMap.h>
+#include <AK/JsonArray.h>
+#include <AK/JsonObject.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/RefPtr.h>
@@ -18,8 +22,10 @@
 
 #include <core/SkGraphics.h>
 #include <core/SkSurface.h>
+#include <core/SkTraceMemoryDump.h>
 #include <gpu/ganesh/GrDirectContext.h>
 #include <stdlib.h>
+#include <string.h>
 
 #ifdef USE_DIRECTX
 #    include <AK/Windows.h>
@@ -269,6 +275,122 @@ SkiaBackendContext::ResourceCacheUsage SkiaBackendContext::resource_cache_usage(
         usage.limit_bytes = context->getResourceCacheLimit();
     }
     return usage;
+}
+
+namespace {
+
+// Collects what Skia dumps about each GPU resource: its size, kind, category, whether it is purgeable and whether it
+// wraps memory that someone else allocated.
+class ResourceMemoryDump final : public SkTraceMemoryDump {
+public:
+    struct Resource {
+        u64 bytes { 0 };
+        u64 purgeable_bytes { 0 };
+        ByteString type;
+        ByteString category;
+        bool is_wrapped { false };
+    };
+
+    virtual void dumpNumericValue(char const* dump_name, char const* value_name, char const*, uint64_t value) override
+    {
+        if (auto* resource = resource_of(dump_name)) {
+            if (StringView { value_name, strlen(value_name) } == "size"sv)
+                resource->bytes = value;
+            else if (StringView { value_name, strlen(value_name) } == "purgeable_size"sv)
+                resource->purgeable_bytes = value;
+        }
+    }
+
+    virtual void dumpStringValue(char const* dump_name, char const* value_name, char const* value) override
+    {
+        if (auto* resource = resource_of(dump_name)) {
+            if (StringView { value_name, strlen(value_name) } == "type"sv)
+                resource->type = value;
+            else if (StringView { value_name, strlen(value_name) } == "category"sv)
+                resource->category = value;
+        }
+    }
+
+    virtual void dumpWrappedState(char const* dump_name, bool is_wrapped) override
+    {
+        if (auto* resource = resource_of(dump_name))
+            resource->is_wrapped = is_wrapped;
+    }
+
+    virtual void setMemoryBacking(char const*, char const*, char const*) override { }
+    virtual void setDiscardableMemoryBacking(char const*, SkDiscardableMemory const&) override { }
+    virtual LevelOfDetail getRequestedDetails() const override { return kObjectsBreakdowns_LevelOfDetail; }
+
+    HashMap<ByteString, Resource> const& resources() const { return m_resources; }
+
+private:
+    // NB: Other dumps, such as that of the text blob cache, are of CPU memory.
+    Resource* resource_of(char const* dump_name)
+    {
+        StringView name { dump_name, strlen(dump_name) };
+        if (!name.starts_with("skia/gpu_resources/"sv))
+            return nullptr;
+        return &m_resources.ensure(name);
+    }
+
+    HashMap<ByteString, Resource> m_resources;
+};
+
+}
+
+JsonArray SkiaBackendContext::resource_memory_by_kind() const
+{
+    JsonArray groups;
+    auto* context = sk_context();
+    if (!context)
+        return groups;
+    ResourceMemoryDump dump;
+    context->dumpMemoryStatistics(&dump);
+
+    auto size_class = [](u64 bytes) {
+        if (bytes < 64 * KiB)
+            return "under 64 KiB"sv;
+        if (bytes < MiB)
+            return "64 KiB to 1 MiB"sv;
+        if (bytes < 8 * MiB)
+            return "1 to 8 MiB"sv;
+        return "8 MiB or more"sv;
+    };
+    struct Group {
+        ByteString type;
+        ByteString category;
+        bool is_wrapped { false };
+        StringView size_class;
+        u64 count { 0 };
+        u64 bytes { 0 };
+        u64 purgeable_bytes { 0 };
+    };
+    Vector<Group> totals;
+    for (auto const& [name, resource] : dump.resources()) {
+        auto resource_size_class = size_class(resource.bytes);
+        auto group = totals.find_if([&](auto const& group) {
+            return group.type == resource.type && group.category == resource.category && group.is_wrapped == resource.is_wrapped && group.size_class == resource_size_class;
+        });
+        if (group == totals.end()) {
+            totals.append({ resource.type, resource.category, resource.is_wrapped, resource_size_class });
+            group = totals.end() - 1;
+        }
+        ++group->count;
+        group->bytes += resource.bytes;
+        group->purgeable_bytes += resource.purgeable_bytes;
+    }
+    for (auto const& group : totals) {
+        JsonObject entry;
+        entry.set("type"sv, group.type.view());
+        entry.set("category"sv, group.category.view());
+        entry.set("wrapped"sv, group.is_wrapped);
+        entry.set("size_class"sv, group.size_class);
+        entry.set("count"sv, group.count);
+        entry.set("bytes"sv, group.bytes);
+        entry.set("purgeable_bytes"sv, group.purgeable_bytes);
+        groups.must_append(move(entry));
+    }
+    return groups;
 }
 
 bool SkiaBackendContext::can_hold_texture_of_size(IntSize size) const

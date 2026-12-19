@@ -80,6 +80,9 @@ public:
         size_t limit_bytes { 0 };
     };
     ResourceCacheUsage resource_cache_usage() const;
+    // Every GPU resource that Skia knows of, in its cache or not, budgeted or not, and those it wraps, grouped by kind
+    // and size, for a stats snapshot.
+    JsonArray resource_memory_by_kind() const;
     // Whether a texture of this size fits within the largest the GPU allows. On macOS, asking Metal for a larger
     // texture over an IOSurface aborts the process, rather than failing.
     bool can_hold_texture_of_size(IntSize) const;

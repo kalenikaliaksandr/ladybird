@@ -207,6 +207,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                 skia.set("resource_count"sv, usage.count);
                 skia.set("purgeable_bytes"sv, usage.purgeable_bytes);
                 skia.set("limit_bytes"sv, usage.limit_bytes);
+                skia.set("resources_by_kind"sv, context->resource_memory_by_kind());
                 data.set("skia"sv, move(skia));
             },
         });

@@ -280,7 +280,13 @@ for the whole heap. Worker heaps belong to their threads and are not reported. T
 document as `internals` does, which waits for a frame in flight.
 
 The compositor adds `skia.resource_bytes`, `skia.resource_count`, `skia.purgeable_bytes` and `skia.limit_bytes` of its
-main Skia GPU context's resource cache. With CPU painting it adds nothing.
+main Skia GPU context's resource cache, which count budgeted resources only, and:
+
+| Key of `data` | Content |
+| --- | --- |
+| `skia.resources_by_kind` | Every GPU resource that Skia's memory dump lists, in its cache or not, budgeted or not, and the memory it wraps, grouped by `type` (`Surface`, `StencilAttachment`, `Buffer Object`), `category` (`Scratch`, `Other`, or the tag of its key), `wrapped`, and `size_class`: `count`, `bytes`, `purgeable_bytes` |
+
+With CPU painting the compositor adds nothing.
 
 The network process adds `requests.clients` and `requests.transfer_leases`, as in its samples.
 
