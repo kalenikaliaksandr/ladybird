@@ -2373,12 +2373,22 @@ def summary_lines(directory: Path, database: sqlite3.Connection) -> list[str]:
     if quiet:
         lines.append("- Waits ended by: " + "; ".join(f"{phase}: {rule}" for phase, rule in quiet.items()))
     documents = database.execute(
-        "select process, url, elements, layout_nodes from documents where phase = ? and elements is not null "
-        "order by elements desc limit 5",
+        "select process, url, elements, layout_nodes from documents where phase = ? "
+        "order by coalesce(elements, -1) desc, url = 'about:blank', process",
         (focus,),
     ).fetchall()
-    for process, url, elements, layout_nodes in documents:
+    for process, url, elements, layout_nodes in documents[:5]:
+        if elements is None:
+            lines.append(f"- Document at {focus} in {process}: {url} (no render state)")
+            continue
         lines.append(f"- Document at {focus} in {process}: {url} ({elements} elements, {layout_nodes} layout nodes)")
+    if len(documents) > 5:
+        rest = documents[5:]
+        blank = sum(1 for document in rest if document[1] == "about:blank")
+        lines.append(
+            f"- Other documents at {focus}: {len(rest)} ({blank} of them about:blank), "
+            f"{sum(document[2] or 0 for document in rest)} elements in all"
+        )
     reported = {}
     for process, key, value in database.execute(
         "select process, key, value from process_facts where phase = ? and key in ('gc.block_bytes', 'gc.live_bytes', "
