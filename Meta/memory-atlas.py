@@ -3163,6 +3163,7 @@ def summary_lines(directory: Path, database: sqlite3.Connection) -> list[str]:
         f"({mib(worst[2])} vs {mib(worst[3])} MiB)"
     )
     rows = []
+    small_processes = 0
     for process, sampled, classified, lazy, variance, samples in database.execute(
         "select a.process, a.value, b.value, coalesce(c.bytes, 0), "
         "(select sum(live_variance) from allocation_rows r where r.phase = a.phase and r.process = a.process), "
@@ -3177,7 +3178,13 @@ def summary_lines(directory: Path, database: sqlite3.Connection) -> list[str]:
         error = standard_error(variance or 0)
         status = "ok" if sampled <= held + 3 * error + MIB / 10 else "FAILED"
         share = f"{100 * sampled / held:.0f}%" if held > 0 else "-"
+        # NB: Small processes get one line together where they pass.
+        if held < 5 * MIB and status == "ok":
+            small_processes += 1
+            continue
         rows.append([process, mib(held), mib(sampled), mib(error), share, str(samples or 0), status])
+    if small_processes:
+        rows.append([f"({small_processes} more under 5 MiB, ok)", "", "", "", "", "", ""])
     if rows:
         lines.append(
             f"- Sampled live allocations against bytes classified as mimalloc minus lazy-free, at {focus}, MiB "
@@ -3194,10 +3201,12 @@ def summary_lines(directory: Path, database: sqlite3.Connection) -> list[str]:
         (focus,),
     ).fetchall()
     if reporter_checks:
-        lines.append(f"- Reporters against the samples of their area, at {focus} (a gap is a finding about either):")
-        for process, detail in reporter_checks:
-            lines.append(f"  - {process} {detail}")
+        lines.append(
+            f"- Reporters against the samples of their area, at {focus}: {len(reporter_checks)} checks in section 7 "
+            "and the reports command (a gap is a finding about either)"
+        )
     rows = []
+    small_processes = 0
     for process, in_use, free, arena, classified in database.execute(
         "select a.process, a.value, b.value, c.value, d.value from process_facts a "
         "join process_facts b on b.phase = a.phase and b.process = a.process and b.key = 'malloc.free' "
@@ -3209,7 +3218,12 @@ def summary_lines(directory: Path, database: sqlite3.Connection) -> list[str]:
         mapped = database.execute(
             "select value from process_facts where phase = ? and process = ? and key = 'malloc.mmap'", (focus, process)
         ).fetchone()
+        if classified < 5 * MIB:
+            small_processes += 1
+            continue
         rows.append([process, mib(arena), mib(in_use), mib(free), mib(mapped[0] if mapped else 0), mib(classified)])
+    if small_processes:
+        rows.append([f"({small_processes} more under 5 MiB)", "", "", "", "", ""])
     lines.append(f"- glibc mallinfo2 against bytes classified as glibc-malloc, at {focus}, MiB:")
     lines += [
         "  " + line for line in format_table(["process", "arena", "in-use", "free", "mmapped", "classified"], rows)
@@ -3308,6 +3322,7 @@ def summary_lines(directory: Path, database: sqlite3.Connection) -> list[str]:
         row += [mib(by_phase[phase].get(path, 0)) for phase in columns]
         row += [str(count) if count is not None else "", per_unit]
         rows.append(row)
+    tree_table_start = len(lines) + 1
     lines += format_table(["node", focus, "site"] + columns + ["count", "per unit"], rows)
     tree_table_end = len(lines)
     lines.append("")
@@ -3326,7 +3341,7 @@ def summary_lines(directory: Path, database: sqlite3.Connection) -> list[str]:
             for (path,) in database.execute("select path from nodes where phase = ? and leaf = 1", (phase,))
             if predicate(path)
         ]
-        ranked = sorted(paths, key=lambda path: -value_of(path))[:6]
+        ranked = sorted(paths, key=lambda path: -value_of(path))[:4]
         return [[path, mib(value_of(path))] for path in ranked if value_of(path) >= MIB / 10]
 
     for title, phase, predicate, value_of in [
@@ -3383,10 +3398,14 @@ def summary_lines(directory: Path, database: sqlite3.Connection) -> list[str]:
     lines += churn_lens_lines(database, focus)
 
     # NB: The summary stays within its line limit by leaving out the smallest lines of the tree section.
+    # NB: The tree section keeps at least its first 16 lines; past that, the last lines go.
     excess = len(lines) - SUMMARY_LINE_LIMIT
-    if excess > 0:
-        cut = min(excess + 1, tree_table_end - 4)
+    cut = min(excess + 1, tree_table_end - tree_table_start - 16)
+    if excess > 0 and cut > 1:
         lines[tree_table_end - cut : tree_table_end] = [f"({cut} more tree lines; see the tree command)"]
+    if len(lines) > SUMMARY_LINE_LIMIT:
+        rest = len(lines) - SUMMARY_LINE_LIMIT + 1
+        lines = lines[: SUMMARY_LINE_LIMIT - 1] + [f"({rest} more lines past the limit of the summary)"]
     return lines
 
 
@@ -3428,7 +3447,7 @@ def allocation_site_lines(database: sqlite3.Connection, phases: list[str], focus
         def path_key(row: SampleRow) -> list[str]:
             return [path_label(row, 3)]
 
-        for title, label, key_of, count in (("Paths (depth 3)", "path", path_key, 8), ("Sites", "site", site_key, 10)):
+        for title, label, key_of, count in (("Paths (depth 3)", "path", path_key, 6), ("Sites", "site", site_key, 10)):
             groups = {phase: group_rows(own_by_phase[phase], "live", key_of) for phase in columns}
             focus_groups = group_rows(own, "live", key_of)
             peaks = group_rows(peak_rows, "peak", key_of)
@@ -3521,6 +3540,14 @@ def input_section_lines(directory: Path, database: sqlite3.Connection, focus: st
                 key.removeprefix("images."): value for key, value in totals.items() if key.startswith("images.")
             },
         }
+        # NB: A renderer of a few small documents, such as an empty frame, gets one line.
+        if summed["elements"] < 100:
+            lines[-1] = (
+                f"- {process}, {len(documents)} document{plural} ({names}{more}): {summed['elements']} elements, "
+                f"{summed['style_sheets'].get('count', 0)} style sheets, {summed['scripts'].get('count', 0)} scripts, "
+                f"{summed['images'].get('count', 0)} images"
+            )
+            continue
         lines += [f"  {line}" for line in input_lines({key: value for key, value in summed.items()})]
         if cells:
             lines.append(
@@ -3560,7 +3587,7 @@ def input_section_lines(directory: Path, database: sqlite3.Connection, focus: st
 
 def reporter_lines(database: sqlite3.Connection, focus: str) -> list[str]:
     """What the in-process reporters count, which the tree leaves out where the samples cover the same bytes."""
-    lines = [f"## 7. Reporters at {focus} (MiB; the reports command lists every owner)", ""]
+    lines = [f"## 7. Reporters of at least 1 MiB at {focus} (MiB; the reports command lists every owner)", ""]
     totals = database.execute(
         "select process, reporter, sum(bytes), max(count), max(unit) from reports where phase = ? group by process, "
         "reporter order by process, reporter",
@@ -3573,7 +3600,7 @@ def reporter_lines(database: sqlite3.Connection, focus: str) -> list[str]:
         )
     }
     for process, reporter, value, count, unit in totals:
-        if value < MIB / 10:
+        if value < MIB:
             continue
         owners = database.execute(
             "select owner, bytes from reports where phase = ? and process = ? and reporter = ? order by bytes desc "
@@ -3602,7 +3629,7 @@ def site_drop_lines(database: sqlite3.Connection, first: str, second: str) -> li
         for row in load_sample_rows(database, phase, None, frames):
             entry = values.setdefault((row.process, site_label(row)), [0.0, 0.0])
             entry[index] += row.figures["live"][0]
-    ranked = sorted(values.items(), key=lambda item: item[1][1] - item[1][0])[:6]
+    ranked = sorted(values.items(), key=lambda item: item[1][1] - item[1][0])[:4]
     table = [
         [f"{process} {label}", mib(before), mib(after), mib(before - after)]
         for (process, label), (before, after) in ranked
@@ -3627,7 +3654,7 @@ def churn_lens_lines(database: sqlite3.Connection, focus: str) -> list[str]:
         cumulative.setdefault(key, Group()).add(row.figures["cumulative"])
         live[key] = live.get(key, 0) + row.figures["live"][0]
     candidates = [(key, group) for key, group in cumulative.items() if group.bytes >= MIB]
-    ranked = sorted(candidates, key=lambda item: -item[1].bytes / max(live[item[0]], 1024))[:6]
+    ranked = sorted(candidates, key=lambda item: -item[1].bytes / max(live[item[0]], 1024))[:4]
     table = [
         [
             f"{process} {label}",
