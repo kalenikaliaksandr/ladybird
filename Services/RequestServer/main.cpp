@@ -214,6 +214,10 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     }
 #endif
 
+    // NB: The service logs from Rust, which reports the allocation samples through snapshot_process_memory().
+    if (!stats_log_directory.is_empty())
+        Core::StatsLog::start_allocation_sampling_if_asked(stats_log_directory);
+
     SandboxContext sandbox_context { mach_server_name, certificates, disable_sandbox };
 
     // FIXME: Update RequestServer to support multiple custom root certificates.

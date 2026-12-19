@@ -272,7 +272,8 @@ AK can sample the live allocations that go through its `ak_k*` functions, which 
 and Rust, goes through, on every thread. It is off unless the directory has a file `allocation-sampling.json` when a
 process starts logging; a measurement writes it before it starts the browser. The process reads it before its sandbox,
 and allocations made before then are not sampled. A renderer copied from the zygote reads it when it starts logging,
-after the copy. The file is a JSON object:
+after the copy, and the network process, which logs from Rust, reads it in its C++ entry point before the service
+starts. The file is a JSON object:
 
 | Field | Meaning |
 | --- | --- |
