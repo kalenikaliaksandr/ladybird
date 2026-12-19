@@ -677,11 +677,33 @@ class Run:
         for pid in descendants_of(self.driver_process.pid):
             self.started_pids.setdefault(pid, process_start_time(pid))
 
+    def footprint_is_steady(self, since_ns: int) -> bool:
+        """Whether the summed Pss of the browser's processes changed by less than 1 % over the last 2 s."""
+        if self.footprints is None:
+            return False
+        window_start = now_ns() - 2_000_000_000
+        if window_start < since_ns:
+            return False
+        totals: dict[int, list[int]] = {}
+        for time_ns, _, _, pss, _, _, _, poll in list(self.footprints.rows):
+            if time_ns >= window_start:
+                entry = totals.setdefault(poll, [time_ns, 0])
+                entry[0] = min(entry[0], time_ns)
+                entry[1] += pss
+        # NB: The polls must cover the window, about five a second, and the last poll may still be in progress.
+        polls = sorted(totals.values())[:-1]
+        if len(polls) < 8 or polls[0][0] > window_start + 400_000_000:
+            return False
+        values = [total for _, total in polls]
+        return max(values) - min(values) < 0.01 * max(values)
+
     def wait_until_quiet(self, phase: str, since_ns: int, need_load: bool, timeout: float) -> None:
-        """Waits for the load event if asked, no pending rendering and no changed frame for a second, or records in the
-        facts what kept the page from going quiet."""
+        """Waits for the load event if asked and no pending rendering, and then for no changed frame for a second or a
+        footprint that stays within 1 % for 2 s, since a small steady animation never stops changing frames. Records
+        in the facts which rule ended the wait, or what kept the page from going quiet."""
         deadline = time.monotonic() + timeout
         loaded = pending = False
+        quiet = self.facts.setdefault("quiet", {})
         while time.monotonic() < deadline:
             self.logs.poll()
             loaded = not need_load or any(
@@ -692,8 +714,13 @@ class Run:
             )
             quiet_for = (now_ns() - max(self.logs.last_changed_frame_ns, since_ns)) / 1e9
             if loaded and not pending and quiet_for >= 1.0:
+                quiet[phase] = "no changed frame for 1 s"
+                return
+            if loaded and not pending and self.footprint_is_steady(since_ns):
+                quiet[phase] = "footprint within 1 % for 2 s"
                 return
             time.sleep(0.1)
+        quiet[phase] = f"timeout after {timeout:.0f} s"
         reasons = []
         if not loaded:
             reasons.append("no load event")
@@ -2342,6 +2369,9 @@ def summary_lines(directory: Path, database: sqlite3.Connection) -> list[str]:
     )
     timeouts = facts.get("timeouts") or []
     lines.append("- Timeouts and errors: " + ("; ".join(timeouts) if timeouts else "none"))
+    quiet = facts.get("quiet") or {}
+    if quiet:
+        lines.append("- Waits ended by: " + "; ".join(f"{phase}: {rule}" for phase, rule in quiet.items()))
     documents = database.execute(
         "select process, url, elements, layout_nodes from documents where phase = ? and elements is not null "
         "order by elements desc limit 5",
