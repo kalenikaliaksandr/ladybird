@@ -14,6 +14,7 @@ one leaf. The other commands read that database. Nothing in the output says what
     Meta/memory-atlas.py summary <run>
     Meta/memory-atlas.py tree <run> --phase settled --process render --depth 3
     Meta/memory-atlas.py stacks <run> --process render --by site --top 25
+    Meta/memory-atlas.py stacks <run-a> <run-b> --process render --by path
     Meta/memory-atlas.py diff <run-a> <run-b>
     Meta/memory-atlas.py explain render/mimalloc/unattributed
     Meta/memory-atlas.py sql <run> "select * from checks"
@@ -52,7 +53,7 @@ DEFAULT_RUNS_DIR = Path.home() / "src" / "memory-atlas-bench" / "runs"
 MIB = 1024 * 1024
 PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
 
-PHASES = ["baseline", "loaded", "settled", "floor", "interacted", "after-leave"]
+PHASES = ["baseline", "loaded", "settled", "idle", "floor", "interacted", "after-leave"]
 SUMMARY_LINE_LIMIT = 200
 CONTROL_FILE_NAME = "control.ndjson"
 SAMPLING_FILE_NAME = "allocation-sampling.json"
@@ -626,6 +627,7 @@ class Run:
             else "missing",
             viewport=self.arguments.viewport,
             settle_seconds=self.arguments.settle,
+            idle_seconds=self.arguments.idle,
             sample_interval=self.arguments.sample_interval,
             sample_depth=self.arguments.sample_depth,
             started_utc=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
@@ -753,9 +755,16 @@ class Run:
         self.record_viewport()
         self.capture("loaded", floor=False)
 
+        loaded = time.monotonic()
         self.log(f"Settling for {arguments.settle} s")
         time.sleep(arguments.settle)
         self.capture("settled", floor=False)
+        if arguments.idle > 0:
+            # NB: Nothing is forced here, so this phase shows what the engine's own timers and idle collections give back.
+            remaining = loaded + arguments.idle - time.monotonic()
+            self.log(f"Idling for {max(0.0, remaining):.0f} s more")
+            time.sleep(max(0.0, remaining))
+            self.capture("idle", floor=False)
         self.capture("floor", floor=True)
 
         if not arguments.no_interaction:
@@ -2244,17 +2253,38 @@ def kinds_by_key(
     return result
 
 
-def command_stacks(arguments: argparse.Namespace) -> None:
-    _, database = open_run(arguments.run)
-    phases = phases_of(database)
-    phase = arguments.phase or ("settled" if "settled" in phases else phases[-1])
-    rows = load_sample_rows(database, phase, arguments.process)
-    if not rows:
-        raise SystemExit(
-            f"No allocation samples at {phase}" + (f" for {arguments.process}" if arguments.process else "")
-        )
-    metric = arguments.metric
-    total = sum(row.figures[metric][0] for row in rows)
+def run_label(path: Path) -> str:
+    return path.resolve().name
+
+
+def grouping(by: str, path_depth: int) -> Callable[[SampleRow], list[str]]:
+    """What the rows of a table group on: the same key in every phase and run."""
+
+    def key_of(row: SampleRow) -> list[str]:
+        label = row_label(row)
+        if by == "thread":
+            return [thread_family(row.thread) if row.kind() != "rest" else "[rows that the snapshot left out]"]
+        if by == "area":
+            return [area_of(row)]
+        if by == "kind":
+            return [kind_of(row)]
+        if label is not None:
+            return [label]
+        if by == "site":
+            return [site_label(row)]
+        if by == "path":
+            return [path_label(row, path_depth)]
+        if by == "frame":
+            return sorted({frame.name() for frame in row.frames})
+        if by == "module":
+            frame = site_of(row)
+            return [os.path.basename(frame.module) if frame else "?"]
+        raise SystemExit(f"Unknown grouping {by}")
+
+    return key_of
+
+
+def filtered_rows(rows: list[SampleRow], arguments: argparse.Namespace) -> list[SampleRow]:
     if arguments.filter:
         rows = [
             row
@@ -2263,69 +2293,242 @@ def command_stacks(arguments: argparse.Namespace) -> None:
         ]
     if arguments.area:
         rows = [row for row in rows if area_of(row) == arguments.area]
-    filtered = sum(row.figures[metric][0] for row in rows)
-    who = arguments.process or "all processes"
-    print(
-        f"Allocation samples of {who} at {phase}: {metric} usable bytes, {mib(total)} MiB in all"
-        + (f", {mib(filtered)} MiB on stacks with '{arguments.filter}'" if arguments.filter else "")
-        + (f", {mib(filtered)} MiB in area {arguments.area}" if arguments.area else "")
-        + ". SE is the standard error of the estimate; <5 marks rows behind fewer than 5 samples."
+    if arguments.kind:
+        rows = [row for row in rows if kind_of(row) == arguments.kind]
+    return rows
+
+
+def last_phase_of_process(
+    database: sqlite3.Connection, rows_by_phase: dict[str, list[SampleRow]], process: str, phase: str
+) -> str:
+    """The last phase with samples of the same process as at a phase. A renderer that replaced the one at that phase
+    has the same name, but not its figures."""
+    pids = dict(database.execute("select phase, pid from processes where key = ?", (process,)).fetchall())
+    for later in reversed(phases_of(database)):
+        if pids.get(later) == pids.get(phase) and any(row.process == process for row in rows_by_phase.get(later, [])):
+            return later
+    return phase
+
+
+def high_water_rows(
+    database: sqlite3.Connection, rows_by_phase: dict[str, list[SampleRow]], phase: str
+) -> tuple[list[SampleRow], dict[str, str]]:
+    """The rows of the last snapshot of each process of a phase, whose peak figures are the latest high-water copy."""
+    rows: list[SampleRow] = []
+    lasts: dict[str, str] = {}
+    for process in sorted({row.process for row in rows_by_phase.get(phase, [])}, key=role_rank):
+        lasts[process] = last_phase_of_process(database, rows_by_phase, process, phase)
+        rows += [row for row in rows_by_phase[lasts[process]] if row.process == process]
+    return rows, lasts
+
+
+def high_water_note(database: sqlite3.Connection, process: str, phase: str) -> Optional[str]:
+    """When the high-water copy of a process was taken, and how far it is from the highest live total seen."""
+    facts = dict(
+        database.execute(
+            "select key, value from process_facts where phase = ? and process = ? and key like 'allocations.%'",
+            (phase, process),
+        ).fetchall()
     )
+    copy_ns = facts.get("allocations.high_water_ns")
+    if not copy_ns:
+        return None
+    copied = facts.get("allocations.high_water_bytes", 0)
+    highest = facts.get("allocations.maximum_live_bytes", copied)
+    times = database.execute("select phase, requested_ns from phases order by ordinal").fetchall()
+    before = [(name, requested) for name, requested in times if requested <= copy_ns]
+    where = f"{(copy_ns - before[-1][1]) / 1e9:.1f} s after {before[-1][0]}" if before else "before baseline"
+    above = f"{100 * (highest - copied) / copied:.0f} %" if copied else "-"
+    return (
+        f"{process}: copy taken {where} (+{(copy_ns - times[0][1]) / 1e9:.1f} s), at {mib(copied)} MiB sampled live; "
+        f"the highest sampled live total seen, as of {phase}, was {mib(highest)} MiB, {above} above the copy"
+    )
+
+
+def ranked_table(
+    keys: list[str],
+    columns: list[tuple[str, dict[str, Group]]],
+    detail: Optional[dict[str, Group]],
+    total: float,
+    extra: list[tuple[str, dict[str, str]]],
+    label: str,
+) -> list[str]:
+    """A table of the bytes of each key in each column, then the count, average, share and standard error of the
+    detail column, then the extra columns, then the key."""
+    rows = []
+    for key in keys:
+        row = [mib(groups[key].bytes) if key in groups else "-" for _, groups in columns]
+        if detail is not None:
+            group = detail.get(key, Group())
+            average = group.bytes / group.count if group.count else 0
+            row += [
+                f"{group.count:.0f}",
+                format_size(average),
+                f"{100 * group.bytes / total:.1f}%" if total else "-",
+                mib(standard_error(group.variance)),
+                "*" if group.samples < 5 else "",
+            ]
+        row += [values.get(key, "") for _, values in extra]
+        rows.append(row + [key])
+    headers = [name for name, _ in columns]
+    if detail is not None:
+        headers += ["count", "average", "share", "SE", "<5"]
+    headers += [name for name, _ in extra]
+    # NB: The label column goes last, unpadded, since a label can be long.
+    numbers = format_table(headers, [row[:-1] for row in rows], 0)
+    width = max(len(line) for line in numbers)
+    return [f"{line.ljust(width)}  {key}" for line, key in zip(numbers, [label] + keys)]
+
+
+def command_stacks(arguments: argparse.Namespace) -> None:
+    runs = [open_run(run) for run in arguments.runs]
+    metric = arguments.metric
     by = arguments.by
-    if by == "stack":
-        ranked = sorted(rows, key=lambda row: -row.figures[metric][0])[: arguments.top]
-        for row in ranked:
-            figures = row.figures[metric]
-            average = figures[0] / figures[1] if figures[1] else 0
-            print(
-                f"\n{mib(figures[0])} MiB, {figures[1]:.0f} allocations of {format_size(average)}, "
-                f"{100 * figures[0] / total:.1f}%, SE {mib(standard_error(figures[3]))} MiB"
-                f"{' (fewer than 5 samples)' if figures[2] < 5 else ''}; {row.process}, thread {row.thread or '?'}, "
-                f"{row.partition or '?'} partition, area {area_of(row)}, kind {kind_of(row)}"
+    key_of = grouping(by, arguments.path_depth)
+    who = arguments.process or "all processes"
+    explanation = "SE is the standard error of the estimate; <5 marks rows behind fewer than 5 samples."
+
+    if len(runs) > 1:
+        if by == "stack":
+            raise SystemExit("--by stack takes one run")
+        run_phases = [phases_of(database) for _, database in runs]
+        phase = arguments.phase or ("idle" if all("idle" in phases for phases in run_phases) else "settled")
+        frames_cache: dict[int, dict[int, list[Frame]]] = {}
+        columns: list[tuple[str, dict[str, Group]]] = []
+        all_rows: list[SampleRow] = []
+        totals = []
+        for (path, database), phases in zip(runs, run_phases):
+            if phase not in phases:
+                raise SystemExit(f"{path} has no phase {phase}")
+            frames_cache[id(database)] = load_frames(database)
+            rows = filtered_rows(
+                load_sample_rows(database, phase, arguments.process, frames_cache[id(database)]), arguments
             )
-            label = row_label(row)
-            if label is not None:
-                print(f"    {label}")
-                continue
-            for frame in row.frames[: arguments.depth]:
-                marker = " " if is_plumbing(frame) else ">"
-                print(f"  {marker} {frame.name()}  {frame.location()}")
-            if len(row.frames) > arguments.depth:
-                print(f"    ({len(row.frames) - arguments.depth} more frames)")
+            all_rows += rows
+            columns.append((run_label(path), group_rows(rows, metric, key_of)))
+            totals.append(f"{run_label(path)} {mib(sum(row.figures[metric][0] for row in rows))}")
+        sums: dict[str, float] = {}
+        for _, groups in columns:
+            for key, group in groups.items():
+                sums[key] = sums.get(key, 0) + group.bytes
+        ranked = sorted(
+            (key for key in sums if any(key in groups for _, groups in columns)), key=lambda key: -sums[key]
+        )
+        print(
+            f"Allocation samples of {who} at {phase} in {len(runs)} runs: {metric} usable bytes in MiB, one column per run, "
+            f"rows sorted by their sum. Totals: {', '.join(totals)}."
+        )
+        extra = [("sum", {key: mib(sums[key]) for key in ranked})]
+        if by in ("site", "path"):
+            kinds = kinds_by_key(all_rows, metric, key_of)
+            extra.append(("kind", {key: main_kind(kinds.get(key, {})) for key in ranked}))
+        print("\n".join(ranked_table(ranked[: arguments.top], columns, None, 0, extra, by)))
+        if len(ranked) > arguments.top:
+            print(f"({len(ranked) - arguments.top} more)")
+        print_grouping_notes(by, arguments, all_rows, metric)
         return
 
-    def key_of(row: SampleRow) -> list[str]:
-        label = row_label(row)
-        if by == "thread":
-            return [thread_family(row.thread) if row.kind() != "rest" else "[rows that the snapshot left out]"]
-        if by == "area":
-            return [area_of(row)]
-        if label is not None:
-            return [label]
-        if by == "site":
-            return [site_label(row)]
-        if by == "path":
-            return [path_label(row, arguments.path_depth)]
-        if by == "kind":
-            return [kind_of(row)]
-        if by == "frame":
-            return sorted({frame.name() for frame in row.frames})
-        if by == "module":
-            frame = site_of(row)
-            return [os.path.basename(frame.module) if frame else "?"]
-        if by == "area":
-            return [area_of(row)]
-        raise SystemExit(f"Unknown grouping {by}")
-
-    kinds = kinds_by_key(rows, metric, key_of) if by in ("site", "path") else None
-    print(
-        "\n".join(
-            group_table(
-                group_rows(rows, metric, key_of), total, arguments.top, by, inclusive=by == "frame", kinds=kinds
-            )
+    path, database = runs[0]
+    phases = phases_of(database)
+    phase = arguments.phase or default_phase(phases)
+    if phase not in phases:
+        raise SystemExit(f"No phase {phase}; the run has {', '.join(phases)}")
+    frames = load_frames(database)
+    rows_by_phase = {
+        name: filtered_rows(load_sample_rows(database, name, arguments.process, frames), arguments) for name in phases
+    }
+    rows = rows_by_phase[phase]
+    if not load_sample_rows(database, phase, arguments.process, frames):
+        raise SystemExit(
+            f"No allocation samples at {phase}" + (f" for {arguments.process}" if arguments.process else "")
         )
+    total = sum(row.figures[metric][0] for row in load_sample_rows(database, phase, arguments.process, frames))
+    filtered = sum(row.figures[metric][0] for row in rows)
+    selection = ""
+    if arguments.filter or arguments.area or arguments.kind:
+        selection = f", {mib(filtered)} MiB of them on the stacks that the filters keep"
+    if by == "stack":
+        print(f"Allocation samples of {who} at {phase}: {metric} usable bytes, {mib(total)} MiB in all{selection}.")
+        print_stacks(rows, metric, total, arguments.top, arguments.depth)
+        return
+
+    shown = arguments.phases.split(",") if arguments.phases else [name for name in phases if name != "baseline"]
+    unknown = [name for name in shown if name not in phases]
+    if unknown:
+        raise SystemExit(f"No phase {', '.join(unknown)}; the run has {', '.join(phases)}")
+    if phase not in shown:
+        shown.append(phase)
+    groups_by_phase = {name: group_rows(rows_by_phase[name], metric, key_of) for name in shown}
+    detail = groups_by_phase[phase]
+    ranked = sorted(detail, key=lambda key: -detail[key].bytes)
+    ranked = [key for key in ranked if detail[key].samples or detail[key].bytes]
+    columns = [(name + ("^" if name == phase else ""), groups_by_phase[name]) for name in shown]
+    extra: list[tuple[str, dict[str, str]]] = []
+    notes = []
+    if metric == "live":
+        peak_rows, lasts = high_water_rows(database, rows_by_phase, phase)
+        peaks = group_rows(peak_rows, "peak", key_of)
+        extra.append(("high-water", {key: mib(peaks[key].bytes) if key in peaks else "-" for key in ranked}))
+        for process in lasts:
+            note = high_water_note(database, process, lasts[process])
+            if note is not None and (
+                arguments.process or sum(row.figures["peak"][0] for row in peak_rows if row.process == process) >= MIB
+            ):
+                notes.append(note)
+    if metric == "peak":
+        for process in sorted({row.process for row in rows}, key=role_rank):
+            note = high_water_note(database, process, phase)
+            if note is not None:
+                notes.append(note)
+    if by in ("site", "path"):
+        kinds = kinds_by_key(rows, metric, key_of)
+        extra.append(("kind", {key: main_kind(kinds.get(key, {})) for key in ranked}))
+    totals = ", ".join(f"{name} {mib(sum(row.figures[metric][0] for row in rows_by_phase[name]))}" for name in shown)
+    print(
+        f"Allocation samples of {who}: {metric} usable bytes in MiB, {mib(total)} MiB in all at {phase}{selection}. "
+        f"Rows are sorted by {phase} (^); count, average, share and SE are those of {phase}; - marks a row without "
+        f"samples in a column. {explanation} "
+        f"Totals: {totals}."
     )
-    if kinds is not None:
+    print("\n".join(ranked_table(ranked[: arguments.top], columns, detail, total, extra, by)))
+    if len(ranked) > arguments.top:
+        rest = "" if by == "frame" else f", {mib(sum(detail[key].bytes for key in ranked[arguments.top :]))} MiB"
+        print(f"({len(ranked) - arguments.top} more{rest})")
+    if notes:
+        title = "high-water is" if metric == "live" else "The peak figures are"
+        print(
+            f"\n{title} the copy of the live figures taken when the sampled live total of a process last passed "
+            "its high-water mark by 4 % and 256 KiB (at most four copies a second), as of its last snapshot:"
+        )
+        for note in notes:
+            print(f"  - {note}")
+    print_grouping_notes(by, arguments, rows, metric)
+
+
+def print_stacks(rows: list[SampleRow], metric: str, total: float, top: int, depth: int) -> None:
+    ranked = sorted(rows, key=lambda row: -row.figures[metric][0])[:top]
+    for row in ranked:
+        figures = row.figures[metric]
+        average = figures[0] / figures[1] if figures[1] else 0
+        print(
+            f"\n{mib(figures[0])} MiB, {figures[1]:.0f} allocations of {format_size(average)}, "
+            f"{100 * figures[0] / total:.1f}%, SE {mib(standard_error(figures[3]))} MiB"
+            f"{' (fewer than 5 samples)' if figures[2] < 5 else ''}; {row.process}, thread {row.thread or '?'}, "
+            f"{row.partition or '?'} partition, area {area_of(row)}, kind {kind_of(row)}"
+        )
+        label = row_label(row)
+        if label is not None:
+            print(f"    {label}")
+            continue
+        for frame in row.frames[:depth]:
+            marker = " " if is_plumbing(frame) else ">"
+            print(f"  {marker} {frame.name()}  {frame.location()}")
+        if len(row.frames) > depth:
+            print(f"    ({len(row.frames) - depth} more frames)")
+
+
+def print_grouping_notes(by: str, arguments: argparse.Namespace, rows: list[SampleRow], metric: str) -> None:
+    if by in ("site", "path"):
         print(
             "\nkind is the kind of most of the bytes of the row (see --by kind), with + when other kinds hold more than a "
             "quarter of them."
@@ -2344,9 +2547,9 @@ def command_stacks(arguments: argparse.Namespace) -> None:
             print(f"  - {explanation}")
     if by == "area":
         others = group_rows([row for row in rows if area_of(row) == "other"], metric, lambda row: [site_label(row)])
-        if others:
+        if any(group.bytes for group in others.values()):
             print("\nThe largest sites in other:")
-            print("\n".join(group_table(others, total, 5, "site")))
+            print("\n".join(group_table(others, sum(row.figures[metric][0] for row in rows), 5, "site")))
         print("\nA stack gets the area of its first frame above the plumbing that one of these rules matches:")
         for name, explanation, _, _ in AREAS:
             print(f"  - {name}: {explanation}")
@@ -2612,6 +2815,15 @@ def phases_of(database: sqlite3.Connection) -> list[str]:
     return [row[0] for row in database.execute("select phase from phases order by ordinal")]
 
 
+def default_phase(phases: list[str]) -> str:
+    """The phase that the figures come from unless a command is told otherwise: idle where the run has it, since some
+    memory waits for the engine's own timers, else settled."""
+    for phase in ("idle", "settled"):
+        if phase in phases:
+            return phase
+    return phases[-1]
+
+
 def node_bytes(database: sqlite3.Connection, phase: str) -> dict[str, float]:
     return {path: value for path, value in database.execute("select path, bytes from nodes where phase = ?", (phase,))}
 
@@ -2639,7 +2851,7 @@ def summary_lines(directory: Path, database: sqlite3.Connection) -> list[str]:
     phases = phases_of(database)
     by_phase = {phase: node_bytes(database, phase) for phase in phases}
     baseline = by_phase.get("baseline", {})
-    focus = "settled" if "settled" in by_phase else phases[-1]
+    focus = default_phase(phases)
     lines = [f"# Memory atlas: {facts.get('url')}", ""]
 
     lines += ["## 1. Run", ""]
@@ -2653,7 +2865,12 @@ def summary_lines(directory: Path, database: sqlite3.Connection) -> list[str]:
         first = first if first is not None else requested
         phase_texts.append(f"{phase} +{(requested - first) / 1e9:.1f} s ({(answered - requested) / 1e9:.1f} s)")
     lines.append("- Phases (start, snapshot wait): " + ", ".join(phase_texts))
-    lines.append(f"- Settle time: {facts.get('settle_seconds')} s")
+    idle_text = ""
+    if "idle" in phases:
+        idle_text = (
+            f", idle {facts.get('idle_seconds')} s after loaded (nothing forced; the figures below are from idle)"
+        )
+    lines.append(f"- Settle time: {facts.get('settle_seconds')} s{idle_text}")
     lines.append(
         "- Kernel names anonymous mappings: "
         + ("yes" if facts.get("kernel_names_anonymous_mappings") else "no (classified by reported ranges and shape)")
@@ -2851,7 +3068,7 @@ def summary_lines(directory: Path, database: sqlite3.Connection) -> list[str]:
 
     lines += [f"## 4. Tree lines of at least 1 % of the browser total at {focus} (MiB)", ""]
     total = browser_total(by_phase[focus])
-    columns = [phase for phase in ("loaded", "floor", "after-leave") if phase in by_phase]
+    columns = [phase for phase in ("loaded", "settled", "floor", "after-leave") if phase in by_phase and phase != focus]
     rows = []
     entries = database.execute(
         "select path, bytes, count, unit, leaf from nodes where phase = ? and bytes >= ? order by path",
@@ -2906,6 +3123,12 @@ def summary_lines(directory: Path, database: sqlite3.Connection) -> list[str]:
             lambda path: by_role.get("after-leave", {}).get(path, 0) - by_role.get("baseline", {}).get(path, 0),
         ),
         (
+            "Largest settled minus idle (what the engine's own timers and idle collections gave back)",
+            "idle",
+            lambda path: True,
+            lambda path: by_phase.get("settled", {}).get(path, 0) - by_phase.get("idle", {}).get(path, 0),
+        ),
+        (
             f"Largest {focus} minus floor",
             focus,
             lambda path: True,
@@ -2917,6 +3140,7 @@ def summary_lines(directory: Path, database: sqlite3.Connection) -> list[str]:
         lines.append(f"{title} (MiB):")
         lines += ["  " + line for line in format_table(["leaf", "MiB"], leaf_rows(phase, predicate, value_of))]
         lines.append("")
+    lines += site_drop_lines(database, "settled", "idle")
     rows = []
     rollups: dict[str, float] = {}
     for process, value in database.execute(
@@ -2969,8 +3193,8 @@ def allocation_site_lines(database: sqlite3.Connection, phases: list[str], focus
         sites = site_groups(own, "live")
         others = {
             phase: site_groups([row for row in rows_by_phase[phase] if row.process == process], "live")
-            for phase in ("floor", "after-leave")
-            if phase in rows_by_phase
+            for phase in ("settled", "floor", "after-leave")
+            if phase in rows_by_phase and phase != focus
         }
         # NB: A renderer that replaced another one has the same name, but not the peak figures of the one it replaced.
         pids = dict(database.execute("select phase, pid from processes where key = ?", (process,)).fetchall())
@@ -3012,6 +3236,28 @@ def allocation_site_lines(database: sqlite3.Connection, phases: list[str], focus
         )
         lines.append("")
     return lines
+
+
+def site_drop_lines(database: sqlite3.Connection, first: str, second: str) -> list[str]:
+    """The allocation sites whose sampled live bytes dropped the most from one phase to another."""
+    if first not in phases_of(database) or second not in phases_of(database):
+        return []
+    frames = load_frames(database)
+    values: dict[tuple[str, str], list[float]] = {}
+    for index, phase in enumerate((first, second)):
+        for row in load_sample_rows(database, phase, None, frames):
+            entry = values.setdefault((row.process, site_label(row)), [0.0, 0.0])
+            entry[index] += row.figures["live"][0]
+    ranked = sorted(values.items(), key=lambda item: item[1][1] - item[1][0])[:6]
+    table = [
+        [f"{process} {label}", mib(before), mib(after), mib(before - after)]
+        for (process, label), (before, after) in ranked
+        if before - after >= MIB / 10
+    ]
+    lines = [f"Largest {first} minus {second}, allocation sites (sampled live MiB):"]
+    if not table:
+        return lines + ["  none", ""]
+    return lines + ["  " + line for line in format_table(["site", first, second, "difference"], table)] + [""]
 
 
 def churn_lens_lines(database: sqlite3.Connection, focus: str) -> list[str]:
@@ -3100,68 +3346,115 @@ def command_summary(arguments: argparse.Namespace) -> None:
 
 
 def command_tree(arguments: argparse.Namespace) -> None:
-    _, database = open_run(arguments.run)
-    phases = phases_of(database)
-    phase = arguments.phase or ("settled" if "settled" in phases else phases[-1])
-    values = node_bytes(database, phase)
-    baseline = node_bytes(database, "baseline") if "baseline" in phases else {}
+    runs = [open_run(run) for run in arguments.runs]
+    # Each column is a header and the bytes of every node; the first database gives the counts and the structure.
+    columns: list[tuple[str, dict[str, float]]] = []
+    if len(runs) > 1:
+        run_phases = [phases_of(database) for _, database in runs]
+        phase = arguments.phase or ("idle" if all("idle" in phases for phases in run_phases) else "settled")
+        for (path, database), phases in zip(runs, run_phases):
+            if phase not in phases:
+                raise SystemExit(f"{path} has no phase {phase}")
+            columns.append((run_label(path), node_bytes(database, phase)))
+        sort_values: dict[str, float] = {}
+        for _, values in columns:
+            for key, value in values.items():
+                sort_values[key] = sort_values.get(key, 0) + value
+        columns.append(("sum", sort_values))
+        title = f"Phase {phase}, MiB, one column per run; rows sorted by their sum"
+    else:
+        database = runs[0][1]
+        phases = phases_of(database)
+        phase = arguments.phase or default_phase(phases)
+        if phase not in phases:
+            raise SystemExit(f"No phase {phase}; the run has {', '.join(phases)}")
+        shown = arguments.phases.split(",") if arguments.phases else [phase]
+        for name in shown:
+            if name not in phases:
+                raise SystemExit(f"No phase {name}; the run has {', '.join(phases)}")
+            columns.append((name + ("^" if name == phase and len(shown) > 1 else ""), node_bytes(database, name)))
+        if phase not in shown:
+            columns.append((phase + "^", node_bytes(database, phase)))
+        sort_values = node_bytes(database, phase)
+        baseline = node_bytes(database, "baseline") if "baseline" in phases else {}
+        columns.append(("site", {key: value - baseline.get(key, 0) for key, value in sort_values.items()}))
+        title = f"Phase {phase}, MiB; site = {phase} minus baseline" + (
+            f"; rows sorted by {phase} (^)" if len(columns) > 2 else ""
+        )
+    database = runs[0][1]
+    nodes: dict[str, tuple[Optional[int], str]] = {}
+    for _, run_database in runs:
+        for path, count, unit in run_database.execute(
+            "select path, count, unit from nodes where phase = ?", (phase,)
+        ).fetchall():
+            nodes.setdefault(path, (count, unit) if len(runs) == 1 else (None, ""))
     root = ""
     if arguments.process:
         root = arguments.process
     if arguments.path:
-        root = f"{root}/{arguments.path}" if root else arguments.path
+        # NB: A path can start with the process, as the tree prints it.
+        if root and (arguments.path == root or arguments.path.startswith(root + "/")):
+            root = arguments.path
+        else:
+            root = f"{root}/{arguments.path}" if root else arguments.path
+    root = root.strip("/")
     root_depth = root.count("/") + 1 if root else 0
-    rows = []
-    entries = database.execute("select path, count, unit, leaf from nodes where phase = ?", (phase,)).fetchall()
     selected = [
-        entry
-        for entry in entries
-        if (not root or entry[0] == root or entry[0].startswith(root + "/"))
-        and entry[0].count("/") + 1 - root_depth <= arguments.depth
+        path
+        for path in nodes
+        if (not root or path == root or path.startswith(root + "/"))
+        and path.count("/") + 1 - root_depth <= arguments.depth
     ]
-    by_parent: dict[str, list[tuple[str, Optional[int], str, int]]] = {}
-    for entry in selected:
-        by_parent.setdefault(entry[0].rpartition("/")[0], []).append(entry)
+    by_parent: dict[str, list[str]] = {}
+    for path in selected:
+        by_parent.setdefault(path.rpartition("/")[0], []).append(path)
+    rows = []
 
     def walk(parent: str, indent: int) -> None:
-        children = sorted(by_parent.get(parent, []), key=lambda entry: -values.get(entry[0], 0))
+        children = sorted(by_parent.get(parent, []), key=lambda path: -sort_values.get(path, 0))
         small = []
         if not arguments.all:
-            small = [entry for entry in children if abs(values.get(entry[0], 0)) < MIB / 20]
-            children = [entry for entry in children if abs(values.get(entry[0], 0)) >= MIB / 20]
-        shown = children[: arguments.top]
-        for path, count, unit, _ in shown:
-            value = values.get(path, 0)
+            small = [path for path in children if abs(sort_values.get(path, 0)) < MIB / 20]
+            children = [path for path in children if abs(sort_values.get(path, 0)) >= MIB / 20]
+        for path in children[: arguments.top]:
+            count, unit = nodes[path]
+            value = sort_values.get(path, 0)
             per_unit = f"{value / count / 1024:.1f} KiB/{unit or 'unit'}" if count else ""
+            name = "  " * indent + (path if indent == 0 and root else path.rpartition("/")[2])
             rows.append(
-                [
-                    "  " * indent + (path if indent == 0 and root else path.rpartition("/")[2]),
-                    mib(value),
-                    mib(value - baseline.get(path, 0)),
+                [name]
+                + [mib(values.get(path, 0)) for _, values in columns]
+                + [
                     str(count) if count is not None else "",
                     per_unit,
                 ]
             )
             walk(path, indent + 1)
-        rest = children[arguments.top :]
-        if rest:
-            rest_bytes = sum(values.get(entry[0], 0) for entry in rest)
-            rows.append(["  " * indent + f"({len(rest)} more)", mib(rest_bytes), "", "", ""])
-        if small:
-            small_bytes = sum(values.get(entry[0], 0) for entry in small)
-            rows.append(["  " * indent + f"({len(small)} under 0.05 MiB)", mib(small_bytes), "", "", ""])
+        for label, group in (
+            (f"({len(children) - arguments.top} more)", children[arguments.top :]),
+            (f"({len(small)} under 0.05 MiB)", small),
+        ):
+            if group:
+                rows.append(
+                    ["  " * indent + label]
+                    + [mib(sum(values.get(path, 0) for path in group)) for _, values in columns]
+                    + ["", ""]
+                )
 
     if root:
-        if root not in values:
+        if root not in sort_values:
             raise SystemExit(f"No node {root} at {phase}")
-        rows.append([root, mib(values[root]), mib(values[root] - baseline.get(root, 0)), "", ""])
+        rows.append([root] + [mib(values.get(root, 0)) for _, values in columns] + ["", ""])
         walk(root, 1)
     else:
-        total = browser_total(values)
-        rows.append(["browser total", mib(total), mib(total - browser_total(baseline)), "", ""])
+        rows.append(["browser total"] + [mib(browser_total(values)) for _, values in columns] + ["", ""])
         walk("", 1)
-    print(f"Phase {phase}, MiB; site = {phase} minus baseline")
-    print("\n".join(format_table(["node", phase, "site", "count", "per unit"], rows)))
+    headers = ["node"] + [name for name, _ in columns] + ["count", "per unit"]
+    if len(runs) > 1:
+        headers = headers[:-2]
+        rows = [row[:-2] for row in rows]
+    print(title)
+    print("\n".join(format_table(headers, rows)))
 
 
 def command_diff(arguments: argparse.Namespace) -> None:
@@ -3225,7 +3518,13 @@ def main() -> None:
     run.add_argument("--build-dir", default=str(LADYBIRD_SOURCE_DIR / "Build" / "release"))
     run.add_argument("--run-dir", help=f"Default: {DEFAULT_RUNS_DIR}/<UTC time>")
     run.add_argument("--viewport", default="1280x900")
-    run.add_argument("--settle", type=float, default=30, help="Seconds between loaded and settled")
+    run.add_argument("--settle", type=float, default=10, help="Seconds between loaded and settled")
+    run.add_argument(
+        "--idle",
+        type=float,
+        default=60,
+        help="Seconds between loaded and idle, a capture after the engine's own timers had time to run; 0 skips it",
+    )
     run.add_argument("--load-timeout", type=float, default=120, help="Seconds that navigating may take")
     run.add_argument(
         "--quiet-timeout", type=float, default=20, help="Seconds to wait for a phase to go quiet before capturing it"
@@ -3249,9 +3548,10 @@ def main() -> None:
     summary.add_argument("run")
     summary.set_defaults(handler=command_summary)
 
-    tree = subparsers.add_parser("tree", help="Print the tree of a phase")
-    tree.add_argument("run")
-    tree.add_argument("--phase")
+    tree = subparsers.add_parser("tree", help="Print the tree of a phase, of one run or of several side by side")
+    tree.add_argument("runs", nargs="+", metavar="run")
+    tree.add_argument("--phase", help="The phase that rows are sorted by; default: idle where the run has it")
+    tree.add_argument("--phases", help="Phases shown as columns, such as settled,idle,floor; default: the one phase")
     tree.add_argument("--process")
     tree.add_argument("--path")
     tree.add_argument("--depth", type=int, default=3)
@@ -3271,9 +3571,16 @@ def main() -> None:
     explain.add_argument("path")
     explain.set_defaults(handler=command_explain)
 
-    stacks = subparsers.add_parser("stacks", help="Print the sampled allocations of a phase by site, frame or stack")
-    stacks.add_argument("run")
-    stacks.add_argument("--phase")
+    stacks = subparsers.add_parser(
+        "stacks",
+        help="Print the sampled allocations by site, path, kind, area or stack: one column per phase, or per run when "
+        "several runs are given",
+    )
+    stacks.add_argument("runs", nargs="+", metavar="run")
+    stacks.add_argument("--phase", help="The phase that rows are sorted by; default: idle where the run has it")
+    stacks.add_argument(
+        "--phases", help="Phases shown as columns, such as loaded,settled,idle; default: all but baseline"
+    )
     stacks.add_argument("--process", help="A process of the tree, such as render; default: all processes")
     stacks.add_argument("--metric", choices=FIGURE_SETS, default="live")
     stacks.add_argument(
@@ -3284,6 +3591,7 @@ def main() -> None:
     )
     stacks.add_argument("--filter", help="Only stacks with a frame whose function or file contains this text")
     stacks.add_argument("--area", help="Only stacks of this area (see --by area)")
+    stacks.add_argument("--kind", help="Only stacks of this kind (see --by kind)")
     stacks.add_argument("--top", type=int, default=30)
     stacks.add_argument("--depth", type=int, default=16, help="Frames shown per stack with --by stack")
     stacks.set_defaults(handler=command_stacks)
