@@ -216,10 +216,15 @@ Every process reports:
 | `mimalloc.arenas` | `[start, size]` of each mimalloc arena, so that its mappings can be found where the kernel does not show mapping names |
 | `mimalloc.main_thread_heaps` | Per heap partition of the main thread: `committed` and `used` bytes, and `pages`, from `mi_heap_visit_blocks()` |
 | `mimalloc.main_thread_size_classes` | `[block_size, committed, used, pages]` per block size, over the partitions of the main thread |
+| `mimalloc.thread_heaps` | Per thread other than the main thread, as it last reported its heaps: `thread` (its name), `thread_id`, `time_ns` (when it reported, on the clock of `time_ns`), `exited`, and `heaps`: per heap partition `committed` and `used` bytes, and `pages` |
 | `malloc` | glibc `mallinfo2()`: `arena`, `in_use`, `free`, `free_chunks`, `mmap`, `mmap_chunks`, `releasable_top` |
 
-The heaps of other threads are not reachable from the main thread. mimalloc keys are omitted without mimalloc, and
-`malloc` without glibc 2.33.
+The heaps of other threads are not reachable from the main thread, so while logging is on each other thread reports its
+own heaps to a table of the process each time it collects them, as threads do when they go idle, and once more when it
+exits. A thread that never collects its heaps does not report, and a report can be old; `time_ns` tells how old. A
+thread that exited keeps its report until the table needs the place, and mimalloc can give its pages to another thread,
+which then counts them too. Reporting changes nothing about when memory is released. mimalloc keys are omitted without
+mimalloc, and `malloc` without glibc 2.33.
 
 A process that samples allocations (see [Allocation sampling](#allocation-sampling)) adds `allocations`:
 

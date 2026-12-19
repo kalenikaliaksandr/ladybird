@@ -12,6 +12,7 @@
 #include <AK/LexicalPath.h>
 #include <AK/QuickSort.h>
 #include <AK/StringBuilder.h>
+#include <AK/ThreadHeapReports.h>
 #include <AK/Time.h>
 #include <AK/kmalloc.h>
 #include <LibCore/Directory.h>
@@ -76,6 +77,7 @@ ErrorOr<OwnPtr<StatsLog>> StatsLog::create(StringView directory, StringView proc
         return result.release_error();
     }
     start_allocation_sampling_if_asked(directory);
+    AK::ThreadHeapReports::start();
     // NB: The control file is opened before the log exists, so a process whose log a measurement sees reads every
     //     request that the measurement writes from then on.
     auto control_file = open_control_file(ByteString::formatted("{}/{}", directory, control_file_name));
@@ -333,6 +335,34 @@ static void add_allocation_samples(JsonObject& data)
     data.set("allocations"sv, move(allocations));
 }
 
+// The heaps of the other threads, as each thread last reported them (see AK/ThreadHeapReports.h).
+[[maybe_unused]] static JsonArray thread_heap_reports()
+{
+    JsonArray reports;
+    AK::ThreadHeapReports::for_each([](AK::ThreadHeapReports::Report const& report, void* context) {
+        JsonObject partitions;
+        for (size_t index = 0; index < partition_names.size(); ++index) {
+            auto const& totals = report.partitions[index];
+            if (totals.pages == 0)
+                continue;
+            JsonObject heap;
+            heap.set("committed"sv, totals.committed);
+            heap.set("used"sv, totals.used);
+            heap.set("pages"sv, totals.pages);
+            partitions.set(partition_names[index], move(heap));
+        }
+        JsonObject entry;
+        entry.set("thread"sv, String::from_utf8_with_replacement_character({ report.thread_name, __builtin_strlen(report.thread_name) }));
+        entry.set("thread_id"sv, report.thread_id);
+        entry.set("time_ns"sv, report.time_ns);
+        entry.set("exited"sv, report.thread_exited);
+        entry.set("heaps"sv, move(partitions));
+        static_cast<JsonArray*>(context)->must_append(move(entry));
+    },
+        &reports);
+    return reports;
+}
+
 void StatsLog::add_process_memory([[maybe_unused]] JsonObject& data)
 {
 #ifdef HAVE_MIMALLOC
@@ -408,6 +438,7 @@ void StatsLog::add_process_memory([[maybe_unused]] JsonObject& data)
         classes.must_append(move(size_class));
     }
     mimalloc.set("main_thread_size_classes"sv, move(classes));
+    mimalloc.set("thread_heaps"sv, thread_heap_reports());
     data.set("mimalloc"sv, move(mimalloc));
 #endif
 #ifdef HAVE_MALLINFO2

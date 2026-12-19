@@ -9,6 +9,7 @@
 #include <AK/Format.h>
 #include <AK/JsonObject.h>
 #include <AK/StringView.h>
+#include <AK/ThreadHeapReports.h>
 #include <AK/Vector.h>
 #include <LibCore/ArgsParser.h>
 #include <LibCore/CrashHandler.h>
@@ -214,9 +215,12 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     }
 #endif
 
-    // NB: The service logs from Rust, which reports the allocation samples through snapshot_process_memory().
-    if (!stats_log_directory.is_empty())
+    // NB: The service logs from Rust, which reports the allocation samples and the heaps of its threads through
+    //     snapshot_process_memory().
+    if (!stats_log_directory.is_empty()) {
         Core::StatsLog::start_allocation_sampling_if_asked(stats_log_directory);
+        AK::ThreadHeapReports::start();
+    }
 
     SandboxContext sandbox_context { mach_server_name, certificates, disable_sandbox };
 
