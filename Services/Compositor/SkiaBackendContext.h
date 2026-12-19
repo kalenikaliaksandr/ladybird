@@ -73,6 +73,13 @@ public:
     // Purges the resources nothing uses once no work was flushed for a while, as after a flush.
     void purge_unused_resources_once_idle();
     size_t resource_cache_bytes() const;
+    struct ResourceCacheUsage {
+        int count { 0 };
+        size_t bytes { 0 };
+        size_t purgeable_bytes { 0 };
+        size_t limit_bytes { 0 };
+    };
+    ResourceCacheUsage resource_cache_usage() const;
     // Whether a texture of this size fits within the largest the GPU allows. On macOS, asking Metal for a larger
     // texture over an IOSurface aborts the process, rather than failing.
     bool can_hold_texture_of_size(IntSize) const;

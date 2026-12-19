@@ -190,11 +190,27 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         mach_server_name, move(skia_backend_context), enable_test_mode));
     client->async_gpu_device_reported(move(gpu_device_identity), gpu_render_node);
 
-    if (stats_log)
+    if (stats_log) {
         stats_log->start_sampling([](JsonObject& values) {
             if (auto context = Gfx::SkiaBackendContext::the_main_thread_context())
                 values.set("gpu.skia_resource_cache_bytes"sv, context->resource_cache_bytes());
         });
+        stats_log->set_snapshot_hooks({
+            .release_for_floor = {},
+            .add_data = [](JsonObject& data) {
+                auto context = Gfx::SkiaBackendContext::the_main_thread_context();
+                if (!context)
+                    return;
+                auto usage = context->resource_cache_usage();
+                JsonObject skia;
+                skia.set("resource_bytes"sv, usage.bytes);
+                skia.set("resource_count"sv, usage.count);
+                skia.set("purgeable_bytes"sv, usage.purgeable_bytes);
+                skia.set("limit_bytes"sv, usage.limit_bytes);
+                data.set("skia"sv, move(skia));
+            },
+        });
+    }
 
     return event_loop.exec();
 }

@@ -260,6 +260,17 @@ size_t SkiaBackendContext::resource_cache_bytes() const
     return bytes;
 }
 
+SkiaBackendContext::ResourceCacheUsage SkiaBackendContext::resource_cache_usage() const
+{
+    ResourceCacheUsage usage;
+    if (auto* context = sk_context()) {
+        context->getResourceCacheUsage(&usage.count, &usage.bytes);
+        usage.purgeable_bytes = context->getResourceCachePurgeableBytes();
+        usage.limit_bytes = context->getResourceCacheLimit();
+    }
+    return usage;
+}
+
 bool SkiaBackendContext::can_hold_texture_of_size(IntSize size) const
 {
     auto* context = sk_context();

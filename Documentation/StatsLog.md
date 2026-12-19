@@ -234,6 +234,9 @@ WebContent adds:
 Worker heaps belong to their threads and are not reported. The style and layout reports read the render state of each
 document as `internals` does, which waits for a frame in flight.
 
+The compositor adds `skia.resource_bytes`, `skia.resource_count`, `skia.purgeable_bytes` and `skia.limit_bytes` of its
+main Skia GPU context's resource cache. With CPU painting it adds nothing.
+
 ## Sandboxing and overhead
 
 Each helper opens its own file and the control file before installing its sandbox. Linux retains the open
