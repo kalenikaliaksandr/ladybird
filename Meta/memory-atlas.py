@@ -172,7 +172,9 @@ EXPLANATIONS: dict[str, str] = {
     ),
     "file": (
         "File-backed mappings by Pss: binary (the executable), libraries (shared objects), fonts, other. Page cache "
-        "that no process maps is not charged to the browser."
+        "that no process maps is not charged to the browser. Each kind splits into clean (pages that match the file, "
+        "which the kernel can drop and read again; Pss minus Pss_Dirty) and dirty (pages written since they were "
+        "mapped, such as relocated data and copy-on-write copies, which stay until the mapping goes; Pss_Dirty)."
     ),
     "gpu": (
         "GPU memory that the DRM file descriptors of the process hold (drm-resident-* in fdinfo, each client counted "
@@ -881,6 +883,7 @@ class Bucket:
     private: float = 0
     lazy_free: float = 0
     swap: float = 0
+    dirty: float = 0
     count: int = 0
     attributes: dict[str, Any] = field(default_factory=dict)
 
@@ -1029,6 +1032,12 @@ def classify_process(view: ProcessView, borrowed_ranges: list[tuple[int, int, st
         bucket.private += (vma.fields.get("Private_Clean", 0) + vma.fields.get("Private_Dirty", 0)) * fraction
         bucket.lazy_free += vma.fields.get("LazyFree", 0) * fraction
         bucket.swap += vma.fields.get("Swap", 0) * fraction
+        if "Pss_Dirty" in vma.fields:
+            bucket.dirty += vma.fields["Pss_Dirty"] * fraction
+        else:
+            rss = vma.fields.get("Rss", 0)
+            shared_dirty = vma.fields.get("Shared_Dirty", 0) * (vma.fields.get("Pss", 0) / rss if rss else 0)
+            bucket.dirty += (vma.fields.get("Private_Dirty", 0) + shared_dirty) * fraction
         view.vma_rows.append((f"{piece[0]:x}", f"{piece[1]:x}", vma.perms, vma.name, vma.inode, pss, bucket_name))
 
     for vma in view.vmas:
@@ -1340,6 +1349,11 @@ def build_phase(
         for bucket_name, bucket in view.buckets.items():
             base = f"{view.key}/{bucket_name}"
             children, allocator_free = children_by_bucket.get(bucket_name, ([], None))
+            if bucket_name.startswith("file/"):
+                dirty = min(bucket.dirty, bucket.pss)
+                add_leaf(leaves, base + "/clean", bucket.pss - dirty, bucket.count or None)
+                add_leaf(leaves, base + "/dirty", dirty)
+                continue
             if not children and allocator_free is None:
                 if bucket.lazy_free > 0:
                     add_leaf(leaves, base + "/lazy-free", bucket.lazy_free)
