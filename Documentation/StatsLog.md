@@ -260,11 +260,23 @@ WebContent adds:
 | --- | --- |
 | `gc` | `Heap::census()` of the main thread's heap (as `internals.heapCensus()`), with `compaction_recoverable_bytes`: the block bytes that a compaction could free |
 | `mappings` | `start`, `end`, `kind` and `owner` of the address ranges the process knows: the GC heap region |
-| `documents` | Per document of the main event loop: `id`, `url` and `fully_active`; for fully active documents with a navigable, `style` as `internals.styleMemoryReport()` returns it, and `layout` with `owners`, `slots`, `liveRows` and `layoutNodes` |
+| `documents` | Per document of the main event loop: `id`, `url`, `fully_active` and `inputs` (below); for fully active documents with a navigable, `style` as `internals.styleMemoryReport()` returns it, and `layout` with `owners`, `slots`, `liveRows` and `layoutNodes` |
 | `caches` | `http_memory_cache_bytes`, `http_memory_cache_mapped_bodies` and `http_memory_cache_partitions` of the main thread's HTTP memory cache |
 | `workers.agents` | Worker agents alive in this process |
 
-Worker heaps belong to their threads and are not reported. The style and layout reports read the render state of each
+The `inputs` of a document are what its memory is made from, from a walk of the document and its shadow trees:
+
+| Key of `inputs` | Content |
+| --- | --- |
+| `nodes`, `elements`, `text_nodes`, `attributes`, `shadow_roots` | Counts; text nodes include CDATA sections, and attributes are those of the list as last written |
+| `text_code_units` | Total length of the text nodes in UTF-16 code units |
+| `style_sheets` | `count` of the sheets of the document and its shadow trees, adopted and imported ones included, and their `top_level_rules`; per parse, which documents can share, its `rules` (nested ones included), the `source_bytes` that its text takes up now (compressed or not; user agent sheets, which live in the program, left out), and how many texts are `compressed`; `parses` counts the parses |
+| `scripts` | The scripts of the document's script registry, which keeps their source for as long as the document lives: `count`, `codes` (scripts can share one text, which the totals count once), `code_units`, `text_bytes` (what the texts take up while present), `bytes` (what they take up now, with parked texts compressed), `parked`, and the `largest` 20 by size: `url`, `inline`, `code_units`, `bytes_per_code_unit` (1 or 2, as stored), `bytes`, `parked` |
+| `images` | The decoded images of the document's image requests, each once: `count`, `bytes` (what the image data reports as its memory: the encoded bytes it keeps and its current frame), and the `largest` 20: `url`, `bytes`, `vector`, and for bitmaps their natural `width` and `height` |
+
+Workers, eval and `new Function` sources are not in the script registry. The number of functions of a script and how
+many of them are compiled have no cheap list; the GC census counts `SharedFunctionInstanceData` and `Executable` cells
+for the whole heap. Worker heaps belong to their threads and are not reported. The style and layout reports read the render state of each
 document as `internals` does, which waits for a frame in flight.
 
 The compositor adds `skia.resource_bytes`, `skia.resource_count`, `skia.purgeable_bytes` and `skia.limit_bytes` of its

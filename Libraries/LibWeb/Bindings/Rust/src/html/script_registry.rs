@@ -178,6 +178,52 @@ pub unsafe extern "C" fn web_html_script_sources_document_source_length(sources:
         .unwrap_or(0)
 }
 
+/// What the code of a script of a registry takes up, for a memory report.
+#[repr(C)]
+pub struct ScriptSourceMemory {
+    pub length_in_code_units: usize,
+    pub bytes_per_code_unit: u8,
+    pub is_parked: bool,
+    /// The bytes that the code takes up right now: compressed while it is parked.
+    pub bytes: usize,
+    /// The same for scripts that share their code.
+    pub code_identity: usize,
+}
+
+/// Writes what the code of the script takes up and returns true, or returns false if there is no such script. Reading
+/// it does not unpark the code.
+///
+/// # Safety
+///
+/// The sources must be live, or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_html_script_sources_memory(
+    sources: *const ScriptSources,
+    script_id: u64,
+    memory: &mut ScriptSourceMemory,
+) -> bool {
+    // SAFETY: The caller passes live sources, or null.
+    let Some(sources) = (unsafe { sources.as_ref() }) else {
+        return false;
+    };
+    let Some(source) = sources
+        .sources
+        .borrow()
+        .get(&script_id)
+        .map(|source| source.source_code.memory())
+    else {
+        return false;
+    };
+    *memory = ScriptSourceMemory {
+        length_in_code_units: source.length_in_code_units,
+        bytes_per_code_unit: if source.is_wide { 2 } else { 1 },
+        is_parked: source.is_parked,
+        bytes: source.bytes,
+        code_identity: source.code_identity,
+    };
+    true
+}
+
 /// Writes the text of the source code of the script, as a string that the caller owns, and returns true, or returns
 /// false if there is no such script.
 ///

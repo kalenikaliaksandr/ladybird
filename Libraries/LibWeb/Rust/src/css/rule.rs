@@ -20,6 +20,7 @@ use crate::css::layer_names::LayerNames;
 use crate::css::media_list::MediaList;
 use crate::css::namespace_rule::NamespaceRuleData;
 use crate::css::parser::query_parser::{FfiQueryHandle, MatchResult};
+use crate::css::parser::sheet_source_text::SheetSourceMemory;
 use crate::css::parser::syntax_parser::{PageSelectorList, ParsedRuleList, ParsedStyleSheet, SharedSheet};
 use crate::css::property_rule::PropertyRuleData;
 use crate::css::scope_selectors::ScopeSelectors;
@@ -863,6 +864,15 @@ impl NativeNamespaceContext {
 }
 
 impl NativeRuleList {
+    /// What the text of the parsed sheet that the list holds takes up, the count of its rules, nested ones included,
+    /// and the identity of the parse, which the documents it was parsed for share. None for a list without one.
+    pub(crate) fn parsed_sheet_memory(&self) -> Option<(SheetSourceMemory, usize, usize)> {
+        let parsed = self.parsed_source.borrow();
+        let sheet = parsed.as_ref().and_then(|parsed| parsed.root_sheet())?;
+        let identity = std::ptr::from_ref::<ParsedStyleSheet>(sheet) as usize;
+        Some((sheet.source_text().memory(), sheet.rules.len(), identity))
+    }
+
     pub(crate) fn namespace_context(&self) -> Option<Arc<NativeNamespaceContext>> {
         let (mut prefixes, mut uris) = (Vec::new(), Vec::new());
         self.for_each_namespace(|namespace| {

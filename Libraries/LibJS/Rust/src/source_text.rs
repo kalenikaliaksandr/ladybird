@@ -172,6 +172,14 @@ impl SourceText {
             State::Parked(_)
         )
     }
+
+    /// The bytes that the text takes up right now, and whether it is parked, read together.
+    pub fn memory_size_and_parked(&self) -> (usize, bool) {
+        match &*self.state.lock().expect("nothing panics with a text") {
+            State::Present(text) => (storage_of(text).1, false),
+            State::Parked(parked) => (parked.compressed.len(), true),
+        }
+    }
 }
 
 impl ParkedText {

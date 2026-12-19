@@ -64,6 +64,77 @@ impl SheetSourceText {
             Self::StaticUtf8(text) => ak::Utf16String::from_utf8(text),
         }
     }
+
+    /// What the text takes up now, without decompressing it.
+    pub(crate) fn memory(&self) -> SheetSourceMemory {
+        match self {
+            Self::Plain(text) => SheetSourceMemory {
+                bytes: bytes_of(text),
+                ..Default::default()
+            },
+            Self::Compressible(text) => match &*text.state.lock().expect("no reader of a sheet's text panics") {
+                State::Plain(text) => SheetSourceMemory {
+                    bytes: bytes_of(text),
+                    ..Default::default()
+                },
+                State::Compressed { deflated, .. } => SheetSourceMemory {
+                    bytes: deflated.len(),
+                    is_compressed: true,
+                    ..Default::default()
+                },
+            },
+            Self::StaticUtf8(text) => SheetSourceMemory {
+                bytes: text.len(),
+                is_static: true,
+                ..Default::default()
+            },
+        }
+    }
+}
+
+/// What the text of a sheet takes up, for a memory report.
+#[derive(Default)]
+#[repr(C)]
+pub struct SheetSourceMemory {
+    /// The bytes that the text takes up now: compressed while it is compressed, and in the program for a static text.
+    pub bytes: usize,
+    pub is_compressed: bool,
+    pub is_static: bool,
+}
+
+/// What the parsed sheet of a rule list takes up, for a memory report.
+#[repr(C)]
+pub struct RuleListSourceMemory {
+    pub text: SheetSourceMemory,
+    /// The rules of the sheet, nested ones included.
+    pub rules: usize,
+    /// The same for the lists of the documents that share one parse.
+    pub parse_identity: usize,
+}
+
+/// Writes what the parsed sheet of the list takes up and returns true, or returns false for a list that holds no parsed
+/// sheet, such as one that a script built.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_css_rule_list_source_memory(
+    list: &crate::css::rule::NativeRuleList,
+    memory: &mut RuleListSourceMemory,
+) -> bool {
+    let Some((text, rules, parse_identity)) = list.parsed_sheet_memory() else {
+        return false;
+    };
+    *memory = RuleListSourceMemory {
+        text,
+        rules,
+        parse_identity,
+    };
+    true
+}
+
+fn bytes_of(text: &RetainedString) -> usize {
+    match text.units() {
+        TokenizerInput::Latin1(bytes) => bytes.len(),
+        TokenizerInput::Utf16(units) => size_of_val(units),
+    }
 }
 
 fn utf16_string_of(text: &RetainedString) -> ak::Utf16String {

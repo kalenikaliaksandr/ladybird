@@ -20,6 +20,18 @@ pub struct SourceCode {
     code: Arc<SourceText>,
 }
 
+/// What the code of a source takes up, for a memory report.
+pub struct SourceCodeMemory {
+    pub length_in_code_units: usize,
+    /// Whether the code holds its code units in 16 bits each, rather than in 8.
+    pub is_wide: bool,
+    /// The bytes that the code takes up right now: compressed while it is parked.
+    pub bytes: usize,
+    pub is_parked: bool,
+    /// The same for sources that share their code.
+    pub code_identity: usize,
+}
+
 impl SourceCode {
     pub fn create(filename: Utf16String, code: Utf16String) -> Rc<SourceCode> {
         Rc::new(Self {
@@ -47,6 +59,17 @@ impl SourceCode {
 
     pub fn length_in_code_units(&self) -> usize {
         self.code.length_in_code_units()
+    }
+
+    pub fn memory(&self) -> SourceCodeMemory {
+        let (bytes, is_parked) = self.code.memory_size_and_parked();
+        SourceCodeMemory {
+            length_in_code_units: self.code.length_in_code_units(),
+            is_wide: self.code.is_wide(),
+            bytes,
+            is_parked,
+            code_identity: Arc::as_ptr(&self.code) as usize,
+        }
     }
 
     pub fn source_text_from_offsets(&self, start_offset: usize, length: usize) -> Utf16String {
