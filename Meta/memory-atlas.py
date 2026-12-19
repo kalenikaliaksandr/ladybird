@@ -15,6 +15,9 @@ one leaf. The other commands read that database. Nothing in the output says what
     Meta/memory-atlas.py tree <run> --phase settled --process render --depth 3
     Meta/memory-atlas.py stacks <run> --process render --by site --top 25
     Meta/memory-atlas.py stacks <run-a> <run-b> --process render --by path
+    Meta/memory-atlas.py gc <run>
+    Meta/memory-atlas.py files <run> --process render
+    Meta/memory-atlas.py reports <run> --process render
     Meta/memory-atlas.py diff <run-a> <run-b>
     Meta/memory-atlas.py explain render/mimalloc/unattributed
     Meta/memory-atlas.py sql <run> "select * from checks"
@@ -3310,9 +3313,10 @@ def summary_lines(directory: Path, database: sqlite3.Connection) -> list[str]:
     lines.append("")
 
     lines += allocation_site_lines(database, phases, focus)
+    lines += input_section_lines(directory, database, focus)
     lines += reporter_lines(database, focus)
 
-    lines += ["## 7. Lenses", ""]
+    lines += ["## 8. Lenses", ""]
 
     by_role = {phase: values_by_role(values) for phase, values in by_phase.items()}
 
@@ -3468,9 +3472,95 @@ def allocation_site_lines(database: sqlite3.Connection, phases: list[str], focus
     return lines
 
 
+def per_unit(value: float, count: float) -> str:
+    return format_size(value / count) if count else "-"
+
+
+def input_section_lines(directory: Path, database: sqlite3.Connection, focus: str) -> list[str]:
+    """What the documents of each renderer are made of, and the memory figures of the renderer per unit of them."""
+    lines = [f"## 6. Inputs at {focus} (reports prints the largest scripts and images)", ""]
+    values = node_bytes(database, focus)
+    shown = False
+    for (process,) in database.execute(
+        "select key from processes where phase = ? and role = 'render' order by key", (focus,)
+    ):
+        data = snapshot_of(directory, database, focus, process) or {}
+        documents = [document for document in document_inputs(data) if document["inputs"].get("elements")]
+        if not documents:
+            continue
+        shown = True
+        totals: dict[str, int] = {}
+        for document in documents:
+            flat: list[tuple[str, float]] = []
+            flatten_numbers("", {key: value for key, value in document["inputs"].items()}, flat)
+            for key, value in flat:
+                totals[key] = totals.get(key, 0) + int(value)
+        cells: dict[str, int] = {}
+        for allocator in data.get("gc", {}).get("allocators", []):
+            for name, entry in allocator.get("classes", {}).items():
+                cells[name] = cells.get(name, 0) + entry.get("live_cells", 0)
+        names = ", ".join(document.get("url", "?")[:80] for document in documents[:2])
+        more = f" and {len(documents) - 2} more" if len(documents) > 2 else ""
+        plural = "s" if len(documents) != 1 else ""
+        lines.append(f"- {process}, {len(documents)} document{plural} ({names}{more}):")
+        summed = {
+            "elements": totals.get("elements", 0),
+            "text_nodes": totals.get("text_nodes", 0),
+            "text_code_units": totals.get("text_code_units", 0),
+            "attributes": totals.get("attributes", 0),
+            "shadow_roots": totals.get("shadow_roots", 0),
+            "style_sheets": {
+                key.removeprefix("style_sheets."): value
+                for key, value in totals.items()
+                if key.startswith("style_sheets.")
+            },
+            "scripts": {
+                key.removeprefix("scripts."): value for key, value in totals.items() if key.startswith("scripts.")
+            },
+            "images": {
+                key.removeprefix("images."): value for key, value in totals.items() if key.startswith("images.")
+            },
+        }
+        lines += [f"  {line}" for line in input_lines({key: value for key, value in summed.items()})]
+        if cells:
+            lines.append(
+                f"  GC heap (whole process): {cells.get('SharedFunctionInstanceData', 0)} functions, "
+                f"{cells.get('Executable', 0)} compiled executables"
+            )
+
+        prefix = f"{process}/mimalloc/sampled/"
+        area = {
+            name: values.get(prefix + name, 0) for name in ("js-code", "style", "layout", "dom-and-html-parser")
+        }.get
+
+        elements = summed["elements"]
+        lines.append(
+            "  Per unit: "
+            + "; ".join(
+                [
+                    f"js-code {per_unit(area('js-code', 0), summed['scripts'].get('text_bytes', 0))} per byte of script text",
+                    f"style {per_unit(area('style', 0), summed['style_sheets'].get('rules', 0))} per rule and "
+                    f"{per_unit(area('style', 0), elements)} per element",
+                    f"layout {per_unit(area('layout', 0), elements)} per element and "
+                    f"{per_unit(area('layout', 0), summed['text_code_units'])} per code unit of text",
+                    f"DOM {per_unit(area('dom-and-html-parser', 0), elements)} per element",
+                ]
+            )
+        )
+    if not shown:
+        lines.append("None (this build reports no inputs).")
+    else:
+        lines.append(
+            "The memory figures are the sampled areas of the process (see explain render/mimalloc/sampled/<area>) over the "
+            "inputs of all its documents; a page whose documents share a renderer with others shares the figures too."
+        )
+    lines.append("")
+    return lines
+
+
 def reporter_lines(database: sqlite3.Connection, focus: str) -> list[str]:
     """What the in-process reporters count, which the tree leaves out where the samples cover the same bytes."""
-    lines = [f"## 6. Reporters at {focus} (MiB; the reports command lists every owner)", ""]
+    lines = [f"## 7. Reporters at {focus} (MiB; the reports command lists every owner)", ""]
     totals = database.execute(
         "select process, reporter, sum(bytes), max(count), max(unit) from reports where phase = ? group by process, "
         "reporter order by process, reporter",
@@ -4014,6 +4104,7 @@ def command_reports(arguments: argparse.Namespace) -> None:
             if missing:
                 print(f"  {process}: {', '.join(missing)}")
     print_gpu_reports(directory, database, phase, arguments.process)
+    print_document_inputs(directory, database, phase, arguments.process)
 
 
 def print_gpu_reports(directory: Path, database: sqlite3.Connection, phase: str, process: Optional[str]) -> None:
@@ -4056,6 +4147,81 @@ def print_gpu_reports(directory: Path, database: sqlite3.Connection, phase: str,
                 for line in format_table(["type", "category", "memory", "size", "count", "MiB", "purgeable"], table)
             )
         )
+
+
+def document_inputs(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """The documents of a WebContent snapshot that report what they are made of."""
+    return [document for document in data.get("documents", []) if document.get("inputs")]
+
+
+def print_document_inputs(directory: Path, database: sqlite3.Connection, phase: str, process: Optional[str]) -> None:
+    for (key,) in database.execute(
+        "select key from processes where phase = ? and role = 'render' order by key", (phase,)
+    ):
+        if process is not None and key != process:
+            continue
+        documents = document_inputs(snapshot_of(directory, database, phase, key) or {})
+        for document in documents:
+            inputs = document["inputs"]
+            if not inputs.get("elements"):
+                continue
+            print(f"\nInputs of {document.get('url')} in {key} at {phase}:")
+            for line in input_lines(inputs):
+                print(f"  {line}")
+            for name, items in (("scripts", inputs.get("scripts", {})), ("images", inputs.get("images", {}))):
+                rows = []
+                for item in items.get("largest", []):
+                    if name == "scripts":
+                        rows.append(
+                            [
+                                str(item.get("code_units", 0)),
+                                str(item.get("bytes_per_code_unit", "")),
+                                mib(item.get("bytes", 0)),
+                                "parked" if item.get("parked") else "",
+                                ("inline in " if item.get("inline") else "") + item.get("url", ""),
+                            ]
+                        )
+                    else:
+                        size = f"{item.get('width', 0):.0f}x{item.get('height', 0):.0f}" if "width" in item else "-"
+                        rows.append(
+                            [
+                                size,
+                                "vector" if item.get("vector") else "",
+                                mib(item.get("bytes", 0)),
+                                "",
+                                item.get("url", ""),
+                            ]
+                        )
+                if not rows:
+                    continue
+                headers = (
+                    ["code units", "B/unit", "MiB now", "parked"]
+                    if name == "scripts"
+                    else ["natural size", "kind", "MiB", ""]
+                )
+                numbers = format_table(headers, [row[:-1] for row in rows], 0)
+                width = max(len(line) for line in numbers)
+                print(f"  Largest {name}:")
+                for line, url in zip(numbers, ["url"] + [row[-1] for row in rows]):
+                    print(f"    {line.ljust(width)}  {url[:160]}")
+
+
+def input_lines(inputs: dict[str, Any]) -> list[str]:
+    sheets = inputs.get("style_sheets", {})
+    scripts = inputs.get("scripts", {})
+    images = inputs.get("images", {})
+    return [
+        f"DOM: {inputs.get('elements', 0)} elements, {inputs.get('text_nodes', 0)} text nodes of "
+        f"{inputs.get('text_code_units', 0)} code units, {inputs.get('attributes', 0)} attributes, "
+        f"{inputs.get('shadow_roots', 0)} shadow roots",
+        f"Style sheets: {sheets.get('count', 0)} ({sheets.get('parses', 0)} parses), {sheets.get('top_level_rules', 0)} "
+        f"top-level rules, {sheets.get('rules', 0)} rules in all, source {mib(sheets.get('source_bytes', 0))} MiB now "
+        f"({sheets.get('compressed', 0)} compressed)",
+        f"Scripts: {scripts.get('count', 0)} ({scripts.get('codes', 0)} texts), {scripts.get('code_units', 0)} code units, "
+        f"{mib(scripts.get('text_bytes', 0))} MiB of text, {mib(scripts.get('bytes', 0))} MiB now "
+        f"({scripts.get('parked', 0)} parked)",
+        f"Images: {images.get('count', 0)}, {mib(images.get('bytes', 0))} MiB",
+    ]
 
 
 def command_diff(arguments: argparse.Namespace) -> None:
