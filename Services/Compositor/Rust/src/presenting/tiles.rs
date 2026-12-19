@@ -340,6 +340,22 @@ pub(super) struct LayerTiles {
 }
 
 impl LayerTiles {
+    /// Visits the surfaces of the pooled tiles, the spare surfaces and the scratch surfaces of rastering, with the name
+    /// of each group.
+    pub(super) fn for_each_surface(&self, visit: &mut impl FnMut(&'static str, &Rc<PaintingSurface>)) {
+        for tile in self.pool.values() {
+            if let TilePixels::Surface { surface, .. } = &tile.pixels {
+                visit("tiles", surface.painting_surface());
+            }
+        }
+        for (surface, _) in &self.spare_surfaces.least_recently_spared_first {
+            visit("spare-tiles", surface.painting_surface());
+        }
+        for surface in self.raster_scratch_surfaces.iter().flatten() {
+            visit("tile-raster-scratch", surface);
+        }
+    }
+
     pub(super) fn surfaces_made(&self) -> u64 {
         self.surfaces_made
     }

@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/JsonArray.h>
+#include <AK/JsonObject.h>
 #include <AK/Math.h>
 #include <AK/Random.h>
 #include <AK/StdLibExtras.h>
@@ -187,6 +189,23 @@ CompositorState::PresentedContext::PresentedContext(CompositorState& state, Conn
           [&state, &web_content_client](Media::VideoSinkHandle handle) { return state.current_video_frame(web_content_client, handle); })
     , overlay_painter_resources(state.m_skia_backend_context, raster_targets.overlay_fonts(), raster_targets.overlay_raster_cache())
 {
+}
+
+JsonArray CompositorState::gpu_memory_by_purpose() const
+{
+    JsonArray entries;
+    auto add = [](void* context, RustFFI::GpuMemoryOfPurpose const* entry) {
+        JsonObject object;
+        object.set("purpose"sv, StringView { entry->purpose, entry->purpose_length });
+        if (entry->has_page_id)
+            object.set("page_id"sv, entry->page_id);
+        object.set("count"sv, entry->count);
+        object.set("pixels"sv, entry->pixels);
+        object.set("bytes"sv, entry->bytes);
+        static_cast<JsonArray*>(context)->must_append(move(object));
+    };
+    RustFFI::compositor_core_report_gpu_memory(m_core, add, &entries);
+    return entries;
 }
 
 CompositorState::~CompositorState()

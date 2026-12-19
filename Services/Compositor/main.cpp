@@ -197,7 +197,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         });
         stats_log->set_snapshot_hooks({
             .release_for_floor = {},
-            .add_data = [](JsonObject& data) {
+            .add_data = [client](JsonObject& data) {
                 auto context = Gfx::SkiaBackendContext::the_main_thread_context();
                 if (!context)
                     return;
@@ -209,6 +209,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                 skia.set("limit_bytes"sv, usage.limit_bytes);
                 skia.set("resources_by_kind"sv, context->resource_memory_by_kind());
                 data.set("skia"sv, move(skia));
+                data.set("gpu_surfaces"sv, client->compositor_state().gpu_memory_by_purpose());
             },
         });
     }

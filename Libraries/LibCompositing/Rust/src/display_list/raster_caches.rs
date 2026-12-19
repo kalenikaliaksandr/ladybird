@@ -24,6 +24,14 @@ impl<Raster> Default for RasterCaches<Raster> {
 }
 
 impl<Raster> RasterCaches<Raster> {
+    /// The bytes that the rasters of vector images and of repeated tiles hold, at four bytes per pixel.
+    pub fn held_bytes(&self) -> (usize, usize) {
+        (
+            self.vector_images.budget.held_bytes,
+            self.repeated_tiles.budget.held_bytes,
+        )
+    }
+
     pub fn forget_vector_images_other_than(&mut self, drawn_vector_image_ids: &[u64]) {
         self.vector_images.forget_images_other_than(drawn_vector_image_ids);
     }

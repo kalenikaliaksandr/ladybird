@@ -161,7 +161,89 @@ impl Drop for Entered<'_> {
     }
 }
 
+/// The GPU memory of one purpose of one page, for a memory report.
+#[repr(C)]
+pub struct GpuMemoryOfPurpose {
+    pub purpose: *const u8,
+    pub purpose_length: usize,
+    pub has_page_id: bool,
+    pub page_id: u64,
+    pub count: u64,
+    pub pixels: u64,
+    pub bytes: u64,
+}
+
 impl CompositorCore {
+    /// The page of a context, which a nested context finds through the contexts that embed it.
+    fn page_of_context(&self, mut context_id: CompositorContextId) -> Option<u64> {
+        for _ in 0..64 {
+            let context = self.contexts.get(&context_id)?.borrow();
+            if let Some(page_id) = context.page_id() {
+                return Some(page_id);
+            }
+            context_id = context.parent_context_id()?;
+        }
+        None
+    }
+
+    /// Visits the GPU memory that the contexts and the drag images hold, by purpose and page: each GPU surface once,
+    /// at four bytes per pixel or eight for an extended range, and the rasters of the caches of each context.
+    pub fn report_gpu_memory(&self, mut visit: impl FnMut(&GpuMemoryOfPurpose)) {
+        let mut totals: HashMap<(&'static str, Option<u64>), (u64, u64, u64)> = HashMap::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut add = |purpose: &'static str, page_id: Option<u64>, surface: &Rc<PaintingSurface>| {
+            if surface.gpu_backend_context().is_null() || !seen.insert(Rc::as_ptr(surface)) {
+                return;
+            }
+            let size = surface.size();
+            let pixels = size.width.max(0) as u64 * size.height.max(0) as u64;
+            let bytes_per_pixel = match surface.pixel_range() {
+                crate::surfaces::painting_surface::PixelRange::Standard => 4,
+                crate::surfaces::painting_surface::PixelRange::Extended => 8,
+            };
+            let entry = totals.entry((purpose, page_id)).or_default();
+            entry.0 += 1;
+            entry.1 += pixels;
+            entry.2 += pixels * bytes_per_pixel;
+        };
+        for (context_id, presenting) in &self.presenting {
+            let page_id = self.page_of_context(*context_id);
+            presenting
+                .borrow()
+                .for_each_surface(|purpose, surface| add(purpose, page_id, surface));
+        }
+        for surfaces in self.snapshots.borrow().values() {
+            for surface in surfaces.values() {
+                add("drag-images", None, surface);
+            }
+        }
+        self.raster_caches_of_contexts
+            .for_each_held_bytes(|context_id, vector_images, repeated_tiles| {
+                let page_id = self.page_of_context(context_id);
+                for (purpose, bytes) in [
+                    ("vector-image-rasters", vector_images),
+                    ("repeated-tile-rasters", repeated_tiles),
+                ] {
+                    if bytes > 0 {
+                        let entry = totals.entry((purpose, page_id)).or_default();
+                        entry.1 += bytes as u64 / 4;
+                        entry.2 += bytes as u64;
+                    }
+                }
+            });
+        for ((purpose, page_id), (count, pixels, bytes)) in totals {
+            visit(&GpuMemoryOfPurpose {
+                purpose: purpose.as_ptr(),
+                purpose_length: purpose.len(),
+                has_page_id: page_id.is_some(),
+                page_id: page_id.unwrap_or(0),
+                count,
+                pixels,
+                bytes,
+            });
+        }
+    }
+
     pub fn new(
         work_queue_host: ClientWorkQueueHost,
         host: Rc<Host>,

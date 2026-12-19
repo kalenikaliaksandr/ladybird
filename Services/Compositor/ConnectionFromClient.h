@@ -24,6 +24,8 @@ class ConnectionFromClient final
 public:
     virtual ~ConnectionFromClient() override = default;
 
+    CompositorState const& compositor_state() const { return m_compositor_state; }
+
 private:
     ConnectionFromClient(NonnullOwnPtr<IPC::Transport>, RefPtr<Gfx::SkiaBackendContext>, bool scrollbars_always_shown);
 

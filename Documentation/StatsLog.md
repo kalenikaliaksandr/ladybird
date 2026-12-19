@@ -285,8 +285,10 @@ main Skia GPU context's resource cache, which count budgeted resources only, and
 | Key of `data` | Content |
 | --- | --- |
 | `skia.resources_by_kind` | Every GPU resource that Skia's memory dump lists, in its cache or not, budgeted or not, and the memory it wraps, grouped by `type` (`Surface`, `StencilAttachment`, `Buffer Object`), `category` (`Scratch`, `Other`, or the tag of its key), `wrapped`, and `size_class`: `count`, `bytes`, `purgeable_bytes` |
+| `gpu_surfaces` | The GPU surfaces that the compositor holds, per `purpose` and `page_id` where a page is known: `backing-store-front`, `backing-store-back`, `tiles`, `spare-tiles`, `tile-raster-scratch`, `nested-context`, `drag-images`, and the rasters of the caches of each context, `vector-image-rasters` and `repeated-tile-rasters`; each with `count`, `pixels` and `bytes` at four bytes per pixel, or eight for an extended range. Each surface counts once |
 
-With CPU painting the compositor adds nothing.
+Canvases, WebGL drawing buffers, video frames and Skia's own atlases and attachments are in the dump, not in
+`gpu_surfaces`. With CPU painting the compositor adds nothing.
 
 The network process adds `requests.clients` and `requests.transfer_leases`, as in its samples.
 

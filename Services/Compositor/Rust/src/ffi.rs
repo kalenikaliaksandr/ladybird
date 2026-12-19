@@ -64,6 +64,22 @@ pub unsafe extern "C" fn compositor_core_destroy(core: *mut CompositorCore) {
     drop(unsafe { Box::from_raw(core) });
 }
 
+/// Calls `visit` with the GPU memory that the contexts and the drag images hold, once per purpose and page (see
+/// `CompositorCore::report_gpu_memory()`). The purpose is valid during the call.
+///
+/// # Safety
+///
+/// `visit` must accept `context`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compositor_core_report_gpu_memory(
+    core: &CompositorCore,
+    visit: unsafe extern "C" fn(*mut std::ffi::c_void, &crate::core::GpuMemoryOfPurpose),
+    context: *mut std::ffi::c_void,
+) {
+    // SAFETY: The caller passes a function that accepts the context.
+    core.report_gpu_memory(|entry| unsafe { visit(context, entry) });
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn compositor_core_create_context(
     core: &mut CompositorCore,

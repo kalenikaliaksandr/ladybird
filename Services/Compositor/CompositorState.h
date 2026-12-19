@@ -59,6 +59,9 @@ public:
     RefPtr<Gfx::SkiaBackendContext> skia_backend_context() const { return m_skia_backend_context; }
     CanvasSurfaceRegistry& canvas_surface_registry() { return m_canvas_surface_registry; }
 
+    // The GPU memory that the contexts and drag images hold, by purpose and page, for a stats snapshot.
+    JsonArray gpu_memory_by_purpose() const;
+
     void create_context(Web::CompositorContextId, Optional<u64> page_id, ConnectionFromWebContent&);
     void destroy_context(Web::CompositorContextId);
 

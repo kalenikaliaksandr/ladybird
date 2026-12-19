@@ -291,6 +291,13 @@ pub struct BackingStores {
 }
 
 impl BackingStores {
+    /// Visits the surface of each store, with whether it holds the frame rendered last.
+    pub fn for_each_surface(&self, mut visit: impl FnMut(&Rc<PaintingSurface>, bool)) {
+        for (index, store) in self.stores.iter().enumerate() {
+            visit(&store.surface, self.latest_rendered_store_index == Some(index));
+        }
+    }
+
     pub fn invalidate(&mut self) {
         self.allocated_size = IntSize::default();
     }

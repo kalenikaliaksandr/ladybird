@@ -131,6 +131,14 @@ impl PresentingEnvironment<'_> {
 pub struct RasterCachesOfContexts(RefCell<HashMap<(CompositorContextId, PaintingResources), RasterCaches<FfiRaster>>>);
 
 impl RasterCachesOfContexts {
+    /// Visits the bytes that the rasters of vector images and of repeated tiles of each context hold.
+    pub fn for_each_held_bytes(&self, mut visit: impl FnMut(CompositorContextId, usize, usize)) {
+        for ((context_id, _), caches) in self.0.borrow().iter() {
+            let (vector_images, repeated_tiles) = caches.held_bytes();
+            visit(*context_id, vector_images, repeated_tiles);
+        }
+    }
+
     pub fn forget_context(&self, context_id: CompositorContextId) {
         self.0
             .borrow_mut()
@@ -408,6 +416,22 @@ pub struct ContextPresenting {
 }
 
 impl ContextPresenting {
+    /// Visits the surfaces of the context, with what each is for.
+    pub fn for_each_surface(&self, mut visit: impl FnMut(&'static str, &Rc<PaintingSurface>)) {
+        self.backing_stores.for_each_surface(|surface, holds_latest_frame| {
+            let purpose = if holds_latest_frame {
+                "backing-store-front"
+            } else {
+                "backing-store-back"
+            };
+            visit(purpose, surface);
+        });
+        self.layers.tiles.for_each_surface(&mut visit);
+        if let Some(surface) = &self.surface_drawn_by_parent {
+            visit("nested-context", surface);
+        }
+    }
+
     pub fn quantized_high_dynamic_range_headroom(&self) -> Option<f32> {
         let headroom = self.display_high_dynamic_range_headroom?;
         // Round down in sixteenths of a stop so small variations do not invalidate tiles.
