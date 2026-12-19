@@ -192,7 +192,13 @@ EXPLANATIONS: dict[str, str] = {
     "gpu": (
         "GPU memory that the DRM file descriptors of the process hold (drm-resident-* in fdinfo, each client counted "
         "once), and the Pss of mappings of /dev/dri (gpu/mapped). On an integrated GPU, vram is a carve-out of system "
-        "memory. Children of gpu/drm: skia-resource-cache from the compositor's snapshot, and unattributed."
+        "memory. Children of gpu/drm in the compositor: the GPU surfaces that it holds, by purpose (backing stores, "
+        "tiles, spare tiles, the scratch surfaces of rastering tiles, the surfaces of nested contexts, drag images, and "
+        "the rasters of vector images and of repeated tiles), at four bytes per pixel or eight for an extended range; "
+        "skia-other, what Skia's dump of every resource it holds or wraps counts beyond those surfaces (canvases, "
+        "WebGL buffers, video frames, images, glyph atlases, multisampled attachments; reports --process compositor "
+        "lists it by kind); and unattributed, the rest that the driver counts, such as the memory of the GL contexts "
+        "of WebGL. Older runs have skia-resource-cache, the budgeted part of Skia's cache, in place of these."
     ),
     "kernel": "page-tables: VmPTE from /proc/<pid>/status. special-mappings: [vdso], [vvar] and the like.",
     "other-anonymous": (
@@ -1285,7 +1291,23 @@ def children_from_snapshot(view: ProcessView, has_samples: bool) -> dict[str, tu
         result["glibc-malloc"] = (malloc_children, Child("allocator-free", malloc.get("free", 0), capped=True))
 
     skia = data.get("skia")
-    if skia:
+    surfaces = data.get("gpu_surfaces")
+    if surfaces is not None:
+        # NB: The surfaces that the compositor holds are Skia's resources too, or memory that Skia wraps, so Skia's
+        #     other resources are what its dump counts beyond them.
+        gpu_children: list[Child] = []
+        by_purpose: dict[str, list[float]] = {}
+        for entry in surfaces:
+            totals = by_purpose.setdefault(entry.get("purpose", "?"), [0.0, 0])
+            totals[0] += entry.get("bytes", 0)
+            totals[1] += entry.get("count", 0)
+        for purpose, (value, count) in by_purpose.items():
+            gpu_children.append(Child(purpose, value, int(count) or None, "surfaces"))
+        skia_total = sum(group.get("bytes", 0) for group in (skia or {}).get("resources_by_kind", []))
+        walked = sum(value for value, _ in by_purpose.values())
+        gpu_children.append(Child("skia-other", max(0.0, skia_total - walked)))
+        result["gpu/drm"] = (gpu_children, None)
+    elif skia:
         result["gpu/drm"] = ([Child("skia-resource-cache", skia.get("resource_bytes", 0))], None)
     return result
 
@@ -3991,6 +4013,49 @@ def command_reports(arguments: argparse.Namespace) -> None:
             missing = sorted({thread_family(name) for name in names} - reported.get(process, set()))
             if missing:
                 print(f"  {process}: {', '.join(missing)}")
+    print_gpu_reports(directory, database, phase, arguments.process)
+
+
+def print_gpu_reports(directory: Path, database: sqlite3.Connection, phase: str, process: Optional[str]) -> None:
+    """What the compositor reports about its GPU memory: its surfaces by purpose and page, and Skia's dump by kind."""
+    for (key,) in database.execute("select key from processes where phase = ? and role = 'compositor'", (phase,)):
+        if process is not None and key != process:
+            continue
+        data = snapshot_of(directory, database, phase, key) or {}
+        surfaces = data.get("gpu_surfaces")
+        if surfaces is None:
+            continue
+        print(
+            f"\nGPU surfaces that {key} holds at {phase}, MiB, by purpose and page (bytes at 4 or 8 bytes per pixel):"
+        )
+        table = [
+            [entry["purpose"], str(entry.get("page_id", "-")), str(entry.get("count", "")), mib(entry.get("bytes", 0))]
+            for entry in sorted(surfaces, key=lambda entry: -entry.get("bytes", 0))
+        ]
+        print("\n".join("  " + line for line in format_table(["purpose", "page", "surfaces", "MiB"], table)))
+        groups = data.get("skia", {}).get("resources_by_kind", [])
+        print(
+            f"Skia's dump of every GPU resource it holds or wraps at {phase}, MiB, by kind ({mib(sum(group['bytes'] for group in groups))} "
+            "MiB; wrapped resources are memory that the compositor or another process allocated):"
+        )
+        table = [
+            [
+                group.get("type", ""),
+                group.get("category", "") or "-",
+                "wrapped" if group.get("wrapped") else "owned",
+                group.get("size_class", ""),
+                str(group.get("count", 0)),
+                mib(group.get("bytes", 0)),
+                mib(group.get("purgeable_bytes", 0)),
+            ]
+            for group in sorted(groups, key=lambda group: -group.get("bytes", 0))
+        ]
+        print(
+            "\n".join(
+                "  " + line
+                for line in format_table(["type", "category", "memory", "size", "count", "MiB", "purgeable"], table)
+            )
+        )
 
 
 def command_diff(arguments: argparse.Namespace) -> None:
