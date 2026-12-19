@@ -26,6 +26,10 @@
 #include <termios.h>
 #include <unistd.h>
 
+#if defined(AK_OS_LINUX)
+#    include <sys/prctl.h>
+#endif
+
 #if defined(AK_OS_LINUX) && !defined(MFD_CLOEXEC)
 #    include <linux/memfd.h>
 #    include <sys/syscall.h>
@@ -173,10 +177,34 @@ ErrorOr<void> munmap(void* address, size_t size)
 static int mmap_anonymous_fd([[maybe_unused]] MemoryTag tag)
 {
 #ifdef AK_OS_MACOS
-    if (tag == MemoryTag::GarbageCollector)
+    if (tag != MemoryTag::None)
         return VM_MAKE_TAG(VM_MEMORY_APPLICATION_SPECIFIC_2);
 #endif
     return -1;
+}
+
+static void name_mapping([[maybe_unused]] void* address, [[maybe_unused]] size_t size, MemoryTag tag)
+{
+#if defined(AK_OS_LINUX) && defined(PR_SET_VMA)
+    char const* name = nullptr;
+    switch (tag) {
+    case MemoryTag::None:
+        return;
+    case MemoryTag::GarbageCollectorHeap:
+        name = "GC heap";
+        break;
+    case MemoryTag::GarbageCollectorWeakBlocks:
+        name = "GC weak blocks";
+        break;
+    case MemoryTag::GarbageCollectorPrimitiveStorage:
+        name = "GC primitive storage";
+        break;
+    }
+    // NB: A kernel that cannot name mappings refuses, which changes nothing.
+    (void)prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, address, size, name);
+#else
+    (void)tag;
+#endif
 }
 
 ErrorOr<void*> reserve_address_space(size_t size, MemoryTag tag)
@@ -200,6 +228,7 @@ ErrorOr<void*> reserve_address_space(size_t size, MemoryTag tag)
     auto* ptr = ::mmap(nullptr, size, PROT_NONE, flags, mmap_anonymous_fd(tag), 0);
     if (ptr == MAP_FAILED)
         return Error::from_syscall("mmap"sv, errno);
+    name_mapping(ptr, size, tag);
     return ptr;
 #endif
 }
@@ -209,6 +238,7 @@ ErrorOr<void*> allocate_anonymous_memory(size_t size, MemoryTag tag)
     auto* ptr = ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, mmap_anonymous_fd(tag), 0);
     if (ptr == MAP_FAILED)
         return Error::from_syscall("mmap"sv, errno);
+    name_mapping(ptr, size, tag);
     return ptr;
 }
 
@@ -217,6 +247,7 @@ ErrorOr<void> commit_memory(void* address, size_t size, MemoryTag tag)
     auto* ptr = ::mmap(address, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, mmap_anonymous_fd(tag), 0);
     if (ptr == MAP_FAILED)
         return Error::from_syscall("mmap"sv, errno);
+    name_mapping(ptr, size, tag);
     return {};
 }
 
@@ -233,6 +264,7 @@ ErrorOr<void> decommit_memory(void* address, size_t size, MemoryTag tag)
     if (ptr == MAP_FAILED)
         return Error::from_syscall("mmap"sv, errno);
     VERIFY(ptr == address);
+    name_mapping(ptr, size, tag);
     return {};
 }
 

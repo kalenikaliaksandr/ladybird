@@ -42,7 +42,7 @@ public:
         reservation_size += size;
         VERIFY(!reservation_size.has_overflow());
 
-        auto* reservation = MUST(Core::System::reserve_address_space(reservation_size.value(), Core::System::MemoryTag::GarbageCollector));
+        auto* reservation = MUST(Core::System::reserve_address_space(reservation_size.value(), Core::System::MemoryTag::GarbageCollectorHeap));
         auto reservation_start = reinterpret_cast<FlatPtr>(reservation);
         auto aligned_start = align_up_to(reservation_start, size);
         auto reservation_end = reservation_start + reservation_size.value();

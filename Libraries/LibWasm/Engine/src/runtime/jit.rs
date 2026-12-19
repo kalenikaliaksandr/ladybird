@@ -866,7 +866,11 @@ mod native {
             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
         );
         let base = unsafe { libc::mmap(std::ptr::null_mut(), size, protection, flags, -1, 0) };
-        (base != libc::MAP_FAILED).then_some(base.cast())
+        if base == libc::MAP_FAILED {
+            return None;
+        }
+        ak::mapping_name::name_anonymous_mapping(base.cast::<u8>(), size, c"Wasm JIT code");
+        Some(base.cast())
     }
 
     #[cfg(not(windows))]

@@ -875,7 +875,7 @@ mod tests {
         static BASE: OnceLock<usize> = OnceLock::new();
         *BASE.get_or_init(|| {
             const SIZE: usize = 256 * 1024 * 1024;
-            let reservation = crate::os::reserve_zeroed(2 * SIZE)
+            let reservation = crate::os::reserve_zeroed(2 * SIZE, c"GC heap")
                 .expect("reserve a test region")
                 .as_ptr() as usize;
             let base = reservation.next_multiple_of(SIZE);

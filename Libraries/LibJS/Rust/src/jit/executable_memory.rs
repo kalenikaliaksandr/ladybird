@@ -200,6 +200,7 @@ impl Chunk {
                 )
             };
             assert!(chunk != libc::MAP_FAILED, "mapping JIT code memory failed");
+            ak::mapping_name::name_anonymous_mapping(chunk.cast::<u8>(), size, c"JIT code");
             #[allow(unused_mut)]
             let mut has_protection_key = false;
             // NB: With a protection key, the pages can be writable without any thread being able to write them, which

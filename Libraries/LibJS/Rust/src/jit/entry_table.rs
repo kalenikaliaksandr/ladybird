@@ -78,6 +78,7 @@ impl JitEntryTable {
                 0,
             );
             assert!(base != libc::MAP_FAILED, "mapping the JIT entry table failed");
+            ak::mapping_name::name_anonymous_mapping(base.cast::<u8>(), JIT_ENTRY_TABLE_SIZE, c"JIT entry table");
             base.cast::<u8>()
         };
         // NB: Pages read as zeroes once committed: no owner and no code in every slot.

@@ -79,6 +79,7 @@ impl ExecutableCode {
                 0,
             );
             assert_ne!(address, libc::MAP_FAILED);
+            ak::mapping_name::name_anonymous_mapping(address.cast::<u8>(), size, c"JIT code");
             core::ptr::copy_nonoverlapping(code.as_ptr(), address.cast::<u8>(), code.len());
             assert_eq!(libc::mprotect(address, size, libc::PROT_READ | libc::PROT_EXEC), 0);
             __clear_cache(address.cast(), address.cast::<libc::c_char>().add(code.len()));

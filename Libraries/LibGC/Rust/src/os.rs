@@ -12,6 +12,7 @@ use core::ptr::NonNull;
 
 #[cfg(unix)]
 mod platform {
+    use core::ffi::CStr;
     use core::ptr::NonNull;
 
     // Tags the heap's memory on macOS, as Core::System does, so that tools like vmmap show it apart from malloc.
@@ -20,7 +21,7 @@ mod platform {
     #[cfg(not(target_os = "macos"))]
     const MEMORY_TAG: i32 = -1;
 
-    pub fn reserve_zeroed(size: usize) -> Option<NonNull<u8>> {
+    pub fn reserve_zeroed(size: usize, name: &CStr) -> Option<NonNull<u8>> {
         // SAFETY: An anonymous mapping that the kernel places anywhere touches no existing memory.
         let address = unsafe {
             libc::mmap(
@@ -35,6 +36,7 @@ mod platform {
         if address == libc::MAP_FAILED {
             return None;
         }
+        ak::mapping_name::name_anonymous_mapping(address.cast::<u8>(), size, name);
         NonNull::new(address.cast())
     }
 
@@ -70,6 +72,8 @@ mod platform {
             )
         };
         assert!(mapped != libc::MAP_FAILED, "commit a chunk of the heap region");
+        // NB: The new mapping in place of the reservation has no name.
+        ak::mapping_name::name_anonymous_mapping(address.as_ptr(), size, c"GC heap");
     }
 
     /// # Safety
@@ -168,12 +172,13 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
+    use core::ffi::CStr;
     use core::ptr::NonNull;
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
 
-    pub fn reserve_zeroed(size: usize) -> Option<NonNull<u8>> {
+    pub fn reserve_zeroed(size: usize, _name: &CStr) -> Option<NonNull<u8>> {
         // NB: Windows has no lazily committed memory that does not count towards the commit limit, so this reserves
         //     only, and commit_reserved_zeroed() commits what is used.
         // SAFETY: Reserving address space that the system places anywhere touches no existing memory.
@@ -242,8 +247,9 @@ mod platform {
     }
 }
 
-pub fn reserve_zeroed(size: usize) -> Option<NonNull<u8>> {
-    platform::reserve_zeroed(size)
+/// Reserves address space that reads as zero, named `name` where the system names mappings.
+pub fn reserve_zeroed(size: usize, name: &core::ffi::CStr) -> Option<NonNull<u8>> {
+    platform::reserve_zeroed(size, name)
 }
 
 /// Gives back all of a reservation that reserve_zeroed() returned.

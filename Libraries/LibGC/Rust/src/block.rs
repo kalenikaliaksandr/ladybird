@@ -279,7 +279,7 @@ pub extern "C" fn rust_gc_block_descriptor_table(region_size: usize) -> *mut Blo
     TABLE
         .get_or_init(|| {
             let count = region_size / BLOCK_SIZE;
-            let descriptors = os::reserve_zeroed(count * size_of::<BlockDescriptor>())
+            let descriptors = os::reserve_zeroed(count * size_of::<BlockDescriptor>(), c"GC block descriptors")
                 .expect("reserve the table of block descriptors");
             Table {
                 descriptors: descriptors.cast(),

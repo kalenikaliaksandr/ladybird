@@ -53,7 +53,7 @@ impl<T> MappedArray<T> {
     unsafe fn new_zeroed(capacity: usize) -> Self {
         let capacity = capacity.max(1);
         let size = capacity * size_of::<T>();
-        let pointer = os::reserve_zeroed(size).expect("map memory for a collection that moves cells");
+        let pointer = os::reserve_zeroed(size, c"GC evacuation").expect("map memory for a collection that moves cells");
         // SAFETY: The range is all of what reserve_zeroed() just returned.
         unsafe { os::commit_reserved_zeroed(pointer, size) };
         Self {

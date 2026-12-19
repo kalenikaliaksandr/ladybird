@@ -145,6 +145,7 @@ impl NativeFunctionTableMemory {
                 )
             };
             assert!(memory != libc::MAP_FAILED, "mapping the native function table failed");
+            ak::mapping_name::name_anonymous_mapping(memory.cast::<u8>(), Self::BYTE_SIZE, c"JS native function table");
             Self {
                 entries: NonNull::new(memory.cast()).expect("mapped native function table is non-null"),
             }

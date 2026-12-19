@@ -45,21 +45,7 @@ pub(crate) mod system {
         if mapping == libc::MAP_FAILED {
             return None;
         }
-        // NB: The name tells the memory of regions apart in /proc/<pid>/smaps. A kernel that cannot name mappings
-        //     fails the call, which changes nothing.
-        #[cfg(target_os = "linux")]
-        // SAFETY: The range is the mapping made above, and the kernel copies the name.
-        unsafe {
-            libc::prctl(
-                libc::PR_SET_VMA,
-                libc::PR_SET_VMA_ANON_NAME as libc::c_ulong,
-                mapping.addr() as libc::c_ulong,
-                size as libc::c_ulong,
-                name.as_ptr(),
-            );
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = name;
+        crate::mapping_name::name_anonymous_mapping(mapping.cast::<u8>(), size, name);
         Some(NonNull::new(mapping.cast()).expect("no mapping is at address zero"))
     }
 

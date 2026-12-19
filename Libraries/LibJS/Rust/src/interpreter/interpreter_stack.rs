@@ -54,6 +54,7 @@ impl InterpreterStackMemory {
                 )
             };
             assert!(memory != libc::MAP_FAILED, "mapping the interpreter stack failed");
+            ak::mapping_name::name_anonymous_mapping(memory.cast::<u8>(), Self::SIZE, c"JS interpreter stack");
             Self {
                 memory: NonNull::new(memory.cast()).expect("mapped interpreter stack is non-null"),
             }

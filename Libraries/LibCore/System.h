@@ -142,10 +142,12 @@ CORE_API ErrorOr<void> set_resource_limits(int resource, rlim_t limit);
 
 #endif
 
-// Memory tags identify allocations in macOS VM diagnostics and are ignored on other platforms.
+// Memory tags identify allocations in macOS VM diagnostics, and name the mappings in /proc/<pid>/smaps on Linux.
 enum class MemoryTag {
     None,
-    GarbageCollector,
+    GarbageCollectorHeap,
+    GarbageCollectorWeakBlocks,
+    GarbageCollectorPrimitiveStorage,
 };
 
 CORE_API ErrorOr<void*> reserve_address_space(size_t size, MemoryTag = MemoryTag::None);

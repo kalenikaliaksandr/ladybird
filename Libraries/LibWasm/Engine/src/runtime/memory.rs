@@ -344,6 +344,7 @@ mod platform {
         if pointer == libc::MAP_FAILED {
             std::ptr::null_mut()
         } else {
+            ak::mapping_name::name_anonymous_mapping(pointer.cast::<u8>(), size, c"Wasm memory");
             pointer.cast()
         }
     }

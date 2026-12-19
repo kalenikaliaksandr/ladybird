@@ -92,7 +92,7 @@ ErrorOr<void> PrimitiveStorage::Allocator::ensure_cage()
     //     fits, down to the minimum. Offsets are masked with the size of the cage reserved, so the guard after it holds
     //     for every size.
     for (size_t cage_size = largest_cage_size();; cage_size /= 2) {
-        auto mapping = Core::System::reserve_address_space(cage_size + PrimitiveStorage::cage_guard_size, Core::System::MemoryTag::GarbageCollector);
+        auto mapping = Core::System::reserve_address_space(cage_size + PrimitiveStorage::cage_guard_size, Core::System::MemoryTag::GarbageCollectorPrimitiveStorage);
         if (mapping.is_error()) {
             if (cage_size <= PrimitiveStorage::minimum_cage_size)
                 return mapping.release_error();
@@ -167,7 +167,7 @@ ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::al
         slab.free_slots.unchecked_append(slot);
 
     auto slab_offset = TRY(allocate_cage_range(small_slab_size));
-    auto commit_result = Core::System::commit_memory(m_cage_base + slab_offset, small_slab_size, Core::System::MemoryTag::GarbageCollector);
+    auto commit_result = Core::System::commit_memory(m_cage_base + slab_offset, small_slab_size, Core::System::MemoryTag::GarbageCollectorPrimitiveStorage);
     if (commit_result.is_error()) {
         release_cage_range(slab_offset, small_slab_size);
         return commit_result.release_error();
@@ -180,7 +180,7 @@ ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::al
         slabs[slab_index] = move(slab);
     } else {
         auto release_slab_on_error = ArmedScopeGuard([&] {
-            MUST(Core::System::decommit_memory(m_cage_base + slab_offset, small_slab_size, Core::System::MemoryTag::GarbageCollector));
+            MUST(Core::System::decommit_memory(m_cage_base + slab_offset, small_slab_size, Core::System::MemoryTag::GarbageCollectorPrimitiveStorage));
             release_cage_range(slab_offset, small_slab_size);
         });
         slab_index = static_cast<u16>(slabs.size());
@@ -214,7 +214,7 @@ ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::al
     auto offset = TRY(allocate_cage_range(reservation_size.value()));
     auto committed_size = round_up_to_page(size);
     if (committed_size > 0) {
-        auto commit_result = Core::System::commit_memory(m_cage_base + offset, committed_size, Core::System::MemoryTag::GarbageCollector);
+        auto commit_result = Core::System::commit_memory(m_cage_base + offset, committed_size, Core::System::MemoryTag::GarbageCollectorPrimitiveStorage);
         if (commit_result.is_error()) {
             release_cage_range(offset, reservation_size.value());
             return commit_result.release_error();
@@ -282,7 +282,7 @@ ErrorOr<void> PrimitiveStorage::Allocator::commit_large_storage(Allocation& allo
 
     auto new_committed_size = round_up_to_page(new_size);
     if (new_committed_size > allocation.committed_size) {
-        TRY(Core::System::commit_memory(m_cage_base + allocation.offset + allocation.committed_size, new_committed_size - allocation.committed_size, Core::System::MemoryTag::GarbageCollector));
+        TRY(Core::System::commit_memory(m_cage_base + allocation.offset + allocation.committed_size, new_committed_size - allocation.committed_size, Core::System::MemoryTag::GarbageCollectorPrimitiveStorage));
         allocation.committed_size = new_committed_size;
     }
 
@@ -294,7 +294,7 @@ void PrimitiveStorage::Allocator::decommit_large_storage(Allocation const& alloc
     VERIFY(!allocation.small_allocation.has_value());
     if (allocation.committed_size == 0)
         return;
-    MUST(Core::System::decommit_memory(m_cage_base + allocation.offset, allocation.committed_size, Core::System::MemoryTag::GarbageCollector));
+    MUST(Core::System::decommit_memory(m_cage_base + allocation.offset, allocation.committed_size, Core::System::MemoryTag::GarbageCollectorPrimitiveStorage));
 }
 
 ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::reallocate(Allocation const& old_allocation, size_t old_size, size_t new_size, size_t new_capacity, ZeroFillNewBytes zero_fill_new_bytes, bool force_large)
@@ -332,7 +332,7 @@ void PrimitiveStorage::Allocator::deallocate(Allocation& allocation)
                 auto removed = slabs_with_free_slots.remove_first_matching([slab_index](u16 index) { return index == slab_index; });
                 VERIFY(removed);
             }
-            MUST(Core::System::decommit_memory(m_cage_base + slab.offset, small_slab_size, Core::System::MemoryTag::GarbageCollector));
+            MUST(Core::System::decommit_memory(m_cage_base + slab.offset, small_slab_size, Core::System::MemoryTag::GarbageCollectorPrimitiveStorage));
             release_cage_range(slab.offset, small_slab_size);
             slab = {};
             m_reusable_small_slab_indices[size_class_index].unchecked_append(slab_index);

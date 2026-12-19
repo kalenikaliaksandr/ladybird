@@ -15,7 +15,7 @@ constinit WeakImpl WeakImpl::the_null_weak_impl { WeakImpl::State::Null };
 
 WeakBlock* WeakBlock::create()
 {
-    auto* block = MUST(Core::System::allocate_anonymous_memory(WeakBlock::BLOCK_SIZE, Core::System::MemoryTag::GarbageCollector));
+    auto* block = MUST(Core::System::allocate_anonymous_memory(WeakBlock::BLOCK_SIZE, Core::System::MemoryTag::GarbageCollectorWeakBlocks));
     return new (block) WeakBlock;
 }
 
