@@ -4,11 +4,13 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! A log of statistics about the process: one line of JSON per sample.
+//! A log of statistics about the process: one line of JSON per sample, and the snapshots that a measurement asks for.
 
+use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -39,6 +41,9 @@ fn monotonic_time_in_nanoseconds() -> i64 {
 /// How often the process takes a sample.
 pub const SAMPLING_INTERVAL: Duration = Duration::from_millis(100);
 
+/// The file of the directory that a measurement appends snapshot requests to, as Core::StatsLog names it.
+const CONTROL_FILE_NAME: &str = "control.ndjson";
+
 /// Allocator statistics, filled in by the C++ entry point, which declares the same structure.
 #[repr(C)]
 #[derive(Default)]
@@ -57,11 +62,65 @@ pub struct AllocatorStats {
 
 pub type SampleAllocators = unsafe extern "C" fn(stats: *mut AllocatorStats);
 
+pub type WriteBytes = unsafe extern "C" fn(context: *mut c_void, bytes: *const u8, length: usize);
+
+/// Writes what every process reports in a snapshot as one JSON object through `write`, after giving back memory first
+/// if `floor` is true. The C++ entry point declares the same function type.
+pub type SnapshotProcessMemory = unsafe extern "C" fn(floor: bool, write: WriteBytes, context: *mut c_void);
+
+/// A request for a snapshot, read from the control file.
+pub struct SnapshotRequest {
+    request: u64,
+    label: String,
+    floor: bool,
+}
+
 pub struct StatsLog {
     path: String,
     process_name: &'static str,
     file: File,
+    control_file: Option<File>,
+    unread_requests: Mutex<Vec<u8>>,
     sample_allocators: Option<SampleAllocators>,
+    snapshot_process_memory: Option<SnapshotProcessMemory>,
+}
+
+/// Opens the control file for reading at its end, creating it if needed, or returns `None` if that fails.
+fn open_control_file(path: &str) -> Option<File> {
+    let mut creator = OpenOptions::new();
+    creator.append(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        creator.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    if let Err(error) = creator.open(path) {
+        ak::warnln!("Could not create stats control file '{path}': {error}");
+        return None;
+    }
+    let mut reader = OpenOptions::new();
+    reader.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        reader.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = match reader.open(path) {
+        Ok(file) => file,
+        Err(error) => {
+            ak::warnln!("Could not open stats control file '{path}': {error}");
+            return None;
+        }
+    };
+    // NB: Requests written before this process started are not for it.
+    file.seek(SeekFrom::End(0)).ok()?;
+    Some(file)
+}
+
+unsafe extern "C" fn append_bytes(context: *mut c_void, bytes: *const u8, length: usize) {
+    // SAFETY: The context is the vector that snapshot() passes, and the bytes are readable for the call.
+    let (output, bytes) = unsafe { (&mut *context.cast::<Vec<u8>>(), ak::slice_from_raw_parts(bytes, length)) };
+    output.extend_from_slice(bytes);
 }
 
 impl StatsLog {
@@ -71,6 +130,7 @@ impl StatsLog {
         directory: &str,
         process_name: &'static str,
         sample_allocators: Option<SampleAllocators>,
+        snapshot_process_memory: Option<SnapshotProcessMemory>,
     ) -> Result<Option<Self>, String> {
         if directory.is_empty() {
             return Ok(None);
@@ -80,6 +140,10 @@ impl StatsLog {
         }
         std::fs::create_dir_all(directory)
             .map_err(|error| format!("Could not create stats log directory '{directory}': {error}"))?;
+
+        // NB: The control file is opened before the log exists, so a process whose log a measurement sees reads every
+        //     request that the measurement writes from then on.
+        let control_file = open_control_file(&format!("{directory}/{CONTROL_FILE_NAME}"));
 
         let path = format!("{directory}/{process_name}.{}.jsonl", std::process::id());
         let mut options = OpenOptions::new();
@@ -102,7 +166,10 @@ impl StatsLog {
             path,
             process_name,
             file,
+            control_file,
+            unread_requests: Mutex::new(Vec::new()),
             sample_allocators,
+            snapshot_process_memory,
         }))
     }
 
@@ -145,6 +212,62 @@ impl StatsLog {
         let mut record = Map::new();
         record.insert("type".to_owned(), json!("sample"));
         record.insert("values".to_owned(), Value::Object(values));
+        self.write_record(record);
+    }
+
+    /// The snapshot requests that the control file got since the last call.
+    pub fn take_snapshot_requests(&self) -> Vec<SnapshotRequest> {
+        let Some(mut control_file) = self.control_file.as_ref() else {
+            return Vec::new();
+        };
+        let mut unread = self
+            .unread_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut buffer = [0; 4096];
+        while let Ok(length @ 1..) = control_file.read(&mut buffer) {
+            unread.extend_from_slice(&buffer[..length]);
+        }
+        let mut requests = Vec::new();
+        while let Some(newline) = unread.iter().position(|&byte| byte == b'\n') {
+            let line: Vec<u8> = unread.drain(..=newline).collect();
+            let Ok(Value::Object(request)) = serde_json::from_slice::<Value>(&line[..newline]) else {
+                ak::warnln!("Ignoring a malformed stats snapshot request");
+                continue;
+            };
+            requests.push(SnapshotRequest {
+                request: request.get("request").and_then(Value::as_u64).unwrap_or(0),
+                label: request.get("label").and_then(Value::as_str).unwrap_or("").to_owned(),
+                floor: request.get("floor").and_then(Value::as_bool).unwrap_or(false),
+            });
+        }
+        requests
+    }
+
+    /// Answers a snapshot request with what every process reports and whatever `add_data` adds.
+    pub fn snapshot(&self, request: &SnapshotRequest, add_data: impl FnOnce(&mut Map<String, Value>)) {
+        let started = monotonic_time_in_nanoseconds();
+        let mut data = Map::new();
+        if let Some(snapshot_process_memory) = self.snapshot_process_memory {
+            let mut output = Vec::<u8>::new();
+            // SAFETY: The entry point gave a function that writes through `append_bytes` into `output` for the call.
+            unsafe { snapshot_process_memory(request.floor, append_bytes, (&raw mut output).cast()) };
+            if let Ok(Value::Object(process_memory)) = serde_json::from_slice::<Value>(&output) {
+                data.extend(process_memory);
+            }
+        }
+        add_data(&mut data);
+        data.insert(
+            "duration_ns".to_owned(),
+            json!(monotonic_time_in_nanoseconds() - started),
+        );
+
+        let mut record = Map::new();
+        record.insert("type".to_owned(), json!("snapshot"));
+        record.insert("request".to_owned(), json!(request.request));
+        record.insert("label".to_owned(), json!(request.label));
+        record.insert("floor".to_owned(), json!(request.floor));
+        record.insert("data".to_owned(), Value::Object(data));
         self.write_record(record);
     }
 

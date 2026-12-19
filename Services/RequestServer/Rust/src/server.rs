@@ -1850,6 +1850,17 @@ pub async fn run(control: Transport, options: Options) {
                             server.transfer_leases.borrow().len().into(),
                         );
                     });
+                    for request in stats_log.take_snapshot_requests() {
+                        stats_log.snapshot(&request, |data| {
+                            data.insert(
+                                "requests".to_owned(),
+                                serde_json::json!({
+                                    "clients": server.clients.borrow().len(),
+                                    "transfer_leases": server.transfer_leases.borrow().len(),
+                                }),
+                            );
+                        });
+                    }
                 }
             }
         });

@@ -7,6 +7,7 @@
 
 #include <AK/ByteString.h>
 #include <AK/Format.h>
+#include <AK/JsonObject.h>
 #include <AK/StringView.h>
 #include <AK/Vector.h>
 #include <LibCore/ArgsParser.h>
@@ -16,6 +17,7 @@
 #include <LibCore/Platform/TaskRole.h>
 #include <LibCore/Platform/ThreadQoS.h>
 #include <LibCore/Process.h>
+#include <LibCore/StatsLog.h>
 #include <LibCore/System.h>
 #include <LibMain/Main.h>
 #include <RequestServer/CertificateBundle.h>
@@ -71,6 +73,10 @@ struct RequestServerOptions {
     // Says what the allocators of the process report about themselves, for the stats log.
     void (*sample_allocators)(RequestServerAllocatorStats*) { nullptr };
 
+    // Writes what every process reports in a stats snapshot as one JSON object, after giving back memory first for a
+    // snapshot with the floor option.
+    void (*snapshot_process_memory)(bool floor, void (*write)(void* context, u8 const* bytes, size_t length), void* context) { nullptr };
+
     // Confines the process, once the service knows which files it answers requests from and where its disk cache is.
     // The service calls this before it starts any thread. Returns whether the process is confined.
     bool (*apply_sandbox)(void* context, RequestServerBytes const* substituted_files, size_t substituted_file_count, RequestServerBytes const* disk_cache_directory) { nullptr };
@@ -103,6 +109,16 @@ static void sample_allocators([[maybe_unused]] RequestServerAllocatorStats* stat
     stats->malloc_free_bytes = info.fordblks;
     stats->malloc_mmap_bytes = info.hblkhd;
 #endif
+}
+
+static void snapshot_process_memory(bool floor, void (*write)(void* context, u8 const* bytes, size_t length), void* context)
+{
+    if (floor)
+        Core::StatsLog::release_process_memory_for_floor();
+    JsonObject data;
+    Core::StatsLog::add_process_memory(data);
+    auto json = data.serialized();
+    write(context, json.bytes().data(), json.bytes().size());
 }
 
 namespace {
@@ -214,6 +230,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 #endif
         .guess_mime_type = guess_mime_type,
         .sample_allocators = sample_allocators,
+        .snapshot_process_memory = snapshot_process_memory,
         .apply_sandbox = apply_sandbox,
         .sandbox_context = &sandbox_context,
     };

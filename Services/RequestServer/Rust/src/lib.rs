@@ -59,7 +59,7 @@ mod entry {
     use crate::curl_sys::{CURL_GLOBAL_DEFAULT, CURLE_OK, curl_global_init};
     use crate::resource_substitution::ResourceSubstitutionMap;
     use crate::server::{self, Options};
-    use crate::stats_log::{SampleAllocators, StatsLog};
+    use crate::stats_log::{SampleAllocators, SnapshotProcessMemory, StatsLog};
     use crate::tls;
 
     /// Takes over the connection to the UI process, which is an inherited socket that `INHERITED_HANDLES` lists as
@@ -211,6 +211,7 @@ mod entry {
         curl_wakes_all_pending_transfers: bool,
         guess_mime_type: Option<GuessMimeType>,
         sample_allocators: Option<SampleAllocators>,
+        snapshot_process_memory: Option<SnapshotProcessMemory>,
         apply_sandbox: Option<ApplySandbox>,
         sandbox_context: *mut c_void,
     }
@@ -305,7 +306,12 @@ mod entry {
 
         // SAFETY: The caller promises that the bytes are readable.
         let stats_log_directory = unsafe { ffi_options.stats_log_directory.to_string() };
-        let stats_log = StatsLog::create(&stats_log_directory, "ladybird-net", ffi_options.sample_allocators)?;
+        let stats_log = StatsLog::create(
+            &stats_log_directory,
+            "ladybird-net",
+            ffi_options.sample_allocators,
+            ffi_options.snapshot_process_memory,
+        )?;
 
         let guess_mime_type = ffi_options.guess_mime_type;
         let options = Options {
