@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use std::rc::Rc;
+
 use super::*;
 
 const RENDERER: u64 = 10;
@@ -1141,4 +1143,135 @@ fn a_stop_while_choosing_ends_the_live_sessions_of_the_tab_too() {
         ]
     );
     assert!(!machine.is_selecting());
+}
+
+/// Something that Hub keeps for a chosen source, which says whether it is still kept.
+fn kept_thing() -> (KeptForChosenSource, Rc<()>) {
+    let is_kept = Rc::new(());
+    (Box::new(Rc::clone(&is_kept)), is_kept)
+}
+
+fn is_still_kept(is_kept: &Rc<()>) -> bool {
+    Rc::strong_count(is_kept) > 1
+}
+
+/// A machine whose renderer's server was handed the window that the user chose for session 1.
+fn machine_handing_over_a_chosen_window(request_id: u64) -> DisplayCapture {
+    let mut machine = DisplayCapture::new();
+    machine
+        .request(request_through_browser_picker(
+            RENDERER,
+            PAGE,
+            request_id,
+            Some(document(DOCUMENT, TAB)),
+        ))
+        .unwrap();
+    assert_eq!(
+        machine.choice_made(TAB, 1, chosen_window()),
+        vec![use_chosen_window(RENDERER, 1)]
+    );
+    machine
+}
+
+#[test]
+fn only_a_source_being_handed_to_the_server_has_anything_kept_for_it() {
+    let mut machine = DisplayCapture::new();
+    let (kept, _) = kept_thing();
+    let kept = machine.keep_for_chosen_source(1, kept).unwrap_err();
+
+    machine
+        .request(request_through_browser_picker(
+            RENDERER,
+            PAGE,
+            1,
+            Some(document(DOCUMENT, TAB)),
+        ))
+        .unwrap();
+    let kept = machine.keep_for_chosen_source(1, kept).unwrap_err();
+
+    machine.choice_made(TAB, 1, chosen_window());
+    assert!(machine.keep_for_chosen_source(2, kept).is_err());
+    let (kept, is_kept) = kept_thing();
+    assert!(machine.keep_for_chosen_source(1, kept).is_ok());
+    assert!(is_still_kept(&is_kept));
+
+    let mut through_the_servers_picker = DisplayCapture::new();
+    let (kept, _) = kept_thing();
+    let session = granted_session(&mut through_the_servers_picker, 2, DOCUMENT, TAB);
+    assert!(
+        through_the_servers_picker
+            .keep_for_chosen_source(session, kept)
+            .is_err()
+    );
+}
+
+#[test]
+fn what_is_kept_for_a_chosen_source_is_kept_until_hub_forgets_its_session() {
+    // The server fails to take the source.
+    let mut machine = machine_handing_over_a_chosen_window(1);
+    let (kept, is_kept) = kept_thing();
+    machine.keep_for_chosen_source(1, kept).unwrap();
+    machine.selection_failed(RENDERER, 1, SelectionFailure::Failed);
+    assert!(!is_still_kept(&is_kept));
+
+    // The server takes the source, and ends the session later.
+    let mut machine = machine_handing_over_a_chosen_window(2);
+    let (kept, is_kept) = kept_thing();
+    machine.keep_for_chosen_source(1, kept).unwrap();
+    machine.source_selected(RENDERER, 1, window());
+    assert!(is_still_kept(&is_kept));
+    machine.session_ended(RENDERER, 1);
+    assert!(!is_still_kept(&is_kept));
+
+    // The user stops the sharing, which the server confirms.
+    let mut machine = machine_handing_over_a_chosen_window(3);
+    let (kept, is_kept) = kept_thing();
+    machine.keep_for_chosen_source(1, kept).unwrap();
+    machine.source_selected(RENDERER, 1, window());
+    machine.stop(TAB);
+    assert!(is_still_kept(&is_kept));
+    machine.session_ended(RENDERER, 1);
+    assert!(!is_still_kept(&is_kept));
+
+    // The server goes away while it takes the source, and while it captures it.
+    let mut machine = machine_handing_over_a_chosen_window(4);
+    let (kept, is_kept) = kept_thing();
+    machine.keep_for_chosen_source(1, kept).unwrap();
+    machine.server_gone(RENDERER);
+    assert!(!is_still_kept(&is_kept));
+
+    let mut machine = machine_handing_over_a_chosen_window(5);
+    let (kept, is_kept) = kept_thing();
+    machine.keep_for_chosen_source(1, kept).unwrap();
+    machine.source_selected(RENDERER, 1, window());
+    machine.server_gone(RENDERER);
+    assert!(!is_still_kept(&is_kept));
+
+    // Hub gives up on the source before the server answers, and the server answers either way.
+    let mut machine = machine_handing_over_a_chosen_window(6);
+    let (kept, is_kept) = kept_thing();
+    machine.keep_for_chosen_source(1, kept).unwrap();
+    machine.tab_closed(TAB);
+    assert!(is_still_kept(&is_kept));
+    machine.selection_failed(RENDERER, 1, SelectionFailure::CancelledByHub);
+    assert!(!is_still_kept(&is_kept));
+
+    let mut machine = machine_handing_over_a_chosen_window(7);
+    let (kept, is_kept) = kept_thing();
+    machine.keep_for_chosen_source(1, kept).unwrap();
+    machine.tab_closed(TAB);
+    machine.source_selected(RENDERER, 1, window());
+    assert!(is_still_kept(&is_kept));
+    machine.session_ended(RENDERER, 1);
+    assert!(!is_still_kept(&is_kept));
+
+    // The renderer did not start capturing the source, and the server confirms that Hub ended the session.
+    let mut machine = machine_handing_over_a_chosen_window(8);
+    let (kept, is_kept) = kept_thing();
+    machine.keep_for_chosen_source(1, kept).unwrap();
+    machine.source_selected(RENDERER, 1, window());
+    machine.start_failed(RENDERER, PAGE, 1);
+    assert!(is_still_kept(&is_kept));
+    machine.session_ended(RENDERER, 1);
+    assert!(!is_still_kept(&is_kept));
 }

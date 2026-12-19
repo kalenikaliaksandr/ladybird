@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/Endian.h>
 #include <LibWebCommon/PermissionsPolicy/PermissionsPolicy.h>
 #include <LibWebCommon/SecureContexts/AbstractOperations.h>
 #include <LibWebView/CanonicalDocument.h>
@@ -187,14 +186,18 @@ static FFI::FfiDisplayCaptureSourcePicker source_picker_for(WebContentPage& page
 #endif
 }
 
-// The server's backend reads the handle of a chosen source as eight bytes, least significant first. A synthetic source
-// is no source of the platform, and needs none.
-static ByteBuffer platform_payload_of_chosen_source(u64 native_handle)
+// A synthetic source is no source of the platform, and needs no payload.
+static Optional<ByteBuffer> platform_payload_of_chosen_source(FFI::DisplayCapture& machine, u64 session_id, FFI::FfiDisplayCaptureSurfaceKind kind, u64 native_handle)
 {
     if (screen_capture_server_uses_synthetic_sources())
+        return ByteBuffer {};
+    ByteBuffer platform_payload;
+    auto is_prepared = FFI::display_capture_prepare_chosen_source(&machine, session_id, kind, native_handle, &platform_payload, [](void* platform_payload, FFI::FfiBytes bytes) {
+        *static_cast<ByteBuffer*>(platform_payload) = MUST(ByteBuffer::copy(bytes.data, bytes.length));
+    });
+    if (!is_prepared)
         return {};
-    LittleEndian<u64> handle = native_handle;
-    return MUST(ByteBuffer::copy(&handle, sizeof(handle)));
+    return platform_payload;
 }
 
 void DisplayCaptureManager::did_request_display_capture(WebContentPage& page, u64 request_id, Web::HTML::CrossProcessId document_id, ScreenCapture::SelectionOptions options)
@@ -359,10 +362,15 @@ void DisplayCaptureManager::carry_out(Commands const& commands)
                 forget_server_of_renderer_that_is_gone();
                 break;
             }
+            auto platform_payload = platform_payload_of_chosen_source(m_machine, command.session, command.surface_kind, command.native_handle);
+            if (!platform_payload.has_value()) {
+                selection_failed(*renderer, command.session, ScreenCapture::SelectionFailure::Failed);
+                break;
+            }
             ScreenCapture::ChosenSource source {
                 .kind = surface_kind(command.surface_kind),
                 .label = collected_command.label,
-                .platform_payload = platform_payload_of_chosen_source(command.native_handle),
+                .platform_payload = platform_payload.release_value(),
             };
             if (auto result = renderer->use_chosen_display_capture_source(command.session, move(source)); result.is_error()) {
                 warnln("Unable to hand a ScreenCaptureServer the display that the user chose: {}", result.error());

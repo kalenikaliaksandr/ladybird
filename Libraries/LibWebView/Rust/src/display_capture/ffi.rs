@@ -12,6 +12,7 @@ use std::ffi::c_void;
 use crate::ffi_bytes::FfiBytes;
 use crate::rust_panic::abort_on_panic;
 
+use super::chosen_sources::prepare_chosen_source;
 use super::{
     AskingDocument, Choice, Command, Denial, DisplayCapture, DocumentId, Request, SelectionFailure, Source,
     SourcePicker, SurfaceKind, SurfaceKinds,
@@ -262,6 +263,7 @@ type OnCommand = unsafe extern "C" fn(ctx: *mut c_void, command: &FfiDisplayCapt
 type OnSharedSource =
     unsafe extern "C" fn(ctx: *mut c_void, session: u64, kind: FfiDisplayCaptureSurfaceKind, label: FfiBytes);
 type OnSession = unsafe extern "C" fn(ctx: *mut c_void, session: u64);
+type OnPlatformPayload = unsafe extern "C" fn(ctx: *mut c_void, platform_payload: FfiBytes);
 
 /// # Safety
 /// `on_command` must be safe to call with `ctx`, and copies the label of a command if it keeps it.
@@ -348,6 +350,40 @@ pub unsafe extern "C" fn display_capture_choice_made(
         // SAFETY: The caller says so.
         unsafe { report_commands(&commands, ctx, on_command) };
     });
+}
+
+/// Prepares the platform payload of the source that the user chose for a session, which the renderer's server is to be
+/// handed, and hands it to `on_payload`. What the server needs kept along with it, Hub keeps until it forgets the
+/// session. Returns false, handing nothing, if the source cannot be handed over, such as when it is gone.
+///
+/// # Safety
+/// `on_payload` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn display_capture_prepare_chosen_source(
+    machine: &mut DisplayCapture,
+    session: u64,
+    kind: FfiDisplayCaptureSurfaceKind,
+    native_handle: u64,
+    ctx: *mut c_void,
+    on_payload: OnPlatformPayload,
+) -> bool {
+    abort_on_panic(|| {
+        let prepared = match prepare_chosen_source(kind.into(), native_handle) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                eprintln!("Unable to hand over the display that the user chose: {error}");
+                return false;
+            }
+        };
+        if let Some(kept) = prepared.kept
+            && machine.keep_for_chosen_source(session, kept).is_err()
+        {
+            return false;
+        }
+        // SAFETY: The caller says so, and the payload lives for the call.
+        unsafe { on_payload(ctx, FfiBytes::from_slice(&prepared.platform_payload)) };
+        true
+    })
 }
 
 /// # Safety

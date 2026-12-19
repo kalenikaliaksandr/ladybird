@@ -28,6 +28,7 @@ target_link_libraries(Hub PRIVATE hubipc LibCore LibGfx LibHTTP LibIPC LibMain L
 
 if (WIN32)
     ladybird_windows_bin(Hub CONSOLE)
+    target_link_libraries(Hub PRIVATE LibSandbox)
 endif()
 
 set_target_properties(Hub PROPERTIES OUTPUT_NAME ladybird-hub)

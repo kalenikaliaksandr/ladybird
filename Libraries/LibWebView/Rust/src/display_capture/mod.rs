@@ -20,16 +20,24 @@
 //! is gone. A selection that Hub gives up on is cancelled, and its request is answered only when the server answers the
 //! selection, so that no other selection starts while the picker may still be up. A choice that Hub gives up on is
 //! withdrawn from the UI and its request answered at once: an answer of the UI that crosses the withdrawal names a
-//! session that Hub no longer knows.
+//! session that Hub no longer knows. What Hub keeps for the server's sake along with a chosen source, such as the
+//! capture item that only Hub can make on Windows, it keeps until it forgets the session.
 //!
 //! This is a state machine without I/O: what happens goes in, and the commands for the servers and the answers for the
 //! renderers come out, in the order they are to be carried out.
 
+#[cfg(windows)]
+mod capture_items_windows;
+#[path = "../../../../LibScreenCapture/ChosenSourcePayload.rs"]
+pub mod chosen_source_payload;
+pub mod chosen_sources;
 pub mod ffi;
 #[cfg(test)]
 mod tests;
 
+use std::any::Any;
 use std::collections::BTreeMap;
+use std::fmt;
 
 /// A document, by the ID that the processes of the browser share.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -91,6 +99,21 @@ pub struct Choice {
 
 /// The longest label that a server is handed, in bytes, as ScreenCapture::ChosenSource allows.
 pub const MAX_LABEL_BYTES: usize = 1024;
+
+/// What Hub keeps of a source that the user chose in the browser's picker while the server may start capturing it, such
+/// as the capture item that the platform's payload of the source refers to on Windows. It goes once Hub forgets the
+/// session.
+pub type KeptForChosenSource = Box<dyn Any>;
+
+struct Kept {
+    _held: KeptForChosenSource,
+}
+
+impl fmt::Debug for Kept {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Kept")
+    }
+}
 
 /// What the user selected, which only Hub learns.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -210,6 +233,7 @@ struct Session {
     document: DocumentId,
     tab: u64,
     state: SessionState,
+    kept_for_chosen_source: Option<Kept>,
 }
 
 #[derive(Default)]
@@ -283,6 +307,7 @@ impl DisplayCapture {
                 document: document.id,
                 tab: document.tab,
                 state,
+                kept_for_chosen_source: None,
             },
         );
         Ok(vec![command])
@@ -323,6 +348,30 @@ impl DisplayCapture {
             native_handle: choice.native_handle,
             label,
         }]
+    }
+
+    /// Keeps what the platform needs kept while the renderer's server takes the source that the user chose for the
+    /// session, until Hub forgets the session, however it ends. Gives it back if the server is handed no chosen source
+    /// for the session.
+    pub fn keep_for_chosen_source(
+        &mut self,
+        session_id: u64,
+        kept: KeptForChosenSource,
+    ) -> Result<(), KeptForChosenSource> {
+        let Some(session) = self.sessions.get_mut(&session_id) else {
+            return Err(kept);
+        };
+        if !matches!(
+            session.state,
+            SessionState::Selecting {
+                chosen_kind: Some(_),
+                ..
+            }
+        ) {
+            return Err(kept);
+        }
+        session.kept_for_chosen_source = Some(Kept { _held: kept });
+        Ok(())
     }
 
     /// The user cancelled the browser's picker of the tab.
