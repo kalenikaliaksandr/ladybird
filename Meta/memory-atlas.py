@@ -3657,6 +3657,104 @@ def command_gc(arguments: argparse.Namespace) -> None:
     )
 
 
+def file_group(path: str, kind: str, run_directory: Path) -> str:
+    """The group of a mapped file: the family of a font, from the name of its file, or the directory of other files,
+    shortened inside the checkout and the run."""
+    if kind == "fonts":
+        stem = os.path.basename(path).rsplit(".", 1)[0]
+        family = re.split(r"[-_\[]", stem, maxsplit=1)[0]
+        return f"fonts: {family}"
+    parent = os.path.dirname(path) + "/"
+    for prefix, name in ((str(run_directory.resolve()) + "/", "<run>/"), (str(LADYBIRD_SOURCE_DIR) + "/", "")):
+        if parent.startswith(prefix):
+            parent = name + parent[len(prefix) :]
+            break
+    return f"{kind}: {parent}"
+
+
+def command_files(arguments: argparse.Namespace) -> None:
+    directory, database = open_run(arguments.run)
+    phases = phases_of(database)
+    phase = arguments.phase or default_phase(phases)
+    processes = [
+        (key, pid, exe)
+        for key, pid, exe in database.execute("select key, pid, exe from processes where phase = ?", (phase,))
+        if not key.startswith("driver") and (arguments.process is None or key == arguments.process)
+    ]
+    if not processes:
+        raise SystemExit(f"No process {arguments.process} at {phase}")
+    # Per file: Pss, Pss_Dirty, the largest Rss in one process, and the processes that map it.
+    files: dict[str, list[Any]] = {}
+    for key, pid, exe in processes:
+        smaps = directory / "raw" / phase / str(pid) / "smaps"
+        if not smaps.exists():
+            continue
+        for vma in parse_smaps(smaps.read_text()):
+            if not vma.name.startswith("/") or vma.name.startswith(("/memfd:", "/dev/", "/SYSV")):
+                continue
+            path = vma.name.removesuffix(" (deleted)")
+            entry = files.setdefault(path, [0.0, 0.0, {}, file_bucket(vma, exe).partition("/")[2]])
+            entry[0] += vma.fields.get("Pss", 0)
+            entry[1] += vma.fields.get("Pss_Dirty", vma.fields.get("Private_Dirty", 0))
+            entry[2][key] = entry[2].get(key, 0) + vma.fields.get("Rss", 0)
+    groups: dict[str, list[str]] = {}
+    for path, entry in files.items():
+        groups.setdefault(file_group(path, entry[3], directory), []).append(path)
+
+    def figures(paths: list[str]) -> list[str]:
+        pss = sum(files[path][0] for path in paths)
+        dirty = min(pss, sum(files[path][1] for path in paths))
+        resident = sum(max(files[path][2].values(), default=0) for path in paths)
+        holders = {key for path in paths for key in files[path][2]}
+        return [str(len(paths)), str(len(holders)), mib(resident), mib(pss), mib(pss - dirty), mib(dirty)]
+
+    def pss_of(paths: list[str]) -> float:
+        return sum(files[path][0] for path in paths)
+
+    rows = []
+    ranked = sorted(groups, key=lambda group: -pss_of(groups[group]))
+    for group in ranked[: arguments.top]:
+        paths = sorted(groups[group], key=lambda path: -files[path][0])
+        rows.append([group] + figures(paths))
+        # NB: The files of a group are listed only when they are few or some of them are large.
+        if len(paths) <= 3 and len(paths) > 1 or any(files[path][0] >= MIB for path in paths):
+            listed = [path for path in paths if len(paths) <= 3 or files[path][0] >= MIB][:5]
+            for path in listed:
+                rows.append(["  " + os.path.basename(path)] + figures([path]))
+            rest = [path for path in paths if path not in listed]
+            if rest:
+                rows.append([f"  ({len(rest)} smaller files)"] + figures(rest))
+    who = arguments.process or "all processes"
+    print(
+        f"Files mapped by {who} at {phase}, MiB, by group: the family of a font, else the directory, which is relative "
+        "to the checkout where it is inside it. resident is the "
+        "largest Rss of each file in one process, summed; Pss splits shared pages among the processes, and splits into "
+        "clean (pages that match the file) and dirty (pages written since they were mapped)."
+    )
+    print("\n".join(format_table(["group", "files", "processes", "resident", "Pss", "clean", "dirty"], rows)))
+    if len(ranked) > arguments.top:
+        rest = [path for group in ranked[arguments.top :] for path in groups[group]]
+        print(f"({len(ranked) - arguments.top} more groups, {mib(pss_of(rest))} MiB Pss)")
+
+    rows = []
+    shared = database.execute(
+        "select path, bytes, count, attributes from nodes where phase = ? and leaf = 1 and path like ? order by bytes desc",
+        (phase, (arguments.process or "%") + "/shared/%"),
+    ).fetchall()
+    for path, value, count, attributes in shared[: arguments.top]:
+        process, _, purpose = path.partition("/shared/")
+        also = json.loads(attributes).get("also_mapped_by", []) if attributes else []
+        rows.append([purpose, process, str(count or ""), mib(value), ", ".join(also)])
+    print(
+        "\nShared memory files at "
+        f"{phase}, MiB: each file charged once, by its allocated blocks, to its creator or else to the process that "
+        "maps most of it (see explain shared):"
+    )
+    print("\n".join(format_table(["purpose", "charged to", "files", "MiB", "also mapped by"], rows)))
+    if len(shared) > arguments.top:
+        print(f"({len(shared) - arguments.top} more, {mib(sum(row[1] for row in shared[arguments.top :]))} MiB)")
+
+
 def command_diff(arguments: argparse.Namespace) -> None:
     _, first = open_run(arguments.run_a)
     _, second = open_run(arguments.run_b)
@@ -3806,6 +3904,13 @@ def main() -> None:
     gc.add_argument("--phase", help="The phase that rows are sorted by; default: idle where the run has it")
     gc.add_argument("--top", type=int, default=25)
     gc.set_defaults(handler=command_gc)
+
+    files = subparsers.add_parser("files", help="Print the file-backed and shared memory by file, directory or font")
+    files.add_argument("run")
+    files.add_argument("--process", help="A process of the tree, such as render; default: all processes")
+    files.add_argument("--phase", help="Default: idle where the run has it")
+    files.add_argument("--top", type=int, default=25)
+    files.set_defaults(handler=command_files)
 
     sql = subparsers.add_parser("sql", help="Query the database of a run")
     sql.add_argument("run")
