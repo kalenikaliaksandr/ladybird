@@ -249,9 +249,10 @@ The four figures are weighted usable bytes, weighted count, the number of sample
 estimate of the variance of the bytes in square bytes, from which the standard error of a sum of rows follows.
 `live` are the allocations that are still live, `cumulative` all sampled allocations since sampling started, and
 `peak` the live figures at the last copy: a copy is taken when `live_bytes` passes `high_water_bytes` by 4 % and at
-least 256 KiB, at most four times a second, so `maximum_live_bytes` can be higher. `rows` keeps the 1000 rows with
-the most live bytes, the 1000 with the most peak bytes and the 1000 with the most cumulative bytes, ordered by live
-bytes; the rest are summed in `rest`. Addresses are those of the process; resolve them with its mappings.
+least 256 KiB, at most four times a second, so `maximum_live_bytes` can be higher. `rows` keeps the rows with the most
+live bytes, at least 1000 of them and more until the others hold under 1 % of the live bytes (at most 20000), the 1000
+with the most peak bytes and the 1000 with the most cumulative bytes, ordered by live bytes; the rest are summed in
+`rest`. Addresses are those of the process; resolve them with its mappings.
 
 WebContent adds:
 

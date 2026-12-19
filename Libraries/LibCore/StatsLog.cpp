@@ -215,8 +215,8 @@ void StatsLog::take_snapshot(StringView request_line)
 
 static constexpr Array partition_names { "General"sv, "ArrayBuffer"sv, "Buffer"sv, "Layout"sv, "String"sv };
 
-// What the allocation sampler knows, for a snapshot. The table keeps the rows with the most live, peak or cumulative
-// bytes, and adds up the others in `rest`.
+// What the allocation sampler knows, for a snapshot. The table keeps the rows with the most live bytes until the others
+// hold under 1 % of them, and the rows with the most peak or cumulative bytes, and adds up the others in `rest`.
 static void add_allocation_samples(JsonObject& data)
 {
     auto state = AK::AllocationSampler::state();
@@ -233,15 +233,33 @@ static void add_allocation_samples(JsonObject& data)
 
     using Figures = AK::AllocationSampler::Figures;
     static constexpr size_t rows_kept_per_metric = 1000;
+    static constexpr size_t most_live_rows_kept = 20000;
     Vector<size_t> order;
     order.ensure_capacity(rows.size());
     for (size_t i = 0; i < rows.size(); ++i)
         order.unchecked_append(i);
-    for (auto figures_of : { +[](AK::AllocationSampler::Row const& row) { return row.live; }, +[](AK::AllocationSampler::Row const& row) { return row.peak; }, +[](AK::AllocationSampler::Row const& row) { return row.cumulative; } }) {
-        quick_sort(order, [&](size_t a, size_t b) { return figures_of(rows[a].row).bytes > figures_of(rows[b].row).bytes; });
-        for (size_t i = 0; i < min(order.size(), rows_kept_per_metric); ++i) {
-            if (figures_of(rows[order[i]].row).bytes > 0)
-                rows[order[i]].is_kept = true;
+    i64 positive_live_bytes = 0;
+    for (auto const& row : rows)
+        positive_live_bytes += max<i64>(0, row.row.live.bytes);
+    struct Metric {
+        Figures (*figures_of)(AK::AllocationSampler::Row const&);
+        bool keeps_most_live_bytes;
+    };
+    Array<Metric, 3> metrics {
+        Metric { [](AK::AllocationSampler::Row const& row) { return row.live; }, true },
+        Metric { [](AK::AllocationSampler::Row const& row) { return row.peak; }, false },
+        Metric { [](AK::AllocationSampler::Row const& row) { return row.cumulative; }, false },
+    };
+    for (auto const& metric : metrics) {
+        quick_sort(order, [&](size_t a, size_t b) { return metric.figures_of(rows[a].row).bytes > metric.figures_of(rows[b].row).bytes; });
+        auto left_out = positive_live_bytes;
+        for (size_t i = 0; i < order.size(); ++i) {
+            auto bytes = metric.figures_of(rows[order[i]].row).bytes;
+            auto keeps_more = metric.keeps_most_live_bytes && i < most_live_rows_kept && left_out * 100 > positive_live_bytes;
+            if (bytes <= 0 || (i >= rows_kept_per_metric && !keeps_more))
+                break;
+            rows[order[i]].is_kept = true;
+            left_out -= bytes;
         }
     }
 
