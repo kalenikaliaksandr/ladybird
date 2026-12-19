@@ -53,6 +53,7 @@ MIB = 1024 * 1024
 PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
 
 PHASES = ["baseline", "loaded", "settled", "floor", "interacted", "after-leave"]
+SUMMARY_LINE_LIMIT = 200
 CONTROL_FILE_NAME = "control.ndjson"
 SAMPLING_FILE_NAME = "allocation-sampling.json"
 
@@ -106,6 +107,15 @@ EXPLANATIONS: dict[str, str] = {
         "array buffers and strings. It can overlap what the style and layout reports count, and some of it can be "
         "shared memory rather than mimalloc memory; an overlap shows as a negative unattributed."
     ),
+    "mimalloc/sampled": (
+        "Live allocations that the allocation sampler saw, by area, as usable bytes estimated from the samples "
+        "(count: estimated allocations). Each stack gets the area of the first frame above the allocator and "
+        "container plumbing that an area rule matches (see stacks --by area and the explanation of each area). Areas "
+        "that a reporter above counts exactly (style, layout, gc-cell-external) are not repeated here; section 2 of the "
+        "summary compares each such reporter with its sampled area. Allocations made before sampling started, such as "
+        "those a renderer inherits from the zygote, are not sampled. Estimates carry sampling error (see the standard "
+        "errors that stacks prints)."
+    ),
     "mimalloc/allocator-free": (
         "Committed minus used bytes of the mimalloc pages of the heaps of the main thread (all partitions), as "
         "mi_heap_visit_blocks() reports them. Free space in the heaps of other threads is not reachable from the main "
@@ -115,8 +125,14 @@ EXPLANATIONS: dict[str, str] = {
         "Pages that the allocator gave back with MADV_FREE: still resident and charged until the kernel needs memory."
     ),
     "mimalloc/unattributed": (
-        "The rest of mimalloc memory: allocations that no reporter counts, free space in the heaps of threads other "
-        "than the main thread, and allocator metadata. Negative means the reporters count more than is there."
+        "The rest of mimalloc memory: allocations older than the start of allocation sampling (for a renderer copied "
+        "from the zygote, what the zygote allocated), allocations that no reporter counts where sampling is off, free "
+        "space in the heaps of threads other than the main thread, allocator metadata, and sampling error. Negative "
+        "means the reporters and samples count more than is there."
+    ),
+    "allocation-sampler": (
+        "The tables of the allocation sampler: mappings that the process reports in its snapshot, or that the kernel "
+        "names allocation sampler. They exist only while sampling is on."
     ),
     "gc": "Memory of the garbage collector: the heap region that the process reports, and mappings named GC.",
     "gc/heap": (
@@ -900,6 +916,8 @@ def bucket_of_anon_name(name: str, threads_by_tid: dict[int, str]) -> str:
     """The bucket of a mapping that the kernel shows as [anon:<name>]."""
     if name == "mimalloc":
         return "mimalloc"
+    if name == "allocation sampler":
+        return "allocation-sampler"
     if name.startswith("glibc: malloc arena") or name == "glibc: malloc":
         return "glibc-malloc"
     if name.startswith("glibc: pthread stack"):
@@ -939,6 +957,8 @@ def reported_ranges(snapshot: Optional[dict[str, Any]]) -> list[tuple[int, int, 
         ranges.append((int(mapping["start"]), int(mapping["end"]), f"{mapping['kind']}/{mapping['owner']}"))
     for arena in data.get("mimalloc", {}).get("arenas", []):
         ranges.append((int(arena[0]), int(arena[0]) + int(arena[1]), "mimalloc"))
+    for start, size in data.get("allocations", {}).get("own_mappings", []):
+        ranges.append((int(start), int(start) + int(size), "allocation-sampler"))
     return sorted(ranges)
 
 
@@ -1167,6 +1187,38 @@ def children_from_snapshot(view: ProcessView) -> dict[str, tuple[list[Child], Op
     return result
 
 
+def add_sampled_children(
+    phase: str,
+    view: ProcessView,
+    children_by_bucket: dict[str, tuple[list[Child], Optional[Child]]],
+    areas: dict[str, Group],
+    checks: list[tuple[str, str, str, str]],
+) -> None:
+    """Adds the sampled live bytes of each area to the mimalloc bucket, except for the areas that a reporter counts,
+    which get a check of the reporter against the samples instead."""
+    if not areas:
+        return
+    children, allocator_free = children_by_bucket.get("mimalloc", ([], None))
+    for area, group in sorted(areas.items(), key=lambda item: -item[1].bytes):
+        prefix = REPORTED_AREAS.get(area)
+        reported = [child for child in children if prefix and (child.name == prefix or child.name.startswith(prefix))]
+        if reported:
+            total = sum(child.bytes for child in reported)
+            checks.append(
+                (
+                    phase,
+                    view.key,
+                    "reporter against samples",
+                    f"{area}: reporter {mib(total)} MiB, sampled {mib(group.bytes)} MiB "
+                    f"(SE {mib(standard_error(group.variance))}, {group.samples} samples)",
+                )
+            )
+            continue
+        if group.samples:
+            children.append(Child(f"sampled/{area}", group.bytes, round(group.count), "allocations"))
+    children_by_bucket["mimalloc"] = (children, allocator_free)
+
+
 def charge_zygote_pages_to_copies(views: list[ProcessView]) -> None:
     """Charges the anonymous pages that renderers still share with the zygote they were copied from to the renderers,
     split evenly among them, and not to the zygote. Pss splits them with the zygote, so the census of a renderer would
@@ -1184,7 +1236,12 @@ def charge_zygote_pages_to_copies(views: list[ProcessView]) -> None:
 
 
 def build_phase(
-    phase: str, capture: dict[str, Any], snapshots: dict[str, Any], keys: dict[int, str], phase_dir: Path
+    phase: str,
+    capture: dict[str, Any],
+    snapshots: dict[str, Any],
+    keys: dict[int, str],
+    phase_dir: Path,
+    areas: dict[str, dict[str, Group]],
 ) -> tuple[list[ProcessView], dict[str, dict[str, Any]], list[tuple[str, str, str, str]]]:
     """The leaves of every process of one phase, after charging each shared file once."""
     views: list[ProcessView] = []
@@ -1279,6 +1336,7 @@ def build_phase(
     checks: list[tuple[str, str, str, str]] = []
     for view in views:
         children_by_bucket = children_from_snapshot(view)
+        add_sampled_children(phase, view, children_by_bucket, areas.get(view.key, {}), checks)
         for bucket_name, bucket in view.buckets.items():
             base = f"{view.key}/{bucket_name}"
             children, allocator_free = children_by_bucket.get(bucket_name, ([], None))
@@ -1380,8 +1438,9 @@ PLUMBING: list[tuple[str, str]] = [
     (
         r"AK::(Detail::)?(Vector|HashTable|HashMap|OrderedHashTable|OrderedHashMap|ByteBuffer|FixedArray|Bitmap|"
         r"CircularBuffer|Queue|SinglyLinkedList|DoublyLinkedList|Function|OwnPtr|NonnullOwnPtr|RefPtr|NonnullRefPtr|"
-        r"make|try_make|adopt_own|adopt_nonnull_own_or_enomem|adopt_ref|create|Optional|Variant)\b",
-        "AK's containers and smart pointers",
+        r"make|try_make|adopt_own|adopt_nonnull_own_or_enomem|adopt_ref|create|Optional|Variant|JsonArray|JsonObject|"
+        r"JsonValue)\b",
+        "AK's containers, JSON values and smart pointers",
     ),
     (
         r"(AK::(Detail::)?(String|StringBase|StringData|StringBuilder|ByteString|ByteStringImpl|FlyString|Utf16String|"
@@ -1391,13 +1450,140 @@ PLUMBING: list[tuple[str, str]] = [
     (r"<?(alloc::|std::collections::|<.*? as alloc::)", "Rust's boxes, vectors, strings and reference counts"),
     (r"<?(hashbrown|smallvec|indexmap|thin_vec)::", "Rust's hash tables and small vectors"),
     (r"std::", "the C++ standard library's containers"),
+    (r"<?(std::(sync|sys|thread|panicking|rt)::|core::ops::function::)", "Rust's wrappers that run closures"),
 ]
 PLUMBING_PATTERN = re.compile("|".join(f"(?:{pattern})" for pattern, _ in PLUMBING))
+
+# The areas of the stacks of allocation samples, as rules on the frames: a function pattern that matches the start of
+# the qualified name of a function, and a file pattern. A stack gets the area of its first frame above the plumbing
+# that a rule matches, trying the rules in order for each frame. The heap partition decides first for array buffers.
+AREAS: list[tuple[str, str, Optional[str], Optional[str]]] = [
+    (
+        "measurement",
+        "The stats log and its snapshots, which the measurement itself causes.",
+        r"(Core::StatsLog|add_allocation_samples|<?\w+::stats_log::|WebContent::add_memory_snapshot|"
+        r"Web::Internals::Internals::\w+_memory_report)",
+        r"Libraries/LibCore/StatsLog\.cpp$",
+    ),
+    (
+        "ipc",
+        "Messages, buffers and queues of inter-process communication, and the endpoints that decode them.",
+        r"(IPC::|\w+Endpoint\b|\w+Stub::handle|\w+Proxy<|Core::LocalSocket|<?lib_?ipc)",
+        r"(Libraries/LibIPC/|Endpoint\.(h|cpp)$)",
+    ),
+    (
+        "fetch-and-network",
+        "Fetching and the network: requests, responses and their bodies, HTTP and its caches.",
+        r"(Web::Fetch::|Fetch::|web_fetch_|Web::ResourceLoader|Requests::|HTTP::|<?libweb_rust::fetch|"
+        r"<?libweb_bindings_rust::(fetch|html::fetching)|<?libhttp_rust|<?requestserver_|<?librequests|curl_)",
+        r"(Libraries/Lib(Fetch|Requests|HTTP)/|Services/RequestServer/)",
+    ),
+    (
+        "fonts-and-text",
+        "Fonts and text: font files and faces, the font catalog, shaping and glyph runs.",
+        r"(<?libgfx_rust::(text_layout|font|shap)|Gfx::(\w*Font|Typeface)|font_catalog|\w*FontServer|"
+        r"Web::CSS::FontFace|hb_|<?skrifa|<?read_fonts|<?harfrust)",
+        r"(Libraries/LibGfx/Font/|Libraries/LibGfx/TextLayout)",
+    ),
+    (
+        "images",
+        "Images: bitmaps, decoding and decoded image data.",
+        r"(Gfx::(Bitmap|ImmutableBitmap|\w*ImageDecoder)|ImageDecoder|Web::HTML::(SharedResourceRequest|"
+        r"\w*DecodedImageData)|<?libimage|image_decoder)",
+        r"(Libraries/LibGfx/ImageFormats/|Libraries/LibImageDecoderClient/|Services/ImageDecoder/)",
+    ),
+    (
+        "gc-cell-external",
+        "Storage outside the GC heap of the kinds of JavaScript cells that report it as external memory: strings, "
+        "array buffers (the ArrayBuffer heap partition), maps and sets, symbols, errors, promises, finalization "
+        "registries, Intl objects and bytecode executables. The gc-cell-external reporter counts what the live "
+        "cells report.",
+        r"(<?libjs_rust::(runtime::(primitive_string|array_buffer|map|set|weak_map|weak_set|symbol|error|error_data|"
+        r"promise|finalization_registry|intl)|utf16|bytecode::executable)\b|JS::(PrimitiveString|ArrayBuffer)\b)",
+        None,
+    ),
+    (
+        "js-code",
+        "JavaScript source text and what is made from it: the parser, the syntax tree, bytecode and JIT data.",
+        r"(<?libjs_rust::(bytecode|parser|ast|jit|lexer|source_code|compiler)|JS::(Bytecode|Parser|Lexer)\b)",
+        None,
+    ),
+    (
+        "js-runtime",
+        "The rest of the JavaScript engine and its bindings: objects, shapes and property caches, built-ins, the "
+        "interpreter, and the bindings that call into the engine.",
+        r"(<?libjs_rust::|JS::|<?libweb_bindings_rust::)",
+        r"Libraries/LibJS/",
+    ),
+    (
+        "style",
+        "Style: CSS parsing, style sheets, selectors, the cascade and computed values.",
+        r"(Web::CSS::|<?libweb_rust::css::|web_css_)",
+        r"Libraries/LibWeb/CSS/",
+    ),
+    (
+        "layout",
+        "Layout: the layout tree, boxes, inline content and fragments.",
+        r"(Web::Layout::|<?libweb_rust::layout::|render_state_update_layout)",
+        r"Libraries/LibWeb/Layout/",
+    ),
+    (
+        "paint-and-display-list",
+        "Painting: paintables, display lists and their recording.",
+        r"(Web::Painting::|<?libweb_rust::painting::|<?libcompositing_rust::display_list|\w*DisplayList)",
+        r"Libraries/LibWeb/Painting/",
+    ),
+    (
+        "compositor-layers-and-tiles",
+        "The compositor: visual context trees, layers, tiles and presentation.",
+        r"(<?compositor_core::|<?libcompositing_rust::|Compositor::)",
+        r"(Services/Compositor/|Libraries/LibCompositing/)",
+    ),
+    (
+        "dom-and-html-parser",
+        "The DOM and the HTML parser: nodes, elements, documents and what the parser builds them from.",
+        r"(Web::DOM::|Web::HTML::(?!EventLoop|Task\b|\w*TaskQueue)|<?libweb_rust::(dom|html|"
+        r"incremental_document_parser)|document_host_)",
+        r"Libraries/LibWeb/(DOM|HTML/(?!EventLoop/))",
+    ),
+    (
+        "gc",
+        "The garbage collector's tables outside its heap, such as roots and weak containers.",
+        r"(GC::(?!Function\b)|<?libgc_rust::)",
+        None,
+    ),
+    (
+        "event-loops-and-threads",
+        "Event loops, their queues and timers, and threads.",
+        r"(Core::(ThreadEventQueue|EventLoop|Timer|Notifier|Promise|deferred_invoke)|Threading::|<?std::thread::)",
+        r"(Libraries/LibThreading/|Libraries/LibCore/(ThreadEventQueue|EventLoop))",
+    ),
+]
+AREA_RULES = [
+    (
+        name,
+        re.compile(function_pattern) if function_pattern else None,
+        re.compile(file_pattern) if file_pattern else None,
+    )
+    for name, _, function_pattern, file_pattern in AREAS
+]
+OTHER_AREAS = {
+    "strings": "Strings whose stacks no rule above matches: the String heap partition or AK's string plumbing.",
+    "other": "Stacks that no rule matches; stacks --by area --filter shows their sites.",
+    "unresolved": (
+        "Rows without frames: those that the snapshot left out of its table, stacks that did not fit in the tables of "
+        "the sampler, and threads whose stack bounds were unknown."
+    ),
+}
+# The areas that a reporter of the snapshot counts exactly, by the name of its children under mimalloc.
+REPORTED_AREAS = {"style": "style/", "layout": "layout/", "gc-cell-external": "gc-cell-external"}
+STRING_PLUMBING = re.compile(PLUMBING[3][0])
 # NB: An inlined frame can have a short name without its class, so the files of AK's containers and strings count too.
 PLUMBING_FILES = re.compile(
     r"AK/(kmalloc|Vector|HashTable|HashMap|ByteBuffer|FixedArray|Function|OwnPtr|NonnullOwnPtr|RefPtr|NonnullRefPtr|"
     r"Optional|Variant|Queue|CircularBuffer|StringBuilder|String|StringBase|StringData|ByteString|ByteStringImpl|"
-    r"FlyString|Utf16String|Utf16StringBase|Utf16StringData|Utf16FlyString|Utf16StringBuilder|FFIHelpers)\.(h|cpp)$"
+    r"FlyString|Utf16String|Utf16StringBase|Utf16StringData|Utf16FlyString|Utf16StringBuilder|FFIHelpers|JsonArray|"
+    r"JsonObject|JsonValue)\.(h|cpp)$"
 )
 
 
@@ -1478,23 +1664,25 @@ class AddressResolver:
 
 
 def store_allocation_samples(
-    database: sqlite3.Connection, phase: str, view: ProcessView, frame_ids: dict[tuple[str, int], int]
+    database: sqlite3.Connection,
+    phase: str,
+    key: str,
+    allocations: dict[str, Any],
+    vmas: list[Vma],
+    frame_ids: dict[tuple[str, int], int],
 ) -> None:
     """Stores the stacks and rows of the allocation samples of a process, with each address as a module and an
     address in it, so that the symbols can be resolved after the processes are gone."""
-    allocations = (view.snapshot or {}).get("data", {}).get("allocations")
-    if not allocations:
-        return
-    resolver = AddressResolver(view.vmas, {})
+    resolver = AddressResolver(vmas, {})
     for index, stack in enumerate(allocations.get("stacks", [])):
         ids = []
         for address in stack:
-            key = resolver.resolve(address)
-            if key not in frame_ids:
-                frame_ids[key] = len(frame_ids) + 1
-                database.execute("insert into allocation_frames values (?, ?, ?)", (frame_ids[key], *key))
-            ids.append(str(frame_ids[key]))
-        database.execute("insert into allocation_stacks values (?, ?, ?, ?)", (phase, view.key, index, ",".join(ids)))
+            location = resolver.resolve(address)
+            if location not in frame_ids:
+                frame_ids[location] = len(frame_ids) + 1
+                database.execute("insert into allocation_frames values (?, ?, ?)", (frame_ids[location], *location))
+            ids.append(str(frame_ids[location]))
+        database.execute("insert into allocation_stacks values (?, ?, ?, ?)", (phase, key, index, ",".join(ids)))
     columns = allocations.get("columns", [])
     width = 3 + len(FIGURE_SETS) * len(FIGURE_FIELDS)
     for row in allocations.get("rows", []):
@@ -1503,7 +1691,7 @@ def store_allocation_samples(
             f"insert into allocation_rows values (?, ?, ?, ?, ?{', ?' * (width - 3)})",
             (
                 phase,
-                view.key,
+                key,
                 values.get("stack", OVERFLOW_STACK),
                 values.get("thread", ""),
                 values.get("partition", ""),
@@ -1514,7 +1702,7 @@ def store_allocation_samples(
     if rest and rest[0]:
         database.execute(
             f"insert into allocation_rows values (?, ?, ?, ?, ?{', ?' * (width - 3)})",
-            (phase, view.key, REST_STACK, "", "", *rest[1:]),
+            (phase, key, REST_STACK, "", "", *rest[1:]),
         )
 
 
@@ -1663,6 +1851,35 @@ def row_label(row: SampleRow) -> Optional[str]:
     }.get(row.kind())
 
 
+def area_of(row: SampleRow) -> str:
+    if row.kind() != "stack":
+        return "unresolved"
+    if row.partition == "ArrayBuffer":
+        return "gc-cell-external"
+    for frame in row.frames:
+        if is_plumbing(frame):
+            continue
+        name = frame.name()
+        for area, function_rule, file_rule in AREA_RULES:
+            if (function_rule and function_rule.match(name)) or (file_rule and file_rule.search(frame.path)):
+                return area
+    if row.partition == "String" or any(STRING_PLUMBING.match(frame.name()) for frame in row.frames):
+        return "strings"
+    return "other"
+
+
+def area_explanation(area: str) -> str:
+    return next((explanation for name, explanation, _, _ in AREAS if name == area), OTHER_AREAS.get(area, ""))
+
+
+def sampled_areas(rows: list[SampleRow]) -> dict[str, dict[str, Group]]:
+    """The live figures of the rows of each process by area."""
+    result: dict[str, dict[str, Group]] = {}
+    for row in rows:
+        result.setdefault(row.process, {}).setdefault(area_of(row), Group()).add(row.figures["live"])
+    return result
+
+
 def site_label(row: SampleRow) -> str:
     label = row_label(row)
     if label is not None:
@@ -1709,7 +1926,10 @@ def format_size(value: float) -> str:
 
 
 def group_table(groups: dict[str, Group], total: float, top: int, label: str, inclusive: bool = False) -> list[str]:
-    ranked = sorted(groups.items(), key=lambda item: -item[1].bytes)
+    # NB: Rows of other figures than the one shown, such as freed allocations for live bytes, have no samples here.
+    ranked = sorted(
+        ((key, group) for key, group in groups.items() if group.samples or group.bytes), key=lambda item: -item[1].bytes
+    )
     rows = []
     for key, group in ranked[:top]:
         average = group.bytes / group.count if group.count else 0
@@ -1769,7 +1989,7 @@ def command_stacks(arguments: argparse.Namespace) -> None:
                 f"\n{mib(figures[0])} MiB, {figures[1]:.0f} allocations of {format_size(average)}, "
                 f"{100 * figures[0] / total:.1f}%, SE {mib(standard_error(figures[3]))} MiB"
                 f"{' (fewer than 5 samples)' if figures[2] < 5 else ''}; {row.process}, thread {row.thread or '?'}, "
-                f"{row.partition or '?'} partition"
+                f"{row.partition or '?'} partition, area {area_of(row)}"
             )
             label = row_label(row)
             if label is not None:
@@ -1786,6 +2006,8 @@ def command_stacks(arguments: argparse.Namespace) -> None:
         label = row_label(row)
         if by == "thread":
             return [thread_family(row.thread) if row.kind() != "rest" else "[rows that the snapshot left out]"]
+        if by == "area":
+            return [area_of(row)]
         if label is not None:
             return [label]
         if by == "site":
@@ -1795,6 +2017,8 @@ def command_stacks(arguments: argparse.Namespace) -> None:
         if by == "module":
             frame = site_of(row)
             return [os.path.basename(frame.module) if frame else "?"]
+        if by == "area":
+            return [area_of(row)]
         raise SystemExit(f"Unknown grouping {by}")
 
     print("\n".join(group_table(group_rows(rows, metric, key_of), total, arguments.top, by, inclusive=by == "frame")))
@@ -1802,6 +2026,12 @@ def command_stacks(arguments: argparse.Namespace) -> None:
         print("\nA site is the first frame above these, which allocate for their callers:")
         for _, explanation in PLUMBING:
             print(f"  - {explanation}")
+    if by == "area":
+        print("\nA stack gets the area of its first frame above the plumbing that one of these rules matches:")
+        for name, explanation, _, _ in AREAS:
+            print(f"  - {name}: {explanation}")
+        for name, explanation in OTHER_AREAS.items():
+            print(f"  - {name}: {explanation}")
 
 
 SCHEMA = """
@@ -1866,6 +2096,22 @@ def build_database(directory: Path) -> None:
         capture_path = directory / "raw" / phase / "capture.json"
         if capture_path.exists():
             captures.append(json.loads(capture_path.read_text()))
+    # NB: The allocation samples of every phase come first, so that their symbols resolve in one batch per module and
+    #     the trees can have their areas.
+    for capture in captures:
+        phase_dir = directory / "raw" / capture["phase"]
+        keys = assign_keys(capture, logs)
+        snapshots = json.loads((phase_dir / "snapshots.json").read_text())
+        for process in capture["processes"]:
+            key = keys[process["pid"]]
+            allocations = snapshots.get(str(process["pid"]), {}).get("data", {}).get("allocations")
+            if not allocations or key.startswith("driver"):
+                continue
+            vmas = parse_smaps((phase_dir / str(process["pid"]) / "smaps").read_text())
+            store_allocation_samples(database, capture["phase"], key, allocations, vmas, frame_ids)
+    resolve_allocation_symbols(database)
+    frames = load_frames(database)
+
     roles: dict[int, str] = {}
     kernel_names_mappings = False
     for ordinal, capture in enumerate(captures):
@@ -1880,7 +2126,8 @@ def build_database(directory: Path) -> None:
                 (phase, key, process["pid"], process["exe"], roles[process["pid"]]),
             )
         snapshots = json.loads((phase_dir / "snapshots.json").read_text())
-        views, leaves, checks = build_phase(phase, capture, snapshots, keys, phase_dir)
+        areas = sampled_areas(load_sample_rows(database, phase, None, frames))
+        views, leaves, checks = build_phase(phase, capture, snapshots, keys, phase_dir, areas)
         browser_pss_total = 0.0
         database.execute(
             "insert into phases values (?, ?, ?, ?, ?, ?, ?)",
@@ -1919,8 +2166,6 @@ def build_database(directory: Path) -> None:
             )
         for check in checks:
             database.execute("insert into checks values (?, ?, ?, ?)", check)
-        for view in views:
-            store_allocation_samples(database, phase, view, frame_ids)
 
         for view in views:
             kernel_names_mappings = kernel_names_mappings or any(vma.name.startswith("[anon:") for vma in view.vmas)
@@ -1993,7 +2238,6 @@ def build_database(directory: Path) -> None:
         charged_total = sum(nodes.get(view.key, {"bytes": 0})["bytes"] for view in views)
         database.execute("insert into phase_totals values (?, ?, ?)", (phase, charged_total, browser_pss_total))
 
-    resolve_allocation_symbols(database)
     facts["kernel_names_anonymous_mappings"] = kernel_names_mappings
     for key, value in facts.items():
         database.execute("insert into facts values (?, ?)", (key, json.dumps(value)))
@@ -2133,17 +2377,40 @@ def summary_lines(directory: Path, database: sqlite3.Connection) -> list[str]:
         f"({mib(worst[2])} vs {mib(worst[3])} MiB)"
     )
     rows = []
-    for process, committed, classified, lazy in database.execute(
-        "select a.process, a.value, b.value, coalesce(c.bytes, 0) from process_facts a "
+    for process, sampled, classified, lazy, variance, samples in database.execute(
+        "select a.process, a.value, b.value, coalesce(c.bytes, 0), "
+        "(select sum(live_variance) from allocation_rows r where r.phase = a.phase and r.process = a.process), "
+        "(select sum(live_samples) from allocation_rows r where r.phase = a.phase and r.process = a.process) "
+        "from process_facts a "
         "join process_facts b on a.phase = b.phase and a.process = b.process and b.key = 'classified_mimalloc' "
         "left join nodes c on c.phase = a.phase and c.path = a.process || '/mimalloc/lazy-free' "
-        "where a.phase = ? and a.key = 'mimalloc.committed.current' order by a.process",
+        "where a.phase = ? and a.key = 'allocations.live_bytes' order by a.process",
         (focus,),
     ):
-        status = "ok" if classified <= committed * 1.02 + MIB else "FAILED"
-        rows.append([process, mib(committed), mib(classified), mib(lazy), status])
-    lines.append(f"- mimalloc committed (its own figure) against bytes classified as mimalloc, at {focus}, MiB:")
-    lines += ["  " + line for line in format_table(["process", "committed", "classified", "lazy-free", "check"], rows)]
+        held = classified - lazy
+        error = standard_error(variance or 0)
+        status = "ok" if sampled <= held + 3 * error + MIB / 10 else "FAILED"
+        share = f"{100 * sampled / held:.0f}%" if held > 0 else "-"
+        rows.append([process, mib(held), mib(sampled), mib(error), share, str(samples or 0), status])
+    if rows:
+        lines.append(
+            f"- Sampled live allocations against bytes classified as mimalloc minus lazy-free, at {focus}, MiB "
+            "(older allocations, allocator free space and metadata are not sampled):"
+        )
+        lines += [
+            "  " + line
+            for line in format_table(["process", "mimalloc", "sampled", "SE", "share", "samples", "check"], rows)
+        ]
+    else:
+        lines.append("- Sampled live allocations: none (sampling was off)")
+    reporter_checks = database.execute(
+        "select process, detail from checks where phase = ? and name = 'reporter against samples' order by process",
+        (focus,),
+    ).fetchall()
+    if reporter_checks:
+        lines.append(f"- Reporters against the samples of their area, at {focus} (a gap is a finding about either):")
+        for process, detail in reporter_checks:
+            lines.append(f"  - {process} {detail}")
     rows = []
     for process, in_use, free, arena, classified in database.execute(
         "select a.process, a.value, b.value, c.value, d.value from process_facts a "
@@ -2194,7 +2461,7 @@ def summary_lines(directory: Path, database: sqlite3.Connection) -> list[str]:
         lines.append(f"  - FAILED {phase} {process}: {detail}")
     others = database.execute(
         "select phase, process, name, detail from checks where name not in ('negative balance', "
-        "'leaves differ from total')"
+        "'leaves differ from total', 'reporter against samples')"
     ).fetchall()
     for phase, process, name, detail in others[:5]:
         lines.append(f"- {name}: {phase} {process}: {detail}")
@@ -2256,9 +2523,12 @@ def summary_lines(directory: Path, database: sqlite3.Connection) -> list[str]:
         row += [str(count) if count is not None else "", per_unit]
         rows.append(row)
     lines += format_table(["node", focus, "site"] + columns + ["count", "per unit"], rows)
+    tree_table_end = len(lines)
     lines.append("")
 
-    lines += ["## 5. Lenses", ""]
+    lines += allocation_site_lines(database, phases, focus)
+
+    lines += ["## 6. Lenses", ""]
 
     by_role = {phase: values_by_role(values) for phase, values in by_phase.items()}
 
@@ -2315,6 +2585,113 @@ def summary_lines(directory: Path, database: sqlite3.Connection) -> list[str]:
             rows.append([role, mib(peak), mib(rollups[role]), mib(peak - rollups[role])])
     lines.append(f"Peak Pss over Pss at {focus}, by role (MiB):")
     lines += ["  " + line for line in format_table(["role", "peak", focus, "difference"], rows)]
+    lines += churn_lens_lines(database, focus)
+
+    # NB: The summary stays within its line limit by leaving out the smallest lines of the tree section.
+    excess = len(lines) - SUMMARY_LINE_LIMIT
+    if excess > 0:
+        cut = min(excess + 1, tree_table_end - 4)
+        lines[tree_table_end - cut : tree_table_end] = [f"({cut} more tree lines; see the tree command)"]
+    return lines
+
+
+def site_groups(rows: list[SampleRow], metric: str) -> dict[str, tuple[Group, dict[str, float]]]:
+    """The figures of each site, with the bytes of each area among its stacks."""
+    result: dict[str, tuple[Group, dict[str, float]]] = {}
+    for row in rows:
+        group, areas = result.setdefault(site_label(row), (Group(), {}))
+        figures = row.figures[metric]
+        group.add(figures)
+        area = area_of(row)
+        areas[area] = areas.get(area, 0) + figures[0]
+    return result
+
+
+def allocation_site_lines(database: sqlite3.Connection, phases: list[str], focus: str) -> list[str]:
+    lines = [f"## 5. Allocation sites of processes with at least 20 MiB of sampled live bytes at {focus}", ""]
+    frames = load_frames(database)
+    rows_by_phase = {phase: load_sample_rows(database, phase, None, frames) for phase in phases}
+    focus_rows = rows_by_phase.get(focus, [])
+    processes = sorted({row.process for row in focus_rows}, key=role_rank)
+    shown = False
+    last_phase = focus
+    for process in processes:
+        own = [row for row in focus_rows if row.process == process]
+        total = sum(row.figures["live"][0] for row in own)
+        if total < 20 * MIB:
+            continue
+        shown = True
+        sites = site_groups(own, "live")
+        others = {
+            phase: site_groups([row for row in rows_by_phase[phase] if row.process == process], "live")
+            for phase in ("floor", "after-leave")
+            if phase in rows_by_phase
+        }
+        last_phase = next(
+            (phase for phase in reversed(phases) if any(row.process == process for row in rows_by_phase[phase])), focus
+        )
+        peaks = site_groups([row for row in rows_by_phase[last_phase] if row.process == process], "peak")
+        table = []
+        for label, (group, areas) in sorted(sites.items(), key=lambda item: -item[1][0].bytes)[:12]:
+            average = group.bytes / group.count if group.count else 0
+            table.append(
+                [
+                    label,
+                    mib(group.bytes),
+                    f"{group.count:.0f}",
+                    format_size(average),
+                    mib(standard_error(group.variance)) + ("*" if group.samples < 5 else ""),
+                    max(areas.items(), key=lambda item: item[1])[0],
+                ]
+                + [mib(others[phase].get(label, (Group(), {}))[0].bytes) for phase in others]
+                + [mib(peaks.get(label, (Group(), {}))[0].bytes)]
+            )
+        lines.append(f"{process}: {mib(total)} MiB sampled live; site, MiB, count, average size, standard error:")
+        headers = ["site", focus, "count", "average", "SE", "area"] + list(others) + ["high-water"]
+        lines += ["  " + line for line in format_table(headers, table)]
+        lines.append("")
+    if not shown:
+        lines += ["None.", ""]
+    else:
+        lines.append(
+            f"SE is the standard error of the {focus} figure (* behind fewer than 5 samples). high-water is the site at "
+            f"the copy taken at the highest sampled live total, as of the last snapshot of the process ({last_phase})."
+        )
+        lines.append("")
+    return lines
+
+
+def churn_lens_lines(database: sqlite3.Connection, focus: str) -> list[str]:
+    rows = load_sample_rows(database, focus, None)
+    if not rows:
+        return []
+    cumulative: dict[tuple[str, str], Group] = {}
+    live: dict[tuple[str, str], float] = {}
+    for row in rows:
+        if row.kind() != "stack":
+            continue
+        key = (row.process, site_label(row))
+        cumulative.setdefault(key, Group()).add(row.figures["cumulative"])
+        live[key] = live.get(key, 0) + row.figures["live"][0]
+    candidates = [(key, group) for key, group in cumulative.items() if group.bytes >= MIB]
+    ranked = sorted(candidates, key=lambda item: -item[1].bytes / max(live[item[0]], 1024))[:6]
+    table = [
+        [
+            f"{process} {label}",
+            mib(group.bytes),
+            mib(live[(process, label)]),
+            f"{group.bytes / live[(process, label)]:.0f}x" if live[(process, label)] > 0 else "all freed",
+        ]
+        for (process, label), group in ranked
+    ]
+    lines = [
+        "",
+        f"Largest churn at {focus}: sites with at least 1 MiB allocated since sampling started, by allocated over live "
+        "(MiB):",
+    ]
+    if not table:
+        return lines + ["  none"]
+    lines += ["  " + line for line in format_table(["site", "allocated", "live", "ratio"], table)]
     return lines
 
 
@@ -2450,6 +2827,8 @@ def command_explain(arguments: argparse.Namespace) -> None:
         if key in EXPLANATIONS:
             print(f"{key or '<process>'}: {EXPLANATIONS[key]}")
             break
+    if len(parts) == 3 and parts[:2] == ["mimalloc", "sampled"]:
+        print(f"{parts[2]}: {area_explanation(parts[2]) or 'not an area of this version of the tool'}")
     leaf = parts[-1] if parts else ""
     balancing = {
         "lazy-free": EXPLANATIONS["mimalloc/lazy-free"],
@@ -2533,7 +2912,7 @@ def main() -> None:
     stacks.add_argument("--phase")
     stacks.add_argument("--process", help="A process of the tree, such as render; default: all processes")
     stacks.add_argument("--metric", choices=FIGURE_SETS, default="live")
-    stacks.add_argument("--by", choices=["site", "frame", "stack", "thread", "module"], default="site")
+    stacks.add_argument("--by", choices=["site", "frame", "stack", "thread", "area", "module"], default="site")
     stacks.add_argument("--filter", help="Only stacks with a frame whose function or file contains this text")
     stacks.add_argument("--top", type=int, default=30)
     stacks.add_argument("--depth", type=int, default=16, help="Frames shown per stack with --by stack")
