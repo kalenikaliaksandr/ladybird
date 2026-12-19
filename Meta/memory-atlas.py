@@ -1485,13 +1485,13 @@ PLUMBING: list[tuple[str, str]] = [
     ),
     (
         r"(AK::(Detail::)?(String|StringBase|StringData|StringBuilder|ByteString|ByteStringImpl|FlyString|Utf16String|"
-        r"Utf16StringBase|Utf16StringData|Utf16FlyString|Utf16StringBuilder)\b|ladybird_utf16_|ladybird_string_|<?ak::)",
+        r"Utf16StringBase|Utf16StringData|Utf16FlyString|Utf16StringBuilder)\b|ladybird_utf16_|ladybird_string_|<*ak::)",
         "AK's strings, also through the functions that Rust calls and the ak crate, whose callers own them",
     ),
-    (r"<?(alloc::|std::collections::|<.*? as alloc::)", "Rust's boxes, vectors, strings and reference counts"),
-    (r"<?(hashbrown|smallvec|indexmap|thin_vec)::", "Rust's hash tables and small vectors"),
+    (r"<*(alloc::|std::collections::|<.*? as alloc::)", "Rust's boxes, vectors, strings and reference counts"),
+    (r"<*(hashbrown|smallvec|indexmap|thin_vec)::", "Rust's hash tables and small vectors"),
     (r"std::", "the C++ standard library's containers"),
-    (r"<?(std::(sync|sys|thread|panicking|rt)::|core::ops::function::)", "Rust's wrappers that run closures"),
+    (r"<*(std::(sync|sys|thread|panicking|rt)::|core::ops::function::)", "Rust's wrappers that run closures"),
 ]
 PLUMBING_PATTERN = re.compile("|".join(f"(?:{pattern})" for pattern, _ in PLUMBING))
 
@@ -1502,35 +1502,35 @@ AREAS: list[tuple[str, str, Optional[str], Optional[str]]] = [
     (
         "measurement",
         "The stats log and its snapshots, which the measurement itself causes.",
-        r"(Core::StatsLog|add_allocation_samples|<?\w+::stats_log::|WebContent::add_memory_snapshot|"
+        r"(Core::StatsLog|add_allocation_samples|<*\w+::stats_log::|WebContent::add_memory_snapshot|"
         r"Web::Internals::Internals::\w+_memory_report)",
         r"Libraries/LibCore/StatsLog\.cpp$",
     ),
     (
         "ipc",
         "Messages, buffers and queues of inter-process communication, and the endpoints that decode them.",
-        r"(IPC::|\w+Endpoint\b|\w+Stub::handle|\w+Proxy<|Core::LocalSocket|<?lib_?ipc)",
+        r"(IPC::|\w+Endpoint\b|\w+Stub::handle|\w+Proxy<|Core::LocalSocket|<*lib_?ipc)",
         r"(Libraries/LibIPC/|Endpoint\.(h|cpp)$)",
     ),
     (
         "fetch-and-network",
         "Fetching and the network: requests, responses and their bodies, HTTP and its caches.",
-        r"(Web::Fetch::|Fetch::|web_fetch_|Web::ResourceLoader|Requests::|HTTP::|<?libweb_rust::fetch|"
-        r"<?libweb_bindings_rust::(fetch|html::fetching)|<?libhttp_rust|<?requestserver_|<?librequests|curl_)",
+        r"(Web::Fetch::|Fetch::|web_fetch_|Web::ResourceLoader|Requests::|HTTP::|<*libweb_rust::fetch|"
+        r"<*libweb_bindings_rust::(fetch|html::fetching)|<*libhttp_rust|<*requestserver_|<*librequests|curl_)",
         r"(Libraries/Lib(Fetch|Requests|HTTP)/|Services/RequestServer/)",
     ),
     (
         "fonts-and-text",
         "Fonts and text: font files and faces, the font catalog, shaping and glyph runs.",
-        r"(<?libgfx_rust::(text_layout|font|shap)|Gfx::(\w*Font|Typeface)|font_catalog|\w*FontServer|"
-        r"Web::CSS::FontFace|hb_|<?skrifa|<?read_fonts|<?harfrust)",
+        r"(<*libgfx_rust::(text_layout|font|shap)|Gfx::(\w*Font|Typeface)|font_catalog|\w*FontServer|"
+        r"Web::CSS::FontFace|hb_|<*skrifa|<*read_fonts|<*harfrust)",
         r"(Libraries/LibGfx/Font/|Libraries/LibGfx/TextLayout)",
     ),
     (
         "images",
         "Images: bitmaps, decoding and decoded image data.",
         r"(Gfx::(Bitmap|ImmutableBitmap|\w*ImageDecoder)|ImageDecoder|Web::HTML::(SharedResourceRequest|"
-        r"\w*DecodedImageData)|<?libimage|image_decoder)",
+        r"\w*DecodedImageData)|<*libimage|image_decoder)",
         r"(Libraries/LibGfx/ImageFormats/|Libraries/LibImageDecoderClient/|Services/ImageDecoder/)",
     ),
     (
@@ -1539,64 +1539,64 @@ AREAS: list[tuple[str, str, Optional[str], Optional[str]]] = [
         "array buffers (the ArrayBuffer heap partition), maps and sets, symbols, errors, promises, finalization "
         "registries, Intl objects and bytecode executables. The gc-cell-external reporter counts what the live "
         "cells report.",
-        r"(<?libjs_rust::(runtime::(primitive_string|array_buffer|map|set|weak_map|weak_set|symbol|error|error_data|"
+        r"(<*libjs_rust::(runtime::(primitive_string|array_buffer|map|set|weak_map|weak_set|symbol|error|error_data|"
         r"promise|finalization_registry|intl)|utf16|bytecode::executable)\b|JS::(PrimitiveString|ArrayBuffer)\b)",
         None,
     ),
     (
         "js-code",
         "JavaScript source text and what is made from it: the parser, the syntax tree, bytecode and JIT data.",
-        r"(<?libjs_rust::(bytecode|parser|ast|jit|lexer|source_code|compiler)|JS::(Bytecode|Parser|Lexer)\b)",
+        r"(<*libjs_rust::(bytecode|parser|ast|jit|lexer|source_code|compiler)|JS::(Bytecode|Parser|Lexer)\b)",
         None,
     ),
     (
         "js-runtime",
         "The rest of the JavaScript engine and its bindings: objects, shapes and property caches, built-ins, the "
         "interpreter, and the bindings that call into the engine.",
-        r"(<?libjs_rust::|JS::|<?libweb_bindings_rust::)",
+        r"(<*libjs_rust::|JS::|<*libweb_bindings_rust::)",
         r"Libraries/LibJS/",
     ),
     (
         "style",
         "Style: CSS parsing, style sheets, selectors, the cascade and computed values.",
-        r"(Web::CSS::|<?libweb_rust::css::|web_css_)",
+        r"(Web::CSS::|<*libweb_rust::css::|web_css_)",
         r"Libraries/LibWeb/CSS/",
     ),
     (
         "layout",
         "Layout: the layout tree, boxes, inline content and fragments.",
-        r"(Web::Layout::|<?libweb_rust::layout::|render_state_update_layout)",
+        r"(Web::Layout::|<*libweb_rust::layout::|render_state_update_layout)",
         r"Libraries/LibWeb/Layout/",
     ),
     (
         "paint-and-display-list",
         "Painting: paintables, display lists and their recording.",
-        r"(Web::Painting::|<?libweb_rust::painting::|<?libcompositing_rust::display_list|\w*DisplayList)",
+        r"(Web::Painting::|<*libweb_rust::painting::|<*libcompositing_rust::display_list|\w*DisplayList)",
         r"Libraries/LibWeb/Painting/",
     ),
     (
         "compositor-layers-and-tiles",
         "The compositor: visual context trees, layers, tiles and presentation.",
-        r"(<?compositor_core::|<?libcompositing_rust::|Compositor::)",
+        r"(<*compositor_core::|<*libcompositing_rust::|Compositor::)",
         r"(Services/Compositor/|Libraries/LibCompositing/)",
     ),
     (
         "dom-and-html-parser",
         "The DOM and the HTML parser: nodes, elements, documents and what the parser builds them from.",
-        r"(Web::DOM::|Web::HTML::(?!EventLoop|Task\b|\w*TaskQueue)|<?libweb_rust::(dom|html|"
+        r"(Web::DOM::|Web::HTML::(?!EventLoop|Task\b|\w*TaskQueue)|<*libweb_rust::(dom|html|"
         r"incremental_document_parser)|document_host_)",
         r"Libraries/LibWeb/(DOM|HTML/(?!EventLoop/))",
     ),
     (
         "gc",
         "The garbage collector's tables outside its heap, such as roots and weak containers.",
-        r"(GC::(?!Function\b)|<?libgc_rust::)",
+        r"(GC::(?!Function\b)|<*libgc_rust::)",
         None,
     ),
     (
         "event-loops-and-threads",
         "Event loops, their queues and timers, and threads.",
-        r"(Core::(ThreadEventQueue|EventLoop|Timer|Notifier|Promise|deferred_invoke)|Threading::|<?std::thread::)",
+        r"(Core::(ThreadEventQueue|EventLoop|Timer|Notifier|Promise|deferred_invoke)|Threading::|<*std::thread::)",
         r"(Libraries/LibThreading/|Libraries/LibCore/(ThreadEventQueue|EventLoop))",
     ),
 ]
@@ -1610,7 +1610,7 @@ AREA_RULES = [
 ]
 OTHER_AREAS = {
     "strings": "Strings whose stacks no rule above matches: the String heap partition or AK's string plumbing.",
-    "other": "Stacks that no rule matches; stacks --by area --filter shows their sites.",
+    "other": "Stacks that no rule matches; stacks --by area lists their largest sites, and --area other all of them.",
     "unresolved": (
         "Rows without frames: those that the snapshot left out of its table, stacks that did not fit in the tables of "
         "the sampler, and threads whose stack bounds were unknown."
@@ -2013,11 +2013,14 @@ def command_stacks(arguments: argparse.Namespace) -> None:
             for row in rows
             if any(arguments.filter in frame.function or arguments.filter in frame.path for frame in row.frames)
         ]
+    if arguments.area:
+        rows = [row for row in rows if area_of(row) == arguments.area]
     filtered = sum(row.figures[metric][0] for row in rows)
     who = arguments.process or "all processes"
     print(
         f"Allocation samples of {who} at {phase}: {metric} usable bytes, {mib(total)} MiB in all"
         + (f", {mib(filtered)} MiB on stacks with '{arguments.filter}'" if arguments.filter else "")
+        + (f", {mib(filtered)} MiB in area {arguments.area}" if arguments.area else "")
         + ". SE is the standard error of the estimate; <5 marks rows behind fewer than 5 samples."
     )
     by = arguments.by
@@ -2068,6 +2071,10 @@ def command_stacks(arguments: argparse.Namespace) -> None:
         for _, explanation in PLUMBING:
             print(f"  - {explanation}")
     if by == "area":
+        others = group_rows([row for row in rows if area_of(row) == "other"], metric, lambda row: [site_label(row)])
+        if others:
+            print("\nThe largest sites in other:")
+            print("\n".join(group_table(others, total, 5, "site")))
         print("\nA stack gets the area of its first frame above the plumbing that one of these rules matches:")
         for name, explanation, _, _ in AREAS:
             print(f"  - {name}: {explanation}")
@@ -2984,6 +2991,7 @@ def main() -> None:
     stacks.add_argument("--metric", choices=FIGURE_SETS, default="live")
     stacks.add_argument("--by", choices=["site", "frame", "stack", "thread", "area", "module"], default="site")
     stacks.add_argument("--filter", help="Only stacks with a frame whose function or file contains this text")
+    stacks.add_argument("--area", help="Only stacks of this area (see --by area)")
     stacks.add_argument("--top", type=int, default=30)
     stacks.add_argument("--depth", type=int, default=16, help="Frames shown per stack with --by stack")
     stacks.set_defaults(handler=command_stacks)
