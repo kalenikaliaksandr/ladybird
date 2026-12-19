@@ -1491,7 +1491,10 @@ PLUMBING: list[tuple[str, str]] = [
     (r"<*(alloc::|std::collections::|<.*? as alloc::)", "Rust's boxes, vectors, strings and reference counts"),
     (r"<*(hashbrown|smallvec|indexmap|thin_vec)::", "Rust's hash tables and small vectors"),
     (r"std::", "the C++ standard library's containers"),
-    (r"<*(std::(sync|sys|thread|panicking|rt)::|core::ops::function::)", "Rust's wrappers that run closures"),
+    (
+        r"<*(std::(sync|sys|thread|panicking|rt)::|core::)",
+        "Rust's wrappers that run closures, and its core library, which cannot allocate by itself",
+    ),
 ]
 PLUMBING_PATTERN = re.compile("|".join(f"(?:{pattern})" for pattern, _ in PLUMBING))
 
@@ -1930,6 +1933,80 @@ def site_label(row: SampleRow) -> str:
     return f"{frame.name()}  {frame.location()}"
 
 
+def matching_bracket(text: str, start: int) -> int:
+    """The index of the bracket that closes the one at start, or -1."""
+    depth = 0
+    for index in range(start, len(text)):
+        if text[index] in "<([":
+            depth += 1
+        elif text[index] in ">)]":
+            depth -= 1
+            if depth == 0:
+                return index
+    return -1
+
+
+def name_components(core: str) -> list[str]:
+    """The components of a qualified name without its return type and parameters. A name that starts with a qualified
+    self type, such as <A as B>::f or <A<T>>::f, takes the path of A. Generic arguments and markers in braces, such as
+    those of closures and shims, are left out."""
+    components: list[str] = []
+    if core.startswith("<"):
+        end = matching_bracket(core, 0)
+        if end < 0:
+            return [core]
+        inner = core[1:end]
+        depth = 0
+        for index, character in enumerate(inner):
+            if character in "<([":
+                depth += 1
+            elif character in ">)]":
+                depth -= 1
+            elif depth == 0 and inner.startswith(" as ", index):
+                inner = inner[:index]
+                break
+        inner = re.sub(r"^(&|\*const |\*mut |mut |dyn )+", "", inner)
+        if inner.startswith(("[", "(")):
+            inner = re.split(r"[;,]", inner[1:], maxsplit=1)[0].rstrip("])")
+        components = name_components(inner)
+        core = core[end + 1 :]
+    stripped = []
+    depth = 0
+    for character in core:
+        if character == "<":
+            depth += 1
+        elif character == ">":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            stripped.append(character)
+    components += [part for part in "".join(stripped).split("::") if part and not part.startswith("{")]
+    return components
+
+
+def path_of_frame(frame: Frame, depth: int) -> str:
+    """The namespace or module path of a frame, cut to depth components. A function outside any namespace has the
+    directory of its file, or its own name where its file is not known."""
+    name = frame.function.replace("(anonymous namespace)", "{anonymous}")
+    core = function_core(name)
+    if "::operator" in core:
+        core = core[: core.index("::operator")] + "::operator"
+    components = name_components(core)[:-1]
+    if components:
+        return "::".join(components[:depth])
+    if "/" in frame.path:
+        return os.path.dirname(frame.path) + "/"
+    return frame.name()
+
+
+def path_label(row: SampleRow, depth: int) -> str:
+    label = row_label(row)
+    if label is not None:
+        return label
+    frame = site_of(row)
+    assert frame is not None
+    return path_of_frame(frame, depth)
+
+
 @dataclass
 class Group:
     """The figures of the rows of a group added up. Variances add, since the samples are independent."""
@@ -2056,6 +2133,8 @@ def command_stacks(arguments: argparse.Namespace) -> None:
             return [label]
         if by == "site":
             return [site_label(row)]
+        if by == "path":
+            return [path_label(row, arguments.path_depth)]
         if by == "frame":
             return sorted({frame.name() for frame in row.frames})
         if by == "module":
@@ -2066,7 +2145,13 @@ def command_stacks(arguments: argparse.Namespace) -> None:
         raise SystemExit(f"Unknown grouping {by}")
 
     print("\n".join(group_table(group_rows(rows, metric, key_of), total, arguments.top, by, inclusive=by == "frame")))
-    if by == "site":
+    if by == "path":
+        print(
+            f"\nA path is the namespace or module of the site, cut to {arguments.path_depth} components (--path-depth); "
+            "the site of <A as B>::f has the path of A. A site outside any namespace has the directory of its file, "
+            "or its own name where its file is not known."
+        )
+    if by in ("site", "path"):
         print("\nA site is the first frame above these, which allocate for their callers:")
         for _, explanation in PLUMBING:
             print(f"  - {explanation}")
@@ -2989,7 +3074,10 @@ def main() -> None:
     stacks.add_argument("--phase")
     stacks.add_argument("--process", help="A process of the tree, such as render; default: all processes")
     stacks.add_argument("--metric", choices=FIGURE_SETS, default="live")
-    stacks.add_argument("--by", choices=["site", "frame", "stack", "thread", "area", "module"], default="site")
+    stacks.add_argument("--by", choices=["site", "path", "frame", "stack", "thread", "area", "module"], default="site")
+    stacks.add_argument(
+        "--path-depth", type=int, default=3, help="Components of the namespace or module path with --by path"
+    )
     stacks.add_argument("--filter", help="Only stacks with a frame whose function or file contains this text")
     stacks.add_argument("--area", help="Only stacks of this area (see --by area)")
     stacks.add_argument("--top", type=int, default=30)
