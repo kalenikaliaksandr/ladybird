@@ -16,6 +16,7 @@ use crate::ipc_types::{
     ScreenCapture_StreamConfiguration, ScreenCapture_SurfaceKind, ScreenCapture_SyntheticSelection,
 };
 use ak::time::MonotonicTime;
+use libipc_rust::wire::File;
 use libmedia_rust::video_frame::VideoFrame;
 use std::any::Any;
 use std::sync::Arc;
@@ -57,8 +58,14 @@ pub trait Backend {
     ) -> Box<dyn PendingSelection>;
 
     /// Takes a source that the user chose outside this process, as select_source() takes the one that the user selects,
-    /// and with the same completion. A backend whose platform captures only what its own picker selected refuses it.
-    fn use_chosen_source(&mut self, _: &ChosenSource, completion: SelectionCompletion) -> Box<dyn PendingSelection> {
+    /// and with the same completion, along with the file that the platform needs to capture it, if it needs one. A
+    /// backend whose platform captures only what its own picker selected refuses it.
+    fn use_chosen_source(
+        &mut self,
+        _: &ChosenSource,
+        _platform_file: Option<File>,
+        completion: SelectionCompletion,
+    ) -> Box<dyn PendingSelection> {
         completion(Err(SelectionError::NotAvailable));
         Box::new(CompletedSelection)
     }

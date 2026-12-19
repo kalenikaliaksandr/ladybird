@@ -12,6 +12,7 @@ use crate::chosen_source_payload::ChosenSourcePayload;
 use crate::windows_graphics_capture::device::CaptureDevice;
 use crate::windows_graphics_capture::source::{NativeSource, WindowsGraphicsCaptureSource};
 use crate::windows_graphics_capture::source_watch::Sighting;
+use libipc_rust::wire::File;
 use std::sync::Arc;
 use windows::Graphics::Capture::{
     GraphicsCaptureAccess, GraphicsCaptureAccessKind, GraphicsCaptureItem, GraphicsCaptureSession,
@@ -103,6 +104,7 @@ impl Backend for WindowsGraphicsCaptureBackend {
     fn use_chosen_source(
         &mut self,
         source: &ChosenSource,
+        _: Option<File>,
         completion: SelectionCompletion,
     ) -> Box<dyn PendingSelection> {
         completion(self.take_chosen_source(source));

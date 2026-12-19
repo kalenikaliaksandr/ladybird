@@ -547,6 +547,7 @@ fn a_source_chosen_elsewhere_is_taken_as_selected_by_its_label() {
     harness.hub.post(hub_messages::UseChosenSource {
         session_id: 1,
         source: chosen(SurfaceKind::Window, "Notes"),
+        platform_file: None,
     });
     assert_eq!(
         expect_source_selected(harness.next_hub_message()),
@@ -559,6 +560,7 @@ fn a_source_chosen_elsewhere_is_taken_as_selected_by_its_label() {
             platform_payload: vec![0x2a; 8],
             ..chosen(SurfaceKind::Monitor, "Screen 1")
         },
+        platform_file: None,
     });
     assert_eq!(
         expect_source_selected(harness.next_hub_message()),
@@ -586,6 +588,7 @@ fn a_server_whose_platform_selects_in_its_own_picker_refuses_a_chosen_source() {
     harness.hub.post(hub_messages::UseChosenSource {
         session_id: 1,
         source: chosen(SurfaceKind::Window, "Notes"),
+        platform_file: None,
     });
     assert_eq!(
         expect_selection_failed(harness.next_hub_message()),
@@ -603,6 +606,7 @@ fn chosen_sources_share_the_bound_and_the_ids_of_selected_ones() {
     harness.hub.post(hub_messages::UseChosenSource {
         session_id: one_too_many,
         source: chosen(SurfaceKind::Monitor, "Screen 1"),
+        platform_file: None,
     });
     assert_eq!(
         expect_selection_failed(harness.next_hub_message()),
@@ -614,6 +618,7 @@ fn chosen_sources_share_the_bound_and_the_ids_of_selected_ones() {
     harness.hub.post(hub_messages::UseChosenSource {
         session_id: one_too_many + 1,
         source: chosen(SurfaceKind::Monitor, "Screen 1"),
+        platform_file: None,
     });
     expect_source_selected(harness.next_hub_message());
 
@@ -627,6 +632,7 @@ fn chosen_sources_share_the_bound_and_the_ids_of_selected_ones() {
     harness.hub.post(hub_messages::UseChosenSource {
         session_id: 2,
         source: chosen(SurfaceKind::Monitor, "Screen 1"),
+        platform_file: None,
     });
     harness.wait_until_server_ends();
 }

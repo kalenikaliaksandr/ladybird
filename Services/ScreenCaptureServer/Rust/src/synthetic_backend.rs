@@ -18,6 +18,7 @@ use crate::frame_rate::frame_interval;
 use crate::frame_storage::{FrameBuffer, FrameStorage, srgb_as_bt601_limited_range};
 use crate::scaling::scaled_frame_size;
 use ak::time::MonotonicTime;
+use libipc_rust::wire::File;
 use libmedia_rust::gfx::Size;
 use libmedia_rust::subsampling::Subsampling;
 use libmedia_rust::video_frame::VideoFrame;
@@ -179,6 +180,7 @@ impl Backend for SyntheticBackend {
     fn use_chosen_source(
         &mut self,
         source: &ChosenSource,
+        _: Option<File>,
         completion: SelectionCompletion,
     ) -> Box<dyn PendingSelection> {
         let label = String::from_utf8_lossy(source.label.as_bytes()).into_owned();
