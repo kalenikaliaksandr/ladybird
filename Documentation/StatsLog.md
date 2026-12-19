@@ -239,6 +239,30 @@ main Skia GPU context's resource cache. With CPU painting it adds nothing.
 
 The network process adds `requests.clients` and `requests.transfer_leases`, as in its samples.
 
+## Allocation sampling
+
+AK can sample the live allocations that go through its `ak_k*` functions, which every allocation of engine code, C++
+and Rust, goes through, on every thread. It is off unless the directory has a file `allocation-sampling.json` when a
+process starts logging; a measurement writes it before it starts the browser. The process reads it before its sandbox,
+and allocations made before then are not sampled. A renderer copied from the zygote reads it when it starts logging,
+after the copy. The file is a JSON object:
+
+| Field | Meaning |
+| --- | --- |
+| `mean_interval_bytes` | Mean of the bytes a thread allocates between two samples; default 32768; 0 leaves sampling off |
+| `maximum_depth` | Most return addresses a sample keeps; default 64, at most 128 |
+
+Each thread counts down a random number of bytes, drawn from an exponential distribution with that mean, and samples
+the allocation that reaches zero, so an allocation of `s` bytes is sampled with probability `1 - exp(-s / mean)` and
+its sample weighs the inverse of that. Allocations of at least 16 times the mean are always sampled, with weight 1. A
+sample records the call stack by walking frame pointers within the stack of its thread, the thread name, the heap
+partition and the usable size. A free of a sampled allocation removes it again; a reallocation counts as a free and
+an allocation. Code without frame pointers, such as some system libraries and generated code, can end a stack early.
+
+While sampling is off, an allocation or a free reads one more flag. While it is on, each allocation counts down, each
+free looks its address up in the table of live samples, and each sample walks the stack and takes a lock. The tables
+live in memory that the profiler maps itself.
+
 ## Sandboxing and overhead
 
 Each helper opens its own file and the control file before installing its sandbox. Linux retains the open

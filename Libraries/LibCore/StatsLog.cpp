@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AllocationSampler.h>
 #include <AK/Array.h>
 #include <AK/HashMap.h>
 #include <AK/JsonArray.h>
@@ -74,6 +75,7 @@ ErrorOr<OwnPtr<StatsLog>> StatsLog::create(StringView directory, StringView proc
         warnln("Could not create stats log directory '{}': {}", directory, result.error());
         return result.release_error();
     }
+    start_allocation_sampling_if_asked(directory);
     // NB: The control file is opened before the log exists, so a process whose log a measurement sees reads every
     //     request that the measurement writes from then on.
     auto control_file = open_control_file(ByteString::formatted("{}/{}", directory, control_file_name));
@@ -313,6 +315,32 @@ void StatsLog::release_process_memory_for_floor()
 #if defined(__GLIBC__)
     malloc_trim(0);
 #endif
+}
+
+void StatsLog::start_allocation_sampling_if_asked(StringView directory)
+{
+    auto path = ByteString::formatted("{}/{}", directory, allocation_sampling_file_name);
+    auto file = File::open(path, File::OpenMode::Read | File::OpenMode::NoFollow);
+    if (file.is_error())
+        return;
+    auto contents = file.value()->read_until_eof();
+    if (contents.is_error()) {
+        warnln("Could not read the allocation sampling file '{}': {}", path, contents.error());
+        return;
+    }
+    auto json = JsonValue::from_string(StringView { contents.value().bytes() });
+    if (json.is_error() || !json.value().is_object()) {
+        warnln("Ignoring the allocation sampling file '{}', which is not a JSON object", path);
+        return;
+    }
+    auto const& object = json.value().as_object();
+    AK::AllocationSampler::Settings settings;
+    settings.mean_interval = object.get_u64("mean_interval_bytes"sv).value_or(settings.mean_interval);
+    settings.maximum_depth = object.get_u64("maximum_depth"sv).value_or(settings.maximum_depth);
+    if (settings.mean_interval == 0)
+        return;
+    if (!AK::AllocationSampler::start(settings))
+        warnln("Could not start allocation sampling: this build has no allocation sampler");
 }
 
 void StatsLog::event(StringView name, JsonObject data)

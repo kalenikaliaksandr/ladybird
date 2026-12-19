@@ -27,6 +27,8 @@ public:
 
     // The file in the directory that a measurement appends snapshot requests to, one JSON object per line.
     static constexpr StringView control_file_name = "control.ndjson"sv;
+    // The file in the directory that turns on allocation sampling in each process that starts logging while it exists.
+    static constexpr StringView allocation_sampling_file_name = "allocation-sampling.json"sv;
 
     // What a process adds to the snapshots that a measurement asks for.
     struct SnapshotHooks {
@@ -53,6 +55,9 @@ public:
     static void add_process_memory(JsonObject&);
     // Collects the allocator of the calling thread and gives its free pages back to the system at once.
     static void release_process_memory_for_floor();
+    // Turns on allocation sampling if the directory has an allocation sampling file that asks for it. Call it on the
+    // main thread before the sandbox. Also for processes that log from Rust.
+    static void start_allocation_sampling_if_asked(StringView directory);
 
 private:
     StatsLog(ByteString directory, ByteString path, ByteString process_name, NonnullOwnPtr<File>, OwnPtr<File> control_file);

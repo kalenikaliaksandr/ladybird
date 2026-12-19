@@ -6,6 +6,7 @@
  */
 
 #include <AK/AddOnlyAtomicSet.h>
+#include <AK/AllocationSampler.h>
 #include <AK/Assertions.h>
 #include <AK/Atomic.h>
 #include <AK/FFIHelpers.h>
@@ -130,16 +131,6 @@ static struct MimallocConfiguration {
 } s_mimalloc_configuration;
 #    endif
 
-void* ak_kcalloc(size_t count, size_t size)
-{
-    return mi_calloc(count, size);
-}
-
-void* ak_kmalloc(size_t size)
-{
-    return mi_malloc(size);
-}
-
 // A mimalloc heap belongs to the thread that made it: only that thread may allocate from it, but any thread may free
 // its memory. When the thread exits, mimalloc deletes its heaps, and what is still allocated stays valid until freed.
 static constexpr size_t PARTITION_COUNT = to_underlying(HeapPartition::String) + 1;
@@ -155,28 +146,106 @@ static mi_heap_t* heap_for_partition(HeapPartition partition)
     return heap;
 }
 
+// NB: While sampling is off, this flag is all that an allocation or a free reads beyond what mimalloc does.
+static constinit AK::Atomic<bool> s_allocation_sampling_is_on { false };
+
+void AK::AllocationSampler::Detail::turn_on_in_allocator()
+{
+    s_allocation_sampling_is_on.store(true, AK::memory_order_release);
+}
+
+static bool allocation_sampling_is_on()
+{
+    return s_allocation_sampling_is_on.load(AK::memory_order_relaxed);
+}
+
+// NB: The sampler leaves out the frames of these functions and of AllocationSampler::Detail::did_allocate(), so each
+//     has a frame of its own.
+NEVER_INLINE static void* sampled_kcalloc(size_t count, size_t size)
+{
+    auto* pointer = mi_calloc(count, size);
+    AK::AllocationSampler::Detail::did_allocate(pointer, count * size, HeapPartition::General);
+    return pointer;
+}
+
+NEVER_INLINE static void* sampled_kmalloc(HeapPartition partition, size_t size)
+{
+    auto* pointer = partition == HeapPartition::General ? mi_malloc(size) : mi_heap_malloc(heap_for_partition(partition), size);
+    AK::AllocationSampler::Detail::did_allocate(pointer, size, partition);
+    return pointer;
+}
+
+NEVER_INLINE static void* sampled_kmalloc_aligned(HeapPartition partition, size_t size, size_t alignment)
+{
+    auto* pointer = partition == HeapPartition::General ? mi_malloc_aligned(size, alignment) : mi_heap_malloc_aligned(heap_for_partition(partition), size, alignment);
+    AK::AllocationSampler::Detail::did_allocate(pointer, size, partition);
+    return pointer;
+}
+
+// A reallocation counts as a free and an allocation.
+NEVER_INLINE static void* sampled_krealloc(HeapPartition partition, void* pointer, size_t size)
+{
+    if (pointer)
+        AK::AllocationSampler::Detail::will_free(pointer);
+    auto* new_pointer = partition == HeapPartition::General ? mi_realloc(pointer, size) : mi_heap_realloc(heap_for_partition(partition), pointer, size);
+    AK::AllocationSampler::Detail::did_allocate(new_pointer, size, partition);
+    return new_pointer;
+}
+
+// NB: The sampler forgets the allocation before mimalloc can hand its address to another thread.
+NEVER_INLINE static void sampled_kfree(void* pointer)
+{
+    if (pointer)
+        AK::AllocationSampler::Detail::will_free(pointer);
+    mi_free(pointer);
+}
+
+void* ak_kcalloc(size_t count, size_t size)
+{
+    if (allocation_sampling_is_on()) [[unlikely]]
+        return sampled_kcalloc(count, size);
+    return mi_calloc(count, size);
+}
+
+void* ak_kmalloc(size_t size)
+{
+    if (allocation_sampling_is_on()) [[unlikely]]
+        return sampled_kmalloc(HeapPartition::General, size);
+    return mi_malloc(size);
+}
+
 void* ak_kmalloc(HeapPartition partition, size_t size)
 {
+    if (allocation_sampling_is_on()) [[unlikely]]
+        return sampled_kmalloc(partition, size);
     return mi_heap_malloc(heap_for_partition(partition), size);
 }
 
 void* ak_kmalloc_aligned(size_t size, size_t alignment)
 {
+    if (allocation_sampling_is_on()) [[unlikely]]
+        return sampled_kmalloc_aligned(HeapPartition::General, size, alignment);
     return mi_malloc_aligned(size, alignment);
 }
 
 void* ak_kmalloc_aligned(HeapPartition partition, size_t size, size_t alignment)
 {
+    if (allocation_sampling_is_on()) [[unlikely]]
+        return sampled_kmalloc_aligned(partition, size, alignment);
     return mi_heap_malloc_aligned(heap_for_partition(partition), size, alignment);
 }
 
 void* ak_krealloc(void* ptr, size_t size)
 {
+    if (allocation_sampling_is_on()) [[unlikely]]
+        return sampled_krealloc(HeapPartition::General, ptr, size);
     return mi_realloc(ptr, size);
 }
 
 void* ak_krealloc(HeapPartition partition, void* ptr, size_t size)
 {
+    if (allocation_sampling_is_on()) [[unlikely]]
+        return sampled_krealloc(partition, ptr, size);
     return mi_heap_realloc(heap_for_partition(partition), ptr, size);
 }
 
@@ -187,6 +256,8 @@ size_t ak_kmalloc_usable_size(void const* ptr)
 
 void ak_kfree(void* ptr)
 {
+    if (allocation_sampling_is_on()) [[unlikely]]
+        return sampled_kfree(ptr);
     mi_free(ptr);
 }
 

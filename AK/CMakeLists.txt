@@ -1,4 +1,5 @@
 set(SOURCES
+    AllocationSampler.cpp
     Assertions.cpp
     Base64.cpp
     ByteString.cpp
