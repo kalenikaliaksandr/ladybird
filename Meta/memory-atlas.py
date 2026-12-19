@@ -113,7 +113,8 @@ EXPLANATIONS: dict[str, str] = {
         "(count: estimated allocations). Each stack gets the area of the first frame above the allocator and "
         "container plumbing that an area rule matches (see stacks --by area and the explanation of each area). Areas "
         "that a reporter above counts exactly (style, layout, gc-cell-external) are not repeated here; section 2 of the "
-        "summary compares each such reporter with its sampled area. Allocations made before sampling started, such as "
+        "summary compares each such reporter with its sampled area. What a snapshot allocates for itself before it "
+        "reads the samples is left out. Allocations made before sampling started, such as "
         "those a renderer inherits from the zygote, are not sampled. Estimates carry sampling error (see the standard "
         "errors that stacks prints)."
     ),
@@ -1864,6 +1865,19 @@ def load_frames(database: sqlite3.Connection) -> dict[int, list[Frame]]:
     return result
 
 
+# The frames of a snapshot before it reads the samples; older runs sampled them.
+SNAPSHOT_FRAMES = re.compile(r"(\S+ )?Core::(add_allocation_samples|StatsLog::add_process_memory)\(")
+
+
+def is_snapshot_stack(frames: list[Frame]) -> bool:
+    """Whether a stack is of the stats log's own work, such as a snapshot's tables, rather than of what it reports.
+    A callback of the allocator can end a stack before the function that asked for it."""
+    if any(SNAPSHOT_FRAMES.match(frame.function) for frame in frames):
+        return True
+    site = next((frame for frame in frames if not is_plumbing(frame)), None)
+    return site is not None and site.path == "Libraries/LibCore/StatsLog.cpp"
+
+
 def load_sample_rows(
     database: sqlite3.Connection, phase: str, process: Optional[str], frames: Optional[dict[int, list[Frame]]] = None
 ) -> list[SampleRow]:
@@ -1877,6 +1891,9 @@ def load_sample_rows(
     for row in database.execute("select * from allocation_rows where phase = ?", (phase,)):
         key = row[1]
         if process is not None and key != process:
+            continue
+        # NB: What the snapshot allocates before it reads the samples is still live then and freed right after.
+        if is_snapshot_stack(stacks.get((key, row[2]), [])):
             continue
         values = row[5:]
         figures = {
