@@ -1,0 +1,463 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! A stream of a source, which has a capture session and frame pool of its own, so that it captures the cursor and at
+//! the rate that its own configuration says.
+//!
+//! The system delivers frames on threads of its own, which never wait here: a frame that the stream keeps is handed to
+//! the GPU to convert, and read back on the stream's own thread once the GPU is done. A frame that arrives while there
+//! is no storage or staging texture free for it is dropped, as is one that arrives while the stream is muted. Whatever
+//! the stream tells the sink, it tells under its lock, so that nothing reaches the sink once the stream is stopped or
+//! over.
+
+use crate::backend::{FRAME_STORAGE_PER_STREAM, SourceEnd, StreamConfiguration, StreamSink};
+use crate::frame_pacing::FramePacer;
+use crate::frame_rate::frame_interval;
+use crate::frame_storage::{FrameBuffer, FrameStorage, srgb_as_bt601_limited_range};
+use crate::pixels::I420Planes;
+use crate::scaling::scaled_frame_size;
+use crate::windows_graphics_capture::conversion::{Conversion, ConversionSizes, Readback, ReadbackError};
+use crate::windows_graphics_capture::device::CaptureDevice;
+use crate::windows_graphics_capture::pacing::{
+    captured_at, frame_pool_size_after_frame, minimum_update_interval, shown_source_size,
+};
+use crate::windows_graphics_capture::source::SourceShared;
+use crate::windows_graphics_capture::source_watch::SourceChange;
+use ak::time::{Duration, MonotonicTime};
+use libmedia_rust::gfx::Size;
+use libmedia_rust::subsampling::Subsampling;
+use libmedia_rust::video_frame::VideoFrame;
+use libmedia_rust::video_frame_metadata::{FramePlaneLayout, frame_plane_layout};
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use windows::Foundation::{TimeSpan, TypedEventHandler};
+use windows::Graphics::Capture::{
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+};
+use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Graphics::SizeInt32;
+use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Texture2D};
+use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
+use windows::core::{IInspectable, Interface};
+
+/// The textures that the system captures into for a stream. One is the stream's while it converts a frame, and the
+/// system captures into the other meanwhile.
+const FRAME_POOL_BUFFERS: i32 = 2;
+
+fn size_of(size: SizeInt32) -> Size<u32> {
+    Size::new(
+        u32::try_from(size.Width).unwrap_or(0),
+        u32::try_from(size.Height).unwrap_or(0),
+    )
+}
+
+fn size_int32_of(size: Size<u32>) -> SizeInt32 {
+    SizeInt32 {
+        Width: i32::try_from(size.width()).unwrap_or(i32::MAX),
+        Height: i32::try_from(size.height()).unwrap_or(i32::MAX),
+    }
+}
+
+fn time_span_of(duration: Duration) -> TimeSpan {
+    TimeSpan {
+        Duration: duration.to_nanoseconds().wrapping_div(100),
+    }
+}
+
+/// A frame that the GPU is converting, which the stream's thread reads back into its storage.
+struct PendingFrame {
+    readback: Readback,
+    buffer: FrameBuffer,
+    layout: FramePlaneLayout,
+    size: Size<u32>,
+    timestamp: Duration,
+    duration: Duration,
+    captured_at: MonotonicTime,
+}
+
+struct StreamState {
+    configuration: StreamConfiguration,
+    pacer: FramePacer,
+    frame_pool_size: Size<u32>,
+    conversion: Option<Conversion>,
+    is_muted: bool,
+    // Stopped by the service, or ended by the source or by a failure.
+    is_over: bool,
+}
+
+struct PendingFrames {
+    frames: VecDeque<PendingFrame>,
+    should_stop: bool,
+}
+
+pub struct StreamShared {
+    source: Arc<SourceShared>,
+    device: Arc<CaptureDevice>,
+    sink: Arc<dyn StreamSink>,
+    started_at: MonotonicTime,
+    state: Mutex<StreamState>,
+    storage: Arc<Mutex<FrameStorage>>,
+    pending_frames: Mutex<PendingFrames>,
+    frame_is_pending: Condvar,
+}
+
+impl StreamShared {
+    fn lock(&self) -> MutexGuard<'_, StreamState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_pending_frames(&self) -> MutexGuard<'_, PendingFrames> {
+        self.pending_frames.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn end(&self, state: &mut StreamState, end: SourceEnd) {
+        if !state.is_over {
+            state.is_over = true;
+            self.sink.ended(end);
+        }
+    }
+
+    pub fn source_changed(&self, change: SourceChange) {
+        let mut state = self.lock();
+        if state.is_over {
+            return;
+        }
+        match change {
+            SourceChange::Muted | SourceChange::Unmuted => {
+                let is_muted = change == SourceChange::Muted;
+                if state.is_muted != is_muted {
+                    state.is_muted = is_muted;
+                    self.sink.muted_changed(is_muted);
+                }
+            }
+            SourceChange::Ended(end) => self.end(&mut state, end),
+        }
+    }
+
+    fn texture_of(frame: &Direct3D11CaptureFrame) -> windows::core::Result<(ID3D11Texture2D, Size<u32>)> {
+        let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+        // SAFETY: The surface of a frame of a Direct3D frame pool is a texture.
+        let texture: ID3D11Texture2D = unsafe { access.GetInterface()? };
+        let mut description = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: The description is a local that the call writes to.
+        unsafe { texture.GetDesc(&raw mut description) };
+        Ok((texture, Size::new(description.Width, description.Height)))
+    }
+
+    fn frame_arrived(&self, frame_pool: &Direct3D11CaptureFramePool) {
+        let arrived_at = MonotonicTime::now();
+        let Ok(frame) = frame_pool.TryGetNextFrame() else {
+            return;
+        };
+        // NB: A source that shows again shows it first by its frames. The frame that shows a restored window again
+        //     shows it as it was while minimized, so it is not kept.
+        if self.lock().is_muted {
+            self.source.look();
+            let _ = frame.Close();
+            return;
+        }
+        let result = self.keep_frame(frame_pool, &frame, arrived_at);
+        // NB: The texture goes back to the pool here, after which the GPU still reads it for the work that was asked
+        //     of it before.
+        let _ = frame.Close();
+        if let Err(error) = result {
+            let mut state = self.lock();
+            if self.device.is_lost() {
+                ak::warnln!("ScreenCaptureServer: The GPU was lost while capturing: {error}");
+                self.end(&mut state, SourceEnd::Failed);
+            }
+        }
+    }
+
+    fn keep_frame(
+        &self,
+        frame_pool: &Direct3D11CaptureFramePool,
+        frame: &Direct3D11CaptureFrame,
+        arrived_at: MonotonicTime,
+    ) -> windows::core::Result<()> {
+        let mut state = self.lock();
+        if state.is_over || state.is_muted {
+            return Ok(());
+        }
+
+        let content_size = size_of(frame.ContentSize()?);
+        if let Some(new_size) = frame_pool_size_after_frame(content_size, state.frame_pool_size) {
+            frame_pool.Recreate(
+                &self.device.capture_device,
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                FRAME_POOL_BUFFERS,
+                size_int32_of(new_size),
+            )?;
+            state.frame_pool_size = new_size;
+        }
+        let (texture, texture_size) = Self::texture_of(frame)?;
+        let Some(source_size) = shown_source_size(content_size, texture_size) else {
+            return Ok(());
+        };
+
+        let duration = frame_interval(&state.configuration);
+        if !state.pacer.keeps_frame_arriving_at(arrived_at, duration) {
+            return Ok(());
+        }
+        let frame_size = scaled_frame_size(source_size, &state.configuration);
+        let Ok(layout) = frame_plane_layout(frame_size.to_type(), 8, Subsampling::yuv420(), false) else {
+            return Ok(());
+        };
+
+        let sizes = ConversionSizes {
+            texture: texture_size,
+            source: source_size,
+            frame: frame_size,
+        };
+        if state
+            .conversion
+            .as_ref()
+            .is_none_or(|conversion| conversion.sizes() != sizes)
+        {
+            state.conversion = None;
+            state.conversion = Some(Conversion::create(&self.device, sizes)?);
+        }
+        let Some(conversion) = &state.conversion else {
+            return Ok(());
+        };
+
+        // With every frame lent or on its way to the renderer, this one is dropped.
+        let Some(buffer) = FrameStorage::take(&self.storage, frame_size, layout.total_byte_count) else {
+            return Ok(());
+        };
+        let readback = match conversion.start(&self.device, &texture) {
+            Ok(Some(readback)) => readback,
+            Ok(None) => {
+                FrameStorage::give_back(&self.storage, buffer);
+                return Ok(());
+            }
+            Err(error) => {
+                FrameStorage::give_back(&self.storage, buffer);
+                return Err(error);
+            }
+        };
+        let captured_at = captured_at(frame.SystemRelativeTime()?.Duration, arrived_at);
+        self.lock_pending_frames().frames.push_back(PendingFrame {
+            readback,
+            buffer,
+            layout,
+            size: frame_size,
+            timestamp: captured_at - self.started_at,
+            duration,
+            captured_at,
+        });
+        self.frame_is_pending.notify_one();
+        Ok(())
+    }
+
+    fn should_stop_reading_back(&self) -> bool {
+        self.lock_pending_frames().should_stop
+    }
+
+    fn read_back(&self, pending: PendingFrame) {
+        let PendingFrame {
+            readback,
+            mut buffer,
+            layout,
+            size,
+            timestamp,
+            duration,
+            captured_at,
+        } = pending;
+        let result = match I420Planes::new(buffer.bytes_mut(), size, layout.u_offset, layout.v_offset) {
+            Some(mut planes) => readback.read_into(&self.device, &mut planes, || self.should_stop_reading_back()),
+            None => Err(ReadbackError::TooSmall),
+        };
+        drop(readback);
+        if let Err(error) = result {
+            FrameStorage::give_back(&self.storage, buffer);
+            if let ReadbackError::Windows(error) = error
+                && self.device.is_lost()
+            {
+                ak::warnln!("ScreenCaptureServer: The GPU was lost while capturing: {error}");
+                self.end(&mut self.lock(), SourceEnd::Failed);
+            }
+            return;
+        }
+        let storage = match FrameStorage::lend(&self.storage, buffer) {
+            Ok(storage) => storage,
+            Err(error) => {
+                ak::warnln!("ScreenCaptureServer: Could not lend a frame: {error}");
+                return;
+            }
+        };
+        let frame = VideoFrame::new(
+            timestamp,
+            duration,
+            size,
+            8,
+            Subsampling::yuv420(),
+            srgb_as_bt601_limited_range(),
+            Arc::new(storage),
+            None,
+        );
+        let state = self.lock();
+        if !state.is_over && !state.is_muted {
+            self.sink.frame_captured(Arc::new(frame), captured_at);
+        }
+    }
+
+    fn keep_reading_back(&self) {
+        loop {
+            let pending = {
+                let mut pending_frames = self.lock_pending_frames();
+                loop {
+                    if pending_frames.should_stop {
+                        return;
+                    }
+                    if let Some(pending) = pending_frames.frames.pop_front() {
+                        break pending;
+                    }
+                    pending_frames = self
+                        .frame_is_pending
+                        .wait(pending_frames)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            };
+            self.read_back(pending);
+        }
+    }
+}
+
+pub struct WindowsGraphicsCaptureStream {
+    shared: Arc<StreamShared>,
+    frame_pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    frame_arrived_token: Option<i64>,
+    reader: Option<JoinHandle<()>>,
+}
+
+impl WindowsGraphicsCaptureStream {
+    pub fn open(
+        item: &GraphicsCaptureItem,
+        device: Arc<CaptureDevice>,
+        source: Arc<SourceShared>,
+        configuration: &StreamConfiguration,
+        sink: Arc<dyn StreamSink>,
+    ) -> windows::core::Result<Self> {
+        let frame_pool_size = size_of(item.Size()?);
+        let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &device.capture_device,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            FRAME_POOL_BUFFERS,
+            size_int32_of(frame_pool_size),
+        )?;
+        let session = frame_pool.CreateCaptureSession(item)?;
+        let shared = Arc::new(StreamShared {
+            source,
+            device,
+            sink,
+            started_at: MonotonicTime::now(),
+            state: Mutex::new(StreamState {
+                configuration: configuration.clone(),
+                pacer: FramePacer::default(),
+                frame_pool_size,
+                conversion: None,
+                is_muted: false,
+                is_over: false,
+            }),
+            storage: Arc::new(Mutex::new(FrameStorage::default())),
+            pending_frames: Mutex::new(PendingFrames {
+                frames: VecDeque::with_capacity(FRAME_STORAGE_PER_STREAM),
+                should_stop: false,
+            }),
+            frame_is_pending: Condvar::new(),
+        });
+        let mut stream = Self {
+            shared,
+            frame_pool,
+            session,
+            frame_arrived_token: None,
+            reader: None,
+        };
+        stream.apply_configuration(configuration);
+        // NB: A border that only says that the source is captured is left out where the system allows it, as the
+        //     browser shows that itself.
+        let _ = stream.session.SetIsBorderRequired(false);
+
+        let reading_stream = stream.shared.clone();
+        stream.reader = Some(
+            std::thread::Builder::new()
+                .name("Screen Capture Readback".to_string())
+                .spawn(move || reading_stream.keep_reading_back())
+                .map_err(|_| windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))?,
+        );
+        let arriving_stream = Arc::downgrade(&stream.shared);
+        stream.frame_arrived_token = Some(stream.frame_pool.FrameArrived(&TypedEventHandler::<
+            Direct3D11CaptureFramePool,
+            IInspectable,
+        >::new(move |frame_pool, _| {
+            if let (Some(stream), Some(frame_pool)) = (arriving_stream.upgrade(), frame_pool.as_ref()) {
+                stream.frame_arrived(frame_pool);
+            }
+            Ok(())
+        }))?);
+        Ok(stream)
+    }
+
+    pub fn shared(&self) -> &Arc<StreamShared> {
+        &self.shared
+    }
+
+    pub fn start(&self) -> windows::core::Result<()> {
+        self.session.StartCapture()
+    }
+
+    // NB: Each of these is only there on some versions of Windows, and the stream does without where it is not.
+    fn apply_configuration(&self, configuration: &StreamConfiguration) {
+        let _ = self.session.SetIsCursorCaptureEnabled(configuration.show_cursor);
+        let _ = self
+            .session
+            .SetMinUpdateInterval(time_span_of(minimum_update_interval(frame_interval(configuration))));
+    }
+}
+
+impl crate::backend::CaptureStream for WindowsGraphicsCaptureStream {
+    fn reconfigure(&mut self, configuration: &StreamConfiguration) {
+        {
+            let mut state = self.shared.lock();
+            if state.is_over {
+                return;
+            }
+            if frame_interval(&state.configuration) != frame_interval(configuration) {
+                state.pacer.restart();
+            }
+            state.configuration = configuration.clone();
+        }
+        self.apply_configuration(configuration);
+    }
+
+    fn stop(&mut self) {
+        self.shared.lock().is_over = true;
+        if let Some(token) = self.frame_arrived_token.take() {
+            let _ = self.frame_pool.RemoveFrameArrived(token);
+        }
+        let _ = self.session.Close();
+        let _ = self.frame_pool.Close();
+        self.shared.lock_pending_frames().should_stop = true;
+        self.shared.frame_is_pending.notify_all();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        // NB: Frames that were never read back go, and their storage with them.
+        let pending: Vec<PendingFrame> = self.shared.lock_pending_frames().frames.drain(..).collect();
+        for pending in pending {
+            FrameStorage::give_back(&self.shared.storage, pending.buffer);
+        }
+    }
+}
+
+impl Drop for WindowsGraphicsCaptureStream {
+    fn drop(&mut self) {
+        crate::backend::CaptureStream::stop(self);
+    }
+}

@@ -19,12 +19,18 @@ mod rust_demangle;
 mod rust_panic;
 
 pub mod backend;
+#[path = "../../../../Libraries/LibScreenCapture/ChosenSourcePayload.rs"]
+pub mod chosen_source_payload;
 mod entry;
+pub mod frame_pacing;
 pub mod frame_rate;
 pub mod frame_storage;
 pub mod ipc_types;
+pub mod pixels;
 pub mod scaling;
 #[cfg(target_os = "macos")]
 mod screen_capture_kit;
 pub mod service;
 pub mod synthetic_backend;
+#[cfg(any(windows, test))]
+pub mod windows_graphics_capture;
