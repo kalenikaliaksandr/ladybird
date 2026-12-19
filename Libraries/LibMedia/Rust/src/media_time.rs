@@ -120,7 +120,7 @@ pub struct MediaTimeWriter {
 
 impl MediaTimeWriter {
     pub fn create() -> ErrorOr<Self> {
-        let buffer = AnonymousBuffer::create(size_of::<MediaTimeData>())?;
+        let buffer = AnonymousBuffer::create(size_of::<MediaTimeData>(), "shared-state")?;
         let mapping = buffer.map_read_write()?;
         // SAFETY: The mapping is new, aligned to a page and of the data's size, and nothing else reaches it yet.
         unsafe { mapping.as_mut_ptr().cast::<MediaTimeData>().write(MediaTimeData::new()) };

@@ -233,7 +233,7 @@ fn create_in_new_buffer(
     sender_id: u64,
 ) -> ErrorOr<Arc<VideoFrame>> {
     let layout = frame_plane_layout(size, bit_depth, subsampling, false)?;
-    let buffer = AnonymousBuffer::create(layout.total_byte_count)?;
+    let buffer = AnonymousBuffer::create(layout.total_byte_count, "video-frame")?;
     let metadata = VideoFrameMetadata {
         timestamp: Duration::zero(),
         duration: Duration::zero(),

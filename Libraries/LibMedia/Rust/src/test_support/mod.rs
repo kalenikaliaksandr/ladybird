@@ -206,7 +206,7 @@ pub const TEST_FRAME_BIT_DEPTH: u8 = 8;
 // The pixels of a 4:2:0 picture of the test frame size, in a buffer that holds zeros.
 pub fn create_test_frame_pixels() -> VideoFramePixels {
     let layout = frame_plane_layout(TEST_FRAME_SIZE, TEST_FRAME_BIT_DEPTH, Subsampling::yuv420(), false).unwrap();
-    VideoFramePixels::SharedMemory(AnonymousBuffer::create(layout.total_byte_count).unwrap())
+    VideoFramePixels::SharedMemory(AnonymousBuffer::create(layout.total_byte_count, "test").unwrap())
 }
 
 pub fn create_test_frame_with_release_callback(

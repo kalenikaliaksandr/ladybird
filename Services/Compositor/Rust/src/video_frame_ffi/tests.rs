@@ -31,7 +31,7 @@ fn view_of(frame: &Arc<VideoFrame>) -> VideoFrameView {
 }
 
 fn buffer_pixels(size: usize) -> VideoFramePixels {
-    VideoFramePixels::SharedMemory(AnonymousBuffer::create(size).unwrap())
+    VideoFramePixels::SharedMemory(AnonymousBuffer::create(size, "test").unwrap())
 }
 
 fn duration_of(representation: DurationRepresentation) -> Duration {

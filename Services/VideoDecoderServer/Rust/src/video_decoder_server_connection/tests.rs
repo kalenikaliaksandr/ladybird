@@ -21,7 +21,7 @@ fn a_decoder_session_drops_the_commands_it_did_not_run_when_it_exits() {
     // The decoder's callbacks keep the wait state alive while the client holds the decoder's frames.
     let wait_state_of_decoder_callbacks = session.wait_state.clone();
 
-    let ring = AnonymousBuffer::create(4096).unwrap().map_read_only().unwrap();
+    let ring = AnonymousBuffer::create(4096, "test").unwrap().map_read_only().unwrap();
     session.enqueue(Command::ReplaceRing { ring: Some(ring) });
     session.enqueue(Command::Flush { generation: 1 });
     session.exit_and_detach();
@@ -41,7 +41,7 @@ fn a_frame_that_cannot_be_sent_is_not_held() {
 
     let frame_was_released = Arc::new(AtomicBool::new(false));
     let storage = VideoFrameStorage::new(
-        VideoFramePixels::SharedMemory(AnonymousBuffer::create(4096).unwrap()),
+        VideoFramePixels::SharedMemory(AnonymousBuffer::create(4096, "test").unwrap()),
         0,
         Some(Box::new({
             let frame_was_released = frame_was_released.clone();

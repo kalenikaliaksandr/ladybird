@@ -351,7 +351,7 @@ fn create_and_map_shared_buffer(
     byte_count: usize,
     allocation_failure_description: &'static str,
 ) -> DecoderErrorOr<(AnonymousBuffer, WritableSharedMemoryMapping)> {
-    let buffer = AnonymousBuffer::create(byte_count);
+    let buffer = AnonymousBuffer::create(byte_count, "media-data");
     let mapping = buffer.as_ref().ok().and_then(|buffer| buffer.map_read_write().ok());
     let (Ok(buffer), Some(mapping)) = (buffer, mapping) else {
         return Err(DecoderError::with_description(

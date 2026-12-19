@@ -9,11 +9,14 @@
 use std::io;
 use std::os::fd::{FromRawFd, OwnedFd};
 
-/// Creates a file that only its descriptors keep alive, to share memory through.
+/// Creates a file that only its descriptors keep alive, to share memory through. The file is named after its purpose,
+/// as Core::System::anon_create() names it.
 #[cfg(target_os = "linux")]
-pub fn create_anonymous_file() -> io::Result<OwnedFd> {
+pub fn create_anonymous_file(purpose: &str) -> io::Result<OwnedFd> {
+    let name = std::ffi::CString::new(format!("lb:{purpose}:{}", std::process::id()))
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     // NB: memfd_create() reads a NUL-terminated name and returns a new descriptor.
-    let fd = unsafe { libc::memfd_create(c"".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+    let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -23,7 +26,7 @@ pub fn create_anonymous_file() -> io::Result<OwnedFd> {
 
 /// Creates a file that only its descriptors keep alive, to share memory through.
 #[cfg(not(target_os = "linux"))]
-pub fn create_anonymous_file() -> io::Result<OwnedFd> {
+pub fn create_anonymous_file(_purpose: &str) -> io::Result<OwnedFd> {
     use std::hash::{BuildHasher, RandomState};
     use std::os::fd::AsRawFd;
 

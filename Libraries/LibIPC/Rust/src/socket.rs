@@ -225,7 +225,7 @@ pub(crate) fn shutdown(socket: RawFd, how: std::net::Shutdown) {
 /// receiver maps it.
 pub(crate) fn copy_payload_to_file(bytes: &[u8]) -> io::Result<std::fs::File> {
     use std::io::Write;
-    let mut file = std::fs::File::from(create_anonymous_file()?);
+    let mut file = std::fs::File::from(create_anonymous_file("ipc-payload")?);
     // NB: A shared memory object of the BSDs grows by truncation only, not by writing past its end.
     file.set_len(bytes.len() as u64)?;
     file.write_all(bytes)?;
@@ -307,7 +307,7 @@ mod tests {
             );
         }
 
-        let sparse = std::fs::File::from(create_anonymous_file().unwrap());
+        let sparse = std::fs::File::from(create_anonymous_file("test").unwrap());
         sparse.set_len(7).unwrap();
         crate::shared_memory::seal(&sparse).unwrap();
         assert_eq!(

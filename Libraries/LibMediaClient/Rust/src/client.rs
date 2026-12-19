@@ -407,7 +407,7 @@ impl Client {
         if !self.is_open() {
             return None;
         }
-        let shared_media = AnonymousBuffer::create(media.len()).ok()?;
+        let shared_media = AnonymousBuffer::create(media.len(), "media-data").ok()?;
         shared_media.map_read_write().ok()?.copy_from(0, media).ok()?;
 
         let request_id = self.allocate_id();
@@ -491,7 +491,7 @@ impl Client {
 
     // The callback runs on this event loop once the server answers, or at once with an error if it cannot be asked.
     pub fn decode_audio_data(&self, data: &[u8], output_sample_rate: u32, callback: DecodeAudioDataCallback) {
-        let shared_data_or_error = AnonymousBuffer::create(data.len());
+        let shared_data_or_error = AnonymousBuffer::create(data.len(), "media-data");
         let shared_data = match shared_data_or_error {
             Ok(shared_data) if self.is_open() => shared_data,
             _ => {

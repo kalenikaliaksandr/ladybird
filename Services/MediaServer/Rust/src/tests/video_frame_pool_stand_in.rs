@@ -115,8 +115,8 @@ impl VideoFramePoolStandIn {
 
         let shared = self.shared.clone();
         let release = move || shared.release_slot(byte_count);
-        let buffer =
-            AnonymousBuffer::create(byte_count).and_then(|buffer| buffer.map_read_write().map(|bytes| (buffer, bytes)));
+        let buffer = AnonymousBuffer::create(byte_count, "test")
+            .and_then(|buffer| buffer.map_read_write().map(|bytes| (buffer, bytes)));
         let Ok((buffer, bytes)) = buffer else {
             release();
             return None;

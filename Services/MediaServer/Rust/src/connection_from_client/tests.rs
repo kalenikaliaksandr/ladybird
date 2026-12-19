@@ -663,7 +663,7 @@ fn a_source_from_a_media_stream_beyond_the_limit_fails() {
 }
 
 fn shared_buffer_holding(data: &[u8]) -> AnonymousBuffer {
-    let buffer = AnonymousBuffer::create(data.len()).unwrap();
+    let buffer = AnonymousBuffer::create(data.len(), "test").unwrap();
     buffer.map_read_write().unwrap().copy_from(0, data).unwrap();
     buffer
 }
@@ -735,7 +735,7 @@ fn audio_data_larger_than_any_array_buffer_fails_to_decode() {
     let byte_count = usize::try_from(MAXIMUM_MEDIA_DATA_BYTES + 1).unwrap();
     renderer.post(messages::DecodeAudioData {
         request_id: 7,
-        data: AnonymousBuffer::create(byte_count).unwrap(),
+        data: AnonymousBuffer::create(byte_count, "test").unwrap(),
         output_sample_rate: 8000,
     });
     let failure = renderer.wait_for(&server.event_loop, |message| match message {
@@ -752,7 +752,7 @@ fn empty_audio_data_fails_to_decode() {
     let (_, controller_peer) = server.connect_controller();
     let (_, mut renderer) = server.connect_renderer(&controller_peer);
 
-    let Ok(empty) = AnonymousBuffer::create(0) else {
+    let Ok(empty) = AnonymousBuffer::create(0, "test") else {
         return;
     };
     renderer.post(messages::DecodeAudioData {
@@ -851,7 +851,7 @@ fn media_without_a_readable_video_track_is_demuxed_to_no_frames() {
     let (_, controller_peer) = server.connect_controller();
     let (_, mut renderer) = server.connect_renderer(&controller_peer);
 
-    let too_large = AnonymousBuffer::create(usize::try_from(MAXIMUM_MEDIA_DATA_BYTES + 1).unwrap()).unwrap();
+    let too_large = AnonymousBuffer::create(usize::try_from(MAXIMUM_MEDIA_DATA_BYTES + 1).unwrap(), "test").unwrap();
     let mut truncated = read_test_file("vp9_in_webm.webm");
     truncated.truncate(truncated.len() / 2);
     let mut unreadable = vec![
@@ -860,7 +860,7 @@ fn media_without_a_readable_video_track_is_demuxed_to_no_frames() {
         shared_buffer_holding(&truncated),
         too_large,
     ];
-    if let Ok(empty) = AnonymousBuffer::create(0) {
+    if let Ok(empty) = AnonymousBuffer::create(0, "test") {
         unreadable.push(empty);
     }
     for (request_id, media) in (20..).zip(unreadable) {

@@ -300,7 +300,7 @@ impl SharedAudioFrameRingWriter {
         assert!(minimum_frame_capacity > 0);
 
         let frame_capacity = round_up_to_a_power_of_two(minimum_frame_capacity as u64)?;
-        let buffer = AnonymousBuffer::create(buffer_size_for(frame_capacity, channel_count)?)?;
+        let buffer = AnonymousBuffer::create(buffer_size_for(frame_capacity, channel_count)?, "audio-ring")?;
         let mapping = buffer.map_read_write()?;
         let writer = Self {
             ring: SharedAudioFrameRing {
@@ -496,7 +496,7 @@ mod tests {
     }
 
     fn create_producer_buffer(sample_rate: u32, channel_count: u32, frame_capacity: usize) -> AnonymousBuffer {
-        let buffer = AnonymousBuffer::create(buffer_size_for(frame_capacity, channel_count)).unwrap();
+        let buffer = AnonymousBuffer::create(buffer_size_for(frame_capacity, channel_count), "test").unwrap();
         write_header(&buffer, sample_rate, channel_count, frame_capacity as u64);
         buffer
     }
@@ -568,7 +568,7 @@ mod tests {
         assert!(SharedAudioFrameRing::create(truncated).is_err());
 
         // A buffer with no header to speak of.
-        let zeroed = AnonymousBuffer::create(4096).unwrap();
+        let zeroed = AnonymousBuffer::create(4096, "test").unwrap();
         assert!(SharedAudioFrameRing::create(zeroed).is_err());
 
         // A power-of-two capacity whose size in bytes wraps around to nothing.
@@ -597,7 +597,7 @@ mod tests {
 
     #[test]
     fn a_buffer_smaller_than_the_header_is_refused() {
-        let buffer = AnonymousBuffer::create(SAMPLES_OFFSET).unwrap();
+        let buffer = AnonymousBuffer::create(SAMPLES_OFFSET, "test").unwrap();
         write_header(&buffer, SAMPLE_RATE, CHANNEL_COUNT, 1);
         let short_claim = claiming_size(&buffer, SAMPLES_OFFSET as u64 - 1);
         assert_eq!(
@@ -656,7 +656,7 @@ mod tests {
 
     #[test]
     fn a_buffer_larger_than_its_frames_need_is_accepted() {
-        let buffer = AnonymousBuffer::create(buffer_size_for(16, CHANNEL_COUNT) + 3).unwrap();
+        let buffer = AnonymousBuffer::create(buffer_size_for(16, CHANNEL_COUNT) + 3, "test").unwrap();
         write_header(&buffer, SAMPLE_RATE, CHANNEL_COUNT, 16);
         let ring = SharedAudioFrameRing::create(buffer).unwrap();
         assert_eq!(ring.frame_capacity(), 16);

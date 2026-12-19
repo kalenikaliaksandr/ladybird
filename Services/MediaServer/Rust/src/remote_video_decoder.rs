@@ -1107,7 +1107,7 @@ impl RemoteVideoDecoder {
                         "A coded video frame is too large to submit",
                     ));
                 }
-                let ring = libmedia_rust::decoder_try_alloc!(AnonymousBuffer::create(ring_size));
+                let ring = libmedia_rust::decoder_try_alloc!(AnonymousBuffer::create(ring_size, "media-data"));
                 self.ring = Some(libmedia_rust::decoder_try_alloc!(ring.map_read_write()));
                 self.ring_serial = self.ring_serial.wrapping_add(1);
 

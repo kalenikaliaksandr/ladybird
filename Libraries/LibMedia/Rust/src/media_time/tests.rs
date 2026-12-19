@@ -28,7 +28,7 @@ struct MediaTimeDataInBuffer {
 
 impl MediaTimeDataInBuffer {
     fn create() -> Self {
-        let buffer = AnonymousBuffer::create(size_of::<MediaTimeData>()).unwrap();
+        let buffer = AnonymousBuffer::create(size_of::<MediaTimeData>(), "test").unwrap();
         let mapping = buffer.map_read_write().unwrap();
         // SAFETY: The mapping is new, aligned to a page and of the data's size, and nothing else reaches it yet.
         unsafe { mapping.as_mut_ptr().cast::<MediaTimeData>().write(MediaTimeData::new()) };
@@ -413,7 +413,7 @@ fn records_of_no_known_mode_or_progression_read_as_their_anchor() {
 #[test]
 fn readers_refuse_buffers_that_cannot_hold_a_clock() {
     assert!(MediaTimeReader::create(AnonymousBuffer::empty()).is_err());
-    let too_small = AnonymousBuffer::create(size_of::<MediaTimeData>() - 1).unwrap();
+    let too_small = AnonymousBuffer::create(size_of::<MediaTimeData>() - 1, "test").unwrap();
     assert!(MediaTimeReader::create(too_small).is_err());
 }
 

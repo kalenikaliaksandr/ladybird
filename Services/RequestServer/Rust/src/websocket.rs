@@ -167,7 +167,7 @@ impl Drop for SharedMemoryMapping {
 #[cfg(unix)]
 fn anonymous_buffer_with(bytes: &[u8]) -> std::io::Result<Core_AnonymousBuffer> {
     // NB: The receiver seals the size of the memory where the system supports it, so it is not sealed here.
-    let file = std::fs::File::from(libipc_rust::create_anonymous_file()?);
+    let file = std::fs::File::from(libipc_rust::create_anonymous_file("websocket")?);
     file.set_len(bytes.len() as u64)?;
     #[cfg(target_os = "linux")]
     std::os::unix::fs::FileExt::write_all_at(&file, bytes, 0)?;

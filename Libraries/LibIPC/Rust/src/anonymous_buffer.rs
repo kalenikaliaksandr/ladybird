@@ -75,7 +75,7 @@ mod tests {
 
     #[test]
     fn what_is_written_to_a_buffer_is_read_where_it_arrives() {
-        let buffer = AnonymousBuffer::create(10_000).unwrap();
+        let buffer = AnonymousBuffer::create(10_000, "test").unwrap();
         let writable = buffer.map_read_write().unwrap();
         assert_eq!(writable.to_vec(), vec![0; 10_000]);
         writable.copy_from(9_995, b"hello").unwrap();
@@ -96,7 +96,7 @@ mod tests {
 
     #[test]
     fn a_buffer_that_is_sent_by_reference_shares_its_memory() {
-        let buffer = AnonymousBuffer::create(16).unwrap();
+        let buffer = AnonymousBuffer::create(16, "test").unwrap();
         let mut encoder = Encoder::new();
         encoder.encode(&buffer).unwrap();
         let (bytes, attachments) = encoder.finish();
@@ -111,7 +111,7 @@ mod tests {
     fn a_buffer_that_claims_more_memory_than_it_has_is_not_mapped() {
         let AnonymousBuffer {
             shared_memory: Some((size, handle)),
-        } = AnonymousBuffer::create(4096).unwrap()
+        } = AnonymousBuffer::create(4096, "test").unwrap()
         else {
             panic!("a created buffer has memory");
         };

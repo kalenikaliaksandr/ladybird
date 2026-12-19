@@ -30,7 +30,7 @@ fn metadata(size: IntSize) -> VideoFrameMetadata {
 }
 
 fn buffer_pixels(size: usize) -> VideoFramePixels {
-    VideoFramePixels::SharedMemory(AnonymousBuffer::create(size).unwrap())
+    VideoFramePixels::SharedMemory(AnonymousBuffer::create(size, "test").unwrap())
 }
 
 fn counting_release_callback() -> (Arc<AtomicUsize>, Option<VideoFrameReleaseCallback>) {
@@ -127,7 +127,7 @@ fn an_identity_matrix_on_subsampled_planes_is_a_mislabel() {
 
 #[test]
 fn a_received_frame_is_made_of_a_buffer_that_holds_its_planes() {
-    let sent_buffer = AnonymousBuffer::create(129).unwrap();
+    let sent_buffer = AnonymousBuffer::create(129, "test").unwrap();
     let sent_mapping = sent_buffer.map_read_write().unwrap();
     sent_mapping.copy_from(0, &[0x33; 129]).unwrap();
     let received_pixels = VideoFramePixels::SharedMemory(duplicate_anonymous_buffer(&sent_buffer).unwrap());
@@ -227,7 +227,7 @@ fn a_received_frame_that_its_pixels_could_not_hold_is_refused_and_released() {
 fn a_received_buffer_that_claims_more_memory_than_it_has_is_refused() {
     let AnonymousBuffer {
         shared_memory: Some((size, file)),
-    } = AnonymousBuffer::create(129).unwrap()
+    } = AnonymousBuffer::create(129, "test").unwrap()
     else {
         panic!("a created buffer has memory");
     };

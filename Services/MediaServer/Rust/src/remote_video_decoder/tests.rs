@@ -634,7 +634,7 @@ impl DecoderSessionThread {
         let metadata = VideoFrameMetadata::for_frame(&frame);
         let mut pixels = frame.storage().pixels().duplicate().unwrap();
         if SEND_THE_NEXT_FRAME_WITHOUT_ITS_PIXELS.swap(false, Ordering::SeqCst) {
-            pixels = VideoFramePixels::SharedMemory(AnonymousBuffer::create(1).unwrap());
+            pixels = VideoFramePixels::SharedMemory(AnonymousBuffer::create(1, "test").unwrap());
         }
 
         // The frame is held before the client hears of it, so that its release cannot arrive first.
@@ -1955,7 +1955,8 @@ fn a_frame_for_a_decoder_that_is_not_known_is_released_at_once() {
                 false,
             )
             .unwrap();
-            let pixels = VideoFramePixels::SharedMemory(AnonymousBuffer::create(layout.total_byte_count).unwrap());
+            let pixels =
+                VideoFramePixels::SharedMemory(AnonymousBuffer::create(layout.total_byte_count, "test").unwrap());
             let frame = Arc::new(VideoFrame::new(
                 Duration::zero(),
                 TEST_FRAME_DURATION,

@@ -100,7 +100,7 @@ fn wraparound_keeps_only_newest_timings() {
 // same memory, as another process would.
 #[test]
 fn ring_is_readable_through_a_second_mapping() {
-    let writer_buffer = AnonymousBuffer::create(size_of::<AudioBlockTimingRing>()).unwrap();
+    let writer_buffer = AnonymousBuffer::create(size_of::<AudioBlockTimingRing>(), "test").unwrap();
     let writer_mapping = writer_buffer.map_read_write().unwrap();
     // SAFETY: The mapping is new, aligned to a page and of the ring's size, and nothing else reaches it yet.
     unsafe {

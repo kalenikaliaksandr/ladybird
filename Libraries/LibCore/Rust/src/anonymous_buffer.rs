@@ -52,10 +52,10 @@ impl AnonymousBuffer {
         Self { shared_memory: None }
     }
 
-    // The new memory holds zeros.
-    pub fn create(size: usize) -> io::Result<Self> {
+    // The new memory holds zeros. See Core::System::anon_create() for the purposes.
+    pub fn create(size: usize, purpose: &str) -> io::Result<Self> {
         Ok(Self {
-            shared_memory: Some((size as u64, platform::create_shared_memory(size)?)),
+            shared_memory: Some((size as u64, platform::create_shared_memory(size, purpose)?)),
         })
     }
 
@@ -202,8 +202,8 @@ mod platform {
 
     use super::Access;
 
-    pub fn create_shared_memory(size: usize) -> io::Result<OwnedFd> {
-        let file = std::fs::File::from(crate::system::create_anonymous_file()?);
+    pub fn create_shared_memory(size: usize, purpose: &str) -> io::Result<OwnedFd> {
+        let file = std::fs::File::from(crate::system::create_anonymous_file(purpose)?);
         file.set_len(size as u64)?;
         Ok(file.into())
     }
@@ -301,7 +301,7 @@ mod platform {
 
     use super::Access;
 
-    pub fn create_shared_memory(size: usize) -> io::Result<OwnedHandle> {
+    pub fn create_shared_memory(size: usize, _purpose: &str) -> io::Result<OwnedHandle> {
         // CreateFileMapping rejects a zero-size mapping backed by INVALID_HANDLE_VALUE, so allocate at least one byte
         // and track the logical size separately.
         let section_size = size.max(1) as u64;
@@ -361,7 +361,7 @@ mod tests {
 
     #[test]
     fn what_is_written_to_a_buffer_is_read_through_a_duplicate_of_it() {
-        let buffer = AnonymousBuffer::create(10_000).unwrap();
+        let buffer = AnonymousBuffer::create(10_000, "test").unwrap();
         let writable = buffer.map_read_write().unwrap();
         assert_eq!(writable.to_vec(), vec![0; 10_000]);
         writable.copy_from(9_995, b"hello").unwrap();
@@ -382,7 +382,7 @@ mod tests {
 
     #[test]
     fn copies_stay_within_the_mapping() {
-        let buffer = AnonymousBuffer::create(8).unwrap();
+        let buffer = AnonymousBuffer::create(8, "test").unwrap();
         let mapping = buffer.map_read_write().unwrap();
         mapping.copy_from(8, &[]).unwrap();
         mapping.copy_to(0, &mut [0; 8]).unwrap();
@@ -396,7 +396,7 @@ mod tests {
     fn a_buffer_that_claims_more_memory_than_it_has_is_not_mapped() {
         let AnonymousBuffer {
             shared_memory: Some((size, shared_memory)),
-        } = AnonymousBuffer::create(4096).unwrap()
+        } = AnonymousBuffer::create(4096, "test").unwrap()
         else {
             panic!("a created buffer has memory");
         };
@@ -436,7 +436,7 @@ mod tests {
 
     #[test]
     fn a_mapping_is_copied_into_a_new_vector() {
-        let buffer = AnonymousBuffer::create(10_000).unwrap();
+        let buffer = AnonymousBuffer::create(10_000, "test").unwrap();
         let writable = buffer.map_read_write().unwrap();
         writable.copy_from(9_995, b"hello").unwrap();
         let bytes = buffer.map_read_only().unwrap().try_to_vec().unwrap();
@@ -448,7 +448,7 @@ mod tests {
 
     #[test]
     fn a_buffer_that_holds_nothing_maps_to_nothing() {
-        for buffer in [AnonymousBuffer::empty(), AnonymousBuffer::create(0).unwrap()] {
+        for buffer in [AnonymousBuffer::empty(), AnonymousBuffer::create(0, "test").unwrap()] {
             assert_eq!(buffer.size(), 0);
             let mapping = buffer.map_read_write().unwrap();
             assert!(mapping.is_empty());
@@ -459,7 +459,7 @@ mod tests {
 
     #[test]
     fn a_populated_mapping_reads_as_it_did() {
-        let buffer = AnonymousBuffer::create(3 * 16384).unwrap();
+        let buffer = AnonymousBuffer::create(3 * 16384, "test").unwrap();
         let writable_mapping = buffer.map_read_write().unwrap();
         // SAFETY: The offset is within the mapping.
         unsafe { writable_mapping.as_mut_ptr().add(2 * 16384).write(7) };

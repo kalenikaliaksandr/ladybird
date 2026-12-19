@@ -170,7 +170,7 @@ fn decoded_audio_that_does_not_fit_its_buffer_is_refused() {
     let requests = take_posted::<media_server::messages::DecodeAudioData>();
     assert_eq!(requests.len(), 2);
 
-    let undersized_samples = AnonymousBuffer::create(4).unwrap();
+    let undersized_samples = AnonymousBuffer::create(4, "test").unwrap();
     dispatch_from_server(
         &client,
         media_client::messages::AudioDataDecoded {
@@ -181,7 +181,7 @@ fn decoded_audio_that_does_not_fit_its_buffer_is_refused() {
             planar_samples: undersized_samples,
         },
     );
-    let samples = AnonymousBuffer::create(32).unwrap();
+    let samples = AnonymousBuffer::create(32, "test").unwrap();
     dispatch_from_server(
         &client,
         media_client::messages::AudioDataDecoded {
@@ -215,7 +215,7 @@ fn decoded_audio_outside_the_limits_is_refused() {
                 sample_rate,
                 channel_count,
                 frame_count,
-                planar_samples: AnonymousBuffer::create(usize::try_from(byte_count).unwrap()).unwrap(),
+                planar_samples: AnonymousBuffer::create(usize::try_from(byte_count).unwrap(), "test").unwrap(),
             },
         );
         result.take().unwrap().map_err(|error| error.category())
@@ -269,7 +269,7 @@ fn messages_reach_the_playback_manager_of_their_session() {
 }
 
 fn shared_buffer_holding(data: &[u8]) -> AnonymousBuffer {
-    let buffer = AnonymousBuffer::create(data.len()).unwrap();
+    let buffer = AnonymousBuffer::create(data.len(), "test").unwrap();
     buffer.map_read_write().unwrap().copy_from(0, data).unwrap();
     buffer
 }
@@ -324,7 +324,8 @@ fn a_demux_reply_that_does_not_add_up_gives_no_frames() {
     assert!(demuxed_video_frames_from_reply(missing_data).is_none());
 
     let mut too_large = demux_reply(vec![MAXIMUM_MEDIA_DATA_BYTES, 1], b"");
-    too_large.frame_data = AnonymousBuffer::create(usize::try_from(MAXIMUM_MEDIA_DATA_BYTES + 1).unwrap()).unwrap();
+    too_large.frame_data =
+        AnonymousBuffer::create(usize::try_from(MAXIMUM_MEDIA_DATA_BYTES + 1).unwrap(), "test").unwrap();
     assert!(demuxed_video_frames_from_reply(too_large).is_none());
 }
 

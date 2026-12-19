@@ -139,7 +139,7 @@ impl Drop for MappedPayload {
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn create_unsealed_file_holding(bytes: &[u8]) -> std::fs::File {
     use std::io::Write;
-    let mut file = std::fs::File::from(libcore_rust::system::create_anonymous_file().unwrap());
+    let mut file = std::fs::File::from(libcore_rust::system::create_anonymous_file("test").unwrap());
     file.write_all(bytes).unwrap();
     file
 }
