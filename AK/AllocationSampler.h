@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/Noncopyable.h>
 #include <AK/Span.h>
 #include <AK/StringView.h>
 #include <AK/Types.h>
@@ -102,6 +103,17 @@ void for_each_row(void (*visit)(Row const&, void* context), void* context);
 
 // Visits the memory that the profiler mapped for its tables.
 void for_each_own_mapping(void (*visit)(FlatPtr start, size_t size, void* context), void* context);
+
+// Leaves the allocations of the calling thread out of the samples while it lives, such as those that a snapshot makes
+// for itself. Frees of sampled allocations still count. Nests.
+class SuspendOnCurrentThread {
+    AK_MAKE_NONCOPYABLE(SuspendOnCurrentThread);
+    AK_MAKE_NONMOVABLE(SuspendOnCurrentThread);
+
+public:
+    SuspendOnCurrentThread();
+    ~SuspendOnCurrentThread();
+};
 
 namespace Detail {
 

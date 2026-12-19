@@ -195,6 +195,8 @@ void StatsLog::take_snapshot(StringView request_line)
             m_snapshot_hooks.release_for_floor();
         release_process_memory_for_floor();
     }
+    // NB: The snapshot frees what it allocates before the next one, so samples of it would only stand in the way.
+    AK::AllocationSampler::SuspendOnCurrentThread suspension;
     JsonObject data;
     add_process_memory(data);
     if (m_snapshot_hooks.add_data)
@@ -365,6 +367,7 @@ static void add_allocation_samples(JsonObject& data)
 
 void StatsLog::add_process_memory([[maybe_unused]] JsonObject& data)
 {
+    AK::AllocationSampler::SuspendOnCurrentThread suspension;
 #ifdef HAVE_MIMALLOC
     mi_stats_t stats {};
     mi_stats_get(sizeof(stats), &stats);

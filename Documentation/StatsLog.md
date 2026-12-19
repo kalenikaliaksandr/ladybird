@@ -292,7 +292,8 @@ sample records the call stack by walking frame pointers within the stack of its 
 partition and the usable size. A free of a sampled allocation removes it again; a reallocation counts as a free and
 an allocation. Code without frame pointers, such as some system libraries and generated code, can end a stack early.
 
-While sampling is off, an allocation or a free reads one more flag. While it is on, each allocation counts down, each
+A snapshot leaves the allocations that it makes for itself out of the samples, since it frees them before the next
+one; frees of sampled allocations still count. While sampling is off, an allocation or a free reads one more flag. While it is on, each allocation counts down, each
 free looks its address up in the table of live samples, and each sample walks the stack and takes a lock. The tables
 live in memory that the profiler maps itself.
 

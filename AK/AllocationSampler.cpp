@@ -60,6 +60,10 @@ void for_each_own_mapping(void (*)(FlatPtr, size_t, void*), void*)
 {
 }
 
+SuspendOnCurrentThread::SuspendOnCurrentThread() = default;
+
+SuspendOnCurrentThread::~SuspendOnCurrentThread() = default;
+
 void Detail::did_allocate(void*, size_t, HeapPartition)
 {
 }
@@ -248,6 +252,7 @@ struct ThreadState {
     bool has_stack_top { false };
     bool is_sampling { false };
     u8 thread_name { 0 };
+    u32 suspensions { 0 };
     char cached_thread_name[thread_name_size] {};
 };
 
@@ -649,6 +654,8 @@ void Detail::did_allocate(void* pointer, size_t size, HeapPartition partition)
     if (!pointer || !mean_interval)
         return;
     auto& thread = s_thread;
+    if (thread.suspensions) [[unlikely]]
+        return;
     float weight = 1;
     if (size < s_large_allocation_size) {
         auto bytes = static_cast<i64>(max<size_t>(size, 1));
@@ -777,6 +784,16 @@ void for_each_row(void (*visit)(Row const&, void*), void* context)
         row.peak = figures(peak_figures);
         visit(row, context);
     }
+}
+
+SuspendOnCurrentThread::SuspendOnCurrentThread()
+{
+    ++s_thread.suspensions;
+}
+
+SuspendOnCurrentThread::~SuspendOnCurrentThread()
+{
+    --s_thread.suspensions;
 }
 
 void for_each_own_mapping(void (*visit)(FlatPtr, size_t, void*), void* context)
