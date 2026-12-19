@@ -91,9 +91,21 @@ EXPLANATIONS: dict[str, str] = {
     "mimalloc": (
         "Memory of mimalloc, the allocator of AK and of Rust code: mappings inside the arenas that the process reports "
         "in its snapshot, and mappings named [anon:mimalloc] where the kernel names mappings. Huge allocations and "
-        "metadata that mimalloc maps outside its arenas are in other-anonymous unless the kernel names them. Children "
-        "are the bytes that in-process reporters count (requested bytes), then allocator-free, lazy-free and "
-        "unattributed."
+        "metadata that mimalloc maps outside its arenas are in other-anonymous unless the kernel names them. With "
+        "allocation samples, the children are the sampled live bytes of each area (sampled), the free space of the "
+        "heaps of the main thread (allocator-free) and of the other threads (thread-heaps-free), lazy-free and "
+        "unattributed; the in-process reporters, which count some of the same bytes, are in the reports command. "
+        "Without samples, the children are the bytes that the reporters count, then allocator-free, "
+        "thread-heaps-free, lazy-free and unattributed."
+    ),
+    "mimalloc/thread-heaps-free": (
+        "Committed minus used bytes of the mimalloc pages of the heaps of threads other than the main thread, by "
+        "thread family, as each thread last reported them: when it collected its heaps going idle, or when it "
+        "exited ((exited); mimalloc can give the pages of a thread that exited to another thread, which then counts "
+        "them too). A figure can be old: the reports command and the attribute oldest_report_age_s give the age. The "
+        "reported free space can include pages that are lazy-free, so the leaves share out at most what is left after "
+        "the sampled bytes, allocator-free and lazy-free; reported_bytes has the full figure. Threads that never "
+        "collect their heaps do not report; the reports command lists them."
     ),
     "mimalloc/style": (
         "What the style memory report of each document counts, summed over the documents of the process: the style "
@@ -111,17 +123,16 @@ EXPLANATIONS: dict[str, str] = {
     "mimalloc/sampled": (
         "Live allocations that the allocation sampler saw, by area, as usable bytes estimated from the samples "
         "(count: estimated allocations). Each stack gets the area of the first frame above the allocator and "
-        "container plumbing that an area rule matches (see stacks --by area and the explanation of each area). Areas "
-        "that a reporter above counts exactly (style, layout, gc-cell-external) are not repeated here; section 2 of the "
-        "summary compares each such reporter with its sampled area. What a snapshot allocates for itself before it "
-        "reads the samples is left out. Allocations made before sampling started, such as "
-        "those a renderer inherits from the zygote, are not sampled. Estimates carry sampling error (see the standard "
-        "errors that stacks prints)."
+        "container plumbing that an area rule matches (see stacks --by area and the explanation of each area). The "
+        "reports command and the summary compare the reporters that count style, layout and gc-cell-external exactly "
+        "with their sampled areas. What a snapshot allocates for itself is left out. Allocations made before sampling "
+        "started, such as those a renderer inherits from the zygote, are not sampled. Estimates carry sampling error "
+        "(see the standard errors that stacks prints)."
     ),
     "mimalloc/allocator-free": (
         "Committed minus used bytes of the mimalloc pages of the heaps of the main thread (all partitions), as "
-        "mi_heap_visit_blocks() reports them. Free space in the heaps of other threads is not reachable from the main "
-        "thread and stays in unattributed."
+        "mi_heap_visit_blocks() reports them at the snapshot. The other threads report their own heaps "
+        "(thread-heaps-free)."
     ),
     "mimalloc/lazy-free": (
         "Pages that the allocator gave back with MADV_FREE: still resident and charged until the kernel needs memory."
@@ -129,8 +140,8 @@ EXPLANATIONS: dict[str, str] = {
     "mimalloc/unattributed": (
         "The rest of mimalloc memory: allocations older than the start of allocation sampling (for a renderer copied "
         "from the zygote, what the zygote allocated), allocations that no reporter counts where sampling is off, free "
-        "space in the heaps of threads other than the main thread, allocator metadata, and sampling error. Negative "
-        "means the reporters and samples count more than is there."
+        "space in the heaps of threads that did not report it, allocator metadata, and sampling error. Negative means "
+        "the reporters and samples count more than is there."
     ),
     "allocation-sampler": (
         "The tables of the allocation sampler: mappings that the process reports in its snapshot, or that the kernel "
@@ -933,6 +944,8 @@ class Child:
     unit: str = ""
     # Free space that the allocator counts whether or not its pages are resident, so it gets at most what is left.
     capped: bool = False
+    # How old the figure was at the snapshot, in seconds, where it comes from an earlier report.
+    age: Optional[float] = None
 
 
 @dataclass
@@ -1168,14 +1181,12 @@ def memfd_purpose(name: str) -> tuple[str, Optional[int]]:
     return "library:" + inner, None
 
 
-def children_from_snapshot(view: ProcessView) -> dict[str, tuple[list[Child], Optional[Child]]]:
-    """The in-process reports of a process, by bucket: requested-byte children and allocator free space."""
-    result: dict[str, tuple[list[Child], Optional[Child]]] = {}
+def reporter_children(view: ProcessView) -> list[Child]:
+    """What the in-process reporters of a process count as requested bytes of mimalloc, by reporter and owner."""
     if view.snapshot is None:
-        return result
+        return []
     data = view.snapshot.get("data", {})
-
-    mimalloc_children: list[Child] = []
+    children: list[Child] = []
     style: dict[str, float] = {}
     layout: dict[str, float] = {}
     styled_elements = 0
@@ -1188,14 +1199,59 @@ def children_from_snapshot(view: ProcessView) -> dict[str, tuple[list[Child], Op
             layout[owner] = layout.get(owner, 0) + value
         live_rows += document.get("layout", {}).get("liveRows", 0)
     for owner, value in style.items():
-        mimalloc_children.append(Child(f"style/{owner}", value, styled_elements, "styled elements"))
+        children.append(Child(f"style/{owner}", value, styled_elements, "styled elements"))
     for owner, value in layout.items():
-        mimalloc_children.append(Child(f"layout/{owner}", value, live_rows, "live layout rows"))
+        children.append(Child(f"layout/{owner}", value, live_rows, "live layout rows"))
     gc = data.get("gc")
     if gc:
         external = sum(allocator.get("external_bytes", 0) for allocator in gc.get("allocators", []))
         if external:
-            mimalloc_children.append(Child("gc-cell-external", external))
+            children.append(Child("gc-cell-external", external))
+    return children
+
+
+def thread_heap_reports(view: ProcessView) -> list[dict[str, Any]]:
+    """The heaps of the threads other than the main one, as each thread last reported them, with the age of the report
+    at the snapshot in seconds and the free bytes."""
+    if view.snapshot is None:
+        return []
+    reports = []
+    snapshot_ns = view.snapshot.get("time_ns", 0)
+    for report in view.snapshot.get("data", {}).get("mimalloc", {}).get("thread_heaps", []):
+        heaps = report.get("heaps", {}).values()
+        reports.append(
+            {
+                "thread": report.get("thread", ""),
+                "family": thread_family(report.get("thread", "")) or "?",
+                "exited": bool(report.get("exited")),
+                "age": (snapshot_ns - report.get("time_ns", snapshot_ns)) / 1e9,
+                "committed": sum(heap.get("committed", 0) for heap in heaps),
+                "free": sum(heap.get("committed", 0) - heap.get("used", 0) for heap in heaps),
+            }
+        )
+    return reports
+
+
+def children_from_snapshot(view: ProcessView, has_samples: bool) -> dict[str, tuple[list[Child], Optional[Child]]]:
+    """The in-process reports of a process, by bucket: requested-byte children and allocator free space. With samples,
+    the children of mimalloc are the sampled areas (added later), so the reporters, which overlap them, stay out."""
+    result: dict[str, tuple[list[Child], Optional[Child]]] = {}
+    if view.snapshot is None:
+        return result
+    data = view.snapshot.get("data", {})
+
+    mimalloc_children: list[Child] = [] if has_samples else reporter_children(view)
+    families: dict[str, list[float]] = {}
+    for report in thread_heap_reports(view):
+        name = report["family"] + (" (exited)" if report["exited"] else "")
+        entry = families.setdefault(name, [0.0, 0, 0.0])
+        entry[0] += report["free"]
+        entry[1] += 1
+        entry[2] = max(entry[2], report["age"])
+    for name, (free, threads, age) in families.items():
+        mimalloc_children.append(
+            Child(f"thread-heaps-free/{name}", free, int(threads), "threads", capped=True, age=age)
+        )
     mimalloc = data.get("mimalloc", {})
     main_thread_free = None
     heaps = mimalloc.get("main_thread_heaps", {})
@@ -1204,6 +1260,7 @@ def children_from_snapshot(view: ProcessView) -> dict[str, tuple[list[Child], Op
         main_thread_free = Child("allocator-free", free)
     result["mimalloc"] = (mimalloc_children, main_thread_free)
 
+    gc = data.get("gc")
     if gc:
         allocators: dict[str, list[float]] = {}
         free_slots = 0
@@ -1240,14 +1297,15 @@ def add_sampled_children(
     areas: dict[str, Group],
     checks: list[tuple[str, str, str, str]],
 ) -> None:
-    """Adds the sampled live bytes of each area to the mimalloc bucket, except for the areas that a reporter counts,
-    which get a check of the reporter against the samples instead."""
+    """Adds the sampled live bytes of each area to the mimalloc bucket, and a check of each reporter against the samples
+    of its area."""
     if not areas:
         return
     children, allocator_free = children_by_bucket.get("mimalloc", ([], None))
+    reporters = reporter_children(view)
     for area, group in sorted(areas.items(), key=lambda item: -item[1].bytes):
         prefix = REPORTED_AREAS.get(area)
-        reported = [child for child in children if prefix and (child.name == prefix or child.name.startswith(prefix))]
+        reported = [child for child in reporters if prefix and (child.name == prefix or child.name.startswith(prefix))]
         if reported:
             total = sum(child.bytes for child in reported)
             checks.append(
@@ -1259,7 +1317,6 @@ def add_sampled_children(
                     f"(SE {mib(standard_error(group.variance))}, {group.samples} samples)",
                 )
             )
-            continue
         if group.samples:
             children.append(Child(f"sampled/{area}", group.bytes, round(group.count), "allocations"))
     children_by_bucket["mimalloc"] = (children, allocator_free)
@@ -1381,7 +1438,7 @@ def build_phase(
     leaves: dict[str, dict[str, Any]] = {}
     checks: list[tuple[str, str, str, str]] = []
     for view in views:
-        children_by_bucket = children_from_snapshot(view)
+        children_by_bucket = children_from_snapshot(view, bool(areas.get(view.key)))
         add_sampled_children(phase, view, children_by_bucket, areas.get(view.key, {}), checks)
         for bucket_name, bucket in view.buckets.items():
             base = f"{view.key}/{bucket_name}"
@@ -1400,8 +1457,9 @@ def build_phase(
                 continue
             requested = 0.0
             for child in children:
-                add_leaf(leaves, f"{base}/{child.name}", child.bytes, child.count, child.unit)
-                requested += child.bytes
+                if not child.capped:
+                    add_leaf(leaves, f"{base}/{child.name}", child.bytes, child.count, child.unit)
+                    requested += child.bytes
             if allocator_free is not None:
                 free = allocator_free.bytes
                 attributes = None
@@ -1410,6 +1468,18 @@ def build_phase(
                     attributes = {"reported_bytes": allocator_free.bytes}
                 add_leaf(leaves, f"{base}/{allocator_free.name}", free, attributes=attributes)
                 requested += free
+            # NB: Free space that other threads reported can overlap lazy-free pages, and it gets what is left, shared
+            #     out in proportion.
+            capped = [child for child in children if child.capped]
+            reported = sum(child.bytes for child in capped)
+            room = max(0.0, bucket.pss - requested - bucket.lazy_free)
+            for child in capped:
+                share = child.bytes * min(1.0, room / reported) if reported > 0 else 0.0
+                attributes = {"reported_bytes": child.bytes}
+                if child.age is not None:
+                    attributes["oldest_report_age_s"] = round(child.age, 1)
+                add_leaf(leaves, f"{base}/{child.name}", share, child.count, child.unit, attributes=attributes)
+                requested += share
             add_leaf(leaves, base + "/lazy-free", bucket.lazy_free)
             rest = bucket.pss - requested - bucket.lazy_free
             add_leaf(leaves, base + "/unattributed", rest)
@@ -2692,6 +2762,9 @@ create table vmas (phase text, process text, start text, end text, perms text, n
     pss real, bucket text);
 create table footprints (time_ns integer, role text, pid integer, pss integer, rss integer, pss_anon integer,
     lazy_free integer, poll integer);
+create table reports (phase text, process text, reporter text, owner text, bytes real, count integer, unit text);
+create table thread_heaps (phase text, process text, thread text, family text, exited integer, age_s real,
+    committed real, free real);
 create table allocation_frames (frame integer primary key, module text, address integer, unique (module, address));
 create table allocation_symbols (module text, address integer, frames text, primary key (module, address));
 create table allocation_stacks (phase text, process text, stack integer, frames text, primary key (phase, process, stack));
@@ -2867,6 +2940,26 @@ def build_database(directory: Path) -> None:
                     )
             for key, value in facts_rows:
                 database.execute("insert into process_facts values (?, ?, ?, ?)", (phase, view.key, key, value))
+            for child in reporter_children(view):
+                reporter, _, owner = child.name.partition("/")
+                database.execute(
+                    "insert into reports values (?, ?, ?, ?, ?, ?, ?)",
+                    (phase, view.key, reporter, owner, child.bytes, child.count, child.unit),
+                )
+            for report in thread_heap_reports(view):
+                database.execute(
+                    "insert into thread_heaps values (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        phase,
+                        view.key,
+                        report["thread"],
+                        report["family"],
+                        int(report["exited"]),
+                        report["age"],
+                        report["committed"],
+                        report["free"],
+                    ),
+                )
             if abs(total - leaf_total) > 4096:
                 database.execute(
                     "insert into checks values (?, ?, ?, ?)",
@@ -3772,6 +3865,95 @@ def command_files(arguments: argparse.Namespace) -> None:
         print(f"({len(shared) - arguments.top} more, {mib(sum(row[1] for row in shared[arguments.top :]))} MiB)")
 
 
+def command_reports(arguments: argparse.Namespace) -> None:
+    directory, database = open_run(arguments.run)
+    phases = phases_of(database)
+    phase = arguments.phase or default_phase(phases)
+    where = "phase = ?" + (" and process = ?" if arguments.process else "")
+    parameters: tuple[str, ...] = (phase, arguments.process) if arguments.process else (phase,)
+    rows = database.execute(
+        f"select process, reporter, owner, bytes, count, unit from reports where {where} order by process, reporter, "
+        "bytes desc",
+        parameters,
+    ).fetchall()
+    print(
+        f"In-process reporters at {phase}, MiB: what each reporter counts exactly, by owner. With allocation samples "
+        "these are not in the tree, since the sampled areas count the same bytes; the check line compares them."
+    )
+    checks = {
+        (process, detail.partition(":")[0]): detail
+        for process, detail in database.execute(
+            "select process, detail from checks where phase = ? and name = 'reporter against samples'", (phase,)
+        )
+    }
+    current = None
+    table: list[list[str]] = []
+
+    def flush() -> None:
+        if current is None:
+            return
+        process, reporter = current
+        total = sum(float(row[1]) for row in table)
+        counts = {(row[2], row[3]) for row in table if row[2]}
+        count_text = f" ({next(iter(counts))[0]} {next(iter(counts))[1]})" if len(counts) == 1 else ""
+        print(f"\n{process} {reporter}: {mib(total)} MiB{count_text}")
+        if len(table) > 1 or table[0][0]:
+            owners = [[owner, mib(float(value))] for owner, value, _, _ in table if float(value) >= MIB / 100]
+            print("\n".join("  " + line for line in format_table(["owner", "MiB"], owners)))
+            if len(owners) < len(table):
+                print(f"  ({len(table) - len(owners)} owners under 0.01 MiB)")
+        if (process, reporter) in checks:
+            print(f"  check: {checks[(process, reporter)]}")
+
+    for process, reporter, owner, value, count, unit in rows:
+        if (process, reporter) != current:
+            flush()
+            current = (process, reporter)
+            table = []
+        table.append([owner, str(value), "" if count is None else str(count), unit or ""])
+    flush()
+    if not rows:
+        print("  none")
+
+    heaps = database.execute(
+        f"select process, thread, family, exited, age_s, committed, free from thread_heaps where {where} "
+        "order by process, free desc",
+        parameters,
+    ).fetchall()
+    print(
+        f"\nHeaps of the threads other than the main one at {phase}, MiB, as each thread last reported them (when it "
+        "collected its heaps going idle, or when it exited); age is how old the report was at the snapshot:"
+    )
+    table = [
+        [process, thread + (" (exited)" if exited else ""), mib(committed), mib(free), f"{age:.1f} s"]
+        for process, thread, family, exited, age, committed, free in heaps
+        if free >= MIB / 100 or arguments.all
+    ]
+    if table:
+        print("\n".join("  " + line for line in format_table(["process", "thread", "committed", "free", "age"], table)))
+    else:
+        print("  none" + ("" if heaps else " (this build reports no thread heaps)"))
+    if heaps or arguments.process:
+        reported: dict[str, set[str]] = {}
+        for process, _, family, *_ in heaps:
+            reported.setdefault(process, set()).add(family)
+        print("Threads without a report, by family:")
+        for (process,) in database.execute(
+            "select key from processes where phase = ? and key not like 'driver%'"
+            + (" and key = ?" if arguments.process else ""),
+            parameters,
+        ):
+            capture = json.loads((directory / "raw" / phase / "capture.json").read_text())
+            pid = database.execute(
+                "select pid from processes where phase = ? and key = ?", (phase, process)
+            ).fetchone()[0]
+            threads = next((entry["threads"] for entry in capture["processes"] if entry["pid"] == pid), [])
+            names = [thread["name"] for thread in threads if thread["tid"] != pid]
+            missing = sorted({thread_family(name) for name in names} - reported.get(process, set()))
+            if missing:
+                print(f"  {process}: {', '.join(missing)}")
+
+
 def command_diff(arguments: argparse.Namespace) -> None:
     _, first = open_run(arguments.run_a)
     _, second = open_run(arguments.run_b)
@@ -3928,6 +4110,15 @@ def main() -> None:
     files.add_argument("--phase", help="Default: idle where the run has it")
     files.add_argument("--top", type=int, default=25)
     files.set_defaults(handler=command_files)
+
+    reports = subparsers.add_parser(
+        "reports", help="Print what the in-process reporters count, and the heaps that other threads reported"
+    )
+    reports.add_argument("run")
+    reports.add_argument("--process", help="A process of the tree, such as render; default: all processes")
+    reports.add_argument("--phase", help="Default: idle where the run has it")
+    reports.add_argument("--all", action="store_true", help="Also the threads with under 0.01 MiB free")
+    reports.set_defaults(handler=command_reports)
 
     sql = subparsers.add_parser("sql", help="Query the database of a run")
     sql.add_argument("run")
