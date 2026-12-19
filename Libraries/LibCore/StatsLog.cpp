@@ -4,9 +4,15 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Array.h>
+#include <AK/HashMap.h>
+#include <AK/JsonArray.h>
+#include <AK/JsonValue.h>
 #include <AK/LexicalPath.h>
+#include <AK/QuickSort.h>
 #include <AK/StringBuilder.h>
 #include <AK/Time.h>
+#include <AK/kmalloc.h>
 #include <LibCore/Directory.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/File.h>
@@ -15,12 +21,14 @@
 #include <LibCore/Timer.h>
 
 #if !__has_feature(address_sanitizer) && !defined(__SANITIZE_ADDRESS__) && !defined(HAS_THREAD_SANITIZER)
+#    include <mimalloc-stats.h>
 #    include <mimalloc.h>
+#    define HAVE_MIMALLOC 1
 #endif
 
 #if defined(__GLIBC__)
+#    include <malloc.h>
 #    if __GLIBC_PREREQ(2, 33)
-#        include <malloc.h>
 #        define HAVE_MALLINFO2 1
 #    endif
 #endif
@@ -35,6 +43,26 @@ StatsLog* StatsLog::the()
     return s_instance;
 }
 
+static OwnPtr<File> open_control_file(ByteString const& path)
+{
+    // NB: Opening the file for appending creates it, so that the file this process reads from exists.
+    if (auto creator = File::open(path, File::OpenMode::Write | File::OpenMode::Append | File::OpenMode::NoFollow, 0600); creator.is_error()) {
+        warnln("Could not create stats control file '{}': {}", path, creator.error());
+        return {};
+    }
+    auto file = File::open(path, File::OpenMode::Read | File::OpenMode::NoFollow | File::OpenMode::Nonblocking);
+    if (file.is_error()) {
+        warnln("Could not open stats control file '{}': {}", path, file.error());
+        return {};
+    }
+    // Requests written before this process started are not for it.
+    if (auto result = file.value()->seek(0, SeekMode::FromEndPosition); result.is_error()) {
+        warnln("Could not seek in stats control file '{}': {}", path, result.error());
+        return {};
+    }
+    return file.release_value();
+}
+
 ErrorOr<OwnPtr<StatsLog>> StatsLog::create(StringView directory, StringView process_name)
 {
     if (directory.is_empty())
@@ -46,6 +74,9 @@ ErrorOr<OwnPtr<StatsLog>> StatsLog::create(StringView directory, StringView proc
         warnln("Could not create stats log directory '{}': {}", directory, result.error());
         return result.release_error();
     }
+    // NB: The control file is opened before the log exists, so a process whose log a measurement sees reads every
+    //     request that the measurement writes from then on.
+    auto control_file = open_control_file(ByteString::formatted("{}/{}", directory, control_file_name));
     auto path = ByteString::formatted("{}/{}.{}.jsonl", directory, process_name, System::getpid());
     auto file = File::open(path, File::OpenMode::Write | File::OpenMode::Append | File::OpenMode::NoFollow | File::OpenMode::Nonblocking, 0600);
     if (file.is_error()) {
@@ -56,14 +87,15 @@ ErrorOr<OwnPtr<StatsLog>> StatsLog::create(StringView directory, StringView proc
         warnln("Stats log '{}' is not a regular file", path);
         return Error::from_string_literal("Stats log must be a regular file");
     }
-    return adopt_own(*new StatsLog(directory, move(path), process_name, file.release_value()));
+    return adopt_own(*new StatsLog(directory, move(path), process_name, file.release_value(), move(control_file)));
 }
 
-StatsLog::StatsLog(ByteString directory, ByteString path, ByteString process_name, NonnullOwnPtr<File> file)
+StatsLog::StatsLog(ByteString directory, ByteString path, ByteString process_name, NonnullOwnPtr<File> file, OwnPtr<File> control_file)
     : m_directory(move(directory))
     , m_path(move(path))
     , m_process_name(move(process_name))
     , m_file(move(file))
+    , m_control_file(move(control_file))
 {
     s_instance = this;
     warnln("Stats log: {}", m_path);
@@ -85,10 +117,15 @@ void StatsLog::start_sampling(Function<void(JsonObject&)> collect_values)
     sample();
 }
 
+void StatsLog::set_snapshot_hooks(SnapshotHooks hooks)
+{
+    m_snapshot_hooks = move(hooks);
+}
+
 void StatsLog::sample()
 {
     JsonObject values;
-#if !__has_feature(address_sanitizer) && !defined(__SANITIZE_ADDRESS__) && !defined(HAS_THREAD_SANITIZER)
+#ifdef HAVE_MIMALLOC
     size_t current_rss = 0, peak_rss = 0, current_commit = 0, peak_commit = 0;
     mi_process_info(nullptr, nullptr, nullptr, &current_rss, &peak_rss, &current_commit, &peak_commit, nullptr);
     values.set("mimalloc.current_rss_bytes"sv, current_rss);
@@ -109,6 +146,173 @@ void StatsLog::sample()
     record.set("type"sv, "sample"sv);
     record.set("values"sv, move(values));
     write_record(move(record));
+
+    answer_snapshot_requests();
+}
+
+void StatsLog::answer_snapshot_requests()
+{
+    if (!m_control_file)
+        return;
+    Array<u8, 4096> buffer;
+    while (true) {
+        auto bytes = m_control_file->read_some(buffer);
+        if (bytes.is_error() || bytes.value().is_empty())
+            break;
+        m_unread_requests.append(bytes.value());
+    }
+    while (true) {
+        auto unread = m_unread_requests.bytes();
+        Optional<size_t> newline;
+        for (size_t i = 0; i < unread.size() && !newline.has_value(); ++i) {
+            if (unread[i] == '\n')
+                newline = i;
+        }
+        if (!newline.has_value())
+            break;
+        take_snapshot(StringView { unread.slice(0, *newline) });
+        m_unread_requests = MUST(ByteBuffer::copy(unread.slice(*newline + 1)));
+    }
+}
+
+void StatsLog::take_snapshot(StringView request_line)
+{
+    auto request = JsonValue::from_string(request_line);
+    if (request.is_error() || !request.value().is_object()) {
+        warnln("Ignoring a malformed stats snapshot request: {}", request_line);
+        return;
+    }
+    auto const& object = request.value().as_object();
+    auto floor = object.get_bool("floor"sv).value_or(false);
+
+    auto started = MonotonicTime::now();
+    if (floor) {
+        if (m_snapshot_hooks.release_for_floor)
+            m_snapshot_hooks.release_for_floor();
+        release_process_memory_for_floor();
+    }
+    JsonObject data;
+    add_process_memory(data);
+    if (m_snapshot_hooks.add_data)
+        m_snapshot_hooks.add_data(data);
+    data.set("duration_ns"sv, (MonotonicTime::now() - started).to_nanoseconds());
+
+    JsonObject record;
+    record.set("type"sv, "snapshot"sv);
+    record.set("request"sv, object.get_u64("request"sv).value_or(0));
+    if (auto label = object.get_string("label"sv); label.has_value())
+        record.set("label"sv, *label);
+    record.set("floor"sv, floor);
+    record.set("data"sv, move(data));
+    write_record(move(record));
+}
+
+void StatsLog::add_process_memory([[maybe_unused]] JsonObject& data)
+{
+#ifdef HAVE_MIMALLOC
+    mi_stats_t stats {};
+    mi_stats_get(sizeof(stats), &stats);
+    auto count = [](mi_stat_count_t const& stat) {
+        JsonObject object;
+        object.set("current"sv, stat.current);
+        object.set("peak"sv, stat.peak);
+        return object;
+    };
+    JsonObject mimalloc;
+    mimalloc.set("reserved"sv, count(stats.reserved));
+    mimalloc.set("committed"sv, count(stats.committed));
+    mimalloc.set("threads"sv, stats.threads.current);
+
+    // NB: The address ranges of the arenas tell mimalloc's memory apart where the kernel does not show the names of
+    //     mappings. Arena IDs count from 1, and an ID past the last arena has no area.
+    JsonArray arenas;
+    for (mi_arena_id_t id = 1; id <= 256; ++id) {
+        size_t size = 0;
+        auto* start = mi_arena_area(id, &size);
+        if (!start)
+            continue;
+        JsonArray arena;
+        arena.must_append(reinterpret_cast<FlatPtr>(start));
+        arena.must_append(size);
+        arenas.must_append(move(arena));
+    }
+    mimalloc.set("arenas"sv, move(arenas));
+
+    struct Totals {
+        size_t committed { 0 };
+        size_t used { 0 };
+        size_t pages { 0 };
+    };
+    struct Visit {
+        Totals heap;
+        HashMap<size_t, Totals>* size_classes { nullptr };
+    };
+    static constexpr Array partition_names { "General"sv, "ArrayBuffer"sv, "Buffer"sv, "Layout"sv, "String"sv };
+    HashMap<size_t, Totals> size_classes;
+    JsonObject heaps;
+    auto add_page = [](size_t block_size, size_t committed, size_t used, void* context) {
+        auto& visit = *static_cast<Visit*>(context);
+        for (auto* totals : { &visit.heap, &visit.size_classes->ensure(block_size) }) {
+            totals->committed += committed;
+            totals->used += used;
+            ++totals->pages;
+        }
+    };
+    for (size_t index = 0; index < partition_names.size(); ++index) {
+        Visit visit { .heap = {}, .size_classes = &size_classes };
+        ak_kmalloc_visit_heap_pages(static_cast<HeapPartition>(index), add_page, &visit);
+        if (visit.heap.pages == 0)
+            continue;
+        JsonObject heap;
+        heap.set("committed"sv, visit.heap.committed);
+        heap.set("used"sv, visit.heap.used);
+        heap.set("pages"sv, visit.heap.pages);
+        heaps.set(partition_names[index], move(heap));
+    }
+    mimalloc.set("main_thread_heaps"sv, move(heaps));
+    auto block_sizes = size_classes.keys();
+    quick_sort(block_sizes);
+    JsonArray classes;
+    for (auto block_size : block_sizes) {
+        auto const& totals = size_classes.get(block_size).value();
+        JsonArray size_class;
+        size_class.must_append(block_size);
+        size_class.must_append(totals.committed);
+        size_class.must_append(totals.used);
+        size_class.must_append(totals.pages);
+        classes.must_append(move(size_class));
+    }
+    mimalloc.set("main_thread_size_classes"sv, move(classes));
+    data.set("mimalloc"sv, move(mimalloc));
+#endif
+#ifdef HAVE_MALLINFO2
+    auto info = mallinfo2();
+    JsonObject malloc;
+    malloc.set("arena"sv, info.arena);
+    malloc.set("in_use"sv, info.uordblks);
+    malloc.set("free"sv, info.fordblks);
+    malloc.set("free_chunks"sv, info.ordblks);
+    malloc.set("mmap"sv, info.hblkhd);
+    malloc.set("mmap_chunks"sv, info.hblks);
+    malloc.set("releasable_top"sv, info.keepcost);
+    data.set("malloc"sv, move(malloc));
+#endif
+}
+
+void StatsLog::release_process_memory_for_floor()
+{
+    ak_release_idle_thread_memory();
+#ifdef HAVE_MIMALLOC
+    // NB: Purging with decommit for this one collection hands the pages back now, rather than when the system runs
+    //     short of memory.
+    auto purge_decommits = mi_option_get(mi_option_purge_decommits);
+    mi_option_set(mi_option_purge_decommits, 1);
+    ak_kmalloc_collect();
+    mi_option_set(mi_option_purge_decommits, purge_decommits);
+#endif
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
 }
 
 void StatsLog::event(StringView name, JsonObject data)

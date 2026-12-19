@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/ByteBuffer.h>
 #include <AK/ByteString.h>
 #include <AK/Function.h>
 #include <AK/JsonObject.h>
@@ -24,6 +25,18 @@ class CORE_API StatsLog {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
+    // The file in the directory that a measurement appends snapshot requests to, one JSON object per line.
+    static constexpr StringView control_file_name = "control.ndjson"sv;
+
+    // What a process adds to the snapshots that a measurement asks for.
+    struct SnapshotHooks {
+        // Gives back what the process can without changing what its caches keep, before a snapshot with the floor
+        // option.
+        Function<void()> release_for_floor;
+        // Adds what the process knows about its memory to the data of a snapshot.
+        Function<void(JsonObject&)> add_data;
+    };
+
     // An empty directory leaves logging disabled, without opening a file or creating a timer.
     static ErrorOr<OwnPtr<StatsLog>> create(StringView directory, StringView process_name);
     static StatsLog* the();
@@ -32,19 +45,31 @@ public:
     StringView directory() const { return m_directory; }
     StringView path() const { return m_path; }
     void start_sampling(Function<void(JsonObject&)> = {});
+    void set_snapshot_hooks(SnapshotHooks);
     void event(StringView name, JsonObject data);
 
+    // What every process reports in a snapshot: the figures of its allocators and the address ranges of mimalloc's
+    // arenas. Also for processes that log from Rust.
+    static void add_process_memory(JsonObject&);
+    // Collects the allocator of the calling thread and gives its free pages back to the system at once.
+    static void release_process_memory_for_floor();
+
 private:
-    StatsLog(ByteString directory, ByteString path, ByteString process_name, NonnullOwnPtr<File>);
+    StatsLog(ByteString directory, ByteString path, ByteString process_name, NonnullOwnPtr<File>, OwnPtr<File> control_file);
     void sample();
+    void answer_snapshot_requests();
+    void take_snapshot(StringView request_line);
     void write_record(JsonObject);
 
     ByteString m_directory;
     ByteString m_path;
     ByteString m_process_name;
     NonnullOwnPtr<File> m_file;
+    OwnPtr<File> m_control_file;
+    ByteBuffer m_unread_requests;
     RefPtr<Timer> m_timer;
     Function<void(JsonObject&)> m_collect_values;
+    SnapshotHooks m_snapshot_hooks;
 };
 
 }

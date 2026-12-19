@@ -22,7 +22,7 @@ Every record has these fields:
 
 | Field | Meaning |
 | --- | --- |
-| `type` | `sample` or `event` |
+| `type` | `sample`, `event` or `snapshot` |
 | `time_ns` | Integer nanoseconds from `CLOCK_MONOTONIC`, shared across processes on a host |
 | `process` | `ladybird`, `ladybird-driver`, `ladybird-render`, `ladybird-net`, `ladybird-gpu`, `ladybird-image`, `ladybird-audio`, `ladybird-camera`, `ladybird-media`, or `ladybird-video` |
 | `pid` | Integer operating system process ID |
@@ -182,13 +182,55 @@ reached the browser. Combine it with lifecycle and frame events and a bounded qu
 not cover future timers, input, worker activity, animation or video frames. An ongoing animation-frame
 callback loop remains pending. These signals do not promise permanent visual quiescence.
 
+## Snapshots
+
+A measurement can ask every process for a snapshot of what it knows about its memory. Each process opens
+`<directory>/control.ndjson` for reading before it creates its log, creating the file if needed, and reads it from its
+end, so requests written before the process started are not for it. A process whose log exists reads every request
+written after that. On each sampling tick it reads the new complete lines of the file. Each line is a JSON object:
+
+| Field | Meaning |
+| --- | --- |
+| `request` | Integer that identifies the request in the answers |
+| `label` | String that the answers repeat |
+| `floor` | `true` to give back memory before the snapshot, as described below |
+
+The process answers each request with one record of type `snapshot` in its own log, with the request's `request`,
+`label` and `floor`, and a `data` object. A busy process answers late, and a process that exits never answers, so wait
+for each live process with a log, or for its exit. Sandboxed processes read the control file through the descriptor
+they opened before the sandbox, so the sandboxes stay as they are.
+
+With `floor`, a process first gives back what it can without changing what its caches keep: WebContent collects
+garbage twice, finishes the sweep and returns freed heap blocks to the system; then every process collects the
+mimalloc heaps of its main thread with purging set to decommit for that one collection, releases the memory that
+the main thread keeps for its next jobs, and calls glibc's `malloc_trim(0)`. Other threads keep their allocator
+caches.
+
+Every process reports:
+
+| Key of `data` | Content |
+| --- | --- |
+| `duration_ns` | Time taken by the floor and the snapshot |
+| `mimalloc.reserved`, `mimalloc.committed` | `current` and `peak` bytes from `mi_stats_get()` |
+| `mimalloc.threads` | Threads that use mimalloc |
+| `mimalloc.arenas` | `[start, size]` of each mimalloc arena, so that its mappings can be found where the kernel does not show mapping names |
+| `mimalloc.main_thread_heaps` | Per heap partition of the main thread: `committed` and `used` bytes, and `pages`, from `mi_heap_visit_blocks()` |
+| `mimalloc.main_thread_size_classes` | `[block_size, committed, used, pages]` per block size, over the partitions of the main thread |
+| `malloc` | glibc `mallinfo2()`: `arena`, `in_use`, `free`, `free_chunks`, `mmap`, `mmap_chunks`, `releasable_top` |
+
+The heaps of other threads are not reachable from the main thread. mimalloc keys are omitted without mimalloc, and
+`malloc` without glibc 2.33.
+
 ## Sandboxing and overhead
 
-Each helper opens its own file before installing its sandbox. Linux retains the open descriptor;
-macOS grants write access to that exact file. Sandboxes remain enabled. The directory must be
+Each helper opens its own file and the control file before installing its sandbox. Linux retains the open
+descriptors. macOS grants write access to that exact log file; the control file is read through the descriptor that
+was opened before the sandbox. Sandboxes remain enabled. The directory must be
 absolute and files must be regular files. Symlinks are rejected. The macOS ProcessReaper is a system-library-only watchdog without an engine
 event loop and does not participate in stats logging.
 
 Logging disabled leaves no logger, sampling timer or pending-work state. Hooks check a
 constant-initialized thread-local pointer before collecting statistics. Logging enabled adds JSON
-serialization and synchronous file writes, so use a local filesystem for performance investigation.
+serialization, synchronous file writes and a read of the control file per sample, so use a local filesystem for
+performance investigation. A snapshot walks the allocator's pages of the main thread, and in WebContent the GC heap
+and the documents, so it pauses the process for as long as that takes.

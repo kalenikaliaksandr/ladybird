@@ -35,6 +35,9 @@ void ak_kmalloc_did_fork();
 // Gives back the memory that the calling thread keeps outside the allocator for its next jobs, for a thread that goes
 // idle (see ladybird_add_idle_thread_memory_release()).
 void ak_release_idle_thread_memory();
+// Visits the pages of the calling thread's heap of a partition, as the allocator describes them: the size of their
+// blocks, their committed bytes and the bytes of their blocks in use. Visits nothing with the system allocator.
+void ak_kmalloc_visit_heap_pages(HeapPartition, void (*visit)(size_t block_size, size_t committed_bytes, size_t used_bytes, void* context), void* context);
 
 [[nodiscard]] inline void* kcalloc(size_t count, size_t size)
 {

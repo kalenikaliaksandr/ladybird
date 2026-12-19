@@ -94,6 +94,10 @@ void ak_kmalloc_did_fork()
 {
 }
 
+void ak_kmalloc_visit_heap_pages(HeapPartition, void (*)(size_t, size_t, size_t, void*), void*)
+{
+}
+
 extern "C" void ladybird_did_start_short_lived_thread()
 {
 }
@@ -195,6 +199,23 @@ void ak_kmalloc_collect()
     }
 
     mi_collect(true);
+}
+
+void ak_kmalloc_visit_heap_pages(HeapPartition partition, void (*visit)(size_t, size_t, size_t, void*), void* context)
+{
+    auto* heap = partition == HeapPartition::General ? mi_heap_get_default() : s_partition_heaps[to_underlying(partition)];
+    if (!heap)
+        return;
+    struct Visitor {
+        void (*visit)(size_t, size_t, size_t, void*);
+        void* context;
+    } visitor { visit, context };
+    auto visit_area = [](mi_heap_t const*, mi_heap_area_t const* area, void*, size_t, void* argument) {
+        auto const& visitor = *static_cast<Visitor const*>(argument);
+        visitor.visit(area->full_block_size, area->committed, area->used * area->full_block_size, visitor.context);
+        return true;
+    };
+    mi_heap_visit_blocks(heap, false, visit_area, &visitor);
 }
 
 void ak_kmalloc_did_fork()
