@@ -2681,8 +2681,15 @@ def allocation_site_lines(database: sqlite3.Connection, phases: list[str], focus
             for phase in ("floor", "after-leave")
             if phase in rows_by_phase
         }
+        # NB: A renderer that replaced another one has the same name, but not the peak figures of the one it replaced.
+        pids = dict(database.execute("select phase, pid from processes where key = ?", (process,)).fetchall())
         last_phase = next(
-            (phase for phase in reversed(phases) if any(row.process == process for row in rows_by_phase[phase])), focus
+            (
+                phase
+                for phase in reversed(phases)
+                if pids.get(phase) == pids.get(focus) and any(row.process == process for row in rows_by_phase[phase])
+            ),
+            focus,
         )
         peaks = site_groups([row for row in rows_by_phase[last_phase] if row.process == process], "peak")
         table = []
@@ -2709,7 +2716,8 @@ def allocation_site_lines(database: sqlite3.Connection, phases: list[str], focus
     else:
         lines.append(
             f"SE is the standard error of the {focus} figure (* behind fewer than 5 samples). high-water is the site at "
-            f"the copy taken at the highest sampled live total, as of the last snapshot of the process ({last_phase})."
+            f"the copy taken at the highest sampled live total, as of the last snapshot of the same process "
+            f"({last_phase}). A renderer that replaced the one at {focus} keeps its name in the later columns."
         )
         lines.append("")
     return lines
