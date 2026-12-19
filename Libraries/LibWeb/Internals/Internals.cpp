@@ -3083,7 +3083,11 @@ static u64 animation_record_bytes(DOM::Document& document)
 
 JsonObject Internals::style_memory_report()
 {
-    auto& document = window().associated_document();
+    return style_memory_report_of(window().associated_document());
+}
+
+JsonObject Internals::style_memory_report_of(DOM::Document& document)
+{
     Layout::ForcedReadScope read { document };
     JsonObject owners;
     auto define = [&](JsonObject& object, StringView name, u64 value) {
@@ -3125,6 +3129,35 @@ JsonObject Internals::style_memory_report()
     object.set("owners"sv, move(owners));
     define(object, "elements"sv, elements);
     define(object, "styledElements"sv, styled_elements);
+    return object;
+}
+
+JsonObject Internals::layout_memory_report_of(DOM::Document& document)
+{
+    Layout::ForcedReadScope read { document };
+    Vector<u64> bytes;
+    for (size_t index = 0;; ++index) {
+        size_t name_length = 0;
+        if (!CSS::StyleEngineFFI::style_engine_layout_memory_owner_name(index, &name_length))
+            break;
+        bytes.append(0);
+    }
+    u64 slots = 0;
+    u64 live_rows = 0;
+    u64 layout_nodes = 0;
+    auto count = CSS::StyleEngineFFI::style_engine_layout_memory_report(document.style_computer().style_engine().host(), read, bytes.span(), &slots, &live_rows, &layout_nodes);
+    VERIFY(count == bytes.size());
+    JsonObject owners;
+    for (size_t index = 0; index < bytes.size(); ++index) {
+        size_t name_length = 0;
+        auto const* name = CSS::StyleEngineFFI::style_engine_layout_memory_owner_name(index, &name_length);
+        owners.set(StringView { name, name_length }, bytes[index]);
+    }
+    JsonObject object;
+    object.set("owners"sv, move(owners));
+    object.set("slots"sv, slots);
+    object.set("liveRows"sv, live_rows);
+    object.set("layoutNodes"sv, layout_nodes);
     return object;
 }
 

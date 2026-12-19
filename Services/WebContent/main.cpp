@@ -54,6 +54,7 @@
 #include <LibWebCommon/WebView/Utilities.h>
 #include <Services/RendererSandbox.h>
 #include <WebContent/ConnectionFromClient.h>
+#include <WebContent/MemorySnapshot.h>
 #include <WebContent/PageClient.h>
 #include <WebContent/WebContentCompositorHost.h>
 #include <WebContent/WebDriverConnection.h>
@@ -388,6 +389,10 @@ NEVER_INLINE NO_STACK_PROTECTOR static ErrorOr<ProcessState> initialize_process(
             Web::HTML::main_thread_event_loop().add_stats(values);
             values.set("workers.agents"sv, Web::Bindings::worker_agent_count());
             values.set("fonts.system_fallback_cache_entries"sv, Gfx::system_fallback_font_cache_size());
+        });
+        stats_log->set_snapshot_hooks({
+            .release_for_floor = [&heap] { heap.collect_garbage_keeping_caches(); },
+            .add_data = [&heap](JsonObject& data) { WebContent::add_memory_snapshot(heap, data); },
         });
     }
 

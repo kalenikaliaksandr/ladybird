@@ -1828,10 +1828,15 @@ AK::JsonObject Heap::census()
         allocators.must_append(move(entry));
     }
 
+    // NB: A budget of 0 only tells how much compaction could recover.
+    auto candidates = compaction_candidates(m_all_cell_allocators, block_count());
+    auto recoverable_blocks = FFI::rust_gc_compaction_select(candidates.data(), candidates.size(), 0).fitting_blocks;
+
     AK::JsonObject census;
     census.set("block_size"sv, HeapBlock::BLOCK_SIZE);
     census.set("block_bytes"sv, total_block_bytes);
     census.set("live_bytes"sv, total_live_bytes);
+    census.set("compaction_recoverable_bytes"sv, recoverable_blocks * HeapBlock::BLOCK_SIZE);
     census.set("allocators"sv, move(allocators));
     return census;
 }
@@ -2653,6 +2658,19 @@ void Heap::collect_garbage_and_return_memory_to_system()
     for (auto& allocator : m_all_cell_allocators)
         allocator.block_allocator().return_freed_blocks_to_system();
     ak_kmalloc_collect();
+}
+
+void Heap::collect_garbage_keeping_caches()
+{
+    if (is_gc_deferred())
+        return;
+    // NB: The second collection frees what the finalizers of the first one let go of.
+    for (int i = 0; i < 2; ++i) {
+        collect_garbage();
+        finish_pending_incremental_sweep();
+    }
+    for (auto& allocator : m_all_cell_allocators)
+        allocator.block_allocator().return_freed_blocks_to_system();
 }
 
 void Heap::schedule_release_of_abandoned_object_graph_memory()

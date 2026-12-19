@@ -111,6 +111,7 @@ public:
     }
 
     size_t partition_count() const { return m_cache.size(); }
+    HTTP::MemoryCacheUsage const* usage() const { return m_usage; }
 
     // NB: Each agent has one, as a cache entry can only be used on one thread.
     static HTTPCache& the()
@@ -3452,6 +3453,18 @@ void evict_http_memory_cache_entries_over_limits()
 void clear_http_memory_cache_entries()
 {
     HTTPCache::the().clear_cache();
+}
+
+HTTPMemoryCacheUsage http_memory_cache_usage()
+{
+    auto const& cache = HTTPCache::the();
+    HTTPMemoryCacheUsage usage;
+    usage.partitions = cache.partition_count();
+    if (auto const* counters = cache.usage()) {
+        usage.bytes_in_memory = counters->bytes_in_memory;
+        usage.mapped_bodies = counters->mapped_bodies;
+    }
+    return usage;
 }
 
 }

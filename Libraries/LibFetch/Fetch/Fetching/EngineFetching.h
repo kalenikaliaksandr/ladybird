@@ -96,6 +96,13 @@ FETCH_API void set_urls_that_bypass_http_memory_cache(RefPtr<URLSet const>);
 FETCH_API void set_urls_readable_by_origin(URL::Origin const&, RefPtr<URLSet const>);
 FETCH_API bool http_memory_cache_enabled();
 FETCH_API void clear_http_memory_cache_entries();
+struct HTTPMemoryCacheUsage {
+    size_t bytes_in_memory { 0 };
+    size_t mapped_bodies { 0 };
+    size_t partitions { 0 };
+};
+// What the HTTP memory cache of the calling thread's agent holds, by the counters the cache keeps.
+FETCH_API HTTPMemoryCacheUsage http_memory_cache_usage();
 FETCH_API size_t http_memory_cache_partition_count_for_testing();
 bool http_memory_cache_can_hold_body_in_memory(size_t);
 void evict_http_memory_cache_entries_over_limits();

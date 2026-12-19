@@ -1373,6 +1373,39 @@ pub extern "C" fn style_engine_memory_report(
     MemoryOwner::COUNT
 }
 
+/// The name of the layout memory owner at `index`, with its length written out, or null past the last one.
+#[unsafe(no_mangle)]
+pub extern "C" fn style_engine_layout_memory_owner_name(index: usize, out_name_length: &mut usize) -> *const u8 {
+    let Some(owner) = crate::layout::memory_report::LayoutMemoryOwner::ALL.get(index) else {
+        return std::ptr::null();
+    };
+    let name = owner.name();
+    *out_name_length = name.len();
+    name.as_ptr()
+}
+
+/// What the layout of the document holds on the heap, by owner, in the order `style_engine_layout_memory_owner_name`
+/// names them, with the slots of the arena's columns, the slots that hold a live row and the layout nodes of the host.
+#[unsafe(no_mangle)]
+pub extern "C" fn style_engine_layout_memory_report(
+    host: &DocumentHost,
+    read: &crate::render_state::BegunRead,
+    out_bytes: ak::SpanMut<'_, u64>,
+    out_slots: &mut u64,
+    out_live_rows: &mut u64,
+    out_layout_nodes: &mut u64,
+) -> usize {
+    use crate::layout::memory_report::{LayoutMemoryOwner, layout_memory_report};
+    let report = layout_memory_report(host, read);
+    for (slot, owner) in out_bytes.into_slice().iter_mut().zip(LayoutMemoryOwner::ALL) {
+        *slot = report.bytes(*owner) as u64;
+    }
+    *out_slots = report.slots as u64;
+    *out_live_rows = report.live_rows as u64;
+    *out_layout_nodes = report.layout_nodes as u64;
+    LayoutMemoryOwner::COUNT
+}
+
 /// Lets go of what the style passes of `host`'s document work in and keep for the next one, for a document that has not
 /// styled in a while.
 #[unsafe(no_mangle)]

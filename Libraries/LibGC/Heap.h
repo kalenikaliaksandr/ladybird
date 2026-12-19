@@ -119,6 +119,11 @@ public:
     // process that is short of memory now.
     void collect_garbage_and_return_memory_to_system();
 
+    // Collects twice, finishes the sweep and gives the freed blocks back to the system at once, without what else
+    // collect_garbage_and_return_memory_to_system() lets go of, so that caches stay as they are. For measurements of
+    // what the live cells hold.
+    void collect_garbage_keeping_caches();
+
     // Collects without taking any root from the stack or the registers, so no stale or lookalike word there keeps a
     // cell alive. Only safe where every cell the stack refers to is rooted some other way, as in the outermost turn of
     // the event loop.
@@ -197,7 +202,7 @@ public:
     void add_stats(AK::JsonObject&) const;
 
     // Per allocator: its blocks, its live cells and bytes, and per class the live cells and the edges to cells they
-    // visit. Finishes any pending sweep first.
+    // visit, with the block bytes that a compaction could free. Finishes any pending sweep first.
     AK::JsonObject census();
 
     void register_sweep_callback(AK::Function<void()>);

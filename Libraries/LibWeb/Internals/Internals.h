@@ -316,6 +316,9 @@ public:
     void request_full_layout_tree_update();
     JsonObject style_engine_counters();
     JsonObject style_memory_report();
+    // The style and layout memory reports of a document, as a memory measurement reads them.
+    static JsonObject style_memory_report_of(DOM::Document&);
+    static JsonObject layout_memory_report_of(DOM::Document&);
     u64 style_memory_of_frames();
     void begin_rendering_trace();
     String take_rendering_trace();

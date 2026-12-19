@@ -221,6 +221,19 @@ Every process reports:
 The heaps of other threads are not reachable from the main thread. mimalloc keys are omitted without mimalloc, and
 `malloc` without glibc 2.33.
 
+WebContent adds:
+
+| Key of `data` | Content |
+| --- | --- |
+| `gc` | `Heap::census()` of the main thread's heap (as `internals.heapCensus()`), with `compaction_recoverable_bytes`: the block bytes that a compaction could free |
+| `mappings` | `start`, `end`, `kind` and `owner` of the address ranges the process knows: the GC heap region |
+| `documents` | Per document of the main event loop: `id`, `url` and `fully_active`; for fully active documents with a navigable, `style` as `internals.styleMemoryReport()` returns it, and `layout` with `owners`, `slots`, `liveRows` and `layoutNodes` |
+| `caches` | `http_memory_cache_bytes`, `http_memory_cache_mapped_bodies` and `http_memory_cache_partitions` of the main thread's HTTP memory cache |
+| `workers.agents` | Worker agents alive in this process |
+
+Worker heaps belong to their threads and are not reported. The style and layout reports read the render state of each
+document as `internals` does, which waits for a frame in flight.
+
 ## Sandboxing and overhead
 
 Each helper opens its own file and the control file before installing its sandbox. Linux retains the open
