@@ -2253,6 +2253,86 @@ def kinds_by_key(
     return result
 
 
+# How the live bytes of a row change over the phases. A row gets the first label that fits.
+LIFE_RULES: list[tuple[str, str]] = [
+    (
+        "transient",
+        "at least 1 MiB allocated since sampling started (cumulative at settled) or held at the high-water copy, and "
+        "under 20 % of that live at settled",
+    ),
+    ("idle-released", "gone at idle: the engine's own timers or idle collections let go of it"),
+    (
+        "collectable",
+        "still there at idle, gone at floor: a collection or an allocator purge frees it, but nothing triggered one; "
+        "in a run without idle, judged from settled against floor",
+    ),
+    ("page-lifetime", "there at floor, gone at after-leave"),
+    ("survives-page", "at least half of its settled bytes still there at after-leave"),
+    ("grows", "larger at interacted than at settled by over three standard errors"),
+]
+LIFE_TEXT = (
+    "life tells how the sampled live bytes of a row change over the phases; it states what the figures show, not what "
+    "to change. A row gets the first label that fits, and none when the run lacks the phases to tell. Gone means "
+    "under 20 % of its settled bytes, with a drop of over three standard errors."
+)
+
+
+def life_labels(
+    available: set[str],
+    rows_by_phase: dict[str, list[SampleRow]],
+    peak_rows: list[SampleRow],
+    key_of: Callable[[SampleRow], list[str]],
+) -> dict[str, str]:
+    """The life label of each key, from the phases that have samples."""
+    if "settled" not in available:
+        return {}
+    live = {phase: group_rows(rows_by_phase[phase], "live", key_of) for phase in PHASES if phase in available}
+    cumulative = group_rows(rows_by_phase["settled"], "cumulative", key_of)
+    peaks = group_rows(peak_rows, "peak", key_of)
+    labels = {}
+    for key in set().union(*live.values()):
+        figures = {phase: groups.get(key, Group()) for phase, groups in live.items()}
+        largest = max(cumulative.get(key, Group()).bytes, peaks.get(key, Group()).bytes)
+        labels[key] = life_label(figures, largest)
+    return labels
+
+
+def life_label(figures: dict[str, Group], largest: float) -> str:
+    """The first life label that fits the live figures of a row by phase, given the most bytes it allocated or held."""
+    settled = figures["settled"]
+
+    def gone(phase: str) -> bool:
+        later = figures[phase]
+        error = standard_error(settled.variance + later.variance)
+        return settled.bytes > 0 and later.bytes < 0.2 * settled.bytes and settled.bytes - later.bytes > 3 * error
+
+    if largest >= MIB and settled.bytes < 0.2 * largest:
+        return "transient"
+    if "idle" in figures and gone("idle"):
+        return "idle-released"
+    if "floor" in figures and gone("floor"):
+        return "collectable"
+    if "floor" in figures and "after-leave" in figures and gone("after-leave"):
+        return "page-lifetime"
+    if "after-leave" in figures and settled.bytes > 0 and figures["after-leave"].bytes >= 0.5 * settled.bytes:
+        return "survives-page"
+    if "interacted" in figures:
+        interacted = figures["interacted"]
+        if interacted.bytes - settled.bytes > 3 * standard_error(settled.variance + interacted.variance):
+            return "grows"
+    return ""
+
+
+def sampled_phases(database: sqlite3.Connection) -> set[str]:
+    return {phase for (phase,) in database.execute("select distinct phase from allocation_rows")}
+
+
+def print_life_rules() -> None:
+    print(LIFE_TEXT)
+    for name, rule in LIFE_RULES:
+        print(f"  - {name}: {rule}")
+
+
 def run_label(path: Path) -> str:
     return path.resolve().name
 
@@ -2483,6 +2563,13 @@ def command_stacks(arguments: argparse.Namespace) -> None:
     if by in ("site", "path"):
         kinds = kinds_by_key(rows, metric, key_of)
         extra.append(("kind", {key: main_kind(kinds.get(key, {})) for key in ranked}))
+    peak_rows, _ = high_water_rows(database, rows_by_phase, "settled" if "settled" in phases else phase)
+    lives = life_labels(sampled_phases(database), rows_by_phase, peak_rows, key_of)
+    if arguments.life:
+        if arguments.life not in [name for name, _ in LIFE_RULES]:
+            raise SystemExit(f"No life label {arguments.life}; see explain life")
+        ranked = [key for key in ranked if lives.get(key) == arguments.life]
+    extra.append(("life", {key: lives.get(key, "") for key in ranked}))
     totals = ", ".join(f"{name} {mib(sum(row.figures[metric][0] for row in rows_by_phase[name]))}" for name in shown)
     print(
         f"Allocation samples of {who}: {metric} usable bytes in MiB, {mib(total)} MiB in all at {phase}{selection}. "
@@ -2502,6 +2589,8 @@ def command_stacks(arguments: argparse.Namespace) -> None:
         )
         for note in notes:
             print(f"  - {note}")
+    print()
+    print_life_rules()
     print_grouping_notes(by, arguments, rows, metric)
 
 
@@ -3206,7 +3295,10 @@ def allocation_site_lines(database: sqlite3.Connection, phases: list[str], focus
             ),
             focus,
         )
-        peaks = site_groups([row for row in rows_by_phase[last_phase] if row.process == process], "peak")
+        peak_rows = [row for row in rows_by_phase[last_phase] if row.process == process]
+        peaks = site_groups(peak_rows, "peak")
+        own_by_phase = {phase: [row for row in rows if row.process == process] for phase, rows in rows_by_phase.items()}
+        lives = life_labels(sampled_phases(database), own_by_phase, peak_rows, lambda row: [site_label(row)])
         table = []
         for label, (group, areas) in sorted(sites.items(), key=lambda item: -item[1][0].bytes)[:12]:
             average = group.bytes / group.count if group.count else 0
@@ -3220,10 +3312,10 @@ def allocation_site_lines(database: sqlite3.Connection, phases: list[str], focus
                     max(areas.items(), key=lambda item: item[1])[0],
                 ]
                 + [mib(others[phase].get(label, (Group(), {}))[0].bytes) for phase in others]
-                + [mib(peaks.get(label, (Group(), {}))[0].bytes)]
+                + [mib(peaks.get(label, (Group(), {}))[0].bytes), lives.get(label, "")]
             )
         lines.append(f"{process}: {mib(total)} MiB sampled live; site, MiB, count, average size, standard error:")
-        headers = ["site", focus, "count", "average", "SE", "area"] + list(others) + ["high-water"]
+        headers = ["site", focus, "count", "average", "SE", "area"] + list(others) + ["high-water", "life"]
         lines += ["  " + line for line in format_table(headers, table)]
         lines.append("")
     if not shown:
@@ -3232,7 +3324,8 @@ def allocation_site_lines(database: sqlite3.Connection, phases: list[str], focus
         lines.append(
             f"SE is the standard error of the {focus} figure (* behind fewer than 5 samples). high-water is the site at "
             f"the copy taken at the highest sampled live total, as of the last snapshot of the same process "
-            f"({last_phase}). A renderer that replaced the one at {focus} keeps its name in the later columns."
+            f"({last_phase}). A renderer that replaced the one at {focus} keeps its name in the later columns. "
+            "life: see explain life."
         )
         lines.append("")
     return lines
@@ -3478,6 +3571,9 @@ def command_explain(arguments: argparse.Namespace) -> None:
     if parts == ["kind"]:
         print_kind_rules()
         return
+    if parts == ["life"]:
+        print_life_rules()
+        return
     for length in range(len(parts), -1, -1):
         key = "/".join(parts[:length])
         if key in EXPLANATIONS:
@@ -3592,6 +3688,7 @@ def main() -> None:
     stacks.add_argument("--filter", help="Only stacks with a frame whose function or file contains this text")
     stacks.add_argument("--area", help="Only stacks of this area (see --by area)")
     stacks.add_argument("--kind", help="Only stacks of this kind (see --by kind)")
+    stacks.add_argument("--life", help="Only rows with this life label (see explain life)")
     stacks.add_argument("--top", type=int, default=30)
     stacks.add_argument("--depth", type=int, default=16, help="Frames shown per stack with --by stack")
     stacks.set_defaults(handler=command_stacks)
