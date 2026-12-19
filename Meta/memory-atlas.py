@@ -2816,6 +2816,10 @@ def command_tree(arguments: argparse.Namespace) -> None:
 
     def walk(parent: str, indent: int) -> None:
         children = sorted(by_parent.get(parent, []), key=lambda entry: -values.get(entry[0], 0))
+        small = []
+        if not arguments.all:
+            small = [entry for entry in children if abs(values.get(entry[0], 0)) < MIB / 20]
+            children = [entry for entry in children if abs(values.get(entry[0], 0)) >= MIB / 20]
         shown = children[: arguments.top]
         for path, count, unit, _ in shown:
             value = values.get(path, 0)
@@ -2834,6 +2838,9 @@ def command_tree(arguments: argparse.Namespace) -> None:
         if rest:
             rest_bytes = sum(values.get(entry[0], 0) for entry in rest)
             rows.append(["  " * indent + f"({len(rest)} more)", mib(rest_bytes), "", "", ""])
+        if small:
+            small_bytes = sum(values.get(entry[0], 0) for entry in small)
+            rows.append(["  " * indent + f"({len(small)} under 0.05 MiB)", mib(small_bytes), "", "", ""])
 
     if root:
         if root not in values:
@@ -2937,6 +2944,7 @@ def main() -> None:
     tree.add_argument("--path")
     tree.add_argument("--depth", type=int, default=3)
     tree.add_argument("--top", type=int, default=12)
+    tree.add_argument("--all", action="store_true", help="Also show the rows under 0.05 MiB")
     tree.set_defaults(handler=command_tree)
 
     diff = subparsers.add_parser("diff", help="Compare the trees of two runs")
