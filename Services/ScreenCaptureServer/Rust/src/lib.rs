@@ -26,6 +26,8 @@ pub mod frame_pacing;
 pub mod frame_rate;
 pub mod frame_storage;
 pub mod ipc_types;
+#[cfg(any(target_os = "linux", test))]
+pub mod pipewire;
 pub mod pixels;
 pub mod scaling;
 #[cfg(target_os = "macos")]

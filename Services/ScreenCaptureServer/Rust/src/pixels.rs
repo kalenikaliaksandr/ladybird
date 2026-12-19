@@ -5,8 +5,9 @@
  */
 
 //! The 8-bit 4:2:0 planes that a stream lends its frames in, and what fills them: the luma and the interleaved chroma
-//! that the video processor of the GPU makes, or, where the GPU cannot make them, the BGRA pixels of the source, which
-//! are scaled and converted here. Both label the result as sRGB by the matrix of BT.601 in limited range.
+//! that the video processor of the GPU makes on Windows, or the pixels of four bytes of the source, which are scaled
+//! and converted here, as Windows delivers them where the GPU cannot convert them and as PipeWire delivers them on
+//! Linux. Both label the result as sRGB by the matrix of BT.601 in limited range.
 
 use libmedia_rust::gfx::Size;
 
