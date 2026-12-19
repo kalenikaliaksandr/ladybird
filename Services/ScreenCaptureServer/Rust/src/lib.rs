@@ -21,6 +21,7 @@ mod rust_panic;
 pub mod backend;
 mod entry;
 pub mod frame_rate;
+pub mod frame_storage;
 pub mod ipc_types;
 pub mod scaling;
 #[cfg(target_os = "macos")]

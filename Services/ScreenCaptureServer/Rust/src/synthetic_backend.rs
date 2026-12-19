@@ -10,23 +10,18 @@
 //! that it was chosen by.
 
 use crate::backend::{
-    Backend, CaptureStream, ChosenSource, CompletedSelection, FRAME_STORAGE_PER_STREAM, OpenStreamError,
-    PendingSelection, SelectedSource, SelectionCompletion, SelectionError, SelectionOptions, SourceEnd,
-    StreamConfiguration, StreamSink, SurfaceKind, SyntheticSelection, TestHooks,
+    Backend, CaptureStream, ChosenSource, CompletedSelection, OpenStreamError, PendingSelection, SelectedSource,
+    SelectionCompletion, SelectionError, SelectionOptions, SourceEnd, StreamConfiguration, StreamSink, SurfaceKind,
+    SyntheticSelection, TestHooks,
 };
 use crate::frame_rate::frame_interval;
+use crate::frame_storage::{FrameBuffer, FrameStorage, srgb_as_bt601_limited_range};
 use crate::scaling::scaled_frame_size;
 use ak::time::MonotonicTime;
-use libcore_rust::anonymous_buffer::{AnonymousBuffer, WritableSharedMemoryMapping, duplicate_anonymous_buffer};
-use libmedia_rust::color::coding_independent_code_points::{
-    CodingIndependentCodePoints, ColorPrimaries, MatrixCoefficients, TransferCharacteristics, VideoFullRangeFlag,
-};
-use libmedia_rust::color::color_metadata::ColorMetadata;
 use libmedia_rust::gfx::Size;
 use libmedia_rust::subsampling::Subsampling;
-use libmedia_rust::video_frame::{VideoFrame, VideoFramePixels};
+use libmedia_rust::video_frame::VideoFrame;
 use libmedia_rust::video_frame_metadata::{FramePlaneLayout, frame_plane_layout};
-use libmedia_rust::video_frame_pool::VideoFrameStorage;
 use std::any::Any;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
@@ -49,19 +44,6 @@ pub const MONITOR_COLOR: Yuv = Yuv { y: 97, u: 187, v: 69 };
 /// sRGB (215, 120, 0).
 pub const WINDOW_COLOR: Yuv = Yuv { y: 132, u: 61, v: 178 };
 
-/// How the frames of sRGB pixels are labelled, as Media::SRGB_AS_BT601_LIMITED_RANGE in LibMediaCodecs/I420Conversion.h.
-fn frame_color_metadata() -> ColorMetadata {
-    ColorMetadata {
-        cicp: CodingIndependentCodePoints::new(
-            ColorPrimaries::BT709,
-            TransferCharacteristics::IEC61966,
-            MatrixCoefficients::BT601,
-            VideoFullRangeFlag::Studio,
-        ),
-        ..ColorMetadata::default()
-    }
-}
-
 #[derive(Clone)]
 enum FrameClock {
     // Each stream makes its frames on a thread of its own, at its frame rate.
@@ -73,7 +55,7 @@ enum FrameClock {
 #[derive(Default)]
 struct ManualFrames {
     streams: Mutex<Vec<Weak<StreamShared>>>,
-    pools: Mutex<Vec<Weak<Mutex<FramePool>>>>,
+    pools: Mutex<Vec<Weak<Mutex<FrameStorage>>>>,
 }
 
 /// Makes the frames of the streams of a backend that with_manual_frames() made, in place of a clock.
@@ -102,7 +84,7 @@ impl SyntheticFrameTicker {
         pools
             .iter()
             .filter_map(Weak::upgrade)
-            .map(|pool| pool.lock().unwrap().frames_out)
+            .map(|pool| pool.lock().unwrap().frames_out())
             .sum()
     }
 }
@@ -360,7 +342,7 @@ impl SelectedSource for SyntheticSource {
             source: self.shared.clone(),
             sink,
             configuration: Mutex::new(configuration.clone()),
-            pool: Arc::new(Mutex::new(FramePool::default())),
+            pool: Arc::new(Mutex::new(FrameStorage::default())),
             started_at: MonotonicTime::now(),
             stopped: Mutex::new(false),
             wake: Condvar::new(),
@@ -396,72 +378,18 @@ impl SelectedSource for SyntheticSource {
     }
 }
 
-// Storage for a frame, which the pool fills and gets back once the frame is dropped.
-struct PooledBuffer {
-    buffer: AnonymousBuffer,
-    mapping: WritableSharedMemoryMapping,
-    generation: u64,
-}
-
-impl PooledBuffer {
-    fn fill(&self, layout: &FramePlaneLayout, color: Yuv) {
-        let planes = [
-            (0, layout.y_size, color.y),
-            (layout.u_offset, layout.u_size, color.u),
-            (layout.v_offset, layout.v_size, color.v),
-        ];
-        for (offset, size, value) in planes {
-            assert!(offset.checked_add(size).is_some_and(|end| end <= self.mapping.len()));
-            // SAFETY: The plane is within the mapping, as checked above, which is writable. The renderer was given no
-            // frame of this storage that it has not released yet.
-            unsafe { std::ptr::write_bytes(self.mapping.as_mut_ptr().add(offset), value, size) };
-        }
-    }
-}
-
-// The storage of the frames of a stream, which has room for no more than FRAME_STORAGE_PER_STREAM frames at once.
-#[derive(Default)]
-struct FramePool {
-    free: Vec<PooledBuffer>,
-    frames_out: usize,
-    size: Size<u32>,
-    // Advanced whenever the size of the frames changes, so that the storage of frames of another size is let go of.
-    generation: u64,
-}
-
-impl FramePool {
-    fn take(pool: &Mutex<FramePool>, size: Size<u32>, byte_count: usize) -> Option<PooledBuffer> {
-        let mut pool = pool.lock().unwrap();
-        if pool.size != size {
-            pool.free.clear();
-            pool.size = size;
-            pool.generation = pool.generation.wrapping_add(1);
-        }
-        let buffer = match pool.free.pop() {
-            Some(buffer) => buffer,
-            None => {
-                if pool.frames_out >= FRAME_STORAGE_PER_STREAM {
-                    return None;
-                }
-                let buffer = AnonymousBuffer::create(byte_count).ok()?;
-                let mapping = buffer.map_read_write().ok()?;
-                PooledBuffer {
-                    buffer,
-                    mapping,
-                    generation: pool.generation,
-                }
-            }
-        };
-        pool.frames_out = pool.frames_out.wrapping_add(1);
-        Some(buffer)
-    }
-
-    fn give_back(pool: &Mutex<FramePool>, buffer: PooledBuffer) {
-        let mut pool = pool.lock().unwrap();
-        pool.frames_out = pool.frames_out.saturating_sub(1);
-        if buffer.generation == pool.generation {
-            pool.free.push(buffer);
-        }
+fn fill(buffer: &mut FrameBuffer, layout: &FramePlaneLayout, color: Yuv) {
+    let bytes = buffer.bytes_mut();
+    let planes = [
+        (0, layout.y_size, color.y),
+        (layout.u_offset, layout.u_size, color.u),
+        (layout.v_offset, layout.v_size, color.v),
+    ];
+    for (offset, size, value) in planes {
+        let end = offset
+            .checked_add(size)
+            .expect("A plane of a layout ends within the memory");
+        bytes[offset..end].fill(value);
     }
 }
 
@@ -469,7 +397,7 @@ struct StreamShared {
     source: Arc<SourceShared>,
     sink: Arc<dyn StreamSink>,
     configuration: Mutex<StreamConfiguration>,
-    pool: Arc<Mutex<FramePool>>,
+    pool: Arc<Mutex<FrameStorage>>,
     started_at: MonotonicTime,
     stopped: Mutex<bool>,
     wake: Condvar,
@@ -496,31 +424,24 @@ impl StreamShared {
             return;
         };
         // With every frame lent or on its way to the renderer, this one is dropped.
-        let Some(buffer) = FramePool::take(&self.pool, size, layout.total_byte_count) else {
+        let Some(mut buffer) = FrameStorage::take(&self.pool, size, layout.total_byte_count) else {
             return;
         };
-        buffer.fill(&layout, self.source.color);
-        let pixels = match duplicate_anonymous_buffer(&buffer.buffer) {
-            Ok(pixels) => pixels,
+        fill(&mut buffer, &layout, self.source.color);
+        let storage = match FrameStorage::lend(&self.pool, buffer) {
+            Ok(storage) => storage,
             Err(error) => {
                 ak::warnln!("ScreenCaptureServer: Could not lend a synthetic frame: {error}");
-                FramePool::give_back(&self.pool, buffer);
                 return;
             }
         };
-        let pool = self.pool.clone();
-        let storage = VideoFrameStorage::new(
-            VideoFramePixels::SharedMemory(pixels),
-            0,
-            Some(Box::new(move || FramePool::give_back(&pool, buffer))),
-        );
         let frame = VideoFrame::new(
             captured_at - self.started_at,
             frame_interval(&configuration),
             size,
             8,
             Subsampling::yuv420(),
-            frame_color_metadata(),
+            srgb_as_bt601_limited_range(),
             Arc::new(storage),
             None,
         );
