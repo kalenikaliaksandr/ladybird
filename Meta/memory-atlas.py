@@ -1,0 +1,2056 @@
+#!/usr/bin/env python3
+#
+# Copyright (c) 2026-present, the Ladybird developers.
+#
+# SPDX-License-Identifier: BSD-2-Clause
+"""Records where the memory of a browser that shows one site goes, and prints it as a tree.
+
+`run <url>` starts its own headless driver and browser, captures a few phases of the visit and keeps everything in a
+run directory: the raw files of the operating system, the snapshots that the processes wrote to their stats logs, and
+an SQLite database with one tree per phase. In a tree every byte that the system charges to the browser is in exactly
+one leaf. The other commands read that database. Nothing in the output says what to change.
+
+    Meta/memory-atlas.py run https://en.wikipedia.org/wiki/Web_browser
+    Meta/memory-atlas.py summary <run>
+    Meta/memory-atlas.py tree <run> --phase settled --process render --depth 3
+    Meta/memory-atlas.py diff <run-a> <run-b>
+    Meta/memory-atlas.py explain render/mimalloc/unattributed
+    Meta/memory-atlas.py sql <run> "select * from checks"
+    Meta/memory-atlas.py rebuild <run>
+"""
+
+from __future__ import annotations
+
+import argparse
+import array
+import datetime
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+
+from dataclasses import dataclass
+from dataclasses import field
+from pathlib import Path
+from typing import Any
+from typing import Callable
+from typing import Optional
+
+LADYBIRD_SOURCE_DIR = Path(__file__).resolve().parent.parent
+DEFAULT_RUNS_DIR = Path.home() / "src" / "memory-atlas-bench" / "runs"
+MIB = 1024 * 1024
+PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
+
+PHASES = ["baseline", "loaded", "settled", "floor", "interacted", "after-leave"]
+CONTROL_FILE_NAME = "control.ndjson"
+
+# The role of each executable in the paths of the tree.
+ROLES = {
+    "ladybird": "browser",
+    "ladybird-render": "render",
+    "ladybird-gpu": "compositor",
+    "ladybird-net": "net",
+    "ladybird-image": "image",
+    "ladybird-audio": "audio",
+    "ladybird-media": "media",
+    "ladybird-video": "video",
+    "ladybird-camera": "camera",
+    "ladybird-webrtc": "webrtc",
+    "ladybird-probe": "probe",
+    "ladybird-hub": "browser",
+    "ladybird-driver": "driver",
+}
+ROLE_ORDER = ["browser", "render", "render-zygote", "compositor", "net", "image", "media", "audio", "video"]
+
+# What each bucket of the tree counts and what it does not. A bucket is the part of a path after the process. The
+# classification rules below name their buckets; `explain` prints these texts.
+EXPLANATIONS: dict[str, str] = {
+    "": (
+        "A process: the proportional set size (Pss) of every mapping in /proc/<pid>/smaps, except that each shared "
+        "anonymous file (memfd) is charged once, in full, to one process (see shared), and that anonymous pages a "
+        "renderer still shares with the zygote it was copied from are charged to the renderers, split evenly among "
+        "them, rather than half to the zygote; plus the page tables of the process (kernel) and the GPU memory that "
+        "its DRM file descriptors hold (gpu). Swap is not included. A role with several processes at once numbers them "
+        "from the second on, in order of start (render, render.1); a renderer that replaced another keeps the name. "
+        "The driver that runs the measurement is not part of the browser and is left out."
+    ),
+    "mimalloc": (
+        "Memory of mimalloc, the allocator of AK and of Rust code: mappings inside the arenas that the process reports "
+        "in its snapshot, and mappings named [anon:mimalloc] where the kernel names mappings. Huge allocations and "
+        "metadata that mimalloc maps outside its arenas are in other-anonymous unless the kernel names them. Children "
+        "are the bytes that in-process reporters count (requested bytes), then allocator-free, lazy-free and "
+        "unattributed."
+    ),
+    "mimalloc/style": (
+        "What the style memory report of each document counts, summed over the documents of the process: the style "
+        "engine's stores by owner. The count is the number of styled elements."
+    ),
+    "mimalloc/layout": (
+        "What the layout memory report of each document counts, summed over the documents of the process: the "
+        "layout node arena and the layout stage by owner. The count is the number of live rows of the arena."
+    ),
+    "mimalloc/gc-cell-external": (
+        "Memory that live GC cells report as theirs outside the GC heap (external_memory_size), such as the data of "
+        "array buffers and strings. It can overlap what the style and layout reports count, and some of it can be "
+        "shared memory rather than mimalloc memory; an overlap shows as a negative unattributed."
+    ),
+    "mimalloc/allocator-free": (
+        "Committed minus used bytes of the mimalloc pages of the heaps of the main thread (all partitions), as "
+        "mi_heap_visit_blocks() reports them. Free space in the heaps of other threads is not reachable from the main "
+        "thread and stays in unattributed."
+    ),
+    "mimalloc/lazy-free": (
+        "Pages that the allocator gave back with MADV_FREE: still resident and charged until the kernel needs memory."
+    ),
+    "mimalloc/unattributed": (
+        "The rest of mimalloc memory: allocations that no reporter counts, free space in the heaps of threads other "
+        "than the main thread, and allocator metadata. Negative means the reporters count more than is there."
+    ),
+    "gc": "Memory of the garbage collector: the heap region that the process reports, and mappings named GC.",
+    "gc/heap": (
+        "The GC heap region: one 32 GiB reservation whose committed chunks hold the cell blocks. Children are the live "
+        "bytes of each cell allocator from the census (count: live cells), cell-slots-free (unused slots of owned "
+        "blocks), lazy-free (blocks given back with MADV_FREE) and unattributed (committed chunks whose blocks no "
+        "allocator owns, such as blocks kept for reuse)."
+    ),
+    "gc/heap/cell-slots-free": (
+        "Unused cell slots in blocks that allocators own (block bytes minus live bytes), but at most what the system "
+        "charges beyond the live cells and lazy-free, since slots that were never used need not be resident. The "
+        "attribute reported_bytes has the full figure."
+    ),
+    "glibc-malloc": (
+        "Memory of the system allocator, which third-party libraries and the GPU driver use: [heap] and the "
+        "64 MiB-aligned heaps of its other arenas (found by their shape, or by glibc's names). Children come from "
+        "mallinfo2(): in-use (uordblks), mmapped-chunks (hblkhd) when the kernel names those mappings (otherwise "
+        "mmapped chunks are in other-anonymous), and allocator-free: fordblks, but at most what the system charges "
+        "beyond in-use and lazy-free, since free chunks need not be resident."
+    ),
+    "jit": (
+        "Executable anonymous memory (the code of the JavaScript and Wasm compilers, or of a GPU driver's shader "
+        "compiler) and mappings with a JIT name."
+    ),
+    "stacks": (
+        "Thread stacks: [stack] for the main thread, and each mapping that holds the stack pointer of a thread, by "
+        "thread name without the number of the thread in its pool (count: threads). Stacks next to each other without "
+        "a guard between them are one mapping, which is named after all the threads in it. Stacks of threads that ran "
+        "at the moment of reading, and stacks that glibc keeps for reuse, are in other-anonymous. Also mappings named "
+        "as stacks, such as the JavaScript interpreter's."
+    ),
+    "shared": (
+        "Anonymous files (memfd), by the purpose their creator gave them (/memfd:lb:<purpose>:<pid>). Each file is "
+        "charged once across the browser, by its allocated blocks, to the process that created it if it still maps or "
+        "holds it, or else to the process that maps most of it. The other processes list it as also mapped. Files "
+        "held only by a descriptor count too. Unnamed files come from libraries."
+    ),
+    "file": (
+        "File-backed mappings by Pss: binary (the executable), libraries (shared objects), fonts, other. Page cache "
+        "that no process maps is not charged to the browser."
+    ),
+    "gpu": (
+        "GPU memory that the DRM file descriptors of the process hold (drm-resident-* in fdinfo, each client counted "
+        "once), and the Pss of mappings of /dev/dri (gpu/mapped). On an integrated GPU, vram is a carve-out of system "
+        "memory. Children of gpu/drm: skia-resource-cache from the compositor's snapshot, and unattributed."
+    ),
+    "kernel": "page-tables: VmPTE from /proc/<pid>/status. special-mappings: [vdso], [vvar] and the like.",
+    "other-anonymous": (
+        "Private anonymous memory that nothing names or claims: mmapped chunks of the system allocator, memory that "
+        "libraries map themselves, mimalloc memory outside its arenas, engine mappings without a range in the "
+        "snapshot where the kernel does not name mappings, and stacks of threads that were running."
+    ),
+}
+
+
+@dataclass
+class Vma:
+    start: int
+    end: int
+    perms: str
+    offset: int
+    inode: int
+    name: str
+    fields: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def size(self) -> int:
+        return self.end - self.start
+
+
+def mib(value: float) -> str:
+    return f"{value / MIB:.1f}"
+
+
+def now_ns() -> int:
+    return time.monotonic_ns()
+
+
+def utc_stamp() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Reading the operating system's view of a process
+
+
+SMAPS_HEADER = re.compile(r"^([0-9a-f]+)-([0-9a-f]+) (\S{4}) ([0-9a-f]+) (\S+) (\d+)\s*(.*)$")
+
+
+def parse_smaps(text: str) -> list[Vma]:
+    vmas: list[Vma] = []
+    current: Optional[Vma] = None
+    for line in text.splitlines():
+        header = SMAPS_HEADER.match(line)
+        if header:
+            current = Vma(
+                start=int(header.group(1), 16),
+                end=int(header.group(2), 16),
+                perms=header.group(3),
+                offset=int(header.group(4), 16),
+                inode=int(header.group(6)),
+                name=header.group(7),
+            )
+            vmas.append(current)
+            continue
+        if current is None or not line.endswith(" kB"):
+            continue
+        key, _, value = line.partition(":")
+        current.fields[key] = int(value.split()[0]) * 1024
+    return vmas
+
+
+def parse_kb_fields(text: str) -> dict[str, int]:
+    values: dict[str, int] = {}
+    for line in text.splitlines():
+        key, _, value = line.partition(":")
+        parts = value.split()
+        if len(parts) == 2 and parts[1] == "kB":
+            values[key] = int(parts[0]) * 1024
+        elif len(parts) == 1 and parts[0].isdigit():
+            values[key] = int(parts[0])
+    return values
+
+
+def read_text(path: str) -> Optional[str]:
+    try:
+        with open(path, "r", errors="replace") as file:
+            return file.read()
+    except OSError:
+        return None
+
+
+def process_is_alive(pid: int) -> bool:
+    stat = read_text(f"/proc/{pid}/stat")
+    if stat is None:
+        return False
+    return stat.rpartition(")")[2].split()[0] != "Z"
+
+
+def process_start_time(pid: int) -> Optional[int]:
+    stat = read_text(f"/proc/{pid}/stat")
+    if stat is None:
+        return None
+    return int(stat.rpartition(")")[2].split()[19])
+
+
+def descendants_of(root_pid: int) -> list[int]:
+    children: dict[int, list[int]] = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        stat = read_text(f"/proc/{entry}/stat")
+        if stat is None:
+            continue
+        fields = stat.rpartition(")")[2].split()
+        if fields[0] == "Z":
+            continue
+        children.setdefault(int(fields[1]), []).append(int(entry))
+    result: list[int] = []
+    queue = [root_pid]
+    while queue:
+        pid = queue.pop()
+        for child in children.get(pid, []):
+            result.append(child)
+            queue.append(child)
+    return sorted(result)
+
+
+def executable_name(pid: int) -> str:
+    try:
+        return os.path.basename(os.readlink(f"/proc/{pid}/exe")).removesuffix(" (deleted)")
+    except OSError:
+        return "?"
+
+
+def read_threads(pid: int) -> list[dict[str, Any]]:
+    threads = []
+    try:
+        tids = os.listdir(f"/proc/{pid}/task")
+    except OSError:
+        return threads
+    for tid in tids:
+        comm = (read_text(f"/proc/{pid}/task/{tid}/comm") or "").strip()
+        stack_pointer = None
+        # A thread that waits in a system call reports its stack pointer as the second last field.
+        for _ in range(3):
+            syscall = (read_text(f"/proc/{pid}/task/{tid}/syscall") or "").split()
+            if len(syscall) >= 3 and syscall[0] != "running":
+                stack_pointer = int(syscall[-2], 16)
+                break
+        threads.append({"tid": int(tid), "name": comm, "stack_pointer": stack_pointer})
+    return threads
+
+
+def read_descriptors(pid: int) -> list[dict[str, Any]]:
+    descriptors = []
+    try:
+        fds = os.listdir(f"/proc/{pid}/fd")
+    except OSError:
+        return descriptors
+    for fd in fds:
+        path = f"/proc/{pid}/fd/{fd}"
+        try:
+            target = os.readlink(path)
+        except OSError:
+            continue
+        entry: dict[str, Any] = {"fd": int(fd), "target": target}
+        if target.startswith("/memfd:"):
+            try:
+                status = os.stat(path)
+                entry.update(inode=status.st_ino, size=status.st_size, blocks_bytes=status.st_blocks * 512)
+            except OSError:
+                pass
+        elif target.startswith("/dev/dri/"):
+            info = read_text(f"/proc/{pid}/fdinfo/{fd}") or ""
+            drm = {}
+            for line in info.splitlines():
+                key, _, value = line.partition(":")
+                if key.startswith("drm-"):
+                    drm[key] = value.strip()
+            entry["drm"] = drm
+        else:
+            continue
+        descriptors.append(entry)
+    return descriptors
+
+
+def drm_bytes(value: str) -> int:
+    parts = value.split()
+    if not parts or not parts[0].isdigit():
+        return 0
+    scale = {"KiB": 1024, "MiB": MIB, "GiB": 1024 * MIB}.get(parts[1] if len(parts) > 1 else "", 1)
+    return int(parts[0]) * scale
+
+
+def present_pages(pid: int, start: int, end: int) -> Optional[int]:
+    """How many pages of a range are in memory, from /proc/<pid>/pagemap."""
+    try:
+        with open(f"/proc/{pid}/pagemap", "rb") as file:
+            count = 0
+            page = start // PAGE_SIZE
+            last = end // PAGE_SIZE
+            while page < last:
+                batch = min(last - page, 1 << 18)
+                file.seek(page * 8)
+                entries = array.array("Q")
+                entries.frombytes(file.read(batch * 8))
+                count += sum(1 for entry in entries if entry >> 63)
+                page += batch
+            return count
+    except OSError:
+        return None
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The stats logs that the processes write, and the requests that the tool writes for them
+
+
+class StatsLogs:
+    def __init__(self, directory: Path):
+        self.directory = directory
+        self.offsets: dict[str, int] = {}
+        self.partial: dict[str, bytes] = {}
+        self.process_of_pid: dict[int, str] = {}
+        self.first_time_of_pid: dict[int, int] = {}
+        self.events: list[dict[str, Any]] = []
+        self.snapshots: dict[tuple[int, int], dict[str, Any]] = {}
+        self.rendering_pending: dict[tuple[int, int], bool] = {}
+        self.last_changed_frame_ns = 0
+        self.next_request_id = 1
+
+    def poll(self) -> None:
+        try:
+            names = sorted(os.listdir(self.directory))
+        except OSError:
+            return
+        for name in names:
+            if not name.endswith(".jsonl"):
+                continue
+            path = self.directory / name
+            offset = self.offsets.get(name, 0)
+            try:
+                with open(path, "rb") as file:
+                    file.seek(offset)
+                    data = file.read()
+            except OSError:
+                continue
+            if not data:
+                continue
+            self.offsets[name] = offset + len(data)
+            data = self.partial.pop(name, b"") + data
+            lines = data.split(b"\n")
+            if lines[-1]:
+                self.partial[name] = lines[-1]
+            for line in lines[:-1]:
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                self.take(record)
+
+    def take(self, record: dict[str, Any]) -> None:
+        pid = record.get("pid")
+        if not isinstance(pid, int):
+            return
+        self.process_of_pid.setdefault(pid, record.get("process", "?"))
+        self.first_time_of_pid.setdefault(pid, record.get("time_ns", 0))
+        kind = record.get("type")
+        if kind == "snapshot":
+            self.snapshots[(pid, record.get("request", 0))] = record
+        elif kind == "event":
+            self.events.append(record)
+            data = record.get("data", {})
+            if record.get("name") == "rendering_pending":
+                self.rendering_pending[(pid, data.get("page_id", 0))] = bool(data.get("pending"))
+            elif record.get("name") == "frame" and data.get("changed"):
+                self.last_changed_frame_ns = max(self.last_changed_frame_ns, record.get("time_ns", 0))
+
+    def logging_pids(self) -> list[int]:
+        pids = []
+        for name in os.listdir(self.directory):
+            parts = name.split(".")
+            if len(parts) == 3 and parts[2] == "jsonl" and parts[1].isdigit():
+                pids.append(int(parts[1]))
+        return sorted(pids)
+
+    def request_snapshot(self, label: str, floor: bool) -> int:
+        request_id = self.next_request_id
+        self.next_request_id += 1
+        line = json.dumps({"request": request_id, "label": label, "floor": floor}) + "\n"
+        descriptor = os.open(self.directory / CONTROL_FILE_NAME, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(descriptor, line.encode())
+        finally:
+            os.close(descriptor)
+        return request_id
+
+    def loads_since(self, since_ns: int) -> list[dict[str, Any]]:
+        return [event for event in self.events if event.get("name") == "load" and event.get("time_ns", 0) >= since_ns]
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Talking to the driver
+
+
+class Driver:
+    def __init__(self, port: int):
+        self.base = f"http://127.0.0.1:{port}"
+        self.session = ""
+
+    def call(self, method: str, path: str, body: Optional[dict[str, Any]] = None, timeout: float = 300) -> Any:
+        data = json.dumps(body).encode() if body is not None else None
+        request = urllib.request.Request(
+            self.base + path, data=data, method=method, headers={"Content-Type": "application/json"}
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return json.load(response).get("value")
+        except urllib.error.HTTPError as error:
+            raise RuntimeError(f"{method} {path}: {error.read().decode(errors='replace')[:300]}") from None
+
+    def start_session(self) -> None:
+        capabilities = {"capabilities": {"alwaysMatch": {"pageLoadStrategy": "normal"}}}
+        self.session = self.call("POST", "/session", capabilities)["sessionId"]
+        self.call("POST", f"/session/{self.session}/timeouts", {"script": 120000, "pageLoad": 120000})
+
+    def session_call(self, method: str, path: str, body: Optional[dict[str, Any]] = None, timeout: float = 300) -> Any:
+        return self.call(method, f"/session/{self.session}{path}", body, timeout)
+
+    def navigate(self, url: str, timeout: float) -> Optional[str]:
+        try:
+            self.session_call("POST", "/url", {"url": url}, timeout=timeout)
+        except (RuntimeError, OSError) as error:
+            return str(error)
+        return None
+
+    def script(self, source: str, timeout: float = 120) -> Any:
+        return self.session_call("POST", "/execute/sync", {"script": source, "args": []}, timeout=timeout)
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        return listener.getsockname()[1]
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The run
+
+
+class Footprints(threading.Thread):
+    """Reads smaps_rollup of every browser process about five times a second, for the timeline and the peaks."""
+
+    def __init__(self, root_pid: int):
+        super().__init__(daemon=True)
+        self.root_pid = root_pid
+        self.rows: list[tuple[int, int, str, int, int, int, int, int]] = []
+        self.stopping = threading.Event()
+
+    def run(self) -> None:
+        poll = 0
+        while not self.stopping.is_set():
+            poll += 1
+            started = time.monotonic()
+            for pid in descendants_of(self.root_pid):
+                rollup = read_text(f"/proc/{pid}/smaps_rollup")
+                if rollup is None:
+                    continue
+                values = parse_kb_fields(rollup)
+                self.rows.append(
+                    (
+                        now_ns(),
+                        pid,
+                        executable_name(pid),
+                        values.get("Pss", 0),
+                        values.get("Rss", 0),
+                        values.get("Pss_Anon", 0),
+                        values.get("LazyFree", 0),
+                        poll,
+                    )
+                )
+            self.stopping.wait(max(0.0, 0.2 - (time.monotonic() - started)))
+
+
+class Run:
+    def __init__(self, arguments: argparse.Namespace):
+        self.arguments = arguments
+        self.build_dir = Path(arguments.build_dir).resolve()
+        self.directory = (
+            Path(arguments.run_dir).expanduser().resolve() if arguments.run_dir else DEFAULT_RUNS_DIR / utc_stamp()
+        )
+        self.stats_dir = self.directory / "stats"
+        self.profile_dir = self.directory / "profile"
+        self.raw_dir = self.directory / "raw"
+        self.logs = StatsLogs(self.stats_dir)
+        self.facts: dict[str, Any] = {}
+        self.phase_records: list[dict[str, Any]] = []
+        self.driver_process: Optional[subprocess.Popen[bytes]] = None
+        self.started_pids: dict[int, Optional[int]] = {}
+        self.footprints: Optional[Footprints] = None
+
+    def log(self, message: str) -> None:
+        print(f"[{time.strftime('%H:%M:%S')}] {message}", flush=True)
+
+    def execute(self) -> Path:
+        self.directory.mkdir(parents=True, exist_ok=False)
+        self.stats_dir.mkdir()
+        self.raw_dir.mkdir()
+        self.profile_dir.mkdir()
+        self.record_facts()
+        try:
+            self.start_driver()
+            self.visit()
+        finally:
+            self.stop()
+        build_database(self.directory)
+        write_summary(self.directory)
+        return self.directory
+
+    def record_facts(self) -> None:
+        commit = subprocess.run(
+            ["git", "-C", str(LADYBIRD_SOURCE_DIR), "rev-parse", "--short=11", "HEAD"], capture_output=True, text=True
+        ).stdout.strip()
+        dirty = subprocess.run(
+            ["git", "-C", str(LADYBIRD_SOURCE_DIR), "status", "--porcelain", "--untracked-files=no"],
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        branch = subprocess.run(
+            ["git", "-C", str(LADYBIRD_SOURCE_DIR), "branch", "--show-current"], capture_output=True, text=True
+        ).stdout.strip()
+        binary = self.build_dir / "libexec" / "ladybird-render"
+        self.facts.update(
+            url=self.arguments.url,
+            commit=commit + (" (with uncommitted changes)" if dirty else ""),
+            branch=branch,
+            build_dir=str(self.build_dir),
+            binary_time=datetime.datetime.fromtimestamp(binary.stat().st_mtime, datetime.timezone.utc).strftime(
+                "%Y-%m-%d %H:%M UTC"
+            )
+            if binary.exists()
+            else "missing",
+            viewport=self.arguments.viewport,
+            settle_seconds=self.arguments.settle,
+            started_utc=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            timeouts=[],
+        )
+
+    def start_driver(self) -> None:
+        port = free_port()
+        environment = dict(os.environ)
+        # glibc names its thread stacks and malloc arenas, where the kernel can name anonymous mappings.
+        environment["GLIBC_TUNABLES"] = "glibc.mem.decorate_maps=1"
+        command = [
+            str(self.build_dir / "bin" / "ladybird-driver"),
+            "--headless",
+            "--listen-address",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            f"--profile-path={self.profile_dir}",
+            f"--stats-log-dir={self.stats_dir}",
+        ]
+        log_file = open(self.directory / "browser.log", "wb")
+        self.driver_process = subprocess.Popen(
+            command, stdout=log_file, stderr=subprocess.STDOUT, env=environment, start_new_session=True
+        )
+        self.started_pids[self.driver_process.pid] = process_start_time(self.driver_process.pid)
+        self.facts["driver_pid"] = self.driver_process.pid
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=1):
+                    break
+            except OSError:
+                if time.monotonic() > deadline or self.driver_process.poll() is not None:
+                    raise RuntimeError("The driver did not start; see browser.log") from None
+                time.sleep(0.1)
+        self.driver = Driver(port)
+        self.driver.start_session()
+        width, height = (int(value) for value in self.arguments.viewport.split("x"))
+        try:
+            self.driver.session_call("POST", "/window/rect", {"width": width, "height": height})
+        except RuntimeError as error:
+            self.facts["timeouts"].append(f"window size: {error}")
+        self.footprints = Footprints(self.driver_process.pid)
+        self.footprints.start()
+
+    def remember_processes(self) -> None:
+        assert self.driver_process is not None
+        for pid in descendants_of(self.driver_process.pid):
+            self.started_pids.setdefault(pid, process_start_time(pid))
+
+    def wait_until_quiet(self, phase: str, since_ns: int, need_load: bool, timeout: float) -> None:
+        """Waits for the load event if asked, no pending rendering and no changed frame for a second, or records in the
+        facts what kept the page from going quiet."""
+        deadline = time.monotonic() + timeout
+        loaded = pending = False
+        while time.monotonic() < deadline:
+            self.logs.poll()
+            loaded = not need_load or any(
+                event.get("data", {}).get("url", "") != "about:blank" for event in self.logs.loads_since(since_ns)
+            )
+            pending = any(
+                is_pending and process_is_alive(pid) for (pid, _), is_pending in self.logs.rendering_pending.items()
+            )
+            quiet_for = (now_ns() - max(self.logs.last_changed_frame_ns, since_ns)) / 1e9
+            if loaded and not pending and quiet_for >= 1.0:
+                return
+            time.sleep(0.1)
+        reasons = []
+        if not loaded:
+            reasons.append("no load event")
+        if pending:
+            reasons.append("rendering pending")
+        damage: dict[tuple[int, int, int, int], int] = {}
+        for event in self.logs.events:
+            data = event.get("data", {})
+            if event.get("name") == "frame" and data.get("changed") and event.get("time_ns", 0) >= since_ns:
+                rectangle = (data["damage_x"], data["damage_y"], data["damage_width"], data["damage_height"])
+                damage[rectangle] = damage.get(rectangle, 0) + 1
+        if damage:
+            rectangle, count = max(damage.items(), key=lambda item: item[1])
+            reasons.append(
+                f"{sum(damage.values())} changed frames, {count} of them with damage {rectangle[2]}x{rectangle[3]} "
+                f"at {rectangle[0]},{rectangle[1]}"
+            )
+        self.facts["timeouts"].append(f"{phase}: not quiet within {timeout:.0f} s ({'; '.join(reasons)})")
+
+    def visit(self) -> None:
+        arguments = self.arguments
+        self.wait_until_quiet("baseline", now_ns(), need_load=False, timeout=arguments.quiet_timeout)
+        self.capture("baseline", floor=False)
+
+        started = now_ns()
+        error = self.driver.navigate(arguments.url, timeout=arguments.load_timeout)
+        if error:
+            self.facts["timeouts"].append(f"navigation: {error}")
+        self.wait_until_quiet("loaded", started, need_load=True, timeout=arguments.quiet_timeout)
+        self.record_viewport()
+        self.capture("loaded", floor=False)
+
+        self.log(f"Settling for {arguments.settle} s")
+        time.sleep(arguments.settle)
+        self.capture("settled", floor=False)
+        self.capture("floor", floor=True)
+
+        if not arguments.no_interaction:
+            started = now_ns()
+            try:
+                self.scroll_through_the_page()
+            except (RuntimeError, OSError) as scroll_error:
+                self.facts["timeouts"].append(f"interaction: {scroll_error}")
+            self.wait_until_quiet("interacted", started, need_load=False, timeout=arguments.quiet_timeout)
+            self.capture("interacted", floor=False)
+
+        started = now_ns()
+        error = self.driver.navigate("about:blank", timeout=60)
+        if error:
+            self.facts["timeouts"].append(f"leaving: {error}")
+        self.wait_until_quiet("after-leave", started, need_load=False, timeout=arguments.quiet_timeout)
+        self.capture("after-leave", floor=True)
+
+    def record_viewport(self) -> None:
+        try:
+            size = self.driver.script("return [window.innerWidth, window.innerHeight, document.URL];")
+            self.facts["inner_size"] = f"{size[0]}x{size[1]}"
+            self.facts["final_url"] = size[2]
+        except (RuntimeError, OSError) as error:
+            self.facts["inner_size"] = f"unknown ({error})"
+
+    def scroll_through_the_page(self) -> None:
+        height = self.driver.script("return Math.max(document.documentElement.scrollHeight, innerHeight);")
+        step = self.driver.script("return Math.max(1, Math.floor(innerHeight * 0.8));")
+        positions = list(range(0, int(height), int(step)))[:200]
+        for position in positions + positions[::-1] + [0]:
+            self.driver.script(f"window.scrollTo(0, {position});")
+            time.sleep(0.1)
+
+    def capture(self, phase: str, floor: bool) -> None:
+        assert self.driver_process is not None
+        self.remember_processes()
+        self.logs.poll()
+        targets = [pid for pid in self.logs.logging_pids() if process_is_alive(pid)]
+        requested = now_ns()
+        request_id = self.logs.request_snapshot(phase, floor)
+        self.log(f"Capturing {phase} (request {request_id}, {len(targets)} processes)")
+        deadline = time.monotonic() + self.arguments.snapshot_timeout
+        missing = list(targets)
+        while missing and time.monotonic() < deadline:
+            self.logs.poll()
+            missing = [pid for pid in missing if (pid, request_id) not in self.logs.snapshots and process_is_alive(pid)]
+            if missing:
+                time.sleep(0.05)
+        answered = now_ns()
+        if missing:
+            self.facts["timeouts"].append(f"{phase}: no snapshot from pids {missing}")
+
+        phase_dir = self.raw_dir / phase
+        phase_dir.mkdir()
+        processes = []
+        for pid in [self.driver_process.pid] + descendants_of(self.driver_process.pid):
+            entry = self.read_process(pid, phase_dir)
+            if entry is not None:
+                processes.append(entry)
+        read = now_ns()
+        snapshots = {
+            str(pid): record for (pid, request), record in self.logs.snapshots.items() if request == request_id
+        }
+        record = {
+            "phase": phase,
+            "floor": floor,
+            "request": request_id,
+            "requested_ns": requested,
+            "answered_ns": answered,
+            "read_ns": read,
+            "targets": targets,
+            "missing": missing,
+            "processes": processes,
+        }
+        with open(phase_dir / "capture.json", "w") as file:
+            json.dump(record, file)
+        with open(phase_dir / "snapshots.json", "w") as file:
+            json.dump(snapshots, file)
+        self.phase_records.append(record)
+
+    def read_process(self, pid: int, phase_dir: Path) -> Optional[dict[str, Any]]:
+        rollup = read_text(f"/proc/{pid}/smaps_rollup")
+        smaps = read_text(f"/proc/{pid}/smaps")
+        status = read_text(f"/proc/{pid}/status")
+        if smaps is None or status is None:
+            return None
+        directory = phase_dir / f"{pid}"
+        directory.mkdir()
+        (directory / "smaps").write_text(smaps)
+        (directory / "status").write_text(status)
+        (directory / "smaps_rollup").write_text(rollup or "")
+        entry = {
+            "pid": pid,
+            "exe": executable_name(pid),
+            "cmdline": (read_text(f"/proc/{pid}/cmdline") or "").replace("\0", " ").strip(),
+            "start_time": process_start_time(pid),
+            "threads": read_threads(pid),
+            "descriptors": read_descriptors(pid),
+        }
+        with open(directory / "process.json", "w") as file:
+            json.dump(entry, file)
+        return entry
+
+    def stop(self) -> None:
+        if self.footprints is not None:
+            self.footprints.stopping.set()
+            self.footprints.join(timeout=5)
+            with open(self.directory / "footprints.json", "w") as file:
+                json.dump(self.footprints.rows, file)
+        if self.driver_process is not None:
+            self.remember_processes()
+            try:
+                if getattr(self, "driver", None) is not None and self.driver.session:
+                    self.driver.call("DELETE", f"/session/{self.driver.session}", timeout=20)
+            except (RuntimeError, OSError):
+                pass
+            if self.driver_process.poll() is None:
+                self.driver_process.terminate()
+                try:
+                    self.driver_process.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    self.driver_process.kill()
+                    self.driver_process.wait(timeout=5)
+            # Only the processes this run started, by pid and start time, so a reused pid is left alone.
+            for pid, start_time in self.started_pids.items():
+                if start_time is not None and process_start_time(pid) == start_time and process_is_alive(pid):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+        self.facts["finished_utc"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        self.facts["phases"] = [
+            {"phase": record["phase"], "requested_ns": record["requested_ns"], "answered_ns": record["answered_ns"]}
+            for record in self.phase_records
+        ]
+        with open(self.directory / "facts.json", "w") as file:
+            json.dump(self.facts, file, indent=1)
+        shutil.rmtree(self.profile_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Building the trees
+
+
+@dataclass
+class Bucket:
+    """What the system charges one process for one bucket, summed over the pieces of mappings in it."""
+
+    pss: float = 0
+    rss: float = 0
+    private: float = 0
+    lazy_free: float = 0
+    swap: float = 0
+    count: int = 0
+    attributes: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class Child:
+    name: str
+    bytes: float
+    count: Optional[int] = None
+    unit: str = ""
+    # Free space that the allocator counts whether or not its pages are resident, so it gets at most what is left.
+    capped: bool = False
+
+
+@dataclass
+class ProcessView:
+    key: str
+    pid: int
+    role: str
+    exe: str
+    vmas: list[Vma]
+    status: dict[str, int]
+    rollup: dict[str, int]
+    threads: list[dict[str, Any]]
+    descriptors: list[dict[str, Any]]
+    snapshot: Optional[dict[str, Any]]
+    buckets: dict[str, Bucket] = field(default_factory=dict)
+    vma_rows: list[tuple[Any, ...]] = field(default_factory=list)
+    split_vmas: int = 0
+
+
+def bucket_of_anon_name(name: str, threads_by_tid: dict[int, str]) -> str:
+    """The bucket of a mapping that the kernel shows as [anon:<name>]."""
+    if name == "mimalloc":
+        return "mimalloc"
+    if name.startswith("glibc: malloc arena") or name == "glibc: malloc":
+        return "glibc-malloc"
+    if name.startswith("glibc: pthread stack"):
+        tid = name.rpartition(":")[2].strip()
+        thread_name = threads_by_tid.get(int(tid), "exited thread") if tid.isdigit() else "pthread"
+        return f"stacks/{thread_family(thread_name)}"
+    if name.startswith("glibc:"):
+        return "glibc-malloc"
+    if name.startswith("GC "):
+        return "gc/" + name[3:].replace(" ", "-")
+    if name.startswith(("JIT", "Wasm JIT", "LibJS decoded")):
+        return "jit/" + name
+    if "stack" in name:
+        return "stacks/" + name
+    return "other-anonymous/" + name
+
+
+def file_bucket(vma: Vma, exe: str) -> str:
+    path = vma.name.removesuffix(" (deleted)")
+    base = os.path.basename(path)
+    if base == exe:
+        return "file/binary"
+    if ".so" in base:
+        return "file/libraries"
+    lowered = path.lower()
+    if "/fonts/" in lowered or lowered.endswith((".ttf", ".otf", ".ttc", ".woff", ".woff2", ".pfb")):
+        return "file/fonts"
+    return "file/other"
+
+
+def reported_ranges(snapshot: Optional[dict[str, Any]]) -> list[tuple[int, int, str]]:
+    if snapshot is None:
+        return []
+    data = snapshot.get("data", {})
+    ranges = []
+    for mapping in data.get("mappings", []):
+        ranges.append((int(mapping["start"]), int(mapping["end"]), f"{mapping['kind']}/{mapping['owner']}"))
+    for arena in data.get("mimalloc", {}).get("arenas", []):
+        ranges.append((int(arena[0]), int(arena[0]) + int(arena[1]), "mimalloc"))
+    return sorted(ranges)
+
+
+def glibc_heap_ranges(vmas: list[Vma]) -> list[tuple[int, int, str]]:
+    """The heaps of the glibc malloc arenas other than the main one, by their shape: 64 MiB aligned, read-write from the
+    start, the rest of the 64 MiB inaccessible. The read-write part can share a mapping with memory just below it."""
+    heap_max = 64 * MIB
+    ranges = []
+    for index, vma in enumerate(vmas):
+        if vma.perms != "rw-p" or vma.name:
+            continue
+        aligned = -(-vma.start // heap_max) * heap_max
+        if aligned >= vma.end:
+            continue
+        following = vmas[index + 1] if index + 1 < len(vmas) else None
+        used = vma.end - aligned
+        if used == heap_max:
+            ranges.append((aligned, vma.end, "glibc-malloc"))
+        elif (
+            following is not None
+            and following.start == vma.end
+            and following.perms == "---p"
+            and not following.name
+            and used + following.size == heap_max
+        ):
+            ranges.append((aligned, following.end, "glibc-malloc"))
+    return ranges
+
+
+def thread_family(name: str) -> str:
+    """The name of a thread without the number that tells it from the other threads of its pool."""
+    return re.sub(r"[\s/_-]*\d+$", "", name) or name
+
+
+def unclaimed_bucket(vma: Vma, start: int, end: int, stack_pointers: list[tuple[int, str]]) -> tuple[str, int]:
+    """The bucket of a piece of unnamed anonymous memory that no reported range claims, with the number of threads
+    whose stack it holds."""
+    families = sorted({thread_family(name) for pointer, name in stack_pointers if start <= pointer < end})
+    if families:
+        # NB: Stacks next to each other can be one mapping, so a piece can hold the stacks of several threads.
+        threads = sum(1 for pointer, _ in stack_pointers if start <= pointer < end)
+        return "stacks/" + "+".join(families), threads
+    if "x" in vma.perms:
+        return "jit/code", 0
+    return "other-anonymous", 0
+
+
+def classify_process(view: ProcessView, borrowed_ranges: list[tuple[int, int, str]]) -> dict[int, dict[str, Any]]:
+    """Fills the buckets of a process from its mappings. Returns the shared files it maps, by inode."""
+    threads_by_tid = {thread["tid"]: thread["name"] for thread in view.threads}
+    stack_pointers = [(thread["stack_pointer"], thread["name"]) for thread in view.threads if thread["stack_pointer"]]
+    ranges = reported_ranges(view.snapshot) or borrowed_ranges
+    ranges = sorted(
+        ranges
+        + [
+            heap
+            for heap in glibc_heap_ranges(view.vmas)
+            if not any(start < heap[1] and heap[0] < end for start, end, _ in ranges)
+        ]
+    )
+    shared_files: dict[int, dict[str, Any]] = {}
+
+    def add(bucket_name: str, vma: Vma, fraction: float, piece: tuple[int, int]) -> None:
+        bucket = view.buckets.setdefault(bucket_name, Bucket())
+        pss = vma.fields.get("Pss", 0) * fraction
+        bucket.pss += pss
+        bucket.rss += vma.fields.get("Rss", 0) * fraction
+        bucket.private += (vma.fields.get("Private_Clean", 0) + vma.fields.get("Private_Dirty", 0)) * fraction
+        bucket.lazy_free += vma.fields.get("LazyFree", 0) * fraction
+        bucket.swap += vma.fields.get("Swap", 0) * fraction
+        view.vma_rows.append((f"{piece[0]:x}", f"{piece[1]:x}", vma.perms, vma.name, vma.inode, pss, bucket_name))
+
+    for vma in view.vmas:
+        name = vma.name
+        if name.startswith("/memfd:"):
+            entry = shared_files.setdefault(vma.inode, {"name": name, "pss": 0, "rss": 0, "size": 0})
+            entry["pss"] += vma.fields.get("Pss", 0)
+            entry["rss"] += vma.fields.get("Rss", 0)
+            entry["size"] = max(entry["size"], vma.size + vma.offset)
+            view.vma_rows.append((f"{vma.start:x}", f"{vma.end:x}", vma.perms, name, vma.inode, 0, "shared"))
+            continue
+        if name == "[heap]":
+            add("glibc-malloc", vma, 1, (vma.start, vma.end))
+            continue
+        if name == "[stack]":
+            add("stacks/main", vma, 1, (vma.start, vma.end))
+            continue
+        if name.startswith("[anon:"):
+            add(bucket_of_anon_name(name[6:-1], threads_by_tid), vma, 1, (vma.start, vma.end))
+            continue
+        if name.startswith("[") or name.startswith("//anon"):
+            add(
+                "kernel/special-mappings"
+                if name in ("[vdso]", "[vvar]", "[vsyscall]", "[vvar_vclock]")
+                else "other-anonymous/" + name.strip("[]"),
+                vma,
+                1,
+                (vma.start, vma.end),
+            )
+            continue
+        if name.startswith("/dev/dri/"):
+            add("gpu/mapped", vma, 1, (vma.start, vma.end))
+            continue
+        if name.startswith("/SYSV") or name.startswith("/dev/shm/"):
+            add("shared/system-v-or-posix", vma, 1, (vma.start, vma.end))
+            continue
+        if name:
+            add(file_bucket(vma, view.exe), vma, 1, (vma.start, vma.end))
+            continue
+
+        # Unnamed anonymous memory: first the ranges that the process reported, then what the stack pointers, the
+        # permissions and the shape of the mapping tell.
+        pieces: list[tuple[int, int, Optional[str]]] = []
+        cursor = vma.start
+        for start, end, owner in ranges:
+            if end <= vma.start or start >= vma.end:
+                continue
+            piece_start = max(start, vma.start)
+            if piece_start > cursor:
+                pieces.append((cursor, piece_start, None))
+            piece_end = min(end, vma.end)
+            if piece_end > max(cursor, piece_start):
+                pieces.append((max(cursor, piece_start), piece_end, owner))
+                cursor = piece_end
+        if cursor < vma.end:
+            pieces.append((cursor, vma.end, None))
+
+        named = []
+        for start, end, owner in pieces:
+            if owner is None:
+                owner, threads = unclaimed_bucket(vma, start, end, stack_pointers)
+                if threads:
+                    view.buckets.setdefault(owner, Bucket()).count += threads
+            named.append((start, end, owner))
+        if len(named) == 1 or vma.fields.get("Rss", 0) == 0:
+            for start, end, owner in named:
+                add(owner, vma, (end - start) / vma.size, (start, end))
+            continue
+        view.split_vmas += 1
+        counts = [present_pages(view.pid, start, end) for start, end, _ in named]
+        total = sum(count or 0 for count in counts)
+        for (start, end, owner), count in zip(named, counts):
+            fraction = (count or 0) / total if total else (end - start) / vma.size
+            add(owner, vma, fraction, (start, end))
+
+    page_tables = view.status.get("VmPTE", 0)
+    view.buckets.setdefault("kernel/page-tables", Bucket()).pss += page_tables
+    return shared_files
+
+
+def memfd_purpose(name: str) -> tuple[str, Optional[int]]:
+    """The purpose and creator of a shared file from its name, /memfd:lb:<purpose>:<pid> (deleted)."""
+    inner = name.removeprefix("/memfd:").removesuffix(" (deleted)")
+    if inner.startswith("lb:"):
+        purpose, _, creator = inner[3:].rpartition(":")
+        if creator.isdigit():
+            return purpose, int(creator)
+        return inner[3:], None
+    if not inner:
+        return "unnamed", None
+    return "library:" + inner, None
+
+
+def children_from_snapshot(view: ProcessView) -> dict[str, tuple[list[Child], Optional[Child]]]:
+    """The in-process reports of a process, by bucket: requested-byte children and allocator free space."""
+    result: dict[str, tuple[list[Child], Optional[Child]]] = {}
+    if view.snapshot is None:
+        return result
+    data = view.snapshot.get("data", {})
+
+    mimalloc_children: list[Child] = []
+    style: dict[str, float] = {}
+    layout: dict[str, float] = {}
+    styled_elements = 0
+    live_rows = 0
+    for document in data.get("documents", []):
+        for owner, value in document.get("style", {}).get("owners", {}).items():
+            style[owner] = style.get(owner, 0) + value
+        styled_elements += document.get("style", {}).get("styledElements", 0)
+        for owner, value in document.get("layout", {}).get("owners", {}).items():
+            layout[owner] = layout.get(owner, 0) + value
+        live_rows += document.get("layout", {}).get("liveRows", 0)
+    for owner, value in style.items():
+        mimalloc_children.append(Child(f"style/{owner}", value, styled_elements, "styled elements"))
+    for owner, value in layout.items():
+        mimalloc_children.append(Child(f"layout/{owner}", value, live_rows, "live layout rows"))
+    gc = data.get("gc")
+    if gc:
+        external = sum(allocator.get("external_bytes", 0) for allocator in gc.get("allocators", []))
+        if external:
+            mimalloc_children.append(Child("gc-cell-external", external))
+    mimalloc = data.get("mimalloc", {})
+    main_thread_free = None
+    heaps = mimalloc.get("main_thread_heaps", {})
+    if heaps:
+        free = sum(heap.get("committed", 0) - heap.get("used", 0) for heap in heaps.values())
+        main_thread_free = Child("allocator-free", free)
+    result["mimalloc"] = (mimalloc_children, main_thread_free)
+
+    if gc:
+        allocators: dict[str, list[float]] = {}
+        free_slots = 0
+        for allocator in gc.get("allocators", []):
+            name = allocator.get("name", "generic")
+            if name == "generic":
+                name = f"generic-{allocator.get('cell_size', 0)}"
+            totals = allocators.setdefault(name, [0, 0])
+            totals[0] += allocator.get("live_bytes", 0)
+            totals[1] += allocator.get("live_cells", 0)
+            free_slots += allocator.get("free_bytes", 0)
+        gc_children = [Child(name, totals[0], int(totals[1]), "cells") for name, totals in allocators.items()]
+        result["gc/heap"] = (gc_children, Child("cell-slots-free", free_slots, capped=True))
+
+    malloc = data.get("malloc")
+    if malloc:
+        malloc_children = [Child("in-use", malloc.get("in_use", 0))]
+        if "glibc-malloc" in view.buckets and any(
+            row[6] == "glibc-malloc" and row[3].startswith("[anon:glibc: malloc]") for row in view.vma_rows
+        ):
+            malloc_children.append(Child("mmapped-chunks", malloc.get("mmap", 0)))
+        result["glibc-malloc"] = (malloc_children, Child("allocator-free", malloc.get("free", 0), capped=True))
+
+    skia = data.get("skia")
+    if skia:
+        result["gpu/drm"] = ([Child("skia-resource-cache", skia.get("resource_bytes", 0))], None)
+    return result
+
+
+def charge_zygote_pages_to_copies(views: list[ProcessView]) -> None:
+    """Charges the anonymous pages that renderers still share with the zygote they were copied from to the renderers,
+    split evenly among them, and not to the zygote. Pss splits them with the zygote, so the census of a renderer would
+    count more than its share of its own heap."""
+    zygote = next((view for view in views if view.role == "render-zygote"), None)
+    if zygote is None:
+        return
+    copies = [view for view in views if view.role == "render" and view.exe == zygote.exe]
+    for view in [zygote] + copies:
+        for name, bucket in view.buckets.items():
+            if name.startswith(("file/", "shared/", "gpu/", "kernel/")):
+                continue
+            shared = bucket.rss - bucket.private
+            bucket.pss = bucket.private if view is zygote else bucket.private + shared / max(1, len(copies))
+
+
+def build_phase(
+    phase: str, capture: dict[str, Any], snapshots: dict[str, Any], keys: dict[int, str], phase_dir: Path
+) -> tuple[list[ProcessView], dict[str, dict[str, Any]], list[tuple[str, str, str, str]]]:
+    """The leaves of every process of one phase, after charging each shared file once."""
+    views: list[ProcessView] = []
+    for process in capture["processes"]:
+        pid = process["pid"]
+        if keys.get(pid, "driver").startswith("driver"):
+            continue
+        directory = phase_dir / str(pid)
+        views.append(
+            ProcessView(
+                key=keys[pid],
+                pid=pid,
+                role=keys[pid].partition(".")[0],
+                exe=process["exe"],
+                vmas=parse_smaps((directory / "smaps").read_text()),
+                status=parse_kb_fields((directory / "status").read_text()),
+                rollup=parse_kb_fields((directory / "smaps_rollup").read_text()),
+                threads=process["threads"],
+                descriptors=process["descriptors"],
+                snapshot=snapshots.get(str(pid)),
+            )
+        )
+
+    # A process without a snapshot of its own, like the zygote, has the arenas and the GC region of its copies.
+    ranges_by_exe: dict[str, list[tuple[int, int, str]]] = {}
+    for view in views:
+        ranges_by_exe.setdefault(view.exe, []).extend(reported_ranges(view.snapshot))
+
+    shared: dict[int, dict[str, Any]] = {}
+    for view in views:
+        mapped = classify_process(view, sorted(set(ranges_by_exe.get(view.exe, []))))
+        for inode, entry in mapped.items():
+            record = shared.setdefault(inode, {"name": entry["name"], "holders": {}, "blocks_bytes": None, "size": 0})
+            holder = record["holders"].setdefault(view.key, {"rss": 0, "pss": 0, "descriptor": False})
+            holder["rss"] += entry["rss"]
+            holder["pss"] += entry["pss"]
+            record["size"] = max(record["size"], entry["size"])
+        for descriptor in view.descriptors:
+            if "inode" in descriptor:
+                record = shared.setdefault(
+                    descriptor["inode"], {"name": descriptor["target"], "holders": {}, "blocks_bytes": None, "size": 0}
+                )
+                record["holders"].setdefault(view.key, {"rss": 0, "pss": 0, "descriptor": False})["descriptor"] = True
+                record["blocks_bytes"] = descriptor.get("blocks_bytes")
+                record["size"] = max(record["size"], descriptor.get("size", 0))
+
+    charge_zygote_pages_to_copies(views)
+
+    # Each shared file is charged once, to its creator if it still has it, else to the holder that maps most of it.
+    views_by_key = {view.key: view for view in views}
+    key_of_pid = {view.pid: view.key for view in views}
+    for record in shared.values():
+        purpose, creator_pid = memfd_purpose(record["name"])
+        creator = key_of_pid.get(creator_pid) if creator_pid is not None else None
+        holders = record["holders"]
+        owner: str = sorted(holders, key=lambda key: (-holders[key]["rss"], role_rank(key)))[0]
+        if creator is not None and creator in holders:
+            owner = creator
+        charged = record["blocks_bytes"]
+        if charged is None:
+            charged = max(holder["rss"] for holder in holders.values())
+        bucket = views_by_key[owner].buckets.setdefault(f"shared/{purpose}", Bucket())
+        bucket.pss += charged
+        bucket.rss += charged
+        bucket.count += 1
+        also = bucket.attributes.setdefault("also_mapped_by", [])
+        for key in holders:
+            if key != owner and key not in also:
+                also.append(key)
+        if creator is None and creator_pid is not None:
+            bucket.attributes["creator_gone"] = bucket.attributes.get("creator_gone", 0) + 1
+
+    # GPU memory of each DRM client, once per client.
+    seen_clients: set[tuple[str, str]] = set()
+    for view in sorted(views, key=lambda view: role_rank(view.key)):
+        for descriptor in view.descriptors:
+            drm = descriptor.get("drm")
+            if not drm:
+                continue
+            client = (drm.get("drm-pdev", ""), drm.get("drm-client-id", str(descriptor["fd"])))
+            if client in seen_clients:
+                continue
+            seen_clients.add(client)
+            bucket = view.buckets.setdefault("gpu/drm", Bucket())
+            for key, value in drm.items():
+                if key.startswith("drm-resident-"):
+                    region = key.removeprefix("drm-resident-")
+                    bucket.pss += drm_bytes(value)
+                    bucket.attributes[region] = bucket.attributes.get(region, 0) + drm_bytes(value)
+
+    leaves: dict[str, dict[str, Any]] = {}
+    checks: list[tuple[str, str, str, str]] = []
+    for view in views:
+        children_by_bucket = children_from_snapshot(view)
+        for bucket_name, bucket in view.buckets.items():
+            base = f"{view.key}/{bucket_name}"
+            children, allocator_free = children_by_bucket.get(bucket_name, ([], None))
+            if not children and allocator_free is None:
+                if bucket.lazy_free > 0:
+                    add_leaf(leaves, base + "/lazy-free", bucket.lazy_free)
+                    add_leaf(leaves, base + "/resident", bucket.pss - bucket.lazy_free, bucket.count or None)
+                else:
+                    add_leaf(leaves, base, bucket.pss, bucket.count or None, attributes=bucket.attributes)
+                continue
+            requested = 0.0
+            for child in children:
+                add_leaf(leaves, f"{base}/{child.name}", child.bytes, child.count, child.unit)
+                requested += child.bytes
+            if allocator_free is not None:
+                free = allocator_free.bytes
+                attributes = None
+                if allocator_free.capped:
+                    free = max(0.0, min(free, bucket.pss - requested - bucket.lazy_free))
+                    attributes = {"reported_bytes": allocator_free.bytes}
+                add_leaf(leaves, f"{base}/{allocator_free.name}", free, attributes=attributes)
+                requested += free
+            add_leaf(leaves, base + "/lazy-free", bucket.lazy_free)
+            rest = bucket.pss - requested - bucket.lazy_free
+            add_leaf(leaves, base + "/unattributed", rest)
+            if rest < -MIB / 10:
+                checks.append((phase, view.key, "negative balance", f"{bucket_name}: {mib(rest)} MiB"))
+        for bucket_name, (children, _) in children_by_bucket.items():
+            if bucket_name not in view.buckets and children:
+                total = sum(child.bytes for child in children)
+                checks.append(
+                    (phase, view.key, "reported bytes without memory", f"{bucket_name}: {mib(total)} MiB reported")
+                )
+    return views, leaves, checks
+
+
+def add_leaf(
+    leaves: dict[str, dict[str, Any]],
+    path: str,
+    value: float,
+    count: Optional[int] = None,
+    unit: str = "",
+    attributes: Optional[dict[str, Any]] = None,
+) -> None:
+    leaf = leaves.setdefault(path, {"bytes": 0.0, "count": None, "unit": unit, "attributes": {}})
+    leaf["bytes"] += value
+    if count is not None:
+        leaf["count"] = (leaf["count"] or 0) + count
+    if attributes:
+        leaf["attributes"].update(attributes)
+
+
+def role_rank(key: str) -> tuple[int, str]:
+    role = key.partition(".")[0]
+    return (ROLE_ORDER.index(role) if role in ROLE_ORDER else len(ROLE_ORDER), key)
+
+
+def role_of(exe: str, has_log: bool) -> str:
+    role = ROLES.get(exe, exe)
+    # NB: The zygote never logs; its copies do.
+    if role == "render" and not has_log:
+        return "render-zygote"
+    return role
+
+
+def assign_keys(capture: dict[str, Any], logs: StatsLogs) -> dict[int, str]:
+    """Names the processes of a phase by their role, with an index from the second process of a role on, in order of
+    start. A renderer that replaced another one has the same name, so that phases compare."""
+    keys: dict[int, str] = {}
+    used: dict[str, int] = {}
+    processes = sorted(capture["processes"], key=lambda process: (process.get("start_time") or 0, process["pid"]))
+    for process in processes:
+        role = role_of(process["exe"], process["pid"] in logs.process_of_pid)
+        index = used.get(role, 0)
+        used[role] = index + 1
+        keys[process["pid"]] = role if index == 0 else f"{role}.{index}"
+    return keys
+
+
+SCHEMA = """
+create table facts (key text primary key, value text);
+create table phases (phase text primary key, ordinal integer, floor integer, requested_ns integer,
+    answered_ns integer, read_ns integer, missing text);
+create table processes (phase text, key text, pid integer, exe text, role text);
+create table nodes (phase text, path text, depth integer, leaf integer, bytes real, count integer, unit text,
+    attributes text, primary key (phase, path));
+create table checks (phase text, process text, name text, detail text);
+create table phase_totals (phase text, charged real, pss real);
+create table documents (phase text, process text, document_id text, url text, elements integer,
+    styled_elements integer, layout_nodes integer, slots integer, live_rows integer, style_bytes real,
+    layout_bytes real);
+create table process_facts (phase text, process text, key text, value real);
+create table vmas (phase text, process text, start text, end text, perms text, name text, inode integer,
+    pss real, bucket text);
+create table footprints (time_ns integer, role text, pid integer, pss integer, rss integer, pss_anon integer,
+    lazy_free integer, poll integer);
+"""
+
+
+def flatten_numbers(prefix: str, value: Any, out: list[tuple[str, float]]) -> None:
+    if isinstance(value, bool):
+        return
+    if isinstance(value, (int, float)):
+        out.append((prefix, float(value)))
+    elif isinstance(value, dict):
+        for key, inner in value.items():
+            flatten_numbers(f"{prefix}.{key}" if prefix else key, inner, out)
+
+
+def build_database(directory: Path) -> None:
+    database_path = directory / "atlas.sqlite"
+    if database_path.exists():
+        database_path.unlink()
+    database = sqlite3.connect(database_path)
+    database.executescript(SCHEMA)
+    facts = json.loads((directory / "facts.json").read_text())
+
+    logs = StatsLogs(directory / "stats")
+    logs.poll()
+    captures = []
+    for phase in PHASES:
+        capture_path = directory / "raw" / phase / "capture.json"
+        if capture_path.exists():
+            captures.append(json.loads(capture_path.read_text()))
+    roles: dict[int, str] = {}
+    kernel_names_mappings = False
+    for ordinal, capture in enumerate(captures):
+        phase = capture["phase"]
+        phase_dir = directory / "raw" / phase
+        keys = assign_keys(capture, logs)
+        for process in capture["processes"]:
+            key = keys[process["pid"]]
+            roles[process["pid"]] = key.partition(".")[0]
+            database.execute(
+                "insert into processes values (?, ?, ?, ?, ?)",
+                (phase, key, process["pid"], process["exe"], roles[process["pid"]]),
+            )
+        snapshots = json.loads((phase_dir / "snapshots.json").read_text())
+        views, leaves, checks = build_phase(phase, capture, snapshots, keys, phase_dir)
+        browser_pss_total = 0.0
+        database.execute(
+            "insert into phases values (?, ?, ?, ?, ?, ?, ?)",
+            (
+                phase,
+                ordinal,
+                int(capture["floor"]),
+                capture["requested_ns"],
+                capture["answered_ns"],
+                capture["read_ns"],
+                ",".join(keys.get(pid, str(pid)) for pid in capture["missing"]),
+            ),
+        )
+        nodes: dict[str, dict[str, Any]] = {}
+        for path, leaf in leaves.items():
+            parts = path.split("/")
+            for depth in range(1, len(parts) + 1):
+                prefix = "/".join(parts[:depth])
+                node = nodes.setdefault(prefix, {"bytes": 0.0, "count": None, "unit": "", "leaf": 0, "attributes": {}})
+                node["bytes"] += leaf["bytes"]
+            node = nodes[path]
+            node.update(leaf=1, count=leaf["count"], unit=leaf["unit"], attributes=leaf["attributes"])
+        for path, node in nodes.items():
+            database.execute(
+                "insert into nodes values (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    phase,
+                    path,
+                    path.count("/"),
+                    node["leaf"],
+                    node["bytes"],
+                    node["count"],
+                    node["unit"],
+                    json.dumps(node["attributes"]) if node["attributes"] else None,
+                ),
+            )
+        for check in checks:
+            database.execute("insert into checks values (?, ?, ?, ?)", check)
+
+        for view in views:
+            kernel_names_mappings = kernel_names_mappings or any(vma.name.startswith("[anon:") for vma in view.vmas)
+            # NB: The leaves must add up to what the buckets charge. Across processes, the charges must add up to the
+            #     Pss of the mappings, with each shared file once and GPU memory, which is computed here from them.
+            total = sum(bucket.pss for bucket in view.buckets.values())
+            pss_total = sum(vma.fields.get("Pss", 0) for vma in view.vmas if not vma.name.startswith("/memfd:"))
+            pss_total += view.status.get("VmPTE", 0)
+            pss_total += sum(
+                bucket.pss
+                for name, bucket in view.buckets.items()
+                if (name.startswith("shared/") and name != "shared/system-v-or-posix") or name == "gpu/drm"
+            )
+            browser_pss_total += pss_total
+            leaf_total = nodes.get(view.key, {"bytes": 0})["bytes"]
+            facts_rows: list[tuple[str, float]] = [
+                ("os_total", total),
+                ("pss_total", pss_total),
+                ("leaf_total", leaf_total),
+                ("rollup_pss", view.rollup.get("Pss", 0)),
+                ("rollup_swap", view.rollup.get("Swap", 0)),
+                ("threads", view.status.get("Threads", 0)),
+                ("split_vmas", view.split_vmas),
+                ("classified_mimalloc", view.buckets.get("mimalloc", Bucket()).pss),
+                ("classified_glibc_malloc", view.buckets.get("glibc-malloc", Bucket()).pss),
+            ]
+            if view.snapshot is not None:
+                mimalloc_rows: list[tuple[str, float]] = []
+                flatten_numbers("mimalloc", view.snapshot.get("data", {}).get("mimalloc", {}), mimalloc_rows)
+                facts_rows += [(key, value) for key, value in mimalloc_rows if ".arenas" not in key]
+                for key in ("malloc", "skia", "caches", "workers", "threads", "duration_ns"):
+                    value = view.snapshot.get("data", {}).get(key)
+                    if value is not None:
+                        flatten_numbers(key, value, facts_rows)
+                gc = view.snapshot.get("data", {}).get("gc")
+                if gc:
+                    for key in ("block_bytes", "live_bytes", "compaction_recoverable_bytes"):
+                        if key in gc:
+                            facts_rows.append(("gc." + key, gc[key]))
+                for document in view.snapshot.get("data", {}).get("documents", []):
+                    style = document.get("style", {})
+                    layout = document.get("layout", {})
+                    database.execute(
+                        "insert into documents values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            phase,
+                            view.key,
+                            document.get("id"),
+                            document.get("url"),
+                            style.get("elements"),
+                            style.get("styledElements"),
+                            layout.get("layoutNodes"),
+                            layout.get("slots"),
+                            layout.get("liveRows"),
+                            sum(style.get("owners", {}).values()),
+                            sum(layout.get("owners", {}).values()),
+                        ),
+                    )
+            for key, value in facts_rows:
+                database.execute("insert into process_facts values (?, ?, ?, ?)", (phase, view.key, key, value))
+            if abs(total - leaf_total) > 4096:
+                database.execute(
+                    "insert into checks values (?, ?, ?, ?)",
+                    (phase, view.key, "leaves differ from total", f"{mib(leaf_total)} vs {mib(total)} MiB"),
+                )
+            database.executemany(
+                "insert into vmas values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [(phase, view.key, *row) for row in view.vma_rows],
+            )
+        charged_total = sum(nodes.get(view.key, {"bytes": 0})["bytes"] for view in views)
+        database.execute("insert into phase_totals values (?, ?, ?)", (phase, charged_total, browser_pss_total))
+
+    facts["kernel_names_anonymous_mappings"] = kernel_names_mappings
+    for key, value in facts.items():
+        database.execute("insert into facts values (?, ?)", (key, json.dumps(value)))
+
+    footprints_path = directory / "footprints.json"
+    if footprints_path.exists():
+        rows = json.loads(footprints_path.read_text())
+        database.executemany(
+            "insert into footprints values (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    row[0],
+                    roles.get(row[1], ROLES.get(row[2], row[2])),
+                    row[1],
+                    *row[3:7],
+                    row[7] if len(row) > 7 else row[0] // 200_000_000,
+                )
+                for row in rows
+            ],
+        )
+    database.commit()
+    database.close()
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Reading the database
+
+
+def open_run(run: str) -> tuple[Path, sqlite3.Connection]:
+    path = Path(run).expanduser()
+    if not path.exists() and (DEFAULT_RUNS_DIR / run).exists():
+        path = DEFAULT_RUNS_DIR / run
+    database_path = path / "atlas.sqlite"
+    if not database_path.exists():
+        raise SystemExit(f"No atlas.sqlite in {path}")
+    return path, sqlite3.connect(database_path)
+
+
+def phases_of(database: sqlite3.Connection) -> list[str]:
+    return [row[0] for row in database.execute("select phase from phases order by ordinal")]
+
+
+def node_bytes(database: sqlite3.Connection, phase: str) -> dict[str, float]:
+    return {path: value for path, value in database.execute("select path, bytes from nodes where phase = ?", (phase,))}
+
+
+def format_table(headers: list[str], rows: list[list[str]], right_aligned_from: int = 1) -> list[str]:
+    widths = [len(header) for header in headers]
+    for row in rows:
+        for index, cell in enumerate(row):
+            widths[index] = max(widths[index], len(cell))
+    lines = []
+    for row in [headers] + rows:
+        cells = []
+        for index, cell in enumerate(row):
+            cells.append(cell.rjust(widths[index]) if index >= right_aligned_from else cell.ljust(widths[index]))
+        lines.append("  ".join(cells).rstrip())
+    return lines
+
+
+def browser_total(values: dict[str, float]) -> float:
+    return sum(value for path, value in values.items() if "/" not in path)
+
+
+def summary_lines(directory: Path, database: sqlite3.Connection) -> list[str]:
+    facts = {key: json.loads(value) for key, value in database.execute("select key, value from facts")}
+    phases = phases_of(database)
+    by_phase = {phase: node_bytes(database, phase) for phase in phases}
+    baseline = by_phase.get("baseline", {})
+    focus = "settled" if "settled" in by_phase else phases[-1]
+    lines = [f"# Memory atlas: {facts.get('url')}", ""]
+
+    lines += ["## 1. Run", ""]
+    lines.append(f"- URL: {facts.get('url')} (final: {facts.get('final_url', '?')})")
+    lines.append(f"- Commit: {facts.get('commit')} on {facts.get('branch')}; binary built {facts.get('binary_time')}")
+    lines.append(f"- Viewport: asked {facts.get('viewport')}, inner size {facts.get('inner_size', '?')}")
+    lines.append(f"- Started {facts.get('started_utc')}, finished {facts.get('finished_utc')}; run {directory}")
+    first = None
+    phase_texts = []
+    for phase, requested, answered in database.execute("select phase, requested_ns, answered_ns from phases"):
+        first = first if first is not None else requested
+        phase_texts.append(f"{phase} +{(requested - first) / 1e9:.1f} s ({(answered - requested) / 1e9:.1f} s)")
+    lines.append("- Phases (start, snapshot wait): " + ", ".join(phase_texts))
+    lines.append(f"- Settle time: {facts.get('settle_seconds')} s")
+    lines.append(
+        "- Kernel names anonymous mappings: "
+        + ("yes" if facts.get("kernel_names_anonymous_mappings") else "no (classified by reported ranges and shape)")
+    )
+    timeouts = facts.get("timeouts") or []
+    lines.append("- Timeouts and errors: " + ("; ".join(timeouts) if timeouts else "none"))
+    documents = database.execute(
+        "select process, url, elements, layout_nodes from documents where phase = ? and elements is not null "
+        "order by elements desc limit 5",
+        (focus,),
+    ).fetchall()
+    for process, url, elements, layout_nodes in documents:
+        lines.append(f"- Document at {focus} in {process}: {url} ({elements} elements, {layout_nodes} layout nodes)")
+    reported = {}
+    for process, key, value in database.execute(
+        "select process, key, value from process_facts where phase = ? and key in ('gc.block_bytes', 'gc.live_bytes', "
+        "'gc.compaction_recoverable_bytes', 'caches.http_memory_cache_bytes', 'workers.agents', 'skia.resource_bytes', "
+        "'skia.purgeable_bytes', 'duration_ns')",
+        (focus,),
+    ):
+        reported.setdefault(process, {})[key] = value
+    for process in sorted(reported, key=role_rank):
+        values = reported[process]
+        parts = [
+            f"{key} {mib(value)} MiB" if key.endswith("bytes") else f"{key} {value:.0f}"
+            for key, value in sorted(values.items())
+            if key != "duration_ns"
+        ]
+        if parts:
+            snapshot_time = values.get("duration_ns", 0) / 1e6
+            lines.append(
+                f"- Reported by {process} at {focus} (snapshot took {snapshot_time:.0f} ms): " + ", ".join(parts)
+            )
+    lines.append("")
+
+    lines += ["## 2. Checks", ""]
+    process_phases = database.execute("select count(*) from process_facts where key = 'os_total'").fetchone()[0]
+    mismatches = database.execute("select phase, process, detail from checks where name = 'leaves differ from total'")
+    mismatches = mismatches.fetchall()
+    lines.append(
+        f"- Leaves sum to the OS total: {'ok' if not mismatches else 'FAILED'} in "
+        f"{process_phases - len(mismatches)}/{process_phases} process-phases"
+    )
+    for phase, process, detail in mismatches[:5]:
+        lines.append(f"  - FAILED {phase} {process}: {detail}")
+    worst = max(
+        (abs(charged - pss) / pss if pss else 0, phase, charged, pss)
+        for phase, charged, pss in database.execute("select phase, charged, pss from phase_totals")
+    )
+    lines.append(
+        f"- Browser total against the Pss of all mappings (shared files once, zygote pages moved to renderers): "
+        f"{'ok' if worst[0] <= 0.01 else 'FAILED'}, largest difference {100 * worst[0]:.2f} % at {worst[1]} "
+        f"({mib(worst[2])} vs {mib(worst[3])} MiB)"
+    )
+    rows = []
+    for process, committed, classified, lazy in database.execute(
+        "select a.process, a.value, b.value, coalesce(c.bytes, 0) from process_facts a "
+        "join process_facts b on a.phase = b.phase and a.process = b.process and b.key = 'classified_mimalloc' "
+        "left join nodes c on c.phase = a.phase and c.path = a.process || '/mimalloc/lazy-free' "
+        "where a.phase = ? and a.key = 'mimalloc.committed.current' order by a.process",
+        (focus,),
+    ):
+        status = "ok" if classified <= committed * 1.02 + MIB else "FAILED"
+        rows.append([process, mib(committed), mib(classified), mib(lazy), status])
+    lines.append(f"- mimalloc committed (its own figure) against bytes classified as mimalloc, at {focus}, MiB:")
+    lines += ["  " + line for line in format_table(["process", "committed", "classified", "lazy-free", "check"], rows)]
+    rows = []
+    for process, in_use, free, arena, classified in database.execute(
+        "select a.process, a.value, b.value, c.value, d.value from process_facts a "
+        "join process_facts b on b.phase = a.phase and b.process = a.process and b.key = 'malloc.free' "
+        "join process_facts c on c.phase = a.phase and c.process = a.process and c.key = 'malloc.arena' "
+        "join process_facts d on d.phase = a.phase and d.process = a.process and d.key = 'classified_glibc_malloc' "
+        "where a.phase = ? and a.key = 'malloc.in_use' order by a.process",
+        (focus,),
+    ):
+        mapped = database.execute(
+            "select value from process_facts where phase = ? and process = ? and key = 'malloc.mmap'", (focus, process)
+        ).fetchone()
+        rows.append([process, mib(arena), mib(in_use), mib(free), mib(mapped[0] if mapped else 0), mib(classified)])
+    lines.append(f"- glibc mallinfo2 against bytes classified as glibc-malloc, at {focus}, MiB:")
+    lines += [
+        "  " + line for line in format_table(["process", "arena", "in-use", "free", "mmapped", "classified"], rows)
+    ]
+    rows = []
+    for (process,) in database.execute(
+        "select distinct key from processes where phase = ? and key not like 'driver%' order by key", (focus,)
+    ):
+        values = by_phase[focus]
+        total = values.get(process)
+        if not total:
+            continue
+        unclaimed = sum(
+            value
+            for path, value in values.items()
+            if path.startswith(process + "/")
+            and path.count("/") >= 1
+            and (path.endswith("/unattributed") or path == f"{process}/other-anonymous")
+            and database.execute("select leaf from nodes where phase = ? and path = ?", (focus, path)).fetchone()[0]
+        )
+        unclaimed += sum(
+            value
+            for path, value in values.items()
+            if path.startswith(process + "/other-anonymous/")
+            and database.execute("select leaf from nodes where phase = ? and path = ?", (focus, path)).fetchone()[0]
+        )
+        rows.append([process, mib(total), mib(unclaimed), f"{100 * (1 - unclaimed / total):.0f}%"])
+    lines.append(f"- Share of each process with a named owner at {focus} (unattributed and other-anonymous excluded):")
+    lines += ["  " + line for line in format_table(["process", "total MiB", "unclaimed MiB", "named"], rows)]
+    negatives = database.execute(
+        "select phase, process, detail from checks where name = 'negative balance' order by phase"
+    ).fetchall()
+    lines.append(f"- Negative balances (a reporter counts more than is there): {len(negatives) or 'none'}")
+    for phase, process, detail in negatives[:8]:
+        lines.append(f"  - FAILED {phase} {process}: {detail}")
+    others = database.execute(
+        "select phase, process, name, detail from checks where name not in ('negative balance', "
+        "'leaves differ from total')"
+    ).fetchall()
+    for phase, process, name, detail in others[:5]:
+        lines.append(f"- {name}: {phase} {process}: {detail}")
+    missing = [row for row in database.execute("select phase, missing from phases where missing != ''")]
+    lines.append(
+        "- Snapshots missing: " + ("; ".join(f"{phase}: {who}" for phase, who in missing) if missing else "none")
+    )
+    lines.append("")
+
+    lines += ["## 3. Processes (MiB)", ""]
+    peaks = {
+        role: peak
+        for role, peak in database.execute(
+            "select role, max(total) from (select role, poll, sum(pss) as total from footprints "
+            "where role != 'driver' group by role, poll) group by role"
+        )
+    }
+    browser_peak = database.execute(
+        "select max(total) from (select poll, sum(pss) as total from footprints where role != 'driver' group by poll)"
+    ).fetchone()[0]
+    headers = ["process"] + phases + [f"site@{focus}", "peak Pss of role"]
+    rows = []
+    process_keys = sorted({path for values in by_phase.values() for path in values if "/" not in path}, key=role_rank)
+    for process in process_keys + ["browser total"]:
+        if process == "browser total":
+            values = [browser_total(by_phase[phase]) for phase in phases]
+            site = browser_total(by_phase[focus]) - browser_total(baseline)
+            peak = browser_peak
+        else:
+            values = [by_phase[phase].get(process, 0) for phase in phases]
+            site = by_phase[focus].get(process, 0) - baseline.get(process, 0)
+            peak = peaks.get(process) if "." not in process else None
+        rows.append([process] + [mib(value) for value in values] + [mib(site), mib(peak) if peak else "-"])
+    lines += format_table(headers, rows)
+    lines.append("")
+    lines.append(
+        "Peak Pss is the largest sum of the Pss of the processes of a role in /proc/<pid>/smaps_rollup, read about five "
+        "times a second; unlike the totals it splits shared files and zygote pages as the kernel does and leaves out "
+        "GPU memory."
+    )
+    lines.append("")
+
+    lines += [f"## 4. Tree lines of at least 1 % of the browser total at {focus} (MiB)", ""]
+    total = browser_total(by_phase[focus])
+    columns = [phase for phase in ("loaded", "floor", "after-leave") if phase in by_phase]
+    rows = []
+    entries = database.execute(
+        "select path, bytes, count, unit, leaf from nodes where phase = ? and bytes >= ? order by path",
+        (focus, total / 100),
+    ).fetchall()
+    for path, value, count, unit, _ in sorted(entries, key=lambda entry: tree_order_key(entry[0], by_phase[focus]))[
+        :90
+    ]:
+        depth = path.count("/")
+        name = "  " * depth + path.rpartition("/")[2]
+        per_unit = f"{value / count / 1024:.1f} KiB/{unit or 'unit'}" if count else ""
+        row = [name, mib(value), mib(value - baseline.get(path, 0))]
+        row += [mib(by_phase[phase].get(path, 0)) for phase in columns]
+        row += [str(count) if count is not None else "", per_unit]
+        rows.append(row)
+    lines += format_table(["node", focus, "site"] + columns + ["count", "per unit"], rows)
+    lines.append("")
+
+    lines += ["## 5. Lenses", ""]
+
+    by_role = {phase: values_by_role(values) for phase, values in by_phase.items()}
+
+    def leaf_rows(phase: str, predicate: Callable[[str], bool], value_of: Callable[[str], float]) -> list[list[str]]:
+        paths = [
+            path
+            for (path,) in database.execute("select path from nodes where phase = ? and leaf = 1", (phase,))
+            if predicate(path)
+        ]
+        ranked = sorted(paths, key=lambda path: -value_of(path))[:6]
+        return [[path, mib(value_of(path))] for path in ranked if value_of(path) >= MIB / 10]
+
+    for title, phase, predicate, value_of in [
+        (
+            f"Largest allocator free space at {focus}",
+            focus,
+            lambda path: path.endswith(("/allocator-free", "/cell-slots-free")),
+            lambda path: by_phase[focus].get(path, 0),
+        ),
+        (
+            f"Largest lazy-free at {focus}",
+            focus,
+            lambda path: path.endswith("/lazy-free"),
+            lambda path: by_phase[focus].get(path, 0),
+        ),
+        (
+            "Largest still there after leaving (after-leave minus baseline, processes of a role added up)",
+            "after-leave",
+            lambda path: "." not in path.partition("/")[0],
+            lambda path: by_role.get("after-leave", {}).get(path, 0) - by_role.get("baseline", {}).get(path, 0),
+        ),
+        (
+            f"Largest {focus} minus floor",
+            focus,
+            lambda path: True,
+            lambda path: by_phase[focus].get(path, 0) - by_phase.get("floor", {}).get(path, 0),
+        ),
+    ]:
+        if phase not in by_phase:
+            continue
+        lines.append(f"{title} (MiB):")
+        lines += ["  " + line for line in format_table(["leaf", "MiB"], leaf_rows(phase, predicate, value_of))]
+        lines.append("")
+    rows = []
+    rollups: dict[str, float] = {}
+    for process, value in database.execute(
+        "select process, value from process_facts where phase = ? and key = 'rollup_pss'", (focus,)
+    ):
+        role = process.partition(".")[0]
+        rollups[role] = rollups.get(role, 0) + value
+    for role in sorted(rollups, key=role_rank):
+        peak = peaks.get(role)
+        if peak:
+            rows.append([role, mib(peak), mib(rollups[role]), mib(peak - rollups[role])])
+    lines.append(f"Peak Pss over Pss at {focus}, by role (MiB):")
+    lines += ["  " + line for line in format_table(["role", "peak", focus, "difference"], rows)]
+    return lines
+
+
+def values_by_role(values: dict[str, float]) -> dict[str, float]:
+    """The values of the processes of each role added up, under the role's name."""
+    result: dict[str, float] = {}
+    for path, value in values.items():
+        process, separator, rest = path.partition("/")
+        key = process.partition(".")[0] + separator + rest
+        result[key] = result.get(key, 0) + value
+    return result
+
+
+def tree_order_key(path: str, values: dict[str, float]) -> list[tuple[int, float, str]]:
+    parts = path.split("/")
+    key = []
+    for depth in range(1, len(parts) + 1):
+        prefix = "/".join(parts[:depth])
+        rank = role_rank(prefix)[0] if depth == 1 else 0
+        key.append((rank, -values.get(prefix, 0), prefix))
+    return key
+
+
+def write_summary(directory: Path) -> None:
+    _, database = open_run(str(directory))
+    lines = summary_lines(directory, database)
+    (directory / "summary.md").write_text("\n".join(lines) + "\n")
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Commands
+
+
+def command_run(arguments: argparse.Namespace) -> None:
+    run = Run(arguments)
+    directory = run.execute()
+    print((directory / "summary.md").read_text())
+    print(f"Run directory: {directory}")
+
+
+def command_rebuild(arguments: argparse.Namespace) -> None:
+    directory = Path(arguments.run).expanduser()
+    if not directory.exists():
+        directory = DEFAULT_RUNS_DIR / arguments.run
+    build_database(directory)
+    write_summary(directory)
+    print((directory / "summary.md").read_text())
+
+
+def command_summary(arguments: argparse.Namespace) -> None:
+    directory, _ = open_run(arguments.run)
+    print((directory / "summary.md").read_text())
+
+
+def command_tree(arguments: argparse.Namespace) -> None:
+    _, database = open_run(arguments.run)
+    phases = phases_of(database)
+    phase = arguments.phase or ("settled" if "settled" in phases else phases[-1])
+    values = node_bytes(database, phase)
+    baseline = node_bytes(database, "baseline") if "baseline" in phases else {}
+    root = ""
+    if arguments.process:
+        root = arguments.process
+    if arguments.path:
+        root = f"{root}/{arguments.path}" if root else arguments.path
+    root_depth = root.count("/") + 1 if root else 0
+    rows = []
+    entries = database.execute("select path, count, unit, leaf from nodes where phase = ?", (phase,)).fetchall()
+    selected = [
+        entry
+        for entry in entries
+        if (not root or entry[0] == root or entry[0].startswith(root + "/"))
+        and entry[0].count("/") + 1 - root_depth <= arguments.depth
+    ]
+    by_parent: dict[str, list[tuple[str, Optional[int], str, int]]] = {}
+    for entry in selected:
+        by_parent.setdefault(entry[0].rpartition("/")[0], []).append(entry)
+
+    def walk(parent: str, indent: int) -> None:
+        children = sorted(by_parent.get(parent, []), key=lambda entry: -values.get(entry[0], 0))
+        shown = children[: arguments.top]
+        for path, count, unit, _ in shown:
+            value = values.get(path, 0)
+            per_unit = f"{value / count / 1024:.1f} KiB/{unit or 'unit'}" if count else ""
+            rows.append(
+                [
+                    "  " * indent + (path if indent == 0 and root else path.rpartition("/")[2]),
+                    mib(value),
+                    mib(value - baseline.get(path, 0)),
+                    str(count) if count is not None else "",
+                    per_unit,
+                ]
+            )
+            walk(path, indent + 1)
+        rest = children[arguments.top :]
+        if rest:
+            rest_bytes = sum(values.get(entry[0], 0) for entry in rest)
+            rows.append(["  " * indent + f"({len(rest)} more)", mib(rest_bytes), "", "", ""])
+
+    if root:
+        if root not in values:
+            raise SystemExit(f"No node {root} at {phase}")
+        rows.append([root, mib(values[root]), mib(values[root] - baseline.get(root, 0)), "", ""])
+        walk(root, 1)
+    else:
+        total = browser_total(values)
+        rows.append(["browser total", mib(total), mib(total - browser_total(baseline)), "", ""])
+        walk("", 1)
+    print(f"Phase {phase}, MiB; site = {phase} minus baseline")
+    print("\n".join(format_table(["node", phase, "site", "count", "per unit"], rows)))
+
+
+def command_diff(arguments: argparse.Namespace) -> None:
+    _, first = open_run(arguments.run_a)
+    _, second = open_run(arguments.run_b)
+    phase = arguments.phase
+    a = {path: value for path, value in first.execute("select path, bytes from nodes where phase = ?", (phase,))}
+    b = {path: value for path, value in second.execute("select path, bytes from nodes where phase = ?", (phase,))}
+    paths = [path for path in set(a) | set(b) if path.count("/") < arguments.depth]
+    ranked = sorted(paths, key=lambda path: -abs(b.get(path, 0) - a.get(path, 0)))[: arguments.top]
+    rows = [[path, mib(a.get(path, 0)), mib(b.get(path, 0)), mib(b.get(path, 0) - a.get(path, 0))] for path in ranked]
+    print(f"Phase {phase}, MiB")
+    print("\n".join(format_table(["node", "A", "B", "B - A"], rows)))
+
+
+def command_explain(arguments: argparse.Namespace) -> None:
+    parts = arguments.path.strip("/").split("/")
+    first = parts[0].partition(".")[0]
+    if first in ROLES.values() or first == "render-zygote":
+        parts = parts[1:]
+    for length in range(len(parts), -1, -1):
+        key = "/".join(parts[:length])
+        if key in EXPLANATIONS:
+            print(f"{key or '<process>'}: {EXPLANATIONS[key]}")
+            break
+    leaf = parts[-1] if parts else ""
+    balancing = {
+        "lazy-free": EXPLANATIONS["mimalloc/lazy-free"],
+        "unattributed": (
+            "What the system charges for the bucket minus every child above: memory that no in-process report "
+            "accounts for. Negative means the reports count more than is there."
+        ),
+        "resident": "What the system charges for the bucket that is not lazy-free.",
+    }
+    if leaf in balancing and "/".join(parts) not in EXPLANATIONS:
+        print(f"{leaf}: {balancing[leaf]}")
+
+
+def command_sql(arguments: argparse.Namespace) -> None:
+    _, database = open_run(arguments.run)
+    cursor = database.execute(arguments.query)
+    headers = [description[0] for description in cursor.description or []]
+    rows = [
+        [f"{cell:.0f}" if isinstance(cell, float) else str(cell) for cell in row]
+        for row in cursor.fetchmany(arguments.top)
+    ]
+    print("\n".join(format_table(headers, rows, right_aligned_from=len(headers))))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    run = subparsers.add_parser("run", help="Measure a site")
+    run.add_argument("url")
+    run.add_argument("--build-dir", default=str(LADYBIRD_SOURCE_DIR / "Build" / "release"))
+    run.add_argument("--run-dir", help=f"Default: {DEFAULT_RUNS_DIR}/<UTC time>")
+    run.add_argument("--viewport", default="1280x900")
+    run.add_argument("--settle", type=float, default=30, help="Seconds between loaded and settled")
+    run.add_argument("--load-timeout", type=float, default=120, help="Seconds that navigating may take")
+    run.add_argument(
+        "--quiet-timeout", type=float, default=20, help="Seconds to wait for a phase to go quiet before capturing it"
+    )
+    run.add_argument("--snapshot-timeout", type=float, default=90)
+    run.add_argument("--no-interaction", action="store_true", help="Skip the interacted phase")
+    run.set_defaults(handler=command_run)
+
+    rebuild = subparsers.add_parser("rebuild", help="Build the database and the summary of a run again from its files")
+    rebuild.add_argument("run")
+    rebuild.set_defaults(handler=command_rebuild)
+
+    summary = subparsers.add_parser("summary", help="Print the summary of a run")
+    summary.add_argument("run")
+    summary.set_defaults(handler=command_summary)
+
+    tree = subparsers.add_parser("tree", help="Print the tree of a phase")
+    tree.add_argument("run")
+    tree.add_argument("--phase")
+    tree.add_argument("--process")
+    tree.add_argument("--path")
+    tree.add_argument("--depth", type=int, default=3)
+    tree.add_argument("--top", type=int, default=12)
+    tree.set_defaults(handler=command_tree)
+
+    diff = subparsers.add_parser("diff", help="Compare the trees of two runs")
+    diff.add_argument("run_a")
+    diff.add_argument("run_b")
+    diff.add_argument("--phase", default="settled")
+    diff.add_argument("--depth", type=int, default=4)
+    diff.add_argument("--top", type=int, default=30)
+    diff.set_defaults(handler=command_diff)
+
+    explain = subparsers.add_parser("explain", help="Say what a node counts")
+    explain.add_argument("path")
+    explain.set_defaults(handler=command_explain)
+
+    sql = subparsers.add_parser("sql", help="Query the database of a run")
+    sql.add_argument("run")
+    sql.add_argument("query")
+    sql.add_argument("--top", type=int, default=200)
+    sql.set_defaults(handler=command_sql)
+
+    arguments = parser.parse_args()
+    arguments.handler(arguments)
+
+
+if __name__ == "__main__":
+    main()
