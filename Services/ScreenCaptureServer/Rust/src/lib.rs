@@ -28,3 +28,5 @@ pub mod scaling;
 mod screen_capture_kit;
 pub mod service;
 pub mod synthetic_backend;
+#[cfg(any(windows, test))]
+pub mod windows_graphics_capture;
