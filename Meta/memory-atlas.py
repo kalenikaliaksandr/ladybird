@@ -3288,8 +3288,9 @@ def summary_lines(directory: Path, database: sqlite3.Connection) -> list[str]:
     lines.append("")
 
     lines += allocation_site_lines(database, phases, focus)
+    lines += reporter_lines(database, focus)
 
-    lines += ["## 6. Lenses", ""]
+    lines += ["## 7. Lenses", ""]
 
     by_role = {phase: values_by_role(values) for phase, values in by_phase.items()}
 
@@ -3376,68 +3377,106 @@ def site_groups(rows: list[SampleRow], metric: str) -> dict[str, tuple[Group, di
 
 
 def allocation_site_lines(database: sqlite3.Connection, phases: list[str], focus: str) -> list[str]:
-    lines = [f"## 5. Allocation sites of processes with at least 20 MiB of sampled live bytes at {focus}", ""]
+    lines = [f"## 5. Sampled allocations of processes with at least 20 MiB of sampled live bytes at {focus}", ""]
     frames = load_frames(database)
     rows_by_phase = {phase: load_sample_rows(database, phase, None, frames) for phase in phases}
     focus_rows = rows_by_phase.get(focus, [])
     processes = sorted({row.process for row in focus_rows}, key=role_rank)
+    available = sampled_phases(database)
+    columns = [phase for phase in ("settled", "idle", "floor", "after-leave") if phase in rows_by_phase]
     shown = False
-    last_phase = focus
     for process in processes:
-        own = [row for row in focus_rows if row.process == process]
+        own_by_phase = {phase: [row for row in rows if row.process == process] for phase, rows in rows_by_phase.items()}
+        own = own_by_phase[focus]
         total = sum(row.figures["live"][0] for row in own)
         if total < 20 * MIB:
             continue
         shown = True
-        sites = site_groups(own, "live")
-        others = {
-            phase: site_groups([row for row in rows_by_phase[phase] if row.process == process], "live")
-            for phase in ("settled", "floor", "after-leave")
-            if phase in rows_by_phase and phase != focus
-        }
-        # NB: A renderer that replaced another one has the same name, but not the peak figures of the one it replaced.
-        pids = dict(database.execute("select phase, pid from processes where key = ?", (process,)).fetchall())
-        last_phase = next(
-            (
-                phase
-                for phase in reversed(phases)
-                if pids.get(phase) == pids.get(focus) and any(row.process == process for row in rows_by_phase[phase])
-            ),
-            focus,
-        )
-        peak_rows = [row for row in rows_by_phase[last_phase] if row.process == process]
-        peaks = site_groups(peak_rows, "peak")
-        own_by_phase = {phase: [row for row in rows if row.process == process] for phase, rows in rows_by_phase.items()}
-        lives = life_labels(sampled_phases(database), own_by_phase, peak_rows, lambda row: [site_label(row)])
-        table = []
-        for label, (group, areas) in sorted(sites.items(), key=lambda item: -item[1][0].bytes)[:12]:
-            average = group.bytes / group.count if group.count else 0
-            table.append(
-                [
-                    label,
-                    mib(group.bytes),
-                    f"{group.count:.0f}",
-                    format_size(average),
-                    mib(standard_error(group.variance)) + ("*" if group.samples < 5 else ""),
-                    max(areas.items(), key=lambda item: item[1])[0],
+        last_phase = last_phase_of_process(database, rows_by_phase, process, focus)
+        peak_rows = own_by_phase[last_phase]
+        lines.append(f"{process}: {mib(total)} MiB sampled live at {focus}.")
+
+        def site_key(row: SampleRow) -> list[str]:
+            return [site_label(row)]
+
+        def path_key(row: SampleRow) -> list[str]:
+            return [path_label(row, 3)]
+
+        for title, label, key_of, count in (("Paths (depth 3)", "path", path_key, 8), ("Sites", "site", site_key, 10)):
+            groups = {phase: group_rows(own_by_phase[phase], "live", key_of) for phase in columns}
+            focus_groups = group_rows(own, "live", key_of)
+            peaks = group_rows(peak_rows, "peak", key_of)
+            kinds = kinds_by_key(own, "live", key_of)
+            lives = life_labels(available, own_by_phase, peak_rows, key_of)
+            ranked = sorted(focus_groups, key=lambda key: -focus_groups[key].bytes)[:count]
+            table = [
+                [mib(groups[phase][key].bytes) if key in groups[phase] else "-" for phase in columns]
+                + [
+                    mib(standard_error(focus_groups[key].variance)) + ("*" if focus_groups[key].samples < 5 else ""),
+                    mib(peaks[key].bytes) if key in peaks else "-",
+                    main_kind(kinds.get(key, {})),
+                    lives.get(key, ""),
                 ]
-                + [mib(others[phase].get(label, (Group(), {}))[0].bytes) for phase in others]
-                + [mib(peaks.get(label, (Group(), {}))[0].bytes), lives.get(label, "")]
+                for key in ranked
+            ]
+            # NB: The label column goes last, unpadded, since a label can be long.
+            numbers = format_table(columns + ["SE", "high-water", "kind", "life"], table, 0)
+            width = max(len(line) for line in numbers)
+            lines.append(f"{title}, MiB:")
+            lines += [f"  {line.ljust(width)}  {key}" for line, key in zip(numbers, [label] + ranked)]
+        by_kind = group_rows(own, "live", lambda row: [kind_of(row)])
+        ranked_kinds = sorted(by_kind, key=lambda key: -by_kind[key].bytes)
+        lines.append(
+            "Kinds, MiB: "
+            + ", ".join(
+                f"{kind} {mib(by_kind[kind].bytes)}" for kind in ranked_kinds if by_kind[kind].bytes >= MIB / 10
             )
-        lines.append(f"{process}: {mib(total)} MiB sampled live; site, MiB, count, average size, standard error:")
-        headers = ["site", focus, "count", "average", "SE", "area"] + list(others) + ["high-water", "life"]
-        lines += ["  " + line for line in format_table(headers, table)]
+        )
         lines.append("")
     if not shown:
         lines += ["None.", ""]
     else:
         lines.append(
-            f"SE is the standard error of the {focus} figure (* behind fewer than 5 samples). high-water is the site at "
-            f"the copy taken at the highest sampled live total, as of the last snapshot of the same process "
-            f"({last_phase}). A renderer that replaced the one at {focus} keeps its name in the later columns. "
-            "life: see explain life."
+            f"SE is the standard error of the {focus} figure (* behind fewer than 5 samples). high-water is the copy "
+            "taken at the highest sampled live total, as of the last snapshot of the same process; a renderer that "
+            "replaced the measured one keeps its name in the later columns. kind: see explain kind; life: see explain "
+            "life; stacks --by site|path|kind prints the rest."
         )
         lines.append("")
+    return lines
+
+
+def reporter_lines(database: sqlite3.Connection, focus: str) -> list[str]:
+    """What the in-process reporters count, which the tree leaves out where the samples cover the same bytes."""
+    lines = [f"## 6. Reporters at {focus} (MiB; the reports command lists every owner)", ""]
+    totals = database.execute(
+        "select process, reporter, sum(bytes), max(count), max(unit) from reports where phase = ? group by process, "
+        "reporter order by process, reporter",
+        (focus,),
+    ).fetchall()
+    checks = {
+        (process, detail.partition(":")[0]): detail.partition(": ")[2]
+        for process, detail in database.execute(
+            "select process, detail from checks where phase = ? and name = 'reporter against samples'", (focus,)
+        )
+    }
+    for process, reporter, value, count, unit in totals:
+        if value < MIB / 10:
+            continue
+        owners = database.execute(
+            "select owner, bytes from reports where phase = ? and process = ? and reporter = ? order by bytes desc "
+            "limit 3",
+            (focus, process, reporter),
+        ).fetchall()
+        largest = ", ".join(f"{owner} {mib(bytes_)}" for owner, bytes_ in owners if owner)
+        line = f"- {process} {reporter}: {mib(value)}" + (f" ({count} {unit})" if count else "")
+        line += f"; largest: {largest}" if largest else ""
+        if (process, reporter) in checks:
+            line += f"; against samples: {checks[(process, reporter)]}"
+        lines.append(line)
+    if not totals:
+        lines.append("None.")
+    lines.append("")
     return lines
 
 
