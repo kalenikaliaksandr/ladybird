@@ -506,16 +506,16 @@ static bool insert_into_generation(LiveGeneration& generation, FlatPtr address, 
 static bool insert_live_sample(FlatPtr address, u64 sample)
 {
     auto hash = hash_address(address);
-    auto count = s_live_generation_count;
-    auto& newest = s_live_generations[count - 1];
+    auto const& newest = s_live_generations[s_live_generation_count - 1];
     auto slots = (size_t { 1 } << newest.bucket_bits) * slots_per_bucket;
-    if (atomic_load(&newest.count, relaxed) * 4 > static_cast<i64>(slots) && add_live_generation())
-        return insert_into_generation(s_live_generations[count], address, hash, sample);
-    for (size_t generation = count; generation-- > 0;) {
+    if (atomic_load(&newest.count, relaxed) * 4 > static_cast<i64>(slots))
+        (void)add_live_generation();
+    for (size_t generation = s_live_generation_count; generation-- > 0;) {
         if (insert_into_generation(s_live_generations[generation], address, hash, sample))
             return true;
     }
-    return false;
+    // Every bucket that the address can go to is full.
+    return add_live_generation() && insert_into_generation(s_live_generations[s_live_generation_count - 1], address, hash, sample);
 }
 
 struct Contribution {
