@@ -178,13 +178,13 @@ endpoint HubServer
     set_shows_caret_hit_test_debug_overlay(bool shows) =|
     set_shows_compositor_layers(bool shows) =|
     dump_cookies() =|
-    crash_compositor_process() =|
     launch_devtools_client() =|
     reset_private_browsing_session() =|
     ui_info_changed(Hub::UIInfo info) =|
 
     process_snapshots() => (Vector<WebView::ProcessSnapshot> processes)
     terminate_process(u64 child_id) => (bool terminated)
+    crash_process(u64 child_id) =|
 
     view_needs_beforeunload_check(u64 view_id) => (bool needs_check)
     view_session_history_traversal_items(u64 view_id, i32 direction) => (Vector<WebView::ViewImplementation::SessionHistoryTraversalItem> items)

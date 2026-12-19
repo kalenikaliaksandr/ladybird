@@ -127,10 +127,4 @@ void ConnectionFromClient::cancel_screenshot(Compositing::ScreenshotRequestId re
     m_compositor_state->cancel_screenshot(request_id);
 }
 
-void ConnectionFromClient::crash()
-{
-    warnln("Crashing Compositor process by request from Browser");
-    VERIFY_NOT_REACHED();
-}
-
 }

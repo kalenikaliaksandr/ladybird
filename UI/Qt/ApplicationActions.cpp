@@ -714,8 +714,6 @@ void Application::create_debug_actions(PageOptions const& options)
 
     add_menu_action(*m_debug_menu, "Report Leaked Documents"sv, debug_request("report-leaked-documents"sv));
     add_menu_action(*m_debug_menu, "Collect Garbage"sv, debug_request("collect-garbage"sv));
-    add_menu_action(*m_debug_menu, "Crash Current Page"sv, debug_request("crash-current-page"sv));
-    add_menu_action(*m_debug_menu, "Crash Compositor Process"sv, []() { HubConnection::the().async_crash_compositor_process(); });
     m_debug_menu->addSeparator();
 
     auto* spoof_user_agent_menu = m_debug_menu->addMenu("Spoof User Agent");

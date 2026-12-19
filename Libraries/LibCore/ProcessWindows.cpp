@@ -407,6 +407,16 @@ static ErrorOr<void> ask_windows_of_process_to_close(pid_t pid)
     return {};
 }
 
+static ErrorOr<void> raise_breakpoint_exception_in_process(HANDLE process)
+{
+    // NB: System libraries are loaded at the same address in every process, so DebugBreak() is at ours in the other one.
+    HANDLE thread = CreateRemoteThread(process, nullptr, 0, reinterpret_cast<LPTHREAD_START_ROUTINE>(reinterpret_cast<void*>(DebugBreak)), nullptr, 0, nullptr);
+    if (!thread)
+        return Error::from_windows_error();
+    CloseHandle(thread);
+    return {};
+}
+
 // Get the full path of the executable file of the current process
 ErrorOr<String> Process::get_name()
 {
@@ -457,6 +467,9 @@ ErrorOr<void> Process::terminate(TerminationMode mode) const
 {
     if (mode == TerminationMode::Graceful)
         return ask_windows_of_process_to_close(pid());
+
+    if (mode == TerminationMode::Crash)
+        return raise_breakpoint_exception_in_process(m_handle.native());
 
     if (TerminateProcess(m_handle.native(), 1))
         return {};

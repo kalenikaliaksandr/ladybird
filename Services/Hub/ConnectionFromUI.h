@@ -85,12 +85,12 @@ private:
     virtual void set_shows_caret_hit_test_debug_overlay(bool shows) override;
     virtual void set_shows_compositor_layers(bool shows) override;
     virtual void dump_cookies() override;
-    virtual void crash_compositor_process() override;
     virtual void launch_devtools_client() override;
     virtual void reset_private_browsing_session() override;
     virtual void ui_info_changed(Hub::UIInfo info) override;
     virtual Messages::HubServer::ProcessSnapshotsResponse process_snapshots() override;
     virtual Messages::HubServer::TerminateProcessResponse terminate_process(u64 child_id) override;
+    virtual void crash_process(u64 child_id) override;
     virtual Messages::HubServer::ViewNeedsBeforeunloadCheckResponse view_needs_beforeunload_check(u64 view_id) override;
     virtual Messages::HubServer::ViewSessionHistoryTraversalItemsResponse view_session_history_traversal_items(u64 view_id, i32 direction) override;
     virtual Messages::HubServer::ViewSessionHistorySnapshotResponse view_session_history_snapshot(u64 view_id) override;

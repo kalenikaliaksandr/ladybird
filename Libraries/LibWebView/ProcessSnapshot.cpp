@@ -127,4 +127,17 @@ bool end_process(ProcessManager& process_manager, u64 child_id)
     return !result.is_error() || (result.error().is_errno() && result.error().code() == ESRCH);
 }
 
+void crash_process(ProcessManager& process_manager, u64 child_id)
+{
+    auto process = process_manager.find_child(child_id);
+    if (!process.has_value())
+        return;
+    warnln("Crashing {} process {} by request from the Task Manager", process_name_from_type(process->type()), process->pid());
+    // NB: The process manager only terminates children, and the browser's own process is not one.
+    if (process->type() == ProcessType::Browser)
+        VERIFY_NOT_REACHED();
+    if (auto result = process_manager.terminate_child(child_id, Core::Process::TerminationMode::Crash); result.is_error())
+        warnln("Could not crash process {}: {}", process->pid(), result.error());
+}
+
 }

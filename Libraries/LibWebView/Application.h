@@ -556,7 +556,6 @@ public:
 
     bool devtools_enabled() const { return m_devtools; }
     void dump_cookies() const;
-    void crash_compositor_process();
     bool has_compositor_process() const { return m_compositor_client; }
 
     FileDownloader& file_downloader() { return m_file_downloader; }

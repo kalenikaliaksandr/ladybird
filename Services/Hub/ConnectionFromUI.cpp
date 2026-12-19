@@ -1009,11 +1009,6 @@ void ConnectionFromUI::dump_cookies()
     Application::the().dump_cookies();
 }
 
-void ConnectionFromUI::crash_compositor_process()
-{
-    Application::the().crash_compositor_process();
-}
-
 void ConnectionFromUI::launch_devtools_client()
 {
     if (auto result = Application::the().launch_devtools_client(); result.is_error())
@@ -1043,6 +1038,11 @@ Messages::HubServer::ProcessSnapshotsResponse ConnectionFromUI::process_snapshot
 Messages::HubServer::TerminateProcessResponse ConnectionFromUI::terminate_process(u64 child_id)
 {
     return WebView::end_process(Application::process_manager(), child_id);
+}
+
+void ConnectionFromUI::crash_process(u64 child_id)
+{
+    WebView::crash_process(Application::process_manager(), child_id);
 }
 
 Messages::HubServer::ViewNeedsBeforeunloadCheckResponse ConnectionFromUI::view_needs_beforeunload_check(u64 view_id)

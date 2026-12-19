@@ -72,4 +72,7 @@ WEBVIEW_API Vector<ProcessSnapshot> process_snapshots(ProcessManager&);
 // Ends a process, and is satisfied with one that is already gone. Returns false for one that could not be ended.
 WEBVIEW_API bool end_process(ProcessManager&, u64 child_id);
 
+// Crashes a process, which can be the calling one, to try out crash reports and the recovery from crashes.
+WEBVIEW_API void crash_process(ProcessManager&, u64 child_id);
+
 }

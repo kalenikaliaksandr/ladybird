@@ -38,6 +38,7 @@ static Ladybird::ProcessManagerWindow::Source source_for(WebView::ProcessManager
     return {
         .take_snapshots = [&manager] { return WebView::process_snapshots(manager); },
         .end_process = [&manager](u64 child_id) { return WebView::end_process(manager, child_id); },
+        .crash_process = [&manager](u64 child_id) { WebView::crash_process(manager, child_id); },
         .favicon_hash = {},
         .favicon_png = {},
     };
@@ -135,6 +136,7 @@ TEST_CASE(sites_group_processes_by_privacy)
             return snapshots;
         },
         .end_process = {},
+        .crash_process = {},
         .favicon_hash = {},
         .favicon_png = {},
     });
@@ -183,7 +185,7 @@ TEST_CASE(browser_is_not_terminable_and_can_be_copied)
     Ladybird::ProcessManagerWindow window(source_for(manager));
     window.show();
     auto* processes = window.findChild<QTreeWidget*>();
-    auto* button = window.findChild<QPushButton*>();
+    auto* button = window.findChild<QPushButton*>("LadybirdTaskManagerEndButton");
     EXPECT(!button->isEnabled());
     EXPECT_EQ(processes->topLevelItemCount(), 1);
     auto* browser = processes->topLevelItem(0);
@@ -239,7 +241,7 @@ TEST_CASE(end_process_terminates_a_child_and_handles_disappearing_selection)
     Ladybird::ProcessManagerWindow window(source_for(manager));
     window.show();
     auto* processes = window.findChild<QTreeWidget*>();
-    auto* button = window.findChild<QPushButton*>();
+    auto* button = window.findChild<QPushButton*>("LadybirdTaskManagerEndButton");
     auto* timer = window.findChild<QTimer*>();
     auto find_row = [&](u64 child_id) -> QTreeWidgetItem* {
         for (int i = 0; i < processes->topLevelItemCount(); ++i) {

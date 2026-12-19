@@ -884,6 +884,18 @@ ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
     return {};
 }
 
+// The Hub gives the processes that it launched their child IDs, and this one is not among them.
+static constexpr u64 ui_process_child_id = NumericLimits<u64>::max();
+
+static void crash_process(u64 child_id)
+{
+    if (child_id == ui_process_child_id) {
+        warnln("Crashing the UI process by request from the Task Manager");
+        VERIFY_NOT_REACHED();
+    }
+    HubConnection::the().async_crash_process(child_id);
+}
+
 Vector<WebView::ProcessSnapshot> Application::process_snapshots()
 {
     auto snapshots = HubConnection::the().process_snapshots();
@@ -903,7 +915,7 @@ Vector<WebView::ProcessSnapshot> Application::process_snapshots()
 
     auto const& statistics = *m_ui_process_statistics.processes.first();
     WebView::ProcessSnapshot snapshot;
-    snapshot.child_id = NumericLimits<u64>::max();
+    snapshot.child_id = ui_process_child_id;
     snapshot.pid = statistics.pid;
     snapshot.type = WebView::ProcessType::UI;
     snapshot.cpu_percent = statistics.cpu_percent;
@@ -949,6 +961,8 @@ private:
         switch (variable) {
         case WebView::ConfigVariableID::ShowAdvancedDebugMenu:
             m_application.m_debug_menu->menuAction()->setVisible(settings.config_variable_as_bool(WebView::ConfigVariableID::ShowAdvancedDebugMenu));
+            if (m_application.m_process_manager_window)
+                m_application.m_process_manager_window->set_shows_crash_action(settings.config_variable_as_bool(WebView::ConfigVariableID::ShowAdvancedDebugMenu));
             break;
         case WebView::ConfigVariableID::ShowTabPerformanceMonitor:
             m_application.m_show_tab_performance_monitor_action->setChecked(settings.config_variable_as_bool(WebView::ConfigVariableID::ShowTabPerformanceMonitor));
@@ -1108,6 +1122,7 @@ void Application::show_process_manager()
         m_process_manager_window = make<ProcessManagerWindow>(ProcessManagerWindow::Source {
             .take_snapshots = [this] { return process_snapshots(); },
             .end_process = [](u64 child_id) { return HubConnection::the().terminate_process(child_id); },
+            .crash_process = [](u64 child_id) { crash_process(child_id); },
             .favicon_hash = [](WebView::ProcessPageSnapshot const& page) -> Optional<String> {
                 if (auto* view = RemoteView::find(page.view_id))
                     return view->favicon_hash();
@@ -1119,6 +1134,7 @@ void Application::show_process_manager()
                     return png;
                 return favicon_store(WebView::IsPrivate::Yes).favicon_png(favicon_hash); },
         });
+        m_process_manager_window->set_shows_crash_action(settings().config_variable_as_bool(WebView::ConfigVariableID::ShowAdvancedDebugMenu));
 #if defined(AK_OS_MACOS)
         // The traffic lights are centered in the Task Manager's title bar, which is 52 px tall.
         m_process_manager_window->on_title_bar_change = [window = m_process_manager_window.ptr()] {

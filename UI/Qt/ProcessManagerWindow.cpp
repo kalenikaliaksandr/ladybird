@@ -452,6 +452,21 @@ private:
 
 }
 
+// The process that a row is for, or the ones that show a site.
+static Vector<QTreeWidgetItem*> process_items_of_row(QTreeWidgetItem& row)
+{
+    if (row_kind(&row) == RowKind::Process)
+        return { &row };
+    Vector<QTreeWidgetItem*> items;
+    if (row_kind(&row) == RowKind::Site) {
+        for (int i = 0; i < row.childCount(); ++i) {
+            if (row_kind(row.child(i)) == RowKind::Process)
+                items.append(row.child(i));
+        }
+    }
+    return items;
+}
+
 // The processes that are the browser itself, which cannot go without taking everything else with them.
 static bool is_browser_process(WebView::ProcessType type)
 {
@@ -561,21 +576,31 @@ ProcessManagerWindow::ProcessManagerWindow(Source source)
     m_summary->setToolTip(tr("Total CPU and memory for all " BROWSER_NAME " processes. Updates every second."));
     footer_layout->addWidget(m_summary);
     footer_layout->addStretch();
+    auto add_footer_button = [&](QAction& action, QString const& object_name) {
+        auto* button = new QPushButton(action.text(), m_footer);
+        button->setObjectName(object_name);
+        button->setAutoDefault(false);
+        button->setFixedHeight(28);
+        button->setAttribute(Qt::WA_LayoutUsesWidgetRect);
+        auto update_button = [button, &action] {
+            button->setVisible(action.isVisible());
+            button->setEnabled(action.isEnabled());
+            button->setText(action.text());
+        };
+        update_button();
+        connect(button, &QPushButton::clicked, &action, &QAction::trigger);
+        connect(&action, &QAction::changed, button, update_button);
+        footer_layout->addWidget(button);
+    };
+    m_crash_action = new QAction(tr("Crash Process"), this);
+    m_crash_action->setVisible(false);
+    m_crash_action->setEnabled(false);
+    connect(m_crash_action, &QAction::triggered, this, &ProcessManagerWindow::crash_selection);
+    add_footer_button(*m_crash_action, QStringLiteral("LadybirdTaskManagerCrashButton"));
     m_end_action = new QAction(tr("End Process"), this);
     m_end_action->setEnabled(false);
     connect(m_end_action, &QAction::triggered, this, &ProcessManagerWindow::end_selection);
-    m_end_button = new QPushButton(m_end_action->text(), m_footer);
-    m_end_button->setObjectName("LadybirdTaskManagerEndButton");
-    m_end_button->setAutoDefault(false);
-    m_end_button->setEnabled(false);
-    m_end_button->setFixedHeight(28);
-    m_end_button->setAttribute(Qt::WA_LayoutUsesWidgetRect);
-    connect(m_end_button, &QPushButton::clicked, m_end_action, &QAction::trigger);
-    connect(m_end_action, &QAction::changed, this, [this] {
-        m_end_button->setEnabled(m_end_action->isEnabled());
-        m_end_button->setText(m_end_action->text());
-    });
-    footer_layout->addWidget(m_end_button);
+    add_footer_button(*m_end_action, QStringLiteral("LadybirdTaskManagerEndButton"));
     layout->addWidget(m_footer);
 
     m_copy_pid_action = new QAction(tr("Copy PID"), this);
@@ -649,17 +674,17 @@ QWidget#LadybirdTaskManagerFooter {{
 QLabel#LadybirdTaskManagerSummary {{
     color: {5};
 }}
-QPushButton#LadybirdTaskManagerEndButton {{
+QWidget#LadybirdTaskManagerFooter QPushButton {{
     color: {3};
     background: {4};
     border: none;
     border-radius: 7px;
     padding: 0 14px;
 }}
-QPushButton#LadybirdTaskManagerEndButton:pressed {{
+QWidget#LadybirdTaskManagerFooter QPushButton:pressed {{
     background: {6};
 }}
-QPushButton#LadybirdTaskManagerEndButton:disabled {{
+QWidget#LadybirdTaskManagerFooter QPushButton:disabled {{
     color: {5};
 }}
 QTreeWidget {{
@@ -1088,32 +1113,40 @@ void ProcessManagerWindow::apply_filter()
     update_actions();
 }
 
+void ProcessManagerWindow::set_shows_crash_action(bool shows)
+{
+    m_crash_action->setVisible(shows);
+    update_actions();
+}
+
 void ProcessManagerWindow::update_actions()
 {
     auto* item = m_processes->currentItem();
     bool has_selection = item && item->isSelected() && !item->isHidden();
     auto kind = has_selection ? row_kind(item) : RowKind::Group;
     m_end_action->setText(tr("End Process"));
+    m_crash_action->setText(tr("Crash Process"));
     m_copy_pid_action->setEnabled(false);
-    // Ending a site ends the processes that show it, so the button says how many.
+    // Ending or crashing a site does so to the processes that show it, so the buttons say how many.
     if (kind == RowKind::Site) {
-        int process_count = 0;
-        for (int i = 0; i < item->childCount(); ++i) {
-            if (row_kind(item->child(i)) == RowKind::Process)
-                ++process_count;
-        }
-        if (process_count > 1)
+        auto process_count = process_items_of_row(*item).size();
+        if (process_count > 1) {
             m_end_action->setText(tr("End %1 processes").arg(process_count));
+            m_crash_action->setText(tr("Crash %1 processes").arg(process_count));
+        }
         m_end_action->setEnabled(process_count > 0);
+        m_crash_action->setEnabled(process_count > 0);
         return;
     }
     if (kind != RowKind::Process) {
         m_end_action->setEnabled(false);
+        m_crash_action->setEnabled(false);
         return;
     }
     auto process_type = m_process_types.get(item->data(PID, ChildIDRole).toULongLong());
     m_copy_pid_action->setEnabled(process_type.has_value());
     m_end_action->setEnabled(process_type.has_value() && !is_browser_process(*process_type));
+    m_crash_action->setEnabled(process_type.has_value());
 }
 
 void ProcessManagerWindow::end_selection()
@@ -1122,24 +1155,24 @@ void ProcessManagerWindow::end_selection()
     if (!m_end_action->isEnabled())
         return;
 
-    // Ending a site ends the processes that show it.
-    Vector<QTreeWidgetItem*> items;
-    auto* selected = m_processes->currentItem();
-    if (row_kind(selected) == RowKind::Site) {
-        for (int i = 0; i < selected->childCount(); ++i) {
-            if (row_kind(selected->child(i)) == RowKind::Process)
-                items.append(selected->child(i));
-        }
-    } else {
-        items.append(selected);
-    }
-
-    for (auto* item : items) {
+    for (auto* item : process_items_of_row(*m_processes->currentItem())) {
         auto pid = static_cast<pid_t>(item->data(PID, Qt::UserRole).toLongLong());
         auto child_id = item->data(PID, ChildIDRole).toULongLong();
         if (!m_source.end_process(child_id))
             QMessageBox::warning(this, tr("Unable to end process"), qformatted("Could not end process {}", pid));
     }
+    m_processes->clearSelection();
+    refresh();
+}
+
+void ProcessManagerWindow::crash_selection()
+{
+    update_actions();
+    if (!m_crash_action->isEnabled())
+        return;
+
+    for (auto* item : process_items_of_row(*m_processes->currentItem()))
+        m_source.crash_process(item->data(PID, ChildIDRole).toULongLong());
     m_processes->clearSelection();
     refresh();
 }
@@ -1154,6 +1187,8 @@ void ProcessManagerWindow::show_context_menu(QPoint const& position)
     QMenu menu(this);
     if (m_end_action->isEnabled())
         menu.addAction(m_end_action);
+    if (m_crash_action->isEnabled())
+        menu.addAction(m_crash_action);
     if (row_kind(item) == RowKind::Process)
         menu.addAction(m_copy_pid_action);
     if (menu.isEmpty())

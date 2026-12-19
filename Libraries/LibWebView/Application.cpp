@@ -2683,17 +2683,6 @@ void Application::notify_compositor_presented_bitmap_ready_to_paint(Web::Composi
     m_compositor_presentation_client->async_presented_bitmap_ready_to_paint(context_id, bitmap_id);
 }
 
-void Application::crash_compositor_process()
-{
-    if (!can_send_compositor_process_ipc(m_compositor_client)) {
-        warnln("Unable to crash Compositor process: process is not available");
-        return;
-    }
-    VERIFY(m_compositor_client);
-
-    m_compositor_client->async_crash();
-}
-
 TabProcesses Application::tab_processes() const
 {
     // Disable site isolation when debugging WebContent. Otherwise, the process swap may interfere with the gdb session.

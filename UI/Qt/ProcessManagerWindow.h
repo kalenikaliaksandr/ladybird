@@ -21,7 +21,6 @@
 
 class QAction;
 class QLabel;
-class QPushButton;
 class QLineEdit;
 class QTimer;
 class QTreeWidget;
@@ -43,15 +42,19 @@ class ProcessManagerWindow final : public QDialog {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    // Where the window gets what it shows, and how it ends a process.
+    // Where the window gets what it shows, and how it ends or crashes a process.
     struct Source {
         Function<Vector<WebView::ProcessSnapshot>()> take_snapshots;
         Function<bool(u64 child_id)> end_process;
+        Function<void(u64 child_id)> crash_process;
         Function<Optional<String>(WebView::ProcessPageSnapshot const&)> favicon_hash;
         Function<Optional<ByteBuffer>(String const& favicon_hash)> favicon_png;
     };
 
     explicit ProcessManagerWindow(Source);
+
+    // Crashing a process is a tool for debugging the browser, so it is not shown to everyone.
+    void set_shows_crash_action(bool);
 
     // Called as the window is shown, and as its title changes, so the platform can hide the title and place the window
     // controls in the window's title bar.
@@ -70,15 +73,16 @@ private:
     void apply_filter();
     void update_actions();
     void end_selection();
+    void crash_selection();
     void show_context_menu(QPoint const&);
     QIcon favicon_for(WebView::ProcessPageSnapshot const&);
 
     Source m_source;
     // The kind of each process in the last refresh, by its child ID.
     HashMap<u64, WebView::ProcessType> m_process_types;
+    QAction* m_crash_action { nullptr };
     QAction* m_end_action { nullptr };
     QAction* m_copy_pid_action { nullptr };
-    QPushButton* m_end_button { nullptr };
     bool m_is_updating_style { false };
     QTreeWidget* m_processes { nullptr };
     QLineEdit* m_search { nullptr };

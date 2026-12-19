@@ -192,6 +192,8 @@ public:
     enum class TerminationMode {
         Graceful,
         Forceful,
+        // The process ends as if it had crashed by itself, so its own crash handler runs.
+        Crash,
     };
 #if !defined(AK_OS_WINDOWS)
     static ErrorOr<void> terminate_process(pid_t, TerminationMode);

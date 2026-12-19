@@ -630,9 +630,22 @@ void Process::stop_writing_profile_counters()
 }
 #endif
 
+static int signal_for_termination_mode(Process::TerminationMode mode)
+{
+    switch (mode) {
+    case Process::TerminationMode::Graceful:
+        return SIGTERM;
+    case Process::TerminationMode::Forceful:
+        return SIGKILL;
+    case Process::TerminationMode::Crash:
+        return SIGABRT;
+    }
+    VERIFY_NOT_REACHED();
+}
+
 ErrorOr<void> Process::terminate_process(pid_t pid, TerminationMode mode)
 {
-    return System::kill(pid, mode == TerminationMode::Graceful ? SIGTERM : SIGKILL);
+    return System::kill(pid, signal_for_termination_mode(mode));
 }
 
 ErrorOr<String> Process::get_name()
@@ -765,7 +778,7 @@ pid_t Process::pid() const
 
 ErrorOr<void> Process::terminate(TerminationMode mode) const
 {
-    return System::kill(m_pid, mode == TerminationMode::Graceful ? SIGTERM : SIGKILL);
+    return System::kill(m_pid, signal_for_termination_mode(mode));
 }
 
 ErrorOr<int> Process::wait_for_termination() const
