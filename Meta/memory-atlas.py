@@ -2367,25 +2367,28 @@ def kinds_by_key(
 
 # How the live bytes of a row change over the phases. A row gets the first label that fits.
 LIFE_RULES: list[tuple[str, str]] = [
+    ("transient", "at least 1 MiB at the high-water copy, and under 20 % of that live at settled and at idle"),
     (
-        "transient",
-        "at least 1 MiB allocated since sampling started (cumulative at settled) or held at the high-water copy, and "
-        "under 20 % of that live at settled",
+        "idle-released",
+        "at most half of its settled bytes left at idle: the engine's own timers or idle collections let go of it",
     ),
-    ("idle-released", "gone at idle: the engine's own timers or idle collections let go of it"),
     (
         "collectable",
-        "still there at idle, gone at floor: a collection or an allocator purge frees it, but nothing triggered one; "
-        "in a run without idle, judged from settled against floor",
+        "at most half of its idle bytes left at floor: a collection or an allocator purge frees it, but nothing "
+        "triggered one; in a run without idle, judged from settled against floor",
     ),
-    ("page-lifetime", "there at floor, gone at after-leave"),
-    ("survives-page", "at least half of its settled bytes still there at after-leave"),
-    ("grows", "larger at interacted than at settled by over three standard errors"),
+    ("page-lifetime", "there at floor, at most half of that left at after-leave"),
+    ("survives-page", "at least half of what it held at settled or idle still there at after-leave"),
+    (
+        "grows",
+        "at least 20 % larger at idle or at interacted than at settled; it follows another label after a plus sign when "
+        "both fit, as for a cache that fills again while the page idles and that a collection then empties",
+    ),
 ]
 LIFE_TEXT = (
     "life tells how the sampled live bytes of a row change over the phases; it states what the figures show, not what "
-    "to change. A row gets the first label that fits, and none when the run lacks the phases to tell. Gone means "
-    "under 20 % of its settled bytes, with a drop of over three standard errors."
+    "to change. A row gets the first label that fits, with +grows after it if that fits too, and none when the run "
+    "lacks the phases to tell. A drop or a rise only counts when it is over three standard errors."
 )
 
 
@@ -2399,40 +2402,43 @@ def life_labels(
     if "settled" not in available:
         return {}
     live = {phase: group_rows(rows_by_phase[phase], "live", key_of) for phase in PHASES if phase in available}
-    cumulative = group_rows(rows_by_phase["settled"], "cumulative", key_of)
     peaks = group_rows(peak_rows, "peak", key_of)
     labels = {}
     for key in set().union(*live.values()):
         figures = {phase: groups.get(key, Group()) for phase, groups in live.items()}
-        largest = max(cumulative.get(key, Group()).bytes, peaks.get(key, Group()).bytes)
-        labels[key] = life_label(figures, largest)
+        labels[key] = life_label(figures, peaks.get(key, Group()).bytes)
     return labels
 
 
-def life_label(figures: dict[str, Group], largest: float) -> str:
-    """The first life label that fits the live figures of a row by phase, given the most bytes it allocated or held."""
+def life_label(figures: dict[str, Group], high_water: float) -> str:
+    """The life label that fits the live figures of a row by phase, given what it held at the high-water copy."""
     settled = figures["settled"]
+    # What the page holds while nothing happens.
+    steady = figures.get("idle", settled)
 
-    def gone(phase: str) -> bool:
-        later = figures[phase]
-        error = standard_error(settled.variance + later.variance)
-        return settled.bytes > 0 and later.bytes < 0.2 * settled.bytes and settled.bytes - later.bytes > 3 * error
+    def dropped(earlier: Group, later: Group) -> bool:
+        error = standard_error(earlier.variance + later.variance)
+        return earlier.bytes > 0 and later.bytes <= 0.5 * earlier.bytes and earlier.bytes - later.bytes > 3 * error
 
-    if largest >= MIB and settled.bytes < 0.2 * largest:
-        return "transient"
-    if "idle" in figures and gone("idle"):
-        return "idle-released"
-    if "floor" in figures and gone("floor"):
-        return "collectable"
-    if "floor" in figures and "after-leave" in figures and gone("after-leave"):
-        return "page-lifetime"
-    if "after-leave" in figures and settled.bytes > 0 and figures["after-leave"].bytes >= 0.5 * settled.bytes:
-        return "survives-page"
-    if "interacted" in figures:
-        interacted = figures["interacted"]
-        if interacted.bytes - settled.bytes > 3 * standard_error(settled.variance + interacted.variance):
-            return "grows"
-    return ""
+    def rose(earlier: Group, later: Group) -> bool:
+        error = standard_error(earlier.variance + later.variance)
+        return later.bytes >= 1.2 * earlier.bytes and later.bytes - earlier.bytes > 3 * error
+
+    held = max(settled.bytes, steady.bytes)
+    label = ""
+    if high_water >= MIB and held < 0.2 * high_water:
+        label = "transient"
+    elif "idle" in figures and dropped(settled, figures["idle"]):
+        label = "idle-released"
+    elif "floor" in figures and dropped(steady, figures["floor"]):
+        label = "collectable"
+    elif "floor" in figures and "after-leave" in figures and dropped(figures["floor"], figures["after-leave"]):
+        label = "page-lifetime"
+    elif "after-leave" in figures and held > 0 and figures["after-leave"].bytes >= 0.5 * held:
+        label = "survives-page"
+    if any(phase in figures and rose(settled, figures[phase]) for phase in ("idle", "interacted")):
+        label = f"{label}+grows" if label else "grows"
+    return label
 
 
 def sampled_phases(database: sqlite3.Connection) -> set[str]:
@@ -2680,7 +2686,7 @@ def command_stacks(arguments: argparse.Namespace) -> None:
     if arguments.life:
         if arguments.life not in [name for name, _ in LIFE_RULES]:
             raise SystemExit(f"No life label {arguments.life}; see explain life")
-        ranked = [key for key in ranked if lives.get(key) == arguments.life]
+        ranked = [key for key in ranked if arguments.life in lives.get(key, "").split("+")]
     extra.append(("life", {key: lives.get(key, "") for key in ranked}))
     totals = ", ".join(f"{name} {mib(sum(row.figures[metric][0] for row in rows_by_phase[name]))}" for name in shown)
     print(
