@@ -16,6 +16,11 @@ if (LINUX)
     )
 endif()
 
+if (WIN32)
+    # Makes the tokens that helpers are launched with.
+    target_sources(TestLibSandbox PRIVATE TestTokensWindows.cpp)
+endif()
+
 if (APPLE)
     # Applies the real sandboxes of the helpers, so it builds their sandbox sources.
     target_sources(TestLibSandbox PRIVATE
