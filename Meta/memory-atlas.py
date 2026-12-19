@@ -20,6 +20,7 @@ one leaf. The other commands read that database. Nothing in the output says what
     Meta/memory-atlas.py reports <run> --process render
     Meta/memory-atlas.py diff <run-a> <run-b>
     Meta/memory-atlas.py explain render/mimalloc/unattributed
+    Meta/memory-atlas.py explain reading
     Meta/memory-atlas.py sql <run> "select * from checks"
     Meta/memory-atlas.py rebuild <run>
 """
@@ -2366,6 +2367,24 @@ def kinds_by_key(
 
 
 # How the live bytes of a row change over the phases. A row gets the first label that fits.
+READING_TEXT = """A way through a run that ends at code, from the largest question to the smallest:
+  1. summary RUN: section 2 says whether the figures can be trusted, section 3 which process to look at and how much
+     of it is free memory that it still holds, section 6 what the page is made of.
+  2. tree RUN --process P --depth 3: the kinds of memory of the process. tree RUN1 RUN2 ... puts runs side by side.
+  3. stacks RUN --process P --by area, then --by path, then --by site: who holds the sampled bytes, one column per
+     phase. The life column tells data that is held from caches that a timer or a collection empties.
+  4. stacks RUN --process P --by stack --filter NAME --depth 20: the whole story of one site.
+  5. reports, gc, files: what the page is made of with its largest scripts and images, the GC classes and free cell
+     slots, the mapped files, the heaps of the threads, the GPU surfaces of the compositor.
+  6. stacks RUN1 RUN2 ... --by path: what recurs on every site and what belongs to one page.
+What misleads:
+  - A figure at settled can be a cache that the engine lets go of on its own. Read idle, floor and the life column
+    before the settled column.
+  - A collection only runs when the page allocates. What waits for one stays through idle and goes at floor.
+  - The count and average of a row are estimates from samples; a row marked * stands on fewer than 5 of them.
+  - kind is unknown where the build has no inlined frames, as for Rust code without line tables.
+  - Samples start when a process opens its stats log. What a renderer inherits from the zygote is not sampled."""
+
 LIFE_RULES: list[tuple[str, str]] = [
     ("transient", "at least 1 MiB at the high-water copy, and under 20 % of that live at settled and at idle"),
     (
@@ -3310,6 +3329,51 @@ def summary_lines(directory: Path, database: sqlite3.Connection) -> list[str]:
     )
     lines.append("")
 
+    held_rows = []
+    for process in sorted({path.partition("/")[0] for path in by_phase[focus]}, key=role_rank):
+        process_total = by_phase[focus].get(process, 0)
+        figures = [0.0, 0.0, 0.0, 0.0]
+        for (path,) in database.execute(
+            "select path from nodes where phase = ? and leaf = 1 and path like ?", (focus, process + "/%")
+        ):
+            value = by_phase[focus].get(path, 0)
+            if path.endswith("/lazy-free"):
+                figures[0] += value
+            elif path.endswith("/allocator-free"):
+                figures[1] += value
+            elif "/thread-heaps-free" in path:
+                figures[2] += value
+            elif path.endswith("/cell-slots-free"):
+                figures[3] += value
+        held = sum(figures)
+        if held >= 5 * MIB and process_total > 0:
+            held_rows.append(
+                [process]
+                + [mib(figure) for figure in figures]
+                + [mib(held), mib(process_total), f"{100 * held / process_total:.0f}%"]
+            )
+    if held_rows:
+        lines.append(f"Free memory that processes still hold at {focus}, of at least 5 MiB (MiB):")
+        lines += format_table(
+            [
+                "process",
+                "lazy-free",
+                "allocator-free",
+                "thread-heaps-free",
+                "cell-slots-free",
+                "sum",
+                "process",
+                "share",
+            ],
+            held_rows,
+        )
+        lines.append(
+            "lazy-free: pages given back to the kernel that it has not taken yet; allocator-free: free space in the "
+            "heaps of the main thread; thread-heaps-free: the same of the other threads; cell-slots-free: unused "
+            "slots of GC blocks (see explain)."
+        )
+        lines.append("")
+
     lines += [f"## 4. Tree lines of at least 1 % of the browser total at {focus} (MiB)", ""]
     total = browser_total(by_phase[focus])
     columns = [phase for phase in ("loaded", "settled", "floor", "after-leave") if phase in by_phase and phase != focus]
@@ -4247,9 +4311,9 @@ def input_lines(inputs: dict[str, Any]) -> list[str]:
         f"DOM: {inputs.get('elements', 0)} elements, {inputs.get('text_nodes', 0)} text nodes of "
         f"{inputs.get('text_code_units', 0)} code units, {inputs.get('attributes', 0)} attributes, "
         f"{inputs.get('shadow_roots', 0)} shadow roots",
-        f"Style sheets: {sheets.get('count', 0)} ({sheets.get('parses', 0)} parses), {sheets.get('top_level_rules', 0)} "
-        f"top-level rules, {sheets.get('rules', 0)} rules in all, source {mib(sheets.get('source_bytes', 0))} MiB now "
-        f"({sheets.get('compressed', 0)} compressed)",
+        f"Style sheets: {sheets.get('count', 0)} sheets of {sheets.get('parses', 0)} parses, {sheets.get('rules', 0)} "
+        f"rules in the parses, {sheets.get('top_level_rules', 0)} top-level rules counted once per sheet, source "
+        f"{mib(sheets.get('source_bytes', 0))} MiB now ({sheets.get('compressed', 0)} compressed)",
         f"Scripts: {scripts.get('count', 0)} ({scripts.get('codes', 0)} texts), {scripts.get('code_units', 0)} code units, "
         f"{mib(scripts.get('text_bytes', 0))} MiB of text, {mib(scripts.get('bytes', 0))} MiB now "
         f"({scripts.get('parked', 0)} parked)",
@@ -4280,6 +4344,9 @@ def command_explain(arguments: argparse.Namespace) -> None:
         return
     if parts == ["life"]:
         print_life_rules()
+        return
+    if parts == ["reading"]:
+        print(READING_TEXT)
         return
     for length in range(len(parts), -1, -1):
         key = "/".join(parts[:length])
