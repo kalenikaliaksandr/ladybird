@@ -3226,7 +3226,7 @@ void ConnectionFromClient::request_internal_page_info(Web::PageId page_id, WebVi
         append_gc_graph(builder);
     }
 
-    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(builder.length()));
+    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(builder.length(), "page-info"sv));
     if (builder.length() > 0)
         memcpy(buffer.data<void>(), builder.string_view().characters_without_null_termination(), builder.length());
     async_did_get_internal_page_info(page_id, type, buffer);

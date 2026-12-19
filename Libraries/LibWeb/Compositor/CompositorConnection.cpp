@@ -913,7 +913,7 @@ bool CompositorConnection::can_send_message_to_compositor() const
 }
 
 extern "C" WEB_API bool web_compositor_post_fonts_and_image_frames(void* poster, u64 context_id, void const* const* fonts, size_t font_count, void const* const* image_frames, size_t image_frame_count);
-extern "C" WEB_API bool web_compositor_create_shared_buffer(size_t size, Web::Compositor::FfiSharedBuffer* out);
+extern "C" WEB_API bool web_compositor_create_shared_buffer(size_t size, u8 const* purpose, size_t purpose_length, Web::Compositor::FfiSharedBuffer* out);
 extern "C" WEB_API void web_compositor_shared_buffer_release(void* owner);
 extern "C" WEB_API Core::Handle::NativeType web_compositor_shared_buffer_clone_descriptor(void* owner);
 extern "C" WEB_API Gfx::DecodedImageFrame* web_compositor_shared_buffer_image_frame(void* owner, i32 width, i32 height, u8 alpha_type, u8 color_space);
@@ -933,10 +933,10 @@ extern "C" WEB_API bool web_compositor_post_fonts_and_image_frames(void* poster,
         { reinterpret_cast<Gfx::DecodedImageFrame const* const*>(image_frames), image_frame_count });
 }
 
-extern "C" WEB_API bool web_compositor_create_shared_buffer(size_t size, Web::Compositor::FfiSharedBuffer* out)
+extern "C" WEB_API bool web_compositor_create_shared_buffer(size_t size, u8 const* purpose, size_t purpose_length, Web::Compositor::FfiSharedBuffer* out)
 {
     // Sealed where the platform supports it, so the receiver cannot be faulted by the file shrinking.
-    auto buffer = Core::AnonymousBuffer::create_with_size(size);
+    auto buffer = Core::AnonymousBuffer::create_with_size(size, StringView { purpose, purpose_length });
     if (buffer.is_error())
         return false;
     auto descriptor = buffer.value().handle().duplicate();

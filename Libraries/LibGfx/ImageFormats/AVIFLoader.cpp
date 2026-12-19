@@ -149,7 +149,7 @@ static ErrorOr<ImageFrameDescriptor> decode_avif_frame(AVIFLoadingContext& conte
         return Error::from_string_literal("AVIFImageDecoderPlugin: Frame size differs from the image size");
 
     auto bitmap_format = context.has_alpha ? BitmapFormat::BGRA8888 : BitmapFormat::BGRx8888;
-    auto bitmap = TRY(Bitmap::create_shareable_with_gpu_access(bitmap_format, AlphaType::Unpremultiplied, context.decoded_size));
+    auto bitmap = TRY(Bitmap::create_shareable_with_gpu_access(bitmap_format, AlphaType::Unpremultiplied, context.decoded_size, "decoded-image"sv));
 
     avifRGBImage rgb;
     avifRGBImageSetDefaults(&rgb, context.decoder->image);

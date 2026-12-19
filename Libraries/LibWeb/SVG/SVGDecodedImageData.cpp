@@ -316,7 +316,7 @@ Layout::RustFFI::DocumentHost const* web_svg_image_render(SVGSVGElement& root, i
     if (!compositor_host)
         return nullptr;
     auto raster_size = raster_size_of(key);
-    auto bitmap = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, raster_size);
+    auto bitmap = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, raster_size, "svg-image"sv);
     if (bitmap.is_error())
         return nullptr;
     if (!compositor_host->rasterize_last_recording(*host, read, bitmap.value()))
@@ -336,7 +336,7 @@ Gfx::DecodedImageFrame* web_svg_image_rasterize(SVGSVGElement& root, Layout::Rus
         return nullptr;
 
     Gfx::IntSize size { width, height };
-    auto bitmap = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, size);
+    auto bitmap = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, size, "svg-image"sv);
     if (bitmap.is_error())
         return nullptr;
 
@@ -375,7 +375,7 @@ i8 web_svg_image_classify_for_force_dark(SVGSVGElement& root, i32 css_width, i32
         constexpr int maximum_sample_dimension = 64;
         auto scale = min(1.f, static_cast<float>(maximum_sample_dimension) / max(list_size.width(), list_size.height()));
         Gfx::IntSize sample_size { max(1, static_cast<int>(lroundf(list_size.width() * scale))), max(1, static_cast<int>(lroundf(list_size.height() * scale))) };
-        auto bitmap = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, sample_size);
+        auto bitmap = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, sample_size, "svg-image"sv);
         if (bitmap.is_error())
             return -1;
         Painting::ImagePaint paint { Painting::ImagePaint::VectorImage { .host = host, .key = key, .list_size = list_size } };

@@ -183,14 +183,14 @@ ErrorOr<IPC::File> FontService::create_immutable_font_data(ReadonlyBytes bytes)
 #if defined(F_ADD_SEALS) && defined(F_SEAL_GROW) && defined(F_SEAL_SHRINK) && defined(F_SEAL_WRITE) && defined(F_SEAL_SEAL)
     // Written through the descriptor: the write seal fails with EBUSY while any process maps the memory writable, which
     // a helper forked by the main thread would do until it execs.
-    auto file = IPC::File::adopt_fd(TRY(Core::System::anon_create(bytes.size(), O_CLOEXEC, Core::System::AllowSealing::Yes)));
+    auto file = IPC::File::adopt_fd(TRY(Core::System::anon_create(bytes.size(), O_CLOEXEC, Core::System::AllowSealing::Yes, "font-data"sv)));
     while (!bytes.is_empty())
         bytes = bytes.slice(TRY(Core::System::write(file.fd(), bytes)));
     if (::fcntl(file.fd(), F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_WRITE | F_SEAL_SEAL) < 0)
         return Error::from_errno(errno);
     return file;
 #elif defined(AK_OS_WINDOWS)
-    auto buffer = TRY(Core::AnonymousBuffer::create_with_size(bytes.size()));
+    auto buffer = TRY(Core::AnonymousBuffer::create_with_size(bytes.size(), "font-data"sv));
     bytes.copy_to({ buffer.data<u8>(), buffer.size() });
     return IPC::File::adopt_handle(TRY(buffer.handle().duplicate()));
 #else

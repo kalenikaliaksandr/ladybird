@@ -469,7 +469,7 @@ Gfx::ShareableBitmap CanvasHost::read_back_surface(Gfx::PaintingSurface& surface
     // Unpremultiplied pixels are for ImageData, which stores them as RGBA8888. Reading into that format lets the
     // surface do the conversion.
     auto format = alpha_type == Gfx::AlphaType::Unpremultiplied ? Gfx::BitmapFormat::RGBA8888 : Gfx::BitmapFormat::BGRA8888;
-    auto bitmap_or_error = Gfx::Bitmap::create_shareable(format, alpha_type, clipped_rect.size());
+    auto bitmap_or_error = Gfx::Bitmap::create_shareable(format, alpha_type, clipped_rect.size(), "canvas"sv);
     if (bitmap_or_error.is_error())
         return {};
 

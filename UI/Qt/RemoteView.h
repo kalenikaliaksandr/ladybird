@@ -226,7 +226,7 @@ public:
     Gfx::Color page_background_color() const { return m_state.page_background_color; }
     WebView::PageBackingStores const& backing_stores() const { return m_backing_stores; }
     void take_and_save_screenshot(ScreenshotType screenshot_type) { HubConnection::the().async_view_take_and_save_screenshot(view_id(), move(screenshot_type)); }
-    void save_screenshot(Gfx::Bitmap const& bitmap) { HubConnection::the().async_view_save_screenshot(view_id(), bitmap.to_shareable_bitmap()); }
+    void save_screenshot(Gfx::Bitmap const& bitmap) { HubConnection::the().async_view_save_screenshot(view_id(), bitmap.to_shareable_bitmap("screenshot"sv)); }
     void request_close() { HubConnection::the().async_view_request_close(view_id()); }
     void request_close_preflight(Function<void(bool)> on_complete);
     bool needs_beforeunload_check() const;

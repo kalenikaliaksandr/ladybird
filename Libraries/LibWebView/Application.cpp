@@ -1656,7 +1656,7 @@ ErrorOr<bool> Application::load_content_blocker_lists()
     if (m_browser_options.content_blocker_list_paths.is_empty() && custom_filters.is_empty()) {
         if (m_content_blocker_list_buffer.has_value() && m_content_blocker_list_buffer->size() == 0)
             return false;
-        m_content_blocker_list_buffer = TRY(Core::AnonymousBuffer::create_with_size(0));
+        m_content_blocker_list_buffer = TRY(Core::AnonymousBuffer::create_with_size(0, "content-blockers"sv));
         install_content_blocker_rules_in_ui_process();
         return true;
     }
@@ -1673,7 +1673,7 @@ ErrorOr<bool> Application::load_content_blocker_lists()
     if (total_size.has_overflow() || total_size.value() > maximum_combined_content_blocker_list_size)
         return Error::from_string_literal("Content blocker lists are too large");
 
-    auto blocker_list_buffer = TRY(Core::AnonymousBuffer::create_with_size(total_size.value()));
+    auto blocker_list_buffer = TRY(Core::AnonymousBuffer::create_with_size(total_size.value(), "content-blockers"sv));
     auto bytes = Bytes { blocker_list_buffer.data<u8>(), blocker_list_buffer.size() };
     size_t offset = 0;
 

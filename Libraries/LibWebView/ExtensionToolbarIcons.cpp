@@ -103,7 +103,7 @@ void ExtensionToolbarIcons::decode(u64 load_serial, ByteBuffer data, Optional<By
             did_finish(load_serial, {});
             return {};
         }
-        auto shareable = bitmap->to_bitmap_backed_by_anonymous_buffer();
+        auto shareable = bitmap->to_bitmap_backed_by_anonymous_buffer("icon"sv);
         if (shareable.is_error()) {
             did_finish(load_serial, {});
             return {};

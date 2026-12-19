@@ -130,7 +130,7 @@ ImageBitmapSharedPixels* web_structured_serialize_gather_image_bitmap_pixels(Gfx
         image_bitmap_pixels_size += ImageBitmap::shared_pixels_size(*frames[i]);
     if (image_bitmap_pixels_size.has_overflow() || image_bitmap_pixels_size.value() == 0)
         return nullptr;
-    auto buffer = Core::AnonymousBuffer::create_with_size(image_bitmap_pixels_size.value());
+    auto buffer = Core::AnonymousBuffer::create_with_size(image_bitmap_pixels_size.value(), "image-bitmap"sv);
     if (buffer.is_error())
         return nullptr;
     auto* image_bitmap_pixels = new ImageBitmapSharedPixels { .buffer = buffer.release_value(), .buffer_index = buffer_index };

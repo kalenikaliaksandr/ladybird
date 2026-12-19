@@ -86,7 +86,7 @@ ErrorOr<SharedImageBuffer> SharedImageBuffer::try_create(IntSize size, PixelRang
 #else
     if (pixel_range == PixelRange::Extended)
         return Error::from_string_literal("Shared extended-range surfaces require macOS");
-    return SharedImageBuffer(TRY(Bitmap::create_shareable(shared_image_buffer_format, shared_image_buffer_alpha_type, size)));
+    return SharedImageBuffer(TRY(Bitmap::create_shareable(shared_image_buffer_format, shared_image_buffer_alpha_type, size, "backing-store"sv)));
 #endif
 }
 

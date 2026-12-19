@@ -234,12 +234,12 @@ Optional<Gfx::ShareableBitmap> Application::extension_action_icon(WebView::Exten
     if (!icon.has_value()) {
         // NB: The size is at most 256 pixels wide and high, as the Hub checked.
         auto size = Gfx::IntSize { static_cast<int>(state.icon_width), static_cast<int>(state.icon_height) };
-        auto bitmap = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::RGBA8888, Gfx::AlphaType::Unpremultiplied, size);
+        auto bitmap = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::RGBA8888, Gfx::AlphaType::Unpremultiplied, size, "icon"sv);
         if (bitmap.is_error() || state.icon_rgba.size() != static_cast<size_t>(size.width()) * size.height() * 4)
             return m_extension_toolbar_icons.icon_of(extension);
         for (int y = 0; y < size.height(); ++y)
             memcpy(bitmap.value()->scanline_u8(y), state.icon_rgba.offset_pointer(y * size.width() * 4), size.width() * 4);
-        icon = bitmap.value()->to_shareable_bitmap();
+        icon = bitmap.value()->to_shareable_bitmap("icon"sv);
     }
     icons_in_use.set(state.icon_serial, *icon);
     return icon;

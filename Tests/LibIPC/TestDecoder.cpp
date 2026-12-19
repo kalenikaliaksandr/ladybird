@@ -120,7 +120,7 @@ static IPC::BufferCopiedOnReceipt decode_as_buffer_copied_on_receipt(Core::Anony
 
 TEST_CASE(buffer_copied_on_receipt_keeps_its_bytes_when_the_sender_overwrites_the_shared_buffer)
 {
-    auto shared_buffer = MUST(Core::AnonymousBuffer::create_with_size(4096));
+    auto shared_buffer = MUST(Core::AnonymousBuffer::create_with_size(4096, "test"sv));
     memset(shared_buffer.data<u8>(), 'A', shared_buffer.size());
     auto decoded = decode_as_buffer_copied_on_receipt(shared_buffer);
 
@@ -131,7 +131,7 @@ TEST_CASE(buffer_copied_on_receipt_keeps_its_bytes_when_the_sender_overwrites_th
 
 TEST_CASE(buffer_copied_on_receipt_refuses_a_buffer_over_its_size_limit)
 {
-    auto shared_buffer = MUST(Core::AnonymousBuffer::create_with_size(IPC::BufferCopiedOnReceipt::MAX_SIZE + 1));
+    auto shared_buffer = MUST(Core::AnonymousBuffer::create_with_size(IPC::BufferCopiedOnReceipt::MAX_SIZE + 1, "test"sv));
     EXPECT(!decode_as_buffer_copied_on_receipt(shared_buffer).is_valid());
 }
 
@@ -139,7 +139,7 @@ TEST_CASE(buffer_copied_on_receipt_refuses_a_buffer_over_its_size_limit)
 TEST_CASE(decode_anonymous_buffer_refuses_a_size_larger_than_its_backing)
 {
     auto decode_with_claimed_size = [](u64 claimed_size) {
-        auto fd = MUST(Core::System::anon_create(4096, O_CLOEXEC, Core::System::AllowSealing::Yes));
+        auto fd = MUST(Core::System::anon_create(4096, O_CLOEXEC, Core::System::AllowSealing::Yes, "test"sv));
 
         Vector<u8> bytes;
         bytes.append(1);
@@ -163,7 +163,7 @@ TEST_CASE(decode_anonymous_buffer_refuses_a_size_larger_than_its_backing)
 TEST_CASE(decode_anonymous_buffer_refuses_a_backing_that_cannot_be_sealed)
 {
     // Without a seal, the sender could shrink the backing after the size check passed.
-    auto fd = MUST(Core::System::anon_create(4096, O_CLOEXEC, Core::System::AllowSealing::No));
+    auto fd = MUST(Core::System::anon_create(4096, O_CLOEXEC, Core::System::AllowSealing::No, "test"sv));
     u64 claimed_size = 4096;
 
     Vector<u8> bytes;

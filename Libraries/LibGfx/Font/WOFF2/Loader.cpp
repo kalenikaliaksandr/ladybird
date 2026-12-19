@@ -13,7 +13,7 @@ namespace WOFF2 {
 static u8* allocate_sfnt(void* context, size_t size)
 {
     auto& sfnt = *static_cast<ErrorOr<Core::AnonymousBuffer>*>(context);
-    sfnt = Core::AnonymousBuffer::create_with_size(size);
+    sfnt = Core::AnonymousBuffer::create_with_size(size, "font-data"sv);
     return sfnt.is_error() ? nullptr : sfnt.value().data<u8>();
 }
 

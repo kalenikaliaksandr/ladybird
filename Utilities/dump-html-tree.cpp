@@ -77,7 +77,7 @@ public:
 private:
     DumpHTMLTreePageClient()
     {
-        auto buffer = MUST(Core::AnonymousBuffer::create_with_size(sizeof(Gfx::SystemTheme)));
+        auto buffer = MUST(Core::AnonymousBuffer::create_with_size(sizeof(Gfx::SystemTheme), "theme"sv));
         auto* theme = buffer.data<Gfx::SystemTheme>();
         theme->color[to_underlying(Gfx::ColorRole::Window)] = Color(Color::White).value();
         m_palette_impl = Gfx::PaletteImpl::create_with_anonymous_buffer(buffer);

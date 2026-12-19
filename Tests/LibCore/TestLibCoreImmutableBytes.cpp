@@ -16,7 +16,7 @@
 
 TEST_CASE(adopt_anonymous_buffer_views_its_bytes)
 {
-    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(64));
+    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(64, "test"sv));
     auto const payload = "viewed through ImmutableBytes"sv;
     memcpy(buffer.data<void>(), payload.characters_without_null_termination(), payload.length());
 
@@ -34,7 +34,7 @@ TEST_CASE(adopt_anonymous_buffer_keeps_the_mapping_alive)
     auto const payload = "outlives the handle it came from"sv;
     Core::ImmutableBytes bytes;
     {
-        auto buffer = MUST(Core::AnonymousBuffer::create_with_size(64));
+        auto buffer = MUST(Core::AnonymousBuffer::create_with_size(64, "test"sv));
         memcpy(buffer.data<void>(), payload.characters_without_null_termination(), payload.length());
         bytes = Core::ImmutableBytes::adopt_anonymous_buffer(move(buffer));
     }

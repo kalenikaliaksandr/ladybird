@@ -327,7 +327,7 @@ TEST_CASE(shutdown_discards_pending_messages_from_all_batches)
 TEST_CASE(anonymous_buffer_size_uses_64_bits)
 {
     constexpr size_t buffer_size = 4096;
-    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(buffer_size));
+    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(buffer_size, "test"sv));
 
     IPC::MessageBuffer message_buffer;
     IPC::Encoder encoder { message_buffer };
@@ -353,7 +353,7 @@ TEST_CASE(payloads_of_any_size_arrive_intact_with_their_attachments)
 
     Array<size_t, 3> payload_sizes { 1 * KiB, 2 * MiB, 65 * MiB };
     for (size_t i = 0; i < payload_sizes.size(); ++i) {
-        auto attachment = TRY_OR_FAIL(Core::AnonymousBuffer::create_with_size(sizeof(size_t)));
+        auto attachment = TRY_OR_FAIL(Core::AnonymousBuffer::create_with_size(sizeof(size_t), "test"sv));
         *attachment.data<size_t>() = i;
 
         IPC::MessageBuffer buffer;

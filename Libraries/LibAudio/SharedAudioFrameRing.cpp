@@ -28,7 +28,7 @@ ErrorOr<SharedAudioFrameRing> SharedAudioFrameRing::create(u32 sample_rate, u32 
     VERIFY(minimum_frame_capacity > 0);
 
     auto frame_capacity = round_up_to_a_power_of_two(minimum_frame_capacity);
-    auto buffer = TRY(Core::AnonymousBuffer::create_with_size(buffer_size_for(frame_capacity, channel_count)));
+    auto buffer = TRY(Core::AnonymousBuffer::create_with_size(buffer_size_for(frame_capacity, channel_count), "audio-ring"sv));
     auto* header = new (buffer.data<void>()) Header;
     header->ring.channel_count = channel_count;
     header->ring.frame_capacity = frame_capacity;

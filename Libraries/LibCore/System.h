@@ -93,7 +93,12 @@ enum class AllowSealing {
     No,
     Yes,
 };
-CORE_API ErrorOr<int> anon_create(size_t size, int options, AllowSealing = AllowSealing::No);
+// The purpose names the file in /proc/<pid>/maps and /proc/<pid>/fd on Linux, as /memfd:lb:<purpose>:<pid>, so that a
+// memory measurement can tell shared buffers apart. Purposes are short kebab-case words: decoded-image, encoded-image,
+// backing-store, canvas, image-bitmap, image-frame, svg-image, icon, screenshot, font-data, theme, blob, websocket,
+// ipc-payload, page-info, accessibility, content-blockers, display-list, webgl, video-frame, audio-ring, media-data,
+// shared-state, crash-report.
+CORE_API ErrorOr<int> anon_create(size_t size, int options, AllowSealing, StringView purpose);
 CORE_API ErrorOr<int> open(StringView path, int options, mode_t mode = 0);
 ErrorOr<void> ftruncate(int fd, off_t length);
 CORE_API ErrorOr<struct stat> stat(StringView path);

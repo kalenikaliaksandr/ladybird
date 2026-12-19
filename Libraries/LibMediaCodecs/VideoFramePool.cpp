@@ -101,7 +101,7 @@ Optional<VideoFramePool::AcquiredSlot> VideoFramePool::try_acquire(size_t byte_c
             dbgln_if(VIDEO_FRAME_POOL_DEBUG, "VideoFramePool: Exceeding the byte budget ({} > {}) to keep the minimum {} slots live", allocated_bytes_after, m_byte_budget, MIN_SLOT_COUNT);
         }
 
-        auto buffer_result = Core::AnonymousBuffer::create_with_size(byte_count);
+        auto buffer_result = Core::AnonymousBuffer::create_with_size(byte_count, "video-frame"sv);
         if (buffer_result.is_error())
             return {};
         drop_slot_storage_while_locked(*chosen_slot);

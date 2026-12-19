@@ -13,7 +13,7 @@
 TEST_CASE(internal_page_info_keeps_its_bytes_when_the_renderer_overwrites_the_shared_buffer)
 {
     auto const page_info = "page info"sv;
-    auto shared_buffer = MUST(Core::AnonymousBuffer::create_with_size(page_info.length()));
+    auto shared_buffer = MUST(Core::AnonymousBuffer::create_with_size(page_info.length(), "test"sv));
     page_info.bytes().copy_to({ shared_buffer.data<u8>(), shared_buffer.size() });
 
     auto message_buffer = MUST(Messages::WebContentClient::DidGetInternalPageInfo::static_encode(Web::PageId { 0 }, WebView::PageInfoType::Text, shared_buffer));

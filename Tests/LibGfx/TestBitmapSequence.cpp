@@ -42,7 +42,7 @@ TEST_CASE(ipc_decode_rejects_undersized_single_frame_backing)
     // Issue #10036: A single-frame BitmapSequence whose metadata describes a 50000x10 (2,000,000-byte) bitmap but ships
     // only a 4096-byte backing buffer. Decoding must fail rather than adopt the undersized buffer (and write OOB).
     constexpr size_t backing_size = 4096;
-    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(backing_size));
+    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(backing_size, "test"sv));
 
     Gfx::BitmapMetadata metadata {
         .format = Gfx::BitmapFormat::BGRA8888,
@@ -67,7 +67,7 @@ TEST_CASE(ipc_decode_rejects_oversized_backing)
 {
     // NB: The receiver keeps a bitmap's buffer mapped for as long as the bitmap lives, so a sender must not be able to make
     //     it keep far more than the bitmap needs.
-    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(64 * MiB));
+    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(64 * MiB, "test"sv));
 
     Vector<Optional<Gfx::BitmapMetadata>> metadata_list;
     metadata_list.append(Gfx::BitmapMetadata {
@@ -86,7 +86,7 @@ TEST_CASE(ipc_decode_rejects_oversized_backing)
 
 TEST_CASE(ipc_decode_rejects_empty_size)
 {
-    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(0));
+    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(0, "test"sv));
 
     Vector<Optional<Gfx::BitmapMetadata>> metadata_list;
     metadata_list.append(Gfx::BitmapMetadata {
@@ -105,8 +105,8 @@ TEST_CASE(ipc_decode_rejects_empty_size)
 
 TEST_CASE(ipc_round_trip_maps_the_pixels_of_shareable_bitmaps)
 {
-    auto first = MUST(Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, { 4, 4 }));
-    auto second = MUST(Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRx8888, Gfx::AlphaType::Premultiplied, { 3, 2 }));
+    auto first = MUST(Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, { 4, 4 }, "test"sv));
+    auto second = MUST(Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRx8888, Gfx::AlphaType::Premultiplied, { 3, 2 }, "test"sv));
 
     Gfx::BitmapSequence sequence;
     sequence.bitmaps.append(first);
@@ -143,7 +143,7 @@ TEST_CASE(ipc_round_trip_copies_private_bitmaps)
 
 TEST_CASE(create_with_anonymous_buffer_rejects_undersized_buffer)
 {
-    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(4096));
+    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(4096, "test"sv));
     auto result = Gfx::Bitmap::create_with_anonymous_buffer(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, move(buffer), Gfx::IntSize { 50000, 10 });
     EXPECT(result.is_error());
 }
@@ -152,7 +152,7 @@ TEST_CASE(create_with_anonymous_buffer_accepts_correctly_sized_buffer)
 {
     Gfx::IntSize size { 64, 64 };
     auto required = Gfx::Bitmap::size_in_bytes(Gfx::Bitmap::minimum_pitch(size.width(), Gfx::BitmapFormat::BGRA8888), size.height());
-    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(required));
+    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(required, "test"sv));
     auto bitmap = Gfx::Bitmap::create_with_anonymous_buffer(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, move(buffer), size);
     EXPECT(!bitmap.is_error());
 }

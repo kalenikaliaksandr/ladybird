@@ -39,7 +39,7 @@ Gfx::IntSize CanvasHost::bitmap_size_for_dimensions(u64 width, u64 height)
 
 static Optional<Gfx::DecodedImageFrame> transparent_canvas_frame(Gfx::IntSize size)
 {
-    auto bitmap = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, size);
+    auto bitmap = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, size, "canvas"sv);
     if (bitmap.is_error())
         return {};
     auto frame = Gfx::DecodedImageFrame::create(*bitmap.value());

@@ -16,7 +16,7 @@ class ExifOrientedBitmap {
 public:
     static ErrorOr<ExifOrientedBitmap> create(TIFF::Orientation orientation, IntSize size, BitmapFormat format, AlphaType alpha_type)
     {
-        auto bitmap = TRY(Bitmap::create_shareable_with_gpu_access(format, alpha_type, oriented_size(size, orientation)));
+        auto bitmap = TRY(Bitmap::create_shareable_with_gpu_access(format, alpha_type, oriented_size(size, orientation), "decoded-image"sv));
         return ExifOrientedBitmap(move(bitmap), size, orientation);
     }
 

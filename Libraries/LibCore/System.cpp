@@ -17,6 +17,7 @@
 #include <LibCore/System.h>
 #include <limits.h>
 #include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -242,7 +243,7 @@ ErrorOr<void> release_address_space(void* address, size_t size)
     return {};
 }
 
-ErrorOr<int> anon_create([[maybe_unused]] size_t size, [[maybe_unused]] int options, [[maybe_unused]] AllowSealing allow_sealing)
+ErrorOr<int> anon_create([[maybe_unused]] size_t size, [[maybe_unused]] int options, [[maybe_unused]] AllowSealing allow_sealing, [[maybe_unused]] StringView purpose)
 {
     int fd = -1;
 #if defined(AK_OS_LINUX) || defined(AK_OS_FREEBSD)
@@ -251,7 +252,9 @@ ErrorOr<int> anon_create([[maybe_unused]] size_t size, [[maybe_unused]] int opti
     if (allow_sealing == AllowSealing::Yes)
         linux_options |= MFD_ALLOW_SEALING;
 #    endif
-    fd = memfd_create("", linux_options);
+    char name[64];
+    (void)snprintf(name, sizeof(name), "lb:%.*s:%d", static_cast<int>(purpose.length()), purpose.characters_without_null_termination(), ::getpid());
+    fd = memfd_create(name, linux_options);
 #elif defined(SHM_ANON)
     fd = shm_open(SHM_ANON, O_RDWR | O_CREAT | options, 0600);
 #elif defined(AK_OS_BSD_GENERIC) || defined(AK_OS_HAIKU)

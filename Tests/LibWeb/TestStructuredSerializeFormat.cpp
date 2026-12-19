@@ -543,7 +543,7 @@ TEST_CASE(any_number_of_transferred_image_bitmaps_share_one_attachment)
     auto& settings = test_settings();
     static constexpr size_t count = IPC::MAX_MESSAGE_FD_COUNT + 1;
     (void)Web::Bindings::evaluate_script_for_testing(settings, "var values = [];"_utf16);
-    auto shared_memory_of_every_source_frame = MUST(Core::AnonymousBuffer::create_with_size(count * sizeof(Gfx::RawPixel)));
+    auto shared_memory_of_every_source_frame = MUST(Core::AnonymousBuffer::create_with_size(count * sizeof(Gfx::RawPixel), "test"sv));
     for (size_t i = 0; i < count; ++i) {
         shared_memory_of_every_source_frame.data<Gfx::RawPixel>()[i] = Gfx::Color(i % 256, i / 256, 0).value();
         auto frame = MUST(Gfx::DecodedImageFrame::create_over_shared_memory(shared_memory_of_every_source_frame, i * sizeof(Gfx::RawPixel), { 1, 1 }, Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied));
@@ -618,7 +618,7 @@ TEST_CASE(image_bitmaps_queued_on_a_transferred_message_port_keep_their_pixels)
     auto& settings = test_settings();
     auto port = Web::HTML::MessagePort::create(settings);
     static constexpr size_t count = IPC::MAX_MESSAGE_FD_COUNT + 1;
-    auto bitmap = MUST(Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, { 1, 1 }));
+    auto bitmap = MUST(Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, { 1, 1 }, "test"sv));
     bitmap->set_pixel(0, 0, Gfx::Color::Blue);
     (void)Web::Bindings::evaluate_script_for_testing(settings, "var values = [];"_utf16);
     for (size_t i = 0; i < count; ++i) {
@@ -699,7 +699,7 @@ TEST_CASE(image_bitmap_transfer_rejects_invalid_shared_pixels)
 {
     (void)test_settings();
     Vector<Core::AnonymousBuffer> shared_buffers;
-    shared_buffers.append(MUST(Core::AnonymousBuffer::create_with_size(64)));
+    shared_buffers.append(MUST(Core::AnonymousBuffer::create_with_size(64, "test"sv)));
     auto receive = [&](Vector<Core::AnonymousBuffer> const* buffers, u32 buffer_index, u64 offset, Gfx::BitmapFormat format, int width) {
         IPC::MessageBuffer holder;
         IPC::Encoder encoder { holder };
@@ -776,7 +776,7 @@ TEST_CASE(image_bitmap_transfer_rejects_unsealed_backing)
 {
     (void)test_settings();
     // Even a correctly sized descriptor with sealing permanently disabled must be rejected.
-    auto unsealable_fd = MUST(Core::System::anon_create(64, O_CLOEXEC, Core::System::AllowSealing::No));
+    auto unsealable_fd = MUST(Core::System::anon_create(64, O_CLOEXEC, Core::System::AllowSealing::No, "test"sv));
     auto shared_buffer = MUST(Core::AnonymousBuffer::create_from_anon_fd(unsealable_fd, 64));
     IPC::MessageBuffer holder;
     IPC::Encoder encoder { holder };

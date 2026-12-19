@@ -19,7 +19,7 @@ class TestPageClient final : public Web::PageClient {
 
 public:
     TestPageClient()
-        : m_palette(Gfx::PaletteImpl::create_with_anonymous_buffer(MUST(Core::AnonymousBuffer::create_with_size(sizeof(Gfx::SystemTheme)))))
+        : m_palette(Gfx::PaletteImpl::create_with_anonymous_buffer(MUST(Core::AnonymousBuffer::create_with_size(sizeof(Gfx::SystemTheme), "test"sv))))
     {
     }
 

@@ -95,7 +95,7 @@ ErrorOr<DecodedImageFrame> DecodedImageFrame::create_base_frame(Bitmap const& bi
     if (bitmap.size().is_empty())
         return Error::from_string_literal("Gfx::DecodedImageFrame size is invalid");
 
-    auto bitmap_in_shareable_memory = TRY(bitmap.to_bitmap_shareable_with_gpu_access());
+    auto bitmap_in_shareable_memory = TRY(bitmap.to_bitmap_shareable_with_gpu_access("image-frame"sv));
     return create_base_frame(*bitmap_in_shareable_memory, move(color_space));
 }
 

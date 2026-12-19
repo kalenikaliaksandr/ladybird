@@ -115,7 +115,7 @@ TEST_CASE(attachments_arrive_through_the_handle_broker)
     auto pair = MUST(IPC::Transport::create_paired());
     auto receiver = MUST(pair.remote_handle.create_transport());
 
-    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(16));
+    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(16, "test"sv));
     memset(buffer.data<u8>(), 'W', 16);
     Vector<IPC::Attachment> attachments;
     attachments.append(IPC::Attachment::from_handle(MUST(buffer.handle().duplicate())));

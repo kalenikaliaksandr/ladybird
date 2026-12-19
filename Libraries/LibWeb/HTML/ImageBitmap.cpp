@@ -87,7 +87,7 @@ struct SharedPixelsOfFrame {
     //     would make batch transfers quadratic, and a snapshot of each bitmap would keep a descriptor for each.
     auto& snapshot = received_shared_pixels->snapshots_of_buffers_without_resize_seals[buffer_index];
     if (!snapshot.has_value()) {
-        auto snapshot_or_error = buffer.snapshot();
+        auto snapshot_or_error = buffer.snapshot("image-bitmap"sv);
         if (snapshot_or_error.is_error())
             return WebIDL::DataCloneError::create("Failed to snapshot ImageBitmap shared pixels"_utf16);
         snapshot = snapshot_or_error.release_value();

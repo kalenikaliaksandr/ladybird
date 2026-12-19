@@ -77,7 +77,7 @@ ErrorOr<NonnullRefPtr<Bitmap>> Bitmap::create(BitmapFormat format, AlphaType alp
     return AK::adopt_nonnull_ref_or_enomem(new (nothrow) Bitmap(format, alpha_type, size, backing_store));
 }
 
-ErrorOr<NonnullRefPtr<Bitmap>> Bitmap::create_shareable(BitmapFormat format, AlphaType alpha_type, IntSize size)
+ErrorOr<NonnullRefPtr<Bitmap>> Bitmap::create_shareable(BitmapFormat format, AlphaType alpha_type, IntSize size, StringView purpose)
 {
     if (size_would_overflow(format, size))
         return Error::from_string_literal("Gfx::Bitmap::create_shareable size overflow");
@@ -85,7 +85,7 @@ ErrorOr<NonnullRefPtr<Bitmap>> Bitmap::create_shareable(BitmapFormat format, Alp
     auto const pitch = minimum_pitch(size.width(), format);
     auto const data_size = size_in_bytes(pitch, size.height());
 
-    auto buffer = TRY(Core::AnonymousBuffer::create_with_size(round_up_to_power_of_two(data_size, PAGE_SIZE)));
+    auto buffer = TRY(Core::AnonymousBuffer::create_with_size(round_up_to_power_of_two(data_size, PAGE_SIZE), purpose));
     auto bitmap = TRY(Bitmap::create_with_anonymous_buffer(format, alpha_type, buffer, size));
     return bitmap;
 }
@@ -161,13 +161,13 @@ static ErrorOr<NonnullRefPtr<Bitmap>> create_over_new_iosurface(BitmapFormat for
 }
 #endif
 
-ErrorOr<NonnullRefPtr<Bitmap>> Bitmap::create_shareable_with_gpu_access(BitmapFormat format, AlphaType alpha_type, IntSize size)
+ErrorOr<NonnullRefPtr<Bitmap>> Bitmap::create_shareable_with_gpu_access(BitmapFormat format, AlphaType alpha_type, IntSize size, StringView purpose)
 {
 #ifdef AK_OS_MACOS
     if (auto bitmap = create_over_new_iosurface(format, alpha_type, size); !bitmap.is_error())
         return bitmap.release_value();
 #endif
-    return create_shareable(format, alpha_type, size);
+    return create_shareable(format, alpha_type, size, purpose);
 }
 
 Bitmap::Bitmap(BitmapFormat format, AlphaType alpha_type, IntSize size, BackingStore const& backing_store)
@@ -273,25 +273,25 @@ ErrorOr<NonnullRefPtr<Gfx::Bitmap>> Bitmap::cropped(Gfx::IntRect crop, Gfx::Colo
     return new_bitmap;
 }
 
-ErrorOr<NonnullRefPtr<Bitmap>> Bitmap::to_bitmap_backed_by_anonymous_buffer() const
+ErrorOr<NonnullRefPtr<Bitmap>> Bitmap::to_bitmap_backed_by_anonymous_buffer(StringView purpose) const
 {
     if (m_buffer.is_valid()) {
         // FIXME: The const_cast here is awkward.
         return NonnullRefPtr { const_cast<Bitmap&>(*this) };
     }
-    auto bitmap = TRY(Bitmap::create_shareable(format(), alpha_type(), size()));
+    auto bitmap = TRY(Bitmap::create_shareable(format(), alpha_type(), size(), purpose));
     for (int y = 0; y < height(); ++y)
         memcpy(bitmap->scanline(y), scanline(y), bitmap->pitch());
     return bitmap;
 }
 
-ErrorOr<NonnullRefPtr<Bitmap>> Bitmap::to_bitmap_shareable_with_gpu_access() const
+ErrorOr<NonnullRefPtr<Bitmap>> Bitmap::to_bitmap_shareable_with_gpu_access(StringView purpose) const
 {
     if (is_in_shareable_memory()) {
         // FIXME: The const_cast here is awkward.
         return NonnullRefPtr { const_cast<Bitmap&>(*this) };
     }
-    auto bitmap = TRY(Bitmap::create_shareable_with_gpu_access(format(), alpha_type(), size()));
+    auto bitmap = TRY(Bitmap::create_shareable_with_gpu_access(format(), alpha_type(), size(), purpose));
     auto const row_size = minimum_pitch(width(), format());
     for (int y = 0; y < height(); ++y)
         memcpy(bitmap->scanline_u8(y), scanline_u8(y), row_size);
@@ -305,9 +305,9 @@ Bitmap::~Bitmap()
     m_data = nullptr;
 }
 
-Gfx::ShareableBitmap Bitmap::to_shareable_bitmap() const
+Gfx::ShareableBitmap Bitmap::to_shareable_bitmap(StringView purpose) const
 {
-    auto bitmap_or_error = to_bitmap_backed_by_anonymous_buffer();
+    auto bitmap_or_error = to_bitmap_backed_by_anonymous_buffer(purpose);
     if (bitmap_or_error.is_error())
         return {};
     return Gfx::ShareableBitmap { bitmap_or_error.release_value_but_fixme_should_propagate_errors(), Gfx::ShareableBitmap::ConstructWithKnownGoodBitmap };

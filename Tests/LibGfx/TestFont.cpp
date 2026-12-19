@@ -294,7 +294,7 @@ static NonnullRefPtr<Gfx::Typeface const> round_trip_typeface_through_ipc(Gfx::T
 TEST_CASE(decoded_typeface_keeps_its_font_data_when_the_sender_overwrites_the_shared_buffer)
 {
     auto font_file = MUST(Core::MappedFile::map(TEST_INPUT("fonts/colrv1-noname.ttf"sv)));
-    auto shared_font_data = MUST(Core::AnonymousBuffer::create_with_size(font_file->bytes().size()));
+    auto shared_font_data = MUST(Core::AnonymousBuffer::create_with_size(font_file->bytes().size(), "test"sv));
     font_file->bytes().copy_to({ shared_font_data.data<u8>(), shared_font_data.size() });
     auto typeface = MUST(Gfx::Typeface::try_load_from_anonymous_buffer(shared_font_data, 0));
 

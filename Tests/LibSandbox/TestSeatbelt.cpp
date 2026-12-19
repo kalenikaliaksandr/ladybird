@@ -323,7 +323,7 @@ TEST_CASE(sandboxed_process_can_adopt_the_foreground_application_task_role)
 TEST_CASE(sandboxed_process_can_create_anonymous_shared_memory)
 {
     EXPECT_EQ(run_sandboxed([] {
-        auto buffer = Core::System::anon_create(64 * KiB, O_CLOEXEC);
+        auto buffer = Core::System::anon_create(64 * KiB, O_CLOEXEC, Core::System::AllowSealing::No, "test"sv);
         if (buffer.is_error())
             return false;
         auto* mapping = mmap(nullptr, 64 * KiB, PROT_READ | PROT_WRITE, MAP_SHARED, buffer.value(), 0);

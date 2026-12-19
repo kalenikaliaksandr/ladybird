@@ -448,7 +448,7 @@ bool web_canvas_2d_canvas_resolve_filter_reference(void* canvas_host, FlatPtr ur
 Gfx::DecodedImageFrame* web_canvas_2d_image_frame_from_pixels(u8 const* first_row, size_t pitch, i32 width, i32 height, u8 color_space)
 {
     // NB: The bitmap is shareable, so that the frame shares its memory instead of copying the pixels again.
-    auto bitmap = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::RGBA8888, Gfx::AlphaType::Unpremultiplied, { width, height });
+    auto bitmap = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::RGBA8888, Gfx::AlphaType::Unpremultiplied, { width, height }, "canvas"sv);
     if (bitmap.is_error())
         return nullptr;
     auto row_size = static_cast<size_t>(width) * sizeof(Gfx::RawPixel);

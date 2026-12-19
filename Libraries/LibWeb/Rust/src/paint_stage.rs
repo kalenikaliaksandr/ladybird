@@ -39,7 +39,12 @@ unsafe extern "C" {
         image_frames: *const *const c_void,
         image_frame_count: usize,
     ) -> bool;
-    fn web_compositor_create_shared_buffer(size: usize, out: &mut FfiSharedBuffer) -> bool;
+    fn web_compositor_create_shared_buffer(
+        size: usize,
+        purpose: *const u8,
+        purpose_length: usize,
+        out: &mut FfiSharedBuffer,
+    ) -> bool;
     fn web_compositor_shared_buffer_release(owner: *mut c_void);
     fn web_compositor_post_screenshot_request(poster: *mut c_void, request: *mut c_void) -> bool;
     fn web_screenshot_request_destroy(request: *mut c_void);
@@ -156,7 +161,8 @@ impl CompositorPoster {
             owner: std::ptr::null_mut(),
         };
         // SAFETY: C++ fills `buffer` where it answers true.
-        if !unsafe { web_compositor_create_shared_buffer(size, &mut buffer) } {
+        let purpose = "display-list";
+        if !unsafe { web_compositor_create_shared_buffer(size, purpose.as_ptr(), purpose.len(), &mut buffer) } {
             return None;
         }
         assert_eq!(buffer.size, size);
@@ -439,7 +445,12 @@ mod ffi_test_stubs {
     }
 
     #[unsafe(no_mangle)]
-    extern "C" fn web_compositor_create_shared_buffer(_: usize, _: &mut FfiSharedBuffer) -> bool {
+    extern "C" fn web_compositor_create_shared_buffer(
+        _: usize,
+        _: *const u8,
+        _: usize,
+        _: &mut FfiSharedBuffer,
+    ) -> bool {
         false
     }
 

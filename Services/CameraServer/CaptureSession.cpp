@@ -87,7 +87,7 @@ void CaptureSession::format_decided(u32 width, u32 height, u32 frame_rate)
 
         Vector<Core::AnonymousBuffer> buffers;
         for (size_t i = 0; i < BUFFER_COUNT; ++i)
-            buffers.append(TRY(Core::AnonymousBuffer::create_with_size(Camera::i420_size(size.width, size.height))));
+            buffers.append(TRY(Core::AnonymousBuffer::create_with_size(Camera::i420_size(size.width, size.height), "video-frame"sv)));
         m_buffers = buffers;
         m_buffer_is_with_client.resize(BUFFER_COUNT);
         m_camera_size = camera_size;

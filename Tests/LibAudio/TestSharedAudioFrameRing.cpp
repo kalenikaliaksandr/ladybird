@@ -263,7 +263,7 @@ TEST_CASE(rejects_buffers_that_do_not_match_their_header)
     EXPECT(Audio::SharedAudioFrameRing::create(move(truncated)).is_error());
 
     // A buffer with no header to speak of.
-    auto zeroed = MUST(Core::AnonymousBuffer::create_with_size(4096));
+    auto zeroed = MUST(Core::AnonymousBuffer::create_with_size(4096, "test"sv));
     EXPECT(Audio::SharedAudioFrameRing::create(move(zeroed)).is_error());
 
     // A power-of-two capacity whose size in bytes wraps around to nothing.

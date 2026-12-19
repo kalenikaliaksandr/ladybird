@@ -196,7 +196,7 @@ NotificationIcon* web_notifications_api_fetch_icon(Notification* notification, H
                     Gfx::IntSize scaled_size { max(1, static_cast<int>(roundf(size.width() * scale))), max(1, static_cast<int>(roundf(size.height() * scale))) };
                     // Without a compositor to scale with, the platform gets the icon as it came.
                     if (m_page && m_page->has_compositor_host()) {
-                        auto output = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, scaled_size);
+                        auto output = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, scaled_size, "icon"sv);
                         auto frame = Gfx::DecodedImageFrame::create(*bitmap);
                         if (!output.is_error() && !frame.is_error()) {
                             if (Painting::rasterize_image_frame(m_page->compositor_host(), frame.value(), Gfx::FloatRect { {}, scaled_size.to_type<float>() }, Gfx::ScalingMode::BilinearMipmap, output.value()))

@@ -59,14 +59,15 @@ class Bitmap : public AtomicRefCounted<Bitmap> {
 public:
     [[nodiscard]] static ErrorOr<NonnullRefPtr<Bitmap>> create(BitmapFormat, IntSize);
     [[nodiscard]] static ErrorOr<NonnullRefPtr<Bitmap>> create(BitmapFormat, AlphaType, IntSize);
-    [[nodiscard]] static ErrorOr<NonnullRefPtr<Bitmap>> create_shareable(BitmapFormat, AlphaType, IntSize);
+    // See Core::System::anon_create() for the purposes.
+    [[nodiscard]] static ErrorOr<NonnullRefPtr<Bitmap>> create_shareable(BitmapFormat, AlphaType, IntSize, StringView purpose);
     [[nodiscard]] static ErrorOr<NonnullRefPtr<Bitmap>> create_wrapper(BitmapFormat, AlphaType, IntSize, size_t pitch, void*, Function<void()>&& destruction_callback = {});
     [[nodiscard]] static ErrorOr<NonnullRefPtr<Bitmap>> create_with_raw_data(BitmapFormat, AlphaType, ReadonlyBytes, IntSize);
     [[nodiscard]] static ErrorOr<NonnullRefPtr<Bitmap>> create_with_anonymous_buffer(BitmapFormat, AlphaType, Core::AnonymousBuffer, IntSize);
 
     // In memory that other processes can map and the GPU can sample without a copy where the platform has such memory,
     // which is an IOSurface on macOS. Elsewhere, or when no such memory can be had, this is create_shareable().
-    [[nodiscard]] static ErrorOr<NonnullRefPtr<Bitmap>> create_shareable_with_gpu_access(BitmapFormat, AlphaType, IntSize);
+    [[nodiscard]] static ErrorOr<NonnullRefPtr<Bitmap>> create_shareable_with_gpu_access(BitmapFormat, AlphaType, IntSize, StringView purpose);
 
 #ifdef AK_OS_MACOS
     [[nodiscard]] static ErrorOr<NonnullRefPtr<Bitmap>> create_with_iosurface(BitmapFormat, AlphaType, IntSize, Core::IOSurfaceHandle);
@@ -77,10 +78,10 @@ public:
 
     ErrorOr<NonnullRefPtr<Gfx::Bitmap>> cropped(Gfx::IntRect, Gfx::Color outside_color = Gfx::Color::Black) const;
 
-    ErrorOr<NonnullRefPtr<Gfx::Bitmap>> to_bitmap_backed_by_anonymous_buffer() const;
-    ErrorOr<NonnullRefPtr<Gfx::Bitmap>> to_bitmap_shareable_with_gpu_access() const;
+    ErrorOr<NonnullRefPtr<Gfx::Bitmap>> to_bitmap_backed_by_anonymous_buffer(StringView purpose) const;
+    ErrorOr<NonnullRefPtr<Gfx::Bitmap>> to_bitmap_shareable_with_gpu_access(StringView purpose) const;
 
-    [[nodiscard]] ShareableBitmap to_shareable_bitmap() const;
+    [[nodiscard]] ShareableBitmap to_shareable_bitmap(StringView purpose) const;
 
     ~Bitmap();
 

@@ -1160,7 +1160,7 @@ TEST_CASE(extension_side_panel_header_uses_the_selected_tabs_sidebar_action)
 {
     auto& window = Application::the().new_window({ URL::about_blank(), URL::about_blank() });
     window.activate_tab(0);
-    auto bitmap = MUST(Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::RGBA8888, Gfx::AlphaType::Unpremultiplied, { 1, 1 }));
+    auto bitmap = MUST(Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::RGBA8888, Gfx::AlphaType::Unpremultiplied, { 1, 1 }, "test"sv));
     bitmap->set_pixel(0, 0, Gfx::Color::Red);
     Hub::ExtensionAction button { .extension_id = "example"_string, .state = { .title = "Button"_string } };
     Hub::ExtensionAction sidebar {
@@ -1168,7 +1168,7 @@ TEST_CASE(extension_side_panel_header_uses_the_selected_tabs_sidebar_action)
         .state = { .title = "Default"_string },
         .is_sidebar = true,
     };
-    sidebar.tabs.append({ .tab_id = window.view().view_id(), .state = { .title = "<b>Books</b>"_string, .icon = bitmap->to_shareable_bitmap() } });
+    sidebar.tabs.append({ .tab_id = window.view().view_id(), .state = { .title = "<b>Books</b>"_string, .icon = bitmap->to_shareable_bitmap("test"sv) } });
     set_extension_actions({ button, sidebar }, true);
     auto& panel = window.open_extension_side_panel({}, "example"_string);
     auto* title = panel.findChild<QLabel*>();

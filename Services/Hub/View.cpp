@@ -218,7 +218,7 @@ void View::forward_callbacks_to_ui(bool is_tab)
             Vector<URL::URL> redirect_sources;
             if (favicon.has_value())
                 redirect_sources = traversable().active_document().favicon_redirect_sources();
-            ui->async_view_favicon_change(view_id(), favicon.map([](auto const& bitmap) { return bitmap.to_shareable_bitmap(); }), icon_url.copy(), move(redirect_sources));
+            ui->async_view_favicon_change(view_id(), favicon.map([](auto const& bitmap) { return bitmap.to_shareable_bitmap("icon"sv); }), icon_url.copy(), move(redirect_sources));
         }
     };
 

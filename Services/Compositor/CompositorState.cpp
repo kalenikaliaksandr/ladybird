@@ -833,7 +833,7 @@ void CompositorState::take_screenshot_of_frame(ScreenshotFrame frame)
         finish_screenshot(frame.request_id, {});
         return;
     }
-    auto bitmap_or_error = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, frame.size);
+    auto bitmap_or_error = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, frame.size, "screenshot"sv);
     if (bitmap_or_error.is_error()) {
         finish_screenshot(frame.request_id, {});
         return;
@@ -1060,7 +1060,7 @@ Optional<Gfx::ShareableBitmap> CompositorState::take_frame_snapshot(Web::Composi
         return {};
     auto surface = adopt_ref(const_cast<Gfx::PaintingSurface&>(*presented_surface));
 
-    auto bitmap_or_error = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, frame_size);
+    auto bitmap_or_error = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, frame_size, "screenshot"sv);
     if (bitmap_or_error.is_error())
         return {};
     auto bitmap = bitmap_or_error.release_value();

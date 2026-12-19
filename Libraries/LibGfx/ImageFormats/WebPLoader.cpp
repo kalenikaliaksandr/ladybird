@@ -172,7 +172,7 @@ static ErrorOr<ImageFrameDescriptor> decode_next_webp_animation_frame(WebPLoadin
         return Error::from_string_literal("Failed to decode animated frame");
 
     auto bitmap_format = context.has_alpha ? BitmapFormat::BGRA8888 : BitmapFormat::BGRx8888;
-    auto bitmap = TRY(Bitmap::create_shareable_with_gpu_access(bitmap_format, Gfx::AlphaType::Unpremultiplied, context.size));
+    auto bitmap = TRY(Bitmap::create_shareable_with_gpu_access(bitmap_format, Gfx::AlphaType::Unpremultiplied, context.size, "decoded-image"sv));
     auto const frame_row_size = Bitmap::minimum_pitch(context.size.width(), bitmap_format);
     for (int y = 0; y < context.size.height(); ++y)
         memcpy(bitmap->scanline_u8(y), frame_data + y * frame_row_size, frame_row_size);
@@ -191,7 +191,7 @@ static ErrorOr<void> decode_webp_image(WebPLoadingContext& context, u8 reduction
 
     auto bitmap_format = context.has_alpha ? BitmapFormat::BGRA8888 : BitmapFormat::BGRx8888;
     auto size = reduced_size(context.size, reduction_denominator);
-    auto bitmap = TRY(Bitmap::create_shareable_with_gpu_access(bitmap_format, Gfx::AlphaType::Unpremultiplied, size));
+    auto bitmap = TRY(Bitmap::create_shareable_with_gpu_access(bitmap_format, Gfx::AlphaType::Unpremultiplied, size, "decoded-image"sv));
 
     WebPDecoderConfig config;
     if (!WebPInitDecoderConfig(&config))

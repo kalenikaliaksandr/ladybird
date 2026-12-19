@@ -46,7 +46,7 @@ ErrorOr<void> encode(Encoder& encoder, Web::MediaSession::MediaSessionState cons
     TRY(encoder.encode(state.supported_actions));
     Optional<Gfx::ShareableBitmap> artwork;
     if (state.artwork)
-        artwork = state.artwork->to_shareable_bitmap();
+        artwork = state.artwork->to_shareable_bitmap("icon"sv);
     TRY(encoder.encode(artwork));
     return {};
 }

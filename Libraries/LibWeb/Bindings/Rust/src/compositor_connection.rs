@@ -27,7 +27,12 @@ unsafe extern "C" {
         image_frames: *const *const c_void,
         image_frame_count: usize,
     ) -> bool;
-    fn web_compositor_create_shared_buffer(size: usize, out: &mut FfiSharedBuffer) -> bool;
+    fn web_compositor_create_shared_buffer(
+        size: usize,
+        purpose: *const u8,
+        purpose_length: usize,
+        out: &mut FfiSharedBuffer,
+    ) -> bool;
     fn web_compositor_shared_buffer_release(owner: *mut c_void);
     fn web_compositor_shared_buffer_clone_descriptor(owner: *mut c_void) -> RawDescriptor;
     fn web_compositor_shared_buffer_image_frame(
@@ -134,7 +139,8 @@ pub(crate) struct SharedBuffer {
 }
 
 impl SharedBuffer {
-    pub(crate) fn create(size: usize) -> Option<Self> {
+    /// See `Core::System::anon_create()` for the purposes.
+    pub(crate) fn create(size: usize, purpose: &str) -> Option<Self> {
         let mut buffer = FfiSharedBuffer {
             data: core::ptr::null_mut(),
             size: 0,
@@ -142,7 +148,9 @@ impl SharedBuffer {
             owner: core::ptr::null_mut(),
         };
         // SAFETY: C++ fills `buffer` where it answers true.
-        if size == 0 || !unsafe { web_compositor_create_shared_buffer(size, &mut buffer) } {
+        if size == 0
+            || !unsafe { web_compositor_create_shared_buffer(size, purpose.as_ptr(), purpose.len(), &mut buffer) }
+        {
             return None;
         }
         drop(shared_memory_handle_of(buffer.descriptor));

@@ -178,7 +178,7 @@ Optional<int> CrashReport::exit_status_of_recorded_crash(ReportHeader const& hea
 ErrorOr<NonnullOwnPtr<CrashReport>> CrashReport::create(ProcessType process_type)
 {
 #    if defined(AK_OS_LINUX)
-    auto fd = TRY(Core::System::anon_create(signal_context_offset + sizeof(SignalContext), O_CLOEXEC, Core::System::AllowSealing::Yes));
+    auto fd = TRY(Core::System::anon_create(signal_context_offset + sizeof(SignalContext), O_CLOEXEC, Core::System::AllowSealing::Yes, "crash-report"sv));
     auto file = TRY(Core::File::adopt_fd(fd, Core::File::OpenMode::ReadWrite));
     TRY(Core::System::fchmod(fd, 0600));
     TRY(Core::System::fcntl(fd, F_ADD_SEALS, static_cast<uintptr_t>(F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL)));

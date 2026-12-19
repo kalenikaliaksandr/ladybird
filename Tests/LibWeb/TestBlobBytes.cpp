@@ -54,7 +54,7 @@ TEST_CASE(a_sliced_blob_shares_its_immutable_bytes)
 TEST_CASE(immutable_bytes_stay_in_a_blob_s_shared_memory)
 {
     ensure_vm();
-    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(3));
+    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(3, "test"sv));
     "abc"sv.bytes().copy_to({ buffer.data<u8>(), buffer.size() });
     auto blob = Web::FileAPI::Blob::create(buffer, Utf16String {});
 

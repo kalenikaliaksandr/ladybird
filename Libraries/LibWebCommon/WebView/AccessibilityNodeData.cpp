@@ -126,7 +126,7 @@ static ErrorOr<Core::AnonymousBuffer> encode_into_shared_memory(T const& value)
     IPC::Encoder encoder { message };
     TRY(encoder.encode(value));
     auto const& bytes = message.data();
-    auto buffer = TRY(Core::AnonymousBuffer::create_with_size(bytes.size()));
+    auto buffer = TRY(Core::AnonymousBuffer::create_with_size(bytes.size(), "accessibility"sv));
     __builtin_memcpy(buffer.data<u8>(), bytes.data(), bytes.size());
     return buffer;
 }

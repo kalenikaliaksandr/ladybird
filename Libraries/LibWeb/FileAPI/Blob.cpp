@@ -95,7 +95,7 @@ ErrorOr<Core::AnonymousBuffer> Blob::shared_bytes()
     auto bytes = raw_bytes();
     Core::AnonymousBuffer buffer;
     if (!bytes.is_empty()) {
-        buffer = TRY(Core::AnonymousBuffer::create_with_size(bytes.size()));
+        buffer = TRY(Core::AnonymousBuffer::create_with_size(bytes.size(), "blob"sv));
         bytes.copy_to({ buffer.data<u8>(), buffer.size() });
     }
     web_blob_set_foreign_bytes(this, hand_over(buffer));

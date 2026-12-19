@@ -107,7 +107,7 @@ impl CompositorConnection {
             .ok()?
             .checked_mul(usize::try_from(rect.height).ok()?)?
             .checked_mul(4)?;
-        let pixels = SharedBuffer::create(size)?;
+        let pixels = SharedBuffer::create(size, "canvas")?;
         let response = self.send_sync(ReadBackCanvas2dPixels {
             canvas_id,
             rect,

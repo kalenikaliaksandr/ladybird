@@ -17,7 +17,7 @@ static constexpr size_t max_compare_exchange_attempts_before_assuming_a_misbehav
 
 ErrorOr<NonnullRefPtr<VideoFramePresentationPage>> VideoFramePresentationPage::create()
 {
-    auto buffer = TRY(Core::AnonymousBuffer::create_with_size(sizeof(SharedState)));
+    auto buffer = TRY(Core::AnonymousBuffer::create_with_size(sizeof(SharedState), "shared-state"sv));
     new (buffer.data<void>()) SharedState;
     return create(move(buffer));
 }

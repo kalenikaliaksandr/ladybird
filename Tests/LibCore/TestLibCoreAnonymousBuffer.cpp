@@ -25,7 +25,7 @@
 
 TEST_CASE(create_with_size)
 {
-    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(1024));
+    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(1024, "test"sv));
     EXPECT(buffer.is_valid());
     EXPECT(buffer.handle().is_valid());
     EXPECT_EQ(buffer.size(), 1024u);
@@ -37,7 +37,7 @@ TEST_CASE(create_with_size_produces_independent_buffers)
 {
     Vector<Core::AnonymousBuffer> buffers;
     for (u8 i = 0; i < 64; ++i) {
-        auto buffer = MUST(Core::AnonymousBuffer::create_with_size(64));
+        auto buffer = MUST(Core::AnonymousBuffer::create_with_size(64, "test"sv));
         EXPECT(buffer.is_valid());
         *buffer.data<u8>() = i;
         buffers.append(move(buffer));
@@ -58,7 +58,7 @@ TEST_CASE(default_constructed_is_invalid)
 
 TEST_CASE(read_and_write_contents)
 {
-    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(64));
+    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(64, "test"sv));
 
     auto const payload = "hello, anonymous buffer!"sv;
     memcpy(buffer.data<void>(), payload.characters_without_null_termination(), payload.length());
@@ -70,7 +70,7 @@ TEST_CASE(read_and_write_contents)
 
 TEST_CASE(create_with_zero_size)
 {
-    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(0));
+    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(0, "test"sv));
     EXPECT(buffer.is_valid());
     EXPECT_EQ(buffer.size(), 0u);
     EXPECT(buffer.bytes().is_empty());
@@ -84,7 +84,7 @@ TEST_CASE(create_with_zero_size)
 #if !defined(AK_OS_WINDOWS)
 TEST_CASE(reconstruct_from_anon_fd_shares_memory)
 {
-    auto original = MUST(Core::AnonymousBuffer::create_with_size(128));
+    auto original = MUST(Core::AnonymousBuffer::create_with_size(128, "test"sv));
 
     auto const payload = "shared across mappings"sv;
     memcpy(original.data<void>(), payload.characters_without_null_termination(), payload.length());
@@ -102,7 +102,7 @@ TEST_CASE(reconstruct_from_anon_fd_shares_memory)
 
 TEST_CASE(reconstruct_from_handle_shares_memory)
 {
-    auto original = MUST(Core::AnonymousBuffer::create_with_size(128));
+    auto original = MUST(Core::AnonymousBuffer::create_with_size(128, "test"sv));
     auto mirror = MUST(Core::AnonymousBuffer::create_from_handle(MUST(original.handle().duplicate()), original.size()));
     EXPECT(mirror.is_valid());
     EXPECT_EQ(mirror.size(), original.size());
@@ -114,7 +114,7 @@ TEST_CASE(reconstruct_from_handle_shares_memory)
 
 TEST_CASE(map_from_anon_fd_as_read_only)
 {
-    auto original = MUST(Core::AnonymousBuffer::create_with_size(128));
+    auto original = MUST(Core::AnonymousBuffer::create_with_size(128, "test"sv));
 
     auto const payload = "mapped read-only"sv;
     memcpy(original.data<void>(), payload.characters_without_null_termination(), payload.length());
@@ -126,12 +126,12 @@ TEST_CASE(map_from_anon_fd_as_read_only)
 
 TEST_CASE(snapshot_has_independent_contents)
 {
-    auto original = MUST(Core::AnonymousBuffer::create_with_size(128));
+    auto original = MUST(Core::AnonymousBuffer::create_with_size(128, "test"sv));
 
     auto const payload = "copied into private memory"sv;
     memcpy(original.data<void>(), payload.characters_without_null_termination(), payload.length());
 
-    auto snapshot = MUST(original.snapshot());
+    auto snapshot = MUST(original.snapshot("test"sv));
     EXPECT_EQ(snapshot.size(), original.size());
     EXPECT_EQ(StringView(snapshot.data<char const>(), payload.length()), payload);
 
@@ -141,29 +141,29 @@ TEST_CASE(snapshot_has_independent_contents)
 
 TEST_CASE(snapshot_copies_only_the_requested_range)
 {
-    auto original = MUST(Core::AnonymousBuffer::create_with_size(16));
+    auto original = MUST(Core::AnonymousBuffer::create_with_size(16, "test"sv));
     for (u8 i = 0; i < 16; ++i)
         original.data<u8>()[i] = i;
-    auto snapshot = MUST(original.snapshot(4, 8));
+    auto snapshot = MUST(original.snapshot(4, 8, "test"sv));
     EXPECT_EQ(snapshot.size(), 8u);
     for (u8 i = 0; i < 8; ++i)
         EXPECT_EQ(snapshot.data<u8>()[i], i + 4);
     original.data<u8>()[4] = 0;
     EXPECT_EQ(snapshot.data<u8>()[0], 4);
-    EXPECT(original.snapshot(17, 0).is_error());
-    EXPECT(original.snapshot(4, 13).is_error());
-    EXPECT(original.snapshot(4, NumericLimits<size_t>::max()).is_error());
-    EXPECT_EQ(MUST(original.snapshot(16, 0)).size(), 0u);
+    EXPECT(original.snapshot(17, 0, "test"sv).is_error());
+    EXPECT(original.snapshot(4, 13, "test"sv).is_error());
+    EXPECT(original.snapshot(4, NumericLimits<size_t>::max(), "test"sv).is_error());
+    EXPECT_EQ(MUST(original.snapshot(16, 0, "test"sv)).size(), 0u);
 }
 
 TEST_CASE(snapshot_rejects_an_invalid_buffer)
 {
-    EXPECT(Core::AnonymousBuffer {}.snapshot().is_error());
+    EXPECT(Core::AnonymousBuffer {}.snapshot("test"sv).is_error());
 }
 
 TEST_CASE(validate_backing_size_accepts_a_fully_backed_buffer)
 {
-    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(2 * static_cast<size_t>(PAGE_SIZE)));
+    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(2 * static_cast<size_t>(PAGE_SIZE), "test"sv));
     EXPECT(!buffer.validate_backing_size().is_error());
 
     auto mirror = MUST(Core::AnonymousBuffer::create_from_handle(MUST(buffer.handle().duplicate()), buffer.size()));
@@ -178,7 +178,7 @@ TEST_CASE(validate_backing_size_rejects_an_invalid_buffer)
 #if (defined(AK_OS_LINUX) || defined(AK_OS_FREEBSD)) && defined(F_ADD_SEALS) && defined(F_GET_SEALS) && defined(F_SEAL_GROW) && defined(F_SEAL_SHRINK)
 TEST_CASE(create_sealable_buffer)
 {
-    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(128));
+    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(128, "test"sv));
     MUST(Core::System::fcntl(buffer.fd(), F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK));
     auto seals = MUST(Core::System::fcntl(buffer.fd(), F_GET_SEALS, static_cast<uintptr_t>(0)));
     EXPECT_EQ(seals & (F_SEAL_GROW | F_SEAL_SHRINK), F_SEAL_GROW | F_SEAL_SHRINK);
@@ -186,10 +186,10 @@ TEST_CASE(create_sealable_buffer)
 
 TEST_CASE(snapshot_rejects_a_buffer_larger_than_its_backing_store)
 {
-    auto original = MUST(Core::AnonymousBuffer::create_with_size(64));
+    auto original = MUST(Core::AnonymousBuffer::create_with_size(64, "test"sv));
     auto fd = MUST(Core::System::dup(original.fd()));
     auto oversized = MUST(Core::AnonymousBuffer::create_from_anon_fd(fd, 128));
-    EXPECT(oversized.snapshot().is_error());
+    EXPECT(oversized.snapshot("test"sv).is_error());
 }
 #endif
 
@@ -238,7 +238,7 @@ TEST_CASE(failed_creation_from_a_handle_closes_the_handle)
 #ifdef AK_OS_LINUX
 TEST_CASE(create_with_size_seals_immutable_size)
 {
-    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(8192));
+    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(8192, "test"sv));
     EXPECT(buffer.is_valid());
 
     int seals = fcntl(buffer.fd(), F_GET_SEALS);
@@ -296,7 +296,7 @@ TEST_CASE(validate_backing_size_rejects_a_truncated_backing_file)
 
 TEST_CASE(validate_backing_size_rejects_a_claim_larger_than_the_backing_file)
 {
-    auto original = MUST(Core::AnonymousBuffer::create_with_size(64));
+    auto original = MUST(Core::AnonymousBuffer::create_with_size(64, "test"sv));
     auto fd = MUST(Core::System::dup(original.fd()));
     auto oversized = MUST(Core::AnonymousBuffer::create_from_anon_fd(fd, 128));
     EXPECT(oversized.validate_backing_size().is_error());
@@ -305,7 +305,7 @@ TEST_CASE(validate_backing_size_rejects_a_claim_larger_than_the_backing_file)
 TEST_CASE(a_sealed_buffer_cannot_be_truncated)
 {
     auto const page_size = static_cast<size_t>(PAGE_SIZE);
-    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(2 * page_size));
+    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(2 * page_size, "test"sv));
     EXPECT(ftruncate(buffer.fd(), static_cast<off_t>(page_size)) < 0);
     EXPECT(!buffer.validate_backing_size().is_error());
 }

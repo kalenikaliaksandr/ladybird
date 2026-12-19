@@ -42,7 +42,7 @@ NonnullRefPtr<Core::Promise<DecodedImage>> Client::decode_image(ReadonlyBytes en
         return promise;
     }
 
-    auto encoded_buffer_or_error = Core::AnonymousBuffer::create_with_size(encoded_data.size());
+    auto encoded_buffer_or_error = Core::AnonymousBuffer::create_with_size(encoded_data.size(), "encoded-image"sv);
     if (encoded_buffer_or_error.is_error()) {
         dbgln("Could not allocate encoded buffer: {}", encoded_buffer_or_error.error());
         promise->reject(encoded_buffer_or_error.release_error());
@@ -66,7 +66,7 @@ ErrorOr<DecodedFirstFrame> Client::decode_first_frame_synchronously(ReadonlyByte
     if (encoded_data.is_empty())
         return Error::from_string_literal("No encoded data");
 
-    auto encoded_buffer = TRY(Core::AnonymousBuffer::create_with_size(encoded_data.size()));
+    auto encoded_buffer = TRY(Core::AnonymousBuffer::create_with_size(encoded_data.size(), "encoded-image"sv));
     memcpy(encoded_buffer.data<void>(), encoded_data.data(), encoded_data.size());
 
     auto response_or_error = try_decode_first_frame_synchronously(move(encoded_buffer), ideal_size, move(mime_type));

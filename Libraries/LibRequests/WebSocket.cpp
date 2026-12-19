@@ -45,7 +45,7 @@ void WebSocket::send(ReadonlyBytes binary_or_text_message, bool is_text)
     if (!m_client)
         return;
     if (binary_or_text_message.size() >= WEBSOCKET_SHARED_MEMORY_THRESHOLD) {
-        auto buffer_or_error = Core::AnonymousBuffer::create_with_size(binary_or_text_message.size());
+        auto buffer_or_error = Core::AnonymousBuffer::create_with_size(binary_or_text_message.size(), "websocket"sv);
         if (!buffer_or_error.is_error()) {
             auto buffer = buffer_or_error.release_value();
             __builtin_memcpy(buffer.data<void>(), binary_or_text_message.data(), binary_or_text_message.size());

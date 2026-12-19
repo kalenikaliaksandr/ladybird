@@ -111,7 +111,7 @@ ErrorOr<ImageFrameDescriptor> BMPImageDecoderPlugin::frame(size_t index, Optiona
         return Error::from_string_literal("BMPImageDecoderPlugin: Decoding failed");
 
     if (m_context->state == BMPLoadingContext::State::HeaderDecoded) {
-        auto bitmap = TRY(Bitmap::create_shareable_with_gpu_access(to_bitmap_format(m_context->info.format), AlphaType::Unpremultiplied, size()));
+        auto bitmap = TRY(Bitmap::create_shareable_with_gpu_access(to_bitmap_format(m_context->info.format), AlphaType::Unpremultiplied, size(), "decoded-image"sv));
         if (!ImageDecoders::FFI::bmp_rust_decode(m_context->decoder, m_context->data.data(), m_context->data.size(), bitmap->unchecked_scanline_u8(0), bitmap->pitch())) {
             m_context->state = BMPLoadingContext::State::Error;
             return Error::from_string_literal("BMPImageDecoderPlugin: Decoding failed");

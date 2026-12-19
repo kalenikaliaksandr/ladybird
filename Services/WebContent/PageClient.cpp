@@ -308,7 +308,7 @@ void PageClient::set_window_handle(Utf16String window_handle)
 void PageClient::setup_palette()
 {
     // FIXME: Get the proper palette from our peer somehow
-    auto buffer_or_error = Core::AnonymousBuffer::create_with_size(sizeof(Gfx::SystemTheme));
+    auto buffer_or_error = Core::AnonymousBuffer::create_with_size(sizeof(Gfx::SystemTheme), "theme"sv);
     VERIFY(!buffer_or_error.is_error());
     auto buffer = buffer_or_error.release_value();
     auto* theme = buffer.data<Gfx::SystemTheme>();
@@ -1524,7 +1524,7 @@ void PageClient::page_did_request_show_notification(u64 notification_id, Web::HT
 {
     Optional<Gfx::ShareableBitmap> shareable_icon;
     if (icon)
-        shareable_icon = icon->to_shareable_bitmap();
+        shareable_icon = icon->to_shareable_bitmap("icon"sv);
     client().async_did_request_show_notification(m_id, notification_id, document_id, data, move(shareable_icon));
 }
 
@@ -1877,7 +1877,7 @@ void PageClient::page_did_request_dismiss_dialog()
 
 void PageClient::page_did_change_favicon(Web::HTML::CrossProcessId document_id, Optional<URL::URL> const& icon_url, Optional<Gfx::Bitmap const&> favicon, Web::HTML::FaviconChangeCause cause)
 {
-    client().async_did_change_favicon(m_id, document_id, icon_url, favicon.map([](auto const& bitmap) { return bitmap.to_shareable_bitmap(); }), cause);
+    client().async_did_change_favicon(m_id, document_id, icon_url, favicon.map([](auto const& bitmap) { return bitmap.to_shareable_bitmap("icon"sv); }), cause);
 }
 
 Optional<Core::SharedVersion> PageClient::page_did_request_document_cookie_version(Core::SharedVersionIndex document_index)

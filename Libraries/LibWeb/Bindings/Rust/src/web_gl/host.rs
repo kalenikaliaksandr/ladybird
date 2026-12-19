@@ -181,7 +181,7 @@ impl Transport for RemoteContext {
     }
 
     fn create_shared_memory(&self, size: usize) -> Option<SharedBuffer> {
-        SharedBuffer::create(size)
+        SharedBuffer::create(size, "webgl")
     }
 
     fn canvas_id(&self) -> Option<u64> {
@@ -231,7 +231,7 @@ impl Transport for RemoteContext {
     }
 
     fn send_commands(&self, commands: &[u8], frames: &[Frame]) {
-        let Some(buffer) = SharedBuffer::create(commands.len()) else {
+        let Some(buffer) = SharedBuffer::create(commands.len(), "webgl") else {
             return;
         };
         // SAFETY: The buffer has room for the commands, and nothing else writes it yet.
@@ -336,7 +336,7 @@ impl Transport for RemoteContext {
             .ok()?
             .checked_mul(usize::try_from(rect.height).ok()?)?
             .checked_mul(4)?;
-        let pixels = SharedBuffer::create(size)?;
+        let pixels = SharedBuffer::create(size, "webgl")?;
         let response = self.connection.send_sync(WebglReadBackDrawingBuffer {
             canvas_id,
             rect,

@@ -140,7 +140,7 @@ ErrorOr<NonnullRefPtr<Typeface>> Typeface::try_load_from_anonymous_buffer(Core::
 
 ErrorOr<NonnullRefPtr<Typeface>> Typeface::try_load_from_temporary_memory(ReadonlyBytes bytes, u32 ttc_index)
 {
-    auto anonymous_buffer = TRY(Core::AnonymousBuffer::create_with_size(bytes.size()));
+    auto anonymous_buffer = TRY(Core::AnonymousBuffer::create_with_size(bytes.size(), "font-data"sv));
     if (!bytes.is_empty())
         memcpy(anonymous_buffer.data<void>(), bytes.data(), bytes.size());
     return try_load_from_anonymous_buffer(move(anonymous_buffer), ttc_index);
@@ -399,7 +399,7 @@ ErrorOr<NonnullRefPtr<Gfx::Typeface const>> decode(Decoder& decoder)
         if (font_data.size() > Gfx::FFI::MAX_FONT_DATA_SIZE)
             return Error::from_string_literal("Typeface IPC data contained too much font data");
         // The sender can still write to the buffer it sent.
-        return TRY(Gfx::Typeface::try_load_from_anonymous_buffer(TRY(font_data.snapshot()), ttc_index));
+        return TRY(Gfx::Typeface::try_load_from_anonymous_buffer(TRY(font_data.snapshot("font-data"sv)), ttc_index));
     }
     case Gfx::Typeface::FontDataFormat::MappedFile: {
         auto file_path = TRY(decoder.decode<String>());
@@ -410,7 +410,7 @@ ErrorOr<NonnullRefPtr<Gfx::Typeface const>> decode(Decoder& decoder)
         auto size = TRY(file->size());
         if (size > Gfx::FFI::MAX_FONT_DATA_SIZE)
             return Error::from_string_literal("Typeface IPC data named a font file that is too large");
-        auto font_data = TRY(Core::AnonymousBuffer::create_with_size(size));
+        auto font_data = TRY(Core::AnonymousBuffer::create_with_size(size, "font-data"sv));
         TRY(file->read_until_filled({ font_data.data<u8>(), font_data.size() }));
 
         auto typeface = TRY(Gfx::Typeface::try_load_from_anonymous_buffer(move(font_data), ttc_index));

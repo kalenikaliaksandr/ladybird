@@ -13,7 +13,7 @@ namespace Gfx {
 
 ErrorOr<Core::AnonymousBuffer> load_system_theme(Core::ConfigFile const& file)
 {
-    auto buffer = TRY(Core::AnonymousBuffer::create_with_size(sizeof(SystemTheme)));
+    auto buffer = TRY(Core::AnonymousBuffer::create_with_size(sizeof(SystemTheme), "theme"sv));
 
     auto* data = buffer.data<SystemTheme>();
 

@@ -77,7 +77,7 @@ TEST_CASE(drawing_strips_of_one_image_reuses_its_gpu_texture)
         return;
     }
 
-    auto source = MUST(Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, { 512, 512 }));
+    auto source = MUST(Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, { 512, 512 }, "test"sv));
     auto frame = MUST(Gfx::DecodedImageFrame::create(*source));
     Resources resources;
     resources.skia_backend_context_of_canvas = context;

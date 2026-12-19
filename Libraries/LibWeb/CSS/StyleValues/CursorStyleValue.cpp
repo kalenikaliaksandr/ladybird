@@ -39,13 +39,13 @@ Optional<Gfx::ImageCursor> CursorStyleValue::make_image_cursor(Layout::NodeWithS
     // neither of which is affected by what layout node it's for.
     if (!m_cached_bitmap.has_value()) {
         // FIXME: Ask the OS for the default size, and how do we determine what cursor sizes the OS allows?
-        auto maybe_bitmap = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, { image.width, image.height });
+        auto maybe_bitmap = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, { image.width, image.height }, "icon"sv);
         if (maybe_bitmap.is_error()) {
             dbgln("Failed to create cursor bitmap: {}", maybe_bitmap.error());
             return {};
         }
         auto bitmap = maybe_bitmap.release_value();
-        m_cached_bitmap = bitmap->to_shareable_bitmap();
+        m_cached_bitmap = bitmap->to_shareable_bitmap("icon"sv);
     }
 
     // Repaint the bitmap if necessary

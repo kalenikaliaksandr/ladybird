@@ -456,7 +456,7 @@ static ErrorOr<NonnullRefPtr<Gfx::Bitmap const>> scale_artwork(Page& page, Gfx::
 
     auto scale = static_cast<double>(artwork_maximum_side) / longest_side;
     Gfx::IntSize size { max(1, static_cast<int>(round(bitmap.width() * scale))), max(1, static_cast<int>(round(bitmap.height() * scale))) };
-    auto output = TRY(Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, size));
+    auto output = TRY(Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, size, "icon"sv));
     auto frame = TRY(Gfx::DecodedImageFrame::create(bitmap));
     if (!Painting::rasterize_image_frame(page.compositor_host(), frame, output->rect().to_type<float>(), Gfx::ScalingMode::BilinearMipmap, output))
         return Error::from_string_literal("Unable to scale media session artwork");

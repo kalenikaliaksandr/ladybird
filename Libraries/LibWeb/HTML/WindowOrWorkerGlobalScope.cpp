@@ -119,7 +119,7 @@ Gfx::DecodedImageFrame* web_html_scale_image_frame(EnvironmentSettingsObject& se
     auto* compositor_host = compositor_host_for(settings_object);
     if (!compositor_host)
         return nullptr;
-    auto output = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, { width, height });
+    auto output = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, { width, height }, "image-bitmap"sv);
     if (output.is_error())
         return nullptr;
     // NB: The pixels are scaled as they are, through a view of the frame in sRGB that shares its pixels, and the scaled

@@ -56,7 +56,7 @@ ErrorOr<NonnullOwnPtr<SharedFontProvider>> SharedFontProvider::create_empty(u64 
 {
     auto builder = TRY(FontCatalogBuilder::create(generation));
     auto serialized = TRY(builder->serialize());
-    auto buffer = TRY(Core::AnonymousBuffer::create_with_size(serialized.size()));
+    auto buffer = TRY(Core::AnonymousBuffer::create_with_size(serialized.size(), "font-data"sv));
     serialized.bytes().copy_to({ buffer.data<u8>(), buffer.size() });
     auto file = IPC::File::adopt_handle(TRY(buffer.handle().duplicate()));
     auto mapping = TRY(Core::MappedFile::map_from_shared_memory(file.take_handle(), "empty font catalog"sv, serialized.size()));

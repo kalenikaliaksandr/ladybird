@@ -753,7 +753,7 @@ TEST_CASE(a_blob_url_is_fetched_from_the_sessions_store)
     VERIFY(session.blob_url_store);
 
     auto origin = URL::Parser::basic_parse("http://a.test/"sv)->origin();
-    auto data = TRY_OR_FAIL(Core::AnonymousBuffer::create_with_size(4));
+    auto data = TRY_OR_FAIL(Core::AnonymousBuffer::create_with_size(4, "test"sv));
     "blob"sv.bytes().copy_to(Bytes { data.data<u8>(), data.size() });
     Web::FileAPI::SerializedBlobURLEntry entry {
         .object = Web::FileAPI::SerializedBlobURLEntry::Blob { .token = 0, .type = "text/plain"_string, .data = move(data) },
@@ -1635,7 +1635,7 @@ TEST_CASE(a_blob_responses_policy_container_is_its_entrys_after_the_entry_is_rev
     policy->set_self_origin(origin_of("http://a.test/"sv));
     Web::HTML::SerializedPolicyContainer environment_policy_container;
     environment_policy_container.csp_list.append(policy->serialize());
-    auto data = TRY_OR_FAIL(Core::AnonymousBuffer::create_with_size(4));
+    auto data = TRY_OR_FAIL(Core::AnonymousBuffer::create_with_size(4, "test"sv));
     "blob"sv.bytes().copy_to(Bytes { data.data<u8>(), data.size() });
     Web::FileAPI::SerializedBlobURLEntry entry {
         .object = Web::FileAPI::SerializedBlobURLEntry::Blob { .token = 0, .type = "text/html"_string, .data = move(data) },

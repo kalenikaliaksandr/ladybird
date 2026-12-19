@@ -41,7 +41,8 @@ private:
 
 class CORE_API AnonymousBuffer {
 public:
-    static ErrorOr<AnonymousBuffer> create_with_size(size_t);
+    // See Core::System::anon_create() for the purposes.
+    static ErrorOr<AnonymousBuffer> create_with_size(size_t, StringView purpose);
     static ErrorOr<AnonymousBuffer> create_from_handle(Handle, size_t);
 #if !defined(AK_OS_WINDOWS)
     static ErrorOr<AnonymousBuffer> create_from_anon_fd(int fd, size_t);
@@ -52,8 +53,9 @@ public:
     bool is_valid() const { return m_impl; }
     bool has_other_holders() const { return m_impl && m_impl->ref_count() > 1; }
 
-    ErrorOr<AnonymousBuffer> snapshot() const;
-    ErrorOr<AnonymousBuffer> snapshot(size_t offset, size_t size) const;
+    // A copy in a new buffer with the given purpose.
+    ErrorOr<AnonymousBuffer> snapshot(StringView purpose) const;
+    ErrorOr<AnonymousBuffer> snapshot(size_t offset, size_t size, StringView purpose) const;
 
     // The size of a received buffer is whatever the peer claimed in the message. If the backing store is
     // smaller than that, reading the mapping past its end faults, so check before trusting the size. This also seals

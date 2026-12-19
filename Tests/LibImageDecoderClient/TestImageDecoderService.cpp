@@ -64,7 +64,7 @@ TEST_CASE(animation_frames_are_decoded_from_a_copy_of_the_shared_buffer)
     auto expected_second_frame = MUST(local_decoder->frame(1)).image;
     expected_second_frame->set_alpha_type_destructive(Gfx::AlphaType::Premultiplied);
 
-    auto shared_buffer = MUST(Core::AnonymousBuffer::create_with_size(image_file->bytes().size()));
+    auto shared_buffer = MUST(Core::AnonymousBuffer::create_with_size(image_file->bytes().size(), "test"sv));
     image_file->bytes().copy_to({ shared_buffer.data<u8>(), shared_buffer.size() });
     client->async_decode_image(shared_buffer, {}, {}, 0);
     event_loop.spin_until([&] { return client->session_id.has_value() || client->failed; });

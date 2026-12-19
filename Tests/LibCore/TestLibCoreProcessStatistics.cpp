@@ -81,7 +81,7 @@ TEST_CASE(shared_memory_counts)
     auto before_usage = own_memory_usage();
     auto before_attributed = own_attributed_memory();
 
-    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(mapping_size));
+    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(mapping_size, "test"sv));
     __builtin_memset(buffer.data<u8>(), 1, mapping_size);
 
     EXPECT(own_memory_usage() >= before_usage + mapping_size / 2);

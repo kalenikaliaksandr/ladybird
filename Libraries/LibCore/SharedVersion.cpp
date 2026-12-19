@@ -14,7 +14,7 @@ static size_t SHARED_VERSION_BUFFER_COUNT = SHARED_VERSION_BUFFER_SIZE / sizeof(
 
 AnonymousBuffer create_shared_version_buffer()
 {
-    return MUST(AnonymousBuffer::create_with_size(SHARED_VERSION_BUFFER_SIZE));
+    return MUST(AnonymousBuffer::create_with_size(SHARED_VERSION_BUFFER_SIZE, "shared-state"sv));
 }
 
 bool initialize_shared_version(AnonymousBuffer& shared_version_buffer, SharedVersionIndex shared_version_index)

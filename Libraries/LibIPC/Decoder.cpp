@@ -221,7 +221,7 @@ ErrorOr<BufferCopiedOnReceipt> decode(Decoder& decoder)
     // A buffer the receiver cannot copy fails its one request, not the whole connection.
     if (shared_buffer.size() > BufferCopiedOnReceipt::MAX_SIZE)
         return BufferCopiedOnReceipt {};
-    auto copy = shared_buffer.snapshot();
+    auto copy = shared_buffer.snapshot("ipc-payload"sv);
     if (copy.is_error())
         return BufferCopiedOnReceipt {};
     return BufferCopiedOnReceipt { copy.release_value() };

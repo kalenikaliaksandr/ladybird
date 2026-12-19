@@ -20,7 +20,7 @@ using namespace Web::Gamepad;
 
 static Core::AnonymousBuffer create_producer_buffer()
 {
-    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(sizeof(SharedGamepadStateBuffer)));
+    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(sizeof(SharedGamepadStateBuffer), "test"sv));
     new (buffer.data<void>()) SharedGamepadStateBuffer {};
     return buffer;
 }
@@ -48,9 +48,9 @@ TEST_CASE(invalid_buffer_round_trip)
 TEST_CASE(reject_incorrect_buffer_size)
 {
     EXPECT(GamepadStateBuffer::create(Core::AnonymousBuffer {}).is_error());
-    auto too_small = MUST(Core::AnonymousBuffer::create_with_size(sizeof(SharedGamepadStateBuffer) - 1));
+    auto too_small = MUST(Core::AnonymousBuffer::create_with_size(sizeof(SharedGamepadStateBuffer) - 1, "test"sv));
     EXPECT(GamepadStateBuffer::create(too_small).is_error());
-    auto too_large = MUST(Core::AnonymousBuffer::create_with_size(sizeof(SharedGamepadStateBuffer) + 1));
+    auto too_large = MUST(Core::AnonymousBuffer::create_with_size(sizeof(SharedGamepadStateBuffer) + 1, "test"sv));
     EXPECT(GamepadStateBuffer::create(too_large).is_error());
 }
 

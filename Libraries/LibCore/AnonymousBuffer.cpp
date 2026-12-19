@@ -18,9 +18,9 @@
 
 namespace Core {
 
-ErrorOr<AnonymousBuffer> AnonymousBuffer::create_with_size(size_t size)
+ErrorOr<AnonymousBuffer> AnonymousBuffer::create_with_size(size_t size, StringView purpose)
 {
-    auto fd = TRY(Core::System::anon_create(size, O_CLOEXEC, Core::System::AllowSealing::Yes));
+    auto fd = TRY(Core::System::anon_create(size, O_CLOEXEC, Core::System::AllowSealing::Yes, purpose));
     return create_from_anon_fd(fd, size);
 }
 
@@ -35,12 +35,12 @@ ErrorOr<AnonymousBuffer> AnonymousBuffer::create_from_anon_fd(int fd, size_t siz
     return create_from_handle(Handle::adopt(fd), size);
 }
 
-ErrorOr<AnonymousBuffer> AnonymousBuffer::snapshot() const
+ErrorOr<AnonymousBuffer> AnonymousBuffer::snapshot(StringView purpose) const
 {
-    return snapshot(0, size());
+    return snapshot(0, size(), purpose);
 }
 
-ErrorOr<AnonymousBuffer> AnonymousBuffer::snapshot(size_t offset, size_t size) const
+ErrorOr<AnonymousBuffer> AnonymousBuffer::snapshot(size_t offset, size_t size, StringView purpose) const
 {
     if (!is_valid())
         return Error::from_string_literal("Cannot snapshot an invalid anonymous buffer");
@@ -65,7 +65,7 @@ ErrorOr<AnonymousBuffer> AnonymousBuffer::snapshot(size_t offset, size_t size) c
 
     TRY(validate_backing_size());
 
-    auto copy = TRY(create_with_size(size));
+    auto copy = TRY(create_with_size(size, purpose));
     if (size == 0)
         return copy;
 

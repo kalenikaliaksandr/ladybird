@@ -42,7 +42,7 @@ Gfx::Palette PageHost::palette() const
 void PageHost::setup_palette()
 {
     // FIXME: We don't actually need a palette :thonk:
-    auto buffer_or_error = Core::AnonymousBuffer::create_with_size(sizeof(Gfx::SystemTheme));
+    auto buffer_or_error = Core::AnonymousBuffer::create_with_size(sizeof(Gfx::SystemTheme), "theme"sv);
     VERIFY(!buffer_or_error.is_error());
     auto buffer = buffer_or_error.release_value();
     auto* theme = buffer.data<Gfx::SystemTheme>();

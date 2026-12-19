@@ -122,7 +122,7 @@ void NotificationBackendInUI::show(WebView::PlatformNotification const& notifica
 {
     Optional<Gfx::ShareableBitmap> icon;
     if (notification.icon)
-        icon = notification.icon->to_shareable_bitmap();
+        icon = notification.icon->to_shareable_bitmap("icon"sv);
     if (auto* ui = ConnectionFromUI::the())
         ui->async_notification_show(notification.id, notification.page_id.value(), notification.replaces, notification.data, notification.attribution, move(icon));
 }

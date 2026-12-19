@@ -84,7 +84,7 @@ ErrorOr<void> encode(Encoder& encoder, Gfx::BitmapSequence const& bitmap_sequenc
         }
 #endif
         TRY(encoder.encode(to_underlying(Gfx::BitmapBacking::SharedMemory)));
-        auto shareable_bitmap = TRY(bitmap->to_bitmap_backed_by_anonymous_buffer());
+        auto shareable_bitmap = TRY(bitmap->to_bitmap_backed_by_anonymous_buffer("decoded-image"sv));
         TRY(encoder.encode(shareable_bitmap->anonymous_buffer()));
     }
 

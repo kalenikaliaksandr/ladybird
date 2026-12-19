@@ -20,7 +20,7 @@
 
 static ErrorOr<Gfx::ShareableBitmap> decode_shareable_bitmap(Gfx::BitmapFormat format, Gfx::IntSize size, size_t buffer_size)
 {
-    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(buffer_size));
+    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(buffer_size, "test"sv));
 
     IPC::MessageBuffer message_buffer;
     IPC::Encoder encoder { message_buffer };
@@ -79,7 +79,7 @@ TEST_CASE(shareable_bitmap_preserves_padded_scanlines)
 {
     Array<u32, 6> pixels { 0xffff0000, 0xff00ff00, 0, 0xff0000ff, 0xffffffff, 0 };
     auto bitmap = MUST(Gfx::Bitmap::create_wrapper(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, { 2, 2 }, 3 * sizeof(u32), pixels.data()));
-    auto shared_bitmap = MUST(bitmap->to_bitmap_backed_by_anonymous_buffer());
+    auto shared_bitmap = MUST(bitmap->to_bitmap_backed_by_anonymous_buffer("test"sv));
     EXPECT_EQ(shared_bitmap->get_pixel(0, 0), Gfx::Color::Red);
     EXPECT_EQ(shared_bitmap->get_pixel(1, 0), Gfx::Color::Green);
     EXPECT_EQ(shared_bitmap->get_pixel(0, 1), Gfx::Color::Blue);

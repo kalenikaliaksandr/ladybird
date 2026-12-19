@@ -49,7 +49,7 @@ ErrorOr<NonnullRefPtr<AnonymousBufferImpl>> AnonymousBufferImpl::create(Handle h
     return adopt_ref(*new AnonymousBufferImpl(move(handle), size, ptr));
 }
 
-ErrorOr<AnonymousBuffer> AnonymousBuffer::create_with_size(size_t size)
+ErrorOr<AnonymousBuffer> AnonymousBuffer::create_with_size(size_t size, StringView)
 {
     auto impl = TRY(AnonymousBufferImpl::create(size));
     return AnonymousBuffer(move(impl));
@@ -61,12 +61,12 @@ ErrorOr<AnonymousBuffer> AnonymousBuffer::create_from_handle(Handle handle, size
     return AnonymousBuffer(move(impl));
 }
 
-ErrorOr<AnonymousBuffer> AnonymousBuffer::snapshot() const
+ErrorOr<AnonymousBuffer> AnonymousBuffer::snapshot(StringView purpose) const
 {
-    return snapshot(0, size());
+    return snapshot(0, size(), purpose);
 }
 
-ErrorOr<AnonymousBuffer> AnonymousBuffer::snapshot(size_t offset, size_t size) const
+ErrorOr<AnonymousBuffer> AnonymousBuffer::snapshot(size_t offset, size_t size, StringView purpose) const
 {
     if (!is_valid())
         return Error::from_string_literal("Cannot snapshot an invalid anonymous buffer");
@@ -74,7 +74,7 @@ ErrorOr<AnonymousBuffer> AnonymousBuffer::snapshot(size_t offset, size_t size) c
     if (offset > this->size() || size > this->size() - offset)
         return Error::from_string_literal("Anonymous buffer snapshot range is out of bounds");
 
-    auto copy = TRY(create_with_size(size));
+    auto copy = TRY(create_with_size(size, purpose));
     bytes().slice(offset, size).copy_to({ copy.data<u8>(), copy.size() });
     return copy;
 }

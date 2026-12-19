@@ -36,7 +36,7 @@ TEST_SETUP
 
 static IPC::File copy_bytes_to_file(ReadonlyBytes bytes)
 {
-    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(bytes.size()));
+    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(bytes.size(), "test"sv));
     bytes.copy_to({ buffer.data<u8>(), buffer.size() });
     return IPC::File::adopt_handle(MUST(buffer.handle().duplicate()));
 }

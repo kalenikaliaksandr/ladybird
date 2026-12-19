@@ -42,7 +42,7 @@ struct PNGLoadingContext {
         if (self.pending_bitmap)
             return false;
 
-        auto bitmap_or_error = Bitmap::create_shareable_with_gpu_access(BitmapFormat::BGRA8888, AlphaType::Unpremultiplied, self.size);
+        auto bitmap_or_error = Bitmap::create_shareable_with_gpu_access(BitmapFormat::BGRA8888, AlphaType::Unpremultiplied, self.size, "decoded-image"sv);
         if (bitmap_or_error.is_error())
             return false;
 
@@ -104,7 +104,7 @@ ErrorOr<NonnullOwnPtr<ImageDecoderPlugin>> PNGImageDecoderPlugin::create(Readonl
         // NOTE: The header was read, so we know the size. We create a single-frame bitmap with that size and return it.
         //       This is weird, but kinda matches the behavior of other browsers.
         context.frame_descriptors.clear();
-        auto bitmap = TRY(Bitmap::create_shareable_with_gpu_access(BitmapFormat::BGRA8888, AlphaType::Premultiplied, context.size));
+        auto bitmap = TRY(Bitmap::create_shareable_with_gpu_access(BitmapFormat::BGRA8888, AlphaType::Premultiplied, context.size, "decoded-image"sv));
         context.frame_descriptors.append({ move(bitmap), 0 });
         return decoder;
     }
