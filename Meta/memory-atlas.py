@@ -3550,6 +3550,113 @@ def command_tree(arguments: argparse.Namespace) -> None:
     print("\n".join(format_table(headers, rows)))
 
 
+def snapshot_of(directory: Path, database: sqlite3.Connection, phase: str, process: str) -> Optional[dict[str, Any]]:
+    """The data of the snapshot that a process of the tree wrote at a phase."""
+    row = database.execute("select pid from processes where phase = ? and key = ?", (phase, process)).fetchone()
+    path = directory / "raw" / phase / "snapshots.json"
+    if row is None or not path.exists():
+        return None
+    snapshot = json.loads(path.read_text()).get(str(row[0]))
+    return snapshot.get("data") if snapshot else None
+
+
+def command_gc(arguments: argparse.Namespace) -> None:
+    directory, database = open_run(arguments.run)
+    phases = phases_of(database)
+    focus = arguments.phase or default_phase(phases)
+    shown = [phase for phase in ("loaded", "settled", "idle", "floor", "after-leave") if phase in phases]
+    if focus not in shown:
+        shown.append(focus)
+    census = {}
+    for phase in shown:
+        data = snapshot_of(directory, database, phase, arguments.process)
+        if data and data.get("gc"):
+            census[phase] = data["gc"]
+    if focus not in census:
+        raise SystemExit(f"No GC census of {arguments.process} at {focus}")
+    shown = [phase for phase in shown if phase in census]
+    columns = [phase + ("^" if phase == focus else "") for phase in shown]
+
+    def allocators(phase: str) -> list[dict[str, Any]]:
+        return census[phase].get("allocators", [])
+
+    print(f"GC census of {arguments.process}, MiB; rows sorted by {focus} (^), counts and ratios at {focus}")
+    totals = []
+    for name, value_of in [
+        ("block bytes", lambda phase: census[phase].get("block_bytes", 0)),
+        ("live cell bytes", lambda phase: census[phase].get("live_bytes", 0)),
+        ("free cell slots", lambda phase: sum(allocator.get("free_bytes", 0) for allocator in allocators(phase))),
+        ("external bytes", lambda phase: sum(allocator.get("external_bytes", 0) for allocator in allocators(phase))),
+        ("compaction could free", lambda phase: census[phase].get("compaction_recoverable_bytes", 0)),
+    ]:
+        totals.append([name] + [mib(value_of(phase)) for phase in shown])
+    print("\n".join(format_table(["total"] + columns, totals)))
+
+    # NB: An allocator can hold cells of several classes, which share its cell size and its external bytes.
+    classes: dict[str, dict[str, list[float]]] = {}
+    for phase in shown:
+        for allocator in allocators(phase):
+            live_cells = allocator.get("live_cells", 0)
+            for name, entry in allocator.get("classes", {}).items():
+                cells = entry.get("live_cells", 0)
+                totals_of_class = classes.setdefault(name, {}).setdefault(phase, [0, 0, 0, 0])
+                totals_of_class[0] += cells * allocator.get("cell_size", 0)
+                totals_of_class[1] += cells
+                totals_of_class[2] += allocator.get("external_bytes", 0) * cells / live_cells if live_cells else 0
+                totals_of_class[3] += 1 if len(allocator.get("classes", {})) > 1 else 0
+    ranked = sorted(classes, key=lambda name: -classes[name].get(focus, [0])[0])
+    rows = []
+    for name in ranked[: arguments.top]:
+        bytes_, cells, external, shared = classes[name].get(focus, [0, 0, 0, 0])
+        rows.append(
+            [name]
+            + [mib(classes[name][phase][0]) if phase in classes[name] else "-" for phase in shown]
+            + [f"{cells:.0f}", f"{bytes_ / cells:.0f}" if cells else "-", mib(external) + ("~" if shared else "")]
+        )
+    print()
+    print("\n".join(format_table(["class"] + columns + ["cells", "B/cell", "external"], rows)))
+    if len(ranked) > arguments.top:
+        rest = sum(classes[name].get(focus, [0])[0] for name in ranked[arguments.top :])
+        print(f"({len(ranked) - arguments.top} more, {mib(rest)} MiB at {focus})")
+    print(
+        "Bytes are live cells times the cell size of their allocator. external is what the cells report as their "
+        "memory outside the GC heap; ~ marks a class that shares an allocator with others, whose external bytes are "
+        "split by live cells."
+    )
+
+    slots: dict[str, dict[str, list[float]]] = {}
+    for phase in shown:
+        for allocator in allocators(phase):
+            name = allocator.get("name", "generic")
+            if len(allocator.get("classes", {})) == 1 and name == "generic":
+                name = next(iter(allocator["classes"]))
+            key = f"{name} ({allocator.get('cell_size', 0)} B cells)"
+            entry = slots.setdefault(key, {}).setdefault(phase, [0, 0, 0, 0])
+            entry[0] += allocator.get("free_bytes", 0)
+            entry[1] += allocator.get("block_bytes", 0)
+            entry[2] += allocator.get("blocks", 0)
+            entry[3] += allocator.get("live_bytes", 0)
+    ranked = sorted(slots, key=lambda key: -slots[key].get(focus, [0])[0])
+    rows = []
+    for key in ranked[: arguments.top]:
+        free, block_bytes, blocks, live = slots[key].get(focus, [0, 0, 0, 0])
+        rows.append(
+            [key]
+            + [mib(slots[key][phase][0]) if phase in slots[key] else "-" for phase in shown]
+            + [f"{blocks:.0f}", mib(block_bytes), f"{100 * free / block_bytes:.0f}%" if block_bytes else "-"]
+        )
+    print()
+    print("\n".join(format_table(["free cell slots of allocator"] + columns + ["blocks", "block MiB", "free"], rows)))
+    if len(ranked) > arguments.top:
+        rest = sum(slots[key].get(focus, [0])[0] for key in ranked[arguments.top :])
+        print(f"({len(ranked) - arguments.top} more, {mib(rest)} MiB at {focus})")
+    print(
+        "Free cell slots are unused slots in the blocks that an allocator owns; not all of them need to be resident "
+        "(see explain gc/heap/cell-slots-free). compaction could free is the block bytes that moving the live cells "
+        "into fewer blocks would empty, as the census computes it."
+    )
+
+
 def command_diff(arguments: argparse.Namespace) -> None:
     _, first = open_run(arguments.run_a)
     _, second = open_run(arguments.run_b)
@@ -3692,6 +3799,13 @@ def main() -> None:
     stacks.add_argument("--top", type=int, default=30)
     stacks.add_argument("--depth", type=int, default=16, help="Frames shown per stack with --by stack")
     stacks.set_defaults(handler=command_stacks)
+
+    gc = subparsers.add_parser("gc", help="Print the GC census of a process: classes, free cell slots, compaction")
+    gc.add_argument("run")
+    gc.add_argument("--process", default="render")
+    gc.add_argument("--phase", help="The phase that rows are sorted by; default: idle where the run has it")
+    gc.add_argument("--top", type=int, default=25)
+    gc.set_defaults(handler=command_gc)
 
     sql = subparsers.add_parser("sql", help="Query the database of a run")
     sql.add_argument("run")
