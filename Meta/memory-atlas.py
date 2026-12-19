@@ -13,6 +13,7 @@ one leaf. The other commands read that database. Nothing in the output says what
     Meta/memory-atlas.py run https://en.wikipedia.org/wiki/Web_browser
     Meta/memory-atlas.py summary <run>
     Meta/memory-atlas.py tree <run> --phase settled --process render --depth 3
+    Meta/memory-atlas.py stacks <run> --process render --by site --top 25
     Meta/memory-atlas.py diff <run-a> <run-b>
     Meta/memory-atlas.py explain render/mimalloc/unattributed
     Meta/memory-atlas.py sql <run> "select * from checks"
@@ -23,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import array
+import bisect
 import datetime
 import json
 import os
@@ -31,6 +33,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import struct
 import subprocess
 import threading
 import time
@@ -51,6 +54,7 @@ PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
 
 PHASES = ["baseline", "loaded", "settled", "floor", "interacted", "after-leave"]
 CONTROL_FILE_NAME = "control.ndjson"
+SAMPLING_FILE_NAME = "allocation-sampling.json"
 
 # The role of each executable in the paths of the tree.
 ROLES = {
@@ -563,6 +567,13 @@ class Run:
         self.raw_dir.mkdir()
         self.profile_dir.mkdir()
         self.record_facts()
+        # NB: Each process reads the file when it starts logging, so it must exist before the driver starts.
+        if self.arguments.sample_interval > 0:
+            settings = {
+                "mean_interval_bytes": self.arguments.sample_interval,
+                "maximum_depth": self.arguments.sample_depth,
+            }
+            (self.stats_dir / SAMPLING_FILE_NAME).write_text(json.dumps(settings) + "\n")
         try:
             self.start_driver()
             self.visit()
@@ -597,6 +608,8 @@ class Run:
             else "missing",
             viewport=self.arguments.viewport,
             settle_seconds=self.arguments.settle,
+            sample_interval=self.arguments.sample_interval,
+            sample_depth=self.arguments.sample_depth,
             started_utc=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
             timeouts=[],
         )
@@ -1345,6 +1358,452 @@ def assign_keys(capture: dict[str, Any], logs: StatsLogs) -> dict[int, str]:
     return keys
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# Allocation samples
+
+FIGURE_SETS = ["live", "cumulative", "peak"]
+FIGURE_FIELDS = ["bytes", "count", "samples", "variance"]
+# The stack of a row that a snapshot left out of its table (the sum of those rows), of a row whose stack did not fit in
+# the tables of the profiler, and of a row whose thread had no stack bounds.
+REST_STACK = -2
+OVERFLOW_STACK = -1
+
+# The frames of the allocator and of containers, which the site of an allocation is above. Each pattern matches the
+# start of the qualified name of a function, without its return type and parameters.
+PLUMBING: list[tuple[str, str]] = [
+    (
+        r"(ak_k|kmalloc|kcalloc|krealloc|kfree|sampled_k|(.*::)?operator new|(.*::)?operator delete|"
+        r"ladybird_(alloc|realloc|dealloc))",
+        "AK's allocation functions, operator new of classes, and the functions that Rust allocates through",
+    ),
+    (r"(__rust_|__rdl_|__rg_|<.*? as core::alloc::global::GlobalAlloc>)", "Rust's allocator shims"),
+    (
+        r"AK::(Detail::)?(Vector|HashTable|HashMap|OrderedHashTable|OrderedHashMap|ByteBuffer|FixedArray|Bitmap|"
+        r"CircularBuffer|Queue|SinglyLinkedList|DoublyLinkedList|Function|OwnPtr|NonnullOwnPtr|RefPtr|NonnullRefPtr|"
+        r"make|try_make|adopt_own|adopt_nonnull_own_or_enomem|adopt_ref|create|Optional|Variant)\b",
+        "AK's containers and smart pointers",
+    ),
+    (
+        r"(AK::(Detail::)?(String|StringBase|StringData|StringBuilder|ByteString|ByteStringImpl|FlyString|Utf16String|"
+        r"Utf16StringBase|Utf16StringData|Utf16FlyString|Utf16StringBuilder)\b|ladybird_utf16_|ladybird_string_|<?ak::)",
+        "AK's strings, also through the functions that Rust calls and the ak crate, whose callers own them",
+    ),
+    (r"<?(alloc::|std::collections::|<.*? as alloc::)", "Rust's boxes, vectors, strings and reference counts"),
+    (r"<?(hashbrown|smallvec|indexmap|thin_vec)::", "Rust's hash tables and small vectors"),
+    (r"std::", "the C++ standard library's containers"),
+]
+PLUMBING_PATTERN = re.compile("|".join(f"(?:{pattern})" for pattern, _ in PLUMBING))
+# NB: An inlined frame can have a short name without its class, so the files of AK's containers and strings count too.
+PLUMBING_FILES = re.compile(
+    r"AK/(kmalloc|Vector|HashTable|HashMap|ByteBuffer|FixedArray|Function|OwnPtr|NonnullOwnPtr|RefPtr|NonnullRefPtr|"
+    r"Optional|Variant|Queue|CircularBuffer|StringBuilder|String|StringBase|StringData|ByteString|ByteStringImpl|"
+    r"FlyString|Utf16String|Utf16StringBase|Utf16StringData|Utf16FlyString|Utf16StringBuilder|FFIHelpers)\.(h|cpp)$"
+)
+
+
+def function_core(name: str) -> str:
+    """The qualified name of a function without its return type and parameters."""
+    depth = 0
+    end = len(name)
+    for index, character in enumerate(name):
+        if character in "<[":
+            depth += 1
+        elif character in ">]":
+            depth = max(0, depth - 1)
+        elif character == "(" and depth == 0 and not name[:index].endswith("operator"):
+            end = index
+            break
+    core = name[:end]
+    depth = 0
+    start = 0
+    for index, character in enumerate(core):
+        if character in "<[":
+            depth += 1
+        elif character in ">]":
+            depth = max(0, depth - 1)
+        elif character == " " and depth == 0 and not core[:index].endswith("operator"):
+            start = index + 1
+    return core[start:]
+
+
+def is_plumbing(frame: Frame) -> bool:
+    return PLUMBING_PATTERN.match(frame.name()) is not None or PLUMBING_FILES.search(frame.path) is not None
+
+
+def elf_load_segments(path: str, cache: dict[str, list[tuple[int, int, int]]]) -> list[tuple[int, int, int]]:
+    """The PT_LOAD segments of a 64-bit little-endian ELF file: file offset, virtual address and file size."""
+    if path in cache:
+        return cache[path]
+    segments = []
+    try:
+        with open(path, "rb") as file:
+            header = file.read(64)
+            if header[:4] == b"\x7fELF" and header[4] == 2 and header[5] == 1:
+                table_offset = struct.unpack_from("<Q", header, 32)[0]
+                entry_size, entry_count = struct.unpack_from("<HH", header, 54)
+                file.seek(table_offset)
+                table = file.read(entry_size * entry_count)
+                for index in range(entry_count):
+                    kind, _, offset, address, _, size = struct.unpack_from("<IIQQQQ", table, index * entry_size)
+                    if kind == 1:
+                        segments.append((offset, address, size))
+    except OSError:
+        pass
+    cache[path] = segments
+    return segments
+
+
+class AddressResolver:
+    """Turns the addresses of a process into a module and an address in the module's ELF file, from its mappings.
+    Code outside any file is [jit], and an address outside code is [unknown]."""
+
+    def __init__(self, vmas: list[Vma], segment_cache: dict[str, list[tuple[int, int, int]]]):
+        self.vmas = sorted(vmas, key=lambda vma: vma.start)
+        self.starts = [vma.start for vma in self.vmas]
+        self.segment_cache = segment_cache
+
+    def resolve(self, address: int) -> tuple[str, int]:
+        index = bisect.bisect_right(self.starts, address) - 1
+        if index < 0 or address >= self.vmas[index].end:
+            return "[unknown]", 0
+        vma = self.vmas[index]
+        if not vma.name or vma.name.startswith("["):
+            return ("[jit]" if "x" in vma.perms else "[unknown]"), 0
+        path = vma.name.removesuffix(" (deleted)")
+        offset = address - vma.start + vma.offset
+        for segment_offset, segment_address, size in elf_load_segments(path, self.segment_cache):
+            if segment_offset <= offset < segment_offset + size:
+                return path, segment_address + offset - segment_offset
+        return path, offset
+
+
+def store_allocation_samples(
+    database: sqlite3.Connection, phase: str, view: ProcessView, frame_ids: dict[tuple[str, int], int]
+) -> None:
+    """Stores the stacks and rows of the allocation samples of a process, with each address as a module and an
+    address in it, so that the symbols can be resolved after the processes are gone."""
+    allocations = (view.snapshot or {}).get("data", {}).get("allocations")
+    if not allocations:
+        return
+    resolver = AddressResolver(view.vmas, {})
+    for index, stack in enumerate(allocations.get("stacks", [])):
+        ids = []
+        for address in stack:
+            key = resolver.resolve(address)
+            if key not in frame_ids:
+                frame_ids[key] = len(frame_ids) + 1
+                database.execute("insert into allocation_frames values (?, ?, ?)", (frame_ids[key], *key))
+            ids.append(str(frame_ids[key]))
+        database.execute("insert into allocation_stacks values (?, ?, ?, ?)", (phase, view.key, index, ",".join(ids)))
+    columns = allocations.get("columns", [])
+    width = 3 + len(FIGURE_SETS) * len(FIGURE_FIELDS)
+    for row in allocations.get("rows", []):
+        values = dict(zip(columns, row))
+        database.execute(
+            f"insert into allocation_rows values (?, ?, ?, ?, ?{', ?' * (width - 3)})",
+            (
+                phase,
+                view.key,
+                values.get("stack", OVERFLOW_STACK),
+                values.get("thread", ""),
+                values.get("partition", ""),
+                *[values.get(f"{figures}_{name}", 0) for figures in FIGURE_SETS for name in FIGURE_FIELDS],
+            ),
+        )
+    rest = allocations.get("rest")
+    if rest and rest[0]:
+        database.execute(
+            f"insert into allocation_rows values (?, ?, ?, ?, ?{', ?' * (width - 3)})",
+            (phase, view.key, REST_STACK, "", "", *rest[1:]),
+        )
+
+
+ADDR2LINE_DISCRIMINATOR = re.compile(r"\s*\(discriminator \d+\)$")
+
+
+def run_addr2line(module: str, addresses: list[int]) -> dict[int, list[tuple[str, str, int]]]:
+    """The function, file and line of each address of a module, inlined frames first, with names demangled."""
+    try:
+        process = subprocess.run(
+            ["addr2line", "-e", module, "-f", "-i", "-C", "-a"],
+            input="\n".join(f"0x{address:x}" for address in addresses) + "\n",
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    result: dict[int, list[tuple[str, str, int]]] = {}
+    current: Optional[int] = None
+    lines = process.stdout.splitlines()
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        index += 1
+        if re.fullmatch(r"0x[0-9a-f]+", line):
+            current = int(line, 16)
+            result[current] = []
+            continue
+        if current is None:
+            continue
+        location = ADDR2LINE_DISCRIMINATOR.sub("", lines[index]) if index < len(lines) else "??:0"
+        index += 1
+        path, _, number = location.rpartition(":")
+        if path.startswith(str(LADYBIRD_SOURCE_DIR) + "/"):
+            path = path[len(str(LADYBIRD_SOURCE_DIR)) + 1 :]
+        if path in ("??", ""):
+            path = ""
+        result[current].append((line if line != "??" else "", path, int(number) if number.isdigit() else 0))
+    return result
+
+
+def resolve_allocation_symbols(database: sqlite3.Connection) -> None:
+    """Resolves the frames that the symbol table does not have yet, in one batch per module."""
+    pending: dict[str, list[int]] = {}
+    for module, address in database.execute(
+        "select f.module, f.address from allocation_frames f left join allocation_symbols s "
+        "on s.module = f.module and s.address = f.address where s.module is null"
+    ):
+        pending.setdefault(module, []).append(address)
+    for module, addresses in pending.items():
+        resolved = run_addr2line(module, addresses) if module.startswith("/") and os.path.exists(module) else {}
+        rows = []
+        for address in addresses:
+            frames = [frame for frame in resolved.get(address, []) if frame[0]]
+            rows.append((module, address, json.dumps(frames)))
+        database.executemany("insert into allocation_symbols values (?, ?, ?)", rows)
+
+
+@dataclass
+class Frame:
+    function: str
+    path: str
+    line: int
+    module: str
+
+    def location(self) -> str:
+        # NB: Rust code has no line tables in this build, so its frames name their compilation unit instead of a file.
+        return f"{self.path}:{self.line}" if "/" in self.path else os.path.basename(self.module)
+
+    def name(self) -> str:
+        return function_core(self.function)
+
+
+@dataclass
+class SampleRow:
+    process: str
+    stack: int
+    frames: list[Frame]
+    thread: str
+    partition: str
+    figures: dict[str, tuple[float, float, int, float]]
+
+    def kind(self) -> str:
+        if self.stack == REST_STACK:
+            return "rest"
+        if self.stack == OVERFLOW_STACK:
+            return "overflow"
+        return "stack" if self.frames else "no stack"
+
+
+def load_frames(database: sqlite3.Connection) -> dict[int, list[Frame]]:
+    """The frames of each address that a stack has, inlined frames first."""
+    result: dict[int, list[Frame]] = {}
+    for frame, module, address, symbols in database.execute(
+        "select f.frame, f.module, f.address, s.frames from allocation_frames f left join allocation_symbols s "
+        "on s.module = f.module and s.address = f.address"
+    ):
+        entries = json.loads(symbols) if symbols else []
+        if entries:
+            result[frame] = [Frame(function, path, line, module) for function, path, line in entries]
+        elif module.startswith("["):
+            result[frame] = [Frame(module, "", 0, module)]
+        else:
+            result[frame] = [Frame(f"{os.path.basename(module)}+0x{address:x}", "", 0, module)]
+    return result
+
+
+def load_sample_rows(
+    database: sqlite3.Connection, phase: str, process: Optional[str], frames: Optional[dict[int, list[Frame]]] = None
+) -> list[SampleRow]:
+    frames = frames if frames is not None else load_frames(database)
+    stacks: dict[tuple[str, int], list[Frame]] = {}
+    for key, stack, ids in database.execute(
+        "select process, stack, frames from allocation_stacks where phase = ?", (phase,)
+    ):
+        stacks[(key, stack)] = [frame for id in ids.split(",") if id for frame in frames.get(int(id), [])]
+    rows = []
+    for row in database.execute("select * from allocation_rows where phase = ?", (phase,)):
+        key = row[1]
+        if process is not None and key != process:
+            continue
+        values = row[5:]
+        figures = {
+            name: tuple(values[index * len(FIGURE_FIELDS) : (index + 1) * len(FIGURE_FIELDS)])
+            for index, name in enumerate(FIGURE_SETS)
+        }
+        rows.append(SampleRow(key, row[2], stacks.get((key, row[2]), []), row[3], row[4], figures))  # type: ignore[arg-type]
+    return rows
+
+
+def site_of(row: SampleRow) -> Optional[Frame]:
+    """The first frame of a stack that is not plumbing, or the outermost frame if all are."""
+    for frame in row.frames:
+        if not is_plumbing(frame):
+            return frame
+    return row.frames[-1] if row.frames else None
+
+
+def row_label(row: SampleRow) -> Optional[str]:
+    """The label of a row that has no frames to group it by, or None."""
+    return {
+        "rest": "[rows that the snapshot left out]",
+        "overflow": "[stacks that did not fit in the tables]",
+        "no stack": "[threads without stack bounds]",
+    }.get(row.kind())
+
+
+def site_label(row: SampleRow) -> str:
+    label = row_label(row)
+    if label is not None:
+        return label
+    frame = site_of(row)
+    assert frame is not None
+    return f"{frame.name()}  {frame.location()}"
+
+
+@dataclass
+class Group:
+    """The figures of the rows of a group added up. Variances add, since the samples are independent."""
+
+    bytes: float = 0
+    count: float = 0
+    samples: int = 0
+    variance: float = 0
+
+    def add(self, figures: tuple[float, float, int, float]) -> None:
+        self.bytes += figures[0]
+        self.count += figures[1]
+        self.samples += int(figures[2])
+        self.variance += figures[3]
+
+
+def group_rows(rows: list[SampleRow], metric: str, key_of: Callable[[SampleRow], list[str]]) -> dict[str, Group]:
+    groups: dict[str, Group] = {}
+    for row in rows:
+        for key in key_of(row):
+            groups.setdefault(key, Group()).add(row.figures[metric])
+    return groups
+
+
+def standard_error(variance: float) -> float:
+    return max(0.0, variance) ** 0.5
+
+
+def format_size(value: float) -> str:
+    if abs(value) >= MIB:
+        return f"{value / MIB:.2f} MiB"
+    if abs(value) >= 1024:
+        return f"{value / 1024:.1f} KiB"
+    return f"{value:.0f} B"
+
+
+def group_table(groups: dict[str, Group], total: float, top: int, label: str, inclusive: bool = False) -> list[str]:
+    ranked = sorted(groups.items(), key=lambda item: -item[1].bytes)
+    rows = []
+    for key, group in ranked[:top]:
+        average = group.bytes / group.count if group.count else 0
+        rows.append(
+            [
+                mib(group.bytes),
+                f"{group.count:.0f}",
+                format_size(average),
+                f"{100 * group.bytes / total:.1f}%" if total else "-",
+                mib(standard_error(group.variance)),
+                "*" if group.samples < 5 else "",
+                key,
+            ]
+        )
+    # NB: The label column goes last, unpadded, since a label can be long.
+    numbers = format_table(["MiB", "count", "average", "share", "SE MiB", "<5"], [row[:-1] for row in rows], 0)
+    width = max(len(line) for line in numbers)
+    lines = [f"{line.ljust(width)}  {key}" for line, key in zip(numbers, [label] + [row[-1] for row in rows])]
+    if len(ranked) > top:
+        # NB: A stack counts in every group of its frames, so the bytes of inclusive groups do not add up.
+        rest = "" if inclusive else f", {mib(sum(group.bytes for _, group in ranked[top:]))} MiB"
+        lines.append(f"({len(ranked) - top} more{rest})")
+    return lines
+
+
+def command_stacks(arguments: argparse.Namespace) -> None:
+    _, database = open_run(arguments.run)
+    phases = phases_of(database)
+    phase = arguments.phase or ("settled" if "settled" in phases else phases[-1])
+    rows = load_sample_rows(database, phase, arguments.process)
+    if not rows:
+        raise SystemExit(
+            f"No allocation samples at {phase}" + (f" for {arguments.process}" if arguments.process else "")
+        )
+    metric = arguments.metric
+    total = sum(row.figures[metric][0] for row in rows)
+    if arguments.filter:
+        rows = [
+            row
+            for row in rows
+            if any(arguments.filter in frame.function or arguments.filter in frame.path for frame in row.frames)
+        ]
+    filtered = sum(row.figures[metric][0] for row in rows)
+    who = arguments.process or "all processes"
+    print(
+        f"Allocation samples of {who} at {phase}: {metric} usable bytes, {mib(total)} MiB in all"
+        + (f", {mib(filtered)} MiB on stacks with '{arguments.filter}'" if arguments.filter else "")
+        + ". SE is the standard error of the estimate; <5 marks rows behind fewer than 5 samples."
+    )
+    by = arguments.by
+    if by == "stack":
+        ranked = sorted(rows, key=lambda row: -row.figures[metric][0])[: arguments.top]
+        for row in ranked:
+            figures = row.figures[metric]
+            average = figures[0] / figures[1] if figures[1] else 0
+            print(
+                f"\n{mib(figures[0])} MiB, {figures[1]:.0f} allocations of {format_size(average)}, "
+                f"{100 * figures[0] / total:.1f}%, SE {mib(standard_error(figures[3]))} MiB"
+                f"{' (fewer than 5 samples)' if figures[2] < 5 else ''}; {row.process}, thread {row.thread or '?'}, "
+                f"{row.partition or '?'} partition"
+            )
+            label = row_label(row)
+            if label is not None:
+                print(f"    {label}")
+                continue
+            for frame in row.frames[: arguments.depth]:
+                marker = " " if is_plumbing(frame) else ">"
+                print(f"  {marker} {frame.name()}  {frame.location()}")
+            if len(row.frames) > arguments.depth:
+                print(f"    ({len(row.frames) - arguments.depth} more frames)")
+        return
+
+    def key_of(row: SampleRow) -> list[str]:
+        label = row_label(row)
+        if by == "thread":
+            return [thread_family(row.thread) if row.kind() != "rest" else "[rows that the snapshot left out]"]
+        if label is not None:
+            return [label]
+        if by == "site":
+            return [site_label(row)]
+        if by == "frame":
+            return sorted({frame.name() for frame in row.frames})
+        if by == "module":
+            frame = site_of(row)
+            return [os.path.basename(frame.module) if frame else "?"]
+        raise SystemExit(f"Unknown grouping {by}")
+
+    print("\n".join(group_table(group_rows(rows, metric, key_of), total, arguments.top, by, inclusive=by == "frame")))
+    if by == "site":
+        print("\nA site is the first frame above these, which allocate for their callers:")
+        for _, explanation in PLUMBING:
+            print(f"  - {explanation}")
+
+
 SCHEMA = """
 create table facts (key text primary key, value text);
 create table phases (phase text primary key, ordinal integer, floor integer, requested_ns integer,
@@ -1362,6 +1821,13 @@ create table vmas (phase text, process text, start text, end text, perms text, n
     pss real, bucket text);
 create table footprints (time_ns integer, role text, pid integer, pss integer, rss integer, pss_anon integer,
     lazy_free integer, poll integer);
+create table allocation_frames (frame integer primary key, module text, address integer, unique (module, address));
+create table allocation_symbols (module text, address integer, frames text, primary key (module, address));
+create table allocation_stacks (phase text, process text, stack integer, frames text, primary key (phase, process, stack));
+create table allocation_rows (phase text, process text, stack integer, thread text, partition text,
+    live_bytes real, live_count real, live_samples integer, live_variance real,
+    cumulative_bytes real, cumulative_count real, cumulative_samples integer, cumulative_variance real,
+    peak_bytes real, peak_count real, peak_samples integer, peak_variance real);
 """
 
 
@@ -1377,10 +1843,20 @@ def flatten_numbers(prefix: str, value: Any, out: list[tuple[str, float]]) -> No
 
 def build_database(directory: Path) -> None:
     database_path = directory / "atlas.sqlite"
+    symbols: list[tuple[str, int, str]] = []
     if database_path.exists():
+        # NB: Resolving symbols takes a while, so a rebuild keeps what an earlier build resolved.
+        try:
+            previous = sqlite3.connect(database_path)
+            symbols = previous.execute("select module, address, frames from allocation_symbols").fetchall()
+            previous.close()
+        except sqlite3.Error:
+            symbols = []
         database_path.unlink()
     database = sqlite3.connect(database_path)
     database.executescript(SCHEMA)
+    database.executemany("insert into allocation_symbols values (?, ?, ?)", symbols)
+    frame_ids: dict[tuple[str, int], int] = {}
     facts = json.loads((directory / "facts.json").read_text())
 
     logs = StatsLogs(directory / "stats")
@@ -1443,6 +1919,8 @@ def build_database(directory: Path) -> None:
             )
         for check in checks:
             database.execute("insert into checks values (?, ?, ?, ?)", check)
+        for view in views:
+            store_allocation_samples(database, phase, view, frame_ids)
 
         for view in views:
             kernel_names_mappings = kernel_names_mappings or any(vma.name.startswith("[anon:") for vma in view.vmas)
@@ -1473,7 +1951,7 @@ def build_database(directory: Path) -> None:
                 mimalloc_rows: list[tuple[str, float]] = []
                 flatten_numbers("mimalloc", view.snapshot.get("data", {}).get("mimalloc", {}), mimalloc_rows)
                 facts_rows += [(key, value) for key, value in mimalloc_rows if ".arenas" not in key]
-                for key in ("malloc", "skia", "caches", "workers", "threads", "duration_ns"):
+                for key in ("malloc", "skia", "caches", "workers", "threads", "duration_ns", "allocations"):
                     value = view.snapshot.get("data", {}).get(key)
                     if value is not None:
                         flatten_numbers(key, value, facts_rows)
@@ -1515,6 +1993,7 @@ def build_database(directory: Path) -> None:
         charged_total = sum(nodes.get(view.key, {"bytes": 0})["bytes"] for view in views)
         database.execute("insert into phase_totals values (?, ?, ?)", (phase, charged_total, browser_pss_total))
 
+    resolve_allocation_symbols(database)
     facts["kernel_names_anonymous_mappings"] = kernel_names_mappings
     for key, value in facts.items():
         database.execute("insert into facts values (?, ?)", (key, json.dumps(value)))
@@ -2011,6 +2490,13 @@ def main() -> None:
     )
     run.add_argument("--snapshot-timeout", type=float, default=90)
     run.add_argument("--no-interaction", action="store_true", help="Skip the interacted phase")
+    run.add_argument(
+        "--sample-interval",
+        type=int,
+        default=32768,
+        help="Mean bytes between two allocation samples of a thread; 0 turns sampling off",
+    )
+    run.add_argument("--sample-depth", type=int, default=64, help="Most frames of an allocation sample")
     run.set_defaults(handler=command_run)
 
     rebuild = subparsers.add_parser("rebuild", help="Build the database and the summary of a run again from its files")
@@ -2041,6 +2527,17 @@ def main() -> None:
     explain = subparsers.add_parser("explain", help="Say what a node counts")
     explain.add_argument("path")
     explain.set_defaults(handler=command_explain)
+
+    stacks = subparsers.add_parser("stacks", help="Print the sampled allocations of a phase by site, frame or stack")
+    stacks.add_argument("run")
+    stacks.add_argument("--phase")
+    stacks.add_argument("--process", help="A process of the tree, such as render; default: all processes")
+    stacks.add_argument("--metric", choices=FIGURE_SETS, default="live")
+    stacks.add_argument("--by", choices=["site", "frame", "stack", "thread", "module"], default="site")
+    stacks.add_argument("--filter", help="Only stacks with a frame whose function or file contains this text")
+    stacks.add_argument("--top", type=int, default=30)
+    stacks.add_argument("--depth", type=int, default=16, help="Frames shown per stack with --by stack")
+    stacks.set_defaults(handler=command_stacks)
 
     sql = subparsers.add_parser("sql", help="Query the database of a run")
     sql.add_argument("run")
