@@ -10,8 +10,6 @@
 #include <AK/Function.h>
 #include <AK/Noncopyable.h>
 #include <AK/NonnullOwnPtr.h>
-#include <AK/Span.h>
-#include <AK/Time.h>
 #include <LibAudio/Forward.h>
 #include <LibWeb/MediaClient/Forward.h>
 
@@ -27,10 +25,9 @@ public:
     ~RemoteLiveAudioSource();
 
     RustFFI::RemoteLiveAudioSource const& rust_source() const { return *m_source; }
-    // The MediaServer reads the ring from here on, in place of samples given to add_samples().
+    // The MediaServer reads the ring from here on, once it has read what is left in the one before.
     ErrorOr<void> set_ring(Audio::SharedAudioFrameRing const&);
     void set_silenced(bool);
-    void add_samples(MonotonicTime captured_at, AK::Duration start_time, u32 sample_rate, u8 channel_count, ReadonlyBytes);
 
 private:
     explicit RemoteLiveAudioSource(RustFFI::RemoteLiveAudioSource const*);

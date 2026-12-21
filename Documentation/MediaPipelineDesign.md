@@ -153,12 +153,11 @@ for the renderer. The renderer only opens and closes the stream and says when th
 silenced. It opens a new stream when either server is replaced. WebAudio nodes read the microphone
 from another ring, in the renderer.
 
-Other tracks get their samples in the renderer. The sink of their `AudioTrackSource` copies
-interleaved floats on the producing thread. The main thread sends each block once, with its
-rate, channel count, capture time and position in the track's audio. The position counts samples
-even when blocks are dropped. Both the main-thread queue and the blocks awaiting acknowledgement
-from the MediaServer have a 100 ms budget. An empty queue accepts one longer block. A 20 ms burst
-at 192 kHz can span thirty Web Audio render quanta, so the queues account for time across blocks.
+Other tracks get their samples in the renderer. The sink of their `AudioTrackSource` writes them
+into a ring of the same kind on the thread that produces them, along with their capture times, and
+the MediaServer reads that. The main thread only hands the ring over, and a new one when the rate or
+the channel count changes. A ring holds 250 ms, and what doesn't fit is dropped. The MediaServer
+counts the position in a track's audio in samples, and leaves a gap where the capture times do.
 
 The MediaServer's `LiveAudioSource` accepts the Web Audio range of 3 to 768 kHz and uses up to the
 first two channels. It converts once per playback format and shares the samples among the

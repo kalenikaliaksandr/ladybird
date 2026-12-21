@@ -1000,22 +1000,6 @@ impl media_client::Handler for MessagesFromServer {
         Ok(())
     }
 
-    fn live_audio_samples_taken(
-        &mut self,
-        message: media_client::messages::LiveAudioSamplesTaken,
-    ) -> Result<(), Misbehavior> {
-        if let Some(source) = self
-            .client
-            .live_audio_sources
-            .borrow()
-            .get(&message.audio_source_id)
-            .and_then(Weak::upgrade)
-        {
-            source.samples_taken();
-        }
-        Ok(())
-    }
-
     fn audio_encoder_refused(
         &mut self,
         message: media_client::messages::AudioEncoderRefused,

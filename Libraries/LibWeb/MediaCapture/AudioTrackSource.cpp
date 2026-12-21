@@ -4,8 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/Atomic.h>
-#include <AK/ByteBuffer.h>
+#include <AK/AtomicRefCounted.h>
 #include <LibCore/EventLoop.h>
 #include <LibMediaCodecs/Limits.h>
 #include <LibWeb/MediaCapture/AudioTrackSource.h>
@@ -15,12 +14,17 @@
 
 namespace Web::MediaCapture {
 
-struct AudioDeliveryState final : public AtomicRefCounted<AudioDeliveryState> {
-    RefPtr<Core::WeakEventLoopReference> main_loop;
-    Atomic<i64> pending_nanoseconds { 0 };
-    // Only the producing thread advances the clock. Only the main thread looks up the source.
-    AK::Duration next_start;
+struct AudioTrackRingWriter final : public AtomicRefCounted<AudioTrackRingWriter> {
+    NonnullRefPtr<Core::WeakEventLoopReference> main_thread_event_loop;
+    // Only the producing thread uses the ring, and only the main thread the source.
+    Optional<Audio::SharedAudioFrameRing> ring;
     WeakPtr<AudioTrackSource> source;
+
+    AudioTrackRingWriter(NonnullRefPtr<Core::WeakEventLoopReference> main_thread_event_loop, WeakPtr<AudioTrackSource> source)
+        : main_thread_event_loop(move(main_thread_event_loop))
+        , source(move(source))
+    {
+    }
 };
 
 AudioTrackSource::AudioTrackSource(AudioFrameFanout& fanout, OpenMicrophone open_microphone)
@@ -31,34 +35,23 @@ AudioTrackSource::AudioTrackSource(AudioFrameFanout& fanout, OpenMicrophone open
     if (m_open_microphone)
         return;
 
-    auto state = adopt_ref(*new AudioDeliveryState);
-    state->main_loop = Core::EventLoop::current_weak();
-    state->source = make_weak_ptr();
-    m_sink->on_frames = [state](float const* samples, size_t frames, u8 channels, u32 rate, MonotonicTime captured_at) {
+    auto writer = adopt_ref(*new AudioTrackRingWriter(Core::EventLoop::current_weak(), make_weak_ptr()));
+    m_sink->on_frames = [writer](float const* samples, size_t frames, u8 channels, u32 rate, MonotonicTime captured_at) {
         if (Media::audio_sample_rate_is_outside_limits(rate) || channels == 0 || channels > 32)
             return;
-
-        static constexpr auto maximum_wait = AK::Duration::from_milliseconds(100);
-        auto start = state->next_start;
-        auto duration = AK::Duration::from_time_units(static_cast<i64>(frames), 1, rate);
-        state->next_start += duration;
-        auto loop = state->main_loop->take();
-        auto pending = AK::Duration::from_nanoseconds(state->pending_nanoseconds.load());
-        if (!loop || (!pending.is_zero() && pending + duration > maximum_wait))
-            return;
-        auto pcm = ByteBuffer::copy(samples, frames * channels * sizeof(float));
-        if (pcm.is_error())
-            return;
-        state->pending_nanoseconds.fetch_add(duration.to_nanoseconds());
-        loop->deferred_invoke([state, pcm = pcm.release_value(), channels, rate, captured_at, start, duration, queued_at = MonotonicTime::now()] {
-            state->pending_nanoseconds.fetch_sub(duration.to_nanoseconds());
-            auto source = state->source.strong_ref();
-            if (!source || MonotonicTime::now() - queued_at > maximum_wait)
+        if (!writer->ring.has_value() || writer->ring->sample_rate() != rate || writer->ring->channel_count() != channels) {
+            auto ring = Audio::SharedAudioFrameRing::create(rate, channels, max(rate / 4, 1024u));
+            if (ring.is_error()) {
+                dbgln("AudioTrackSource: Unable to create a ring for a track's audio: {}", ring.error());
                 return;
-            source->ensure_remote_source();
-            if (source->m_remote_source)
-                source->m_remote_source->add_samples(captured_at, start, rate, channels, pcm);
-        });
+            }
+            writer->ring = ring.release_value();
+            writer->main_thread_event_loop->deferred_invoke([writer, ring = *writer->ring] {
+                if (auto source = writer->source.strong_ref())
+                    source->set_ring(ring);
+            });
+        }
+        writer->ring->try_push_captured({ samples, frames * channels }, captured_at);
     };
     m_fanout->add_sink(m_sink);
 }
@@ -100,9 +93,27 @@ void AudioTrackSource::ensure_remote_source(Subscription* joining)
         }
     });
     m_remote_source->set_silenced(m_is_silenced);
+    give_ring_to_media_server();
     for (auto* subscription : m_subscriptions)
         subscription->m_on_subscribe(*m_remote_source);
     open_microphone();
+}
+
+void AudioTrackSource::set_ring(Audio::SharedAudioFrameRing ring)
+{
+    m_ring = move(ring);
+    if (m_remote_source)
+        give_ring_to_media_server();
+    else
+        ensure_remote_source();
+}
+
+void AudioTrackSource::give_ring_to_media_server()
+{
+    if (!m_ring.has_value())
+        return;
+    if (auto result = m_remote_source->set_ring(*m_ring); result.is_error())
+        dbgln("AudioTrackSource: Unable to give the media server a track's audio: {}", result.error());
 }
 
 void AudioTrackSource::set_silenced(bool silenced)

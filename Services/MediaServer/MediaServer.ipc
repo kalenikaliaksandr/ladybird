@@ -58,9 +58,8 @@ endpoint MediaServer
     // A track supplies interleaved float PCM once, in the producer's format. Its time counts dropped samples too.
     create_live_audio_source(u64 audio_source_id) =|
     destroy_live_audio_source(u64 audio_source_id) =|
-    add_samples_to_live_audio_source(u64 audio_source_id, MonotonicTime captured_at, i64 start_time_ns, u32 sample_rate, u8 channel_count, ByteBuffer interleaved_samples) =|
-    // The AudioServer fills the ring with what a microphone captures, which the source gives in place of samples from the
-    // renderer.
+    // The source gives what the ring is filled with, once it has given what is left in the ring before it. The AudioServer
+    // fills the ring of a microphone, and the renderer that of any other track.
     set_live_audio_source_ring(u64 audio_source_id, Audio::SharedAudioFrameRing ring) =|
     // A silenced source gives silence in the time and the format of what it gets.
     set_live_audio_source_silenced(u64 audio_source_id, bool silenced) =|

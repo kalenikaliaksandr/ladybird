@@ -768,25 +768,6 @@ pub unsafe extern "C" fn media_client_live_audio_source_destroy(source: *const R
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn media_client_live_audio_source_add_samples(
-    source: &RemoteLiveAudioSource,
-    captured_at_in_nanoseconds: i64,
-    start_time_ns: i64,
-    sample_rate: u32,
-    channel_count: u8,
-    interleaved_samples: ak::Span<'_, u8>,
-) {
-    source.add_samples(
-        MonotonicTime::from_nanoseconds(captured_at_in_nanoseconds),
-        start_time_ns,
-        sample_rate,
-        channel_count,
-        interleaved_samples.as_slice(),
-    );
-}
-
-// The bytes and the attachments are those of an encoded Audio::SharedAudioFrameRing.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn media_client_live_audio_source_set_ring(
     source: &RemoteLiveAudioSource,
     encoded_ring: ak::Span<'_, u8>,

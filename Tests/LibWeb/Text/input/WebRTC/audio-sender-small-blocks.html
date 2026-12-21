@@ -23,12 +23,13 @@ asyncTest(async done => {
     try {
         const sender = connection.addTrack(track, destination.stream);
         sender.transform = new RTCRtpScriptTransform(worker);
-        // A 20 ms burst at 192 kHz consists of thirty Web Audio render quanta.
+        // A 40 ms burst at 192 kHz consists of sixty Web Audio render quanta. It fills a 20 ms packet by itself, as the
+        // time between two bursts is a gap in the track's audio.
         const quantum = new Float32Array(128).fill(0.25);
         const received = await waitForCondition(() => {
             if (encoded)
                 return true;
-            for (let i = 0; i < 30; ++i)
+            for (let i = 0; i < 60; ++i)
                 internals.deliverAudioFrames(track, 192000, quantum);
             return false;
         });

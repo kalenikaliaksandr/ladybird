@@ -48,10 +48,11 @@ impl Output {
     }
 }
 
-// The AudioServer captures in fragments of this length, so there is no need to look more often.
-pub(crate) const MICROPHONE_READ_PERIOD: Duration = Duration::from_milliseconds(20);
+// The AudioServer captures in fragments of this length and calls send packets of it, so there is no need to look more
+// often.
+pub(crate) const RING_READ_PERIOD: Duration = Duration::from_milliseconds(20);
 
-struct Microphone {
+struct Input {
     ring: SharedAudioFrameRingReader,
     next_captured_at: Option<MonotonicTime>,
     samples: Vec<f32>,
@@ -62,8 +63,8 @@ struct Microphone {
 pub(crate) struct LiveAudioSource {
     outputs: Vec<Output>,
     encoders: Vec<Weak<AudioEncoder>>,
-    microphone: Option<Microphone>,
-    microphone_position: Duration,
+    input: Option<Input>,
+    position: Duration,
     is_silenced: bool,
 }
 
@@ -95,9 +96,10 @@ impl LiveAudioSource {
         self.is_silenced = is_silenced;
     }
 
-    // The timer calls read_microphone() for as long as the source keeps it.
-    pub(crate) fn set_microphone(&mut self, ring: SharedAudioFrameRingReader, read_timer: Timer) {
-        self.microphone = Some(Microphone {
+    // The timer calls read_ring() for as long as the source keeps it.
+    pub(crate) fn set_ring(&mut self, ring: SharedAudioFrameRingReader, read_timer: Timer) {
+        self.read_ring();
+        self.input = Some(Input {
             ring,
             next_captured_at: None,
             samples: Vec::new(),
@@ -105,47 +107,47 @@ impl LiveAudioSource {
         });
     }
 
-    pub(crate) fn read_microphone(&mut self) {
-        let Some(mut microphone) = self.microphone.take() else {
+    pub(crate) fn read_ring(&mut self) {
+        let Some(mut input) = self.input.take() else {
             return;
         };
-        let sample_rate = microphone.ring.sample_rate();
-        let channel_count = microphone.ring.channel_count();
+        let sample_rate = input.ring.sample_rate();
+        let channel_count = input.ring.channel_count();
         // Frames captured while these are given wait for the next read.
-        let mut frames_to_read = microphone.ring.frames_available();
+        let mut frames_to_read = input.ring.frames_available();
         while frames_to_read > 0 {
-            microphone
+            input
                 .samples
                 .resize(frames_to_read.wrapping_mul(channel_count as usize), 0.0);
-            let Some(captured) = microphone.ring.try_pop_captured(&mut microphone.samples) else {
+            let Some(captured) = input.ring.try_pop_captured(&mut input.samples) else {
                 break;
             };
             frames_to_read = frames_to_read.saturating_sub(captured.frame_count);
-            microphone
+            input
                 .samples
                 .truncate(captured.frame_count.wrapping_mul(channel_count as usize));
 
             let captured_at = captured.first_frame_captured_at;
             let duration = Duration::from_time_units(captured.frame_count as i64, 1, sample_rate);
-            if let Some(expected) = microphone.next_captured_at.replace(captured_at + duration)
+            if let Some(expected) = input.next_captured_at.replace(captured_at + duration)
                 && captured_at - expected > CAPTURE_TIME_TOLERANCE
             {
-                self.microphone_position += captured_at - expected;
+                self.position += captured_at - expected;
             }
-            let start_time = self.microphone_position;
-            self.microphone_position += duration;
+            let start_time = self.position;
+            self.position += duration;
             self.add_samples(
                 captured_at,
                 start_time,
                 sample_rate,
                 channel_count as u8,
-                &microphone.samples,
+                &input.samples,
             );
         }
-        self.microphone = Some(microphone);
+        self.input = Some(input);
     }
 
-    pub(crate) fn add_samples(
+    fn add_samples(
         &mut self,
         captured_at: MonotonicTime,
         start_time: Duration,
