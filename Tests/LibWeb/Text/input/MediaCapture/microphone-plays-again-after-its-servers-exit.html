@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script>
+    asyncTest(async done => {
+        internals.setAutoplayPolicy("allow-audio-and-video");
+        const heard = () => internals.tabIsHeardPlayingAudio();
+        const audio = new Audio();
+        let stream;
+        try {
+            await internals.setPermission("microphone", "granted");
+            stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            audio.srcObject = stream;
+            await audio.play();
+            println(`heard: ${await waitForCondition(heard)}`);
+
+            internals.disconnectAudioServer();
+            // A tab that goes quiet still counts as heard for half a second.
+            await new Promise(resolve => setTimeout(resolve, 1000));
+            println(`heard after the audio server exited: ${await waitForCondition(heard)}`);
+
+            const failed = new Promise(resolve => audio.addEventListener("error", resolve, { once: true }));
+            internals.disconnectMediaServer();
+            await failed;
+            audio.srcObject = null;
+            await waitForCondition(() => !heard());
+            audio.srcObject = stream;
+            await audio.play();
+            println(`heard after the media server exited: ${await waitForCondition(heard)}`);
+        } catch (error) {
+            println(`FAIL: ${error}`);
+        } finally {
+            audio.srcObject = null;
+            stream?.getTracks().forEach(track => track.stop());
+            done();
+        }
+    });
+</script>

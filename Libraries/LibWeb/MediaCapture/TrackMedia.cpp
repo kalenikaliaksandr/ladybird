@@ -116,6 +116,8 @@ void TrackMedia::leave_source()
 {
     // NB: Every track of a device holds a stream of it, and the process keeps the device's capture open while any does.
     stop_audio_capture();
+    if (auto source = m_audio_source.strong_ref())
+        source->close_microphone();
     m_video_encoders.clear();
     if (auto source = move(m_video_picture_source)) {
         for (auto& sink : m_video_sinks)
@@ -177,9 +179,26 @@ NonnullRefPtr<AudioTrackSource> TrackMedia::audio_source()
 {
     if (auto source = m_audio_source.strong_ref())
         return source.release_nonnull();
-    auto source = adopt_ref(*new AudioTrackSource(m_audio_fanout));
+    AudioTrackSource::OpenMicrophone open_microphone;
+    if (m_platform_device_id.has_value()) {
+        open_microphone = [weak_self = GC::Weak { *this }]() -> RefPtr<Audio::RecordStream::CreatePromise> {
+            auto self = weak_self.ptr();
+            if (!self || self->m_track->track_ready_state() != MediaStreamTrackState::Live)
+                return nullptr;
+            return self->open_microphone(nullptr);
+        };
+    }
+    auto source = adopt_ref(*new AudioTrackSource(m_audio_fanout, move(open_microphone)));
+    source->set_silenced(m_audio_fanout->is_silenced());
     m_audio_source = source->make_weak_ptr();
     return source;
+}
+
+void TrackMedia::set_silenced(bool silenced)
+{
+    m_audio_fanout->set_silenced(silenced);
+    if (auto source = m_audio_source.strong_ref())
+        source->set_silenced(silenced);
 }
 
 void TrackMedia::add_audio_sink(NonnullRefPtr<AudioFrameSink> sink)
@@ -337,15 +356,48 @@ void TrackMedia::stop_unwanted_video_encoders()
     });
 }
 
+// A device-backed track is tied to the mediaDevices that made it, and captures for its window's page. Another realm can
+// keep the track once that window is gone, as after its iframe is removed, and then it has no page to capture for.
+RefPtr<Audio::RecordStream::CreatePromise> TrackMedia::open_microphone(Audio::RecordStream::RecordCallback callback)
+{
+    auto media_devices = m_media_devices.ptr();
+    if (!media_devices)
+        return nullptr;
+
+    ByteString device_id_string;
+    if (auto id = device_id(); id.has_value())
+        device_id_string = id->to_byte_string();
+    return media_devices->window().page().client().create_audio_record_stream(device_id_string, move(callback));
+}
+
 void TrackMedia::start_audio_capture(GC::Ptr<GC::Function<void(ErrorOr<void>)>> on_started)
 {
     if (m_audio_capture_stream || m_audio_capture_start_pending)
         return;
 
-    // A device-backed track is tied to the mediaDevices that made it, and captures for its window's page. Another realm
-    // can keep the track once that window is gone, as after its iframe is removed, and then it has no page to capture for.
-    auto media_devices = m_media_devices.ptr();
-    if (!media_devices) {
+    m_audio_capture_start_pending = true;
+    auto capture_request_id = ++m_audio_capture_request_id;
+
+    auto stream_promise = open_microphone([fanout = m_audio_fanout](ReadonlyBytes data, Audio::SampleSpecification const& stream_specification, MonotonicTime captured_at) {
+        // Runs on the audio backend's capture thread. Only the ref-counted fan-out is
+        // captured here: the GC may reap this object while a callback is in flight, so the
+        // callback must never reference it.
+        auto channel_count = stream_specification.channel_count();
+        if (channel_count == 0)
+            return;
+        // RecordStream fragments contain complete interleaved stream frames.
+        auto bytes_per_frame = sizeof(float) * channel_count;
+        if (data.size() % bytes_per_frame != 0) {
+            dbgln("TrackMedia: Dropping unaligned audio capture fragment ({} bytes for {} channels)", data.size(), channel_count);
+            return;
+        }
+        auto frame_count = data.size() / bytes_per_frame;
+        if (frame_count == 0)
+            return;
+        fanout->deliver(reinterpret_cast<float const*>(data.data()), frame_count, channel_count, stream_specification.sample_rate(), captured_at);
+    });
+    if (!stream_promise) {
+        m_audio_capture_start_pending = false;
         if (on_started)
             on_started->function()(Error::from_errno(EIO));
         else
@@ -353,32 +405,6 @@ void TrackMedia::start_audio_capture(GC::Ptr<GC::Function<void(ErrorOr<void>)>> 
         return;
     }
 
-    m_audio_capture_start_pending = true;
-    auto capture_request_id = ++m_audio_capture_request_id;
-
-    ByteString device_id_string;
-    if (auto id = device_id(); id.has_value())
-        device_id_string = id->to_byte_string();
-
-    auto stream_promise = media_devices->window().page().client().create_audio_record_stream(device_id_string,
-        [fanout = m_audio_fanout](ReadonlyBytes data, Audio::SampleSpecification const& stream_specification, MonotonicTime captured_at) {
-            // Runs on the audio backend's capture thread. Only the ref-counted fan-out is
-            // captured here: the GC may reap this object while a callback is in flight, so the
-            // callback must never reference it.
-            auto channel_count = stream_specification.channel_count();
-            if (channel_count == 0)
-                return;
-            // RecordStream fragments contain complete interleaved stream frames.
-            auto bytes_per_frame = sizeof(float) * channel_count;
-            if (data.size() % bytes_per_frame != 0) {
-                dbgln("TrackMedia: Dropping unaligned audio capture fragment ({} bytes for {} channels)", data.size(), channel_count);
-                return;
-            }
-            auto frame_count = data.size() / bytes_per_frame;
-            if (frame_count == 0)
-                return;
-            fanout->deliver(reinterpret_cast<float const*>(data.data()), frame_count, channel_count, stream_specification.sample_rate(), captured_at);
-        });
     // The promise's callbacks don't keep the track alive, so a track nothing else holds can be collected while its
     // capture start is pending, and then there's nothing left to start.
     stream_promise->when_resolved([weak_self = GC::Weak { *this }, capture_request_id, on_started = GC::Root(on_started)](NonnullRefPtr<Audio::RecordStream>& stream) {

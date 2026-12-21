@@ -10,12 +10,13 @@
 
 namespace Audio {
 
-RemoteRecordStream::RemoteRecordStream(ClientConnection& connection, u64 stream_id, SampleSpecification specification, RecordCallback callback)
+RemoteRecordStream::RemoteRecordStream(ClientConnection& connection, u64 stream_id, SampleSpecification specification, RecordCallback callback, Optional<SharedAudioFrameRing> ring_for_another_process)
     : m_connection(connection)
     , m_control_loop(connection.event_loop())
     , m_stream_id(stream_id)
     , m_sample_specification(specification)
     , m_callback(move(callback))
+    , m_ring_for_another_process(move(ring_for_another_process))
 {
     m_connection->register_record_stream({}, *this);
 }

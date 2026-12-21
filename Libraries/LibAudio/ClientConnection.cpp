@@ -179,8 +179,9 @@ NonnullRefPtr<RecordStream::CreatePromise> ClientConnection::create_record_strea
         return promise;
     }
 
+    auto is_read_by_another_process = !callback;
     for (auto& [stream_id, source] : m_capture_sources) {
-        if (source.device_id != device_id || source.group != group)
+        if (is_read_by_another_process || source.is_read_by_another_process || source.device_id != device_id || source.group != group)
             continue;
         if (!source.specification.has_value()) {
             source.pending.append(PendingRecordStream { .promise = promise, .callback = move(callback) });
@@ -192,7 +193,7 @@ NonnullRefPtr<RecordStream::CreatePromise> ClientConnection::create_record_strea
     }
 
     auto stream_id = m_next_stream_id++;
-    CaptureSource source { .device_id = device_id, .group = group, .specification = {}, .pending = {}, .stream_count = 0 };
+    CaptureSource source { .device_id = device_id, .group = group, .specification = {}, .pending = {}, .stream_count = 0, .is_read_by_another_process = is_read_by_another_process };
     source.pending.append(PendingRecordStream { .promise = promise, .callback = move(callback) });
     m_capture_sources.set(stream_id, move(source));
     async_create_record_stream(stream_id, device_id, group);
@@ -214,6 +215,12 @@ void ClientConnection::record_stream_created(u64 stream_id, SharedAudioFrameRing
     }
     SampleSpecification specification(ring.sample_rate(), ring.channel_count() == 1 ? ChannelMap::mono() : ChannelMap::stereo());
     source->specification = specification;
+    if (source->is_read_by_another_process) {
+        auto pending_stream = source->pending.take_first();
+        source->stream_count++;
+        pending_stream.promise->resolve(adopt_ref(*new RemoteRecordStream(*this, stream_id, specification, nullptr, move(ring))));
+        return;
+    }
     {
         MutexLocker locker(m_pump_mutex);
         m_capture_rings.set(stream_id, move(ring));

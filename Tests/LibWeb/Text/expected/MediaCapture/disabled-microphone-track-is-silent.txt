@@ -1,0 +1,5 @@
+track is heard: true
+disabled track goes quiet: true
+enabled track is heard again: true
+clone is heard while the track is disabled: true
+stopped clone goes quiet: true

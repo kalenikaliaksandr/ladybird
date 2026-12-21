@@ -13,6 +13,7 @@
 #include <AK/StringView.h>
 #include <AK/Time.h>
 #include <LibAudio/Export.h>
+#include <LibAudio/Forward.h>
 #include <LibAudio/PlaybackGroupId.h>
 #include <LibAudio/SampleSpecification.h>
 #include <LibCore/Promise.h>
@@ -36,11 +37,13 @@ public:
     // AudioDevices, or an empty string to capture from the default input device.
     // A stream the Browser refused is rejected with EPERM, and one whose device would not open with EIO.
     // The group names the page the stream captures for.
+    // A stream without a callback delivers nothing here. It is for another process to read, which is given its ring.
     static NonnullRefPtr<CreatePromise> create(StringView device_id, PlaybackGroupId, RecordCallback);
 
     virtual ~RecordStream() = default;
 
     virtual SampleSpecification const& sample_specification() const = 0;
+    virtual SharedAudioFrameRing const* ring_for_another_process() const { return nullptr; }
 
     // Runs on the thread that created the stream once the backend behind it is gone for good:
     // nothing more is delivered, and the owner opens a new stream to carry on.

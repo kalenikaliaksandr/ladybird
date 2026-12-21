@@ -54,6 +54,7 @@ pub fn generate_ffi_header(manifest_dir: &Path, out_dir: &Path) {
         includes: vec![
             "AK/SharedMemoryValue.h".to_string(),
             "AK/Span.h".to_string(),
+            "LibIPC/RawAttachment.h".to_string(),
             "LibIPC/TransportHandleFFI.h".to_string(),
         ],
         after_includes: Some(
@@ -66,6 +67,7 @@ pub fn generate_ffi_header(manifest_dir: &Path, out_dir: &Path) {
     for (rust_name, cpp_name) in [
         ("Span", "AK::ReadonlySpan"),
         ("FfiTransportHandle", "LadybirdIPCTransportHandle"),
+        ("RawAttachment", "IPC::RawAttachment"),
         ("SampleSpecification", "Audio::SampleSpecification"),
         ("AudioBlock", "Media::AudioBlock"),
         (

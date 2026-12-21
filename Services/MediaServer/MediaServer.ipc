@@ -1,5 +1,6 @@
 #include <AK/Time.h>
 #include <LibAudio/PlaybackGroupId.h>
+#include <LibAudio/SharedAudioFrameRing.h>
 #include <LibCore/AnonymousBuffer.h>
 #include <LibGfx/Size.h>
 #include <LibIPC/TransportHandle.h>
@@ -58,6 +59,11 @@ endpoint MediaServer
     create_live_audio_source(u64 audio_source_id) =|
     destroy_live_audio_source(u64 audio_source_id) =|
     add_samples_to_live_audio_source(u64 audio_source_id, MonotonicTime captured_at, i64 start_time_ns, u32 sample_rate, u8 channel_count, ByteBuffer interleaved_samples) =|
+    // The AudioServer fills the ring with what a microphone captures, which the source gives in place of samples from the
+    // renderer.
+    set_live_audio_source_ring(u64 audio_source_id, Audio::SharedAudioFrameRing ring) =|
+    // A silenced source gives silence in the time and the format of what it gets.
+    set_live_audio_source_silenced(u64 audio_source_id, bool silenced) =|
     // The playback learns whether the source was available through live_source_added or live_source_failed.
     play_live_audio_source(u64 session_id, u64 source_id, u64 audio_source_id, u32 sample_rate, u8 channel_count, Utf16String label) =|
 

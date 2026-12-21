@@ -8,9 +8,11 @@
 
 #include <AK/Mutex.h>
 #include <AK/NonnullRefPtr.h>
+#include <AK/Optional.h>
 #include <AK/Span.h>
 #include <LibAudio/Export.h>
 #include <LibAudio/RecordStream.h>
+#include <LibAudio/SharedAudioFrameRing.h>
 #include <LibCore/Forward.h>
 
 namespace Audio {
@@ -22,10 +24,11 @@ class ClientConnection;
 class AUDIO_API RemoteRecordStream final : public RecordStream {
 public:
     // Control thread, once the server has handed over the ring for the stream's device.
-    RemoteRecordStream(ClientConnection&, u64 stream_id, SampleSpecification, RecordCallback);
+    RemoteRecordStream(ClientConnection&, u64 stream_id, SampleSpecification, RecordCallback, Optional<SharedAudioFrameRing> ring_for_another_process = {});
     virtual ~RemoteRecordStream() override;
 
     virtual SampleSpecification const& sample_specification() const override { return m_sample_specification; }
+    virtual SharedAudioFrameRing const* ring_for_another_process() const override { return m_ring_for_another_process.has_value() ? &*m_ring_for_another_process : nullptr; }
     u64 stream_id() const { return m_stream_id; }
 
     // Pump thread. Frames the connection popped from the device's ring, in this stream's format.
@@ -46,6 +49,7 @@ private:
     Mutex m_delivery_mutex;
     bool m_delivery_stopped { false };
     RecordCallback m_callback;
+    Optional<SharedAudioFrameRing> const m_ring_for_another_process;
 };
 
 }

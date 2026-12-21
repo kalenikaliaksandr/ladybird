@@ -33,8 +33,8 @@ public:
 
     Tabs();
 
-    // Decides what every tab's devices are; headless instances discard their mix into a null stream and capture from a
-    // null input device.
+    // Decides what every tab's devices are; headless instances discard their mix into a null stream and capture a
+    // quiet tone.
     void set_audio_output(Audio::AudioOutput);
     // The Browser rules on every capture request, and is asked over this connection.
     void set_control_connection(ControlConnection&);

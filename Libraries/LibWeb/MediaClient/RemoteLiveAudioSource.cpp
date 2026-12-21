@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibAudio/SharedAudioFrameRing.h>
+#include <LibIPC/Encoder.h>
+#include <LibIPC/Message.h>
+#include <LibIPC/RawAttachment.h>
 #include <LibWeb/MediaClient/Client.h>
 #include <LibWeb/MediaClient/RemoteLiveAudioSource.h>
 
@@ -26,6 +30,21 @@ RemoteLiveAudioSource::RemoteLiveAudioSource(RustFFI::RemoteLiveAudioSource cons
 RemoteLiveAudioSource::~RemoteLiveAudioSource()
 {
     RustFFI::media_client_live_audio_source_destroy(m_source);
+}
+
+ErrorOr<void> RemoteLiveAudioSource::set_ring(Audio::SharedAudioFrameRing const& ring)
+{
+    IPC::MessageBuffer buffer;
+    IPC::Encoder encoder(buffer);
+    TRY(encoder.encode(ring));
+    auto attachments = IPC::release_raw_attachments(buffer.take_attachments());
+    RustFFI::media_client_live_audio_source_set_ring(m_source, buffer.data().span(), attachments);
+    return {};
+}
+
+void RemoteLiveAudioSource::set_silenced(bool silenced)
+{
+    RustFFI::media_client_live_audio_source_set_silenced(m_source, silenced);
 }
 
 void RemoteLiveAudioSource::add_samples(MonotonicTime captured_at, AK::Duration start_time, u32 sample_rate, u8 channel_count, ReadonlyBytes samples)

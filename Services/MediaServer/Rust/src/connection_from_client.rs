@@ -10,7 +10,7 @@ use crate::decoders::registry::decoder_capabilities;
 use crate::ipc_types::media_client::messages as client_messages;
 use crate::ipc_types::media_server::{self, messages};
 use crate::ipc_types::{media_client, media_server as media_server_endpoint};
-use crate::live_audio_source::LiveAudioSource;
+use crate::live_audio_source::{LiveAudioSource, MICROPHONE_READ_PERIOD};
 use crate::live_picture_source::LivePictureSource;
 use crate::media_source_extensions::source_buffer_processor::{Command, commands};
 use crate::media_support::{file_media_support, trim_whitespace};
@@ -27,8 +27,9 @@ use libaudio_rust::channel_map::ChannelMap;
 use libaudio_rust::limits::audio_sample_rate_is_outside_limits;
 use libaudio_rust::output_session::OutputSession;
 use libaudio_rust::sample_specification::SampleSpecification;
+use libaudio_rust::shared_audio_frame_ring::SharedAudioFrameRingReader;
 use libcore_rust::anonymous_buffer::{AnonymousBuffer, SharedMemoryMapping, WritableSharedMemoryMapping};
-use libcore_rust::event_loop_handle::{EventLoopHandle, LoopBoundWeak};
+use libcore_rust::event_loop_handle::{EventLoopHandle, LoopBoundWeak, Timer};
 use libipc_rust::transport::Transport;
 use libipc_rust::wire::Misbehavior;
 use libipc_rust::{Connection, DispatcherSlot, TransportHandle};
@@ -986,17 +987,53 @@ impl media_server::Handler for Rc<ConnectionFromClient> {
             return Err(Misbehavior("Invalid live audio block"));
         }
         if let Some(source) = self.audio_sources.borrow_mut().get_mut(&message.audio_source_id) {
+            let (samples, _) = message.interleaved_samples.as_chunks();
+            let samples: Vec<f32> = samples.iter().copied().map(f32::from_ne_bytes).collect();
             source.add_samples(
                 message.captured_at,
                 Duration::from_nanoseconds(message.start_time_ns),
                 message.sample_rate,
                 message.channel_count,
-                &message.interleaved_samples,
+                &samples,
             );
         }
         let _ = self.connection.post(client_messages::LiveAudioSamplesTaken {
             audio_source_id: message.audio_source_id,
         });
+        Ok(())
+    }
+
+    fn set_live_audio_source_ring(&mut self, message: messages::SetLiveAudioSourceRing) -> Result<(), Misbehavior> {
+        let audio_source_id = message.audio_source_id;
+        if audio_sample_rate_is_outside_limits(u64::from(message.ring.sample_rate()))
+            || !(1..=32).contains(&message.ring.channel_count())
+        {
+            return Err(Misbehavior("Invalid live audio ring"));
+        }
+        let ring = SharedAudioFrameRingReader::create(message.ring)
+            .map_err(|_| Misbehavior("Live audio ring that can't be mapped"))?;
+        if let Some(source) = self.audio_sources.borrow_mut().get_mut(&audio_source_id) {
+            let owner = self.weak_self.clone();
+            let read_timer = Timer::create_repeating(self.event_loop.clone(), MICROPHONE_READ_PERIOD, move || {
+                if let Some(owner) = owner.upgrade()
+                    && let Some(source) = owner.audio_sources.borrow_mut().get_mut(&audio_source_id)
+                {
+                    source.read_microphone();
+                }
+            });
+            read_timer.start();
+            source.set_microphone(ring, read_timer);
+        }
+        Ok(())
+    }
+
+    fn set_live_audio_source_silenced(
+        &mut self,
+        message: messages::SetLiveAudioSourceSilenced,
+    ) -> Result<(), Misbehavior> {
+        if let Some(source) = self.audio_sources.borrow_mut().get_mut(&message.audio_source_id) {
+            source.set_silenced(message.silenced);
+        }
         Ok(())
     }
 

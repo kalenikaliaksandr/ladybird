@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script>
+    asyncTest(async done => {
+        internals.setAutoplayPolicy("allow-audio-and-video");
+        const heard = () => internals.tabIsHeardPlayingAudio();
+        const audio = new Audio();
+        let stream;
+        try {
+            await internals.setPermission("microphone", "granted");
+            stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            audio.srcObject = stream;
+            await audio.play();
+            println(`heard before: ${await waitForCondition(heard)}`);
+
+            // A tab that goes quiet still counts as heard for half a second.
+            const end = performance.now() + 1500;
+            while (performance.now() < end) { }
+            println(`heard while the main thread was blocked: ${heard()}`);
+        } catch (error) {
+            println(`FAIL: ${error}`);
+        } finally {
+            audio.srcObject = null;
+            stream?.getTracks().forEach(track => track.stop());
+            done();
+        }
+    });
+</script>

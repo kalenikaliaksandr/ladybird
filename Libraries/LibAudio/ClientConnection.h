@@ -65,7 +65,8 @@ public:
 
     // Resolves with a RemoteRecordStream carrying the device's frames in the device's own format. Streams on one
     // device share the server's capture stream and one ring. Rejects if the server cannot open the device or the
-    // connection dies first.
+    // connection dies first. A stream without a callback has a capture stream and a ring of its own, which the pump
+    // leaves to another process.
     NonnullRefPtr<RecordStream::CreatePromise> create_record_stream(StringView device_id, PlaybackGroupId, RecordStream::RecordCallback);
     void record_stream_unsubscribed(Badge<RemoteRecordStream>, u64 stream_id);
     void register_record_stream(Badge<RemoteRecordStream>, RemoteRecordStream&);
@@ -99,6 +100,7 @@ private:
         Optional<SampleSpecification> specification;
         Vector<PendingRecordStream> pending;
         size_t stream_count { 0 };
+        bool is_read_by_another_process { false };
     };
 
     Core::EventLoop& m_event_loop;

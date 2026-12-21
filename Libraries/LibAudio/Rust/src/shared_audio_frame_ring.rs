@@ -7,6 +7,7 @@
 use ak::error::{Error, ErrorOr};
 use ak::seq_lock::SeqLock as AtomicSeqLock;
 use ak::tearable_atomic::Tearable;
+use ak::time::{Duration, MonotonicTime};
 use libcore_rust::anonymous_buffer::{AnonymousBuffer, WritableSharedMemoryMapping, duplicate_anonymous_buffer};
 use libipc_rust::wire::{Decode, DecodeError, Decoder, Encode, EncodeError, Encoder};
 use std::mem::offset_of;
@@ -234,14 +235,26 @@ struct ConsumptionAnchorRecord {
 // SAFETY: The fields leave no padding, and every bit pattern is valid for each.
 unsafe impl Tearable for ConsumptionAnchorRecord {}
 
+#[derive(Clone, Copy, Default)]
 #[repr(C)]
-struct WriterHeader {
+struct CaptureTimeAnchorsRecord {
+    anchors: [CaptureTimeAnchor; CaptureTimeAnchors::CAPACITY],
+    count: u8,
+    padding: [u8; 7],
+}
+
+// SAFETY: The fields leave no padding, and every bit pattern is valid for each.
+unsafe impl Tearable for CaptureTimeAnchorsRecord {}
+
+#[repr(C)]
+struct MappedHeader {
     channel_count: AtomicU32,
     frame_capacity: AtomicU64,
     tail: CacheAligned<AtomicU64>,
     head: CacheAligned<AtomicU64>,
     sample_rate: AtomicU32,
     consumption: CacheAligned<AtomicSeqLock<ConsumptionAnchorRecord>>,
+    capture_time: CacheAligned<AtomicSeqLock<CaptureTimeAnchorsRecord>>,
 }
 
 const _: () = assert!(size_of::<ConsumptionAnchorRecord>() == size_of::<PlaybackStreamConsumptionAnchor>());
@@ -251,13 +264,18 @@ const _: () = assert!(offset_of!(ConsumptionAnchorRecord, playing) == 16);
 const _: () = assert!(
     size_of::<AtomicSeqLock<ConsumptionAnchorRecord>>() == size_of::<SeqLock<PlaybackStreamConsumptionAnchor>>()
 );
-const _: () = assert!(offset_of!(WriterHeader, channel_count) == offset_of!(Header, ring.channel_count));
-const _: () = assert!(offset_of!(WriterHeader, frame_capacity) == offset_of!(Header, ring.frame_capacity));
-const _: () = assert!(offset_of!(WriterHeader, tail) == offset_of!(Header, ring.tail));
-const _: () = assert!(offset_of!(WriterHeader, head) == offset_of!(Header, ring.head));
-const _: () = assert!(offset_of!(WriterHeader, sample_rate) == offset_of!(Header, sample_rate));
-const _: () = assert!(offset_of!(WriterHeader, consumption) == offset_of!(Header, consumption));
-const _: () = assert!(size_of::<WriterHeader>() <= SAMPLES_OFFSET);
+const _: () = assert!(size_of::<CaptureTimeAnchorsRecord>() == size_of::<CaptureTimeAnchors>());
+const _: () = assert!(offset_of!(CaptureTimeAnchorsRecord, anchors) == offset_of!(CaptureTimeAnchors, anchors));
+const _: () = assert!(offset_of!(CaptureTimeAnchorsRecord, count) == offset_of!(CaptureTimeAnchors, count));
+const _: () = assert!(size_of::<AtomicSeqLock<CaptureTimeAnchorsRecord>>() == size_of::<SeqLock<CaptureTimeAnchors>>());
+const _: () = assert!(offset_of!(MappedHeader, channel_count) == offset_of!(Header, ring.channel_count));
+const _: () = assert!(offset_of!(MappedHeader, frame_capacity) == offset_of!(Header, ring.frame_capacity));
+const _: () = assert!(offset_of!(MappedHeader, tail) == offset_of!(Header, ring.tail));
+const _: () = assert!(offset_of!(MappedHeader, head) == offset_of!(Header, ring.head));
+const _: () = assert!(offset_of!(MappedHeader, sample_rate) == offset_of!(Header, sample_rate));
+const _: () = assert!(offset_of!(MappedHeader, consumption) == offset_of!(Header, consumption));
+const _: () = assert!(offset_of!(MappedHeader, capture_time) == offset_of!(Header, capture_time));
+const _: () = assert!(size_of::<MappedHeader>() <= SAMPLES_OFFSET);
 
 fn round_up_to_a_power_of_two(value: u64) -> ErrorOr<u64> {
     value
@@ -319,9 +337,9 @@ impl SharedAudioFrameRingWriter {
         Ok(writer)
     }
 
-    fn header(&self) -> &WriterHeader {
+    fn header(&self) -> &MappedHeader {
         // SAFETY: The page-aligned mapping holds the whole header for as long as this lives, all of it atomics.
-        unsafe { &*self.mapping.as_ptr().cast::<WriterHeader>() }
+        unsafe { &*self.mapping.as_ptr().cast::<MappedHeader>() }
     }
 
     pub fn duplicate_ring(&self) -> ErrorOr<SharedAudioFrameRing> {
@@ -460,6 +478,115 @@ impl SharedAudioFrameRingWriter {
             padding: [0; 7],
         };
         header.consumption.0.store(anchor);
+    }
+}
+
+// The producer takes capture times this close to where contiguous frames would put them to follow on.
+pub const CAPTURE_TIME_TOLERANCE: Duration = Duration::from_milliseconds(5);
+
+// Frames that follow on from each other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CapturedFrames {
+    pub frame_count: usize,
+    pub first_frame_captured_at: MonotonicTime,
+}
+
+pub struct SharedAudioFrameRingReader {
+    ring: SharedAudioFrameRing,
+    mapping: WritableSharedMemoryMapping,
+}
+
+impl SharedAudioFrameRingReader {
+    pub fn create(ring: SharedAudioFrameRing) -> ErrorOr<Self> {
+        let mapping = ring.buffer.map_read_write()?;
+        Ok(Self { ring, mapping })
+    }
+
+    fn header(&self) -> &MappedHeader {
+        // SAFETY: The page-aligned mapping holds the whole header for as long as this lives, all of it atomics.
+        unsafe { &*self.mapping.as_ptr().cast::<MappedHeader>() }
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.ring.sample_rate()
+    }
+
+    pub fn channel_count(&self) -> u32 {
+        self.ring.channel_count()
+    }
+
+    // At least this many frames can be popped. The other side can write any indices, so no more than the ring holds.
+    pub fn frames_available(&self) -> usize {
+        let header = self.header();
+        let head = header.head.0.load(Ordering::Relaxed);
+        let tail = header.tail.0.load(Ordering::Acquire);
+        tail.wrapping_sub(head).min(self.ring.frame_capacity as u64) as usize
+    }
+
+    fn read_samples(&self, first_sample_index: usize, samples: &mut [f32]) {
+        let sample_capacity = self.ring.frame_capacity.wrapping_mul(self.channel_count() as usize);
+        assert!(first_sample_index <= sample_capacity);
+        assert!(samples.len() <= sample_capacity.wrapping_sub(first_sample_index));
+        // SAFETY: The range is within the samples of the mapping, and the destination is local memory.
+        unsafe {
+            let source = self
+                .mapping
+                .as_ptr()
+                .add(SAMPLES_OFFSET)
+                .cast::<f32>()
+                .add(first_sample_index);
+            std::ptr::copy_nonoverlapping(source, samples.as_mut_ptr(), samples.len());
+        }
+    }
+
+    // Stops where the frames stop following on from the first, so that its time is the time of all of them.
+    pub fn try_pop_captured(&self, interleaved_samples: &mut [f32]) -> Option<CapturedFrames> {
+        let channel_count = self.channel_count() as usize;
+        let frame_capacity = self.ring.frame_capacity;
+        // The tail is read first, so the anchors are at least as new as the frames that can be popped.
+        let mut frame_count = self
+            .frames_available()
+            .min(interleaved_samples.len().checked_div(channel_count).unwrap());
+        if frame_count == 0 {
+            return None;
+        }
+
+        let header = self.header();
+        let head = header.head.0.load(Ordering::Relaxed);
+        // The frames wait for anchors that are being written, rather than being timed when they are read.
+        let capture_time = header.capture_time.0.read()?;
+        let anchors = capture_time.anchors.get(..usize::from(capture_time.count))?;
+        // The frames are timed by the last anchor at or before them, and are taken only up to the next one.
+        let next = anchors
+            .iter()
+            .skip(1)
+            .position(|anchor| anchor.frame_index > head)
+            .map_or(anchors.len(), |index| index.wrapping_add(1));
+        if let Some(next_anchor) = anchors.get(next) {
+            frame_count = frame_count.min(next_anchor.frame_index.wrapping_sub(head) as usize);
+        }
+        let first_frame_captured_at =
+            next.checked_sub(1)
+                .and_then(|index| anchors.get(index))
+                .map_or_else(MonotonicTime::now, |anchor| {
+                    MonotonicTime::from_nanoseconds(anchor.captured_at_ns)
+                        + Duration::from_time_units(head.wrapping_sub(anchor.frame_index) as i64, 1, self.sample_rate())
+                });
+
+        let first_frame_index = head as usize & frame_capacity.wrapping_sub(1);
+        let first_chunk_frames = frame_count.min(frame_capacity.wrapping_sub(first_frame_index));
+        let (samples, _) = interleaved_samples.split_at_mut(frame_count.wrapping_mul(channel_count));
+        let (first_chunk, second_chunk) = samples.split_at_mut(first_chunk_frames.wrapping_mul(channel_count));
+        self.read_samples(first_frame_index.wrapping_mul(channel_count), first_chunk);
+        self.read_samples(0, second_chunk);
+        header
+            .head
+            .0
+            .store(head.wrapping_add(frame_count as u64), Ordering::Release);
+        Some(CapturedFrames {
+            frame_count,
+            first_frame_captured_at,
+        })
     }
 }
 

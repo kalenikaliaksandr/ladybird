@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script>
+    asyncTest(async done => {
+        internals.setAutoplayPolicy("allow-audio-and-video");
+        const heard = () => internals.tabIsHeardPlayingAudio();
+        const audio = new Audio();
+        let track, clone;
+        try {
+            await internals.setPermission("microphone", "granted");
+            [track] = (await navigator.mediaDevices.getUserMedia({ audio: true })).getTracks();
+            clone = track.clone();
+            audio.srcObject = new MediaStream([track]);
+            await audio.play();
+            println(`track is heard: ${await waitForCondition(heard)}`);
+
+            track.enabled = false;
+            println(`disabled track goes quiet: ${await waitForCondition(() => !heard())}`);
+            track.enabled = true;
+            println(`enabled track is heard again: ${await waitForCondition(heard)}`);
+
+            track.enabled = false;
+            await waitForCondition(() => !heard());
+            audio.srcObject = new MediaStream([clone]);
+            await audio.play();
+            println(`clone is heard while the track is disabled: ${await waitForCondition(heard)}`);
+
+            clone.stop();
+            println(`stopped clone goes quiet: ${await waitForCondition(() => !heard())}`);
+        } catch (error) {
+            println(`FAIL: ${error}`);
+        } finally {
+            audio.srcObject = null;
+            track?.stop();
+            clone?.stop();
+            done();
+        }
+    });
+</script>

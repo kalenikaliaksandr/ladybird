@@ -23,6 +23,7 @@ use ak::time::MonotonicTime;
 use core::ffi::c_void;
 use libaudio_rust::playback_group_id::PlaybackGroupId;
 use libaudio_rust::sample_specification::SampleSpecification;
+use libipc_rust::cpp_connection::RawAttachment;
 use libipc_rust::transport_handle_ffi::{FfiTransportHandle, transport_handle_from_ffi};
 use libipc_rust::wire::{Decoder, Utf16String};
 use libmedia_rust::audio_block::AudioBlock;
@@ -781,6 +782,25 @@ pub extern "C" fn media_client_live_audio_source_add_samples(
         channel_count,
         interleaved_samples.as_slice(),
     );
+}
+
+// The bytes and the attachments are those of an encoded Audio::SharedAudioFrameRing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn media_client_live_audio_source_set_ring(
+    source: &RemoteLiveAudioSource,
+    encoded_ring: ak::Span<'_, u8>,
+    attachments: ak::Span<'_, RawAttachment>,
+) {
+    // SAFETY: C++ hands over what the attachments name.
+    let attachments = unsafe { RawAttachment::take_all(attachments.as_slice()) };
+    if let Ok(ring) = Decoder::new(encoded_ring.as_slice(), attachments).decode() {
+        source.set_ring(ring);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn media_client_live_audio_source_set_silenced(source: &RemoteLiveAudioSource, silenced: bool) {
+    source.set_silenced(silenced);
 }
 
 #[unsafe(no_mangle)]

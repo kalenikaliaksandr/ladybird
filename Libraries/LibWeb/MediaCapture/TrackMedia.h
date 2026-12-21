@@ -28,12 +28,6 @@
 #include <LibWeb/MediaCapture/AudioTrackSource.h>
 #include <LibWeb/MediaCapture/VideoPictureSource.h>
 
-namespace Audio {
-
-class RecordStream;
-
-}
-
 namespace Web::MediaCapture {
 
 // Receives interleaved float32 PCM on the producing thread, with the time its first frame was captured at.
@@ -64,6 +58,7 @@ public:
     // consumers keep observing the track's timing and format.
     // https://w3c.github.io/mediacapture-main/#dfn-enabled
     void set_silenced(bool silenced) { m_silenced.store(silenced, AK::MemoryOrder::memory_order_relaxed); }
+    bool is_silenced() const { return m_silenced.load(AK::MemoryOrder::memory_order_relaxed); }
 
     void deliver(float const* samples, size_t frame_count, u8 channel_count, u32 sample_rate, MonotonicTime captured_at);
 
@@ -108,7 +103,6 @@ class TrackMedia final : public GC::Cell {
 public:
     static GC::Ref<TrackMedia> create();
 
-    // Out-of-line: destroying RefPtr<Audio::RecordStream> requires the complete type.
     virtual ~TrackMedia() override;
 
     void set_track(MediaStreamTrack& track) { m_track = track; }
@@ -130,7 +124,7 @@ public:
     // The size of the source's pictures, if known, even while the track is disabled.
     Optional<Gfx::IntSize> video_picture_size() const;
 
-    void set_silenced(bool silenced) { m_audio_fanout->set_silenced(silenced); }
+    void set_silenced(bool);
     NonnullRefPtr<AudioTrackSource> audio_source();
     void add_audio_sink(NonnullRefPtr<AudioFrameSink>);
     void remove_audio_sink(AudioFrameSink const&);
@@ -163,6 +157,7 @@ private:
     virtual void visit_edges(Cell::Visitor&) override;
     virtual void finalize() override;
 
+    RefPtr<Audio::RecordStream::CreatePromise> open_microphone(Audio::RecordStream::RecordCallback);
     void stop_audio_capture();
     void audio_source_ended();
 

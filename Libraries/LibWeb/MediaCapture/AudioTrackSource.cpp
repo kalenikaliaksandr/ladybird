@@ -23,10 +23,14 @@ struct AudioDeliveryState final : public AtomicRefCounted<AudioDeliveryState> {
     WeakPtr<AudioTrackSource> source;
 };
 
-AudioTrackSource::AudioTrackSource(AudioFrameFanout& fanout)
+AudioTrackSource::AudioTrackSource(AudioFrameFanout& fanout, OpenMicrophone open_microphone)
     : m_fanout(fanout)
     , m_sink(adopt_ref(*new AudioFrameSink))
+    , m_open_microphone(move(open_microphone))
 {
+    if (m_open_microphone)
+        return;
+
     auto state = adopt_ref(*new AudioDeliveryState);
     state->main_loop = Core::EventLoop::current_weak();
     state->source = make_weak_ptr();
@@ -91,11 +95,54 @@ void AudioTrackSource::ensure_remote_source(Subscription* joining)
     m_remote_source = MediaClient::RemoteLiveAudioSource::create(*client.value(), [weak_self = make_weak_ptr()] {
         if (auto self = weak_self.strong_ref()) {
             self->m_remote_source = nullptr;
+            self->close_microphone();
             self->ensure_remote_source();
         }
     });
+    m_remote_source->set_silenced(m_is_silenced);
     for (auto* subscription : m_subscriptions)
         subscription->m_on_subscribe(*m_remote_source);
+    open_microphone();
+}
+
+void AudioTrackSource::set_silenced(bool silenced)
+{
+    m_is_silenced = silenced;
+    if (m_remote_source)
+        m_remote_source->set_silenced(silenced);
+}
+
+void AudioTrackSource::open_microphone()
+{
+    close_microphone();
+    auto promise = m_open_microphone ? m_open_microphone() : nullptr;
+    if (!promise)
+        return;
+
+    auto request_id = m_microphone_request_id;
+    promise->when_resolved([weak_self = make_weak_ptr(), request_id](NonnullRefPtr<Audio::RecordStream>& stream) {
+        auto self = weak_self.strong_ref();
+        if (!self || self->m_microphone_request_id != request_id || !self->m_remote_source)
+            return;
+        if (auto result = self->m_remote_source->set_ring(*stream->ring_for_another_process()); result.is_error()) {
+            dbgln("AudioTrackSource: Unable to give the media server a microphone: {}", result.error());
+            return;
+        }
+        self->m_microphone = stream;
+        stream->on_capture_lost = [weak_self, request_id] {
+            if (auto self = weak_self.strong_ref(); self && self->m_microphone_request_id == request_id)
+                self->open_microphone();
+        };
+    });
+    promise->when_rejected([](Error& error) {
+        dbgln("AudioTrackSource: Unable to open a microphone for the media server: {}", error);
+    });
+}
+
+void AudioTrackSource::close_microphone()
+{
+    ++m_microphone_request_id;
+    m_microphone = nullptr;
 }
 
 }

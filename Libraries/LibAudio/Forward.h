@@ -12,5 +12,6 @@ class ClientConnection;
 class PlaybackStream;
 class RecordStream;
 class SampleSpecification;
+class SharedAudioFrameRing;
 
 }

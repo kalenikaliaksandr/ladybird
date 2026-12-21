@@ -146,8 +146,15 @@ every piece of media that was captured.
 
 ### Live Audio
 
-A track with a playback or a WebRTC sender has one `AudioTrackSource` in the renderer. Its sink
-copies interleaved floats on the producing thread. The main thread sends each block once, with its
+A track with a playback or a WebRTC sender has one `AudioTrackSource` in the renderer. For a
+microphone, it opens a capture stream of its own and passes that stream's ring to the MediaServer.
+The AudioServer fills the ring and the MediaServer reads it every 20 ms, so the samples don't wait
+for the renderer. The renderer only opens and closes the stream and says when the track is
+silenced. It opens a new stream when either server is replaced. WebAudio nodes read the microphone
+from another ring, in the renderer.
+
+Other tracks get their samples in the renderer. The sink of their `AudioTrackSource` copies
+interleaved floats on the producing thread. The main thread sends each block once, with its
 rate, channel count, capture time and position in the track's audio. The position counts samples
 even when blocks are dropped. Both the main-thread queue and the blocks awaiting acknowledgement
 from the MediaServer have a 100 ms budget. An empty queue accepts one longer block. A 20 ms burst

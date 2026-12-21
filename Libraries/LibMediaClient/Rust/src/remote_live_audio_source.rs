@@ -7,6 +7,7 @@
 use crate::client::Client;
 use crate::ipc_types::media_server::messages;
 use ak::time::{Duration, MonotonicTime};
+use libaudio_rust::shared_audio_frame_ring::SharedAudioFrameRing;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -44,6 +45,20 @@ impl RemoteLiveAudioSource {
         if let Some(duration) = self.block_durations.borrow_mut().pop_front() {
             self.pending_duration.update(|pending| pending - duration);
         }
+    }
+
+    pub fn set_ring(&self, ring: SharedAudioFrameRing) {
+        self.client.post(messages::SetLiveAudioSourceRing {
+            audio_source_id: self.id,
+            ring,
+        });
+    }
+
+    pub fn set_silenced(&self, silenced: bool) {
+        self.client.post(messages::SetLiveAudioSourceSilenced {
+            audio_source_id: self.id,
+            silenced,
+        });
     }
 
     pub fn add_samples(

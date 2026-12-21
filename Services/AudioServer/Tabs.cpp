@@ -5,6 +5,7 @@
  */
 
 #include <AK/AtomicRefCounted.h>
+#include <AK/Math.h>
 #include <AK/NeverDestroyed.h>
 #include <AudioServer/ControlConnection.h>
 #include <AudioServer/PlatformAudio.h>
@@ -14,7 +15,9 @@
 #include <LibAudio/PlaybackStream.h>
 #include <LibAudio/RecordStream.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/Timer.h>
 #include <LibIPC/Transport.h>
+#include <math.h>
 
 namespace AudioServer {
 
@@ -78,18 +81,50 @@ static NonnullRefPtr<Audio::PlaybackStream::CreatePromise> create_device_stream(
     return promise;
 }
 
-// The only input device of a headless AudioServer, which opens like any other and delivers nothing.
-class NullRecordStream final : public Audio::RecordStream {
+// The only input device of a headless AudioServer, which captures a quiet tone.
+class ToneRecordStream final : public Audio::RecordStream {
 public:
-    explicit NullRecordStream(Audio::SampleSpecification const& specification)
+    ToneRecordStream(Audio::SampleSpecification const& specification, RecordCallback callback)
         : m_specification(specification)
+        , m_callback(move(callback))
+        , m_started_at(MonotonicTime::now())
+        , m_timer(Core::Timer::create_repeating(AK::Duration::from_milliseconds(20), [this] { capture(); }))
     {
+        m_timer->start();
+    }
+
+    virtual ~ToneRecordStream() override
+    {
+        m_timer->stop();
     }
 
     virtual Audio::SampleSpecification const& sample_specification() const override { return m_specification; }
 
 private:
+    void capture()
+    {
+        static constexpr double frequency = 440;
+        static constexpr float amplitude = 1.0f / 64;
+
+        auto sample_rate = m_specification.sample_rate();
+        auto channel_count = m_specification.channel_count();
+        auto captured_at = m_started_at + AK::Duration::from_time_units(m_frames_captured, 1, sample_rate);
+        auto frame_count = (MonotonicTime::now() - m_started_at).to_time_units(1, sample_rate) - m_frames_captured;
+        Vector<float> samples;
+        samples.ensure_capacity(frame_count * channel_count);
+        for (i64 frame = 0; frame < frame_count; ++frame, ++m_frames_captured) {
+            auto sample = amplitude * static_cast<float>(sin(2 * AK::Pi<double> * frequency * static_cast<double>(m_frames_captured) / sample_rate));
+            for (size_t channel = 0; channel < channel_count; ++channel)
+                samples.unchecked_append(sample);
+        }
+        m_callback(ReadonlyBytes { reinterpret_cast<u8 const*>(samples.data()), samples.size() * sizeof(float) }, m_specification, captured_at);
+    }
+
     Audio::SampleSpecification m_specification;
+    RecordCallback m_callback;
+    MonotonicTime m_started_at;
+    i64 m_frames_captured { 0 };
+    NonnullRefPtr<Core::Timer> m_timer;
 };
 
 void Tabs::set_audio_output(Audio::AudioOutput audio_output)
@@ -152,7 +187,7 @@ Audio::CaptureDevices& Tabs::capture_devices()
     if (!m_capture_devices) {
         m_capture_devices = Audio::CaptureDevices::create([audio_output = m_audio_output](Audio::SampleSpecification const& specification, u32 fragment_size_bytes, StringView device_id, Audio::RecordStream::RecordCallback callback) {
             if (audio_output == Audio::AudioOutput::Null)
-                return Audio::RecordStream::CreatePromise::resolved(adopt_ref<Audio::RecordStream>(*new NullRecordStream(specification)));
+                return Audio::RecordStream::CreatePromise::resolved(adopt_ref<Audio::RecordStream>(*new ToneRecordStream(specification, move(callback))));
             return Audio::create_platform_record_stream(specification, fragment_size_bytes, device_id, move(callback));
         });
     }
