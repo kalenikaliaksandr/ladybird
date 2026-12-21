@@ -225,6 +225,7 @@ RENDER_STATE_ALLOWED = {
     f"{RENDER_STATE_CRATE}/src/html/fragment_fast_path.rs:NEWLINE_THEN_SPACES_STRINGS": "per-thread table of the immutable strings of a newline followed by spaces that the parser shares between Text nodes; a thread without one only makes the strings again",
     f"{RENDER_STATE_CRATE}/src/layout/parallel_layout.rs:SUBTREE_LEASE_OF_THIS_THREAD": "per-thread lease of the subtree the layout task running on the thread may write, held only while LIBWEB_VERIFY_LAYOUT_FORK_SCOPE checks it and only for that task",
     f"{RENDER_STATE_CRATE}/src/layout/layout_pass.rs:WORKER_SCRATCH_OF_THIS_THREAD": "per-thread spare layout buffers and the fragment identities the thread reserved; a thread without one only allocates more and reserves another range",
+    f"{RENDER_STATE_CRATE}/src/webrtc/media_thread.rs:JOBS": "the queue of the thread that the frames of the process's calls pass through, which any thread adds jobs to and which is set once, as that thread starts",
     f"{RENDER_STATE_CRATE}/src/stage_thread.rs:UNFINISHED_HANDED": "per-thread count of the jobs the thread made for each stage thread that have yet to run",
     f"{RENDER_STATE_CRATE}/src/css/static_data.rs:PREPARSED_UA_STYLESHEETS": "the user agent style sheets LibWeb was built with, which a static initializer of the library registers before main() and which never change after; every thread reads the same immutable tables",
     **render_state_entries(

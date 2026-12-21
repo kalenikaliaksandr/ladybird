@@ -1,0 +1,6 @@
+// What WebRTCClient sends the renderer's media thread, past its main thread.
+endpoint WebRTCMediaClient
+{
+    // The end receiving a sender's video can't go on decoding it without a key frame.
+    on_key_frame_requested(u64 pc_id, u64 sender_id) =|
+}

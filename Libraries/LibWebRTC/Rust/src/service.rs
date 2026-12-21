@@ -16,8 +16,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -42,8 +42,8 @@ use crate::video::VideoCodec;
 use crate::video_sender::NegotiatedVideoTrack;
 
 use crate::ipc::{
-    ServerMessage as Message, TransceiverState, Transport, client as Client, server as Server, to_optional_string,
-    to_string,
+    ServerMessage as Message, TransceiverState, Transport, client as Client, media_client, server as Server,
+    to_optional_string, to_string,
 };
 
 type SharedWriter = Arc<Transport>;
@@ -153,6 +153,7 @@ struct State {
     network_access: NetworkAccess,
     registry: AsyncMutex<Registry>,
     writer: SharedWriter,
+    media_writer: Arc<OnceLock<SharedWriter>>,
     next_remote_channel_id: AtomicU64,
     // Transceivers that a remote description made are given ids past the u32 range too, which the renderer then
     // knows them by.
@@ -166,6 +167,7 @@ impl State {
             network_access,
             registry: AsyncMutex::new(Registry::default()),
             writer,
+            media_writer: Arc::default(),
             // Remote-opened channel ids start past the u32 range so they don't collide with
             // host-allocated ids on either side. The host uses the lower range.
             next_remote_channel_id: AtomicU64::new(1u64 << 32),
@@ -639,6 +641,9 @@ async fn dispatch(state: &Arc<State>, message: Message) -> Result<()> {
                 peer_pid: std::process::id() as i32,
             };
             send(&state.writer, &response)?;
+        }
+        Message::ConnectMediaThread(req) => {
+            let _ = state.media_writer.set(Arc::new(Transport::from_handle(req.handle.0)?));
         }
         Message::CreatePeerConnection(req) => {
             if let Some(configuration) = begin_peer_connection(state, req.pc_id, req.configuration).await? {
@@ -1301,7 +1306,7 @@ async fn add_video_track(
     // sender stream. It is also how the receiving end asks for a key frame.
     if track.start_reading_feedback() {
         let feedback_sender = rtp_sender.clone();
-        let writer = state.writer.clone();
+        let media_writer = state.media_writer.clone();
         tokio::spawn(async move {
             let mut last_request: Option<std::time::Instant> = None;
             while let Ok((packets, _)) = feedback_sender.read_rtcp().await {
@@ -1313,7 +1318,9 @@ async fn add_video_track(
                     continue;
                 }
                 last_request = Some(now);
-                let _ = send(&writer, &Client::OnKeyFrameRequested { pc_id, sender_id });
+                if let Some(media_writer) = media_writer.get() {
+                    let _ = send(media_writer, &media_client::OnKeyFrameRequested { pc_id, sender_id });
+                }
             }
         });
     }

@@ -13,6 +13,7 @@
 #include <LibGC/Ptr.h>
 #include <LibGC/Root.h>
 #include <LibIPC/Forward.h>
+#include <LibIPC/ThreadSafeMessagePoster.h>
 #include <LibWeb/Export.h>
 #include <LibWebRTCClient/Client.h>
 
@@ -59,6 +60,7 @@ private:
     void wire_event_handlers();
 
     RefPtr<WebRTCClient::Client> m_client;
+    RefPtr<IPC::ThreadSafeMessagePoster> m_poster_of_media_thread;
     bool m_attempted_to_launch { false };
 
     HashMap<u64, GC::Root<RTCPeerConnection>> m_peer_connections;

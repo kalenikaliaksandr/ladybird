@@ -480,6 +480,7 @@ set(SOURCES
     WebIDL/CallbackType.cpp
     WebIDL/DOMException.cpp
     WebIDL/Promise.cpp
+    WebRTC/MediaThread.cpp
     WebRTC/RTCDataChannel.cpp
     WebRTC/RTCEncodedAudioFrame.cpp
     WebRTC/RTCEncodedVideoFrame.cpp
@@ -603,6 +604,7 @@ generate_rust_ffi_headers(
         HTML/Parser/RustFFI.h
         RustFFI.h
         WebAudio/RustFFI.h
+        WebRTC/RustFFI.h
         SVG/ParserRustFFI.h
         SelectorRustFFI.h
         StyleValueRustFFI.h

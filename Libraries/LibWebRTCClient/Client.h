@@ -40,7 +40,6 @@ public:
     Function<void(u64 pc_id, u64 sender_id, u32 ssrc)> on_audio_track_added_event;
     Function<void(u64 pc_id, u64 sender_id, u32 ssrc)> on_video_track_added_event;
     Function<void(u64 pc_id, u64 sender_id, String codec, u8 payload_type)> on_video_sender_codec_event;
-    Function<void(u64 pc_id, u64 sender_id)> on_key_frame_requested_event;
 
     Function<void(u64 pc_id, u64 request_id, bool ok, String sdp_type, String sdp, String error_kind, String error_message)> on_create_offer_completion;
     Function<void(u64 pc_id, u64 request_id, bool ok, String sdp_type, String sdp, String error_kind, String error_message)> on_create_answer_completion;
@@ -76,7 +75,6 @@ private:
     virtual void on_audio_track_added(u64 pc_id, u64 sender_id, u32 ssrc) override;
     virtual void on_video_track_added(u64 pc_id, u64 sender_id, u32 ssrc) override;
     virtual void on_video_sender_codec(u64 pc_id, u64 sender_id, String codec, u8 payload_type) override;
-    virtual void on_key_frame_requested(u64 pc_id, u64 sender_id) override;
 
     virtual void on_create_offer_result(u64 pc_id, u64 request_id, bool ok, String sdp_type, String sdp, String error_kind, String error_message) override;
     virtual void on_create_answer_result(u64 pc_id, u64 request_id, bool ok, String sdp_type, String sdp, String error_kind, String error_message) override;

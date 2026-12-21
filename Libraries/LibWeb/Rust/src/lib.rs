@@ -30,6 +30,7 @@ mod gfx_test_stubs;
 pub(crate) mod heap_size;
 #[cfg(not(test))]
 pub mod incremental_document_parser;
+pub(crate) mod ipc_types;
 pub(crate) mod main_thread_cell;
 #[cfg(test)]
 mod url_test_stubs;
@@ -54,6 +55,7 @@ pub(crate) mod style_layout_pool;
 pub(crate) mod svg;
 pub(crate) mod translation;
 pub mod web_audio;
+pub(crate) mod webrtc;
 
 // What libweb_bindings_rust, whose interfaces are implemented in Rust, uses of this crate.
 pub use animations::animation::AnimationRecordRef;

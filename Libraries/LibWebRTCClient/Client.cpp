@@ -110,12 +110,6 @@ void Client::on_video_sender_codec(u64 pc_id, u64 sender_id, String codec, u8 pa
         on_video_sender_codec_event(pc_id, sender_id, move(codec), payload_type);
 }
 
-void Client::on_key_frame_requested(u64 pc_id, u64 sender_id)
-{
-    if (on_key_frame_requested_event)
-        on_key_frame_requested_event(pc_id, sender_id);
-}
-
 void Client::on_create_offer_result(u64 pc_id, u64 request_id, bool ok, String sdp_type, String sdp, String error_kind, String error_message)
 {
     if (on_create_offer_completion)

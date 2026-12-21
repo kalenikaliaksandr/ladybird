@@ -11,6 +11,8 @@ struct WebRTCClient::CodecPreference {
 endpoint WebRTCClientServer
 {
     init_transport(int peer_pid) => (int peer_pid)
+    // Comes before any request that the media thread hears back about.
+    connect_media_thread(IPC::TransportHandle handle) =|
 
     create_peer_connection(u64 pc_id, String configuration) => (String error)
     // Validates without applying. An empty error means the configuration may be stored.

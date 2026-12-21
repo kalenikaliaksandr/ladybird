@@ -33,9 +33,6 @@ endpoint WebRTCClientClient
     // is empty when the session has no codec for the sender that the renderer can encode, and then nothing is sent.
     on_video_sender_codec(u64 pc_id, u64 sender_id, String codec, u8 payload_type) =|
 
-    // The end receiving a sender's video can't go on decoding it without a key frame.
-    on_key_frame_requested(u64 pc_id, u64 sender_id) =|
-
     on_create_offer_result(u64 pc_id, u64 request_id, bool ok, String sdp_type, String sdp, String error_kind, String error_message) =|
     on_create_answer_result(u64 pc_id, u64 request_id, bool ok, String sdp_type, String sdp, String error_kind, String error_message) =|
     on_set_local_description_result(u64 pc_id, u64 request_id, bool ok, String error_kind, String error_message, Vector<WebRTCClient::TransceiverState> transceivers) =|

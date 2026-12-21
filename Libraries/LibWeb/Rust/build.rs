@@ -9,7 +9,9 @@ use std::error::Error;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
-use ladybird_build_support::{generate_ffi_header, generate_ffi_header_strict, rerun_if_changed_recursively};
+use ladybird_build_support::{
+    generate_ffi_header, generate_ffi_header_strict, generate_ipc_rust_modules, rerun_if_changed_recursively,
+};
 
 // Mirrors title_casify() in Meta/Utils/utils.py.
 fn title_casify(dashy_name: &str) -> String {
@@ -2942,7 +2944,25 @@ fn main() -> Result<(), Box<dyn Error>> {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
     println!("cargo:rerun-if-changed=build.rs");
+    generate_ipc_endpoints(&manifest_dir, &out_dir)?;
     generate_rust_sources(&manifest_dir, &out_dir)
+}
+
+fn generate_ipc_endpoints(manifest_dir: &Path, out_dir: &Path) -> Result<(), Box<dyn Error>> {
+    let services = manifest_dir.join("../../../Services");
+    generate_ipc_rust_modules(
+        [
+            ("WebRTCClient", "WebRTCClientServer"),
+            ("WebRTCClient", "WebRTCMediaClient"),
+            ("WebRTCClient", "WebRTCMediaServer"),
+        ]
+        .map(|(service, endpoint)| {
+            (
+                services.join(service).join(format!("{endpoint}.ipc")),
+                out_dir.join(format!("{endpoint}Endpoint.rs")),
+            )
+        }),
+    )
 }
 
 fn generate_rust_sources(manifest_dir: &Path, out_dir: &Path) -> Result<(), Box<dyn Error>> {
@@ -4271,6 +4291,23 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         &[manifest_dir.join("src/render_state/clock/render_clock.rs")],
         out_dir,
         Path::new("Compositor/RenderClockRustFFI.h"),
+    );
+
+    // The thread that the frames of calls pass through - namespace Web::WebRTC::RustFFI.
+    let mut webrtc_config = base_config.clone();
+    webrtc_config.namespaces = Some(vec!["Web".to_string(), "WebRTC".to_string(), "RustFFI".to_string()]);
+    webrtc_config.export.rename.insert(
+        "FfiThreadSafeMessagePoster".to_string(),
+        "IPC::FfiThreadSafeMessagePoster".to_string(),
+    );
+    webrtc_config
+        .includes
+        .push("LibIPC/ThreadSafeMessagePoster.h".to_string());
+    generate_ffi_header(
+        webrtc_config,
+        &[manifest_dir.join("src/webrtc/media_thread.rs")],
+        out_dir,
+        Path::new("WebRTC/RustFFI.h"),
     );
 
     // Layout engine header - namespace Web::Layout::RustFFI, layered on the tree-builder

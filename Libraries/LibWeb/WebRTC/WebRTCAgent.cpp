@@ -10,6 +10,7 @@
 #include <LibIPC/Transport.h>
 #include <LibWeb/FileAPI/Blob.h>
 #include <LibWeb/Loader/ResourceLoader.h>
+#include <LibWeb/WebRTC/MediaThread.h>
 #include <LibWeb/WebRTC/RTCDataChannel.h>
 #include <LibWeb/WebRTC/RTCPeerConnection.h>
 #include <LibWeb/WebRTC/WebRTCAgent.h>
@@ -95,6 +96,7 @@ void WebRTCAgent::ensure_client()
     }
 
     m_client = adopt_ref(*new WebRTCClient::Client(transport.release_value()));
+    m_poster_of_media_thread = MediaThread::connect(*m_client);
     wire_event_handlers();
     // The helper has no resolver of its own, so that its lookups follow the browser's DNS settings like any other.
     m_client->on_resolve_host = [client = m_client.ptr()](u64 request_id, String host) {
@@ -114,6 +116,8 @@ void WebRTCAgent::ensure_client()
         });
     };
     m_client->on_death = [this] {
+        MediaThread::disconnect(*m_poster_of_media_thread);
+        m_poster_of_media_thread = nullptr;
         m_client = nullptr;
         m_attempted_to_launch = false;
         auto connections = m_peer_connections;
@@ -145,7 +149,6 @@ void WebRTCAgent::wire_event_handlers()
     ROUTE_PC_EVENT(on_audio_track_added_event, on_sender_track_ready);
     ROUTE_PC_EVENT(on_video_track_added_event, on_sender_track_ready);
     ROUTE_PC_EVENT(on_video_sender_codec_event, on_video_sender_codec);
-    ROUTE_PC_EVENT(on_key_frame_requested_event, on_key_frame_requested);
     ROUTE_PC_EVENT(on_create_offer_completion, on_create_offer_result_received);
     ROUTE_PC_EVENT(on_create_answer_completion, on_create_answer_result_received);
     ROUTE_PC_EVENT(on_set_local_description_completion, on_set_local_description_result_received);
