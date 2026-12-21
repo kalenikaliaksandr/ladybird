@@ -1,0 +1,4 @@
+audio arrives: true
+video arrives: true
+audio kept arriving while the main thread was blocked: true
+video kept arriving while the main thread was blocked: true

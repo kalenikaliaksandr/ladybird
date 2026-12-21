@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script src="loopback-call.js"></script>
+<script>
+    const countingWorkerSource = `
+        onrtctransform = ({ transformer }) => transformer.readable.pipeThrough(new TransformStream({
+            start: () => {},
+            transform: (frame, controller) => {
+                postMessage(transformer.options);
+                controller.enqueue(frame);
+            },
+        })).pipeTo(transformer.writable);
+    `;
+
+    asyncTest(async done => {
+        let stream, caller, callee;
+        try {
+            await internals.setPermission("microphone", "granted");
+            await internals.setPermission("camera", "granted");
+            stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+            caller = new RTCPeerConnection();
+            callee = new RTCPeerConnection();
+            connectCandidates(caller, callee);
+            const [audioTrack] = stream.getAudioTracks();
+            const [videoTrack] = stream.getVideoTracks();
+            const audioSender = caller.addTrack(audioTrack, stream);
+            const videoSender = caller.addTrack(videoTrack, stream);
+            await negotiate(caller, callee);
+            const report = async what => {
+                const audio = await packetsArrive(callee, "audio");
+                const video = await packetsArrive(callee, "video");
+                println(`${what}: audio ${audio}, video ${video}`);
+            };
+            await report("connected");
+
+            blockMainThread(200);
+            await audioSender.replaceTrack(audioTrack.clone());
+            await videoSender.replaceTrack(videoTrack.clone());
+            await report("replaced tracks");
+
+            blockMainThread(200);
+            videoSender.track.enabled = false;
+            audioSender.track.enabled = false;
+            blockMainThread(200);
+            videoSender.track.enabled = true;
+            audioSender.track.enabled = true;
+            await report("disabled and enabled tracks");
+
+            const worker = new Worker(URL.createObjectURL(new Blob([countingWorkerSource], { type: "text/javascript" })));
+            const transformed = new Set();
+            const bothAreTransformed = new Promise(resolve => {
+                worker.onmessage = ({ data }) => transformed.add(data).size === 2 && resolve(true);
+            });
+            blockMainThread(200);
+            audioSender.transform = new RTCRtpScriptTransform(worker, "audio");
+            videoSender.transform = new RTCRtpScriptTransform(worker, "video");
+            println(`both kinds go through their transforms: ${await bothAreTransformed}`);
+            await report("added transforms");
+
+            blockMainThread(200);
+            await audioSender.replaceTrack(audioTrack);
+            await videoSender.replaceTrack(videoTrack);
+            await report("replaced transformed tracks");
+
+            blockMainThread(200);
+            audioSender.transform = null;
+            videoSender.transform = null;
+            worker.terminate();
+            await report("removed transforms");
+
+            blockMainThread(200);
+            caller.close();
+            callee.close();
+            caller = new RTCPeerConnection();
+            callee = new RTCPeerConnection();
+            connectCandidates(caller, callee);
+            for (const track of stream.getTracks())
+                caller.addTrack(track, stream);
+            await negotiate(caller, callee);
+            await report("called again");
+        } catch (error) {
+            println(`FAIL: ${error}`);
+        } finally {
+            caller?.close();
+            callee?.close();
+            stream?.getTracks().forEach(track => track.stop());
+            done();
+        }
+    });
+</script>

@@ -178,7 +178,9 @@ impl LiveAudioSource {
             for output in &mut self.outputs {
                 output.play(&block, captured_at + elapsed);
             }
-            if !self.encoders.is_empty() {
+            // https://w3c.github.io/webrtc-pc/#dom-rtcrtpsender-track
+            // A disabled, muted or ended track sends nothing. Its sample clock keeps running.
+            if !self.encoders.is_empty() && !self.is_silenced {
                 let block = Arc::new(block);
                 for encoder in self.encoders.iter().filter_map(Weak::upgrade) {
                     encoder.add_block(block.clone());

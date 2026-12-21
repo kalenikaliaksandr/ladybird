@@ -121,7 +121,7 @@ public:
     void set_media_devices(Badge<MediaDevices>, MediaDevices&, Utf16String platform_device_id);
     Optional<Utf16String> const& device_id() const { return m_platform_device_id; }
 
-    // The size of the source's pictures, if known, even while the track is disabled.
+    // The size of the source's pictures, if known, even while the track is disabled or once it has ended.
     Optional<Gfx::IntSize> video_picture_size() const;
 
     void set_silenced(bool);
@@ -137,6 +137,8 @@ public:
     // Asks the source for a key frame, for a sink that can't decode what it is given without one.
     void request_video_key_frame();
     void notify_video_sinks_of_output_change();
+    // The encoder that encodes the track's pictures for the sinks that take the codec, while the track gives any.
+    Optional<u64> video_encoder_id(Media::CodecID) const;
     // Makes the track one of a source that gives frames already encoded, which the track passes on to its sinks.
     void set_encoded_video_source(NonnullRefPtr<EncodedVideoSource>);
 
@@ -163,9 +165,6 @@ private:
 
     bool encodes_for(VideoFrameSink const&, Media::CodecID) const;
     void ensure_video_encoders();
-    void deliver_encoded_video_picture(EncodedVideoFrame const&);
-    // Each sink takes frames from a key frame on. Returns whether a sink is waiting for one.
-    bool give_video_frame_to_sinks(EncodedVideoFrame const&, bool is_rendering, Optional<Media::CodecID> codec_of_sinks);
     void stop_unwanted_video_encoders();
     void remove_detached_video_sinks();
 
@@ -181,6 +180,7 @@ private:
     Vector<NonnullRefPtr<VideoFrameSink>> m_video_sinks;
 
     RefPtr<VideoPictureSource> m_video_picture_source;
+    Optional<Gfx::IntSize> m_picture_size_of_source_left_behind;
     RefPtr<EncodedVideoSource> m_encoded_video_source;
     // One for each codec that the track's sinks take its pictures in.
     HashMap<Media::CodecID, NonnullRefPtr<VideoTrackEncoder>> m_video_encoders;

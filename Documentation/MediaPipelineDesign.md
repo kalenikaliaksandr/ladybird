@@ -170,10 +170,8 @@ channels and encodes 20 ms stereo Opus frames at 64 kbit/s. When more than 100 m
 it drops the oldest blocks. After a gap or a change of input format the encoder starts a new
 frame at the corresponding position on the track's clock.
 
-At most five packets are on their way back to the renderer. It acknowledges each packet and
-drops any that took more than 100 ms to arrive. It uses the first sample index at 48 kHz for
-RTP timestamps, numbers the packets and runs any script transform. It sends nothing for a
-muted, disabled or ended track.
+A silenced source gives its encoders nothing, so a muted, disabled or ended track sends no
+packets. The packets go to the renderer's media thread, as described below.
 
 A connection supports 256 audio sources and 64 audio encoders. An unavailable source fails
 only the subscriptions that need it. A playback adds a track once it can subscribe. A sender
@@ -227,6 +225,26 @@ Each playback's `LiveDemuxer` passes the slot through the raw YUV decoder. A pla
 to sixteen pictures, including those already handed to the producer. Each encoder takes the latest
 picture when ready and skips any it missed. If the pool of 32 slots fills, two more slots serve
 only encoders so paused previews cannot stop a sender.
+
+### The Media Thread
+
+What a call sends goes through a thread of the renderer that has nothing else to do, so a page that
+keeps the main thread busy doesn't hold it up. The thread has connections of its own: a feed from
+the MediaServer, which carries the frames of every encoder, and one from the WebRTCClient, which
+carries the other end's requests for key frames. It sends frames on the main thread's connection to
+the WebRTCClient, so that they stay in order with the messages that add and remove senders.
+
+The main thread tells the thread which encoder feeds each sender, and what transform the sender has.
+An encoder keeps its ID when a new MediaServer replaces the one it was in, so its senders go on
+without noticing. When a sender begins to take its video from another encoder, as when a camera is
+muted and the encoder of its black pictures takes over, the thread asks that encoder for a key frame
+and drops what comes before it. The thread also stamps and numbers the frames. An audio packet's
+RTP timestamp is the index of its first sample at 48 kHz, and a video frame's is its capture time.
+
+A script transform gets each frame from the thread directly and hands it back the same way, without
+passing through the main thread. The one exception is a track whose source gives video that is
+already encoded, such as one that another connection received: the main thread hands its frames to
+the thread.
 
 ## Audio Pipeline
 

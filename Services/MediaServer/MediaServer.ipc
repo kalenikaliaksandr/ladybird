@@ -73,15 +73,15 @@ endpoint MediaServer
     destroy_live_picture_source(u64 picture_source_id) =|
     add_black_picture_to_live_picture_source(u64 picture_source_id, Gfx::IntSize size) =|
 
+    // Every encoder sends its frames to the feed, which is connected before the first encoder is created.
+    connect_encoded_frame_feed(IPC::TransportHandle feed) =|
+
     create_audio_encoder(u64 encoder_id, Media::CodecID codec_id, u64 audio_source_id) =|
     destroy_audio_encoder(u64 encoder_id) =|
-    audio_frame_taken(u64 encoder_id) =|
 
     // Each encoder takes the latest picture when it is ready for another.
     create_video_encoder(u64 encoder_id, Media::CodecID codec_id, u64 picture_source_id) =|
     destroy_video_encoder(u64 encoder_id) =|
-    // Encode the latest picture even if it has already been encoded.
-    request_video_encoder_keyframe(u64 encoder_id) =|
 
     create_source_buffer(u64 session_id, u64 source_buffer_id) =|
     destroy_source_buffer(u64 session_id, u64 source_buffer_id) =|

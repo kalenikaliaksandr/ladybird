@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use crate::connection_from_client::ClientConnection;
+use crate::connection_from_client::EncodedFrameFeed;
 use crate::live_picture_source::{LatestPicture, LivePictureSource, Picture};
 use ak::time::MonotonicTime;
 use libcore_rust::event_loop_handle::EventLoopHandle;
@@ -23,7 +23,7 @@ struct Queue {
     source: Weak<LatestPicture>,
     state: Mutex<State>,
     wake: Condvar,
-    connection: Arc<ClientConnection>,
+    feed: Arc<EncodedFrameFeed>,
     event_loop: EventLoopHandle,
 }
 
@@ -36,14 +36,14 @@ impl VideoEncoder {
         id: u64,
         codec_id: CodecID,
         source: Option<&Rc<LivePictureSource>>,
-        connection: Arc<ClientConnection>,
+        feed: Arc<EncodedFrameFeed>,
         event_loop: EventLoopHandle,
     ) -> Rc<Self> {
         let queue = Arc::new(Queue {
             source: source.map(|source| Arc::downgrade(source.latest())).unwrap_or_default(),
             state: Mutex::default(),
             wake: Condvar::new(),
-            connection,
+            feed,
             event_loop,
         });
         let encoder = Rc::new(Self { queue: queue.clone() });
@@ -110,13 +110,13 @@ impl Queue {
     fn run(self: Arc<Self>, _: u64, _: CodecID) {
         let mut last_sequence = None;
         while let Some((picture, _)) = self.next_picture(&mut last_sequence) {
-            let _ = (picture.format, picture.storage, &self.connection, &self.event_loop);
+            let _ = (picture.format, picture.storage, &self.feed, &self.event_loop);
         }
     }
 
     #[cfg(any(not(test), cpp_media_libraries))]
     fn run(self: Arc<Self>, encoder_id: u64, codec_id: CodecID) {
-        use crate::ipc_types::media_client::messages;
+        use crate::ipc_types::encoded_frame_feed_client::messages;
         use ak::time::Duration;
         use libmediadecoders_rust::ffi::FFmpegVideoEncoder;
 
@@ -206,7 +206,7 @@ impl Queue {
                 if queue.state.lock().unwrap().stopped || queue.source.strong_count() == 0 {
                     return;
                 }
-                let _ = queue.connection.post(messages::VideoEncoderFrameEncoded {
+                let _ = queue.feed.post(messages::VideoFrameEncoded {
                     encoder_id,
                     is_keyframe: frame.is_keyframe,
                     captured_at,

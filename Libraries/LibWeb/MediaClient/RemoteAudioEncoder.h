@@ -6,7 +6,6 @@
 
 #pragma once
 
-#include <AK/ByteBuffer.h>
 #include <AK/Function.h>
 #include <AK/Noncopyable.h>
 #include <AK/NonnullOwnPtr.h>
@@ -21,9 +20,7 @@ class RemoteAudioEncoder {
     AK_ALLOC_WITH_KMALLOC;
 
 public:
-    using OnFrame = Function<void(u64 first_sample_index, ByteBuffer)>;
-
-    static NonnullOwnPtr<RemoteAudioEncoder> create(RemoteLiveAudioSource const&, Media::CodecID, OnFrame, Function<void()> on_refused);
+    static NonnullOwnPtr<RemoteAudioEncoder> create(RemoteLiveAudioSource const&, u64 encoder_id, Media::CodecID, Function<void()> on_refused);
     ~RemoteAudioEncoder();
 
 private:

@@ -5,6 +5,7 @@
  */
 
 use crate::connection::{CancellableWait, ServerConnection, ServerDispatcherSlot, request_transport};
+use crate::encoded_frame_feed::read_encoded_frame_feed;
 use crate::event_loop::current_event_loop;
 use crate::ipc_types::{media_client, media_server};
 use crate::promise::Promise;
@@ -20,8 +21,9 @@ use libaudio_rust::channel_map::ChannelMap;
 use libaudio_rust::limits::audio_sample_rate_is_outside_limits;
 use libcore_rust::anonymous_buffer::AnonymousBuffer;
 use libcore_rust::event_loop_handle::{EventLoopHandle, LoopBoundWeak, Timer};
-use libipc_rust::RequestError;
+use libipc_rust::transport::Transport;
 use libipc_rust::wire::{EndpointMessage, Misbehavior, SyncMessage};
+use libipc_rust::{RequestError, TransportHandle};
 use libmedia_rust::codec_id::{CodecID, track_type_from_codec_id};
 use libmedia_rust::decoder_capabilities::DecoderCapabilities;
 use libmedia_rust::decoder_error::{DecoderError, DecoderErrorCategory, DecoderErrorOr};
@@ -160,6 +162,7 @@ pub struct Client {
     live_picture_sources: RefCell<HashMap<u64, Weak<RemoteLivePictureSource>>>,
     audio_encoders: RefCell<HashMap<u64, Weak<RemoteAudioEncoder>>>,
     video_encoders: RefCell<HashMap<u64, Weak<RemoteVideoEncoder>>>,
+    has_encoded_frame_feed: Cell<bool>,
     idle_timer: RefCell<Option<Timer>>,
 }
 
@@ -229,6 +232,7 @@ impl Client {
                 live_picture_sources: RefCell::default(),
                 audio_encoders: RefCell::default(),
                 video_encoders: RefCell::new(HashMap::new()),
+                has_encoded_frame_feed: Cell::new(false),
                 idle_timer: RefCell::new(None),
             }
         })
@@ -681,6 +685,22 @@ impl Client {
         self.update_idle_timer();
     }
 
+    pub(crate) fn ensure_encoded_frame_feed(&self) {
+        if self.has_encoded_frame_feed.get() {
+            return;
+        }
+        match Transport::create_paired() {
+            Ok((reading_end, writing_end)) => {
+                self.post(media_server::messages::ConnectEncodedFrameFeed {
+                    feed: TransportHandle(writing_end),
+                });
+                read_encoded_frame_feed(reading_end);
+                self.has_encoded_frame_feed.set(true);
+            }
+            Err(error) => ak::dbgln!("MediaClient: Unable to connect a feed for encoded frames: {error}"),
+        }
+    }
+
     fn update_idle_timer(&self) {
         let is_idle = || {
             if !self.media_streams.borrow().is_empty()
@@ -1003,41 +1023,6 @@ impl media_client::Handler for MessagesFromServer {
         let encoder = self.client.audio_encoders.borrow_mut().remove(&message.encoder_id);
         if let Some(encoder) = encoder.and_then(|encoder| encoder.upgrade()) {
             encoder.refused();
-        }
-        Ok(())
-    }
-
-    fn audio_frame_encoded(&mut self, message: media_client::messages::AudioFrameEncoded) -> Result<(), Misbehavior> {
-        let encoder = self
-            .client
-            .audio_encoders
-            .borrow()
-            .get(&message.encoder_id)
-            .and_then(Weak::upgrade);
-        if let Some(encoder) = encoder {
-            self.client.post(media_server::messages::AudioFrameTaken {
-                encoder_id: message.encoder_id,
-            });
-            // A stalled page can leave packets waiting even after the encoder has sent them.
-            if MonotonicTime::now() - message.encoded_at <= Duration::from_milliseconds(100) {
-                encoder.frame_encoded(message.first_sample_index, &message.data);
-            }
-        }
-        Ok(())
-    }
-
-    fn video_encoder_frame_encoded(
-        &mut self,
-        message: media_client::messages::VideoEncoderFrameEncoded,
-    ) -> Result<(), Misbehavior> {
-        let encoder = self
-            .client
-            .video_encoders
-            .borrow()
-            .get(&message.encoder_id)
-            .and_then(Weak::upgrade);
-        if let Some(encoder) = encoder {
-            encoder.frame_encoded(message.is_keyframe, message.captured_at, &message.data);
         }
         Ok(())
     }

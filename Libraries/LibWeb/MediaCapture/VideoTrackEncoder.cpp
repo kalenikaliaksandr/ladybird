@@ -7,6 +7,7 @@
 #include <AK/Array.h>
 #include <LibWeb/MediaCapture/VideoTrackEncoder.h>
 #include <LibWeb/MediaClient/RemoteVideoEncoder.h>
+#include <LibWeb/MediaClient/RustFFI.h>
 
 namespace Web::MediaCapture {
 
@@ -32,31 +33,21 @@ void web_video_track_encoder_supported_codecs(ReadonlySpan<Media::CodecID>* code
     *codecs = VideoTrackEncoder::supported_codecs();
 }
 
-NonnullRefPtr<VideoTrackEncoder> VideoTrackEncoder::create(Media::CodecID codec, NonnullRefPtr<VideoPictureSource> source, OnFrame on_frame)
+NonnullRefPtr<VideoTrackEncoder> VideoTrackEncoder::create(Media::CodecID codec, NonnullRefPtr<VideoPictureSource> source)
 {
-    return adopt_ref(*new VideoTrackEncoder(codec, move(source), move(on_frame)));
+    return adopt_ref(*new VideoTrackEncoder(codec, move(source)));
 }
 
-VideoTrackEncoder::VideoTrackEncoder(Media::CodecID codec, NonnullRefPtr<VideoPictureSource> source, OnFrame on_frame)
-    : m_codec(codec)
-    , m_on_frame(move(on_frame))
+VideoTrackEncoder::VideoTrackEncoder(Media::CodecID codec, NonnullRefPtr<VideoPictureSource> source)
+    : m_id(MediaClient::RustFFI::media_client_allocate_encoder_id())
+    , m_codec(codec)
 {
     m_subscription.on_subscribe = [this](MediaClient::RemoteLivePictureSource const& remote_source) {
-        m_remote_encoder = MediaClient::RemoteVideoEncoder::create(remote_source, m_codec, [weak_self = make_weak_ptr()](bool is_keyframe, MonotonicTime captured_at, ReadonlyBytes data) {
-            if (auto self = weak_self.strong_ref())
-                self->m_on_frame(self->m_codec, is_keyframe, captured_at, data);
-        });
+        m_remote_encoder = MediaClient::RemoteVideoEncoder::create(remote_source, m_id, m_codec);
     };
     m_subscription.subscribe(*source);
 }
 
 VideoTrackEncoder::~VideoTrackEncoder() = default;
-
-void VideoTrackEncoder::request_key_frame()
-{
-    m_subscription.source()->ensure_remote_source();
-    if (m_remote_encoder)
-        m_remote_encoder->request_keyframe();
-}
 
 }

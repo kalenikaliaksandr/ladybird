@@ -1,0 +1,8 @@
+connected: audio true, video true
+replaced tracks: audio true, video true
+disabled and enabled tracks: audio true, video true
+both kinds go through their transforms: true
+added transforms: audio true, video true
+replaced transformed tracks: audio true, video true
+removed transforms: audio true, video true
+called again: audio true, video true

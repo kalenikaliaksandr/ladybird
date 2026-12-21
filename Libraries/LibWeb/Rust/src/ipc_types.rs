@@ -11,6 +11,8 @@
 
 pub use libipc_rust::TransportHandle as IPC_TransportHandle;
 
+include!(concat!(env!("OUT_DIR"), "/EncodedFrameFeedClientEndpoint.rs"));
+include!(concat!(env!("OUT_DIR"), "/EncodedFrameFeedServerEndpoint.rs"));
 include!(concat!(env!("OUT_DIR"), "/WebRTCClientServerEndpoint.rs"));
 include!(concat!(env!("OUT_DIR"), "/WebRTCMediaClientEndpoint.rs"));
 include!(concat!(env!("OUT_DIR"), "/WebRTCMediaServerEndpoint.rs"));

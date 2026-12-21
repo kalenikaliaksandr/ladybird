@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script src="loopback-call.js"></script>
+<script>
+    asyncTest(async done => {
+        let stream, caller, callee;
+        try {
+            await internals.setPermission("microphone", "granted");
+            await internals.setPermission("camera", "granted");
+            stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+            caller = new RTCPeerConnection();
+            callee = new RTCPeerConnection();
+            connectCandidates(caller, callee);
+            for (const track of stream.getTracks())
+                caller.addTrack(track, stream);
+            await negotiate(caller, callee);
+            println(`audio arrives: ${await packetsArrive(callee, "audio")}`);
+            println(`video arrives: ${await packetsArrive(callee, "video")}`);
+
+            // Audio goes out in 50 packets a second.
+            const { audio, video } = await packetsReceivedWhileMainThreadIsBlocked(callee);
+            println(`audio kept arriving while the main thread was blocked: ${audio > 40}`);
+            println(`video kept arriving while the main thread was blocked: ${video > 10}`);        } catch (error) {
+            println(`FAIL: ${error}`);
+        } finally {
+            caller?.close();
+            callee?.close();
+            stream?.getTracks().forEach(track => track.stop());
+            done();
+        }
+    });
+</script>

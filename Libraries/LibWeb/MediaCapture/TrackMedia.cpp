@@ -120,6 +120,7 @@ void TrackMedia::leave_source()
         source->close_microphone();
     m_video_encoders.clear();
     if (auto source = move(m_video_picture_source)) {
+        m_picture_size_of_source_left_behind = source->picture_size();
         for (auto& sink : m_video_sinks)
             sink->picture_subscription.unsubscribe();
         source->remove_track(*m_track);
@@ -255,18 +256,10 @@ void TrackMedia::deliver_video_frame(EncodedVideoFrame const& frame)
 {
     remove_detached_video_sinks();
     auto is_rendering = !m_track->muted() && m_track->track_ready_state() == MediaStreamTrackState::Live;
-    if (give_video_frame_to_sinks(frame, is_rendering, {}))
-        request_video_key_frame();
-}
-
-bool TrackMedia::give_video_frame_to_sinks(EncodedVideoFrame const& frame, bool is_rendering, Optional<Media::CodecID> codec_of_sinks)
-{
     auto key_frame_is_needed = false;
     // A sink may remove itself, or add another, while it is given the frame.
     auto sinks = m_video_sinks;
     for (auto const& sink : sinks) {
-        if (codec_of_sinks.has_value() && !encodes_for(sink, codec_of_sinks.value()))
-            continue;
         if (!is_rendering) {
             sink->needs_key_frame = true;
             continue;
@@ -279,14 +272,13 @@ bool TrackMedia::give_video_frame_to_sinks(EncodedVideoFrame const& frame, bool 
         if (sink->on_frame)
             sink->on_frame(frame);
     }
-    return key_frame_is_needed;
+    if (key_frame_is_needed)
+        request_video_key_frame();
 }
 
 void TrackMedia::request_video_key_frame()
 {
     if (m_video_picture_source) {
-        for (auto& [_, encoder] : m_video_encoders)
-            encoder->request_key_frame();
         ensure_video_encoders();
         return;
     }
@@ -317,7 +309,7 @@ void TrackMedia::set_video_picture_source(NonnullRefPtr<VideoPictureSource> sour
 Optional<Gfx::IntSize> TrackMedia::video_picture_size() const
 {
     if (!m_video_picture_source)
-        return {};
+        return m_picture_size_of_source_left_behind;
     return m_video_picture_source->picture_size();
 }
 
@@ -332,21 +324,13 @@ void TrackMedia::ensure_video_encoders()
         auto codec = codec_for(sink);
         if (sink->picture_subscription.on_subscribe || m_video_encoders.contains(codec))
             continue;
-        m_video_encoders.set(codec, VideoTrackEncoder::create(codec, *m_video_picture_source, [weak_self = GC::Weak { *this }](Media::CodecID codec_id, bool is_key_frame, MonotonicTime captured_at, ReadonlyBytes data) {
-            if (auto self = weak_self.ptr())
-                self->deliver_encoded_video_picture({ .codec_id = codec_id, .is_key_frame = is_key_frame, .captured_at = captured_at, .data = data });
-        }));
+        m_video_encoders.set(codec, VideoTrackEncoder::create(codec, *m_video_picture_source));
     }
 }
 
-void TrackMedia::deliver_encoded_video_picture(EncodedVideoFrame const& frame)
+Optional<u64> TrackMedia::video_encoder_id(Media::CodecID codec) const
 {
-    remove_detached_video_sinks();
-    auto is_rendering = m_track->track_ready_state() == MediaStreamTrackState::Live;
-    if (!give_video_frame_to_sinks(frame, is_rendering, frame.codec_id))
-        return;
-    if (auto encoder = m_video_encoders.get(frame.codec_id); encoder.has_value())
-        (*encoder)->request_key_frame();
+    return m_video_encoders.get(codec).map([](auto const& encoder) { return encoder->id(); });
 }
 
 void TrackMedia::stop_unwanted_video_encoders()

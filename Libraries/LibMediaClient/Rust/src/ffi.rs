@@ -10,6 +10,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 use crate::client::Client;
+use crate::encoded_frame_feed::allocate_encoder_id;
 use crate::remote_audio_encoder::RemoteAudioEncoder;
 use crate::remote_live_audio_source::RemoteLiveAudioSource;
 use crate::remote_live_picture_source::RemoteLivePictureSource;
@@ -860,29 +861,30 @@ pub extern "C" fn media_client_live_picture_source_add_black_picture(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn media_client_allocate_encoder_id() -> u64 {
+    allocate_encoder_id()
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn media_client_audio_encoder_create(
     source: &RemoteLiveAudioSource,
+    encoder_id: u64,
     codec_id: u8,
     context: *mut c_void,
-    on_frame: unsafe extern "C" fn(*mut c_void, u64, ak::Span<'_, u8>),
     on_refused: unsafe extern "C" fn(*mut c_void),
     destroy: unsafe extern "C" fn(*mut c_void),
 ) -> *const RemoteAudioEncoder {
-    let callback = Rc::new(CppCallbackContext { context, destroy });
-    let refusal = callback.clone();
+    let callback = CppCallbackContext { context, destroy };
     let Some(codec_id) = codec_id_of(codec_id) else {
         return std::ptr::null();
     };
     let encoder = RemoteAudioEncoder::create(
         source,
+        encoder_id,
         codec_id,
-        Box::new(move |first_sample_index, data| {
-            // SAFETY: The callback owns its context and C++ copies the bytes during the call.
-            unsafe { on_frame(callback.get(), first_sample_index, ak::Span::new(data)) };
-        }),
         Box::new(move || {
-            // SAFETY: The callbacks share ownership of the context.
-            unsafe { on_refused(refusal.get()) };
+            // SAFETY: The callback owns its context.
+            unsafe { on_refused(callback.get()) };
         }),
     );
     Rc::into_raw(encoder)
@@ -897,42 +899,19 @@ pub unsafe extern "C" fn media_client_audio_encoder_destroy(encoder: *const Remo
 #[unsafe(no_mangle)]
 pub extern "C" fn media_client_video_encoder_create(
     source: &RemoteLivePictureSource,
+    encoder_id: u64,
     codec_id: u8,
-    context: *mut c_void,
-    on_frame: unsafe extern "C" fn(*mut c_void, bool, i64, ak::Span<'_, u8>),
-    destroy: unsafe extern "C" fn(*mut c_void),
 ) -> *const RemoteVideoEncoder {
-    let callback = CppCallbackContext { context, destroy };
     let Some(codec_id) = codec_id_of(codec_id) else {
         return std::ptr::null();
     };
-    let encoder = RemoteVideoEncoder::create(
-        source,
-        codec_id,
-        Box::new(move |is_keyframe, captured_at, data| {
-            // SAFETY: The callback owns its context and C++ reads the bytes only during the call.
-            unsafe {
-                on_frame(
-                    callback.get(),
-                    is_keyframe,
-                    captured_at.nanoseconds(),
-                    ak::Span::new(data),
-                );
-            }
-        }),
-    );
-    Rc::into_raw(encoder)
+    Rc::into_raw(RemoteVideoEncoder::create(source, encoder_id, codec_id))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn media_client_video_encoder_destroy(encoder: *const RemoteVideoEncoder) {
     // SAFETY: The caller gives up its reference.
     drop(unsafe { adopt_rc(encoder) });
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn media_client_video_encoder_request_keyframe(encoder: &RemoteVideoEncoder) {
-    encoder.request_keyframe();
 }
 
 #[unsafe(no_mangle)]

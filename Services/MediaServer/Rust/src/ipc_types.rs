@@ -10,6 +10,8 @@ pub use libaudio_rust::playback_group_id::PlaybackGroupId as Audio_PlaybackGroup
 pub use libaudio_rust::shared_audio_frame_ring::SharedAudioFrameRing as Audio_SharedAudioFrameRing;
 pub use libmedia_rust::ipc_types::*;
 
+include!(concat!(env!("OUT_DIR"), "/EncodedFrameFeedClientEndpoint.rs"));
+include!(concat!(env!("OUT_DIR"), "/EncodedFrameFeedServerEndpoint.rs"));
 include!(concat!(env!("OUT_DIR"), "/MediaClientEndpoint.rs"));
 include!(concat!(env!("OUT_DIR"), "/MediaServerEndpoint.rs"));
 include!(concat!(env!("OUT_DIR"), "/MediaServerControlEndpoint.rs"));

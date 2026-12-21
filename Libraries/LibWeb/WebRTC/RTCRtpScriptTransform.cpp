@@ -62,6 +62,17 @@ void RTCRtpScriptTransform::set_on_frame_written(Function<void(EncodedFrame)> ca
     web_rust_rtc_rtp_script_transform_set_on_frame_written(this, &adopt_ref(*new FrameWrittenCallback(move(callback))).leak_ref());
 }
 
+u64 RTCRtpScriptTransform::transform_id() const
+{
+    return web_rust_rtc_rtp_script_transform_id(this);
+}
+
+RefPtr<HTML::DedicatedWorkerThreadLink> RTCRtpScriptTransform::worker() const
+{
+    GC::Ptr agent = web_rust_rtc_rtp_script_transform_agent(this);
+    return agent ? agent->dedicated_worker_thread_link() : nullptr;
+}
+
 bool RTCRtpScriptTransform::has_frame_written_callback() const
 {
     return web_rust_rtc_rtp_script_transform_on_frame_written(this) != nullptr;

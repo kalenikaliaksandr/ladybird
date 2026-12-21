@@ -66,6 +66,7 @@ public:
     void rtc_transform_init(u64 transform_id, Web::HTML::SerializedTransferRecord options_record);
     void rtc_transform_teardown(u64 transform_id);
     void rtc_transform_encoded_frame(u64 transform_id, Web::WebRTC::EncodedFrame);
+    bool is_transform_of_sender(u64 transform_id) const { return m_transforms_of_senders.contains(transform_id); }
 
     void display_ticked();
     void display_tick_was_refused();
@@ -140,6 +141,8 @@ private:
     RefPtr<DedicatedWorkerThreadLink> m_dedicated_worker_thread_link;
     HashMap<u64, GC::Root<Web::WebRTC::RTCRtpScriptTransformer>> m_transformers;
     HashMap<u64, Web::HTML::SerializedTransferRecord> m_pending_transform_inits;
+    // Known from the first frame that each is given. What the others write goes back to the owner of the worker.
+    HashTable<u64> m_transforms_of_senders;
 
     void run_transform_init(u64 transform_id, Web::HTML::SerializedTransferRecord options_record);
     Web::HTML::DedicatedWorkerGlobalScope* dedicated_worker_global_scope();

@@ -2952,6 +2952,8 @@ fn generate_ipc_endpoints(manifest_dir: &Path, out_dir: &Path) -> Result<(), Box
     let services = manifest_dir.join("../../../Services");
     generate_ipc_rust_modules(
         [
+            ("MediaServer", "EncodedFrameFeedClient"),
+            ("MediaServer", "EncodedFrameFeedServer"),
             ("WebRTCClient", "WebRTCClientServer"),
             ("WebRTCClient", "WebRTCMediaClient"),
             ("WebRTCClient", "WebRTCMediaServer"),
@@ -4293,19 +4295,28 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         Path::new("Compositor/RenderClockRustFFI.h"),
     );
 
-    // The thread that the frames of calls pass through - namespace Web::WebRTC::RustFFI.
+    // The thread that the frames of calls pass through - namespace Web::WebRTC::RustFFI, layered on the WebAudio header
+    // for the references to C++ objects that it shares.
     let mut webrtc_config = base_config.clone();
     webrtc_config.namespaces = Some(vec!["Web".to_string(), "WebRTC".to_string(), "RustFFI".to_string()]);
-    webrtc_config.export.rename.insert(
-        "FfiThreadSafeMessagePoster".to_string(),
-        "IPC::FfiThreadSafeMessagePoster".to_string(),
-    );
+    for (rust_name, cpp_name) in [
+        ("FfiSharedCppObject", "Web::WebAudio::RustFFI::FfiSharedCppObject"),
+        ("FfiThreadSafeMessagePoster", "IPC::FfiThreadSafeMessagePoster"),
+    ] {
+        webrtc_config
+            .export
+            .rename
+            .insert(rust_name.to_string(), cpp_name.to_string());
+    }
     webrtc_config
         .includes
-        .push("LibIPC/ThreadSafeMessagePoster.h".to_string());
+        .extend(["LibIPC/ThreadSafeMessagePoster.h", "LibWeb/WebAudio/RustFFI.h"].map(String::from));
     generate_ffi_header(
         webrtc_config,
-        &[manifest_dir.join("src/webrtc/media_thread.rs")],
+        &[
+            manifest_dir.join("src/webrtc/ffi.rs"),
+            manifest_dir.join("src/webrtc/transform.rs"),
+        ],
         out_dir,
         Path::new("WebRTC/RustFFI.h"),
     );

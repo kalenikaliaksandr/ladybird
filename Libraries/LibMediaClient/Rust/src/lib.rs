@@ -9,6 +9,7 @@
 mod callback_slot;
 pub mod client;
 mod connection;
+pub mod encoded_frame_feed;
 mod event_loop;
 pub mod ffi;
 pub mod ipc_types;

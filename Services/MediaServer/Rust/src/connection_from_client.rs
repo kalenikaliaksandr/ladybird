@@ -9,6 +9,7 @@ use crate::decode_audio_stream::decode_entire_audio_stream;
 use crate::decoders::registry::decoder_capabilities;
 use crate::ipc_types::media_client::messages as client_messages;
 use crate::ipc_types::media_server::{self, messages};
+use crate::ipc_types::{encoded_frame_feed_client, encoded_frame_feed_server};
 use crate::ipc_types::{media_client, media_server as media_server_endpoint};
 use crate::live_audio_source::{LiveAudioSource, MICROPHONE_READ_PERIOD};
 use crate::live_picture_source::LivePictureSource;
@@ -52,6 +53,8 @@ use std::sync::Arc;
 
 pub type ClientConnection = Connection<media_server_endpoint::Endpoint, media_client::Endpoint>;
 type ClientDispatcherSlot = DispatcherSlot<media_server_endpoint::Endpoint, media_client::Endpoint>;
+pub(crate) type EncodedFrameFeed = Connection<encoded_frame_feed_server::Endpoint, encoded_frame_feed_client::Endpoint>;
+type EncodedFrameFeedSlot = DispatcherSlot<encoded_frame_feed_server::Endpoint, encoded_frame_feed_client::Endpoint>;
 
 struct VideoPresentationChannel {
     channel_id: u64,
@@ -93,6 +96,7 @@ pub struct ConnectionFromClient {
     audio_encoders: RefCell<HashMap<u64, Rc<AudioEncoder>>>,
     audio_sources: RefCell<HashMap<u64, LiveAudioSource>>,
     picture_sources: RefCell<HashMap<u64, Rc<LivePictureSource>>>,
+    encoded_frame_feed: RefCell<Option<(Arc<EncodedFrameFeed>, EncodedFrameFeedSlot)>>,
     video_encoders: RefCell<HashMap<u64, Rc<VideoEncoder>>>,
 
     thread_pool_work_limit: thread_pool::WorkLimit,
@@ -164,6 +168,7 @@ impl ConnectionFromClient {
                 audio_encoders: RefCell::default(),
                 audio_sources: RefCell::new(HashMap::new()),
                 picture_sources: RefCell::new(HashMap::new()),
+                encoded_frame_feed: RefCell::new(None),
                 video_encoders: RefCell::new(HashMap::new()),
                 media_streams: RefCell::new(HashMap::new()),
                 video_presentation_connection: RefCell::new(None),
@@ -203,6 +208,7 @@ impl ConnectionFromClient {
         self.audio_encoders.borrow_mut().clear();
         self.audio_sources.borrow_mut().clear();
         self.picture_sources.borrow_mut().clear();
+        self.encoded_frame_feed.take();
         let connection = CONNECTIONS.with_borrow_mut(|connections| connections.remove(&self.client_id));
         // A renderer can be connected while the previous one is going away, and the server must stay up for it.
         let a_renderer_remains = CONNECTIONS.with_borrow(|connections| !connections.is_empty());
@@ -259,6 +265,16 @@ impl ConnectionFromClient {
             return;
         };
         channel.connection.dispatch_arrived();
+    }
+
+    fn encoded_frame_feed(&self) -> Option<Arc<EncodedFrameFeed>> {
+        self.encoded_frame_feed.borrow().as_ref().map(|(feed, _)| feed.clone())
+    }
+
+    fn dispatch_encoded_frame_feed(self: &Rc<Self>) {
+        if let Some((_, dispatcher)) = &*self.encoded_frame_feed.borrow() {
+            dispatcher.dispatch_arrived(&mut Rc::clone(self));
+        }
     }
 
     fn find_playback_session(&self, session_id: u64) -> Option<Rc<PlaybackSession>> {
@@ -1092,6 +1108,17 @@ impl media_server::Handler for Rc<ConnectionFromClient> {
         Ok(())
     }
 
+    fn connect_encoded_frame_feed(&mut self, message: messages::ConnectEncodedFrameFeed) -> Result<(), Misbehavior> {
+        let transport = Transport::from_handle(message.feed.0)
+            .map_err(|_| Misbehavior("Encoded frame feed that can't be connected"))?;
+        let weak_self = self.weak_self.clone();
+        let feed = EncodedFrameFeedSlot::connect(transport, move || {
+            weak_self.post(|connection| connection.dispatch_encoded_frame_feed());
+        });
+        self.encoded_frame_feed.replace(Some(feed));
+        Ok(())
+    }
+
     fn create_audio_encoder(&mut self, message: messages::CreateAudioEncoder) -> Result<(), Misbehavior> {
         let mut encoders = self.audio_encoders.borrow_mut();
         if encoders.contains_key(&message.encoder_id) {
@@ -1101,9 +1128,9 @@ impl media_server::Handler for Rc<ConnectionFromClient> {
             return Err(Misbehavior("Unsupported audio encoder codec"));
         }
         if encoders.len() < MAXIMUM_AUDIO_ENCODERS_PER_CLIENT
+            && let Some(feed) = self.encoded_frame_feed()
             && let Some(source) = self.audio_sources.borrow_mut().get_mut(&message.audio_source_id)
-            && let Some(encoder) =
-                AudioEncoder::try_create(message.encoder_id, self.connection.clone(), self.weak_self.clone())
+            && let Some(encoder) = AudioEncoder::try_create(message.encoder_id, feed, self.weak_self.clone())
         {
             source.add_encoder(&encoder);
             encoders.insert(message.encoder_id, encoder);
@@ -1118,13 +1145,6 @@ impl media_server::Handler for Rc<ConnectionFromClient> {
         Ok(())
     }
 
-    fn audio_frame_taken(&mut self, message: messages::AudioFrameTaken) -> Result<(), Misbehavior> {
-        if let Some(encoder) = self.audio_encoders.borrow().get(&message.encoder_id) {
-            encoder.frame_taken();
-        }
-        Ok(())
-    }
-
     fn create_video_encoder(&mut self, message: messages::CreateVideoEncoder) -> Result<(), Misbehavior> {
         let mut encoders = self.video_encoders.borrow_mut();
         if encoders.contains_key(&message.encoder_id) {
@@ -1136,13 +1156,16 @@ impl media_server::Handler for Rc<ConnectionFromClient> {
         if message.codec_id != CodecID::VP8 {
             return Err(Misbehavior("Unsupported video encoder codec"));
         }
+        let Some(feed) = self.encoded_frame_feed() else {
+            return Ok(());
+        };
         let sources = self.picture_sources.borrow();
         let source = sources.get(&message.picture_source_id);
         let encoder = VideoEncoder::new(
             message.encoder_id,
             message.codec_id,
             source,
-            self.connection.clone(),
+            feed,
             self.event_loop.clone(),
         );
         encoders.insert(message.encoder_id, encoder);
@@ -1151,16 +1174,6 @@ impl media_server::Handler for Rc<ConnectionFromClient> {
 
     fn destroy_video_encoder(&mut self, message: messages::DestroyVideoEncoder) -> Result<(), Misbehavior> {
         self.video_encoders.borrow_mut().remove(&message.encoder_id);
-        Ok(())
-    }
-
-    fn request_video_encoder_keyframe(
-        &mut self,
-        message: messages::RequestVideoEncoderKeyframe,
-    ) -> Result<(), Misbehavior> {
-        if let Some(encoder) = self.video_encoders.borrow().get(&message.encoder_id) {
-            encoder.request_keyframe();
-        }
         Ok(())
     }
 
@@ -1342,6 +1355,20 @@ impl media_server::Handler for Rc<ConnectionFromClient> {
     fn peer_disconnected(&mut self) {
         self.die();
     }
+}
+
+impl encoded_frame_feed_server::Handler for Rc<ConnectionFromClient> {
+    fn request_video_keyframe(
+        &mut self,
+        message: encoded_frame_feed_server::messages::RequestVideoKeyframe,
+    ) -> Result<(), Misbehavior> {
+        if let Some(encoder) = self.video_encoders.borrow().get(&message.encoder_id) {
+            encoder.request_keyframe();
+        }
+        Ok(())
+    }
+
+    fn peer_disconnected(&mut self) {}
 }
 
 #[cfg(all(test, cpp_media_libraries))]

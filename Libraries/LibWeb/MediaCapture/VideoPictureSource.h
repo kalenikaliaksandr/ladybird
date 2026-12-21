@@ -73,7 +73,6 @@ protected:
     virtual void did_lose_last_track() { }
 
 private:
-    friend class VideoTrackEncoder;
     void ensure_remote_source(Subscription* joining = nullptr);
 
     Vector<GC::Weak<MediaStreamTrack>> m_tracks;

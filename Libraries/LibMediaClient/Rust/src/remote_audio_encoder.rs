@@ -10,31 +10,22 @@ use crate::remote_live_audio_source::RemoteLiveAudioSource;
 use libmedia_rust::codec_id::CodecID;
 use std::rc::Rc;
 
-pub type FrameCallback = Box<dyn Fn(u64, &[u8])>;
-
 pub struct RemoteAudioEncoder {
     client: Rc<Client>,
     pub(crate) id: u64,
-    on_frame: FrameCallback,
     on_refused: Box<dyn Fn()>,
 }
 
 impl RemoteAudioEncoder {
-    pub fn create(
-        source: &RemoteLiveAudioSource,
-        codec_id: CodecID,
-        on_frame: FrameCallback,
-        on_refused: Box<dyn Fn()>,
-    ) -> Rc<Self> {
+    pub fn create(source: &RemoteLiveAudioSource, id: u64, codec_id: CodecID, on_refused: Box<dyn Fn()>) -> Rc<Self> {
         let client = &source.client;
-        let id = client.allocate_id();
         let encoder = Rc::new(Self {
             client: client.clone(),
             id,
-            on_frame,
             on_refused,
         });
         client.register_audio_encoder(&encoder);
+        client.ensure_encoded_frame_feed();
         client.post(messages::CreateAudioEncoder {
             encoder_id: id,
             codec_id,
@@ -45,10 +36,6 @@ impl RemoteAudioEncoder {
 
     pub(crate) fn refused(&self) {
         (self.on_refused)();
-    }
-
-    pub(crate) fn frame_encoded(&self, first_sample_index: u64, data: &[u8]) {
-        (self.on_frame)(first_sample_index, data);
     }
 }
 

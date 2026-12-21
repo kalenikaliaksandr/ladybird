@@ -6,11 +6,8 @@
 
 #pragma once
 
-#include <AK/Function.h>
 #include <AK/Noncopyable.h>
 #include <AK/NonnullOwnPtr.h>
-#include <AK/Span.h>
-#include <AK/Time.h>
 #include <LibMediaCodecs/CodecID.h>
 #include <LibWeb/MediaClient/Forward.h>
 
@@ -22,13 +19,8 @@ class RemoteVideoEncoder {
     AK_ALLOC_WITH_KMALLOC;
 
 public:
-    // The bytes are only valid during the call.
-    using OnFrame = Function<void(bool is_keyframe, MonotonicTime captured_at, ReadonlyBytes)>;
-
-    static NonnullOwnPtr<RemoteVideoEncoder> create(RemoteLivePictureSource const&, Media::CodecID, OnFrame);
+    static NonnullOwnPtr<RemoteVideoEncoder> create(RemoteLivePictureSource const&, u64 encoder_id, Media::CodecID);
     ~RemoteVideoEncoder();
-
-    void request_keyframe();
 
 private:
     explicit RemoteVideoEncoder(RustFFI::RemoteVideoEncoder const*);

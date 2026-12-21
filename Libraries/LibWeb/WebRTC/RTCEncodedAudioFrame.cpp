@@ -45,6 +45,7 @@ ErrorOr<EncodedFrame> RTCEncodedAudioFrame::to_encoded_frame() const
         .payload_type = packet.payload_type,
         .rtp_timestamp = packet.rtp_timestamp,
         .sequence_number = packet.sequence_number,
+        .sender_pipeline = 0,
         .video = {},
     };
 }

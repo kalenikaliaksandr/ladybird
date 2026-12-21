@@ -9,6 +9,7 @@
 #include <LibWeb/HTML/Scripting/ScriptAbortHandle.h>
 #include <LibWeb/HTML/WorkerAgentParent.h>
 #include <LibWeb/WebLocks/AbstractOperations.h>
+#include <LibWeb/WebRTC/MediaThread.h>
 #include <WebContent/Worker/ConnectionFromClient.h>
 #include <WebContent/Worker/DedicatedWorkerThreadLink.h>
 
@@ -156,6 +157,17 @@ void DedicatedWorkerThreadLink::rtc_transform_encoded_frame(u64 transform_id, We
 {
     post_to_worker([transform_id, frame = move(frame)](ConnectionFromClient& connection) mutable {
         connection.rtc_transform_encoded_frame(transform_id, move(frame));
+    });
+}
+
+void DedicatedWorkerThreadLink::did_write_rtc_transform_encoded_frame(u64 transform_id, Web::WebRTC::EncodedFrame frame)
+{
+    if (m_worker_connection && m_worker_connection->is_transform_of_sender(transform_id)) {
+        Web::WebRTC::MediaThread::send_transformed_frame(transform_id, frame);
+        return;
+    }
+    post_to_owner([owner_token = m_owner_token, transform_id, frame = move(frame)]() mutable {
+        Web::HTML::WorkerAgentParent::did_write_rtc_transform_encoded_frame(owner_token, transform_id, move(frame));
     });
 }
 

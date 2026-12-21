@@ -10,6 +10,7 @@
 #include <LibWeb/Bindings/RTCRtpScriptTransform.h>
 #include <LibWeb/Bindings/RustInterface.h>
 #include <LibWeb/Forward.h>
+#include <LibWeb/HTML/DedicatedWorkerThreadLink.h>
 #include <LibWeb/WebRTC/EncodedFrame.h>
 
 namespace Web::WebRTC {
@@ -25,6 +26,9 @@ public:
     void enqueue_encoded_frame(EncodedFrame);
 
     void set_on_frame_written(Function<void(EncodedFrame)>);
+    u64 transform_id() const;
+    // The worker that the transform runs in, or null if it isn't running.
+    RefPtr<HTML::DedicatedWorkerThreadLink> worker() const;
     bool has_frame_written_callback() const;
 };
 

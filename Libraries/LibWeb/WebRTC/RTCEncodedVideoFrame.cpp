@@ -58,7 +58,7 @@ bool RTCEncodedVideoFrame::enqueue_encoded_frame(RTCRtpScriptTransformer& transf
             .codec = to_underlying(video.codec),
             .is_key_frame = video.is_key_frame,
             .frame_id = video.frame_id,
-            .sender_pipeline = video.sender_pipeline,
+            .sender_pipeline = encoded_frame.sender_pipeline,
             .receiver_id = video.receiver_id,
         },
     };
@@ -76,11 +76,11 @@ ErrorOr<EncodedFrame> RTCEncodedVideoFrame::to_encoded_frame() const
         .payload_type = packet.payload_type,
         .rtp_timestamp = packet.rtp_timestamp,
         .sequence_number = 0,
+        .sender_pipeline = packet.video.sender_pipeline,
         .video = EncodedFrame::Video {
             .codec = static_cast<Media::CodecID>(packet.video.codec),
             .is_key_frame = packet.video.is_key_frame,
             .frame_id = packet.video.frame_id,
-            .sender_pipeline = packet.video.sender_pipeline,
             .receiver_id = packet.video.receiver_id,
         },
     };

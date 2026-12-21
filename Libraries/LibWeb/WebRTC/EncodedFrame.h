@@ -21,15 +21,16 @@ struct EncodedFrame {
     u32 rtp_timestamp { 0 };
     // An audio frame is the payload of one RTP packet.
     u16 sequence_number { 0 };
+    // Which of a sender's tracks a frame on its way out was encoded from, so that a frame the transform hands back after
+    // the track was replaced is not sent as the new track's. Zero for a frame that was received, and for an audio frame
+    // that the transform hands back.
+    u64 sender_pipeline { 0 };
 
     struct Video {
         Media::CodecID codec { Media::CodecID::Unknown };
         bool is_key_frame { false };
         // Counts the frames given to the transform, so that one it doesn't hand back is missed.
         u64 frame_id { 0 };
-        // Which of the sender's tracks a frame on its way out was encoded from, so that a frame the transform hands
-        // back after the track was replaced is not sent as the new track's. Zero for a frame that was received.
-        u64 sender_pipeline { 0 };
         // The source a received frame came from, so that one the transform hands back after the receiver was given
         // another source is not taken for the new source's, whose frames are counted from their own start.
         u64 receiver_id { 0 };

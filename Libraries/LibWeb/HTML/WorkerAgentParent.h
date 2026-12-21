@@ -51,6 +51,7 @@ protected:
     virtual void finalize() override;
 
 public:
+    RefPtr<DedicatedWorkerThreadLink> dedicated_worker_thread_link() const { return m_dedicated_worker_thread_link; }
     void rtc_transform_init(u64 transform_id, SerializedTransferRecord options_record);
     void rtc_transform_teardown(u64 transform_id);
     void rtc_transform_encoded_frame(u64 transform_id, WebRTC::EncodedFrame);

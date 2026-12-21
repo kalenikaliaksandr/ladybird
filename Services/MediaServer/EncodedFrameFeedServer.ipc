@@ -1,0 +1,4 @@
+endpoint EncodedFrameFeedServer {
+    // Encode the latest picture even if it has already been encoded.
+    request_video_keyframe(u64 encoder_id) =|
+}

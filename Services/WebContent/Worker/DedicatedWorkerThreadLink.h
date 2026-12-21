@@ -38,6 +38,7 @@ public:
     void detach_worker_connection();
 
     void post_to_owner(Function<void()>);
+    void did_write_rtc_transform_encoded_frame(u64 transform_id, Web::WebRTC::EncodedFrame);
 
     void report_script_load_failure_to_owner();
     void report_exception_to_owner(Utf16String message, Utf16String filename, u32 lineno, u32 colno);
