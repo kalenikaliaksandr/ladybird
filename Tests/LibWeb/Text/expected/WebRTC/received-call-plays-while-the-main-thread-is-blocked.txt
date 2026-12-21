@@ -1,0 +1,4 @@
+audio is heard: true
+video is shown: true
+audio was heard while the main thread was blocked: true
+video was shown while the main thread was blocked: true

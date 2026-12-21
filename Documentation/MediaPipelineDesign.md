@@ -176,7 +176,8 @@ A connection supports 256 audio sources and 64 audio encoders. An unavailable so
 only the subscriptions that need it. A playback adds a track once it can subscribe. A sender
 releases its subscription if its encoder is refused or cannot start. A lost connection notifies
 each track's source so it can recreate the source and its encoders.
-The renderer still decodes incoming WebRTC audio and converts track audio for WebAudio nodes.
+The renderer still decodes incoming WebRTC audio, on its media thread, and converts track audio for
+WebAudio nodes.
 
 ### Camera and Canvas Pictures
 
@@ -227,11 +228,12 @@ only encoders so paused previews cannot stop a sender.
 
 ### The Media Thread
 
-What a call sends goes through a thread of the renderer that has nothing else to do, so a page that
-keeps the main thread busy doesn't hold it up. The thread has connections of its own: a feed from
-the MediaServer, which carries the frames of every encoder, and one from the WebRTCClient, which
-carries the other end's requests for key frames. It sends frames on the main thread's connection to
-the WebRTCClient, so that they stay in order with the messages that add and remove senders.
+What a call sends and receives goes through a thread of the renderer that has nothing else to do, so
+a page that keeps the main thread busy doesn't hold it up. The thread has connections of its own: a
+feed from the MediaServer, which carries the frames of every encoder, and one from the WebRTCClient,
+which carries the frames that were received and the other end's requests for key frames. It sends
+frames on the main thread's connection to the WebRTCClient, so that they stay in order with the
+messages that add and remove senders.
 
 The main thread tells the thread which encoder feeds each sender, and what transform the sender has.
 An encoder keeps its ID when a new MediaServer replaces the one it was in, so its senders go on
@@ -241,9 +243,16 @@ and drops what comes before it. The thread also stamps and numbers the frames. A
 RTP timestamp is the index of its first sample at 48 kHz, and a video frame's is its capture time.
 
 A script transform gets each frame from the thread directly and hands it back the same way, without
-passing through the main thread. The one exception is a track whose source gives video that is
-already encoded, such as one that another connection received: the main thread hands its frames to
-the thread.
+passing through the main thread.
+
+The thread decodes the audio that each receiver receives and gives it to the receiver's track, whose
+ring the MediaServer reads. Received video stays encoded. The track and its clones share an
+`EncodedVideoSource`, and the thread passes each frame of it on to the MediaServer once for every
+playback, and to the senders that send the track on. Each of them starts from a key frame, which the
+thread asks the other end for. The main thread only hears afterwards which frames there were, for
+`getSynchronizationSources()` and `getContributingSources()`, and what size the pictures are, which
+the black frames of a sender take. The thread drops the frames of a receiver that the main thread
+hasn't told it about yet.
 
 ## Audio Pipeline
 

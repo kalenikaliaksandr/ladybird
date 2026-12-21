@@ -1,0 +1,8 @@
+audio arrives: true
+video arrives: true
+audio kept arriving while the main thread was blocked: true
+video kept arriving while the main thread was blocked: true
+plays at the camera's size: true
+shows black once the received track is disabled: true
+still plays at the camera's size: true
+shows the camera once it is enabled again: true

@@ -6,6 +6,7 @@
 
 use ak::time::MonotonicTime;
 use libipc_rust::cpp_connection::ThreadSafeMessagePoster;
+use libmedia_rust::codec_id::CodecID;
 
 use super::transform::{FfiTransformableFrame, FfiTransformableVideo, FrameTransform, hand_frame_to_worker};
 use crate::ipc_types::web_rtcclient_server::messages as webrtc_client;
@@ -17,9 +18,18 @@ const FIRST_AUDIO_FRAME_DURATION_MICROS: u32 = 20_000;
 const FIRST_VIDEO_FRAME_DURATION_MICROS: u32 = 33_333;
 const MAXIMUM_FRAME_DURATION_MICROS: u64 = 5_000_000;
 
+/// Where the frames of a sender come from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FrameFeed {
+    None,
+    Encoder(u64),
+    /// A `MediaCapture::EncodedVideoSource`, whose frames are sent as they are.
+    VideoSource(u64),
+}
+
 pub(super) struct Sender {
     id: u64,
-    pub(super) encoder_id: Option<u64>,
+    pub(super) feed: FrameFeed,
     ssrc: u32,
     payload_type: u8,
     pub(super) transform: FrameTransform,
@@ -37,10 +47,11 @@ pub(super) enum SenderMedia {
         first_sample_index: Option<u64>,
     },
     Video {
-        codec: u8,
+        codec: CodecID,
+        has_warned_about_codec: bool,
         first_captured_at: Option<MonotonicTime>,
         next_frame_id: u64,
-        /// Set from when an encoder begins to feed the sender until its first key frame.
+        /// Set from when something begins to feed the sender until its first key frame.
         needs_key_frame: bool,
     },
 }
@@ -57,9 +68,10 @@ impl SenderMedia {
         }
     }
 
-    pub(super) fn video(codec: u8) -> Self {
+    pub(super) fn video(codec: CodecID) -> Self {
         Self::Video {
             codec,
+            has_warned_about_codec: false,
             first_captured_at: None,
             next_frame_id: 0,
             needs_key_frame: true,
@@ -70,7 +82,7 @@ impl SenderMedia {
 impl Sender {
     pub(super) fn new(
         id: u64,
-        encoder_id: Option<u64>,
+        feed: FrameFeed,
         ssrc: u32,
         payload_type: u8,
         transform: FrameTransform,
@@ -78,7 +90,7 @@ impl Sender {
     ) -> Self {
         Self {
             id,
-            encoder_id,
+            feed,
             ssrc,
             payload_type,
             transform,
@@ -104,7 +116,52 @@ impl Sender {
         self.transform_and_send(webrtc_client, rtp_timestamp, payload, None);
     }
 
+    pub(super) fn wait_for_key_frame(&mut self) {
+        if let SenderMedia::Video { needs_key_frame, .. } = &mut self.media {
+            *needs_key_frame = true;
+        }
+    }
+
+    /// Whether the other end can decode the frame after what it was sent before.
+    pub(super) fn can_go_on_with(&mut self, frame: &EncodedVideoFrame) -> bool {
+        let SenderMedia::Video { needs_key_frame, .. } = &mut self.media else {
+            return false;
+        };
+        *needs_key_frame &= !frame.is_key_frame;
+        !*needs_key_frame
+    }
+
+    /// Sends a frame that a source gave already encoded.
+    // FIXME: A track that carries what another connection received may be in another codec, which this should decode and
+    //        encode again in the sender's.
     pub(super) fn take_video(
+        &mut self,
+        webrtc_client: Option<&ThreadSafeMessagePoster>,
+        frame_codec: CodecID,
+        frame: &EncodedVideoFrame,
+        payload: Vec<u8>,
+    ) {
+        let SenderMedia::Video {
+            codec,
+            has_warned_about_codec,
+            ..
+        } = &mut self.media
+        else {
+            return;
+        };
+        if frame_codec != *codec {
+            if !*has_warned_about_codec {
+                *has_warned_about_codec = true;
+                ak::dbgln!(
+                    "WebRTC: Not sending a track's video, which is in {frame_codec} and would have to be in {codec}"
+                );
+            }
+            return;
+        }
+        self.take_encoded_video(webrtc_client, frame, payload);
+    }
+
+    pub(super) fn take_encoded_video(
         &mut self,
         webrtc_client: Option<&ThreadSafeMessagePoster>,
         frame: &EncodedVideoFrame,
@@ -122,9 +179,10 @@ impl Sender {
         let elapsed = frame.captured_at - *first_captured_at.get_or_insert(frame.captured_at);
         let rtp_timestamp = elapsed.to_time_units(1, VIDEO_CLOCK_RATE) as u32;
         let video = FfiTransformableVideo {
-            codec: *codec,
+            codec: *codec as u8,
             is_key_frame: frame.is_key_frame,
             frame_id: *next_frame_id,
+            receiver_id: 0,
         };
         *next_frame_id = next_frame_id.wrapping_add(1);
         self.transform_and_send(webrtc_client, rtp_timestamp, payload, Some(video));

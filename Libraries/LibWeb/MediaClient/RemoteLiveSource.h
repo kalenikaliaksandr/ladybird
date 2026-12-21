@@ -40,7 +40,6 @@ public:
     AddedPromise& added() { return *m_added; }
 
     void play_audio_source(RemoteLiveAudioSource const&, u32 sample_rate, u8 channel_count, Utf16String const& label);
-    void push_video_frame(Media::CodecID, bool is_keyframe, MonotonicTime captured_at, ReadonlyBytes);
     void play_picture_source(RemoteLivePictureSource const&);
     // The track plays out what it has been given, and then has reached its end.
     void end();

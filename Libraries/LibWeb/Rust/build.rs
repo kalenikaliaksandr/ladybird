@@ -4302,15 +4302,22 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
     for (rust_name, cpp_name) in [
         ("FfiSharedCppObject", "Web::WebAudio::RustFFI::FfiSharedCppObject"),
         ("FfiThreadSafeMessagePoster", "IPC::FfiThreadSafeMessagePoster"),
+        ("RemoteLiveSource", "MediaClient::RustFFI::RemoteLiveSource"),
     ] {
         webrtc_config
             .export
             .rename
             .insert(rust_name.to_string(), cpp_name.to_string());
     }
-    webrtc_config
-        .includes
-        .extend(["LibIPC/ThreadSafeMessagePoster.h", "LibWeb/WebAudio/RustFFI.h"].map(String::from));
+    webrtc_config.export.include.push("FfiReceivedFrame".to_string());
+    webrtc_config.includes.extend(
+        [
+            "LibIPC/ThreadSafeMessagePoster.h",
+            "LibWeb/MediaClient/RustFFI.h",
+            "LibWeb/WebAudio/RustFFI.h",
+        ]
+        .map(String::from),
+    );
     generate_ffi_header(
         webrtc_config,
         &[

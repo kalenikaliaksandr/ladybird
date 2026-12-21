@@ -2291,7 +2291,6 @@ dependencies = [
  "libcore_rust",
  "libipc_rust",
  "libmedia_rust",
- "libmediadecoders_rust",
 ]
 
 [[package]]
@@ -2479,6 +2478,7 @@ dependencies = [
  "libjs_abi",
  "libmedia_rust",
  "libmediaclient_rust",
+ "libmediadecoders_rust",
  "libregex_compiler",
  "libregex_rust",
  "libtextcodec_rust",

@@ -10,12 +10,12 @@
 #include <LibGC/Heap.h>
 #include <LibGC/Weak.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/MediaCapture/EncodedVideoSource.h>
 #include <LibWeb/MediaCapture/MediaDevices.h>
 #include <LibWeb/MediaCapture/MediaStreamTrack.h>
 #include <LibWeb/MediaCapture/TrackMedia.h>
 #include <LibWeb/MediaCapture/VideoPictureSource.h>
 #include <LibWeb/MediaCapture/VideoTrackEncoder.h>
+#include <LibWeb/MediaClient/RemoteLiveSource.h>
 #include <LibWeb/Page/Page.h>
 
 namespace Web::MediaCapture {
@@ -26,6 +26,9 @@ GC_DEFINE_ALLOCATOR(TrackMedia);
 // FIXME: This is where the autoGainControl constraint belongs once constraint processing can
 //        negotiate it; until then the track source applies unity gain.
 static constexpr float TRACK_SOURCE_GAIN = 1.0f;
+
+VideoFrameSink::VideoFrameSink() = default;
+VideoFrameSink::~VideoFrameSink() = default;
 
 void AudioFrameFanout::add_sink(NonnullRefPtr<AudioFrameSink> sink)
 {
@@ -107,6 +110,8 @@ void TrackMedia::notify_video_sinks_of_output_change()
     // A sink may remove itself, or add another, while it hears of the change.
     auto sinks = m_video_sinks;
     for (auto const& sink : sinks) {
+        if (sink->encoded_video_playback)
+            sink->encoded_video_playback->set_track_gives_frames(gives_encoded_video_frames());
         if (sink->on_output_change)
             sink->on_output_change();
     }
@@ -125,8 +130,12 @@ void TrackMedia::leave_source()
             sink->picture_subscription.unsubscribe();
         source->remove_track(*m_track);
     }
-    if (auto source = move(m_encoded_video_source))
+    if (auto source = move(m_encoded_video_source)) {
+        m_picture_size_of_source_left_behind = source->picture_size();
+        for (auto& sink : m_video_sinks)
+            sink->encoded_video_playback = nullptr;
         source->remove_track(*m_track);
+    }
 }
 
 void TrackMedia::run_ended_callbacks()
@@ -220,13 +229,13 @@ void TrackMedia::deliver_audio_frames(float const* samples, size_t frame_count, 
 void TrackMedia::add_video_sink(NonnullRefPtr<VideoFrameSink> sink)
 {
     remove_detached_video_sinks();
-    sink->needs_key_frame = true;
     m_video_sinks.append(sink);
-    if (m_video_picture_source && sink->picture_subscription.on_subscribe) {
+    if (m_video_picture_source && sink->playback)
         sink->picture_subscription.subscribe(*m_video_picture_source);
-        return;
-    }
-    request_video_key_frame();
+    else if (m_encoded_video_source)
+        play_encoded_video_source_in(*sink);
+    else
+        ensure_video_encoders();
 }
 
 void TrackMedia::remove_video_sink(VideoFrameSink const& sink)
@@ -235,10 +244,9 @@ void TrackMedia::remove_video_sink(VideoFrameSink const& sink)
     stop_unwanted_video_encoders();
 }
 
-// A sink's owner may have been collected without removing it, which leaves it with nowhere to send its frames.
 void TrackMedia::remove_detached_video_sinks()
 {
-    if (m_video_sinks.remove_all_matching([](auto const& sink) { return !sink->on_frame; }))
+    if (m_video_sinks.remove_all_matching([](auto const& sink) { return sink->is_detached(); }))
         stop_unwanted_video_encoders();
 }
 
@@ -249,31 +257,18 @@ static Media::CodecID codec_for(VideoFrameSink const& sink)
 
 bool TrackMedia::encodes_for(VideoFrameSink const& sink, Media::CodecID codec) const
 {
-    return !sink.picture_subscription.on_subscribe && codec_for(sink) == codec;
+    return !sink.playback && codec_for(sink) == codec;
 }
 
-void TrackMedia::deliver_video_frame(EncodedVideoFrame const& frame)
+bool TrackMedia::gives_encoded_video_frames() const
 {
-    remove_detached_video_sinks();
-    auto is_rendering = !m_track->muted() && m_track->track_ready_state() == MediaStreamTrackState::Live;
-    auto key_frame_is_needed = false;
-    // A sink may remove itself, or add another, while it is given the frame.
-    auto sinks = m_video_sinks;
-    for (auto const& sink : sinks) {
-        if (!is_rendering) {
-            sink->needs_key_frame = true;
-            continue;
-        }
-        if (sink->needs_key_frame && !frame.is_key_frame) {
-            key_frame_is_needed = true;
-            continue;
-        }
-        sink->needs_key_frame = false;
-        if (sink->on_frame)
-            sink->on_frame(frame);
-    }
-    if (key_frame_is_needed)
-        request_video_key_frame();
+    return !m_track->muted() && m_track->track_ready_state() == MediaStreamTrackState::Live;
+}
+
+void TrackMedia::play_encoded_video_source_in(VideoFrameSink& sink)
+{
+    if (sink.playback)
+        sink.encoded_video_playback = make<EncodedVideoSource::Playback>(*m_encoded_video_source, *sink.playback, gives_encoded_video_frames());
 }
 
 void TrackMedia::request_video_key_frame()
@@ -296,6 +291,9 @@ void TrackMedia::set_encoded_video_source(NonnullRefPtr<EncodedVideoSource> sour
         previous_source->remove_track(*m_track);
     m_encoded_video_source = source;
     source->add_track(*m_track);
+    for (auto const& sink : m_video_sinks)
+        play_encoded_video_source_in(*sink);
+    notify_video_sinks_of_output_change();
 }
 
 void TrackMedia::set_video_picture_source(NonnullRefPtr<VideoPictureSource> source)
@@ -308,9 +306,11 @@ void TrackMedia::set_video_picture_source(NonnullRefPtr<VideoPictureSource> sour
 
 Optional<Gfx::IntSize> TrackMedia::video_picture_size() const
 {
-    if (!m_video_picture_source)
-        return m_picture_size_of_source_left_behind;
-    return m_video_picture_source->picture_size();
+    if (m_video_picture_source)
+        return m_video_picture_source->picture_size();
+    if (m_encoded_video_source)
+        return m_encoded_video_source->picture_size();
+    return m_picture_size_of_source_left_behind;
 }
 
 // A sender takes a track's video encoded, and says which codec it sends.
@@ -322,7 +322,7 @@ void TrackMedia::ensure_video_encoders()
         return;
     for (auto const& sink : m_video_sinks) {
         auto codec = codec_for(sink);
-        if (sink->picture_subscription.on_subscribe || m_video_encoders.contains(codec))
+        if (sink->playback || m_video_encoders.contains(codec))
             continue;
         m_video_encoders.set(codec, VideoTrackEncoder::create(codec, *m_video_picture_source));
     }

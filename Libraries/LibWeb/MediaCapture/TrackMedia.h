@@ -26,6 +26,7 @@
 #include <LibMediaCodecs/CodecID.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/MediaCapture/AudioTrackSource.h>
+#include <LibWeb/MediaCapture/EncodedVideoSource.h>
 #include <LibWeb/MediaCapture/VideoPictureSource.h>
 
 namespace Web::MediaCapture {
@@ -70,29 +71,38 @@ private:
     Vector<float> m_scratch;
 };
 
-class EncodedVideoSource;
 class VideoTrackEncoder;
 
-// One frame of a video track, as its source encoded it, or as the track encoded a picture its source gave.
-struct EncodedVideoFrame {
-    Media::CodecID codec_id { Media::CodecID::Unknown };
-    bool is_key_frame { false };
-    MonotonicTime captured_at;
-    ReadonlyBytes data;
-};
-
-// Receives a track's video on the main thread, starting from a key frame and without gaps that would keep the frames
-// from being decoded.
+// What a track's video goes to: a playback that shows it, or a sender that takes it in a codec. The main thread connects
+// the two, and the video doesn't pass through here.
 struct VideoFrameSink final : public RefCounted<VideoFrameSink> {
-    Function<void(EncodedVideoFrame const&)> on_frame;
+    VideoFrameSink();
+    ~VideoFrameSink();
+
+    // What shows the video. A sender's sink has none.
+    RefPtr<MediaClient::RemoteLiveSource> playback;
+    // How the playback gets the video, from a source that gives pictures or from one that gives it encoded.
     VideoPictureSource::Subscription picture_subscription;
-    // Set while the frames since the last key frame have not all been delivered.
-    bool needs_key_frame { true };
-    // The codec the sink takes frames in, from a track that encodes for its sinks; any, if there is none. Set before
-    // the sink is added to a track. A track that carries frames as its source encoded them gives every sink those.
+    OwnPtr<EncodedVideoSource::Playback> encoded_video_playback;
+    // The codec that a sender takes the video in, from a track that encodes for its sinks. Set before the sink is added
+    // to a track.
     Optional<Media::CodecID> codec;
-    // Called when the track's output is enabled or disabled, or it is muted, unmuted or ended.
+    // Called when the track's output is enabled or disabled, it is muted, unmuted or ended, or its source changes.
     Function<void()> on_output_change;
+
+    // The sink's owner may have been collected without removing it from the track.
+    bool is_detached() const { return m_is_detached; }
+    void detach()
+    {
+        picture_subscription.unsubscribe();
+        picture_subscription.on_subscribe = nullptr;
+        encoded_video_playback = nullptr;
+        on_output_change = nullptr;
+        m_is_detached = true;
+    }
+
+private:
+    bool m_is_detached { false };
 };
 
 // Carries the media of a track from its source to its sinks. The track owns it.
@@ -129,18 +139,19 @@ public:
     void add_audio_sink(NonnullRefPtr<AudioFrameSink>);
     void remove_audio_sink(AudioFrameSink const&);
 
+    AudioFrameFanout& audio_fanout() { return m_audio_fanout; }
     void deliver_audio_frames(float const* samples, size_t frame_count, u8 channel_count, u32 sample_rate, MonotonicTime captured_at);
 
     void add_video_sink(NonnullRefPtr<VideoFrameSink>);
     void remove_video_sink(VideoFrameSink const&);
-    void deliver_video_frame(EncodedVideoFrame const&);
     // Asks the source for a key frame, for a sink that can't decode what it is given without one.
     void request_video_key_frame();
     void notify_video_sinks_of_output_change();
     // The encoder that encodes the track's pictures for the sinks that take the codec, while the track gives any.
     Optional<u64> video_encoder_id(Media::CodecID) const;
-    // Makes the track one of a source that gives frames already encoded, which the track passes on to its sinks.
+    // Makes the track one of a source that gives frames already encoded.
     void set_encoded_video_source(NonnullRefPtr<EncodedVideoSource>);
+    EncodedVideoSource* encoded_video_source() const { return m_encoded_video_source.ptr(); }
 
     void set_video_picture_source(NonnullRefPtr<VideoPictureSource>);
     VideoPictureSource* video_picture_source() const { return m_video_picture_source.ptr(); }
@@ -167,6 +178,8 @@ private:
     void ensure_video_encoders();
     void stop_unwanted_video_encoders();
     void remove_detached_video_sinks();
+    bool gives_encoded_video_frames() const;
+    void play_encoded_video_source_in(VideoFrameSink&);
 
     GC::Ptr<MediaStreamTrack> m_track;
 

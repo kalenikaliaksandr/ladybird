@@ -38,6 +38,7 @@
 #include <LibWeb/ServiceWorker/CacheStorage.h>
 #include <LibWeb/ServiceWorker/HandleFetch.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerContainer.h>
+#include <LibWeb/WebRTC/MediaThread.h>
 #include <LibWeb/WebRTC/RTCRtpScriptTransformer.h>
 #include <LibWeb/WebRTC/RTCTransformEvent.h>
 #include <WebContent/Worker/ConnectionFromClient.h>
@@ -586,7 +587,6 @@ void ConnectionFromClient::rtc_transform_init(u64 transform_id, Web::HTML::Seria
 void ConnectionFromClient::rtc_transform_teardown(u64 transform_id)
 {
     m_pending_transform_inits.remove(transform_id);
-    m_transforms_of_senders.remove(transform_id);
 
     // The worker's script may hold on to the transformer, but nothing it writes has anywhere to go anymore.
     if (auto transformer = m_transformers.take(transform_id); transformer.has_value())
@@ -614,13 +614,13 @@ void ConnectionFromClient::run_transform_init(u64 transform_id, Web::HTML::Seria
     }
     m_transformers.set(transform_id, GC::make_root(*transformer));
 
-    auto write_encoded_data = GC::create_function(GC::Heap::the(), GC::captures(NonnullRefPtr { *m_dedicated_worker_thread_link }, transform_id), [](auto& link, auto& transform_id, ErrorOr<Web::WebRTC::EncodedFrame> written) {
+    auto write_encoded_data = GC::create_function(GC::Heap::the(), GC::captures(transform_id), [](auto& transform_id, ErrorOr<Web::WebRTC::EncodedFrame> written) {
         if (written.is_error()) {
             dbgln_if(WEBRTC_DEBUG, "worker: write algorithm got no frame for id={}: {}", transform_id, written.error());
             return;
         }
         dbgln_if(WEBRTC_DEBUG, "worker: write algorithm received frame id={}", transform_id);
-        link->did_write_rtc_transform_encoded_frame(transform_id, written.release_value());
+        Web::WebRTC::MediaThread::take_transformed_frame(transform_id, written.value());
     });
     transformer->set_write_encoded_data_algorithm(write_encoded_data);
 
@@ -643,8 +643,6 @@ void ConnectionFromClient::rtc_transform_encoded_frame(u64 transform_id, Web::We
         return;
     }
     auto transformer = *entry;
-    if (encoded_frame.sender_pipeline != 0)
-        m_transforms_of_senders.set(transform_id);
     dbgln_if(WEBRTC_DEBUG, "worker: rtc_transform_encoded_frame id={} ssrc={} seq={} len={}", transform_id, encoded_frame.ssrc, encoded_frame.sequence_number, encoded_frame.payload.size());
 
     if (!m_worker_host || !m_worker_host->global_scope())

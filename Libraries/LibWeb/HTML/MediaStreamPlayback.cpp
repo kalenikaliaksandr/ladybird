@@ -49,12 +49,8 @@ MediaStreamPlayback::~MediaStreamPlayback()
     // sinks are only switched off here. Owners stop() beforehand to let go of them properly.
     for (auto& subscription : m_subscriptions) {
         subscription.audio_subscription = nullptr;
-        if (subscription.video_sink) {
-            subscription.video_sink->on_frame = nullptr;
-            subscription.video_sink->picture_subscription.unsubscribe();
-            subscription.video_sink->picture_subscription.on_subscribe = nullptr;
-            subscription.video_sink->on_output_change = nullptr;
-        }
+        if (subscription.video_sink)
+            subscription.video_sink->detach();
     }
 }
 
@@ -202,9 +198,7 @@ void MediaStreamPlayback::subscribe(MediaCapture::MediaStreamTrack& track)
     }
 
     auto sink = adopt_ref(*new MediaCapture::VideoFrameSink);
-    sink->on_frame = [live_source](MediaCapture::EncodedVideoFrame const& frame) {
-        live_source->push_video_frame(frame.codec_id, frame.is_key_frame, frame.captured_at, frame.data);
-    };
+    sink->playback = live_source;
     sink->picture_subscription.on_subscribe = [live_source](MediaClient::RemoteLivePictureSource const& source) {
         live_source->play_picture_source(source);
     };
@@ -235,10 +229,7 @@ void MediaStreamPlayback::detach_sinks_from_track(Subscription& subscription)
     auto track = subscription.track.ptr();
     subscription.audio_subscription = nullptr;
     if (auto sink = move(subscription.video_sink)) {
-        sink->on_frame = nullptr;
-        sink->picture_subscription.unsubscribe();
-        sink->picture_subscription.on_subscribe = nullptr;
-        sink->on_output_change = nullptr;
+        sink->detach();
         if (track)
             track->media().remove_video_sink(*sink);
     }

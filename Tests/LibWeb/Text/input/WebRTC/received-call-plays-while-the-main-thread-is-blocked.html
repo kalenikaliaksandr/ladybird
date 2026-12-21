@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script src="loopback-call.js"></script>
+<video></video>
+<script>
+    asyncTest(async done => {
+        let stream, caller, callee;
+        try {
+            await internals.setPermission("microphone", "granted");
+            await internals.setPermission("camera", "granted");
+            stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+            caller = new RTCPeerConnection();
+            callee = new RTCPeerConnection();
+            connectCandidates(caller, callee);
+            const received = new MediaStream();
+            callee.ontrack = ({ track, receiver }) => {
+                received.addTrack(track);
+            };
+            for (const track of stream.getTracks())
+                caller.addTrack(track, stream);
+            await negotiate(caller, callee);
+            await waitForCondition(() => received.getTracks().length === 2);
+
+            internals.setAutoplayPolicy("allow-audio-and-video");
+            const video = document.querySelector("video");
+            video.srcObject = received;
+            await video.play();
+            const heard = () => internals.tabIsHeardPlayingAudio();
+            const framesShown = () => video.getVideoPlaybackQuality().totalVideoFrames;
+            println(`audio is heard: ${await waitForCondition(heard)}`);
+            println(`video is shown: ${await waitForCondition(() => framesShown() > 5)}`);
+
+            // A tab that goes quiet still counts as heard for half a second.
+            const framesShownBefore = framesShown();
+            blockMainThread(1500);
+            println(`audio was heard while the main thread was blocked: ${heard()}`);
+            println(`video was shown while the main thread was blocked: ${framesShown() - framesShownBefore > 10}`);            video.srcObject = null;
+        } catch (error) {
+            println(`FAIL: ${error}`);
+        } finally {
+            caller?.close();
+            callee?.close();
+            stream?.getTracks().forEach(track => track.stop());
+            done();
+        }
+    });
+</script>

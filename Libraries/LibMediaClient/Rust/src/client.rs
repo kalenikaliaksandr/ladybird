@@ -272,6 +272,10 @@ impl Client {
         self.dispatcher.dispatch_arrived(&mut handler);
     }
 
+    pub(crate) fn connection(&self) -> Arc<ServerConnection> {
+        Arc::clone(&self.connection)
+    }
+
     pub(crate) fn post<M: EndpointMessage<Endpoint = media_server::Endpoint>>(&self, message: M) {
         let _ = self.try_post(message);
     }

@@ -9,6 +9,8 @@
 
 use std::ffi::c_void;
 
+use libmedia_rust::codec_id::{ALL_CODEC_IDS, CodecID};
+
 use crate::web_audio::control_message::FfiSharedCppObject;
 use crate::web_audio::rendering::node_message::SharedCppObject;
 
@@ -35,7 +37,7 @@ pub(super) fn hand_frame_to_worker(worker: &SharedCppObject, transform_id: u64, 
     unsafe { web_rtc_media_thread_transform_frame(worker.pointer, transform_id, frame) };
 }
 
-/// What a sender does with the frames of its track. A script transform that has no worker to run in drops them.
+/// What a sender or a receiver does with its frames. A script transform that has no worker to run in drops them.
 #[repr(C)]
 pub struct FfiFrameTransform {
     has_transform: bool,
@@ -62,7 +64,7 @@ impl FfiFrameTransform {
     }
 }
 
-/// A frame on its way to a script transform, lent for a call.
+/// A frame on its way to a script transform or back, lent for a call.
 #[repr(C)]
 pub struct FfiTransformableFrame<'a> {
     pub(super) payload: ak::Span<'a, u8>,
@@ -81,4 +83,52 @@ pub struct FfiTransformableVideo {
     pub(super) codec: u8,
     pub(super) is_key_frame: bool,
     pub(super) frame_id: u64,
+    pub(super) receiver_id: u64,
+}
+
+/// A frame that has been through the transform of its sender or receiver, if there is one.
+pub(super) struct TransformedFrame {
+    pub(super) payload: Vec<u8>,
+    pub(super) ssrc: u32,
+    pub(super) payload_type: u8,
+    pub(super) rtp_timestamp: u32,
+    /// Which of a sender's tracks the frame is from, if it says. An audio frame doesn't.
+    pub(super) sender_pipeline: Option<u64>,
+    pub(super) video: Option<TransformedVideo>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct TransformedVideo {
+    pub(super) codec: CodecID,
+    pub(super) is_key_frame: bool,
+    pub(super) frame_id: u64,
+    pub(super) receiver_id: u64,
+}
+
+pub(super) fn codec_from_ffi(codec: u8) -> Option<CodecID> {
+    ALL_CODEC_IDS.into_iter().find(|&candidate| candidate as u8 == codec)
+}
+
+impl TransformedFrame {
+    /// Copies the frame. None for one that says it is video but not in a codec there is.
+    pub(super) fn from_ffi(frame: &FfiTransformableFrame<'_>) -> Option<Self> {
+        let video = if frame.is_video {
+            Some(TransformedVideo {
+                codec: codec_from_ffi(frame.video.codec)?,
+                is_key_frame: frame.video.is_key_frame,
+                frame_id: frame.video.frame_id,
+                receiver_id: frame.video.receiver_id,
+            })
+        } else {
+            None
+        };
+        Some(Self {
+            payload: frame.payload.as_slice().to_vec(),
+            ssrc: frame.ssrc,
+            payload_type: frame.payload_type,
+            rtp_timestamp: frame.rtp_timestamp,
+            sender_pipeline: (frame.sender_pipeline != 0).then_some(frame.sender_pipeline),
+            video,
+        })
+    }
 }

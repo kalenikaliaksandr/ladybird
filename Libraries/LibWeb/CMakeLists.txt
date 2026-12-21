@@ -359,7 +359,6 @@ set(SOURCES
     Loader/ResourceLoader.cpp
     Loader/SourceHighlighter.cpp
     MathML/MathMLElement.cpp
-    MediaClient/AudioDecoder.cpp
     MediaClient/Client.cpp
     MediaClient/RemoteAudioEncoder.cpp
     MediaClient/RemoteLiveAudioSource.cpp
@@ -368,7 +367,6 @@ set(SOURCES
     MediaClient/RemoteMediaStream.cpp
     MediaClient/RemotePlaybackManager.cpp
     MediaClient/RemoteVideoEncoder.cpp
-    MediaClient/StreamFormatTracker.cpp
     MediaCapture/AudioTrackSource.cpp
     MediaCapture/BlackVideoSource.cpp
     MediaCapture/CameraVideoSource.cpp

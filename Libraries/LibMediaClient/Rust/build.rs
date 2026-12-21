@@ -14,9 +14,8 @@ const ENDPOINTS: [(&str, &str); 2] = [
     ("Services/MediaServer", "MediaServer"),
 ];
 
-// The files that declare the C ABI and its types: the client's, the shared vocabulary that crosses as it is, and the
-// decoder that C++ holds by a handle.
-const FFI_SOURCES: [&str; 19] = [
+// The files that declare the C ABI and its types: the client's, and the shared vocabulary that crosses as it is.
+const FFI_SOURCES: [&str; 17] = [
     "src/ffi.rs",
     "src/client.rs",
     "src/connection.rs",
@@ -27,7 +26,6 @@ const FFI_SOURCES: [&str; 19] = [
     "src/remote_media_stream.rs",
     "src/remote_playback_manager.rs",
     "src/remote_video_encoder.rs",
-    "../../LibMedia/Rust/src/codecs/stream_format_tracker.rs",
     "../../LibMedia/Rust/src/decoder_error.rs",
     "../../LibMedia/Rust/src/media_support.rs",
     "../../LibMedia/Rust/src/playback_debug_info.rs",
@@ -35,7 +33,6 @@ const FFI_SOURCES: [&str; 19] = [
     "../../LibMedia/Rust/src/playback_states/playback_state.rs",
     "../../LibMedia/Rust/src/track.rs",
     "../../LibMedia/Rust/src/track_type.rs",
-    "../../LibMediaCodecs/Rust/src/ffmpeg/ffmpeg_audio_decoder.rs",
 ];
 
 pub fn generate_ffi_header(manifest_dir: &Path, out_dir: &Path) {
@@ -57,9 +54,6 @@ pub fn generate_ffi_header(manifest_dir: &Path, out_dir: &Path) {
             "LibIPC/RawAttachment.h".to_string(),
             "LibIPC/TransportHandleFFI.h".to_string(),
         ],
-        after_includes: Some(
-            "namespace Audio {\nclass SampleSpecification;\n}\n\nnamespace Media {\nclass AudioBlock;\n}".to_string(),
-        ),
         usize_is_size_t: true,
         namespaces: Some(vec!["MediaClient".to_string(), "RustFFI".to_string()]),
         ..cbindgen::Config::default()
@@ -68,8 +62,6 @@ pub fn generate_ffi_header(manifest_dir: &Path, out_dir: &Path) {
         ("Span", "AK::ReadonlySpan"),
         ("FfiTransportHandle", "LadybirdIPCTransportHandle"),
         ("RawAttachment", "IPC::RawAttachment"),
-        ("SampleSpecification", "Audio::SampleSpecification"),
-        ("AudioBlock", "Media::AudioBlock"),
         (
             "DurationRepresentation",
             "AK::SharedMemoryCodec<AK::Duration>::Representation",

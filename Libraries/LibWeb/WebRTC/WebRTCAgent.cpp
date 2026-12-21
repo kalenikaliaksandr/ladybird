@@ -144,8 +144,6 @@ void WebRTCAgent::wire_event_handlers()
     ROUTE_PC_EVENT(on_negotiation_needed_event, on_negotiation_needed_received);
     ROUTE_PC_EVENT(on_track_event, on_remote_track_added);
     ROUTE_PC_EVENT(on_track_ended_event, on_remote_track_ended);
-    ROUTE_PC_EVENT(on_encoded_audio_frame_event, on_encoded_audio_frame_received);
-    ROUTE_PC_EVENT(on_encoded_video_frame_event, on_encoded_video_frame_received);
     ROUTE_PC_EVENT(on_audio_track_added_event, on_sender_track_ready);
     ROUTE_PC_EVENT(on_video_track_added_event, on_sender_track_ready);
     ROUTE_PC_EVENT(on_video_sender_codec_event, on_video_sender_codec);

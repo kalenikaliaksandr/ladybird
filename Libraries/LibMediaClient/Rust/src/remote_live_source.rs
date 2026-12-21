@@ -6,6 +6,7 @@
 
 use crate::callback_slot::CallbackSlot;
 use crate::client::{Client, media_server_gone_error};
+use crate::connection::ServerConnection;
 use crate::ipc_types::media_server;
 use crate::promise::Promise;
 use crate::remote_live_audio_source::RemoteLiveAudioSource;
@@ -18,6 +19,7 @@ use libmedia_rust::decoder_error::{DecoderError, DecoderErrorCategory};
 use libmedia_rust::track::Track;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 pub type AddedPromise = Promise<Track, DecoderError>;
 pub type KeyframeNeededCallback = Rc<dyn Fn()>;
@@ -33,6 +35,26 @@ pub struct RemoteLiveSource {
 
     // The video that the source is given can't be decoded until it includes a keyframe.
     on_keyframe_needed: CallbackSlot<KeyframeNeededCallback>,
+}
+
+// Gives a live source video from any thread.
+pub struct EncodedVideoPoster {
+    connection: Arc<ServerConnection>,
+    session_id: u64,
+    source_id: u64,
+}
+
+impl EncodedVideoPoster {
+    pub fn post(&self, codec_id: CodecID, is_keyframe: bool, captured_at: MonotonicTime, data: Vec<u8>) {
+        let _ = self.connection.post(media_server::messages::AddToLiveVideoSource {
+            session_id: self.session_id,
+            source_id: self.source_id,
+            codec_id,
+            is_keyframe,
+            captured_at,
+            data,
+        });
+    }
 }
 
 impl RemoteLiveSource {
@@ -95,17 +117,13 @@ impl RemoteLiveSource {
         }
     }
 
-    pub fn push_video_frame(&self, codec_id: CodecID, is_keyframe: bool, captured_at: MonotonicTime, data: &[u8]) {
-        if self.can_send() {
-            self.send(media_server::messages::AddToLiveVideoSource {
-                session_id: self.session_id,
-                source_id: self.id,
-                codec_id,
-                is_keyframe,
-                captured_at,
-                data: data.to_vec(),
-            });
-        }
+    // What gives the source its video, if that comes already encoded. None once the media server is gone.
+    pub fn encoded_video_poster(&self) -> Option<EncodedVideoPoster> {
+        self.client.borrow().as_ref().map(|client| EncodedVideoPoster {
+            connection: client.connection(),
+            session_id: self.session_id,
+            source_id: self.id,
+        })
     }
 
     pub fn play_audio_source(

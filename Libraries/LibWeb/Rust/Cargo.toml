@@ -31,6 +31,7 @@ libipc_rust = { path = "../../LibIPC/Rust" }
 libjs_abi = { path = "../../LibJS/ABI" }
 libmedia_rust = { path = "../../LibMedia/Rust" }
 libmediaclient_rust = { path = "../../LibMediaClient/Rust" }
+libmediadecoders_rust = { path = "../../LibMediaCodecs/Rust", default-features = false }
 libregex_compiler = { path = "../../LibRegex/Compiler/Rust" }
 libregex_rust = { path = "../../LibRegex/Rust", default-features = false }
 libtextcodec_rust = { path = "../../LibTextCodec/Rust" }

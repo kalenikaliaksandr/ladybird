@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script src="loopback-call.js"></script>
+<script src="../MediaCapture/canvas-capture.js"></script>
+<script>
+    asyncTest(async done => {
+        const connections = [];
+        const connect = () => {
+            const caller = new RTCPeerConnection();
+            const callee = new RTCPeerConnection();
+            connections.push(caller, callee);
+            connectCandidates(caller, callee);
+            return [caller, callee];
+        };
+        const callWith = async stream => {
+            const [caller, callee] = connect();
+            const received = new MediaStream();
+            callee.ontrack = ({ track }) => received.addTrack(track);
+            for (const track of stream.getTracks())
+                caller.addTrack(track, stream);
+            await negotiate(caller, callee);
+            await waitForCondition(() => received.getTracks().length === 2);
+            return [callee, received];
+        };
+        let stream;
+        try {
+            await internals.setPermission("microphone", "granted");
+            await internals.setPermission("camera", "granted");
+            stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+            const [, received] = await callWith(stream);
+            const [callee, receivedInTurn] = await callWith(received);
+            println(`audio arrives: ${await packetsArrive(callee, "audio")}`);
+            println(`video arrives: ${await packetsArrive(callee, "video")}`);
+
+            const { audio, video } = await packetsReceivedWhileMainThreadIsBlocked(callee);
+            println(`audio kept arriving while the main thread was blocked: ${audio > 40}`);
+            println(`video kept arriving while the main thread was blocked: ${video > 10}`);
+
+            const [track] = received.getVideoTracks();
+            const { width, height } = stream.getVideoTracks()[0].getSettings();
+            const player = await playCanvas(new MediaStream(receivedInTurn.getVideoTracks()));
+            println(`plays at the camera's size: ${player.videoWidth === width && player.videoHeight === height}`);
+            track.enabled = false;
+            const showsBlack = () => {
+                const canvas = document.createElement("canvas");
+                canvas.width = canvas.height = 1;
+                const context = canvas.getContext("2d");
+                context.drawImage(player, 0, 0, 1, 1);
+                return context.getImageData(0, 0, 1, 1).data.slice(0, 3).every(channel => channel < 20);
+            };
+            println(`shows black once the received track is disabled: ${await waitForCondition(showsBlack)}`);
+            println(`still plays at the camera's size: ${player.videoWidth === width && player.videoHeight === height}`);
+            track.enabled = true;
+            println(`shows the camera once it is enabled again: ${await waitForCondition(() => !showsBlack())}`);
+        } catch (error) {
+            println(`FAIL: ${error}`);
+        } finally {
+            connections.forEach(connection => connection.close());
+            stream?.getTracks().forEach(track => track.stop());
+            done();
+        }
+    });
+</script>

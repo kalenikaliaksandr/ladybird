@@ -9,6 +9,7 @@
 #include <LibWeb/MediaCapture/EncodedVideoSource.h>
 #include <LibWeb/MediaCapture/MediaStream.h>
 #include <LibWeb/MediaCapture/MediaStreamTrack.h>
+#include <LibWeb/WebRTC/MediaThread.h>
 #include <LibWeb/WebRTC/RTCRtpReceiver.h>
 #include <LibWeb/WebRTC/RTCRtpScriptTransform.h>
 
@@ -17,6 +18,7 @@ namespace Web::WebRTC {
 extern "C" {
 // Defined in Bindings/Rust/src/web_rtc/rtc_rtp_receiver.rs.
 RTCRtpReceiver* web_rust_rtc_rtp_receiver_create(Bindings::MediaStreamTrackKind);
+void web_rust_rtc_rtp_receiver_set_id(RTCRtpReceiver*, u64 receiver_id);
 MediaCapture::MediaStreamTrack* web_rust_rtc_rtp_receiver_track(RTCRtpReceiver const*);
 void web_rust_rtc_rtp_receiver_received_frame(RTCRtpReceiver*, u32 ssrc, u32 rtp_timestamp, ReadonlySpan<u32> csrcs, i32 audio_level, ReadonlyBytes csrc_levels);
 void web_rust_rtc_rtp_receiver_delivered_frame(RTCRtpReceiver*, u32 ssrc, u32 rtp_timestamp, double timestamp);
@@ -29,12 +31,18 @@ void web_rust_rtc_rtp_receiver_set_encoded_video_source(RTCRtpReceiver*, MediaCa
 
 // Called by Bindings/Rust/src/web_rtc/rtc_rtp_receiver.rs.
 u64 web_rtc_rtp_receiver_currently_running_task();
+void web_rtc_rtp_receiver_on_transform_changed(RTCRtpReceiver const*, u64 receiver_id);
 void web_rtc_rtp_receiver_release_encoded_video_source(MediaCapture::EncodedVideoSource*);
 }
 
 GC::Ref<RTCRtpReceiver> RTCRtpReceiver::create(Bindings::MediaStreamTrackKind kind)
 {
     return *web_rust_rtc_rtp_receiver_create(kind);
+}
+
+void RTCRtpReceiver::set_receiver_id(u64 receiver_id)
+{
+    web_rust_rtc_rtp_receiver_set_id(this, receiver_id);
 }
 
 GC::Ref<MediaCapture::MediaStreamTrack> RTCRtpReceiver::track() const
@@ -90,6 +98,11 @@ u64 web_rtc_rtp_receiver_currently_running_task()
 {
     auto task_id = HTML::main_thread_event_loop().currently_running_task_id();
     return task_id.has_value() ? task_id->value() : 0;
+}
+
+void web_rtc_rtp_receiver_on_transform_changed(RTCRtpReceiver const* receiver, u64 receiver_id)
+{
+    MediaThread::set_receiver_transform(receiver_id, *receiver);
 }
 
 void web_rtc_rtp_receiver_release_encoded_video_source(MediaCapture::EncodedVideoSource* source)

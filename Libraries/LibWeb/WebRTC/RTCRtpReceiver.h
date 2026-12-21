@@ -31,6 +31,9 @@ class RTCRtpReceiver final : public Bindings::RustInterfaceCell {
 public:
     [[nodiscard]] static GC::Ref<RTCRtpReceiver> create(Bindings::MediaStreamTrackKind);
 
+    // What the WebRTCClient calls the source that the receiver receives.
+    void set_receiver_id(u64);
+
     GC::Ref<MediaCapture::MediaStreamTrack> track() const;
 
     void received_frame(u32 ssrc, u32 rtp_timestamp, ReadonlySpan<u32> csrcs, Optional<u8> audio_level = {}, ReadonlyBytes csrc_levels = {});

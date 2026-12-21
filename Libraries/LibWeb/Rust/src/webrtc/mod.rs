@@ -6,6 +6,8 @@
 
 mod ffi;
 mod media_thread;
+mod receiver;
 mod router;
 mod sender;
 mod transform;
+mod video_source;

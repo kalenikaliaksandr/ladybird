@@ -76,11 +76,6 @@ void RemoteLiveSource::play_audio_source(RemoteLiveAudioSource const& source, u3
     RustFFI::media_client_live_source_play_audio_source(m_source, &source.rust_source(), sample_rate, channel_count, code_units_of(label).span());
 }
 
-void RemoteLiveSource::push_video_frame(Media::CodecID codec_id, bool is_keyframe, MonotonicTime captured_at, ReadonlyBytes data)
-{
-    RustFFI::media_client_live_source_push_video_frame(m_source, to_underlying(codec_id), is_keyframe, captured_at.nanoseconds(), data);
-}
-
 void RemoteLiveSource::play_picture_source(RemoteLivePictureSource const& source)
 {
     RustFFI::media_client_live_source_play_picture_source(m_source, &source.rust_source());

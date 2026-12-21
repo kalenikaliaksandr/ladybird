@@ -6,7 +6,7 @@
 
 //! RTCRtpReceiver, https://w3c.github.io/webrtc-pc/#rtcrtpreceiver-interface
 //!
-//! NB: C++ decodes the media of a receiver and gives it to its track, see WebRTC/RTCPeerConnection.cpp.
+//! NB: The media thread gives the media of a receiver to its track, see Rust/src/webrtc.
 
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
@@ -30,6 +30,8 @@ use crate::navigation_timing::performance_timing::estimated_monotonic_time_of_th
 unsafe extern "C" {
     /// The ID of the task that the main thread's event loop is running, or 0 if it is running none.
     safe fn web_rtc_rtp_receiver_currently_running_task() -> u64;
+    /// Has the media thread pass the frames of the receiver through its current transform.
+    fn web_rtc_rtp_receiver_on_transform_changed(receiver: *mut c_void, receiver_id: u64);
     /// Lets go of a reference to a MediaCapture::EncodedVideoSource.
     fn web_rtc_rtp_receiver_release_encoded_video_source(source: NonNull<c_void>);
 }
@@ -75,6 +77,9 @@ impl Drop for CppEncodedVideoSource {
 // https://w3c.github.io/webrtc-pc/#rtcrtpreceiver-interface
 #[derive(Trace)]
 pub(crate) struct RTCRtpReceiver {
+    /// What the WebRTCClient calls the source that the receiver receives, once there is one.
+    #[gc(untraced)]
+    receiver_id: Cell<Option<u64>>,
     #[gc(untraced)]
     pending_frames: RefCell<VecDeque<FrameSources>>,
     #[gc(untraced)]
@@ -105,6 +110,7 @@ impl RTCRtpReceiver {
     fn create(vm: &Vm, kind: MediaStreamTrackKind) -> Ref<Self> {
         let track = MediaStreamTrack::create(vm, kind, Utf16String::default(), false);
         allocate(vm, |_| Self {
+            receiver_id: Cell::new(None),
             pending_frames: RefCell::default(),
             contributing_sources: RefCell::default(),
             synchronization_sources: RefCell::default(),
@@ -194,17 +200,21 @@ impl RTCRtpReceiver {
 
     /// https://w3c.github.io/webrtc-encoded-transform/#dom-rtcrtpreceiver-transform
     pub(crate) fn set_transform(
-        &self,
+        this: &Ref<Self>,
         _: &BrandedCallContext<'_>,
         value: Option<RTCRtpReceiverTransform>,
     ) -> WebIdlResult<()> {
         if let Some(RTCRtpReceiverTransform::RTCRtpScriptTransform(new_script_transform)) = value {
             new_script_transform.take_owner()?;
         }
-        if let Some(old_script_transform) = self.script_transform() {
+        if let Some(old_script_transform) = this.script_transform() {
             old_script_transform.detach();
         }
-        self.transform.set(value);
+        this.transform.set(value);
+        if let Some(receiver_id) = this.receiver_id.get() {
+            // SAFETY: The receiver is live.
+            unsafe { web_rtc_rtp_receiver_on_transform_changed(cell_into_abi(*this), receiver_id) };
+        }
         Ok(())
     }
 
@@ -243,6 +253,14 @@ impl RTCRtpReceiver {
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_rtc_rtp_receiver_create(kind: MediaStreamTrackKind) -> *mut c_void {
     cell_into_abi(RTCRtpReceiver::create(Vm::of_this_thread(), kind))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_rtc_rtp_receiver_set_id(receiver: &InterfaceCell, receiver_id: u64) {
+    receiver
+        .implementation::<RTCRtpReceiver>()
+        .receiver_id
+        .set(Some(receiver_id));
 }
 
 #[unsafe(no_mangle)]

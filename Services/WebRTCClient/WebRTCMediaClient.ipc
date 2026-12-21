@@ -1,6 +1,12 @@
 // What WebRTCClient sends the renderer's media thread, past its main thread.
 endpoint WebRTCMediaClient
 {
+    on_encoded_audio_frame(u64 pc_id, u64 receiver_id, u32 ssrc, Vector<u32> csrcs, Optional<u8> audio_level, Vector<u8> csrc_levels, u32 rtp_timestamp, u16 sequence_number, u8 payload_type, ByteBuffer payload) =|
+
+    // A whole frame of a received video track, in the codec's bitstream format. Frames that couldn't be decoded, for
+    // want of the frames they depend on, are left out.
+    on_encoded_video_frame(u64 pc_id, u64 receiver_id, u32 ssrc, Vector<u32> csrcs, u32 rtp_timestamp, u8 payload_type, String codec, bool is_key_frame, ByteBuffer payload) =|
+
     // The end receiving a sender's video can't go on decoding it without a key frame.
     on_key_frame_requested(u64 pc_id, u64 sender_id) =|
 }

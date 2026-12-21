@@ -293,31 +293,9 @@ void WorkerAgentParent::rtc_transform_init(u64 transform_id, SerializedTransferR
 
 void WorkerAgentParent::rtc_transform_teardown(u64 transform_id)
 {
-    m_transform_frame_callbacks.remove(transform_id);
     if (!m_dedicated_worker_thread_link)
         return;
     m_dedicated_worker_thread_link->rtc_transform_teardown(transform_id);
-}
-
-void WorkerAgentParent::rtc_transform_encoded_frame(u64 transform_id, WebRTC::EncodedFrame frame)
-{
-    if (!m_dedicated_worker_thread_link)
-        return;
-    m_dedicated_worker_thread_link->rtc_transform_encoded_frame(transform_id, move(frame));
-}
-
-void WorkerAgentParent::register_transform_frame_callback(u64 transform_id, TransformFrameWrittenCallback callback)
-{
-    m_transform_frame_callbacks.set(transform_id, move(callback));
-}
-
-void WorkerAgentParent::did_write_rtc_transform_encoded_frame(WorkerAgentOwnerToken owner_token, u64 transform_id, WebRTC::EncodedFrame frame)
-{
-    auto parent = worker_agent_parents().find(owner_token);
-    if (parent == worker_agent_parents().end())
-        return;
-    if (auto it = parent->value->m_transform_frame_callbacks.find(transform_id); it != parent->value->m_transform_frame_callbacks.end())
-        it->value(move(frame));
 }
 
 }

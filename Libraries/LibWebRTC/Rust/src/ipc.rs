@@ -34,6 +34,7 @@ pub use ipc_types::web_rtcclient_client::Message as ClientMessage;
 pub use ipc_types::web_rtcclient_client::messages as client;
 pub use ipc_types::web_rtcclient_server::Message as ServerMessage;
 pub use ipc_types::web_rtcclient_server::messages as server;
+pub use ipc_types::web_rtcmedia_client::Message as MediaClientMessage;
 pub use ipc_types::web_rtcmedia_client::messages as media_client;
 
 /// Converts a C++ `String` to a Rust one, replacing any lone surrogates it carries.

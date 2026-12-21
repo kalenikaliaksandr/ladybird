@@ -5,7 +5,8 @@
  */
 
 //! The thread that the encoded frames of the process's calls pass through, so that a page that keeps the main thread
-//! busy doesn't hold them up. The main thread says which encoder feeds which sender and never sees the frames.
+//! busy doesn't hold them up. The main thread says where the frames of each encoder and receiver go, and never sees
+//! them.
 
 use std::sync::OnceLock;
 use std::sync::mpsc::{Sender as JobSender, channel};

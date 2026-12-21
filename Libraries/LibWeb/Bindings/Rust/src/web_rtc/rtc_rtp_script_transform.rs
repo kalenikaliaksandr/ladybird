@@ -6,11 +6,10 @@
 
 //! RTCRtpScriptTransform, https://w3c.github.io/webrtc-encoded-transform/#rtcrtpscripttransform
 //!
-//! NB: C++ passes the frames to the worker and back, see WebRTC/RTCRtpScriptTransform.cpp.
+//! NB: The media thread passes the frames to the worker and back, see Rust/src/webrtc.
 
-use core::cell::{Cell, RefCell};
+use core::cell::Cell;
 use core::ffi::c_void;
-use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use libjs_rust::api::{MarkedVec, Trace, Value};
@@ -32,7 +31,6 @@ unsafe extern "C" {
     fn web_rtc_rtp_script_transform_init(agent: *mut c_void, transform_id: u64, serialized_options: *mut c_void);
     /// Releases the transformer of the transform in the worker that the WorkerAgentParent runs.
     fn web_rtc_rtp_script_transform_teardown(agent: *mut c_void, transform_id: u64);
-    fn web_rtc_rtp_script_transform_release_frame_written_callback(callback: NonNull<c_void>);
 }
 
 // https://w3c.github.io/webrtc-encoded-transform/#enumdef-rtcrtpscripttransformtype
@@ -67,16 +65,6 @@ pub(crate) enum RTCRtpReceiverTransform {
     RTCRtpScriptTransform(Ref<RTCRtpScriptTransform>),
 }
 
-/// A reference to a C++ callback that is given the frames that the worker writes, which this owns.
-struct CppFrameWrittenCallback(NonNull<c_void>);
-
-impl Drop for CppFrameWrittenCallback {
-    fn drop(&mut self) {
-        // SAFETY: This owns the reference.
-        unsafe { web_rtc_rtp_script_transform_release_frame_written_callback(self.0) };
-    }
-}
-
 // https://w3c.github.io/webrtc-encoded-transform/#rtcrtpscripttransform
 #[derive(Trace)]
 pub(crate) struct RTCRtpScriptTransform {
@@ -94,15 +82,10 @@ pub(crate) struct RTCRtpScriptTransform {
     /// The ID under which the worker knows the transformer of the transform.
     #[gc(untraced)]
     transform_id: u64,
-    /// Whether the agent of the worker was told where the frames that the worker writes go.
-    #[gc(untraced)]
-    callback_registered: Cell<bool>,
     #[gc(untraced)]
     has_owner: Cell<bool>,
     #[gc(untraced)]
     detached: Cell<bool>,
-    #[gc(untraced)]
-    on_frame_written: RefCell<Option<CppFrameWrittenCallback>>,
 }
 
 impl Wrappable for RTCRtpScriptTransform {}
@@ -151,10 +134,8 @@ impl RTCRtpScriptTransform {
             use_sframe,
 
             transform_id: NEXT_TRANSFORM_ID.fetch_add(1, Ordering::Relaxed),
-            callback_registered: Cell::new(false),
             has_owner: Cell::new(false),
             detached: Cell::new(false),
-            on_frame_written: RefCell::new(None),
         });
 
         // 8. Queue a global task on the DOM manipulation task source with worker's WorkerGlobalScope to:
@@ -191,7 +172,6 @@ impl RTCRtpScriptTransform {
         if self.detached.replace(true) {
             return;
         }
-        self.on_frame_written.replace(None);
         if let Some(agent) = self.worker.agent() {
             // SAFETY: The agent is live.
             unsafe { web_rtc_rtp_script_transform_teardown(agent.as_ptr(), self.transform_id) };
@@ -215,38 +195,4 @@ pub extern "C" fn web_rust_rtc_rtp_script_transform_agent(transform: &InterfaceC
         .implementation::<RTCRtpScriptTransform>()
         .agent_unless_detached();
     agent.map_or(core::ptr::null_mut(), |agent| agent.as_ptr())
-}
-
-/// Notes that the agent was told where the frames that the worker writes go, and returns whether it had been before.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_rtc_rtp_script_transform_note_callback_registered(transform: &InterfaceCell) -> bool {
-    transform
-        .implementation::<RTCRtpScriptTransform>()
-        .callback_registered
-        .replace(true)
-}
-
-/// The C++ callback that is given the frames that the worker writes, or null.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_rtc_rtp_script_transform_on_frame_written(transform: &InterfaceCell) -> *mut c_void {
-    transform
-        .implementation::<RTCRtpScriptTransform>()
-        .on_frame_written
-        .borrow()
-        .as_ref()
-        .map_or(core::ptr::null_mut(), |callback| callback.0.as_ptr())
-}
-
-/// # Safety
-///
-/// `callback` must be a reference to a C++ callback for written frames that the caller hands over.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_rtc_rtp_script_transform_set_on_frame_written(
-    transform: &InterfaceCell,
-    callback: NonNull<c_void>,
-) {
-    transform
-        .implementation::<RTCRtpScriptTransform>()
-        .on_frame_written
-        .replace(Some(CppFrameWrittenCallback(callback)));
 }

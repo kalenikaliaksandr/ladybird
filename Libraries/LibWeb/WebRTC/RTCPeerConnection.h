@@ -18,11 +18,8 @@
 #include <LibWeb/DOM/EventTarget.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/MediaCapture/MediaStreamTrack.h>
-#include <LibWeb/MediaClient/AudioDecoder.h>
 #include <LibWeb/MediaClient/RemoteAudioEncoder.h>
-#include <LibWeb/MediaClient/StreamFormatTracker.h>
 #include <LibWeb/WebIDL/Promise.h>
-#include <LibWeb/WebRTC/EncodedFrame.h>
 
 namespace WebRTCClient {
 
@@ -126,11 +123,11 @@ public:
     void on_negotiation_needed_received();
     void on_remote_track_added(u64 receiver_id, u64 transceiver_id, String kind, Vector<String> stream_ids);
     void on_remote_track_ended(u64 receiver_id);
-    void on_encoded_audio_frame_received(u64 receiver_id, u32 ssrc, Vector<u32> csrcs, Optional<u8> audio_level, Vector<u8> csrc_levels, u32 rtp_timestamp, u16 sequence_number, u8 payload_type, ByteBuffer payload);
-    void on_encoded_video_frame_received(u64 receiver_id, u32 ssrc, Vector<u32> csrcs, u32 rtp_timestamp, u8 payload_type, String codec, bool is_key_frame, ByteBuffer payload);
     void on_sender_track_ready(u64 sender_id, u32 ssrc);
+    // What the media thread did with a frame, which may have been a while ago.
+    void on_frame_received(u64 receiver_id, u32 ssrc, u32 rtp_timestamp, ReadonlySpan<u32> csrcs, Optional<u8> audio_level, ReadonlyBytes csrc_levels);
+    void on_frame_delivered(u64 receiver_id, u32 ssrc, u32 rtp_timestamp, MonotonicTime delivered_at);
     void on_video_sender_codec(u64 sender_id, String codec, u8 payload_type);
-    void on_key_frame_requested(u64 sender_id);
     void on_create_offer_result_received(u64 request_id, bool ok, String sdp_type, String sdp, String error_kind, String error_message);
     void on_create_answer_result_received(u64 request_id, bool ok, String sdp_type, String sdp, String error_kind, String error_message);
     void on_set_local_description_result_received(u64 request_id, bool ok, String error_kind, String error_message, Vector<WebRTCClient::TransceiverState>);
@@ -220,52 +217,6 @@ private:
     // [[PendingRemoteDescription]]
     GC::Ptr<RTCSessionDescription> m_pending_remote_description;
 
-    // Times received media by its RTP timestamps, which keep its frames as far apart as they were captured, from the
-    // frame that arrived soonest after it was sent.
-    class ReceivedMediaTiming {
-    public:
-        MonotonicTime capture_time_of(u32 rtp_timestamp, u32 clock_rate, MonotonicTime arrived_at);
-
-    private:
-        // RTP timestamps wrap around every 13 hours or so, and are counted on from the first one received.
-        Optional<u32> m_last_rtp_timestamp;
-        i64 m_elapsed_rtp_ticks { 0 };
-        i64 m_anchor_rtp_ticks { 0 };
-        MonotonicTime m_anchor_time;
-    };
-
-    // Decoded audio goes to the receiver's track, and from there to whatever consumes it: media elements,
-    // WebAudio, or another peer connection.
-    struct ReceiverAudioDecoder {
-        Media::CodecID codec { Media::CodecID::Unknown };
-        NonnullOwnPtr<MediaClient::AudioDecoder> decoder;
-        ReceivedMediaTiming timing;
-    };
-    HashMap<u64, ReceiverAudioDecoder> m_receiver_audio_decoders;
-    Vector<float> m_decoded_audio_scratch;
-    void feed_decoded_audio(u64 receiver_id, u32 ssrc, u8 payload_type, ByteBuffer payload, u32 rtp_timestamp);
-
-    // Received video stays encoded on its way to the receiver's track, and is decoded by whatever plays the track.
-    struct ReceivedVideo {
-        ReceivedMediaTiming timing;
-        // Frames are numbered as they arrive. Each one but a key frame needs the one before it, so when a transform
-        // doesn't hand a frame back, the ones after it are of no use until the next key frame.
-        u64 next_frame_id { 0 };
-        Optional<u64> last_delivered_frame_id;
-        // A request for a key frame can be lost, so it is made again for as long as none comes.
-        Optional<MonotonicTime> last_key_frame_request_time;
-    };
-    HashMap<u64, ReceivedVideo> m_received_video;
-    HashTable<u64> m_receivers_with_undeliverable_video;
-    // The transform whose written frames go to each receiver ID. A receiver can be given another source under another
-    // ID while its transform keeps going, and the transform's frames then go to that one.
-    HashMap<u64, GC::Weak<RTCRtpScriptTransform>> m_script_transforms_writing_to_receiver;
-    // The SSRC that each receiver ID's audio comes under, which tells the audio a transform hands back after the
-    // receiver was given another source from the new source's.
-    HashMap<u64, u32> m_receiver_audio_ssrcs;
-    void deliver_frames_written_by(RTCRtpScriptTransform&, u64 receiver_id, Function<void(RTCPeerConnection&, u64 receiver_id, EncodedFrame)>);
-    void deliver_received_video_frame(u64 receiver_id, EncodedFrame);
-
     struct OutgoingAudioPipeline {
         AK_ALLOC_WITH_KMALLOC;
 
@@ -284,18 +235,13 @@ private:
         u8 payload_type { 0 };
     };
 
-    // The media thread takes a sender's video from the encoder that this names, if there is one. A track whose source
-    // gives frames already encoded gives them to the sink, which hands them to the media thread.
+    // The media thread takes a sender's video from the track's encoder or from its source, if that gives it encoded.
     struct OutgoingVideo {
         RefPtr<MediaCapture::VideoFrameSink> sink;
         GC::Ptr<MediaCapture::MediaStreamTrack> track;
         SentVideoCodec codec;
-        bool has_warned_about_codec { false };
-        // Follows the key frames given to the sink for the size of their pictures, which black frames are sent at.
-        OwnPtr<MediaClient::StreamFormatTracker> key_frame_format_tracker;
         // While the track's output is disabled, or the track has ended, black frames are sent instead of its own. The
         // encoder starts once there is a size to send them at.
-        bool sends_black { false };
         RefPtr<MediaCapture::VideoTrackEncoder> black_frame_encoder;
     };
     HashMap<u64, OutgoingVideo> m_outgoing_video;
@@ -303,8 +249,7 @@ private:
     GC::Ptr<RTCRtpSender> find_sender(u64 sender_id) const;
     void start_outgoing_video_for_sender(GC::Ref<RTCRtpSender>);
     void stop_outgoing_video_for_sender(u64 sender_id);
-    void route_outgoing_video_frame(u64 sender_id, MediaCapture::EncodedVideoFrame const&);
-    void update_encoder_of_video_sender(u64 sender_id);
+    void update_feed_of_video_sender(u64 sender_id);
 };
 
 }

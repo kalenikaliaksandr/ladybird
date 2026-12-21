@@ -1932,7 +1932,9 @@ fn wire_pc_events(state: &Arc<State>, pc_id: u64, pc: &Arc<RTCPeerConnection>) {
             // The host's id for this transceiver. One that a remote description made is given an id of its own here,
             // so that the host can tell it apart in the descriptions applied later. 0 if there was no room for it.
             let mut transceiver_id = 0;
+            let mut media_writer = None;
             if let Some(state) = weak_state.upgrade() {
+                media_writer = state.media_writer.get().cloned();
                 let mut registry = state.registry.lock().await;
                 if let Some((id, _)) = registry
                     .transceivers
@@ -1973,11 +1975,15 @@ fn wire_pc_events(state: &Arc<State>, pc_id: u64, pc: &Arc<RTCPeerConnection>) {
                     stream_ids: stream_ids.iter().map(|id| id.as_str().into()).collect(),
                 },
             );
+            let Some(media_writer) = media_writer else {
+                log::warn!("pc_id={pc_id}: the renderer has nothing to receive media with");
+                return;
+            };
             if kind == "video" {
                 let writer = writer.clone();
                 let weak_pc = weak_pc.clone();
                 tokio::spawn(async move {
-                    forward_video_track(pc_id, receiver_id, track, weak_pc, writer).await;
+                    forward_video_track(pc_id, receiver_id, track, weak_pc, writer, media_writer).await;
                 });
                 return;
             }
@@ -2011,13 +2017,13 @@ fn wire_pc_events(state: &Arc<State>, pc_id: u64, pc: &Arc<RTCPeerConnection>) {
                                 pkt_count += 1;
                                 // Late audio is useless, so it's dropped while the renderer catches up.
                                 if packet.payload.is_empty()
-                                    || writer.pending_message_count() > MAX_PENDING_OUTGOING_MESSAGES
+                                    || media_writer.pending_message_count() > MAX_PENDING_OUTGOING_MESSAGES
                                 {
                                     continue;
                                 }
                                 let _ = send(
-                                    &writer,
-                                    &Client::OnEncodedAudioFrame {
+                                    &media_writer,
+                                    &media_client::OnEncodedAudioFrame {
                                         pc_id,
                                         receiver_id,
                                         ssrc,
@@ -2112,6 +2118,7 @@ async fn forward_video_track(
     track: Arc<webrtc::track::track_remote::TrackRemote>,
     weak_pc: std::sync::Weak<RTCPeerConnection>,
     writer: SharedWriter,
+    media_writer: SharedWriter,
 ) {
     use crate::video::{FrameAssembler, VideoCodec};
 
@@ -2168,13 +2175,13 @@ async fn forward_video_track(
             if assembler.is_waiting_for_key_frame() && !frame.is_key_frame {
                 continue;
             }
-            if writer.pending_message_count() > MAX_PENDING_MESSAGES_FOR_VIDEO {
+            if media_writer.pending_message_count() > MAX_PENDING_MESSAGES_FOR_VIDEO {
                 assembler.wait_for_key_frame();
                 continue;
             }
             let _ = send(
-                &writer,
-                &Client::OnEncodedVideoFrame {
+                &media_writer,
+                &media_client::OnEncodedVideoFrame {
                     pc_id,
                     receiver_id,
                     ssrc,
@@ -2664,7 +2671,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn received_video_reaches_the_renderer_as_whole_frames() {
-        use crate::ipc::ClientMessage;
+        use crate::ipc::MediaClientMessage;
         use webrtc::api::media_engine::MIME_TYPE_VP8;
         use webrtc::media::Sample;
         use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
@@ -2677,7 +2684,9 @@ mod tests {
             frame
         }
 
-        let (state, renderer) = new_state(NetworkAccess::Allowed);
+        let (state, _renderer) = new_state(NetworkAccess::Allowed);
+        let (media_writer, media) = crate::ipc::create_paired_transports().unwrap();
+        assert!(state.media_writer.set(Arc::new(media_writer)).is_ok());
         command(
             &state,
             Server::CreatePeerConnection {
@@ -2754,7 +2763,10 @@ mod tests {
             tokio::task::spawn_blocking(move || {
                 let mut frames = Vec::new();
                 while frames.len() < 6 {
-                    if let Ok(ClientMessage::OnEncodedVideoFrame(frame)) = receive(&renderer) {
+                    let (bytes, attachments) = media.receive().expect("the service hung up").into_parts();
+                    if let Ok(MediaClientMessage::OnEncodedVideoFrame(frame)) =
+                        MediaClientMessage::decode(bytes.as_ref(), attachments)
+                    {
                         frames.push(frame);
                     }
                 }
