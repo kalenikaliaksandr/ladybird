@@ -11,10 +11,8 @@ asyncTest(async done => {
         onrtctransform = async event => {
             const reader = event.transformer.readable.getReader();
             postMessage("ready");
-            const first = (await reader.read()).value.getMetadata().rtpTimestamp;
-            const second = (await reader.read()).value.getMetadata().rtpTimestamp;
-            const third = (await reader.read()).value.getMetadata().rtpTimestamp;
-            postMessage([(second - first) >>> 0, (third - second) >>> 0]);
+            for (;;)
+                postMessage((await reader.read()).value.getMetadata().rtpTimestamp);
         };
     `], { type: "text/javascript" })));
     const ready = new Promise(resolve => worker.onmessage = resolve);
@@ -22,22 +20,34 @@ asyncTest(async done => {
         const sender = connection.addTrack(track, destination.stream);
         sender.transform = new RTCRtpScriptTransform(worker);
         await ready;
-        let distance;
-        worker.onmessage = event => distance = event.data;
+        let timestamps = [];
+        worker.onmessage = event => timestamps.push(event.data);
         // Each 30 ms block leaves half an Opus frame behind. The next format starts a new
         // packet 1440 samples later, counting the time of the discarded half.
         const mono = new Float32Array(1440).fill(0.25);
         const stereo = new Float32Array(1440 * 2).fill(0.5);
         const resampled = new Float32Array(120 * 2).fill(0.25);
-        await waitForCondition(() => {
-            if (distance !== undefined)
-                return true;
+        const packetsOfOneRound = async () => {
+            timestamps = [];
             internals.deliverAudioFrames(track, 48000, mono);
             internals.deliverAudioFrames(track, 48000, stereo, 2);
             internals.deliverAudioFrames(track, 4000, resampled, 2);
-            return false;
-        });
-        println(`sample distances across channel and rate changes: ${distance}`);
+            let count;
+            do {
+                count = timestamps.length;
+                await new Promise(resolve => setTimeout(resolve, 100));
+            } while (timestamps.length !== count);
+            return timestamps;
+        };
+        // What would wait too long is dropped, as long as the MediaServer is still starting. So one round has to come
+        // through before another is measured.
+        while ((await packetsOfOneRound()).length === 0) { }
+        let packets;
+        do {
+            packets = await packetsOfOneRound();
+        } while (packets.length !== 3);
+        const [first, second, third] = packets;
+        println(`sample distances across channel and rate changes: ${[(second - first) >>> 0, (third - second) >>> 0]}`);
     } finally {
         connection.close();
         worker.terminate();
