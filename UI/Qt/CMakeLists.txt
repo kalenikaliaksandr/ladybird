@@ -14,6 +14,7 @@ endif()
 
 add_library(ladybird_impl STATIC
     AllTabsPopover.cpp
+    AppWindow.cpp
     Application.cpp
     ApplicationActions.cpp
     Autocomplete.cpp
@@ -62,6 +63,7 @@ add_library(ladybird_impl STATIC
     PerformanceMonitorWidget.cpp
     PageHost.cpp
     PagePrompts.cpp
+    PageWindow.cpp
     PasskeyPopover.cpp
     PermissionPromptPopover.cpp
     PictureInPictureWindow.cpp

@@ -33,6 +33,7 @@
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/JavaScriptDialog.h>
 #include <UI/Qt/LadybirdButton.h>
+#include <UI/Qt/PageWindow.h>
 #include <UI/Qt/PermissionPromptPopover.h>
 #include <UI/Qt/Popover.h>
 #include <UI/Qt/RemoteDownloads.h>
@@ -2279,7 +2280,7 @@ TEST_CASE(an_extension_window_moved_before_it_has_its_view_opens)
     public:
         bool eventFilter(QObject* object, QEvent* event) override
         {
-            auto* window = as_if<ExtensionWindow>(object);
+            auto* window = as_if<PageWindow>(object);
             if (!window || event->type() != QEvent::ChildAdded || m_has_moved)
                 return false;
             m_has_moved = true;

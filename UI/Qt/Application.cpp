@@ -826,6 +826,13 @@ ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
     m_browser_options.urls = move(state.urls);
     m_browser_options.raw_urls = move(state.raw_urls);
     m_browser_options.new_window = state.new_window;
+    m_browser_options.opens_app_windows = state.opens_app_windows ? WebView::OpensAppWindows::Yes : WebView::OpensAppWindows::No;
+    m_browser_options.app_id = move(state.app_id);
+#if defined(AK_OS_LINUX)
+    // The window system reads this as a window is made, and there is none yet.
+    if (m_browser_options.app_id.has_value())
+        QGuiApplication::setDesktopFileName(qstring_from_ak_string(*m_browser_options.app_id));
+#endif
     m_browser_options.devtools_port = state.devtools_port;
     if (state.devtools_enabled)
         m_devtools_port = state.devtools_port;
@@ -2039,7 +2046,7 @@ static Vector<HubWindow*> windows_to_quit(BrowserWindow* active_window)
     for (auto* window : visible_browser_windows_active_first(active_window))
         windows.append(window);
     for (auto* widget : QApplication::topLevelWidgets()) {
-        if (auto* window = as_if<ExtensionWindow>(widget); window && window->isVisible())
+        if (auto* window = as_if<PageWindow>(widget); window && window->isVisible())
             windows.append(window);
     }
     return windows;
@@ -2244,7 +2251,7 @@ HubWindow* Application::window_with_hub_key(u64 key)
 static ExtensionWindow* extension_window_with_view(u64 view_id)
 {
     auto* view = RemoteView::find(view_id);
-    return view ? ExtensionWindow::find(*view) : nullptr;
+    return view ? as_if<ExtensionWindow>(PageWindow::find(*view)) : nullptr;
 }
 
 // The tab that shows the view, with its window, if a window has it.

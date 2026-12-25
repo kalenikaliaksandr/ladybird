@@ -336,6 +336,8 @@ struct Hub::InitialState {
     Vector<URL::URL> urls;
     Vector<ByteString> raw_urls;
     WebView::NewWindow new_window;
+    bool opens_app_windows;
+    Optional<ByteString> app_id;
     ByteString crash_report_directory;
     Optional<u16> devtools_port;
     ByteString profile_identifier;

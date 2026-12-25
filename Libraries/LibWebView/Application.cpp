@@ -526,6 +526,8 @@ void BrowserArguments::add_options(Core::ArgsParser& args_parser)
     });
     args_parser.add_option(new_window, "Force opening in a new window", "new-window", 'n');
     args_parser.add_option(private_window, "Make the window opened by --new-window private", "private");
+    args_parser.add_option(app_url, "Open the URL as an application, in a window without browser controls", "app", 0, "url");
+    args_parser.add_option(app_id, "Name of the desktop entry whose name and icon the windows of --app go by", "app-id", 0, "name");
 #if !defined(AK_OS_WINDOWS)
     // FIXME: Offer this on Windows as well, once an unresponsive browser can be ended there.
     args_parser.add_option(replace_browser_from_before, "End a browser that is running for the profile if it is unresponsive and started before this time, and start in its place", "replace-unresponsive-browser-from-before", 0, "unix-time-in-milliseconds");
@@ -704,12 +706,19 @@ ErrorOr<void> BrowserArguments::build_options(BrowserOptions& browser_options, R
     if (profile_output.has_value() && selected_profile_tool != ProfileTool::CPU)
         return Error::from_string_literal("--profile-output requires --profile-tool cpu");
 
+    if (app_id.has_value() && !app_url.has_value())
+        return Error::from_string_literal("--app-id requires --app");
+    if (app_url.has_value())
+        raw_urls = { ByteString { *app_url } };
+
     browser_options = {
         .urls = {},
         .raw_urls = move(raw_urls),
         .headless_mode = headless_mode,
         .show_terminal_status_line = hide_status_line ? ShowTerminalStatusLine::No : ShowTerminalStatusLine::Yes,
         .new_window = private_window ? NewWindow::Private : (new_window ? NewWindow::Yes : NewWindow::No),
+        .opens_app_windows = app_url.has_value() ? OpensAppWindows::Yes : OpensAppWindows::No,
+        .app_id = app_id.has_value() ? Optional<ByteString> { *app_id } : OptionalNone {},
         .allow_popups = allow_popups ? AllowPopups::Yes : AllowPopups::No,
         .disable_scripting = disable_scripting ? DisableScripting::Yes : DisableScripting::No,
         .disable_sql_database = disable_sql_database ? DisableSQLDatabase::Yes : DisableSQLDatabase::No,

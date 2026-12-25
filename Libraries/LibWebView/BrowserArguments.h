@@ -29,6 +29,8 @@ struct WEBVIEW_API BrowserArguments {
     Optional<StringView> screenshot_path;
     bool new_window { false };
     bool private_window { false };
+    Optional<StringView> app_url;
+    Optional<StringView> app_id;
     Optional<i64> replace_browser_from_before;
     StringView stats_log_directory;
     Optional<StringView> profile_name;

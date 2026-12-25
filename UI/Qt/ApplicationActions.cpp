@@ -17,10 +17,10 @@
 #include <UI/Qt/ChromeLayout.h>
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/ExtensionShortcut.h>
-#include <UI/Qt/ExtensionWindow.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/LocationEdit.h>
 #include <UI/Qt/Menu.h>
+#include <UI/Qt/PageWindow.h>
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/Tab.h>
 
@@ -36,14 +36,14 @@
 
 namespace Ladybird {
 
-static ExtensionWindow* active_extension_window()
+static PageWindow* active_page_window()
 {
-    return as_if<ExtensionWindow>(QApplication::activeWindow());
+    return as_if<PageWindow>(QApplication::activeWindow());
 }
 
 WebContentView* Application::active_view() const
 {
-    if (auto* window = active_extension_window())
+    if (auto* window = active_page_window())
         return &window->view();
     if (auto* tab = active_tab(); tab && tab->is_loaded())
         return &tab->view();
@@ -400,7 +400,7 @@ void Application::create_application_actions(PageOptions const& options)
     update_reopen_recently_closed_actions();
 
     m_close_current_tab_action = make_action("&Close Current Tab"sv, [this]() {
-        if (auto* window = active_extension_window()) {
+        if (auto* window = active_page_window()) {
             window->close();
             return;
         }
@@ -421,7 +421,7 @@ void Application::create_application_actions(PageOptions const& options)
     });
 
     m_close_current_window_action = make_action("Close Current Win&dow"sv, [this]() {
-        if (auto* window = active_extension_window())
+        if (auto* window = active_page_window())
             window->close();
         else if (auto* window = active_window_if_any())
             window->close();

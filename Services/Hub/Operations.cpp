@@ -183,6 +183,8 @@ void hub_initialize(void* reply)
     state.urls = options.urls;
     state.raw_urls = options.raw_urls;
     state.new_window = options.new_window;
+    state.opens_app_windows = options.opens_app_windows == WebView::OpensAppWindows::Yes;
+    state.app_id = options.app_id;
     state.crash_report_directory = WebView::CrashReportStore::the().directory();
     state.devtools_port = Application::the().devtools_enabled() ? Application::the().bound_devtools_port() : options.devtools_port;
     auto const& profile = Application::profile();

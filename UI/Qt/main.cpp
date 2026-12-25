@@ -14,6 +14,7 @@
 #include <LibWebView/Application.h>
 #include <LibWebView/URL.h>
 #include <LibWebView/Utilities.h>
+#include <UI/Qt/AppWindow.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/ChromeStyle.h>
@@ -227,6 +228,19 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
             else
                 app->new_window(urls, app->configuration_for_new_window(), Ladybird::BrowserWindow::IsPopupWindow::No, is_private);
         };
+
+        if (browser_options.opens_app_windows == WebView::OpensAppWindows::Yes) {
+            app->on_open_file = [](auto const& file_url) { Ladybird::AppWindow::open(file_url); };
+            app->on_new_tab = [](auto const& urls) {
+                for (auto const& url : urls)
+                    Ladybird::AppWindow::open(url);
+            };
+            app->on_new_window = [&](auto const& urls, WebView::IsPrivate) { app->on_new_tab(urls); };
+            app->on_new_tab(browser_options.urls);
+            if (auto* hub = Ladybird::HubConnection::the_if_connected())
+                hub->async_ui_did_start();
+            return app->execute();
+        }
 
         auto configuration = app->configuration_for_new_window();
 

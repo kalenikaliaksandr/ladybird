@@ -96,6 +96,12 @@ enum class DisableZygote {
     Yes,
 };
 
+// Whether every URL opens in a window that shows nothing but its page.
+enum class OpensAppWindows {
+    No,
+    Yes,
+};
+
 enum class ForceVideoDecoderServer {
     No,
     Yes,
@@ -118,6 +124,9 @@ struct BrowserOptions {
     double device_pixel_ratio { 1.0 };
     ShowTerminalStatusLine show_terminal_status_line { ShowTerminalStatusLine::Yes };
     NewWindow new_window { NewWindow::No };
+    OpensAppWindows opens_app_windows { OpensAppWindows::No };
+    // The name of the desktop entry whose name and icon the windows go by.
+    Optional<ByteString> app_id {};
     AllowPopups allow_popups { AllowPopups::No };
     DisableScripting disable_scripting { DisableScripting::No };
     DisableSQLDatabase disable_sql_database { DisableSQLDatabase::No };
