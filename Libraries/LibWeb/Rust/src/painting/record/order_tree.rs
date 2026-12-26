@@ -17,6 +17,7 @@ use crate::css::css_pixels::CssPixelPoint;
 use crate::painting::display_list::chunks::Chunk;
 use crate::painting::paint_order_plan::{PaintOrderItem, PaintScope};
 use crate::painting::record::window::InkBound;
+use libgfx_rust::IntPoint;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
@@ -62,10 +63,11 @@ impl OutputFacts {
 }
 
 /// Where a row's boxes are, as far as an ancestor can move them without anything stamping the row: the
-/// origin of its first fragment, and for a row in several fragments a digest of where the later ones are, which a
-/// change of the columns they sit in moves on its own.
+/// origin of its first fragment and that of the space it paints in, and for a row in several fragments a digest of where
+/// the later ones are, which a change of the columns they sit in moves on its own.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RowPlacement {
+    pub origin_of_space: IntPoint,
     pub origin: CssPixelPoint,
     pub later_fragments: u64,
 }

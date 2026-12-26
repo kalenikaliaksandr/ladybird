@@ -783,6 +783,7 @@ pub unsafe extern "C" fn render_state_snapshot_element(
 ) -> crate::painting::rasterize::RasterizationOutcome {
     let (mut main_thread, host) = host.enter();
     use crate::painting::rasterize::{RasterizationOutcome, context_around_subtree, point_in_space_of_viewport_point};
+    use crate::painting::visual_context::space_origin::{in_space_at, origin_of_space};
     use libcompositing_rust::display_list::raster_inside_context::{
         MAXIMUM_SNAPSHOT_LENGTH, RasterInsideContext, bounds_of_runs_inside_context, geometry_inside_context,
     };
@@ -824,6 +825,7 @@ pub unsafe extern "C" fn render_state_snapshot_element(
             width: to_device_pixels(border_box.width),
             height: to_device_pixels(border_box.height),
         };
+        let border_box = in_space_at(border_box, origin_of_space(&tree, space));
         let point_in_space = match point_in_viewport {
             Some(point) => {
                 let point = libgfx_rust::FloatPoint {

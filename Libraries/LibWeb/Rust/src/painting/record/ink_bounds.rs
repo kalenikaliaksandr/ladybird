@@ -283,7 +283,8 @@ impl<O: Observer> PaintRecorder<'_, O> {
             let bounding_rect = if header.command_type.is_compositor_metadata() {
                 None
             } else {
-                bounding_rect_computed_from_payload(header, payload)
+                let origin = self.origin_of_space(spatial);
+                bounding_rect_computed_from_payload(header, payload).map(|rect| rect.translated(origin.x, origin.y))
             };
             let reason = match bounding_rect {
                 None => Count::MetadataOrCanvas,
@@ -411,8 +412,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
         Some(AuditedScopeBound {
             css_rect,
             device_rect: self
-                .converter
-                .enclosing_device_rect(css_rect)
+                .device_rect_in_space(css_rect, own_context.spatial)
                 .inflated_edges(slack, slack, slack, slack)
                 .to_float(),
             owner_space: own_context.spatial,
@@ -480,6 +480,8 @@ impl<O: Observer> PaintRecorder<'_, O> {
             let Some(bounding_rect) = bounding_rect_computed_from_payload(header, payload) else {
                 return;
             };
+            let context = runs[run_index].context;
+            let origin = self.origin_of_space(context.spatial);
             if bounding_rect.is_empty()
                 || command_draws_inputs_driven_ink(
                     inputs,
@@ -487,12 +489,12 @@ impl<O: Observer> PaintRecorder<'_, O> {
                     owner,
                     inputs_ink,
                     header.command_type,
-                    bounding_rect,
+                    bounding_rect.translated(origin.x, origin.y),
                 )
             {
                 return;
             }
-            require_inside_open_scopes(&header.command_type, bounding_rect, runs[run_index].context);
+            require_inside_open_scopes(&header.command_type, bounding_rect, context);
         });
         if checked {
             self.ink_bounds_audit.count(Count::CheckedAgainstScopes);

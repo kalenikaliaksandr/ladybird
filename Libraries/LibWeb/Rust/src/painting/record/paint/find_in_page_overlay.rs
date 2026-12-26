@@ -26,6 +26,7 @@ use crate::painting::visual_context::build::{FIND_IN_PAGE_DIM_EFFECT, FIND_IN_PA
 use libgfx_rust::path::Path;
 use libgfx_rust::{
     AffineTransform, Color, FloatPoint, FloatRect, IntRect, ShouldAntiAlias, WindingRule, enclosing_int_rect,
+    translation_matrix,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -178,11 +179,14 @@ fn collect_svg_text_matches<O: Observer>(
     for text_nodes in text_nodes_of_elements.chunk_by(|(text_element, _, _), (other, _, _)| text_element == other) {
         let (text_element, outermost_svg, _) = text_nodes[0];
         let context = recorder.own_context(text_element);
+        let space_of_svg = recorder.own_context(outermost_svg).spatial;
+        let origin = recorder.origin_of_space(space_of_svg);
         let Some(to_outermost_svg) = world_transforms
-            .draw_matrix(recorder.own_context(outermost_svg).spatial)
+            .draw_matrix(space_of_svg)
             .inverse()
             .map(|from_viewport| {
-                from_viewport
+                translation_matrix(origin.x as f32, origin.y as f32, 0.0)
+                    .multiplied(from_viewport)
                     .multiplied(world_transforms.draw_matrix(context.spatial))
                     .extract_2d_affine()
             })

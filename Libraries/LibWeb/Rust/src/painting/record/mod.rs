@@ -39,6 +39,8 @@ use crate::painting::paintable_data::{InlineBoxPieceRecord, PaintableData};
 use crate::painting::record::frame_inputs::FrameInputs;
 use crate::painting::record::svg_resources::SvgResourceWalk;
 use crate::painting::selection::HighlightPseudoElement;
+use crate::painting::visual_context::space_origin::{in_space_at, origin_of_space};
+use libgfx_rust::{IntPoint, IntRect};
 use std::sync::Arc;
 
 pub(crate) use inputs::RecordingInputs;
@@ -766,6 +768,22 @@ impl<O: Observer> PaintRecorder<'_, O> {
             return walk.enclosing_context;
         }
         self.data(paintable).accumulated_visual_context
+    }
+
+    pub(crate) fn origin_of_space(&self, spatial: SpatialNodeIndex) -> IntPoint {
+        self.paint_state
+            .visual_context_tree
+            .as_deref()
+            .map_or(IntPoint::default(), |tree| origin_of_space(tree, spatial))
+    }
+
+    /// The smallest rect of device pixels that holds `rect`, which the layout places in the space of `spatial`, relative
+    /// to the origin of that space, as records are.
+    pub(crate) fn device_rect_in_space(&self, rect: CssPixelRect, spatial: SpatialNodeIndex) -> IntRect {
+        in_space_at(
+            self.converter.enclosing_device_rect(rect),
+            self.origin_of_space(spatial),
+        )
     }
 
     pub(crate) fn is_recording_svg_resource_content(&self) -> bool {

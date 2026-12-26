@@ -12,6 +12,7 @@ use crate::layout::node_data::NodeSlotId;
 use crate::painting::hit_test::to_css_point;
 use crate::painting::paint_read::PaintRead;
 use crate::painting::style_queries;
+use crate::painting::visual_context::space_origin::{HoldsPositions, in_space_at, origin_of_space};
 use crate::painting::visual_context::{
     ClipBehavior, ContextRef, IncludeVisualViewportTransform, SpatialNodeIndex, SpatialNodeTransforms,
     VISUAL_VIEWPORT_NODE_INDEX, VisualContextTree, WorldTransforms,
@@ -20,7 +21,7 @@ use crate::painting::visual_context::{basic_shapes, node_values};
 use crate::render_state::DocumentHost;
 use libcompositing_rust::scrolling::ScrollStateSnapshot;
 use libcompositing_rust::visual_context::world_transforms::MINIMUM_PROJECTION_W;
-use libgfx_rust::{FloatMatrix4x4, FloatPoint, FloatRect};
+use libgfx_rust::{FloatMatrix4x4, FloatPoint, FloatRect, IntPoint, translation_matrix};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -48,6 +49,18 @@ struct Transforms<'a> {
     world_transforms: &'a WorldTransforms,
     scroll_offsets: &'a [FloatPoint],
     device_pixels_per_css_pixel: f32,
+}
+
+impl Transforms<'_> {
+    /// The matrix that takes what the layout places in the space of `spatial` into the viewport, both in device pixels.
+    fn layout_to_viewport_matrix(&self, spatial: SpatialNodeIndex, space: ViewportSpace) -> FloatMatrix4x4 {
+        let to_viewport = self.world_transforms.to_viewport_matrix(spatial, space.into());
+        let origin = origin_of_space(self.tree, spatial);
+        if origin == IntPoint::default() {
+            return to_viewport;
+        }
+        to_viewport.multiplied(translation_matrix(-origin.x as f32, -origin.y as f32, 0.0))
+    }
 }
 
 /// Maps through a document's visual context tree, or leaves geometry as it is for a document without one.
@@ -158,11 +171,7 @@ impl<'a> ViewportMapping<'a> {
         if from == to {
             return rect;
         }
-        let to_viewport = |spatial| {
-            transforms
-                .world_transforms
-                .to_viewport_matrix(spatial, ViewportSpace::LayoutViewport.into())
-        };
+        let to_viewport = |spatial| transforms.layout_to_viewport_matrix(spatial, ViewportSpace::LayoutViewport);
         // The container's content lies in its z=0 plane, so invert just that plane: A box inside that flattens the
         // container's 3D transform keeps no depth for a full inverse to map back.
         let Some(from_viewport) = z0_plane_of(to_viewport(to)).inverse() else {
@@ -189,7 +198,7 @@ impl<'a> ViewportMapping<'a> {
         }
     }
 
-    /// Maps `rect`, in the local space of `spatial`, into the viewport.
+    /// Maps `rect`, which the layout places in the space of `spatial`, into the viewport.
     pub(crate) fn rect_in_space_to_viewport(
         &self,
         spatial: SpatialNodeIndex,
@@ -206,9 +215,11 @@ impl<'a> ViewportMapping<'a> {
             width: rect.width.to_float() * pixel_ratio,
             height: rect.height.to_float() * pixel_ratio,
         };
-        let mapped = transforms
-            .world_transforms
-            .transform_rect_to_viewport(spatial, device_rect, space.into());
+        let mapped = transforms.world_transforms.transform_rect_to_viewport(
+            spatial,
+            in_space_at(device_rect, origin_of_space(transforms.tree, spatial)),
+            space.into(),
+        );
         let inverse_pixel_ratio = 1.0 / pixel_ratio;
         CssPixelRect {
             x: CssPixels::nearest_value_for_f32(mapped.x * inverse_pixel_ratio),
@@ -282,7 +293,7 @@ impl<'a> ViewportMapping<'a> {
         visible
     }
 
-    /// Maps `point`, in the viewport, into the local space of `context`, or gives none where a clip that
+    /// Maps `point`, in the viewport, to where the layout has it in the space of `context`, or gives none where a clip that
     /// `clip_behavior` respects leaves it out or the context's transforms hide it. The point stays unrounded, so that a
     /// space scaled down far, such as SVG user units under a small viewBox, keeps its precision.
     pub(crate) fn point_to_local(
@@ -307,23 +318,24 @@ impl<'a> ViewportMapping<'a> {
             let visual_viewport_transform = transforms.world_transforms.local_matrix(VISUAL_VIEWPORT_NODE_INDEX);
             screen_point = visual_viewport_transform.extract_2d_affine().map_point(screen_point);
         }
-        let local = transforms.tree.transform_point_for_hit_test(
+        let mut local = transforms.tree.transform_point_for_hit_test(
             transforms.world_transforms,
             context,
             screen_point,
             clip_behavior,
         )?;
+        local.move_by(origin_of_space(transforms.tree, context.spatial));
         Some(FloatPoint {
             x: local.x / pixel_ratio,
             y: local.y / pixel_ratio,
         })
     }
 
-    /// The matrix that takes the local space of `spatial` into the viewport, both in device pixels, or the identity for
-    /// a document that has no visual context tree.
+    /// The matrix that takes what the layout places in the space of `spatial` into the viewport, both in device pixels,
+    /// or the identity for a document that has no visual context tree.
     pub(crate) fn matrix_to_viewport(&self, spatial: SpatialNodeIndex, space: ViewportSpace) -> FloatMatrix4x4 {
         match &self.transforms {
-            Some(transforms) => transforms.world_transforms.to_viewport_matrix(spatial, space.into()),
+            Some(transforms) => transforms.layout_to_viewport_matrix(spatial, space),
             None => FloatMatrix4x4::identity(),
         }
     }

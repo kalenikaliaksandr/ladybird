@@ -378,11 +378,17 @@ impl<O: Observer> AssemblyHost for PaintRecorder<'_, O> {
         }
         RowPlacement {
             origin: paintable_geometry::absolute_rect(self.source, placed_with).location(),
+            origin_of_space: self.origin_of_space(self.data(row).accumulated_visual_context.spatial),
             later_fragments,
         }
     }
 
-    fn cut_at(&mut self, scope: PaintScope, item: PaintOrderItem) -> ItemCut {
+    fn grid_start(&mut self, scope: PaintScope) -> CssPixels {
+        let origin_of_space = self.origin_of_space(self.for_descendants_context(scope.owner).spatial);
+        CssPixels::nearest_value_for(f64::from(origin_of_space.y) / self.inputs.device_pixels_per_css_pixel)
+    }
+
+    fn cut_at(&mut self, scope: PaintScope, grid_start: CssPixels, item: PaintOrderItem) -> ItemCut {
         let rows = self.source;
         let grid_row_height = CssPixels::from_integer(if self.inputs.records_in_finest_runs {
             1
@@ -390,7 +396,8 @@ impl<O: Observer> AssemblyHost for PaintRecorder<'_, O> {
             GRID_ROW_HEIGHT_IN_CSS_PIXELS
         });
         let grid_row_at = |block_start: CssPixels| {
-            Some(i64::from(block_start.raw_value()).div_euclid(i64::from(grid_row_height.raw_value())) as i32)
+            let position_in_grid = i64::from((block_start - grid_start).raw_value());
+            Some(position_in_grid.div_euclid(i64::from(grid_row_height.raw_value())) as i32)
         };
         let line_root = || {
             if node_painting::has_lines(rows, scope.owner) {
@@ -499,8 +506,7 @@ impl<O: Observer> AssemblyHost for PaintRecorder<'_, O> {
         let slack = super::ink_bounds::COMPARISON_SLACK_IN_DEVICE_PIXELS;
         Some(InkBound::in_space(
             space,
-            self.converter
-                .enclosing_device_rect(rect)
+            self.device_rect_in_space(rect, space)
                 .inflated_edges(slack, slack, slack, slack)
                 .to_float(),
         ))

@@ -19,6 +19,7 @@ use super::order_tree::{
     SegmentedPlan,
 };
 use super::window::InkBound;
+use crate::css::css_pixels::CssPixels;
 use crate::css::style::fast_hash::FastMap;
 use crate::layout::node_data::NodeSlotId;
 use crate::painting::paint_order_plan::{PaintOrderItem, PaintProducer, PaintScope};
@@ -128,8 +129,12 @@ const MAX_ITEMS_IN_A_RUN: usize = 512;
 pub(crate) trait AssemblyHost {
     fn plan_scope(&mut self, scope: PaintScope) -> ScopePlan;
 
+    /// Where the grid the plan of a walked scope is cut along starts: at the origin of the space its owner holds its
+    /// descendants in, so that a box that moves is cut as before.
+    fn grid_start(&mut self, scope: PaintScope) -> CssPixels;
+
     /// Where the plan of a walked scope is cut at `item`.
-    fn cut_at(&mut self, scope: PaintScope, item: PaintOrderItem) -> ItemCut;
+    fn cut_at(&mut self, scope: PaintScope, grid_start: CssPixels, item: PaintOrderItem) -> ItemCut;
 
     /// Records one producer of `owner` under the contexts it needs.
     fn record_producer(&mut self, owner: NodeSlotId, kind: ProducerKind) -> ProducerOutcome;
@@ -337,8 +342,9 @@ impl<'a, H: AssemblyHost> Assembler<'a, H> {
         let mut segments = Vec::new();
         let mut run_start = 0;
         let mut grid_row_of_run = None;
+        let grid_start = self.host.grid_start(scope);
         for (index, item) in items.iter().enumerate() {
-            let cut = self.host.cut_at(scope, *item);
+            let cut = self.host.cut_at(scope, grid_start, *item);
             let starts_another_run = match cut {
                 ItemCut::Walked => true,
                 ItemCut::InRun { grid_row } => {
@@ -855,7 +861,11 @@ mod tests {
             self.plans.get(&scope).cloned().unwrap_or_default()
         }
 
-        fn cut_at(&mut self, _scope: PaintScope, item: PaintOrderItem) -> ItemCut {
+        fn grid_start(&mut self, _scope: PaintScope) -> CssPixels {
+            CssPixels::default()
+        }
+
+        fn cut_at(&mut self, _scope: PaintScope, _grid_start: CssPixels, item: PaintOrderItem) -> ItemCut {
             match item {
                 PaintOrderItem::Scope(child) if self.walked.contains(&child) => ItemCut::Walked,
                 PaintOrderItem::Scope(child) => ItemCut::InRun {
@@ -934,7 +944,7 @@ mod tests {
                     CssPixels::from_integer(self.origins.get(&row).copied().unwrap_or_default()),
                     CssPixels::default(),
                 ),
-                later_fragments: 0,
+                ..Default::default()
             }
         }
 
