@@ -13,6 +13,9 @@
 #include <QEvent>
 #include <QGuiApplication>
 #include <QIcon>
+#include <QMenu>
+#include <QToolButton>
+#include <QVBoxLayout>
 
 namespace Ladybird {
 
@@ -24,8 +27,20 @@ static QIcon app_icon()
 AppWindow::AppWindow(URL::URL const& home_url, Optional<u64> hub_view_id)
     : PageWindow(home_url, app_icon(), hub_view_id)
 {
+    auto* debug_menu = Application::the().debug_menu();
+    m_debug_menu_button = new QToolButton(this);
+    m_debug_menu_button->setText("Debug");
+    m_debug_menu_button->setMenu(debug_menu);
+    m_debug_menu_button->setPopupMode(QToolButton::InstantPopup);
+    m_debug_menu_button->setAutoRaise(true);
+    m_debug_menu_button->setFocusPolicy(Qt::NoFocus);
+    static_cast<QVBoxLayout*>(layout())->insertWidget(0, m_debug_menu_button, 0, Qt::AlignLeft);
+    QObject::connect(debug_menu->menuAction(), &QAction::changed, this, [this] { update_debug_menu_button(); });
+    update_debug_menu_button();
+
     view().on_fullscreen_window = [this] {
         m_page_is_fullscreen = true;
+        update_debug_menu_button();
         m_state_before_fullscreen = windowState();
         if (isFullScreen())
             view().set_is_fullscreen(Web::ViewportIsFullscreen::Yes);
@@ -72,8 +87,14 @@ void AppWindow::leave_fullscreen()
     if (!m_page_is_fullscreen)
         return;
     m_page_is_fullscreen = false;
+    update_debug_menu_button();
     view().set_is_fullscreen(Web::ViewportIsFullscreen::No);
     setWindowState(m_state_before_fullscreen);
+}
+
+void AppWindow::update_debug_menu_button()
+{
+    m_debug_menu_button->setVisible(m_debug_menu_button->menu()->menuAction()->isVisible() && !m_page_is_fullscreen);
 }
 
 void AppWindow::changeEvent(QEvent* event)
@@ -84,6 +105,7 @@ void AppWindow::changeEvent(QEvent* event)
         } else {
             // The window system took the window out of full screen, so the page has to leave it as well.
             m_page_is_fullscreen = false;
+            update_debug_menu_button();
             view().exit_fullscreen();
             view().set_is_fullscreen(Web::ViewportIsFullscreen::No);
         }
