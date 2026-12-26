@@ -29,16 +29,16 @@ public:
     AK_ALLOC_WITH_KMALLOC;
 
     struct Source {
-        Function<Optional<Compositing::CompositorLayersDescription>()> layers_of_active_tab;
-        Function<void(u64 layer_id, bool hidden)> set_layer_hidden_in_active_tab;
-        Function<void(Vector<u64> layer_ids)> set_selected_layers_in_active_tab;
-        Function<void(Optional<u64> layer_id)> set_hovered_layer_in_active_tab;
-        Function<void(Vector<u64> layer_ids)> show_only_layers_in_active_tab;
-        Function<void()> show_all_layers_in_active_tab;
-        Function<void()> reset_raster_counts_in_active_tab;
-        // Answers false where no tab can be picked from.
-        Function<bool(CompositorLayerPicker)> start_picking_layer_in_active_tab;
-        Function<void()> stop_picking_layer_in_active_tab;
+        Function<Optional<Compositing::CompositorLayersDescription>()> layers_of_active_view;
+        Function<void(u64 layer_id, bool hidden)> set_layer_hidden_in_active_view;
+        Function<void(Vector<u64> layer_ids)> set_selected_layers_in_active_view;
+        Function<void(Optional<u64> layer_id)> set_hovered_layer_in_active_view;
+        Function<void(Vector<u64> layer_ids)> show_only_layers_in_active_view;
+        Function<void()> show_all_layers_in_active_view;
+        Function<void()> reset_raster_counts_in_active_view;
+        // Answers false where no page can be picked from.
+        Function<bool(CompositorLayerPicker)> start_picking_layer_in_active_view;
+        Function<void()> stop_picking_layer_in_active_view;
     };
 
     explicit CompositorLayersWindow(Source);
@@ -52,7 +52,7 @@ private:
     virtual bool eventFilter(QObject*, QEvent*) override;
 
     void refresh();
-    void tell_tab_of_selected_layers();
+    void tell_page_of_selected_layers();
     void show_details_of_selected_layer();
     void set_hovered_layer(Optional<u64> layer_id);
     void set_picks_layer_on_page(bool);
@@ -65,7 +65,7 @@ private:
     Source m_source;
     Optional<Compositing::CompositorLayersDescription> m_shown_description;
     HashMap<u64, QTreeWidgetItem*> m_item_by_layer_id;
-    Vector<u64> m_ids_of_selected_layers_told_to_tab;
+    Vector<u64> m_ids_of_selected_layers_told_to_page;
     Optional<u64> m_id_of_hovered_layer;
     QPushButton* m_pick_button { nullptr };
     QPushButton* m_show_only_selected_button { nullptr };

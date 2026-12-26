@@ -5,6 +5,7 @@
  */
 
 #include <LibCore/EventLoop.h>
+#include <UI/Qt/Application.h>
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/ElidedLabel.h>
 #include <UI/Qt/HubConnection.h>
@@ -327,6 +328,8 @@ void PageWindow::cancel_window_close_preflight()
 
 bool PageWindow::event(QEvent* event)
 {
+    if (event->type() == QEvent::WindowActivate)
+        Application::the().set_active_window(*this);
     if (event->type() == QEvent::WindowActivate || event->type() == QEvent::WindowDeactivate) {
         m_page_prompts->host_visibility_changed();
         report_to_hub();

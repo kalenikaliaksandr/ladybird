@@ -43,8 +43,8 @@ static PageWindow* active_page_window()
 
 WebContentView* Application::active_view() const
 {
-    if (auto* window = active_page_window())
-        return &window->view();
+    if (m_active_page_window && m_active_page_window->isVisible())
+        return &m_active_page_window->view();
     if (auto* tab = active_tab(); tab && tab->is_loaded())
         return &tab->view();
     return nullptr;

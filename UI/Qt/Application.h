@@ -49,6 +49,7 @@ class BackgroundTabLoader;
 class Bookmarks;
 class CompositorLayersWindow;
 class ExtensionWindow;
+class PageWindow;
 class ProcessManagerWindow;
 class SoftwareUpdater;
 class WebContentView;
@@ -190,6 +191,7 @@ public:
 
     BrowserWindow& active_window() const { return *m_active_window; }
     void set_active_window(BrowserWindow&);
+    void set_active_window(PageWindow&);
     BrowserWindow* active_window_if_any() const { return m_active_window; }
     BrowserWindow* non_private_window_if_any() const;
 
@@ -197,7 +199,8 @@ public:
     SoftwareUpdater* software_updater() { return m_software_updater.ptr(); }
 #endif
 
-    // The page that the user looks at, in the current tab of the active window, or in a window of an extension.
+    // The page that the user looks at, in the current tab of the active window, or in a window that shows only a page.
+    // It stays the same while a window without a page is active, such as the one that lists the compositor layers.
     WebContentView* active_view() const;
     Tab* active_tab() const { return m_active_window ? m_active_window->current_tab() : nullptr; }
     void update_reopen_recently_closed_actions() const;
@@ -526,6 +529,8 @@ private:
     HashMap<u64, NonnullRefPtr<WebView::ExternalURLHandler>> m_external_url_handlers;
     u64 m_next_external_url_handler_id { 1 };
     BrowserWindow* m_active_window { nullptr };
+    // Set while a window of this kind was active later than any browser window.
+    QPointer<PageWindow> m_active_page_window;
     OwnPtr<ProcessManagerWindow> m_process_manager_window;
     OwnPtr<CompositorLayersWindow> m_compositor_layers_window;
     QPointer<WebContentView> m_view_picking_compositor_layer;

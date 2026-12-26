@@ -231,9 +231,9 @@ CompositorLayersWindow::CompositorLayersWindow(Source source)
         if (column != Number)
             return;
         auto layer_id = item->data(Number, LayerIDRole).toULongLong();
-        m_source.set_layer_hidden_in_active_tab(layer_id, item->checkState(Number) == Qt::Unchecked);
+        m_source.set_layer_hidden_in_active_view(layer_id, item->checkState(Number) == Qt::Unchecked);
     });
-    QObject::connect(m_layer_tree, &QTreeWidget::itemSelectionChanged, this, [this] { tell_tab_of_selected_layers(); });
+    QObject::connect(m_layer_tree, &QTreeWidget::itemSelectionChanged, this, [this] { tell_page_of_selected_layers(); });
     QObject::connect(m_layer_tree, &QTreeWidget::currentItemChanged, this, [this] { show_details_of_selected_layer(); });
     QObject::connect(m_layer_tree, &QTreeWidget::itemEntered, this, [this](QTreeWidgetItem* item, int) {
         set_hovered_layer(item->data(Number, LayerIDRole).toULongLong());
@@ -244,7 +244,7 @@ CompositorLayersWindow::CompositorLayersWindow(Source source)
     QObject::connect(m_show_only_selected_button, &QPushButton::clicked, this, [this] { show_only_selected_layers(); });
     QObject::connect(m_show_all_button, &QPushButton::clicked, this, [this] { show_all_layers(); });
     QObject::connect(m_reset_button, &QPushButton::clicked, this, [this] {
-        m_source.reset_raster_counts_in_active_tab();
+        m_source.reset_raster_counts_in_active_view();
     });
 
     m_refresh_timer = new QTimer(this);
@@ -288,13 +288,13 @@ void CompositorLayersWindow::set_hovered_layer(Optional<u64> layer_id)
     if (m_id_of_hovered_layer == layer_id)
         return;
     m_id_of_hovered_layer = layer_id;
-    m_source.set_hovered_layer_in_active_tab(layer_id);
+    m_source.set_hovered_layer_in_active_view(layer_id);
 }
 
 void CompositorLayersWindow::set_picks_layer_on_page(bool picks)
 {
     if (!picks) {
-        m_source.stop_picking_layer_in_active_tab();
+        m_source.stop_picking_layer_in_active_view();
         set_hovered_layer({});
         return;
     }
@@ -304,7 +304,7 @@ void CompositorLayersWindow::set_picks_layer_on_page(bool picks)
         m_pick_button->setChecked(false);
         set_hovered_layer({});
     };
-    auto started = m_source.start_picking_layer_in_active_tab(CompositorLayerPicker {
+    auto started = m_source.start_picking_layer_in_active_view(CompositorLayerPicker {
         .on_hover = [this](Gfx::IntPoint point) { set_hovered_layer(id_of_layer_to_pick_at(point)); },
         .on_leave = [this] { set_hovered_layer({}); },
         .on_pick = [this, picking_ended](Gfx::IntPoint point) {
@@ -336,13 +336,13 @@ Vector<u64> CompositorLayersWindow::ids_of_selected_layers() const
     return layer_ids;
 }
 
-void CompositorLayersWindow::tell_tab_of_selected_layers()
+void CompositorLayersWindow::tell_page_of_selected_layers()
 {
     auto layer_ids = ids_of_selected_layers();
     m_show_only_selected_button->setEnabled(!layer_ids.is_empty());
-    if (layer_ids != m_ids_of_selected_layers_told_to_tab) {
-        m_ids_of_selected_layers_told_to_tab = layer_ids;
-        m_source.set_selected_layers_in_active_tab(AK::move(layer_ids));
+    if (layer_ids != m_ids_of_selected_layers_told_to_page) {
+        m_ids_of_selected_layers_told_to_page = layer_ids;
+        m_source.set_selected_layers_in_active_view(AK::move(layer_ids));
     }
     show_details_of_selected_layer();
 }
@@ -358,7 +358,7 @@ void CompositorLayersWindow::show_only_selected_layers()
         for (auto const& [layer_id, item] : m_item_by_layer_id)
             item->setCheckState(Number, layer_ids.contains_slow(layer_id) ? Qt::Checked : Qt::Unchecked);
     }
-    m_source.show_only_layers_in_active_tab(AK::move(layer_ids));
+    m_source.show_only_layers_in_active_view(AK::move(layer_ids));
 }
 
 void CompositorLayersWindow::show_all_layers()
@@ -368,7 +368,7 @@ void CompositorLayersWindow::show_all_layers()
         for (auto const& [layer_id, item] : m_item_by_layer_id)
             item->setCheckState(Number, Qt::Checked);
     }
-    m_source.show_all_layers_in_active_tab();
+    m_source.show_all_layers_in_active_view();
 }
 
 Compositing::CompositorLayerDescription const* CompositorLayersWindow::shown_layer_with_id(u64 layer_id) const
@@ -406,7 +406,7 @@ Optional<u64> CompositorLayersWindow::id_of_layer_to_pick_at(Gfx::IntPoint point
 
 void CompositorLayersWindow::refresh()
 {
-    auto description = m_source.layers_of_active_tab();
+    auto description = m_source.layers_of_active_view();
     if (description == m_shown_description)
         return;
 
@@ -462,7 +462,7 @@ void CompositorLayersWindow::refresh()
 
     m_shown_description = AK::move(description);
     if (!m_shown_description.has_value()) {
-        m_summary_of_last_frame->setText("The active tab has presented no frame since the layers were shown.");
+        m_summary_of_last_frame->setText("The active page has presented no frame since the layers were shown.");
         m_summary_since_reset->clear();
         m_tile_highlight_legend->clear();
     } else {
@@ -477,7 +477,7 @@ void CompositorLayersWindow::refresh()
     }
 
     // The row of a layer that left the stack went with the selection.
-    tell_tab_of_selected_layers();
+    tell_page_of_selected_layers();
 }
 
 void CompositorLayersWindow::show_details_of_selected_layer()

@@ -1415,8 +1415,8 @@ void HubConnection::view_performance_stats(u64 view_id, WebView::TabPerformanceS
 
 void HubConnection::view_compositor_layers_change(u64 view_id, Compositing::CompositorLayersDescription layers)
 {
-    if (auto* view = RemoteView::find(view_id); view && view->on_compositor_layers_change)
-        view->on_compositor_layers_change(layers);
+    if (auto* view = RemoteView::find(view_id))
+        view->set_compositor_layers(move(layers));
 }
 
 }

@@ -15,7 +15,6 @@
 #include <AK/Variant.h>
 #include <AK/Vector.h>
 #include <AK/kmalloc.h>
-#include <LibCompositing/Types.h>
 #include <LibWakeLock/DisplaySleepInhibitor.h>
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebCommon/Page/ScreenWakeLockState.h>
@@ -166,7 +165,6 @@ public:
 
     LocationEdit& location_edit() { return *m_location_edit; }
     WebView::TabPerformanceStats const& performance_stats() const { return m_performance_stats; }
-    Optional<Compositing::CompositorLayersDescription> const& compositor_layers() const { return m_compositor_layers; }
 
     void set_window(BrowserWindow&);
     void update_hover_label();
@@ -303,7 +301,6 @@ private:
 
     QAction* m_pin_tab_action { nullptr };
     WebView::TabPerformanceStats m_performance_stats;
-    Optional<Compositing::CompositorLayersDescription> m_compositor_layers;
 
     PageDialogs* m_page_dialogs { nullptr };
     OwnPtr<PagePrompts> m_page_prompts;

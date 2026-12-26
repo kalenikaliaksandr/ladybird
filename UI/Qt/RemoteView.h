@@ -11,6 +11,7 @@
 #include <AK/NonnullOwnPtr.h>
 #include <AK/Queue.h>
 #include <Hub/View.h>
+#include <LibCompositing/Types.h>
 #include <LibIPC/ReplyScope.h>
 #include <LibWebView/ContextMenuRequest.h>
 #include <LibWebView/HistoryStore.h>
@@ -207,6 +208,8 @@ public:
     void request_close_preflight(Function<void(bool)> on_complete);
     bool needs_beforeunload_check() const;
     u64 add_navigation_listener(NavigationListener);
+    Optional<Compositing::CompositorLayersDescription> const& compositor_layers() const { return m_compositor_layers; }
+    void set_compositor_layers(Compositing::CompositorLayersDescription layers) { m_compositor_layers = move(layers); }
     void set_compositor_layer_hidden(u64 layer_id, bool hidden);
     void set_selected_compositor_layers(Vector<u64> layer_ids);
     void set_hovered_compositor_layer(Optional<u64> layer_id);
@@ -373,6 +376,7 @@ private:
     IPC::ReplyScope m_replies;
     u64 m_next_navigation_listener_id { 1 };
     WebView::PageBackingStores m_backing_stores;
+    Optional<Compositing::CompositorLayersDescription> m_compositor_layers;
     u64 m_backing_stores_page_id { 0 };
 
     // What only the UI can hold of the input events that the Hub has yet to finish with.
@@ -385,7 +389,6 @@ public:
     Function<void()> on_load_from_user_input;
     decltype(Hub::View::on_ready_to_paint) on_ready_to_paint;
     decltype(Hub::View::on_performance_stats) on_performance_stats;
-    decltype(Hub::View::on_compositor_layers_change) on_compositor_layers_change;
     Function<void(Web::HTML::ActivateTab, Web::HTML::WebViewHints, u64 view_id)> on_open_new_view;
     decltype(Hub::View::on_activate_tab) on_activate_tab;
     decltype(Hub::View::on_activate_tab_and_window) on_activate_tab_and_window;

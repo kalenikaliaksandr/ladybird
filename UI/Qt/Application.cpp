@@ -1116,37 +1116,37 @@ void Application::set_shows_compositor_layers(bool shows)
     }
     if (!m_compositor_layers_window) {
         m_compositor_layers_window = make<CompositorLayersWindow>(CompositorLayersWindow::Source {
-            .layers_of_active_tab = [this]() -> Optional<Compositing::CompositorLayersDescription> {
-                if (auto* tab = active_tab())
-                    return tab->compositor_layers();
+            .layers_of_active_view = [this]() -> Optional<Compositing::CompositorLayersDescription> {
+                if (auto* view = active_view())
+                    return view->compositor_layers();
                 return {};
             },
-            .set_layer_hidden_in_active_tab = [this](u64 layer_id, bool hidden) {
-                if (auto* tab = active_tab(); tab && tab->is_loaded())
-                    tab->view().set_compositor_layer_hidden(layer_id, hidden); },
-            .set_selected_layers_in_active_tab = [this](Vector<u64> layer_ids) {
-                if (auto* tab = active_tab(); tab && tab->is_loaded())
-                    tab->view().set_selected_compositor_layers(AK::move(layer_ids)); },
-            .set_hovered_layer_in_active_tab = [this](Optional<u64> layer_id) {
-                if (auto* tab = active_tab(); tab && tab->is_loaded())
-                    tab->view().set_hovered_compositor_layer(layer_id); },
-            .show_only_layers_in_active_tab = [this](Vector<u64> layer_ids) {
-                if (auto* tab = active_tab(); tab && tab->is_loaded())
-                    tab->view().show_only_compositor_layers(AK::move(layer_ids)); },
-            .show_all_layers_in_active_tab = [this] {
-                if (auto* tab = active_tab(); tab && tab->is_loaded())
-                    tab->view().show_all_compositor_layers(); },
-            .reset_raster_counts_in_active_tab = [this] {
-                if (auto* tab = active_tab(); tab && tab->is_loaded())
-                    tab->view().reset_compositor_layer_raster_counts(); },
-            .start_picking_layer_in_active_tab = [this](CompositorLayerPicker picker) {
-                auto* tab = active_tab();
-                if (!tab || !tab->is_loaded())
+            .set_layer_hidden_in_active_view = [this](u64 layer_id, bool hidden) {
+                if (auto* view = active_view())
+                    view->set_compositor_layer_hidden(layer_id, hidden); },
+            .set_selected_layers_in_active_view = [this](Vector<u64> layer_ids) {
+                if (auto* view = active_view())
+                    view->set_selected_compositor_layers(AK::move(layer_ids)); },
+            .set_hovered_layer_in_active_view = [this](Optional<u64> layer_id) {
+                if (auto* view = active_view())
+                    view->set_hovered_compositor_layer(layer_id); },
+            .show_only_layers_in_active_view = [this](Vector<u64> layer_ids) {
+                if (auto* view = active_view())
+                    view->show_only_compositor_layers(AK::move(layer_ids)); },
+            .show_all_layers_in_active_view = [this] {
+                if (auto* view = active_view())
+                    view->show_all_compositor_layers(); },
+            .reset_raster_counts_in_active_view = [this] {
+                if (auto* view = active_view())
+                    view->reset_compositor_layer_raster_counts(); },
+            .start_picking_layer_in_active_view = [this](CompositorLayerPicker picker) {
+                auto* view = active_view();
+                if (!view)
                     return false;
-                m_view_picking_compositor_layer = &tab->view();
-                tab->view().start_compositor_layer_picker(AK::move(picker));
+                m_view_picking_compositor_layer = view;
+                view->start_compositor_layer_picker(AK::move(picker));
                 return true; },
-            .stop_picking_layer_in_active_tab = [this] {
+            .stop_picking_layer_in_active_view = [this] {
                 if (m_view_picking_compositor_layer)
                     m_view_picking_compositor_layer->stop_compositor_layer_picker();
                 m_view_picking_compositor_layer = nullptr; },
@@ -1155,8 +1155,8 @@ void Application::set_shows_compositor_layers(bool shows)
             Application::the().m_show_compositor_layers_action->setChecked(false);
             HubConnection::the().async_set_shows_compositor_layers(false);
         };
-        if (auto* browser_window = active_window_if_any())
-            place_beside_browser_window_or_over_its_top_right_corner(*m_compositor_layers_window, *browser_window);
+        if (auto* view = active_view())
+            place_beside_browser_window_or_over_its_top_right_corner(*m_compositor_layers_window, *view->window());
     }
     m_compositor_layers_window->show();
     m_compositor_layers_window->raise();
@@ -3265,8 +3265,14 @@ bool Application::supports_system_menu_bar() const
 void Application::set_active_window(BrowserWindow& window)
 {
     m_active_window = &window;
+    m_active_page_window = nullptr;
     // The sidebar's menu item tells the active window's state.
     update_vertical_tabs_action();
+}
+
+void Application::set_active_window(PageWindow& window)
+{
+    m_active_page_window = &window;
 }
 
 void Application::update_tabs_display() const
