@@ -18,6 +18,7 @@ use crate::painting::paint_order;
 use crate::painting::paintable_rows::{PaintableRowsRead, PaintableRowsWrite};
 use crate::painting::record::change_ticks::RowPaintChange;
 use crate::painting::record::paint::background_resolution::has_attached_background;
+use libgfx_rust::IntPoint;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ChildCascade {
@@ -127,6 +128,21 @@ impl SvgResourceUsers {
         }
         SvgResourceUser::Unknown
     }
+}
+
+/// How the space inside a box differs from the one around it by the nodes of the box that `handles` names: where the inner
+/// one has its origin in the outer one, and whether it is the user space of an SVG viewport, which has its own.
+fn space_inside_box(tree: &VisualContextTree, handles: Option<&BoxVisualContextNodeHandles>) -> (IntPoint, bool) {
+    let mut position = IntPoint::default();
+    let mut is_svg_viewport = false;
+    for index in handles.into_iter().flat_map(|handles| &handles.spatial) {
+        if let SpatialData::Transform(transform) = &tree.spatial_nodes[index.0 as usize].data {
+            position.x += transform.position.x;
+            position.y += transform.position.y;
+            is_svg_viewport |= transform.role == TransformDataRole::SvgViewportTransform;
+        }
+    }
+    (position, is_svg_viewport)
 }
 
 #[derive(Default)]
@@ -511,6 +527,7 @@ pub(crate) fn rebuild_scroll_state_from_tree(
             layout_arena,
             &scroll_state,
             sticky.state_slot,
+            tree,
             tree_inputs,
         ));
     }
@@ -859,6 +876,7 @@ pub(crate) fn update_visual_context_tree<Arena: PaintableRowsWrite>(
             };
             let tree = std::sync::Arc::make_mut(state.tree.as_mut().expect("the tree exists throughout the pass"));
             let existing_handles = layout_arena.paintable_visual_context_node_handles(slot);
+            let space_inside_before = space_inside_box(tree, existing_handles);
             let mut writer = BoxNodeWriter::new(tree, existing_handles, &mut delta);
             if state.trace.is_some() && scope != VisualContextUpdateScope::FreshTree {
                 writer.note_events();
@@ -923,6 +941,7 @@ pub(crate) fn update_visual_context_tree<Arena: PaintableRowsWrite>(
             } else {
                 state.backgrounds_clipped_by_other_boxes.remove(&slot);
             }
+            let space_inside_after = space_inside_box(tree, Some(&handles));
             let new_output = assignment.record.output_for_descendants;
             assignment.node_handles = handles;
             assignment.record.owns_geometry_dependent_nodes = box_owns_geometry_dependent_nodes(
@@ -984,7 +1003,10 @@ pub(crate) fn update_visual_context_tree<Arena: PaintableRowsWrite>(
                 input_changed: previous_output != Some(new_output),
                 clip_reparented: pending.cascade.clip_reparented
                     || (reconcile.clip_reparented && !state.positioned_descendants.is_empty()),
-                geometry_walk: pending.cascade.geometry_walk || work_bits.is_some_and(|bits| bits.moves_descendants()),
+                // What the nodes of descendants hold is relative to the origin of the space they are in.
+                geometry_walk: pending.cascade.geometry_walk
+                    || work_bits.is_some_and(|bits| bits.moves_descendants())
+                    || space_inside_before != space_inside_after,
             };
             (cascade, Some(new_output))
         } else {

@@ -9,6 +9,7 @@
 pub mod dump;
 pub mod dump_changes;
 pub mod dump_format;
+mod positions;
 pub mod recorder;
 
 pub use libcompositing_rust::display_list::*;

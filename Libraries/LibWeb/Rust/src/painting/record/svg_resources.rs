@@ -16,7 +16,7 @@ use crate::painting::record::{PaintPhase, PaintRecorder};
 use crate::painting::visual_context::build::{
     BoxFacts, compute_svg_viewport_transform_data, svg_viewport_transform_of,
 };
-use crate::painting::visual_context::node_values::border_radii_data;
+use crate::painting::visual_context::node_values::{border_radii_data, compute_transform};
 use crate::painting::visual_context::{ClipData, EffectNodeData, EffectNodeIndex, MaskData, MaskLayerOrigin};
 use libgfx_rust::path::Path;
 use libgfx_rust::{AffineTransform, CompositingAndBlendingOperator, FloatPoint, FloatRect, MaskKind, multiply_affine};
@@ -481,6 +481,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
         let (facts, svg_filter_bounds) = BoxFacts::gather_for_resource_content(
             self.source,
             svg_box,
+            self.recorder.origin_of_recorded_space(),
             self.inputs.device_pixels_per_css_pixel,
             self.recorder.force_dark_settings().is_some(),
         );
@@ -504,7 +505,10 @@ impl<O: Observer> PaintRecorder<'_, O> {
         self.recorder.set_accumulated_visual_context(walk.enclosing_context);
 
         let mut to_enclosing_space = parent_to_enclosing_space;
-        if include_element_transform && let Some(transform) = facts.transform {
+        if include_element_transform
+            && let Some((transform, _)) =
+                compute_transform(self.source, svg_box, self.inputs.device_pixels_per_css_pixel)
+        {
             to_enclosing_space = multiply_affine(
                 to_enclosing_space,
                 affine_of_matrix(transform.matrix_including_origin()),

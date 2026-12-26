@@ -15,7 +15,7 @@ use std::collections::HashMap;
 
 use libgfx_rust::filter::{ChannelSelector, ChannelTable, Filter, TurbulenceType};
 use libgfx_rust::image_frame::ImageFrameHandle;
-use libgfx_rust::{CompositingAndBlendingOperator, FloatRect, IntSize, InterpolationColorSpace};
+use libgfx_rust::{CompositingAndBlendingOperator, FloatRect, IntPoint, IntSize, InterpolationColorSpace};
 
 use crate::dom::bindings::{OnMainThread, main_thread_and_node};
 use crate::dom::node::NodeCell;
@@ -24,6 +24,7 @@ use crate::painting::host::visual_context::{
     FfiSvgFilterPrimitiveKind, FfiSvgFilterRegion, SUBREGION_SPECIFIES_HEIGHT, SUBREGION_SPECIFIES_WIDTH,
     SUBREGION_SPECIFIES_X, SUBREGION_SPECIFIES_Y, SvgFilterPrimitiveValues,
 };
+use crate::painting::visual_context::space_origin::in_space_at;
 use crate::svg::filter::resolve_canvas_filter_reference;
 
 /// Builds the filter that `url` in the filter list of the 2D context of `canvas` names, for a bitmap of `size`, and lists
@@ -229,6 +230,8 @@ pub(crate) struct SvgFilterGraphBuilder {
     /// latter. The layer replaying the filter applies the accumulated transform, so only the
     /// device pixel ratio converts here.
     scale: f32,
+    /// Where the space that the filtered content is recorded in has its origin.
+    pub(crate) origin_of_space: IntPoint,
     image_rendering: u8,
     /// Where an feImage draws when the graph doesn't know its target.
     image_rect_without_target: Option<FloatRect>,
@@ -252,6 +255,7 @@ impl SvgFilterGraphBuilder {
     pub(crate) fn new(device_pixels_per_css_pixel: f64) -> Self {
         Self {
             scale: device_pixels_per_css_pixel as f32,
+            origin_of_space: IntPoint::default(),
             image_rendering: 0,
             image_rect_without_target: None,
             filter_region: None,
@@ -303,12 +307,13 @@ impl SvgFilterGraphBuilder {
 
     /// Draws an feImage over `rect` for a graph that has no target to resolve subregions against.
     pub(crate) fn set_image_rect_without_target(&mut self, rect: FloatRect, image_rendering: u8) {
-        self.image_rect_without_target = Some(rect);
+        self.image_rect_without_target = Some(in_space_at(rect, self.origin_of_space));
         self.image_rendering = image_rendering;
     }
 
     fn to_device_rect(&self, x: f32, y: f32, width: f32, height: f32) -> FloatRect {
-        FloatRect::new(x * self.scale, y * self.scale, width * self.scale, height * self.scale)
+        let rect = FloatRect::new(x * self.scale, y * self.scale, width * self.scale, height * self.scale);
+        in_space_at(rect, self.origin_of_space)
     }
 
     pub(crate) fn push(&mut self, mut primitive: SvgFilterPrimitive) {

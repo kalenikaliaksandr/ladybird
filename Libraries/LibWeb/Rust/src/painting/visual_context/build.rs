@@ -8,13 +8,14 @@ use super::box_build::PaintableVisualContextAssignment;
 use super::scroll_state::NO_SCROLL_STATE_SLOT;
 use super::*;
 use crate::layout::node_data::NodeSlotId;
+use crate::painting::display_list::device_pixels::DevicePixelConverter;
 use crate::painting::host::FfiVisualContextTreeInputs;
 use crate::painting::paint_read::PaintRead;
 use crate::painting::paintable_geometry;
 use crate::painting::paintable_rows::PaintableRowsRead;
 use libgfx_rust::CornerRadii;
 use libgfx_rust::{
-    AffineTransform, CompositingAndBlendingOperator, FloatPoint, IntRect, WindingRule, affine_to_matrix,
+    AffineTransform, CompositingAndBlendingOperator, FloatPoint, IntPoint, IntRect, WindingRule, affine_to_matrix,
     scale_matrix_for_device_pixels, translated_then_multiplied,
 };
 
@@ -51,8 +52,6 @@ pub(crate) fn svg_viewport_transform_of(
 
 pub(crate) struct BoxFacts {
     pub needs_compositor_background_color_effect: bool,
-    pub transform: Option<TransformData>,
-    pub transform_is_invertible: bool,
     pub perspective: Option<PerspectiveData>,
     pub effects: Option<std::rc::Rc<EffectsData>>,
     pub overflow_clip: Option<ClipData>,
@@ -121,12 +120,14 @@ impl BoxFacts {
     pub(crate) fn gather_for_resource_content(
         layout_arena: &impl PaintRead,
         slot: NodeSlotId,
+        origin_of_space: IntPoint,
         pixel_ratio: f64,
         force_dark: bool,
     ) -> (Self, Option<crate::layout::used_values::FfiCssPixelRect>) {
         Self::gather(
             layout_arena,
             slot,
+            origin_of_space,
             pixel_ratio,
             force_dark,
             NodeSlotId::INVALID,
@@ -139,6 +140,7 @@ impl BoxFacts {
     pub(super) fn gather(
         layout_arena: &impl PaintRead,
         slot: NodeSlotId,
+        origin_of_space: IntPoint,
         pixel_ratio: f64,
         force_dark: bool,
         default_scroll_shift_anchor: NodeSlotId,
@@ -149,8 +151,6 @@ impl BoxFacts {
                 slot,
                 crate::layout::node_data::CompositorAnimationFrameKind::BackgroundColor,
             ),
-            transform: None,
-            transform_is_invertible: false,
             perspective: None,
             effects: None,
             overflow_clip: None,
@@ -166,16 +166,11 @@ impl BoxFacts {
             may_have_clip: false,
             default_scroll_shift_anchor,
         };
-        if let Some((transform, transform_is_invertible)) =
-            super::node_values::compute_transform(layout_arena, slot, pixel_ratio)
-        {
-            facts.transform = Some(transform);
-            facts.transform_is_invertible = transform_is_invertible;
-        }
         facts.perspective = super::node_values::compute_perspective_data(layout_arena, slot, pixel_ratio);
         let effects = super::node_values::resolve_effects_data(
             layout_arena,
             slot,
+            origin_of_space,
             pixel_ratio,
             force_dark,
             establishes_stacking_context,
@@ -192,7 +187,7 @@ impl BoxFacts {
         facts.establishes_fixed_containing_block = establishes_fixed;
         facts.clip_path = super::basic_shapes::compute_basic_shape_clip_path_data(layout_arena, slot, pixel_ratio)
             .map(|(path, bounding_rect, fill_rule)| (std::sync::Arc::new(path), bounding_rect, fill_rule));
-        let converter = crate::painting::display_list::device_pixels::DevicePixelConverter::new(pixel_ratio);
+        let converter = DevicePixelConverter::new(pixel_ratio);
         let masks_backdrop = facts
             .effects
             .as_ref()
@@ -214,7 +209,7 @@ impl BoxFacts {
             .map(|clip_relative_to_border_box| {
                 let border_box =
                     crate::painting::paintable_geometry::first_fragment_border_box_rect(layout_arena, slot);
-                let converter = crate::painting::display_list::device_pixels::DevicePixelConverter::new(pixel_ratio);
+                let converter = DevicePixelConverter::new(pixel_ratio);
                 ClipData {
                     rect: converter
                         .rounded_device_rect(clip_relative_to_border_box.translated_by(border_box.location()))

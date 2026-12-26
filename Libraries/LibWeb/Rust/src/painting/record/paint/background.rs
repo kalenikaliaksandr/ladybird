@@ -1423,11 +1423,11 @@ fn append_text_clip_paths<O: Observer>(recorder: &mut PaintRecorder<'_, O>, frag
         let fragment_absolute_device_rect = converter.enclosing_device_rect(fragment_absolute_rect);
         let font_id = recorder.register_font(&run.font);
         let emission = crate::painting::record::paint::text::glyph_run_emission(
+            recorder,
             fragment,
             run,
             fragment_absolute_rect,
             fragment_absolute_device_rect,
-            scale,
         );
         let stroke_width = recorder
             .source
@@ -1475,7 +1475,7 @@ fn append_text_clip_paths<O: Observer>(recorder: &mut PaintRecorder<'_, O>, frag
             None,
         ) {
             let font_id = recorder.register_font(&marks.font);
-            let (emission, device_rect) = marks.emission(converter, scale);
+            let (emission, device_rect) = marks.emission(recorder);
             recorder.recorder.draw_glyph_run(
                 emission.baseline_start,
                 marks.for_recording(font_id),

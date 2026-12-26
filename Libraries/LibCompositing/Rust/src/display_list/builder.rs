@@ -78,6 +78,21 @@ impl PendingInlineClip {
         }
     }
 
+    pub fn translated(&self, x: f32, y: f32) -> Self {
+        let translated_path_bytes = |bytes: &Rc<Vec<u8>>| {
+            Rc::new(
+                Path::from_serialized_bytes(bytes)
+                    .copy_transformed([1.0, 0.0, 0.0, 1.0, x, y])
+                    .serialize_to_bytes(),
+            )
+        };
+        Self {
+            clip_rect_or_path_device_bounds: self.clip_rect_or_path_device_bounds.translated(x, y),
+            serialized_path_bytes: self.serialized_path_bytes.as_ref().map(translated_path_bytes),
+            ..self.clone()
+        }
+    }
+
     fn recorded_clip_rect(&self, clip_rect_narrowed_to_the_command_bounding_rect: FloatRect) -> FloatRect {
         if self.narrows_clip_rect_to_the_command_bounding_rect {
             clip_rect_narrowed_to_the_command_bounding_rect

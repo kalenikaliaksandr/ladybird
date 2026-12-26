@@ -5,6 +5,7 @@
  */
 
 use super::scroll_state::{NO_SCROLL_STATE_SLOT, ScrollState, ScrollStateSlot};
+use super::space_origin::{in_space_at, origin_of_space};
 use super::{SpatialData, SpatialNodeIndex, StickyData, UniqueNodeId, VisualContextTree};
 use crate::css::computed_value_types::ComputedLengthPercentageOrAuto;
 use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixelSize, CssPixels};
@@ -249,6 +250,7 @@ pub(crate) fn compute_sticky_data(
     layout_arena: &impl PaintableRowsRead,
     scroll_state: &ScrollState,
     sticky_slot: ScrollStateSlot,
+    tree: &VisualContextTree,
     tree_inputs: &FfiVisualContextTreeInputs,
 ) -> StickyData {
     let device_pixels_per_css_pixel = tree_inputs.device_pixels_per_css_pixel;
@@ -321,7 +323,10 @@ pub(crate) fn compute_sticky_data(
         sticky_border_box_rect.x - scroller_rect.x,
         sticky_border_box_rect.y - scroller_rect.y,
     ));
-    data.border_box_origin = device_point(sticky_border_box_rect.location());
+    data.border_box_origin = in_space_at(
+        device_point(sticky_border_box_rect.location()),
+        origin_of_space(tree, scroll_state.node_index_for_slot(sticky_slot)),
+    );
     data.border_box_size = device_size(sticky_border_box_rect.size());
     data.scrollport_size = device_size(scroller_rect.size());
     data.containing_block_region = FloatRect {
@@ -349,7 +354,7 @@ pub(crate) fn refresh_sticky_constraints(
         if !state.is_sticky {
             continue;
         }
-        let refreshed = compute_sticky_data(layout_arena, scroll_state, slot, tree_inputs);
+        let refreshed = compute_sticky_data(layout_arena, scroll_state, slot, tree, tree_inputs);
         let unchanged = matches!(
             &tree.spatial_nodes[state.node_index.0 as usize].data,
             SpatialData::Sticky(current) if *current == refreshed

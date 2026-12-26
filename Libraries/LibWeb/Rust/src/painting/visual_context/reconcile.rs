@@ -9,7 +9,9 @@ use super::shape::{
     clip_node_shape, clip_payloads_are_equal, effect_node_shape, effect_payloads_are_equal, spatial_node_shape,
     spatial_payloads_are_equal,
 };
+use super::space_origin::{HoldsPositions, in_space_at, origin_of_space};
 use super::*;
+use libgfx_rust::{IntPoint, translation_matrix};
 
 // Reuse a box's handles in emission order, writing each node before returning its final
 // handle. Surplus handles stay live until finish(), then enter the usual quarantine.
@@ -49,6 +51,11 @@ impl<'a> BoxNodeWriter<'a> {
         self.events.take().unwrap_or_default()
     }
 
+    /// Where the space of `spatial` has its origin, which the box's data in the coordinates of the layout is taken into.
+    pub(crate) fn origin_of_space(&self, spatial: SpatialNodeIndex) -> IntPoint {
+        origin_of_space(self.tree, spatial)
+    }
+
     pub(crate) fn set_background_contexts(&mut self, contexts: BackgroundContexts) {
         if contexts != self.existing.backgrounds {
             self.outcome.shape_changed = true;
@@ -69,6 +76,7 @@ impl<'a> BoxNodeWriter<'a> {
         spatial: SpatialNodeIndex,
         output_clip: ClipNodeIndex,
     ) -> EffectNodeIndex {
+        let data = in_space_at(data, self.origin_of_space(spatial));
         debug_assert!(!self.building_descendants, "descendant contexts add no effects");
         debug_assert!(self.tree.spatial_is_live(spatial));
         debug_assert!(self.tree.effect_is_none_or_live(parent));
@@ -122,6 +130,7 @@ impl<'a> BoxNodeWriter<'a> {
 
 impl VisualContextNodeSink for BoxNodeWriter<'_> {
     fn append_spatial_node(&mut self, data: SpatialData, parent: SpatialNodeIndex) -> SpatialNodeIndex {
+        let data = in_space_at(data, self.origin_of_space(parent));
         debug_assert!(self.tree.spatial_is_live(parent));
         write_node(
             self.tree,
@@ -140,6 +149,7 @@ impl VisualContextNodeSink for BoxNodeWriter<'_> {
         parent: ClipNodeIndex,
         spatial: SpatialNodeIndex,
     ) -> ClipNodeIndex {
+        let data = in_space_at(data, self.origin_of_space(spatial));
         debug_assert!(self.tree.spatial_is_live(spatial));
         debug_assert!(self.tree.clip_is_none_or_live(parent));
         let (existing, handles) = if self.building_descendants {
@@ -167,6 +177,52 @@ impl VisualContextNodeSink for BoxNodeWriter<'_> {
 
     fn clip_node_at(&self, index: ClipNodeIndex) -> &ClipNode {
         &self.tree.clip_nodes[index.0 as usize]
+    }
+}
+
+impl HoldsPositions for SpatialData {
+    fn move_by(&mut self, offset: IntPoint) {
+        let (x, y) = (offset.x as f32, offset.y as f32);
+        match self {
+            // The other transforms have a position, which is computed in the space around them.
+            SpatialData::Transform(transform) if transform.role == TransformDataRole::SvgViewportTransform => {
+                transform.matrix = translation_matrix(x, y, 0.0).multiplied(transform.matrix);
+            }
+            SpatialData::Perspective(perspective) => {
+                perspective.matrix = translation_matrix(x, y, 0.0)
+                    .multiplied(perspective.matrix)
+                    .multiplied(translation_matrix(-x, -y, 0.0));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl HoldsPositions for ClipNodeData {
+    fn move_by(&mut self, offset: IntPoint) {
+        match self {
+            ClipNodeData::Rect(clip) => clip.rect.move_by(offset),
+            ClipNodeData::Path(clip) => {
+                let translation = [1.0, 0.0, 0.0, 1.0, offset.x as f32, offset.y as f32];
+                clip.path = std::sync::Arc::new(clip.path.copy_transformed(translation));
+                clip.bounding_rect.move_by(offset);
+            }
+            ClipNodeData::Dead => {}
+        }
+    }
+}
+
+impl HoldsPositions for EffectNodeData {
+    fn move_by(&mut self, offset: IntPoint) {
+        match self {
+            EffectNodeData::Mask(mask) => mask.rect.move_by(offset),
+            EffectNodeData::Effects(effects) => {
+                if let Some(backdrop_filter) = &mut effects.backdrop_filter {
+                    backdrop_filter.region.move_by(offset);
+                }
+            }
+            EffectNodeData::BackgroundColorAnimation | EffectNodeData::Dead => {}
+        }
     }
 }
 
@@ -638,6 +694,8 @@ mod tests {
     #[test]
     fn a_unit_may_reference_a_node_at_a_higher_index() {
         let mut tree = tree_with_box_a_followed_by_box_b();
+        // An update writes the nodes that a unit is under before the unit.
+        tree.spatial_nodes[BOX_B_SPATIAL.0 as usize].parent = VIEWPORT_SCROLL;
         let existing = box_a_handles();
         let description = BoxDescription {
             spatial_parent: BOX_B_SPATIAL,

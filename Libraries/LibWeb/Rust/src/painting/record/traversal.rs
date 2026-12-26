@@ -115,7 +115,8 @@ fn record_display_list_impl<O: Observer>(
         source,
         paint_state,
         inputs,
-        recorder: DisplayListRecorder::new(force_dark_settings),
+        recorder: DisplayListRecorder::new(force_dark_settings)
+            .recording_under_contexts_of(paint_state.visual_context_tree.clone()),
         converter: DevicePixelConverter::new(inputs.device_pixels_per_css_pixel),
         svg_resource_walk: None,
         viewport,

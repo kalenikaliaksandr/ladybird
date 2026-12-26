@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use super::space_origin::{in_space_at, origin_of_space};
 use crate::css::css_pixels::CssPixelPoint;
 use crate::layout::node_data::{DomPaintFact, NodeKind, NodeSlotId};
 use crate::painting::chrome_geometry::{PhysicalAxes, maximum_scroll_offset, minimum_scroll_offset};
@@ -14,7 +15,7 @@ use crate::painting::paint_read::PaintRead;
 use crate::painting::{paintable_geometry, scroll_snap};
 use libcompositing_rust::visual_context::{
     CompositorScrollNodeKind, CompositorScrollNodeRecord, CompositorSnapAreaRecord, CompositorSnapContainerRecord,
-    SpatialData, SpatialNodeIndex, VISUAL_VIEWPORT_NODE_INDEX,
+    SpatialData, SpatialNodeIndex, VISUAL_VIEWPORT_NODE_INDEX, VisualContextTree,
 };
 use libgfx_rust::{FloatPoint, IntRect, IntSize};
 
@@ -75,6 +76,7 @@ pub(crate) fn compositor_scroll_node_record(
     source: &impl PaintRead,
     paintable: NodeSlotId,
     scroll_node_kind: CompositorScrollNodeKind,
+    tree: &VisualContextTree,
     device_pixels_per_css_pixel: f64,
     device_viewport_size: IntSize,
     mut wheel_scrollable_axes: impl FnMut(NodeSlotId) -> PhysicalAxes,
@@ -95,7 +97,11 @@ pub(crate) fn compositor_scroll_node_record(
     let scrollport_rect = if is_viewport {
         IntRect::new(0, 0, device_viewport_size.width, device_viewport_size.height)
     } else {
-        DevicePixelConverter::new(device_pixels_per_css_pixel).rounded_device_rect(scrollport)
+        let origin = origin_of_space(tree, source.paintable_data(paintable).own_scroll_node_index);
+        in_space_at(
+            DevicePixelConverter::new(device_pixels_per_css_pixel).rounded_device_rect(scrollport),
+            origin,
+        )
     };
     let scale = device_pixels_per_css_pixel;
     let wheel_scrollable_axes = wheel_scrollable_axes(paintable);
@@ -198,6 +204,7 @@ pub(crate) fn refresh_compositor_scroll_table(
                 &source,
                 owner,
                 kind,
+                tree,
                 inputs.device_pixels_per_css_pixel,
                 inputs.device_viewport_size,
                 wheel_axes,

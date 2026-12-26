@@ -14,12 +14,13 @@ use crate::layout::node_data::NodeSlotId;
 use crate::layout::text_chunker::GraphemeSegmenter;
 use crate::layout::text_emphasis::{EmphasisMark, character_takes_emphasis_mark, text_is_marked};
 use crate::painting::display_list::commands::{DisplayListGlyph, FontResourceId};
-use crate::painting::display_list::device_pixels::DevicePixelConverter;
 use crate::painting::display_list::recorder::GlyphRunForRecording;
 use crate::painting::paint_read::PaintRead;
 use crate::painting::paintable_data::FragmentRecord;
+use crate::painting::record::PaintRecorder;
 use crate::painting::record::paint::text::{GlyphRunEmission, emission_of_glyphs};
 use crate::painting::record::paint::text_decoration::composition_decoration_box;
+use crate::painting::record::trace::Observer;
 use crate::painting::text_fragment;
 use libgfx_rust::font::FontHandle;
 use libgfx_rust::text_layout::{GlyphBuffer, PlacedGlyph, ShapingLanguage, TextType};
@@ -181,15 +182,15 @@ impl EmphasisMarkRun {
         text_fragment::rect_of_glyphs_at(self.bounding_box, self.baseline, self.writing_mode, self.rect)
     }
 
-    pub(crate) fn emission(&self, converter: DevicePixelConverter, scale: f64) -> (GlyphRunEmission, IntRect) {
-        let device_rect = converter.enclosing_device_rect(self.rect);
+    pub(crate) fn emission<O: Observer>(&self, recorder: &PaintRecorder<'_, O>) -> (GlyphRunEmission, IntRect) {
+        let device_rect = recorder.converter.enclosing_device_rect(self.rect);
         let emission = emission_of_glyphs(
+            recorder,
             self.bounding_box,
             self.baseline,
             self.writing_mode,
             self.rect,
             device_rect,
-            scale,
         );
         (emission, device_rect)
     }

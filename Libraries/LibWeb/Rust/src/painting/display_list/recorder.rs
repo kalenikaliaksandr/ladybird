@@ -10,6 +10,8 @@ use super::commands::*;
 use crate::layout::node_data::NodeSlotId;
 use crate::painting::display_list::ffi_bytes::FfiBytes;
 use crate::painting::force_dark::{ForceDarkResolver, ForceDarkRole, ForceDarkSettings};
+use crate::painting::visual_context::VisualContextTree;
+use crate::painting::visual_context::space_origin::{HoldsPositions, in_space_at, origin_of_space};
 use libgfx_rust::*;
 
 pub struct CommandPayloadBuilder {
@@ -351,6 +353,16 @@ pub struct DetachedRecords {
     outer_ambient_inline_clips: Vec<PendingInlineClip>,
     outer_ambient_inline_transform: Option<AffineTransform>,
     outer_enclosing_group_transform: Option<AffineTransform>,
+    outer_space: RecordedSpace,
+}
+
+/// The space that the positions of the next record are in. Producers give them in the coordinates of the layout, or in
+/// those of the tile for what they draw into one.
+#[derive(Default)]
+struct RecordedSpace {
+    // Places the space of the current context in the layout. None for a tile, which no node of a tree places.
+    visual_context_tree: Option<std::sync::Arc<VisualContextTree>>,
+    origin_in_layout: IntPoint,
 }
 
 pub struct OpenRecorderGroup {
@@ -359,6 +371,7 @@ pub struct OpenRecorderGroup {
     suspended_ambient_inline_clips: Vec<PendingInlineClip>,
     inline_transform: Option<AffineTransform>,
     outer_enclosing_group_transform: Option<AffineTransform>,
+    outer_space: RecordedSpace,
 }
 
 #[derive(Default)]
@@ -370,6 +383,8 @@ pub struct DisplayListRecorder {
     // the draws whose force-dark result is judged against it (borders and selections). None outside those scopes.
     contrast_backdrop: Option<Color>,
     context: ContextRef,
+    space: RecordedSpace,
+    // In the space of the records, unlike the transforms, which are kept as producers gave them.
     ambient_inline_clips: Vec<PendingInlineClip>,
     ambient_inline_transform: Option<AffineTransform>,
     // The transforms of the open groups recorded under one, from the space their content is drawn in to the space
@@ -435,6 +450,38 @@ impl DisplayListRecorder {
         }
     }
 
+    pub(crate) fn recording_under_contexts_of(mut self, tree: Option<std::sync::Arc<VisualContextTree>>) -> Self {
+        self.space.visual_context_tree = tree;
+        self
+    }
+
+    /// What the positions of the next record are relative to, in the coordinates producers give positions in.
+    pub(crate) fn origin_of_recorded_space(&self) -> IntPoint {
+        self.space.origin_in_layout
+    }
+
+    fn in_recorded_space<T: HoldsPositions>(&self, value: T) -> T {
+        in_space_at(value, self.space.origin_in_layout)
+    }
+
+    // A transform between the coordinates of producers, as one between those of the records.
+    fn transform_in_recorded_space(&self, transform: AffineTransform) -> AffineTransform {
+        let origin = self.space.origin_in_layout;
+        let (x, y) = (f64::from(origin.x), f64::from(origin.y));
+        let [a, b, c, d, e, f] = transform.values.map(f64::from);
+        let translation = [e + (a - 1.0) * x + c * y, f + b * x + (d - 1.0) * y].map(|value| value as f32);
+        let [a, b, c, d, ..] = transform.values;
+        AffineTransform::new(a, b, c, d, translation[0], translation[1])
+    }
+
+    fn append_path(&self, payload: &mut CommandPayloadBuilder, path: &libgfx_rust::path::Path) -> DisplayListDataSpan {
+        let origin = self.space.origin_in_layout;
+        if origin == IntPoint::default() {
+            return payload.append_path(path);
+        }
+        payload.append_path(&path.copy_transformed([1.0, 0.0, 0.0, 1.0, -origin.x as f32, -origin.y as f32]))
+    }
+
     pub fn record_clipped_to(&mut self, clip: IntRect, record: impl FnOnce(&mut Self)) {
         self.record_with_inline_clips(&[PendingInlineClip::intersecting_device_rect(clip)], record);
     }
@@ -482,7 +529,10 @@ impl DisplayListRecorder {
     }
 
     pub fn push_ambient_inline_clips(&mut self, inline_clips: &[PendingInlineClip]) {
-        self.ambient_inline_clips.extend_from_slice(inline_clips);
+        for clip in inline_clips {
+            let clip = self.in_recorded_space(clip.clone());
+            self.ambient_inline_clips.push(clip);
+        }
     }
 
     pub fn replace_ambient_inline_clips(&mut self, inline_clips: Vec<PendingInlineClip>) -> Vec<PendingInlineClip> {
@@ -603,21 +653,33 @@ impl DisplayListRecorder {
     }
 
     pub fn set_accumulated_visual_context(&mut self, context: ContextRef) {
+        if context.spatial != self.context.spatial
+            && let Some(tree) = &self.space.visual_context_tree
+        {
+            let origin = origin_of_space(tree, context.spatial);
+            debug_assert!(
+                origin == self.space.origin_in_layout || self.ambient_inline_clips.is_empty(),
+                "ambient clips are in the space of the records they clip"
+            );
+            self.space.origin_in_layout = origin;
+        }
         self.context = context;
     }
 
-    fn append_command<C: DisplayListCommand>(&mut self, command: &C, inline_data: &[u8]) {
+    fn append_command<C: DisplayListCommand + HoldsPositions>(&mut self, command: &C, inline_data: &[u8]) {
         self.note_record_start(matches!(
             C::COMMAND_TYPE,
             DisplayListCommandType::DrawGlyphRun | DisplayListCommandType::PaintTextShadow
         ));
+        let command = self.in_recorded_space(*command);
         self.builder.append_with_inline_state(
-            command,
+            &command,
             inline_data,
             self.context,
             &self.ambient_inline_clips,
             self.ambient_inline_transform
-                .filter(|transform| !transform.is_identity()),
+                .filter(|transform| !transform.is_identity())
+                .map(|transform| self.transform_in_recorded_space(transform)),
         );
     }
 
@@ -718,7 +780,7 @@ impl DisplayListRecorder {
         let resolved = self.resolve_paint_style_or_color(&params.paint_style_or_color, params.force_dark_role);
         let resolved_paint = resolved.as_ref().unwrap_or(&params.paint_style_or_color);
         let mut payload = CommandPayloadBuilder::new::<FillPath>(&self.builder);
-        let path_data = payload.append_path(params.path);
+        let path_data = self.append_path(&mut payload, params.path);
         let (paint_kind, color, paint_style) = Self::resolve_paint(&mut payload, resolved_paint);
         let command = FillPath {
             path_bounding_rect,
@@ -753,7 +815,7 @@ impl DisplayListRecorder {
         let resolved = self.resolve_paint_style_or_color(&params.paint_style_or_color, params.force_dark_role);
         let resolved_paint = resolved.as_ref().unwrap_or(&params.paint_style_or_color);
         let mut payload = CommandPayloadBuilder::new::<StrokePath>(&self.builder);
-        let path_data = payload.append_path(params.path);
+        let path_data = self.append_path(&mut payload, params.path);
         let dash_array = payload.append_f32s(&params.dash_array);
         let (paint_kind, color, paint_style) = Self::resolve_paint(&mut payload, resolved_paint);
         let command = StrokePath {
@@ -1033,7 +1095,8 @@ impl DisplayListRecorder {
             effect,
             content: self.builder.group_content_span(&group.group),
         };
-        self.builder.finish_group(group.group, &command, group.context);
+        self.builder
+            .finish_group(group.group, &self.in_recorded_space(command), group.context);
         self.ambient_inline_clips = group.suspended_ambient_inline_clips;
     }
 
@@ -1044,6 +1107,7 @@ impl DisplayListRecorder {
             outer_ambient_inline_clips: std::mem::take(&mut self.ambient_inline_clips),
             outer_ambient_inline_transform: self.ambient_inline_transform.take(),
             outer_enclosing_group_transform: self.enclosing_group_transform.take(),
+            outer_space: std::mem::take(&mut self.space),
         }
     }
 
@@ -1052,6 +1116,7 @@ impl DisplayListRecorder {
         self.ambient_inline_transform = detached.outer_ambient_inline_transform;
         self.enclosing_group_transform = detached.outer_enclosing_group_transform;
         self.ambient_inline_clips = detached.outer_ambient_inline_clips;
+        self.space = detached.outer_space;
         if let (Some(noting), Some(outer_record_notes)) = (&mut self.record_noting, detached.outer_record_notes) {
             noting.notes = outer_record_notes;
         }
@@ -1074,7 +1139,9 @@ impl DisplayListRecorder {
     }
 
     pub fn begin_repeated_tile(&mut self) -> OpenRecorderGroup {
-        self.begin_group::<DrawRepeatedTile>()
+        let mut group = self.begin_group::<DrawRepeatedTile>();
+        group.outer_space = std::mem::take(&mut self.space);
+        group
     }
 
     fn begin_group<C: DisplayListCommand>(&mut self) -> OpenRecorderGroup {
@@ -1086,6 +1153,7 @@ impl DisplayListRecorder {
             suspended_ambient_inline_clips,
             inline_transform: None,
             outer_enclosing_group_transform: self.enclosing_group_transform,
+            outer_space: RecordedSpace::default(),
         }
     }
 
@@ -1133,8 +1201,14 @@ impl DisplayListRecorder {
             compositing_and_blending_operator: effects.compositing_and_blending_operator,
             mask_kind: effects.mask_kind,
         };
-        self.builder
-            .finish_group_with_inline_transform(group.group, &command, group.context, group.inline_transform);
+        self.builder.finish_group_with_inline_transform(
+            group.group,
+            &self.in_recorded_space(command),
+            group.context,
+            group
+                .inline_transform
+                .map(|transform| self.transform_in_recorded_space(transform)),
+        );
         self.ambient_inline_clips = group.suspended_ambient_inline_clips;
         self.enclosing_group_transform = group.outer_enclosing_group_transform;
     }
@@ -1155,7 +1229,9 @@ impl DisplayListRecorder {
         debug_assert!(!dst_rect.is_empty() && !clip_rect.is_empty());
         debug_assert!(tile_size.width > 0 && tile_size.height > 0);
         debug_assert!(tile_step.width > 0.0 && tile_step.height > 0.0);
-        let command = DrawRepeatedTile {
+        self.space = group.outer_space;
+        let isolated_backdrop_color = self.resolve_backdrop_color(blend);
+        let command = self.in_recorded_space(DrawRepeatedTile {
             dst_rect,
             clip_rect,
             tile_size,
@@ -1163,11 +1239,11 @@ impl DisplayListRecorder {
             tile: self.builder.group_content_span(&group.group),
             scaling_mode,
             compositing_and_blending_operator: blend.operator,
-            isolated_backdrop_color: self.resolve_backdrop_color(blend),
+            isolated_backdrop_color,
             repeat,
-        };
+        });
         self.builder
-            .finish_group_clipped_to(group.group, &command, group.context, clip_rect);
+            .finish_group_clipped_to(group.group, &command, group.context, command.clip_rect);
         self.ambient_inline_clips = group.suspended_ambient_inline_clips;
     }
 
@@ -1302,9 +1378,9 @@ impl DisplayListRecorder {
     ) {
         let color = self.resolve_color(color, force_dark_role);
         let mut payload = CommandPayloadBuilder::new::<PaintPathBoxShadow>(&self.builder);
-        let shape_path_data = payload.append_path(shape_path);
+        let shape_path_data = self.append_path(&mut payload, shape_path);
         let spread_shadow_shape_path_data = match spread_shadow_shape_path {
-            Some(path) => payload.append_path(path),
+            Some(path) => self.append_path(&mut payload, path),
             None => DisplayListDataSpan::default(),
         };
         let command = PaintPathBoxShadow {

@@ -6,6 +6,7 @@
 
 use super::reconcile::BoxNodeWriter;
 use super::scroll_state::NO_SCROLL_STATE_SLOT;
+use super::space_origin::HoldsPositions;
 use super::*;
 use crate::layout::node_data::{NodeFlag, NodeSlotId};
 use crate::painting::paintable_data::*;
@@ -302,9 +303,25 @@ pub(crate) fn build_box_visual_context_nodes<Arena: PaintableRowsRead>(
         slot,
         inherited.enclosing_stacking_context,
     );
+    let inherited_chain = if is_fixed {
+        inherited.fixed_position
+    } else if is_absolute {
+        inherited.absolute_position
+    } else {
+        // In-flow and relatively positioned boxes inherit the normal descendant context from
+        // their visual parent.
+        inherited.normal
+    };
+    let mut origin_inside_box = sink.origin_of_space(inherited_chain.spatial);
+    let transform_node =
+        super::node_values::compute_transform_node(layout_arena, slot, origin_inside_box, env.pixel_ratio);
+    if let Some((transform, _)) = &transform_node {
+        origin_inside_box.move_by(transform.position);
+    }
     let (facts, svg_filter_bounds) = super::build::BoxFacts::gather(
         layout_arena,
         slot,
+        origin_inside_box,
         env.pixel_ratio,
         env.force_dark,
         layout_arena.default_scroll_shift_anchor(slot),
@@ -325,15 +342,6 @@ pub(crate) fn build_box_visual_context_nodes<Arena: PaintableRowsRead>(
     assignment.node_identity = 0;
     assignment.gathered_svg_filter_bounds = Some(svg_filter_bounds);
 
-    let inherited_chain = if is_fixed {
-        inherited.fixed_position
-    } else if is_absolute {
-        inherited.absolute_position
-    } else {
-        // In-flow and relatively positioned boxes inherit the normal descendant context from
-        // their visual parent.
-        inherited.normal
-    };
     let mut nearest_scroll_like_node_for_descendants = inherited_chain.nearest_scroll_like_node;
     // Build this element's own state from inherited state.
     let mut own_state = inherited_chain.with_effect(inherited.effect);
@@ -418,8 +426,6 @@ pub(crate) fn build_box_visual_context_nodes<Arena: PaintableRowsRead>(
         nearest_scroll_like_node_for_descendants = own_state.spatial;
     }
 
-    let transform_data = facts.transform;
-
     let effects_layer_is_inside_transform_and_clips = facts.effects_layer_is_inside_transform_and_clips();
     let blend_mode_composited_above_masks = facts.blend_mode_composited_above_masks();
     if facts.effects.is_some() && !effects_layer_is_inside_transform_and_clips {
@@ -431,12 +437,12 @@ pub(crate) fn build_box_visual_context_nodes<Arena: PaintableRowsRead>(
     let flattens_inherited_transform = inherited.flattens_inherited_transform;
 
     let mut appended_transform_node = false;
-    if let Some(mut transform) = transform_data {
+    if let Some((mut transform, is_invertible)) = transform_node {
         transform.flattens_inherited_transform = flattens_inherited_transform;
         transform.sorting_context_root_index = inherited.sorting_context_root;
         transform.establishes_sorting_context =
             facts.establishes_or_extends_3d_rendering_context && inherited.sorting_context_root.is_none();
-        assignment.has_non_invertible_css_transform = !facts.transform_is_invertible;
+        assignment.has_non_invertible_css_transform = !is_invertible;
         own_state = sink.append_spatial_node_under(own_state, SpatialData::Transform(transform));
         appended_transform_node = true;
     } else {

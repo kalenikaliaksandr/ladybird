@@ -549,33 +549,36 @@ fn saturated(value: i64) -> i32 {
     value.clamp(i32::MIN.into(), i32::MAX.into()) as i32
 }
 
-pub(crate) fn glyph_run_emission(
+pub(crate) fn glyph_run_emission<O: Observer>(
+    recorder: &PaintRecorder<'_, O>,
     fragment: &crate::painting::paintable_data::FragmentRecord,
     run: &crate::painting::paintable_data::GlyphRunRecord,
     fragment_absolute_rect: CssPixelRect,
     fragment_device_rect: IntRect,
-    scale: f64,
 ) -> GlyphRunEmission {
     emission_of_glyphs(
+        recorder,
         run.bounding_box,
         fragment.baseline,
         fragment.writing_mode,
         fragment_absolute_rect,
         fragment_device_rect,
-        scale,
     )
 }
 
 /// How to draw the glyphs bounded by `bounds`, from the start of their baseline, along text in the box
-/// `fragment_absolute_rect`, whose baseline is `baseline` from the line-over edge of the box.
-pub(crate) fn emission_of_glyphs(
+/// `fragment_absolute_rect`, whose baseline is `baseline` from the line-over edge of the box. The bounds are rounded where
+/// they are in the space they are recorded in, so that they stay the same as the space moves.
+pub(crate) fn emission_of_glyphs<O: Observer>(
+    recorder: &PaintRecorder<'_, O>,
     bounds: libgfx_rust::FloatRect,
     baseline: CssPixels,
     writing_mode: u8,
     fragment_absolute_rect: CssPixelRect,
     fragment_device_rect: IntRect,
-    scale: f64,
 ) -> GlyphRunEmission {
+    let scale = recorder.inputs.device_pixels_per_css_pixel;
+    let origin_of_space = recorder.recorder.origin_of_recorded_space();
     let mut baseline_start = FloatPoint {
         x: (fragment_absolute_rect.x.to_float() as f64 * scale) as f32,
         y: ((fragment_absolute_rect.y.to_float() + baseline.to_float()) as f64 * scale) as f32,
@@ -609,9 +612,13 @@ pub(crate) fn emission_of_glyphs(
             baseline_start.y += (exact_x - device_x) - (exact_y - device_y);
         }
     }
+    let rounded = |offset_from_baseline: f32, baseline_start: f32, origin: i32| {
+        let position_in_space = offset_from_baseline * scale as f32 + (baseline_start - origin as f32);
+        (position_in_space.round_ties_even() as i32).saturating_add(origin)
+    };
     let horizontal_bounds = IntRect::new(
-        (bounds.x * scale as f32 + baseline_start.x).round_ties_even() as i32,
-        (bounds.y * scale as f32 + baseline_start.y).round_ties_even() as i32,
+        rounded(bounds.x, baseline_start.x, origin_of_space.x),
+        rounded(bounds.y, baseline_start.y, origin_of_space.y),
         (bounds.width * scale as f32).round_ties_even() as i32,
         (bounds.height * scale as f32).round_ties_even() as i32,
     );
@@ -1119,7 +1126,7 @@ fn paint_text_shadow<O: Observer>(
         baseline_start,
         orientation,
         ..
-    } = glyph_run_emission(fragment, run, fragment_absolute_rect, fragment_device_rect, scale);
+    } = glyph_run_emission(recorder, fragment, run, fragment_absolute_rect, fragment_device_rect);
 
     // If this is a partial span, slice the glyph run to only include the relevant glyphs.
     let mut span_glyphs = 0..run.glyphs.len();
@@ -1192,7 +1199,7 @@ fn paint_text_shadow<O: Observer>(
     );
     let mark_shadows = marks.map(|marks| {
         let font_id = recorder.register_font(&marks.font);
-        let (emission, device_rect) = marks.emission(converter, scale);
+        let (emission, device_rect) = marks.emission(recorder);
         let ink = converter.enclosing_device_rect(marks.ink_rect());
         let (_, bounds) = text_shadow_layers_and_bounds(shadow_layers, ink, scale);
         (marks, font_id, emission, device_rect, bounds)
@@ -1408,7 +1415,7 @@ fn paint_text_fragment<O: Observer>(
         baseline_start,
         orientation,
         glyph_bounding_rect,
-    } = glyph_run_emission(fragment, run, fragment_absolute_rect, fragment_device_rect, scale);
+    } = glyph_run_emission(recorder, fragment, run, fragment_absolute_rect, fragment_device_rect);
     let style = recorder.source.node_style_if_live(fragment.style_source).unwrap();
     let text = style.inherited_text();
     let font_smoothing = text.font_smoothing;
@@ -1524,7 +1531,7 @@ fn paint_emphasis_marks<O: Observer>(recorder: &mut PaintRecorder<'_, O>, block:
     };
     let scale = recorder.inputs.device_pixels_per_css_pixel;
     let font_id = recorder.register_font(&marks.font);
-    let (emission, device_rect) = marks.emission(recorder.converter, scale);
+    let (emission, device_rect) = marks.emission(recorder);
     recorder.recorder.draw_glyph_run(
         emission.baseline_start,
         marks.for_recording(font_id),

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use super::space_origin::in_space_at;
 use super::{ClipData, EffectsData, PerspectiveData, TransformData};
 use crate::css::computed_value_types::{ComputedClipEdge, ComputedStyleValueHandle};
 use crate::css::computed_value_views::{ComputedValuesView, LengthPercentageRef};
@@ -27,8 +28,8 @@ use crate::painting::paintable_geometry;
 use crate::painting::paintable_rows::PaintableRowsWrite;
 use crate::painting::style_queries;
 use libgfx_rust::{
-    AffineTransform, CompositingAndBlendingOperator, CornerRadii, FloatPoint, affine_to_matrix, perspective_matrix,
-    scale_matrix_for_device_pixels, translation_matrix,
+    AffineTransform, CompositingAndBlendingOperator, CornerRadii, FloatPoint, IntPoint, affine_to_matrix,
+    perspective_matrix, scale_matrix_for_device_pixels, translation_matrix,
 };
 
 pub(crate) fn visual_viewport_transform_data(inputs: &FfiVisualContextTreeInputs) -> TransformData {
@@ -152,6 +153,29 @@ pub(crate) fn compute_transform(
         },
         pixel_ratio,
     )
+}
+
+/// The data of the transform node of a box, in a space that has its origin at `origin_around_box`.
+pub(super) fn compute_transform_node(
+    layout_arena: &impl PaintRead,
+    slot: NodeSlotId,
+    origin_around_box: IntPoint,
+    pixel_ratio: f64,
+) -> Option<(TransformData, bool)> {
+    let (mut transform, is_invertible) = compute_transform(layout_arena, slot, pixel_ratio)?;
+    let mut origin = origin_around_box;
+    if !layout_arena.node_kind_if_live(slot).is_some_and(node_painting::is_svg) {
+        // NB: Rounded down, so that what lies in the box has positive positions there, whose halves round the way those
+        //     of the layout do.
+        let border_box = paintable_geometry::absolute_border_box_rect(layout_arena, slot);
+        let converter = DevicePixelConverter::new(pixel_ratio);
+        origin.x = converter.floored_device_pixels(border_box.x);
+        origin.y = converter.floored_device_pixels(border_box.y);
+    }
+    transform.position = in_space_at(origin, origin_around_box);
+    transform.origin = in_space_at(transform.origin, origin);
+    transform.bounds = in_space_at(transform.bounds, origin);
+    Some((transform, is_invertible))
 }
 
 pub(crate) fn compute_transform_against(
@@ -872,6 +896,7 @@ fn decoration_overflow_rects(
 fn published_svg_filter(
     layout_arena: &impl PaintRead,
     slot: NodeSlotId,
+    origin_of_space: IntPoint,
     kind: crate::painting::svg_paint_resources::SvgPaintResourceKind,
     style: ComputedValuesView<'_>,
     device_pixels_per_css_pixel: f64,
@@ -889,6 +914,7 @@ fn published_svg_filter(
         };
     }
     let mut builder = crate::painting::svg_filter::SvgFilterGraphBuilder::new(device_pixels_per_css_pixel);
+    builder.origin_of_space = origin_of_space;
     if layout_arena.paintable_row_is_populated(slot) {
         if kind == crate::painting::svg_paint_resources::SvgPaintResourceKind::Filter {
             builder.set_target(
@@ -1009,6 +1035,7 @@ fn has_backdrop_filter_below_backdrop_root(arena: &impl PaintRead, root: NodeSlo
 pub(crate) fn resolve_effects_data(
     layout_arena: &impl PaintRead,
     slot: NodeSlotId,
+    origin_of_space: IntPoint,
     device_pixels_per_css_pixel: f64,
     force_dark: bool,
     establishes_stacking_context: bool,
@@ -1034,6 +1061,7 @@ pub(crate) fn resolve_effects_data(
         let resolved_svg_filter = published_svg_filter(
             layout_arena,
             slot,
+            origin_of_space,
             crate::painting::svg_paint_resources::SvgPaintResourceKind::Filter,
             style,
             device_pixels_per_css_pixel,
@@ -1052,7 +1080,8 @@ pub(crate) fn resolve_effects_data(
         crate::painting::css_filter::serialize_non_url_filter(&effects_values.filter, device_pixels_per_css_pixel)
             .map(std::sync::Arc::new)
     };
-    let backdrop_filter = compute_backdrop_filter_data(layout_arena, slot, style, device_pixels_per_css_pixel);
+    let backdrop_filter =
+        compute_backdrop_filter_data(layout_arena, slot, origin_of_space, style, device_pixels_per_css_pixel);
     let isolation = stacking_context_needs_isolation(
         layout_arena,
         slot,
@@ -1093,6 +1122,7 @@ pub(crate) fn resolve_effects_data(
 fn compute_backdrop_filter_data(
     layout_arena: &impl PaintRead,
     slot: NodeSlotId,
+    origin_of_space: IntPoint,
     style: ComputedValuesView<'_>,
     device_pixels_per_css_pixel: f64,
 ) -> Option<super::BackdropFilterData> {
@@ -1114,6 +1144,7 @@ fn compute_backdrop_filter_data(
         let resolved_svg_filter = published_svg_filter(
             layout_arena,
             slot,
+            origin_of_space,
             crate::painting::svg_paint_resources::SvgPaintResourceKind::BackdropFilter,
             style,
             device_pixels_per_css_pixel,
