@@ -1110,8 +1110,8 @@ pub(crate) fn debug_assert_every_live_node_is_owned(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use libgfx_rust::{CompositingAndBlendingOperator, FloatMatrix4x4};
-    use libgfx_rust::{FloatPoint, FloatRect};
+    use libgfx_rust::CompositingAndBlendingOperator;
+    use libgfx_rust::FloatRect;
 
     fn effects() -> EffectNodeData {
         EffectNodeData::Effects(EffectsData {
@@ -1124,16 +1124,7 @@ mod tests {
     }
 
     fn tree() -> VisualContextTree {
-        VisualContextTree::create(TransformData {
-            matrix: FloatMatrix4x4::identity(),
-            origin: FloatPoint::default(),
-            sorting_context_root_index: None,
-            flattens_inherited_transform: false,
-            role: TransformDataRole::CssTransform,
-            synthetic_plane: false,
-            establishes_sorting_context: false,
-            bounds: FloatRect::default(),
-        })
+        VisualContextTree::create_identity()
     }
 
     #[test]

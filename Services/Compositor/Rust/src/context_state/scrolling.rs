@@ -1030,10 +1030,8 @@ mod tests {
     use libcompositing_rust::display_list::storage::DisplayListStorage;
     use libcompositing_rust::node_slot_id::NodeSlotId;
     use libcompositing_rust::visual_context::{
-        ScrollData, SpatialData, TransformData, TransformDataRole, VISUAL_VIEWPORT_NODE_INDEX, VisualContextTree,
-        scroll_state::NO_SCROLL_STATE_SLOT,
+        ScrollData, SpatialData, VISUAL_VIEWPORT_NODE_INDEX, VisualContextTree, scroll_state::NO_SCROLL_STATE_SLOT,
     };
-    use libgfx_rust::FloatMatrix4x4;
     use libipc_rust::cpp_connection::RawAttachment;
     use libipc_rust::wire::{Decoder, EndpointMessage, decode_message_header};
     use std::cell::RefCell;
@@ -1131,16 +1129,7 @@ mod tests {
                 Rc::new(WheelGestureIdAllocator::default()),
                 false,
             );
-            let mut tree = VisualContextTree::create(TransformData {
-                matrix: FloatMatrix4x4::identity(),
-                origin: FloatPoint::default(),
-                sorting_context_root_index: None,
-                flattens_inherited_transform: false,
-                role: TransformDataRole::CssTransform,
-                synthetic_plane: false,
-                establishes_sorting_context: false,
-                bounds: Default::default(),
-            });
+            let mut tree = VisualContextTree::create_identity();
             let node_index = tree.append_spatial(
                 SpatialData::Scroll(ScrollData {
                     state_slot: NO_SCROLL_STATE_SLOT,
