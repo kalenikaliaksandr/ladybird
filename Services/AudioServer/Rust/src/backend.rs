@@ -106,6 +106,65 @@ impl Backend for UnavailableBackend {
 
 // Makes the backend that opens the platform's devices, before the sandbox applies. Its streams and devices are used on the
 // thread of the event loop.
-pub fn create_platform_backend(_: EventLoopHandle) -> Rc<dyn Backend> {
+pub fn create_platform_backend(_event_loop: EventLoopHandle) -> Rc<dyn Backend> {
+    #[cfg(feature = "pulseaudio")]
+    return Rc::new(crate::pulse_audio::PulseAudioBackend::new(_event_loop));
+    #[cfg(not(feature = "pulseaudio"))]
     Rc::new(UnavailableBackend)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use libcore_rust::test_support::{ManuallyPumpedEventLoop, TEST_TIME_LIMIT};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    type OpenedStream = Option<Result<Arc<dyn OutputStream>, Error>>;
+
+    #[test]
+    fn a_platform_output_stream_can_be_opened_and_suspended() {
+        let event_loop = ManuallyPumpedEventLoop::create();
+        let backend = create_platform_backend(event_loop.handle());
+        let render_count = Arc::new(AtomicUsize::new(0));
+        let opened: Arc<Mutex<OpenedStream>> = Arc::default();
+        backend.open_output_stream(
+            10,
+            Arc::new({
+                let render_count = render_count.clone();
+                move |buffer, _| {
+                    buffer.fill(0.0);
+                    render_count.fetch_add(1, Ordering::SeqCst);
+                }
+            }),
+            Box::new({
+                let opened = opened.clone();
+                move |stream| *opened.lock().unwrap() = Some(stream)
+            }),
+        );
+        assert!(event_loop.pump_until(|| opened.lock().unwrap().is_some(), TEST_TIME_LIMIT));
+        let stream = match opened.lock().unwrap().take().unwrap() {
+            Ok(stream) => stream,
+            Err(error) => {
+                ak::warnln!("Skipping: no output device to open ({error})");
+                return;
+            }
+        };
+        assert!(stream.sample_specification().is_valid());
+
+        let wait_for = |request: &dyn Fn(PlaybackStreamRequestCompletion)| {
+            let is_done = Arc::new(AtomicBool::new(false));
+            request(Box::new({
+                let is_done = is_done.clone();
+                move |result| {
+                    result.unwrap();
+                    is_done.store(true, Ordering::SeqCst);
+                }
+            }));
+            assert!(event_loop.pump_until(|| is_done.load(Ordering::SeqCst), TEST_TIME_LIMIT));
+        };
+        wait_for(&|completion| stream.resume(completion));
+        assert!(event_loop.pump_until(|| render_count.load(Ordering::SeqCst) > 0, TEST_TIME_LIMIT));
+        wait_for(&|completion| stream.drain_and_suspend(completion));
+    }
 }

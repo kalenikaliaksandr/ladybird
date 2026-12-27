@@ -26,6 +26,8 @@ mod entry;
 mod ipc_types;
 mod null_backend;
 pub mod playback_stream_mixer;
+#[cfg(feature = "pulseaudio")]
+mod pulse_audio;
 mod server_connection;
 mod tabs;
 #[cfg(any(test, feature = "test-support"))]

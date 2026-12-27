@@ -10,9 +10,16 @@ set(SOURCES
     Tabs.cpp
 )
 
-import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME audioserver_service FEATURES allocator)
+set(AUDIOSERVER_FEATURES allocator)
+if (LADYBIRD_AUDIO_BACKEND STREQUAL "PULSE")
+    list(APPEND AUDIOSERVER_FEATURES pulseaudio)
+endif()
+import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME audioserver_service FEATURES ${AUDIOSERVER_FEATURES})
 # The crate calls into the C++ event loop and transports through their C interfaces.
 target_link_libraries(audioserver_service INTERFACE LibCore LibIPC)
+if (LADYBIRD_AUDIO_BACKEND STREQUAL "PULSE")
+    target_link_libraries(audioserver_service INTERFACE PkgConfig::PULSEAUDIO)
+endif()
 test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME audioserver_service)
 add_rust_test_dependencies(audioserver_service LibCore LibIPC)
 

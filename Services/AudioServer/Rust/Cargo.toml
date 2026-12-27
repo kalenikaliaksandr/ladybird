@@ -25,6 +25,8 @@ libcore_rust = { path = "../../../Libraries/LibCore/Rust", features = ["test-sup
 [features]
 default = []
 allocator = ["dep:ladybird_allocator"]
+# Plays and records through libpulse, which whatever links the crate then has to link.
+pulseaudio = []
 # The server that the unit tests of this crate, and of the crates that play audio, connect to.
 test-support = []
 
