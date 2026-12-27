@@ -348,13 +348,11 @@ set(SOURCES
     ViewTransition/ViewTransition.cpp
     WebLocks/AbstractOperations.cpp
     WebAuthentication/Ceremony.cpp
-    WebAudio/AnalyserNode.cpp
     WebAudio/AudioWorkletGlobalScope.cpp
     WebAudio/AudioWorkletNode.cpp
     WebAudio/AudioContext.cpp
     WebAudio/AudioServerConnection.cpp
     WebAudio/BaseAudioContext.cpp
-    WebAudio/MediaStreamAudioDestinationNode.cpp
     WebAudio/MediaStreamAudioSourceNode.cpp
     WebDriver/Actions.cpp
     WebDriver/BiDi/BiDi.cpp

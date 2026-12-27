@@ -25,6 +25,7 @@ pub mod sample_specification;
 pub mod shared_audio_frame_ring;
 #[cfg(test)]
 mod shared_audio_frame_ring_tests;
+pub mod spsc_audio_frame_ring;
 #[cfg(all(any(test, feature = "test-support"), cpp_audio_test_support, unix))]
 #[allow(clippy::arithmetic_side_effects)]
 pub mod test_support;

@@ -508,6 +508,7 @@ void web_track_media_set_silenced(TrackMedia*, bool silenced);
 void web_track_media_notify_video_sinks_of_output_change(TrackMedia*);
 void web_track_media_leave_source(TrackMedia*);
 void web_track_media_run_ended_callbacks(TrackMedia*);
+void web_track_media_deliver_audio_frames(TrackMedia*, ReadonlySpan<float> interleaved_samples, u8 channel_count, u32 sample_rate, i64 captured_at_in_nanoseconds);
 void web_track_media_share_source_with_clone(TrackMedia*, TrackMedia* clone);
 
 TrackMedia* web_track_media_create()
@@ -538,6 +539,12 @@ void web_track_media_leave_source(TrackMedia* media)
 void web_track_media_run_ended_callbacks(TrackMedia* media)
 {
     media->run_ended_callbacks();
+}
+
+void web_track_media_deliver_audio_frames(TrackMedia* media, ReadonlySpan<float> interleaved_samples, u8 channel_count, u32 sample_rate, i64 captured_at_in_nanoseconds)
+{
+    auto captured_at = MonotonicTime {} + AK::Duration::from_nanoseconds(captured_at_in_nanoseconds);
+    media->audio_fanout()->deliver(interleaved_samples.data(), interleaved_samples.size() / channel_count, channel_count, sample_rate, captured_at);
 }
 
 void web_track_media_share_source_with_clone(TrackMedia* media, TrackMedia* clone)

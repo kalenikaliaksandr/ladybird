@@ -14,6 +14,7 @@ use core::ops::Deref;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
+use ak::time::MonotonicTime;
 use libjs_rust::api::{self as raw, Gc, GcWeak, RecordedCell, ThrowCompletionOr, Trace, Vm};
 use libweb_rust::crypto::crypto::generate_random_uuid;
 
@@ -35,6 +36,13 @@ unsafe extern "C" {
     fn web_track_media_notify_video_sinks_of_output_change(media: *mut c_void);
     fn web_track_media_leave_source(media: *mut c_void);
     fn web_track_media_run_ended_callbacks(media: *mut c_void);
+    fn web_track_media_deliver_audio_frames(
+        media: *mut c_void,
+        interleaved_samples: ak::Span<'_, f32>,
+        channel_count: u8,
+        sample_rate: u32,
+        captured_at_in_nanoseconds: i64,
+    );
     fn web_track_media_share_source_with_clone(media: *mut c_void, clone: *mut c_void);
 }
 
@@ -211,6 +219,26 @@ impl MediaStreamTrack {
 
     pub(crate) fn media(&self) -> &CppCell {
         &self.media
+    }
+
+    // The samples are whole frames, whose first was captured at the given time.
+    pub(crate) fn deliver_audio_frames(
+        &self,
+        interleaved_samples: &[f32],
+        channel_count: u8,
+        sample_rate: u32,
+        captured_at: MonotonicTime,
+    ) {
+        // SAFETY: The media is live.
+        unsafe {
+            web_track_media_deliver_audio_frames(
+                self.media.as_ptr(),
+                ak::Span::new(interleaved_samples),
+                channel_count,
+                sample_rate,
+                captured_at.nanoseconds(),
+            );
+        }
     }
 
     fn update_audio_silence_state(&self) {

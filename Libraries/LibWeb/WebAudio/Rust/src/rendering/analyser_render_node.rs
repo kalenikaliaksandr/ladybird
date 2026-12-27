@@ -5,16 +5,16 @@
  */
 
 use super::audio_bus::AudioBus;
-use super::audio_frame_ring::{AudioFrameRing, AudioFrameRingCallbacks};
 use super::render_graph::RenderGraph;
 use super::render_node::*;
 use super::render_nodes::{BusRef, NodeProcessor, node_handle};
 use crate::MAX_NUMBER_OF_CHANNELS;
-use crate::control_message::FfiSharedCppObject;
+use libaudio_rust::spsc_audio_frame_ring::SpscAudioFrameRing;
+use std::sync::Arc;
 
 // https://webaudio.github.io/web-audio-api/#AnalyserNode
 struct AnalyserRenderNode {
-    time_domain_ring: AudioFrameRing,
+    time_domain_ring: Arc<SpscAudioFrameRing>,
     mono_scratch: AudioBus,
     discard_scratch: Vec<f32>,
 }
@@ -49,18 +49,11 @@ impl NodeProcessor for AnalyserRenderNode {
     }
 }
 
-/// # Safety
-/// The ring handle and callbacks must refer to the same live LibAudio ring.
-pub unsafe fn create_analyser_render_node(
+pub fn create_analyser_render_node(
     node_id: u64,
     quantum_size: usize,
-    ring: FfiSharedCppObject,
-    callbacks: AudioFrameRingCallbacks,
+    time_domain_ring: Arc<SpscAudioFrameRing>,
 ) -> Box<NodeHandle> {
-    let time_domain_ring = AudioFrameRing {
-        owner: unsafe { ring.acquire() }.unwrap(),
-        callbacks,
-    };
     assert_eq!(time_domain_ring.channel_count(), 1);
     let mut data = RenderNodeData::new(node_id, 1, 1, quantum_size, 1);
     data.reserve_output_channels(0, MAX_NUMBER_OF_CHANNELS);

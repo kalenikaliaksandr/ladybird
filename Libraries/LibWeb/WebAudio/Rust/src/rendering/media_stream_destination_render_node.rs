@@ -5,33 +5,66 @@
  */
 
 #![allow(clippy::needless_range_loop)]
-use std::ffi::c_void;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::audio_bus::AudioBus;
-use super::audio_frame_ring::{AudioFrameRing, AudioFrameRingCallbacks};
-use super::pipe_callbacks::{CallbackService, PipeCallbacks};
 use super::render_graph::RenderGraph;
 use super::render_node::*;
 use super::render_nodes::{NodeProcessor, node_handle};
-use crate::control_message::FfiSharedCppObject;
+use crate::control_thread::{ControlThread, ControlThreadCell};
+use libaudio_rust::spsc_audio_frame_ring::SpscAudioFrameRing;
 
-// The render thread only touches the ring and pending flag; the control thread owns the drain
-// callback so its captured GC roots never cross threads.
-struct SharedState {
-    ring: AudioFrameRing,
+type OnFrames = Rc<dyn Fn(&SpscAudioFrameRing)>;
+
+// The render thread only touches the ring and pending flag; the control thread owns the callback that takes the frames
+// out of the ring, so what it captures never crosses threads.
+pub struct MediaStreamDestinationPipe {
+    ring: SpscAudioFrameRing,
 
     // Set by the rendering thread when it schedules a drain on the control thread and cleared
     // by the control thread when the drain runs, coalescing the notifications down to one
     // wakeup per rendered burst.
     drain_pending: AtomicBool,
-    callbacks: CallbackService,
+    control_thread: ControlThread,
+    on_frames: ControlThreadCell<Option<OnFrames>>,
+}
+
+impl MediaStreamDestinationPipe {
+    pub fn new(minimum_frame_capacity: usize, channel_count: u32) -> Arc<Self> {
+        Arc::new(Self {
+            ring: SpscAudioFrameRing::new(minimum_frame_capacity, channel_count),
+            drain_pending: AtomicBool::new(false),
+            control_thread: ControlThread::current(),
+            on_frames: ControlThreadCell::new(None),
+        })
+    }
+
+    pub fn set_on_frames(&self, on_frames: Option<OnFrames>) {
+        self.on_frames.replace(on_frames);
+    }
+
+    // Coalesced render→control notification, following the renderer's ended-sources pattern:
+    // at most one queued drain per rendered burst, so the control thread wakes up ~10 times
+    // per second rather than once per quantum.
+    fn schedule_drain(self: &Arc<Self>) {
+        if self.drain_pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let pipe = Arc::clone(self);
+        self.control_thread.post(move || {
+            pipe.drain_pending.store(false, Ordering::Release);
+            if let Some(on_frames) = pipe.on_frames.get() {
+                on_frames(&pipe.ring);
+            }
+        });
+    }
 }
 
 // https://webaudio.github.io/web-audio-api/#MediaStreamAudioDestinationNode
 struct MediaStreamDestinationRenderNode {
-    shared_state: Arc<SharedState>,
+    pipe: Arc<MediaStreamDestinationPipe>,
     mix_bus: AudioBus,
     interleaved_scratch: Vec<f32>,
 }
@@ -56,35 +89,18 @@ impl NodeProcessor for MediaStreamDestinationRenderNode {
                         self.mix_bus.channel(channel_index)[frame];
                 }
             }
-            self.shared_state.ring.try_push(&self.interleaved_scratch);
-
-            // Coalesced render→control notification, following the renderer's ended-sources pattern:
-            // at most one queued drain per rendered burst, so the control thread wakes up ~10 times
-            // per second rather than once per quantum.
-            if !self.shared_state.drain_pending.swap(true, Ordering::AcqRel) {
-                unsafe extern "C" fn invoke(task: *mut c_void) {
-                    let shared_state = unsafe { Arc::from_raw(task.cast::<SharedState>()) };
-                    shared_state.drain_pending.store(false, Ordering::Release);
-                    unsafe {
-                        (shared_state.callbacks.callbacks.on_wakeup)(shared_state.callbacks.owner.pointer);
-                    }
-                }
-                let task = Arc::into_raw(Arc::clone(&self.shared_state));
-                self.shared_state.callbacks.post(task.cast_mut().cast(), invoke);
-            }
+            self.pipe.ring.try_push(&self.interleaved_scratch);
+            self.pipe.schedule_drain();
         }
     }
 }
 
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn web_audio_node_create_media_stream_destination(
+pub fn create_media_stream_destination_render_node(
     node_id: u64,
     quantum_size: usize,
-    channel_count: usize,
-    ring: FfiSharedCppObject,
-    ring_callbacks: AudioFrameRingCallbacks,
-    callbacks: PipeCallbacks,
-) -> *mut NodeHandle {
+    pipe: Arc<MediaStreamDestinationPipe>,
+) -> Box<NodeHandle> {
+    let channel_count = pipe.ring.channel_count() as usize;
     let data = RenderNodeData::new(node_id, 1, 0, quantum_size, channel_count);
 
     // NB: The control thread queues SetChannelConfig before AddNode and messages addressed to
@@ -94,19 +110,12 @@ pub(crate) unsafe extern "C" fn web_audio_node_create_media_stream_destination(
     data.channel_count.set(channel_count);
     data.channel_count_mode.set(ChannelCountMode::Explicit);
     data.channel_interpretation.set(ChannelInterpretation::Speakers);
-    Box::into_raw(node_handle(
+    node_handle(
         data,
         MediaStreamDestinationRenderNode {
-            shared_state: Arc::new(SharedState {
-                ring: AudioFrameRing {
-                    owner: unsafe { ring.acquire() }.unwrap(),
-                    callbacks: ring_callbacks,
-                },
-                drain_pending: AtomicBool::new(false),
-                callbacks: unsafe { CallbackService::new(callbacks) },
-            }),
+            pipe,
             mix_bus: AudioBus::new(channel_count, quantum_size),
             interleaved_scratch: vec![0.; quantum_size * channel_count],
         },
-    ))
+    )
 }

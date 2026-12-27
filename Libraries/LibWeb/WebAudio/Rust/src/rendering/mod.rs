@@ -24,11 +24,9 @@ pub mod realtime_audio_renderer;
 pub mod audio_worklet_pipe;
 #[cfg(test)]
 mod audio_worklet_pipe_tests;
-pub mod pipe_callbacks;
 pub mod script_processor_pipe;
 
 pub mod analyser_render_node;
-pub mod audio_frame_ring;
 pub mod audio_worklet_render_node;
 pub mod media_stream_destination_render_node;
 pub mod media_stream_source_render_node;

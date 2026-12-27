@@ -10,19 +10,18 @@ use std::cell::Cell;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::Arc;
 
 use ak::Utf16String;
 use ak::math;
+use libaudio_rust::spsc_audio_frame_ring::SpscAudioFrameRing;
 use libjs_rust::api::{
     ArrayBufferOrder, TypedArrayBase, is_typed_array_out_of_bounds, make_typed_array_with_buffer_witness_record,
     typed_array_length,
 };
 use libjs_rust::api::{Gc, Trace};
-use libweb_webaudio::control_message::FfiSharedCppObject;
 use libweb_webaudio::rendering::analyser_render_node::create_analyser_render_node;
-use libweb_webaudio::rendering::audio_frame_ring::{AudioFrameRing, AudioFrameRingCallbacks};
 use libweb_webaudio::rendering::fft::{FFT, FFTDirection};
-use libweb_webaudio::rendering::node_message::SharedCppObject;
 
 use super::audio_array::overwrite_float32_array;
 use super::audio_node::{
@@ -50,7 +49,7 @@ pub(crate) struct AnalyserNode {
     #[gc(untraced)]
     previous_block: RefCell<Vec<f32>>,
     #[gc(untraced)]
-    time_domain_ring: RefCell<Option<AudioFrameRing>>,
+    time_domain_ring: RefCell<Option<Arc<SpscAudioFrameRing>>>,
     #[gc(untraced)]
     history: RefCell<Vec<f32>>,
     history_write_index: Cell<usize>,
@@ -96,10 +95,6 @@ pub(crate) struct AnalyserOptions {
     pub smoothing_time_constant: f64,
 }
 
-unsafe extern "C" {
-    fn web_audio_analyser_create_ring(callbacks: *mut AudioFrameRingCallbacks) -> FfiSharedCppObject;
-}
-
 impl AnalyserNode {
     pub(crate) fn create(
         cx: &BrandedCallContext<'_>,
@@ -139,25 +134,13 @@ impl AnalyserNode {
         node.node
             .initialize_audio_node_options(cx, &options.parent, &default_options)?;
         node.history.borrow_mut().resize(MAX_FFT_SIZE as usize, 0.);
-        let mut callbacks = std::mem::MaybeUninit::uninit();
-        let ring = unsafe { web_audio_analyser_create_ring(callbacks.as_mut_ptr()) };
-        let callbacks = unsafe { callbacks.assume_init() };
-        *node.time_domain_ring.borrow_mut() = Some(AudioFrameRing {
-            owner: SharedCppObject {
-                pointer: ring.pointer,
-                retain: ring.retain,
-                release: ring.release,
-            },
-            callbacks,
-        });
-        node.node.queue_render_node_creation(unsafe {
-            create_analyser_render_node(
-                node.node.node_id(),
-                BaseAudioContext::RENDER_QUANTUM_SIZE as usize,
-                ring,
-                callbacks,
-            )
-        });
+        let ring = Arc::new(SpscAudioFrameRing::new(MAX_FFT_SIZE as usize, 1));
+        *node.time_domain_ring.borrow_mut() = Some(ring.clone());
+        node.node.queue_render_node_creation(create_analyser_render_node(
+            node.node.node_id(),
+            BaseAudioContext::RENDER_QUANTUM_SIZE as usize,
+            ring,
+        ));
         Ok(node)
     }
 
