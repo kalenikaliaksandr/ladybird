@@ -8,7 +8,10 @@
 
 pub mod audio_devices;
 mod audio_frame_ring;
+mod audio_thread;
+mod capture_pump;
 pub mod channel_map;
+pub mod client_audio_devices;
 pub mod client_connection;
 mod control_loop;
 #[cfg(any(target_os = "macos", test))]
@@ -19,6 +22,7 @@ pub mod null_playback_stream;
 pub mod output_session;
 pub mod playback_group_id;
 pub mod playback_stream;
+pub mod record_stream;
 pub mod record_stream_failure;
 pub mod remote_playback_stream;
 pub mod sample_specification;

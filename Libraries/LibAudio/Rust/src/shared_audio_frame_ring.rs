@@ -273,6 +273,9 @@ struct MappedRing {
     mapping: WritableSharedMemoryMapping,
 }
 
+// SAFETY: The mapping stays until this is dropped, and is only accessed as atomics.
+unsafe impl Sync for MappedRing {}
+
 impl MappedRing {
     fn header(&self) -> &Header {
         // SAFETY: The page-aligned mapping holds the whole header for as long as this lives, all of it atomics.

@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::audio_devices::AudioDeviceList;
+use crate::audio_thread::spawn_audio_thread;
+use crate::capture_pump::{CapturePump, CaptureSubscriber, OpenCaptureSource};
+use crate::channel_map::ChannelMap;
 use crate::control_loop::run_on_control_loop;
 use crate::ipc_types::audio_client::{self, messages as client_messages};
 use crate::ipc_types::audio_server::{self, messages};
@@ -11,13 +15,20 @@ use crate::limits::MAX_AUDIO_SAMPLE_RATE;
 use crate::output_session::OutputSession;
 use crate::playback_group_id::PlaybackGroupId;
 use crate::playback_stream::{AudioDataRequestCallback, OutputState, PlaybackStreamRequestCompletion};
+use crate::record_stream::{
+    RecordCallback, RecordStream, RecordStreamCreationCompletion, RecordStreamEnd, RecordStreamEndCallback,
+};
+use crate::record_stream_failure::RecordStreamFailure;
 use crate::remote_playback_stream::RemotePlaybackStream;
+use crate::sample_specification::SampleSpecification;
+use crate::shared_audio_frame_ring::{SharedAudioFrameRing, SharedAudioFrameRingReader};
 use ak::error::{Error, ErrorOr};
 use ak::time::Duration;
 use libcore_rust::event_loop_handle::EventLoopHandle;
 use libipc_rust::transport::Transport;
-use libipc_rust::wire::{EndpointMessage, Misbehavior};
+use libipc_rust::wire::{ByteString, EndpointMessage, Misbehavior};
 use libipc_rust::{ChannelEnd, Connection, DispatcherSlot};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
 
@@ -36,6 +47,8 @@ pub type StreamCreationCompletion = Box<dyn FnOnce(ErrorOr<Arc<RemotePlaybackStr
 // Control thread. on_complete runs here when the server reports the request done or the connection dies, with the
 // stream if it is still alive; it holds no reference to the stream.
 pub(crate) type RequestCompletion = Box<dyn FnOnce(Option<Arc<RemotePlaybackStream>>) + Send>;
+// Control thread. Gets the server's devices, now and on every change, and an error once when the connection dies.
+pub type AudioDeviceListCallback = Arc<dyn Fn(ErrorOr<AudioDeviceList>) + Send + Sync>;
 
 struct InstalledServerConnector {
     connector: Arc<ServerConnector>,
@@ -59,10 +72,45 @@ pub(crate) enum StreamRequest {
     Discard,
 }
 
+struct PendingRecordStream {
+    callback: RecordCallback,
+    on_ended: RecordStreamEndCallback,
+    completion: RecordStreamCreationCompletion,
+}
+
+// One per device and page this process records from, under the id of the server-side stream.
+struct CaptureSource {
+    device_id: ByteString,
+    group: PlaybackGroupId,
+    pending: Vec<PendingRecordStream>,
+    // None until the server hands over the ring.
+    open: Option<Arc<OpenCaptureSource>>,
+}
+
 struct ControlState {
     next_stream_id: u64,
+    capture_sources: BTreeMap<u64, CaptureSource>,
+    // Started by the first capture.
+    capture_pump: Option<CapturePump>,
+    on_device_list: Option<AudioDeviceListCallback>,
 
     is_dead: bool,
+}
+
+impl ControlState {
+    fn allocate_stream_id(&mut self) -> u64 {
+        let stream_id = self.next_stream_id;
+        self.next_stream_id = stream_id.wrapping_add(1);
+        stream_id
+    }
+
+    fn take_capture_source(&mut self, stream_id: u64) -> Option<CaptureSource> {
+        let source = self.capture_sources.remove(&stream_id)?;
+        if let (Some(pump), Some(open)) = (&self.capture_pump, &source.open) {
+            pump.remove_source(open);
+        }
+        Some(source)
+    }
 }
 
 struct QueuedRequest {
@@ -86,7 +134,8 @@ struct Pump {
     condition: Condvar,
 }
 
-// A process's connection to the AudioServer, with the one pump thread that keeps every stream's ring filled.
+// A process's connection to the AudioServer, with the one pump thread that keeps every playback stream's ring filled, and
+// the one that delivers what every record stream captures.
 pub struct ClientConnection {
     control_loop: EventLoopHandle,
     connection: Arc<ServerConnection>,
@@ -137,7 +186,7 @@ impl ClientConnection {
     }
 
     // The connection is dispatched on the event loop.
-    pub(crate) fn construct_on(transport: Transport, control_loop: EventLoopHandle) -> Arc<ClientConnection> {
+    pub fn construct_on(transport: Transport, control_loop: EventLoopHandle) -> Arc<ClientConnection> {
         Arc::new_cyclic(|weak_self: &Weak<ClientConnection>| {
             let (connection, dispatcher) = ServerDispatcherSlot::connect(transport, {
                 let arrival_target = weak_self.clone();
@@ -161,24 +210,20 @@ impl ClientConnection {
                 }),
                 condition: Condvar::new(),
             });
-            let pump_thread = std::thread::Builder::new()
-                .name("Audio Pump".into())
-                .spawn({
-                    let pump = pump.clone();
-                    let control_loop = control_loop.clone();
-                    move || {
-                        #[cfg(target_vendor = "apple")]
-                        libipc_rust::mach::set_current_thread_qos_to_user_interactive();
-                        pump_thread_main(&pump, &control_loop);
-                    }
-                })
-                .expect("the pump thread starts");
+            let pump_thread = spawn_audio_thread("Audio Pump", {
+                let pump = pump.clone();
+                let control_loop = control_loop.clone();
+                move || pump_thread_main(&pump, &control_loop)
+            });
             ClientConnection {
                 control_loop,
                 connection,
                 dispatcher,
                 control: Mutex::new(ControlState {
                     next_stream_id: 1,
+                    capture_sources: BTreeMap::new(),
+                    capture_pump: None,
+                    on_device_list: None,
 
                     is_dead: false,
                 }),
@@ -241,6 +286,24 @@ impl ClientConnection {
         for stream in &live_streams {
             stream.connection_lost();
         }
+
+        let (capture_sources, on_device_list) = {
+            let mut control = self.control.lock().unwrap();
+            let stream_ids: Vec<u64> = control.capture_sources.keys().copied().collect();
+            let capture_sources: Vec<CaptureSource> = stream_ids
+                .into_iter()
+                .filter_map(|stream_id| control.take_capture_source(stream_id))
+                .collect();
+            (capture_sources, control.on_device_list.take())
+        };
+        for mut source in capture_sources {
+            source.fail(RecordStreamFailure::DeviceUnavailable);
+            source.end(RecordStreamEnd::Lost);
+        }
+        // Whatever the server knew went with it; the watcher hears so once.
+        if let Some(on_device_list) = on_device_list {
+            on_device_list(Err(Error::from_string_literal("Audio server connection died")));
+        }
     }
 
     fn find_live_stream(&self, stream_id: u64) -> Option<Arc<RemotePlaybackStream>> {
@@ -268,12 +331,7 @@ impl ClientConnection {
         }
         session.declare_on(self);
         let session_id = session.id();
-        let stream_id = {
-            let mut control = self.control.lock().unwrap();
-            let stream_id = control.next_stream_id;
-            control.next_stream_id = stream_id.wrapping_add(1);
-            stream_id
-        };
+        let stream_id = self.control.lock().unwrap().allocate_stream_id();
         let client = Arc::downgrade(self);
         let result = self
             .connection
@@ -320,6 +378,183 @@ impl ClientConnection {
         if let Err(unsent) = result {
             unsent.fail();
         }
+    }
+
+    pub fn watch_devices(&self, on_device_list: AudioDeviceListCallback) {
+        if self.is_dead() {
+            on_device_list(Err(Error::from_string_literal("Audio server connection has died")));
+            return;
+        }
+        self.control.lock().unwrap().on_device_list = Some(on_device_list);
+        self.post(messages::WatchDevices);
+    }
+
+    // Has the server report its devices again, as a change.
+    pub(crate) fn request_device_list(&self) {
+        if !self.is_dead() {
+            self.post(messages::WatchDevices);
+        }
+    }
+
+    // Streams that record from one device for one page share the server's capture stream and one ring.
+    pub fn create_record_stream(
+        self: &Arc<Self>,
+        device_id: ByteString,
+        group: PlaybackGroupId,
+        callback: RecordCallback,
+        on_ended: RecordStreamEndCallback,
+        completion: RecordStreamCreationCompletion,
+    ) {
+        let mut control = self.control.lock().unwrap();
+        if control.is_dead {
+            drop(control);
+            completion(Err(RecordStreamFailure::DeviceUnavailable));
+            return;
+        }
+
+        let pending = PendingRecordStream {
+            callback,
+            on_ended,
+            completion,
+        };
+        let shared_source = control
+            .capture_sources
+            .iter_mut()
+            .find(|(_, source)| source.device_id == device_id && source.group == group);
+        if let Some((stream_id, source)) = shared_source {
+            let Some(open) = &source.open else {
+                source.pending.push(pending);
+                return;
+            };
+            let (stream_id, open) = (*stream_id, open.clone());
+            drop(control);
+            pending.start_recording(self, stream_id, &open)();
+            return;
+        }
+
+        let stream_id = control.allocate_stream_id();
+        control.capture_sources.insert(
+            stream_id,
+            CaptureSource {
+                device_id: device_id.clone(),
+                group,
+                pending: vec![pending],
+                open: None,
+            },
+        );
+        drop(control);
+
+        let client = Arc::downgrade(self);
+        let request = messages::CreateRecordStream {
+            stream_id,
+            device_id,
+            group,
+        };
+        let result = self.connection.call(request, move |response| {
+            // A connection that is gone has failed its captures already.
+            let Some(client) = client.upgrade() else {
+                return;
+            };
+            match response {
+                Ok(messages::CreateRecordStreamResponse { ring: Some(ring), .. }) => {
+                    client.open_capture_source(stream_id, ring);
+                }
+                Ok(messages::CreateRecordStreamResponse { failure, .. }) => {
+                    client.fail_capture_source(stream_id, failure.unwrap_or(RecordStreamFailure::DeviceUnavailable));
+                }
+                Err(_) => client.fail_capture_source(stream_id, RecordStreamFailure::DeviceUnavailable),
+            }
+        });
+        if let Err(unsent) = result {
+            unsent.fail();
+        }
+    }
+
+    fn open_capture_source(self: &Arc<Self>, stream_id: u64, ring: SharedAudioFrameRing) {
+        // FIXME: Support channel layouts beyond mono and stereo.
+        let channel_map = match ring.channel_count() {
+            1 => Some(ChannelMap::mono()),
+            2 => Some(ChannelMap::stereo()),
+            _ => None,
+        };
+        let sample_rate = ring.sample_rate();
+        let (Some(channel_map), Ok(ring)) = (channel_map, SharedAudioFrameRingReader::map(ring)) else {
+            self.post(messages::DestroyRecordStream { stream_id });
+            self.fail_capture_source(stream_id, RecordStreamFailure::DeviceUnavailable);
+            return;
+        };
+
+        let open = Arc::new(OpenCaptureSource {
+            sample_specification: SampleSpecification::new(sample_rate, channel_map),
+            ring,
+            subscribers: Mutex::new(Vec::new()),
+        });
+        let pending = {
+            let mut control = self.control.lock().unwrap();
+            let Some(source) = control.capture_sources.get_mut(&stream_id) else {
+                self.post(messages::DestroyRecordStream { stream_id });
+                return;
+            };
+            source.open = Some(open.clone());
+            std::mem::take(&mut source.pending)
+        };
+        let completions: Vec<_> = pending
+            .into_iter()
+            .map(|pending| pending.start_recording(self, stream_id, &open))
+            .collect();
+        self.control
+            .lock()
+            .unwrap()
+            .capture_pump
+            .get_or_insert_with(CapturePump::start)
+            .add_source(open);
+        for complete in completions {
+            complete();
+        }
+    }
+
+    fn fail_capture_source(&self, stream_id: u64, failure: RecordStreamFailure) {
+        let source = self.control.lock().unwrap().take_capture_source(stream_id);
+        if let Some(mut source) = source {
+            source.fail(failure);
+        }
+    }
+
+    pub(crate) fn record_stream_dropped(&self, subscriber: &Arc<CaptureSubscriber>) {
+        let stream_id = subscriber.stream_id();
+        let mut control = self.control.lock().unwrap();
+        let Some(CaptureSource {
+            open: Some(open),
+            pending,
+            ..
+        }) = control.capture_sources.get(&stream_id)
+        else {
+            return;
+        };
+        let mut subscribers = open.subscribers.lock().unwrap();
+        subscribers.retain(|candidate| !Arc::ptr_eq(candidate, subscriber));
+        if !subscribers.is_empty() || !pending.is_empty() {
+            return;
+        }
+        drop(subscribers);
+        control.take_capture_source(stream_id);
+        drop(control);
+        self.post(messages::DestroyRecordStream { stream_id });
+    }
+
+    // Whether a capture waits on the server for its device, which another capture of the same device would join.
+    pub fn capture_is_pending_for_testing(&self) -> bool {
+        let control = self.control.lock().unwrap();
+        control.capture_sources.values().any(|source| source.open.is_none())
+    }
+
+    pub fn capture_stream_count_for_testing(&self) -> usize {
+        let control = self.control.lock().unwrap();
+        let open_sources = control
+            .capture_sources
+            .values()
+            .filter_map(|source| source.open.as_ref());
+        open_sources.map(|open| open.subscribers.lock().unwrap().len()).sum()
     }
 
     pub(crate) fn session_rebound(&self, session_id: u64, group: PlaybackGroupId) {
@@ -409,6 +644,40 @@ impl ClientConnection {
     }
 }
 
+impl PendingRecordStream {
+    // Returns what tells the owner of its stream, which may ask for further streams or drop this one.
+    fn start_recording(
+        self,
+        connection: &Arc<ClientConnection>,
+        stream_id: u64,
+        source: &OpenCaptureSource,
+    ) -> impl FnOnce() + use<> {
+        let subscriber = CaptureSubscriber::new(stream_id, source.sample_specification, self.callback, self.on_ended);
+        source.subscribers.lock().unwrap().push(subscriber.clone());
+        let stream = RecordStream::new(connection.clone(), subscriber);
+        move || (self.completion)(Ok(stream))
+    }
+}
+
+impl CaptureSource {
+    fn fail(&mut self, failure: RecordStreamFailure) {
+        for pending in self.pending.drain(..) {
+            (pending.completion)(Err(failure));
+        }
+    }
+
+    // Tells every stream that nothing more is delivered to it.
+    fn end(&self, end: RecordStreamEnd) {
+        let Some(open) = &self.open else {
+            return;
+        };
+        let subscribers = std::mem::take(&mut *open.subscribers.lock().unwrap());
+        for subscriber in subscribers {
+            subscriber.end(end);
+        }
+    }
+}
+
 impl Drop for ClientConnection {
     fn drop(&mut self) {
         {
@@ -432,11 +701,23 @@ impl audio_client::Handler for Arc<ClientConnection> {
         Ok(())
     }
 
-    fn devices_changed(&mut self, _: client_messages::DevicesChanged) -> Result<(), Misbehavior> {
+    fn devices_changed(&mut self, message: client_messages::DevicesChanged) -> Result<(), Misbehavior> {
+        let on_device_list = self.control.lock().unwrap().on_device_list.clone();
+        if let Some(on_device_list) = on_device_list {
+            on_device_list(Ok(AudioDeviceList {
+                inputs: message.inputs,
+                outputs: message.outputs,
+            }));
+        }
         Ok(())
     }
 
-    fn record_stream_closed(&mut self, _: client_messages::RecordStreamClosed) -> Result<(), Misbehavior> {
+    fn record_stream_closed(&mut self, message: client_messages::RecordStreamClosed) -> Result<(), Misbehavior> {
+        // The source is forgotten first, so that a stream asked for from inside a callback asks the server afresh.
+        let source = self.control.lock().unwrap().take_capture_source(message.stream_id);
+        if let Some(source) = source {
+            source.end(RecordStreamEnd::Revoked);
+        }
         Ok(())
     }
 

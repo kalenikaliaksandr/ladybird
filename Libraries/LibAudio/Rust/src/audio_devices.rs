@@ -4,7 +4,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use ak::error::ErrorOr;
 use libipc_rust::wire::{ByteString, Decode, Encode};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
 pub struct AudioDeviceInfo {
@@ -14,6 +17,72 @@ pub struct AudioDeviceInfo {
     pub sample_rate_hz: u32,
     pub channel_count: u32,
     pub is_default: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AudioDeviceList {
+    pub inputs: Vec<AudioDeviceInfo>,
+    pub outputs: Vec<AudioDeviceInfo>,
+}
+
+pub type DevicesChangedListenerId = u64;
+type DevicesChangedListener = Rc<dyn Fn()>;
+
+// The audio devices as their source last reported them, for listeners on the same thread.
+#[derive(Default)]
+pub struct AudioDevices {
+    list: RefCell<Rc<AudioDeviceList>>,
+    has_list: Cell<bool>,
+    next_listener_id: Cell<DevicesChangedListenerId>,
+    listeners: RefCell<Vec<(DevicesChangedListenerId, DevicesChangedListener)>>,
+}
+
+impl AudioDevices {
+    // Whether the source has reported anything yet, if only that it failed to list the devices.
+    pub fn has_list(&self) -> bool {
+        self.has_list.get()
+    }
+
+    pub fn list(&self) -> Rc<AudioDeviceList> {
+        self.list.borrow().clone()
+    }
+
+    // The source's latest word, which the listeners then hear of.
+    pub fn report_list(&self, list: ErrorOr<AudioDeviceList>) {
+        match list {
+            Ok(list) => {
+                self.list.replace(Rc::new(list));
+            }
+            // The last list stands until the source manages a new one.
+            Err(error) => ak::warnln!("Failed to enumerate audio devices: {error}"),
+        }
+        self.has_list.set(true);
+
+        let listener_ids: Vec<DevicesChangedListenerId> = self.listeners.borrow().iter().map(|(id, _)| *id).collect();
+        for listener_id in listener_ids {
+            // An earlier listener may have removed this one.
+            if let Some(listener) = self.find_listener(listener_id) {
+                listener();
+            }
+        }
+    }
+
+    fn find_listener(&self, listener_id: DevicesChangedListenerId) -> Option<DevicesChangedListener> {
+        let listeners = self.listeners.borrow();
+        let (_, listener) = listeners.iter().find(|(id, _)| *id == listener_id)?;
+        Some(listener.clone())
+    }
+
+    pub fn add_devices_changed_listener(&self, listener: impl Fn() + 'static) -> DevicesChangedListenerId {
+        let listener_id = self.next_listener_id.get();
+        self.next_listener_id.set(listener_id.wrapping_add(1));
+        self.listeners.borrow_mut().push((listener_id, Rc::new(listener)));
+        listener_id
+    }
+
+    pub fn remove_devices_changed_listener(&self, listener_id: DevicesChangedListenerId) {
+        self.listeners.borrow_mut().retain(|(id, _)| *id != listener_id);
+    }
 }
 
 #[cfg(test)]
