@@ -5,11 +5,7 @@
  */
 
 #include <AudioServer/BrokeredAudioDaemon.h>
-#include <AudioServer/ControlConnection.h>
-#include <AudioServer/PlatformAudio.h>
 #include <AudioServer/Sandbox.h>
-#include <AudioServer/Tabs.h>
-#include <LibAudio/AudioDevices.h>
 #include <LibCore/ArgsParser.h>
 #include <LibCore/CrashHandler.h>
 #include <LibCore/Environment.h>
@@ -20,9 +16,14 @@
 #include <LibCore/Process.h>
 #include <LibCore/StatsLog.h>
 #include <LibCore/System.h>
-#include <LibIPC/SingleServer.h>
 #include <LibMain/Main.h>
 #include <LibSandbox/ConnectBroker.h>
+
+// Makes the backend that opens the audio devices, which the sandbox can keep from hearing of changes to them. That of a
+// headless server discards what it plays and records nothing.
+extern "C" void audio_server_create_backend(bool is_headless);
+// Serves the Browser on the event loop of this thread, which runs once this returns 0.
+extern "C" int audio_server_initialize(ReadonlyBytes mach_server_name);
 
 ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
@@ -84,27 +85,12 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     }
 #endif
 
-#if defined(AK_OS_WINDOWS)
-    if (!is_headless)
-        (void)Audio::subscribe_to_platform_audio_device_changes();
-#endif
-
+    audio_server_create_backend(is_headless);
     if (!disable_sandbox)
         TRY(AudioServer::apply_sandbox(mach_server_name));
 
-    if (is_headless) {
-        AudioServer::Tabs::the().set_audio_output(Audio::AudioOutput::Null);
-    } else {
-        // The watch reports changes on the running loop, so it starts once there is one.
-        event_loop.deferred_invoke([] {
-            Audio::watch_platform_audio_devices([](ErrorOr<Audio::AudioDeviceEnumeration> devices) {
-                Audio::AudioDevices::the().report_device_list(move(devices));
-            });
-        });
-    }
-
-    auto client = TRY(IPC::take_over_accepted_client_from_system_server<AudioServer::ControlConnection>(mach_server_name));
-    AudioServer::Tabs::the().set_control_connection(*client);
+    if (auto result = audio_server_initialize(mach_server_name.bytes()); result != 0)
+        return result;
 
     if (stats_log)
         stats_log->start_sampling();

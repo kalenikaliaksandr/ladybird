@@ -1,5 +1,3 @@
-#include <LibAudio/AudioDevices.h>
-
 endpoint AudioClient {
     // The output device can no longer play the stream, which the client replaces to carry on.
     stream_lost(u64 stream_id) =|

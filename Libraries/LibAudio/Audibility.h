@@ -6,7 +6,6 @@
 
 #pragma once
 
-#include <AK/Time.h>
 #include <AK/Types.h>
 
 namespace Audio {
@@ -16,9 +15,5 @@ enum class Audibility : u8 {
     Inaudible,
     Audible,
 };
-
-// How long a group goes on counting as audible after its sound stops, so a pause between sounds isn't reported as one
-// sound ending and another starting.
-static constexpr AK::Duration AUDIBILITY_SMOOTHING = AK::Duration::from_milliseconds(500);
 
 }

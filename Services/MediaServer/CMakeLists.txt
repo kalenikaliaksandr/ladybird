@@ -10,7 +10,7 @@ set(mediaserver_test_environment "")
 if (WIN32)
     set(mediaserver_test_environment ENVIRONMENT "LADYBIRD_LINKS_AK=1")
 endif()
-test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME mediaserver_service FEATURES test-support DEPENDS LibAudio
+test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME mediaserver_service FEATURES test-support
     ${mediaserver_test_environment})
 # The unit tests call into the C++ decoders, and so link what the executable does.
 add_rust_test_dependencies(mediaserver_service LibCore LibIPC LibMediaCodecs)

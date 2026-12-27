@@ -22,7 +22,7 @@ libmediadecoders_rust = { path = "../../../Libraries/LibMediaCodecs/Rust", featu
 rustc-demangle = "0.1"
 
 [dev-dependencies]
-libaudio_rust = { path = "../../../Libraries/LibAudio/Rust", features = ["test-support"] }
+audioserver_service = { path = "../../AudioServer/Rust", features = ["test-support"] }
 libmedia_rust = { path = "../../../Libraries/LibMedia/Rust", features = ["test-support"] }
 libmediadecoders_rust = { path = "../../../Libraries/LibMediaCodecs/Rust", features = ["test-support"] }
 videodecoderserver_service = { path = "../../VideoDecoderServer/Rust" }

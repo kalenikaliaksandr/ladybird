@@ -100,7 +100,7 @@ void IncomingAudioReceiver::decode_and_give_to_track(Source& source, EncodedFram
 
     m_interleaved_samples.resize(block.sample_count());
     block.copy_to_interleaved(m_interleaved_samples.span());
-    dbgln_if(WEBRTC_DEBUG, "IncomingAudioReceiver: decoded audio ssrc={} frames={} spec={}", frame.ssrc, block.frame_count(), block.sample_specification());
+    dbgln_if(WEBRTC_DEBUG, "IncomingAudioReceiver: decoded audio ssrc={} frames={} sample_rate={} channels={}", frame.ssrc, block.frame_count(), block.sample_specification().sample_rate(), block.channel_count());
     m_source_log.delivered_frame(frame.ssrc, frame.rtp_timestamp);
     m_track->deliver(m_interleaved_samples.data(), block.frame_count(), block.channel_count(), block.sample_specification().sample_rate(), captured_at);
 }

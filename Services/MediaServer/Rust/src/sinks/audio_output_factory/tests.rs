@@ -11,12 +11,15 @@ use crate::sinks::audio_playback_sink::AudioPlaybackSink;
 use crate::tests::{SetsFlagWhenDropped, TimeLimit};
 use ak::time::Duration;
 use ak::time::MonotonicTime;
+use audioserver_service::playback_stream_mixer::PlaybackGroupAuthorization;
+use audioserver_service::test_support::clients::{
+    AudioServerFixture, RemoteSinkFixture, Source, use_the_process_connection,
+};
 use libaudio_rust::channel_map::ChannelMap;
 use libaudio_rust::client_connection::ClientConnection;
 use libaudio_rust::playback_group_id::PlaybackGroupId;
 use libaudio_rust::playback_stream::{PlaybackStream, PlaybackStreamRequestCompletion};
 use libaudio_rust::sample_specification::SampleSpecification;
-use libaudio_rust::test_support::{AudioServerFixture, RemoteSinkFixture, Source, use_the_process_connection};
 use libcore_rust::core_event_loop::OwnedCoreEventLoop;
 use libmedia_rust::media_clock::MediaClock;
 use libmedia_rust::sinks::audio_output_sink::AudioOutputSink;
@@ -69,7 +72,6 @@ fn audio_playback_sink_reopens_its_output_after_loss_with_a_seek_in_flight() {
 #[test]
 fn audio_playback_sink_reopens_its_output_on_the_same_connection_after_the_device_is_lost() {
     let fixture = RemoteSinkFixture::create();
-    fixture.with_server_fixture(AudioServerFixture::forward_device_loss_to_servers);
     let remote_output_factory =
         AudioOutputFactory::create_for_session(OutputSession::create(fixture.event_loop.handle(), AUTHORIZED_GROUP));
     let sink = create_sink(&fixture, remote_output_factory);
@@ -77,15 +79,15 @@ fn audio_playback_sink_reopens_its_output_on_the_same_connection_after_the_devic
     sink.resume();
     assert!(fixture.pump_until(|| fixture.with_server_fixture(|server| server.active_client_count() == 1)));
 
-    let lost_device = fixture.with_server_fixture(AudioServerFixture::device_generation);
-    fixture.with_server_fixture(AudioServerFixture::lose_device_output);
+    let opened_device_count = fixture.with_server_fixture(AudioServerFixture::opened_device_count);
+    fixture.with_server_fixture(AudioServerFixture::device).lose_output();
     assert_eq!(fixture.with_server_fixture(AudioServerFixture::active_client_count), 0);
 
     // The sink's new stream plays on the device that replaced the lost one.
     assert!(fixture.pump_until(|| fixture.with_server_fixture(|server| server.active_client_count() == 1)));
     assert_ne!(
-        fixture.with_server_fixture(AudioServerFixture::device_generation),
-        lost_device
+        fixture.with_server_fixture(AudioServerFixture::opened_device_count),
+        opened_device_count
     );
     assert!(fixture.with_server_fixture(AudioServerFixture::device_is_playing));
     assert_eq!(fixture.connections_requested(), 1);
@@ -99,7 +101,9 @@ fn audio_playback_sink_reopens_its_output_on_the_same_connection_after_the_devic
 fn a_session_rebound_while_playing_keeps_its_new_group_through_output_loss() {
     let source = Source::new();
     let fixture = RemoteSinkFixture::create();
-    fixture.with_server_fixture(|server| server.set_group_authorization(OTHER_GROUP, true));
+    fixture.with_server_fixture(|server| {
+        server.set_group_authorization(OTHER_GROUP, PlaybackGroupAuthorization::Authorized)
+    });
     let session = OutputSession::create(fixture.event_loop.handle(), OTHER_GROUP);
     // Outputs open the way a sink opens them, again after losing one.
     let output_factory = AudioOutputFactory::create_for_session(session.clone());
@@ -128,7 +132,9 @@ fn a_session_rebound_while_playing_keeps_its_new_group_through_output_loss() {
         move |result| rebound.store(result.is_ok(), Ordering::SeqCst)
     }));
     assert!(fixture.pump_until(|| rebound.load(Ordering::SeqCst)));
-    fixture.with_server_fixture(|server| server.set_group_authorization(OTHER_GROUP, false));
+    fixture.with_server_fixture(|server| {
+        server.set_group_authorization(OTHER_GROUP, PlaybackGroupAuthorization::Unauthorized)
+    });
     assert!(fixture.render_until_full_buffer_of(1.0));
 
     // The connection goes away, and the stream that replaces it is heard as part of the group the session has now.

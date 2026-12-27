@@ -81,5 +81,5 @@ impl AudioOutputFactory {
     }
 }
 
-#[cfg(all(test, cpp_audio_test_support, unix))]
+#[cfg(all(test, cpp_media_libraries, unix))]
 mod tests;

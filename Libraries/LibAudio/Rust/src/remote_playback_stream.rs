@@ -371,6 +371,3 @@ impl PlaybackStream for RemotePlaybackStream {
         *self.on_output_lost.lock().unwrap() = on_output_lost;
     }
 }
-
-#[cfg(all(test, cpp_audio_test_support, unix))]
-mod tests;

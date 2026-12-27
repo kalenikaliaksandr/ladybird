@@ -1,15 +1,7 @@
 include(audio)
 
-set(SOURCES
-    CaptureActivity.cpp
-    CaptureDevices.cpp
-    ControlConnection.cpp
-    PlatformAudio.cpp
-    PlaybackStreamMixer.cpp
-    ServerConnection.cpp
-    Tabs.cpp
-)
-
+# The platform backends of the crate are the only code in the tree that opens an audio device. PulseAudio's is a feature,
+# as its library has to be installed.
 set(AUDIOSERVER_FEATURES allocator)
 if (LADYBIRD_AUDIO_BACKEND STREQUAL "PULSE")
     list(APPEND AUDIOSERVER_FEATURES pulseaudio)
@@ -21,11 +13,17 @@ if (LADYBIRD_AUDIO_BACKEND STREQUAL "PULSE")
     target_link_libraries(audioserver_service INTERFACE PkgConfig::PULSEAUDIO)
 elseif (LADYBIRD_AUDIO_BACKEND STREQUAL "AUDIO_UNIT")
     target_link_libraries(audioserver_service INTERFACE "-framework AudioToolbox" "-framework CoreAudio" "-framework CoreFoundation")
+elseif (DEFINED LADYBIRD_AUDIO_BACKEND AND NOT LADYBIRD_AUDIO_BACKEND STREQUAL "WASAPI")
+    message(FATAL_ERROR "Please update ${CMAKE_CURRENT_LIST_FILE} for audio backend ${LADYBIRD_AUDIO_BACKEND}")
 endif()
-test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME audioserver_service)
+set(audioserver_test_options FEATURES test-support)
+if (LADYBIRD_AUDIO_BACKEND STREQUAL "PULSE")
+    # cargo links the test binary, and knows nothing of where pkg-config found the library.
+    list(APPEND audioserver_test_options pulseaudio ENVIRONMENT "LIBRARY_PATH=${PULSEAUDIO_LIBDIR}")
+endif()
+test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME audioserver_service ${audioserver_test_options})
 add_rust_test_dependencies(audioserver_service LibCore LibIPC)
 
-add_library(audioserverservice STATIC ${SOURCES})
 add_executable(AudioServer main.cpp)
 
 if (LINUX)
@@ -34,50 +32,9 @@ elseif (APPLE)
     target_sources(AudioServer PRIVATE SandboxMacOS.cpp)
 endif()
 
-add_dependencies(audioserverservice
-    generate_AudioServerControlClientEndpoint.h
-    generate_AudioServerControlEndpoint.h
-)
+target_include_directories(AudioServer PRIVATE ${LADYBIRD_SOURCE_DIR}/Services/)
 
-target_include_directories(audioserverservice PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/../..)
-target_include_directories(audioserverservice PRIVATE ${LADYBIRD_SOURCE_DIR}/Services/)
-
-target_link_libraries(AudioServer PRIVATE audioserverservice LibAudio LibCore LibMain LibSandbox)
-target_link_libraries(audioserverservice PRIVATE LibAudio LibCore LibIPC LibThreading)
-target_link_libraries(AudioServer PRIVATE LibThreading)
-
-# The platform backends: the only code in the tree that opens an audio device.
-if (LADYBIRD_AUDIO_BACKEND STREQUAL "PULSE")
-    target_sources(audioserverservice PRIVATE
-        AudioDevicesPulseAudio.cpp
-        PlaybackStreamPulseAudio.cpp
-        PulseAudioWrappers.cpp
-        RecordStreamPulseAudio.cpp
-    )
-    target_compile_definitions(audioserverservice PRIVATE AUDIOSERVER_PLAYBACK_BACKEND=1 AUDIOSERVER_CAPTURE_BACKEND=1 AUDIOSERVER_DEVICE_WATCH=1)
-    target_link_libraries(audioserverservice PRIVATE PkgConfig::PULSEAUDIO)
-elseif (LADYBIRD_AUDIO_BACKEND STREQUAL "AUDIO_UNIT")
-    target_sources(audioserverservice PRIVATE
-        AudioDevicesCoreAudio.cpp
-        PlaybackStreamAudioUnit.cpp
-        RecordStreamAudioUnit.cpp
-    )
-    target_compile_definitions(audioserverservice PRIVATE AUDIOSERVER_PLAYBACK_BACKEND=1 AUDIOSERVER_CAPTURE_BACKEND=1 AUDIOSERVER_DEVICE_WATCH=1)
-    find_library(AUDIO_TOOLBOX AudioToolbox REQUIRED)
-    find_library(CORE_AUDIO CoreAudio REQUIRED)
-    find_library(CORE_FOUNDATION CoreFoundation REQUIRED)
-    target_link_libraries(audioserverservice PRIVATE ${AUDIO_TOOLBOX} ${CORE_AUDIO} ${CORE_FOUNDATION})
-elseif (LADYBIRD_AUDIO_BACKEND STREQUAL "WASAPI")
-    target_sources(audioserverservice PRIVATE
-        AudioDevicesWasapi.cpp
-        PlaybackStreamWasapi.cpp
-        RecordStreamWasapi.cpp
-    )
-    target_compile_definitions(audioserverservice PRIVATE AUDIOSERVER_PLAYBACK_BACKEND=1 AUDIOSERVER_CAPTURE_BACKEND=1 AUDIOSERVER_DEVICE_WATCH=1)
-    target_link_libraries(audioserverservice PRIVATE ole32 avrt winmm)
-elseif (DEFINED LADYBIRD_AUDIO_BACKEND)
-    message(FATAL_ERROR "Please update ${CMAKE_CURRENT_LIST_FILE} for audio backend ${LADYBIRD_AUDIO_BACKEND}")
-endif()
+target_link_libraries(AudioServer PRIVATE audioserver_service LibCore LibMain LibSandbox)
 
 if (WIN32)
     ladybird_windows_bin(AudioServer CONSOLE)

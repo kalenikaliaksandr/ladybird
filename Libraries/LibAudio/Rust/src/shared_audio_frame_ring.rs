@@ -105,33 +105,6 @@ struct Header {
 
 const SAMPLES_OFFSET: usize = size_of::<Header>().next_multiple_of(SYSTEM_CACHE_ALIGNMENT_SIZE);
 
-const _: () = assert!(size_of::<ConsumptionAnchor>() == 24);
-const _: () = assert!(align_of::<ConsumptionAnchor>() == 8);
-const _: () = assert!(offset_of!(ConsumptionAnchor, frames_consumed) == 0);
-const _: () = assert!(offset_of!(ConsumptionAnchor, played_at_ns) == 8);
-const _: () = assert!(offset_of!(ConsumptionAnchor, playing) == 16);
-const _: () = assert!(size_of::<CaptureTimeAnchor>() == 16);
-const _: () = assert!(offset_of!(CaptureTimeAnchor, frame_index) == 0);
-const _: () = assert!(offset_of!(CaptureTimeAnchor, captured_at_ns) == 8);
-const _: () = assert!(size_of::<CaptureTimeAnchors>() == 136);
-const _: () = assert!(align_of::<CaptureTimeAnchors>() == 8);
-const _: () = assert!(offset_of!(CaptureTimeAnchors, anchors) == 0);
-const _: () = assert!(offset_of!(CaptureTimeAnchors, count) == 128);
-const _: () = assert!(size_of::<SeqLock<ConsumptionAnchor>>() == 32);
-const _: () = assert!(size_of::<SeqLock<CaptureTimeAnchors>>() == 144);
-const _: () = assert!(offset_of!(Header, channel_count) == 0);
-const _: () = assert!(offset_of!(Header, frame_capacity) == 8);
-const _: () = assert!(offset_of!(Header, counters.tail) == SYSTEM_CACHE_ALIGNMENT_SIZE);
-const _: () = assert!(offset_of!(Header, counters.head) == 2 * SYSTEM_CACHE_ALIGNMENT_SIZE);
-const _: () = assert!(offset_of!(Header, sample_rate) == 3 * SYSTEM_CACHE_ALIGNMENT_SIZE);
-const _: () = assert!(offset_of!(Header, consumption) == 4 * SYSTEM_CACHE_ALIGNMENT_SIZE);
-const _: () = assert!(offset_of!(Header, capture_time) == 5 * SYSTEM_CACHE_ALIGNMENT_SIZE);
-const _: () = assert!(
-    SAMPLES_OFFSET
-        == 5 * SYSTEM_CACHE_ALIGNMENT_SIZE
-            + size_of::<SeqLock<CaptureTimeAnchors>>().next_multiple_of(SYSTEM_CACHE_ALIGNMENT_SIZE)
-);
-
 // A single-producer, single-consumer ring of interleaved float frames in shared memory, with the consumption anchor.
 #[derive(Debug)]
 pub struct SharedAudioFrameRing {

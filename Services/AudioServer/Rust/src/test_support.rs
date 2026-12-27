@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+pub mod clients;
+
 use crate::backend::{
     Backend, CaptureCallback, CaptureRequest, CaptureStream, CaptureStreamCreationCompletion, DeviceListCallback,
     OutputStream, OutputStreamCreationCompletion, RenderCallback,

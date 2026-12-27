@@ -18,7 +18,6 @@
 #include <AK/Time.h>
 #include <AK/Utf16String.h>
 #include <AK/Variant.h>
-#include <LibAudio/Forward.h>
 #include <LibAudio/PlaybackGroupId.h>
 #include <LibCamera/Forward.h>
 #include <LibCompositing/Types.h>

@@ -21,8 +21,7 @@ libcore_rust = { path = "../../LibCore/Rust", features = ["test-support"] }
 
 [features]
 default = []
-# The bindings of the C++ AudioServer that the unit tests of this crate and of the crates that depend on it play
-# through, which only those tests link.
+# Links what the unit tests of this crate need of C++.
 test-support = []
 
 [build-dependencies]

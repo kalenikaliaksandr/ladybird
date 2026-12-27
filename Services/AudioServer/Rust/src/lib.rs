@@ -30,6 +30,8 @@ mod null_backend;
 pub mod playback_stream_mixer;
 #[cfg(feature = "pulseaudio")]
 mod pulse_audio;
+#[cfg(all(test, unix))]
+mod remote_playback_stream_tests;
 mod server_connection;
 mod tabs;
 #[cfg(any(test, feature = "test-support"))]

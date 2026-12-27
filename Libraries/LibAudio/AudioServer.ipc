@@ -1,8 +1,3 @@
-#include <LibAudio/PlaybackGroupId.h>
-#include <LibAudio/RecordStreamFailure.h>
-#include <LibAudio/SampleSpecification.h>
-#include <LibAudio/SharedAudioFrameRing.h>
-
 endpoint AudioServer {
     // The streams of a session play as part of its group, and follow it when it changes.
     declare_session(u64 session_id, Audio::PlaybackGroupId group) =|

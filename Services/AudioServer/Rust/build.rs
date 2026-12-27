@@ -14,6 +14,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
 
+    ladybird_build_support::link_lagom_libraries_for_tests_on_windows(&["core", "ipc"]);
     ladybird_build_support::generate_ipc_rust_modules(ENDPOINTS.map(|endpoint| {
         (
             manifest_dir.join("..").join(format!("{endpoint}.ipc")),

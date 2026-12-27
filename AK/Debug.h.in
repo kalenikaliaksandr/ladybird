@@ -10,10 +10,6 @@
 #    cmakedefine01 AK_STRINGBASE_VERIFY_LAUNDER_DEBUG
 #endif
 
-#ifndef AUDIO_DEBUG
-#    cmakedefine01 AUDIO_DEBUG
-#endif
-
 #ifndef CACHE_DEBUG
 #    cmakedefine01 CACHE_DEBUG
 #endif

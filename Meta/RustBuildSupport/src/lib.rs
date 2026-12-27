@@ -236,6 +236,18 @@ pub fn link_ak_for_tests() {
     }
 }
 
+/// Links the C++ libraries, named by what follows "liblagom-", into the unit tests of a crate that asks for its
+/// test-support feature on Windows. The linker there resolves what the crate and those it depends on call in C++, even
+/// where no test gets to it.
+pub fn link_lagom_libraries_for_tests_on_windows(libraries: &[&str]) {
+    if env::var_os("CARGO_CFG_WINDOWS").is_some()
+        && env::var_os("CARGO_FEATURE_TEST_SUPPORT").is_some()
+        && let Some(library_directory) = find_library_directory()
+    {
+        link_lagom_libraries(&library_directory, libraries);
+    }
+}
+
 // Whether the directory holds the shared library of Ladybird's build that is named by what follows "liblagom-". On
 // Windows, that is the import library that the linker reads, which is not in the directory of the DLL.
 pub fn has_lagom_library(library_directory: &Path, library: &str) -> bool {

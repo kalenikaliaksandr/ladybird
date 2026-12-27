@@ -6,12 +6,11 @@
 
 #pragma once
 
-#include <AK/Format.h>
+#include <AK/Assertions.h>
 #include <AK/StdLibExtras.h>
-#include <AK/String.h>
-#include <AK/StringBuilder.h>
 #include <AK/TypedTransfer.h>
 #include <AK/Types.h>
+#include <AK/Vector.h>
 
 namespace Audio {
 
@@ -196,96 +195,6 @@ private:
 
     u8 m_channel_count { 0 };
     Channel m_channels[to_underlying(Channel::Count)] {};
-};
-
-constexpr StringView audio_channel_to_string(Channel channel)
-{
-    switch (channel) {
-    case Audio::Channel::Unknown:
-        return "None"sv;
-    case Audio::Channel::FrontLeft:
-        return "FrontLeft"sv;
-    case Audio::Channel::FrontRight:
-        return "FrontRight"sv;
-    case Audio::Channel::FrontCenter:
-        return "FrontCenter"sv;
-    case Audio::Channel::LowFrequency:
-        return "LowFrequency"sv;
-    case Audio::Channel::BackLeft:
-        return "BackLeft"sv;
-    case Audio::Channel::BackRight:
-        return "BackRight"sv;
-    case Audio::Channel::FrontLeftOfCenter:
-        return "FrontLeftOfCenter"sv;
-    case Audio::Channel::FrontRightOfCenter:
-        return "FrontRightOfCenter"sv;
-    case Audio::Channel::BackCenter:
-        return "BackCenter"sv;
-    case Audio::Channel::SideLeft:
-        return "SideLeft"sv;
-    case Audio::Channel::SideRight:
-        return "SideRight"sv;
-    case Audio::Channel::TopCenter:
-        return "TopCenter"sv;
-    case Audio::Channel::TopFrontLeft:
-        return "TopFrontLeft"sv;
-    case Audio::Channel::TopFrontCenter:
-        return "TopFrontCenter"sv;
-    case Audio::Channel::TopFrontRight:
-        return "TopFrontRight"sv;
-    case Audio::Channel::TopBackLeft:
-        return "TopBackLeft"sv;
-    case Audio::Channel::TopBackCenter:
-        return "TopBackCenter"sv;
-    case Audio::Channel::TopBackRight:
-        return "TopBackRight"sv;
-    case Audio::Channel::TopSideLeft:
-        return "TopSideLeft"sv;
-    case Audio::Channel::TopSideRight:
-        return "TopSideRight"sv;
-    case Audio::Channel::Count:
-        break;
-    }
-    VERIFY_NOT_REACHED();
-}
-
-}
-
-namespace AK {
-
-template<>
-struct Formatter<Audio::Channel> : Formatter<StringView> {
-    ErrorOr<void> format(FormatBuilder& builder, Audio::Channel channel)
-    {
-        return Formatter<StringView>::format(builder, Audio::audio_channel_to_string(channel));
-    }
-};
-
-template<>
-struct Formatter<Audio::ChannelMap> : StandardFormatter {
-    static ErrorOr<void> format(FormatBuilder& builder, Audio::ChannelMap channel_map)
-    {
-        // The standard layouts are named, and any other is listed by channel, since its order is part of what it says.
-        if (channel_map == Audio::ChannelMap::mono())
-            return builder.builder().try_append("mono"sv);
-        if (channel_map == Audio::ChannelMap::stereo())
-            return builder.builder().try_append("stereo"sv);
-        if (channel_map == Audio::ChannelMap::quadrophonic())
-            return builder.builder().try_append("quadrophonic"sv);
-        if (channel_map == Audio::ChannelMap::surround_5_1())
-            return builder.builder().try_append("5.1"sv);
-        if (channel_map == Audio::ChannelMap::surround_7_1())
-            return builder.builder().try_append("7.1"sv);
-
-        TRY(builder.builder().try_append("[ "sv));
-        auto count = channel_map.channel_count();
-        for (u8 i = 0; i < count; i++)
-            TRY(builder.builder().try_appendff("{}, ", channel_map.channel_at(i)));
-        if (count > 0)
-            builder.builder().trim(2);
-        TRY(builder.builder().try_append(" ]"sv));
-        return {};
-    }
 };
 
 }

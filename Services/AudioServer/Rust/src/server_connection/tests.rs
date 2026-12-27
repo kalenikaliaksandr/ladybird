@@ -7,9 +7,7 @@
 // The server end of a connection, against LibAudio's client on the other end of it.
 
 use super::*;
-use crate::playback_stream_mixer::{
-    AUDIBILITY_SMOOTHING, MixerConfiguration, PlaybackStreamMixer, SILENCE_BEFORE_RELEASING_DEVICE,
-};
+use crate::test_support::clients::AudioServerFixture;
 use crate::test_support::{FakeBackend, FakeCaptureDevice, FakeDevice};
 use ak::error::Error;
 use ak::time::{Duration, MonotonicTime};
@@ -111,18 +109,7 @@ struct RemoteFixture {
 impl RemoteFixture {
     fn create() -> Self {
         let event_loop = ManuallyPumpedEventLoop::create();
-        let mixer = PlaybackStreamMixer::create(
-            event_loop.handle(),
-            MixerConfiguration {
-                device_target_latency_ms: 100,
-                device_stream_factory: Box::new(|callback, completion| completion(FakeDevice::create(callback))),
-                silent_stream_factory: None,
-                audibility_smoothing: AUDIBILITY_SMOOTHING,
-                silence_before_releasing_device: SILENCE_BEFORE_RELEASING_DEVICE,
-                on_group_audibility_changed: Box::new(|_, _| {}),
-                on_device_lost: Box::new(|| {}),
-            },
-        );
+        let mixer = AudioServerFixture::create(event_loop.handle(), 100).mixer;
         let browser = Rc::new(Browser::default());
         let backend = Rc::new(FakeBackend::default());
         let audio_devices = Rc::new(AudioDevices::default());

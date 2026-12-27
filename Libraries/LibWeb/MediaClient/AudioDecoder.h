@@ -12,7 +12,7 @@
 #include <AK/Span.h>
 #include <AK/Time.h>
 #include <AK/kmalloc.h>
-#include <LibAudio/Forward.h>
+#include <LibAudio/SampleSpecification.h>
 #include <LibMediaCodecs/CodecID.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/MediaClient/DecoderError.h>

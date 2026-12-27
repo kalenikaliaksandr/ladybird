@@ -1,37 +1,8 @@
-set(SOURCES
-    AudioDevices.cpp
-    AudioFrameRingBase.cpp
-    NullPlaybackStream.cpp
-    SampleSpecification.cpp
-    SharedAudioFrameRing.cpp
-)
+# The AudioServer and its clients are crates. C++ has the types that it shares with them from the headers here.
+add_library(LibAudio INTERFACE)
+set_target_properties(LibAudio PROPERTIES EXPORT_NAME Audio)
+ladybird_install_library_headers(LibAudio Audio)
+add_lagom_library_install_rules(LibAudio ALIAS_NAME Audio)
 
-set(GENERATED_SOURCES
-    AudioClientEndpoint.h
-    AudioServerEndpoint.h
-    ../../Services/AudioServer/AudioServerControlClientEndpoint.h
-    ../../Services/AudioServer/AudioServerControlEndpoint.h
-)
-
-if (APPLE)
-    list(APPEND SOURCES CoreAudioChannelLayout.cpp)
-endif()
-
-if (WIN32)
-    list(APPEND SOURCES WindowsChannelMask.cpp)
-endif()
-
-compile_ipc(AudioClient.ipc AudioClientEndpoint.h)
-compile_ipc(AudioServer.ipc AudioServerEndpoint.h)
-compile_ipc(../../Services/AudioServer/AudioServerControl.ipc ../../Services/AudioServer/AudioServerControlEndpoint.h)
-compile_ipc(../../Services/AudioServer/AudioServerControlClient.ipc ../../Services/AudioServer/AudioServerControlClientEndpoint.h)
-
-ladybird_lib(LibAudio audio EXPLICIT_SYMBOL_EXPORT)
-# The Rust client of the AudioServer, which the crates of the processes that play through it link.
-test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libaudio_rust IN cameraserver_service FEATURES test-support
-    DEPENDS LibAudio LibCore)
-target_link_libraries(LibAudio PRIVATE LibCore LibIPC LibThreading)
-
-if (APPLE)
-    target_link_libraries(LibAudio PRIVATE "-framework AudioToolbox")
-endif()
+test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libaudio_rust IN audioserver_service FEATURES test-support)
+add_rust_test_dependencies(libaudio_rust LibCore LibIPC)

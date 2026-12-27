@@ -26,9 +26,6 @@ const ENDPOINTS: [(&str, &str); 10] = [
 // The libraries with the C++ that the service calls into, by what follows "liblagom-" in their names.
 const CPP_LIBRARIES: [&str; 4] = ["mediacodecs", "ipc", "core", "ak"];
 
-// The library of Tests/AudioServer with the C++ AudioServer that the tests of the audio outputs play through.
-const CPP_AUDIO_TEST_SUPPORT_LIBRARY: &str = "audiotestsupport";
-
 // The unit tests link the C++ libraries from LADYBIRD_LIBRARY_DIRECTORY, or else from LADYBIRD_BUILD_DIRECTORY's lib
 // directory. When LADYBIRD_BUILD_DIRECTORY is unset or empty, the tests that call into C++ are left out.
 fn link_cpp_libraries_for_unit_tests() -> Result<(), Box<dyn Error>> {
@@ -54,21 +51,9 @@ fn link_cpp_libraries_for_unit_tests() -> Result<(), Box<dyn Error>> {
         .into());
     }
 
-    let mut libraries = CPP_LIBRARIES.to_vec();
-    if has_lagom_library(&library_directory, CPP_AUDIO_TEST_SUPPORT_LIBRARY) {
-        println!("cargo::rustc-cfg=cpp_audio_test_support");
-        libraries.push(CPP_AUDIO_TEST_SUPPORT_LIBRARY);
-    } else {
-        println!(
-            "cargo::warning={} has no liblagom-{CPP_AUDIO_TEST_SUPPORT_LIBRARY}, so the unit tests leave out those \
-             that play through the C++ AudioServer",
-            library_directory.display()
-        );
-    }
-
     println!("cargo::rustc-cfg=cpp_media_libraries");
     // This is of no consequence to the static library that the service is built as, which links nothing.
-    link_lagom_libraries(&library_directory, &libraries);
+    link_lagom_libraries(&library_directory, &CPP_LIBRARIES);
     Ok(())
 }
 
@@ -78,7 +63,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     let source_root = manifest_dir.join("../../..");
 
     println!("cargo::rustc-check-cfg=cfg(cpp_media_libraries)");
-    println!("cargo::rustc-check-cfg=cfg(cpp_audio_test_support)");
     // NB: Only a build of the unit tests asks for the feature, which gives it a run of this of its own, apart from the
     //     one of the libraries, which this must not change.
     if env::var_os("CARGO_FEATURE_TEST_SUPPORT").is_some() {

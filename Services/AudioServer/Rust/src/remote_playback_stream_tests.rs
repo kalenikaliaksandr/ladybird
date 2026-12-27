@@ -4,21 +4,29 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use super::*;
-use crate::channel_map::ChannelMap;
-use crate::ipc_types::audio_server::messages as server_messages;
-use crate::playback_group_id::PlaybackGroupId;
-use crate::playback_stream;
-use crate::test_support::*;
+// The streams that play through a server, from the side of LibAudio's client.
+
+use crate::test_support::FakeDevice;
+use crate::test_support::clients::*;
 use ak::time::{Duration, MonotonicTime};
-use libcore_rust::core_event_loop::OwnedCoreEventLoop;
+use libaudio_rust::channel_map::ChannelMap;
+use libaudio_rust::client_connection::ClientConnection;
+use libaudio_rust::ipc_types::audio_server::messages as server_messages;
+use libaudio_rust::output_session::OutputSession;
+use libaudio_rust::playback_group_id::PlaybackGroupId;
+use libaudio_rust::playback_stream::{
+    self, AudioDataRequestCallback, OutputState, PlaybackStream, PlaybackStreamRequestCompletion,
+};
+use libaudio_rust::remote_playback_stream::RemotePlaybackStream;
+use libaudio_rust::sample_specification::SampleSpecification;
+use libcore_rust::test_support::ManuallyPumpedEventLoop;
 use libipc_rust::TransportHandle;
 use libipc_rust::transport::Transport;
-use std::sync::MutexGuard;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
-const CHANNEL_COUNT: usize = AudioServerFixture::CHANNEL_COUNT;
-const SAMPLE_RATE: u32 = AudioServerFixture::SAMPLE_RATE;
+const CHANNEL_COUNT: usize = FakeDevice::CHANNEL_COUNT;
+const SAMPLE_RATE: u32 = FakeDevice::SAMPLE_RATE;
 const AUTHORIZED_GROUP: PlaybackGroupId = AudioServerFixture::AUTHORIZED_GROUP;
 const OTHER_GROUP: PlaybackGroupId = PlaybackGroupId::new(2);
 
@@ -53,7 +61,7 @@ struct RemoteFixture {
     closed_server: Option<AudioServerConnection>,
     session: Arc<OutputSession>,
     server_fixture: AudioServerFixture,
-    event_loop: OwnedCoreEventLoop,
+    event_loop: Arc<ManuallyPumpedEventLoop>,
     _process_connection: MutexGuard<'static, ()>,
 }
 
@@ -65,10 +73,10 @@ impl RemoteFixture {
 
     fn create() -> Self {
         let process_connection = use_the_process_connection();
-        let event_loop = OwnedCoreEventLoop::create();
-        let server_fixture = AudioServerFixture::create(Self::DEVICE_LATENCY_MS);
+        let event_loop = ManuallyPumpedEventLoop::create();
+        let server_fixture = AudioServerFixture::create(event_loop.handle(), Self::DEVICE_LATENCY_MS);
         let (client_transport, server_handle) = Transport::create_paired().unwrap();
-        let server = server_fixture.connect(TransportHandle(server_handle), 1);
+        let server = server_fixture.connect(TransportHandle(server_handle));
         let client = ClientConnection::construct_on(client_transport, event_loop.handle());
         Self {
             client_weak: Arc::downgrade(&client),
@@ -102,11 +110,11 @@ impl RemoteFixture {
     }
 
     fn pump_until(&self, condition: impl FnMut() -> bool) -> bool {
-        pump_until(&self.event_loop, condition, PUMP_TIMEOUT)
+        self.event_loop.pump_until(condition, PUMP_TIMEOUT)
     }
 
     fn pump_until_with_timeout(&self, condition: impl FnMut() -> bool, timeout: Duration) -> bool {
-        pump_until(&self.event_loop, condition, timeout)
+        self.event_loop.pump_until(condition, timeout)
     }
 
     fn create_stream(&self, initial_state: OutputState, source: &Arc<Source>) -> Arc<RemotePlaybackStream> {
@@ -140,7 +148,7 @@ impl RemoteFixture {
     fn render_until(&self, mut condition: impl FnMut() -> bool) -> bool {
         self.pump_until(|| {
             if self.server_fixture.device_is_playing() {
-                let _ = self.server_fixture.render(480);
+                let _ = self.server_fixture.device().render(480);
             }
             condition()
         })
@@ -153,7 +161,11 @@ impl RemoteFixture {
             if !self.server_fixture.device_is_playing() {
                 return false;
             }
-            self.server_fixture.render(480).iter().all(|sample| *sample == expected)
+            self.server_fixture
+                .device()
+                .render(480)
+                .iter()
+                .all(|sample| *sample == expected)
         })
     }
 
@@ -170,7 +182,12 @@ impl RemoteFixture {
         let mut heard = false;
         assert!(self.pump_until(|| {
             if self.server_fixture.device_is_playing() {
-                heard |= self.server_fixture.render(480).iter().any(|sample| *sample != 0.0);
+                heard |= self
+                    .server_fixture
+                    .device()
+                    .render(480)
+                    .iter()
+                    .any(|sample| *sample != 0.0);
             }
             source.frames_supplied.load(Ordering::SeqCst) > frames_supplied_before + u64::from(SAMPLE_RATE / 10)
         }));
@@ -253,6 +270,7 @@ fn pump_dates_each_buffer_by_what_the_ring_still_holds() {
         rendered_at = MonotonicTime::now();
         let consumed_samples = fixture
             .server_fixture
+            .device()
             .render(480)
             .iter()
             .filter(|sample| **sample == 1.0)
@@ -333,7 +351,7 @@ fn discard_drops_the_ring_and_suspends() {
     let requests_after_discard = source.requests.load(Ordering::SeqCst);
 
     // Nothing plays and the pump has stopped asking.
-    let output = fixture.server_fixture.render(480);
+    let output = fixture.server_fixture.device().render(480);
     for sample in output {
         assert_eq!(sample, 0.0);
     }
@@ -745,7 +763,7 @@ fn a_resume_after_a_discard_waits_for_the_running_data_callback() {
         if !fixture.server_fixture.device_is_playing() {
             return false;
         }
-        let rendered = fixture.server_fixture.render(480);
+        let rendered = fixture.server_fixture.device().render(480);
         heard_discarded_frames |= rendered.contains(&DISCARDED_VALUE);
         rendered.iter().all(|sample| *sample == RESUMED_VALUE)
     });
@@ -934,7 +952,6 @@ fn losing_the_device_reports_output_lost_and_answers_what_was_sent_before_the_ne
     let source = Source::new();
     let replacement_source = Source::new();
     let fixture = RemoteFixture::create();
-    fixture.server_fixture.forward_device_loss_to_servers();
     let stream = fixture.create_stream(OutputState::Suspended, &source);
 
     let output_lost = Arc::new(AtomicBool::new(false));
@@ -946,7 +963,7 @@ fn losing_the_device_reports_output_lost_and_answers_what_was_sent_before_the_ne
     // The ring and the resume are on their way when the device goes, so the server finds them for a lost stream.
     let (resumed, completion) = completion_flag();
     stream.resume(completion);
-    fixture.server_fixture.lose_device_output();
+    fixture.server_fixture.device().lose_output();
     assert!(fixture.pump_until(|| is_set(&output_lost) && is_set(&resumed)));
     assert!(!fixture.server_died());
     assert!(!fixture.server_fixture.has_clients());
@@ -1158,7 +1175,7 @@ fn a_stream_opened_through_the_server_connector_plays_through_the_audio_server()
             buffer.len()
         }
     });
-    let created_callback: crate::playback_stream::PlaybackStreamCreationCompletion = Box::new({
+    let created_callback: playback_stream::PlaybackStreamCreationCompletion = Box::new({
         let caller = caller.clone();
         let counts_when_dropped = caller.counts_when_dropped();
         move |stream| {
@@ -1178,7 +1195,7 @@ fn a_stream_opened_through_the_server_connector_plays_through_the_audio_server()
     assert_eq!(caller.connected_clients.load(Ordering::SeqCst), 1);
     assert!(caller.stream.lock().unwrap().is_none());
     // The server finds what the client sent before the server had its end.
-    fixture.connect_server(waiting_client.lock().unwrap().take().unwrap().into(), 1);
+    fixture.connect_server(waiting_client.lock().unwrap().take().unwrap().into());
     assert!(fixture.pump_until(|| caller.stream.lock().unwrap().is_some()));
     // The created callback goes once it has been called.
     assert!(fixture.pump_until(|| caller.destroyed_callbacks.load(Ordering::SeqCst) == 1));
@@ -1216,7 +1233,7 @@ fn a_stream_opened_through_the_server_connector_plays_through_the_audio_server()
     assert!(fixture.pump_until(|| {
         fixture.with_server_fixture(|server_fixture| {
             if server_fixture.device_is_playing() {
-                let _ = server_fixture.render(480);
+                let _ = server_fixture.device().render(480);
             }
         });
         caller.completed_requests() == 3

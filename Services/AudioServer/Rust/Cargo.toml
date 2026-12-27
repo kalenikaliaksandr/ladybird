@@ -47,8 +47,8 @@ default = []
 allocator = ["dep:ladybird_allocator"]
 # Plays and records through libpulse, which whatever links the crate then has to link.
 pulseaudio = []
-# The server that the unit tests of this crate, and of the crates that play audio, connect to.
-test-support = []
+# The server that the unit tests of this crate, and of the crates that play audio, connect to, and what they link of C++.
+test-support = ["libcore_rust/test-support"]
 
 [build-dependencies]
 ladybird_build_support = { path = "../../../Meta/RustBuildSupport" }

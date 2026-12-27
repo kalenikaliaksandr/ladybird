@@ -56,9 +56,9 @@ ALLOWED = {
     "AK/Rust/src/waiter_list.rs:LISTS": "only libjs_rust and libwasm_engine use it, which are in one library of a process, so they share a copy; a caller in another library needs the state moved to C++",
     "Libraries/LibCompositing/Rust/src/test_stubs.rs:NEXT": "test stub for LibGfx's C++ counters, in the cargo test binary that has no C++ side",
     "Libraries/LibCompositing/Rust/src/display_list/replay.rs:WARM_REPLAY_SCRATCH_STORAGE": "per-thread replay scratch; a second copy costs memory, never an answer",
+    "Libraries/LibAudio/Rust/src/client_audio_devices.rs:CLIENT_AUDIO_DEVICES": "the audio devices as the thread of the connection to the AudioServer last heard of them, which only LibWeb's copy of the crate asks for; see PROCESS_STATE",
     "Libraries/LibAudio/Rust/src/client_connection.rs:PROCESS_STATE": "the connection to the AudioServer and the transport factory of the copy that opens outputs, of which a process has one: mediaserver_service's in the MediaServer, and that of the archive of libweb_bindings_rust in LibWeb, which the MediaServer does not load. A copy that comes along with libmedia_rust, as the Compositor's does, installs no factory and opens no output",
     "Libraries/LibAudio/Rust/src/output_session.rs:NEXT_SESSION_ID": "numbers the output sessions of the copy that opens outputs, for its one connection to the AudioServer; see PROCESS_STATE",
-    "Libraries/LibAudio/Rust/src/test_support.rs:PROCESS_CONNECTION_USERS": "serializes the unit tests that share the connection to the AudioServer of their test binary, which has one copy of the crate",
     "Libraries/LibMedia/Rust/src/readonly_bytes_cursor.rs:NO_CONTROL": "the control that every cursor over bytes in memory shares, which has no state and never aborts or blocks; a second copy is one more such control",
     "Libraries/LibMediaCodecs/Rust/src/video_toolbox/video_toolbox_video_decoder.rs:CAPABILITIES_BY_FORMAT": "memo of what VideoToolbox answers for a format, which is the same in every copy; a second copy costs a probe, never an answer. LibWeb's copy, which libmediaclient_rust builds without the platform-decoders feature, leaves the module out",
     "Libraries/LibMediaCodecs/Rust/src/video_toolbox/video_toolbox_video_decoder.rs:RUNNING_IN_VIRTUAL_MACHINE": "immutable cache of whether the process runs in a virtual machine; each copy reads the same answer. LibWeb's copy, which libmediaclient_rust builds without the platform-decoders feature, leaves the module out",
@@ -143,6 +143,11 @@ IN_ONE_LIBRARY = {
         {"mediaserver_service"},
         "the crate of the VideoDecoderServer process alone, whose archive only that program links; the unit tests of "
         "mediaserver_service link a copy into their own binary, to decode through the real server in-process",
+    ),
+    "audioserver_service": (
+        {"mediaserver_service"},
+        "the crate of the AudioServer process alone, whose archive only that program links; the unit tests of "
+        "mediaserver_service link a copy into their own binary, to play through the real server in-process",
     ),
     "libwasm_engine": (
         {"libwasm_jit", "libweb_bindings_rust", "test_wasm", "wasm_callback_test", "wasm_utility"},
