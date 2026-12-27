@@ -11,6 +11,8 @@ mod audio_frame_ring;
 pub mod channel_map;
 pub mod client_connection;
 mod control_loop;
+#[cfg(any(target_os = "macos", test))]
+pub mod core_audio_channel_layout;
 pub mod ipc_types;
 pub mod limits;
 pub mod null_playback_stream;

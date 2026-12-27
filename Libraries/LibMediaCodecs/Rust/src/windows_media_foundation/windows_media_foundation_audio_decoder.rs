@@ -5,7 +5,6 @@
  */
 
 use crate::audio_discard_intervals::AudioDiscardIntervals;
-use crate::ffi::{FfiError, result_from_ffi};
 use crate::windows_media_foundation::{
     OutputStreamInfo, ProcessedOutput, create_decoder_transform, create_input_sample, duration_from_sample_time,
     output_stream_info, process_output, set_first_acceptable_output_type,
@@ -33,11 +32,6 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
 };
 use windows::core::GUID;
-
-// Libraries/LibMediaCodecs/WindowsMediaFoundation/WindowsChannelMaskFFI.h declares the same function.
-unsafe extern "C" {
-    fn ladybird_media_windows_channel_mask_to_channel_map(channel_mask: u32, channel_map: *mut ChannelMap) -> FfiError;
-}
 
 struct Transform {
     transform: IMFTransform,
@@ -152,15 +146,12 @@ fn output_channel_map(output_type: &IMFMediaType, channel_count: u32) -> Decoder
         ));
     };
 
-    let mut channel_map = ChannelMap::invalid();
-    // SAFETY: The function writes the channel map if it succeeds.
-    let result = unsafe { ladybird_media_windows_channel_mask_to_channel_map(channel_mask, &raw mut channel_map) };
-    if let Err(error) = result_from_ffi(&result) {
-        return Err(DecoderError::format(
+    let channel_map = ChannelMap::from_windows_channel_mask(channel_mask).map_err(|error| {
+        DecoderError::format(
             DecoderErrorCategory::NotImplemented,
             format_args!("Media Foundation output an unsupported channel layout: {error}"),
-        ));
-    }
+        )
+    })?;
     if u32::from(channel_map.channel_count()) != channel_count {
         return Err(DecoderError::with_description(
             DecoderErrorCategory::NotImplemented,

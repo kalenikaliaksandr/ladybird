@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use ak::error::{Error, ErrorOr};
 use libipc_rust::wire::{Decode, Encode};
 use std::fmt;
 use std::fmt::Write;
@@ -78,6 +79,31 @@ impl TryFrom<u8> for Channel {
         })
     }
 }
+
+// The speakers that the bits of a WAVEFORMATEXTENSIBLE channel mask name, from the lowest bit on. This needs to be kept up
+// to date with KSAUDIO_CHANNEL_LAYOUT in ksmedia.h.
+pub(crate) const WAVE_SPEAKERS: [Channel; 18] = [
+    Channel::FrontLeft,
+    Channel::FrontRight,
+    Channel::FrontCenter,
+    Channel::LowFrequency,
+    Channel::BackLeft,
+    Channel::BackRight,
+    Channel::FrontLeftOfCenter,
+    Channel::FrontRightOfCenter,
+    Channel::BackCenter,
+    Channel::SideLeft,
+    Channel::SideRight,
+    Channel::TopCenter,
+    Channel::TopFrontLeft,
+    Channel::TopFrontCenter,
+    Channel::TopFrontRight,
+    Channel::TopBackLeft,
+    Channel::TopBackCenter,
+    Channel::TopBackRight,
+];
+
+const WAVE_SPEAKER_RESERVED: u32 = 0x7ffc_0000;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -194,6 +220,20 @@ impl ChannelMap {
             .0
             .copy_from_slice(channels);
         channel_map
+    }
+
+    // Reads the speaker positions of a WAVEFORMATEXTENSIBLE channel mask, in the order its channels are interleaved.
+    pub fn from_windows_channel_mask(channel_mask: u32) -> ErrorOr<Self> {
+        if channel_mask & WAVE_SPEAKER_RESERVED != 0 {
+            return Err(Error::from_string_literal("Unsupported new KSMEDIA version"));
+        }
+        let channels: Vec<Channel> = WAVE_SPEAKERS
+            .into_iter()
+            .enumerate()
+            .filter(|(bit_index, _)| channel_mask & (1 << bit_index) != 0)
+            .map(|(_, channel)| channel)
+            .collect();
+        Ok(Self::from_slice(&channels))
     }
 
     pub const fn is_valid(&self) -> bool {

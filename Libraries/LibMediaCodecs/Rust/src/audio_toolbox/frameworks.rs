@@ -4,11 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-// The C functions and constants of AudioToolbox that the decoder calls, and the conversion of CoreAudio channel layouts
-// in LibMediaCodecs/AudioToolbox/CoreAudioChannelLayoutFFI.h. Only what is called is declared.
+// The C functions and constants of AudioToolbox that the decoder calls. Only what is called is declared.
 
-use crate::ffi::FfiError;
-use libaudio_rust::channel_map::ChannelMap;
 use std::ffi::c_void;
 use std::mem::offset_of;
 
@@ -114,29 +111,12 @@ pub struct AudioFormatListItem {
     pub channel_layout_tag: u32,
 }
 
-#[repr(C)]
-pub struct AudioChannelDescription {
-    pub channel_label: u32,
-    pub channel_flags: u32,
-    pub coordinates: [f32; 3],
-}
-
-#[repr(C)]
-pub struct AudioChannelLayout {
-    pub channel_layout_tag: u32,
-    pub channel_bitmap: u32,
-    pub number_channel_descriptions: u32,
-    pub channel_descriptions: [AudioChannelDescription; 1],
-}
-
 const _: () = assert!(size_of::<AudioStreamBasicDescription>() == 40);
 const _: () = assert!(size_of::<AudioStreamPacketDescription>() == 16);
 const _: () = assert!(size_of::<AudioBuffer>() == 16);
 const _: () = assert!(offset_of!(AudioBufferList, buffers) == 8);
 const _: () = assert!(size_of::<AudioFormatInfo>() == 56);
 const _: () = assert!(size_of::<AudioFormatListItem>() == 48);
-const _: () = assert!(offset_of!(AudioChannelLayout, channel_descriptions) == 12);
-const _: () = assert!(size_of::<AudioChannelLayout>() == 32);
 
 pub type AudioConverterComplexInputDataProc = unsafe extern "C" fn(
     audio_converter: AudioConverterRef,
@@ -195,12 +175,4 @@ unsafe extern "C" {
         property_data_size: *mut u32,
         property_data: *mut c_void,
     ) -> OSStatus;
-}
-
-unsafe extern "C" {
-    pub fn ladybird_media_core_audio_channel_layout_to_channel_map(
-        channel_layout: *const AudioChannelLayout,
-        channel_layout_size: u32,
-        channel_map: *mut ChannelMap,
-    ) -> FfiError;
 }

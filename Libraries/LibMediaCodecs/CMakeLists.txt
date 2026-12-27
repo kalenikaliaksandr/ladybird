@@ -44,19 +44,12 @@ if (WIN32 OR (LINUX AND NOT ANDROID))
     )
 endif()
 
-if (APPLE)
-    list(APPEND SOURCES
-        AudioToolbox/CoreAudioChannelLayoutFFI.cpp
-    )
-endif()
-
 if (WIN32)
     list(APPEND SOURCES
         Direct3D12/D3D12VideoDevice.cpp
         FFmpeg/FFmpegD3D12VAVideoDecoder.cpp
         FFmpeg/FFmpegHardwareDecoderSession.cpp
         FFmpeg/FFmpegHardwareHelpers.cpp
-        WindowsMediaFoundation/WindowsChannelMaskFFI.cpp
     )
 endif()
 

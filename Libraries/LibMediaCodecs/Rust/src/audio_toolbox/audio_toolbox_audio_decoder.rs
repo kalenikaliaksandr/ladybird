@@ -6,9 +6,9 @@
 
 use crate::audio_discard_intervals::AudioDiscardIntervals;
 use crate::audio_toolbox::frameworks::*;
-use crate::ffi::result_from_ffi;
 use ak::time::Duration;
 use libaudio_rust::channel_map::ChannelMap;
+use libaudio_rust::core_audio_channel_layout::{WORDS_BEFORE_DESCRIPTIONS, core_audio_channel_layout_to_channel_map};
 use libaudio_rust::sample_specification::SampleSpecification;
 use libmedia_rust::audio_block::AudioBlock;
 use libmedia_rust::audio_decoder::AudioDecoder;
@@ -246,20 +246,14 @@ fn output_channel_map(converter: &Converter, channel_count: u32) -> DecoderError
             format_args!("AudioToolbox did not describe its output channel layout, status {status}"),
         ));
     }
-    if (layout_size as usize) < offset_of!(AudioChannelLayout, channel_descriptions) {
+    if (layout_size as usize) < WORDS_BEFORE_DESCRIPTIONS.wrapping_mul(size_of::<u32>()) {
         return Err(DecoderError::with_description(
             DecoderErrorCategory::NotImplemented,
             "AudioToolbox described its output channel layout incompletely",
         ));
     }
 
-    // Word-sized storage keeps the layout aligned for its fields.
-    let mut layout_storage = vec![
-        0u32;
-        (layout_size as usize)
-            .max(size_of::<AudioChannelLayout>())
-            .div_ceil(size_of::<u32>())
-    ];
+    let mut layout_storage = vec![0u32; (layout_size as usize).div_ceil(size_of::<u32>())];
     // SAFETY: AudioConverterNew() made the converter, only Drop disposes of it, and at most the storage is written.
     let status = unsafe {
         AudioConverterGetProperty(
@@ -275,21 +269,17 @@ fn output_channel_map(converter: &Converter, channel_count: u32) -> DecoderError
             format_args!("AudioToolbox did not describe its output channel layout, status {status}"),
         ));
     }
-    let mut channel_map = ChannelMap::invalid();
-    // SAFETY: The storage holds a layout of the size that AudioToolbox wrote, and is aligned for it.
-    let result = unsafe {
-        ladybird_media_core_audio_channel_layout_to_channel_map(
-            layout_storage.as_ptr().cast(),
-            layout_size,
-            &raw mut channel_map,
-        )
+    layout_storage.truncate((layout_size as usize).div_ceil(size_of::<u32>()));
+    // SAFETY: The functions are AudioToolbox's.
+    let channel_map = unsafe {
+        core_audio_channel_layout_to_channel_map(&layout_storage, AudioFormatGetPropertyInfo, AudioFormatGetProperty)
     };
-    if let Err(error) = result_from_ffi(&result) {
-        return Err(DecoderError::format(
+    let channel_map = channel_map.map_err(|error| {
+        DecoderError::format(
             DecoderErrorCategory::NotImplemented,
             format_args!("AudioToolbox output an unsupported channel layout: {error}"),
-        ));
-    }
+        )
+    })?;
     if u32::from(channel_map.channel_count()) != channel_count {
         return Err(DecoderError::with_description(
             DecoderErrorCategory::NotImplemented,
