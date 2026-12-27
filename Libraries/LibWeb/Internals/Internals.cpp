@@ -12,7 +12,6 @@
 #include <AK/QuickSort.h>
 #include <AK/Utf16String.h>
 #include <AK/Utf16StringBuilder.h>
-#include <LibAudio/ClientConnection.h>
 #include <LibCamera/ClientConnection.h>
 #include <LibCompositing/DisplayList/DisplayListResources.h>
 #include <LibCore/EventLoop.h>
@@ -98,7 +97,6 @@
 #include <LibWeb/ServiceWorker/ServiceWorkerContainer.h>
 #include <LibWeb/Streams/ReadableStream.h>
 #include <LibWeb/StyleValueRustFFI.h>
-#include <LibWeb/WebAudio/AudioServerConnection.h>
 #include <LibWeb/WebDriver/Actions.h>
 #include <LibWeb/WebDriver/JSON.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
@@ -1317,17 +1315,14 @@ void web_internals_toggle_media_context_menu_picture_in_picture(HTML::Window&);
 void web_internals_set_media_context_menu_playback_rate(HTML::Window&, double playback_rate);
 void web_internals_set_autoplay_policy(FlatPtr policy);
 FlatPtr web_internals_picture_in_picture_window_state(HTML::Window&);
-bool web_internals_audio_capture_is_pending();
 bool web_internals_media_element_is_fetching(GC::Cell& element);
 WebIDL::Promise* web_internals_wait_for_media_session_artwork(HTML::Window&);
 bool web_internals_document_is_playing_audio(GC::Cell& document);
 u32 web_internals_camera_capture_stream_count();
 u64 web_internals_picture_in_picture_window_page_id(HTML::Window&);
-u64 web_internals_audio_capture_stream_count();
 void web_internals_tab_audibility_transitions(HTML::Window&, void* transitions, void (*append)(void*, FlatPtr));
 bool web_internals_media_element_video_sink_is_ticking(GC::Cell& element);
 void web_internals_disconnect_media_server();
-void web_internals_disconnect_audio_server();
 FlatPtr web_internals_dump_layout_tree(GC::Cell& node);
 FlatPtr web_internals_dump_gc_graph();
 void web_internals_disconnect_image_decoder();
@@ -1752,11 +1747,6 @@ FlatPtr web_internals_picture_in_picture_window_state(HTML::Window& window)
     return picture_in_picture_window_state(window).into_raw();
 }
 
-bool web_internals_audio_capture_is_pending()
-{
-    return Audio::ClientConnection::capture_is_pending_for_testing();
-}
-
 bool web_internals_media_element_is_fetching(GC::Cell& element)
 {
     return HTML::is_media_fetching(as<HTML::HTMLMediaElement>(element));
@@ -1786,11 +1776,6 @@ u64 web_internals_picture_in_picture_window_page_id(HTML::Window& window)
     return picture_in_picture_window->traversable().active_document()->page().client().id().value();
 }
 
-u64 web_internals_audio_capture_stream_count()
-{
-    return Audio::ClientConnection::capture_stream_count_for_testing();
-}
-
 void web_internals_tab_audibility_transitions(HTML::Window& window, void* transitions, void (*append)(void*, FlatPtr))
 {
     for (auto const& transition : tab_audibility_transitions(window))
@@ -1806,13 +1791,6 @@ void web_internals_disconnect_media_server()
 {
     if (auto client = MediaClient::Client::acquire(); !client.is_error())
         client.value()->shutdown();
-}
-
-void web_internals_disconnect_audio_server()
-{
-    if (auto connection = Audio::ClientConnection::acquire(); !connection.is_error())
-        connection.value()->shutdown();
-    WebAudio::disconnect_audio_server();
 }
 
 FlatPtr web_internals_dump_layout_tree(GC::Cell& node)

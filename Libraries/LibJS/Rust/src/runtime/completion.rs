@@ -7,7 +7,7 @@
 use crate::layout::value::Value;
 
 /// A thrown value. Throws are kept distinct from values so that one cannot be mistaken for a normal result.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, libgc_api::Trace)]
 pub struct Throw(Value);
 
 impl Throw {

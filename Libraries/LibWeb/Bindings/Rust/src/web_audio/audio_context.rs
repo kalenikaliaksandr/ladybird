@@ -26,7 +26,7 @@ use super::media_stream_audio_source_node::{MediaStreamAudioSourceNode, MediaStr
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::global_object::window_from_global_object;
+use crate::bindings::global_object::{CppWindow, window_from_global_object};
 use crate::bindings::interface::with_temporary_execution_context_and_callbacks;
 use crate::bindings::interface::{Inherits, Ref, Wrappable, Wrapped, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
@@ -102,6 +102,12 @@ unsafe extern "C" {
     fn web_audio_context_is_allowed_to_start(global: *mut c_void) -> bool;
     fn web_audio_context_playback_group(global: *mut c_void) -> u64;
     fn web_audio_realtime_context_performance_now(global: *mut c_void) -> f64;
+}
+
+/// The group that audio is played and recorded in for the page of a Window.
+pub(crate) fn playback_group_of(window: &CppWindow) -> PlaybackGroupId {
+    // SAFETY: The Window is live.
+    PlaybackGroupId::new(unsafe { web_audio_context_playback_group(window.as_ptr()) })
 }
 
 struct RendererClient {
@@ -602,13 +608,13 @@ impl AudioContext {
         }
 
         // SAFETY: The context's global event target is a live Window.
-        let playback_group = unsafe { web_audio_context_playback_group(self.context.global_event_target().as_ptr()) };
+        let window = unsafe { CppWindow::from_raw(self.context.global_event_target().as_ptr()) };
         let renderer = RealtimeAudioRenderer::new(
             Arc::clone(self.context.control_message_queue()),
             self.context.destination_value().parent().node_id(),
             self.context.sample_rate_value(),
             BaseAudioContext::RENDER_QUANTUM_SIZE as usize,
-            PlaybackGroupId::new(playback_group),
+            playback_group_of(&window),
         );
         self.set_renderer_client(vm, &renderer);
         *self.renderer.borrow_mut() = Some(Arc::clone(&renderer));

@@ -16,10 +16,11 @@
 #include <AK/Optional.h>
 #include <AK/RefCounted.h>
 #include <AK/RefPtr.h>
+#include <AK/Time.h>
 #include <AK/Utf16String.h>
 #include <AK/Vector.h>
 #include <LibGC/Cell.h>
-#include <LibGC/Function.h>
+#include <LibGC/Heap.h>
 #include <LibGC/Ptr.h>
 #include <LibGC/Weak.h>
 #include <LibGfx/Size.h>
@@ -27,12 +28,6 @@
 #include <LibWeb/Forward.h>
 #include <LibWeb/MediaCapture/AudioTrackSource.h>
 #include <LibWeb/MediaCapture/VideoPictureSource.h>
-
-namespace Audio {
-
-class RecordStream;
-
-}
 
 namespace Web::MediaCapture {
 
@@ -117,9 +112,6 @@ class TrackMedia final : public GC::Cell {
 public:
     static GC::Ref<TrackMedia> create();
 
-    // Out-of-line: destroying RefPtr<Audio::RecordStream> requires the complete type.
-    virtual ~TrackMedia() override;
-
     void set_track(MediaStreamTrack& track) { m_track = track; }
 
     using EndedCallbackId = u64;
@@ -127,13 +119,10 @@ public:
     void remove_ended_callback(EndedCallbackId);
     void run_ended_callbacks();
 
-    // A device-backed track captures from its device from here until it ends, whether or not anything consumes it.
-    // Without on_started, a device that won't open ends the track.
-    void start_audio_capture(GC::Ptr<GC::Function<void(ErrorOr<void>)>> on_started = {});
-
     // Ties a device-backed track to the MediaDevices that made it, which ends the track, and any clone of it, with the
     // permission. A display that the user selected has no device id.
     void set_media_devices(MediaDevices&, CaptureDeviceKind, Optional<Utf16String> platform_device_id);
+    GC::Ptr<MediaDevices> media_devices() const { return m_media_devices.ptr(); }
     Optional<CaptureDeviceKind> capture_device_kind() const { return m_capture_device_kind; }
     Optional<Utf16String> const& device_id() const { return m_platform_device_id; }
 
@@ -174,9 +163,6 @@ private:
     virtual void visit_edges(Cell::Visitor&) override;
     virtual void finalize() override;
 
-    void stop_audio_capture();
-    void audio_source_ended();
-
     bool encodes_for(VideoFrameSink const&, Media::CodecID) const;
     void ensure_video_encoders();
     void deliver_encoded_video_picture(EncodedVideoFrame const&);
@@ -213,9 +199,6 @@ private:
 
     NonnullRefPtr<AudioFrameFanout> m_audio_fanout;
     WeakPtr<AudioTrackSource> m_audio_source;
-    RefPtr<Audio::RecordStream> m_audio_capture_stream;
-    bool m_audio_capture_start_pending { false };
-    u64 m_audio_capture_request_id { 0 };
 };
 
 }

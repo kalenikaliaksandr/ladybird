@@ -14,3 +14,4 @@ pub(crate) mod media_stream;
 pub(crate) mod media_stream_constraints;
 pub(crate) mod media_stream_track;
 pub(crate) mod media_stream_track_event;
+pub(crate) mod microphone_recording;

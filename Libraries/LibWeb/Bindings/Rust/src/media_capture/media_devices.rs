@@ -12,10 +12,13 @@ use core::ptr::NonNull;
 use std::collections::HashMap;
 
 use ak::Utf16String;
+use libaudio_rust::audio_devices::{AudioDeviceInfo, AudioDevices};
+use libaudio_rust::client_audio_devices::{request_fresh_client_audio_device_list, with_client_audio_devices};
 use libcrypto_rust::{ShaHashKind, hmac_sign};
+use libipc_rust::wire::ByteString;
 use libjs_rust::api::{
-    EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, GcWeak, MarkedVec, NativeFunction, PropertyKey, Trace,
-    Value, Vm,
+    CellRoot, EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, GcWeak, MarkedVec, NativeFunction,
+    PropertyKey, Trace, Value, Vm,
 };
 use libweb_rust::crypto::crypto::generate_random_uuid;
 
@@ -28,6 +31,7 @@ use super::media_stream_constraints::{
     MediaTrackSupportedConstraints,
 };
 use super::media_stream_track::{AnyMediaStreamTrack, DisplayCaptureSurface, MediaStreamTrack, MediaStreamTrackKind};
+use super::microphone_recording::MicrophoneRecording;
 use crate::bindings::callback::CallbackInterface;
 use crate::bindings::conversions::DOMStringOrDOMStringSequence;
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
@@ -53,8 +57,6 @@ struct DeviceAbi {
     label: usize,
     group_id: usize,
     is_default: bool,
-    sample_rate_hz: u32,
-    channel_count: u32,
 }
 
 /// Camera::StreamRequest.
@@ -79,9 +81,9 @@ struct DisplayMediaRequest {
 
 /// Web::MediaCapture::DeviceAccess.
 #[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Trace)]
 #[allow(dead_code, reason = "C++ makes the values")]
-enum DeviceAccess {
+pub(super) enum DeviceAccess {
     Granted,
     NotPermitted,
     NotReadable,
@@ -112,22 +114,13 @@ enum DisplayCaptureStartFailure {
 }
 
 unsafe extern "C" {
-    fn web_media_devices_add_audio_device_list_listener(media_devices: *mut c_void) -> u64;
-    safe fn web_media_devices_remove_audio_device_list_listener(listener_id: u64);
-    safe fn web_media_devices_has_audio_device_list() -> bool;
-    safe fn web_media_devices_request_fresh_audio_device_list() -> bool;
-
     fn web_media_devices_add_camera_list_listener(media_devices: *mut c_void) -> u64;
     safe fn web_media_devices_remove_camera_list_listener(listener_id: u64);
     safe fn web_media_devices_ensure_watching_cameras();
     safe fn web_media_devices_has_camera_list() -> bool;
     safe fn web_media_devices_request_fresh_camera_list() -> bool;
 
-    fn web_media_devices_for_each_device(
-        kind: MediaDeviceKind,
-        devices: *mut c_void,
-        on_device: unsafe extern "C" fn(*mut c_void, DeviceAbi),
-    );
+    fn web_media_devices_for_each_camera(devices: *mut c_void, on_device: unsafe extern "C" fn(*mut c_void, DeviceAbi));
     fn web_media_devices_request_device_id_salt(
         window: *mut c_void,
         salt: *mut c_void,
@@ -143,11 +136,6 @@ unsafe extern "C" {
     fn web_media_devices_capture_device_kind(track_media: *mut c_void) -> CaptureDeviceKind;
     fn web_media_devices_platform_device_id(track_media: *mut c_void) -> usize;
 
-    fn web_media_devices_start_audio_capture(
-        track_media: *mut c_void,
-        opening: *mut c_void,
-        on_opened: unsafe extern "C" fn(*mut c_void, DeviceAccess),
-    );
     fn web_media_devices_open_camera(
         window: *mut c_void,
         platform_device_id: usize,
@@ -484,45 +472,64 @@ struct Device {
     channel_count: u32,
 }
 
-fn append_devices_of_kind(devices: &mut Vec<Device>, kind: MediaDeviceKind) {
-    struct Devices<'a> {
-        kind: MediaDeviceKind,
-        list: &'a mut Vec<Device>,
+impl Device {
+    fn of_audio(kind: MediaDeviceKind, device: &AudioDeviceInfo) -> Self {
+        let decode = |text: &ByteString| Utf16String::from_utf8(&String::from_utf8_lossy(&text.0));
+        Self {
+            kind,
+            dom_device_id: decode(&device.dom_device_id),
+            label: decode(&device.label),
+            group_id: decode(&device.group_id),
+            is_default: device.is_default,
+            sample_rate_hz: device.sample_rate_hz,
+            channel_count: device.channel_count,
+        }
     }
+}
+
+fn has_audio_device_list() -> bool {
+    with_client_audio_devices(AudioDevices::has_list)
+}
+
+fn cameras() -> Vec<Device> {
     unsafe extern "C" fn on_device(devices: *mut c_void, device: DeviceAbi) {
-        // SAFETY: devices is the context below, and LibWeb hands over the strings.
+        // SAFETY: devices is the list below, and LibWeb hands over the strings.
         unsafe {
-            let devices = &mut *devices.cast::<Devices<'_>>();
-            devices.list.push(Device {
-                kind: devices.kind,
+            (*devices.cast::<Vec<Device>>()).push(Device {
+                kind: MediaDeviceKind::Videoinput,
                 dom_device_id: Utf16String::from_raw_owned(device.dom_device_id),
                 label: Utf16String::from_raw_owned(device.label),
                 group_id: Utf16String::from_raw_owned(device.group_id),
                 is_default: device.is_default,
-                sample_rate_hz: device.sample_rate_hz,
-                channel_count: device.channel_count,
+                sample_rate_hz: 0,
+                channel_count: 0,
             });
         }
     }
-    let mut devices = Devices { kind, list: devices };
-    // SAFETY: The context outlives the call.
-    unsafe { web_media_devices_for_each_device(kind, (&raw mut devices).cast(), on_device) };
+    let mut devices: Vec<Device> = Vec::new();
+    // SAFETY: The list outlives the call.
+    unsafe { web_media_devices_for_each_camera((&raw mut devices).cast(), on_device) };
+    devices
 }
 
 fn devices_of_kind(kind: MediaDeviceKind) -> Vec<Device> {
-    let mut devices = Vec::new();
-    append_devices_of_kind(&mut devices, kind);
-    devices
+    let audio_devices = with_client_audio_devices(AudioDevices::list);
+    let list = match kind {
+        MediaDeviceKind::Audioinput => &audio_devices.inputs,
+        MediaDeviceKind::Audiooutput => &audio_devices.outputs,
+        // NB: Empty until some page of the process has looked for a camera.
+        MediaDeviceKind::Videoinput => return cameras(),
+    };
+    list.iter().map(|device| Device::of_audio(kind, device)).collect()
 }
 
 fn current_device_snapshot() -> Vec<Device> {
-    let mut devices = Vec::new();
-    append_devices_of_kind(&mut devices, MediaDeviceKind::Audioinput);
-    append_devices_of_kind(&mut devices, MediaDeviceKind::Audiooutput);
-
-    // NB: Empty until some page of the process has looked for a camera.
-    append_devices_of_kind(&mut devices, MediaDeviceKind::Videoinput);
-    devices
+    let kinds = [
+        MediaDeviceKind::Audioinput,
+        MediaDeviceKind::Audiooutput,
+        MediaDeviceKind::Videoinput,
+    ];
+    kinds.into_iter().flat_map(devices_of_kind).collect()
 }
 
 fn default_or_first_device(devices: &[Device]) -> Option<&Device> {
@@ -614,7 +621,7 @@ impl EmbedderValue for TracksToEnd {
 }
 
 #[derive(Trace)]
-struct MicrophoneOpening {
+pub(super) struct MicrophoneOpening {
     media_devices: Ref<MediaDevices>,
     promise: StoredPromise,
     stream: Ref<MediaStream>,
@@ -679,12 +686,6 @@ unsafe fn embedder_cell_from_abi<T: EmbedderValue>(cell: *mut c_void) -> Gc<Embe
     // SAFETY: The caller passes a live cell of an embedder class.
     unsafe { T::CLASS.downcast(NonNull::new(cell).expect("LibWeb passes the cell")) }
         .expect("LibWeb passes the cell it was given")
-}
-
-unsafe extern "C" fn on_microphone_opened(opening: *mut c_void, access: DeviceAccess) {
-    // SAFETY: LibWeb kept the cell alive.
-    let opening = unsafe { embedder_cell_from_abi::<MicrophoneOpening>(opening) };
-    MediaDevices::finish_opening_microphone(Vm::of_this_thread(), &opening, access);
 }
 
 unsafe extern "C" fn on_camera_opened(
@@ -809,7 +810,9 @@ impl Wrappable for MediaDevices {
     const FINALIZES: bool = true;
 
     fn finalize(media_devices: Ref<Self>) {
-        web_media_devices_remove_audio_device_list_listener(media_devices.audio_device_list_listener.get());
+        with_client_audio_devices(|audio_devices| {
+            audio_devices.remove_devices_changed_listener(media_devices.audio_device_list_listener.get());
+        });
         web_media_devices_remove_camera_list_listener(media_devices.camera_list_listener.get());
     }
 }
@@ -850,12 +853,18 @@ impl MediaDevices {
         media_devices.event_target.set_owner(media_devices);
 
         let cell = cell_into_abi(media_devices);
-        // SAFETY: The MediaDevices is live, and removes the listeners when it is finalized.
+        let weak_media_devices = GcWeak::new(vm.heap(), media_devices);
+        media_devices
+            .audio_device_list_listener
+            .set(with_client_audio_devices(|audio_devices| {
+                audio_devices.add_devices_changed_listener(move || {
+                    if let Some(media_devices) = weak_media_devices.get() {
+                        Self::audio_device_list_changed(media_devices, Vm::of_this_thread());
+                    }
+                })
+            }));
+        // SAFETY: The MediaDevices is live, and removes the listener when it is finalized.
         unsafe {
-            media_devices
-                .audio_device_list_listener
-                .set(web_media_devices_add_audio_device_list_listener(cell));
-
             // NB: Listening asks for nothing: the CameraServer is first asked for its cameras when a page looks for one.
             media_devices
                 .camera_list_listener
@@ -890,6 +899,10 @@ impl MediaDevices {
         let window = this.window.as_event_target();
         window.add_event_listener_without_options("focus", &listener);
         window.add_event_listener_without_options("blur", &listener);
+    }
+
+    pub(super) fn window(&self) -> &CppWindow {
+        &self.window
     }
 
     fn settings_object(&self) -> CppEnvironmentSettingsObject {
@@ -1078,7 +1091,7 @@ impl MediaDevices {
 
         // AD-HOC: The cameras are the CameraServer's to list, and it is first asked when a page wants to know.
         web_media_devices_ensure_watching_cameras();
-        if !web_media_devices_has_audio_device_list() || !web_media_devices_has_camera_list() {
+        if !has_audio_device_list() || !web_media_devices_has_camera_list() {
             this.pending_enumerate_devices_requests.borrow_mut(vm).push(promise);
             return Ok(());
         }
@@ -1356,7 +1369,7 @@ impl MediaDevices {
         if !this.device_enumeration_can_proceed() {
             return;
         }
-        if !web_media_devices_has_audio_device_list() {
+        if !has_audio_device_list() {
             return;
         }
 
@@ -1384,7 +1397,7 @@ impl MediaDevices {
             return;
         }
 
-        let has_audio_device_list = web_media_devices_has_audio_device_list();
+        let has_audio_device_list = has_audio_device_list();
         let ready_requests = MarkedVec::new(vm);
         this.pending_get_user_media_requests.borrow_mut(vm).retain(|request| {
             if request.audio_requested && !has_audio_device_list {
@@ -1499,8 +1512,7 @@ impl MediaDevices {
             device_id_constraint: audio.and_then(|audio| DeviceIdConstraint::extract(audio.parent.device_id.as_ref())),
             video_request: video.map(VideoRequest::from_constraints),
         };
-        if !this.get_user_media_can_proceed() || (request.audio_requested && !web_media_devices_has_audio_device_list())
-        {
+        if !this.get_user_media_can_proceed() || (request.audio_requested && !has_audio_device_list()) {
             this.pending_get_user_media_requests.borrow_mut(vm).push(request);
             return Ok(());
         }
@@ -1550,12 +1562,14 @@ impl MediaDevices {
     }
 
     fn fail_get_user_media(vm: &Vm, promise: StoredPromise, stream: Ref<MediaStream>, exception: Exception) {
-        with_temporary_execution_context_and_callbacks(promise.realm(), || {
-            // AD-HOC: The page never sees the stream, so nothing else would stop a microphone it already has a track of.
-            for track in stream.tracks_of_kind(vm, None).values().iter() {
-                track.stop_steps();
-            }
-            promise.reject_with_exception(vm, exception);
+        // AD-HOC: The page never sees the stream, so nothing else would stop a microphone it already has a track of.
+        for track in stream.tracks_of_kind(vm, None).values().iter() {
+            track.stop_steps();
+        }
+        // NB: This can run in a report of the AudioServer, whose connection hears nothing more until it returns. The page
+        //     can spin the event loop, so it is told once that is over.
+        deferred_invoke(vm, (promise, exception), |vm, (promise, exception)| {
+            reject(vm, promise, exception);
         });
     }
 
@@ -1798,18 +1812,11 @@ impl MediaDevices {
             granted_device_id,
             video_request,
         });
-        // SAFETY: The track's media and the cell are live.
-        unsafe {
-            web_media_devices_start_audio_capture(
-                track.media().as_ptr(),
-                opening.as_ptr().cast(),
-                on_microphone_opened,
-            );
-        }
+        MicrophoneRecording::start(track, vm, Some(CellRoot::new(opening)));
     }
 
     // https://w3c.github.io/mediacapture-main/#dom-mediadevices-getusermedia
-    fn finish_opening_microphone(vm: &Vm, opening: &MicrophoneOpening, access: DeviceAccess) {
+    pub(super) fn finish_opening_microphone(vm: &Vm, opening: &MicrophoneOpening, access: DeviceAccess) {
         let this = opening.media_devices;
         let (promise, stream, track) = (opening.promise, opening.stream, opening.track);
 
@@ -2307,7 +2314,7 @@ impl MediaDevices {
     }
 
     fn run_with_fresh_audio_device_list(&self, vm: &Vm, steps: OnceSteps) {
-        if !web_media_devices_request_fresh_audio_device_list() {
+        if !request_fresh_client_audio_device_list() {
             steps.run(vm);
             return;
         }
@@ -2378,7 +2385,7 @@ impl MediaDevices {
         self.tie_track_source(vm, clone);
     }
 
-    fn end_track(&self, vm: &Vm, track: Ref<MediaStreamTrack>) {
+    pub(super) fn end_track(&self, vm: &Vm, track: Ref<MediaStreamTrack>) {
         let tracks_to_end = MarkedVec::new(vm);
         tracks_to_end.push(track);
         self.end_tracks(vm, &tracks_to_end);
@@ -2722,7 +2729,7 @@ fn capture_device_kind(track: &MediaStreamTrack) -> CaptureDeviceKind {
     unsafe { web_media_devices_capture_device_kind(track.media().as_ptr()) }
 }
 
-fn platform_device_id(track: &MediaStreamTrack) -> Option<Utf16String> {
+pub(super) fn platform_device_id(track: &MediaStreamTrack) -> Option<Utf16String> {
     // SAFETY: The track's media is live, and LibWeb hands over the ID, or 0.
     unsafe {
         let device_id = web_media_devices_platform_device_id(track.media().as_ptr());
@@ -2733,11 +2740,6 @@ fn platform_device_id(track: &MediaStreamTrack) -> Option<Utf16String> {
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_media_devices_window(media_devices: &InterfaceCell) -> *mut c_void {
     media_devices.implementation::<MediaDevices>().window.as_ptr()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_media_devices_audio_device_list_changed(media_devices: &InterfaceCell) {
-    MediaDevices::audio_device_list_changed(media_devices.object(), Vm::of_this_thread());
 }
 
 #[unsafe(no_mangle)]

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use ak::Utf16String;
 use ak::time::{Duration, MonotonicTime};
 use libaudio_rust::spsc_audio_frame_ring::SpscAudioFrameRing;
-use libjs_rust::api::{GcWeak, Trace, Vm};
+use libjs_rust::api::Trace;
 use libweb_webaudio::rendering::media_stream_destination_render_node::{
     MediaStreamDestinationPipe, create_media_stream_destination_render_node,
 };
@@ -30,6 +30,7 @@ use crate::bindings::world::BrandedCallContext;
 use crate::media_capture::media_stream::MediaStream;
 use crate::media_capture::media_stream_constraints::MediaTrackSettings;
 use crate::media_capture::media_stream_track::{AnyMediaStreamTrack, MediaStreamTrack, MediaStreamTrackKind};
+use crate::media_capture::microphone_recording::AudioFrameFanout;
 
 // https://webaudio.github.io/web-audio-api/#MediaStreamAudioDestinationNode
 #[derive(Trace)]
@@ -54,7 +55,7 @@ impl Wrappable for MediaStreamAudioDestinationNode {
     const FINALIZES: bool = true;
 
     fn finalize(node: Ref<Self>) {
-        // Drop the callback — and with it its weak reference to the track — on the control thread.
+        // Drop the callback, and with it its reference to the track's fan-out, on the control thread.
         // Any drain the render node still has queued becomes a no-op.
         if let Some(pipe) = &*node.pipe.borrow() {
             pipe.set_on_frames(None);
@@ -88,7 +89,7 @@ struct RenderedAudio {
 }
 
 impl RenderedAudio {
-    fn deliver_to(&mut self, track: &MediaStreamTrack, ring: &SpscAudioFrameRing) {
+    fn deliver_to(&mut self, fanout: &AudioFrameFanout, ring: &SpscAudioFrameRing) {
         let duration_of = |frame_count: usize| Duration::from_time_units(frame_count as i64, 1, self.sample_rate);
         let now = MonotonicTime::now();
         let rendered_by_now = now - duration_of(ring.frames_available());
@@ -105,7 +106,7 @@ impl RenderedAudio {
                 break;
             }
             let samples = &self.chunk[..frame_count * ring.channel_count() as usize];
-            track.deliver_audio_frames(samples, ring.channel_count() as u8, self.sample_rate, captured_at);
+            fanout.deliver(samples, ring.channel_count() as u8, self.sample_rate, captured_at);
             captured_at += duration_of(frame_count);
         }
         self.next_captured_at = Some(captured_at);
@@ -161,12 +162,15 @@ impl MediaStreamAudioDestinationNode {
             ..Default::default()
         });
         let pipe = MediaStreamDestinationPipe::new(RING_CAPACITY_IN_FRAMES, node.node.channel_count_value());
-        pipe.set_on_frames(Some(Self::deliver_to_track(
-            cx.vm(),
-            track,
-            node.node.channel_count_value(),
+        let fanout = AudioFrameFanout::of(track.media());
+        let rendered_audio = RefCell::new(RenderedAudio {
             sample_rate,
-        )));
+            chunk: vec![0.; BaseAudioContext::RENDER_QUANTUM_SIZE as usize * node.node.channel_count_value() as usize],
+            next_captured_at: None,
+        });
+        pipe.set_on_frames(Some(Rc::new(move |ring| {
+            rendered_audio.borrow_mut().deliver_to(&fanout, ring);
+        })));
         *node.pipe.borrow_mut() = Some(pipe.clone());
         node.node
             .queue_render_node_creation(create_media_stream_destination_render_node(
@@ -175,27 +179,6 @@ impl MediaStreamAudioDestinationNode {
                 pipe,
             ));
         Ok(node)
-    }
-
-    // The callback holds the track weakly, as the node keeps the track alive: a root would keep alive all that the
-    // track's listeners reach, which can be the node, whose finalizer clears the callback.
-    fn deliver_to_track(
-        vm: &Vm,
-        track: Ref<MediaStreamTrack>,
-        channel_count: u32,
-        sample_rate: u32,
-    ) -> Rc<dyn Fn(&SpscAudioFrameRing)> {
-        let track = GcWeak::new(vm.heap(), track);
-        let rendered_audio = RefCell::new(RenderedAudio {
-            sample_rate,
-            chunk: vec![0.; BaseAudioContext::RENDER_QUANTUM_SIZE as usize * channel_count as usize],
-            next_captured_at: None,
-        });
-        Rc::new(move |ring| {
-            if let Some(track) = track.get() {
-                rendered_audio.borrow_mut().deliver_to(&track, ring);
-            }
-        })
     }
 
     pub(crate) fn construct(

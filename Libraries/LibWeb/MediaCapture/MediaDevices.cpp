@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibAudio/AudioDevices.h>
 #include <LibCamera/Devices.h>
 #include <LibCamera/StreamRequest.h>
 #include <LibGC/Heap.h>
@@ -31,8 +30,6 @@ struct DeviceABI {
     FlatPtr label;
     FlatPtr group_id;
     bool is_default;
-    u32 sample_rate_hz;
-    u32 channel_count;
 };
 
 // A limit of zero is no limit.
@@ -52,7 +49,6 @@ enum class DeviceAccess : u8 {
 };
 
 using OnDevice = void (*)(void* devices, DeviceABI);
-using OnMicrophoneOpened = void (*)(GC::Cell* opening, DeviceAccess);
 using OnCameraOpened = void (*)(GC::Cell* opening, DeviceAccess, CameraVideoSource*, Camera::StreamRequest settings);
 using OnDisplayGranted = void (*)(GC::Cell* selection, u64 session_id, ScreenCapture::SurfaceKind, bool shows_cursor);
 using OnDisplayDenied = void (*)(GC::Cell* selection, ScreenCapture::DisplayCaptureDenial);
@@ -62,7 +58,6 @@ using OnDisplayCaptureFailed = void (*)(GC::Cell* opening, DisplayCaptureVideoSo
 extern "C" {
 // Defined in Bindings/Rust/src/media_capture/media_devices.rs.
 HTML::Window* web_rust_media_devices_window(MediaDevices const*);
-void web_rust_media_devices_audio_device_list_changed(MediaDevices*);
 void web_rust_media_devices_camera_list_changed(MediaDevices*);
 void web_rust_media_devices_end_tracks_without_permission(MediaDevices*);
 void web_rust_media_devices_track_was_cloned(MediaDevices*, MediaStreamTrack* clone);
@@ -72,21 +67,17 @@ bool web_rust_media_devices_is_capturing(MediaDevices const*);
 void web_rust_media_devices_stop_all_sources(MediaDevices*);
 
 // Called by Bindings/Rust/src/media_capture/media_devices.rs.
-u64 web_media_devices_add_audio_device_list_listener(MediaDevices*);
-void web_media_devices_remove_audio_device_list_listener(u64 listener_id);
-bool web_media_devices_has_audio_device_list();
-bool web_media_devices_request_fresh_audio_device_list();
 u64 web_media_devices_add_camera_list_listener(MediaDevices*);
 void web_media_devices_remove_camera_list_listener(u64 listener_id);
 void web_media_devices_ensure_watching_cameras();
 bool web_media_devices_has_camera_list();
 bool web_media_devices_request_fresh_camera_list();
-void web_media_devices_for_each_device(Bindings::MediaDeviceKind, void* devices, OnDevice);
+void web_media_devices_for_each_camera(void* devices, OnDevice);
 void web_media_devices_request_device_id_salt(HTML::Window*, void* salt, void (*on_salt)(void*, ReadonlySpan<u8>));
 void web_media_devices_tie_track(TrackMedia*, MediaDevices*, CaptureDeviceKind, FlatPtr platform_device_id);
+MediaDevices* web_media_devices_of_track(TrackMedia const*);
 CaptureDeviceKind web_media_devices_capture_device_kind(TrackMedia const*);
 FlatPtr web_media_devices_platform_device_id(TrackMedia const*);
-void web_media_devices_start_audio_capture(TrackMedia*, GC::Cell* opening, OnMicrophoneOpened);
 void web_media_devices_open_camera(HTML::Window*, FlatPtr platform_device_id, Camera::StreamRequest const*, GC::Cell* opening, OnCameraOpened);
 void web_media_devices_set_camera_source(TrackMedia*, CameraVideoSource*);
 void web_media_devices_request_display_capture(HTML::Window*, DisplayMediaRequest const*, GC::Cell* selection, OnDisplayGranted, OnDisplayDenied);
@@ -130,29 +121,6 @@ void MediaDevices::stop_all_sources()
     web_rust_media_devices_stop_all_sources(this);
 }
 
-u64 web_media_devices_add_audio_device_list_listener(MediaDevices* media_devices)
-{
-    return Audio::AudioDevices::the().add_devices_changed_listener([weak_media_devices = GC::Weak { *media_devices }] {
-        if (auto media_devices = weak_media_devices.ptr())
-            web_rust_media_devices_audio_device_list_changed(media_devices.ptr());
-    });
-}
-
-void web_media_devices_remove_audio_device_list_listener(u64 listener_id)
-{
-    Audio::AudioDevices::the().remove_devices_changed_listener(listener_id);
-}
-
-bool web_media_devices_has_audio_device_list()
-{
-    return Audio::AudioDevices::the().has_device_list();
-}
-
-bool web_media_devices_request_fresh_audio_device_list()
-{
-    return Audio::AudioDevices::the().request_fresh_device_list();
-}
-
 u64 web_media_devices_add_camera_list_listener(MediaDevices* media_devices)
 {
     return Camera::Devices::the().add_devices_changed_listener([weak_media_devices = GC::Weak { *media_devices }] {
@@ -181,44 +149,16 @@ bool web_media_devices_request_fresh_camera_list()
     return Camera::Devices::the().request_fresh_device_list();
 }
 
-template<typename Device>
-static DeviceABI device_to_abi(Device const& device)
+void web_media_devices_for_each_camera(void* devices, OnDevice on_device)
 {
-    return {
-        .dom_device_id = Utf16String::from_utf8_with_replacement_character(device.dom_device_id.view()).into_raw(),
-        .label = Utf16String::from_utf8_with_replacement_character(device.label.view()).into_raw(),
-        .group_id = Utf16String::from_utf8_with_replacement_character(device.group_id.view()).into_raw(),
-        .is_default = device.is_default,
-        .sample_rate_hz = 0,
-        .channel_count = 0,
-    };
-}
-
-static void for_each_audio_device(Vector<Audio::AudioDeviceInfo> const& audio_devices, void* devices, OnDevice on_device)
-{
-    for (auto const& audio_device : audio_devices) {
-        auto device = device_to_abi(audio_device);
-        device.sample_rate_hz = audio_device.sample_rate_hz;
-        device.channel_count = audio_device.channel_count;
-        on_device(devices, device);
+    for (auto const& camera : Camera::Devices::the().devices()) {
+        on_device(devices, {
+                               .dom_device_id = Utf16String::from_utf8_with_replacement_character(camera.dom_device_id.view()).into_raw(),
+                               .label = Utf16String::from_utf8_with_replacement_character(camera.label.view()).into_raw(),
+                               .group_id = Utf16String::from_utf8_with_replacement_character(camera.group_id.view()).into_raw(),
+                               .is_default = camera.is_default,
+                           });
     }
-}
-
-void web_media_devices_for_each_device(Bindings::MediaDeviceKind kind, void* devices, OnDevice on_device)
-{
-    switch (kind) {
-    case Bindings::MediaDeviceKind::Audioinput:
-        for_each_audio_device(Audio::AudioDevices::the().input_devices(), devices, on_device);
-        return;
-    case Bindings::MediaDeviceKind::Audiooutput:
-        for_each_audio_device(Audio::AudioDevices::the().output_devices(), devices, on_device);
-        return;
-    case Bindings::MediaDeviceKind::Videoinput:
-        for (auto const& camera : Camera::Devices::the().devices())
-            on_device(devices, device_to_abi(camera));
-        return;
-    }
-    VERIFY_NOT_REACHED();
 }
 
 void web_media_devices_request_device_id_salt(HTML::Window* window, void* salt, void (*on_salt)(void*, ReadonlySpan<u8>))
@@ -233,6 +173,11 @@ void web_media_devices_tie_track(TrackMedia* track_media, MediaDevices* media_de
     if (platform_device_id != 0)
         device_id = Utf16String::adopt_raw(platform_device_id);
     track_media->set_media_devices(*media_devices, kind, move(device_id));
+}
+
+MediaDevices* web_media_devices_of_track(TrackMedia const* track_media)
+{
+    return track_media->media_devices().ptr();
 }
 
 CaptureDeviceKind web_media_devices_capture_device_kind(TrackMedia const* track_media)
@@ -256,13 +201,6 @@ static DeviceAccess device_access(ErrorOr<void> const& access)
     if (access.error().is_errno() && access.error().code() == EIO)
         return DeviceAccess::NotReadable;
     return DeviceAccess::Failed;
-}
-
-void web_media_devices_start_audio_capture(TrackMedia* track_media, GC::Cell* opening, OnMicrophoneOpened on_opened)
-{
-    track_media->start_audio_capture(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *opening }, on_opened), [](auto& opening, auto& on_opened, ErrorOr<void> access) {
-        on_opened(opening.ptr(), device_access(access));
-    }));
 }
 
 void web_media_devices_open_camera(HTML::Window* window, FlatPtr platform_device_id, Camera::StreamRequest const* request, GC::Cell* opening, OnCameraOpened on_opened)

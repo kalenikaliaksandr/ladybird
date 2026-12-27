@@ -14,6 +14,7 @@ use core::fmt::Display;
 use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String};
+use libaudio_rust::client_connection::ClientConnection;
 use libcompositing_rust::css_pixels::{CssPixelPoint, CssPixels};
 use libcompositing_rust::display_list::commands::UniqueNodeId;
 use libcompositing_rust::ipc_types::Web_InputTraceStage as InputTraceStage;
@@ -408,13 +409,11 @@ unsafe extern "C" {
     fn web_internals_set_media_context_menu_playback_rate(window: *mut c_void, playback_rate: f64);
     fn web_internals_set_autoplay_policy(policy: usize);
     fn web_internals_picture_in_picture_window_state(window: *mut c_void) -> usize;
-    safe fn web_internals_audio_capture_is_pending() -> bool;
     fn web_internals_media_element_is_fetching(element: *mut c_void) -> bool;
     fn web_internals_wait_for_media_session_artwork(window: *mut c_void) -> *mut c_void;
     fn web_internals_document_is_playing_audio(document: *mut c_void) -> bool;
     safe fn web_internals_camera_capture_stream_count() -> u32;
     fn web_internals_picture_in_picture_window_page_id(window: *mut c_void) -> u64;
-    safe fn web_internals_audio_capture_stream_count() -> u64;
     fn web_internals_tab_audibility_transitions(
         window: *mut c_void,
         transitions: *mut c_void,
@@ -422,7 +421,6 @@ unsafe extern "C" {
     );
     fn web_internals_media_element_video_sink_is_ticking(element: *mut c_void) -> bool;
     safe fn web_internals_disconnect_media_server();
-    safe fn web_internals_disconnect_audio_server();
     fn web_internals_dump_layout_tree(node: *mut c_void) -> usize;
     fn web_internals_dump_gc_graph() -> usize;
     fn web_internals_heap_census() -> usize;
@@ -3222,7 +3220,7 @@ impl Internals {
     }
 
     pub(crate) fn audio_capture_is_pending(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
-        Ok(web_internals_audio_capture_is_pending())
+        Ok(ClientConnection::established().is_some_and(|connection| connection.capture_is_pending_for_testing()))
     }
 
     pub(crate) fn media_element_is_fetching(
@@ -3274,7 +3272,10 @@ impl Internals {
     }
 
     pub(crate) fn audio_capture_stream_count(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u64> {
-        Ok(web_internals_audio_capture_stream_count())
+        Ok(
+            ClientConnection::established()
+                .map_or(0, |connection| connection.capture_stream_count_for_testing() as u64),
+        )
     }
 
     pub(crate) fn tab_audibility_transitions(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Vec<Utf16String>> {
@@ -3341,7 +3342,9 @@ impl Internals {
     }
 
     pub(crate) fn disconnect_audio_server(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
-        web_internals_disconnect_audio_server();
+        if let Some(connection) = ClientConnection::established() {
+            connection.shutdown();
+        }
         Ok(())
     }
 

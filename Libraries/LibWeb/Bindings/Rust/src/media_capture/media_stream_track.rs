@@ -14,12 +14,12 @@ use core::ops::Deref;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use ak::time::MonotonicTime;
 use libjs_rust::api::{self as raw, Gc, GcWeak, RecordedCell, ThrowCompletionOr, Trace, Vm};
 use libweb_rust::crypto::crypto::generate_random_uuid;
 
 use super::canvas_capture_media_stream_track::CanvasCaptureMediaStreamTrack;
 use super::media_stream_constraints::{MediaTrackCapabilities, MediaTrackConstraints, MediaTrackSettings};
+use super::microphone_recording::MicrophoneRecording;
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::ToJs;
 use crate::bindings::cpp_cell::CppCell;
@@ -36,14 +36,8 @@ unsafe extern "C" {
     fn web_track_media_notify_video_sinks_of_output_change(media: *mut c_void);
     fn web_track_media_leave_source(media: *mut c_void);
     fn web_track_media_run_ended_callbacks(media: *mut c_void);
-    fn web_track_media_deliver_audio_frames(
-        media: *mut c_void,
-        interleaved_samples: ak::Span<'_, f32>,
-        channel_count: u8,
-        sample_rate: u32,
-        captured_at_in_nanoseconds: i64,
-    );
-    fn web_track_media_share_source_with_clone(media: *mut c_void, clone: *mut c_void);
+    // Returns whether the source is a microphone.
+    fn web_track_media_share_source_with_clone(media: *mut c_void, clone: *mut c_void) -> bool;
 }
 
 // https://w3c.github.io/mediacapture-main/#dom-mediastreamtrackstate
@@ -87,6 +81,8 @@ pub(crate) struct MediaStreamTrack {
     event_target: CppEventTarget,
     this: RecordedCell<Option<AnyMediaStreamTrack>>,
     media: CppCell,
+    #[gc(untraced)]
+    microphone_recording: MicrophoneRecording,
 
     // [[Kind]]
     #[gc(untraced)]
@@ -124,6 +120,12 @@ pub(crate) struct MediaStreamTrack {
 }
 
 impl Wrappable for MediaStreamTrack {
+    const FINALIZES: bool = true;
+
+    fn finalize(track: Ref<Self>) {
+        track.microphone_recording.stop();
+    }
+
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
     }
@@ -157,6 +159,7 @@ impl MediaStreamTrack {
             this: RecordedCell::new(None),
             // SAFETY: LibWeb returns a new, live TrackMedia.
             media: unsafe { CppCell::from_raw(web_track_media_create()) },
+            microphone_recording: MicrophoneRecording::default(),
 
             // [[Id]]: See MediaStream.id attribute for guidelines on how to generate such an identifier.
             id: generate_random_uuid(),
@@ -221,24 +224,8 @@ impl MediaStreamTrack {
         &self.media
     }
 
-    // The samples are whole frames, whose first was captured at the given time.
-    pub(crate) fn deliver_audio_frames(
-        &self,
-        interleaved_samples: &[f32],
-        channel_count: u8,
-        sample_rate: u32,
-        captured_at: MonotonicTime,
-    ) {
-        // SAFETY: The media is live.
-        unsafe {
-            web_track_media_deliver_audio_frames(
-                self.media.as_ptr(),
-                ak::Span::new(interleaved_samples),
-                channel_count,
-                sample_rate,
-                captured_at.nanoseconds(),
-            );
-        }
+    pub(super) fn microphone_recording(&self) -> &MicrophoneRecording {
+        &self.microphone_recording
     }
 
     fn update_audio_silence_state(&self) {
@@ -366,7 +353,14 @@ impl MediaStreamTrack {
 
         // 8. Run source MediaStreamTrack source-specific clone steps with track and trackClone as parameters.
         // SAFETY: The media of both tracks is live.
-        unsafe { web_track_media_share_source_with_clone(self.media.as_ptr(), track_clone.media.as_ptr()) };
+        let is_of_microphone =
+            unsafe { web_track_media_share_source_with_clone(self.media.as_ptr(), track_clone.media.as_ptr()) };
+        if let AnyMediaStreamTrack::MediaStreamTrack(track_clone) = track_clone
+            && is_of_microphone
+            && track_clone.is_live()
+        {
+            MicrophoneRecording::start(track_clone, vm, None);
+        }
 
         // 9. Return trackClone.
         track_clone
@@ -387,6 +381,7 @@ impl MediaStreamTrack {
         }
 
         // 3. Notify track's source that track is ended.
+        self.microphone_recording.stop();
         // SAFETY: The media is live.
         unsafe { web_track_media_leave_source(self.media.as_ptr()) };
 

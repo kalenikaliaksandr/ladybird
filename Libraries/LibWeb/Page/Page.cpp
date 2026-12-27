@@ -10,7 +10,6 @@
 #include <AK/SourceLocation.h>
 #include <AK/TemporaryChange.h>
 #include <AK/Utf16StringBuilder.h>
-#include <LibAudio/RecordStream.h>
 #include <LibCamera/CaptureStream.h>
 #include <LibFetch/Loader/ContentBlocker.h>
 #include <LibGC/Heap.h>
@@ -2631,11 +2630,6 @@ void web_page_did_change_translator_of(DOM::Document& document)
 NonnullRefPtr<Camera::CaptureStream::CreatePromise> PageClient::create_camera_capture_stream(StringView, Camera::StreamRequest)
 {
     return Camera::CaptureStream::CreatePromise::rejected(Error::from_errno(EIO));
-}
-
-NonnullRefPtr<Audio::RecordStream::CreatePromise> PageClient::create_audio_record_stream(StringView, Audio::RecordStream::RecordCallback)
-{
-    VERIFY_NOT_REACHED();
 }
 
 void Page::set_listen_for_dom_mutations(bool listen_for_dom_mutations)

@@ -59,7 +59,7 @@ pub(crate) mod wrapper;
 pub(crate) mod wrapper_world;
 
 use ak::Utf16String;
-use libjs_rust::api::{ErrorKind, Gc, Realm, Throw, ThrowCompletionOr, Value, Vm};
+use libjs_rust::api::{ErrorKind, Gc, Realm, Throw, ThrowCompletionOr, Trace, Value, Vm};
 use libweb_rust::dom::bindings::OnMainThreadByContract;
 
 use crate::bindings::world::BrandedCallContext;
@@ -101,6 +101,7 @@ impl<'vm> CallContext<'vm> {
 }
 
 /// An exception that the implementation of an interface throws.
+#[derive(Clone, Trace)]
 pub(crate) enum Exception {
     /// A value that JavaScript code threw.
     Thrown(Throw),

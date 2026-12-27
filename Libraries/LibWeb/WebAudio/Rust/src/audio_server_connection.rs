@@ -15,7 +15,7 @@ unsafe extern "C" {
     fn web_audio_connect_to_audio_server(client: FfiTransportHandle);
 }
 
-// The audio contexts of the process reach the AudioServer through the Browser. Called once, on the main thread, whose
+// This process reaches the AudioServer through the Browser. Called once, on the main thread, whose
 // event loop the connection belongs to.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_audio_install_audio_server_connector() {
@@ -29,15 +29,5 @@ pub extern "C" fn web_audio_install_audio_server_connector() {
                 });
             })),
         );
-    });
-}
-
-// Closes the connection that the audio contexts of the process play through, as an AudioServer crash would.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_audio_disconnect_audio_server() {
-    abort_on_panic(|| {
-        if let Some(connection) = ClientConnection::established() {
-            connection.shutdown();
-        }
     });
 }
