@@ -17,6 +17,8 @@ pub mod client_connection;
 mod control_loop;
 #[cfg(any(target_os = "macos", test))]
 pub mod core_audio_channel_layout;
+#[cfg(target_os = "macos")]
+pub mod core_audio_types;
 pub mod ipc_types;
 pub mod limits;
 pub mod null_playback_stream;

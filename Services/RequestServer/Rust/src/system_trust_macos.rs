@@ -6,7 +6,7 @@
 
 //! Asks the trust evaluation of macOS about a certificate chain, and why it refuses one.
 
-use core::ffi::{CStr, c_char, c_void};
+use core::ffi::{c_char, c_void};
 
 use crate::ipc_types::Requests_CertificateError;
 use crate::openssl::{Certificate, CertificateRef};
@@ -31,9 +31,6 @@ unsafe extern "C" {
     fn CFDataGetLength(data: CFTypeRef) -> CFIndex;
     fn CFStringGetTypeID() -> CFTypeID;
     fn CFStringCreateWithCString(allocator: CFTypeRef, string: *const c_char, encoding: u32) -> CFTypeRef;
-    fn CFStringGetLength(string: CFTypeRef) -> CFIndex;
-    fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: u32) -> CFIndex;
-    fn CFStringGetCString(string: CFTypeRef, buffer: *mut c_char, buffer_size: CFIndex, encoding: u32) -> Boolean;
     fn CFArrayGetTypeID() -> CFTypeID;
     fn CFArrayCreateMutable(allocator: CFTypeRef, capacity: CFIndex, callbacks: *const c_void) -> CFTypeRef;
     fn CFArrayAppendValue(array: CFTypeRef, value: CFTypeRef);
@@ -98,16 +95,9 @@ unsafe fn string_from(string: CFTypeRef) -> String {
     if string.is_null() {
         return String::new();
     }
-    // SAFETY: The caller gave a live string, which is copied into a buffer that is as large as the string can get,
-    //         and that the system terminates with a NUL.
-    unsafe {
-        let length = CFStringGetMaximumSizeForEncoding(CFStringGetLength(string), K_CF_STRING_ENCODING_UTF8) + 1;
-        let mut buffer = vec![0 as c_char; length as usize];
-        if CFStringGetCString(string, buffer.as_mut_ptr(), length, K_CF_STRING_ENCODING_UTF8) == 0 {
-            return String::new();
-        }
-        CStr::from_ptr(buffer.as_ptr()).to_string_lossy().into_owned()
-    }
+    // SAFETY: The caller gave a live string.
+    let utf8 = unsafe { libcore_rust::core_foundation::utf8_of_string(string) }.unwrap_or_default();
+    String::from_utf8_lossy(&utf8).into_owned()
 }
 
 /// Rechecks the dates: the system may add certificates OpenSSL never saw, such as keychain intermediates.

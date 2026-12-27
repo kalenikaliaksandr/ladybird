@@ -29,8 +29,8 @@ const AUDIO_FORMAT_PROPERTY_CHANNEL_LAYOUT_FOR_TAG: u32 = u32::from_be_bytes(*b"
 // The channel layout tags of <CoreAudioTypes/CoreAudioBaseTypes.h>.
 const TAG_USE_CHANNEL_DESCRIPTIONS: u32 = 0;
 const TAG_USE_CHANNEL_BITMAP: u32 = 1 << 16;
-const TAG_MONO: u32 = (100 << 16) | 1;
-const TAG_STEREO: u32 = (101 << 16) | 2;
+pub const TAG_MONO: u32 = (100 << 16) | 1;
+pub const TAG_STEREO: u32 = (101 << 16) | 2;
 const TAG_STEREO_HEADPHONES: u32 = (102 << 16) | 2;
 const TAG_QUADRAPHONIC: u32 = (108 << 16) | 4;
 const TAG_AUDIO_UNIT_5_1: u32 = (121 << 16) | 6;

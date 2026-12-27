@@ -9,7 +9,6 @@ use super::picker::{
     DISPLAY_LABEL, PICKER_MODE_SINGLE_DISPLAY, PICKER_MODE_SINGLE_WINDOW, WINDOW_LABEL, label_for, offers,
     picker_modes, selection_error_for_failure_to_start, surface_kind_of_style,
 };
-use super::stream::host_ticks_to_nanoseconds;
 use super::stream_driver::{
     FrameStatus, OutputConfiguration, StreamDriver, StreamPlatform, size_in_pixels, source_end_for_error,
     source_size_of_frame,
@@ -164,15 +163,6 @@ fn frame_interval_is_exact_at_the_rates_of_video() {
     );
     assert_eq!(interval(29.97).timescale, 29_970);
     assert_eq!(interval(60.0).timescale, 60_000);
-}
-
-#[test]
-fn host_ticks_are_converted_by_the_timebase() {
-    // Apple silicon counts 24 million ticks a second, and Intel counts nanoseconds.
-    assert_eq!(host_ticks_to_nanoseconds(24, 125, 3), 1000);
-    assert_eq!(host_ticks_to_nanoseconds(1000, 1, 1), 1000);
-    assert_eq!(host_ticks_to_nanoseconds(1000, 1, 0), 0);
-    assert_eq!(host_ticks_to_nanoseconds(u64::MAX, 125, 3), i64::MAX);
 }
 
 #[derive(Debug, PartialEq)]

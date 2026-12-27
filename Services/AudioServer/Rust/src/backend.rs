@@ -106,11 +106,17 @@ impl Backend for UnavailableBackend {
 
 // Makes the backend that opens the platform's devices, before the sandbox applies. Its streams and devices are used on the
 // thread of the event loop.
-pub fn create_platform_backend(_event_loop: EventLoopHandle) -> Rc<dyn Backend> {
+pub fn create_platform_backend(event_loop: EventLoopHandle) -> Rc<dyn Backend> {
+    #[cfg(target_os = "macos")]
+    let backend = crate::core_audio::CoreAudioBackend::new(event_loop);
     #[cfg(feature = "pulseaudio")]
-    return Rc::new(crate::pulse_audio::PulseAudioBackend::new(_event_loop));
-    #[cfg(not(feature = "pulseaudio"))]
-    Rc::new(UnavailableBackend)
+    let backend = crate::pulse_audio::PulseAudioBackend::new(event_loop);
+    #[cfg(not(any(target_os = "macos", feature = "pulseaudio")))]
+    let backend = {
+        drop(event_loop);
+        UnavailableBackend
+    };
+    Rc::new(backend)
 }
 
 #[cfg(test)]

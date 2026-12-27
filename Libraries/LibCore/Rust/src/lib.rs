@@ -11,6 +11,8 @@ pub mod core_event_loop;
 pub mod core_foundation;
 pub mod event_loop_handle;
 #[cfg(target_vendor = "apple")]
+pub mod host_time;
+#[cfg(target_vendor = "apple")]
 pub mod io_surface;
 pub mod process;
 #[cfg(unix)]

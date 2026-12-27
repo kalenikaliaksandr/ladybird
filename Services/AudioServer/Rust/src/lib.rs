@@ -22,6 +22,8 @@ pub mod backend;
 mod capture_activity;
 mod capture_devices;
 mod control_connection;
+#[cfg(target_os = "macos")]
+mod core_audio;
 mod entry;
 mod ipc_types;
 mod null_backend;

@@ -7,36 +7,18 @@
 // The C functions and constants of AudioToolbox that the decoder calls. Only what is called is declared.
 
 use std::ffi::c_void;
-use std::mem::offset_of;
 
-pub type OSStatus = i32;
-pub type AudioFormatID = u32;
-pub type AudioFormatFlags = u32;
+pub use libaudio_rust::core_audio_types::*;
+
 pub type AudioFormatPropertyID = u32;
 pub type AudioConverterPropertyID = u32;
 
-#[repr(C)]
-pub struct OpaqueAudioConverter {
-    opaque: [u8; 0],
-}
-
-pub type AudioConverterRef = *mut OpaqueAudioConverter;
-
-pub const NO_ERR: OSStatus = 0;
-
-const fn four_character_code(code: &[u8; 4]) -> u32 {
-    u32::from_be_bytes(*code)
-}
-
-pub const K_AUDIO_FORMAT_LINEAR_PCM: AudioFormatID = four_character_code(b"lpcm");
 pub const K_AUDIO_FORMAT_MPEG4_AAC: AudioFormatID = four_character_code(b"aac ");
 pub const K_AUDIO_FORMAT_MPEG4_AAC_HE: AudioFormatID = four_character_code(b"aach");
 pub const K_AUDIO_FORMAT_MPEG4_AAC_LD: AudioFormatID = four_character_code(b"aacl");
 pub const K_AUDIO_FORMAT_MPEG4_AAC_ELD: AudioFormatID = four_character_code(b"aace");
 pub const K_AUDIO_FORMAT_MPEG4_AAC_HE_V2: AudioFormatID = four_character_code(b"aacp");
 
-pub const K_AUDIO_FORMAT_FLAG_IS_FLOAT: AudioFormatFlags = 1 << 0;
-pub const K_AUDIO_FORMAT_FLAG_IS_PACKED: AudioFormatFlags = 1 << 3;
 pub const K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED: AudioFormatFlags = 1 << 5;
 pub const K_AUDIO_FORMAT_FLAGS_NATIVE_FLOAT_PACKED: AudioFormatFlags =
     K_AUDIO_FORMAT_FLAG_IS_FLOAT | K_AUDIO_FORMAT_FLAG_IS_PACKED;
@@ -49,53 +31,6 @@ pub const K_AUDIO_CONVERTER_DECOMPRESSION_MAGIC_COOKIE: AudioConverterPropertyID
 pub const K_AUDIO_CONVERTER_OUTPUT_CHANNEL_LAYOUT: AudioConverterPropertyID = four_character_code(b"ocl ");
 pub const K_AUDIO_CONVERTER_CURRENT_OUTPUT_STREAM_DESCRIPTION: AudioConverterPropertyID = four_character_code(b"acod");
 pub const K_AUDIO_CONVERTER_CURRENT_INPUT_STREAM_DESCRIPTION: AudioConverterPropertyID = four_character_code(b"acid");
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct AudioStreamBasicDescription {
-    pub sample_rate: f64,
-    pub format_id: AudioFormatID,
-    pub format_flags: AudioFormatFlags,
-    pub bytes_per_packet: u32,
-    pub frames_per_packet: u32,
-    pub bytes_per_frame: u32,
-    pub channels_per_frame: u32,
-    pub bits_per_channel: u32,
-    pub reserved: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct AudioStreamPacketDescription {
-    pub start_offset: i64,
-    pub variable_frames_in_packet: u32,
-    pub data_byte_size: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct AudioBuffer {
-    pub number_channels: u32,
-    pub data_byte_size: u32,
-    pub data: *mut c_void,
-}
-
-impl Default for AudioBuffer {
-    fn default() -> Self {
-        Self {
-            number_channels: 0,
-            data_byte_size: 0,
-            data: std::ptr::null_mut(),
-        }
-    }
-}
-
-// Ends in a single-element array that callers are expected to allocate past.
-#[repr(C)]
-pub struct AudioBufferList {
-    pub number_buffers: u32,
-    pub buffers: [AudioBuffer; 1],
-}
 
 #[repr(C)]
 pub struct AudioFormatInfo {
@@ -111,20 +46,8 @@ pub struct AudioFormatListItem {
     pub channel_layout_tag: u32,
 }
 
-const _: () = assert!(size_of::<AudioStreamBasicDescription>() == 40);
-const _: () = assert!(size_of::<AudioStreamPacketDescription>() == 16);
-const _: () = assert!(size_of::<AudioBuffer>() == 16);
-const _: () = assert!(offset_of!(AudioBufferList, buffers) == 8);
 const _: () = assert!(size_of::<AudioFormatInfo>() == 56);
 const _: () = assert!(size_of::<AudioFormatListItem>() == 48);
-
-pub type AudioConverterComplexInputDataProc = unsafe extern "C" fn(
-    audio_converter: AudioConverterRef,
-    number_data_packets: *mut u32,
-    data: *mut AudioBufferList,
-    data_packet_description: *mut *mut AudioStreamPacketDescription,
-    user_data: *mut c_void,
-) -> OSStatus;
 
 #[link(name = "AudioToolbox", kind = "framework")]
 unsafe extern "C" {

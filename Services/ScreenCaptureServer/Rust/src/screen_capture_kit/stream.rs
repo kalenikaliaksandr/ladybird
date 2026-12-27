@@ -14,11 +14,12 @@ use super::stream_driver::{
 };
 use crate::backend::{CaptureStream, FRAME_STORAGE_PER_STREAM, OpenStreamError, StreamConfiguration, StreamSink};
 use crate::pixels::copy_nv12;
-use ak::time::{Duration, MonotonicTime};
+use ak::time::MonotonicTime;
 use ladybird_objc::{
     AutoreleasePool, Block, Class, ClassDefinition, DefinedClass, DispatchQueue, Id, ObjcBool, RawId, ThreadSafeId,
     sel, send,
 };
+use libcore_rust::host_time::monotonic_time_of_host_time;
 use libmedia_rust::gfx::Size;
 use libmedia_rust::picture_feed::frame_storage::{FrameBuffer, FrameStorage};
 use libmedia_rust::picture_feed::picture_format::PictureFormat;
@@ -47,48 +48,11 @@ unsafe extern "C" {
     fn IOSurfaceUnlock(surface: *mut c_void, options: u32, seed: *mut u32) -> i32;
 }
 
-#[repr(C)]
-#[derive(Default)]
-struct MachTimebaseInfo {
-    numerator: u32,
-    denominator: u32,
-}
-
-unsafe extern "C" {
-    fn mach_absolute_time() -> u64;
-    fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
-}
-
-/// The nanoseconds of a span of `mach_absolute_time()` ticks.
-pub fn host_ticks_to_nanoseconds(ticks: u64, numerator: u32, denominator: u32) -> i64 {
-    let nanoseconds = u128::from(ticks)
-        .saturating_mul(u128::from(numerator))
-        .checked_div(u128::from(denominator))
-        .unwrap_or(0);
-    i64::try_from(nanoseconds).unwrap_or(i64::MAX)
-}
-
 /// When a frame that the window server showed at the host time was captured, on the monotonic clock that the processes
-/// share. The two clocks differ by the time that the machine slept, but not across the age of a frame.
+/// share.
 fn captured_at(display_time: Option<u64>) -> MonotonicTime {
     let now = MonotonicTime::now();
-    let Some(display_time) = display_time else {
-        return now;
-    };
-    let mut timebase = MachTimebaseInfo::default();
-    // SAFETY: The call writes the timebase of the host clock to the struct that it is given, and the clock is read.
-    let host_now = unsafe {
-        if mach_timebase_info(&raw mut timebase) != 0 {
-            return now;
-        }
-        mach_absolute_time()
-    };
-    let age = host_ticks_to_nanoseconds(
-        host_now.saturating_sub(display_time),
-        timebase.numerator,
-        timebase.denominator,
-    );
-    now - Duration::from_nanoseconds(age)
+    display_time.map_or(now, |display_time| monotonic_time_of_host_time(display_time).min(now))
 }
 
 struct SurfaceLockedForReading<'surface>(&'surface IOSurfaceHandle);

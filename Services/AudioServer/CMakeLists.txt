@@ -19,6 +19,8 @@ import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME audioserver_service F
 target_link_libraries(audioserver_service INTERFACE LibCore LibIPC)
 if (LADYBIRD_AUDIO_BACKEND STREQUAL "PULSE")
     target_link_libraries(audioserver_service INTERFACE PkgConfig::PULSEAUDIO)
+elseif (LADYBIRD_AUDIO_BACKEND STREQUAL "AUDIO_UNIT")
+    target_link_libraries(audioserver_service INTERFACE "-framework AudioToolbox" "-framework CoreAudio" "-framework CoreFoundation")
 endif()
 test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME audioserver_service)
 add_rust_test_dependencies(audioserver_service LibCore LibIPC)

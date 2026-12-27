@@ -85,12 +85,38 @@ unsafe extern "C" {
     pub fn CFStringGetTypeID() -> CFTypeID;
     pub fn CFBooleanGetTypeID() -> CFTypeID;
     pub fn CFBooleanGetValue(boolean: CFBooleanRef) -> u8;
+    fn CFStringGetLength(string: CFStringRef) -> CFIndex;
+    fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: u32) -> CFIndex;
+    fn CFStringGetCString(string: CFStringRef, buffer: *mut c_char, buffer_size: CFIndex, encoding: u32) -> u8;
     fn CFStringCreateWithCString(allocator: *const c_void, string: *const c_char, encoding: u32) -> CFStringRef;
 }
 
 // A CoreFoundation object of which this holds one reference, which toll-free bridges to its Objective-C counterpart.
 #[derive(Debug, PartialEq, Eq)]
 pub struct CfRetained(NonNull<c_void>);
+
+/// The UTF-8 of a string, if it can be converted.
+///
+/// # Safety
+///
+/// The string must be live.
+pub unsafe fn utf8_of_string(string: CFStringRef) -> Option<Vec<u8>> {
+    // SAFETY: The caller says that the string is live, and the buffer has room for it and its terminator.
+    unsafe {
+        let maximum_size =
+            CFStringGetMaximumSizeForEncoding(CFStringGetLength(string), CF_STRING_ENCODING_UTF8).saturating_add(1);
+        let mut buffer = vec![0u8; usize::try_from(maximum_size).ok()?];
+        let is_converted = CFStringGetCString(
+            string,
+            buffer.as_mut_ptr().cast(),
+            maximum_size,
+            CF_STRING_ENCODING_UTF8,
+        ) != 0;
+        let length = buffer.iter().position(|&byte| byte == 0)?;
+        buffer.truncate(length);
+        is_converted.then_some(buffer)
+    }
+}
 
 impl CfRetained {
     // Takes over a reference the caller owns, as one that a `Create` or `Copy` function answers.
