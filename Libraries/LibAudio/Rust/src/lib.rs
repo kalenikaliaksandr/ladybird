@@ -7,6 +7,7 @@
 #![cfg_attr(not(test), deny(clippy::arithmetic_side_effects))]
 
 pub mod audio_devices;
+mod audio_frame_ring;
 pub mod channel_map;
 pub mod client_connection;
 mod control_loop;
@@ -20,7 +21,7 @@ pub mod record_stream_failure;
 pub mod remote_playback_stream;
 pub mod sample_specification;
 pub mod shared_audio_frame_ring;
-#[cfg(all(test, cpp_audio_test_support, unix))]
+#[cfg(test)]
 mod shared_audio_frame_ring_tests;
 #[cfg(all(any(test, feature = "test-support"), cpp_audio_test_support, unix))]
 #[allow(clippy::arithmetic_side_effects)]

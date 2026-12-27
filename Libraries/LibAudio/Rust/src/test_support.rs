@@ -8,7 +8,6 @@ use crate::client_connection::{AudioServerEnd, ClientConnection};
 use crate::playback_group_id::PlaybackGroupId;
 use crate::playback_stream::AudioDataRequestCallback;
 use ak::time::{Duration, MonotonicTime};
-use libcore_rust::anonymous_buffer::AnonymousBuffer;
 use libcore_rust::core_event_loop::OwnedCoreEventLoop;
 use libcore_rust::event_loop_handle::ThreadBound;
 use libipc_rust::TransportHandle;
@@ -270,11 +269,6 @@ struct CppServer {
     opaque: [u8; 0],
 }
 
-#[repr(C)]
-struct CppRing {
-    opaque: [u8; 0],
-}
-
 // The functions of Tests/AudioServer/AudioServerTestHook.cpp.
 unsafe extern "C" {
     fn ladybird_audio_test_fixture_create(device_latency_ms: u32) -> *mut CppFixture;
@@ -297,16 +291,6 @@ unsafe extern "C" {
     fn ladybird_audio_test_server_close(server: *mut CppServer);
     fn ladybird_audio_test_server_is_destroyed(server: *mut CppServer) -> bool;
     fn ladybird_audio_test_server_destroy(server: *mut CppServer);
-
-    fn ladybird_audio_test_ring_map(fd: i32, size: u64) -> *mut CppRing;
-    fn ladybird_audio_test_ring_destroy(ring: *mut CppRing);
-    fn ladybird_audio_test_ring_sample_rate(ring: *mut CppRing) -> u32;
-    fn ladybird_audio_test_ring_channel_count(ring: *mut CppRing) -> u32;
-    fn ladybird_audio_test_ring_frame_capacity(ring: *mut CppRing) -> usize;
-    fn ladybird_audio_test_ring_frames_available(ring: *mut CppRing) -> usize;
-    fn ladybird_audio_test_ring_try_pop(ring: *mut CppRing, samples: *mut f32, sample_count: usize) -> usize;
-    fn ladybird_audio_test_ring_discard_all(ring: *mut CppRing);
-    fn ladybird_audio_test_ring_publish_consumption(ring: *mut CppRing, played_at_ns: i64, playing: bool);
 }
 
 struct FixtureHandle(NonNull<CppFixture>);
@@ -433,75 +417,6 @@ impl Drop for AudioServerConnection {
         unsafe { ladybird_audio_test_server_destroy(self.server.as_ptr()) };
     }
 }
-
-// A consumer's mapping of a ring, made by the C++ SharedAudioFrameRing as the AudioServer makes it.
-pub struct CppConsumerRing {
-    ring: NonNull<CppRing>,
-}
-
-impl CppConsumerRing {
-    pub fn map(buffer: &AnonymousBuffer) -> Self {
-        use std::os::fd::AsRawFd;
-
-        let (size, file) = buffer.shared_memory.as_ref().expect("the ring has memory");
-        // SAFETY: The function duplicates the descriptor rather than taking it over.
-        let ring = unsafe { ladybird_audio_test_ring_map(file.as_raw_fd(), *size) };
-        Self {
-            ring: NonNull::new(ring).expect("the ring maps"),
-        }
-    }
-
-    pub fn sample_rate(&self) -> u32 {
-        // SAFETY: `self` owns the ring, which only Drop destroys.
-        unsafe { ladybird_audio_test_ring_sample_rate(self.ring.as_ptr()) }
-    }
-
-    pub fn channel_count(&self) -> u32 {
-        // SAFETY: `self` owns the ring, which only Drop destroys.
-        unsafe { ladybird_audio_test_ring_channel_count(self.ring.as_ptr()) }
-    }
-
-    pub fn frame_capacity(&self) -> usize {
-        // SAFETY: `self` owns the ring, which only Drop destroys.
-        unsafe { ladybird_audio_test_ring_frame_capacity(self.ring.as_ptr()) }
-    }
-
-    pub fn frames_available(&self) -> usize {
-        // SAFETY: `self` owns the ring, which only Drop destroys.
-        unsafe { ladybird_audio_test_ring_frames_available(self.ring.as_ptr()) }
-    }
-
-    pub fn try_pop(&self, interleaved_samples: &mut [f32]) -> usize {
-        // SAFETY: `self` owns the ring until Drop, and the samples are the callee's to write until it returns.
-        unsafe {
-            ladybird_audio_test_ring_try_pop(
-                self.ring.as_ptr(),
-                interleaved_samples.as_mut_ptr(),
-                interleaved_samples.len(),
-            )
-        }
-    }
-
-    pub fn discard_all(&self) {
-        // SAFETY: `self` owns the ring, which only Drop destroys.
-        unsafe { ladybird_audio_test_ring_discard_all(self.ring.as_ptr()) };
-    }
-
-    pub fn publish_consumption(&self, played_at_ns: i64, playing: bool) {
-        // SAFETY: `self` owns the ring, which only Drop destroys.
-        unsafe { ladybird_audio_test_ring_publish_consumption(self.ring.as_ptr(), played_at_ns, playing) };
-    }
-}
-
-impl Drop for CppConsumerRing {
-    fn drop(&mut self) {
-        // SAFETY: This owns the ring.
-        unsafe { ladybird_audio_test_ring_destroy(self.ring.as_ptr()) };
-    }
-}
-
-// SAFETY: The consumer's side of the C++ ring may be used from any thread, one at a time.
-unsafe impl Send for CppConsumerRing {}
 
 impl Drop for RemoteSinkFixture {
     fn drop(&mut self) {

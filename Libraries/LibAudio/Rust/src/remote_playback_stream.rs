@@ -269,7 +269,7 @@ impl RemotePlaybackStream {
             }
             locker.state = State::Lost;
             if let Some(ring) = &locker.ring {
-                ring.publish_consumption(MonotonicTime::now().nanoseconds(), false);
+                ring.stop_consumption(MonotonicTime::now().nanoseconds());
             }
             if locker.callback_is_running {
                 return;

@@ -9,12 +9,9 @@
 #include <AudioServer/CaptureDevices.h>
 #include <AudioServer/PlaybackStreamMixer.h>
 #include <AudioServer/ServerConnection.h>
-#include <LibAudio/SharedAudioFrameRing.h>
-#include <LibCore/AnonymousBuffer.h>
 #include <LibCore/EventLoop.h>
 #include <LibIPC/Transport.h>
 #include <LibIPC/TransportHandleFFI.h>
-#include <unistd.h>
 
 // The AudioServer that the unit tests of the Rust client of LibAudio play through, hosted on the event loop of the
 // calling thread. Libraries/LibAudio/Rust/src/test_support.rs declares these functions.
@@ -23,7 +20,6 @@
 
 struct LadybirdAudioTestFixture;
 struct LadybirdAudioTestServer;
-struct LadybirdAudioTestRing;
 
 extern "C" {
 TEST_HOOK LadybirdAudioTestFixture* ladybird_audio_test_fixture_create(u32 device_latency_ms);
@@ -42,16 +38,6 @@ TEST_HOOK bool ladybird_audio_test_server_has_died(LadybirdAudioTestServer*);
 TEST_HOOK void ladybird_audio_test_server_close(LadybirdAudioTestServer*);
 TEST_HOOK bool ladybird_audio_test_server_is_destroyed(LadybirdAudioTestServer*);
 TEST_HOOK void ladybird_audio_test_server_destroy(LadybirdAudioTestServer*);
-
-TEST_HOOK LadybirdAudioTestRing* ladybird_audio_test_ring_map(int fd, u64 size);
-TEST_HOOK void ladybird_audio_test_ring_destroy(LadybirdAudioTestRing*);
-TEST_HOOK u32 ladybird_audio_test_ring_sample_rate(LadybirdAudioTestRing*);
-TEST_HOOK u32 ladybird_audio_test_ring_channel_count(LadybirdAudioTestRing*);
-TEST_HOOK size_t ladybird_audio_test_ring_frame_capacity(LadybirdAudioTestRing*);
-TEST_HOOK size_t ladybird_audio_test_ring_frames_available(LadybirdAudioTestRing*);
-TEST_HOOK size_t ladybird_audio_test_ring_try_pop(LadybirdAudioTestRing*, float* samples, size_t sample_count);
-TEST_HOOK void ladybird_audio_test_ring_discard_all(LadybirdAudioTestRing*);
-TEST_HOOK void ladybird_audio_test_ring_publish_consumption(LadybirdAudioTestRing*, i64 played_at_ns, bool playing);
 }
 
 namespace {
@@ -151,12 +137,6 @@ struct LadybirdAudioTestFixture {
     u64 device_generation { 0 };
     RefPtr<Audio::PlaybackStreamMixer> mixer;
     Vector<LadybirdAudioTestServer*> servers;
-};
-
-struct LadybirdAudioTestRing {
-    AK_ALLOC_WITH_KMALLOC;
-
-    Audio::SharedAudioFrameRing ring;
 };
 
 // A mixer on a fake device, which plays the authorized group 1, on the event loop of the calling thread.
@@ -268,60 +248,4 @@ void ladybird_audio_test_server_destroy(LadybirdAudioTestServer* server)
     server->server = nullptr;
     server->fixture->servers.remove_first_matching([&](auto* candidate) { return candidate == server; });
     delete server;
-}
-
-// A consumer's mapping of a ring that a producer made, the way the AudioServer receives it. The descriptor is
-// duplicated, not taken over. Returns null if the ring does not map.
-LadybirdAudioTestRing* ladybird_audio_test_ring_map(int fd, u64 size)
-{
-    auto duplicate = dup(fd);
-    if (duplicate < 0)
-        return nullptr;
-    auto buffer = Core::AnonymousBuffer::create_from_anon_fd(duplicate, size);
-    if (buffer.is_error())
-        return nullptr;
-    auto ring = Audio::SharedAudioFrameRing::create(buffer.release_value());
-    if (ring.is_error())
-        return nullptr;
-    return new LadybirdAudioTestRing { ring.release_value() };
-}
-
-void ladybird_audio_test_ring_destroy(LadybirdAudioTestRing* ring)
-{
-    delete ring;
-}
-
-u32 ladybird_audio_test_ring_sample_rate(LadybirdAudioTestRing* ring)
-{
-    return ring->ring.sample_rate();
-}
-
-u32 ladybird_audio_test_ring_channel_count(LadybirdAudioTestRing* ring)
-{
-    return ring->ring.channel_count();
-}
-
-size_t ladybird_audio_test_ring_frame_capacity(LadybirdAudioTestRing* ring)
-{
-    return ring->ring.frame_capacity();
-}
-
-size_t ladybird_audio_test_ring_frames_available(LadybirdAudioTestRing* ring)
-{
-    return ring->ring.frames_available();
-}
-
-size_t ladybird_audio_test_ring_try_pop(LadybirdAudioTestRing* ring, float* samples, size_t sample_count)
-{
-    return ring->ring.try_pop({ samples, sample_count });
-}
-
-void ladybird_audio_test_ring_discard_all(LadybirdAudioTestRing* ring)
-{
-    ring->ring.discard_all();
-}
-
-void ladybird_audio_test_ring_publish_consumption(LadybirdAudioTestRing* ring, i64 played_at_ns, bool playing)
-{
-    ring->ring.publish_consumption(played_at_ns, playing);
 }
