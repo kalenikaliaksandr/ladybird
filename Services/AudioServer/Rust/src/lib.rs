@@ -35,3 +35,5 @@ mod tabs;
 #[cfg(any(test, feature = "test-support"))]
 #[allow(clippy::arithmetic_side_effects)]
 pub mod test_support;
+#[cfg(windows)]
+mod wasapi;

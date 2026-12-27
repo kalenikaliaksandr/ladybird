@@ -111,7 +111,9 @@ pub fn create_platform_backend(event_loop: EventLoopHandle) -> Rc<dyn Backend> {
     let backend = crate::core_audio::CoreAudioBackend::new(event_loop);
     #[cfg(feature = "pulseaudio")]
     let backend = crate::pulse_audio::PulseAudioBackend::new(event_loop);
-    #[cfg(not(any(target_os = "macos", feature = "pulseaudio")))]
+    #[cfg(windows)]
+    let backend = crate::wasapi::WasapiBackend::new(event_loop);
+    #[cfg(not(any(target_os = "macos", feature = "pulseaudio", windows)))]
     let backend = {
         drop(event_loop);
         UnavailableBackend

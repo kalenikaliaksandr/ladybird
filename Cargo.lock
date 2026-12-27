@@ -327,6 +327,8 @@ dependencies = [
  "libcore_rust",
  "libipc_rust",
  "rustc-demangle",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
