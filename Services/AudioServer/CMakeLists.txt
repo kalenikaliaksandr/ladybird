@@ -10,6 +10,12 @@ set(SOURCES
     Tabs.cpp
 )
 
+import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME audioserver_service FEATURES allocator)
+# The crate calls into the C++ event loop and transports through their C interfaces.
+target_link_libraries(audioserver_service INTERFACE LibCore LibIPC)
+test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME audioserver_service)
+add_rust_test_dependencies(audioserver_service LibCore LibIPC)
+
 add_library(audioserverservice STATIC ${SOURCES})
 add_executable(AudioServer main.cpp)
 

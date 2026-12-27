@@ -6,6 +6,7 @@
 
 #![cfg_attr(not(test), deny(clippy::arithmetic_side_effects))]
 
+pub mod audibility;
 pub mod audio_devices;
 mod audio_frame_ring;
 mod audio_thread;

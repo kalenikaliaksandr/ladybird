@@ -25,7 +25,6 @@ pub mod conversion;
 pub mod ffi;
 pub mod input;
 mod libyuv;
-mod owner_loop_weak;
 pub mod scaling;
 pub mod session;
 #[cfg(test)]

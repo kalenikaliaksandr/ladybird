@@ -5,9 +5,9 @@
  */
 
 use crate::conversion::{FrameConverter, RawFrame};
-use crate::owner_loop_weak::OwnerLoopWeak;
 use crate::session::{CaptureSession, StreamRequest};
 use ak::time::{Duration, MonotonicTime};
+use libcore_rust::event_loop_handle::OwnerLoopWeak;
 use libmedia_rust::gfx::Size;
 use libmedia_rust::picture_feed::frame_storage::{FrameBuffer, FrameBufferSet, FrameStorage};
 use libmedia_rust::picture_feed::picture_format::PictureFormat;

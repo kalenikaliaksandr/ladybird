@@ -5,9 +5,8 @@
  */
 
 use crate::input::{CaptureFailure, FrameInput};
-use crate::owner_loop_weak::OwnerLoopWeak;
 use ak::time::MonotonicTime;
-use libcore_rust::event_loop_handle::EventLoopHandle;
+use libcore_rust::event_loop_handle::{EventLoopHandle, OwnerLoopWeak};
 use libipc_rust::transport::Transport;
 use libmedia_rust::gfx::Size;
 use libmedia_rust::picture_feed::feed_writer::PictureFeedWriter;

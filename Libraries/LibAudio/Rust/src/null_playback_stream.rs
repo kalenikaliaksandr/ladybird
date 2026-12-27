@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::audio_thread::spawn_audio_thread;
 use crate::channel_map::ChannelMap;
 use crate::playback_stream::{AudioDataRequestCallback, OutputState, PlaybackStream, PlaybackStreamRequestCompletion};
 use crate::sample_specification::SampleSpecification;
@@ -12,7 +13,7 @@ use ak::error::Error;
 use ak::time::{Duration, MonotonicTime};
 use std::sync::{Arc, Condvar, Mutex};
 
-const NULL_OUTPUT_SAMPLE_RATE: u32 = 44100;
+pub const NULL_OUTPUT_SAMPLE_SPECIFICATION: SampleSpecification = SampleSpecification::new(44100, ChannelMap::stereo());
 const PERIOD_MS: u32 = 10;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -90,10 +91,7 @@ impl State {
 
     fn start(self: &Arc<Self>, data_request_callback: AudioDataRequestCallback) {
         let state = self.clone();
-        std::thread::Builder::new()
-            .name("Null Audio Output".into())
-            .spawn(move || state.thread_main(data_request_callback))
-            .expect("the null audio output thread to start");
+        spawn_audio_thread("Null Audio Output", move || state.thread_main(data_request_callback));
     }
 
     fn sample_specification(&self) -> SampleSpecification {
@@ -373,7 +371,7 @@ impl NullPlaybackStream {
         data_request_callback: AudioDataRequestCallback,
     ) -> Arc<dyn PlaybackStream> {
         Self::create_with_sample_specification(
-            SampleSpecification::new(NULL_OUTPUT_SAMPLE_RATE, ChannelMap::stereo()),
+            NULL_OUTPUT_SAMPLE_SPECIFICATION,
             initial_output_state,
             target_latency_ms,
             data_request_callback,
