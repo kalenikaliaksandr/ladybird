@@ -13,7 +13,7 @@ use core::ffi::c_void;
 use libjs_rust::api::NAMES;
 use libjs_rust::api::native_steps::PromiseSteps;
 use libjs_rust::api::{
-    Array, DeferGc, Gc, IteratorHint, IteratorRecord, MarkedVec, Object, Realm, RecordedCell, Trace, Value, Vm, call,
+    Array, Gc, IteratorHint, IteratorRecord, MarkedVec, Object, Realm, RecordedCell, Trace, Value, Vm, call,
     get_iterator, iterator_complete, iterator_next, iterator_value,
 };
 
@@ -1575,9 +1575,9 @@ impl ReadableStream {
 
 /// The streams from which script waits for something that the network brings, which keeps them alive although script may
 /// have no way to them.
-pub(crate) fn streams_that_the_network_keeps(_: &DeferGc<'_>, realm: Gc<Realm>) -> Vec<Ref<ReadableStream>> {
+pub(crate) fn streams_that_the_network_keeps(writer: &mut Writer<'_>, realm: Gc<Realm>) -> Vec<Ref<ReadableStream>> {
     let mut streams = Vec::new();
-    for_each_object(|stream: Ref<ReadableStream>| {
+    for_each_object(writer, |_, stream: Ref<ReadableStream>| {
         if stream.realm() == realm
             && stream.next_chunk_is_for() == Some(ChunkIsFor::Script)
             && stream.has_source_in_the_network()

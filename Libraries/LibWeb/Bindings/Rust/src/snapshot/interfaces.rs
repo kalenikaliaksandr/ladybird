@@ -10,8 +10,8 @@ use libjs_rust::api::snapshot::{AnyCell, Class, GcCell, Part, class_of, header, 
 use libjs_rust::api::{CellHeader, EmbedderCell, EmbedderValue, Gc, Object, Realm, Value, Vm};
 use libweb_rust::dom::page_snapshot::is_loading_a_page;
 
+use super::cells;
 use super::groups::GROUPS;
-use super::leftovers::{class_of_embedder_cell, for_each_cell};
 use super::{
     JsLoader, JsWriter, Kind, KindByHand, Loader, Refusal, SnapshotField, Wire, Writer, is_cpp_cell, name_of_cell,
 };
@@ -262,16 +262,20 @@ pub(crate) fn is_of_interface<T: Interface>(cell: Gc<CellHeader>) -> bool {
 }
 
 /// Runs the callback for each live cell of a class.
-pub(crate) fn for_each_embedder_cell<T: EmbedderValue>(mut callback: impl FnMut(Gc<EmbedderCell<T>>)) {
-    for_each_cell(&mut |cell| {
-        if class_of_embedder_cell(cell).is_some_and(|class| core::ptr::eq(class, <EmbedderCell<T> as GcCell>::CLASS)) {
-            // SAFETY: The cell is of the class.
-            callback(unsafe { cell.cast_unchecked() });
-        }
-    });
+pub(crate) fn for_each_embedder_cell<'a, T: EmbedderValue>(
+    writer: &mut Writer<'a>,
+    mut callback: impl FnMut(&mut Writer<'a>, Gc<EmbedderCell<T>>),
+) {
+    for cell in cells::known_cells(writer).embedder_cells_of_class(<EmbedderCell<T> as GcCell>::CLASS) {
+        // SAFETY: The cell is of the class.
+        callback(writer, unsafe { cell.cast_unchecked() });
+    }
 }
 
 /// Runs the callback for each live object of an interface.
-pub(crate) fn for_each_object<T: Interface>(callback: impl FnMut(Ref<T>)) {
-    for_each_embedder_cell::<Wrapped<T>>(callback);
+pub(crate) fn for_each_object<'a, T: Interface>(
+    writer: &mut Writer<'a>,
+    callback: impl FnMut(&mut Writer<'a>, Ref<T>),
+) {
+    for_each_embedder_cell::<Wrapped<T>>(writer, callback);
 }

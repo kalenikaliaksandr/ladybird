@@ -9,11 +9,12 @@
 use libjs_rust::api::{CellHeader, DeferGc, Gc, Realm, Trace, Vm};
 use libweb_rust::dom::bindings::EventTargetCell;
 
+use super::cells::{self, KnownCells};
 use super::groups::GROUPS;
 use super::parts::EventTargetState;
 use super::wrappers::{cell_behind, follow};
 use super::{Field, JsLoader, JsWriter, KindByHand, SnapshotField, Stage, Wire, Writer, after_insertion};
-use super::{Loader, Refusal, Snapshot, leftovers, new_realm_for, page_writer, views};
+use super::{Loader, Refusal, Snapshot, new_realm_for, page_writer, views};
 use crate::bindings::global_object::CppWindow;
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::realm_data::{RealmData, realm_data};
@@ -333,27 +334,27 @@ struct OwnedEventTarget {
 }
 
 /// The event targets that objects of Rust own, by the cells of the objects.
-fn event_targets_by_owner(vm: &Vm, _: &DeferGc<'_>) -> Vec<(Gc<CellHeader>, *const EventTargetCell)> {
+fn event_targets_by_owner(
+    vm: &Vm,
+    _: &DeferGc<'_>,
+    known_cells: &KnownCells<'_>,
+) -> Vec<(Gc<CellHeader>, *const EventTargetCell)> {
     let mut targets = Vec::new();
-    leftovers::for_each_cell(&mut |cell| {
-        // NB: The class of these cells is one of C++.
-        if !super::is_cpp_cell(cell) || super::name_of_cell(cell) != "RustEventTarget" {
-            return;
-        }
+    for cell in known_cells.event_targets() {
         let target: *const EventTargetCell = cell.as_ptr().cast();
         // SAFETY: The name is that of the class of the cell.
         if let Some(owner) = dom_snapshot::owner_of_event_target(on_main_thread(vm), unsafe { &*target }) {
             // SAFETY: An event target keeps its owner alive.
             targets.push((unsafe { Gc::from_non_null(owner.cast()) }, target));
         }
-    });
+    }
     targets
 }
 
 fn event_targets_of_window(writer: &mut Writer<'_>) -> Vec<OwnedEventTarget> {
     let global_object = new_realm_for(writer, writer.realm()).global_object();
     let mut saved = Vec::new();
-    for (owner, target) in event_targets_by_owner(writer.vm(), writer.defer_gc()) {
+    for (owner, target) in event_targets_by_owner(writer.vm(), writer.defer_gc(), &cells::known_cells(writer)) {
         let name = super::name_of_cell(owner);
         let way = views::WAYS_FROM_WINDOW.iter().find(|(class, way)| {
             *class == name && follow(writer.vm(), global_object, way).and_then(cell_behind) == Some(owner)
@@ -383,7 +384,8 @@ fn restore_event_targets(loader: &mut Loader<'_>, saved: Vec<OwnedEventTarget>) 
             .ok_or_else(|| Refusal::new(format!("this build has no {}", way.join("."))))?;
         owners.push((owner, target.state));
     }
-    let targets = event_targets_by_owner(loader.vm(), loader.defer_gc());
+    let known_cells = KnownCells::walk_over_the_heap(loader.defer_gc());
+    let targets = event_targets_by_owner(loader.vm(), loader.defer_gc(), &known_cells);
     for (owner, state) in owners {
         let (_, target) = targets
             .iter()

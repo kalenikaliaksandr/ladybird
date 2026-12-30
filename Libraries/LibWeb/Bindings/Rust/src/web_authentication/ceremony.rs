@@ -348,7 +348,7 @@ pub(crate) struct SavedConditionalRequest {
 impl SavedConditionalRequest {
     pub(crate) fn all_of_page(writer: &mut Writer<'_>) -> Vec<Self> {
         let mut saved = Vec::new();
-        for_each_embedder_cell(|ceremony: PendingCeremonyRef| {
+        for_each_embedder_cell(writer, |writer, ceremony: PendingCeremonyRef| {
             let Some(request) = ceremony
                 .assertion_request
                 .as_ref()

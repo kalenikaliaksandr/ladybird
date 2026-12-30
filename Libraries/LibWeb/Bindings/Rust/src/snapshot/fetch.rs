@@ -164,7 +164,7 @@ pub(super) const GROUP: Group = Group {
         WindowPart {
             name: "streams that script waits for the network with",
             wire: Vec::<Ref<ReadableStream>>::wire,
-            write: |writer, _| streams_that_the_network_keeps(writer.defer_gc(), writer.realm()).write(writer),
+            write: |writer, _| streams_that_the_network_keeps(writer, writer.realm()).write(writer),
             // NB: The task that tells a stream of the end of its transmission keeps it until then.
             read: |loader, wire| Vec::<Ref<ReadableStream>>::read(loader, wire).map(drop),
         },

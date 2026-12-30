@@ -16,6 +16,7 @@ use core::ops::ControlFlow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
+use ak::Utf16FlyString;
 use foldhash::fast::RandomState;
 
 use super::Wire;
@@ -222,6 +223,31 @@ pub struct Builtins<'a> {
     /// How many of `nodes` were walked to have every built-in object of the new realms, rather than those that the
     /// page's realms have as well.
     completed: usize,
+    /// The nodes of the first `indexed` that have such a nature, in their order.
+    by_nature: HashMap<Nature, Vec<u32>, RandomState>,
+    indexed: usize,
+}
+
+/// What objects that has_same_nature() holds for have in common, with the number of their realm.
+#[derive(PartialEq, Eq, Hash)]
+struct Nature {
+    realm: u32,
+    class: usize,
+    function_name: Option<Utf16FlyString>,
+}
+
+impl Nature {
+    fn of(object: Gc<Object>, realm: u32) -> Self {
+        let name_of_native_function = || object.downcast::<NativeFunction>().map(|function| function.name());
+        Self {
+            realm,
+            class: class_of(object).id as usize,
+            function_name: object
+                .downcast::<NativeJavaScriptBackedFunction>()
+                .map(|function| function.shared_data().name())
+                .or_else(name_of_native_function),
+        }
+    }
 }
 
 fn address<T>(cell: Gc<T>) -> usize {
@@ -237,6 +263,8 @@ impl<'a> Builtins<'a> {
             of_page: HashMap::default(),
             changed: Vec::new(),
             completed: 0,
+            by_nature: HashMap::default(),
+            indexed: 0,
         }
     }
 
@@ -511,17 +539,23 @@ impl<'a> Builtins<'a> {
             return false;
         };
         self.complete(vm, self.defer_gc);
+        for (index, node) in self.nodes.iter().enumerate().skip(self.indexed) {
+            let alike = self.by_nature.entry(Nature::of(node.new, node.realm)).or_default();
+            alike.push(index as u32);
+        }
+        self.indexed = self.nodes.len();
         // NB: Some native functions are in several places as an object each. Where more than one of them is displaced,
         //     any of those places tells the objects apart as well as another.
-        let node = self
-            .nodes
-            .iter()
-            .position(|node| node.realm == realm && node.page.is_none() && has_same_nature(page, node.new));
+        let alike = self.by_nature.get(&Nature::of(page, realm)).into_iter().flatten();
+        let node = alike.copied().find(|node| {
+            let node = &self.nodes[*node as usize];
+            node.page.is_none() && has_same_nature(page, node.new)
+        });
         let Some(node) = node else {
             return false;
         };
-        self.nodes[node].page = Some(page);
-        self.of_page.insert(address(page), node as u32);
+        self.nodes[node as usize].page = Some(page);
+        self.of_page.insert(address(page), node);
         true
     }
 

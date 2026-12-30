@@ -28,7 +28,7 @@ use super::parts::EventTargetState;
 use super::views::WayFromSheet;
 use super::{
     Field, JsLoader, JsWriter, KindByHand, Loader, Refusal, Snapshot, SnapshotField, Stage,
-    WINDOW_PROXY as WINDOW_PROXY_KIND, WRAPPER as WRAPPER_KIND, Wire, Writer, after_insertion, interfaces, leftovers,
+    WINDOW_PROXY as WINDOW_PROXY_KIND, WRAPPER as WRAPPER_KIND, Wire, Writer, after_insertion, cells, interfaces,
     name_of_cell, new_realm_for, nodes, to_utf8, views,
 };
 use crate::bindings::conversions::{window_proxy_cell, window_proxy_from_object, window_proxy_of_realm};
@@ -161,18 +161,8 @@ fn way_from_window(
 /// The objects that only show something of the window, a node or a style sheet, and that script changed. The page finds
 /// them again by an attribute, so nothing has to refer to them.
 pub(super) fn changed_views(writer: &mut Writer<'_>) -> Vec<Gc<Object>> {
-    let mut objects = Vec::new();
-    leftovers::for_each_cell(&mut |cell| {
-        if super::is_cpp_cell(cell) || nodes::as_node(cell).is_some() {
-            return;
-        }
-        objects.extend(cell.downcast::<Object>().filter(|object| {
-            host_class_of(object).is_some()
-                && object.shape().realm() == writer.realm()
-                && cell_behind(*object).is_some()
-                && snapshot::may_have_changes(writer, *object)
-        }));
-    });
+    let mut objects: Vec<_> = cells::known_cells(writer).host_objects_of(writer.realm()).collect();
+    objects.retain(|object| cell_behind(*object).is_some() && snapshot::may_have_changes(writer, *object));
     let new_realm = new_realm_for(writer, writer.realm());
     objects.retain(|object| {
         let is_view = |subject: &Subject| !matches!(subject, Subject::Node(_) | Subject::Interface(_));

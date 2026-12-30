@@ -20,6 +20,7 @@
 mod animations;
 mod browser;
 pub(crate) mod canvas;
+mod cells;
 mod channels;
 pub(crate) mod databases;
 mod elements;
@@ -43,10 +44,11 @@ mod window;
 pub(crate) mod workers;
 mod wrappers;
 
-use core::cell::RefCell;
+use core::cell::{OnceCell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use libjs_rust::api::snapshot::{self, Context, Embedder, EmbedderDecision, HiddenObject, Kept, kind_by_hand};
 pub(crate) use libjs_rust::api::snapshot::{
@@ -67,6 +69,8 @@ use crate::bindings::wrapper_world::{extension_world, forget_extension_world};
 use crate::dom::document::CppDocument;
 use libweb_rust::animation_snapshot::{SavedCssAnimations, finish_restoring_css_animations, restore_css_animations};
 use libweb_rust::dom::node_ref::NodeRef;
+
+use cells::KnownCells;
 
 /// What a file that defines a kind needs: `use crate::snapshot::prelude::*;`.
 #[allow(unused_imports, reason = "each kind needs some of it")]
@@ -98,6 +102,8 @@ pub(crate) struct PageWriter<'a> {
     windows: Deferred<'a, Vec<PageWindow>>,
     /// Those of objects that a window has one of, which the record of the window has.
     event_targets_of_windows: HashSet<*const EventTargetCell>,
+    /// The live cells that all windows of the page look for, once one of them did.
+    known_cells: OnceCell<Rc<KnownCells<'a>>>,
     pub(crate) fetch: fetch::FetchWriter<'a>,
 }
 
@@ -106,6 +112,7 @@ impl<'a> PageWriter<'a> {
         Self {
             windows: defer_gc.cover(vec![window]),
             event_targets_of_windows: HashSet::new(),
+            known_cells: OnceCell::new(),
             fetch: fetch::FetchWriter::new(defer_gc),
         }
     }
@@ -603,7 +610,7 @@ pub(crate) fn write_page(vm: &Vm, document: &CppDocument) -> Result<Vec<u8>, Vec
                 writer.js_mut().embedder_state = Kept::new::<PageWriter<'static>>(defer_gc, state);
                 add_roots_of_window(writer, realm);
                 writer.enter_field("kept alive by a standard");
-                for cell in leftovers::objects_kept_by_standards(defer_gc) {
+                for cell in leftovers::objects_kept_by_standards(writer) {
                     writer.reference(cell);
                 }
             },
@@ -633,7 +640,7 @@ pub(crate) fn load_page(vm: &Vm, document: &CppDocument, file: &[u8]) -> Result<
     let realm = document.relevant_settings_object().realm();
     DOCUMENT_TO_LOAD_INTO.set(Some(document.clone()));
     // NB: The steps can have cells that nothing else keeps alive, so the deferral lasts until they ran.
-    DeferGc::scope(vm, |defer_gc| {
+    DeferGc::scope_that_a_failure_never_ends(vm, |defer_gc| {
         let state = workers::load_page_with_workers(|| load_agent(vm, defer_gc, realm, file))?;
         run_steps_once_loaded(vm, realm, state);
         Ok(())

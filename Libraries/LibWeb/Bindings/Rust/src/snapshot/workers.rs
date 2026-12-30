@@ -36,7 +36,7 @@ use super::groups::{GROUPS, object};
 use super::parts::EventTargetState;
 use super::prelude::*;
 use super::window::{self, WindowPart};
-use super::{EMBEDDER, PageWindow, PageWriter, interfaces, leftovers, wrappers};
+use super::{EMBEDDER, PageWindow, PageWriter, cells, interfaces, leftovers, wrappers};
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::environment_settings_object::settings_object_of_realm;
 use crate::bindings::global_object::{window_from_global_object, worker_global_scope_from_global_object};
@@ -251,7 +251,7 @@ impl RestingWorkers {
         let page_of =
             |realm: Gc<Realm>| window_from_global_object(realm.global_object()).map(|window| window.page_id());
         let agents = MarkedVec::new(vm);
-        leftovers::for_each_cell(&mut |cell| {
+        cells::for_each_cell(&mut |cell| {
             if interfaces::is_of_interface::<Worker>(cell) {
                 let worker = object::<Worker>(cell);
                 if page_of(worker.realm()) == page_of(realm)
@@ -596,7 +596,7 @@ fn write_worker(vm: &Vm, global_scope: WorkerGlobalScopeRef) -> Result<SavedAgen
     };
     let world = extension_world(vm, &super::world_to_compare_with());
     let new_realm = super::while_making_realm_to_compare_with(|| realm_of_world_for_worker(vm, world, realm));
-    let file = with_temporary_execution_context(new_realm, || {
+    let write = || {
         snapshot::write_realm_with(
             vm,
             realm,
@@ -611,7 +611,7 @@ fn write_worker(vm: &Vm, global_scope: WorkerGlobalScopeRef) -> Result<SavedAgen
                 let state = PageWriter::new(defer_gc, window);
                 writer.js_mut().embedder_state = Kept::new::<PageWriter<'static>>(defer_gc, state);
                 writer.enter_field("kept alive by a standard");
-                for cell in leftovers::objects_kept_by_standards(defer_gc) {
+                for cell in leftovers::objects_kept_by_standards(writer) {
                     writer.reference(cell);
                 }
                 writer.enter_field("changed by script");
@@ -629,7 +629,8 @@ fn write_worker(vm: &Vm, global_scope: WorkerGlobalScopeRef) -> Result<SavedAgen
                 super::forget_realms_to_compare_with(writer);
             },
         )
-    });
+    };
+    let file = with_temporary_execution_context(new_realm, write);
     Ok(SavedAgent {
         url: SavedBytes(global_scope.url().serialize(ExcludeFragment::No).as_bytes().to_vec()),
         status,
@@ -757,8 +758,9 @@ pub unsafe extern "C" fn web_page_snapshot_load_worker(meeting: *const c_void, g
     snapshot::set_embedder(&EMBEDDER);
     let vm = Vm::of_this_thread();
     let realm = global_scope.relevant_settings_object().realm();
-    DeferGc::scope(vm, |defer_gc| {
-        let loaded = while_workers_load(
+    // NB: The steps can have cells that nothing else keeps alive, so the deferral lasts until they ran.
+    let loaded = DeferGc::scope_that_a_failure_never_ends(vm, |defer_gc| {
+        let state = while_workers_load(
             channels.clone(),
             || super::load_agent(vm, defer_gc, realm, &saved.file.0),
             |loaded| {
@@ -766,12 +768,10 @@ pub unsafe extern "C" fn web_page_snapshot_load_worker(meeting: *const c_void, g
                 meeting.wait_until_over()
             },
         );
-        let goes_on = loaded.is_some();
-        if let Some(state) = loaded {
-            super::run_steps_once_loaded(vm, realm, state);
-        }
-        goes_on
-    })
+        super::run_steps_once_loaded(vm, realm, state.ok_or(())?);
+        Ok::<_, ()>(())
+    });
+    loaded.is_ok()
 }
 
 // The record of the global scope, which the data of its realm stands for.

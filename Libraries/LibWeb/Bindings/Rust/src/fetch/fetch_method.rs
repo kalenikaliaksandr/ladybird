@@ -596,11 +596,10 @@ fn address_of_stream(stream: &ReadableStream) -> usize {
 
 impl SavedAbortStepsOfFetch {
     pub(crate) fn of_stream(writer: &mut Writer<'_>, stream: &ReadableStream) -> Vec<Self> {
-        let defer_gc = writer.defer_gc();
-        let known = page_writer(writer).fetch.abort_steps_of_fetches.get_or_insert_with(|| {
+        if page_writer(writer).fetch.abort_steps_of_fetches.is_none() {
             let mut found = AbortStepsOfFetches::new();
-            for_each_object(|signal: Ref<AbortSignal>| {
-                for (number, streams) in signal.streams_that_fetches_abort(defer_gc) {
+            for_each_object(writer, |writer, signal: Ref<AbortSignal>| {
+                for (number, streams) in signal.streams_that_fetches_abort(writer.defer_gc()) {
                     for (stream, body) in streams.into_iter().zip([BodyOfFetch::Request, BodyOfFetch::Response]) {
                         if let Some(stream) = stream {
                             let steps = found.entry(address_of_stream(&stream)).or_default();
@@ -609,9 +608,11 @@ impl SavedAbortStepsOfFetch {
                     }
                 }
             });
-            found
-        });
-        known.get(&address_of_stream(stream)).cloned().unwrap_or_default()
+            page_writer(writer).fetch.abort_steps_of_fetches = Some(found);
+        }
+        let known = &page_writer(writer).fetch.abort_steps_of_fetches;
+        let steps = known.as_ref().and_then(|known| known.get(&address_of_stream(stream)));
+        steps.cloned().unwrap_or_default()
     }
 
     /// Keeps what the record of a stream has until the stream exists. Both happen in the order of the records.
@@ -671,9 +672,11 @@ pub(crate) fn fetched_bodies_of_loaded_stream(
 /// under way for long is waited for.
 pub(crate) fn promises_of_lost_fetches(writer: &mut Writer<'_>) -> Vec<StoredPromise> {
     // NB: The record of an XMLHttpRequest has what becomes of its fetch, and nobody can tell if there is none.
-    for_each_object(|xhr: Ref<XMLHttpRequest>| page_writer(writer).fetch.know_fetch_of(&xhr.controller_of_request()));
+    for_each_object(writer, |writer, xhr: Ref<XMLHttpRequest>| {
+        page_writer(writer).fetch.know_fetch_of(&xhr.controller_of_request());
+    });
     let mut promises = Vec::new();
-    for_each_embedder_cell(|call: Gc<EmbedderCell<FetchCall>>| {
+    for_each_embedder_cell(writer, |writer, call: Gc<EmbedderCell<FetchCall>>| {
         // NB: Script has the response, or nobody, and nobody can tell what becomes of the body of the latter.
         if let Some(controller) = call.controller.get() {
             page_writer(writer).fetch.know_fetch_of(controller);

@@ -10,24 +10,20 @@ use std::collections::BTreeMap;
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use libjs_rust::api::{CellHeader, DeferGc, Gc, PropertyKey};
+use libjs_rust::api::{CellHeader, Gc, PropertyKey};
 use libweb_rust::dom::bindings::EventTargetCell;
 use libweb_rust::dom::page_snapshot as dom_snapshot;
 
-use libjs_rust::api::snapshot::{Class, ClassId, class_of};
+use libjs_rust::api::snapshot::{ClassId, class_of};
 
 use super::groups::GROUPS;
 use super::prelude::*;
-use super::{PageWriter, name_of_cell, new_realm_for, nodes, views};
+use super::{PageWriter, cells, name_of_cell, new_realm_for, nodes, views};
 use crate::bindings::world::on_main_thread;
 use crate::dom::dom_event_listener::DomEventListener;
 use libweb_rust::dom::page_snapshot::SavedEventTarget;
 
 unsafe extern "C" {
-    fn web_page_snapshot_for_each_cell(
-        context: *mut c_void,
-        callback: unsafe extern "C" fn(*mut c_void, NonNull<c_void>),
-    );
     fn web_page_snapshot_for_each_way_to(
         context: *mut c_void,
         is_target: unsafe extern "C" fn(*mut c_void, NonNull<c_void>) -> bool,
@@ -115,7 +111,7 @@ pub(super) fn refuse_what_nobody_decided_about(writer: &mut Writer<'_>) {
         counts.0 += 1;
         counts.1 += u32::from(is_unmet);
     };
-    for_each_cell(&mut count);
+    cells::for_each_cell(&mut count);
     lost.sort();
     lost.into_iter().for_each(|what| writer.refuse(what));
     let is_made_again = |name: &str| {
@@ -181,34 +177,15 @@ fn state_of(writer: &Writer<'_>, cell: Gc<CellHeader>, name: &str) -> Option<Str
         .and_then(|(_, what_would_be_lost)| what_would_be_lost(cell))
 }
 
-pub(super) fn for_each_cell<F: FnMut(Gc<CellHeader>)>(callback: &mut F) {
-    unsafe extern "C" fn call<F: FnMut(Gc<CellHeader>)>(context: *mut c_void, cell: NonNull<c_void>) {
-        // SAFETY: The context is the callback below, and LibGC passes a live cell.
-        unsafe { (*context.cast::<F>())(Gc::from_non_null(cell.cast())) };
-    }
-    // SAFETY: The callback runs only during the call.
-    unsafe { web_page_snapshot_for_each_cell(core::ptr::from_mut(callback).cast(), call::<F>) };
-}
-
 /// The objects that a standard keeps alive although script has no way to them: observers with something to observe, and
 /// media query lists with listeners.
-pub(super) fn objects_kept_by_standards(_: &DeferGc<'_>) -> Vec<Gc<CellHeader>> {
-    let mut cells = Vec::new();
-    for_each_cell(&mut |cell| {
-        if class_of_embedder_cell(cell).is_some_and(|class| {
-            let mut kept_by_standards = GROUPS.iter().flat_map(|group| group.kept_by_standards);
-            kept_by_standards.any(|kept| core::ptr::eq(class, (kept.class)()) && (kept.is_kept)(cell))
-        }) {
-            cells.push(cell);
-        }
-    });
-    cells
-}
-
-pub(super) fn class_of_embedder_cell(cell: Gc<CellHeader>) -> Option<&'static Class> {
-    if super::is_cpp_cell(cell) || nodes::as_node(cell).is_some() {
-        return None;
-    }
-    let class = class_of(cell);
-    (class.id == ClassId::EmbedderCell).then_some(class)
+pub(super) fn objects_kept_by_standards(writer: &Writer<'_>) -> Vec<Gc<CellHeader>> {
+    let known_cells = cells::known_cells(writer);
+    let kept_by_standards = GROUPS.iter().flat_map(|group| group.kept_by_standards);
+    kept_by_standards
+        .flat_map(|kept| {
+            let cells = known_cells.embedder_cells_of_class((kept.class)()).iter().copied();
+            cells.filter(|cell| (kept.is_kept)(*cell))
+        })
+        .collect()
 }
