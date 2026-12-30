@@ -1,0 +1,6 @@
+freeze
+message of the other page
+promise of the other page
+timer of the other page
+resume
+timer of the frozen page

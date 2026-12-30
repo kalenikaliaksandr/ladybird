@@ -108,6 +108,8 @@ partial interface Document {
     // special event handler IDL attributes that only apply to Document objects
     [LegacyLenientThis] attribute EventHandler onreadystatechange;
     attribute EventHandler onvisibilitychange;
+    attribute EventHandler onfreeze;
+    attribute EventHandler onresume;
 
     // also has obsolete members
 };

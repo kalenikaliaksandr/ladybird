@@ -516,6 +516,12 @@ public:
     Utf16String dump_dom_tree_as_json() const;
 
     bool is_fully_active() const;
+    bool is_frozen() const { return has_lifecycle_flag(RustFFI::DocumentLifecycleFlag::IsFrozen); }
+    bool was_told_to_freeze() const { return has_lifecycle_flag(RustFFI::DocumentLifecycleFlag::WasToldToFreeze); }
+    bool is_firing_resume() const { return has_lifecycle_flag(RustFFI::DocumentLifecycleFlag::FiringResume); }
+    void set_frozen(bool);
+    void fire_freeze_event();
+    void fire_resume_event();
     bool is_active() const;
 
     // To call whenever anything that decides if a document is fully active changes: a navigable's parent, its being

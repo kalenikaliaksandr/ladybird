@@ -511,6 +511,7 @@ unsafe extern "C" {
     safe fn web_internals_disconnect_image_decoder();
     safe fn web_internals_release_memory();
     fn web_internals_gc_async(move_cells: bool, promise: *mut c_void);
+    fn web_internals_freeze_page(window: *mut c_void, milliseconds: u32, promise: *mut c_void) -> bool;
     safe fn web_internals_worker_agent_count() -> u32;
     safe fn web_internals_network_body_pump_count() -> u32;
     safe fn web_internals_speculative_request_count() -> u64;
@@ -4344,6 +4345,22 @@ impl Internals {
 
     pub(crate) fn release_memory(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         web_internals_release_memory();
+        Ok(())
+    }
+
+    pub(crate) fn freeze_page(
+        &self,
+        _: &BrandedCallContext<'_>,
+        promise: StoredPromise,
+        milliseconds: u32,
+    ) -> WebIdlResult<()> {
+        // SAFETY: The window and promise are live. The page traces the timer and its captures.
+        if !unsafe { web_internals_freeze_page(self.window.as_ptr(), milliseconds, promise.raw().as_ptr().cast()) } {
+            return Err(Exception::dom(
+                "InvalidStateError",
+                "The page is not active or is already frozen",
+            ));
+        }
         Ok(())
     }
 

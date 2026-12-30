@@ -58,6 +58,7 @@
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/PaintFacts.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
+#include <LibWeb/Platform/Timer.h>
 #include <LibWeb/PointerLock/PointerLock.h>
 #include <LibWeb/SVG/SVGDecodedImageData.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerGlobalScope.h>
@@ -186,6 +187,8 @@ void Page::visit_edges(GC::Cell::Visitor& visitor)
     visitor.visit(m_offscreen_canvases_pending_placeholder_commit);
 
     visitor.visit(m_unloading_canceled_checks);
+    visitor.visit(m_thaw_timer_for_testing);
+    visitor.visit(m_frozen_documents_for_testing);
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#user-attention
@@ -295,11 +298,23 @@ void Page::update_primary_selection()
 
 void Page::system_focus_changed()
 {
+    // NB: Documents that hear nothing now would not see the key go up either.
+    if (!client().has_focus()) {
+        for (auto const& navigable : hosted_navigables())
+            navigable->release_held_scroll_key();
+    }
+
+    if (auto navigable = hosted_focused_navigable()) {
+        if (auto document = navigable->active_document(); document && document->is_frozen()) {
+            if (!m_focus_before_freeze_change.has_value())
+                m_focus_before_freeze_change = !client().has_focus();
+            return;
+        }
+    }
+
     // The focus ring, the text caret, and selection highlight colors all depend on the window focus state, so every
     // document the page hosts records again, which records the output that read the focus state again.
     for (auto const& navigable : hosted_navigables()) {
-        if (!client().has_focus())
-            navigable->release_held_scroll_key();
         auto document = navigable->active_document();
         if (!document)
             continue;
@@ -317,6 +332,76 @@ void Page::system_focus_changed()
             DOM::RustFFI::rust_html_dispatch_system_focus_events(focused_document.ptr(), client().has_focus());
         }
     }
+}
+
+void Page::tell_of_noted_change_of_system_focus()
+{
+    auto before = exchange(m_focus_before_freeze_change, {});
+    if (before.has_value() && before.value() != client().has_focus())
+        system_focus_changed();
+}
+
+bool Page::freeze_for_testing(u32 milliseconds, WebIDL::Promise& promise)
+{
+    if (!m_frozen_documents_for_testing.is_empty())
+        return false;
+
+    auto& event_loop = HTML::main_thread_event_loop();
+    if (event_loop.running_rendering_task()) {
+        // NB: The rest of the rendering update runs script of its documents.
+        HTML::queue_a_task(HTML::Task::Source::Unspecified, event_loop, nullptr, GC::create_function(heap(), GC::captures(*this, milliseconds, promise), [](Page& page, u32 milliseconds, WebIDL::Promise& promise) {
+            (void)page.freeze_for_testing(milliseconds, promise);
+        }));
+        return true;
+    }
+
+    auto fully_active_documents = [&] {
+        GC::RootVector<GC::Ref<DOM::Document>> documents;
+        for (auto& navigable : hosted_navigables()) {
+            if (auto document = navigable->active_document(); document && document->is_fully_active())
+                documents.append(*document);
+        }
+        return documents;
+    };
+
+    // NB: The rest of a rendering update in flight runs script, and the updates of other pages wait for it.
+    event_loop.finish_rendering_update_in_flight();
+
+    for (auto& document : fully_active_documents()) {
+        if (document->is_fully_active())
+            document->fire_freeze_event();
+    }
+    for (auto& document : fully_active_documents()) {
+        document->set_frozen(true);
+        m_frozen_documents_for_testing.append(document);
+    }
+    if (m_frozen_documents_for_testing.is_empty())
+        return false;
+
+    auto thaw = GC::create_function(heap(), GC::captures(*this, promise), [](Page& page, WebIDL::Promise& promise) {
+        page.thaw_for_testing();
+        HTML::TemporaryExecutionContext execution_context { WebIDL::promise_relevant_settings_object(promise) };
+        WebIDL::resolve_promise(promise);
+    });
+    m_thaw_timer_for_testing = Platform::Timer::create_single_shot(heap(), AK::Duration::from_milliseconds(milliseconds), GC::create_function(heap(), GC::captures(thaw), [](auto& thaw) {
+        // NB: A task of the frozen page would wait for the thaw.
+        HTML::queue_a_task(HTML::Task::Source::Unspecified, HTML::main_thread_event_loop(), nullptr, thaw);
+    }));
+    m_thaw_timer_for_testing->start();
+    return true;
+}
+
+void Page::thaw_for_testing()
+{
+    for (auto& document : m_frozen_documents_for_testing) {
+        if (document->is_fully_active() && document->was_told_to_freeze())
+            document->fire_resume_event();
+    }
+    for (auto& document : m_frozen_documents_for_testing)
+        document->set_frozen(false);
+    m_frozen_documents_for_testing.clear();
+    m_thaw_timer_for_testing = nullptr;
+    tell_of_noted_change_of_system_focus();
 }
 
 void Page::set_focused_navigable(HTML::Navigable& navigable)

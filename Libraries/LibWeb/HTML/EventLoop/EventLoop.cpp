@@ -427,7 +427,7 @@ bool EventLoop::run_one_turn_of_the_processing_model()
         for (auto& window : windows) {
             if (!web_html_window_has_idle_callbacks(*window))
                 continue;
-            if (window->associated_document().hidden()) {
+            if (window->associated_document().hidden() || window->associated_document().is_frozen()) {
                 has_callbacks_of_hidden_document = true;
                 continue;
             }
@@ -460,8 +460,10 @@ bool EventLoop::run_one_turn_of_the_processing_model()
             // Implemented in EventLoop::compute_deadline()
 
             // 3. For each win of the same-loop windows for this event loop, perform the start an idle period algorithm for win with the following step: return the result of calling computeDeadline, coarsened given win's relevant settings object's cross-origin isolated capability. [REQUESTIDLECALLBACK]
-            for (auto& window : windows)
-                web_html_window_start_an_idle_period(*window);
+            for (auto& window : windows) {
+                if (!window->associated_document().is_frozen())
+                    web_html_window_start_an_idle_period(*window);
+            }
             has_runnable_tasks = m_task_queue->has_runnable_tasks();
         }
     }
@@ -978,7 +980,7 @@ static void record_last_remembered_sizes_in_flown_layout_of(DOM::Document& docum
 // NB: The documents step 3 of update the rendering keeps.
 static bool is_renderable(DOM::Document const& document)
 {
-    if (!document.is_fully_active())
+    if (!document.is_fully_active() || document.is_frozen())
         return false;
 
     // doc is render-blocked;
@@ -2244,6 +2246,7 @@ TaskID queue_global_task(HTML::Task::Source source, EnvironmentSettingsObject& g
 extern "C" {
 void web_html_queue_a_microtask(GC::Function<void()>&, DOM::Document const* decoded_svg_document);
 void web_html_perform_a_microtask_checkpoint();
+bool web_html_document_is_frozen(EnvironmentSettingsObject&, bool checking_script);
 void web_html_run_microtask_steps(GC::Function<void()>&, DOM::Document const* decoded_svg_document);
 void web_html_notify_about_rejected_promises(EventLoop&);
 void web_html_notify_about_rejected_promises_of_settings_object(EnvironmentSettingsObject&);
@@ -2283,6 +2286,14 @@ void web_html_run_microtask_steps(GC::Function<void()>& steps, DOM::Document con
 void web_html_notify_about_rejected_promises(EventLoop& event_loop)
 {
     event_loop.notify_about_rejected_promises();
+}
+
+bool web_html_document_is_frozen(EnvironmentSettingsObject& settings, bool checking_script)
+{
+    auto document = settings.responsible_document();
+    if (!document || !document->is_frozen())
+        return false;
+    return !checking_script || (Window::in_test_mode() && !document->is_firing_resume());
 }
 
 void web_html_flush_rendering_pending()

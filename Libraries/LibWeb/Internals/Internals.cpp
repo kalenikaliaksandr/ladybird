@@ -1280,6 +1280,7 @@ void web_internals_gc();
 void web_internals_gc_young();
 void web_internals_release_memory();
 void web_internals_gc_async(bool move_cells, WebIDL::Promise&);
+bool web_internals_freeze_page(HTML::Window&, u32 milliseconds, WebIDL::Promise&);
 u32 web_internals_worker_agent_count();
 u32 web_internals_network_body_pump_count();
 u64 web_internals_speculative_request_count();
@@ -2085,6 +2086,11 @@ void web_internals_release_memory()
 {
     HTML::main_thread_event_loop().release_rendering_of_hidden_documents();
     GC::Heap::the().collect_garbage_and_return_memory_to_system();
+}
+
+bool web_internals_freeze_page(HTML::Window& window, u32 milliseconds, WebIDL::Promise& promise)
+{
+    return window.page().freeze_for_testing(milliseconds, promise);
 }
 
 void web_internals_gc_async(bool move_cells, WebIDL::Promise& promise)

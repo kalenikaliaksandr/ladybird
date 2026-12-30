@@ -965,6 +965,10 @@ libsnapshot_rust::state_bits! {
         CompletelyLoadedIsDeferred = 1 << 3, quiet "DocumentLoads";
         /// https://html.spec.whatwg.org/multipage/semantics.html#will-declaratively-refresh
         WillDeclarativelyRefresh = 1 << 4, saved "will declaratively refresh";
+        IsFrozen = 1 << 5, made_again "a loaded page is held frozen until it goes on";
+        /// Whether the page got the freeze event, so that it gets the resume event when it goes on.
+        WasToldToFreeze = 1 << 8, saved "was told to freeze";
+        FiringResume = 1 << 9, quiet "StepRuns Resume";
     }
 }
 

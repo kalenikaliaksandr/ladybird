@@ -1329,6 +1329,31 @@ bool Document::is_fully_active() const
     return RustFFI::rust_dom_document_is_fully_active(this);
 }
 
+extern "C" void web_html_document_frozen_changed(bool);
+
+void Document::set_frozen(bool frozen)
+{
+    if (is_frozen() == frozen)
+        return;
+    RustFFI::rust_html_set_frozen(this, frozen);
+    web_html_document_frozen_changed(frozen);
+    if (frozen)
+        return;
+    HTML::main_thread_event_loop().schedule();
+    // NB: The rendering updates of other documents went by without this one.
+    page().client().request_frame();
+}
+
+void Document::fire_freeze_event()
+{
+    RustFFI::rust_html_fire_freeze_event(this);
+}
+
+void Document::fire_resume_event()
+{
+    RustFFI::rust_html_fire_resume_event(this);
+}
+
 void Document::invalidate_full_activity()
 {
     RustFFI::rust_dom_document_invalidate_full_activity();
@@ -1581,6 +1606,8 @@ void Document::run_lifecycle_operation(RustFFI::DocumentLifecycleOperation opera
         HTML::main_thread_event_loop().task_queue().remove_tasks_matching([this](auto& task) {
             return task.document() == this && !task.is_kept_while_unrunnable();
         });
+        // NB: Nothing thaws a document that is gone.
+        set_frozen(false);
         return;
     case DestroyNavigablesOfContainers:
         destroy_navigables_of_containers();

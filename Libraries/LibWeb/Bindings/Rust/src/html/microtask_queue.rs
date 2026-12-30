@@ -53,6 +53,7 @@ unsafe extern "C" {
 
     /// Flushes the rendering stats that the stats log keeps pending.
     fn web_html_flush_rendering_pending();
+    fn web_html_document_is_frozen(settings: *mut c_void, checking_script: bool) -> bool;
 
     /// The responsible document of the settings object if it is a decoded SVG document, and otherwise null.
     fn web_html_decoded_svg_responsible_document(settings_object: *mut c_void) -> *mut c_void;
@@ -230,6 +231,51 @@ pub(crate) fn queue_microtask(vm: &Vm, global_realm: Gc<Realm>, callback: Callba
     );
 }
 
+impl Microtask {
+    fn is_frozen(&self, vm: &Vm) -> bool {
+        let realm = match self {
+            Self::PromiseJob(job) => job.realm,
+            Self::Callback(task) => task.callback.callback_realm(),
+            Self::Steps(task) => task.realm,
+            Self::CppSteps(_) | Self::NotifyMutationObservers => return false,
+        };
+        realm_is_of_frozen_document(vm, realm)
+    }
+}
+
+/// Whether script of the realm has to wait until its document thaws.
+pub(crate) fn realm_is_of_frozen_document(vm: &Vm, realm: Gc<Realm>) -> bool {
+    if agent_data(vm).frozen_documents.get() == 0 {
+        return false;
+    }
+    let settings = settings_object_of_realm(vm, realm);
+    // SAFETY: The realm keeps its settings object alive.
+    unsafe { web_html_document_is_frozen(settings.as_ptr(), false) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn web_html_document_frozen_changed(frozen: bool) {
+    let vm = Vm::of_this_thread();
+    let data = agent_data(vm);
+    let count = &data.frozen_documents;
+    if frozen {
+        count.set(count.get() + 1);
+        return;
+    }
+    count.set(count.get() - 1);
+
+    let mut held = data.frozen_microtasks.borrow_mut(vm);
+    for _ in 0..held.len() {
+        let task = held.pop_front().expect("each held microtask is visited once");
+        if task.is_frozen(vm) {
+            held.push_back(task);
+        } else {
+            queue_a_microtask(vm, task);
+        }
+    }
+    data.mutation_observers.did_thaw_document(vm);
+}
+
 fn run_microtask(vm: &Vm, microtask: Microtask) {
     match microtask {
         Microtask::PromiseJob(job) => {
@@ -305,8 +351,16 @@ fn run_promise_job(vm: &Vm, job: &PromiseJobMicrotask) {
 }
 
 /// Stops the process if a script or a callback starts where LibWeb forbids script, in an HTML::ForbidScript scope.
-pub(crate) fn verify_script_is_allowed(vm: &Vm) {
+#[track_caller]
+pub(crate) fn verify_script_is_allowed(vm: &Vm, settings: &CppEnvironmentSettingsObject, caller: &str) {
     let data = agent_data(vm);
+    if data.frozen_documents.get() != 0 {
+        // SAFETY: The script or callback keeps the settings object alive.
+        assert!(
+            !unsafe { web_html_document_is_frozen(settings.as_ptr(), true) },
+            "{caller} started script in a frozen document"
+        );
+    }
     let state = data.event_loop().checkpoint_state();
     assert_eq!(
         state.script_forbidden_depth.get(),
@@ -353,6 +407,10 @@ pub(crate) fn perform_a_microtask_checkpoint(vm: &Vm) {
             break;
         };
         state.microtask_queue_size.set(state.microtask_queue_size.get() - 1);
+        if oldest_microtask.is_frozen(vm) {
+            data.frozen_microtasks.borrow_mut(vm).push_back(oldest_microtask);
+            continue;
+        }
 
         // 2. Set the event loop's currently running task to oldestMicrotask.
         // NB: C++ finds the id of the microtask, and its timer nesting level, from the state.

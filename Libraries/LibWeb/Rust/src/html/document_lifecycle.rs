@@ -360,6 +360,38 @@ fn update_the_visibility_state(main_thread: &mut MainThread<'_>, document: NodeR
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn rust_html_set_frozen(document: EntryNode<'_>, frozen: bool) {
+    let (_main_thread, document) = document.enter();
+    document
+        .document_core()
+        .set_lifecycle_flag(DocumentLifecycleFlag::IsFrozen, frozen);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_fire_freeze_event(document: EntryNode<'_>) {
+    let (mut main_thread, document) = document.enter();
+    let core = document.document_core();
+    if core.has_lifecycle_flag(DocumentLifecycleFlag::WasToldToFreeze) {
+        return;
+    }
+    core.set_lifecycle_flag(DocumentLifecycleFlag::WasToldToFreeze, true);
+    fire_an_event(&mut main_thread, document, ak::fly_string_raw!("freeze"), 0);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_fire_resume_event(document: EntryNode<'_>) {
+    let (mut main_thread, document) = document.enter();
+    let core = document.document_core();
+    if !core.has_lifecycle_flag(DocumentLifecycleFlag::WasToldToFreeze) {
+        return;
+    }
+    core.set_lifecycle_flag(DocumentLifecycleFlag::WasToldToFreeze, false);
+    core.set_lifecycle_flag(DocumentLifecycleFlag::FiringResume, true);
+    fire_an_event(&mut main_thread, document, ak::fly_string_raw!("resume"), 0);
+    core.set_lifecycle_flag(DocumentLifecycleFlag::FiringResume, false);
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn rust_html_update_the_visibility_state(document: EntryNode<'_>, visibility_state: u8) {
     let (mut main_thread, document) = document.enter();
     update_the_visibility_state(&mut main_thread, document, visibility_state);

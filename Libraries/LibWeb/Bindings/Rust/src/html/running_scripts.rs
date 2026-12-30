@@ -88,7 +88,7 @@ pub(crate) fn run_a_classic_script(
 
     // FIXME: 3. Record classic script execution start time given script.
 
-    verify_script_is_allowed(vm);
+    verify_script_is_allowed(vm, &settings, "run_a_classic_script");
 
     // 4. Prepare to run script given settings.
     prepare_to_run_script(vm, &settings);
@@ -334,7 +334,7 @@ pub(crate) fn run_a_module_script(vm: &Vm, script: NonNull<c_void>, prevent_erro
 
     // FIXME: 3. Record module script execution start time given script.
 
-    verify_script_is_allowed(vm);
+    verify_script_is_allowed(vm, &settings, "run_a_module_script");
 
     // 4. Prepare to run script given settings.
     prepare_to_run_script(vm, &settings);

@@ -124,6 +124,7 @@ use super::node_core::DOCUMENT_EDITING_HAS_COMMAND_OVERRIDES;
 use super::node_core::DOCUMENT_IS_HTML_DOCUMENT;
 use super::node_core::DOCUMENT_OPEN_WRITE_LIMIT_REACHED;
 use super::node_core::DocumentCell;
+use super::node_core::DocumentLifecycleFlag;
 use super::node_core::DocumentLoadTimingInfo;
 use super::node_core::DocumentLoadingFlag;
 use super::node_core::DocumentReadyState;
@@ -229,7 +230,6 @@ use crate::compositor::connection::CompositorConnection;
 use crate::css::state_invalidation::invalidate_after_validity_change;
 use crate::dom::document::is_active;
 use crate::dom::editability;
-use crate::dom::node_core::DocumentLifecycleFlag;
 pub use crate::dom::trace::InterfaceObjectRef;
 use crate::html::accessibility_testing;
 use crate::html::accessible_name;
@@ -818,6 +818,13 @@ pub fn owner_document(cx: impl OnMainThread, this: &NodeCell) -> Option<NodeRef>
         return None;
     }
     Some(node.document())
+}
+
+/// Whether script of the node's document has to wait until the document thaws.
+pub fn is_in_frozen_document(cx: impl OnMainThread, this: &NodeCell) -> bool {
+    node(cx, this)
+        .document_core()
+        .has_lifecycle_flag(DocumentLifecycleFlag::IsFrozen)
 }
 
 /// https://dom.spec.whatwg.org/#dom-node-getrootnode

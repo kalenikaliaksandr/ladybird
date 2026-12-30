@@ -77,6 +77,7 @@ namespace Web::HTML::EventNames {
     __ENUMERATE_HTML_EVENT(focusin)                          \
     __ENUMERATE_HTML_EVENT(focusout)                         \
     __ENUMERATE_HTML_EVENT(formdata)                         \
+    __ENUMERATE_HTML_EVENT(freeze)                           \
     __ENUMERATE_HTML_EVENT(fullscreenchange)                 \
     __ENUMERATE_HTML_EVENT(fullscreenerror)                  \
     __ENUMERATE_HTML_EVENT(gatheringstatechange)             \

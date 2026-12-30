@@ -1,0 +1,30 @@
+<!doctype html>
+<script src="../include.js"></script>
+<script>
+    promiseTest(async () => {
+        const log = [];
+        document.onfreeze = () => log.push("freeze");
+        document.onresume = () => log.push("resume");
+
+        const otherPage = window.open("about:blank");
+        otherPage.log = log;
+        otherPage.eval(`
+            const channel = new MessageChannel();
+            channel.port1.onmessage = async () => {
+                log.push("message of the other page");
+                await null;
+                log.push("promise of the other page");
+                setTimeout(() => log.push("timer of the other page"), 0);
+            };
+            channel.port2.postMessage(null);
+        `);
+        const ownTimer = new Promise(resolve => setTimeout(() => {
+            log.push("timer of the frozen page");
+            resolve();
+        }, 0));
+        await internals.freezePage(300);
+        await ownTimer;
+        for (const entry of log) println(entry);
+        otherPage.close();
+    });
+</script>

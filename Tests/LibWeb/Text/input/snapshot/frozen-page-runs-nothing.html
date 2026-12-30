@@ -1,0 +1,64 @@
+<!doctype html>
+<script src="../include.js"></script>
+<script>
+    promiseTest(async () => {
+        internals.setPageFocus(true);
+        const socket = new WebSocket(`ws://localhost:${internals.getEchoServerPort()}/`);
+        await new Promise((resolve, reject) => {
+            socket.onopen = resolve;
+            socket.onerror = reject;
+        });
+
+        const log = [];
+        document.onfreeze = () => log.push("freeze");
+        document.onresume = () => log.push("resume");
+        const record = (name, subscribe) => new Promise((resolve, reject) => {
+            subscribe(() => {
+                log.push(name);
+                resolve(name);
+            }, reject);
+        });
+        const channel = new MessageChannel();
+        const work = [
+            record("timer", done => setTimeout(done, 0)),
+            record("first message", done => channel.port1.onmessage = event => {
+                if (event.data === 1) done();
+            }),
+            record("second message", done => channel.port1.addEventListener("message", event => {
+                if (event.data === 2) done();
+            })),
+            record("database", (done, reject) => {
+                const request = indexedDB.open("freeze");
+                request.onsuccess = () => {
+                    request.result.close();
+                    done();
+                };
+                request.onerror = () => reject(request.error);
+            }),
+            record("socket", done => socket.onmessage = done),
+            record("native promise", done => internals.gcAsync(true).then(done)),
+            record("microtask", done => queueMicrotask(done)),
+            record("mutation", done => {
+                const element = document.createElement("div");
+                new MutationObserver(done).observe(element, { attributes: true });
+                element.title = "changed";
+            }),
+            record("animation", done => requestAnimationFrame(done)),
+            record("focus", done => window.addEventListener("blur", done, { once: true })),
+        ];
+        socket.send("echo");
+        channel.port2.postMessage(1);
+        channel.port2.postMessage(2);
+        const thawed = internals.freezePage(50);
+        internals.setPageFocus(false);
+        await thawed;
+        const completed = await Promise.all(work);
+        println(log.slice(0, 2).join(", "));
+        println(`Messages in order: ${log.indexOf("first message") < log.indexOf("second message")}`);
+        println(`After resume: ${completed.filter(name => log.indexOf(name) > log.indexOf("resume")).join(", ")}`);
+        socket.close();
+        channel.port1.close();
+        channel.port2.close();
+        internals.setPageFocus(true);
+    });
+</script>

@@ -241,7 +241,7 @@ impl CallbackTypeData {
             ));
         }
 
-        verify_script_is_allowed(vm);
+        verify_script_is_allowed(vm, &relevant_settings, "CallbackTypeData::prepare_to_run");
 
         // Prepare to run script with relevant settings.
         prepare_to_run_script(vm, &relevant_settings);

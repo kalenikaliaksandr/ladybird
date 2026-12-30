@@ -252,6 +252,10 @@ public:
 
     // Brings the layout of the document with the focus up to date.
     InputMethodState input_method_state();
+
+    void tell_of_noted_change_of_system_focus();
+    bool freeze_for_testing(u32 milliseconds, WebIDL::Promise&);
+    void thaw_for_testing();
     void focused_navigable_changed_in_another_page(HTML::CrossProcessId);
     void navigable_document_destroyed(Badge<DOM::Document>, HTML::LocalNavigable&);
 
@@ -611,6 +615,9 @@ private:
     GC::Ref<GC::ForeignCell> m_state;
 
     GC::Weak<HTML::Navigable> m_focused_navigable;
+    Optional<bool> m_focus_before_freeze_change;
+    Vector<GC::Ref<DOM::Document>> m_frozen_documents_for_testing;
+    GC::Ptr<Platform::Timer> m_thaw_timer_for_testing;
 
     struct MousePointer {
         EventHandler& event_handler;

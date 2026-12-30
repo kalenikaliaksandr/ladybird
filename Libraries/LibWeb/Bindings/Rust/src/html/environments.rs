@@ -110,6 +110,9 @@ pub(crate) struct AgentData {
     event_loop: Option<EventLoopOfAgent>,
     /// The microtask queue of the agent's event loop, https://html.spec.whatwg.org/multipage/webappapis.html#microtask-queue
     pub(crate) microtask_queue: GcRefCell<VecDeque<Microtask>>,
+    #[gc(untraced)]
+    pub(crate) frozen_documents: Cell<usize>,
+    pub(crate) frozen_microtasks: GcRefCell<VecDeque<Microtask>>,
     /// https://html.spec.whatwg.org/multipage/webappapis.html#backup-incumbent-settings-object-stack
     // NB: The spec gives every event loop one. An agent has one event loop, so its stack is kept here.
     backup_incumbent_settings_object_stack: GcRefCell<Vec<BackupIncumbent>>,

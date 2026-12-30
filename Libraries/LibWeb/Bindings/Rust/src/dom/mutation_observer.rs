@@ -38,7 +38,7 @@ use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::node::node_of;
 use crate::dom::node_list::create_static_node_list;
 use crate::html::environments::agent_data;
-use crate::html::microtask_queue::queue_a_microtask_to_notify_mutation_observers;
+use crate::html::microtask_queue::{queue_a_microtask_to_notify_mutation_observers, realm_is_of_frozen_document};
 
 /// What a similar-origin window agent keeps for the mutation observers and the slots of its nodes.
 #[derive(Default, Trace)]
@@ -84,6 +84,13 @@ impl MutationObserversOfAgent {
         // 3. Queue a microtask to notify mutation observers.
         queue_a_microtask_to_notify_mutation_observers(vm);
     }
+
+    /// Notifies about what happened in a frozen document, which waited for it to thaw.
+    pub(crate) fn did_thaw_document(&self, vm: &Vm) {
+        if !self.pending_mutation_observers.borrow().is_empty() || !self.signal_slots.borrow().is_empty() {
+            self.queue_a_mutation_observer_microtask(vm);
+        }
+    }
 }
 
 // https://dom.spec.whatwg.org/#notify-mutation-observers
@@ -97,21 +104,30 @@ pub(crate) fn notify_mutation_observers(vm: &Vm) {
     // 2. Let notifyList be the result of sorting the surrounding agent’s pending mutation observers in ascending order,
     //    with a being less than b if a’s creation index is less than b’s creation index.
     // 3. Empty the surrounding agent’s pending mutation observers.
+    // NB: The observers and slots of a frozen document stay until it thaws.
     let notify_list = MarkedVec::new(vm);
     {
         let mut pending_mutation_observers = surrounding_agent.pending_mutation_observers.borrow_mut(vm);
         pending_mutation_observers.sort_unstable_by_key(|observer| observer.creation_index);
-        for observer in pending_mutation_observers.drain(..) {
-            notify_list.push(observer);
-        }
+        pending_mutation_observers.retain(|observer| {
+            if realm_is_of_frozen_document(vm, observer.callback.callback_realm()) {
+                return true;
+            }
+            notify_list.push(*observer);
+            false
+        });
     }
 
     // 4. Let signalSet be a clone of the surrounding agent’s signal slots.
     // 5. Empty the surrounding agent’s signal slots.
     let signal_set = MarkedVec::new(vm);
-    for slot in surrounding_agent.signal_slots.borrow_mut(vm).drain(..) {
-        signal_set.push(node_of(node_cell(&slot)));
-    }
+    surrounding_agent.signal_slots.borrow_mut(vm).retain(|slot| {
+        if dom_bindings::is_in_frozen_document(on_main_thread(vm), node_cell(slot)) {
+            return true;
+        }
+        signal_set.push(node_of(node_cell(slot)));
+        false
+    });
 
     // 6. For each mo of notifyList:
     for observer in notify_list.values().iter().copied() {

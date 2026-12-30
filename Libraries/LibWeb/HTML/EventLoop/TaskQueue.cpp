@@ -76,7 +76,7 @@ void TaskQueue::add(GC::Ref<Task> task)
 bool TaskQueue::is_runnable_now(Task const& task) const
 {
     auto const* document = task.document();
-    return Task::is_runnable_with_document(document) && !m_event_loop->holds_tasks_of(document);
+    return Task::is_runnable_with_document(document) && !(document && document->is_frozen()) && !m_event_loop->holds_tasks_of(document);
 }
 
 // Whether a rendering task lets the tasks behind it go first until the rendering update in flight has gone on.
