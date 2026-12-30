@@ -241,7 +241,7 @@ void hub_create_view(Arguments::CreateView& arguments, void* reply)
     if (request.restore_extension_values_from.has_value())
         WebView::ExtensionPlaces::release_session_values(*request.restore_extension_values_from, false, view->view_id());
     else if (request.duplicate.has_value())
-        view->copy_tab_state_from(request.duplicate->view_id, request.duplicate->discarded);
+        view->copy_tab_state_from(*request.duplicate);
     return respond(reply, view->view_id(), view->current_state());
 }
 
@@ -435,30 +435,11 @@ bool hub_view_restore_session_history_from_snapshot(View* view, Arguments::ViewR
     return view && !view->restore_session_history_from_snapshot(move(snapshot)).is_error();
 }
 
-bool hub_view_keep_state_for_discarding(View* view, u64 generation, u64* id)
-{
-    auto state = view->keep_state_for_discarding(generation);
-    if (!state.has_value())
-        return false;
-    *id = *state;
-    return true;
-}
-
-void hub_view_decline_discard(View* view, u64 generation)
-{
-    view->did_decline_discard(generation);
-}
-
 void hub_view_unload_by_user_check(View* view, void* reply)
 {
     if (!view)
         return respond(reply, Optional<Vector<u64>> {});
     return respond(reply, view->other_tabs_to_unload_by_user(MonotonicTime::now()));
-}
-
-void hub_forget_state_of_discarded_tab(u64 discarded_tab_state_id)
-{
-    WebView::ViewImplementation::forget_state_of_discarded_tab(discarded_tab_state_id);
 }
 
 void hub_release_held_navigation(Arguments::ReleaseHeldNavigation& arguments)

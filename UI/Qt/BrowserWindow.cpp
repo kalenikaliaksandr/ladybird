@@ -970,8 +970,8 @@ void BrowserWindow::duplicate_tab(Tab& source_tab, Web::HTML::ActivateTab activa
 
     auto batch = batch_reports_to_hub();
     InitialTabState state;
-    if (auto source_id = source_tab.last_view_id(); !history_step.has_value() && source_id.has_value())
-        state.duplicate = Hub::TabToDuplicate { *source_id, !source_tab.is_loaded() };
+    if (!history_step.has_value() && source_tab.is_loaded())
+        state.duplicate = source_tab.view().view_id();
     cancel_window_close_preflight();
     // A retry only has the source view ID. If the source closes first, the new tab
     // would get its history without its session storage or extension values.
@@ -1046,7 +1046,6 @@ Tab& BrowserWindow::create_restored_tab(RestoredSessionTab const& restored, int 
             .title = entry.has_value() && entry->title.has_value() ? qstring_from_ak_string(*entry->title) : qstring_from_ak_string(restored.url.serialize()),
             .favicon = favicon_for_unloaded_tab(restored.url, entry),
             .history = {},
-            .discarded_tab_state_id = {},
             .first_load = {},
         };
         auto* tab = new Tab(this, AK::move(deferred_tab));
@@ -1227,7 +1226,6 @@ Tab& BrowserWindow::create_deferred_tab(Variant<URL::URL, Web::HTML::PreparedNav
         .title = entry.has_value() && entry->title.has_value() ? qstring_from_ak_string(*entry->title) : qstring_from_ak_string(url.serialize()),
         .favicon = favicon_for_unloaded_tab(url, entry),
         .history = {},
-        .discarded_tab_state_id = {},
         .first_load = AK::move(first_load),
     };
     auto& tab = insert_new_tab(*new Tab(this, AK::move(deferred_tab)), Web::HTML::ActivateTab::No, location, {});
@@ -1684,7 +1682,7 @@ bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for
         if (tab == m_current_tab && tab->is_loaded() && tab->view().tab_successor().has_value()) {
             auto successor = *tab->view().tab_successor();
             for (int i = 0; i < m_tabs_container->count(); ++i) {
-                if (auto* next = tab_at(i); next && next->last_view_id() == successor) {
+                if (auto* next = tab_at(i); next && next->is_loaded() && next->view().view_id() == successor) {
                     m_tabs_container->set_current_index(i);
                     break;
                 }
@@ -1717,68 +1715,6 @@ bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for
     return true;
 }
 
-// A discarded tab stands in the tab strip as one that a restored session hasn't loaded yet, which it is replaced with.
-// Closing the tab's view closes its pages, and so lets the processes that hosted them exit if they host nothing else.
-void BrowserWindow::discard_tab(Tab& tab, u64 generation)
-{
-    // NB: The Hub decides which tabs to discard. The user may have selected or pinned the tab while the request was on
-    //     its way, or its window may have stopped keeping its history, which the Hub learns of soon after. A tab that
-    //     reviews a report would lose the report, which only its page holds, and one with an unfinished edit of its
-    //     address would lose the edit.
-    auto index = tab_index(&tab);
-    if (index < 0 || &tab == m_current_tab || !tab.may_be_discarded()) {
-        tab.view().decline_discard(generation);
-        return;
-    }
-
-    // NB: The Hub has the final say, as the tab may have started to do something the user would miss since it asked.
-    auto discarded_tab_state_id = tab.view().keep_state_for_discarding(generation);
-    if (!discarded_tab_state_id.has_value())
-        return;
-
-    auto history = tab.view().session_history_snapshot();
-    if (!history.has_value()) {
-        WebContentView::forget_state_of_discarded_tab(*discarded_tab_state_id);
-        tab.view().decline_discard(generation);
-        return;
-    }
-
-    DeferredTab deferred_tab {
-        .session_tab_id = *tab.session_tab_id(),
-        .url = tab.url(),
-        .title = tab.page_title(),
-        .favicon = tab.favicon(),
-        .history = history.release_value(),
-        .discarded_tab_state_id = discarded_tab_state_id,
-        .allow_scripts_to_close = tab.view().allows_scripts_to_close(),
-        .first_load = {},
-        .extension_values = keep_tab_values(tab),
-    };
-    auto* discarded_tab = new Tab(this, AK::move(deferred_tab));
-    discarded_tab->set_needs_attention(tab.needs_attention());
-    // NB: The tab that stands in for the discarded one takes its place among the tabs that the window and other tabs
-    //     refer to, such as the background tabs opened from the current tab, which new ones open after.
-    for (auto& background_tab : m_background_tabs_from_current_tab) {
-        if (background_tab == &tab)
-            background_tab = discarded_tab;
-    }
-    for (int i = 0; i < m_tabs_container->count(); ++i) {
-        if (auto* other_tab = m_tabs_container->tab(i))
-            other_tab->did_replace_tab(tab, *discarded_tab);
-    }
-
-    uninitialize_tab(&tab);
-    {
-        auto batch = batch_reports_to_hub();
-        m_tabs_container->replace_tab(index, discarded_tab);
-        report_window_to_hub();
-    }
-    initialize_tab(discarded_tab);
-    tab_title_changed(index, discarded_tab->title());
-    tab_favicon_changed(index, discarded_tab->favicon());
-    tab.deleteLater();
-}
-
 // The current tab is unloaded once another tab is selected, which must not be one the process also hosts, as the tab
 // would keep the process.
 // NB: An unloaded tab is never selected for this, as nothing tells which process it would load into.
@@ -1786,7 +1722,7 @@ static Optional<int> tab_to_select_when_unloading(BrowserWindow& window, int ind
 {
     auto is_hosted_elsewhere = [&](int candidate) {
         auto* tab = window.tab_at(candidate);
-        return tab->is_loaded() && !other_view_ids.contains_slow(tab->view().view_id());
+        return !tab->is_unloaded() && !other_view_ids.contains_slow(tab->view().view_id());
     };
     for (int distance = 1; distance < window.tab_count(); ++distance) {
         if (index + distance < window.tab_count() && is_hosted_elsewhere(index + distance))
@@ -1997,7 +1933,6 @@ public:
         : m_remaining_tabs(AK::move(tabs))
         , m_destination_tab(&destination_tab)
     {
-        connect(&widget, &TabWidget::tab_replaced, this, &TabCloseOperation::did_replace_tab);
         connect(widget.tab_bar(), &TabBar::selection_changed, this, [this] { m_should_restore_selection = false; });
     }
 
@@ -2075,14 +2010,6 @@ private:
             });
             return;
         }
-    }
-
-    void did_replace_tab(Tab& old_tab, Tab& new_tab)
-    {
-        if (m_destination_tab == &old_tab)
-            m_destination_tab = &new_tab;
-        if (auto it = m_remaining_tabs.find(&old_tab); it != m_remaining_tabs.end())
-            *it = &new_tab;
     }
 
     void restore_selection(BrowserWindow& window)

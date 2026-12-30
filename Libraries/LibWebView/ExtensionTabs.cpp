@@ -526,18 +526,6 @@ static void send_changed_successors()
     });
 }
 
-void keep_tab_links(u64 tab_id)
-{
-    FFI::web_extensions_window_model_keep_tab_links(&window_model(), tab_id);
-}
-
-void release_tab_links(u64 tab_id, Optional<u64> replacement)
-{
-    FFI::web_extensions_window_model_release_tab_links(&window_model(), tab_id, replacement.value_or(0));
-    send_changed_successors();
-    send_changed_openers();
-}
-
 // What the Hub does as the placement of tabs changes, with the events of the change.
 static void placement_did_change(Vector<FFI::FfiPlacementEvent> events, DeliverEvents when = DeliverEvents::Now)
 {
@@ -1053,6 +1041,16 @@ void play_ui_for_testing(ViewImplementation& view, StringView action, StringView
     }
     if (action == "window-report"sv) {
         report_window_for_testing(view, json, move(answer));
+        return;
+    }
+    if (action == "tab-unload"sv) {
+        auto id = json.to_number<u64>();
+        auto tab = id.has_value() ? ViewImplementation::find_view_by_id(*id) : Optional<ViewImplementation&> {};
+        if (!tab.has_value() || !tab->has_traversable() || &*tab == &view) {
+            answer("No such background tab"_string);
+            return;
+        }
+        tab->request_discard(ViewImplementation::DiscardReason::UserRequest, [answer = move(answer)] { answer({}); });
         return;
     }
     if (action == "tab-placement-hold"sv) {
@@ -1746,7 +1744,7 @@ private:
 
     void start()
     {
-        m_view->end_extension_discard();
+        m_view->end_discard_request();
         auto& traversable = m_view->traversable();
         // NB: A tab that shows a dialog, or whose pages are asked whether they may unload by a check that can prompt,
         //     stays open, as the user decides about it already. Only a page that reported a beforeunload handler can
@@ -2294,7 +2292,7 @@ static void handle_request(WebContentPage& page, Extension const& extension, Can
             FFI::web_extensions_window_model_set_opener(&window_model(), view->view_id(), *action.opener_tab_id);
         bool restored_history = false;
         if (function_name == "duplicate"sv) {
-            view->copy_tab_state_from(action.tab_id, false);
+            view->copy_tab_state_from(action.tab_id);
             auto& source = *view_of_tab(action.tab_id);
             if (!source.deferred_first_load().has_value())
                 restored_history = view->copy_session_history_from(source);

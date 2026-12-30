@@ -35,7 +35,7 @@ public:
         bool is_tab { true };
         bool wait_for_window_report { false };
         Optional<u64> restore_extension_values_from {};
-        Optional<TabToDuplicate> duplicate {};
+        Optional<u64> duplicate {};
         bool scales_frames_to_fit { false };
         bool is_extension_popup { false };
         Optional<u64> extension_sidebar_window {};

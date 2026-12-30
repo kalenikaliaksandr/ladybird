@@ -109,9 +109,6 @@ void RemoteView::retry_opening_view()
         HubConnection::the().async_view_set_pinned(view_id(), true);
     if (m_current_tab_of_window)
         HubConnection::the().async_view_set_current_tab_of_window(view_id(), true);
-    // did_open_view() lets the window report this view, which can fire tabs.onCreated.
-    if (auto discarded_tab_state_id = exchange(m_discarded_tab_state_id_once_opened, {}); discarded_tab_state_id.has_value())
-        restore_state_of_discarded_tab(*discarded_tab_state_id);
     did_open_view();
     if (m_session_tab_id.has_value())
         HubConnection::the().async_view_set_reports_session_history(view_id(), true);
@@ -180,8 +177,6 @@ void RemoteView::reload(WebView::BypassCache bypass_cache)
 RemoteView::~RemoteView()
 {
     release_navigation_once_opened();
-    if (m_discarded_tab_state_id_once_opened.has_value())
-        forget_state_of_discarded_tab(*m_discarded_tab_state_id_once_opened);
     if (m_view_id != 0) {
         s_views.remove(m_view_id);
         if (auto* hub = HubConnection::the_if_connected())
@@ -550,23 +545,9 @@ ErrorOr<void> RemoteView::restore_session_history_from_snapshot(WebView::Session
     return {};
 }
 
-Optional<u64> RemoteView::keep_state_for_discarding(u64 generation)
-{
-    return HubConnection::the().view_keep_state_for_discarding(view_id(), generation);
-}
-
 Optional<Vector<u64>> RemoteView::other_tabs_to_unload_with()
 {
     return HubConnection::the().view_unload_by_user_check(view_id());
-}
-
-void RemoteView::restore_state_of_discarded_tab(u64 discarded_tab_state_id)
-{
-    if (m_view_id == 0) {
-        m_discarded_tab_state_id_once_opened = discarded_tab_state_id;
-        return;
-    }
-    HubConnection::the().async_view_restore_state_of_discarded_tab(view_id(), discarded_tab_state_id);
 }
 
 RemoteView* RemoteView::find(u64 view_id)

@@ -1241,10 +1241,12 @@ void HubConnection::view_set_tab_successor(u64 view_id, Optional<u64> successor_
         view->set_tab_successor(successor_id);
 }
 
-void HubConnection::view_discard(u64 view_id, u64 generation)
+void HubConnection::view_discard(u64 view_id, u64, IPC::Reply<bool> reply)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_discard)
-        view->on_discard(generation);
+        reply(view->on_discard());
+    else
+        reply(false);
 }
 
 void HubConnection::view_close(u64 view_id)

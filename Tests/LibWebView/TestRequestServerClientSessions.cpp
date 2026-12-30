@@ -906,7 +906,7 @@ TEST_CASE(private_views_start_with_fresh_site_data_after_the_last_one_closes)
     auto visit = [&](StringView path, Optional<u64> copy_from = {}) {
         auto view = WebView::HeadlessWebView::create(theme, { 800, 600 }, WebView::IsPrivate::Yes);
         if (copy_from.has_value())
-            view->copy_tab_state_from(*copy_from, false);
+            view->copy_tab_state_from(*copy_from);
         view->load_from_browser_ui(server.url("127.0.0.1"sv, path));
         Core::EventLoop::current().spin_until([&] { return view->title().starts_with("result:"_utf16); });
         return view;

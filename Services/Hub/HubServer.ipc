@@ -111,11 +111,6 @@ struct WebView::ProcessSnapshot {
     Optional<WebView::ProcessExtensionSnapshot> extension;
 }
 
-struct Hub::TabToDuplicate {
-    u64 view_id;
-    bool discarded;
-}
-
 // What it takes to make a view, which the UI asks for when the user opens a tab.
 struct Hub::NewViewRequest {
     WebView::IsPrivate is_private;
@@ -131,7 +126,7 @@ struct Hub::NewViewRequest {
     bool is_tab;
     bool wait_for_window_report;
     Optional<u64> restore_extension_values_from;
-    Optional<Hub::TabToDuplicate> duplicate;
+    Optional<u64> duplicate;
 }
 
 struct Hub::RequestResponse {
@@ -182,12 +177,8 @@ endpoint HubServer
     view_session_history_traversal_items(u64 view_id, i32 direction) => (Vector<WebView::ViewImplementation::SessionHistoryTraversalItem> items)
     view_session_history_snapshot(u64 view_id) => (Optional<WebView::SessionHistorySnapshot> snapshot)
     view_restore_session_history_from_snapshot(u64 view_id, WebView::SessionHistorySnapshot snapshot) => (bool restored)
-    view_keep_state_for_discarding(u64 view_id, u64 generation) => (Optional<u64> discarded_tab_state_id)
-    view_restore_state_of_discarded_tab(u64 view_id, u64 discarded_tab_state_id) =|
-    view_decline_discard(u64 view_id, u64 generation) =|
     view_unload_by_user_check(u64 view_id) => (Optional<Vector<u64>> other_view_ids)
     view_unload_by_user(u64 view_id) =|
-    forget_state_of_discarded_tab(u64 discarded_tab_state_id) =|
     release_held_navigation(Utf16String navigation_id) =|
     view_history_step_at_delta(u64 view_id, i32 delta) => (Optional<i32> step)
     view_look_up_selected_text_at(u64 view_id, Gfx::IntPoint position) => (bool looked_up)

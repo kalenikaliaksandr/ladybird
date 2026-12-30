@@ -2679,6 +2679,14 @@ impl Internals {
         Ok(ask(cx, "window-request-done", answer))
     }
 
+    pub(crate) fn unload_tab_for_testing<'w>(
+        &self,
+        cx: &mut BrandedCallContext<'w>,
+        tab_id: Utf16String,
+    ) -> WebIdlResult<world::Promise<'w>> {
+        Ok(ask(cx, "tab-unload", tab_id))
+    }
+
     pub(crate) fn hold_tab_placement_for_testing<'w>(
         &self,
         cx: &mut BrandedCallContext<'w>,

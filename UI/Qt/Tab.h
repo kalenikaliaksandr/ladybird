@@ -70,10 +70,7 @@ struct DeferredTab {
     URL::URL url;
     QString title;
     QIcon favicon;
-    // The history of a discarded tab, which it restores once it is selected, and the state the Hub keeps for it.
     Optional<WebView::SessionHistorySnapshot> history;
-    Optional<u64> discarded_tab_state_id;
-    bool allow_scripts_to_close { false };
     // A tab that the user just opened has no history yet, so it goes to its URL, or starts the navigation that opened
     // it, instead.
     Variant<Empty, URL::URL, Web::HTML::PreparedNavigationDescriptor> first_load;
@@ -83,7 +80,7 @@ struct DeferredTab {
 struct InitialTabState {
     bool wait_for_window_report { false };
     RefPtr<SavedSessionValues> extension_values {};
-    Optional<Hub::TabToDuplicate> duplicate {};
+    Optional<u64> duplicate {};
 };
 
 class Popover;
@@ -112,6 +109,7 @@ public:
     }
 
     bool is_loaded() const { return m_view != nullptr; }
+    bool is_unloaded() const { return !is_loaded() || view().presence() == WebView::ViewImplementation::PagePresence::Unloaded; }
     RefPtr<SavedSessionValues> deferred_extension_values() const { return m_deferred_tab.has_value() ? m_deferred_tab->extension_values : m_extension_values_for_retry; }
     bool is_pointer_over_link() const { return !m_hover_text.isEmpty(); }
     // Builds the tab's view and toolbar, and restores its history, if it hasn't loaded yet.
@@ -120,9 +118,6 @@ public:
     URL::URL url() const;
     bool is_new_tab_page() const;
     bool is_new_tab_page_url(URL::URL const&) const;
-
-    // The Hub keeps a discarded tab's state under the ID of its last view.
-    Optional<u64> last_view_id() const { return is_loaded() ? Optional<u64> { view().view_id() } : m_deferred_tab->discarded_tab_state_id; }
 
     Optional<SessionTabId> session_tab_id() const;
     void set_session_tab_id(SessionTabId);
@@ -196,11 +191,9 @@ public:
     // holds, and one with an unfinished edit of its address would lose the edit.
     bool may_be_discarded() const
     {
-        return is_loaded() && !m_is_pinned && !has_pending_close_request() && !m_page_dialogs->is_asking_user_to_leave()
+        return !is_unloaded() && !m_is_pinned && !has_pending_close_request() && !m_page_dialogs->is_asking_user_to_leave()
             && !is_in_report_review() && !location_edit_with_parked_editing() && m_session_tab_id.has_value();
     }
-    // Another tab stands in for one that was discarded, and takes its place wherever this tab refers to it.
-    void did_replace_tab(Tab const& old_tab, Tab& new_tab);
 
     bool is_pinned() const { return m_is_pinned; }
     bool can_be_pinned() const;

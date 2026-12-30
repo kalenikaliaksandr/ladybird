@@ -191,8 +191,13 @@ void View::did_unregister_view_id()
 // NB: The UI may keep the tab, such as when the user sees it after all. It then stays as it is.
 void View::did_request_discard(u64 generation)
 {
-    if (auto* ui = ConnectionFromUI::the())
-        ui->send<Messages::HubClient::ViewDiscard>(view_id(), generation);
+    auto* ui = ConnectionFromUI::the();
+    if (!ui)
+        return did_answer_discard(generation, false);
+    FFI::async_view_discard(ui->service(), view_id(), generation, m_replies.track([weak_this = make_weak_ptr(), generation](IPC::ReplyOr<bool> reply) {
+        if (weak_this)
+            weak_this->did_answer_discard(generation, reply.value_or(false));
+    }));
 }
 
 // A newer dialog or picker of the view took the place of the one that this is the reply for.
@@ -615,6 +620,7 @@ ViewState View::current_state() const
     state.title = title();
     state.handle = handle();
     state.is_loading = is_loading();
+    state.presence = presence();
     state.zoom_level = zoom_level();
     state.can_navigate_back = can_navigate_back();
     state.can_navigate_forward = can_navigate_forward();

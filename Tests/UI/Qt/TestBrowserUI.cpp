@@ -4675,7 +4675,8 @@ TEST_CASE(hub_answers_history_queries_relative_to_the_current_step)
     EXPECT(!hub.view_history_step_at_delta(id, 1).has_value());
     EXPECT(!hub.view_history_step_at_delta(id, NumericLimits<i32>::min()).has_value());
     EXPECT(!hub.view_history_step_at_delta(id, NumericLimits<i32>::max()).has_value());
-    EXPECT(!hub.view_keep_state_for_discarding(id, 0).has_value());
+    hub.async_view_unload_by_user(id);
+    EXPECT(hub.view_description(id).presence == WebView::ViewImplementation::PagePresence::Live);
 
     hub.async_view_traverse_the_history_by_delta(id, -1);
     EXPECT(QTest::qWaitFor([&] { return window.view().can_navigate_forward(); }));
@@ -4768,7 +4769,8 @@ TEST_CASE(hub_ignores_late_commands_and_answers_queries_for_a_closed_view)
     EXPECT(!hub.view_session_history_snapshot(id).has_value());
     EXPECT(!hub.view_needs_beforeunload_check(id));
     EXPECT(!hub.view_history_step_at_delta(id, 0).has_value());
-    EXPECT(!hub.view_keep_state_for_discarding(id, 0).has_value());
+    EXPECT(!hub.view_unload_by_user_check(id).has_value());
+    EXPECT(hub.view_description(id).presence == WebView::ViewImplementation::PagePresence::Live);
 }
 
 TEST_CASE(hub_rejects_unknown_suggestion_engines_and_unrelated_report_destinations)
@@ -5925,6 +5927,30 @@ TEST_CASE(a_picker_closes_when_the_frame_that_opened_it_is_removed)
     // showPicker() throws for a date input in a frame of another origin.
     for (auto type : { "color"sv, "file"sv })
         check_picker(type, "127.0.0.1"sv);
+}
+
+TEST_CASE(unloading_keeps_the_view_and_restores_it_on_selection)
+{
+    auto& window = new_window_with_blank_tabs(2);
+    auto cleanup = delete_after_test(window);
+    auto* tab = window.current_tab();
+    auto index = window.tab_index(tab);
+    Test::PageServer server { [](StringView) {
+        return Test::PageResponse { .body = "<title>Loaded</title>"sv };
+    } };
+    tab->view().load(server.url("127.0.0.1"sv, "/unload"sv));
+    VERIFY(QTest::qWaitFor([&] { return tab->title() == "Loaded" && !tab->view().is_loading(); }));
+    auto id = tab->view().view_id();
+    window.activate_tab(1 - index);
+    VERIFY(window.other_tabs_to_unload_with(*tab).has_value());
+    window.unload_tab(*tab);
+    VERIFY(QTest::qWaitFor([&] { return window.tab_at(index)->is_unloaded(); }));
+    VERIFY(window.tab_at(index) == tab);
+    EXPECT_EQ(tab->view().view_id(), id);
+    EXPECT(!window.other_tabs_to_unload_with(*tab).has_value());
+    window.activate_tab(index);
+    VERIFY(QTest::qWaitFor([&] { return !tab->is_unloaded() && tab->title() == "Loaded"; }));
+    EXPECT_EQ(tab->view().view_id(), id);
 }
 
 TEST_CASE(a_hidden_tab_awaiting_a_close_decision_cannot_be_unloaded)

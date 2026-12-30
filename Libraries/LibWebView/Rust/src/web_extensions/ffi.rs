@@ -3982,21 +3982,6 @@ pub extern "C" fn web_extensions_window_model_set_opener(model: &mut WindowModel
     abort_on_panic(|| model.set_opener(tab_id, (opener != 0).then_some(opener)))
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn web_extensions_window_model_wait_for_window_report(model: &mut WindowModel, tab_id: u64) {
-    abort_on_panic(|| model.wait_for_window_report(tab_id));
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_extensions_window_model_keep_tab_links(model: &mut WindowModel, tab_id: u64) {
-    abort_on_panic(|| model.keep_tab_links(tab_id));
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_extensions_window_model_release_tab_links(model: &mut WindowModel, old: u64, replacement: u64) {
-    abort_on_panic(|| model.release_tab_links(old, (replacement != 0).then_some(replacement)));
-}
-
 /// # Safety
 /// `on_change` must be safe to call with `ctx` without reentering the window model.
 #[unsafe(no_mangle)]
