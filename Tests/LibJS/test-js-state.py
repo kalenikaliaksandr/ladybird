@@ -55,10 +55,9 @@ class Snapshot:
         self.data = bytearray(data)
         reader = Reader(self.data)
         reader.offset = 8
-        reader.number()
-        self.names = reader.block()
         self.kinds = {}
         self.meaning = {}
+        self.wires = {}
         self.fields = {}
         self.realms = {}
         self.heads = {}
@@ -68,6 +67,9 @@ class Snapshot:
             self.kinds[name] = index
             self.meaning[name] = reader.offset
             reader.number()
+            start = reader.offset
+            reader.wire()
+            self.wires[name] = memoryview(self.data)[start : reader.offset]
             self.fields[name] = reader.fields()
             reader.number()
             # How many cells in a row are of which realm.
@@ -82,7 +84,11 @@ class Snapshot:
             if reader.number():
                 reader.number()
         self.tables = {}
-        for name in ("sources", "functions", "bindings", "templates", "codes", "properties"):
+        for _ in range(reader.number()):
+            name = bytes(reader.block()).decode()
+            start = reader.offset
+            reader.wire()
+            self.wires[name] = memoryview(self.data)[start : reader.offset]
             reader.number()
             self.tables[name] = reader.block()
 
@@ -295,7 +301,7 @@ seen === original && seen !== other && seen.description === 'IntlLegacyConstruct
 
     def test_duplicate_keys(self):
         page = self.save("var a = {x: 1, y: 2};")
-        properties = page.tables["properties"]
+        properties = page.tables["lists of properties"]
         properties[-2] = properties[-4]
         self.refuse(page, "property list repeats")
         page = self.save("var m = new Map([[1, 2], [3, 4]]);")
@@ -303,13 +309,13 @@ seen === original && seen !== other && seen.description === 'IntlLegacyConstruct
         entries[-2] = entries[-4]
         self.refuse(page, "same key twice")
         page = self.save("var f = (function(a,b){return ()=>[a,b]})(3,4);")
-        bindings = page.tables["bindings"]
+        bindings = page.tables["lists of bindings"]
         bindings[-2] = bindings[-4]
         self.refuse(page, "binding twice")
 
     def test_prototype_cycle(self):
         page = self.save("var a = {x: 42};")
-        page.tables["properties"][2:4] = bytes([page.kinds["Object"], 0])
+        page.tables["lists of properties"][2:4] = bytes([page.kinds["Object"], 0])
         self.refuse(page, "prototype chain contains a cycle")
 
     def test_environment_cycle(self):
@@ -346,7 +352,8 @@ seen === original && seen !== other && seen.description === 'IntlLegacyConstruct
         source = "class K { #p = 1; get p() {return this.#p;} } var k = new K();"
         page = self.save(source)
         self.assertEqual(self.load(page, "k.p").stdout.strip(), "1")
-        page.records["PrivateEnvironment"][-1] = ord("q")
+        names = page.records["PrivateEnvironment"]
+        names[bytes(names).index(b"p")] = ord("q")
         self.refuse(page, "private names differ")
         page = self.save(source)
         page.heads["Symbol"][0] = 2
@@ -390,10 +397,77 @@ var f = outer(5); var d = new Date(7); var e = [f, k, m];
         page.records["BoundFunction"][-4:-2] = bytes([page.kinds["Object"], 0])
         self.refuse(page, "in place of")
 
+    def test_changed_heads_and_tables(self):
+        for name in ("Function", "FunctionEnvironment", "Object", "Script", "functions", "lists of bindings"):
+            with self.subTest(name=name):
+                page = self.save("var f = (function(a) { return () => a + this.b; }).call({b: 1}, 3);")
+                wire = page.wires[name]
+                self.assertEqual(self.load(page, "f()").stdout.strip(), "4")
+                if len(wire) == 1:
+                    wire[0] = 4
+                else:
+                    wire[3] ^= 1
+                self.refuse(page, name)
+
+    def test_scopes_of_environments(self):
+        # Both functions close over a variable x, in environments that look the same.
+        source = (
+            "var f = (() => { let x = 1; { let x = 2; return [() => x, () => { let y; { let x = 3; } }]; } })()[0];"
+        )
+        page = self.save(source)
+        self.assertEqual(self.load(page, "f()").stdout.strip(), "2")
+        scopes = page.tables["scopes of the lists of bindings"]
+        self.assertEqual(scopes[-2], 7)
+        scopes[-1] = source.index("{ let x = 1")
+        self.refuse(page, "of another scope")
+
+    def test_registers_of_paused_functions(self):
+        page = self.save("""
+var go; const gate = new Promise(resolve => go = resolve); var log = [];
+(async () => { { let y = 5; log.push(() => ++y); await gate; log.push(() => y); } })();
+(async () => { for (const x of [7, 8]) { await gate; log.push(x); } })();
+""")
+        result = self.load(page, "go(); 0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        frames = page.records["AsyncFunction"]
+        # The environment that the function started in is in a register: what it holds, and the tag and kind of a reference.
+        block = bytes(frames).rindex(bytes([1, 7, page.kinds["GlobalEnvironment"]]))
+        for kind in ("Function", "Script"):
+            with self.subTest(kind=kind):
+                before = bytes(frames[block : block + 4])
+                frames[block + 2 : block + 4] = bytes([page.kinds[kind], 0])
+                self.refuse(page, "its code puts something else into register")
+                frames[block : block + 4] = before
+        # A register that the file says is something else than this build's code has there.
+        frames[block] = 4
+        self.refuse(page, 'holds "disposable resources"')
+        frames[block] = 1
+        # The array that the loop goes through by an index.
+        array = bytes(frames).index(bytes([6, 11]))
+        frames[array + 1] = 12
+        self.refuse(page, "something else than an array by an index")
+
+    def test_environments_of_paused_functions(self):
+        page = self.save("""
+var go; const gate = new Promise(resolve => go = resolve); var log = [];
+var one = (() => { let a = 1, b = 2; return () => a + b; })();
+(async function f() { let y = 5; log.push(() => ++y); await gate; log.push(() => y); })();
+""")
+        self.assertEqual(self.load(page, "go(); 0").returncode, 0)
+        frames = page.records["AsyncFunction"]
+        kind = page.kinds["DeclarativeEnvironment"]
+        places = [at for at in range(len(frames) - 2) if frames[at] == 1 and frames[at + 1] == kind]
+        self.assertTrue(places)
+        for place in places:
+            with self.subTest(place=place):
+                frames[place + 2] ^= 1
+                self.refuse(page, "it runs in another environment than its code makes")
+                frames[place + 2] ^= 1
+
     def test_oversized_count(self):
         page = self.save("var a = [17];")
-        page.data[8] = 127
-        self.refuse(page, "end")
+        page.records["Array"][2] = 255
+        self.refuse(page, "damaged")
 
 
 if __name__ == "__main__":

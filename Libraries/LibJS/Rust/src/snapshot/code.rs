@@ -66,7 +66,7 @@ use crate::source_code::SourceCode;
 use crate::utf16::Utf16View;
 
 /// The flags of a binding that the specification knows.
-const BINDING_FLAGS: u8 = BINDING_FLAG_MUTABLE | BINDING_FLAG_STRICT | BINDING_FLAG_CAN_BE_DELETED;
+pub const BINDING_FLAGS: u8 = BINDING_FLAG_MUTABLE | BINDING_FLAG_STRICT | BINDING_FLAG_CAN_BE_DELETED;
 
 const fn saved(flag: u8, name: &'static str) -> Bit {
     Bit {

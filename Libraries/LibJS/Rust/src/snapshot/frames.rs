@@ -11,27 +11,38 @@
 //! compiles the function from its source, makes the text of that, and refuses the file if they are not the same. That is
 //! about each paused function by itself, and about nothing else in the file.
 //!
+//! The interpreter trusts what its own code left in the registers. So the file says of each register what it holds, and both
+//! the build that writes and the one that reads work out from the code what that can be, see `register_contents`.
+//!
 //! Beside each register is the name of the variable it holds, and beside the instruction its place in the source.
 //! Nothing reads them but messages: they are what a later build could load a file with that it refuses today.
 
 use crate::snapshot::{Field, JsLoader, JsWriter};
 use libjs_abi::{SuspendKind, register};
+use std::sync::Arc;
 
 use super::Wire;
-use super::code::{CodeLoader, name_of_function, write_function_code};
+use super::code::{BINDING_FLAGS, CodeLoader, name_of_function, write_function_code};
 use super::kinds::{self, Kind, Part, header, make_cell};
 use super::{Loader, Refusal, SnapshotField, SnapshotState, Writer};
 use crate::bytecode::canonical_text::{DescribedCode, describe_code, first_difference};
 use crate::bytecode::executable::{Executable, ObjectPropertyIteratorCacheData};
+use crate::bytecode::register_contents::{Content, FrameContents, MadeEnvironment, Which, contents_at};
 use crate::gc::class::{Extends, GcCell};
 use crate::gc::root::MarkedVec;
 use crate::interpreter::execution_context::OwnedExecutionContext;
 use crate::layout::cell::{CellHeader, Gc};
+use crate::layout::environment::{DeclarativeEnvironment, Environment, EnvironmentShape};
 use crate::layout::execution_context::ExecutionContext;
 use crate::layout::value::Value;
+use crate::runtime::array::Array;
+use crate::runtime::disposable_resource_stack::DisposableResourceStack;
 use crate::runtime::ecmascript_function_object::as_ecmascript_function_object;
+use crate::runtime::function_environment::FunctionEnvironment;
 use crate::runtime::function_object::FunctionObject;
+use crate::runtime::global_environment::GlobalEnvironment;
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
+use crate::runtime::object_environment::ObjectEnvironment;
 use crate::runtime::property_key::PropertyKey;
 
 /// What code a frame runs, in the order of the choices that wire_of_code() has.
@@ -198,6 +209,196 @@ impl SnapshotField for PausedBy {
     }
 }
 
+fn wire_of_content() -> Wire {
+    let names = Content::ALL
+        .iter()
+        .map(|content| Field::new(content.name(), Wire::NOTHING));
+    Wire::Choice(names.collect())
+}
+
+/// Whether a register that holds the value holds that.
+fn is_content(value: Value, content: Content) -> bool {
+    let is_language_value = !value.is_cell()
+        || (value.is_object() || value.is_string() || value.is_symbol() || value.is_bigint()) && !value.is_accessor();
+    let is_internal_cell = |is_it: fn(Gc<CellHeader>) -> bool| !is_language_value && is_it(value.as_cell());
+    match content {
+        Content::Value | Content::NextMethod => is_language_value,
+        Content::Environment => is_internal_cell(|cell| cell.downcast::<Environment>().is_some()),
+        Content::ResolvedBinding => value.is_null() || is_content(value, Content::Environment),
+        Content::EnumeratedKeys => {
+            is_internal_cell(|cell| cell.downcast::<ObjectPropertyIteratorCacheData>().is_some())
+        }
+        Content::DisposableResources => is_internal_cell(|cell| cell.downcast::<DisposableResourceStack>().is_some()),
+        Content::Iterator => value.is_object() || value.is_number(),
+        Content::IteratorIsDone => value.is_boolean(),
+    }
+}
+
+/// What a frame has that its code has to have put there.
+struct FrameToCheck<'a> {
+    function: Gc<FunctionObject>,
+    executable: Gc<Executable>,
+    code: &'a DescribedCode,
+    instruction: usize,
+    suspend_kind: SuspendKind,
+    registers: &'a [(usize, Value)],
+    lexical_environment: Option<Gc<Environment>>,
+    /// If the frame keeps its own.
+    variable_environment: Option<Option<Gc<Environment>>>,
+    argument_count: usize,
+    passed_argument_count: usize,
+}
+
+impl FrameToCheck<'_> {
+    /// What each of the registers holds, or why the code cannot have left the frame like this.
+    fn check(&self) -> Result<Vec<Content>, String> {
+        let paused_by = match self.suspend_kind {
+            SuspendKind::Yield => "Yield",
+            SuspendKind::YieldIteratorResult => "YieldIteratorResult",
+            SuspendKind::Await => "Await",
+        };
+        if self.code.name_before(self.instruction) != Some(paused_by) {
+            return Err("it goes on where nothing paused it".to_string());
+        }
+        if self.argument_count < self.executable.number_of_arguments() as usize
+            || self.argument_count < self.passed_argument_count
+        {
+            return Err("it has fewer arguments than its code reads".to_string());
+        }
+        let executable = self.executable;
+        let same_layout = |layout| {
+            let shape = executable.environment_shape(layout);
+            (0..layout)
+                .find(|&other| {
+                    shape.is_some_and(|shape| {
+                        let other = executable.environment_shape(other);
+                        other.is_some_and(|other| shape_has(shape, other) && shape_has(other, shape))
+                    })
+                })
+                .unwrap_or(layout)
+        };
+        let frame = contents_at(self.code, self.instruction, &same_layout);
+        let mut contents = Vec::with_capacity(self.registers.len());
+        for &(number, value) in self.registers {
+            let held = frame.registers[number];
+            // NB: Most registers can hold any value, so that comes last.
+            let mut possible = Content::ALL.iter().rev().filter(|content| held.has(**content));
+            let content = possible
+                .find(|content| is_content(value, **content))
+                .ok_or_else(|| format!("its code puts something else into register {number}"))?;
+            if *content == Content::Environment {
+                self.check_environment(&frame, value.as_environment(), held.environment)?;
+            }
+            contents.push(*content);
+        }
+        for (iterator, next) in self.code.registers_of_iterators() {
+            let value_of = |register| {
+                let found = self.registers.iter().find(|(number, _)| *number == register);
+                found.map(|(_, value)| *value)
+            };
+            if let (Some(iterator), Some(next)) = (value_of(iterator), value_of(next))
+                && iterator.is_number()
+            {
+                let is_index = iterator.as_f64() >= 0.0 && iterator.as_f64().fract() == 0.0;
+                if !is_index || !next.is_object() || next.as_object().downcast::<Array>().is_none() {
+                    return Err("it goes through something else than an array by an index".to_string());
+                }
+            }
+        }
+        let variable_environment = self.variable_environment.map(|own| (own, frame.variable_environment));
+        for (environment, which) in [(self.lexical_environment, frame.lexical_environment)]
+            .into_iter()
+            .chain(variable_environment)
+        {
+            let environment = environment.ok_or("it has no environment")?;
+            self.check_environment(&frame, environment, which)?;
+        }
+        Ok(contents)
+    }
+
+    /// Whether an environment is the one that the code makes, inside of the ones that it makes that one in: compiled code
+    /// finds variables by counting environments and slots.
+    fn check_environment(
+        &self,
+        frame: &FrameContents,
+        mut environment: Gc<Environment>,
+        mut which: Which,
+    ) -> Result<(), String> {
+        let refused = || Err("it runs in another environment than its code makes".to_string());
+        loop {
+            let made = match which {
+                Which::One(made) => made,
+                Which::None => return refused(),
+                Which::Several => {
+                    return Err("its code does not say which environment it runs in".to_string());
+                }
+            };
+            let is_it = match made {
+                MadeEnvironment::AtStart => {
+                    return if self.is_environment_at_start(environment) {
+                        Ok(())
+                    } else {
+                        refused()
+                    };
+                }
+                MadeEnvironment::OfObject(_) => environment
+                    .downcast::<ObjectEnvironment>()
+                    .is_some_and(|environment| environment.is_with_environment()),
+                MadeEnvironment::WithLayout(layout) => {
+                    has_shape(environment, self.executable.environment_shape(layout))
+                }
+            };
+            let Some(outer) = environment.outer.get().filter(|_| is_it) else {
+                return refused();
+            };
+            environment = outer;
+            which = frame.outer.get(&made).copied().unwrap_or_default();
+        }
+    }
+
+    fn is_environment_at_start(&self, environment: Gc<Environment>) -> bool {
+        let Some(function) = as_ecmascript_function_object(self.function) else {
+            // NB: Built-in functions that are written in JavaScript close over nothing.
+            let of_function = environment.downcast::<FunctionEnvironment>();
+            return of_function.is_some_and(|of_function| of_function.is_of_function(self.function))
+                || environment.downcast::<GlobalEnvironment>().is_some();
+        };
+        let shared = function.shared_data();
+        if !shared.function_environment_needed() {
+            return Some(environment) == function.environment();
+        }
+        has_shape(environment, shared.function_environment_shape())
+            && environment.outer.get() == function.environment()
+            && environment
+                .downcast::<FunctionEnvironment>()
+                .is_none_or(|of_function| of_function.is_of_function(self.function))
+    }
+}
+
+/// Whether an environment starts with the bindings of the shape, which an eval may have added others to.
+fn has_shape(environment: Gc<Environment>, shape: Option<Gc<EnvironmentShape>>) -> bool {
+    let Some(environment) = environment.downcast::<DeclarativeEnvironment>() else {
+        return false;
+    };
+    shape.is_none_or(|shape| environment.shape.get().is_some_and(|own| shape_has(own, shape)))
+}
+
+fn shape_has(shape: Gc<EnvironmentShape>, start: Gc<EnvironmentShape>) -> bool {
+    let (layout, expected) = (&shape.storage, &start.storage);
+    let flags = |flags: u8| flags & BINDING_FLAGS;
+    Arc::ptr_eq(layout, expected)
+        || (layout.script_id == expected.script_id
+            && layout.scope == expected.scope
+            && layout.is_catch_environment == expected.is_catch_environment
+            && layout.names.len() >= expected.names.len()
+            && layout.names.iter().zip(&expected.names).all(|(own, name)| own == name)
+            && layout
+                .flags
+                .iter()
+                .zip(&expected.flags)
+                .all(|(a, b)| flags(*a) == flags(*b)))
+}
+
 impl SnapshotField for OwnedExecutionContext {
     fn wire() -> Wire {
         let field = |name: &str, wire| Field::new(name, wire);
@@ -225,6 +426,7 @@ impl SnapshotField for OwnedExecutionContext {
                 Wire::list(Wire::Record(vec![
                     field("number", Wire::Unsigned),
                     field("variable", Wire::optional(Wire::Text)),
+                    field("holds", wire_of_content()),
                     field("value", Wire::Register),
                 ])),
             ),
@@ -241,7 +443,8 @@ impl SnapshotField for OwnedExecutionContext {
         writer.write_cell(function.upcast());
         let executable = executable_of(context);
         writer.write_boolean(executable.is_some());
-        let mut needed_registers = Vec::new();
+        let mut registers: Vec<(usize, Value)> = Vec::new();
+        let mut contents = Vec::new();
         let mut instruction = 0;
         let mut place = None;
         if let Some(executable) = &executable {
@@ -258,7 +461,26 @@ impl SnapshotField for OwnedExecutionContext {
             instruction = code
                 .instruction_at(offset)
                 .expect("a paused function goes on at an instruction");
-            needed_registers = code.slots_needed_at(instruction);
+            let needed = code.slots_needed_at(instruction).into_iter();
+            registers = needed.map(|slot| (slot, context.slots()[slot].get())).collect();
+            let frame = FrameToCheck {
+                function,
+                executable: *executable,
+                code: &code,
+                instruction,
+                suspend_kind: context.suspend_kind.get(),
+                registers: &registers,
+                lexical_environment: context.lexical_environment.get(),
+                variable_environment: context
+                    .keeps_variable_environment()
+                    .then(|| context.variable_environment()),
+                argument_count: context.arguments().len(),
+                passed_argument_count: context.passed_argument_count.get() as usize,
+            };
+            contents = match frame.check() {
+                Ok(contents) => contents,
+                Err(why) => return writer.refuse(format!("a paused function is not as expected: {why}")),
+            };
             // NB: The place is that of the instruction that paused the function, which is the one before.
             place = code
                 .offset_of(instruction.saturating_sub(1))
@@ -289,8 +511,8 @@ impl SnapshotField for OwnedExecutionContext {
         }
         writer.write_unsigned(u64::from(context.passed_argument_count.get()));
         writer.enter_field("a register of a paused function");
-        writer.write_unsigned(needed_registers.len() as u64);
-        for slot in needed_registers {
+        writer.write_unsigned(registers.len() as u64);
+        for ((slot, value), content) in registers.into_iter().zip(contents) {
             writer.write_unsigned(slot as u64);
             let executable = executable.as_ref().expect("a function without code has no registers");
             let variable = slot
@@ -300,7 +522,8 @@ impl SnapshotField for OwnedExecutionContext {
             if let Some(variable) = variable {
                 writer.write_text(variable.as_units());
             }
-            writer.write_value_as(context.slots()[slot].get(), super::ValueType::Register);
+            writer.write_unsigned(content as u64);
+            writer.write_value_as(value, super::ValueType::Register);
         }
         writer.enter_field("an argument of a paused function");
         // NB: The steps of a built-in function that has no code never look at its arguments again.
@@ -327,12 +550,16 @@ impl SnapshotField for OwnedExecutionContext {
             .then(|| Option::read(loader, &Wire::optional(Wire::Reference)))
             .transpose()?;
         let passed_argument_count = loader.read_index()?;
+        let wire_of_content = &fields[12].wire.element()?.fields()?[2].wire;
+        let mut contents = Vec::new();
         let registers = (0..loader.read_count()?)
             .map(|_| {
                 let number = loader.read_index()? as usize;
                 if loader.read_boolean()? {
                     loader.input.text()?;
                 }
+                let (name, _) = wire_of_content.choice(loader.read_index()?)?;
+                contents.push(name);
                 Ok((number, loader.read_value_as(super::ValueType::Register)?))
             })
             .collect::<Result<Vec<(usize, Value)>, Refusal>>()?;
@@ -370,6 +597,27 @@ impl SnapshotField for OwnedExecutionContext {
                     "a paused function has other registers than this build needs to go on",
                 ));
             }
+            let frame = FrameToCheck {
+                function,
+                executable: *executable,
+                code: &code,
+                instruction: instruction as usize,
+                suspend_kind,
+                registers: &registers,
+                lexical_environment,
+                variable_environment,
+                argument_count: arguments.len(),
+                passed_argument_count: passed_argument_count as usize,
+            };
+            let own = frame
+                .check()
+                .map_err(|why| Refusal::damaged(&format!("a paused function: {why}")))?;
+            if let Some((name, own)) = contents.iter().zip(&own).find(|(name, own)| **name != own.name()) {
+                return Err(Refusal::new(format!(
+                    "a register of a paused function holds \"{name}\", and the code of this build has \"{}\" there",
+                    own.name()
+                )));
+            }
         }
         let count = |values: usize| u32::try_from(values).map_err(|_| Refusal::damaged("a frame is too large"));
         let context =
@@ -399,6 +647,13 @@ impl SnapshotField for OwnedExecutionContext {
             context.suspend_kind.set(suspend_kind);
             context.yield_continuation.set(offset);
             context.program_counter.set(offset);
+        }
+        if context.keeps_variable_environment() != variable_environment.is_some()
+            || context.keeps_private_environment() != private_environment.is_some()
+        {
+            return Err(Refusal::new(
+                "a paused function keeps other environments of its own than one of this build",
+            ));
         }
         Ok(context)
     }

@@ -148,6 +148,11 @@ impl FunctionEnvironment {
             .expect("a function environment has a function object")
     }
 
+    /// Whether the environment is the one of a call of the function.
+    pub(crate) fn is_of_function(&self, function: Gc<FunctionObject>) -> bool {
+        self.function_object.get() == Some(function)
+    }
+
     pub fn set_function_object(&self, function: Gc<FunctionObject>) {
         self.function_object.set(Some(function));
     }

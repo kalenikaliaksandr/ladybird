@@ -36,20 +36,30 @@ pub struct DescribedCode {
     pub text: String,
     /// The offsets of the instructions, in order: a label is the number of an instruction.
     offsets: Vec<u32>,
+    pub(super) instructions: Vec<DescribedInstruction>,
     accesses: Vec<Access>,
     /// From one instruction to another, besides from each to the next.
-    jumps: Vec<(usize, usize)>,
+    pub(super) jumps: Vec<(usize, usize)>,
     /// The instructions of a range, and the one that handles their exceptions.
-    handlers: Vec<(usize, usize, usize)>,
-    slot_count: usize,
+    pub(super) handlers: Vec<(usize, usize, usize)>,
+    pub(super) slot_count: usize,
+}
+
+pub(super) struct DescribedInstruction {
+    pub name: &'static str,
+    /// Whether the next instruction can come after it.
+    pub falls_through: bool,
+    /// Of an instruction that makes an environment.
+    pub layout: Option<u32>,
 }
 
 /// A register or local variable that an instruction reads or writes.
-struct Access {
+pub(super) struct Access {
     instruction: usize,
-    slot: usize,
-    reads: bool,
-    writes: bool,
+    pub slot: usize,
+    pub field: &'static str,
+    pub reads: bool,
+    pub writes: bool,
 }
 
 pub struct Describer<'a> {
@@ -59,6 +69,47 @@ pub struct Describer<'a> {
 }
 
 impl DescribedCode {
+    pub(super) fn accesses_of(&self, instruction: usize) -> &[Access] {
+        let first = self.accesses.partition_point(|access| access.instruction < instruction);
+        let end = self
+            .accesses
+            .partition_point(|access| access.instruction <= instruction);
+        &self.accesses[first..end]
+    }
+
+    /// The pairs of an instruction and one that it jumps to, for one of them.
+    pub(super) fn jumps_from(&self, instruction: usize) -> &[(usize, usize)] {
+        let first = self.jumps.partition_point(|(from, _)| *from < instruction);
+        let end = self.jumps.partition_point(|(from, _)| *from <= instruction);
+        &self.jumps[first..end]
+    }
+
+    /// The registers that hold an Iterator Record, by the instructions that go on with it: those of the [[Iterator]] and of
+    /// the [[NextMethod]].
+    pub fn registers_of_iterators(&self) -> Vec<(usize, usize)> {
+        let mut pairs: Vec<_> = (0..self.instructions.len())
+            .filter_map(|instruction| {
+                let accesses = self.accesses_of(instruction);
+                let slot = |fields: &[&str]| {
+                    let access = accesses.iter().find(|access| fields.contains(&access.field));
+                    access.map(|access| access.slot)
+                };
+                Some((
+                    slot(&["iterator_object", "dst_iterator_object"])?,
+                    slot(&["iterator_next", "iterator_next_method", "dst_iterator_next"])?,
+                ))
+            })
+            .collect();
+        pairs.sort_unstable();
+        pairs.dedup();
+        pairs
+    }
+
+    /// The name of the instruction before one.
+    pub fn name_before(&self, instruction: usize) -> Option<&'static str> {
+        Some(self.instructions.get(instruction.checked_sub(1)?)?.name)
+    }
+
     pub fn offset_of(&self, instruction: usize) -> Option<u32> {
         self.offsets.get(instruction).copied()
     }
@@ -145,7 +196,7 @@ impl Describer<'_> {
         self.code.text.push('\'');
     }
 
-    fn slot(&mut self, slot: u32, reads: bool, writes: bool) {
+    fn slot(&mut self, field: &'static str, slot: u32, reads: bool, writes: bool) {
         let registers = self.executable.number_of_registers();
         let constants = self.executable.registers_and_locals_count();
         let arguments = self.executable.argument_index_base();
@@ -153,6 +204,7 @@ impl Describer<'_> {
             self.code.accesses.push(Access {
                 instruction: self.instruction,
                 slot: slot as usize,
+                field,
                 reads,
                 writes,
             });
@@ -200,33 +252,46 @@ impl Describer<'_> {
 
     // The generated code calls these, one for each type of field.
 
-    pub fn instruction(&mut self, name: &str) {
+    pub fn instruction(&mut self, name: &'static str, falls_through: bool) {
+        self.code.instructions.push(DescribedInstruction {
+            name,
+            falls_through,
+            layout: None,
+        });
         self.code.text.push_str(name);
     }
 
-    pub fn operand(&mut self, name: &str, operand: Operand, reads: bool, writes: bool) {
+    pub fn operand(&mut self, name: &'static str, operand: Operand, reads: bool, writes: bool) {
         self.field(name);
-        self.slot(operand.raw(), reads, writes);
+        self.slot(name, operand.raw(), reads, writes);
     }
 
-    pub fn optional_operand(&mut self, name: &str, operand: Option<Operand>, reads: bool, writes: bool) {
+    pub fn optional_operand(&mut self, name: &'static str, operand: Option<Operand>, reads: bool, writes: bool) {
         match operand {
             Some(operand) => self.operand(name, operand, reads, writes),
             None => self.write(format_args!(" {name}:none")),
         }
     }
 
-    pub fn operands(&mut self, name: &str, bytes: &[u8], offset: usize, count: usize, reads: bool, writes: bool) {
+    pub fn operands(
+        &mut self,
+        name: &'static str,
+        bytes: &[u8],
+        offset: usize,
+        count: usize,
+        reads: bool,
+        writes: bool,
+    ) {
         self.field(name);
         for &raw in &bytes[offset..offset + count] {
             self.code.text.push(',');
-            self.slot(raw.into(), reads, writes);
+            self.slot(name, raw.into(), reads, writes);
         }
     }
 
     pub fn optional_operands(
         &mut self,
-        name: &str,
+        name: &'static str,
         bytes: &[u8],
         offset: usize,
         count: usize,
@@ -239,19 +304,19 @@ impl Describer<'_> {
             if raw == u8::MAX {
                 self.code.text.push_str("none");
             } else {
-                self.slot(raw.into(), reads, writes);
+                self.slot(name, raw.into(), reads, writes);
             }
         }
     }
 
-    pub fn read_slot(&mut self, name: &str, slot: u32) {
+    pub fn read_slot(&mut self, name: &'static str, slot: u32) {
         self.field(name);
-        self.slot(slot, true, false);
+        self.slot(name, slot, true, false);
     }
 
-    pub fn written_slot(&mut self, name: &str, slot: u32) {
+    pub fn written_slot(&mut self, name: &'static str, slot: u32) {
         self.field(name);
-        self.slot(slot, false, true);
+        self.slot(name, slot, false, true);
     }
 
     pub fn values(&mut self, name: &str, bytes: &[u8], offset: usize, count: usize) {
@@ -310,6 +375,8 @@ impl Describer<'_> {
     /// The bindings of an environment that the code makes.
     pub fn environment(&mut self, name: &str, index: u32) {
         self.field(name);
+        let instruction = self.code.instructions.last_mut();
+        instruction.expect("the environment is made by an instruction").layout = Some(index);
         self.layout(self.executable.environment_shape(index));
     }
 
@@ -492,6 +559,7 @@ pub fn describe_code(function: Gc<SharedFunctionInstanceData>, executable: &Exec
         code: DescribedCode {
             text: String::new(),
             offsets,
+            instructions: Vec::new(),
             accesses: Vec::new(),
             jumps: Vec::new(),
             handlers: Vec::new(),

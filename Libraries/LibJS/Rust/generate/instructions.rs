@@ -307,7 +307,12 @@ fn generate_describe_instruction_from_bytes(
     for (i, op) in ops.iter().enumerate() {
         writeln!(w, "        {i} => {{")?;
         generate_field_reads(&mut w, op, READER)?;
-        writeln!(w, "            describer.instruction(\"{}\");", op.name)?;
+        writeln!(
+            w,
+            "            describer.instruction(\"{}\", {});",
+            op.name,
+            op.can_fall_through()
+        )?;
         for (index, f) in op.fields.iter().enumerate() {
             let name = rust_field_name(&f.name);
             let reads = f.mode != flapc::metadata::ParameterMode::Out;

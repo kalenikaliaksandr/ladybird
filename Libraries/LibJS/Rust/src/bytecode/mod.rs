@@ -58,6 +58,8 @@ pub mod operand;
 #[cfg(not(test))]
 pub mod property_access;
 pub mod reference_text;
+#[cfg(not(test))]
+pub mod register_contents;
 pub mod source_map;
 
 /// The view of an instruction in `op`, which lays out the instruction of its opcode in the bytecode.
