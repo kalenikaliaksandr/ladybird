@@ -6,11 +6,13 @@
 
 //! Strings, symbols and BigInts, the global environment, and what weak collections hold.
 
+use std::collections::HashSet;
+
 use super::Wire;
 use super::code::BindingFlags;
-use super::kinds::{self, Kind, Part, header};
+use super::kinds::{self, Kind, Part, embedder, header};
 use super::stream::{ByteWriter, Text};
-use super::{Loader, Refusal, Writer};
+use super::{Loader, Refusal, Writer, class_of};
 use crate::gc::defer_gc::{DeferGc, Deferred};
 use crate::layout::cell::{CellHeader, Gc};
 use crate::layout::object::Object;
@@ -280,11 +282,30 @@ pub const GLOBAL_ENVIRONMENT: Kind = Kind {
     after_load: |_, _| Ok(()),
 };
 
-/// An entry of a weak collection, or a weak reference: the number of the collection, and what the entry is about.
+/// An entry of a weak collection, or a weak reference: the collection, and what the entry is about.
 struct WeakEntry {
     collection: Gc<CellHeader>,
     about: Gc<CellHeader>,
     part: WeakPart,
+}
+
+impl WeakEntry {
+    fn held_as(&self) -> &'static str {
+        match self.part {
+            WeakPart::MapEntry => "a key of the WeakMap",
+            WeakPart::SetEntry => "a value of the WeakSet",
+            WeakPart::WeakRefTarget => "the target of the WeakRef",
+            WeakPart::FinalizationTarget(_) => "a target of the FinalizationRegistry",
+            WeakPart::UnregisterToken(_) => "a token of the FinalizationRegistry",
+        }
+    }
+
+    /// Returns whether the file can have it.
+    fn meet_what_it_is_about(&self, writer: &mut Writer<'_>) -> bool {
+        let collection = writer.met(self.collection);
+        writer.meet_weakly_held(self.about.as_non_null().cast(), collection, self.held_as());
+        writer.met(self.about).is_some()
+    }
 }
 
 enum WeakPart {
@@ -295,12 +316,40 @@ enum WeakPart {
     UnregisterToken(u32),
 }
 
-/// The entries of weak collections that nothing else led to so far.
+const WEAK_COLLECTIONS: [&Kind; 4] = [
+    kinds::WEAK_MAP,
+    kinds::WEAK_SET,
+    kinds::WEAK_REF,
+    kinds::FINALIZATION_REGISTRY,
+];
+
+fn for_each_weak_part(collection: Gc<CellHeader>, mut callback: impl FnMut(Gc<CellHeader>, WeakPart)) {
+    if let Some(map) = collection.downcast::<WeakMap>() {
+        map.for_each_entry(|key, _| callback(key, WeakPart::MapEntry));
+    } else if let Some(set) = collection.downcast::<WeakSet>() {
+        set.for_each_value(|value| callback(value, WeakPart::SetEntry));
+    } else if let Some(reference) = collection.downcast::<WeakRef>() {
+        if !reference.value().is_empty() {
+            callback(reference.value().as_cell(), WeakPart::WeakRefTarget);
+        }
+    } else if let Some(registry) = collection.downcast::<FinalizationRegistry>() {
+        registry.for_each_weak_part(|index, is_target, cell| {
+            let part = match is_target {
+                true => WeakPart::FinalizationTarget(index),
+                false => WeakPart::UnregisterToken(index),
+            };
+            callback(cell, part);
+        });
+    }
+}
+
+/// The entries of the weak collections that the walk met.
 pub struct WeakEntries<'a> {
     pub output: ByteWriter,
-    pub count: usize,
+    count: usize,
+    /// Those that are not in the output, as the walk did not meet what they are about.
     pending: Deferred<'a, Vec<WeakEntry>>,
-    collections_seen: [usize; 4],
+    collections_seen: [usize; WEAK_COLLECTIONS.len()],
 }
 
 impl<'a> WeakEntries<'a> {
@@ -309,51 +358,30 @@ impl<'a> WeakEntries<'a> {
             output: ByteWriter::default(),
             count: 0,
             pending: defer_gc.cover(Vec::new()),
-            collections_seen: [0; 4],
+            collections_seen: [0; WEAK_COLLECTIONS.len()],
         }
+    }
+
+    /// How many entries the output has.
+    pub fn count(&self) -> usize {
+        self.count
     }
 
     /// Writes the entries whose key, target or token has become part of the file since the last call. Their values may
     /// lead to more cells.
-    pub fn write_what_became_reachable(&mut self, writer: &mut Writer<'_>) {
-        let kinds = [
-            kinds::WEAK_MAP,
-            kinds::WEAK_SET,
-            kinds::WEAK_REF,
-            kinds::FINALIZATION_REGISTRY,
-        ];
-        for (kind, seen) in kinds.into_iter().zip(&mut self.collections_seen) {
-            let collections: Vec<_> = writer.cells_met(kind).map(header).collect();
-            for &collection in &collections[*seen..] {
-                let mut add = |about, part| {
+    pub fn write_those_about_what_is_met(&mut self, writer: &mut Writer<'_>) {
+        for (kind, seen) in WEAK_COLLECTIONS.into_iter().zip(&mut self.collections_seen) {
+            let collections: Vec<_> = writer.cells_met(kind).skip(*seen).map(header).collect();
+            *seen += collections.len();
+            for collection in collections {
+                for_each_weak_part(collection, |about, part| {
                     self.pending.push(WeakEntry {
                         collection,
                         about,
                         part,
                     });
-                };
-                if let Some(map) = collection.downcast::<WeakMap>() {
-                    map.for_each_entry(|key, _| add(key, WeakPart::MapEntry));
-                } else if let Some(set) = collection.downcast::<WeakSet>() {
-                    set.for_each_value(|value| add(value, WeakPart::SetEntry));
-                } else if let Some(reference) = collection.downcast::<WeakRef>() {
-                    if !reference.value().is_empty() {
-                        add(reference.value().as_cell(), WeakPart::WeakRefTarget);
-                    }
-                } else if let Some(registry) = collection.downcast::<FinalizationRegistry>() {
-                    registry.for_each_weak_part(|index, is_target, cell| {
-                        add(
-                            cell,
-                            if is_target {
-                                WeakPart::FinalizationTarget(index)
-                            } else {
-                                WeakPart::UnregisterToken(index)
-                            },
-                        );
-                    });
-                }
+                });
             }
-            *seen = collections.len();
         }
         self.pending.retain(|entry| {
             if writer.met(entry.about).is_none() && !writer.is_a_builtin_or_well_known(entry.about) {
@@ -384,6 +412,60 @@ impl<'a> WeakEntries<'a> {
             false
         });
     }
+
+    /// Has the file have what the entries are about that are left, if script gets to it from what the walk has met.
+    /// Returns whether there was something.
+    pub fn meet_what_script_gets_to(&self, writer: &mut Writer<'_>) -> bool {
+        if self.pending.is_empty() {
+            return false;
+        }
+        let template_objects = super::code::template_objects(writer);
+        let template_objects: HashSet<_> = template_objects
+            .iter()
+            .map(|template| template.object.upcast::<CellHeader>())
+            .collect();
+        let mut has_met_something = false;
+        for entry in self.pending.iter() {
+            let is_led_to = entry.about.downcast::<Object>().is_some_and(|object| {
+                template_objects.contains(&entry.about)
+                    || embedder().is_some_and(|embedder| (embedder.is_led_to)(writer, object))
+            });
+            if is_led_to {
+                has_met_something |= entry.meet_what_it_is_about(writer);
+            }
+        }
+        has_met_something
+    }
+
+    /// What is left is alive because of something that is not in the file, so a loaded page would not find it again.
+    pub fn refuse_the_rest(&self, writer: &mut Writer<'_>) {
+        for entry in self.pending.iter() {
+            // NB: This refuses what no file can have, and says why.
+            if entry.meet_what_it_is_about(writer) {
+                let class = class_of(entry.about).name;
+                let what = format!("{class}: one that is alive, and nothing in the page's file leads to it");
+                writer.refuse_weakly_held(writer.met(entry.collection), entry.held_as(), what);
+                writer.js_mut().alive_for_unknown_reasons.push(entry.about);
+            }
+        }
+    }
+
+    /// Script could tell that an entry is gone, so the file has all of them or there is none.
+    pub fn refuse_if_one_is_missing(&self, writer: &mut Writer<'_>) {
+        if writer.is_refused() {
+            return;
+        }
+        let mut alive = 0;
+        for collection in WEAK_COLLECTIONS.iter().flat_map(|kind| writer.cells_met(kind)) {
+            for_each_weak_part(header(collection), |_, _| alive += 1);
+        }
+        if alive != self.count {
+            writer.refuse(format!(
+                "{alive} entries of weak collections are alive, and the file would have {}",
+                self.count
+            ));
+        }
+    }
 }
 
 /// The entries of weak collections, in the order in which their keys, targets and tokens became part of the file.
@@ -406,9 +488,9 @@ pub fn wire_of_weak_entry() -> Wire {
     ])
 }
 
-pub fn read_weak_entries(loader: &mut Loader<'_>, wire: &Wire) -> Result<(), Refusal> {
+pub fn read_weak_entries(loader: &mut Loader<'_>, count: usize, wire: &Wire) -> Result<(), Refusal> {
     let vm = loader.vm();
-    while !loader.input.is_at_end() {
+    for _ in 0..count {
         let (part, _) = wire.choice(loader.read_index()?)?;
         let collection = loader.read_index()?;
         let about = loader.read_cell()?;
@@ -428,13 +510,27 @@ pub fn read_weak_entries(loader: &mut Loader<'_>, wire: &Wire) -> Result<(), Ref
                 "a weak target is not an object or a non-registered symbol",
             ));
         }
+        if let Some(object) = about.downcast::<Object>() {
+            object.preserve_identity();
+        }
+        // NB: Two things that a weak collection told apart must not have become one.
+        let twice = || Refusal::new("two entries of a weak collection are about the same");
         let collection = loader.cell(kind, collection)?;
         if let Some(map) = collection.downcast::<WeakMap>() {
             let value = loader.read_value()?;
+            if map.weak_map_has(about) {
+                return Err(twice());
+            }
             map.weak_map_set(vm, about, value);
         } else if let Some(set) = collection.downcast::<WeakSet>() {
+            if set.weak_set_has(about) {
+                return Err(twice());
+            }
             set.weak_set_add(vm, about);
         } else if let Some(reference) = collection.downcast::<WeakRef>() {
+            if !reference.value().is_empty() {
+                return Err(twice());
+            }
             reference.set_loaded_target(match about.downcast::<Symbol>() {
                 Some(symbol) => Value::from_symbol(symbol),
                 None => Value::from_object(about.downcast::<Object>().ok_or_else(|| {
@@ -444,7 +540,9 @@ pub fn read_weak_entries(loader: &mut Loader<'_>, wire: &Wire) -> Result<(), Ref
         } else if let Some(registry) = collection.downcast::<FinalizationRegistry>() {
             let index = loader.read_index()?;
             if !registry.set_loaded_weak_part(vm, index, part == "[[WeakRefTarget]] of a cell", about) {
-                return Err(Refusal::damaged("a finalization record is out of bounds"));
+                return Err(Refusal::damaged(
+                    "a finalization record is out of bounds, or has two targets or tokens",
+                ));
             }
         }
     }

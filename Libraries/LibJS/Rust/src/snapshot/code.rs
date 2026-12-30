@@ -50,6 +50,7 @@ use crate::layout::value::Value;
 use crate::layout_forward::ForeignCellSlot;
 use crate::parser::ScriptData;
 use crate::parser::surroundings::{CodeOfFunction, SourceScopes, Surrounding};
+use crate::runtime::array::Array;
 use crate::runtime::declarative_environment::BindingDescription;
 use crate::runtime::ecmascript_function_object::{
     ClassData, EcmascriptFunctionObject, LoadedFunctionFlags, as_ecmascript_function_object,
@@ -507,36 +508,47 @@ fn number_of_bindings(
     number
 }
 
-/// Writes the template objects that the file has for other reasons, so that code that makes one again gets the same: the
-/// [[TemplateMap]] of the realm. Nothing can tell whether another one was made before.
-pub fn write_template_objects(writer: &mut Writer<'_>) {
+pub struct TemplateObject {
+    pub object: Gc<Array>,
+    code: Gc<SharedFunctionInstanceData>,
+    number: usize,
+}
+
+/// The template objects that the code of the functions in the file has made: the [[TemplateMap]] of the realm.
+pub fn template_objects(writer: &Writer<'_>) -> Vec<TemplateObject> {
     let mut functions = writer.js().code.functions_met.clone();
     let mut seen: std::collections::HashSet<usize> = functions.iter().map(|shared| shared.as_ptr() as usize).collect();
+    let mut objects = Vec::new();
     let mut index = 0;
     while index < functions.len() {
-        let shared = functions[index];
+        let code = functions[index];
         index += 1;
-        let mut objects = Vec::new();
-        shared.for_each_part_of_code_that_outlives_it(
+        code.for_each_part_of_code_that_outlives_it(
             |function| {
                 if seen.insert(function.as_ptr() as usize) {
                     functions.push(function);
                 }
             },
-            |template, object| objects.push((template, object)),
+            |number, object| objects.push(TemplateObject { object, code, number }),
         );
-        for (template, object) in objects {
-            if writer.met(object.upcast()).is_none() {
-                continue;
-            }
-            let entry = writer.write_apart(|writer| {
-                write_function_code(writer, shared);
-                writer.write_unsigned(template as u64);
-                writer.write_cell(object.upcast());
-            });
-            writer.js_mut().code.templates.raw(&entry.bytes);
-            writer.js_mut().code.template_count += 1;
+    }
+    objects
+}
+
+/// Writes the template objects that the file has for other reasons, so that code that makes one again gets the same.
+/// Nothing can tell whether another one was made before.
+pub fn write_template_objects(writer: &mut Writer<'_>) {
+    for TemplateObject { object, code, number } in template_objects(writer) {
+        if writer.met(object.upcast()).is_none() {
+            continue;
         }
+        let entry = writer.write_apart(|writer| {
+            write_function_code(writer, code);
+            writer.write_unsigned(number as u64);
+            writer.write_cell(object.upcast());
+        });
+        writer.js_mut().code.templates.raw(&entry.bytes);
+        writer.js_mut().code.template_count += 1;
     }
 }
 

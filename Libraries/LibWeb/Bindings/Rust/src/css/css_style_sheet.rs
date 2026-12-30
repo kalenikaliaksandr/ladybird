@@ -551,6 +551,7 @@ impl KindByHand for StyleSheetKind {
         if native.flag(NativeStyleSheetFlag::DisallowModification) {
             writer.refuse("CSSStyleSheet: replace() is still under way");
         }
+        refer_to_wrapper(&**sheet, writer);
         let owner_cell = owner.map(|owner| crate::snapshot::cell_of(owner.cell()));
         if writer.is_searching() {
             writer.enter_field("ownerNode");

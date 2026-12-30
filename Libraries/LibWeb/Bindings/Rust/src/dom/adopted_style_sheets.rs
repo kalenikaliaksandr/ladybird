@@ -390,6 +390,9 @@ pub(crate) fn saved_adopted_style_sheets(writer: &mut Writer<'_>, node: &NodeCel
     if sheets.len() != array.indexed_array_like_size() as usize {
         writer.refuse("adoptedStyleSheets: something that is no style sheet");
     }
+    if !array.extensible() {
+        writer.refuse("adoptedStyleSheets: a list that script froze");
+    }
     sheets
 }
 

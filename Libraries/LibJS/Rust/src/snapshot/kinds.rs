@@ -238,6 +238,8 @@ pub struct Embedder {
     /// Whether the cell is one that the embedder allocates without telling LibGC a class of this library.
     pub has_no_class: fn(Gc<CellHeader>) -> bool,
     pub decide: fn(&mut Writer<'_>, Gc<CellHeader>) -> EmbedderDecision,
+    /// Whether script gets to an object of the embedder from what the walk has met, although no record refers to it.
+    pub is_led_to: fn(&mut Writer<'_>, Gc<Object>) -> bool,
     /// The realm that a cell of the embedder is of, if it is of one: its record is written and read with that realm.
     pub realm_of: fn(Gc<CellHeader>) -> Option<Gc<Realm>>,
     /// Makes a new realm to compare another realm of the page with, or refuses.

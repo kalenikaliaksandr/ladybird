@@ -82,7 +82,9 @@ pub(crate) mod prelude {
         CopyOfField, ObjectOfWindow, SavedBytes, SavedEventTargetRef, SavedNodeRef, SavedUrl, name_in, named_values,
         object_of_one_of, refused_field, value_in,
     };
-    pub(crate) use super::interfaces::{SavedInterface, for_each_embedder_cell, for_each_object, saved_by_its_fields};
+    pub(crate) use super::interfaces::{
+        SavedInterface, for_each_embedder_cell, for_each_object, refer_to_wrapper, saved_by_its_fields,
+    };
     pub(crate) use super::{
         Field, JsLoader, JsWriter, KindByHand, Loader, Refusal, Snapshot, SnapshotField, Stage, StandsFor, Wire,
         Writer, after_insertion, document_of_page, note_loss, once_loaded, page_loader, page_writer, to_utf8,
@@ -433,6 +435,7 @@ static EMBEDDER: Embedder = Embedder {
     hidden_objects,
     has_no_class: |cell| nodes::as_node(cell).is_some() || is_cpp_cell(cell),
     decide,
+    is_led_to: wrappers::is_led_to,
     realm_of: realm_of_cell,
     add_realm,
     add_roots_of_realm: add_roots_of_window,
@@ -738,7 +741,9 @@ pub unsafe extern "C" fn web_page_snapshot_save(
             Err(error) => format!("not written: {error}\n"),
         },
     };
-    let report = report + &leftovers::LIST.take();
+    let list = leftovers::LIST.take();
+    let held = (result.is_ok() && !list.is_empty()).then(leftovers::describe_what_holds_the_refused_cells);
+    let report = report + &list + &held.unwrap_or_default();
     // For the set of stored pages, which has to have something of every kind.
     if let Ok(body) = &result
         && std::env::var_os("LADYBIRD_LIST_KINDS").is_some()

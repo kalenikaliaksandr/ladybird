@@ -29,7 +29,7 @@ use crate::bindings::environment_settings_object::settings_object_of_realm;
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::Ref;
 use crate::bindings::world::{StoredValue, on_main_thread};
-use crate::bindings::wrapper::{main_world_wrapper, wrapper_is_preserved};
+use crate::bindings::wrapper::{main_world_wrapper, preserve_wrapper_and_allow_cached_additions, wrapper_is_preserved};
 use crate::dom::dom_event_listener::{DomEventListener, DomEventListenerInit, event_listener_ref};
 use crate::dom::event_handler_processing::create_event_handler_listener_function;
 use crate::dom::mutation_observer::MutationObserver;
@@ -305,8 +305,12 @@ impl NodePart for KeptWrapper {
         })
     }
 
-    fn restore(self, _: &mut Loader<'_>, _: NodeRef) -> Result<(), Refusal> {
-        // NB: The object is preserved as its own record is read.
+    fn restore(self, loader: &mut Loader<'_>, _: NodeRef) -> Result<(), Refusal> {
+        let object = self.object.raw_for_snapshot();
+        if !object.is_object() {
+            return Err(Refusal::damaged("what script knows a node by is not an object"));
+        }
+        preserve_wrapper_and_allow_cached_additions(loader.vm(), object.as_object());
         Ok(())
     }
 }

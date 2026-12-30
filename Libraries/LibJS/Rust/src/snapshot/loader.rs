@@ -17,7 +17,7 @@ use super::code::CodeLoader;
 use super::kinds::{self, Kind, all_kinds, embedder, header};
 use super::object::PropertyListLoader;
 use super::stream::ByteReader;
-use super::writer::{FLAGS_TO_CHECK, NAMES, STORED_MODULES, WEAK_ENTRIES, value_tag};
+use super::writer::{FLAGS_TO_CHECK, NAMES, STORED_MODULES, WEAK_ENTRIES, flags_to_come_to, value_tag};
 use super::{MAGIC, Refusal, ValueType};
 use crate::gc::class::{Extends, GcCell, class_of};
 use crate::gc::defer_gc::DeferGc;
@@ -288,7 +288,7 @@ fn load(loader: &mut Loader<'_>) -> Result<(), Refusal> {
         }
         let weak_entries = loader.take_table(WEAK_ENTRIES);
         loader.read_apart(weak_entries.entries, |loader| {
-            super::primitives::read_weak_entries(loader, &weak_entries.wire)
+            super::primitives::read_weak_entries(loader, weak_entries.count, &weak_entries.wire)
         })?;
         CodeLoader::release_code(loader, templates)?;
         super::validation::check_chains(loader)?;
@@ -324,7 +324,7 @@ fn load(loader: &mut Loader<'_>) -> Result<(), Refusal> {
         );
         let object = loader.cell(loader.kind_of_number(kind)?, index)?.downcast::<Object>();
         let object = object.ok_or_else(|| Refusal::damaged("flags are about something that is no object"))?;
-        let (now, class_bits) = (object.flags.get(), object.class_bits.get());
+        let (now, class_bits) = (flags_to_come_to(&object), object.class_bits.get());
         if (now, class_bits) != (before, class_bits_before) {
             return Err(Refusal::new(format!(
                 "TEST: {} {index} had flags {before:#x} and {class_bits_before:#x}, and has {now:#x} and {class_bits:#x}",

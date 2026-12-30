@@ -17,7 +17,7 @@ use super::interfaces::{InterfaceKind, cpp_interface, interface, interface_by_fi
 use super::parts::EventTargetState;
 use super::prelude::*;
 use crate::bindings::interface::Wrapped;
-use crate::bindings::wrapper::{main_world_wrapper, wrapper_is_preserved};
+use crate::bindings::wrapper::{main_world_wrapper, preserve_wrapper_and_allow_cached_additions, wrapper_is_preserved};
 use crate::dom::event::read_event;
 use crate::dom::event_target::create_event_target;
 use crate::permissions_api::permission_status::PermissionStatus;
@@ -204,8 +204,10 @@ impl KindByHand for EventTargetKind {
 
     fn read_field(cell: Gc<CellHeader>, index: usize, loader: &mut Loader<'_>, wire: &Wire) -> Result<(), Refusal> {
         if index == 1 {
-            // NB: The object is preserved as its own record is read.
-            return Option::<Gc<Object>>::read(loader, wire).map(drop);
+            if let Some(object) = Option::<Gc<Object>>::read(loader, wire)? {
+                preserve_wrapper_and_allow_cached_additions(loader.vm(), object);
+            }
+            return Ok(());
         }
         if let Some(state) = Option::<EventTargetState>::read(loader, wire)? {
             let target: NonNull<EventTargetCell> = cell.as_non_null().cast();

@@ -386,18 +386,17 @@ impl FinalizationRegistry {
         }
     }
 
-    /// Gives the record of a snapshot at `index` its target or its unregister token.
+    /// Gives the record of a snapshot at `index` its target or its unregister token, unless it has one already.
     pub(crate) fn set_loaded_weak_part(&self, vm: &Vm, index: u32, is_target: bool, cell: Gc<CellHeader>) -> bool {
         self.modify_records(vm, |records| {
             let Some(record) = records.entries.get_mut(index as usize) else {
                 return false;
             };
-            if is_target {
-                record.target = Some(cell);
-            } else {
-                record.unregister_token = Some(cell);
-            }
-            true
+            let part = match is_target {
+                true => &mut record.target,
+                false => &mut record.unregister_token,
+            };
+            part.replace(cell).is_none()
         })
     }
 

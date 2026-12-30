@@ -35,7 +35,7 @@ use crate::bindings::conversions::{window_proxy_cell, window_proxy_from_object, 
 use crate::bindings::dom_node::{DomNode, wrap_node_in_realm};
 use crate::bindings::global_object::CppWindow;
 use crate::bindings::world::{on_main_thread, with_call_context};
-use crate::bindings::wrapper::preserve_wrapper;
+use crate::bindings::wrapper::preserve_wrapper_and_allow_cached_additions;
 use crate::dom::element::get_attribute_node_ns;
 use crate::html::window_proxy::{
     WINDOW_PROXY_CLASS, origin_of_remote_window, window_in_this_process, window_proxy_core,
@@ -124,6 +124,10 @@ fn subject_of(writer: &mut Writer<'_>, object: Gc<Object>) -> Result<Subject, Em
     let Some(cell) = cell_behind(object) else {
         return Err(EmbedderDecision::BuiltIn);
     };
+    if snapshot::class_of(object).id == ClassId::HostArray {
+        let node = nodes::as_node(cell).expect("the only arrays of the embedder are adopted style sheets");
+        return Ok(Subject::WayFromNode(node, "adoptedStyleSheets"));
+    }
     let name = name_of_cell(cell);
     let realm = object.shape().realm();
     if let Some(way) = way_from_window(writer, realm, cell, &name) {
@@ -158,19 +162,72 @@ fn way_from_window(
     way.map(|(_, way)| *way)
 }
 
+/// The objects of the realm that script may have changed and that are about something, and what that is.
+fn objects_that_may_have_changes(writer: &mut Writer<'_>, realm: Gc<Realm>) -> Vec<(Gc<Object>, Option<Subject>)> {
+    let mut objects: Vec<_> = cells::known_cells(writer).host_objects_of(realm).collect();
+    objects.retain(|object| cell_behind(*object).is_some() && snapshot::may_have_changes(writer, *object));
+    let with_subject = |object| match subject_of(writer, object) {
+        Ok(subject) => Some((object, Some(subject))),
+        Err(EmbedderDecision::Refused(_)) => Some((object, None)),
+        Err(_) => None,
+    };
+    objects.into_iter().filter_map(with_subject).collect()
+}
+
 /// The objects that only show something of the window, a node or a style sheet, and that script changed. The page finds
 /// them again by an attribute, so nothing has to refer to them.
 pub(super) fn changed_views(writer: &mut Writer<'_>) -> Vec<Gc<Object>> {
-    let mut objects: Vec<_> = cells::known_cells(writer).host_objects_of(writer.realm()).collect();
-    objects.retain(|object| cell_behind(*object).is_some() && snapshot::may_have_changes(writer, *object));
     let new_realm = new_realm_for(writer, writer.realm());
-    objects.retain(|object| {
-        let is_view = |subject: &Subject| !matches!(subject, Subject::Node(_) | Subject::Interface(_));
-        let subject = subject_of(writer, *object).ok().filter(is_view);
-        let new = subject.and_then(|subject| counterpart(writer.vm(), new_realm, &subject));
-        new.is_some_and(|new| snapshot::has_changes(writer, *object, new))
+    let mut objects = objects_that_may_have_changes(writer, writer.realm());
+    objects.retain(|(object, subject)| match subject {
+        Some(Subject::Node(_) | Subject::Interface(_)) | None => false,
+        Some(subject) => {
+            counterpart(writer.vm(), new_realm, subject).is_some_and(|new| snapshot::has_changes(writer, *object, new))
+        }
     });
-    objects
+    objects.into_iter().map(|(object, _)| object).collect()
+}
+
+/// Refuses objects that script changed, and that a loaded page would have without the change, as nothing in the file
+/// refers to them.
+pub(super) fn refuse_changed_objects_that_were_not_met(writer: &mut Writer<'_>) {
+    let realms = writer.js().realms.clone();
+    for realm in realms {
+        for (object, subject) in objects_that_may_have_changes(writer, realm) {
+            if writer.met(object.upcast()).is_some() || matches!(subject, Some(Subject::Node(_))) {
+                continue;
+            }
+            let new_realm = new_realm_for(writer, realm);
+            let new = subject.and_then(|subject| counterpart(writer.vm(), new_realm, &subject));
+            if new.is_none_or(|new| snapshot::has_changes(writer, object, new)) {
+                let name = cell_behind(object).map(name_of_cell).unwrap_or_default();
+                writer.refuse(format!(
+                    "{name}: one that script changed, and nothing in the page's file leads to it"
+                ));
+            }
+        }
+    }
+}
+
+/// Whether script gets to the object from what the walk has met by an attribute, so that no record has to refer to it.
+pub(super) fn is_led_to(writer: &mut Writer<'_>, object: Gc<Object>) -> bool {
+    if is_host_instance_of(&object, &WINDOW_PROXY_CLASS) {
+        return true;
+    }
+    let Ok(subject) = subject_of(writer, object) else {
+        return false;
+    };
+    let is_met = |node: NodeRef| writer.met(nodes::cell_of(node.cell())).is_some();
+    match subject {
+        Subject::WayFromWindow(_) => true,
+        Subject::Node(node)
+        | Subject::WayFromNode(node, _)
+        | Subject::Attribute(AttributeOfElement { element: node, .. }) => is_met(node),
+        Subject::WayFromSheet(WayFromSheet { sheet, .. }) => {
+            writer.met(sheet.upcast()).is_some() || sheet.owner_of_snapshot().is_some_and(is_met)
+        }
+        Subject::Interface(cell) => writer.met(cell).is_some(),
+    }
 }
 
 pub(super) fn decide(writer: &mut Writer<'_>, object: Gc<Object>) -> EmbedderDecision {
@@ -393,7 +450,7 @@ impl KindByHand for WrapperKind {
         let object = cell.downcast::<Object>().expect("the kind is one of objects");
         if index == 0 {
             if snapshot::read_changes(loader, object)? {
-                preserve_wrapper(loader.vm(), object);
+                preserve_wrapper_and_allow_cached_additions(loader.vm(), object);
             }
         } else if let Some(state) = Option::<EventTargetState>::read(loader, wire)? {
             let target = event_target_of_object(&object)

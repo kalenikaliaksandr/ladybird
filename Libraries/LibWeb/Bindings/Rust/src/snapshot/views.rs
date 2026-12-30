@@ -90,7 +90,15 @@ pub(super) const WAYS_FROM_WINDOW: &[(&str, &[&str])] = &[
 const ATTRIBUTES_OF_NODES: &[(&str, &[&str])] = &[
     (
         "DOMTokenList",
-        &["classList", "relList", "sandbox", "sizes", "htmlFor", "part"],
+        &[
+            "classList",
+            "relList",
+            "sandbox",
+            "sizes",
+            "htmlFor",
+            "part",
+            "blocking",
+        ],
     ),
     ("DOMStringMap", &["dataset"]),
     ("NamedNodeMap", &["attributes"]),

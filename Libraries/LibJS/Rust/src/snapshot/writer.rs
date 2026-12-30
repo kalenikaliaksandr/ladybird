@@ -24,10 +24,10 @@ use super::stream::ByteWriter;
 use super::{MAGIC, Refusal, ValueType};
 use crate::gc::class::class_of;
 use crate::gc::class_id::ClassId;
-use crate::gc::defer_gc::DeferGc;
+use crate::gc::defer_gc::{DeferGc, Deferred};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
-use crate::layout::object::Object;
+use crate::layout::object::{Object, object_flag};
 use crate::layout::realm::Realm;
 use crate::layout::value::Value;
 use crate::runtime::accessor::Accessor;
@@ -144,6 +144,8 @@ pub struct RealmWriter<'a> {
     pub property_lists: PropertyListWriter,
     names: HashMap<Utf16FlyString, u32, RandomState>,
     name_table: ByteWriter,
+    /// What the file would hold weakly, and what is alive because of something that nobody knows of.
+    pub alive_for_unknown_reasons: Deferred<'a, Vec<Gc<CellHeader>>>,
     /// What the embedder keeps while it writes.
     pub embedder_state: Kept<'a>,
 }
@@ -551,19 +553,27 @@ impl<'vm> JsWriter<'vm> for Writer<'vm> {
                 .is_some_and(|symbol| super::primitives::is_known_to_all(self, symbol))
     }
 
-    /// Entries of weak collections are state only as long as something else reaches what they are about, and an entry
-    /// that is can lead to more that is reached.
+    /// Writes the entries of weak collections, which can lead to more collections. Garbage was collected before the walk,
+    /// so what an entry is about is alive even if nothing in the file refers to it: script may get to it in a way that
+    /// the file has no need to mention, like the classList of an element or the template object of a template literal.
     fn write_weak_entries(&mut self) -> WeakEntries<'vm> {
         let mut entries = WeakEntries::new(self.defer_gc());
         loop {
-            let found = self.write_apart(|writer| entries.write_what_became_reachable(writer));
+            let count = entries.count();
+            let found = self.write_apart(|writer| entries.write_those_about_what_is_met(writer));
             entries.output.raw(&found.bytes);
-            if found.bytes.is_empty() {
-                break;
+            self.write_everything_met();
+            if entries.count() != count {
+                continue;
+            }
+            let has_more_entries = entries.meet_what_script_gets_to(self);
+            let has_more_references = self.meet_weak_targets();
+            if !has_more_entries && !has_more_references {
+                entries.refuse_the_rest(self);
+                return entries;
             }
             self.write_everything_met();
         }
-        entries
     }
 
     /// For tests with one build, which LIBJS_CHECK_STATE asks for: the flags and class bits that the engine keeps for each
@@ -583,7 +593,7 @@ impl<'vm> JsWriter<'vm> for Writer<'vm> {
                     let reference = self.reference_if_met(cell).expect("a numbered cell");
                     output.unsigned(reference.kind.into());
                     output.unsigned(index as u64);
-                    output.unsigned(object.flags.get().into());
+                    output.unsigned(flags_to_come_to(&object).into());
                     output.unsigned(object.class_bits.get().into());
                     count += 1;
                 }
@@ -613,7 +623,7 @@ impl<'vm> JsWriter<'vm> for Writer<'vm> {
         let tables = [
             (NAMES, js.names.len(), &js.name_table),
             (FORMS, forms.len(), &forms_table),
-            (WEAK_ENTRIES, weak_entries.count, &weak_entries.output),
+            (WEAK_ENTRIES, weak_entries.count(), &weak_entries.output),
             (STORED_MODULES, module_count, stored_modules),
             (FLAGS_TO_CHECK, flag_count, &flags),
         ];
@@ -632,6 +642,12 @@ impl<'vm> JsWriter<'vm> for Writer<'vm> {
         }
         Ok(file.bytes)
     }
+}
+
+/// The flags of an object that the loader has to come to by itself. An object of the embedder loses the other one when
+/// nothing can drop it any more, which the loader may do earlier than the page did.
+pub(super) fn flags_to_come_to(object: &Object) -> u16 {
+    object.flags.get() & !object_flag::REQUIRES_SLOW_ADD_OWN_PROPERTY
 }
 
 /// Goes past a value of a type that only this crate knows. `count_of` says how many properties a list of them has.
@@ -739,6 +755,7 @@ pub fn write_realm_with(
             property_lists: PropertyListWriter::default(),
             names: HashMap::default(),
             name_table: ByteWriter::default(),
+            alive_for_unknown_reasons: defer_gc.cover(Vec::new()),
             embedder_state: Kept::nothing(defer_gc),
         };
         writer.context = Kept::new::<RealmWriter<'static>>(defer_gc, context);
@@ -765,6 +782,7 @@ pub fn write_realm_with(
         super::code::write_template_objects(&mut writer);
         writer.write_everything_met();
         after_walk(&mut writer);
+        weak_entries.refuse_if_one_is_missing(&mut writer);
         writer.finish(&weak_entries, (module_count, &stored_modules))
     })
 }

@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use libjs_rust::api::{CellHeader, Gc, PropertyKey};
+use libjs_rust::api::{CellHeader, Gc, Object, PropertyKey};
 use libweb_rust::dom::bindings::EventTargetCell;
 use libweb_rust::dom::page_snapshot as dom_snapshot;
 
@@ -18,7 +18,7 @@ use libjs_rust::api::snapshot::{ClassId, class_of};
 
 use super::groups::GROUPS;
 use super::prelude::*;
-use super::{PageWriter, cells, name_of_cell, new_realm_for, nodes, views};
+use super::{PageWriter, cells, name_of_cell, new_realm_for, nodes, views, wrappers};
 use crate::bindings::world::on_main_thread;
 use crate::dom::dom_event_listener::DomEventListener;
 use libweb_rust::dom::page_snapshot::SavedEventTarget;
@@ -88,9 +88,14 @@ pub(super) fn refuse_what_nobody_decided_about(writer: &mut Writer<'_>) {
     let mut examples: BTreeMap<String, usize> = BTreeMap::new();
     let mut nodes_of_user_agent: BTreeMap<String, u32> = BTreeMap::new();
     let mut lost: Vec<String> = Vec::new();
+    let lists_unmet_cells = std::env::var_os("LADYBIRD_LIST_UNMET_CELLS").is_some();
+    let mut stray = Vec::new();
     let mut count = |cell: Gc<CellHeader>| {
         // NB: The language decides about its own cells by their class, and its objects are met or garbage.
         if !super::is_cpp_cell(cell) && nodes::as_node(cell).is_none() && class_of(cell).id != ClassId::EmbedderCell {
+            if lists_unmet_cells && is_unmet_object_of_script(writer, cell) {
+                stray.push((name_of_cell(cell), cell.as_ptr() as usize));
+            }
             return;
         }
         let name = name_of_cell(cell);
@@ -98,6 +103,10 @@ pub(super) fn refuse_what_nobody_decided_about(writer: &mut Writer<'_>) {
         if is_unmet && let Some(node) = nodes::as_node(cell) {
             if let Some(what) = nodes::what_an_unmet_node_is(writer, node) {
                 lost.push(what);
+            }
+            let root = node.root();
+            if lists_unmet_cells && !dom_snapshot::is_user_agent_shadow_root(root) {
+                stray.push((name.clone(), cell.as_ptr() as usize));
             }
             *nodes_of_user_agent.entry(name.clone()).or_default() += 1;
         }
@@ -112,6 +121,10 @@ pub(super) fn refuse_what_nobody_decided_about(writer: &mut Writer<'_>) {
         counts.1 += u32::from(is_unmet);
     };
     cells::for_each_cell(&mut count);
+    wrappers::refuse_changed_objects_that_were_not_met(writer);
+    for &cell in writer.js().alive_for_unknown_reasons.iter() {
+        REFUSED.with_borrow_mut(|refused| refused.push((name_of_cell(cell), cell.as_ptr() as usize)));
+    }
     lost.sort();
     lost.into_iter().for_each(|what| writer.refuse(what));
     let is_made_again = |name: &str| {
@@ -127,7 +140,8 @@ pub(super) fn refuse_what_nobody_decided_about(writer: &mut Writer<'_>) {
             REFUSED.with_borrow_mut(|refused| refused.push((name.clone(), examples[name])));
         }
     }
-    if std::env::var_os("LADYBIRD_LIST_UNMET_CELLS").is_some() {
+    if lists_unmet_cells {
+        REFUSED.with_borrow_mut(|refused| refused.extend(stray));
         let list: String = alive
             .iter()
             .filter(|(_, (_, unmet))| *unmet != 0)
@@ -135,6 +149,17 @@ pub(super) fn refuse_what_nobody_decided_about(writer: &mut Writer<'_>) {
             .collect();
         LIST.set(list);
     }
+}
+
+/// Whether the cell is an object of the language in a realm of the page that has no record and is no built-in one.
+fn is_unmet_object_of_script(writer: &mut Writer<'_>, cell: Gc<CellHeader>) -> bool {
+    writer.met(cell).is_none()
+        && cell.downcast::<Object>().is_some()
+        && class_of(cell).id != ClassId::HostObject
+        && !writer.is_a_builtin_or_well_known(cell)
+        && writer
+            .realm_of(cell)
+            .is_some_and(|realm| writer.js().realms.contains(&realm))
 }
 
 /// What a cell of a class of MADE_AGAIN has that is not made again after all.

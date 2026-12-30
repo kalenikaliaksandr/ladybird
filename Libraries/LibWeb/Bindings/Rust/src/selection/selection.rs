@@ -491,6 +491,7 @@ impl KindByHand for SelectionKind {
             unsafe { libjs_rust::api::Gc::from_non_null(range.cast()) }
         }));
         writer.write_bytes(direction.as_bytes());
+        refer_to_wrapper(&**selection, writer);
     }
 
     fn make(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
