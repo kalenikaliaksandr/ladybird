@@ -147,6 +147,11 @@ bool CompositorConnection::can_reach_compositor() const
     return RustFFI::compositor_connection_can_reach_compositor(this);
 }
 
+void CompositorConnection::disconnect() const
+{
+    RustFFI::compositor_connection_disconnect(this);
+}
+
 void CompositorConnection::stop_telling_client() const
 {
     RustFFI::compositor_connection_stop_telling_host(this);

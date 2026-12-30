@@ -143,6 +143,11 @@ pub extern "C" fn compositor_connection_can_reach_compositor(connection: &Compos
     connection.can_reach_compositor()
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_connection_disconnect(connection: &CompositorConnection) {
+    connection.lose_compositor();
+}
+
 /// Has the connection call its host no more.
 #[unsafe(no_mangle)]
 pub extern "C" fn compositor_connection_stop_telling_host(connection: &CompositorConnection) {

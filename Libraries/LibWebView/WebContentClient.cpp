@@ -117,6 +117,9 @@ void WebContentClient::close_worker_agent(Web::PageId page_id, Web::HTML::Worker
 
 void WebContentClient::note_hosted_document(CanonicalDocument const& document)
 {
+    // NB: What the documents before it drew may have closed the connections, so a new one starts without any losses.
+    m_compositor_connection_losses.clear();
+
     // NB: An about:blank document starts out empty, and its origin is that of a document the process already hosts or
     //     an opaque one that nothing else can script.
     if (m_has_hosted_more_than_tabs_of_one_origin || Web::HTML::url_matches_about_blank(document.creation_url()))
@@ -1840,6 +1843,14 @@ void WebContentClient::did_update_cookie(HTTP::Cookie::Cookie cookie)
         m_session->cookie_jar->update_cookie(move(existing));
         return;
     }
+}
+
+void WebContentClient::did_lose_compositor_connection(i32 connection_id)
+{
+    // NB: The process can have been given another connection since, as a new Compositor reconnects all of them.
+    if (m_compositor_connection_id != connection_id)
+        return;
+    Application::the().reconnect_after_compositor_connection_loss(*this, m_compositor_connection_losses);
 }
 
 Messages::WebContentClient::DidLoseRequestServerConnectionResponse WebContentClient::did_lose_request_server_connection(Optional<Utf16String> top_level_site)

@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<div id="box" style="overflow: auto; height: 100px"><div style="height: 2000px"></div></div>
+<canvas id="canvas"></canvas>
+<script>
+    promiseTest(async () => {
+        const gl = canvas.getContext("webgl");
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        const events = [];
+        canvas.addEventListener("webglcontextlost", event => {
+            events.push(event.type);
+            event.preventDefault();
+        });
+        const restored = new Promise(resolve => canvas.addEventListener("webglcontextrestored", event => {
+            events.push(event.type);
+            resolve();
+        }));
+        const scroll = new Promise(resolve => box.addEventListener("scrollend", resolve, { once: true }));
+        const started = new Promise(resolve => box.addEventListener("scroll", resolve, { once: true }));
+        box.scrollTo({ top: 1000, behavior: "smooth" });
+        await started;
+        internals.disconnectCompositor();
+        await restored;
+        println(events.join(" "));
+        const context = document.createElement("canvas").getContext("2d");
+        context.fillStyle = "red";
+        context.fillRect(0, 0, 1, 1);
+        println(context.getImageData(0, 0, 1, 1).data.join(","));
+        await scroll;
+        println("scrollend");
+    });
+</script>

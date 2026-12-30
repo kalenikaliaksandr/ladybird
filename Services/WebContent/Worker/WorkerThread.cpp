@@ -35,6 +35,14 @@ static WorkerThreads& worker_threads()
     return *threads;
 }
 
+static thread_local ConnectionFromClient* s_worker_client;
+
+void disconnect_compositor_of_this_thread()
+{
+    if (s_worker_client)
+        s_worker_client->disconnect_compositor_for_testing();
+}
+
 static thread_local bool s_is_worker_thread { false };
 
 static Atomic<size_t, AK::MemoryOrder::memory_order_relaxed> s_worker_thread_count { 0 };
@@ -78,7 +86,9 @@ static intptr_t run_worker_thread(IPC::ChannelEnd<WebWorkerServerEndpoint> const
     if (dedicated_worker_thread_link)
         dedicated_worker_thread_link->attach_worker_connection(*client);
 
+    s_worker_client = client.ptr();
     auto exit_code = event_loop.exec();
+    s_worker_client = nullptr;
 
     if (dedicated_worker_thread_link)
         dedicated_worker_thread_link->detach_worker_connection();

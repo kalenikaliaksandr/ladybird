@@ -448,6 +448,8 @@ public:
     Compositing::ScreenshotRequestId begin_webdriver_screenshot_command(u64 command_id, String name, WebContentPage&);
 
     Web::CompositorContextId allocate_compositor_context_id();
+    void reconnect_after_compositor_connection_loss(WebContentClient&, Vector<MonotonicTime>&);
+    Vector<NonnullRefPtr<WebContentClient>> reconnect_to_compositor(ReadonlySpan<NonnullRefPtr<WebContentClient>>);
     ErrorOr<void> connect_web_content_to_compositor(WebContentClient&);
     // Hands the Compositor its end of a video presentation channel for the renderer. False if the renderer has no
     // Compositor connection to pair it with.
@@ -715,6 +717,7 @@ private:
     ErrorOr<void> launch_compositor_process();
     void retry_compositor_launch_later(Error const&);
     void bring_up_compositor_process();
+    void end_unreachable_renderer(WebContentClient&);
 #if defined(AK_OS_WINDOWS)
     bool is_window_of_compositor_process(u64 window_handle);
 #endif

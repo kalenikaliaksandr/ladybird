@@ -417,6 +417,10 @@ pub struct ContextState {
     bound_presentation: Option<PresentationId>,
 
     parent_context_id: Option<CompositorContextId>,
+    /// The context that this one is nested in once it is there. The context of a process that lost its connection comes
+    /// back under the same id.
+    absent_parent_context_id: Option<CompositorContextId>,
+    /// Who nested it in either of them.
     parent_link_maker: ParentLinkMaker,
 
     scene: ContextScene,
@@ -551,6 +555,7 @@ impl ContextState {
             page_id,
             bound_presentation: Default::default(),
             parent_context_id: Default::default(),
+            absent_parent_context_id: Default::default(),
             parent_link_maker: ParentLinkMaker::ContextOwner,
             scene: Default::default(),
             presents_to_client: page_id.is_some(),
@@ -691,6 +696,10 @@ impl ContextState {
     }
     pub fn parent_context_id(&self) -> Option<CompositorContextId> {
         self.parent_context_id
+    }
+
+    pub fn absent_parent_context_id(&self) -> Option<CompositorContextId> {
+        self.absent_parent_context_id
     }
     pub fn has_captured_scrollbar(&self) -> bool {
         self.scrollbar_controller.has_captured_scrollbar()
@@ -979,6 +988,10 @@ impl ContextState {
 
     pub fn parent_link_maker(&self) -> ParentLinkMaker {
         self.parent_link_maker
+    }
+
+    pub fn set_absent_parent_context(&mut self, parent_context_id: Option<CompositorContextId>) {
+        self.absent_parent_context_id = parent_context_id;
     }
 
     pub fn set_parent_context(&mut self, parent_context_id: Option<CompositorContextId>, maker: ParentLinkMaker) {

@@ -28,8 +28,12 @@ pub struct DisplayListChunkStores {
 
 #[derive(Default)]
 struct StoreState {
-    clients: HashMap<WebContentClientId, HashMap<CompositorContextId, ContextChunks>>,
-    /// Contexts that were destroyed, whose ids never come back: what a client still sends for one goes nowhere.
+    clients: HashMap<WebContentClientId, ClientChunks>,
+}
+
+#[derive(Default)]
+struct ClientChunks {
+    contexts: HashMap<CompositorContextId, ContextChunks>,
     destroyed_contexts: HashSet<CompositorContextId>,
 }
 
@@ -39,10 +43,11 @@ impl StoreState {
         client: WebContentClientId,
         context: CompositorContextId,
     ) -> Option<&mut HashMap<CompositorContextId, ContextChunks>> {
-        if self.destroyed_contexts.contains(&context) {
+        let chunks = self.clients.get_mut(&client)?;
+        if chunks.destroyed_contexts.contains(&context) {
             return None;
         }
-        self.clients.get_mut(&client)
+        Some(&mut chunks.contexts)
     }
 }
 
@@ -68,8 +73,20 @@ impl DisplayListChunkStores {
     }
 
     /// Whether `context` was destroyed, so that what a client sent for it went nowhere, or goes nowhere now.
-    pub fn context_was_destroyed(&self, context: CompositorContextId) -> bool {
-        self.state.lock().unwrap().destroyed_contexts.contains(&context)
+    pub fn context_was_destroyed(&self, client: WebContentClientId, context: CompositorContextId) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .clients
+            .get(&client)
+            .is_some_and(|chunks| chunks.destroyed_contexts.contains(&context))
+    }
+
+    /// The new connection may have registered before the old one let go of its context.
+    pub fn begin_context(&self, client: WebContentClientId, context: CompositorContextId) {
+        if let Some(chunks) = self.state.lock().unwrap().clients.get_mut(&client) {
+            chunks.destroyed_contexts.remove(&context);
+        }
     }
 
     /// Takes in the display list `client` sent for `context`, which names `chunks_in_paint_order` and carries `sent`:
@@ -104,11 +121,13 @@ impl DisplayListChunkStores {
     pub fn forget_context(&self, context: CompositorContextId) {
         let removed = {
             let mut state = self.state.lock().unwrap();
-            state.destroyed_contexts.insert(context);
             state
                 .clients
                 .values_mut()
-                .filter_map(|contexts| contexts.remove(&context))
+                .filter_map(|chunks| {
+                    chunks.destroyed_contexts.insert(context);
+                    chunks.contexts.remove(&context)
+                })
                 .collect::<Vec<_>>()
         };
         drop(removed);
@@ -260,6 +279,34 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_context_comes_back_under_another_client() {
+        let stores = DisplayListChunkStores::default();
+        let context = CompositorContextId(7);
+        let old = WebContentClientId(1);
+        stores.register_client(old);
+        for id in [2, 3] {
+            let new = WebContentClientId(id);
+            if id == 2 {
+                stores.register_client(new);
+            }
+            stores.forget_context(context);
+            if id == 3 {
+                stores.register_client(new);
+                assert!(!stores.context_was_destroyed(new, context));
+            }
+            stores.begin_context(new, context);
+            assert!(stores.context_was_destroyed(old, context));
+            let first = chunk(0);
+            assert!(matches!(
+                stores.take_in(new, context, receive_test_chunks(&[&first]), &[first.id]),
+                Ok(Some(_))
+            ));
+            stores.forget_client(new);
+            assert!(!stores.context_was_destroyed(new, context));
+        }
     }
 
     #[test]

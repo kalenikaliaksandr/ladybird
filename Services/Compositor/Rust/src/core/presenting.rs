@@ -1183,14 +1183,18 @@ impl CompositorCore {
         let Some(context) = self.context_if_present(context_id) else {
             return;
         };
+        context.borrow_mut().set_absent_parent_context(None);
         if let Some(parent) = parent_context_id {
             assert!(!context.borrow().presents_to_client());
             assert_ne!(parent, context_id);
             // The parent's context belongs to the process hosting the parent, which can destroy it before this
             // context's process hears that the parent is gone. The context is left without a parent then, as destroying
-            // the parent would have left it.
+            // the parent would have left it, unless the parent comes back.
             match self.context_if_present(parent) {
-                None => parent_context_id = None,
+                None => {
+                    context.borrow_mut().set_absent_parent_context(Some(parent));
+                    parent_context_id = None;
+                }
                 // A parent nested in the context would close a loop, which presenting a frame follows up the parents
                 // without end. The process that asked may be the honest one of the two, so it is not blamed.
                 Some(parent_context) if self.is_nested_in(context_id, parent_context) => {

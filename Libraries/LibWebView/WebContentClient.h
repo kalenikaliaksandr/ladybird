@@ -368,6 +368,7 @@ private:
     virtual Messages::WebContentClient::StartWorkerAgentResponse start_worker_agent(Web::PageId page_id, Web::HTML::WorkerAgentStartRequest request) override;
     virtual void register_dedicated_worker(Web::PageId page_id, Web::HTML::WorkerAgentStartRequest request, IPC::ChannelEnd<WebWorkerClientEndpoint> end) override;
     virtual void did_update_cookie(HTTP::Cookie::Cookie) override;
+    virtual void did_lose_compositor_connection(i32 connection_id) override;
     virtual Messages::WebContentClient::DidLoseRequestServerConnectionResponse did_lose_request_server_connection(Optional<Utf16String> top_level_site) override;
     virtual Messages::WebContentClient::DidRequestConnectionForHostPermissionResponse did_request_connection_for_host_permission(URL::URL url) override;
     virtual void request_media_server_connection(IPC::ChannelEnd<MediaServerEndpoint> client) override;
@@ -446,6 +447,7 @@ private:
     // The WebDriver BiDi state of the requests this process names, which their fetches share while the request lives.
     HashMap<u64, NonnullRefPtr<BiDiNetworkRequest>> m_webdriver_bidi_network_requests;
     Optional<i32> m_compositor_connection_id;
+    Vector<MonotonicTime> m_compositor_connection_losses;
     u64 m_next_keyboard_dispatch_id { 1 };
     bool m_released_registrations { false };
     Optional<Web::PageId> m_unassigned_initial_page_id;

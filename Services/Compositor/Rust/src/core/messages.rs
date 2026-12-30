@@ -497,7 +497,12 @@ impl MessagesFromWebContent<'_> {
             }
             // A context may have been destroyed since a worker took in the chunks. Receipt of the shared buffer
             // still precedes this check, as it would if the message were prepared and dispatched together.
-            _ if core.display_list_chunk_stores.context_was_destroyed(context_id) => return Ok(()),
+            _ if core
+                .display_list_chunk_stores
+                .context_was_destroyed(self.client_id, context_id) =>
+            {
+                return Ok(());
+            }
             Err(DisplayListReceptionFailure::Chunks(error)) => return Err(Misbehavior(error)),
             Err(DisplayListReceptionFailure::Storage(error)) => {
                 let _ = writeln!(
@@ -1699,6 +1704,11 @@ impl compositor_control_server::Handler for MessagesFromControl<'_> {
     fn create_context(&mut self, message: CreateContext) -> Result<CreateContextResponse, Misbehavior> {
         let client = client_of_connection(message.web_content_connection_id);
         if self.core.display_list_chunk_stores.has_client(client) {
+            // NB: The new connection of a process may be here before the end of its old one.
+            if let Some(context) = self.core.context_if_present(message.context_id) {
+                assert!(!context.borrow().is_owned_by(client));
+                self.core.destroy_context(message.context_id, self.now);
+            }
             self.core.raster().create_targets_of_context(message.context_id);
             self.core
                 .create_context(message.context_id, message.page_id, client, self.now);

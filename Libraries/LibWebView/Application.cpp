@@ -2514,7 +2514,7 @@ ErrorOr<void> Application::connect_web_content_to_compositor(WebContentClient& w
         if (screenshot.client.ptr() == &web_content_client)
             ask_compositor_for_screenshot(request_id, web_content_connection_id);
     }
-    web_content_client.async_connect_to_compositor_process(channel.second, render_clock_channel.second, web_content_client.last_keyboard_dispatch_id());
+    web_content_client.async_connect_to_compositor_process(web_content_connection_id, channel.second, render_clock_channel.second, web_content_client.last_keyboard_dispatch_id());
     return {};
 }
 
@@ -3839,6 +3839,53 @@ void Application::bring_up_compositor_process()
         return IterationDecision::Continue;
     });
 
+    for (auto& client : reconnect_to_compositor(clients))
+        end_unreachable_renderer(client);
+    if (!can_send_compositor_process_ipc(m_compositor_client))
+        return;
+
+    auto workers = move(m_workers_awaiting_compositor);
+    for (auto& [weak_worker, client, reply] : workers) {
+        if (auto worker = weak_worker.strong_ref(); worker && worker->is_open())
+            connect_worker_to_compositor(*worker, move(client), move(reply));
+    }
+    WorkerAgentManager::the().notify_compositor_process_reconnected(m_compositor_generation);
+}
+
+void Application::end_unreachable_renderer(WebContentClient& client)
+{
+    (void)process_manager().terminate_child(client.child_id(), Core::Process::TerminationMode::Forceful);
+    client.shutdown();
+}
+
+void Application::reconnect_after_compositor_connection_loss(WebContentClient& client, Vector<MonotonicTime>& losses)
+{
+    if (m_compositor_recovery_state != CompositorRecoveryState::Idle || !can_send_compositor_process_ipc(m_compositor_client))
+        return;
+    auto now = MonotonicTime::now();
+    losses.remove_all_matching([&](auto time) { return now - time >= AK::Duration::from_seconds(10); });
+    if (losses.size() >= 3) {
+        warnln("WebContent process {} keeps losing its Compositor connection", client.pid());
+        end_unreachable_renderer(client);
+        return;
+    }
+    client.for_each_page([](WebContentPage& page) {
+        if (page.displays_tab())
+            page.view().discard_input_events_routed_through_lost_compositor({});
+        return IterationDecision::Continue;
+    });
+    Array clients { NonnullRefPtr { client } };
+    auto unreachable_clients = reconnect_to_compositor(clients);
+    // NB: The connection may have closed because the Compositor died, which is not the fault of this process.
+    if (!can_send_compositor_process_ipc(m_compositor_client))
+        return;
+    losses.append(now);
+    for (auto& unreachable : unreachable_clients)
+        end_unreachable_renderer(unreachable);
+}
+
+Vector<NonnullRefPtr<WebContentClient>> Application::reconnect_to_compositor(ReadonlySpan<NonnullRefPtr<WebContentClient>> clients)
+{
     Vector<NonnullRefPtr<WebContentClient>> unreachable_clients;
     for (auto& client : clients) {
         if (auto result = client->reconnect_to_compositor_process({}); result.is_error()) {
@@ -3859,26 +3906,17 @@ void Application::bring_up_compositor_process()
     m_compositor_context_nesting.compositor_did_restart();
     // A Compositor that died while the pages reconnected has its own recovery queued, which reconnects them again.
     if (!can_send_compositor_process_ipc(m_compositor_client))
-        return;
+        return {};
 
-    // A page process that can't reach the Compositor can't show anything, so it's ended, and its tabs show the crashed
-    // page, from which a reload starts a process that connects afresh.
-    for (auto& client : unreachable_clients) {
-        clients.remove_first_matching([&](auto& other) { return other.ptr() == client.ptr(); });
-        (void)process_manager().terminate_child(client->child_id(), Core::Process::TerminationMode::Forceful);
-        client->shutdown();
+    for (auto& client : clients) {
+        if (!unreachable_clients.contains_slow(client))
+            client->replay_compositor_view_state_after_reconnect({});
     }
-    for (auto& client : clients)
-        client->replay_compositor_view_state_after_reconnect({});
-    for (auto& client : clients)
-        client->notify_compositor_process_reconnected({});
-
-    auto workers = move(m_workers_awaiting_compositor);
-    for (auto& [weak_worker, client, reply] : workers) {
-        if (auto worker = weak_worker.strong_ref(); worker && worker->is_open())
-            connect_worker_to_compositor(*worker, move(client), move(reply));
+    for (auto& client : clients) {
+        if (!unreachable_clients.contains_slow(client))
+            client->notify_compositor_process_reconnected({});
     }
-    WorkerAgentManager::the().notify_compositor_process_reconnected(m_compositor_generation);
+    return unreachable_clients;
 }
 
 static Function<void()> post_report_through_request_server(URL::URL url, Vector<HTTP::Header> headers, ByteString body, Function<void(ReportSubmission::PostResponse)> on_response)

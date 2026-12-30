@@ -38,5 +38,6 @@ bool is_worker_thread();
 // Runs the function on each worker thread of this process, from its event loop. The thread may be stuck in script for a
 // while before it gets to this. The optional completion runs on the last thread to finish or exit, or on the caller.
 void post_to_worker_threads(void (*)(), Function<void()> on_complete = {});
+void disconnect_compositor_of_this_thread();
 
 }

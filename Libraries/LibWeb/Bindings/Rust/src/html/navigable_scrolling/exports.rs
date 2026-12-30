@@ -261,6 +261,10 @@ pub extern "C" fn web_navigable_scrolling_tear_down(scrolling: &Scrolling, teard
             state.scroll_request_states.clear();
             state.compositor_user_input_scroll_counts.clear();
             state.compositor_context_user_input_scroll_count = 0;
+            state.compositor_wheel_latched_scroller = None;
+            let hold = state.compositor_user_scroll_gesture_hold.take();
+            drop(state);
+            drop(hold);
         }
     }
 }

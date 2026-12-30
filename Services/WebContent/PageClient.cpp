@@ -1687,7 +1687,9 @@ static void exit_after_losing_test_connection(StringView message)
 
 String PageClient::page_did_make_request_for_testing(StringView action, ReadonlySpan<String> arguments)
 {
-    if (action == "set-browser-zoom"sv) {
+    if (action == "disconnect-compositor"sv) {
+        client().disconnect_compositor_for_testing();
+    } else if (action == "set-browser-zoom"sv) {
         auto factor = arguments[0].to_number<double>().value();
         // NB: The zoom level arrives from the UI process with every page it shows the tab in, and with any viewport it sent
         //     before: wait for the one it sends back at this factor, as the UI process clamps it.

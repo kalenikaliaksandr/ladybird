@@ -292,6 +292,8 @@ impl CompositorCore {
         let _entered = Entered::new(&self.is_entered);
 
         assert!(!self.contexts.contains_key(&context_id));
+        self.display_list_chunk_stores
+            .begin_context(web_content_client_id, context_id);
         if let Some(page_id) = page_id {
             assert!(page_id > 0);
             assert_eq!(context_id.0, page_id);
@@ -309,10 +311,24 @@ impl CompositorCore {
         });
         self.presenting
             .insert(context_id, RefCell::new(ContextPresenting::new(page_id.is_some())));
+        let nested_contexts: Vec<_> = self
+            .contexts
+            .iter()
+            .filter_map(|(&id, context)| {
+                let context = context.borrow();
+                let maker = context.parent_link_maker();
+                // NB: Only the browser nests a context in one of another process.
+                let may_be_nested = maker == ParentLinkMaker::Browser || context.is_owned_by(web_content_client_id);
+                (may_be_nested && context.absent_parent_context_id() == Some(context_id)).then_some((id, maker))
+            })
+            .collect();
+        for (nested_context_id, maker) in nested_contexts {
+            self.set_parent_context_inner(nested_context_id, Some(context_id), maker, now);
+        }
         self.finish_entry(now);
     }
 
-    // Also leaves the contexts nested in it without a parent.
+    // Also leaves the contexts nested in it without a parent, until a context with its id is created again.
     pub fn destroy_context(&mut self, context_id: CompositorContextId, now: MonotonicTime) {
         let _entered = Entered::new(&self.is_entered);
 
@@ -325,9 +341,10 @@ impl CompositorCore {
             }
             let parent_context_id = possible_child_context.borrow().parent_context_id();
             if parent_context_id == Some(context_id) {
-                possible_child_context
-                    .borrow_mut()
-                    .set_parent_context(None, ParentLinkMaker::ContextOwner);
+                let mut child_context = possible_child_context.borrow_mut();
+                let maker = child_context.parent_link_maker();
+                child_context.set_parent_context(None, maker);
+                child_context.set_absent_parent_context(Some(context_id));
             }
         }
         let client = self

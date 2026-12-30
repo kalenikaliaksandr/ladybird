@@ -1,0 +1,54 @@
+<!doctype html>
+<html class="reftest-wait">
+    <link rel="match" href="../expected/isolated-iframe-is-composited-into-its-parent-ref.html" />
+    <style>
+        body {
+            margin: 0;
+        }
+        iframe {
+            display: block;
+            width: 100px;
+            height: 100px;
+            border: 0;
+        }
+    </style>
+    <script>
+        // The process of the frame keeps its connection to the compositor, and thus does not paint the frame again. The
+        // page's context comes back, and the frame's has to be composited into it as before.
+        const request = new XMLHttpRequest();
+        const path = `/echo/isolated-iframe-stays-composited-${crypto.randomUUID()}`;
+        request.open("POST", "/echo", false);
+        request.setRequestHeader("Content-Type", "application/json");
+        request.send(
+            JSON.stringify({
+                method: "GET",
+                path,
+                status: 200,
+                headers: { "Content-Type": "text/html" },
+                body: `<!DOCTYPE html><style>html, body { margin: 0; height: 100%; background: green; }</style>
+            <script>requestAnimationFrame(() => requestAnimationFrame(async () => {
+                const nextTask = () => new Promise(resolve => {
+                    const channel = new MessageChannel();
+                    channel.port1.onmessage = resolve;
+                    channel.port2.postMessage(null);
+                });
+                do await nextTask();
+                while (internals.frameSchedulerState() !== "idle");
+                internals.synchronizeCompositor();
+                parent.postMessage("painted", "*");
+            }));<\/script>`,
+            })
+        );
+
+        const host = `oop-iframe-stays-composited-${crypto.randomUUID()}.localhost`;
+        window.addEventListener("message", async () => {
+            const canvas = document.createElement("canvas");
+            canvas.getContext("2d").fillRect(0, 0, 1, 1);
+            const restored = new Promise(resolve => canvas.addEventListener("contextrestored", resolve));
+            internals.disconnectCompositor();
+            await restored;
+            document.documentElement.classList.remove("reftest-wait");
+        });
+        document.write(`<iframe src="http://${host}:${location.port}${path}"></iframe>`);
+    </script>
+</html>

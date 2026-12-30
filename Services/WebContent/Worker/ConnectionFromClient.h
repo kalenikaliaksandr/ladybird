@@ -49,6 +49,7 @@ public:
 
     // Gives the agent of this thread its connections to other processes.
     void set_up_agent_services();
+    void disconnect_compositor_for_testing();
 
     // Ends the agent of this thread, in order. The connection outlives the heap, as cells in the heap use it until they
     // are gone.

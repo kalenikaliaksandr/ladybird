@@ -91,7 +91,9 @@ void ConnectionFromClient::connect_to_compositor()
     }
     m_compositor_connection = connection.release_value();
     m_compositor_generation = {};
-    async_request_compositor_connection(channel.value().second, agent_requests().track([this](IPC::ReplyOr<u64> compositor_generation) {
+    async_request_compositor_connection(channel.value().second, agent_requests().track([this, connection = m_compositor_connection](IPC::ReplyOr<u64> compositor_generation) {
+        if (connection != m_compositor_connection)
+            return;
         if (compositor_generation.is_error())
             m_did_ask_for_compositor_connection = false;
         else
@@ -99,9 +101,19 @@ void ConnectionFromClient::connect_to_compositor()
     }));
 }
 
+void ConnectionFromClient::disconnect_compositor_for_testing()
+{
+    if (m_compositor_connection)
+        m_compositor_connection->disconnect();
+}
+
 void ConnectionFromClient::compositor_was_lost()
 {
     m_page_host->compositor_process_lost();
+    m_compositor_connection = nullptr;
+    m_compositor_generation.clear();
+    m_did_ask_for_compositor_connection = false;
+    m_page_host->compositor_process_reconnected();
 }
 
 void ConnectionFromClient::compositor_process_reconnected(u64 compositor_generation)

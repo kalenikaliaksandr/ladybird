@@ -62,6 +62,7 @@ public:
 
     bool is_open() const;
     bool can_reach_compositor() const;
+    void disconnect() const;
     void stop_telling_client() const;
     // Has the Paint thread present frames through this connection from now on.
     void present_frames() const;

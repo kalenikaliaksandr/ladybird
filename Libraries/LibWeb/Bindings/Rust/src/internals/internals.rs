@@ -1894,6 +1894,11 @@ impl Internals {
         Ok(())
     }
 
+    pub(crate) fn disconnect_compositor(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+        request(cx, "disconnect-compositor", []);
+        Ok(())
+    }
+
     pub(crate) fn disconnect_image_decoder(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         web_internals_disconnect_image_decoder();
         Ok(())

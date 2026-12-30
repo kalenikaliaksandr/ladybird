@@ -44,6 +44,10 @@ interface Internals {
     // Collects garbage once the current task is over. With moveCells, the collection moves every cell it can.
     [CreatesPromise] Promise<undefined> gcAsync(optional boolean moveCells = false);
     [CreatesPromise] Promise<undefined> freezePage(unsigned long milliseconds);
+    // Has the 2D canvases of this process, those of its workers included, keep a picture until they are drawn to again.
+    undefined takePicturesOfCanvases();
+    // Closes the connections of this process to the Compositor, those of its workers included.
+    undefined disconnectCompositor();
     // Lets go of the image decoder of this process, as if it had crashed.
     undefined disconnectImageDecoder();
     // Discards every decoded image frame that can be decoded again, and returns how many were discarded.
