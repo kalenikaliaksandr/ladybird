@@ -41,6 +41,15 @@ pub(super) fn for_each_cell<F: FnMut(Gc<CellHeader>)>(callback: &mut F) {
     unsafe { web_page_snapshot_for_each_cell(core::ptr::from_mut(callback).cast(), call::<F>) };
 }
 
+/// Calls back with the cells that `downcast()` may look at: those of C++ have no class in Rust.
+pub(super) fn for_each_cell_with_a_class_in_rust<F: FnMut(Gc<CellHeader>)>(callback: &mut F) {
+    for_each_cell(&mut |cell| {
+        if nodes::as_node(cell).is_none() && !is_cpp_cell(cell) {
+            callback(cell);
+        }
+    });
+}
+
 /// What the first use of this found, as nothing makes cells that belong to the page while it is written.
 pub(super) fn known_cells<'a>(writer: &Writer<'a>) -> Rc<KnownCells<'a>> {
     let page = writer

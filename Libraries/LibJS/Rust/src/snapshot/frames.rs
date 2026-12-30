@@ -36,11 +36,15 @@ use crate::layout::environment::{DeclarativeEnvironment, Environment, Environmen
 use crate::layout::execution_context::ExecutionContext;
 use crate::layout::value::Value;
 use crate::runtime::array::Array;
+use crate::runtime::async_function_driver_wrapper::AsyncFunctionDriverWrapper;
+use crate::runtime::async_generator::AsyncGenerator;
 use crate::runtime::disposable_resource_stack::DisposableResourceStack;
 use crate::runtime::ecmascript_function_object::as_ecmascript_function_object;
 use crate::runtime::function_environment::FunctionEnvironment;
 use crate::runtime::function_object::FunctionObject;
+use crate::runtime::generator_object::GeneratorObject;
 use crate::runtime::global_environment::GlobalEnvironment;
+use crate::runtime::iterator_helper::IteratorHelper;
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
 use crate::runtime::object_environment::ObjectEnvironment;
 use crate::runtime::property_key::PropertyKey;
@@ -178,6 +182,46 @@ pub const fn kind_with_paused_function<T: SnapshotState + GcCell + Extends<CellH
 pub trait HasPausedFunction {
     /// Calls `with` with the context of the function, if it did not complete yet.
     fn with_paused_function(&self, with: impl FnOnce(&ExecutionContext));
+}
+
+/// If the cell has a paused function, empties the registers that its code never reads again, as loading does. What only
+/// they hold is garbage, which the next collection frees, together with the entries of weak collections about it. Returns
+/// whether one of them held a cell.
+pub fn empty_registers_that_a_paused_function_never_reads_again(cell: Gc<CellHeader>) -> bool {
+    let mut held_a_cell = false;
+    let empty = |context: &ExecutionContext| held_a_cell = empty_registers_never_read_again(context);
+    if let Some(generator) = cell.downcast::<GeneratorObject>() {
+        generator.with_paused_function(empty);
+    } else if let Some(helper) = cell.downcast::<IteratorHelper>() {
+        helper.with_paused_function(empty);
+    } else if let Some(generator) = cell.downcast::<AsyncGenerator>() {
+        generator.with_paused_function(empty);
+    } else if let Some(function) = cell.downcast::<AsyncFunctionDriverWrapper>() {
+        function.with_paused_function(empty);
+    }
+    held_a_cell
+}
+
+fn empty_registers_never_read_again(context: &ExecutionContext) -> bool {
+    let (Some(function), Some(executable)) = (context.function.get(), executable_of(context)) else {
+        return false;
+    };
+    if !context.frame_initialized.get() || !context.is_suspended() {
+        return false;
+    }
+    let Some(code) = described_code_of(function, &executable) else {
+        return false;
+    };
+    let Some(instruction) = code.instruction_at(context.yield_continuation.get()) else {
+        return false;
+    };
+    let needed = code.slots_needed_at(instruction);
+    let of_the_code = register::RESERVED_REGISTER_COUNT as usize..executable.registers_and_locals_count() as usize;
+    let mut held_a_cell = false;
+    for slot in of_the_code.filter(|slot| needed.binary_search(slot).is_err()) {
+        held_a_cell |= context.slots()[slot].replace(Value::EMPTY).is_cell();
+    }
+    held_a_cell
 }
 
 // NB: write() has the number of a choice in the list of wire().

@@ -52,7 +52,10 @@ use core::ptr::NonNull;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use libjs_rust::api::snapshot::{self, Context, Embedder, EmbedderDecision, HiddenObject, Kept, kind_by_hand};
+use libjs_rust::api::snapshot::{
+    self, Context, Embedder, EmbedderDecision, HiddenObject, Kept,
+    empty_registers_that_a_paused_function_never_reads_again, kind_by_hand,
+};
 pub(crate) use libjs_rust::api::snapshot::{
     Field, JsLoader, JsWriter, Kind, KindByHand, Loader, Refusal, Snapshot, SnapshotField, StandsFor, Wire, Writer,
 };
@@ -705,8 +708,17 @@ pub(crate) fn to_utf8(string: &ak::Utf16String) -> String {
 /// something alive.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_page_snapshot_collect_garbage() {
+    let vm = Vm::of_this_thread();
     // SAFETY: Guaranteed by the caller.
-    unsafe { Vm::of_this_thread().collect_garbage_that_only_jit_code_holds() };
+    unsafe { vm.collect_garbage_that_only_jit_code_holds() };
+    let mut there_is_more_garbage = false;
+    cells::for_each_cell_with_a_class_in_rust(&mut |cell| {
+        there_is_more_garbage |= empty_registers_that_a_paused_function_never_reads_again(cell);
+    });
+    if there_is_more_garbage {
+        // SAFETY: As above.
+        unsafe { vm.collect_garbage_that_only_jit_code_holds() };
+    }
 }
 
 /// Writes the page of the document to the file, and what became of it to another one beside it. Returns false if the page
