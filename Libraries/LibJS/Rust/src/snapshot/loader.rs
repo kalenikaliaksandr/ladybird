@@ -187,6 +187,7 @@ impl<'a> JsLoader<'a> for Loader<'a> {
 
     fn read_gc<T: GcCell + Extends<CellHeader>>(&mut self) -> Result<Gc<T>, Refusal> {
         let cell = self.read_cell()?;
+        check_class_of(cell)?;
         if cell.downcast::<Symbol>().is_some_and(|symbol| symbol.is_private()) {
             return Err(Refusal::damaged("a private name in a public reference"));
         }
@@ -337,9 +338,19 @@ fn load(loader: &mut Loader<'_>) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// Refuses a cell of C++ or of WebAssembly, which has no class, where the file has to have one of the language.
+fn check_class_of(cell: Gc<CellHeader>) -> Result<(), Refusal> {
+    // SAFETY: The loader has only live cells.
+    if unsafe { super::block_class_pointer_at(cell.as_ptr().cast()) }.is_null() {
+        return Err(Refusal::damaged("a field has a cell that only the embedder knows"));
+    }
+    Ok(())
+}
+
 /// The value that holds a cell, as the language or the interpreter has it.
 fn value_of_cell(cell: Gc<CellHeader>, ty: ValueType) -> Result<Value, Refusal> {
     use crate::layout::cell::CellKind;
+    check_class_of(cell)?;
     // SAFETY: The kind of a cell says what it is.
     unsafe {
         Ok(match class_of(cell).kind() {

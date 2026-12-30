@@ -27,6 +27,7 @@ use libwasm_engine::runtime::{
 use libwasm_engine::types::FuncType;
 
 use crate::bindings::world::StoredPromise;
+use crate::snapshot::prelude::*;
 use crate::web_assembly::errors::{WebAssemblyError, throw_webassembly_error};
 use crate::web_assembly::exported_function::{
     allocate_host_function, call_with_webassembly_arguments, coerce_a_javascript_return, coerce_javascript_arguments,
@@ -45,6 +46,31 @@ pub(crate) struct PromisingFunction {
 unsafe impl Trace for PromisingFunction {
     fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         self.function.trace(visitor);
+    }
+}
+
+impl PromisingFunction {
+    fn new(vm: &Vm, function: FunctionAddress) -> Self {
+        Self {
+            function: EntityRef(function),
+            ty: Rc::new(Agent::the(vm).store().function(function).ty.clone()),
+        }
+    }
+}
+
+/// The [[FunctionAddress]] of wasmFunc, which is all that the steps look at.
+impl SnapshotField for PromisingFunction {
+    fn wire() -> Wire {
+        Wire::Record(vec![Field::new("[[FunctionAddress]]", Wire::Reference)])
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        self.function.write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let function = EntityRef::<FunctionInstance>::read(loader, &wire.fields()?[0].wire)?;
+        Ok(Self::new(loader.vm(), function.0))
     }
 }
 
@@ -94,19 +120,10 @@ unsafe impl Trace for PromisingCall {
 /// Steps 3 and 4 of https://webassembly.github.io/js-promise-integration/js-api/#dom-webassembly-promising, from the
 /// function address that wasmFunc has.
 pub(crate) fn create_promising_function(vm: &Vm, function: FunctionAddress) -> Gc<NativeFunction> {
-    let ty = Rc::new(Agent::the(vm).store().function(function).ty.clone());
-
     // 3. Let builder be a new AbstractClosure with no parameters that captures wasmFunc and performs run a Promising
     //    function when called.
     // 4. Returns the result of CreateBuiltinFunction(builder,1,"", « »).
-    NativeFunction::create_anonymous_closure(
-        vm,
-        PromisingFunction {
-            function: EntityRef(function),
-            ty,
-        },
-        1,
-    )
+    NativeFunction::create_anonymous_closure(vm, PromisingFunction::new(vm, function), 1)
 }
 
 /// https://webassembly.github.io/js-promise-integration/js-api/#run-a-promising-function
@@ -234,7 +251,7 @@ fn resume(vm: &Vm, call: Gc<EmbedderCell<PromisingCall>>, with: Result<MarkedVal
 }
 
 /// The steps of the host function that a Suspending object's function becomes, and the index of the host function.
-struct SuspendingFunctionSteps {
+pub(crate) struct SuspendingFunctionSteps {
     function: Gc<FunctionObject>,
     ty: Rc<FuncType>,
     index: u32,
@@ -360,6 +377,24 @@ impl HostFunction for SuspendingFunctionSteps {
     fn user_data(&self) -> *mut c_void {
         core::ptr::from_ref(&self.index).cast_mut().cast()
     }
+
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
+}
+
+impl SuspendingFunctionSteps {
+    pub(crate) fn new(function: Gc<FunctionObject>, ty: FuncType, index: u32) -> Self {
+        Self {
+            function,
+            ty: Rc::new(ty),
+            index,
+        }
+    }
+
+    pub(crate) fn function_and_index(&self) -> (Gc<FunctionObject>, u32) {
+        (self.function, self.index)
+    }
 }
 
 /// What the two functions that Await reacts to a promise with capture, where `ty` is the type of the Suspending
@@ -433,11 +468,7 @@ pub(crate) fn create_a_suspending_function(
     // 5. Let (store, funcaddr) be func_alloc(store, functype, hostfunc).
     // 6. Set the surrounding agent's associated store to store.
     // 7. Return funcaddr.
-    let steps = SuspendingFunctionSteps {
-        function,
-        ty: Rc::new(ty.clone()),
-        index,
-    };
+    let steps = SuspendingFunctionSteps::new(function, ty.clone(), index);
     allocate_host_function(vm, ty, steps)
 }
 

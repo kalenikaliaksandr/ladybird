@@ -29,10 +29,31 @@ unsafe impl Sync for Allocators {}
 
 static ALLOCATORS: OnceLock<Allocators> = OnceLock::new();
 
-unsafe extern "C" fn class_name(_: *const c_void, length: *mut usize) -> *const c_char {
-    const NAME: &str = "WebAssembly cell";
-    unsafe { length.write(NAME.len()) };
-    NAME.as_ptr().cast()
+/// The names of the classes that are no entities, which each say it themselves.
+macro_rules! class_names {
+    ($($function:ident = $name:ident $text:literal;)*) => {
+        $(
+            const $name: &str = $text;
+
+            unsafe extern "C" fn $function(_: *const c_void, length: *mut usize) -> *const c_char {
+                unsafe { length.write($name.len()) };
+                $name.as_ptr().cast()
+            }
+        )*
+    };
+}
+
+class_names! {
+    name_of_object = OBJECT_NAME "WebAssembly object";
+    name_of_rtt = RTT_NAME "WebAssembly runtime type";
+    name_of_exception = EXCEPTION_NAME "WebAssembly exception";
+    name_of_store_root = STORE_ROOT_NAME "WebAssembly store";
+}
+
+unsafe extern "C" fn name_of_entity(cell: *const c_void, length: *mut usize) -> *const c_char {
+    let name = unsafe { crate::runtime::entity::name_of_entity(cell) };
+    unsafe { length.write(name.len()) };
+    name.as_ptr().cast()
 }
 
 /// What LibGC knows each cell type by: its size and name, and the functions it visits and destroys cells with.
@@ -41,40 +62,51 @@ fn type_info(cell_type: CellType) -> (&'static CellTypeInfo, &'static str) {
     type VisitEdges = unsafe extern "C" fn(*mut c_void, *mut GCVisitor);
     type Destroy = unsafe extern "C" fn(*mut c_void);
     type ExternalMemorySize = unsafe extern "C" fn(*const c_void) -> usize;
-    let (visit_edges, destroy, external_memory_size, name): (VisitEdges, Destroy, Option<ExternalMemorySize>, _) =
-        match cell_type {
-            CellType::Object(_) => (
+    type ClassName = unsafe extern "C" fn(*const c_void, *mut usize) -> *const c_char;
+    type Functions = (VisitEdges, Destroy, Option<ExternalMemorySize>, ClassName);
+    let ((visit_edges, destroy, external_memory_size, class_name), name): (Functions, _) = match cell_type {
+        CellType::Object(_) => (
+            (
                 tracing::object_visit_edges,
                 tracing::object_destroy,
                 Some(tracing::object_external_memory_size),
-                "WebAssembly object",
+                name_of_object,
             ),
-            CellType::Rtt => (
-                tracing::rtt_visit_edges,
-                tracing::rtt_destroy,
-                None,
-                "WebAssembly runtime type",
-            ),
-            CellType::Exception => (
+            OBJECT_NAME,
+        ),
+        CellType::Rtt => (
+            (tracing::rtt_visit_edges, tracing::rtt_destroy, None, name_of_rtt),
+            RTT_NAME,
+        ),
+        CellType::Exception => (
+            (
                 tracing::exception_visit_edges,
                 tracing::exception_destroy,
                 None,
-                "WebAssembly exception",
+                name_of_exception,
             ),
-            CellType::StoreRoot => (
+            EXCEPTION_NAME,
+        ),
+        CellType::StoreRoot => (
+            (
                 tracing::store_root_visit_edges,
                 libgc_api::cell::destroy::<tracing::StoreRootCell>,
                 None,
-                "WebAssembly store",
+                name_of_store_root,
             ),
-            CellType::Entity(kind) => (
+            STORE_ROOT_NAME,
+        ),
+        CellType::Entity(kind) => (
+            (
                 entity::entity_visit_edges,
                 entity::entity_destroy,
                 matches!(kind, entity::ENTITY_MEMORY | entity::ENTITY_TABLE)
                     .then_some(entity::entity_external_memory_size as ExternalMemorySize),
-                entity::ENTITY_NAMES[kind],
+                name_of_entity,
             ),
-        };
+            entity::ENTITY_NAMES[kind],
+        ),
+    };
     let info = Box::leak(Box::new(CellTypeInfo {
         cell_size: cell_size(cell_type) as u32,
         // NB: Objects come in sizes 8 bytes apart, and their fields are aligned to at most 8 bytes.

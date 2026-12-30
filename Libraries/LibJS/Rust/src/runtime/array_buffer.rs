@@ -48,7 +48,7 @@ use crate::runtime::typed_array::typed_array_of_object;
 use crate::runtime::value::same_value;
 use crate::runtime::value_conversions;
 use crate::runtime::value_conversions::MAX_ARRAY_LIKE_INDEX;
-use crate::snapshot::{Loader, Refusal, SnapshotField, Wire, Writer};
+use crate::snapshot::{JsWriter, Loader, Refusal, SnapshotField, Wire, Writer, embedder};
 use ak::waiter_list::{self, AgentWaiter, AtomicWaitResult, WaitWord};
 use smallvec::SmallVec;
 
@@ -319,21 +319,40 @@ unsafe impl Trace for DataBlock {
     }
 }
 
-/// The bytes of a Data Block, or none for a buffer that is detached.
+/// The bytes of a Data Block, or whose memory it is identified with, or neither for a buffer that is detached.
 impl SnapshotField for DataBlock {
     fn wire() -> Wire {
         Wire::Record(vec![
             Field::new("is shared", Wire::Boolean),
             Field::new("bytes", Wire::optional(Wire::Bytes)),
+            Field::new(
+                "memory",
+                Wire::optional(Wire::Record(vec![
+                    Field::new("owner", Wire::Reference),
+                    Field::new("fixed length", Wire::optional(Wire::Unsigned)),
+                ])),
+            ),
         ])
     }
 
     fn write(&self, writer: &mut Writer<'_>) {
         writer.write_boolean(self.is_shared == Shared::Yes);
         match &self.byte_buffer {
-            DataBlockStorage::Empty => return writer.write_boolean(false),
+            DataBlockStorage::Empty => {
+                writer.write_boolean(false);
+                return writer.write_boolean(false);
+            }
             DataBlockStorage::Owned(_) => {}
-            DataBlockStorage::External(_) => return writer.refuse("a buffer whose memory belongs to the embedder"),
+            DataBlockStorage::External(storage) => {
+                let owner = crate::snapshot::header(storage.owner());
+                if embedder().and_then(|embedder| (embedder.storage_owned_by)(owner, None)) != Some(storage.handle()) {
+                    return writer.refuse("a buffer whose memory belongs to the embedder");
+                }
+                writer.write_boolean(false);
+                writer.write_boolean(true);
+                writer.write_cell(owner);
+                return storage.fixed_byte_length.write(writer);
+            }
             DataBlockStorage::Shared(store) => {
                 if Arc::strong_count(store) != 1 {
                     return writer.refuse("memory that another SharedArrayBuffer shares");
@@ -343,18 +362,32 @@ impl SnapshotField for DataBlock {
         writer.write_boolean(true);
         // SAFETY: Nothing resizes the block or writes to it while the snapshot is written.
         writer.write_bytes(unsafe { ak::slice_from_raw_parts(self.data(), self.size()) });
+        writer.write_boolean(false);
     }
 
-    fn read(loader: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
         let is_shared = if loader.read_boolean()? {
             Shared::Yes
         } else {
             Shared::No
         };
-        if !loader.read_boolean()? {
-            return Ok(DataBlock::empty(is_shared));
+        let bytes = loader.read_boolean()?.then(|| loader.read_bytes()).transpose()?;
+        if loader.read_boolean()? {
+            if bytes.is_some() {
+                return Err(Refusal::damaged("a buffer has bytes of its own and those of a memory"));
+            }
+            let owner = ForeignCellSlot::empty();
+            // SAFETY: The loader has only live cells.
+            unsafe { owner.set(Some(loader.read_cell()?.as_non_null().cast())) };
+            let wire = &wire.fields()?[2].wire.element()?.fields()?[1].wire;
+            let fixed_length = Option::read(loader, wire)?;
+            // NB: finish_loading() finds the storage, once its owner has its state.
+            let storage = ExternalPrimitiveStorage::new(owner, GC_PRIMITIVE_STORAGE_NULL_HANDLE, fixed_length);
+            return Ok(DataBlock::external(storage, is_shared));
         }
-        let bytes = loader.read_bytes()?;
+        let Some(bytes) = bytes else {
+            return Ok(DataBlock::empty(is_shared));
+        };
         let no_memory = |_| Refusal::new("there is not enough memory for the bytes of a buffer");
         let block = if is_shared == Shared::Yes && !bytes.is_empty() {
             DataBlock::shared(SharedBackingStore::create(bytes.len()).map_err(no_memory)?)
@@ -925,6 +958,9 @@ fn prototype_for_shared_state(vm: &Vm, realm: Gc<Realm>, is_shared: Shared) -> G
 impl ArrayBuffer {
     /// Gives a buffer of a snapshot the room it can grow in, and accounts for its bytes.
     fn finish_loading(&self, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        if self.with_data_block(DataBlock::is_external) {
+            return self.find_storage_of_embedder(loader.vm());
+        }
         if let Some(capacity) = self.max_byte_length.get()
             && !self.is_detached()
         {
@@ -942,6 +978,29 @@ impl ArrayBuffer {
             .vm()
             .heap()
             .did_allocate_external_memory(self.external_memory_size());
+        Ok(())
+    }
+
+    /// Has the Data Block of a buffer of a snapshot be the memory of its owner.
+    fn find_storage_of_embedder(&self, vm: &Vm) -> Result<(), Refusal> {
+        let owner = self.with_data_block(|block| match &block.byte_buffer {
+            DataBlockStorage::External(storage) => crate::snapshot::header(storage.owner()),
+            _ => unreachable!("the caller has a buffer whose memory is that of an owner"),
+        });
+        let handle = embedder().and_then(|embedder| (embedder.storage_owned_by)(owner, Some(Gc::from_ref(self))));
+        let handle = handle.ok_or_else(|| Refusal::damaged("a buffer is one of a memory that does not know it"))?;
+        let mut data_block = self.data_block.borrow_mut(vm);
+        let DataBlockStorage::External(storage) = &mut data_block.byte_buffer else {
+            unreachable!("as above");
+        };
+        storage.storage = ForeignPrimitiveStorage::new(handle);
+        let size = storage.storage.size();
+        if storage.fixed_byte_length.is_some_and(|length| length > size)
+            || storage.fixed_byte_length.is_some() == self.max_byte_length.get().is_some()
+            || self.max_byte_length.get().is_some_and(|maximum| maximum < size)
+        {
+            return Err(Refusal::damaged("a buffer has another length than its memory"));
+        }
         Ok(())
     }
 

@@ -785,7 +785,15 @@ pub(super) fn check_kinds(loader: &Loader<'_>) -> Result<(), Refusal> {
     let global_object = loader.realm().global_object();
     for interface in interfaces::interfaces().filter(|interface| interface.wrap.is_some()) {
         let name = interface.kind.name;
-        let is_exposed = || global_object.has_own_property(loader.vm(), &PropertyKey::from_utf8(name));
+        // NB: An interface with [LegacyNamespace] is a property of the namespace object.
+        let is_exposed = || {
+            let way: Vec<_> = name.split('.').collect();
+            let (interface, namespaces) = way.split_last()?;
+            let object = super::wrappers::follow(loader.vm(), global_object, namespaces)?;
+            object
+                .has_own_property(loader.vm(), &PropertyKey::from_utf8(interface))
+                .ok()
+        };
         if is_there(&interface.kind) && !is_exposed().unwrap_or(false) {
             return Err(Refusal::new(format!("a worker of this build has no {name}")));
         }

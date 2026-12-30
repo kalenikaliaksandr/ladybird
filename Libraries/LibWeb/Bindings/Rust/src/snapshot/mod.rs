@@ -40,6 +40,7 @@ pub(crate) mod service_workers;
 mod small_objects;
 mod styles;
 mod views;
+pub(crate) mod web_assembly;
 mod window;
 pub(crate) mod workers;
 mod wrappers;
@@ -105,6 +106,7 @@ pub(crate) struct PageWriter<'a> {
     /// The live cells that all windows of the page look for, once one of them did.
     known_cells: OnceCell<Rc<KnownCells<'a>>>,
     pub(crate) fetch: fetch::FetchWriter<'a>,
+    web_assembly: web_assembly::WriterState<'a>,
 }
 
 impl<'a> PageWriter<'a> {
@@ -114,6 +116,7 @@ impl<'a> PageWriter<'a> {
             event_targets_of_windows: HashSet::new(),
             known_cells: OnceCell::new(),
             fetch: fetch::FetchWriter::new(defer_gc),
+            web_assembly: web_assembly::WriterState::new(defer_gc),
         }
     }
 }
@@ -155,6 +158,7 @@ pub(crate) struct PageLoader<'a> {
     /// The style of the elements makes the animations, so they come last.
     css_animations: Vec<(NodeRef, SavedCssAnimations)>,
     pub(crate) fetch: fetch::FetchLoader<'a>,
+    web_assembly: web_assembly::LoaderState,
 }
 
 impl Context for PageLoader<'static> {
@@ -432,6 +436,7 @@ static EMBEDDER: Embedder = Embedder {
     realm_of: realm_of_cell,
     add_realm,
     add_roots_of_realm: add_roots_of_window,
+    storage_owned_by: web_assembly::storage_owned_by,
     describe_realm,
     wire_of_realm: WindowOfFrame::wire,
     make_realm,
@@ -453,6 +458,7 @@ static EMBEDDER: Embedder = Embedder {
             once_loaded: Vec::new(),
             css_animations: Vec::new(),
             fetch: fetch::FetchLoader::new(defer_gc),
+            web_assembly: web_assembly::LoaderState::default(),
         };
         loader.js_mut().embedder_state = Kept::new::<PageLoader<'static>>(defer_gc, state);
         Ok(())
@@ -516,6 +522,7 @@ pub(crate) use nodes::{as_node, cell_of};
 /// The kinds of cells of LibWeb, in the order in which they are made: what a wrapper wraps comes before the wrapper.
 fn all_kinds() -> Vec<&'static Kind> {
     let mut kinds = vec![&NODE, &WINDOW, &CLASSIC_SCRIPT, &MODULE_SCRIPT];
+    kinds.extend(web_assembly::KINDS);
     kinds.extend(interfaces::interfaces().map(|interface| &interface.kind));
     kinds.extend(crate::bindings::waiting_steps::KINDS_OF_STEPS.iter().flatten());
     kinds.extend(crate::bindings::promise::KINDS_OF_WAITING_CELLS);
@@ -532,8 +539,10 @@ fn decide(writer: &mut Writer<'_>, cell: Gc<CellHeader>) -> EmbedderDecision {
         return match name_of_cell(cell).as_str() {
             "ClassicScript" => EmbedderDecision::Kind(&CLASSIC_SCRIPT),
             "ModuleScript" => EmbedderDecision::Kind(&MODULE_SCRIPT),
-            name => match interfaces::interface_of(cell) {
-                Some(interface) => EmbedderDecision::Kind(&interface.kind),
+            name => match web_assembly::kind_of_cell(cell, name)
+                .or_else(|| interfaces::interface_of(cell).map(|interface| &interface.kind))
+            {
+                Some(kind) => EmbedderDecision::Kind(kind),
                 None => EmbedderDecision::Refused(format!("{name}: a cell of C++ that is not in snapshots yet")),
             },
         };

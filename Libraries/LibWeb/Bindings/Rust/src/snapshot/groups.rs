@@ -13,7 +13,7 @@ use super::interfaces::InterfaceKind;
 use super::parts::Part;
 use super::window::WindowPart;
 use super::{animations, browser, canvas, channels, databases, elements, events, fetch, media, observers, performance};
-use super::{small_objects, styles};
+use super::{small_objects, styles, web_assembly};
 use crate::bindings::interface::{Interface, Ref, Wrapped};
 
 /// All lists are in alphabetical order, with one entry in a line.
@@ -49,7 +49,7 @@ pub(super) const NOTHING: Group = Group {
 };
 
 // NB: A static, as the address of a kind says which one it is.
-pub(super) static GROUPS: [Group; 15] = [
+pub(super) static GROUPS: [Group; 16] = [
     animations::GROUP,
     browser::GROUP,
     canvas::GROUP,
@@ -65,6 +65,7 @@ pub(super) static GROUPS: [Group; 15] = [
     performance::GROUP,
     small_objects::GROUP,
     styles::GROUP,
+    web_assembly::GROUP,
 ];
 
 pub(super) struct RealmOfObjects {

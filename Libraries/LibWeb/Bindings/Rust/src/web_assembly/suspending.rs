@@ -6,12 +6,13 @@
 
 //! Suspending, https://webassembly.github.io/js-promise-integration/js-api/#suspending
 
-use libjs_rust::api::{FunctionObject, Gc, Trace, Value};
+use libjs_rust::api::{FunctionObject, Trace, Value};
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
+use crate::snapshot::prelude::*;
 use crate::web_assembly::implementation_of_value;
 
 #[derive(Trace)]
@@ -45,4 +46,31 @@ impl Suspending {
     pub(crate) fn wrapped_function(&self) -> Gc<FunctionObject> {
         self.wrapped_function
     }
+}
+
+impl SavedInterface for Suspending {
+    type Saved = SavedSuspending;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> SavedSuspending {
+        let Self { wrapped_function } = self;
+        SavedSuspending {
+            wrapped_function: *wrapped_function,
+        }
+    }
+
+    fn from_saved(saved: SavedSuspending, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            wrapped_function: saved.wrapped_function,
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        Ok(())
+    }
+}
+
+#[derive(Snapshot)]
+pub(crate) struct SavedSuspending {
+    #[snapshot("[[WrappedFunction]]")]
+    wrapped_function: Gc<FunctionObject>,
 }

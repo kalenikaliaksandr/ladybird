@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use ak::Utf16String;
-use libjs_rust::api::{ArrayBuffer, ArrayBufferShared, Gc, MarkedVec, Realm, Trace, Value, Vm};
+use libjs_rust::api::{ArrayBuffer, ArrayBufferShared, MarkedVec, Realm, Trace, Value, Vm};
 use libwasm_engine::module::{ExternalKind, ImportDescription};
 
 use crate::bindings::conversions::{BufferSource, UsvString};
@@ -22,6 +22,8 @@ use crate::bindings::interface::{Ref, Wrappable};
 use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
+use crate::snapshot::prelude::*;
+use crate::snapshot::web_assembly::ModuleRef;
 use crate::web_assembly::builtins::{import_refers_to_a_builtin, validate_builtins_and_imported_strings};
 use crate::web_assembly::errors::{WebAssemblyError, throw_webassembly_error};
 use crate::web_assembly::web_assembly::WebAssemblyCompileOptions;
@@ -439,4 +441,55 @@ impl Serializable for Module {
         let module = compile_a_webassembly_module(cx.vm(), cx.realm(), bytes)?;
         Ok(Self::new(module, builtin_sets, imported_string_module))
     }
+}
+
+impl SavedInterface for Module {
+    type Saved = SavedModule;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> SavedModule {
+        let Self {
+            shared,
+            builtin_sets,
+            imported_string_module,
+        } = self;
+        SavedModule {
+            module: ModuleRef(shared.module.clone()),
+            builtin_sets: builtin_sets.iter().map(|name| name.as_utf16_string().clone()).collect(),
+            imported_string_module: imported_string_module
+                .as_ref()
+                .map(|name| name.as_utf16_string().clone()),
+        }
+    }
+
+    fn from_saved(saved: SavedModule, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let SavedModule {
+            module: ModuleRef(module),
+            builtin_sets,
+            imported_string_module,
+        } = saved;
+        let builtin_sets: Vec<_> = builtin_sets.iter().map(UsvString::from_utf16_string).collect();
+        let imported_string_module = imported_string_module.as_ref().map(UsvString::from_utf16_string);
+        if !validate_builtins_and_imported_strings(loader.vm(), &module, &builtin_sets, imported_string_module.as_ref())
+        {
+            return Err(Refusal::new(
+                "this build does not accept the builtins or imported strings of a WebAssembly module",
+            ));
+        }
+        Ok(Self::new(module, builtin_sets, imported_string_module))
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        Ok(())
+    }
+}
+
+#[derive(Snapshot)]
+pub(crate) struct SavedModule {
+    /// With [[Bytes]].
+    #[snapshot("[[Module]]")]
+    module: ModuleRef,
+    #[snapshot("[[BuiltinSets]]")]
+    builtin_sets: Vec<Utf16String>,
+    #[snapshot("[[ImportedStringModule]]")]
+    imported_string_module: Option<Utf16String>,
 }

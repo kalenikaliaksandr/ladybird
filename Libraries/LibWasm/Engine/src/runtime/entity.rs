@@ -41,6 +41,9 @@ pub const ENTITY_NAMES: [&str; ENTITY_KIND_COUNT] = [
     "WebAssembly instance",
 ];
 
+/// The kind of a cell that has no entity yet (see allocate_unfilled()).
+const ENTITY_UNFILLED: usize = 0xffff;
+
 /// What the first word of an entity's cell holds, besides its kind.
 const ENTITY_MAGIC: u64 = 0x5741_534d_0000_0000;
 
@@ -108,6 +111,36 @@ impl<T: Entity> Handle<T> {
         }))
     }
 
+    /// The entity that a cell has, or gets once it is filled.
+    ///
+    /// # Safety
+    ///
+    /// `cell` must be a live cell that is an entity of this kind, or that allocate_unfilled() made for one.
+    pub unsafe fn of_cell(cell: *mut c_void) -> Self {
+        debug_assert!(!cell.is_null());
+        // SAFETY: The entity is right after the header of the cell.
+        Self(unsafe { NonNull::new_unchecked(cell.cast::<u8>().add(CELL_HEADER_SIZE).cast()) })
+    }
+
+    pub fn is_filled(self) -> bool {
+        // SAFETY: The cell is live, and says in its first word what it is.
+        unsafe { Self::from_cell(self.cell().cast()) }.is_some()
+    }
+
+    /// Gives a cell that allocate_unfilled() made its entity.
+    ///
+    /// # Safety
+    ///
+    /// The cell must be one that allocate_unfilled() made for an entity of this kind. It is left alone if it has one.
+    pub unsafe fn fill(self, entity: T) {
+        debug_assert!(!self.is_filled());
+        // SAFETY: The cell has room for the entity, and nothing looks at it before its first word says that it is there.
+        unsafe {
+            self.0.as_ptr().write(entity);
+            self.cell().cast::<u64>().write(ENTITY_MAGIC | T::KIND as u64);
+        }
+    }
+
     pub fn as_ptr(self) -> *mut T {
         self.0.as_ptr()
     }
@@ -161,6 +194,17 @@ pub fn allocate<T: Entity>(heap: &Heap, entity: T) -> Handle<T> {
     handle
 }
 
+/// Makes a cell for an entity that comes later, when others may refer to the cell already. The collector finds nothing in
+/// it, so what keeps the entities that others refer to alive has to be somewhere else until then.
+pub fn allocate_unfilled<T: Entity>(heap: &Heap) -> Handle<T> {
+    let cell = heap.allocate_cell(CellType::Entity(T::KIND));
+    // SAFETY: The cell was just allocated, with room for the entity.
+    unsafe {
+        cell.cast::<u64>().write(ENTITY_MAGIC | ENTITY_UNFILLED as u64);
+        Handle::of_cell(cell.cast())
+    }
+}
+
 unsafe fn kind_of(cell: *mut c_void) -> usize {
     let word = unsafe { cell.cast::<u64>().read() };
     debug_assert_eq!(word & !0xffff, ENTITY_MAGIC);
@@ -185,9 +229,24 @@ pub unsafe extern "C" fn entity_visit_edges(cell: *mut c_void, visitor: *mut GCV
             ENTITY_GLOBAL => visit::<GlobalInstance>(cell, visitor),
             ENTITY_TAG => visit::<TagInstance>(cell, visitor),
             ENTITY_INSTANCE => visit::<Instance>(cell, visitor),
+            ENTITY_UNFILLED => {}
             _ => unreachable!("there are {ENTITY_KIND_COUNT} entity kinds"),
         }
     }
+}
+
+/// The name of the class of an entity's cell.
+///
+/// # Safety
+///
+/// Only LibGC calls this, with an entity's cell.
+#[cfg(feature = "libgc")]
+pub unsafe fn name_of_entity(cell: *const c_void) -> &'static str {
+    // NB: A dead cell is no entity, and an unfilled one is none yet.
+    let kind = unsafe { cell.cast::<u64>().read() } & 0xffff;
+    let is_entity = unsafe { cell.cast::<u64>().read() } & !0xffff == ENTITY_MAGIC;
+    let name = is_entity.then(|| ENTITY_NAMES.get(kind as usize)).flatten();
+    name.unwrap_or(&"WebAssembly cell without an entity")
 }
 
 /// The bytes that a memory or a table has outside the heap. Those of a shared memory are not counted: agents on other
@@ -233,6 +292,7 @@ pub unsafe extern "C" fn destroy_entity(cell: *mut u8) {
             ENTITY_GLOBAL => destroy::<GlobalInstance>(cell),
             ENTITY_TAG => destroy::<TagInstance>(cell),
             ENTITY_INSTANCE => destroy::<Instance>(cell),
+            ENTITY_UNFILLED => {}
             _ => unreachable!("there are {ENTITY_KIND_COUNT} entity kinds"),
         }
     }

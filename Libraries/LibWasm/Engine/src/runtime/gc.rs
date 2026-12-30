@@ -310,14 +310,23 @@ pub struct Exception {
 /// (TRACE_*).
 pub fn allocate_exception(heap: &Heap, tag: TagAddress, payload: &[u64], traces: &[u8]) -> u64 {
     let cell = heap.allocate_cell(CellType::Exception);
-    let kinds: Vec<u8> = traces.to_vec();
+    // SAFETY: The cell was just allocated.
+    unsafe { set_exception(cell, tag, payload, traces) };
+    cell as u64
+}
+
+/// Gives the cell of an exception its tag and its payload.
+///
+/// # Safety
+///
+/// `cell` must be the cell of an exception that has no payload yet.
+pub(super) unsafe fn set_exception(cell: *mut u8, tag: TagAddress, payload: &[u64], traces: &[u8]) {
     unsafe {
         write(cell, EXCEPTION_TAG_OFFSET, tag.as_ptr() as u64);
         write(cell, EXCEPTION_PAYLOAD_OFFSET, leak(payload.to_vec()) as u64);
         write(cell, EXCEPTION_LENGTH_OFFSET, payload.len() as u64);
-        write(cell, EXCEPTION_KINDS_OFFSET, leak(kinds) as u64);
+        write(cell, EXCEPTION_KINDS_OFFSET, leak(traces.to_vec()) as u64);
     }
-    cell as u64
 }
 
 /// The exception an exception reference refers to.
@@ -403,14 +412,20 @@ impl Store {
         object
     }
 
-    /// Make an exception with `tag` and the values of `payload` (in operand stack order), and return its reference.
-    pub fn allocate_exception(&mut self, tag: TagAddress, payload: &[u64]) -> u64 {
-        let mut traces = Vec::with_capacity(payload.len());
+    /// How the collector follows the payload of an exception with `tag`.
+    pub(super) fn traces_of_payload(&self, tag: TagAddress) -> Vec<u8> {
+        let mut traces = Vec::new();
         // The slots are in operand stack order, the last parameter first.
         for &param in self.tag(tag).ty.params.iter().rev() {
             traces.push(trace_of(param, &self.types));
             traces.extend(std::iter::repeat_n(TRACE_NONE, param.slot_count() as usize - 1));
         }
+        traces
+    }
+
+    /// Make an exception with `tag` and the values of `payload` (in operand stack order), and return its reference.
+    pub fn allocate_exception(&mut self, tag: TagAddress, payload: &[u64]) -> u64 {
+        let traces = self.traces_of_payload(tag);
         // NB: The collector follows the payload and frees it as long as the tag's parameters say it is.
         assert_eq!(
             payload.len(),
@@ -423,6 +438,114 @@ impl Store {
     /// The exception an exception reference refers to.
     pub fn exception(&self, reference: u64) -> Exception {
         exception(reference)
+    }
+}
+
+/// The object of a struct or array reference, as an embedder reads and writes its fields.
+#[derive(Clone, Copy)]
+pub struct ObjectContents {
+    rtt: *const Rtt,
+    data: *mut u8,
+    length: usize,
+}
+
+impl ObjectContents {
+    /// # Safety
+    ///
+    /// `reference` must be a live struct or array reference, and stay one as long as this is used.
+    pub unsafe fn of(reference: u64) -> Self {
+        let cell = reference as *const c_void;
+        // SAFETY: Guaranteed by the caller.
+        unsafe {
+            let rtt: *const Rtt = read(cell, 0);
+            let length = match (*rtt).kind {
+                RTT_KIND_ARRAY => array_length(reference) as usize,
+                _ => (*rtt).field_count as usize,
+            };
+            Self {
+                rtt,
+                data: read(cell, OBJECT_DATA_OFFSET),
+                length,
+            }
+        }
+    }
+
+    fn rtt(&self) -> &Rtt {
+        // SAFETY: An object keeps its runtime type alive.
+        unsafe { &*self.rtt }
+    }
+
+    pub fn type_identity(&self) -> u32 {
+        // SAFETY: The display has the identity of the type itself last.
+        unsafe { *self.rtt().display.add(self.rtt().depth as usize) }
+    }
+
+    pub fn is_array(&self) -> bool {
+        self.rtt().kind == RTT_KIND_ARRAY
+    }
+
+    /// The number of fields of a struct, or of elements of an array.
+    pub fn length(&self) -> usize {
+        self.length
+    }
+
+    /// The elements of an array of numbers or vectors, in little-endian byte order, or None if they are references.
+    pub fn bytes_of_elements(&self) -> Option<&[u8]> {
+        // SAFETY: An array has a kind and room for as many elements as its length says.
+        unsafe {
+            if !self.is_array() || matches!(*self.rtt().field_kinds, STORAGE_REFERENCE | STORAGE_FUNCTION_REFERENCE) {
+                return None;
+            }
+            Some(ak::slice_from_raw_parts(
+                self.data,
+                self.length * self.rtt().size as usize,
+            ))
+        }
+    }
+
+    /// Sets all elements of such an array, and returns whether there are as many bytes as it takes.
+    pub fn set_bytes_of_elements(&self, bytes: &[u8]) -> bool {
+        if self
+            .bytes_of_elements()
+            .is_none_or(|elements| elements.len() != bytes.len())
+        {
+            return false;
+        }
+        // SAFETY: The array has room for as many bytes, which are not in it.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data, bytes.len()) };
+        true
+    }
+
+    fn address_and_kind(&self, index: usize) -> (*mut u8, u8) {
+        assert!(index < self.length, "the object has the field");
+        // SAFETY: The runtime type has an offset and a kind for each field of a struct, and a size and a kind for the
+        //         elements of an array.
+        unsafe {
+            if self.is_array() {
+                return (self.data.add(index * self.rtt().size as usize), *self.rtt().field_kinds);
+            }
+            let offset = *self.rtt().field_offsets.add(index);
+            (self.data.add(offset as usize), *self.rtt().field_kinds.add(index))
+        }
+    }
+
+    /// The slots of a field or an element, with packed ones zero-extended.
+    pub fn slots(&self, index: usize) -> [u64; 2] {
+        let (address, kind) = self.address_and_kind(index);
+        // SAFETY: The object has the field at the address.
+        unsafe {
+            if kind == STORAGE_V128 {
+                let words = address.cast::<u64>();
+                return [words.read_unaligned(), words.add(1).read_unaligned()];
+            }
+            [read_number(address, kind), 0]
+        }
+    }
+
+    pub fn set(&self, index: usize, value: Value) {
+        let (address, kind) = self.address_and_kind(index);
+        // SAFETY: As above.
+        unsafe { store_field(address, kind, value) };
     }
 }
 

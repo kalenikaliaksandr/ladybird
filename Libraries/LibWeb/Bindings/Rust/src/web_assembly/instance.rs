@@ -12,7 +12,7 @@ use core::cell::RefCell;
 
 use ak::Utf16FlyString;
 use libjs_rust::api::{
-    Attribute, EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, ErrorType, Gc, IntegrityLevel, MarkedVec, Must,
+    Attribute, EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, ErrorType, IntegrityLevel, MarkedVec, Must,
     Object, PropertyAttributes, PropertyKey, Realm, ThrowCompletionOr, Trace, Value, Visitor, Vm,
 };
 use libwasm_engine::module::ImportDescription;
@@ -25,6 +25,7 @@ use crate::bindings::interface::{Ref, Wrappable, wrap};
 use crate::bindings::realm_data::wrapper_world_of;
 use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, ToWorldValue};
+use crate::snapshot::prelude::*;
 use crate::web_assembly::builtins::{instantiate_a_builtin_set, instantiate_imported_strings, refers_to_a_builtin_set};
 use crate::web_assembly::errors::{WebAssemblyError, throw_webassembly_error};
 use crate::web_assembly::exported_function::{
@@ -507,4 +508,33 @@ impl Instance {
         );
         Ok(Value::from_object(self.exports).to_world_value(cx))
     }
+}
+
+impl SavedInterface for Instance {
+    type Saved = SavedInstance;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> SavedInstance {
+        let Self { instance, exports } = self;
+        SavedInstance {
+            instance: *instance,
+            exports: *exports,
+        }
+    }
+
+    fn from_saved(saved: SavedInstance, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let SavedInstance { instance, exports } = saved;
+        Ok(Self { instance, exports })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        Ok(())
+    }
+}
+
+#[derive(Snapshot)]
+pub(crate) struct SavedInstance {
+    #[snapshot("[[Instance]]")]
+    instance: EntityRef<CoreInstance>,
+    #[snapshot("[[Exports]]")]
+    exports: Gc<Object>,
 }

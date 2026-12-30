@@ -58,7 +58,7 @@ pub(crate) fn matches_v128_or_exnref(ty: ValType) -> bool {
     )
 }
 
-fn host_reference_of(vm: &Vm, value: Value) -> u64 {
+pub(crate) fn host_reference_of(vm: &Vm, value: Value) -> u64 {
     let cell = if value.is_cell() {
         value.as_cell().as_ptr().cast::<u8>()
     } else {
@@ -75,7 +75,7 @@ fn host_reference_of(vm: &Vm, value: Value) -> u64 {
     cell as u64 | HOST_REFERENCE_TAG
 }
 
-fn value_of_host_reference(reference: u64) -> Value {
+pub(crate) fn value_of_host_reference(reference: u64) -> Value {
     let address = (reference & !REFERENCE_TAG_MASK) as *mut CellHeader;
     // SAFETY: A host reference is the address of a live cell, which starts with its header.
     let kind = unsafe { (*address).kind };

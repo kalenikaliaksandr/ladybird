@@ -712,3 +712,40 @@ impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for R
         Ok(world::Value::UNDEFINED)
     }
 }
+
+/// The options as a file has them.
+#[derive(Snapshot)]
+struct SavedCompileOptions {
+    #[snapshot("builtins")]
+    builtins: Vec<ak::Utf16String>,
+    #[snapshot("importedStringConstants")]
+    imported_string_constants: Option<ak::Utf16String>,
+}
+
+impl SnapshotField for WebAssemblyCompileOptions {
+    fn wire() -> Wire {
+        SavedCompileOptions::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        let Self {
+            imported_string_constants,
+            builtins,
+        } = self;
+        let to_text = |name: &UsvString| name.as_utf16_string().clone();
+        SavedCompileOptions {
+            builtins: builtins.iter().map(to_text).collect(),
+            imported_string_constants: imported_string_constants.as_ref().map(to_text),
+        }
+        .write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let saved = SavedCompileOptions::read(loader, wire)?;
+        let imported_string_constants = saved.imported_string_constants.as_ref();
+        Ok(Self {
+            imported_string_constants: imported_string_constants.map(UsvString::from_utf16_string),
+            builtins: saved.builtins.iter().map(UsvString::from_utf16_string).collect(),
+        })
+    }
+}

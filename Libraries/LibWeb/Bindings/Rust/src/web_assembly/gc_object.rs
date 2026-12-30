@@ -15,7 +15,7 @@ use core::ptr::NonNull;
 use libjs_rust::api::{
     ErrorKind, Gc, HostObject, JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE, JS_HOST_CLASS_OBJECT, JSCompletion,
     JSGetCacheMetadata, JSHostClass, JSHostObjectHooks, JSObject, JSPropertyDescriptor, JSPropertyKey,
-    JSSetCacheMetadata, JSValue, JSValueSink, Object, Value, Vm, completion_into_abi, host_data_of,
+    JSSetCacheMetadata, JSValue, JSValueSink, Object, Realm, Value, Vm, completion_into_abi, host_data_of,
     is_host_instance_of,
 };
 
@@ -148,9 +148,15 @@ pub(crate) fn create_exported_gc_object(vm: &Vm, reference: u64) -> Gc<Object> {
         return object;
     }
 
+    create_exported_gc_object_in_realm(vm, vm.current_realm().expect("a conversion runs in a realm"), reference)
+}
+
+/// The steps from step 4 on, for an objectaddr that map does not have.
+pub(crate) fn create_exported_gc_object_in_realm(vm: &Vm, realm: Gc<Realm>, reference: u64) -> Gc<Object> {
+    let cell = reference as *mut u8;
+
     // 4. Let object be a new Exported GC Object, with [[ObjectAddress]] set to objectaddr and [[ObjectKind]] set to
     //    objectKind.
-    let realm = vm.current_realm().expect("a conversion runs in a realm");
     // SAFETY: The class is of kind JS_HOST_CLASS_OBJECT, and the host data is the live cell of the struct or array.
     let object = unsafe {
         HostObject::create(

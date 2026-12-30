@@ -17,7 +17,7 @@ use libwasm_engine::module::{Import, ImportDescription};
 use libwasm_engine::runtime::{
     FunctionAddress, HostFunction, HostOutcome, MarkedValues, Store, Trap, Value as WasmValue,
 };
-use libwasm_engine::types::{GlobalType, HeapType, RefType, ValType};
+use libwasm_engine::types::{FuncType, GlobalType, HeapType, RefType, ValType};
 
 use crate::bindings::conversions::UsvString;
 use crate::web_assembly::exported_function::create_exported_function;
@@ -737,6 +737,41 @@ impl HostFunction for BuiltinFunction {
     fn user_data(&self) -> *mut c_void {
         core::ptr::from_ref(&self.index).cast_mut().cast()
     }
+
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
+}
+
+/// The name of the builtin that a host function is, after that of its set, if it is one.
+pub(crate) fn name_of_builtin_function(function: &dyn HostFunction) -> Option<(&'static str, &'static str)> {
+    let function: &BuiltinFunction = function.as_any()?.downcast_ref()?;
+    Some((
+        JS_STRING_BUILTIN_SET_NAME,
+        JS_STRING_BUILTINS[function.index as usize].name,
+    ))
+}
+
+/// The host function of the builtin with the name, and its type.
+pub(crate) fn builtin_function_with_name(vm: &Vm, set: &str, name: &str) -> Option<(FuncType, Rc<dyn HostFunction>)> {
+    if set != JS_STRING_BUILTIN_SET_NAME {
+        return None;
+    }
+    let index = JS_STRING_BUILTINS.iter().position(|builtin| builtin.name == name)?;
+    let builtin = &JS_STRING_BUILTINS[index];
+    let (ty, function) = host_function_of_builtin(vm, builtin.function_type, builtin.steps, index as u32);
+    Some((ty, Rc::new(function)))
+}
+
+fn host_function_of_builtin(
+    vm: &Vm,
+    function_type: BuiltinTypeIndex,
+    steps: BuiltinSteps,
+    index: u32,
+) -> (FuncType, BuiltinFunction) {
+    let ty = function_type_in_store(vm, Agent::the(vm).builtin_types_module(), function_type as u32);
+    let results = ty.results.clone();
+    (ty, BuiltinFunction { steps, results, index })
 }
 
 // https://webassembly.github.io/spec/js-api/#create-a-builtin-function
@@ -746,22 +781,17 @@ fn create_a_builtin_function(
     steps: BuiltinSteps,
     index: u32,
 ) -> FunctionAddress {
-    let agent = Agent::the(vm);
-    let ty = function_type_in_store(vm, agent.builtin_types_module(), function_type as u32);
-
     // 1. Let hostfunc be a host function which executes steps when called.
-    let host_function = Rc::new(BuiltinFunction {
-        steps,
-        results: ty.results.clone(),
-        index,
-    });
+    let (ty, host_function) = host_function_of_builtin(vm, function_type, steps, index);
 
     // 2. Let store be the surrounding agent's associated store.
     // 3. Let (store, funcaddr) be func_alloc(store, funcType, hostfunc).
     // 4. Set the surrounding agent's associated store to store.
     // 5. Return funcaddr.
     // NB: The index is the builtin's position in its set, which names the Exported Function made for it.
-    agent.store().allocate_host_function(ty, host_function)
+    Agent::the(vm)
+        .store()
+        .allocate_host_function(ty, Rc::new(host_function))
 }
 
 // https://webassembly.github.io/spec/js-api/#instantiate-a-builtin-set

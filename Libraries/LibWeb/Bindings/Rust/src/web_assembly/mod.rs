@@ -31,12 +31,12 @@ pub(crate) mod tag;
 )]
 pub(crate) mod web_assembly;
 
-mod builtins;
+pub(crate) mod builtins;
 pub(crate) mod errors;
 pub(crate) mod exported_function;
-mod gc_object;
+pub(crate) mod gc_object;
 pub(crate) mod promise_integration;
-mod values;
+pub(crate) mod values;
 
 use core::cell::{Cell, OnceCell, RefCell, UnsafeCell};
 use core::ffi::c_void;

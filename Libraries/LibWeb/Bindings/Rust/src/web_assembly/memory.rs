@@ -18,8 +18,8 @@ use core::ptr::NonNull;
 use std::sync::Arc;
 
 use libjs_rust::api::{
-    ArrayBuffer, ArrayBufferShared, DataBlock, DataBlockStorage, ExternalPrimitiveStorage, ForeignCellSlot, Gc,
-    GcRefCell, HandledByHost, IntegrityLevel, MarkedVec, Must, Realm, ThrowCompletionOr, Trace, Value, Vm,
+    ArrayBuffer, ArrayBufferShared, DataBlock, DataBlockStorage, ExternalPrimitiveStorage, ForeignCellSlot, GcRefCell,
+    HandledByHost, IntegrityLevel, MarkedVec, Must, Realm, ThrowCompletionOr, Trace, Value, Vm,
     default_host_grow_shared_array_buffer, default_host_resize_array_buffer, detach_array_buffer, same_value,
 };
 use libwasm_engine::runtime::MemoryAddress;
@@ -32,6 +32,8 @@ use crate::bindings::structured_data::{Serializable, SerializationReader, Serial
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::with_call_context;
 use crate::bindings::{Exception, WebIdlResult};
+use crate::snapshot::prelude::*;
+use crate::snapshot::web_assembly::set_loaded_host_object;
 use crate::web_assembly::{Agent, EntityRef, PAGE_SIZE, host_object, set_host_object};
 
 /// https://webassembly.github.io/spec/js-api/#dictdef-memorydescriptor
@@ -719,4 +721,63 @@ impl Memory {
     pub(crate) fn from_value(value: Value) -> Option<Ref<Self>> {
         crate::web_assembly::implementation_of_value::<Self>(value)
     }
+}
+
+impl Memory {
+    /// The handle of the storage of the memory, unless the buffer, whose owner this is, says that it is a [[BufferObject]]
+    /// of the memory and is none.
+    pub(crate) fn storage_of_buffer(&self, buffer: Option<Gc<ArrayBuffer>>) -> Option<u64> {
+        let is_known = |buffer: Gc<ArrayBuffer>| {
+            buffer.is_shared_array_buffer() == self.shared
+                && (buffer.detach_key().is_undefined() || self.has_buffer_object(buffer))
+        };
+        if !buffer.is_none_or(is_known) {
+            return None;
+        }
+        let memory = Agent::current().store().memory(self.address());
+        Some(memory.primitive_storage_handle())
+    }
+}
+
+impl SavedInterface for Memory {
+    type Saved = SavedMemory;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> SavedMemory {
+        let Self {
+            address,
+            // NB: The type of the memory says it.
+            shared: _,
+            buffer_objects,
+        } = self;
+        SavedMemory {
+            address: *address,
+            buffer_objects: buffer_objects.borrow().clone(),
+        }
+    }
+
+    fn from_saved(saved: SavedMemory, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let SavedMemory {
+            address,
+            buffer_objects,
+        } = saved;
+        // NB: The memories of the engine have their state before the first object of an interface.
+        let shared = Agent::the(loader.vm()).store().memory(address.0).ty.limits.shared;
+        Ok(Self {
+            address,
+            shared,
+            buffer_objects: GcRefCell::new(buffer_objects),
+        })
+    }
+
+    fn after_load(this: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        set_loaded_host_object(this.address().cell(), this)
+    }
+}
+
+#[derive(Snapshot, Trace)]
+pub(crate) struct SavedMemory {
+    #[snapshot("[[Memory]]")]
+    address: EntityRef<MemoryInstance>,
+    #[snapshot("[[BufferObject]] of each realm")]
+    buffer_objects: Vec<Gc<ArrayBuffer>>,
 }

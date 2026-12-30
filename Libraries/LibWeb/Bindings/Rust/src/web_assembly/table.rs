@@ -16,6 +16,8 @@ use crate::bindings::conversions::to_unsigned_long_enforcing_range;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::{self, BrandedCallContext, StoredValue, ToWorldValue};
 use crate::bindings::{Exception, WebIdlResult};
+use crate::snapshot::prelude::*;
+use crate::snapshot::web_assembly::set_loaded_host_object;
 use crate::web_assembly::values::{default_webassembly_value, to_js_value, to_webassembly_value};
 use crate::web_assembly::{Agent, EntityRef, host_object, implementation_of_value, set_host_object};
 
@@ -311,4 +313,27 @@ fn reference_of(value: WasmValue) -> u64 {
         WasmValue::Ref(reference) => reference,
         _ => unreachable!("a table holds references"),
     }
+}
+
+impl SavedInterface for Table {
+    type Saved = SavedTable;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> SavedTable {
+        let Self { address } = self;
+        SavedTable { address: *address }
+    }
+
+    fn from_saved(saved: SavedTable, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self { address: saved.address })
+    }
+
+    fn after_load(this: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        set_loaded_host_object(this.address().cell(), this)
+    }
+}
+
+#[derive(Snapshot)]
+pub(crate) struct SavedTable {
+    #[snapshot("[[Table]]")]
+    address: EntityRef<TableInstance>,
 }

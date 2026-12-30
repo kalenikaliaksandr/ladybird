@@ -7,13 +7,15 @@
 //! Exception, https://webassembly.github.io/spec/js-api/#exceptions
 
 use ak::Utf16String;
-use libjs_rust::api::{CompactTraceback, Error, Gc, MarkedVec, Realm, Trace, Value, Vm};
+use libjs_rust::api::{CompactTraceback, Error, MarkedVec, Realm, Trace, Value, Vm};
 use libwasm_engine::runtime::{MarkedValues, TagInstance};
 
 use crate::bindings::interface::{Ref, Wrappable, allocate, wrap};
 use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredValue, ToWorldValue};
 use crate::bindings::{Exception as WebIdlException, WebIdlResult};
+use crate::snapshot::prelude::*;
+use crate::snapshot::web_assembly::{ExceptionRef, set_loaded_host_object};
 use crate::web_assembly::tag::Tag;
 use crate::web_assembly::values::{to_js_value, to_webassembly_value};
 use crate::web_assembly::{Agent, CellReference, EntityRef, host_object, implementation_of_value, set_host_object};
@@ -197,4 +199,46 @@ impl Exception {
         // 1. Return this.[[Stack]].
         Ok(self.stack.clone())
     }
+}
+
+impl SavedInterface for Exception {
+    type Saved = SavedException;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> SavedException {
+        let Self {
+            address,
+            // NB: That of the exception.
+            tag: _,
+            stack,
+        } = self;
+        SavedException {
+            address: ExceptionRef(*address),
+            stack: stack.clone(),
+        }
+    }
+
+    fn from_saved(saved: SavedException, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let SavedException {
+            address: ExceptionRef(address),
+            stack,
+        } = saved;
+        Ok(Self {
+            address,
+            tag: EntityRef(Agent::the(loader.vm()).store().exception(address.0).tag),
+            stack,
+        })
+    }
+
+    fn after_load(this: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        set_loaded_host_object(this.address.0 as *mut u8, this)
+    }
+}
+
+/// [[Type]] and [[Payload]] are in the record of the exception itself.
+#[derive(Snapshot)]
+pub(crate) struct SavedException {
+    #[snapshot("[[Address]]")]
+    address: ExceptionRef,
+    #[snapshot("[[Stack]]")]
+    stack: Option<Utf16String>,
 }

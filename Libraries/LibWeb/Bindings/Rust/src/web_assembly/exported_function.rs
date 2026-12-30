@@ -27,7 +27,10 @@ use libwasm_engine::runtime::{
 };
 use libwasm_engine::types::{FuncType, ValType};
 
+use crate::snapshot::prelude::*;
+use crate::snapshot::web_assembly::set_loaded_host_object;
 use crate::web_assembly::exception::Exception;
+use crate::web_assembly::promise_integration::SuspendingFunctionSteps;
 use crate::web_assembly::values::{
     EXTERNREF, matches_v128_or_exnref, results_to_js_value, to_js_value, to_webassembly_value,
 };
@@ -41,6 +44,25 @@ pub(crate) struct ExportedFunction {
 }
 
 const STACK_SLOT_CAPACITY: usize = 8;
+
+impl ExportedFunction {
+    fn new(store: &Store, function: FunctionAddress) -> Self {
+        let ty = store.function(function).ty.clone();
+        let use_stack_slots = matches!(store.function(function).kind, FunctionKind::Wasm { .. })
+            && ty.params.len() <= STACK_SLOT_CAPACITY
+            && ty.results.len() <= STACK_SLOT_CAPACITY
+            && ty
+                .params
+                .iter()
+                .chain(&ty.results)
+                .all(|ty| matches!(ty, ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64));
+        Self {
+            function: EntityRef(function),
+            ty,
+            use_stack_slots,
+        }
+    }
+}
 
 // SAFETY: The type holds no cells, so the function is the one cell the slots reach.
 unsafe impl Trace for ExportedFunction {
@@ -84,29 +106,11 @@ pub(crate) fn create_exported_function(vm: &Vm, realm: Gc<Realm>, function: Func
 
     // 5. Let store be the surrounding agent's associated store.
     let store = Agent::the(vm).store();
-    let ty = store.function(function).ty.clone();
-    let arity = ty.params.len() as i32;
+    let arity = store.function(function).ty.params.len() as i32;
     let name = name_of_webassembly_function(store, function);
-    let use_stack_slots = matches!(store.function(function).kind, FunctionKind::Wasm { .. })
-        && ty.params.len() <= STACK_SLOT_CAPACITY
-        && ty.results.len() <= STACK_SLOT_CAPACITY
-        && ty
-            .params
-            .iter()
-            .chain(&ty.results)
-            .all(|ty| matches!(ty, ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64));
 
     // NB: The function has its name on call stacks too, as a HostFunction of the C++ API would.
-    let object = NativeFunction::create_with_name(
-        vm,
-        realm,
-        &name,
-        ExportedFunction {
-            function: EntityRef(function),
-            ty,
-            use_stack_slots,
-        },
-    );
+    let object = NativeFunction::create_with_name(vm, realm, &name, ExportedFunction::new(store, function));
     let configurable = PropertyAttributes::new(Attribute::CONFIGURABLE);
     object.define_direct_property(vm, &NAMES.length, Value::from_i32(arity), configurable);
     let name_value = Value::from_utf16_string(vm, Utf16String::from(&name));
@@ -308,6 +312,94 @@ impl HostFunction for HostFunctionSteps {
     fn user_data(&self) -> *mut c_void {
         core::ptr::from_ref(&self.index).cast_mut().cast()
     }
+
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
+}
+
+impl HostFunctionSteps {
+    fn new(function: Gc<FunctionObject>, ty: FuncType, index: u32) -> Self {
+        let is_number = |ty: &ValType| matches!(ty, ValType::I32 | ValType::F32 | ValType::F64);
+        let use_stack_arguments = ty.params.len() <= STACK_SLOT_CAPACITY && ty.params.iter().all(is_number);
+        Self {
+            function,
+            use_stack_arguments,
+            use_slots: use_stack_arguments && ty.results.len() <= 1 && ty.results.iter().all(is_number),
+            ty,
+            index,
+        }
+    }
+}
+
+/// A host function that calls a function of script, https://webassembly.github.io/spec/js-api/#create-a-host-function
+#[derive(Snapshot)]
+pub(crate) struct HostFunctionOfFile {
+    #[snapshot("function")]
+    function: Gc<FunctionObject>,
+    #[snapshot("index of the host function")]
+    index: u32,
+    /// https://webassembly.github.io/js-promise-integration/js-api/#create-a-suspending-function
+    #[snapshot("is a suspending function")]
+    is_suspending: bool,
+}
+
+impl HostFunctionOfFile {
+    pub(crate) fn of(host: &dyn HostFunction) -> Option<Self> {
+        let host = host.as_any()?;
+        if let Some(steps) = host.downcast_ref::<HostFunctionSteps>() {
+            return Some(Self {
+                function: steps.function,
+                index: steps.index,
+                is_suspending: false,
+            });
+        }
+        let (function, index) = host.downcast_ref::<SuspendingFunctionSteps>()?.function_and_index();
+        Some(Self {
+            function,
+            index,
+            is_suspending: true,
+        })
+    }
+
+    /// Gives the steps to a function that the store has without its content so far.
+    pub(crate) fn restore_to(
+        self,
+        vm: &Vm,
+        defer_gc: &DeferGc<'_>,
+        function: FunctionAddress,
+        ty: FuncType,
+    ) -> Result<(), &'static str> {
+        if self.is_suspending {
+            let steps = SuspendingFunctionSteps::new(self.function, ty.clone(), self.index);
+            return restore_host_function(vm, defer_gc, function, ty, steps);
+        }
+        let steps = HostFunctionSteps::new(self.function, ty.clone(), self.index);
+        restore_host_function(vm, defer_gc, function, ty, steps)
+    }
+}
+
+/// [[FunctionAddress]]. The type is that of the function.
+impl SnapshotField for ExportedFunction {
+    fn wire() -> Wire {
+        Wire::Record(vec![Field::new("[[FunctionAddress]]", Wire::Reference)])
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        self.function.write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let function = EntityRef::<FunctionInstance>::read(loader, &wire.fields()?[0].wire)?;
+        let object = loader
+            .cell_of_record()
+            .expect("the steps are part of the record of a function");
+        // SAFETY: The loader has only live cells.
+        let object: Gc<CellHeader> = unsafe { Gc::from_non_null(object.cast()) };
+        // NB: The object is the one that the function has from now on.
+        set_loaded_host_object(function.0.cell(), object)?;
+        Ok(Self::new(Agent::the(loader.vm()).store(), function.0))
+    }
 }
 
 /// The steps of the host function of https://webassembly.github.io/spec/js-api/#create-a-host-function where result is
@@ -469,15 +561,7 @@ pub(crate) fn create_host_function(vm: &Vm, function: Gc<FunctionObject>, ty: Fu
     // 1. Assert: IsCallable(func).
     // 2. Let stored settings be the incumbent settings object.
     // 3. Let hostfunc be a host function which performs the following steps when called with arguments arguments:
-    let is_number = |ty: &ValType| matches!(ty, ValType::I32 | ValType::F32 | ValType::F64);
-    let use_stack_arguments = ty.params.len() <= STACK_SLOT_CAPACITY && ty.params.iter().all(is_number);
-    let steps = HostFunctionSteps {
-        function,
-        use_stack_arguments,
-        use_slots: use_stack_arguments && ty.results.len() <= 1 && ty.results.iter().all(is_number),
-        ty: ty.clone(),
-        index,
-    };
+    let steps = HostFunctionSteps::new(function, ty.clone(), index);
 
     // 4. Let store be the surrounding agent's associated store.
     // 6. Set the surrounding agent's associated store to store.
@@ -491,6 +575,19 @@ pub(crate) fn allocate_host_function(vm: &Vm, ty: FuncType, steps: impl HostFunc
         let steps: HostCallback = Rc::new(steps);
         Agent::the(vm).store().allocate_host_function(ty, steps)
     })
+}
+
+/// As allocate_host_function(), for a function that has its address already.
+fn restore_host_function(
+    vm: &Vm,
+    _: &DeferGc<'_>,
+    function: FunctionAddress,
+    ty: FuncType,
+    steps: impl HostFunction + 'static,
+) -> Result<(), &'static str> {
+    Agent::the(vm)
+        .store()
+        .restore_host_function(function, ty, Rc::new(steps))
 }
 
 impl NativeClosure for ExportedFunction {

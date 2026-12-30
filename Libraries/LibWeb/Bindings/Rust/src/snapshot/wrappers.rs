@@ -193,6 +193,9 @@ pub(super) fn decide(writer: &mut Writer<'_>, object: Gc<Object>) -> EmbedderDec
             ),
         };
     }
+    if let Some(kind) = super::web_assembly::kind_of_object(object) {
+        return EmbedderDecision::Kind(kind);
+    }
     match subject_of(writer, object) {
         Err(decision) => decision,
         Ok(_) => EmbedderDecision::Kind(&WRAPPER_KIND),

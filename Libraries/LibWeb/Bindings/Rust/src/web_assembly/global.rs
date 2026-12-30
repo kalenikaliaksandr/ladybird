@@ -14,6 +14,8 @@ use libwasm_engine::types::{GlobalType, HeapType, RefType, ValType};
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::{self, BrandedCallContext, ToWorldValue};
 use crate::bindings::{Exception, WebIdlResult};
+use crate::snapshot::prelude::*;
+use crate::snapshot::web_assembly::set_loaded_host_object;
 use crate::web_assembly::values::{default_webassembly_value, to_js_value, to_webassembly_value};
 use crate::web_assembly::{Agent, EntityRef, host_object, implementation_of_value, set_host_object};
 
@@ -185,4 +187,27 @@ impl Global {
     pub(crate) fn value_of<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Value<'w>> {
         Ok(self.get_global_value(cx)?.to_world_value(cx))
     }
+}
+
+impl SavedInterface for Global {
+    type Saved = SavedGlobal;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> SavedGlobal {
+        let Self { address } = self;
+        SavedGlobal { address: *address }
+    }
+
+    fn from_saved(saved: SavedGlobal, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self { address: saved.address })
+    }
+
+    fn after_load(this: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        set_loaded_host_object(this.address().cell(), this)
+    }
+}
+
+#[derive(Snapshot)]
+pub(crate) struct SavedGlobal {
+    #[snapshot("[[Global]]")]
+    address: EntityRef<GlobalInstance>,
 }

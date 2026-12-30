@@ -17,7 +17,9 @@ use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
 use crate::layout::object::Object;
 use crate::layout::realm::Realm;
+use crate::runtime::array_buffer::ArrayBuffer;
 use crate::runtime::native_steps::KINDS_OF_STEPS;
+use libgc_api::capi::GCPrimitiveStorageHandle;
 use libsnapshot_rust::kind::{PlaceOf, no_head};
 pub use libsnapshot_rust::{AnyCell, Kind, Part};
 
@@ -242,6 +244,9 @@ pub struct Embedder {
     pub add_realm: fn(&mut Writer<'_>, Gc<Realm>) -> Option<Gc<Realm>>,
     /// Refers to what the page keeps for a realm that was added.
     pub add_roots_of_realm: fn(&mut Writer<'_>, Gc<Realm>),
+    /// The storage that a cell of the embedder owns and that a buffer has as its Data Block, or None if the cell is of a
+    /// kind whose record says nothing about it, or does not know the buffer. The writer has no buffer to ask about.
+    pub storage_owned_by: fn(Gc<CellHeader>, Option<Gc<ArrayBuffer>>) -> Option<GCPrimitiveStorageHandle>,
     /// Writes what make_realm() needs to make a realm like it, which wire_of_realm() is the type of.
     pub describe_realm: fn(&mut Writer<'_>, Gc<Realm>),
     pub wire_of_realm: fn() -> Wire,

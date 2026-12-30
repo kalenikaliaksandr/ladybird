@@ -113,10 +113,10 @@ libjs_rust::api::native_steps! {
     "warning about unused preloads" = crate::html::preload_entry::UnusedPreloads: made_again "MapOfPreloadedResources";
     "wasm-js-api/compile a potential WebAssembly response/bodyPromise" = crate::web_assembly::web_assembly::ResponseBodySettled: written world_reaction;
     "wasm-js-api/compile a potential WebAssembly response/source" = crate::web_assembly::web_assembly::ResponseSourceSettled: written world_reaction;
-    "wasm-js-api/exported function" = crate::web_assembly::exported_function::ExportedFunction: refused "WebAssemblyInstance";
+    "wasm-js-api/exported function" = crate::web_assembly::exported_function::ExportedFunction: written function;
     "wasm-js-api/instantiate a promise of a module/innerPromise" = crate::web_assembly::web_assembly::InnerPromiseSettled: written world_reaction;
     "wasm-js-api/instantiate a promise of a module/promiseOfModule" = crate::web_assembly::web_assembly::ModulePromiseSettled: written world_reaction;
-    "wasm-jspi/promising function" = crate::web_assembly::promise_integration::PromisingFunction: refused "WebAssemblyInstance";
+    "wasm-jspi/promising function" = crate::web_assembly::promise_integration::PromisingFunction: written function;
     "wasm-jspi/suspended call" = crate::web_assembly::promise_integration::SuspendedCallFulfilled: refused "SuspendedWebAssemblyCall";
     "wasm-jspi/suspended call/rejected" = crate::web_assembly::promise_integration::SuspendedCallRejected: refused "SuspendedWebAssemblyCall";
     "web-locks/lock/waiting promise" = crate::web_locks::lock_manager::WaitingPromiseOfLock: written world_reaction;
