@@ -267,39 +267,39 @@ ErrorOr<void> WebSocketConnection::connect(NonnullRefPtr<Fetch::Infrastructure::
     }
 
     auto network_isolation_key = Fetch::Fetching::determine_the_network_partition_key(client);
-    auto request_client = ResourceLoader::the().request_client_for(network_isolation_key);
+    ResourceLoader::the().with_request_client(network_isolation_key, [connection = GC::make_root(*this), request, client = GC::make_root(client), connection_url, network_isolation_key, origin_string, protocol_byte_strings = move(protocol_byte_strings)](auto request_client) {
+        if (!request_client || web_web_socket_may_connect(connection->m_web_socket.ptr()) != MayConnect::Yes) {
+            connection->fail_to_connect();
+            return;
+        }
+        // NB: As for its requests, a worker's page has no top-level traversable or browser page ID.
+        auto& page = client->page();
+        auto originating_page_id = page.has_top_level_traversable() ? page.client().id().value() : 0;
 
-    // FIXME: We could put this request in a queue until the client connection is re-established.
-    if (!request_client)
-        return Error::from_string_literal("RequestServer is currently unavailable");
+        // NB: The webRequest listeners of extensions see the connection as a request of the document that opens it.
+        auto client_context = Fetch::Fetching::snapshot_client_context(*client);
+        auto document_id = client_context->document_id;
+        connection->m_websocket = request_client->websocket_connect(connection_url, network_isolation_key, origin_string, protocol_byte_strings, {}, *request->header_list(), originating_page_id, { .status = request->same_site_status(), .is_safe_method = true }, HTTP::Cookie::IncludeCredentials::Yes, "websocket"sv, client_context->content_blocker_source_url, document_id.map([](auto id) { return id.namespace_id; }), document_id.map([](auto id) { return id.local_id; }));
 
-    // NB: As for its requests, a worker's page has no top-level traversable or browser page ID.
-    auto& page = client.page();
-    auto originating_page_id = page.has_top_level_traversable() ? page.client().id().value() : 0;
-
-    // NB: The webRequest listeners of extensions see the connection as a request of the document that opens it.
-    auto client_context = Fetch::Fetching::snapshot_client_context(client);
-    auto document_id = client_context->document_id;
-    m_websocket = request_client->websocket_connect(connection_url, move(network_isolation_key), origin_string, protocol_byte_strings, {}, *request->header_list(), originating_page_id, { .status = request->same_site_status(), .is_safe_method = true }, HTTP::Cookie::IncludeCredentials::Yes, "websocket"sv, client_context->content_blocker_source_url, document_id.map([](auto id) { return id.namespace_id; }), document_id.map([](auto id) { return id.local_id; }));
-
-    m_websocket->on_open = GC::weak_callback(*this, [](auto& self) {
-        web_web_socket_on_open(self.m_web_socket.ptr());
-    });
-    m_websocket->on_message = GC::weak_callback(*this, [](auto& self, auto message) {
-        web_web_socket_on_message(self.m_web_socket.ptr(), message.data, message.is_text);
-    });
-    m_websocket->on_message_bytes_transmitted = GC::weak_callback(*this, [](auto& self, u64 byte_count) {
-        web_web_socket_on_message_bytes_transmitted(self.m_web_socket.ptr(), byte_count);
-    });
-    m_websocket->on_close = GC::weak_callback(*this, [](auto& self, auto code, auto reason, bool was_clean) {
-        web_web_socket_on_close(self.m_web_socket.ptr(), code, Utf16String::from_utf8(StringView { reason.bytes() }).into_raw(), was_clean);
-    });
-    m_websocket->on_error = GC::weak_callback(*this, [](auto& self, auto) {
-        web_web_socket_on_error(self.m_web_socket.ptr());
-    });
-    m_websocket->on_ready_state_change = GC::weak_callback(*this, [](auto& self) {
-        if (self.m_websocket->ready_state() == Requests::WebSocket::ReadyState::Closing)
-            web_web_socket_on_closing_handshake_started(self.m_web_socket.ptr());
+        connection->m_websocket->on_open = GC::weak_callback(*connection, [](auto& self) {
+            web_web_socket_on_open(self.m_web_socket.ptr());
+        });
+        connection->m_websocket->on_message = GC::weak_callback(*connection, [](auto& self, auto message) {
+            web_web_socket_on_message(self.m_web_socket.ptr(), message.data, message.is_text);
+        });
+        connection->m_websocket->on_message_bytes_transmitted = GC::weak_callback(*connection, [](auto& self, u64 byte_count) {
+            web_web_socket_on_message_bytes_transmitted(self.m_web_socket.ptr(), byte_count);
+        });
+        connection->m_websocket->on_close = GC::weak_callback(*connection, [](auto& self, auto code, auto reason, bool was_clean) {
+            web_web_socket_on_close(self.m_web_socket.ptr(), code, Utf16String::from_utf8(StringView { reason.bytes() }).into_raw(), was_clean);
+        });
+        connection->m_websocket->on_error = GC::weak_callback(*connection, [](auto& self, auto) {
+            web_web_socket_on_error(self.m_web_socket.ptr());
+        });
+        connection->m_websocket->on_ready_state_change = GC::weak_callback(*connection, [](auto& self) {
+            if (self.m_websocket->ready_state() == Requests::WebSocket::ReadyState::Closing)
+                web_web_socket_on_closing_handshake_started(self.m_web_socket.ptr());
+        });
     });
 
     return {};

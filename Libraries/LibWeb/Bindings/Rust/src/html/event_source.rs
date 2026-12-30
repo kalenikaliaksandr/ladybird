@@ -54,10 +54,12 @@ impl ProcessBodyIncrementally for ResponseBodySteps {
         EventSource::process_body_chunk(self.event_source, vm, bytes);
     }
 
-    // NB: processEventSourceEndOfBody handles the end of the body and its errors.
+    // NB: processEventSourceEndOfBody handles the end of the body, but does not run for a body that breaks off.
     fn process_end_of_body(&self, _: &Vm) {}
 
-    fn process_body_error(&self, _: &Vm) {}
+    fn process_body_error(&self, vm: &Vm) {
+        EventSource::process_body_error(self.event_source, vm);
+    }
 }
 
 /// The processResponse of the fetch of an EventSource.
@@ -336,6 +338,17 @@ impl EventSource {
     // https://html.spec.whatwg.org/multipage/server-sent-events.html#dom-eventsource
     fn process_event_source_end_of_body(this: Ref<Self>, vm: &Vm, response: &CppResponseView) {
         if !response.describe().is_network_error() {
+            Self::reestablish_the_connection(this, vm);
+        }
+    }
+
+    fn process_body_error(this: Ref<Self>, vm: &Vm) {
+        let was_stopped = !this
+            .fetch_controller
+            .borrow()
+            .as_ref()
+            .is_some_and(CppFetchController::is_ongoing);
+        if !was_stopped {
             Self::reestablish_the_connection(this, vm);
         }
     }

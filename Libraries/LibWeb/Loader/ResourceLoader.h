@@ -77,12 +77,13 @@ public:
     // The page, if any, decides whether content blocking applies and reads local files.
     RefPtr<Fetch::Engine::NetworkTransportHandle> load(Fetch::Engine::NetworkLoadRequest&, GC::Ptr<Page>, OnHeadersReceived, OnDataReceived, OnCachedBodyAvailable, OnComplete, Requests::RequestClient::TransferLease = Requests::RequestClient::TransferLease::No);
 
-    RefPtr<Requests::RequestClient> request_client_for(Optional<HTTP::NetworkIsolationKey> const&) const;
+    using WithClient = Function<void(RefPtr<Requests::RequestClient>)>;
+    void with_request_client(Optional<HTTP::NetworkIsolationKey> const&, WithClient);
     RefPtr<Requests::RequestClient> request_client_for_top_level_site(Optional<Utf16String> const&) const;
 
     // Sites with clients, excluding the server with no site.
     Vector<Utf16String> top_level_sites() const;
-    RefPtr<Requests::RequestClient> take_client_for_testing(Optional<Utf16String> const& top_level_site);
+    void lose_every_client();
 
     void prefetch_dns(GC::Ptr<DOM::Document>, URL::URL const&, URL::URL const& source_url);
     void preconnect(GC::Ptr<DOM::Document>, URL::URL const&, URL::URL const& source_url, HTTP::Cookie::IncludeCredentials);
@@ -107,6 +108,13 @@ public:
 private:
     explicit ResourceLoader(GC::Heap&);
 
+    struct PendingClient {
+        Optional<Utf16String> site;
+        WithClient callback;
+        NonnullRefPtr<Core::Timer> timer;
+    };
+    Vector<PendingClient> m_pending_clients;
+    bool m_stopping { false };
     RefPtr<Requests::RequestClient>& ensure_client_for(Optional<Utf16String> const& top_level_site);
 
     struct FileLoadResult {

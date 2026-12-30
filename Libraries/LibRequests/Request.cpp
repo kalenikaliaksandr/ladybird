@@ -65,7 +65,25 @@ Request::Request(RequestClient& client, u64 request_id, Optional<RequestTransfer
     : m_client(client)
     , m_request_id(request_id)
     , m_transfer_lease(move(transfer_lease))
+    , m_waiting_for_client(false)
 {
+}
+
+void Request::start(Badge<RequestClient>, RequestClient& client, u64 id, Optional<RequestTransferLeaseKey> lease)
+{
+    m_client = client;
+    m_request_id = id;
+    m_transfer_lease = move(lease);
+    m_waiting_for_client = false;
+}
+
+void Request::fail_to_start()
+{
+    m_waiting_for_client = false;
+    m_finished = true;
+    CallbackScope scope { *this };
+    if (on_finish)
+        on_finish(0, {}, NetworkError::RequestServerDied);
 }
 
 Request::~Request() = default;
@@ -86,7 +104,7 @@ bool Request::stop(StopReason reason)
 
     // The client may already be gone if the RequestServer connection was lost while this request was in flight.
     auto client = m_client.strong_ref();
-    auto had_active_request = client && client->stop_request({}, *this, reason);
+    auto had_active_request = exchange(m_waiting_for_client, false) || (client && client->stop_request({}, *this, reason));
     if (!had_active_request)
         release_transfer_lease();
     auto on_stop = move(m_on_stop);
@@ -339,7 +357,22 @@ void Request::set_stop_callback(RequestStopped on_stop)
 
 void Request::did_finish(Badge<RequestClient>, u64 total_size, RequestTimingInfo const& timing_info, Optional<NetworkError> const& network_error)
 {
+    if (m_finished || m_teardown_pending)
+        return;
+    if (network_error == NetworkError::RequestServerDied && !m_response_url.has_value() && on_server_lost_before_response
+        && m_internal_stream_data && !m_internal_stream_data->delivered_size && !m_body_delivery_error.has_value()) {
+        // RequestStarted can precede the headers. The next attempt brings a new pipe and notifier.
+        m_internal_stream_data->read_stream = nullptr;
+        m_response_pipe_is_owned_by_read_stream = false;
+        m_client = nullptr;
+        m_transfer_lease.clear();
+        m_waiting_for_client = true;
+        if (on_server_lost_before_response())
+            return;
+        m_waiting_for_client = false;
+    }
     m_finished = true;
+    on_server_lost_before_response = nullptr;
 
     CallbackScope scope { *this };
     auto effective_network_error = m_body_delivery_error.has_value() ? m_body_delivery_error : network_error;
@@ -349,6 +382,7 @@ void Request::did_finish(Badge<RequestClient>, u64 total_size, RequestTimingInfo
 
 void Request::did_receive_headers(Badge<RequestClient>, URL::URL url, NonnullRefPtr<HTTP::HeaderList> response_headers, Optional<u32> response_code, Optional<String> const& reason_phrase, CacheState cache_state, ByteString http_version, bool redirected_by_extension)
 {
+    on_server_lost_before_response = nullptr;
     m_response_url = move(url);
     m_http_version = move(http_version);
     m_redirected_by_extension = redirected_by_extension;
@@ -391,6 +425,7 @@ void Request::tear_down()
 void Request::finish_teardown()
 {
     m_teardown_pending = false;
+    on_server_lost_before_response = nullptr;
     on_headers_received = nullptr;
     on_finish = nullptr;
     on_upload_progress = nullptr;
@@ -445,6 +480,9 @@ void Request::set_up_internal_stream_data(DataReceived on_data_available)
 
         auto has_received_all_reported_bytes = m_internal_stream_data->request_done && m_internal_stream_data->delivered_size >= m_internal_stream_data->total_size;
         if (!m_internal_stream_data->user_finish_called && !has_undelivered_file_backed_bytes() && (!m_internal_stream_data->read_stream || m_internal_stream_data->read_stream->is_eof() || has_received_all_reported_bytes)) {
+            if (m_internal_stream_data->read_stream && m_internal_stream_data->read_stream->is_eof()
+                && m_internal_stream_data->delivered_size < m_internal_stream_data->total_size && !m_internal_stream_data->network_error.has_value())
+                m_internal_stream_data->network_error = NetworkError::IncompleteContent;
             m_internal_stream_data->user_finish_called = true;
             m_internal_stream_data->read_notifier->close();
             m_internal_stream_data->read_notifier = nullptr;

@@ -1,0 +1,6 @@
+first byte 97
+fetch TypeError
+xhr error
+events error 0 reconnected
+reader TypeError
+socket error 1006 false

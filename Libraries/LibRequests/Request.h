@@ -98,6 +98,11 @@ public:
         return adopt_ref(*new Request(client, request_id, move(transfer_lease)));
     }
 
+    static NonnullRefPtr<Request> create_pending() { return adopt_ref(*new Request); }
+    void start(Badge<RequestClient>, RequestClient&, u64, Optional<RequestTransferLeaseKey>);
+    void fail_to_start();
+    Function<bool()> on_server_lost_before_response;
+
     ~Request();
 
     u64 id() const { return m_request_id; }
@@ -158,6 +163,7 @@ public:
     void set_request_cached_body_file(Badge<RequestClient>, Core::Handle, u64 offset, u64 size);
 
 private:
+    Request() = default;
     Request(RequestClient&, u64 request_id, Optional<RequestTransferLeaseKey>);
 
     class CallbackScope;
@@ -231,6 +237,7 @@ private:
     OwnPtr<InternalStreamData> m_internal_stream_data;
     Optional<NetworkError> m_body_delivery_error;
     bool m_body_delivery_paused { false };
+    bool m_waiting_for_client { true };
     bool m_finished { false };
     u32 m_callback_depth { 0 };
     bool m_teardown_pending { false };

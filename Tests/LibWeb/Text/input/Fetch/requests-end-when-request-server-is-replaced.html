@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script>
+    promiseTest(async () => {
+        const server = httpTestServer();
+        const token = crypto.randomUUID();
+        const headers = { "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store" };
+        const blocked = name => server.createEcho("GET", "/" + name, { status: 200, headers, wait_for_unblock: token });
+        const fetchURL = await blocked("fetch");
+        const xhrURL = await blocked("xhr");
+        const eventsURL = await server.createEcho("GET", "/events", {
+            status: 200,
+            headers: { ...headers, "Content-Type": "text/event-stream" },
+            body: "retry: 0\ndata: ready\n\ndata: end\n\n",
+        });
+        const bodyURL = await server.createEcho("GET", "/body", { status: 200, headers, body: "ab" });
+        const socket = new WebSocket(`ws://localhost:${internals.getEchoServerPort()}/`);
+        await new Promise(resolve => socket.onopen = resolve);
+        const socketEvents = [];
+        socket.onerror = () => socketEvents.push("error");
+        const closed = new Promise(resolve => socket.onclose = e => resolve([...socketEvents, e.code, e.wasClean].join(" ")));
+
+        const events = new EventSource(eventsURL + `?chunks=22&chunk_unblock_tokens=${token}`);
+        await new Promise(resolve => events.onmessage = resolve);
+        const eventError = new Promise(resolve => events.onerror = e => {
+            resolve(e.type + " " + events.readyState);
+        });
+        const reconnected = new Promise(resolve => events.onopen = () => {
+            events.close();
+            resolve("reconnected");
+        });
+        const response = await fetch(bodyURL + `?chunks=1&chunk_unblock_tokens=${token}`);
+        const reader = response.body.getReader();
+        println("first byte " + (await reader.read()).value[0]);
+        const outcome = promise => promise.then(() => "success", e => e.name);
+        const reading = outcome(reader.read());
+        const fetching = outcome(fetch(fetchURL));
+        const xhr = new XMLHttpRequest();
+        xhr.open("GET", xhrURL);
+        const xhrDone = new Promise(resolve => xhr.onerror = xhr.onload = e => resolve(e.type));
+        xhr.send();
+        await Promise.all([server.waitForRequest(fetchURL), server.waitForRequest(xhrURL)]);
+        internals.simulateRequestServerConnectionLoss();
+        await fetch(`${server.baseURL}/unblock/${token}`);
+        println("fetch " + await fetching);
+        println("xhr " + await xhrDone);
+        println("events " + await eventError + " " + await reconnected);
+        println("reader " + await reading);
+        println("socket " + await closed);
+    });
+</script>

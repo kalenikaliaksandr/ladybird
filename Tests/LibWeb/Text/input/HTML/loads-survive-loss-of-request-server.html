@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script>
+    promiseTest(async () => {
+        const server = httpTestServer();
+        const token = uniqueID();
+        const resource = (path, type, body, body_encoding = "raw") => server.createEcho("GET", path, {
+            status: 200,
+            headers: { "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store", "Content-Type": type },
+            wait_for_unblock: token,
+            body, body_encoding,
+        });
+        const fontData = await (await fetch("../wpt-import/fonts/Ahem.ttf")).bytes();
+        const fontURL = await resource("/font", "font/ttf", btoa(String.fromCharCode(...fontData)), "base64");
+        const imageURL = await resource("/image", "image/svg+xml", '<svg xmlns="http://www.w3.org/2000/svg" width="3" height="4"/>');
+        const scriptURL = await resource("/script", "text/javascript", "window.loadedScript = true;");
+        const styleURL = await resource("/style", "text/css", "body { color: red }");
+        const image = new Image();
+        const script = document.createElement("script");
+        const link = document.createElement("link");
+        link.rel = "stylesheet";
+        const loads = [image, script, link].map(element => new Promise(resolve => {
+            element.onload = element.onerror = e => resolve(e.type);
+        }));
+        image.src = imageURL;
+        script.src = scriptURL;
+        link.href = styleURL;
+        document.head.append(script, link);
+        const style = document.createElement("style");
+        style.textContent = `@font-face { font-family: Retry; src: url("${fontURL}"); }`;
+        document.head.append(style);
+        const fonts = document.fonts.load("16px Retry");
+        await Promise.all([imageURL, scriptURL, styleURL, fontURL].map(url => server.waitForRequest(url)));
+        internals.disconnectRequestServer();
+        const url = new URL(`${server.baseURL}/unblock/${token}`);
+        url.hostname = uniqueTestHostname("waiting-for-hsts");
+        const unblock = fetch(url);
+        await new Promise(requestAnimationFrame);
+        internals.simulateRequestServerConnectionLoss();
+        println(new URL((await unblock).url).protocol);
+        println((await Promise.all(loads)).join(" "));
+        println(`${image.naturalWidth} ${window.loadedScript} ${getComputedStyle(document.body).color}`);
+        println((await fonts)[0].status);
+    });
+</script>

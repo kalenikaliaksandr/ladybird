@@ -119,12 +119,19 @@ void ResourceLoader::finish_websockets()
 
 void ResourceLoader::stop_all_requests()
 {
+    m_stopping = true;
     finish_websockets();
 
     // NB: A stopped request removes itself from the set.
     auto active_requests = m_active_requests;
     for (auto const& request : active_requests)
         request->stop();
+
+    auto waiting = move(m_pending_clients);
+    for (auto& pending : waiting) {
+        pending.timer->stop();
+        pending.callback(nullptr);
+    }
 
     // Releasing a client queues its unanswered lookups. Drain those callbacks while the agent's heap is alive.
     m_site_request_clients.clear();
@@ -172,28 +179,60 @@ void ResourceLoader::set_navigator_compatibility_mode(NavigatorCompatibilityMode
 
 void ResourceLoader::set_client(Optional<Utf16String> const& top_level_site, NonnullRefPtr<Requests::RequestClient> request_client)
 {
-    request_client->on_request_server_died = [this, top_level_site, disconnected_client = request_client->make_weak_ptr<Requests::RequestClient>()]() {
-        auto& client = ensure_client_for(top_level_site);
+    if (auto old_client = move(ensure_client_for(top_level_site)))
+        old_client->shutdown();
+    request_client->on_request_server_died = [loader = make_weak_ptr<ResourceLoader>(), top_level_site, disconnected_client = request_client->make_weak_ptr<Requests::RequestClient>()] {
+        if (!loader)
+            return;
+        auto& client = loader->ensure_client_for(top_level_site);
         if (client.ptr() == disconnected_client.ptr())
             client = nullptr;
     };
     ensure_client_for(top_level_site) = move(request_client);
+
+    auto waiting = move(m_pending_clients);
+    for (auto& pending : waiting) {
+        if (auto client = request_client_for_top_level_site(pending.site)) {
+            pending.timer->stop();
+            pending.callback(move(client));
+        } else {
+            m_pending_clients.append(move(pending));
+        }
+    }
 }
 
-RefPtr<Requests::RequestClient> ResourceLoader::request_client_for(Optional<HTTP::NetworkIsolationKey> const& network_isolation_key) const
+void ResourceLoader::with_request_client(Optional<HTTP::NetworkIsolationKey> const& key, WithClient callback)
 {
-    if (!network_isolation_key.has_value())
-        return m_request_client;
-    return request_client_for_top_level_site(network_isolation_key->top_level_site);
+    auto site = key.map([](auto const& key) { return key.top_level_site; });
+    auto client = request_client_for_top_level_site(site);
+    if (client || m_stopping) {
+        callback(move(client));
+        return;
+    }
+
+    auto timer = Core::Timer::create();
+    timer->set_single_shot(true);
+    timer->on_timeout = [this, timer = timer.ptr()] {
+        for (size_t i = 0; i < m_pending_clients.size(); ++i) {
+            if (m_pending_clients[i].timer.ptr() == timer) {
+                auto pending = m_pending_clients.take(i);
+                pending.callback(nullptr);
+                return;
+            }
+        }
+    };
+    timer->start(AK::Duration::from_seconds(10));
+    m_pending_clients.append({ move(site), move(callback), move(timer) });
 }
 
 RefPtr<Requests::RequestClient> ResourceLoader::request_client_for_top_level_site(Optional<Utf16String> const& top_level_site) const
 {
+    auto client = m_request_client;
     if (top_level_site.has_value()) {
         if (auto it = m_site_request_clients.find(*top_level_site); it != m_site_request_clients.end())
-            return it->value;
+            client = it->value;
     }
-    return m_request_client;
+    return client && client->is_open() ? client : nullptr;
 }
 
 RefPtr<Requests::RequestClient>& ResourceLoader::ensure_client_for(Optional<Utf16String> const& top_level_site)
@@ -211,9 +250,18 @@ Vector<Utf16String> ResourceLoader::top_level_sites() const
     return top_level_sites;
 }
 
-RefPtr<Requests::RequestClient> ResourceLoader::take_client_for_testing(Optional<Utf16String> const& top_level_site)
+void ResourceLoader::lose_every_client()
 {
-    return move(ensure_client_for(top_level_site));
+    Vector<RefPtr<Requests::RequestClient>> clients;
+    clients.append(move(m_request_client));
+    for (auto& entry : m_site_request_clients)
+        clients.append(move(entry.value));
+    for (auto& entry : m_host_permission_clients)
+        clients.append(entry.value.client);
+    for (auto& client : clients) {
+        if (client)
+            client->shutdown();
+    }
 }
 
 // Speculation warms up the RequestServer that the document's requests go through.
@@ -255,9 +303,10 @@ void ResourceLoader::prefetch_dns(GC::Ptr<DOM::Document> document, URL::URL cons
     if (proxy_autoconfig_url().has_value() || !may_make_speculative_request())
         return;
 
-    // FIXME: We could put this request in a queue until the client connection is re-established.
-    if (auto request_client = request_client_for(speculative_network_isolation_key(document)))
-        request_client->ensure_connection(url, RequestServer::CacheLevel::ResolveOnly);
+    with_request_client(speculative_network_isolation_key(document), [url](auto client) {
+        if (client)
+            client->ensure_connection(url, RequestServer::CacheLevel::ResolveOnly);
+    });
 }
 
 bool web_loader_may_make_speculative_request()
@@ -303,9 +352,10 @@ void ResourceLoader::preconnect(GC::Ptr<DOM::Document> document, URL::URL const&
     if (proxy_autoconfig_url().has_value() || !may_make_speculative_request())
         return;
 
-    // FIXME: We could put this request in a queue until the client connection is re-established.
-    if (auto request_client = request_client_for(speculative_network_isolation_key(document)))
-        request_client->ensure_connection(url, RequestServer::CacheLevel::CreateConnection, include_credentials);
+    with_request_client(speculative_network_isolation_key(document), [url, include_credentials](auto client) {
+        if (client)
+            client->ensure_connection(url, RequestServer::CacheLevel::CreateConnection, include_credentials);
+    });
 }
 
 String network_error_description(Requests::NetworkError network_error)
@@ -327,38 +377,52 @@ bool ResourceLoader::is_preloaded_hsts_host(String const& host)
 
 void ResourceLoader::look_up_known_hsts_host(Optional<HTTP::NetworkIsolationKey> const& network_isolation_key, String const& host, Function<void(bool is_known)> on_answer)
 {
-    auto request_client = request_client_for(network_isolation_key);
-    if (!request_client) {
-        Core::deferred_invoke([on_answer = move(on_answer)] { on_answer(true); });
-        return;
-    }
-    request_client->look_up_known_hsts_host(host, move(on_answer));
+    with_request_client(network_isolation_key, [host, on_answer = move(on_answer)](auto client) mutable {
+        if (client)
+            client->look_up_known_hsts_host(host, move(on_answer));
+        else
+            Core::deferred_invoke([on_answer = move(on_answer)] { on_answer(true); });
+    });
 }
 
 void ResourceLoader::look_up_authentication_entry(Optional<HTTP::NetworkIsolationKey> const& network_isolation_key, URL::URL const& url, ByteString const& realm, Function<void(Optional<u64> entry_id)> on_answer)
 {
-    auto request_client = request_client_for(network_isolation_key);
-    if (!request_client) {
-        Core::deferred_invoke([on_answer = move(on_answer)] { on_answer({}); });
-        return;
-    }
-    request_client->look_up_authentication_entry(url, network_isolation_key, realm, move(on_answer));
+    with_request_client(network_isolation_key, [url, network_isolation_key, realm, on_answer = move(on_answer)](auto client) mutable {
+        if (client)
+            client->look_up_authentication_entry(url, network_isolation_key, realm, move(on_answer));
+        else
+            Core::deferred_invoke([on_answer = move(on_answer)] { on_answer({}); });
+    });
 }
 
 Function<void()> ResourceLoader::prompt_for_credentials(Optional<HTTP::NetworkIsolationKey> const& network_isolation_key, URL::URL const& url, ByteString const& realm, u64 page_id, Function<void(Optional<u64> entry_id)> on_complete)
 {
-    auto request_client = request_client_for(network_isolation_key);
-    if (!request_client) {
-        Core::deferred_invoke([on_complete = move(on_complete)] { on_complete({}); });
-        return [] { };
-    }
-    return request_client->prompt_for_credentials(url, network_isolation_key, realm, page_id, move(on_complete));
+    struct Prompt : RefCounted<Prompt> {
+        Function<void()> close;
+        bool cancelled { false };
+    };
+    auto prompt = adopt_ref(*new Prompt);
+    with_request_client(network_isolation_key, [prompt, url, network_isolation_key, realm, page_id, on_complete = move(on_complete)](auto client) mutable {
+        if (prompt->cancelled)
+            return;
+        if (client)
+            prompt->close = client->prompt_for_credentials(url, network_isolation_key, realm, page_id, move(on_complete));
+        else
+            on_complete({});
+    });
+    return [prompt] {
+        prompt->cancelled = true;
+        if (prompt->close)
+            prompt->close();
+    };
 }
 
 void ResourceLoader::store_url_credentials(Optional<HTTP::NetworkIsolationKey> const& network_isolation_key, URL::URL const& url, ByteString const& realm)
 {
-    if (auto request_client = request_client_for(network_isolation_key))
-        request_client->store_url_credentials(url, network_isolation_key, realm);
+    with_request_client(network_isolation_key, [url, network_isolation_key, realm](auto client) {
+        if (client)
+            client->store_url_credentials(url, network_isolation_key, realm);
+    });
 }
 
 static void log_request_start(Fetch::Engine::NetworkLoadRequest const& request)
@@ -744,47 +808,40 @@ void ResourceLoader::close_host_permission_client_when_idle(Utf16String const& s
 
 RefPtr<Requests::Request> ResourceLoader::start_network_request(Fetch::Engine::NetworkLoadRequest const& request, Requests::RequestClient::TransferLease transfer_lease)
 {
-    auto network_isolation_key = request.network_isolation_key();
-    auto same_site_context = request.same_site_context();
-    RefPtr<Requests::RequestClient> request_client;
-    Optional<Utf16String> host_permission_site;
-    if (request.uses_host_permission()) {
-        auto site = URL::Site::serialize_for_partitioning(request.url()->origin());
-        if (site.has_value())
-            request_client = ensure_host_permission_client(*request.url(), *site);
-        if (request_client) {
-            host_permission_site = site;
-            network_isolation_key->top_level_site = site.release_value();
-            network_isolation_key->has_cross_site_ancestor = true;
-            same_site_context.status = HTTP::Cookie::SameSiteStatus::SameSite;
-        }
-    }
-
-    // FIXME: We could put this request in a queue until the client connection is re-established.
-    if (!request_client)
-        request_client = request_client_for(network_isolation_key);
-    if (!request_client) {
-        log_failure(request, "RequestServer is currently unavailable"sv);
+    if (m_stopping)
         return nullptr;
+    auto protocol_request = Requests::Request::create_pending();
+    m_active_requests.set(protocol_request);
+    auto send = [this, request, transfer_lease, weak_request = protocol_request->make_weak_ptr()] {
+        with_request_client(request.network_isolation_key(), [this, request, transfer_lease, weak_request](auto request_client) {
+            auto protocol_request = weak_request.strong_ref();
+            if (!protocol_request || !m_active_requests.contains(*protocol_request))
+                return;
+            if (!request_client) {
+                protocol_request->fail_to_start();
+                return;
+            }
+            auto cache_miss_notification = request.destination() == Fetch::Infrastructure::Request::Destination::Font
+                ? Requests::RequestClient::CacheMissNotification::Yes
+                : Requests::RequestClient::CacheMissNotification::No;
+            auto originating_page_id = request.originating_page_id().map([](auto page_id) { return page_id.value(); }).value_or(0);
+            auto headers = request.headers().with_normalized_values();
+            (void)request_client->start_request(request.method(), request.url().value(), same_site_context, *headers, request.body(), request.cache_mode(), request.include_credentials(), transfer_lease, {}, cache_miss_notification, originating_page_id, network_isolation_key, request.web_request_type(), request.web_request_document_url(), request.client_document_id().map([](auto id) { return id.namespace_id; }), request.client_document_id().map([](auto id) { return id.local_id; }), request.redirect_chain_id(), request.allows_http_authentication(), request.authentication_entry_id(), protocol_request);
+        };
+        if (host_permission_client)
+            start(move(host_permission_client));
+        else
+            with_request_client(network_isolation_key, move(start));
+    };
+    if (request.method() == "GET"sv && request.destination().has_value() && !request.is_navigation_request()) {
+        protocol_request->on_server_lost_before_response = [this, send] {
+            if (m_stopping)
+                return false;
+            send();
+            return true;
+        };
     }
-
-    auto cache_miss_notification = request.destination() == Fetch::Infrastructure::Request::Destination::Font
-        ? Requests::RequestClient::CacheMissNotification::Yes
-        : Requests::RequestClient::CacheMissNotification::No;
-    auto originating_page_id = request.originating_page_id().map([](auto page_id) { return page_id.value(); }).value_or(0);
-    auto headers = request.headers().with_normalized_values();
-    auto protocol_request = request_client->start_request(request.method(), request.url().value(), same_site_context, *headers, request.body(), request.cache_mode(), request.include_credentials(), transfer_lease, {}, cache_miss_notification, originating_page_id, network_isolation_key, request.web_request_type(), request.web_request_document_url(), request.client_document_id().map([](auto id) { return id.namespace_id; }), request.client_document_id().map([](auto id) { return id.local_id; }), request.redirect_chain_id(), request.allows_http_authentication(), request.authentication_entry_id());
-    if (!protocol_request) {
-        log_failure(request, "Failed to initiate load"sv);
-        return nullptr;
-    }
-
-    if (host_permission_site.has_value()) {
-        auto& client = m_host_permission_clients.find(*host_permission_site)->value;
-        client.active_requests.set(protocol_request.ptr());
-        client.idle_timer = nullptr;
-    }
-    m_active_requests.set(*protocol_request);
+    send();
     return protocol_request;
 }
 
