@@ -38,22 +38,24 @@ impl AnimationEffectId {
     }
 }
 
-/// What the host notes of an effect as it runs it on the compositor, throttles it, or samples it for script, by bit.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EffectFlag {
-    /// A compositor animation runs the effect.
-    CompositorDriven = 1 << 0,
-    /// A compositor animation runs what the effect animates in its place.
-    CompositorReplaced = 1 << 1,
-    /// Nothing the effect animates shows, as its target is offscreen.
-    OffscreenThrottled = 1 << 2,
-    /// Script can observe what the compositor animation running the effect shows.
-    ObservationRelevantCompositorAnimation = 1 << 3,
-    /// Script asked for a sample of the effect, which the next style update takes.
-    NeedsObservationSample = 1 << 4,
-    /// A frame skipped its tick of the effect.
-    PerFrameAnimationTickWasSkipped = 1 << 5,
+libsnapshot_rust::state_bits! {
+    /// What the host notes of an effect as it runs it on the compositor, throttles it, or samples it for script, by bit.
+    #[repr(u8)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum EffectFlag: u8 {
+        /// A compositor animation runs the effect.
+        CompositorDriven = 1 << 0, made_again "rebuild compositor animations";
+        /// A compositor animation runs what the effect animates in its place.
+        CompositorReplaced = 1 << 1, made_again "rebuild compositor animations";
+        /// Nothing the effect animates shows, as its target is offscreen.
+        OffscreenThrottled = 1 << 2, made_again "recompute visibility";
+        /// Script can observe what the compositor animation running the effect shows.
+        ObservationRelevantCompositorAnimation = 1 << 3, made_again "recompute compositor observations";
+        /// Script asked for a sample of the effect, which the next style update takes.
+        NeedsObservationSample = 1 << 4, made_again "script can request a new sample";
+        /// A frame skipped its tick of the effect.
+        PerFrameAnimationTickWasSkipped = 1 << 5, made_again "the next frame samples the effect";
+    }
 }
 
 impl EffectFlag {

@@ -179,28 +179,37 @@ struct InjectedSheet {
     sheet: ScopeSheet,
 }
 
-/// StyleScopeFlags: whether the style engine holds a named layer order the scope published.
-pub const STYLE_SCOPE_HAS_PUBLISHED_NAMED_LAYER_ORDER: u16 = 1 << 0;
-/// StyleScopeFlags: whether the style engine holds a `@keyframes` row the scope published.
-pub const STYLE_SCOPE_HAS_PUBLISHED_ANIMATION_KEYFRAMES: u16 = 1 << 1;
-/// StyleScopeFlags: whether the style engine holds the layer order and keyframes of the scope as its rule cache
-/// resolved them.
-pub const STYLE_SCOPE_HAS_PUBLISHED_RULE_CACHE: u16 = 1 << 2;
-/// StyleScopeFlags: whether a document's user style sheet needs to be built anew.
-pub const STYLE_SCOPE_USER_STYLE_SHEET_NEEDS_UPDATE: u16 = 1 << 3;
-/// StyleScopeFlags: the state of the counter style cache of the scope.
-pub const STYLE_SCOPE_NEEDS_COUNTER_STYLE_CACHE_UPDATE: u16 = 1 << 4;
-pub const STYLE_SCOPE_IS_DOING_COUNTER_STYLE_CACHE_UPDATE: u16 = 1 << 5;
-pub const STYLE_SCOPE_SHEETS_DEFINE_COUNTER_STYLES: u16 = 1 << 6;
-pub const STYLE_SCOPE_HAS_BUILT_COUNTER_STYLE_CACHE: u16 = 1 << 7;
-/// StyleScopeFlags: whether the layout node arena received the counter styles of the scope, and whether it did with a
-/// parent scope, see PublishedCounterStyles.
-pub const STYLE_SCOPE_HAS_PUBLISHED_COUNTER_STYLE_ENVIRONMENT: u16 = 1 << 8;
-pub const STYLE_SCOPE_HAS_PUBLISHED_PARENT_COUNTER_STYLE_SCOPE: u16 = 1 << 9;
-/// StyleScopeFlags: whether a length in a counter style that the scope registers resolved against the viewport.
-pub const STYLE_SCOPE_COUNTER_STYLES_READ_THE_VIEWPORT: u16 = 1 << 10;
-/// Whether the scope has ever owned a sheet that could name a layer, even while disabled.
-const STYLE_SCOPE_SHEETS_MAY_NAME_LAYERS: u16 = 1 << 11;
+libsnapshot_rust::state_bits! {
+    pub struct StyleScopeFlags: u16 {
+        /// StyleScopeFlags: whether the style engine holds a named layer order the scope published.
+        pub STYLE_SCOPE_HAS_PUBLISHED_NAMED_LAYER_ORDER = 0, made_again "publish the layer order";
+        /// StyleScopeFlags: whether the style engine holds a `@keyframes` row the scope published.
+        pub STYLE_SCOPE_HAS_PUBLISHED_ANIMATION_KEYFRAMES = 1, made_again "publish keyframes";
+        /// StyleScopeFlags: whether the style engine holds the layer order and keyframes of the scope as its rule cache
+        /// resolved them.
+        pub STYLE_SCOPE_HAS_PUBLISHED_RULE_CACHE = 2, made_again "publish the rule cache";
+        /// StyleScopeFlags: whether a document's user style sheet needs to be built anew.
+        pub STYLE_SCOPE_USER_STYLE_SHEET_NEEDS_UPDATE = 3, made_again "rebuild the user sheet";
+        /// StyleScopeFlags: the state of the counter style cache of the scope.
+        pub STYLE_SCOPE_NEEDS_COUNTER_STYLE_CACHE_UPDATE = 4, made_again "build the counter style cache";
+        pub STYLE_SCOPE_IS_DOING_COUNTER_STYLE_CACHE_UPDATE = 5, made_again "no cache update is running";
+        pub STYLE_SCOPE_SHEETS_DEFINE_COUNTER_STYLES = 6, made_again "collect counter styles from the sheets";
+        pub STYLE_SCOPE_HAS_BUILT_COUNTER_STYLE_CACHE = 7, made_again "build the counter style cache";
+        /// StyleScopeFlags: whether the layout node arena received the counter styles of the scope, and whether it did with a
+        /// parent scope, see PublishedCounterStyles.
+        pub STYLE_SCOPE_HAS_PUBLISHED_COUNTER_STYLE_ENVIRONMENT = 8,
+            made_again "publish counter styles after layout starts";
+        pub STYLE_SCOPE_HAS_PUBLISHED_PARENT_COUNTER_STYLE_SCOPE = 9, made_again "from the containing style scope";
+        /// StyleScopeFlags: whether a length in a counter style that the scope registers resolved against the viewport.
+        pub STYLE_SCOPE_COUNTER_STYLES_READ_THE_VIEWPORT = 10, made_again "resolve counter style lengths";
+        /// Whether the scope has ever owned a sheet that could name a layer, even while disabled.
+        STYLE_SCOPE_SHEETS_MAY_NAME_LAYERS = 11, made_again "from layer names in the sheets";
+        /// StyleScopeFlags: whether an element of the document is in the SVG or the MathML namespace, which has a user agent
+        /// sheet of its own. The flag stays though the element leaves, as changing the set invalidates every rule cache.
+        pub(super) STYLE_SCOPE_NEEDS_SVG_SHEET = 12, made_again "by the insertion of an SVG element";
+        pub(super) STYLE_SCOPE_NEEDS_MATHML_SHEET = 13, made_again "by the insertion of a MathML element";
+    }
+}
 
 pub(crate) fn has_content_blocker_sheet(document: NodeRef) -> bool {
     document
@@ -212,11 +221,6 @@ pub(crate) fn has_content_blocker_sheet(document: NodeRef) -> bool {
 /// The STYLE_SCOPE_* flags a document or shadow root starts with, which it keeps beside its StyleScopeField.
 pub(crate) const STYLE_SCOPE_INITIAL_FLAGS: u16 =
     STYLE_SCOPE_USER_STYLE_SHEET_NEEDS_UPDATE | STYLE_SCOPE_NEEDS_COUNTER_STYLE_CACHE_UPDATE;
-
-/// StyleScopeFlags: whether an element of the document is in the SVG or the MathML namespace, which has a user agent
-/// sheet of its own. The flag stays though the element leaves, as changing the set invalidates every rule cache.
-pub(super) const STYLE_SCOPE_NEEDS_SVG_SHEET: u16 = 1 << 12;
-pub(super) const STYLE_SCOPE_NEEDS_MATHML_SHEET: u16 = 1 << 13;
 
 pub struct StyleScopeData {
     pub(super) user_sheets: RefCell<UserSheets>,

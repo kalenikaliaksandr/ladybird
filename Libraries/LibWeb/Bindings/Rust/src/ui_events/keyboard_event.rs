@@ -625,18 +625,22 @@ fn get_event_location(platform_key: KeyCode, modifiers: u32) -> u32 {
 #[derive(Clone, Copy, Default)]
 struct OtherModifiers(u16);
 
-impl OtherModifiers {
-    const ALT_GRAPH: u16 = 1 << 0;
-    const CAPS_LOCK: u16 = 1 << 1;
-    const FN_KEY: u16 = 1 << 2;
-    const FN_LOCK: u16 = 1 << 3;
-    const HYPER: u16 = 1 << 4;
-    const NUM_LOCK: u16 = 1 << 5;
-    const SCROLL_LOCK: u16 = 1 << 6;
-    const SUPER_KEY: u16 = 1 << 7;
-    const SYMBOL: u16 = 1 << 8;
-    const SYMBOL_LOCK: u16 = 1 << 9;
+libsnapshot_rust::state_bits! {
+    impl OtherModifiers: u16 {
+        ALT_GRAPH = 0, saved "modifierAltGraph";
+        CAPS_LOCK = 1, saved "modifierCapsLock";
+        FN_KEY = 2, saved "modifierFn";
+        FN_LOCK = 3, saved "modifierFnLock";
+        HYPER = 4, saved "modifierHyper";
+        NUM_LOCK = 5, saved "modifierNumLock";
+        SCROLL_LOCK = 6, saved "modifierScrollLock";
+        SUPER_KEY = 7, saved "modifierSuper";
+        SYMBOL = 8, saved "modifierSymbol";
+        SYMBOL_LOCK = 9, saved "modifierSymbolLock";
+    }
+}
 
+impl OtherModifiers {
     #[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
     fn new(
         alt_graph: bool,

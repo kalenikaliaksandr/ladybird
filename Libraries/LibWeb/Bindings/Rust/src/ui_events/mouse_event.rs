@@ -33,22 +33,26 @@ use crate::bindings::world::{BrandedCallContext, on_main_thread};
 use crate::dom::event::inherits_event;
 use crate::dom::event::{AnyEvent, EventInterface};
 
-/// The modifier keys of a MouseEvent, https://w3c.github.io/uievents/#dictdef-eventmodifierinit, as flags of
-/// MouseEventData::modifiers.
-pub(super) const MODIFIER_CTRL: u16 = 1 << 0;
-pub(super) const MODIFIER_SHIFT: u16 = 1 << 1;
-pub(super) const MODIFIER_ALT: u16 = 1 << 2;
-pub(super) const MODIFIER_META: u16 = 1 << 3;
-const MODIFIER_ALT_GRAPH: u16 = 1 << 4;
-const MODIFIER_CAPS_LOCK: u16 = 1 << 5;
-const MODIFIER_FN: u16 = 1 << 6;
-const MODIFIER_FN_LOCK: u16 = 1 << 7;
-const MODIFIER_HYPER: u16 = 1 << 8;
-const MODIFIER_NUM_LOCK: u16 = 1 << 9;
-const MODIFIER_SCROLL_LOCK: u16 = 1 << 10;
-const MODIFIER_SUPER: u16 = 1 << 11;
-const MODIFIER_SYMBOL: u16 = 1 << 12;
-const MODIFIER_SYMBOL_LOCK: u16 = 1 << 13;
+libsnapshot_rust::state_bits! {
+    pub struct MouseEventModifiers: u16 {
+        /// The modifier keys of a MouseEvent, https://w3c.github.io/uievents/#dictdef-eventmodifierinit, as flags of
+        /// MouseEventData::modifiers.
+        pub(super) MODIFIER_CTRL = 0, saved "ctrlKey";
+        pub(super) MODIFIER_SHIFT = 1, saved "shiftKey";
+        pub(super) MODIFIER_ALT = 2, saved "altKey";
+        pub(super) MODIFIER_META = 3, saved "metaKey";
+        MODIFIER_ALT_GRAPH = 4, saved "modifierAltGraph";
+        MODIFIER_CAPS_LOCK = 5, saved "modifierCapsLock";
+        MODIFIER_FN = 6, saved "modifierFn";
+        MODIFIER_FN_LOCK = 7, saved "modifierFnLock";
+        MODIFIER_HYPER = 8, saved "modifierHyper";
+        MODIFIER_NUM_LOCK = 9, saved "modifierNumLock";
+        MODIFIER_SCROLL_LOCK = 10, saved "modifierScrollLock";
+        MODIFIER_SUPER = 11, saved "modifierSuper";
+        MODIFIER_SYMBOL = 12, saved "modifierSymbol";
+        MODIFIER_SYMBOL_LOCK = 13, saved "modifierSymbolLock";
+    }
+}
 
 /// The state of a MouseEvent.
 #[derive(Clone, Copy, Default)]

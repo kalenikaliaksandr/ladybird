@@ -95,14 +95,18 @@ unsafe extern "C" {
 // The link types that apply to a link element, as LinkCore keeps them.
 // https://html.spec.whatwg.org/multipage/links.html#linkTypes
 
-pub const LINK_TYPE_ALTERNATE: u8 = 1 << 0;
-pub const LINK_TYPE_STYLESHEET: u8 = 1 << 1;
-pub const LINK_TYPE_PRELOAD: u8 = 1 << 2;
-pub const LINK_TYPE_DNS_PREFETCH: u8 = 1 << 3;
-pub const LINK_TYPE_PRECONNECT: u8 = 1 << 4;
-pub const LINK_TYPE_ICON: u8 = 1 << 5;
-pub const LINK_TYPE_MODULE_PRELOAD: u8 = 1 << 6;
-pub const LINK_TYPE_PREFETCH: u8 = 1 << 7;
+libsnapshot_rust::state_bits! {
+    pub struct LinkTypeFlags: u8 {
+        pub LINK_TYPE_ALTERNATE = 0, made_again "from the alternate link type";
+        pub LINK_TYPE_STYLESHEET = 1, made_again "from the stylesheet link type";
+        pub LINK_TYPE_PRELOAD = 2, made_again "from the preload link type";
+        pub LINK_TYPE_DNS_PREFETCH = 3, made_again "from the dns-prefetch link type";
+        pub LINK_TYPE_PRECONNECT = 4, made_again "from the preconnect link type";
+        pub LINK_TYPE_ICON = 5, made_again "from the icon link type";
+        pub LINK_TYPE_MODULE_PRELOAD = 6, made_again "from the modulepreload link type";
+        pub LINK_TYPE_PREFETCH = 7, made_again "from the prefetch link type";
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct LinkCore {
@@ -202,17 +206,20 @@ unsafe impl<T: RawSheet> Trace for HeldSheet<T> {
     }
 }
 
-/// Whether the preload of the link element was not obtained due to its media attribute not matching the environment.
-/// https://html.spec.whatwg.org/multipage/links.html#link-type-preload:attr-link-media
-const LINK_PRELOAD_NOT_OBTAINED_DUE_TO_MEDIA: u8 = 1 << 0;
-/// https://html.spec.whatwg.org/multipage/semantics.html#explicitly-enabled
-const LINK_EXPLICITLY_ENABLED: u8 = 1 << 1;
-/// Whether the expect link type applies to the link element, which creates an internal resource link.
-/// https://html.spec.whatwg.org/multipage/links.html#link-type-expect
-const LINK_EXPECT: u8 = 1 << 2;
-
-const LINK_STYLE_SHEET_PROCESSING_PENDING: u8 = 1 << 3;
-const LINK_WAS_ENABLED_WHEN_CREATED_BY_PARSER: u8 = 1 << 4;
+libsnapshot_rust::state_bits! {
+    pub struct LinkFlags: u8 {
+        /// Whether the preload of the link element was not obtained due to its media attribute not matching the environment.
+        /// https://html.spec.whatwg.org/multipage/links.html#link-type-preload:attr-link-media
+        LINK_PRELOAD_NOT_OBTAINED_DUE_TO_MEDIA = 0, saved "preload not obtained due to media";
+        /// https://html.spec.whatwg.org/multipage/semantics.html#explicitly-enabled
+        LINK_EXPLICITLY_ENABLED = 1, saved "explicitly enabled";
+        /// Whether the expect link type applies to the link element, which creates an internal resource link.
+        /// https://html.spec.whatwg.org/multipage/links.html#link-type-expect
+        LINK_EXPECT = 2, made_again "from the expect link type";
+        LINK_STYLE_SHEET_PROCESSING_PENDING = 3, quiet "ElementResourceLoads";
+        LINK_WAS_ENABLED_WHEN_CREATED_BY_PARSER = 4, made_again "parser processing has finished";
+    }
+}
 
 impl LinkCore {
     fn has(&self, flag: u8) -> bool {

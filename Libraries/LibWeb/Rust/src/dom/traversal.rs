@@ -31,14 +31,18 @@ use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
-/// https://dom.spec.whatwg.org/#concept-traversal-active
-pub const TRAVERSER_IS_ACTIVE: u8 = 1 << 0;
-/// The pointer before of a NodeIterator's reference.
-/// https://dom.spec.whatwg.org/#node-pointer-pointer-before
-pub const NODE_ITERATOR_POINTER_BEFORE_REFERENCE: u8 = 1 << 1;
-/// The pointer before of a NodeIterator's candidate reference, if it is non-null.
-/// https://dom.spec.whatwg.org/#nodeiterator-candidate-reference
-pub const NODE_ITERATOR_CANDIDATE_POINTER_BEFORE_REFERENCE: u8 = 1 << 2;
+libsnapshot_rust::state_bits! {
+    pub struct TraverserFlags: u8 {
+        /// https://dom.spec.whatwg.org/#concept-traversal-active
+        pub TRAVERSER_IS_ACTIVE = 0, quiet "StepRuns Filter";
+        /// The pointer before of a NodeIterator's reference.
+        /// https://dom.spec.whatwg.org/#node-pointer-pointer-before
+        pub NODE_ITERATOR_POINTER_BEFORE_REFERENCE = 1, saved "pointer before reference";
+        /// The pointer before of a NodeIterator's candidate reference, if it is non-null.
+        /// https://dom.spec.whatwg.org/#nodeiterator-candidate-reference
+        pub NODE_ITERATOR_CANDIDATE_POINTER_BEFORE_REFERENCE = 2, quiet "StepRuns Traverse";
+    }
+}
 
 /// https://dom.spec.whatwg.org/#dom-nodefilter-filter_accept
 pub const FILTER_ACCEPT: u8 = 1;

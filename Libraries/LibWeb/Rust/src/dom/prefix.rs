@@ -385,9 +385,13 @@ pub struct HTMLElementPrefix {
 /// The bits of ElementCore::html_element_state. The content editable state is a CONTENT_EDITABLE_STATE_* number in the
 /// low bits.
 pub const HTML_ELEMENT_STATE_CONTENT_EDITABLE_MASK: u8 = 0b11;
-pub const HTML_ELEMENT_STATE_CLICK_IN_PROGRESS: u8 = 1 << 2;
-pub const HTML_ELEMENT_STATE_POPOVER_SHOWING: u8 = 1 << 3;
-pub const HTML_ELEMENT_STATE_POPOVER_SHOWING_OR_HIDING: u8 = 1 << 4;
+libsnapshot_rust::state_bits! {
+    pub struct HtmlElementStateFlags: u8 {
+        pub HTML_ELEMENT_STATE_CLICK_IN_PROGRESS = 2, quiet "StepRuns Click";
+        pub HTML_ELEMENT_STATE_POPOVER_SHOWING = 3, saved "popover visibility state is showing";
+        pub HTML_ELEMENT_STATE_POPOVER_SHOWING_OR_HIDING = 4, quiet "StepRuns ShowOrHidePopover";
+    }
+}
 /// The state of a new element: the inherit content editable state, and no flag.
 pub const HTML_ELEMENT_STATE_OF_NEW_ELEMENT: u8 = 3;
 const _: () = assert!(HTML_ELEMENT_STATE_OF_NEW_ELEMENT == CONTENT_EDITABLE_STATE_INHERIT);

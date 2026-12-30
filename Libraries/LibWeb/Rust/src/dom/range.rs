@@ -41,13 +41,19 @@ use crate::stage::MainThread;
 /// How many bytes into the cell of a range object of the Rust bindings its core starts, which the bindings assert.
 pub const RANGE_CORE_OFFSET: usize = 24;
 
-/// A mutation set the start or end, which live_range_boundary_points_set() is yet to handle.
-const RANGE_BOUNDARY_POINT_SET_BY_MUTATION: u8 = 1 << 0;
-/// The core is the start of a LiveRangeCore.
-/// https://dom.spec.whatwg.org/#concept-live-range
-pub const RANGE_IS_LIVE: u8 = 1 << 1;
-/// https://w3c.github.io/selection-api/#dfn-selection
-const RANGE_IS_ASSOCIATED_WITH_SELECTION: u8 = 1 << 2;
+libsnapshot_rust::state_bits! {
+    pub struct RangeFlags: u8 {
+        /// A mutation set the start or end, which live_range_boundary_points_set() is yet to handle.
+        RANGE_BOUNDARY_POINT_SET_BY_MUTATION = 0, made_again "no pending boundary point mutations";
+        /// The core is the start of a LiveRangeCore.
+        /// https://dom.spec.whatwg.org/#concept-live-range
+        pub RANGE_IS_LIVE = 1, saved "live range";
+        /// https://w3c.github.io/selection-api/#dfn-selection
+        RANGE_IS_ASSOCIATED_WITH_SELECTION = 2, made_again "from the selection";
+        /// The range holds the anchor and focus of a selection that are in different trees.
+        RANGE_IS_COMPOSED = 3, saved "composed range";
+    }
+}
 
 /// https://dom.spec.whatwg.org/#concept-range
 #[derive(Trace)]

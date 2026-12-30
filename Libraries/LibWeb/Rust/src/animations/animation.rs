@@ -79,21 +79,23 @@ pub(crate) struct OwningElement {
     pub(crate) pseudo_element: Option<u8>,
 }
 
-/// What the host's `CSSAnimation` notes of what script did to it and what it is doing, by bit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CssAnimationFlag {
-    /// Script changed the play state, which `animation-play-state` no longer changes.
-    ScriptOverrodePlayState = 1 << 0,
-    /// Script set the timeline, which `animation-timeline` no longer changes.
-    ScriptSetTimeline = 1 << 1,
-    /// Script set the start of the attachment range, which `animation-range-start` no longer changes.
-    ScriptSetRangeStart = 1 << 2,
-    /// Script set the end of the attachment range, which `animation-range-end` no longer changes.
-    ScriptSetRangeEnd = 1 << 3,
-    /// See [`AnimationRecord::is_dropped_by_style`].
-    DroppedByStyle = 1 << 4,
-    /// See [`AnimationRecord::is_revived_by_script`].
-    RevivedByScript = 1 << 5,
+libsnapshot_rust::state_bits! {
+    /// What the host's `CSSAnimation` notes of what script did to it and what it is doing, by bit.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum CssAnimationFlag: u8 {
+        /// Script changed the play state, which `animation-play-state` no longer changes.
+        ScriptOverrodePlayState = 1 << 0, saved "script overrode play state";
+        /// Script set the timeline, which `animation-timeline` no longer changes.
+        ScriptSetTimeline = 1 << 1, saved "script set timeline";
+        /// Script set the start of the attachment range, which `animation-range-start` no longer changes.
+        ScriptSetRangeStart = 1 << 2, saved "script set range start";
+        /// Script set the end of the attachment range, which `animation-range-end` no longer changes.
+        ScriptSetRangeEnd = 1 << 3, saved "script set range end";
+        /// See [`AnimationRecord::is_dropped_by_style`].
+        DroppedByStyle = 1 << 4, saved "dropped by style";
+        /// See [`AnimationRecord::is_revived_by_script`].
+        RevivedByScript = 1 << 5, saved "revived by script";
+    }
 }
 
 /// The state of a CSS animation.

@@ -92,16 +92,20 @@ pub struct EventListenerFields {
     callback: InlineCallback,
 }
 
-/// https://dom.spec.whatwg.org/#event-listener-capture
-const EVENT_LISTENER_CAPTURE: u8 = 1 << 0;
-/// https://dom.spec.whatwg.org/#event-listener-once
-const EVENT_LISTENER_ONCE: u8 = 1 << 1;
-/// https://dom.spec.whatwg.org/#event-listener-removed
-const EVENT_LISTENER_REMOVED: u8 = 1 << 2;
-/// Whether the listener's passive is a boolean rather than null, which EVENT_LISTENER_PASSIVE then is.
-/// https://dom.spec.whatwg.org/#event-listener-passive
-const EVENT_LISTENER_PASSIVE_IS_SET: u8 = 1 << 3;
-const EVENT_LISTENER_PASSIVE: u8 = 1 << 4;
+libsnapshot_rust::state_bits! {
+    pub struct EventListenerFlags: u8 {
+        /// https://dom.spec.whatwg.org/#event-listener-capture
+        EVENT_LISTENER_CAPTURE = 0, saved "capture";
+        /// https://dom.spec.whatwg.org/#event-listener-once
+        EVENT_LISTENER_ONCE = 1, saved "once";
+        /// https://dom.spec.whatwg.org/#event-listener-removed
+        EVENT_LISTENER_REMOVED = 2, quiet "StepRuns RemoveEventListener";
+        /// Whether the listener's passive is a boolean rather than null, which EVENT_LISTENER_PASSIVE then is.
+        /// https://dom.spec.whatwg.org/#event-listener-passive
+        EVENT_LISTENER_PASSIVE_IS_SET = 3, saved "passive is set";
+        EVENT_LISTENER_PASSIVE = 4, saved "passive";
+    }
+}
 
 const _: () = assert!(size_of::<EventListenerFields>() == 40 && align_of::<EventListenerFields>() == 8);
 pub const EVENT_LISTENER_FLAGS_OFFSET: usize = offset_of!(EventListenerFields, flags);

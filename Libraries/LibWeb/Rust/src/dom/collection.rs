@@ -99,13 +99,17 @@ pub const RARE_DATA_CHILDREN_OFFSET: usize = 36;
 /// The length of a collection that has not counted its nodes since they last changed.
 pub const COLLECTION_LENGTH_UNKNOWN: u32 = u32::MAX;
 
-/// The collection represents nodes of any type that its filter matches, as a live NodeList does, rather than only
-/// elements, as an HTMLCollection does.
-pub const COLLECTION_OF_NODES: u8 = 1 << 0;
-/// The ClassNames filter compares classes without their ASCII case, for a document in quirks mode.
-pub const COLLECTION_IN_QUIRKS_MODE: u8 = 1 << 1;
-/// The collection represents the nodes of its list, which never change.
-pub const COLLECTION_IS_STATIC: u8 = 1 << 2;
+libsnapshot_rust::state_bits! {
+    pub struct CollectionFlags: u8 {
+        /// The collection represents nodes of any type that its filter matches, as a live NodeList does, rather than only
+        /// elements, as an HTMLCollection does.
+        pub COLLECTION_OF_NODES = 0, made_again "from the collection filter";
+        /// The ClassNames filter compares classes without their ASCII case, for a document in quirks mode.
+        pub COLLECTION_IN_QUIRKS_MODE = 1, saved "quirks mode at creation";
+        /// The collection represents the nodes of its list, which never change.
+        pub COLLECTION_IS_STATIC = 2, saved "static collection";
+    }
+}
 
 /// Which nodes a collection's filter matches, of those its scope and type allow.
 #[repr(u8)]

@@ -181,9 +181,13 @@ pub const EVENT_TARGET_IS_AUDIO_WORKLET_GLOBAL_SCOPE: u8 = 1 << 7;
 /// its class id.
 pub const WRAPPABLE_IS_EVENT_TARGET_THAT_IS_NO_NODE: u8 = 1 << 2;
 
-/// The wrapper preservation flag of the embedder flags of the cell of a Bindings::GCAllocatedWrappable that says that its
-/// wrapper in the main world is preserved: the wrappable keeps it alive, see Libraries/LibWeb/Bindings/Wrappable.h.
-pub const WRAPPABLE_MAIN_WORLD_WRAPPER_IS_PRESERVED: u8 = 1 << 0;
+libsnapshot_rust::state_bits! {
+    pub struct WrapperPreservationFlags: u8 {
+        /// The wrapper preservation flag of the embedder flags of the cell of a Bindings::GCAllocatedWrappable that says that its
+        /// wrapper in the main world is preserved: the wrappable keeps it alive, see Libraries/LibWeb/Bindings/Wrappable.h.
+        pub WRAPPABLE_MAIN_WORLD_WRAPPER_IS_PRESERVED = 0, made_again "from the main world wrapper kept by the object";
+    }
+}
 
 /// The state of an event target that dispatch reads, which C++ embeds in DOM::EventTarget as its only storage of it.
 ///

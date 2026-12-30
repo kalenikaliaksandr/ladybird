@@ -17,11 +17,15 @@ use libgc_api::{Trace, Visitor};
 use std::cell::Cell;
 use std::rc::Rc;
 
-/// SheetEngineState::flags: whether the sheet's rules are compiled in a program the document's sheets with the same
-/// contents share.
-pub const SHEET_ENGINE_SHARES_COMPILED_STYLE_SHEET: u8 = 1 << 0;
-/// SheetEngineState::flags: whether the sheet stopped sharing a program for good, as its rules changed.
-pub const SHEET_ENGINE_COMPILED_STYLE_SHEET_IS_UNSHAREABLE: u8 = 1 << 1;
+libsnapshot_rust::state_bits! {
+    pub struct SheetEngineFlags: u8 {
+        /// SheetEngineState::flags: whether the sheet's rules are compiled in a program the document's sheets with the same
+        /// contents share.
+        pub SHEET_ENGINE_SHARES_COMPILED_STYLE_SHEET = 0, made_again "compile sheets again";
+        /// SheetEngineState::flags: whether the sheet stopped sharing a program for good, as its rules changed.
+        pub SHEET_ENGINE_COMPILED_STYLE_SHEET_IS_UNSHAREABLE = 1, made_again "compile sheets again";
+    }
+}
 
 /// How many owners a sheet finds by walking them, past which it keeps their positions in a map.
 const OWNERS_FOUND_BY_WALKING: usize = 8;

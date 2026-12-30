@@ -625,8 +625,12 @@ const _: () = assert!(offset_of!(ElementDataHeader, id) == 16);
 const _: () = assert!(offset_of!(ElementDataHeader, classes) == 24);
 const _: () = assert!(offset_of!(ElementDataHeader, inline_declarations) == 32);
 
-/// The bit of an attribute list's capacity that says an [`ElementDataPrefix`] comes before its header.
-pub const ELEMENT_DATA_HAS_ATTRIBUTE_MAP: u32 = 1 << 31;
+libsnapshot_rust::state_bits! {
+    pub struct ElementDataFlags: u32 {
+        /// The bit of an attribute list's capacity that says an [`ElementDataPrefix`] comes before its header.
+        pub ELEMENT_DATA_HAS_ATTRIBUTE_MAP = 31, made_again "the attributes getter creates the map";
+    }
+}
 
 /// The size of an [`ElementDataPrefix`], which comes this many bytes before the header of a list that has one.
 pub const ELEMENT_DATA_PREFIX_SIZE: usize = 8;
@@ -1383,83 +1387,97 @@ const _: () = assert!(size_of::<ElementDataField>() == 8 && align_of::<ElementDa
 
 // The flags of an element's core, a bit each in its flags byte, which C++ sets where the state they stand for changes.
 
-/// Whether the element's custom element registry is its node document's custom element registry, which is then a global
-/// custom element registry, and so the document's effective global custom element registry. DOM::Element keeps this
-/// flag instead of a reference to the registry. C++ keeps it as the element's registry changes, and Rust sets it on a
-/// copy it makes.
-/// https://dom.spec.whatwg.org/#element-custom-element-registry
-pub const ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY: u8 = 1 << 0;
-/// Whether the element is a form-associated custom element, which has the insertion steps, removing steps, moving
-/// steps and attribute change steps of a form-associated element. C++ keeps it as the element's custom element
-/// definition changes.
-/// https://html.spec.whatwg.org/multipage/custom-elements.html#form-associated-custom-element
-pub const ELEMENT_IS_FORM_ASSOCIATED_CUSTOM: u8 = 1 << 1;
-/// Whether the element is an inert HTML element.
-/// https://html.spec.whatwg.org/multipage/interaction.html#inert
-pub const ELEMENT_IS_INERT: u8 = 1 << 2;
-/// Whether the element is an HTML element whose contenteditable attribute is in a state other than "inherit".
-pub const ELEMENT_HAS_CONTENT_EDITABLE_STATE: u8 = 1 << 3;
-/// Whether the element may have synthetic pseudo-elements, which C++ sets as it first makes one, and never clears.
-pub const ELEMENT_MAY_HAVE_SYNTHETIC_PSEUDO_ELEMENTS: u8 = 1 << 4;
-/// Whether the element is custom, which set_custom_element_state() keeps, see element.rs.
-/// https://dom.spec.whatwg.org/#concept-element-custom
-pub const ELEMENT_IS_CUSTOM: u8 = 1 << 5;
-/// Whether the style of a child of the element read the child's place among its siblings, which C++ sets as it computes
-/// that style, and never clears.
-pub const ELEMENT_CHILD_STYLE_USES_TREE_COUNTING_FUNCTION: u8 = 1 << 6;
-/// Whether the element holds a style node whose initial features its style engine has not been told yet, which C++ keeps
-/// as it defers and publishes them. Until they are published, they say what the element is, so a change to one of the
-/// facts they carry stages nothing.
-pub const ELEMENT_INITIAL_STYLE_FEATURES_PENDING: u8 = 1 << 7;
+libsnapshot_rust::state_bits! {
+    pub struct ElementFlags: u8 {
+        /// Whether the element's custom element registry is its node document's custom element registry, which is then a global
+        /// custom element registry, and so the document's effective global custom element registry. DOM::Element keeps this
+        /// flag instead of a reference to the registry. C++ keeps it as the element's registry changes, and Rust sets it on a
+        /// copy it makes.
+        /// https://dom.spec.whatwg.org/#element-custom-element-registry
+        pub ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY = 0, made_again "from the custom element registry";
+        /// Whether the element is a form-associated custom element, which has the insertion steps, removing steps, moving
+        /// steps and attribute change steps of a form-associated element. C++ keeps it as the element's custom element
+        /// definition changes.
+        /// https://html.spec.whatwg.org/multipage/custom-elements.html#form-associated-custom-element
+        pub ELEMENT_IS_FORM_ASSOCIATED_CUSTOM = 1, made_again "from the custom element definition";
+        /// Whether the element is an inert HTML element.
+        /// https://html.spec.whatwg.org/multipage/interaction.html#inert
+        pub ELEMENT_IS_INERT = 2, made_again "from the tree and modal dialogs";
+        /// Whether the element is an HTML element whose contenteditable attribute is in a state other than "inherit".
+        pub ELEMENT_HAS_CONTENT_EDITABLE_STATE = 3, made_again "from the contenteditable attribute";
+        /// Whether the element may have synthetic pseudo-elements, which C++ sets as it first makes one, and never clears.
+        pub ELEMENT_MAY_HAVE_SYNTHETIC_PSEUDO_ELEMENTS = 4, made_again "style creates pseudo-elements";
+        /// Whether the element is custom, which set_custom_element_state() keeps, see element.rs.
+        /// https://dom.spec.whatwg.org/#concept-element-custom
+        pub ELEMENT_IS_CUSTOM = 5, made_again "from custom element state";
+        /// Whether the style of a child of the element read the child's place among its siblings, which C++ sets as it computes
+        /// that style, and never clears.
+        pub ELEMENT_CHILD_STYLE_USES_TREE_COUNTING_FUNCTION = 6, made_again "style evaluates the children";
+        /// Whether the element holds a style node whose initial features its style engine has not been told yet, which C++ keeps
+        /// as it defers and publishes them. Until they are published, they say what the element is, so a change to one of the
+        /// facts they carry stages nothing.
+        pub ELEMENT_INITIAL_STYLE_FEATURES_PENDING = 7, made_again "the first style update collects features";
+    }
+}
 
 // The ELEMENT_EXTRA_* flags, of an element's extra_flags.
 
-/// Whether the element has a DOMTokenList for its class attribute, which C++ sets as it makes it, and never clears.
-pub const ELEMENT_EXTRA_HAS_CLASS_LIST: u8 = 1 << 0;
-/// Whether the element is contained in its node document's top layer, which Rust keeps, see top_layer.rs.
-/// https://drafts.csswg.org/css-position-4/#document-top-layer
-pub const ELEMENT_EXTRA_CONTAINED_IN_TOP_LAYER: u8 = 1 << 1;
-/// Whether the element is in the top layer, which Rust keeps, see top_layer.rs, and C++ reads.
-/// https://drafts.csswg.org/css-position-4/#in-the-top-layer
-pub const ELEMENT_EXTRA_IN_TOP_LAYER: u8 = 1 << 2;
-/// Whether the element is rendered in the top layer, which Rust keeps, see top_layer.rs, and the style engine and
-/// layout read.
-/// https://drafts.csswg.org/css-position-4/#render-in-the-top-layer
-pub const ELEMENT_EXTRA_RENDERED_IN_TOP_LAYER: u8 = 1 << 3;
-/// The fullscreen flag of the element, which Rust keeps, see fullscreen.rs, and the style engine reads.
-/// https://fullscreen.spec.whatwg.org/#fullscreen-flag
-pub const ELEMENT_EXTRA_FULLSCREEN: u8 = 1 << 4;
-/// Whether the element was last made fullscreen through the prefixed API, which Rust keeps, see fullscreen.rs.
-pub const ELEMENT_EXTRA_FULLSCREEN_WEBKIT_REQUEST: u8 = 1 << 5;
-/// Whether the element has a DOMTokenList of a reflected IDL attribute in its rarer extras, which Rust sets as it makes
-/// one, and never clears, see html/reflected_token_lists.rs.
-pub const ELEMENT_EXTRA_HAS_REFLECTED_TOKEN_LISTS: u8 = 1 << 6;
-/// Whether the element has an object of a reflecting IDL attribute of SVG in its rarer extras, which Rust sets as it
-/// makes one, and never clears, see svg/reflected_objects.rs.
-pub const ELEMENT_EXTRA_HAS_SVG_REFLECTED_OBJECTS: u8 = 1 << 7;
+libsnapshot_rust::state_bits! {
+    pub struct ElementExtraFlags: u8 {
+        /// Whether the element has a DOMTokenList for its class attribute, which C++ sets as it makes it, and never clears.
+        pub ELEMENT_EXTRA_HAS_CLASS_LIST = 0, made_again "the classList getter creates the list";
+        /// Whether the element is contained in its node document's top layer, which Rust keeps, see top_layer.rs.
+        /// https://drafts.csswg.org/css-position-4/#document-top-layer
+        pub ELEMENT_EXTRA_CONTAINED_IN_TOP_LAYER = 1, made_again "from ancestors in the top layer";
+        /// Whether the element is in the top layer, which Rust keeps, see top_layer.rs, and C++ reads.
+        /// https://drafts.csswg.org/css-position-4/#in-the-top-layer
+        pub ELEMENT_EXTRA_IN_TOP_LAYER = 2, made_again "from the top layer";
+        /// Whether the element is rendered in the top layer, which Rust keeps, see top_layer.rs, and the style engine and
+        /// layout read.
+        /// https://drafts.csswg.org/css-position-4/#render-in-the-top-layer
+        pub ELEMENT_EXTRA_RENDERED_IN_TOP_LAYER = 3, made_again "from the top layer and pending removals";
+        /// The fullscreen flag of the element, which Rust keeps, see fullscreen.rs, and the style engine reads.
+        /// https://fullscreen.spec.whatwg.org/#fullscreen-flag
+        pub ELEMENT_EXTRA_FULLSCREEN = 4, made_again "fullscreen ends";
+        /// Whether the element was last made fullscreen through the prefixed API, which Rust keeps, see fullscreen.rs.
+        pub ELEMENT_EXTRA_FULLSCREEN_WEBKIT_REQUEST = 5, made_again "fullscreen ends";
+        /// Whether the element has a DOMTokenList of a reflected IDL attribute in its rarer extras, which Rust sets as it makes
+        /// one, and never clears, see html/reflected_token_lists.rs.
+        pub ELEMENT_EXTRA_HAS_REFLECTED_TOKEN_LISTS = 6, made_again "reflection getters create token lists";
+        /// Whether the element has an object of a reflecting IDL attribute of SVG in its rarer extras, which Rust sets as it
+        /// makes one, and never clears, see svg/reflected_objects.rs.
+        pub ELEMENT_EXTRA_HAS_SVG_REFLECTED_OBJECTS = 7, made_again "SVG getters create reflected objects";
+    }
+}
 
-/// Whether script changed the declarations of the element's style attribute since C++ last wrote them to the attribute,
-/// which C++ does as the attribute is next read.
-pub const ELEMENT_STATE_STYLE_ATTRIBUTE_IS_DIRTY: u8 = 1 << 2;
-/// Whether the element is being activated, which is set as the pointer or a key presses it, see
-/// css/element_states.rs.
-/// https://html.spec.whatwg.org/multipage/semantics-other.html#selector-active
-pub const ELEMENT_STATE_BEING_ACTIVATED: u8 = 1 << 0;
-/// Whether `:focus-within` holds on the element, as one walk up from the focused area marks it for the arrivals of a
-/// subtree, see css/element_states.rs.
-pub const ELEMENT_STATE_MARKED_ON_FOCUS_WITHIN_CHAIN: u8 = 1 << 1;
-/// Whether the element, which a URL's fragment may indicate, is on the stack of open elements of the HTML parser of its
-/// document, which the parser sets as it makes the element and clears as it pops it, see html/parser.rs.
-pub const ELEMENT_STATE_OPEN_IN_PARSER: u8 = 1 << 3;
-/// The Content Security Policy check of the style attribute is made once the element is connected or script reads it.
-pub const ELEMENT_STATE_STYLE_ATTRIBUTE_AWAITS_CONTENT_SECURITY_POLICY_CHECK: u8 = 1 << 4;
-/// Whether the proximity to the viewport of the element is determined.
-/// https://drafts.csswg.org/css-contain/#proximity-to-the-viewport
-pub(crate) const ELEMENT_STATE_PROXIMITY_TO_THE_VIEWPORT_IS_DETERMINED: u8 = 1 << 5;
-/// Whether the element is close to the viewport, where its proximity to the viewport is determined.
-pub(crate) const ELEMENT_STATE_IS_CLOSE_TO_THE_VIEWPORT: u8 = 1 << 6;
-/// https://drafts.csswg.org/css-view-transitions-1/#captured-in-a-view-transition
-pub const ELEMENT_STATE_CAPTURED_IN_A_VIEW_TRANSITION: u8 = 1 << 7;
+libsnapshot_rust::state_bits! {
+    pub struct ElementStateFlags: u8 {
+        /// Whether script changed the declarations of the element's style attribute since C++ last wrote them to the attribute,
+        /// which C++ does as the attribute is next read.
+        pub ELEMENT_STATE_STYLE_ATTRIBUTE_IS_DIRTY = 2, saved "style attribute is dirty";
+        /// Whether the element is being activated, which is set as the pointer or a key presses it, see
+        /// css/element_states.rs.
+        /// https://html.spec.whatwg.org/multipage/semantics-other.html#selector-active
+        pub ELEMENT_STATE_BEING_ACTIVATED = 0, quiet "StepRuns Activation";
+        /// Whether `:focus-within` holds on the element, as one walk up from the focused area marks it for the arrivals of a
+        /// subtree, see css/element_states.rs.
+        pub ELEMENT_STATE_MARKED_ON_FOCUS_WITHIN_CHAIN = 1, made_again "from the focused area";
+        /// Whether the element, which a URL's fragment may indicate, is on the stack of open elements of the HTML parser of its
+        /// document, which the parser sets as it makes the element and clears as it pops it, see html/parser.rs.
+        pub ELEMENT_STATE_OPEN_IN_PARSER = 3, quiet "DocumentLoads";
+        /// The Content Security Policy check of the style attribute is made once the element is connected or script reads it.
+        pub ELEMENT_STATE_STYLE_ATTRIBUTE_AWAITS_CONTENT_SECURITY_POLICY_CHECK = 4,
+            saved "style attribute awaits Content Security Policy check";
+        /// Whether the proximity to the viewport of the element is determined.
+        /// https://drafts.csswg.org/css-contain/#proximity-to-the-viewport
+        pub(crate) ELEMENT_STATE_PROXIMITY_TO_THE_VIEWPORT_IS_DETERMINED = 5,
+            saved "proximity to the viewport is determined";
+        /// Whether the element is close to the viewport, where its proximity to the viewport is determined.
+        pub(crate) ELEMENT_STATE_IS_CLOSE_TO_THE_VIEWPORT = 6, saved "close to the viewport";
+        /// https://drafts.csswg.org/css-view-transitions-1/#captured-in-a-view-transition
+        pub ELEMENT_STATE_CAPTURED_IN_A_VIEW_TRANSITION = 7, quiet "ViewTransitionRuns";
+    }
+}
 
 /// The type attribute states of an input element that Rust tells apart, as the class state of the element, numbered
 /// as C++'s HTML::HTMLInputElement::TypeAttributeState numbers them.
@@ -1494,38 +1512,56 @@ pub const BUTTON_TYPE_STATE_RESET: u8 = 1;
 pub const BUTTON_TYPE_STATE_BUTTON: u8 = 2;
 pub const BUTTON_TYPE_STATE_AUTO: u8 = 3;
 
-/// The selectedness of an option element, as a bit of the class state of the element, which Rust keeps.
-/// https://html.spec.whatwg.org/multipage/form-elements.html#concept-option-selectedness
-pub const OPTION_SELECTEDNESS: u8 = 1 << 0;
+libsnapshot_rust::state_bits! {
+    pub struct OptionFlags: u8 {
+        /// The selectedness of an option element, as a bit of the class state of the element, which Rust keeps.
+        /// https://html.spec.whatwg.org/multipage/form-elements.html#concept-option-selectedness
+        pub OPTION_SELECTEDNESS = 0, saved "selectedness";
+        /// The dirtiness of an option element, as a bit of the class state of the element, which Rust keeps.
+        /// https://html.spec.whatwg.org/multipage/form-elements.html#concept-option-dirtiness
+        pub OPTION_DIRTINESS = 1, saved "dirtiness";
+    }
+}
 
-/// The is modal flag of a dialog element, as a bit of the class state of the element, which Rust keeps and the style
-/// engine reads.
-/// https://html.spec.whatwg.org/multipage/interactive-elements.html#is-modal
-pub const DIALOG_IS_MODAL: u8 = 1 << 0;
+libsnapshot_rust::state_bits! {
+    pub struct DialogFlags: u8 {
+        /// The is modal flag of a dialog element, as a bit of the class state of the element, which Rust keeps and the style
+        /// engine reads.
+        /// https://html.spec.whatwg.org/multipage/interactive-elements.html#is-modal
+        pub DIALOG_IS_MODAL = 0, saved "is modal";
+    }
+}
 
-/// Whether a form element is firing submission events, as a bit of the class state of the element, which Rust keeps.
-/// https://html.spec.whatwg.org/multipage/forms.html#firing-submission-events
-pub const FORM_FIRING_SUBMISSION_EVENTS: u8 = 1 << 0;
+libsnapshot_rust::state_bits! {
+    pub struct FormFlags: u8 {
+        /// Whether a form element is firing submission events, as a bit of the class state of the element, which Rust keeps.
+        /// https://html.spec.whatwg.org/multipage/forms.html#firing-submission-events
+        pub FORM_FIRING_SUBMISSION_EVENTS = 0, quiet "StepRuns FiringSubmissionEvents";
+        /// Whether a form element is locked for reset, as a bit of the class state of the element, which Rust keeps.
+        /// https://html.spec.whatwg.org/multipage/forms.html#locked-for-reset
+        pub FORM_LOCKED_FOR_RESET = 1, quiet "StepRuns Reset";
+        /// Whether a form element is constructing an entry list, as a bit of the class state of the element, which C++ sets
+        /// while it constructs one.
+        /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#constructing-entry-list
+        pub FORM_CONSTRUCTING_ENTRY_LIST = 2, quiet "StepRuns ConstructingEntryList";
+    }
+}
 
-/// Whether a form element is locked for reset, as a bit of the class state of the element, which Rust keeps.
-/// https://html.spec.whatwg.org/multipage/forms.html#locked-for-reset
-pub const FORM_LOCKED_FOR_RESET: u8 = 1 << 1;
+libsnapshot_rust::state_bits! {
+    pub struct DataListFlags: u8 {
+        /// Whether a task that tells the input elements that use a datalist element as their suggestions source element that
+        /// its options changed is queued, as a bit of the class state of the element, which Rust keeps.
+        pub DATA_LIST_INPUT_NOTIFICATION_QUEUED = 0, quiet "EventIsQueued";
+    }
+}
 
-/// Whether a form element is constructing an entry list, as a bit of the class state of the element, which C++ sets
-/// while it constructs one.
-/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#constructing-entry-list
-pub const FORM_CONSTRUCTING_ENTRY_LIST: u8 = 1 << 2;
-/// The dirtiness of an option element, as a bit of the class state of the element, which Rust keeps.
-/// https://html.spec.whatwg.org/multipage/form-elements.html#concept-option-dirtiness
-pub const OPTION_DIRTINESS: u8 = 1 << 1;
-
-/// Whether a task that tells the input elements that use a datalist element as their suggestions source element that
-/// its options changed is queued, as a bit of the class state of the element, which Rust keeps.
-pub const DATA_LIST_INPUT_NOTIFICATION_QUEUED: u8 = 1 << 0;
-
-/// Whether a selectedcontent element is disabled, as a bit of the class state of the element, which Rust keeps.
-/// https://html.spec.whatwg.org/multipage/form-elements.html#selectedcontent-disabled
-pub const SELECTEDCONTENT_DISABLED: u8 = 1 << 0;
+libsnapshot_rust::state_bits! {
+    pub struct SelectedContentFlags: u8 {
+        /// Whether a selectedcontent element is disabled, as a bit of the class state of the element, which Rust keeps.
+        /// https://html.spec.whatwg.org/multipage/form-elements.html#selectedcontent-disabled
+        pub SELECTEDCONTENT_DISABLED = 0, saved "disabled";
+    }
+}
 
 /// The state that names an element, which C++ embeds in DOM::Element as its only storage of it.
 /// https://dom.spec.whatwg.org/#concept-element
@@ -1588,19 +1624,23 @@ pub struct ElementCore {
 // NB: C++ sees this as a GC::Member of the object it holds, see build.rs.
 type InterfaceCellMember = InterfaceObjectMember;
 
-/// What the element's latest style computation read, and what style computations read of the element.
-pub const ELEMENT_STYLE_USES_ATTR_CSS_FUNCTION: u16 = 1 << 0;
-pub const ELEMENT_STYLE_USES_IF_CSS_FUNCTION: u16 = 1 << 1;
-pub const ELEMENT_STYLE_DEPENDS_ON_VIEWPORT_METRICS: u16 = 1 << 2;
-pub const ELEMENT_STYLE_USES_CUSTOM_FUNCTION: u16 = 1 << 3;
-pub const ELEMENT_STYLE_DEPENDS_ON_SIZE_CONTAINER_QUERY: u16 = 1 << 4;
-pub const ELEMENT_STYLE_DEPENDS_ON_STYLE_CONTAINER_QUERY: u16 = 1 << 5;
-pub const ELEMENT_STYLE_IS_STYLE_QUERY_CONTAINER: u16 = 1 << 6;
-pub const ELEMENT_STYLE_IS_SIZE_QUERY_CONTAINER: u16 = 1 << 7;
-pub const ELEMENT_STYLE_USES_TREE_COUNTING_FUNCTION: u16 = 1 << 8;
-/// Whether an intersection observer was made with the element as its root.
-// NB: This is no style state, but the other flags of an element are full.
-pub const ELEMENT_STYLE_IS_INTERSECTION_OBSERVER_ROOT: u16 = 1 << 9;
+libsnapshot_rust::state_bits! {
+    pub struct ElementStyleFlags: u16 {
+        /// What the element's latest style computation read, and what style computations read of the element.
+        pub ELEMENT_STYLE_USES_ATTR_CSS_FUNCTION = 0, made_again "style evaluates attr()";
+        pub ELEMENT_STYLE_USES_IF_CSS_FUNCTION = 1, made_again "style evaluates if()";
+        pub ELEMENT_STYLE_DEPENDS_ON_VIEWPORT_METRICS = 2, made_again "style collects viewport dependencies";
+        pub ELEMENT_STYLE_USES_CUSTOM_FUNCTION = 3, made_again "style evaluates custom functions";
+        pub ELEMENT_STYLE_DEPENDS_ON_SIZE_CONTAINER_QUERY = 4, made_again "style evaluates size queries";
+        pub ELEMENT_STYLE_DEPENDS_ON_STYLE_CONTAINER_QUERY = 5, made_again "style evaluates style queries";
+        pub ELEMENT_STYLE_IS_STYLE_QUERY_CONTAINER = 6, made_again "style identifies style containers";
+        pub ELEMENT_STYLE_IS_SIZE_QUERY_CONTAINER = 7, made_again "style identifies size containers";
+        pub ELEMENT_STYLE_USES_TREE_COUNTING_FUNCTION = 8, made_again "style evaluates tree counting functions";
+        /// Whether an intersection observer was made with the element as its root.
+        // NB: This is no style state, but the other flags of an element are full.
+        pub ELEMENT_STYLE_IS_INTERSECTION_OBSERVER_ROOT = 9, made_again "from intersection observers";
+    }
+}
 
 /// A reference to the record of a style, or null, laid out as C++'s CSS::InstalledStyle.
 #[repr(transparent)]

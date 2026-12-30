@@ -55,20 +55,24 @@ use crate::stage::MainThread;
 // where it does not exist or is false.
 // https://dom.spec.whatwg.org/#dictdef-mutationobserverinit
 
-/// options["childList"]
-pub const OBSERVE_CHILD_LIST: u8 = 1 << 0;
-/// options["attributes"]
-pub const OBSERVE_ATTRIBUTES: u8 = 1 << 1;
-/// options["characterData"]
-pub const OBSERVE_CHARACTER_DATA: u8 = 1 << 2;
-/// options["subtree"]
-pub const OBSERVE_SUBTREE: u8 = 1 << 3;
-/// options["attributeOldValue"]
-pub const OBSERVE_ATTRIBUTE_OLD_VALUE: u8 = 1 << 4;
-/// options["characterDataOldValue"]
-pub const OBSERVE_CHARACTER_DATA_OLD_VALUE: u8 = 1 << 5;
-/// Whether options["attributeFilter"] exists.
-pub const OBSERVE_HAS_ATTRIBUTE_FILTER: u8 = 1 << 6;
+libsnapshot_rust::state_bits! {
+    pub struct MutationObserverOptions: u8 {
+        /// options["childList"]
+        pub OBSERVE_CHILD_LIST = 0, saved "childList";
+        /// options["attributes"]
+        pub OBSERVE_ATTRIBUTES = 1, saved "attributes";
+        /// options["characterData"]
+        pub OBSERVE_CHARACTER_DATA = 2, saved "characterData";
+        /// options["subtree"]
+        pub OBSERVE_SUBTREE = 3, saved "subtree";
+        /// options["attributeOldValue"]
+        pub OBSERVE_ATTRIBUTE_OLD_VALUE = 4, saved "attributeOldValue";
+        /// options["characterDataOldValue"]
+        pub OBSERVE_CHARACTER_DATA_OLD_VALUE = 5, saved "characterDataOldValue";
+        /// Whether options["attributeFilter"] exists.
+        pub OBSERVE_HAS_ATTRIBUTE_FILTER = 6, saved "attributeFilter is present";
+    }
+}
 
 /// Where Node::RareData keeps its registered observer list, in bytes from its start, after its vtable pointer, which
 /// Node.h asserts.

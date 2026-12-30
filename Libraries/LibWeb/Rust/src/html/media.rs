@@ -330,61 +330,60 @@ pub enum MediaProviderKind {
     Blob,
 }
 
-/// Whether the loadeddata event has been fired since the media element load algorithm last ran.
-pub const MEDIA_HAS_FIRED_LOADEDDATA: u32 = 1 << 0;
-/// https://html.spec.whatwg.org/multipage/media.html#media-data
-pub const MEDIA_DATA_IS_CORS_CROSS_ORIGIN: u32 = 1 << 1;
-/// https://html.spec.whatwg.org/multipage/media.html#dom-media-seeking
-pub const MEDIA_SEEKING: u32 = 1 << 2;
-/// Whether the media controls seeked while paused, which keeps the loop attribute from seeking back to the start until
-/// playback resumes.
-pub const MEDIA_PREVENT_NEXT_LOOP_WHILE_PAUSED: u32 = 1 << 3;
-/// https://html.spec.whatwg.org/multipage/media.html#show-poster-flag
-pub const MEDIA_SHOW_POSTER: u32 = 1 << 4;
-/// https://html.spec.whatwg.org/multipage/media.html#dom-media-paused
-pub const MEDIA_PAUSED: u32 = 1 << 5;
-/// https://html.spec.whatwg.org/multipage/media.html#dom-media-ended
-pub const MEDIA_ENDED: u32 = 1 << 6;
-/// https://html.spec.whatwg.org/multipage/media.html#dom-media-muted
-pub const MEDIA_MUTED: u32 = 1 << 7;
-/// Whether playback has started since the element was last paused.
-pub const MEDIA_HAS_STARTED_PLAYBACK: u32 = 1 << 8;
-/// Whether the element counts as playing audio for the timer exemption of its document.
-pub const MEDIA_IS_PLAYING_AUDIO: u32 = 1 << 9;
-/// https://html.spec.whatwg.org/multipage/media.html#pending-text-track-change-notification-flag
-pub const MEDIA_PENDING_TEXT_TRACK_CHANGE_NOTIFICATION: u32 = 1 << 10;
-/// https://html.spec.whatwg.org/multipage/media.html#can-autoplay-flag
-pub const MEDIA_CAN_AUTOPLAY: u32 = 1 << 11;
-/// Whether the event handlers of a timeupdate event are running.
-pub const MEDIA_RUNNING_TIME_UPDATE_EVENT_HANDLER: u32 = 1 << 12;
-/// Whether the resource fetch algorithm waits for an implementation-defined event before it fetches the resource.
-pub const MEDIA_WAITING_FOR_AN_IMPLEMENTATION_DEFINED_EVENT: u32 = 1 << 13;
-/// Whether load() requested the current resource selection, which then fetches the resource whatever the preload
-/// attribute says.
-pub const MEDIA_CURRENT_RESOURCE_SELECTION_IS_EXPLICIT: u32 = 1 << 14;
-/// Whether the MediaStream the element plays has been active.
-/// https://w3c.github.io/mediacapture-main/#mediastreams-in-media-elements
-pub const MEDIA_STREAM_HAS_BEEN_ACTIVE: u32 = 1 << 15;
-/// Whether the audio track that the playback manager prefers has been enabled for the current media resource.
-pub const MEDIA_HAS_ENABLED_PREFERRED_AUDIO_TRACK: u32 = 1 << 17;
-/// Whether the video track that the playback manager prefers has been selected for the current media resource.
-pub const MEDIA_HAS_SELECTED_PREFERRED_VIDEO_TRACK: u32 = 1 << 18;
-/// Whether the element plays a MediaStream.
-pub const MEDIA_PLAYS_MEDIA_STREAM: u32 = 1 << 20;
-/// Whether a run of the resource selection algorithm in its children mode goes on for the element, which
-/// MediaCore::source_selection names.
-pub const MEDIA_HAS_SOURCE_SELECTION: u32 = 1 << 21;
-/// Whether the resource selection algorithm of the element in its children mode waits until the node after its pointer
-/// is a node other than the end of the list.
-pub const MEDIA_SOURCE_SELECTION_IS_WAITING: u32 = 1 << 22;
-/// Whether the muted state of the element is true or false, which MEDIA_MUTED then holds, rather than "default".
-/// https://html.spec.whatwg.org/multipage/media.html#concept-media-muted-state
-pub const MEDIA_MUTED_STATE_IS_SET: u32 = 1 << 23;
-/// Whether the controls of the element show the statistics, which describe how the media is decoded and played, for
-/// people diagnosing playback.
-pub const MEDIA_SHOWS_STATISTICS: u32 = 1 << 24;
-/// Whether the page of the element holds a screen wake lock for it.
-pub const MEDIA_HOLDS_SCREEN_WAKE_LOCK: u32 = 1 << 25;
+libsnapshot_rust::state_bits! {
+    pub struct MediaFlags: u32 {
+        /// Whether the loadeddata event has been fired since the media element load algorithm last ran.
+        pub MEDIA_HAS_FIRED_LOADEDDATA = 0, saved "loadeddata has fired";
+        /// https://html.spec.whatwg.org/multipage/media.html#media-data
+        pub MEDIA_DATA_IS_CORS_CROSS_ORIGIN = 1, made_again "from the media response";
+        /// https://html.spec.whatwg.org/multipage/media.html#dom-media-seeking
+        pub MEDIA_SEEKING = 2, quiet "StepRuns Seeking";
+        /// Whether the media controls seeked while paused, which keeps the loop attribute from seeking back to the start until
+        /// playback resumes.
+        pub MEDIA_PREVENT_NEXT_LOOP_WHILE_PAUSED = 3, made_again "the playback manager starts anew";
+        /// https://html.spec.whatwg.org/multipage/media.html#show-poster-flag
+        pub MEDIA_SHOW_POSTER = 4, saved "show poster flag";
+        /// https://html.spec.whatwg.org/multipage/media.html#dom-media-paused
+        pub MEDIA_PAUSED = 5, saved "paused";
+        /// https://html.spec.whatwg.org/multipage/media.html#dom-media-ended
+        pub MEDIA_ENDED = 6, saved "ended";
+        /// https://html.spec.whatwg.org/multipage/media.html#dom-media-muted
+        pub MEDIA_MUTED = 7, saved "muted";
+        /// Whether playback has started since the element was last paused.
+        pub MEDIA_HAS_STARTED_PLAYBACK = 8, made_again "playback resumes with a new manager";
+        /// Whether the element counts as playing audio for the timer exemption of its document.
+        pub MEDIA_IS_PLAYING_AUDIO = 9, made_again "recompute the timer exemption";
+        /// https://html.spec.whatwg.org/multipage/media.html#pending-text-track-change-notification-flag
+        pub MEDIA_PENDING_TEXT_TRACK_CHANGE_NOTIFICATION = 10, quiet "EventIsQueued";
+        /// https://html.spec.whatwg.org/multipage/media.html#can-autoplay-flag
+        pub MEDIA_CAN_AUTOPLAY = 11, saved "can autoplay flag";
+        /// Whether the event handlers of a timeupdate event are running.
+        pub MEDIA_RUNNING_TIME_UPDATE_EVENT_HANDLER = 12, quiet "StepRuns Timeupdate";
+        /// Whether the resource fetch algorithm waits for an implementation-defined event before it fetches the resource.
+        pub MEDIA_WAITING_FOR_AN_IMPLEMENTATION_DEFINED_EVENT = 13, made_again "restart resource fetching";
+        /// Whether load() requested the current resource selection, which then fetches the resource whatever the preload
+        /// attribute says.
+        pub MEDIA_CURRENT_RESOURCE_SELECTION_IS_EXPLICIT = 14, saved "explicit resource selection";
+        /// Whether the MediaStream the element plays has been active.
+        /// https://w3c.github.io/mediacapture-main/#mediastreams-in-media-elements
+        pub MEDIA_STREAM_HAS_BEEN_ACTIVE = 15, made_again "a live stream prevents saving";
+        /// Whether the audio track that the playback manager prefers has been enabled for the current media resource.
+        pub MEDIA_HAS_ENABLED_PREFERRED_AUDIO_TRACK = 17, made_again "the playback manager selects audio tracks";
+        /// Whether the video track that the playback manager prefers has been selected for the current media resource.
+        pub MEDIA_HAS_SELECTED_PREFERRED_VIDEO_TRACK = 18, made_again "the playback manager selects video tracks";
+        /// Whether the element plays a MediaStream.
+        pub MEDIA_PLAYS_MEDIA_STREAM = 20, quiet "MediaStream";
+        /// Whether a run of the resource selection algorithm in its children mode goes on for the element, which
+        /// MediaCore::source_selection names.
+        pub MEDIA_HAS_SOURCE_SELECTION = 21, saved "resource selection in children mode";
+        /// Whether the resource selection algorithm of the element in its children mode waits until the node after its pointer
+        /// is a node other than the end of the list.
+        pub MEDIA_SOURCE_SELECTION_IS_WAITING = 22, saved "resource selection is waiting";
+        /// Whether the muted state of the element is true or false, which MEDIA_MUTED then holds, rather than "default".
+        /// https://html.spec.whatwg.org/multipage/media.html#concept-media-muted-state
+        pub MEDIA_MUTED_STATE_IS_SET = 23, saved "muted state is set";
+    }
+}
 
 /// The flags of a media element as it is created.
 pub const MEDIA_INITIAL_FLAGS: u32 = MEDIA_SHOW_POSTER | MEDIA_PAUSED | MEDIA_CAN_AUTOPLAY;

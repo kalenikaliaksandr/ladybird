@@ -77,18 +77,22 @@ pub(crate) struct StyleCore {
     document_load_event_delayer: Cell<Option<DocumentLoadEventDelayer>>,
 }
 
-/// Whether the associated CSS style sheet was created as the parser popped the element.
-const STYLE_SHEET_WAS_CREATED_BY_PARSER: u8 = 1 << 0;
-/// Whether the associated CSS style sheet was enabled when the parser created it.
-const STYLE_SHEET_WAS_ENABLED_WHEN_CREATED_BY_PARSER: u8 = 1 << 1;
-/// Whether the media of the associated CSS style sheet matches the environment.
-const STYLE_SHEET_MEDIA_MATCHES_ENVIRONMENT: u8 = 1 << 2;
-/// Whether the associated CSS style sheet the parser created still loads critical subresources that block scripts.
-const STYLE_SHEET_LOAD_IS_PENDING_FOR_SCRIPT_BLOCKING: u8 = 1 << 3;
-/// Whether the element is in the script-blocking style sheet set of its node document.
-const STYLE_SHEET_IS_BLOCKING_SCRIPTS: u8 = 1 << 4;
-/// Whether the element is on the stack of open elements of a parser.
-const STYLE_IS_ON_PARSER_STACK_OF_OPEN_ELEMENTS: u8 = 1 << 5;
+libsnapshot_rust::state_bits! {
+    pub struct StyleElementFlags: u8 {
+        /// Whether the associated CSS style sheet was created as the parser popped the element.
+        STYLE_SHEET_WAS_CREATED_BY_PARSER = 0, made_again "parser processing has finished";
+        /// Whether the associated CSS style sheet was enabled when the parser created it.
+        STYLE_SHEET_WAS_ENABLED_WHEN_CREATED_BY_PARSER = 1, made_again "parser processing has finished";
+        /// Whether the media of the associated CSS style sheet matches the environment.
+        STYLE_SHEET_MEDIA_MATCHES_ENVIRONMENT = 2, made_again "evaluate media against the environment";
+        /// Whether the associated CSS style sheet the parser created still loads critical subresources that block scripts.
+        STYLE_SHEET_LOAD_IS_PENDING_FOR_SCRIPT_BLOCKING = 3, quiet "DocumentLoads";
+        /// Whether the element is in the script-blocking style sheet set of its node document.
+        STYLE_SHEET_IS_BLOCKING_SCRIPTS = 4, quiet "DocumentLoads";
+        /// Whether the element is on the stack of open elements of a parser.
+        STYLE_IS_ON_PARSER_STACK_OF_OPEN_ELEMENTS = 5, quiet "DocumentLoads";
+    }
+}
 
 // SAFETY: Visits the sheet the element holds. The other fields hold no cells, as the parser document is
 //         held weakly, and the delayer holds its document weakly.

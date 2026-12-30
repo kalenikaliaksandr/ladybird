@@ -130,6 +130,7 @@ pub(super) struct ImageCore {
     /// The size of the viewport that the img element last selected an image source for.
     pub(super) last_seen_viewport_size: Cell<FfiCssPixelSize>,
     /// Whether the environment changed while the img element had a pending request, which it reacts to after that.
+    #[snapshot(refused = "an image that changes")]
     environment_changed_while_pending: Cell<bool>,
     /// The zoom level of the page that the img element of an image document fits the viewport at, or 0 for any other img
     /// element.
@@ -205,15 +206,19 @@ impl RustPayload for ImageCore {
 
 pub(crate) static PAYLOAD: PayloadClass = payload_class::<ImageCore>();
 
-/// Whether the img element resumed lazy loading once, after which it does not defer a fetch anymore.
-const IMAGE_HAS_RESUMED_LAZY_LOADING: u8 = 1 << 0;
-/// Whether the img element retires its lazy load continuation, which then must not fetch.
-const IMAGE_IS_RETIRING_LAZY_LOAD_CONTINUATION: u8 = 1 << 1;
-const IMAGE_UPDATE_QUEUED: u8 = 1 << 2;
-/// Whether the img element of an image document shows its image at its natural size instead of fitting the viewport.
-pub(super) const IMAGE_SHOWS_AT_NATURAL_SIZE: u8 = 1 << 3;
-/// Whether the img element was inserted into the picture element that is its parent.
-pub(super) const IMAGE_IS_CHILD_OF_PICTURE: u8 = 1 << 4;
+libsnapshot_rust::state_bits! {
+    pub struct ImageFlags: u8 {
+        /// Whether the img element resumed lazy loading once, after which it does not defer a fetch anymore.
+        IMAGE_HAS_RESUMED_LAZY_LOADING = 0, saved "lazy loading has resumed";
+        /// Whether the img element retires its lazy load continuation, which then must not fetch.
+        IMAGE_IS_RETIRING_LAZY_LOAD_CONTINUATION = 1, quiet "StepRuns RetireLazyLoadContinuation";
+        IMAGE_UPDATE_QUEUED = 2, quiet "ElementResourceLoads";
+        /// Whether the img element of an image document shows its image at its natural size instead of fitting the viewport.
+        pub(super) IMAGE_SHOWS_AT_NATURAL_SIZE = 3, saved "shown at natural size";
+        /// Whether the img element was inserted into the picture element that is its parent.
+        pub(super) IMAGE_IS_CHILD_OF_PICTURE = 4, made_again "from the parent picture element";
+    }
+}
 
 /// The state of the crossorigin attribute that requests no CORS, as C++'s HTML::CORSSettingAttribute::NoCORS has it.
 pub const CORS_SETTING_NO_CORS: u8 = 0;

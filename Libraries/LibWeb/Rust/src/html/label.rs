@@ -31,8 +31,12 @@ use crate::html::presentational_hints::has_attribute;
 use crate::selection::core::get_selection;
 use crate::stage::MainThread;
 
-/// The bit of the class state of a label element that is set while its activation behavior clicks its labeled control.
-const LABEL_CLICK_IN_PROGRESS: u8 = 1 << 0;
+libsnapshot_rust::state_bits! {
+    pub struct LabelFlags: u8 {
+        /// The bit of the class state of a label element that is set while its activation behavior clicks its labeled control.
+        LABEL_CLICK_IN_PROGRESS = 0, quiet "StepRuns LabelClick";
+    }
+}
 
 /// Whether `element` is labelable.
 /// https://html.spec.whatwg.org/multipage/forms.html#category-label

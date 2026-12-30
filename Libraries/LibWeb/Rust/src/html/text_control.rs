@@ -88,48 +88,59 @@ pub struct TextControlCore {
     pub(crate) has_scheduled_selectionchange_event: Cell<bool>,
 }
 
-/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-dirty
-pub const TEXT_CONTROL_DIRTY_VALUE: u16 = 1 << 0;
-/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#user-validity
-pub const TEXT_CONTROL_USER_VALIDITY: u16 = 1 << 1;
-/// Whether a user edit, as opposed to a change made by a script, changed the value of the element last, which the
-/// minlength and maxlength constraints apply to.
-pub const TEXT_CONTROL_VALUE_WAS_LAST_CHANGED_BY_USER_EDIT: u16 = 1 << 2;
-/// https://html.spec.whatwg.org/multipage/input.html#concept-input-checked
-pub const INPUT_CHECKED: u16 = 1 << 3;
-/// https://html.spec.whatwg.org/multipage/input.html#concept-input-checked-dirty-flag
-pub const INPUT_DIRTY_CHECKEDNESS: u16 = 1 << 4;
-/// https://html.spec.whatwg.org/multipage/input.html#concept-input-indeterminate
-pub const INPUT_INDETERMINATE: u16 = 1 << 5;
-/// Whether the API value of a textarea element differs from its raw value, which it does where the raw value holds a
-/// CR.
-pub const TEXT_AREA_API_VALUE_DIFFERS: u16 = 1 << 6;
-/// Whether the picker of an input element that supports one is open. Only an input element has it, so it shares its bit
-/// with TEXT_AREA_API_VALUE_DIFFERS.
-pub const INPUT_PICKER_IS_OPEN: u16 = 1 << 6;
-/// Whether the element keeps an inline coordinate for moves of the selection end to other lines.
-pub const TEXT_CONTROL_HAS_LINE_MOVE_INLINE_COORDINATE: u16 = 1 << 7;
-/// Whether edits that script makes with execCommand() reveal the cursor in the next rendering update instead of right
-/// away, so that a run of them lays out the text control once instead of after each edit.
-pub const TEXT_CONTROL_CURSOR_REVEAL_IN_NEXT_RENDERING_UPDATE: u16 = 1 << 8;
-/// Whether an edit left a reveal of the cursor for the next rendering update.
-pub const TEXT_CONTROL_HAS_PENDING_CURSOR_REVEAL: u16 = 1 << 9;
-/// The checkedness of an input element before its legacy-pre-activation behavior ran.
-/// https://html.spec.whatwg.org/multipage/input.html#the-input-element:legacy-pre-activation-behavior
-pub const INPUT_CHECKED_BEFORE_LEGACY_PRE_ACTIVATION_BEHAVIOR: u16 = 1 << 10;
-/// The indeterminateness of an input element before its legacy-pre-activation behavior ran.
-pub const INPUT_INDETERMINATE_BEFORE_LEGACY_PRE_ACTIVATION_BEHAVIOR: u16 = 1 << 11;
-/// Whether the user interacted with the element, as far as conditional mediation of Web Authentication goes, since it
-/// got the focus.
-pub const TEXT_CONTROL_USER_INTERACTED_SINCE_FOCUS: u16 = 1 << 12;
-/// Whether an input element has changes to its value that it did not commit yet, as by firing a change event.
-pub const INPUT_HAS_UNCOMMITTED_CHANGES: u16 = 1 << 13;
-/// Whether a textarea element has a user edit that no change event has committed yet, whose value before the first
-/// such edit its TextAreaCore keeps. It shares its bit with INPUT_HAS_UNCOMMITTED_CHANGES, which only input elements
-/// have.
-pub const TEXT_AREA_HAS_UNCOMMITTED_USER_EDIT: u16 = 1 << 13;
-/// Whether the fragment parser is appending the attributes of an input element that it made.
-pub const INPUT_PARSER_IS_APPENDING_ATTRIBUTES: u16 = 1 << 14;
+libsnapshot_rust::state_bits! {
+    pub struct TextControlFlags: u16 {
+        /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-dirty
+        pub TEXT_CONTROL_DIRTY_VALUE = 0, saved "dirty value flag";
+        /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#user-validity
+        pub TEXT_CONTROL_USER_VALIDITY = 1, saved "user validity";
+        /// Whether a user edit, as opposed to a change made by a script, changed the value of the element last, which the
+        /// minlength and maxlength constraints apply to.
+        pub TEXT_CONTROL_VALUE_WAS_LAST_CHANGED_BY_USER_EDIT = 2, saved "value was last changed by a user edit";
+        /// Whether the element keeps an inline coordinate for moves of the selection end to other lines.
+        pub TEXT_CONTROL_HAS_LINE_MOVE_INLINE_COORDINATE = 7, made_again "the next vertical move chooses a coordinate";
+        /// Whether edits that script makes with execCommand() reveal the cursor in the next rendering update instead of right
+        /// away, so that a run of them lays out the text control once instead of after each edit.
+        pub TEXT_CONTROL_CURSOR_REVEAL_IN_NEXT_RENDERING_UPDATE = 8, quiet "StepRuns CursorReveal";
+        /// Whether an edit left a reveal of the cursor for the next rendering update.
+        pub TEXT_CONTROL_HAS_PENDING_CURSOR_REVEAL = 9, quiet "EventIsQueued";
+        /// Whether the user interacted with the element, as far as conditional mediation of Web Authentication goes, since it
+        /// got the focus.
+        pub TEXT_CONTROL_USER_INTERACTED_SINCE_FOCUS = 12, saved "user interacted since focus";
+    }
+
+    pub struct InputFlags {
+        /// https://html.spec.whatwg.org/multipage/input.html#concept-input-checked
+        pub INPUT_CHECKED = 3, saved "checkedness";
+        /// https://html.spec.whatwg.org/multipage/input.html#concept-input-checked-dirty-flag
+        pub INPUT_DIRTY_CHECKEDNESS = 4, saved "dirty checkedness flag";
+        /// https://html.spec.whatwg.org/multipage/input.html#concept-input-indeterminate
+        pub INPUT_INDETERMINATE = 5, saved "indeterminate";
+        /// Whether the picker of an input element that supports one is open. Only an input element has it, so it shares its bit
+        /// with TEXT_AREA_API_VALUE_DIFFERS.
+        pub INPUT_PICKER_IS_OPEN = 6, quiet "OpenPicker";
+        /// The checkedness of an input element before its legacy-pre-activation behavior ran.
+        /// https://html.spec.whatwg.org/multipage/input.html#the-input-element:legacy-pre-activation-behavior
+        pub INPUT_CHECKED_BEFORE_LEGACY_PRE_ACTIVATION_BEHAVIOR = 10, quiet "StepRuns LegacyPreActivationCheckedness";
+        /// The indeterminateness of an input element before its legacy-pre-activation behavior ran.
+        pub INPUT_INDETERMINATE_BEFORE_LEGACY_PRE_ACTIVATION_BEHAVIOR = 11,
+            quiet "StepRuns LegacyPreActivationIndeterminateness";
+        /// Whether an input element has changes to its value that it did not commit yet, as by firing a change event.
+        pub INPUT_HAS_UNCOMMITTED_CHANGES = 13, saved "uncommitted changes";
+        /// Whether the fragment parser is appending the attributes of an input element that it made.
+        pub INPUT_PARSER_IS_APPENDING_ATTRIBUTES = 14, quiet "DocumentLoads";
+    }
+
+    pub struct TextAreaFlags {
+        /// Whether the API value of a textarea element differs from its raw value, which it does where the raw value holds a
+        /// CR.
+        pub TEXT_AREA_API_VALUE_DIFFERS = 6, made_again "normalize line breaks in the raw value";
+        /// Whether a textarea element has a user edit that no change event has committed yet, whose value before the first
+        /// such edit its TextAreaCore keeps. It shares its bit with INPUT_HAS_UNCOMMITTED_CHANGES, which only input elements
+        /// have.
+        pub TEXT_AREA_HAS_UNCOMMITTED_USER_EDIT = 13, saved "uncommitted user edit";
+    }
+}
 
 // The directions of a selection.
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#selection-direction

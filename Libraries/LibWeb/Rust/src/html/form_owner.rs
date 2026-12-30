@@ -55,14 +55,18 @@ use crate::html::presentational_hints::has_attribute;
 use crate::html::radio_button_group::update_radio_button_group_registration_if_needed;
 use crate::stage::MainThread;
 
-/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#parser-inserted-flag
-const FORM_ASSOCIATION_PARSER_INSERTED: u8 = 1 << 0;
-/// Whether the element is in the associated elements of its form owner, which it is where it was in the form's tree as
-/// it was associated with the form.
-const FORM_ASSOCIATION_IN_ASSOCIATED_ELEMENTS_LIST: u8 = 1 << 1;
-/// Whether the element, a form-associated custom element, was disabled as its formDisabledCallback was last enqueued, see
-/// form_controls.rs.
-const FORM_ASSOCIATION_FACE_DISABLED_STATE: u8 = 1 << 2;
+libsnapshot_rust::state_bits! {
+    pub struct FormAssociationFlags: u8 {
+        /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#parser-inserted-flag
+        FORM_ASSOCIATION_PARSER_INSERTED = 0, saved "parser inserted flag";
+        /// Whether the element is in the associated elements of its form owner, which it is where it was in the form's tree as
+        /// it was associated with the form.
+        FORM_ASSOCIATION_IN_ASSOCIATED_ELEMENTS_LIST = 1, made_again "reconnect form owners";
+        /// Whether the element, a form-associated custom element, was disabled as its formDisabledCallback was last enqueued, see
+        /// form_controls.rs.
+        FORM_ASSOCIATION_FACE_DISABLED_STATE = 2, saved "last reported disabled state";
+    }
+}
 
 /// The state of a form-associated element that its form owner decides.
 #[derive(Default)]

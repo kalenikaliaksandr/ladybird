@@ -258,8 +258,12 @@ impl NodeListField {
     }
 }
 
-/// Whether the slot's assigned nodes are to be recomputed before they are read, see the module documentation.
-pub const SLOT_NEEDS_ASSIGNMENT: u8 = 1 << 0;
+libsnapshot_rust::state_bits! {
+    pub struct SlotFlags: u8 {
+        /// Whether the slot's assigned nodes are to be recomputed before they are read, see the module documentation.
+        pub SLOT_NEEDS_ASSIGNMENT = 0, made_again "assign slots in the connecting pass";
+    }
+}
 
 /// The state of a slot, the payload of the element.
 /// https://dom.spec.whatwg.org/#concept-slot
@@ -322,24 +326,28 @@ impl RustPayload for SlotCore {
 /// The class of the slots, whose state is a SlotCore.
 pub(crate) static PAYLOAD: PayloadClass = payload_class::<SlotCore>();
 
-/// Whether a slot of the shadow tree has SLOT_NEEDS_ASSIGNMENT.
-pub const SHADOW_ROOT_HAS_SLOTS_NEEDING_ASSIGNMENT: u16 = 1 << 0;
-/// https://dom.spec.whatwg.org/#shadowroot-delegates-focus
-pub const SHADOW_ROOT_DELEGATES_FOCUS: u16 = 1 << 1;
-/// https://dom.spec.whatwg.org/#shadowroot-available-to-element-internals
-pub const SHADOW_ROOT_AVAILABLE_TO_ELEMENT_INTERNALS: u16 = 1 << 2;
-/// https://dom.spec.whatwg.org/#shadowroot-declarative
-pub const SHADOW_ROOT_DECLARATIVE: u16 = 1 << 3;
-/// https://dom.spec.whatwg.org/#shadowroot-clonable
-pub const SHADOW_ROOT_CLONABLE: u16 = 1 << 4;
-/// https://dom.spec.whatwg.org/#shadowroot-serializable
-pub const SHADOW_ROOT_SERIALIZABLE: u16 = 1 << 5;
-/// https://dom.spec.whatwg.org/#shadowroot-keep-custom-element-registry-null
-pub const SHADOW_ROOT_KEEP_CUSTOM_ELEMENT_REGISTRY_NULL: u16 = 1 << 6;
-/// Whether the shadow tree takes the style sheets of its document, as the tree an SVG `<use>` clones from it does.
-pub const SHADOW_ROOT_USES_DOCUMENT_STYLE_SHEETS: u16 = 1 << 7;
-/// Whether the shadow tree is one the user agent makes for its host, which script does not see.
-pub const SHADOW_ROOT_IS_USER_AGENT_INTERNAL: u16 = 1 << 8;
+libsnapshot_rust::state_bits! {
+    pub struct ShadowRootFlags: u16 {
+        /// Whether a slot of the shadow tree has SLOT_NEEDS_ASSIGNMENT.
+        pub SHADOW_ROOT_HAS_SLOTS_NEEDING_ASSIGNMENT = 0, made_again "assign slots in the connecting pass";
+        /// https://dom.spec.whatwg.org/#shadowroot-delegates-focus
+        pub SHADOW_ROOT_DELEGATES_FOCUS = 1, saved "delegates focus";
+        /// https://dom.spec.whatwg.org/#shadowroot-available-to-element-internals
+        pub SHADOW_ROOT_AVAILABLE_TO_ELEMENT_INTERNALS = 2, saved "available to element internals";
+        /// https://dom.spec.whatwg.org/#shadowroot-declarative
+        pub SHADOW_ROOT_DECLARATIVE = 3, saved "declarative";
+        /// https://dom.spec.whatwg.org/#shadowroot-clonable
+        pub SHADOW_ROOT_CLONABLE = 4, saved "clonable";
+        /// https://dom.spec.whatwg.org/#shadowroot-serializable
+        pub SHADOW_ROOT_SERIALIZABLE = 5, saved "serializable";
+        /// https://dom.spec.whatwg.org/#shadowroot-keep-custom-element-registry-null
+        pub SHADOW_ROOT_KEEP_CUSTOM_ELEMENT_REGISTRY_NULL = 6, saved "keep custom element registry null";
+        /// Whether the shadow tree takes the style sheets of its document, as the tree an SVG `<use>` clones from it does.
+        pub SHADOW_ROOT_USES_DOCUMENT_STYLE_SHEETS = 7, made_again "rebuild the user agent shadow tree";
+        /// Whether the shadow tree is one the user agent makes for its host, which script does not see.
+        pub SHADOW_ROOT_IS_USER_AGENT_INTERNAL = 8, made_again "rebuild the user agent shadow tree";
+    }
+}
 
 /// The values of a shadow root's slot assignment, as C++'s Bindings::SlotAssignmentMode has them.
 /// https://dom.spec.whatwg.org/#shadowroot-slot-assignment

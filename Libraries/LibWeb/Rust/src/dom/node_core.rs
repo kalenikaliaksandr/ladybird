@@ -706,112 +706,137 @@ impl DocumentFragmentCore {
     }
 }
 
-/// Whether a node in the document has ever carried a blocking wheel event listener. It is never cleared: a node that
-/// stopped carrying one still has descendants whose inherited state has to be derived when they move.
-pub(super) const DOCUMENT_MAY_HAVE_BLOCKING_WHEEL_EVENT_LISTENER: u8 = 1 << 0;
-/// Whether an observer registered in the document has ever asked for "childList" records, which mutation_observers.rs
-/// sets as one does, and as the document adopts a node one is registered on. It is never cleared. The same holds for
-/// the two flags below.
-pub const DOCUMENT_OBSERVES_CHILD_LIST: u8 = 1 << 1;
-/// Whether an observer registered in the document has ever asked for "attributes" records.
-pub const DOCUMENT_OBSERVES_ATTRIBUTES: u8 = 1 << 2;
-/// Whether an observer registered in the document has ever asked for "characterData" records.
-pub const DOCUMENT_OBSERVES_CHARACTER_DATA: u8 = 1 << 3;
-/// Whether something but the document's mutation observers hears of every mutation in it: an assistive technology,
-/// the document's translator or DevTools. C++ keeps it as their state changes.
-pub const DOCUMENT_HAS_MUTATION_LISTENER: u8 = 1 << 4;
-/// Whether the document's type is "html" rather than "xml". C++ sets it, and keeps the type nowhere else.
-/// https://dom.spec.whatwg.org/#concept-document-type
-pub const DOCUMENT_IS_HTML_DOCUMENT: u8 = 1 << 5;
-/// Whether the document has an editing history, which hears of every mutation in it. C++ sets it as it makes the
-/// history, which lives as long as the document.
-pub const DOCUMENT_HAS_EDITING_HISTORY: u8 = 1 << 6;
-/// Whether replacing the data of a node in the document with the same data keeps the offsets of the document's
-/// selection, which C++ sets while it dispatches the input event of an editing command.
-pub const DOCUMENT_PRESERVES_SELECTION_OFFSETS_DURING_IDENTICAL_REPLACEMENT: u8 = 1 << 7;
+libsnapshot_rust::state_bits! {
+    pub struct DocumentFlags: u8 {
+        /// Whether a node in the document has ever carried a blocking wheel event listener. It is never cleared: a node that
+        /// stopped carrying one still has descendants whose inherited state has to be derived when they move.
+        pub(super) DOCUMENT_MAY_HAVE_BLOCKING_WHEEL_EVENT_LISTENER = 0, made_again "from wheel event listeners";
+        /// Whether an observer registered in the document has ever asked for "childList" records, which mutation_observers.rs
+        /// sets as one does, and as the document adopts a node one is registered on. It is never cleared. The same holds for
+        /// the two flags below.
+        pub DOCUMENT_OBSERVES_CHILD_LIST = 1, made_again "from childList registrations";
+        /// Whether an observer registered in the document has ever asked for "attributes" records.
+        pub DOCUMENT_OBSERVES_ATTRIBUTES = 2, made_again "from attributes registrations";
+        /// Whether an observer registered in the document has ever asked for "characterData" records.
+        pub DOCUMENT_OBSERVES_CHARACTER_DATA = 3, made_again "from characterData registrations";
+        /// Whether something but the document's mutation observers hears of every mutation in it: an assistive technology,
+        /// the document's translator or DevTools. C++ keeps it as their state changes.
+        pub DOCUMENT_HAS_MUTATION_LISTENER = 4, made_again "the host registers its mutation listeners";
+        /// Whether the document's type is "html" rather than "xml". C++ sets it, and keeps the type nowhere else.
+        /// https://dom.spec.whatwg.org/#concept-document-type
+        pub DOCUMENT_IS_HTML_DOCUMENT = 5, saved "HTML document";
+        /// Whether the document has an editing history, which hears of every mutation in it. C++ sets it as it makes the
+        /// history, which lives as long as the document.
+        pub DOCUMENT_HAS_EDITING_HISTORY = 6, made_again "from the editing history";
+        /// Whether replacing the data of a node in the document with the same data keeps the offsets of the document's
+        /// selection, which C++ sets while it dispatches the input event of an editing command.
+        pub DOCUMENT_PRESERVES_SELECTION_OFFSETS_DURING_IDENTICAL_REPLACEMENT = 7,
+            quiet "StepRuns PreserveSelectionOffsets";
+    }
+}
 
 // The flags of a document's core that concern its editing state, a bit each in its editing flags byte. C++ resets the
 // CSS styling flag and the default single-line container name as document.open() resets the editing state of the
 // document.
 
-/// Whether a state override or a value override of the document is set, which Rust keeps as it sets and unsets them,
-/// see history.rs, so that C++ crosses into Rust for them only where there are some.
-/// https://w3c.github.io/editing/docs/execCommand/#state-override
-pub const DOCUMENT_EDITING_HAS_COMMAND_OVERRIDES: u8 = 1 << 0;
-/// The CSS styling flag of the document, which the styleWithCSS and useCSS commands set.
-/// https://w3c.github.io/editing/docs/execCommand/#css-styling-flag
-pub const DOCUMENT_EDITING_CSS_STYLING_FLAG: u8 = 1 << 1;
-/// Whether the default single-line container name of the document is "p" rather than "div", which the
-/// defaultParagraphSeparator command sets.
-/// https://w3c.github.io/editing/docs/execCommand/#default-single-line-container-name
-pub const DOCUMENT_EDITING_DEFAULT_SINGLE_LINE_CONTAINER_IS_P: u8 = 1 << 2;
-/// Whether execCommand() or a command that a user edit runs is running in the document, which refuses to run another
-/// meanwhile, see exec_command.rs.
-pub const DOCUMENT_EDITING_INSIDE_EXEC_COMMAND: u8 = 1 << 4;
-/// Whether execCommand() runs the action of the copy or the cut command in the document, whose script callbacks must not
-/// run another command.
-pub const DOCUMENT_EDITING_INSIDE_CLIPBOARD_EXEC_COMMAND: u8 = 1 << 5;
-/// Whether a script runs execCommand() in the document on its own, rather than to edit for the user, as an edit that
-/// the user would not lose.
-pub const DOCUMENT_EDITING_INSIDE_SCRIPT_EDIT_ON_ITS_OWN: u8 = 1 << 6;
-/// Whether the action of an editing command is being taken in the document, during which C++ leaves the styles of its
-/// selection highlight alone.
-pub const DOCUMENT_EDITING_RUNNING_COMMAND_ACTION: u8 = 1 << 7;
+libsnapshot_rust::state_bits! {
+    pub struct DocumentEditingFlags: u8 {
+        /// Whether a state override or a value override of the document is set, which Rust keeps as it sets and unsets them,
+        /// see history.rs, so that C++ crosses into Rust for them only where there are some.
+        /// https://w3c.github.io/editing/docs/execCommand/#state-override
+        pub DOCUMENT_EDITING_HAS_COMMAND_OVERRIDES = 0, made_again "from command state and value overrides";
+        /// The CSS styling flag of the document, which the styleWithCSS and useCSS commands set.
+        /// https://w3c.github.io/editing/docs/execCommand/#css-styling-flag
+        pub DOCUMENT_EDITING_CSS_STYLING_FLAG = 1, saved "CSS styling flag";
+        /// Whether the default single-line container name of the document is "p" rather than "div", which the
+        /// defaultParagraphSeparator command sets.
+        /// https://w3c.github.io/editing/docs/execCommand/#default-single-line-container-name
+        pub DOCUMENT_EDITING_DEFAULT_SINGLE_LINE_CONTAINER_IS_P = 2, saved "default single-line container name is p";
+        /// Whether execCommand() or a command that a user edit runs is running in the document, which refuses to run another
+        /// meanwhile, see exec_command.rs.
+        pub DOCUMENT_EDITING_INSIDE_EXEC_COMMAND = 4, quiet "StepRuns ExecCommand";
+        /// Whether execCommand() runs the action of the copy or the cut command in the document, whose script callbacks must not
+        /// run another command.
+        pub DOCUMENT_EDITING_INSIDE_CLIPBOARD_EXEC_COMMAND = 5, quiet "StepRuns ClipboardCommand";
+        /// Whether a script runs execCommand() in the document on its own, rather than to edit for the user, as an edit that
+        /// the user would not lose.
+        pub DOCUMENT_EDITING_INSIDE_SCRIPT_EDIT_ON_ITS_OWN = 6, quiet "StepRuns ScriptEdit";
+        /// Whether the action of an editing command is being taken in the document, during which C++ leaves the styles of its
+        /// selection highlight alone.
+        pub DOCUMENT_EDITING_RUNNING_COMMAND_ACTION = 7, quiet "StepRuns CommandAction";
+    }
+}
 
 // The other flags of a document's core, a bit each in its extra flags byte, which C++ keeps.
 
-/// Whether the document's custom element registry is a global custom element registry, which is kept as the registry is
-/// set. Whether a registry is scoped never changes, so this changes only with the registry.
-/// https://html.spec.whatwg.org/multipage/custom-elements.html#is-a-global-custom-element-registry
-pub const DOCUMENT_EXTRA_CUSTOM_ELEMENT_REGISTRY_IS_GLOBAL: u8 = 1 << 0;
-/// Whether the user has edited the document, see did_make_user_edit() of editing/document_editing.rs. It is never
-/// cleared.
-pub const DOCUMENT_EXTRA_HAD_USER_EDITS: u8 = 1 << 1;
-/// Whether the areas of the image maps of the document's images need to be published again before its next hit test,
-/// which Rust keeps.
-const DOCUMENT_EXTRA_IMAGE_MAP_AREAS_NEED_PUBLICATION: u8 = 1 << 2;
-/// Whether a scroll-state() query asked about a container of the document, which Rust keeps.
-pub const DOCUMENT_EXTRA_HAS_SCROLL_STATE_QUERY_CONTAINERS: u8 = 1 << 6;
-/// Whether the document was created by the algorithm for the appropriate template contents owner document of a document,
-/// which C++ sets as it creates it. It never changes.
-/// https://html.spec.whatwg.org/multipage/scripting.html#appropriate-template-contents-owner-document
-pub const DOCUMENT_EXTRA_CREATED_FOR_APPROPRIATE_TEMPLATE_CONTENTS: u8 = 1 << 3;
-/// Whether the registered properties of the @property rules of the document's sheets need to be collected again.
-pub const DOCUMENT_EXTRA_NEEDS_REGISTERED_PROPERTIES_CACHE_UPDATE: u8 = 1 << 4;
-/// Whether the counter style registries of the document's style scopes need to be settled again.
-pub const DOCUMENT_EXTRA_COUNTER_STYLE_SCOPES_NEED_UPDATE: u8 = 1 << 5;
-/// Whether a form or fieldset element has ever connected to the document. Its insertion steps set this
-/// before those of the controls inside it. Disconnecting the element leaves the bit set.
-pub const DOCUMENT_EXTRA_HAS_FORM_OR_FIELDSET_ELEMENT: u8 = 1 << 7;
+libsnapshot_rust::state_bits! {
+    pub struct DocumentExtraFlags: u8 {
+        /// Whether the document's custom element registry is a global custom element registry, which is kept as the registry is
+        /// set. Whether a registry is scoped never changes, so this changes only with the registry.
+        /// https://html.spec.whatwg.org/multipage/custom-elements.html#is-a-global-custom-element-registry
+        pub DOCUMENT_EXTRA_CUSTOM_ELEMENT_REGISTRY_IS_GLOBAL = 0, made_again "from the custom element registry";
+        /// Whether the user has edited the document, see did_make_user_edit() of editing/document_editing.rs. It is never
+        /// cleared.
+        pub DOCUMENT_EXTRA_HAD_USER_EDITS = 1, saved "had user edits";
+        /// Whether the areas of the image maps of the document's images need to be published again before its next hit test,
+        /// which Rust keeps.
+        DOCUMENT_EXTRA_IMAGE_MAP_AREAS_NEED_PUBLICATION = 2, made_again "hit testing republishes image maps";
+        /// Whether a scroll-state() query asked about a container of the document, which Rust keeps.
+        pub DOCUMENT_EXTRA_HAS_SCROLL_STATE_QUERY_CONTAINERS = 6, made_again "style evaluates scroll-state queries";
+        /// Whether the document was created by the algorithm for the appropriate template contents owner document of a document,
+        /// which C++ sets as it creates it. It never changes.
+        /// https://html.spec.whatwg.org/multipage/scripting.html#appropriate-template-contents-owner-document
+        pub DOCUMENT_EXTRA_CREATED_FOR_APPROPRIATE_TEMPLATE_CONTENTS = 3,
+            saved "created for appropriate template contents";
+        /// Whether the registered properties of the @property rules of the document's sheets need to be collected again.
+        pub DOCUMENT_EXTRA_NEEDS_REGISTERED_PROPERTIES_CACHE_UPDATE = 4,
+            made_again "collect registered properties from the sheets";
+        /// Whether the counter style registries of the document's style scopes need to be settled again.
+        pub DOCUMENT_EXTRA_COUNTER_STYLE_SCOPES_NEED_UPDATE = 5, made_again "rebuild counter style registries";
+        /// Whether a form or fieldset element has ever connected to the document. Its insertion steps set this
+        /// before those of the controls inside it. Disconnecting the element leaves the bit set.
+        pub DOCUMENT_EXTRA_HAS_FORM_OR_FIELDSET_ELEMENT = 7, made_again "from connected form and fieldset elements";
+    }
+}
 
 // The flags of a document's core that concern its style updates, a bit each in its style update flags byte.
 
-/// Whether a style update of the document has applied reactions.
-pub const DOCUMENT_STYLE_UPDATE_HAS_COMPLETED: u8 = 1 << 0;
-/// Whether a style update flew beside the event loop whose reactions have not been drained yet.
-pub const DOCUMENT_STYLE_UPDATE_HAS_FLOWN: u8 = 1 << 1;
-pub const DOCUMENT_STYLE_UPDATE_NEEDS_MEDIA_RULE_EVALUATION: u8 = 1 << 2;
+libsnapshot_rust::state_bits! {
+    pub struct DocumentStyleUpdateFlags: u8 {
+        /// Whether a style update of the document has applied reactions.
+        pub DOCUMENT_STYLE_UPDATE_HAS_COMPLETED = 0, made_again "the first style update applies reactions";
+        /// Whether a style update flew beside the event loop whose reactions have not been drained yet.
+        pub DOCUMENT_STYLE_UPDATE_HAS_FLOWN = 1, quiet "StyleChanges";
+        pub DOCUMENT_STYLE_UPDATE_NEEDS_MEDIA_RULE_EVALUATION = 2,
+            made_again "evaluate media rules at the first style update";
+    }
+}
 
 // The flags of a document's core that concern document.open(), document.write(), the loads of iframes and the expect
 // links that may block its rendering, its keyboard scroll state and its SVG paint resources, a bit each in its open
 // flags byte.
-/// Whether a nested document.write() went past the limit of nested writes, which suppresses further writes until the
-/// outermost one returns.
-pub const DOCUMENT_OPEN_WRITE_LIMIT_REACHED: u8 = 1 << 0;
-/// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#iframe-load-in-progress
-pub const DOCUMENT_OPEN_IFRAME_LOAD_IN_PROGRESS: u8 = 1 << 1;
-/// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#mute-iframe-load
-pub const DOCUMENT_OPEN_MUTE_IFRAME_LOAD: u8 = 1 << 2;
-/// Whether document.open() aborted the parser that a navigation that loads the document was to create.
-pub const DOCUMENT_OPEN_NAVIGATION_PARSER_WAS_ABORTED: u8 = 1 << 3;
-/// Whether a link element whose node document is the document has had the expect link type, see html/link.rs.
-pub const DOCUMENT_OPEN_HAS_EXPECT_LINK: u8 = 1 << 4;
-/// Whether the page ever gave the compositor a keyboard scroll state made from the document, which changes of its tree
-/// may have to invalidate. Only the active document of a top-level traversable has one.
-pub const DOCUMENT_OPEN_HAS_HAD_KEYBOARD_SCROLL_STATE: u8 = 1 << 5;
-/// Whether an SVG element that describes a paint server or a filter was ever inserted in the document. Its insertion
-/// steps set this before those of the elements inside it. Removing the element leaves the bit set.
-pub const DOCUMENT_OPEN_HAS_HAD_SVG_PAINT_RESOURCE: u8 = 1 << 6;
+libsnapshot_rust::state_bits! {
+    pub struct DocumentOpenFlags: u8 {
+        /// Whether a nested document.write() went past the limit of nested writes, which suppresses further writes until the
+        /// outermost one returns.
+        pub DOCUMENT_OPEN_WRITE_LIMIT_REACHED = 0, quiet "DocumentLoads";
+        /// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#iframe-load-in-progress
+        pub DOCUMENT_OPEN_IFRAME_LOAD_IN_PROGRESS = 1, quiet "DocumentLoads";
+        /// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#mute-iframe-load
+        pub DOCUMENT_OPEN_MUTE_IFRAME_LOAD = 2, quiet "DocumentLoads";
+        /// Whether document.open() aborted the parser that a navigation that loads the document was to create.
+        pub DOCUMENT_OPEN_NAVIGATION_PARSER_WAS_ABORTED = 3, made_again "there is no pending navigation parser";
+        /// Whether a link element whose node document is the document has had the expect link type, see html/link.rs.
+        pub DOCUMENT_OPEN_HAS_EXPECT_LINK = 4, made_again "from the link elements";
+        /// Whether the page ever gave the compositor a keyboard scroll state made from the document, which changes of its tree
+        /// may have to invalidate. Only the active document of a top-level traversable has one.
+        pub DOCUMENT_OPEN_HAS_HAD_KEYBOARD_SCROLL_STATE = 5,
+            made_again "the compositor receives fresh keyboard scroll state";
+        /// Whether an SVG element that describes a paint server or a filter was ever inserted in the document. Its insertion
+        /// steps set this before those of the elements inside it. Removing the element leaves the bit set.
+        pub DOCUMENT_OPEN_HAS_HAD_SVG_PAINT_RESOURCE = 6, made_again "from SVG paint servers and filters";
+    }
+}
 
 // The values of a document's visibility state, which C++ sets, laid out as Bindings::DocumentVisibilityState.
 // https://html.spec.whatwg.org/multipage/interaction.html#visibility-state
@@ -821,112 +846,126 @@ pub const DOCUMENT_VISIBILITY_STATE_HIDDEN: u8 = 1;
 // The flags of a document's core that concern its style engine, a bit each in its style flags byte, which C++ keeps but
 // where noted.
 
-/// Whether the document's style engine may have deferred a style change transaction for a geometry read, which the
-/// DOM's mutations consume first, see DOM::Document::flush_deferred_style_change_event(). C++ keeps it as the style
-/// engine's state of it changes.
-pub const DOCUMENT_STYLE_MAY_HAVE_DEFERRED_STYLE_CHANGE_EVENT: u8 = 1 << 0;
-/// Whether the document is in quirks mode, where its IDs and classes match without their ASCII case.
-/// https://dom.spec.whatwg.org/#concept-document-quirks
-pub const DOCUMENT_STYLE_IN_QUIRKS_MODE: u8 = 1 << 1;
-/// Whether the document's top layer contains an element, which Rust keeps, see top_layer.rs, so that C++ reads the top
-/// layer only where it has members, such as as an element is removed.
-/// https://drafts.csswg.org/css-position-4/#document-top-layer
-pub const DOCUMENT_STYLE_HAS_TOP_LAYER_ELEMENTS: u8 = 1 << 2;
-/// Whether an element with auto directionality, such as a dir=auto or bdi element, has ever been connected in the
-/// document, which C++ sets as it finds one. It is never cleared. Without one, the text that joins or leaves the
-/// document decides no element's directionality.
-pub const DOCUMENT_STYLE_HAS_ELEMENT_WITH_AUTO_DIRECTIONALITY: u8 = 1 << 3;
-/// Whether the document's style engine has noted arrivals it has yet to take in, and no children wait to arrive in a
-/// display:none subtree, which C++ keeps as the style engine's state of either changes. Under it, a node that waits to
-/// arrive with its parent element needs no arrival of its own recorded.
-pub const DOCUMENT_STYLE_NOTES_ARRIVALS_WITHOUT_WAITING_CHILDREN: u8 = 1 << 4;
-/// Whether the boundary events of a pointer have targeted a node of the document. It is never cleared. The removal of a
-/// node of the document then runs the C++ steps that move such a target to its nearest connected ancestor.
-pub const DOCUMENT_STYLE_HAS_HAD_POINTER_BOUNDARY_TARGET: u8 = 1 << 5;
-/// Whether a text node of the document holds spelling markers, whose ::spelling-error highlights its style then
-/// computes, which Rust keeps, see editing/spelling.rs.
-pub const DOCUMENT_STYLE_HAS_SPELLING_MARKERS: u8 = 1 << 6;
-/// Whether the spellchecker or the writing suggestions of the document follow the caret, so that C++ tells them of a
-/// selection change, which Rust keeps, see editing/document_editing.rs.
-pub const DOCUMENT_STYLE_EDITING_FOLLOWS_CARET: u8 = 1 << 7;
+libsnapshot_rust::state_bits! {
+    pub struct DocumentStyleFlags: u8 {
+        /// Whether the document's style engine may have deferred a style change transaction for a geometry read, which the
+        /// DOM's mutations consume first, see DOM::Document::flush_deferred_style_change_event(). C++ keeps it as the style
+        /// engine's state of it changes.
+        pub DOCUMENT_STYLE_MAY_HAVE_DEFERRED_STYLE_CHANGE_EVENT = 0, quiet "StyleChanges";
+        /// Whether the document is in quirks mode, where its IDs and classes match without their ASCII case. C++ keeps it as
+        /// the document's mode changes.
+        /// https://dom.spec.whatwg.org/#concept-document-quirks
+        pub DOCUMENT_STYLE_IN_QUIRKS_MODE = 1, saved "quirks mode";
+        /// Whether the document's top layer contains an element, which Rust keeps, see top_layer.rs, so that C++ reads the top
+        /// layer only where it has members, such as as an element is removed.
+        /// https://drafts.csswg.org/css-position-4/#document-top-layer
+        pub DOCUMENT_STYLE_HAS_TOP_LAYER_ELEMENTS = 2, made_again "from the top layer";
+        /// Whether an element with auto directionality, such as a dir=auto or bdi element, has ever been connected in the
+        /// document, which C++ sets as it finds one. It is never cleared. Without one, the text that joins or leaves the
+        /// document decides no element's directionality.
+        pub DOCUMENT_STYLE_HAS_ELEMENT_WITH_AUTO_DIRECTIONALITY = 3, made_again "from elements with auto directionality";
+        /// Whether the document's style engine has noted arrivals it has yet to take in, and no children wait to arrive in a
+        /// display:none subtree, which C++ keeps as the style engine's state of either changes. Under it, a node that waits to
+        /// arrive with its parent element needs no arrival of its own recorded.
+        pub DOCUMENT_STYLE_NOTES_ARRIVALS_WITHOUT_WAITING_CHILDREN = 4,
+            made_again "the style engine starts with an empty tree";
+        /// Whether the boundary events of a pointer have targeted a node of the document. It is never cleared. The removal of a
+        /// node of the document then runs the C++ steps that move such a target to its nearest connected ancestor.
+        pub DOCUMENT_STYLE_HAS_HAD_POINTER_BOUNDARY_TARGET = 5, made_again "pointer targets end with the old page";
+        /// Whether a text node of the document holds spelling markers, whose ::spelling-error highlights its style then
+        /// computes, which Rust keeps, see editing/spelling.rs.
+        pub DOCUMENT_STYLE_HAS_SPELLING_MARKERS = 6, made_again "spell checking runs again";
+        /// Whether the spellchecker or the writing suggestions of the document follow the caret, so that C++ tells them of a
+        /// selection change, which Rust keeps, see editing/document_editing.rs.
+        pub DOCUMENT_STYLE_EDITING_FOLLOWS_CARET = 7, made_again "editing services resume with the caret";
+    }
+}
 
 // The flags of a document's core that say what of its highlights is stale, a bit each, see document_highlights.rs.
 
-/// The elements whose ::selection style the selection affects are to be found again, which C++ sets as well.
-pub const DOCUMENT_HIGHLIGHT_SELECTION_STYLE_NEEDS_UPDATE: u16 = 1 << 0;
-/// The elements whose ::search-text style the find-in-page matches affect are to be found again.
-pub const DOCUMENT_HIGHLIGHT_SEARCH_TEXT_STYLE_NEEDS_UPDATE: u16 = 1 << 1;
-/// The elements whose ::spelling-error style the spelling markers affect are to be found again.
-pub const DOCUMENT_HIGHLIGHT_SPELLING_ERROR_STYLE_NEEDS_UPDATE: u16 = 1 << 2;
-/// The elements whose ::highlight() style the custom highlights affect are to be found again, which C++ sets as well.
-pub const DOCUMENT_HIGHLIGHT_CUSTOM_STYLE_NEEDS_UPDATE: u16 = 1 << 3;
+libsnapshot_rust::state_bits! {
+    pub struct DocumentHighlightFlags: u16 {
+        /// The elements whose ::selection style the selection affects are to be found again, which C++ sets as well.
+        pub DOCUMENT_HIGHLIGHT_SELECTION_STYLE_NEEDS_UPDATE = 0, made_again "compute selection style";
+        /// The elements whose ::search-text style the find-in-page matches affect are to be found again.
+        pub DOCUMENT_HIGHLIGHT_SEARCH_TEXT_STYLE_NEEDS_UPDATE = 1, made_again "find in page ends";
+        /// The elements whose ::spelling-error style the spelling markers affect are to be found again.
+        pub DOCUMENT_HIGHLIGHT_SPELLING_ERROR_STYLE_NEEDS_UPDATE = 2, made_again "spell checking runs again";
+        /// The elements whose ::highlight() style the custom highlights affect are to be found again, which C++ sets as well.
+        pub DOCUMENT_HIGHLIGHT_CUSTOM_STYLE_NEEDS_UPDATE = 3, made_again "compute custom highlight styles";
+        /// The style engine keeps the ::selection styles of some elements.
+        pub(super) DOCUMENT_HIGHLIGHT_SELECTION_STYLE_IS_OBSERVED = 4, made_again "style records selection observers";
+        /// The style engine keeps the ::search-text styles of some elements.
+        pub(super) DOCUMENT_HIGHLIGHT_SEARCH_TEXT_STYLE_IS_OBSERVED = 5, made_again "style records search observers";
+        /// The style engine keeps the ::spelling-error styles of some elements.
+        pub(super) DOCUMENT_HIGHLIGHT_SPELLING_ERROR_STYLE_IS_OBSERVED = 6,
+            made_again "style records spelling observers";
+        /// The style engine keeps the ::highlight() styles of some elements.
+        pub(super) DOCUMENT_HIGHLIGHT_CUSTOM_STYLE_IS_OBSERVED = 7, made_again "style records highlight observers";
+        /// The elements whose ::highlight() style the custom highlights affect were found from a StaticRange, which a change to
+        /// the character data of the document can make valid or invalid.
+        pub DOCUMENT_HIGHLIGHT_CUSTOM_OBSERVERS_READ_STATIC_RANGES = 8,
+            made_again "from the ranges of custom highlights";
+        /// The boxes that the selection paints through are to be found again, which C++ sets.
+        pub DOCUMENT_HIGHLIGHT_SELECTION_STATES_ARE_STALE = 9, made_again "layout finds selection boxes";
+        /// The boxes that the find-in-page matches paint through are to be found again.
+        pub(super) DOCUMENT_HIGHLIGHT_SEARCH_TEXT_STATES_ARE_STALE = 10, made_again "find in page ends";
+        /// The boxes that the spelling errors paint through are to be found again.
+        pub(super) DOCUMENT_HIGHLIGHT_SPELLING_ERROR_STATES_ARE_STALE = 11,
+            made_again "layout finds spelling error boxes";
+        /// The boxes that the custom highlights paint through are to be found again.
+        pub(super) DOCUMENT_HIGHLIGHT_CUSTOM_STATES_ARE_STALE = 12, made_again "layout finds custom highlight boxes";
+        /// The highlight registry of the document has a custom highlight.
+        pub DOCUMENT_HIGHLIGHT_HAS_CUSTOM_HIGHLIGHTS = 13, made_again "from the highlight registry";
+        /// The highlight registry of the document has a custom highlight with a range.
+        pub(super) DOCUMENT_HIGHLIGHT_HAS_CUSTOM_RANGES = 14, made_again "from the registered ranges";
+    }
+}
+
 pub(super) const DOCUMENT_HIGHLIGHT_ALL_STYLES_NEED_UPDATE: u16 = DOCUMENT_HIGHLIGHT_SELECTION_STYLE_NEEDS_UPDATE
     | DOCUMENT_HIGHLIGHT_SEARCH_TEXT_STYLE_NEEDS_UPDATE
     | DOCUMENT_HIGHLIGHT_SPELLING_ERROR_STYLE_NEEDS_UPDATE
     | DOCUMENT_HIGHLIGHT_CUSTOM_STYLE_NEEDS_UPDATE;
-/// The style engine keeps the ::selection styles of some elements.
-pub(super) const DOCUMENT_HIGHLIGHT_SELECTION_STYLE_IS_OBSERVED: u16 = 1 << 4;
-/// The style engine keeps the ::search-text styles of some elements.
-pub(super) const DOCUMENT_HIGHLIGHT_SEARCH_TEXT_STYLE_IS_OBSERVED: u16 = 1 << 5;
-/// The style engine keeps the ::spelling-error styles of some elements.
-pub(super) const DOCUMENT_HIGHLIGHT_SPELLING_ERROR_STYLE_IS_OBSERVED: u16 = 1 << 6;
-/// The style engine keeps the ::highlight() styles of some elements.
-pub(super) const DOCUMENT_HIGHLIGHT_CUSTOM_STYLE_IS_OBSERVED: u16 = 1 << 7;
-/// The elements whose ::highlight() style the custom highlights affect were found from a StaticRange, which a change to
-/// the character data of the document can make valid or invalid.
-pub const DOCUMENT_HIGHLIGHT_CUSTOM_OBSERVERS_READ_STATIC_RANGES: u16 = 1 << 8;
-/// The boxes that the selection paints through are to be found again, which C++ sets.
-pub const DOCUMENT_HIGHLIGHT_SELECTION_STATES_ARE_STALE: u16 = 1 << 9;
-/// The boxes that the find-in-page matches paint through are to be found again.
-pub(super) const DOCUMENT_HIGHLIGHT_SEARCH_TEXT_STATES_ARE_STALE: u16 = 1 << 10;
-/// The boxes that the spelling errors paint through are to be found again.
-pub(super) const DOCUMENT_HIGHLIGHT_SPELLING_ERROR_STATES_ARE_STALE: u16 = 1 << 11;
-/// The boxes that the custom highlights paint through are to be found again.
-pub(super) const DOCUMENT_HIGHLIGHT_CUSTOM_STATES_ARE_STALE: u16 = 1 << 12;
-/// The highlight registry of the document has a custom highlight.
-pub const DOCUMENT_HIGHLIGHT_HAS_CUSTOM_HIGHLIGHTS: u16 = 1 << 13;
-/// The highlight registry of the document has a custom highlight with a range.
-pub(super) const DOCUMENT_HIGHLIGHT_HAS_CUSTOM_RANGES: u16 = 1 << 14;
 
-/// The flags of a document's core that concern its loading, a bit each in its loading flags byte.
-#[repr(u8)]
-#[derive(Clone, Copy)]
-pub enum DocumentLoadingFlag {
-    /// https://html.spec.whatwg.org/multipage/document-lifecycle.html#page-showing
-    PageShowing = 1 << 0,
-    /// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#print-when-loaded
-    PrintWhenLoaded = 1 << 1,
-    /// https://html.spec.whatwg.org/multipage/dom.html#is-initial-about:blank
-    IsInitialAboutBlank = 1 << 2,
-    /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#active-parser-was-aborted
-    ActiveParserWasAborted = 1 << 3,
-    /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#scripts-may-run-for-the-newly-created-document
-    ReadyToRunScripts = 1 << 4,
-    /// Whether a navigation that loads the document will create its parser, but hasn't yet.
-    NavigationParserIsPending = 1 << 5,
-    /// https://dom.spec.whatwg.org/#document-allow-declarative-shadow-roots
-    AllowDeclarativeShadowRoots = 1 << 6,
-    XmlParserActive = 1 << 7,
+libsnapshot_rust::state_bits! {
+    /// The flags of a document's core that concern its loading, a bit each in its loading flags byte.
+    #[repr(u8)]
+    #[derive(Clone, Copy)]
+    pub enum DocumentLoadingFlag: u8 {
+        /// https://html.spec.whatwg.org/multipage/document-lifecycle.html#page-showing
+        PageShowing = 1 << 0, saved "page showing";
+        /// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#print-when-loaded
+        PrintWhenLoaded = 1 << 1, quiet "DocumentLoads";
+        /// https://html.spec.whatwg.org/multipage/dom.html#is-initial-about:blank
+        IsInitialAboutBlank = 1 << 2, saved "is initial about:blank";
+        /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#active-parser-was-aborted
+        ActiveParserWasAborted = 1 << 3, saved "active parser was aborted";
+        /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#scripts-may-run-for-the-newly-created-document
+        ReadyToRunScripts = 1 << 4, saved "ready to run scripts";
+        /// Whether a navigation that loads the document will create its parser, but hasn't yet.
+        NavigationParserIsPending = 1 << 5, quiet "DocumentLoads";
+        /// https://dom.spec.whatwg.org/#document-allow-declarative-shadow-roots
+        AllowDeclarativeShadowRoots = 1 << 6, saved "allow declarative shadow roots";
+        XmlParserActive = 1 << 7, quiet "DocumentLoads";
+    }
 }
 
-#[repr(u8)]
-#[derive(Clone, Copy)]
-pub enum DocumentLifecycleFlag {
-    /// https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-loaded
-    IsCompletelyLoaded = 1 << 0,
-    /// https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document
-    HasBeenDestroyed = 1 << 1,
-    /// Whether the salvageable state of the document is false.
-    /// https://html.spec.whatwg.org/multipage/document-lifecycle.html#concept-document-salvageable
-    IsUnsalvageable = 1 << 2,
-    /// Whether the document completely loaded without a node navigable, whose steps wait for one.
-    CompletelyLoadedIsDeferred = 1 << 3,
-    /// https://html.spec.whatwg.org/multipage/semantics.html#will-declaratively-refresh
-    WillDeclarativelyRefresh = 1 << 4,
-    /// https://html.spec.whatwg.org/multipage/parsing.html#parser-cannot-change-the-mode-flag
-    ParserCannotChangeTheMode = 1 << 5,
-    /// https://dom.spec.whatwg.org/#concept-document-limited-quirks
-    InLimitedQuirksMode = 1 << 6,
+libsnapshot_rust::state_bits! {
+    #[repr(u16)]
+    #[derive(Clone, Copy)]
+    pub enum DocumentLifecycleFlag: u16 {
+        /// https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-loaded
+        IsCompletelyLoaded = 1 << 0, saved "completely loaded";
+        /// https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document
+        HasBeenDestroyed = 1 << 1, saved "has been destroyed";
+        /// Whether the salvageable state of the document is false.
+        /// https://html.spec.whatwg.org/multipage/document-lifecycle.html#concept-document-salvageable
+        IsUnsalvageable = 1 << 2, saved "unsalvageable";
+        /// Whether the document completely loaded without a node navigable, whose steps wait for one.
+        CompletelyLoadedIsDeferred = 1 << 3, quiet "DocumentLoads";
+        /// https://html.spec.whatwg.org/multipage/semantics.html#will-declaratively-refresh
+        WillDeclarativelyRefresh = 1 << 4, saved "will declaratively refresh";
+    }
 }
 
 #[repr(u8)]
@@ -1058,6 +1097,7 @@ pub struct DocumentCore {
     /// The document's editing history, spellchecker and writing suggestions, see editing/document_editing.rs.
     editing: DocumentEditingField,
     /// What the document knows of the animations associated with its elements.
+    #[snapshot(in_part = "CssAnimations: animations with events to come")]
     animations: DocumentAnimationsField,
     /// The state of the steps of "the end" that run for the document, see html/the_end.rs.
     parser_end_state: EndStateField,
@@ -1110,6 +1150,7 @@ pub struct DocumentCore {
     /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#target-element
     target_element: NodeMember,
     /// The node that the mouse hovers, as the boundary events of the mouse moved to it.
+    #[snapshot(made_again = "pointer targets end with the old page")]
     hovered_node: NodeMember,
     /// https://html.spec.whatwg.org/multipage/semantics.html#pragma-set-default-language
     pragma_set_default_language: OptionalStringField,
@@ -1141,11 +1182,15 @@ pub struct DocumentCore {
     /// https://drafts.csswg.org/css-view-transitions-1/#additions-to-document
     view_transitions: ForeignCellMember,
     /// See Bindings/Rust/src/css/image_resources.rs.
+    #[snapshot(made_again = "the image loads again")]
     css_image_resources: ForeignCellMember,
     /// See Bindings/Rust/src/html/shared_resource_request.rs.
+    #[snapshot(made_again = "the image loads again")]
     shared_resource_requests: ForeignCellMember,
     /// See Bindings/Rust/src/svg/resource_document.rs.
+    #[snapshot(made_again = "the elements that refer to the files load them again")]
     svg_resource_documents: ForeignCellMember,
+    #[snapshot(made_again = "the icon loads again")]
     favicons: ForeignCellMember,
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
     browsing_context: BrowsingContextMember,
@@ -1217,6 +1262,7 @@ pub struct DocumentCore {
     /// Bindings/Rust/src/dom/adopted_style_sheets.rs.
     adopted_style_sheets: WrappableMember,
     /// https://html.spec.whatwg.org/multipage/images.html#list-of-available-images
+    #[snapshot(made_again = "the image loads again")]
     available_images: AvailableImagesField,
     /// The shadow roots of the document, see document_shadow_roots.rs.
     #[gc(untraced = "the document holds its shadow roots weakly")]
@@ -1267,16 +1313,21 @@ pub struct DocumentCore {
     window_is_taken_over_after_unload: Cell<bool>,
     needs_to_call_page_did_load: Cell<bool>,
     /// Whether the event loop has updated the rendering of the document.
+    #[snapshot(made_again = "style and layout run again")]
     has_been_rendered: Cell<bool>,
+    #[snapshot(in_part = "GivenHandles: last video frame request callback identifier")]
     video_frame_request_callback_identifier: Cell<u32>,
     /// Whether the document had a body element as the children of its html element last changed.
     had_body_element: Cell<bool>,
     /// Whether a scroll container of the document snapped its scroll, so that there may be snap areas. Never cleared.
+    #[snapshot(made_again = "style and layout run again")]
     pub(crate) may_have_scroll_snap_areas: Cell<bool>,
     /// Whether a layout tree was built since the document last had none.
+    #[snapshot(made_again = "style and layout run again")]
     pub(crate) has_paint_state: Cell<bool>,
     /// Whether an image box of the last layout update was handed an image that was already there, so that it lays out
     /// again.
+    #[snapshot(made_again = "style and layout run again")]
     pub(crate) owed_image_arrived: Cell<bool>,
     /// The DOCUMENT_STYLE_UPDATE_* flags.
     style_update_flags: Cell<u8>,
@@ -1284,6 +1335,7 @@ pub struct DocumentCore {
     invalidated_viewport_axes: Cell<u8>,
     /// Whether the page is dark as it is, as force dark last saw it.
     #[gc(untraced = "a darkness holds no cells")]
+    #[snapshot(made_again = "style and layout run again")]
     pub(crate) page_darkness: Cell<PageDarkness>,
     /// https://html.spec.whatwg.org/multipage/dom.html#concept-document-internal-ancestor-origin-objects-list
     #[gc(untraced = "an origin holds no cells")]
@@ -2097,11 +2149,11 @@ impl DocumentCore {
 
     #[inline(always)]
     pub(crate) fn has_lifecycle_flag(&self, flag: DocumentLifecycleFlag) -> bool {
-        self.lifecycle_flags.get() & flag as u8 != 0
+        self.lifecycle_flags.get() & flag as u16 != 0
     }
 
     pub(crate) fn set_lifecycle_flag(&self, flag: DocumentLifecycleFlag, value: bool) {
-        let flag = flag as u8;
+        let flag = flag as u16;
         let flags = self.lifecycle_flags.get();
         self.lifecycle_flags
             .set(if value { flags | flag } else { flags & !flag });
@@ -2446,6 +2498,14 @@ impl DocumentCore {
         identifier
     }
 
+    pub(super) fn last_video_frame_request_callback_identifier(&self) -> u32 {
+        self.video_frame_request_callback_identifier.get()
+    }
+
+    pub(super) fn restore_last_video_frame_request_callback_identifier(&self, identifier: u32) {
+        self.video_frame_request_callback_identifier.set(identifier);
+    }
+
     pub(crate) fn set_picture_in_picture_element(&self, element: Option<NodeRef>) {
         self.picture_in_picture_element
             .set(element.map(|element| element.pointer()));
@@ -2665,43 +2725,53 @@ impl CppNodeFlags {
     }
 }
 
-/// Whether an element or Text node holds an assigned slot, see NodeRef::set_assigned_slot().
-pub(crate) const CPP_NODE_HAS_ASSIGNED_SLOT: u8 = 1 << 2;
-/// Whether the node is inside a blocking wheel event handler, see blocking_wheel_handlers.rs.
-pub(crate) const CPP_NODE_INSIDE_BLOCKING_WHEEL_EVENT_HANDLER: u8 = 1 << 3;
-/// Whether the node and its subtree wait to arrive in the style engine, see DOM::Node::style_arrival_pending().
-pub(crate) const CPP_NODE_STYLE_ARRIVAL_PENDING: u8 = 1 << 4;
-/// Whether a shadow-including descendant waits to arrive, see DOM::Node::descendant_style_arrival_pending().
-pub(crate) const CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING: u8 = 1 << 5;
-/// Whether the children of an element in a display:none subtree wait to arrive after it, see
-/// DOM::Node::child_style_arrivals_wait().
-pub(crate) const CPP_NODE_CHILD_STYLE_ARRIVALS_WAIT: u8 = 1 << 6;
+libsnapshot_rust::state_bits! {
+    pub struct CppNodeStateFlags: u8 {
+        /// Whether an element or Text node holds an assigned slot, see NodeRef::set_assigned_slot().
+        pub(crate) CPP_NODE_HAS_ASSIGNED_SLOT = 2, made_again "assign slots in the connecting pass";
+        /// Whether the node is inside a blocking wheel event handler, see blocking_wheel_handlers.rs.
+        pub(crate) CPP_NODE_INSIDE_BLOCKING_WHEEL_EVENT_HANDLER = 3,
+            made_again "from blocking wheel listeners on ancestors";
+        /// Whether the node and its subtree wait to arrive in the style engine, see DOM::Node::style_arrival_pending().
+        pub(crate) CPP_NODE_STYLE_ARRIVAL_PENDING = 4, made_again "rebuild the style tree";
+        /// Whether a shadow-including descendant waits to arrive, see DOM::Node::descendant_style_arrival_pending().
+        pub(crate) CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING = 5, made_again "rebuild the style tree";
+        /// Whether the children of an element in a display:none subtree wait to arrive after it, see
+        /// DOM::Node::child_style_arrivals_wait().
+        pub(crate) CPP_NODE_CHILD_STYLE_ARRIVALS_WAIT = 6, made_again "rebuild the style tree";
+    }
+}
 
 // The flags of a node's core, a bit each in its flags byte, which C++ reads and writes as well.
 
-/// Whether the node is connected.
-/// https://dom.spec.whatwg.org/#connected
-pub const NODE_IS_CONNECTED: u8 = 1 << 0;
-/// Whether the node is in an editable subtree, see editability.rs.
-pub const NODE_IN_EDITABLE_SUBTREE: u8 = 1 << 1;
-/// Whether the node's registered observer list, see mutation_observers.rs, holds any registered observer,
-/// transient or not.
-/// https://dom.spec.whatwg.org/#registered-observer-list
-pub const NODE_HAS_REGISTERED_OBSERVERS: u8 = 1 << 2;
-/// Whether the node is a shadow root whose mode is "closed", which is set as the shadow root is made, and never
-/// changes.
-/// https://dom.spec.whatwg.org/#shadowroot-mode
-pub const NODE_IS_CLOSED_SHADOW_ROOT: u8 = 1 << 3;
-/// Whether the node has joined a connected tree in an insertion that has yet to run the insertion steps or the
-/// post-connection steps with it, see insert.rs. A node that leaves a connected tree loses the flag.
-pub const NODE_AWAITS_CONNECTION_STEPS: u8 = 1 << 4;
-/// Whether the node is a Text node that holds the value of a password input.
-pub const NODE_IS_PASSWORD_INPUT_TEXT: u8 = 1 << 5;
-/// Whether the node is a source element that was inserted into its picture parent and hasn't been removed from it
-/// since, see source.rs.
-pub const NODE_IS_SOURCE_IN_PICTURE: u8 = 1 << 6;
-/// Whether the node is a Text node that holds spelling markers, which Rust keeps, see editing/spelling.rs.
-pub const NODE_HAS_SPELLING_MARKERS: u8 = 1 << 7;
+libsnapshot_rust::state_bits! {
+    pub struct NodeFlags: u8 {
+        /// Whether the node is connected.
+        /// https://dom.spec.whatwg.org/#connected
+        pub NODE_IS_CONNECTED = 0, made_again "from the root of the tree";
+        /// Whether the node is in an editable subtree, see editability.rs.
+        pub NODE_IN_EDITABLE_SUBTREE = 1,
+            made_again "from contenteditable and the separately saved document design mode";
+        /// Whether the node's registered observer list, see mutation_observers.rs, holds any registered observer,
+        /// transient or not.
+        /// https://dom.spec.whatwg.org/#registered-observer-list
+        pub NODE_HAS_REGISTERED_OBSERVERS = 2, made_again "from registered observers";
+        /// Whether the node is a shadow root whose mode is "closed", which is set as the shadow root is made, and never
+        /// changes.
+        /// https://dom.spec.whatwg.org/#shadowroot-mode
+        pub NODE_IS_CLOSED_SHADOW_ROOT = 3, saved "closed shadow root";
+        /// Whether the node has joined a connected tree in an insertion that has yet to run the insertion steps or the
+        /// post-connection steps with it, see insert.rs. A node that leaves a connected tree loses the flag.
+        pub NODE_AWAITS_CONNECTION_STEPS = 4, quiet "StepRuns ConnectionSteps";
+        /// Whether the node is a Text node that holds the value of a password input.
+        pub NODE_IS_PASSWORD_INPUT_TEXT = 5, made_again "rebuild the password input shadow tree";
+        /// Whether the node is a source element that was inserted into its picture parent and hasn't been removed from it
+        /// since, see source.rs.
+        pub NODE_IS_SOURCE_IN_PICTURE = 6, made_again "from the parent picture element";
+        /// Whether the node is a Text node that holds spelling markers, which Rust keeps, see editing/spelling.rs.
+        pub NODE_HAS_SPELLING_MARKERS = 7, made_again "spell checking runs again";
+    }
+}
 
 /// The type of a node, laid out as C++'s DOM::NodeType, which is what C++ sees it as.
 /// https://dom.spec.whatwg.org/#dom-node-nodetype

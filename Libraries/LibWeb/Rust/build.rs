@@ -9,7 +9,7 @@ use std::error::Error;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
-use ladybird_build_support::{generate_ffi_header, generate_ffi_header_strict, rerun_if_changed_recursively};
+use ladybird_build_support::rerun_if_changed_recursively;
 
 fn expose_css_pixel_types_as_web_types(config: &mut cbindgen::Config) {
     for (rust_name, cpp_name) in [
@@ -515,7 +515,18 @@ fn generate_rust_sources(manifest_dir: &Path, out_dir: &Path) -> Result<(), Box<
 
 /// Generates the headers that C++ includes to call the crate.
 #[allow(dead_code, reason = "only the build script of ffi_headers generates the headers")]
-pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), Box<dyn Error>> {
+pub fn generate_ffi_headers(
+    manifest_dir: &Path,
+    out_dir: &Path,
+    sources_for_cbindgen: impl Fn(&[PathBuf]) -> Vec<PathBuf>,
+) -> Result<(), Box<dyn Error>> {
+    let generate_ffi_header = |config, sources: &[PathBuf], output: &Path, header: &Path| {
+        ladybird_build_support::generate_ffi_header(config, &sources_for_cbindgen(sources), output, header);
+    };
+    let generate_ffi_header_strict = |config, sources: &[PathBuf], output: &Path, header: &Path| {
+        ladybird_build_support::generate_ffi_header_strict(config, &sources_for_cbindgen(sources), output, header);
+    };
+
     for input in ["build.rs", "cbindgen.toml", "src"] {
         rerun_if_changed_recursively(&manifest_dir.join(input));
     }

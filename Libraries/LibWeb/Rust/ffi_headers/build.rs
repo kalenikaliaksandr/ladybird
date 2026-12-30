@@ -8,6 +8,8 @@ use std::env;
 use std::error::Error;
 use std::path::PathBuf;
 
+mod state_bits;
+
 #[allow(dead_code)]
 #[path = "../build.rs"]
 mod libweb_rust_build;
@@ -40,5 +42,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     libmediaclient_rust_build::generate_ffi_header(&libraries_directory.join("LibMediaClient/Rust"), &out_dir);
     libscreencapture_rust_build::generate_ffi_header(&libraries_directory.join("LibScreenCapture/Rust"), &out_dir);
     libweb_css_parser_build::generate_selector_pseudo_types(&libweb_directory.join("CSS/Parser/Rust"), &out_dir)?;
-    libweb_rust_build::generate_ffi_headers(libweb_rust_directory, &out_dir)
+    libweb_rust_build::generate_ffi_headers(libweb_rust_directory, &out_dir, |sources| {
+        sources
+            .iter()
+            .map(|path| state_bits::expand(path, libweb_rust_directory, &out_dir))
+            .collect()
+    })
 }

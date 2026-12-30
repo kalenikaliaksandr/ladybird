@@ -59,26 +59,30 @@ use crate::html::text_control::text_control_core;
 use crate::stage::MainThread;
 use crate::stage::OnMainThread;
 
-/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-being-missing
-pub const VALIDITY_VALUE_MISSING: u16 = 1 << 0;
-/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-a-type-mismatch
-pub const VALIDITY_TYPE_MISMATCH: u16 = 1 << 1;
-/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-a-pattern-mismatch
-pub const VALIDITY_PATTERN_MISMATCH: u16 = 1 << 2;
-/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-being-too-long
-pub const VALIDITY_TOO_LONG: u16 = 1 << 3;
-/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-being-too-short
-pub const VALIDITY_TOO_SHORT: u16 = 1 << 4;
-/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-an-underflow
-pub const VALIDITY_RANGE_UNDERFLOW: u16 = 1 << 5;
-/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-an-overflow
-pub const VALIDITY_RANGE_OVERFLOW: u16 = 1 << 6;
-/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-a-step-mismatch
-pub const VALIDITY_STEP_MISMATCH: u16 = 1 << 7;
-/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-bad-input
-pub const VALIDITY_BAD_INPUT: u16 = 1 << 8;
-/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-a-custom-error
-pub const VALIDITY_CUSTOM_ERROR: u16 = 1 << 9;
+libsnapshot_rust::state_bits! {
+    pub struct ValidityFlags: u16 {
+        /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-being-missing
+        pub VALIDITY_VALUE_MISSING = 0, saved "valueMissing";
+        /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-a-type-mismatch
+        pub VALIDITY_TYPE_MISMATCH = 1, saved "typeMismatch";
+        /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-a-pattern-mismatch
+        pub VALIDITY_PATTERN_MISMATCH = 2, saved "patternMismatch";
+        /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-being-too-long
+        pub VALIDITY_TOO_LONG = 3, saved "tooLong";
+        /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-being-too-short
+        pub VALIDITY_TOO_SHORT = 4, saved "tooShort";
+        /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-an-underflow
+        pub VALIDITY_RANGE_UNDERFLOW = 5, saved "rangeUnderflow";
+        /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-an-overflow
+        pub VALIDITY_RANGE_OVERFLOW = 6, saved "rangeOverflow";
+        /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-a-step-mismatch
+        pub VALIDITY_STEP_MISMATCH = 7, saved "stepMismatch";
+        /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-bad-input
+        pub VALIDITY_BAD_INPUT = 8, saved "badInput";
+        /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-a-custom-error
+        pub VALIDITY_CUSTOM_ERROR = 9, saved "customError";
+    }
+}
 /// Every VALIDITY_* bit.
 pub const VALIDITY_ALL: u16 = (1 << 10) - 1;
 /// Asks for the checks to stop at the first constraint the element does not satisfy, for when only whether it

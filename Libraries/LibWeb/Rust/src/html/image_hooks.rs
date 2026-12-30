@@ -77,13 +77,17 @@ pub enum ImageContinuation {
 
 // The flags of an ImageContinuationState.
 
-/// https://html.spec.whatwg.org/multipage/images.html#restart-the-animation
-pub const IMAGE_CONTINUATION_RESTART_ANIMATIONS: u8 = 1 << 0;
-pub const IMAGE_CONTINUATION_MAYBE_OMIT_EVENTS: u8 = 1 << 1;
-/// Whether fetching the image delays the load event of the node document.
-pub const IMAGE_CONTINUATION_DELAYS_LOAD_EVENT: u8 = 1 << 2;
-/// Whether the request that fetches the image has "imageset" as its initiator.
-pub const IMAGE_CONTINUATION_INITIATOR_IS_IMAGESET: u8 = 1 << 3;
+libsnapshot_rust::state_bits! {
+    pub struct ImageContinuationFlags: u8 {
+        /// https://html.spec.whatwg.org/multipage/images.html#restart-the-animation
+        pub IMAGE_CONTINUATION_RESTART_ANIMATIONS = 0, saved "restart animations";
+        pub IMAGE_CONTINUATION_MAYBE_OMIT_EVENTS = 1, saved "maybe omit events";
+        /// Whether fetching the image delays the load event of the node document.
+        pub IMAGE_CONTINUATION_DELAYS_LOAD_EVENT = 2, quiet "DocumentLoads";
+        /// Whether the request that fetches the image has "imageset" as its initiator.
+        pub IMAGE_CONTINUATION_INITIATOR_IS_IMAGESET = 3, saved "initiator type is imageset";
+    }
+}
 
 /// What an ImageContinuation continues with.
 #[derive(Clone)]

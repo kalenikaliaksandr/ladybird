@@ -45,6 +45,7 @@ for cmd in \
         Meta/Linters/check_rust_address_keys.py \
         Meta/Linters/check_rust_process_wide_state.py \
         Meta/Linters/check_rust_style_value_arc.py \
+        Meta/Linters/check_state_bits.py \
         Meta/Linters/check_style.py \
         Meta/Linters/check_vcpkg.py \
         Meta/Linters/lint_executable_resources.sh \

@@ -39,16 +39,20 @@ use crate::html::select_rendering;
 use crate::html::selected_content::update_a_selects_selectedcontent;
 use crate::stage::MainThread;
 
-/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#user-validity
-pub const SELECT_USER_VALIDITY: u8 = 1 << 0;
-/// Whether the drop-down box of the select element is open.
-pub const SELECT_IS_OPEN: u8 = 1 << 1;
-/// Whether the chevron icon of the button of the select element is hidden, as its appearance is none.
-pub const SELECT_CHEVRON_ICON_HIDDEN: u8 = 1 << 2;
-/// Whether the rows of the list box of the select element are built again before style is next computed.
-pub(crate) const SELECT_LIST_BOX_UPDATE_QUEUED: u8 = 1 << 3;
-/// Whether a task that sends the items of the open drop-down box again is queued.
-pub(crate) const SELECT_PICKER_UPDATE_QUEUED: u8 = 1 << 4;
+libsnapshot_rust::state_bits! {
+    pub struct SelectFlags: u8 {
+        /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#user-validity
+        pub SELECT_USER_VALIDITY = 0, saved "user validity";
+        /// Whether the drop-down box of the select element is open.
+        pub SELECT_IS_OPEN = 1, quiet "OpenPicker";
+        /// Whether the chevron icon of the button of the select element is hidden, as its appearance is none.
+        pub SELECT_CHEVRON_ICON_HIDDEN = 2, made_again "rebuild the select shadow tree";
+        /// Whether the rows of the list box of the select element are built again before style is next computed.
+        pub(crate) SELECT_LIST_BOX_UPDATE_QUEUED = 3, quiet "EventIsQueued";
+        /// Whether a task that sends the items of the open drop-down box again is queued.
+        pub(crate) SELECT_PICKER_UPDATE_QUEUED = 4, quiet "EventIsQueued";
+    }
+}
 
 /// An index into the options of a list box that names none.
 pub(crate) const NO_LIST_BOX_INDEX: u32 = u32::MAX;

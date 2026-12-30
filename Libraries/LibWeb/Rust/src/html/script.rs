@@ -151,21 +151,25 @@ pub(crate) struct ScriptCore {
     script_text: RefCell<ak::Utf16String>,
 }
 
-/// https://html.spec.whatwg.org/multipage/scripting.html#script-force-async
-const SCRIPT_FORCE_ASYNC: u8 = 1 << 0;
-/// https://html.spec.whatwg.org/multipage/scripting.html#already-started
-const SCRIPT_ALREADY_STARTED: u8 = 1 << 1;
-/// https://html.spec.whatwg.org/multipage/scripting.html#concept-script-external
-const SCRIPT_FROM_AN_EXTERNAL_FILE: u8 = 1 << 2;
-/// https://html.spec.whatwg.org/multipage/scripting.html#ready-to-be-parser-executed
-const SCRIPT_READY_TO_BE_PARSER_EXECUTED: u8 = 1 << 3;
-/// Whether the parser is changing the children of the element.
-const SCRIPT_PARSER_IS_CHANGING_CHILDREN: u8 = 1 << 4;
-/// Whether anything but the parser ever changed the children of the element.
-const SCRIPT_CHILDREN_CHANGED_BY_API: u8 = 1 << 5;
-/// Whether script of the main world ever changed the children of the element.
-const SCRIPT_CHILDREN_CHANGED_BY_MAIN_WORLD: u8 = 1 << 6;
-const SCRIPT_FROM_DOCUMENT_SOURCE: u8 = 1 << 7;
+libsnapshot_rust::state_bits! {
+    pub struct ScriptFlags: u8 {
+        /// https://html.spec.whatwg.org/multipage/scripting.html#script-force-async
+        SCRIPT_FORCE_ASYNC = 0, saved "force async";
+        /// https://html.spec.whatwg.org/multipage/scripting.html#already-started
+        SCRIPT_ALREADY_STARTED = 1, saved "already started";
+        /// https://html.spec.whatwg.org/multipage/scripting.html#concept-script-external
+        SCRIPT_FROM_AN_EXTERNAL_FILE = 2, saved "from an external file";
+        /// https://html.spec.whatwg.org/multipage/scripting.html#ready-to-be-parser-executed
+        SCRIPT_READY_TO_BE_PARSER_EXECUTED = 3, quiet "DocumentLoads";
+        /// Whether the parser is changing the children of the element.
+        SCRIPT_PARSER_IS_CHANGING_CHILDREN = 4, quiet "DocumentLoads";
+        /// Whether anything but the parser ever changed the children of the element.
+        SCRIPT_CHILDREN_CHANGED_BY_API = 5, saved "children changed by API";
+        /// Whether script of the main world ever changed the children of the element.
+        SCRIPT_CHILDREN_CHANGED_BY_MAIN_WORLD = 6, saved "children changed by the main world";
+        SCRIPT_FROM_DOCUMENT_SOURCE = 7, saved "from document source";
+    }
+}
 
 impl Default for ScriptCore {
     fn default() -> Self {

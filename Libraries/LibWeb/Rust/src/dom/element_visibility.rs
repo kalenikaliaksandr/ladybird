@@ -675,13 +675,17 @@ pub extern "C" fn rust_dom_show_contents_of_auto_content_visibility(document: En
     }
 }
 
-/// Whether a contentvisibilityautostatechange event was fired at the element, of its CONTENT_VISIBILITY_AUTO_* flags.
-/// A task that finds the element disconnected clears them, so that the next event tells its state either way.
-const CONTENT_VISIBILITY_AUTO_NOTIFIED: u8 = 1 << 0;
-/// The skipped attribute of the last contentvisibilityautostatechange event that was fired at the element.
-const CONTENT_VISIBILITY_AUTO_NOTIFIED_SKIPPED: u8 = 1 << 1;
-/// Whether a task that fires a contentvisibilityautostatechange event at the element is queued.
-const CONTENT_VISIBILITY_AUTO_TASK_QUEUED: u8 = 1 << 2;
+libsnapshot_rust::state_bits! {
+    pub struct ContentVisibilityAutoFlags: u8 {
+        /// Whether a contentvisibilityautostatechange event was fired at the element, of its CONTENT_VISIBILITY_AUTO_* flags.
+        /// A task that finds the element disconnected clears them, so that the next event tells its state either way.
+        CONTENT_VISIBILITY_AUTO_NOTIFIED = 0, saved "content visibility auto state notified";
+        /// The skipped attribute of the last contentvisibilityautostatechange event that was fired at the element.
+        CONTENT_VISIBILITY_AUTO_NOTIFIED_SKIPPED = 1, saved "skipped at last notification";
+        /// Whether a task that fires a contentvisibilityautostatechange event at the element is queued.
+        CONTENT_VISIBILITY_AUTO_TASK_QUEUED = 2, quiet "EventIsQueued";
+    }
+}
 
 fn content_visibility_auto_state(element: NodeRef) -> u8 {
     rare_extras(element)

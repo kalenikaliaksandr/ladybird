@@ -11,6 +11,8 @@ crate-type = ["rlib"]
 [build-dependencies]
 cbindgen = { version = "0.29", default-features = false }
 ladybird_build_support = { path = "../../../../Meta/RustBuildSupport" }
+quote = "1"
+syn = { version = "2", features = ["full"] }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 
 [lints]

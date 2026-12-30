@@ -32,28 +32,34 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_SHEET_IDENTITY: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Clone, Copy)]
-pub enum NativeStyleSheetFlag {
-    Disabled = 1,
-    Alternate = 2,
-    OriginClean = 4,
-    Constructed = 8,
-    DisallowModification = 16,
-    /// Whether the sheet was injected into its document from outside of it, as by a WebExtension.
-    Injected = 32,
+libsnapshot_rust::state_bits! {
+    #[derive(Clone, Copy)]
+    pub enum NativeStyleSheetFlag: u8 {
+        Disabled = 1, saved "disabled flag";
+        Alternate = 2, saved "alternate flag";
+        OriginClean = 4, saved "origin-clean flag";
+        Constructed = 8, saved "constructed flag";
+        DisallowModification = 16, saved "disallow modification flag";
+        /// Whether the sheet was injected into its document from outside of it, as by a WebExtension.
+        Injected = 32, made_again "the document supplies injected sheets";
+    }
 }
 
 /// Where a style sheet came from.
-#[derive(Default)]
+#[derive(Default, SnapshotInParts)]
 pub struct StyleSheetSource {
     /// https://drafts.csswg.org/cssom/#concept-css-style-sheet-location
+    #[snapshot(in_part = "StyleSheetHead: location")]
     pub location: Option<Url>,
     /// https://drafts.csswg.org/cssom/#concept-css-style-sheet-stylesheet-base-url
+    #[snapshot(in_part = "StyleSheetHead: constructor base URL")]
     pub base_url: Option<Url>,
     /// The URL the import that loaded this sheet requested, before any redirect.
+    #[snapshot(refused = "a style sheet with @import")]
     pub requested_url: Option<Url>,
     /// AD-HOC: The referrer policy of the response that this style sheet was fetched from, or none if it was not
     ///         fetched.
+    #[snapshot(in_part = "StyleSheetHead: referrer policy")]
     pub fetched_referrer_policy: Option<ReferrerPolicy>,
 }
 
