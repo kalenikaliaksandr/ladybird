@@ -131,7 +131,7 @@ impl<T: SavedInterface> SnapshotField for Wrapped<T> {
 
 /// Has the walk go on to the object that script knows an object of an interface by, as it may have properties of its own
 /// although nothing else refers to it. Its record says what it is about.
-pub(super) fn refer_to_wrapper<T: Interface>(object: &Wrapped<T>, writer: &mut Writer<'_>) {
+pub(crate) fn refer_to_wrapper<T: Interface>(object: &Wrapped<T>, writer: &mut Writer<'_>) {
     if let Some(wrapper) = object.main_world_wrapper() {
         writer.enter_field("object of script");
         writer.reference(wrapper.upcast());

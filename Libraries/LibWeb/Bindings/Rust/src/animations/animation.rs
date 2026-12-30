@@ -14,7 +14,7 @@ use core::ptr::NonNull;
 
 use ak::Utf16String;
 pub(crate) use libcompositing_rust::animation_timing::{AnimationPlayState, AnimationReplaceState};
-use libcompositing_rust::animation_timing::{TimeValue, TimeValueType};
+use libcompositing_rust::animation_timing::{AnimationPlayback, TimeValue, TimeValueType};
 use libjs_rust::api::{Gc, MarkedVec, Realm, RecordedCell, ThrowCompletionOr, Trace, Value, Visitor, Vm};
 use libweb_rust::AnimationRecordRef;
 use libweb_rust::dom::bindings::EventTargetCell;
@@ -23,9 +23,10 @@ use libweb_rust::web_animations::{
     AnimationException, AnimationHooks, AnimationInterfaceKind, AnimationProcedure, AnimationRoots,
     AttachmentRangeEdgeValue, CommitStylesError, CssAnimationFlag, CssEventType, EffectRecordRef, ObjectEffect,
     PROPERTY_ID_ANIMATION_RANGE_END, PROPERTY_ID_ANIMATION_RANGE_START, PendingAnimationEvent,
-    PendingAnimationEventKind, PlaybackEventType, TimeEventType, absolutize_style_value,
+    PendingAnimationEventKind, PlaybackEventType, SavedAnimationState, TimeEventType, absolutize_style_value,
     append_pending_animation_event, attachment_range_edge_from_computed_value, commit_computed_styles,
-    numeric_type_matches_time, parse_property_value, style_value_has_relative_length,
+    numeric_type_matches_time, parse_property_value, style_value_has_relative_length, timeline_range_name_from_string,
+    timeline_range_name_to_string,
 };
 
 use libwebcommon_rust::high_resolution_time::clocks::unsafe_shared_current_time;
@@ -35,6 +36,10 @@ use super::animation_playback_event::{
     AnimationPlaybackEvent, AnimationPlaybackEventInit, time_value_as_css_numberish,
 };
 use super::animation_timeline::{AnyAnimationTimeline, timeline_object_of_record};
+use super::document_timeline::DocumentTimeline;
+use super::keyframe_effect::KeyframeEffect;
+use super::scroll_timeline::ScrollTimeline;
+use super::view_timeline::ViewTimeline;
 use crate::bindings::conversions::{ToJs, window_proxy_object};
 use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::realm_window_associated_document;
@@ -52,6 +57,7 @@ use crate::css::css_transition::CSSTransition;
 use crate::css::typed_om::reify_a_numeric_value;
 use crate::dom::event::{AnyEvent, EventInit};
 use crate::dom::event_target::dispatch;
+use crate::snapshot::prelude::*;
 
 // https://drafts.csswg.org/web-animations-2/#dictdef-timelinerangeoffset
 pub(crate) struct TimelineRangeOffset {
@@ -1135,5 +1141,311 @@ pub(crate) fn dispatch_pending_animation_event(animation: &AnimationRecordRef, e
         PendingAnimationEventKind::Css => dispatch_pending_css_event(vm, animation, event),
         PendingAnimationEventKind::Playback => dispatch_pending_playback_event(vm, animation, event),
         PendingAnimationEventKind::Time => dispatch_pending_time_event(vm, animation, event),
+    }
+}
+
+/// The unit that the times of an animation are in, by its timeline.
+#[derive(Clone, Copy)]
+enum UnitOfTimes {
+    Milliseconds,
+    Percent,
+}
+
+named_values!(UnitOfTimes {
+    UnitOfTimes::Milliseconds => "ms",
+    UnitOfTimes::Percent => "%",
+});
+
+/// https://drafts.csswg.org/web-animations-2/#typedefdef-cssnumberish
+#[derive(Snapshot)]
+struct SavedTime {
+    #[snapshot("value")]
+    value: f64,
+    #[snapshot("unit")]
+    unit: UnitOfTimes,
+}
+
+impl SavedTime {
+    fn of(time: TimeValue) -> Self {
+        Self {
+            value: time.value,
+            unit: match time.r#type {
+                TimeValueType::Milliseconds => UnitOfTimes::Milliseconds,
+                TimeValueType::Percentage => UnitOfTimes::Percent,
+            },
+        }
+    }
+
+    fn time(self) -> TimeValue {
+        TimeValue {
+            value: self.value,
+            r#type: match self.unit {
+                UnitOfTimes::Milliseconds => TimeValueType::Milliseconds,
+                UnitOfTimes::Percent => TimeValueType::Percentage,
+            },
+        }
+    }
+}
+
+/// https://www.w3.org/TR/web-animations-1/#animation-timeline
+#[derive(Snapshot)]
+enum SavedTimeline {
+    #[snapshot("none")]
+    None {},
+    #[snapshot("the default document timeline")]
+    DefaultOfDocument {},
+    #[snapshot("DocumentTimeline")]
+    Document { timeline: Ref<DocumentTimeline> },
+    #[snapshot("ScrollTimeline")]
+    Scroll { timeline: Ref<ScrollTimeline> },
+    #[snapshot("ViewTimeline")]
+    View { timeline: Ref<ViewTimeline> },
+}
+
+/// https://drafts.csswg.org/scroll-animations-1/#animation-attachment-range
+#[derive(Snapshot)]
+struct SavedRangeEdge {
+    #[snapshot("timeline range")]
+    name: Option<Utf16String>,
+    #[snapshot("length")]
+    px: f64,
+    #[snapshot("percentage")]
+    percentage: f64,
+}
+
+/// An animation that script made. Those of style sheets are made again by the style of their elements.
+/// https://www.w3.org/TR/web-animations-1/#the-animation-interface
+#[derive(Snapshot)]
+pub(crate) struct SavedAnimation {
+    #[snapshot("event target")]
+    event_target: CppEventTarget,
+    #[snapshot("id")]
+    id: Utf16String,
+    #[snapshot("associated effect")]
+    effect: Option<Ref<KeyframeEffect>>,
+    #[snapshot("timeline")]
+    timeline: SavedTimeline,
+    /// In the time of its timeline, which for one of the document counts from the time origin.
+    #[snapshot("start time")]
+    start_time: Option<SavedTime>,
+    #[snapshot("hold time")]
+    hold_time: Option<SavedTime>,
+    #[snapshot("playback rate")]
+    playback_rate: f64,
+    #[snapshot("pending playback rate")]
+    pending_playback_rate: Option<f64>,
+    #[snapshot("has a pending play task")]
+    has_pending_play_task: bool,
+    #[snapshot("has a pending pause task")]
+    has_pending_pause_task: bool,
+    #[snapshot("was found finished")]
+    is_finished: bool,
+    #[snapshot("replace state")]
+    replace_state: Utf16String,
+    #[snapshot("previous current time")]
+    previous_current_time: Option<SavedTime>,
+    #[snapshot("auto align start time")]
+    auto_align_start_time: bool,
+    #[snapshot("animation attachment range start")]
+    range_start: Option<SavedRangeEdge>,
+    #[snapshot("animation attachment range end")]
+    range_end: Option<SavedRangeEdge>,
+    /// Only the order of the numbers of a page counts.
+    #[snapshot("position in the global animation list")]
+    global_animation_list_order: u64,
+    #[snapshot("current ready promise")]
+    current_ready_promise: Option<StoredPromise>,
+    #[snapshot("current finished promise")]
+    current_finished_promise: Option<StoredPromise>,
+}
+
+const REPLACE_STATES: [(AnimationReplaceState, &str); 3] = [
+    (AnimationReplaceState::Active, "active"),
+    (AnimationReplaceState::Removed, "removed"),
+    (AnimationReplaceState::Persisted, "persisted"),
+];
+
+fn saved_timeline(animation: &AnimationRecordRef, writer: &mut Writer<'_>) -> SavedTimeline {
+    let Some(timeline) = animation.timeline() else {
+        return SavedTimeline::None {};
+    };
+    let document = realm_window_associated_document(writer.realm());
+    if timeline.is_of_document(document.cell()) && timeline.is_default_of_document() {
+        return SavedTimeline::DefaultOfDocument {};
+    }
+    let object = timeline
+        .object_cell()
+        .map(|_| timeline_object_of_record(writer.vm(), &timeline));
+    match object {
+        Some(AnyAnimationTimeline::DocumentTimeline(timeline)) => SavedTimeline::Document { timeline },
+        Some(AnyAnimationTimeline::ScrollTimeline(timeline)) => SavedTimeline::Scroll { timeline },
+        Some(AnyAnimationTimeline::ViewTimeline(timeline)) => SavedTimeline::View { timeline },
+        _ => {
+            writer.refuse("an Animation with a timeline that no script made");
+            SavedTimeline::None {}
+        }
+    }
+}
+
+fn saved_range_edge(edge: &AttachmentRangeEdgeValue, is_end: bool, writer: &mut Writer<'_>) -> Option<SavedRangeEdge> {
+    let AttachmentRangeEdgeValue {
+        name,
+        px,
+        percentage,
+        calculated,
+    } = edge;
+    if calculated.is_some() {
+        writer.refuse("an Animation with a calculation in its range");
+    }
+    (!edge.is_normal(is_end)).then(|| SavedRangeEdge {
+        name: timeline_range_name_to_string(*name).map(Utf16String::from_utf8),
+        px: *px,
+        percentage: *percentage,
+    })
+}
+
+impl SavedInterface for Animation {
+    type Saved = SavedAnimation;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            event_target,
+            // NB: That of the record.
+            realm: _,
+            record,
+            current_ready_promise,
+            current_finished_promise,
+        } = self;
+        let effect = record.effect().map(|effect| effect_object(writer.vm(), &effect));
+        let effect = effect.and_then(|effect| match effect {
+            AnyAnimationEffect::KeyframeEffect(effect) => Some(effect),
+            AnyAnimationEffect::AnimationEffect(_) => {
+                writer.refuse("an Animation with an effect without keyframes");
+                None
+            }
+        });
+        let SavedAnimationState {
+            playback,
+            previous_current_time,
+            auto_align_start_time,
+            global_animation_list_order,
+        } = record.state_for_snapshot();
+        let AnimationPlayback {
+            start_time,
+            hold_time,
+            playback_rate,
+            pending_playback_rate,
+            has_pending_play_task,
+            has_pending_pause_task,
+            is_finished,
+            replace_state,
+        } = playback;
+        let [range_start, range_end] = record.range();
+        let replace_state = REPLACE_STATES.iter().find(|(state, _)| *state == replace_state);
+        SavedAnimation {
+            event_target: event_target.clone(),
+            id: record.dom_id(),
+            effect,
+            timeline: saved_timeline(record, writer),
+            start_time: start_time.get().map(SavedTime::of),
+            hold_time: hold_time.get().map(SavedTime::of),
+            playback_rate,
+            pending_playback_rate: pending_playback_rate.get(),
+            has_pending_play_task,
+            has_pending_pause_task,
+            is_finished,
+            replace_state: Utf16String::from_utf8(replace_state.expect("every state has a name").1),
+            previous_current_time: previous_current_time.map(SavedTime::of),
+            auto_align_start_time,
+            range_start: saved_range_edge(&range_start, false, writer),
+            range_end: saved_range_edge(&range_end, true, writer),
+            global_animation_list_order,
+            current_ready_promise: current_ready_promise.get(),
+            current_finished_promise: current_finished_promise.get(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let record = AnimationRecordRef::new_script_animation();
+        record.set_dom_id(&saved.id);
+        let replace_state = crate::snapshot::to_utf8(&saved.replace_state);
+        let (replace_state, _) = REPLACE_STATES
+            .iter()
+            .find(|(_, name)| *name == replace_state)
+            .ok_or_else(|| Refusal::unknown_choice("replace state", &replace_state))?;
+        let playback = AnimationPlayback {
+            start_time: saved.start_time.map(SavedTime::time).into(),
+            hold_time: saved.hold_time.map(SavedTime::time).into(),
+            playback_rate: saved.playback_rate,
+            pending_playback_rate: saved.pending_playback_rate.into(),
+            has_pending_play_task: saved.has_pending_play_task,
+            has_pending_pause_task: saved.has_pending_pause_task,
+            is_finished: saved.is_finished,
+            replace_state: *replace_state,
+        };
+        let state = SavedAnimationState {
+            playback,
+            previous_current_time: saved.previous_current_time.map(SavedTime::time),
+            auto_align_start_time: saved.auto_align_start_time,
+            global_animation_list_order: saved.global_animation_list_order,
+        };
+        let mut range = Vec::new();
+        for (is_end, edge) in [(false, saved.range_start), (true, saved.range_end)] {
+            let Some(edge) = edge else {
+                continue;
+            };
+            let name = edge.name.map(|name| {
+                let name = crate::snapshot::to_utf8(&name);
+                timeline_range_name_from_string(&name).ok_or_else(|| Refusal::unknown_choice("timeline range", &name))
+            });
+            let edge = AttachmentRangeEdgeValue {
+                name: name.transpose()?.unwrap_or(0),
+                px: edge.px,
+                percentage: edge.percentage,
+                calculated: None,
+            };
+            range.push((is_end, edge));
+        }
+        let (restored, document) = (record.clone(), realm_window_associated_document(loader.realm()));
+        let (effect, timeline) = (saved.effect, saved.timeline);
+        after_insertion(loader, Stage::Observers, move |_| {
+            let timeline = match timeline {
+                SavedTimeline::None {} => None,
+                SavedTimeline::DefaultOfDocument {} => Some(
+                    libweb_rust::web_animations::TimelineRecordRef::default_of_document(document.cell()),
+                ),
+                SavedTimeline::Document { timeline } => Some(timeline.timeline().record().clone()),
+                SavedTimeline::Scroll { timeline } => Some(timeline.timeline().record().clone()),
+                SavedTimeline::View { timeline } => Some(timeline.scroll_timeline().timeline().record().clone()),
+            };
+            for (is_end, edge) in range {
+                restored.set_range_edge(is_end, edge);
+            }
+            let effect = effect.map(|effect| effect.effect().record().clone());
+            restored.restore_from_snapshot(effect.as_ref(), timeline.as_ref(), state);
+            Ok(())
+        });
+        Ok(Self {
+            event_target: saved.event_target,
+            realm: loader.realm(),
+            record,
+            current_ready_promise: RecordedCell::new(saved.current_ready_promise),
+            current_finished_promise: RecordedCell::new(saved.current_finished_promise),
+        })
+    }
+
+    fn after_load(this: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        this.record.set_object_cell(NonNull::new(cell_into_abi(this)));
+        Ok(())
+    }
+}
+
+impl Animation {
+    /// What is lost of the object of a CSS animation or transition that script does not hold, as its style makes the
+    /// animation again.
+    pub(crate) fn what_would_be_lost_with_css_animation(&self) -> Option<&'static str> {
+        let waits_for_ready = self.current_ready_promise.get().is_some() && self.record.pending();
+        let waits_for_end = self.current_finished_promise.get().is_some() && !self.record.playback().is_finished;
+        (waits_for_ready || waits_for_end).then_some("a promise of a CSS animation or transition that is still pending")
     }
 }

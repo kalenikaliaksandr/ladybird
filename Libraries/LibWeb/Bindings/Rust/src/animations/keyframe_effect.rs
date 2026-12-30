@@ -11,6 +11,9 @@ use core::ffi::c_void;
 use core::ptr::{NonNull, null_mut};
 
 use ak::Utf16String;
+use libcompositing_rust::animation_timing::{
+    FillMode, PlaybackDirection, SpecifiedEffectTiming, SpecifiedIterationDuration,
+};
 use libjs_rust::api::{
     ErrorKind, ErrorType, Gc, MarkedVec, Object, PropertyKey, PropertyKind, Realm, Trace, Value, Visitor, Vm,
     get_iterator_from_method_impl, is_host_instance_of, iterator_step_value,
@@ -22,8 +25,9 @@ use libweb_rust::web_animations::{
     CompositeOperationOrAuto, CssKeyframeValues, EffectRecordRef, KeyframePropertyName, KeyframeSetInput,
     KeyframeSetRef, PROPERTY_ID_CUSTOM, PROPERTY_ID_FLOAT, PROPERTY_ID_OFFSET, ParsedEasing, ParsedPseudoElement,
     StyleValue, camel_case_property_name, clone_property_value, is_animatable_property, parse_easing_function,
-    parse_property_value, parse_pseudo_element_selector, property_id_from_camel_case, serialize_property_value,
-    split_named_range_keyframe_selector, timeline_range_name_from_string, timeline_range_name_to_string,
+    parse_property_value, parse_pseudo_element_selector, property_id_from_camel_case, property_values_are_equal,
+    serialize_property_value, split_named_range_keyframe_selector, timeline_range_name_from_string,
+    timeline_range_name_to_string,
 };
 
 use super::animation_effect::{
@@ -31,6 +35,7 @@ use super::animation_effect::{
     units_equal,
 };
 use super::animation_timeline::element_wrapper;
+use super::scroll_timeline::{host_pointer_of, saved_element};
 use crate::bindings::conversions::{
     CppInterface, dictionary_member, dictionary_object, iterator_method, to_dom_string,
 };
@@ -43,6 +48,7 @@ use crate::bindings::{Exception, WebIdlResult};
 use crate::css::css_numeric_value::{AnyCSSNumericValue, CSSNumericValue};
 use crate::css::css_unit_value::CSSUnitValue;
 use crate::css::typed_om::reify_a_numeric_value;
+use crate::snapshot::prelude::*;
 
 // https://www.w3.org/TR/web-animations-1/#dictdef-keyframeeffectoptions
 pub(crate) struct KeyframeEffectOptions {
@@ -132,6 +138,9 @@ pub(crate) struct ProcessedKeyframe {
     easing: ParsedEasing,
     composite: CompositeOperationOrAuto,
     properties: Vec<(KeyframePropertyName, StyleValue)>,
+    /// The texts that script gave for the values, for page snapshots, as values are serialized with fewer digits than
+    /// they have. None if the values are of a style sheet.
+    texts: Vec<Utf16String>,
 }
 
 impl From<CssKeyframeValues> for ProcessedKeyframe {
@@ -143,6 +152,7 @@ impl From<CssKeyframeValues> for ProcessedKeyframe {
             easing: keyframe.easing,
             composite: keyframe.composite,
             properties: keyframe.properties,
+            texts: Vec::new(),
         }
     }
 }
@@ -160,6 +170,7 @@ impl Clone for ProcessedKeyframe {
                 .iter()
                 .map(|(property, value)| (property.clone(), clone_property_value(value)))
                 .collect(),
+            texts: self.texts.clone(),
         }
     }
 }
@@ -655,6 +666,20 @@ fn keyframe_property_of_name(name: &Utf16String) -> Option<(KeyframePropertyName
     property_id_from_camel_case(name).map(|property_id| (KeyframePropertyName::Id(property_id), property_id))
 }
 
+/// https://drafts.csswg.org/web-animations-1/#animation-property-name-to-idl-attribute-name
+fn idl_attribute_name(property: &KeyframePropertyName) -> Utf16String {
+    match property {
+        // 1. If property follows the <custom-property-name> production, return property.
+        KeyframePropertyName::Custom(name) => name.clone(),
+        // 2. If property refers to the CSS float property, return the string "cssFloat".
+        KeyframePropertyName::Id(PROPERTY_ID_FLOAT) => Utf16String::from_ascii(b"cssFloat"),
+        // 3. If property refers to the CSS offset property, return the string "cssOffset".
+        KeyframePropertyName::Id(PROPERTY_ID_OFFSET) => Utf16String::from_ascii(b"cssOffset"),
+        // 4. Otherwise, return the result of applying the CSS property to IDL attribute algorithm [CSSOM] to property.
+        KeyframePropertyName::Id(property_id) => Utf16String::from_utf8(camel_case_property_name(*property_id)),
+    }
+}
+
 fn invalid_easing(easing: &Utf16String) -> Exception {
     type_error(format!("Invalid animation easing value: \"{}\"", display(easing)))
 }
@@ -898,6 +923,7 @@ pub(crate) fn process_a_keyframes_argument(
         //    pair. User agents that provide support for diagnosing errors in content SHOULD produce an appropriate
         //    warning highlighting the invalid property value.
         let mut parsed_properties: Vec<(KeyframePropertyName, StyleValue)> = Vec::new();
+        let mut texts = Vec::new();
         for (property_string, value_string) in &keyframe.properties {
             let Some((property, property_id)) = keyframe_property_of_name(property_string) else {
                 continue;
@@ -905,6 +931,7 @@ pub(crate) fn process_a_keyframes_argument(
 
             if let Some(style_value) = parse_property_value(property_id, value_string) {
                 parsed_properties.push((property, style_value));
+                texts.push(value_string.clone());
             }
         }
 
@@ -922,6 +949,7 @@ pub(crate) fn process_a_keyframes_argument(
             easing,
             composite: keyframe.composite,
             properties: parsed_properties,
+            texts,
         });
     }
 
@@ -1418,23 +1446,7 @@ impl KeyframeEffect {
                 properties: keyframe
                     .properties
                     .iter()
-                    .map(|(property, value)| {
-                        // https://drafts.csswg.org/web-animations-1/#animation-property-name-to-idl-attribute-name
-                        // 1. If property follows the <custom-property-name> production, return property.
-                        // 2. If property refers to the CSS float property, return the string "cssFloat".
-                        // 3. If property refers to the CSS offset property, return the string "cssOffset".
-                        // 4. Otherwise, return the result of applying the CSS property to IDL attribute algorithm
-                        //    [CSSOM] to property.
-                        let key = match property {
-                            KeyframePropertyName::Custom(name) => name.clone(),
-                            KeyframePropertyName::Id(PROPERTY_ID_FLOAT) => Utf16String::from_ascii(b"cssFloat"),
-                            KeyframePropertyName::Id(PROPERTY_ID_OFFSET) => Utf16String::from_ascii(b"cssOffset"),
-                            KeyframePropertyName::Id(property_id) => {
-                                Utf16String::from_utf8(camel_case_property_name(*property_id))
-                            }
-                        };
-                        (key, serialize_property_value(value))
-                    })
+                    .map(|(property, value)| (idl_attribute_name(property), serialize_property_value(value)))
                     .collect(),
             })
             .collect();
@@ -1498,6 +1510,283 @@ impl KeyframeEffect {
     ) -> WebIdlResult<()> {
         let keyframes = process_a_keyframes_argument(cx.vm(), keyframes.map(world::Object::raw))?;
         self.set_processed_keyframes(keyframes);
+        Ok(())
+    }
+}
+
+/// The names of the values of a type of the timing model, which a file has in their place.
+struct NamesOf<T: 'static>(&'static str, &'static [(T, &'static str)]);
+
+impl<T: Copy + PartialEq> NamesOf<T> {
+    fn name(&self, value: T) -> Utf16String {
+        let name = self.1.iter().find(|(other, _)| *other == value);
+        Utf16String::from_utf8(name.expect("every value has a name").1)
+    }
+
+    fn value(&self, name: &Utf16String) -> Result<T, Refusal> {
+        let name = crate::snapshot::to_utf8(name);
+        let value = self.1.iter().find(|(_, other)| *other == name);
+        value
+            .map(|(value, _)| *value)
+            .ok_or_else(|| Refusal::unknown_choice(self.0, &name))
+    }
+}
+
+/// https://www.w3.org/TR/web-animations-1/#the-fillmode-enumeration
+const FILL_MODES: NamesOf<FillMode> = NamesOf(
+    "fill mode",
+    &[
+        (FillMode::None, "none"),
+        (FillMode::Forwards, "forwards"),
+        (FillMode::Backwards, "backwards"),
+        (FillMode::Both, "both"),
+        (FillMode::Auto, "auto"),
+    ],
+);
+/// https://www.w3.org/TR/web-animations-1/#the-playbackdirection-enumeration
+const PLAYBACK_DIRECTIONS: NamesOf<PlaybackDirection> = NamesOf(
+    "playback direction",
+    &[
+        (PlaybackDirection::Normal, "normal"),
+        (PlaybackDirection::Reverse, "reverse"),
+        (PlaybackDirection::Alternate, "alternate"),
+        (PlaybackDirection::AlternateReverse, "alternate-reverse"),
+    ],
+);
+/// https://www.w3.org/TR/web-animations-1/#enumdef-compositeoperationorauto
+const COMPOSITE_OPERATIONS: NamesOf<CompositeOperationOrAuto> = NamesOf(
+    "composite operation",
+    &[
+        (CompositeOperationOrAuto::Replace, "replace"),
+        (CompositeOperationOrAuto::Add, "add"),
+        (CompositeOperationOrAuto::Accumulate, "accumulate"),
+        (CompositeOperationOrAuto::Auto, "auto"),
+    ],
+);
+const COMPOSITE_OPERATIONS_OF_EFFECTS: NamesOf<CompositeOperation> = NamesOf(
+    "composite operation",
+    &[
+        (CompositeOperation::Replace, "replace"),
+        (CompositeOperation::Add, "add"),
+        (CompositeOperation::Accumulate, "accumulate"),
+    ],
+);
+/// https://drafts.csswg.org/web-animations-2/#enumdef-iterationcompositeoperation
+const ITERATION_COMPOSITE_OPERATIONS: NamesOf<IterationCompositeOperation> = NamesOf(
+    "iteration composite operation",
+    &[
+        (IterationCompositeOperation::Replace, "replace"),
+        (IterationCompositeOperation::Accumulate, "accumulate"),
+    ],
+);
+
+/// https://www.w3.org/TR/web-animations-1/#keyframe
+#[derive(Snapshot)]
+struct SavedKeyframe {
+    #[snapshot("keyframe offset")]
+    offset: Option<f64>,
+    /// The name of a timeline range, and a percentage of it.
+    #[snapshot("timeline range offset")]
+    named_range_offset: Option<(Utf16String, f64)>,
+    #[snapshot("computed keyframe offset")]
+    computed_offset: f64,
+    #[snapshot("easing")]
+    easing: Utf16String,
+    #[snapshot("composite")]
+    composite: Utf16String,
+    /// The IDL attribute names of the properties, with the text of their values.
+    #[snapshot("property values")]
+    properties: Vec<(Utf16String, Utf16String)>,
+}
+
+/// https://www.w3.org/TR/web-animations-1/#the-keyframeeffect-interface
+#[derive(Snapshot)]
+pub(crate) struct SavedKeyframeEffect {
+    #[snapshot("target element")]
+    target: Option<SavedNodeRef>,
+    #[snapshot("target pseudo-selector")]
+    pseudo_element: Option<Utf16String>,
+    #[snapshot("specified start delay")]
+    start_delay: f64,
+    #[snapshot("specified end delay")]
+    end_delay: f64,
+    /// None is auto.
+    #[snapshot("specified iteration duration")]
+    iteration_duration: Option<f64>,
+    #[snapshot("iteration start")]
+    iteration_start: f64,
+    #[snapshot("iteration count")]
+    iteration_count: f64,
+    #[snapshot("fill mode")]
+    fill_mode: Utf16String,
+    #[snapshot("playback direction")]
+    playback_direction: Utf16String,
+    #[snapshot("easing function")]
+    easing: Utf16String,
+    #[snapshot("composite operation")]
+    composite: Utf16String,
+    #[snapshot("iteration composite operation")]
+    iteration_composite: Utf16String,
+    #[snapshot("keyframes")]
+    keyframes: Vec<SavedKeyframe>,
+}
+
+impl SavedKeyframe {
+    fn of(keyframe: &ProcessedKeyframe, writer: &mut Writer<'_>) -> Self {
+        let ProcessedKeyframe {
+            offset,
+            named_range_offset,
+            computed_offset,
+            easing,
+            composite,
+            properties,
+            texts,
+        } = keyframe;
+        let properties = properties.iter().enumerate().map(|(index, (property, value))| {
+            let name = idl_attribute_name(property);
+            let text = texts.get(index).cloned();
+            let text = text.unwrap_or_else(|| serialize_property_value(value));
+            let is_the_same = keyframe_property_of_name(&name)
+                .and_then(|(_, property_id)| parse_property_value(property_id, &text))
+                .is_some_and(|parsed| property_values_are_equal(&parsed, value));
+            if !is_the_same {
+                writer.refuse(format!(
+                    "a keyframe with a value that its text does not say: {}: {}",
+                    display(&name),
+                    display(&text).chars().take(80).collect::<String>()
+                ));
+            }
+            (name, text)
+        });
+        let properties = properties.collect();
+        Self {
+            offset: *offset,
+            named_range_offset: named_range_offset.map(|(name, percentage)| {
+                let name = timeline_range_name_to_string(name).unwrap_or_default();
+                (Utf16String::from_utf8(name), percentage)
+            }),
+            computed_offset: *computed_offset,
+            easing: easing.serialization().clone(),
+            composite: COMPOSITE_OPERATIONS.name(*composite),
+            properties,
+        }
+    }
+
+    fn into_keyframe(self) -> Result<ProcessedKeyframe, Refusal> {
+        let named_range_offset = self.named_range_offset.map(|(name, percentage)| {
+            let name = crate::snapshot::to_utf8(&name);
+            let range = timeline_range_name_from_string(&name);
+            let range = range.ok_or_else(|| Refusal::unknown_choice("timeline range", &name))?;
+            Ok::<_, Refusal>((range, percentage))
+        });
+        let properties = self.properties.iter().map(|(name, text)| {
+            let unknown = || {
+                Refusal::new(format!(
+                    "this build has no {}: {} for keyframes",
+                    display(name),
+                    display(text)
+                ))
+            };
+            let (property, property_id) = keyframe_property_of_name(name).ok_or_else(unknown)?;
+            Ok::<_, Refusal>((property, parse_property_value(property_id, text).ok_or_else(unknown)?))
+        });
+        Ok(ProcessedKeyframe {
+            offset: self.offset,
+            named_range_offset: named_range_offset.transpose()?,
+            computed_offset: self.computed_offset,
+            easing: parsed_easing(&self.easing)?,
+            composite: COMPOSITE_OPERATIONS.value(&self.composite)?,
+            properties: properties.collect::<Result<_, _>>()?,
+            texts: self.properties.iter().map(|(_, text)| text.clone()).collect(),
+        })
+    }
+}
+
+fn parsed_easing(text: &Utf16String) -> Result<ParsedEasing, Refusal> {
+    parse_easing_function(text).ok_or_else(|| Refusal::unknown_choice("easing function", &display(text)))
+}
+
+impl KeyframeEffect {
+    /// Whether a CSS animation or transition has the effect, whose style makes it again.
+    pub(crate) fn is_of_css(&self) -> bool {
+        self.effect.record().is_of_css()
+    }
+}
+
+impl SavedInterface for KeyframeEffect {
+    type Saved = SavedKeyframeEffect;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self { effect, keyframes } = self;
+        let record = effect.record();
+        if self.is_of_css() {
+            writer.refuse("the KeyframeEffect of a CSS animation or transition");
+        }
+        let SpecifiedEffectTiming {
+            start_delay,
+            end_delay,
+            iteration_duration,
+            iteration_start,
+            iteration_count,
+            fill_mode,
+            playback_direction,
+        } = record.specified_timing();
+        let keyframes = keyframes.borrow();
+        SavedKeyframeEffect {
+            target: record.target_element().map(saved_element),
+            pseudo_element: record.pseudo_element_serialization(),
+            start_delay,
+            end_delay,
+            iteration_duration: (!iteration_duration.is_auto).then_some(iteration_duration.milliseconds),
+            iteration_start,
+            iteration_count,
+            fill_mode: FILL_MODES.name(fill_mode),
+            playback_direction: PLAYBACK_DIRECTIONS.name(playback_direction),
+            easing: record.timing_function_serialization(),
+            composite: COMPOSITE_OPERATIONS_OF_EFFECTS.name(record.composite()),
+            iteration_composite: ITERATION_COMPOSITE_OPERATIONS.name(record.iteration_composite()),
+            keyframes: keyframes
+                .iter()
+                .map(|keyframe| SavedKeyframe::of(keyframe, writer))
+                .collect(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let record = EffectRecordRef::new();
+        if let Some(pseudo_element) = &saved.pseudo_element {
+            let parsed = parse_pseudo_element_selector(pseudo_element)
+                .ok_or_else(|| Refusal::unknown_choice("pseudo-element", &display(pseudo_element)))?;
+            record.set_pseudo_element(Some(&parsed));
+        }
+        record.set_target_element(saved.target.map(host_pointer_of), false);
+        record.set_specified_timing(SpecifiedEffectTiming {
+            start_delay: saved.start_delay,
+            end_delay: saved.end_delay,
+            iteration_duration: saved.iteration_duration.map_or(
+                SpecifiedIterationDuration::AUTO,
+                SpecifiedIterationDuration::milliseconds,
+            ),
+            iteration_start: saved.iteration_start,
+            iteration_count: saved.iteration_count,
+            fill_mode: FILL_MODES.value(&saved.fill_mode)?,
+            playback_direction: PLAYBACK_DIRECTIONS.value(&saved.playback_direction)?,
+        });
+        record.set_timing_function(&parsed_easing(&saved.easing)?);
+        record.normalize_specified_timing();
+        record.set_composite(COMPOSITE_OPERATIONS_OF_EFFECTS.value(&saved.composite)?);
+        record.set_iteration_composite(ITERATION_COMPOSITE_OPERATIONS.value(&saved.iteration_composite)?);
+        let effect = Self {
+            effect: AnimationEffect::from_record(record),
+            keyframes: RefCell::new(Vec::new()),
+        };
+        let keyframes = saved.keyframes.into_iter().map(SavedKeyframe::into_keyframe);
+        effect.set_processed_keyframes(keyframes.collect::<Result<_, _>>()?);
+        Ok(effect)
+    }
+
+    fn after_load(this: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        this.effect.record().set_object_cell(NonNull::new(cell_into_abi(this)));
         Ok(())
     }
 }

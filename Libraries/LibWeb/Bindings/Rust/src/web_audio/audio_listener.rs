@@ -203,3 +203,30 @@ impl AudioListener {
         Ok(())
     }
 }
+
+impl AudioListener {
+    pub(super) fn params(&self) -> [Ref<AudioParam>; 9] {
+        let Self {
+            forward_x,
+            forward_y,
+            forward_z,
+            position_x,
+            position_y,
+            position_z,
+            up_x,
+            up_y,
+            up_z,
+        } = self;
+        [
+            *forward_x,
+            *forward_y,
+            *forward_z,
+            *position_x,
+            *position_y,
+            *position_z,
+            *up_x,
+            *up_y,
+            *up_z,
+        ]
+    }
+}

@@ -21,6 +21,9 @@ use crate::stream::ByteReader;
 use crate::wire::{Plan, Wire, plan_for, read_fields};
 use crate::writer::{MAGIC, MOST_REFUSALS};
 
+/// Objects without any state have records without bytes. A damaged file must not get memory for any number of them.
+const MOST_CELLS_WITHOUT_BYTES: usize = 1 << 16;
+
 struct Section<'a> {
     kind: &'static Kind,
     plan: Plan,
@@ -124,7 +127,7 @@ impl<'a> Loader<'a> {
             }
             let heads = ByteReader::new(input.length_and_bytes()?);
             let records = ByteReader::new(input.length_and_bytes()?);
-            if count > (heads.remaining() + records.remaining()).max(1) {
+            if count > (heads.remaining() + records.remaining()).max(MOST_CELLS_WITHOUT_BYTES) {
                 return Err(Refusal::damaged("a kind has more cells than bytes"));
             }
             let Some(kind) = find_kind(name) else {

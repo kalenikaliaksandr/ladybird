@@ -294,6 +294,33 @@ fn append_pending_fullscreen_event(
     hooks::request_rendering_update(main_thread, document);
 }
 
+/// The fullscreen elements of a document in the order of its top layer, each with whether it was made fullscreen through
+/// the prefixed API.
+pub fn fullscreen_elements_for_snapshot(cx: impl OnMainThread, document: &NodeCell) -> Vec<(NodeRef, bool)> {
+    let mut elements = Vec::new();
+    for_each_fullscreen_element_in_top_layer(node(cx, document), |element| {
+        elements.push((element, request_type_of(element) == FullscreenRequestType::WebKit));
+    });
+    elements
+}
+
+/// Tells a loaded page that the element is fullscreen no more, in the next rendering update.
+pub fn tell_page_of_end_of_fullscreen(cx: impl OnMainThread, element: &NodeCell, is_prefixed: bool) {
+    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    let request_type = if is_prefixed {
+        FullscreenRequestType::WebKit
+    } else {
+        FullscreenRequestType::Standard
+    };
+    append_pending_fullscreen_event(
+        &mut main_thread,
+        element.document(),
+        PendingFullscreenEventType::Change,
+        element,
+        request_type,
+    );
+}
+
 /// https://fullscreen.spec.whatwg.org/#run-the-fullscreen-steps
 fn run_the_fullscreen_steps(main_thread: &mut MainThread<'_>, document: NodeRef) {
     let Some(events) = pending_fullscreen_events(document) else {

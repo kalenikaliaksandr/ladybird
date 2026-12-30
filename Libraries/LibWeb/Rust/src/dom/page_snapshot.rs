@@ -21,7 +21,7 @@ use super::attributes::{ParserAttribute, append_initial_attributes, release_qual
 use super::bindings::OnMainThreadByContract;
 use super::bindings::{OnMainThread, event_target, main_thread, main_thread_and_node, node};
 use super::cssom_view;
-use super::element::{CustomElementState, custom_element_state, set_custom_element_state};
+use super::element::{CustomElementState, custom_element_state, inline_style_declarations, set_custom_element_state};
 use super::element_core::{OPTION_DIRTINESS, OPTION_SELECTEDNESS, OptionFlags};
 use super::element_factory::{ElementRegistry, create_an_uncustomized_element, with_qualified_name};
 use super::element_interface::{html_element_interface, mathml_element_interface, svg_element_interface};
@@ -46,9 +46,15 @@ use super::slots::{
     SHADOW_ROOT_DELEGATES_FOCUS, SHADOW_ROOT_KEEP_CUSTOM_ELEMENT_REGISTRY_NULL, SHADOW_ROOT_SERIALIZABLE,
     SLOT_ASSIGNMENT_MANUAL, SLOT_ASSIGNMENT_NAMED, ShadowRootFlags,
 };
+use crate::css::declaration_block::DeclarationRef;
+use crate::css::property_metadata::{expanded_longhands_for_shorthand, property_name};
+use crate::css::serialize::{
+    SerializationMode, TextSink, serialize_style_value, while_keeping_pending_shorthands, written_shorthand_of,
+};
 use crate::css::style::scope_sheets::ScopeSheet;
 use crate::css::style::sheet_input;
 use crate::css::style_sheet::{NativeStyleSheet, NativeStyleSheetFlag};
+use crate::css::typed_om::{parse_declaration_value, property_from_name};
 use crate::html::custom_element_registry::{
     CustomElementDefinition, CustomElementRegistry, custom_element_definition, is_value,
     look_up_a_custom_element_registry, set_custom_element_definition,
@@ -61,15 +67,16 @@ use crate::html::{html_text_area_element, link, option, script, style_element};
 use crate::namespace;
 use crate::selection::core::{SelectionCore, SelectionDirection};
 use crate::stage::MainThread;
+use crate::{CssomDeclarationContext, NativeDeclarationBlock};
 use libsnapshot_rust::bits::FlagsOf;
 use liburl_rust::RustUrl;
 
-pub use crate::html::media::SavedMedia;
+pub use crate::html::media_snapshot::{SavedMedia, media_state_of_name};
 
 thread_local! {
     static IS_LOADING: Cell<bool> = const { Cell::new(false) };
     static FRAMES_THAT_LOAD_AGAIN: core::cell::RefCell<Vec<NodeRef>> = const { core::cell::RefCell::new(Vec::new()) };
-    static MEDIA_THAT_LOADS_AGAIN: core::cell::RefCell<Vec<(NodeRef, SavedMedia)>> =
+    static MEDIA_THAT_LOADS_AGAIN: core::cell::RefCell<Vec<(NodeRef, bool)>> =
         const { core::cell::RefCell::new(Vec::new()) };
 }
 
@@ -88,10 +95,10 @@ pub fn while_loading_a_page<R>(steps: impl FnOnce() -> R) -> R {
     if before {
         return result;
     }
-    for (element, saved) in MEDIA_THAT_LOADS_AGAIN.take() {
+    for (element, is_audible) in MEDIA_THAT_LOADS_AGAIN.take() {
         // SAFETY: Pages are loaded on the main thread.
         let mut main_thread = crate::dom::bindings::main_thread(unsafe { OnMainThreadByContract::new() });
-        crate::html::media::restore_media(&mut main_thread, element, &saved);
+        crate::html::media_snapshot::load_media_again(&mut main_thread, element, is_audible);
     }
     for frame in FRAMES_THAT_LOAD_AGAIN.take() {
         // SAFETY: Pages are loaded on the main thread.
@@ -114,18 +121,40 @@ pub fn is_frame_of_another_process(cx: impl OnMainThread, element: &NodeCell) ->
             .is_some_and(|navigable| navigable.as_local().is_none())
 }
 
-/// The state of a video or audio element, or None for other elements and those that refuse.
-pub fn saved_media(cx: impl OnMainThread, element: &NodeCell) -> Option<SavedMedia> {
-    let element = node(cx, element);
+/// The state of a video or audio element, or what of it a file has no place for. None for other elements.
+pub fn saved_media(cx: impl OnMainThread, element: &NodeCell) -> Option<Result<SavedMedia, &'static str>> {
+    let (mut main_thread, element) = main_thread_and_node(cx, element);
     let is_media = element.class_id().is_a(NodeClassId::HTMLMediaElement);
-    is_media
-        .then(|| crate::html::media::saved_media(element).ok())
-        .flatten()
+    is_media.then(|| crate::html::media_snapshot::saved_media(&mut main_thread, element))
 }
 
-/// Restores a video or audio element once the page is loaded, as nothing starts to load before.
-pub fn restore_media_later(element: NodeRef, saved: SavedMedia) {
-    MEDIA_THAT_LOADS_AGAIN.with_borrow_mut(|media| media.push((element, saved)));
+/// Restores a video or audio element, whose media resource loads again once the page is loaded, as nothing is fetched
+/// before. `has_enabled_audio_track` says whether it can be heard while it plays.
+pub fn restore_media(cx: impl OnMainThread, element: &NodeCell, saved: &SavedMedia, has_enabled_audio_track: bool) {
+    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    crate::html::media_snapshot::restore_media(&mut main_thread, element, saved);
+    let is_audible = has_enabled_audio_track && crate::html::media_snapshot::is_loud(element);
+    MEDIA_THAT_LOADS_AGAIN.with_borrow_mut(|media| media.push((element, is_audible)));
+}
+
+/// The cells of the audioTracks, videoTracks and textTracks lists of a video or audio element.
+pub fn media_track_lists(element: NodeRef) -> [Option<NonNull<core::ffi::c_void>>; 3] {
+    crate::html::media_snapshot::track_lists(element)
+}
+
+/// Whether the audio and video tracks that a media element has are those of the resource that loads again.
+pub fn media_has_tracks_of_saved_page(cx: impl OnMainThread, element: &NodeCell) -> bool {
+    crate::html::media_snapshot::has_tracks_of_saved_page(&node(cx, element))
+}
+
+/// The TextTrack of a track element.
+pub fn text_track_of(element: NodeRef) -> Option<NonNull<core::ffi::c_void>> {
+    let is_track = element.class_id() == NodeClassId::HTMLTrackElement;
+    is_track.then(|| crate::html::html_track_element::text_track(element).cell())
+}
+
+pub fn restore_text_track(element: NodeRef, text_track: super::trace::InterfaceObjectRef) {
+    crate::html::html_track_element::restore_text_track(element, text_track);
 }
 
 pub fn is_canvas(node: NodeRef) -> bool {
@@ -632,6 +661,11 @@ pub fn restore_option(cx: impl OnMainThread, option: &NodeCell, OptionFlags(flag
     option::update_selection_label(&mut main_thread, option);
 }
 
+pub use crate::svg::animation::{
+    SavedSvgAnimation, SavedSvgTimeline, restore_svg_animation, restore_svg_timeline, saved_svg_animation,
+    saved_svg_timeline,
+};
+
 pub use crate::html::script::{SavedScript, ScriptFlags};
 
 /// The state of a script element, or what it is in the middle of. None for other elements.
@@ -1026,6 +1060,9 @@ fn class_with_state_is_known(class: NodeClassId) -> bool {
             | Class::HTMLStyleElement
             | Class::HTMLTemplateElement
             | Class::HTMLTextAreaElement
+            | Class::HTMLTrackElement
+            | Class::HTMLAudioElement
+            | Class::HTMLVideoElement
     )
 }
 
@@ -1039,9 +1076,7 @@ pub fn what_a_snapshot_lacks(cx: impl OnMainThread, this: &NodeCell) -> Vec<&'st
     if !node.is_element() || class_with_state_is_known(class) {
         return lacks;
     }
-    if class.is_a(Class::HTMLMediaElement) {
-        lacks.extend(crate::html::media::saved_media(node).err());
-    } else if class == Class::HTMLDialogElement {
+    if class == Class::HTMLDialogElement {
         if crate::html::dialog::is_modal(node) || !crate::html::dialog::return_value(node).is_empty() {
             lacks.push("a dialog that is modal or has a return value");
         }
@@ -1052,9 +1087,9 @@ pub fn what_a_snapshot_lacks(cx: impl OnMainThread, this: &NodeCell) -> Vec<&'st
     } else if class == Class::HTMLIFrameElement {
         // NB: One without a navigable is not in a document.
     } else if class.is_a(Class::SVGAnimationElement) {
-        lacks.push("an SVG animation");
+        // NB: It has a part of its own.
     } else if super::element_steps::has_payload(class) {
-        lacks.push("an object, embed, frame, track or marquee element");
+        lacks.push("an object, embed, frame or marquee element");
     }
     let _ = main_thread;
     lacks
@@ -1152,6 +1187,14 @@ pub fn restore_document_url(cx: impl OnMainThread, document: &NodeCell, url: lib
     node(cx, document).document_core().url.set(std::rc::Rc::new(url));
 }
 
+pub fn is_svg_animation_element(element: NodeRef) -> bool {
+    element.class_id().is_a(NodeClassId::SVGAnimationElement)
+}
+
+pub fn is_svg_element_with_timeline(element: NodeRef) -> bool {
+    element.class_id() == NodeClassId::SVGSVGElement
+}
+
 /// The shadow root of an element, unless the user agent made it for itself.
 pub fn shadow_root_of_page(node: NodeRef) -> Option<NodeRef> {
     node.shadow_root().filter(|root| !is_user_agent_shadow_root(*root))
@@ -1234,4 +1277,103 @@ pub fn remove_all_children(cx: impl OnMainThread, parent: &NodeCell) {
     while let Some(child) = parent.first_child() {
         super::remove::remove(&mut main_thread, child, true);
     }
+}
+
+/// A declaration that script set in place of a longhand which a shorthand with variables had set before.
+pub struct SavedOverride {
+    pub property: Utf16String,
+    pub value: Utf16String,
+    pub is_important: bool,
+}
+
+/// The declarations of an inline style: a text to parse, and those to set after it, one by one.
+pub struct SavedInlineStyle {
+    pub text: Utf16String,
+    pub overrides: Vec<SavedOverride>,
+}
+
+impl SavedInlineStyle {
+    fn of(block: &NativeDeclarationBlock) -> Self {
+        let data = block.data();
+        let declarations: Vec<_> = data.properties().iter().collect();
+        let rest = NativeDeclarationBlock::new(block.data());
+        let mut overrides = Vec::new();
+        for (index, declaration) in declarations.iter().enumerate() {
+            let is_overridden_part_of = |later: &DeclarationRef<'_>| {
+                written_shorthand_of(later.value).is_some_and(|(shorthand, _)| {
+                    expanded_longhands_for_shorthand(shorthand).contains(&declaration.property_id)
+                })
+            };
+            if written_shorthand_of(declaration.value).is_some()
+                || !declarations[index..].iter().any(is_overridden_part_of)
+            {
+                continue;
+            }
+            let property = Utf16String::from_utf8(property_name(declaration.property_id));
+            rest.cssom_remove(declaration.property_id, &property);
+            let mut value = TextSink::new();
+            serialize_style_value(&mut value, declaration.value, SerializationMode::Normal);
+            overrides.push(SavedOverride {
+                property,
+                value: value.into_utf16_string(),
+                is_important: declaration.important,
+            });
+        }
+        Self {
+            text: while_keeping_pending_shorthands(|| rest.cssom_serialized()),
+            overrides,
+        }
+    }
+
+    /// Gives a block the declarations. Returns false if this build does not know one of them.
+    #[must_use]
+    pub fn put_into(&self, block: &NativeDeclarationBlock, in_quirks_mode: bool) -> bool {
+        block.cssom_set_text(&self.text, CssomDeclarationContext::Style, in_quirks_mode);
+        self.overrides.iter().all(|declaration| {
+            let property = property_from_name(&declaration.property);
+            let value = property.and_then(|(name, id)| {
+                let value = parse_declaration_value(id, &name, &declaration.value, in_quirks_mode)?;
+                Some((name, id, value))
+            });
+            value.is_some_and(|(name, id, value)| block.cssom_set(id, &name, value, declaration.is_important))
+        })
+    }
+}
+
+pub fn is_in_quirks_mode(cx: impl OnMainThread, element: &NodeCell) -> bool {
+    node(cx, element).document().document_core().in_quirks_mode()
+}
+
+/// The inline style of an element, if its style attribute does not say all of it, because script overrode a part of a
+/// shorthand with variables. Fails if what would be saved does not make the same block again.
+pub fn inline_style_beyond_attribute(
+    cx: impl OnMainThread,
+    element: &NodeCell,
+) -> Result<Option<SavedInlineStyle>, &'static str> {
+    let (main_thread, node) = main_thread_and_node(cx, element);
+    let Some(block) = inline_style_declarations(&main_thread, node) else {
+        return Ok(None);
+    };
+    if !block
+        .properties()
+        .iter()
+        .any(|declaration| written_shorthand_of(declaration.value).is_some())
+    {
+        return Ok(None);
+    }
+    let block = NativeDeclarationBlock::new(block);
+    let texts_of = |block: &NativeDeclarationBlock| {
+        let text = block.cssom_serialized();
+        (while_keeping_pending_shorthands(|| block.cssom_serialized()), text)
+    };
+    let texts = texts_of(&block);
+    if texts.0 == texts.1 {
+        return Ok(None);
+    }
+    let saved = SavedInlineStyle::of(&block);
+    let copy = NativeDeclarationBlock::new(block.data());
+    let is_same = saved.put_into(&copy, is_in_quirks_mode(cx, element)) && texts_of(&copy) == texts;
+    is_same
+        .then_some(Some(saved))
+        .ok_or("an inline style that its text does not make again")
 }

@@ -1881,6 +1881,10 @@ impl Collection {
         let (filter, _) = WAYS_TO_MAKE_COLLECTIONS
             .iter()
             .find(|(_, made_by)| *made_by == saved.made_by)?;
+        let is_form = saved.root.class_id().is_a(NodeClassId::HTMLFormElement);
+        if *filter == CollectionFilter::NamedFormControls && !is_form {
+            return None;
+        }
         let quirks = if saved.in_quirks_mode {
             COLLECTION_IN_QUIRKS_MODE
         } else {

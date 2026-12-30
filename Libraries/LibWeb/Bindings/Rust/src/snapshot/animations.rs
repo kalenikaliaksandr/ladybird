@@ -4,46 +4,121 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! CSS animations, and what of animations a file has no place for yet: those of script, and transitions.
+//! CSS animations and transitions, SVG animations, and what script animates.
 
 use ak::{Utf16FlyString, Utf16String};
-use libweb_rust::animation_snapshot::{SavedCssAnimation, animation_phase_of_name, saved_css_animations};
+use libweb_rust::animation_snapshot::{self, SavedCssAnimations};
 use libweb_rust::dom::node_ref::NodeRef;
+use libweb_rust::dom::page_snapshot::{self as dom_snapshot, SavedSvgAnimation, SavedSvgTimeline};
 
-use super::groups::{Group, NOTHING};
+use super::groups::{Group, NOTHING, all_of, object};
+use super::interfaces::interface;
 use super::parts::{NodePart, fly_to_utf8, part};
 use super::prelude::*;
 use super::restore_css_animations_later;
+use crate::animations::animation::Animation;
+use crate::animations::document_timeline::DocumentTimeline;
+use crate::animations::keyframe_effect::KeyframeEffect;
+use crate::animations::scroll_timeline::ScrollTimeline;
+use crate::animations::view_timeline::ViewTimeline;
+use crate::bindings::interface::{Interface, Wrapped};
 use crate::bindings::world::on_main_thread;
+use crate::css::css_animation::CSSAnimation;
+use crate::css::css_transition::CSSTransition;
 
 pub(super) const GROUP: Group = Group {
-    node_parts: &[part::<CssAnimations>()],
-    made_again: &["DocumentTimeline"],
+    kinds: &[
+        interface::<Animation>("Animation"),
+        interface::<DocumentTimeline>("DocumentTimeline"),
+        interface::<KeyframeEffect>("KeyframeEffect"),
+        interface::<ScrollTimeline>("ScrollTimeline"),
+        interface::<ViewTimeline>("ViewTimeline"),
+    ],
+    node_parts: &[part::<CssAnimations>(), part::<SvgAnimation>(), part::<SvgTimeline>()],
+    kept_by_standards: &[
+        // NB: One is alive for as long as it is in effect, or has something to tell script.
+        all_of::<Animation>(),
+    ],
+    made_again: &[
+        // NB: The style of an element makes its CSS animations again.
+        "CSSAnimation",
+        "CSSTransition",
+        // NB: An animation has its timeline. No other one does anything.
+        "DocumentTimeline",
+        // NB: Those of other animations are written with them.
+        "KeyframeEffect",
+        "ScrollTimeline",
+        "ViewTimeline",
+    ],
+    what_would_be_lost: &[
+        ("CSSAnimation", |cell| {
+            let animation = object::<CSSAnimation>(cell);
+            let lost = animation.what_would_be_lost_with_css_animation();
+            lost.or_else(|| properties_of_script(&**animation)).map(str::to_string)
+        }),
+        ("CSSTransition", |cell| {
+            let transition = object::<CSSTransition>(cell);
+            let lost = transition.what_would_be_lost_with_css_animation();
+            lost.or_else(|| properties_of_script(&**transition)).map(str::to_string)
+        }),
+        ("KeyframeEffect", |cell| {
+            let effect = object::<KeyframeEffect>(cell);
+            let lost = (!effect.is_of_css()).then_some("a KeyframeEffect that nothing refers to");
+            lost.or_else(|| properties_of_script(&**effect)).map(str::to_string)
+        }),
+    ],
     ..NOTHING
 };
 
+/// Whether script gave an object that goes with a CSS animation properties of its own, which it finds again by
+/// getAnimations().
+fn properties_of_script<T: Interface>(object: &Wrapped<T>) -> Option<&'static str> {
+    let object = object.main_world_wrapper()?;
+    (object.shape().property_count() > 0).then_some("own properties of the object of a CSS animation or transition")
+}
+
+/// The CSS animations and transitions of an element. Its style makes the animations again, one with an end at its end and
+/// one without at its start, so this names only the ones with events that the page has still to be sent.
+/// https://drafts.csswg.org/css-animations-2/#event-dispatch
+#[derive(Snapshot)]
+struct CssAnimations {
+    #[snapshot("animations with events to come")]
+    animations: Vec<UnfinishedCssAnimation>,
+    #[snapshot("transitions with events to come")]
+    transitions: Vec<UnfinishedCssTransition>,
+}
+
 /// https://drafts.csswg.org/css-animations-2/#the-CSSAnimation-interface
 #[derive(Snapshot)]
-struct CssAnimation {
+struct UnfinishedCssAnimation {
     #[snapshot("pseudo-element")]
     pseudo_element: Utf16String,
     #[snapshot("animationName")]
     name: Utf16String,
-    /// In milliseconds since the time origin of the document.
-    #[snapshot("start time")]
-    start_time: Option<f64>,
-    #[snapshot("hold time")]
-    hold_time: Option<f64>,
-    #[snapshot("phase of the last event")]
-    phase: Utf16FlyString,
-    #[snapshot("iteration of the last event")]
-    iteration: f64,
+    #[snapshot("position in animation-name")]
+    position: u32,
+    #[snapshot("animationstart was fired")]
+    has_begun: bool,
 }
 
+/// https://drafts.csswg.org/css-transitions-2/#the-CSSTransition-interface
 #[derive(Snapshot)]
-struct CssAnimations {
-    #[snapshot("animations")]
-    animations: Vec<CssAnimation>,
+struct UnfinishedCssTransition {
+    #[snapshot("pseudo-element")]
+    pseudo_element: Utf16String,
+    #[snapshot("propertyName")]
+    property: Utf16String,
+    #[snapshot("events to come")]
+    events_to_come: Vec<TransitionEventToCome>,
+}
+
+/// https://drafts.csswg.org/css-transitions/#interface-transitionevent
+#[derive(Snapshot)]
+struct TransitionEventToCome {
+    #[snapshot("type")]
+    r#type: Utf16FlyString,
+    #[snapshot("elapsedTime")]
+    elapsed_time: f64,
 }
 
 impl NodePart for CssAnimations {
@@ -53,37 +128,195 @@ impl NodePart for CssAnimations {
         if !node.is_element() {
             return None;
         }
-        let saved = saved_css_animations(on_main_thread(writer.vm()), node.cell()).unwrap_or_else(|what| {
+        let saved = animation_snapshot::saved_css_animations(on_main_thread(writer.vm()), node.cell());
+        let SavedCssAnimations {
+            unfinished,
+            transitions,
+        } = saved.unwrap_or_else(|what| {
             writer.refuse(what);
-            Vec::new()
-        });
-        let animations = saved.into_iter().map(|animation| CssAnimation {
-            pseudo_element: animation.pseudo_element,
-            name: animation.name,
-            start_time: animation.start_time,
-            hold_time: animation.hold_time,
-            phase: Utf16FlyString::from_utf8(animation.phase),
-            iteration: animation.iteration,
-        });
-        let animations: Vec<_> = animations.collect();
-        (!animations.is_empty()).then_some(Self { animations })
+            None
+        })?;
+        Some(Self {
+            animations: unfinished
+                .into_iter()
+                .map(|animation| UnfinishedCssAnimation {
+                    pseudo_element: animation.pseudo_element,
+                    name: animation.name,
+                    position: animation.position,
+                    has_begun: animation.has_begun,
+                })
+                .collect(),
+            transitions: transitions
+                .into_iter()
+                .map(|transition| UnfinishedCssTransition {
+                    pseudo_element: transition.pseudo_element,
+                    property: transition.property,
+                    events_to_come: transition
+                        .events_to_come
+                        .into_iter()
+                        .map(|(name, elapsed_time)| TransitionEventToCome {
+                            r#type: Utf16FlyString::from_utf8(name),
+                            elapsed_time,
+                        })
+                        .collect(),
+                })
+                .collect(),
+        })
     }
 
     fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
-        let mut saved = Vec::with_capacity(self.animations.len());
-        for animation in self.animations {
-            let phase = fly_to_utf8(&animation.phase);
-            saved.push(SavedCssAnimation {
-                pseudo_element: animation.pseudo_element,
-                name: animation.name,
-                start_time: animation.start_time,
-                hold_time: animation.hold_time,
-                phase: animation_phase_of_name(&phase)
-                    .ok_or_else(|| Refusal::unknown_choice("phase of an animation", &phase))?,
-                iteration: animation.iteration,
+        let mut transitions = Vec::with_capacity(self.transitions.len());
+        for transition in self.transitions {
+            let mut events_to_come = Vec::with_capacity(transition.events_to_come.len());
+            for event in transition.events_to_come {
+                let name = fly_to_utf8(&event.r#type);
+                let name = animation_snapshot::transition_event_of_name(&name)
+                    .ok_or_else(|| Refusal::unknown_choice("event of a transition", &name))?;
+                events_to_come.push((name, event.elapsed_time));
+            }
+            transitions.push(animation_snapshot::UnfinishedCssTransition {
+                pseudo_element: transition.pseudo_element,
+                property: transition.property,
+                events_to_come,
             });
         }
+        let unfinished = self
+            .animations
+            .into_iter()
+            .map(|animation| animation_snapshot::UnfinishedCssAnimation {
+                pseudo_element: animation.pseudo_element,
+                name: animation.name,
+                position: animation.position,
+                has_begun: animation.has_begun,
+            });
+        let saved = SavedCssAnimations {
+            unfinished: unfinished.collect(),
+            transitions,
+        };
         restore_css_animations_later(loader, node, saved);
+        Ok(())
+    }
+}
+
+/// The timeline of an SVG document fragment, which its outermost svg element defines.
+/// https://svgwg.org/specs/animations/#SVGElementTimelinebeginAttribute
+#[derive(Snapshot)]
+struct SvgTimeline {
+    #[snapshot("has begun")]
+    has_begun: bool,
+    #[snapshot("is paused")]
+    is_paused: bool,
+    #[snapshot("time to seek to once it has begun")]
+    time_to_seek_to_once_begun: Option<f64>,
+    #[snapshot("current time while it is paused")]
+    paused_time: f64,
+    /// On the timeline of the document, which counts from the time origin.
+    #[snapshot("start time")]
+    zero_time: f64,
+}
+
+impl NodePart for SvgTimeline {
+    const NAME: &'static str = "timeline of an SVG document fragment";
+
+    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
+        if !dom_snapshot::is_svg_element_with_timeline(node) {
+            return None;
+        }
+        let SavedSvgTimeline {
+            has_begun,
+            is_paused,
+            time_to_seek_to_once_begun,
+            paused_time,
+            zero_time,
+        } = dom_snapshot::saved_svg_timeline(on_main_thread(writer.vm()), node.cell())?;
+        Some(Self {
+            has_begun,
+            is_paused,
+            time_to_seek_to_once_begun,
+            paused_time,
+            zero_time,
+        })
+    }
+
+    fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        if !dom_snapshot::is_svg_element_with_timeline(node) {
+            return Err(Refusal::damaged("the timeline of something that is no svg element"));
+        }
+        after_insertion(loader, Stage::Elements, move |loader| {
+            let saved = SavedSvgTimeline {
+                has_begun: self.has_begun,
+                is_paused: self.is_paused,
+                time_to_seek_to_once_begun: self.time_to_seek_to_once_begun,
+                paused_time: self.paused_time,
+                zero_time: self.zero_time,
+            };
+            dom_snapshot::restore_svg_timeline(on_main_thread(loader.vm()), node.cell(), &saved);
+            Ok(())
+        });
+        Ok(())
+    }
+}
+
+/// https://svgwg.org/specs/animations/#InterfaceSVGAnimationElement
+/// The times are in milliseconds on the timeline of the SVG document fragment.
+#[derive(Snapshot)]
+struct SvgAnimation {
+    #[snapshot("begin instance time of beginElement()")]
+    begin_instance_time_from_dom: Option<f64>,
+    #[snapshot("end instance time of endElement()")]
+    end_instance_time_from_dom: Option<f64>,
+    #[snapshot("beginEvent was fired without an endEvent")]
+    is_active_by_events: bool,
+    #[snapshot("begin time of the last beginEvent")]
+    begin_time_by_events: Option<f64>,
+    #[snapshot("iteration of the last event")]
+    iteration_by_events: f64,
+    #[snapshot("time of the last look for events")]
+    last_time_of_events: Option<f64>,
+}
+
+impl NodePart for SvgAnimation {
+    const NAME: &'static str = "SVG animation element";
+
+    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
+        if !dom_snapshot::is_svg_animation_element(node) {
+            return None;
+        }
+        let SavedSvgAnimation {
+            begin_instance_time_from_dom,
+            end_instance_time_from_dom,
+            is_active_by_events,
+            begin_time_by_events,
+            iteration_by_events,
+            last_time_of_events,
+        } = dom_snapshot::saved_svg_animation(on_main_thread(writer.vm()), node.cell())?;
+        Some(Self {
+            begin_instance_time_from_dom,
+            end_instance_time_from_dom,
+            is_active_by_events,
+            begin_time_by_events,
+            iteration_by_events,
+            last_time_of_events,
+        })
+    }
+
+    fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        if !dom_snapshot::is_svg_animation_element(node) {
+            return Err(Refusal::damaged("the state of an SVG animation is of something else"));
+        }
+        // NB: The timeline comes first, as the svg element is before the ones inside it in tree order.
+        after_insertion(loader, Stage::Elements, move |loader| {
+            let saved = SavedSvgAnimation {
+                begin_instance_time_from_dom: self.begin_instance_time_from_dom,
+                end_instance_time_from_dom: self.end_instance_time_from_dom,
+                is_active_by_events: self.is_active_by_events,
+                begin_time_by_events: self.begin_time_by_events,
+                iteration_by_events: self.iteration_by_events,
+                last_time_of_events: self.last_time_of_events,
+            };
+            dom_snapshot::restore_svg_animation(on_main_thread(loader.vm()), node.cell(), &saved);
+            Ok(())
+        });
         Ok(())
     }
 }

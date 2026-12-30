@@ -21,6 +21,7 @@ use crate::bindings::interface::{Ref, Wrappable, wrap};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::html::text_track::TextTrack;
+use crate::snapshot::prelude::*;
 use crate::web_vtt::vtt_cue::VTTCue;
 
 // https://html.spec.whatwg.org/multipage/media.html#texttrackcue
@@ -237,5 +238,82 @@ impl ToJs for AnyTextTrackCue {
 impl AnyTextTrackCue {
     pub(crate) fn ptr_eq(&self, other: &AnyTextTrackCue) -> bool {
         core::ptr::eq::<TextTrackCue>(&raw const **self, &raw const **other)
+    }
+}
+
+impl SnapshotField for AnyTextTrackCue {
+    fn wire() -> Wire {
+        Wire::Reference
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        match self {
+            Self::TextTrackCue(cue) => cue.write(writer),
+            Self::VTTCue(cue) => cue.write(writer),
+        }
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        // NB: Nothing makes a TextTrackCue that is no VTTCue.
+        Ref::<VTTCue>::read(loader, wire).map(Self::VTTCue)
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#text-track-cue
+#[derive(Snapshot)]
+pub(crate) struct SavedTextTrackCue {
+    #[snapshot("event target")]
+    event_target: CppEventTarget,
+    #[snapshot("track")]
+    track: Option<Ref<TextTrack>>,
+    #[snapshot("text track cue identifier")]
+    identifier: Utf16String,
+    #[snapshot("text track cue start time")]
+    start_time: f64,
+    #[snapshot("text track cue end time")]
+    end_time: f64,
+    #[snapshot("text track cue pause-on-exit flag")]
+    pause_on_exit: bool,
+    #[snapshot("text track cue active flag")]
+    active: bool,
+    #[snapshot("position in the order of adding")]
+    order_added: u64,
+}
+
+impl TextTrackCue {
+    pub(crate) fn to_saved(&self) -> SavedTextTrackCue {
+        let Self {
+            event_target,
+            track,
+            identifier,
+            start_time,
+            end_time,
+            pause_on_exit,
+            active,
+            order_added,
+        } = self;
+        SavedTextTrackCue {
+            event_target: event_target.clone(),
+            track: *track.borrow(),
+            identifier: identifier.borrow().clone(),
+            start_time: start_time.get(),
+            end_time: end_time.get(),
+            pause_on_exit: pause_on_exit.get(),
+            active: active.get(),
+            order_added: order_added.get(),
+        }
+    }
+
+    pub(crate) fn from_saved(saved: SavedTextTrackCue) -> Self {
+        Self {
+            event_target: saved.event_target,
+            track: GcRefCell::new(saved.track),
+            identifier: RefCell::new(saved.identifier),
+            start_time: Cell::new(saved.start_time),
+            end_time: Cell::new(saved.end_time),
+            pause_on_exit: Cell::new(saved.pause_on_exit),
+            active: Cell::new(saved.active),
+            order_added: Cell::new(saved.order_added),
+        }
     }
 }

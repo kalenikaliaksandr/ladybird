@@ -388,7 +388,7 @@ impl Procedures<'_> {
 
     /// https://www.w3.org/TR/web-animations-1/#animation-set-the-current-time
     /// NB: The host validates seek time as a CSSNumberish time before it runs this procedure.
-    fn set_current_time(&mut self, seek_time: Option<TimeValue>) -> Result<(), AnimationError> {
+    pub(crate) fn set_current_time(&mut self, seek_time: Option<TimeValue>) -> Result<(), AnimationError> {
         // 1. Run the steps to silently set the current time of animation to seek time.
         self.silently_set_current_time(seek_time)?;
 
@@ -476,17 +476,26 @@ impl Procedures<'_> {
         self.update_finished_state(DidSeek::Yes, SynchronouslyNotify::No, Invalidate::Yes, None);
     }
 
-    /// Puts an animation of a loaded page to where it was, which ends a pending play or pause.
-    pub(crate) fn restore_times(&mut self, start_time: Option<TimeValue>, hold_time: Option<TimeValue>) {
-        self.set_auto_align_start_time(false);
-        self.set_start_time(start_time);
-        self.set_hold_time(hold_time);
-        if self.pending() {
-            self.set_has_pending_play_task(false);
-            self.set_has_pending_pause_task(false);
-            self.emit(HostEffectKind::ResolveReadyPromise);
+    /// Gives an animation of a loaded page the times and the state that it had.
+    pub(crate) fn restore_playback(
+        &mut self,
+        playback: AnimationPlayback,
+        previous_current_time: Option<TimeValue>,
+        auto_align_start_time: bool,
+    ) {
+        {
+            let mut animation = self.animation.borrow_mut();
+            *animation.playback_mut() = AnimationPlayback {
+                replace_state: AnimationReplaceState::Active,
+                ..playback
+            };
+            animation.previous_current_time = previous_current_time;
+            animation.auto_align_start_time = auto_align_start_time;
+            // NB: One that no longer affects its target leaves it in the next frame.
+            animation.disassociation_from_target_pending = playback.replace_state != AnimationReplaceState::Removed;
         }
-        self.update_finished_state(DidSeek::No, SynchronouslyNotify::No, Invalidate::Yes, None);
+        self.set_replace_state(playback.replace_state);
+        self.invalidate_effect();
     }
 
     /// https://www.w3.org/TR/web-animations-1/#set-the-playback-rate

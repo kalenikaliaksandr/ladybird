@@ -80,6 +80,10 @@ pub(super) const WAYS_FROM_WINDOW: &[(&str, &[&str])] = &[
     ("Permissions", &["navigator", "permissions"]),
     ("Clipboard", &["navigator", "clipboard"]),
     ("CredentialsContainer", &["navigator", "credentials"]),
+    ("DocumentTimeline", &["document", "timeline"]),
+    ("Geolocation", &["navigator", "geolocation"]),
+    ("MediaSession", &["navigator", "mediaSession"]),
+    ("SpeechSynthesis", &["speechSynthesis"]),
 ];
 
 /// The attributes of nodes that lead to an object which only shows something of the node, by the interface of the object.

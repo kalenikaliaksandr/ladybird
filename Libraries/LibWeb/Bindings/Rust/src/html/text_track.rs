@@ -50,6 +50,7 @@ use crate::html::fetching::create_a_potential_cors_request;
 use crate::html::text_track_cue::AnyTextTrackCue;
 use crate::html::text_track_cue_list::TextTrackCueList;
 use crate::html::text_track_list::TextTrackList;
+use crate::snapshot::prelude::*;
 use crate::web_vtt::parser::{ParsedFile, parse_webvtt_file};
 use crate::web_vtt::vtt_cue::VTTCue;
 use crate::web_vtt::vtt_region::VTTRegion;
@@ -830,6 +831,7 @@ impl TextTrack {
             return;
         }
         self.loading.set(false);
+        *self.fetch_controller.borrow_mut(vm) = None;
 
         // If fetching fails for any reason (network error, the server returns an error code, CORS fails, etc.), or if
         // URL is the empty string, then queue an element task on the DOM manipulation task source given the media
@@ -966,5 +968,160 @@ impl ProcessResponseConsumeBody for ProcessTrackResponse {
             .byte_sequence()
             .filter(|_| response.url().is_some() && is_ok_status(response.status));
         self.track.process_response(vm, self.src_generation, body);
+    }
+}
+
+named_values!(TextTrackKind {
+    TextTrackKind::Subtitles => "subtitles",
+    TextTrackKind::Captions => "captions",
+    TextTrackKind::Descriptions => "descriptions",
+    TextTrackKind::Chapters => "chapters",
+    TextTrackKind::Metadata => "metadata",
+});
+named_values!(TextTrackMode {
+    TextTrackMode::Disabled => "disabled",
+    TextTrackMode::Hidden => "hidden",
+    TextTrackMode::Showing => "showing",
+});
+named_values!(ReadinessState {
+    ReadinessState::NotLoaded => "not loaded",
+    ReadinessState::Loading => "loading",
+    ReadinessState::Loaded => "loaded",
+    ReadinessState::FailedToLoad => "failed to load",
+});
+
+/// https://html.spec.whatwg.org/multipage/media.html#text-track
+#[derive(Snapshot, Trace)]
+pub(crate) struct SavedTextTrack {
+    #[snapshot("event target")]
+    event_target: CppEventTarget,
+    #[gc(untraced)]
+    #[snapshot("text track kind")]
+    kind: TextTrackKind,
+    #[snapshot("text track label")]
+    label: Utf16String,
+    #[snapshot("text track language")]
+    language: Utf16String,
+    #[snapshot("id")]
+    id: Utf16String,
+    #[gc(untraced)]
+    #[snapshot("text track mode")]
+    mode: TextTrackMode,
+    #[gc(untraced)]
+    #[snapshot("text track readiness state")]
+    readiness_state: ReadinessState,
+    #[snapshot("text track list of cues")]
+    list_of_cues: Vec<AnyTextTrackCue>,
+    #[snapshot("number of cues ever added")]
+    next_cue_order_added: u64,
+    #[snapshot("track element")]
+    track_element: Option<SavedNodeRef>,
+    #[snapshot("track element has a default attribute")]
+    track_element_has_default_attribute: bool,
+    #[snapshot("list of text tracks")]
+    media_element_text_tracks: Option<Ref<TextTrackList>>,
+    #[snapshot("cues")]
+    cues: Option<Ref<TextTrackCueList>>,
+    #[snapshot("activeCues")]
+    active_cues: Option<Ref<TextTrackCueList>>,
+    #[snapshot("track URL")]
+    track_url: Utf16String,
+    /// The URL of the track processing model while it waits for another track URL, at step 12.
+    #[snapshot("URL that was loaded")]
+    url_that_was_loaded: Option<Utf16String>,
+}
+
+impl SavedInterface for TextTrack {
+    type Saved = SavedTextTrack;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            event_target,
+            this: _,
+            kind,
+            label,
+            language,
+            id,
+            mode,
+            readiness_state,
+            list_of_cues,
+            next_cue_order_added,
+            track_element,
+            track_element_has_default_attribute,
+            media_element_text_tracks,
+            cues,
+            active_cues,
+            track_url,
+            loading,
+            awaiting_track_url_change,
+            processing_model_url,
+            awaiting_readiness,
+            src_generation: _,
+            fetch_controller: _,
+            fetch_src_generation: _,
+            aborted_src_generation: _,
+            awaiting_stable_state,
+        } = self;
+        if loading.get() || awaiting_readiness.get() || awaiting_stable_state.get() {
+            writer.refuse("a text track that is about to load");
+        }
+        SavedTextTrack {
+            event_target: event_target.clone(),
+            kind: kind.get(),
+            label: label.borrow().clone(),
+            language: language.borrow().clone(),
+            id: id.borrow().clone(),
+            mode: mode.get(),
+            readiness_state: readiness_state.get(),
+            list_of_cues: list_of_cues.borrow().clone(),
+            next_cue_order_added: next_cue_order_added.get(),
+            // SAFETY: The track element is a live node.
+            track_element: track_element
+                .as_ref()
+                .map(|element| unsafe { SavedNodeRef::of_cell(element) }),
+            track_element_has_default_attribute: track_element_has_default_attribute.get(),
+            media_element_text_tracks: *media_element_text_tracks.borrow(),
+            cues: *cues.borrow(),
+            active_cues: *active_cues.borrow(),
+            track_url: track_url.borrow().clone(),
+            url_that_was_loaded: awaiting_track_url_change
+                .get()
+                .then(|| processing_model_url.borrow().clone()),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            event_target: saved.event_target,
+            this: RecordedCell::new(None),
+            kind: Cell::new(saved.kind),
+            label: RefCell::new(saved.label),
+            language: RefCell::new(saved.language),
+            id: RefCell::new(saved.id),
+            mode: Cell::new(saved.mode),
+            readiness_state: Cell::new(saved.readiness_state),
+            list_of_cues: GcRefCell::new(saved.list_of_cues),
+            next_cue_order_added: Cell::new(saved.next_cue_order_added),
+            track_element: saved.track_element.map(SavedNodeRef::to_cell),
+            track_element_has_default_attribute: Cell::new(saved.track_element_has_default_attribute),
+            media_element_text_tracks: GcRefCell::new(saved.media_element_text_tracks),
+            cues: GcRefCell::new(saved.cues),
+            active_cues: GcRefCell::new(saved.active_cues),
+            track_url: RefCell::new(saved.track_url),
+            loading: Cell::new(false),
+            awaiting_track_url_change: Cell::new(saved.url_that_was_loaded.is_some()),
+            processing_model_url: RefCell::new(saved.url_that_was_loaded.unwrap_or_default()),
+            awaiting_readiness: Cell::new(false),
+            src_generation: Cell::new(0),
+            fetch_controller: GcRefCell::new(None),
+            fetch_src_generation: Cell::new(0),
+            aborted_src_generation: Cell::new(None),
+            awaiting_stable_state: Cell::new(false),
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: The media element or its list has it.
+        Ok(())
     }
 }

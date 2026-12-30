@@ -1755,6 +1755,18 @@ impl WorldArrays {
     }
 }
 
+impl WorldArrays {
+    /// The same arrays, for a page snapshot to write.
+    pub(crate) fn clone_for_snapshot(&self, _: &DeferGc<'_>) -> Self {
+        let arrays = self.0.borrow();
+        let arrays = arrays.iter().map(|entry| WorldArray {
+            world: entry.world,
+            array: entry.array,
+        });
+        Self(GcRefCell::new(arrays.collect()))
+    }
+}
+
 impl ToJs for FrozenArray {
     fn to_js(self, cx: &BrandedCallContext<'_>) -> ThrowCompletionOr<Value> {
         self.0.to_js(cx)

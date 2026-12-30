@@ -12,7 +12,7 @@ use ak::Utf16String;
 use libgc_api::visitor::EdgeStores;
 use libjs_rust::api::snapshot::header;
 use libjs_rust::api::{
-    CellHeader, DeferGc, Gc, GcRefCell, Object, PromiseCapability, Realm, RecordedCell, Trace, Visitor, wrappable_of,
+    CellHeader, DeferGc, Gc, GcRefCell, Object, PromiseCapability, Realm, RecordedCell, Trace, Visitor,
 };
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::node_ref::NodeRef;
@@ -431,6 +431,9 @@ impl SnapshotField for CppCell {
 
     fn read(loader: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
         let cell = loader.read_cell()?;
+        if nodes::as_node(cell).is_none() && !is_cpp_cell(cell) {
+            return Err(Refusal::damaged("a cell of Rust in place of one of C++"));
+        }
         // SAFETY: The cell is live.
         Ok(unsafe { Self::from_raw(cell.as_ptr().cast()) })
     }
@@ -583,23 +586,22 @@ impl SnapshotField for UsvString {
     }
 }
 
-/// An object of an interface that C++ implements, by the object that script knows it by.
+/// A window as an event has it, by the object that script knows it by.
 impl SnapshotField for CppInterface {
     fn wire() -> Wire {
         Wire::Reference
     }
 
     fn write(&self, writer: &mut Writer<'_>) {
+        if window_proxy_from_object(self.wrapper()).is_none() {
+            writer.refuse("an object of an interface of C++ that is no window");
+        }
         self.wrapper().write(writer);
     }
 
     fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
         let object = Gc::<Object>::read(loader, wire)?;
-        if wrappable_of(&object).is_none() && window_proxy_from_object(object).is_none() {
-            return Err(Refusal::damaged("an object of script in place of one of an interface"));
-        }
-        // SAFETY: The object wraps one of an interface. That it is the right one is what the writer wrote.
-        Ok(unsafe { Self::from_wrapper(object) })
+        window_proxy_from_object(object).ok_or_else(|| Refusal::damaged("an object in place of a window"))
     }
 }
 

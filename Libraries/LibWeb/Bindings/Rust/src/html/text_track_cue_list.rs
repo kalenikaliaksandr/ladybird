@@ -15,6 +15,7 @@ use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::html::text_track::TextTrack;
 use crate::html::text_track_cue::AnyTextTrackCue;
+use crate::snapshot::prelude::*;
 
 // https://html.spec.whatwg.org/multipage/media.html#texttrackcuelist
 #[derive(Trace)]
@@ -79,5 +80,38 @@ impl TextTrackCueList {
     /// Creates the TextTrackCueList of `track` that represents all of its cues, or only its active ones.
     pub(crate) fn create(vm: &Vm, track: Ref<TextTrack>, active_only: bool) -> Ref<TextTrackCueList> {
         allocate(vm, |_| TextTrackCueList { track, active_only })
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#texttrackcuelist
+#[derive(Snapshot)]
+pub(crate) struct SavedTextTrackCueList {
+    #[snapshot("text track")]
+    track: Ref<TextTrack>,
+    #[snapshot("has only active cues")]
+    active_only: bool,
+}
+
+impl SavedInterface for TextTrackCueList {
+    type Saved = SavedTextTrackCueList;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self { track, active_only } = self;
+        SavedTextTrackCueList {
+            track: *track,
+            active_only: *active_only,
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            track: saved.track,
+            active_only: saved.active_only,
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: The text track has its lists.
+        Ok(())
     }
 }

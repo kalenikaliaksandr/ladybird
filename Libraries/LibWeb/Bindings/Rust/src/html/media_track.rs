@@ -13,7 +13,8 @@ use core::ffi::c_void;
 
 use ak::Utf16String;
 use libjs_rust::api::{GcRefCell, Trace, Utf16View, Vm, parse_unicode_locale_id};
-use libmedia_rust::track::Track;
+use libmedia_rust::track::{Kind, Track};
+use libmedia_rust::track_type::TrackType;
 
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::dom_node::DomNode;
@@ -22,12 +23,13 @@ use crate::bindings::interface::Ref;
 use crate::html::html_media_element::queue_a_media_element_task_to_fire_an_event;
 use crate::media_source_extensions::media_source::attached_media_source;
 use crate::media_source_extensions::source_buffer::SourceBuffer;
+use crate::snapshot::prelude::*;
 
 #[derive(Trace)]
 pub(crate) struct MediaTrackBase {
     media_element: CppCell,
     #[gc(untraced = "a track of the playback manager holds no cells")]
-    track_in_playback_manager: Track,
+    track_in_playback_manager: RefCell<Track>,
 
     // https://html.spec.whatwg.org/multipage/media.html#dom-audiotrack-id
     // https://html.spec.whatwg.org/multipage/media.html#dom-videotrack-id
@@ -70,7 +72,7 @@ impl MediaTrackBase {
         Self {
             // SAFETY: The media element is live.
             media_element: unsafe { CppCell::from_raw(media_element.as_ptr()) },
-            track_in_playback_manager: track.clone(),
+            track_in_playback_manager: RefCell::new(track.clone()),
             id: RefCell::new(Utf16String::from_utf8(&track.identifier().to_string())),
             kind: core::cell::Cell::new(track.kind() as u8),
             label: Utf16String::from_utf16(&track.label().0),
@@ -92,8 +94,13 @@ impl MediaTrackBase {
         unsafe { DomNode::from_ptr(self.media_element_ptr()) }.expect("a track has a media element")
     }
 
-    pub(crate) fn track_in_playback_manager(&self) -> &Track {
-        &self.track_in_playback_manager
+    pub(crate) fn track_in_playback_manager(&self) -> core::cell::Ref<'_, Track> {
+        self.track_in_playback_manager.borrow()
+    }
+
+    /// Has the track of a loaded page stand for the one of the media resource that loaded again.
+    pub(crate) fn set_track_in_playback_manager(&self, track: &Track) {
+        self.track_in_playback_manager.replace(track.clone());
     }
 
     pub(crate) fn id(&self) -> Utf16String {
@@ -144,6 +151,65 @@ impl MediaTrackBase {
     /// of an AudioTrackList or a VideoTrackList.
     pub(crate) fn queue_change_event(&self, vm: &Vm, list: &CppEventTarget) {
         queue_a_media_element_task_to_fire_an_event(vm, &self.media_element_node(), list, "change");
+    }
+}
+
+/// What AudioTrack and VideoTrack objects have in common, in a page snapshot.
+#[derive(Snapshot)]
+pub(crate) struct SavedMediaTrack {
+    #[snapshot("media element")]
+    media_element: SavedNodeRef,
+    #[snapshot("id")]
+    id: Utf16String,
+    #[snapshot("kind")]
+    kind: Utf16String,
+    #[snapshot("label")]
+    label: Utf16String,
+    #[snapshot("language")]
+    language: Utf16String,
+}
+
+impl MediaTrackBase {
+    pub(crate) fn to_saved(&self, writer: &mut Writer<'_>) -> SavedMediaTrack {
+        let Self {
+            media_element,
+            // NB: The resource loads again, and has its tracks by their ids.
+            track_in_playback_manager: _,
+            id,
+            kind: _,
+            label,
+            language,
+            source_buffer,
+        } = self;
+        if source_buffer.borrow().is_some() {
+            writer.refuse("a track of a SourceBuffer");
+        }
+        SavedMediaTrack {
+            // SAFETY: The media element is a live node.
+            media_element: unsafe { SavedNodeRef::of_cell(media_element) },
+            id: id.borrow().clone(),
+            kind: self.kind(),
+            label: label.clone(),
+            language: language.clone(),
+        }
+    }
+
+    pub(crate) fn from_saved(saved: SavedMediaTrack, r#type: TrackType) -> Result<Self, Refusal> {
+        let name = String::from_utf16_lossy(&saved.kind.to_utf16());
+        let kind = KIND_STRINGS
+            .iter()
+            .position(|kind| *kind == name.as_bytes())
+            .ok_or_else(|| Refusal::unknown_choice("kind of a track", &name))?;
+        let track = Track::new(r#type, usize::MAX, Kind::None, Default::default(), Default::default());
+        Ok(Self {
+            media_element: saved.media_element.to_cell(),
+            track_in_playback_manager: RefCell::new(track),
+            id: RefCell::new(saved.id),
+            kind: core::cell::Cell::new(kind as u8),
+            label: saved.label,
+            language: saved.language,
+            source_buffer: GcRefCell::new(None),
+        })
     }
 }
 

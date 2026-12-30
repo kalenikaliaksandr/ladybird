@@ -372,3 +372,21 @@ impl AudioParam {
         Ok(*this)
     }
 }
+
+impl AudioParam {
+    /// Whether the parameter is as the listener of a new context has it.
+    pub(super) fn is_as_new_one_of_listener(&self) -> bool {
+        let Self {
+            context: _,
+            owner,
+            timeline,
+            render_param: _,
+            default_value: _,
+            min_value: _,
+            max_value: _,
+            automation_rate,
+            fixed_automation_rate: _,
+        } = self;
+        owner.get().is_none() && timeline.is_as_new() && automation_rate.get() == AutomationRate::ARate
+    }
+}

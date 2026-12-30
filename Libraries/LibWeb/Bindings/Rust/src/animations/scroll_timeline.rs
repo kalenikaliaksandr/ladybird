@@ -10,7 +10,8 @@ use core::ptr::NonNull;
 
 use libjs_rust::api::{Trace, Visitor, Vm};
 use libweb_rust::dom::cssom_view;
-use libweb_rust::web_animations::{TimelineDescription, TimelineRecordRef};
+use libweb_rust::dom::node::NodeCell;
+use libweb_rust::web_animations::{SavedTimelineDescription, TimelineDescription, TimelineRecordRef};
 
 use super::animation_timeline::{
     AnimationTimeline, did_create_timeline, element_of_wrapper, element_wrapper, finalize_timeline,
@@ -20,6 +21,7 @@ use crate::bindings::conversions::CppInterface;
 use crate::bindings::global_object::realm_window_associated_document;
 use crate::bindings::interface::{Ref, Wrappable, allocate, cell_into_abi, inherits};
 use crate::bindings::world::BrandedCallContext;
+use crate::snapshot::prelude::*;
 
 // https://drafts.csswg.org/scroll-animations-1/#enumdef-scrollaxis
 // NB: The numeric values are those of the host's ScrollAxis.
@@ -33,7 +35,7 @@ pub(crate) enum ScrollAxis {
 }
 
 impl ScrollAxis {
-    fn from_host(axis: u8) -> Self {
+    pub(super) fn from_host(axis: u8) -> Self {
         match axis {
             0 => Self::Block,
             1 => Self::Inline,
@@ -128,5 +130,71 @@ impl ScrollTimeline {
     // https://drafts.csswg.org/scroll-animations-1/#dom-scrolltimeline-axis
     pub(crate) fn axis(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<ScrollAxis> {
         Ok(ScrollAxis::from_host(self.timeline.record().axis()))
+    }
+}
+
+named_values!(ScrollAxis {
+    ScrollAxis::Block => "block",
+    ScrollAxis::Inline => "inline",
+    ScrollAxis::X => "x",
+    ScrollAxis::Y => "y",
+});
+
+/// https://drafts.csswg.org/scroll-animations-1/#scrolltimeline
+#[derive(Snapshot)]
+pub(crate) struct SavedScrollTimeline {
+    #[snapshot("source")]
+    source: Option<SavedNodeRef>,
+    #[snapshot("axis")]
+    axis: ScrollAxis,
+}
+
+/// The element that the host names in a timeline.
+pub(super) fn saved_element(element: NonNull<core::ffi::c_void>) -> SavedNodeRef {
+    // SAFETY: The timeline keeps the element alive.
+    let cell = unsafe { crate::snapshot::cell_of(element.cast::<NodeCell>().as_ref()) };
+    SavedNodeRef(crate::snapshot::as_node(cell).expect("an element is a node"))
+}
+
+pub(super) fn host_pointer_of(element: SavedNodeRef) -> NonNull<core::ffi::c_void> {
+    NonNull::from(element.0.cell()).cast()
+}
+
+impl SavedInterface for ScrollTimeline {
+    type Saved = SavedScrollTimeline;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self { timeline } = self;
+        let document = realm_window_associated_document(writer.realm());
+        if !timeline.record().is_of_document(document.cell()) {
+            writer.refuse("a ScrollTimeline of another document");
+        }
+        let Some(SavedTimelineDescription::Scroll { source, axis }) = timeline.record().description_for_snapshot()
+        else {
+            writer.refuse("a ScrollTimeline that a style sheet made");
+            return SavedScrollTimeline {
+                source: None,
+                axis: ScrollAxis::Block,
+            };
+        };
+        SavedScrollTimeline {
+            source: source.map(saved_element),
+            axis: ScrollAxis::from_host(axis),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let description = TimelineDescription::Scroll {
+            source: saved.source.map(host_pointer_of),
+            axis: saved.axis as u8,
+        };
+        let document = realm_window_associated_document(loader.realm());
+        let record = TimelineRecordRef::new(document.cell(), description);
+        Ok(Self::from_timeline(AnimationTimeline::new(record)))
+    }
+
+    fn after_load(this: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        did_create_timeline(cell_into_abi(this));
+        Ok(())
     }
 }

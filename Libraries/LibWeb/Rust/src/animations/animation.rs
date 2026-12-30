@@ -35,10 +35,11 @@ pub struct GlobalAnimationListOrder(pub u64);
 
 impl GlobalAnimationListOrder {
     fn mint() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+        Self(NEXT_GLOBAL_ANIMATION_LIST_ORDER.fetch_add(1, Ordering::Relaxed))
     }
 }
+
+static NEXT_GLOBAL_ANIMATION_LIST_ORDER: AtomicU64 = AtomicU64::new(0);
 
 /// The host's identity of a task it queued for an animation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -399,6 +400,12 @@ impl AnimationRecord {
         if self.play_state_when_disassociated_from_target.take().is_some() {
             self.disassociation_from_target_pending = true;
         }
+    }
+
+    /// Puts an animation of a loaded page before all that are made from now on.
+    pub(crate) fn restore_global_animation_list_order(&mut self, order: u64) {
+        NEXT_GLOBAL_ANIMATION_LIST_ORDER.fetch_max(order + 1, Ordering::Relaxed);
+        self.global_animation_list_order = GlobalAnimationListOrder(order);
     }
 
     #[must_use]

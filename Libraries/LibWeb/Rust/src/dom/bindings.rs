@@ -6364,13 +6364,13 @@ pub fn media_can_play_type(r#type: ak::Utf16StringUnits<'_>) -> libmedia_rust::m
 /// https://html.spec.whatwg.org/multipage/media.html#dom-media-networkstate
 #[inline(always)]
 pub fn media_network_state(cx: impl OnMainThread, this: &NodeCell) -> u16 {
-    u16::from(media_core_of(cx, this).network_state.get())
+    u16::from(crate::html::media_snapshot::network_state_for_page(&node(cx, this)))
 }
 
 /// https://html.spec.whatwg.org/multipage/media.html#dom-media-readystate
 #[inline(always)]
 pub fn media_ready_state(cx: impl OnMainThread, this: &NodeCell) -> u16 {
-    u16::from(media_core_of(cx, this).ready_state.get())
+    u16::from(crate::html::media_snapshot::ready_state_for_page(&node(cx, this)))
 }
 
 /// The flags of a media element that its seeking, paused, ended and muted attributes return.
@@ -6412,7 +6412,11 @@ impl MediaFlag {
 
 #[inline(always)]
 pub fn media_flag(cx: impl OnMainThread, this: &NodeCell, flag: MediaFlag) -> bool {
-    media_core_of(cx, this).has(flag.bit())
+    match flag {
+        MediaFlag::Seeking => crate::html::media_snapshot::is_seeking_for_page(&node(cx, this)),
+        MediaFlag::Ended => crate::html::media_snapshot::ended_for_page(&node(cx, this)),
+        _ => media_core_of(cx, this).has(flag.bit()),
+    }
 }
 
 pub fn set_media_flag(cx: impl OnMainThread, this: &NodeCell, flag: MediaFlag, value: bool) {
@@ -6570,7 +6574,7 @@ pub fn media_audio_tracks_changed(cx: impl OnMainThread, element: &NodeCell) {
 /// https://html.spec.whatwg.org/multipage/media.html#dom-media-buffered
 pub fn media_buffered_ranges(cx: impl OnMainThread, this: &NodeCell) -> Vec<(f64, f64)> {
     let (mut main_thread, element) = main_thread_and_node(cx, this);
-    crate::html::media::buffered_ranges(&mut main_thread, element)
+    crate::html::media_snapshot::buffered_ranges_for_page(&mut main_thread, element)
 }
 
 /// https://html.spec.whatwg.org/multipage/media.html#dom-media-seekable
@@ -6589,7 +6593,7 @@ pub fn media_number(cx: impl OnMainThread, this: &NodeCell, number: MediaNumber)
         MediaNumber::CurrentTime => media::current_time(&mut main_thread, element),
         MediaNumber::CurrentPlaybackPosition => media::current_playback_position(&mut main_thread, element),
         // FIXME: Handle unbounded media resources.
-        MediaNumber::Duration => core.duration.get(),
+        MediaNumber::Duration => crate::html::media_snapshot::duration_for_page(&element),
         // NB: A media element whose assigned media provider object is a MediaStream always plays at the rate 1.0.
         //     https://w3c.github.io/mediacapture-main/#mediastreams-in-media-elements
         MediaNumber::DefaultPlaybackRate if core.has_media_stream_provider() => 1.0,

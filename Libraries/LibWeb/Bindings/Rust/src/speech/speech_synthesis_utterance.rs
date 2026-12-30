@@ -19,6 +19,7 @@ use crate::bindings::WebIdlResult;
 use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
+use crate::snapshot::prelude::*;
 
 #[derive(Trace)]
 pub(crate) struct SpeechSynthesisUtterance {
@@ -122,6 +123,68 @@ impl SpeechSynthesisUtterance {
 
     pub(crate) fn set_pitch(&self, _: &BrandedCallContext<'_>, pitch: f32) -> WebIdlResult<()> {
         self.pitch.set(pitch);
+        Ok(())
+    }
+}
+
+/// https://wicg.github.io/speech-api/#speechsynthesisutterance
+#[derive(Snapshot)]
+pub(crate) struct SavedSpeechSynthesisUtterance {
+    #[snapshot("event target")]
+    event_target: CppEventTarget,
+    #[snapshot("text")]
+    text: Utf16String,
+    #[snapshot("lang")]
+    lang: Utf16String,
+    #[snapshot("volume")]
+    volume: f64,
+    #[snapshot("rate")]
+    rate: f64,
+    #[snapshot("pitch")]
+    pitch: f64,
+}
+
+impl SavedInterface for SpeechSynthesisUtterance {
+    type Saved = SavedSpeechSynthesisUtterance;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            event_target,
+            text,
+            lang,
+            voice,
+            volume,
+            rate,
+            pitch,
+        } = self;
+        if voice.get().is_some() {
+            writer.refuse("a SpeechSynthesisUtterance with a voice");
+        }
+        SavedSpeechSynthesisUtterance {
+            event_target: event_target.clone(),
+            text: text.borrow().clone(),
+            lang: lang.borrow().clone(),
+            volume: volume.get().into(),
+            rate: rate.get().into(),
+            pitch: pitch.get().into(),
+        }
+    }
+
+    #[expect(clippy::cast_possible_truncation, reason = "the numbers were of the type")]
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            event_target: saved.event_target,
+            text: RefCell::new(saved.text),
+            lang: RefCell::new(saved.lang),
+            voice: RecordedCell::new(None),
+            volume: Cell::new(saved.volume as f32),
+            rate: Cell::new(saved.rate as f32),
+            pitch: Cell::new(saved.pitch as f32),
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing speaks it any more.
         Ok(())
     }
 }

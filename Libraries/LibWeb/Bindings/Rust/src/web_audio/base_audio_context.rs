@@ -682,6 +682,41 @@ pub(crate) enum AnyBaseAudioContext {
     OfflineAudioContext(Ref<OfflineAudioContext>),
 }
 
+impl BaseAudioContext {
+    /// Names what the context has that a page snapshot has no place for.
+    pub(super) fn what_a_snapshot_lacks(&self) -> Option<&'static str> {
+        let Self {
+            event_target: _,
+            destination: _,
+            pending_promises: _,
+            // NB: Only the nodes of the graph have one, which are of kinds of their own.
+            next_node_id: _,
+            sample_rate: _,
+            listener: _,
+            global_object: _,
+            state,
+            control_thread_state,
+            rendering_thread_state: _,
+            media_element_event_task_source: _,
+            document_observer: _,
+            audio_worklet,
+            control_message_queue: _,
+            playing_sources,
+            script_processor_nodes: _,
+            audio_worklet_pipes: _,
+            media_stream_sources: _,
+            this: _,
+        } = self;
+        if control_thread_state.get() == AudioContextState::Running || state.get() == AudioContextState::Running {
+            return Some("an AudioContext that runs");
+        }
+        if !playing_sources.borrow().is_empty() {
+            return Some("an AudioContext with a source that was started");
+        }
+        audio_worklet.get().map(|_| "an AudioContext with an AudioWorklet")
+    }
+}
+
 impl Deref for AnyBaseAudioContext {
     type Target = BaseAudioContext;
 

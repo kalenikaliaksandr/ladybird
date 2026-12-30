@@ -235,6 +235,10 @@ impl CppWindow {
         self.page().is_webdriver_active()
     }
 
+    pub(crate) fn media_devices_if_created(&self) -> Option<Ref<MediaDevices>> {
+        self.state().media_devices_if_created()
+    }
+
     /// https://w3c.github.io/mediacapture-main/#dom-navigator-mediadevices
     pub(crate) fn media_devices(&self) -> Ref<MediaDevices> {
         self.state().media_devices(Vm::of_this_thread())

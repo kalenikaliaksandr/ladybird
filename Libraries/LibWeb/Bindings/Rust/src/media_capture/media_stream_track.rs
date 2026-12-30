@@ -18,15 +18,19 @@ use libjs_rust::api::{self as raw, Gc, GcWeak, Realm, RecordedCell, ThrowComplet
 use libweb_rust::crypto::crypto::generate_random_uuid;
 
 use super::canvas_capture_media_stream_track::CanvasCaptureMediaStreamTrack;
-use super::media_stream_constraints::{MediaTrackCapabilities, MediaTrackConstraints, MediaTrackSettings};
+use super::media_stream_constraints::{
+    BooleanOrDOMString, MediaTrackCapabilities, MediaTrackConstraints, MediaTrackSettings,
+};
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::ToJs;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::event_target::{CppEventTarget, EventListenerListChanged};
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
+use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::world::{BrandedCallContext, StoredPromise, Value};
 use crate::dom::event::Event;
 use crate::html::html_canvas_element;
+use crate::snapshot::prelude::*;
 
 unsafe extern "C" {
     fn web_track_media_create() -> *mut c_void;
@@ -638,4 +642,262 @@ pub unsafe extern "C" fn web_rust_media_stream_track_set_display_capture_setting
         frame_rate: has_frame_rate.then_some(frame_rate),
         ..Default::default()
     });
+}
+
+named_values!(MediaStreamTrackKind {
+    MediaStreamTrackKind::Audio => "audio",
+    MediaStreamTrackKind::Video => "video",
+});
+named_values!(MediaStreamTrackState {
+    MediaStreamTrackState::Live => "live",
+    MediaStreamTrackState::Ended => "ended",
+});
+
+/// https://w3c.github.io/mediacapture-main/#dom-mediatracksettings
+#[derive(Snapshot)]
+struct SavedMediaTrackSettings {
+    #[snapshot("aspectRatio")]
+    aspect_ratio: Option<f64>,
+    #[snapshot("autoGainControl")]
+    auto_gain_control: Option<bool>,
+    #[snapshot("backgroundBlur")]
+    background_blur: Option<bool>,
+    #[snapshot("channelCount")]
+    channel_count: Option<u32>,
+    #[snapshot("cursor")]
+    cursor: Option<Utf16String>,
+    #[snapshot("deviceId")]
+    device_id: Option<Utf16String>,
+    #[snapshot("displaySurface")]
+    display_surface: Option<Utf16String>,
+    #[snapshot("facingMode")]
+    facing_mode: Option<Utf16String>,
+    #[snapshot("frameRate")]
+    frame_rate: Option<f64>,
+    #[snapshot("groupId")]
+    group_id: Option<Utf16String>,
+    #[snapshot("height")]
+    height: Option<u32>,
+    #[snapshot("latency")]
+    latency: Option<f64>,
+    #[snapshot("logicalSurface")]
+    logical_surface: Option<bool>,
+    #[snapshot("noiseSuppression")]
+    noise_suppression: Option<bool>,
+    #[snapshot("resizeMode")]
+    resize_mode: Option<Utf16String>,
+    #[snapshot("sampleRate")]
+    sample_rate: Option<u32>,
+    #[snapshot("sampleSize")]
+    sample_size: Option<u32>,
+    #[snapshot("width")]
+    width: Option<u32>,
+    /// A boolean or a string, of which one is there.
+    #[snapshot("echoCancellation")]
+    echo_cancellation: (Option<bool>, Option<Utf16String>),
+}
+
+impl SavedMediaTrackSettings {
+    fn of(settings: &MediaTrackSettings) -> Self {
+        let MediaTrackSettings {
+            aspect_ratio,
+            auto_gain_control,
+            background_blur,
+            channel_count,
+            cursor,
+            device_id,
+            display_surface,
+            facing_mode,
+            frame_rate,
+            group_id,
+            height,
+            latency,
+            logical_surface,
+            noise_suppression,
+            resize_mode,
+            sample_rate,
+            sample_size,
+            width,
+            echo_cancellation,
+        } = settings.clone();
+        Self {
+            aspect_ratio,
+            auto_gain_control,
+            background_blur,
+            channel_count,
+            cursor,
+            device_id,
+            display_surface,
+            facing_mode,
+            frame_rate,
+            group_id,
+            height,
+            latency,
+            logical_surface,
+            noise_suppression,
+            resize_mode,
+            sample_rate,
+            sample_size,
+            width,
+            echo_cancellation: match echo_cancellation {
+                None => (None, None),
+                Some(BooleanOrDOMString::Boolean(value)) => (Some(value), None),
+                Some(BooleanOrDOMString::DOMString(value)) => (None, Some(value)),
+            },
+        }
+    }
+
+    fn settings(self) -> MediaTrackSettings {
+        let Self {
+            aspect_ratio,
+            auto_gain_control,
+            background_blur,
+            channel_count,
+            cursor,
+            device_id,
+            display_surface,
+            facing_mode,
+            frame_rate,
+            group_id,
+            height,
+            latency,
+            logical_surface,
+            noise_suppression,
+            resize_mode,
+            sample_rate,
+            sample_size,
+            width,
+            echo_cancellation,
+        } = self;
+        MediaTrackSettings {
+            aspect_ratio,
+            auto_gain_control,
+            background_blur,
+            channel_count,
+            cursor,
+            device_id,
+            display_surface,
+            facing_mode,
+            frame_rate,
+            group_id,
+            height,
+            latency,
+            logical_surface,
+            noise_suppression,
+            resize_mode,
+            sample_rate,
+            sample_size,
+            width,
+            echo_cancellation: match echo_cancellation {
+                (Some(value), _) => Some(BooleanOrDOMString::Boolean(value)),
+                (None, value) => value.map(BooleanOrDOMString::DOMString),
+            },
+        }
+    }
+}
+
+/// The camera, the microphone or the display behind a live track is gone when the page is loaded, so it has ended, and
+/// its page is told so.
+/// https://w3c.github.io/mediacapture-main/#mediastreamtrack
+#[derive(Snapshot)]
+pub(crate) struct SavedMediaStreamTrack {
+    #[snapshot("event target")]
+    event_target: CppEventTarget,
+    #[snapshot("[[Kind]]")]
+    kind: MediaStreamTrackKind,
+    #[snapshot("[[Id]]")]
+    id: Utf16String,
+    #[snapshot("[[Label]]")]
+    label: Utf16String,
+    #[snapshot("[[ReadyState]]")]
+    ready_state: MediaStreamTrackState,
+    #[snapshot("[[Enabled]]")]
+    enabled: bool,
+    #[snapshot("[[Muted]]")]
+    muted: bool,
+    #[snapshot("[[Settings]]")]
+    settings: SavedMediaTrackSettings,
+}
+
+impl SavedInterface for MediaStreamTrack {
+    type Saved = SavedMediaStreamTrack;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            event_target,
+            this: _,
+            // NB: What comes from the source has no place in a file.
+            media: _,
+            realm_of_source: _,
+            kind,
+            id,
+            label,
+            ready_state,
+            enabled,
+            muted,
+            capabilities,
+            constraints,
+            settings,
+        } = self;
+        if self.is_live() && !event_target.has_event_listener("ended") {
+            writer.refuse("a live MediaStreamTrack whose page does not listen for its end");
+        }
+        if !capabilities.borrow().is_empty() || !constraints.borrow().is_empty() {
+            writer.refuse("a MediaStreamTrack with constraints, or of a display");
+        }
+        SavedMediaStreamTrack {
+            event_target: event_target.clone(),
+            kind: *kind,
+            id: id.clone(),
+            label: label.clone(),
+            ready_state: ready_state.get(),
+            enabled: enabled.get(),
+            muted: muted.get(),
+            settings: SavedMediaTrackSettings::of(&settings.borrow()),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let new = Self::new(saved.kind, saved.label, saved.muted);
+        new.settings.replace(saved.settings.settings());
+        new.enabled.set(saved.enabled);
+        new.ready_state.set(saved.ready_state);
+        Ok(Self {
+            event_target: saved.event_target,
+            id: saved.id,
+            ..new
+        })
+    }
+
+    fn after_load(track: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        track.update_audio_silence_state();
+        let was_live = track.ready_state.replace(MediaStreamTrackState::Ended) == MediaStreamTrackState::Live;
+        if was_live {
+            let realm = loader.realm();
+            once_loaded(loader, move |vm, _| {
+                queue_a_global_task(vm, realm.global_object(), TaskSource::Unspecified, track, |_, track| {
+                    track.fire_event("ended");
+                });
+            });
+        }
+        Ok(())
+    }
+}
+
+impl SnapshotField for AnyMediaStreamTrack {
+    fn wire() -> Wire {
+        Wire::Reference
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        match self {
+            Self::MediaStreamTrack(track) => track.write(writer),
+            Self::CanvasCaptureMediaStreamTrack(track) => track.write(writer),
+        }
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        // NB: No file has the track of a canvas, which is refused.
+        Ref::<MediaStreamTrack>::read(loader, wire).map(Self::MediaStreamTrack)
+    }
 }

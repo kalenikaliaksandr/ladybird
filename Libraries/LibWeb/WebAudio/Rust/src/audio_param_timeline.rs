@@ -143,6 +143,11 @@ impl AudioParamTimeline {
         }
     }
 
+    /// Whether nothing has given the parameter a value or an automation event.
+    pub fn is_as_new(&self) -> bool {
+        self.writer.lock().unwrap().state.generation == 0 && self.current_value() == self.default_value
+    }
+
     pub fn default_value(&self) -> f32 {
         self.default_value
     }

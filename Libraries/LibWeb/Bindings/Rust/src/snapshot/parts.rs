@@ -26,6 +26,7 @@ use super::{document_for, page_writer, realm_of_document};
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::environment_settings_object::settings_object_of_realm;
+use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::Ref;
 use crate::bindings::world::{StoredValue, on_main_thread};
 use crate::bindings::wrapper::{main_world_wrapper, wrapper_is_preserved};
@@ -152,7 +153,7 @@ struct HandlerState {
 
 /// What script added to an event target, whether it is a node or not.
 #[derive(Snapshot, Trace)]
-pub(super) struct EventTargetState {
+pub(crate) struct EventTargetState {
     #[snapshot("event listener list")]
     listeners: Vec<ListEntry>,
     #[snapshot("event handler map")]
@@ -160,7 +161,7 @@ pub(super) struct EventTargetState {
 }
 
 impl EventTargetState {
-    pub(super) fn of_target(writer: &mut Writer<'_>, target: &EventTargetCell) -> Option<Self> {
+    pub(crate) fn of_target(writer: &mut Writer<'_>, target: &EventTargetCell) -> Option<Self> {
         let Some(saved) = dom_snapshot::saved_event_target(on_main_thread(writer.vm()), target) else {
             writer.refuse("event handlers of an extension");
             return None;
@@ -204,7 +205,7 @@ impl EventTargetState {
         })
     }
 
-    pub(super) fn restore_to(self, loader: &mut Loader<'_>, target: &EventTargetCell) {
+    pub(crate) fn restore_to(self, loader: &mut Loader<'_>, target: &EventTargetCell) {
         let (vm, realm) = (loader.vm(), loader.realm());
         let settings_object = settings_object_of_realm(vm, realm);
         let mut handlers: Vec<SavedEventHandler> = self
@@ -242,9 +243,24 @@ impl EventTargetState {
                     listener
                 }
             })
-            .collect();
+            .collect::<Vec<_>>();
+        // NB: The engine has added its own to the new one, such as those of media controls.
+        let of_new_one = dom_snapshot::saved_event_target(on_main_thread(vm), target);
+        let of_engine = of_new_one.into_iter().flat_map(|target| target.listeners);
+        let of_engine = of_engine.filter(|listener| DomEventListener::of_ref(*listener).is_of_engine());
+        let listeners = of_engine.chain(listeners).collect();
         dom_snapshot::restore_event_target(on_main_thread(vm), target, SavedEventTarget { listeners, handlers });
     }
+}
+
+/// Whether the page listens at the node, or at one that an event from there bubbles to, for events of the type.
+pub(super) fn page_listens_for(writer: &Writer<'_>, node: NodeRef, event_type: &str) -> bool {
+    let cx = on_main_thread(writer.vm());
+    let event_type = Utf16FlyString::from_utf8(event_type);
+    let window = window_from_global_object(writer.realm().global_object());
+    window.is_some_and(|window| dom_bindings::has_event_listener(cx, window.event_target_cell(), &event_type))
+        || core::iter::successors(Some(node), |node| node.parent().or_else(|| node.host()))
+            .any(|node| dom_bindings::has_event_listener(cx, event_target_of(&node), &event_type))
 }
 
 /// A node as an event target.

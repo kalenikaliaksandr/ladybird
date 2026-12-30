@@ -878,3 +878,25 @@ impl AnyAudioNode {
         }
     }
 }
+
+impl AudioNode {
+    /// Whether the node, a destination, is as that of a new context.
+    pub(super) fn is_as_new_destination(&self) -> bool {
+        let Self {
+            event_target: _,
+            context: _,
+            channel_count,
+            channel_count_mode,
+            channel_interpretation,
+            output_connections,
+            param_connections,
+            node_id: _,
+            this: _,
+        } = self;
+        channel_count.get() == 2
+            && channel_count_mode.get() == ChannelCountMode::Explicit
+            && channel_interpretation.get() == ChannelInterpretation::Speakers
+            && output_connections.borrow().is_empty()
+            && param_connections.borrow().is_empty()
+    }
+}

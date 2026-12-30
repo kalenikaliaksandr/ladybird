@@ -48,7 +48,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 use std::collections::{HashMap, HashSet};
 
-use libjs_rust::api::snapshot::{self, Context, Embedder, EmbedderDecision, Kept, kind_by_hand};
+use libjs_rust::api::snapshot::{self, Context, Embedder, EmbedderDecision, HiddenObject, Kept, kind_by_hand};
 pub(crate) use libjs_rust::api::snapshot::{
     Field, JsLoader, JsWriter, Kind, KindByHand, Loader, Refusal, Snapshot, SnapshotField, StandsFor, Wire, Writer,
 };
@@ -65,7 +65,7 @@ use crate::bindings::world::on_main_thread;
 use crate::bindings::world_realms::{forget_realm_of_world, realm_of_world_for_window};
 use crate::bindings::wrapper_world::{extension_world, forget_extension_world};
 use crate::dom::document::CppDocument;
-use libweb_rust::animation_snapshot::{SavedCssAnimation, restore_css_animations};
+use libweb_rust::animation_snapshot::{SavedCssAnimations, finish_restoring_css_animations, restore_css_animations};
 use libweb_rust::dom::node_ref::NodeRef;
 
 /// What a file that defines a kind needs: `use crate::snapshot::prelude::*;`.
@@ -136,7 +136,7 @@ struct LoadedWindow {
 
 /// What this module keeps while a page is loaded.
 pub(crate) struct PageLoader<'a> {
-    _defer_gc: &'a DeferGc<'a>,
+    defer_gc: &'a DeferGc<'a>,
     windows: Vec<LoadedWindow>,
     nodes: nodes::NodeLoader,
     /// The event targets that objects own, by the objects.
@@ -146,7 +146,7 @@ pub(crate) struct PageLoader<'a> {
     /// What starts something, which nothing does while a page is loaded.
     once_loaded: Vec<StepsOnceLoaded>,
     /// The style of the elements makes the animations, so they come last.
-    css_animations: Vec<(NodeRef, Vec<SavedCssAnimation>)>,
+    css_animations: Vec<(NodeRef, SavedCssAnimations)>,
     pub(crate) fetch: fetch::FetchLoader<'a>,
 }
 
@@ -154,7 +154,7 @@ impl Context for PageLoader<'static> {
     type During<'a> = PageLoader<'a>;
 }
 
-type StepsOnceLoaded = Box<dyn FnOnce(&Vm)>;
+type StepsOnceLoaded = Box<dyn FnOnce(&Vm, &DeferGc<'_>)>;
 
 type AfterInsertion = (
     Stage,
@@ -225,7 +225,7 @@ pub(crate) fn after_insertion(
 }
 
 /// Runs `steps` once the page is loaded, when tasks can be queued and things fetched again. They must not run script.
-pub(crate) fn once_loaded(loader: &mut Loader<'_>, steps: impl FnOnce(&Vm) + 'static) {
+pub(crate) fn once_loaded(loader: &mut Loader<'_>, steps: impl FnOnce(&Vm, &DeferGc<'_>) + 'static) {
     page_loader(loader).once_loaded.push(Box::new(steps));
 }
 
@@ -387,9 +387,24 @@ fn make_realm_to_compare_with(vm: &Vm, realm: Gc<Realm>) -> Gc<Realm> {
     while_making_realm_to_compare_with(|| unsafe { realm_of_world_for_window(vm, world, window_cell) })
 }
 
+/// The objects with built-in functions that no property of the global object leads to, or not under a name of theirs.
+fn hidden_objects() -> Vec<HiddenObject> {
+    let mut objects = canvas::hidden_prototypes();
+    // NB: Each Location has the functions of its interface as its own properties, which pages copy to other objects. Script
+    //     can put another object in the place of the one of a worker.
+    objects.push(HiddenObject {
+        name: "location".to_string(),
+        find: Box::new(|vm, realm, _| {
+            window_from_global_object(realm.global_object())?;
+            wrappers::follow(vm, realm.global_object(), &["location"])
+        }),
+    });
+    objects
+}
+
 static EMBEDDER: Embedder = Embedder {
     kinds: all_kinds,
-    hidden_objects: canvas::hidden_prototypes,
+    hidden_objects,
     has_no_class: |cell| nodes::as_node(cell).is_some() || is_cpp_cell(cell),
     decide,
     realm_of: realm_of_cell,
@@ -403,7 +418,7 @@ static EMBEDDER: Embedder = Embedder {
         }
         let defer_gc = loader.defer_gc();
         let state = PageLoader {
-            _defer_gc: defer_gc,
+            defer_gc,
             windows: vec![LoadedWindow {
                 realm: loader.realm(),
                 document: DOCUMENT_TO_LOAD_INTO.take(),
@@ -440,19 +455,25 @@ static EMBEDDER: Embedder = Embedder {
                 step(loader)?;
             }
         }
+        // NB: The style of the elements makes their CSS animations. It is computed here, so that no element enters the page
+        //     a second time. A frame has its size from the document around it.
+        let documents: Vec<_> = page_loader(loader)
+            .windows
+            .iter()
+            .filter_map(|window| window.document.clone())
+            .collect();
+        for document in &documents {
+            // SAFETY: The document is live.
+            unsafe { web_page_snapshot_update_layout(document.as_ptr()) };
+        }
         let css_animations = core::mem::take(&mut page_loader(loader).css_animations);
         if !css_animations.is_empty() {
-            // NB: The style of the elements makes the animations. A frame has its size from the document around it.
-            for document in page_loader(loader)
-                .windows
-                .iter()
-                .filter_map(|window| window.document.as_ref())
-            {
-                // SAFETY: The document is live.
-                unsafe { web_page_snapshot_update_layout(document.as_ptr()) };
-            }
+            let cx = on_main_thread(loader.vm());
             for (element, saved) in css_animations {
-                restore_css_animations(on_main_thread(loader.vm()), element.cell(), &saved);
+                restore_css_animations(cx, element.cell(), saved);
+            }
+            for document in &documents {
+                finish_restoring_css_animations(cx, document.cell());
             }
         }
         Ok(())
@@ -620,7 +641,7 @@ fn run_steps_once_loaded(vm: &Vm, realm: Gc<Realm>, mut state: Kept<'_>) {
     let state = state.get_mut::<PageLoader<'static>>().expect("an agent was loaded");
     with_temporary_execution_context(realm, || {
         for steps in core::mem::take(&mut state.once_loaded) {
-            steps(vm);
+            steps(vm, state.defer_gc);
         }
     });
 }
@@ -843,6 +864,6 @@ pub extern "C" fn web_page_snapshot_load(document: &LentCppCell<cpp_class::Docum
     true
 }
 
-pub(crate) fn restore_css_animations_later(loader: &mut Loader<'_>, element: NodeRef, saved: Vec<SavedCssAnimation>) {
+pub(crate) fn restore_css_animations_later(loader: &mut Loader<'_>, element: NodeRef, saved: SavedCssAnimations) {
     page_loader(loader).css_animations.push((element, saved));
 }

@@ -13,6 +13,7 @@ use core::cell::Cell;
 use ak::Utf16String;
 use libjs_rust::api::{GcRefCell, Trace, Vm};
 use libmedia_rust::track::Track;
+use libmedia_rust::track_type::TrackType;
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::dom_node::DomNode;
@@ -20,7 +21,8 @@ use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::html::audio_track_list::AudioTrackList;
 use crate::html::html_media_element;
-use crate::html::media_track::MediaTrackBase;
+use crate::html::media_track::{MediaTrackBase, SavedMediaTrack};
+use crate::snapshot::prelude::*;
 
 // https://html.spec.whatwg.org/multipage/media.html#audiotrack
 #[derive(Trace)]
@@ -124,6 +126,44 @@ impl AudioTrack {
     // https://html.spec.whatwg.org/multipage/media.html#dom-audiotrack-enabled
     pub(crate) fn set_enabled(&self, cx: &BrandedCallContext<'_>, value: bool) -> WebIdlResult<()> {
         self.set_enabled_value(cx.vm(), value);
+        Ok(())
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#audiotrack
+#[derive(Snapshot)]
+pub(crate) struct SavedAudioTrack {
+    #[snapshot("track")]
+    track: SavedMediaTrack,
+    #[snapshot("enabled")]
+    enabled: bool,
+}
+
+impl SavedInterface for AudioTrack {
+    type Saved = SavedAudioTrack;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            base,
+            enabled,
+            // NB: The record of the list has its tracks.
+            audio_track_lists: _,
+        } = self;
+        SavedAudioTrack {
+            track: base.to_saved(writer),
+            enabled: enabled.get(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            base: MediaTrackBase::from_saved(saved.track, TrackType::Audio)?,
+            enabled: Cell::new(saved.enabled),
+            audio_track_lists: GcRefCell::new(Vec::new()),
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
         Ok(())
     }
 }

@@ -12,6 +12,7 @@ use libjs_rust::api::{Trace, Vm};
 use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
+use crate::snapshot::prelude::*;
 
 /// Laid out as Geolocation::CoordinatesData.
 #[repr(C)]
@@ -90,5 +91,75 @@ impl GeolocationCoordinates {
 
     pub(crate) fn speed(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<f64>> {
         Ok(self.speed)
+    }
+}
+
+/// https://w3c.github.io/geolocation/#coordinates_interface
+#[derive(Snapshot)]
+pub(crate) struct SavedGeolocationCoordinates {
+    #[snapshot("accuracy")]
+    accuracy: f64,
+    #[snapshot("latitude")]
+    latitude: f64,
+    #[snapshot("longitude")]
+    longitude: f64,
+    #[snapshot("altitude")]
+    altitude: Option<f64>,
+    #[snapshot("altitudeAccuracy")]
+    altitude_accuracy: Option<f64>,
+    #[snapshot("heading")]
+    heading: Option<f64>,
+    #[snapshot("speed")]
+    speed: Option<f64>,
+}
+
+impl SavedInterface for GeolocationCoordinates {
+    type Saved = SavedGeolocationCoordinates;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            accuracy,
+            latitude,
+            longitude,
+            altitude,
+            altitude_accuracy,
+            heading,
+            speed,
+        } = *self;
+        SavedGeolocationCoordinates {
+            accuracy,
+            latitude,
+            longitude,
+            altitude,
+            altitude_accuracy,
+            heading,
+            speed,
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let SavedGeolocationCoordinates {
+            accuracy,
+            latitude,
+            longitude,
+            altitude,
+            altitude_accuracy,
+            heading,
+            speed,
+        } = saved;
+        Ok(Self {
+            accuracy,
+            latitude,
+            longitude,
+            altitude,
+            altitude_accuracy,
+            heading,
+            speed,
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
+        Ok(())
     }
 }

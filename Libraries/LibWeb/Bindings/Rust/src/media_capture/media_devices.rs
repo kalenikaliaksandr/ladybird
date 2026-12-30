@@ -46,6 +46,7 @@ use crate::permissions::permissions::PermissionName;
 use crate::permissions_api::permission_status::PermissionState;
 use crate::permissions_api::permissions::{DeviceIsNamed, permission_state, request_permission_to_use};
 use crate::permissions_policy::permissions_policy::PolicyControlledFeature;
+use crate::snapshot::prelude::*;
 
 /// Web::MediaCapture::DeviceABI.
 #[repr(C)]
@@ -749,7 +750,7 @@ pub(crate) struct MediaDevices {
     #[gc(untraced)]
     fallback_device_id_salt: OnceCell<String>,
     #[gc(untraced)]
-    group_id_salt: String,
+    group_id_salt: RefCell<String>,
 
     // [[devicesLiveMap]]
     #[gc(untraced)]
@@ -813,7 +814,7 @@ impl MediaDevices {
             event_target: CppEventTarget::new(),
             window,
             fallback_device_id_salt: OnceCell::new(),
-            group_id_salt: generate_salt(),
+            group_id_salt: RefCell::new(generate_salt()),
             devices_live_map: RefCell::default(),
             devices_accessible_map: RefCell::default(),
             stored_device_list: RefCell::default(),
@@ -1137,7 +1138,7 @@ impl MediaDevices {
             } else {
                 &device.group_id
             };
-            device_info.group_id = salted_identifier(self.group_id_salt.as_bytes(), group_id);
+            device_info.group_id = salted_identifier(self.group_id_salt.borrow().as_bytes(), group_id);
         }
 
         // 8. Return deviceInfo
@@ -2781,5 +2782,88 @@ impl NativeClosure for ExposeDeviceInformation {
         MediaDevices::process_pending_enumerate_devices_requests(*this, vm);
         MediaDevices::process_pending_get_user_media_requests(*this, vm);
         Ok(Value::UNDEFINED)
+    }
+}
+
+/// What the page has learned of devices, and what it may see of them.
+/// https://w3c.github.io/mediacapture-main/#mediadevices
+#[derive(Snapshot)]
+pub(crate) struct SavedMediaDevices {
+    // NB: Pages store the group ids that come of it.
+    #[snapshot("salt of groupId")]
+    group_id_salt: Utf16String,
+    #[snapshot("salt of deviceId")]
+    fallback_device_id_salt: Option<Utf16String>,
+    #[snapshot("[[devicesAccessibleMap]]")]
+    devices_accessible_map: Vec<(Utf16String, bool)>,
+    #[snapshot("[[canExposeCameraInfo]]")]
+    can_expose_camera_info: bool,
+    #[snapshot("[[canExposeMicrophoneInfo]]")]
+    can_expose_microphone_info: bool,
+}
+
+impl MediaDevices {
+    /// What a page snapshot has of the object, or None if it is as a new one, which has a salt that nobody has seen.
+    pub(crate) fn to_saved(&self, writer: &mut Writer<'_>) -> Option<SavedMediaDevices> {
+        let Self {
+            event_target: _,
+            window: _,
+            fallback_device_id_salt,
+            group_id_salt,
+            // NB: The tracks of live devices are lost, and say so.
+            devices_live_map: _,
+            devices_accessible_map,
+            stored_device_list,
+            can_expose_camera_info,
+            can_expose_microphone_info,
+            media_stream_track_sources: _,
+            pending_enumerate_devices_requests,
+            pending_get_user_media_requests,
+            awaiting_fresh_audio_device_list,
+            awaiting_camera_list,
+            audio_device_list_listener: _,
+            camera_list_listener: _,
+        } = self;
+        if !pending_enumerate_devices_requests.borrow().is_empty()
+            || !pending_get_user_media_requests.borrow().is_empty()
+            || !awaiting_fresh_audio_device_list.borrow().is_empty()
+            || !awaiting_camera_list.borrow().is_empty()
+        {
+            writer.refuse("a question about cameras or microphones that is under way");
+        }
+        let was_asked = !stored_device_list.borrow().is_empty()
+            || !devices_accessible_map.borrow().is_empty()
+            || can_expose_camera_info.get()
+            || can_expose_microphone_info.get();
+        if !was_asked {
+            return None;
+        }
+        let mut accessible: Vec<_> = devices_accessible_map
+            .borrow()
+            .iter()
+            .map(|(id, is_accessible)| (id.clone(), *is_accessible))
+            .collect();
+        accessible.sort();
+        Some(SavedMediaDevices {
+            group_id_salt: Utf16String::from_utf8(&group_id_salt.borrow()),
+            fallback_device_id_salt: fallback_device_id_salt.get().map(|salt| Utf16String::from_utf8(salt)),
+            devices_accessible_map: accessible,
+            can_expose_camera_info: can_expose_camera_info.get(),
+            can_expose_microphone_info: can_expose_microphone_info.get(),
+        })
+    }
+
+    /// Restores what the page has learned. The devices themselves are asked for again, and the page hears if there are
+    /// others now.
+    pub(crate) fn restore(&self, saved: SavedMediaDevices) {
+        self.group_id_salt
+            .replace(crate::snapshot::to_utf8(&saved.group_id_salt));
+        if let Some(salt) = saved.fallback_device_id_salt {
+            let _ = self.fallback_device_id_salt.set(crate::snapshot::to_utf8(&salt));
+        }
+        self.devices_accessible_map
+            .replace(saved.devices_accessible_map.into_iter().collect());
+        self.can_expose_camera_info.set(saved.can_expose_camera_info);
+        self.can_expose_microphone_info.set(saved.can_expose_microphone_info);
     }
 }

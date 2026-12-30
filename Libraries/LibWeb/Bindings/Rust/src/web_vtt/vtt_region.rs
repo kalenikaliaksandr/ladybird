@@ -12,9 +12,10 @@ use core::cell::{Cell, RefCell};
 use ak::Utf16String;
 use libjs_rust::api::Trace;
 
-use crate::bindings::interface::Wrappable;
+use crate::bindings::interface::{Ref, Wrappable};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
+use crate::snapshot::prelude::*;
 use crate::web_vtt::settings::ParsedRegion;
 
 /// The enumeration ScrollSetting of WebVTT/VTTRegion.idl.
@@ -230,6 +231,71 @@ impl VTTRegion {
     // https://w3c.github.io/webvtt/#dom-vttregion-scroll
     pub(crate) fn set_scroll(&self, _: &BrandedCallContext<'_>, value: ScrollSetting) -> WebIdlResult<()> {
         self.scroll_setting.set(value);
+        Ok(())
+    }
+}
+
+named_values!(ScrollSetting {
+    ScrollSetting::Empty => "none",
+    ScrollSetting::Up => "up",
+});
+
+/// https://w3c.github.io/webvtt/#webvtt-region
+#[derive(Snapshot)]
+pub(crate) struct SavedVTTRegion {
+    #[snapshot("identifier")]
+    identifier: Utf16String,
+    #[snapshot("width")]
+    width: f64,
+    #[snapshot("lines")]
+    lines: u32,
+    #[snapshot("anchor")]
+    anchor: (f64, f64),
+    #[snapshot("viewport anchor")]
+    viewport_anchor: (f64, f64),
+    #[snapshot("scroll")]
+    scroll_setting: ScrollSetting,
+}
+
+impl SavedInterface for VTTRegion {
+    type Saved = SavedVTTRegion;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            identifier,
+            width,
+            lines,
+            anchor_x,
+            anchor_y,
+            viewport_anchor_x,
+            viewport_anchor_y,
+            scroll_setting,
+        } = self;
+        SavedVTTRegion {
+            identifier: identifier.borrow().clone(),
+            width: width.get(),
+            lines: lines.get(),
+            anchor: (anchor_x.get(), anchor_y.get()),
+            viewport_anchor: (viewport_anchor_x.get(), viewport_anchor_y.get()),
+            scroll_setting: scroll_setting.get(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            identifier: RefCell::new(saved.identifier),
+            width: Cell::new(saved.width),
+            lines: Cell::new(saved.lines),
+            anchor_x: Cell::new(saved.anchor.0),
+            anchor_y: Cell::new(saved.anchor.1),
+            viewport_anchor_x: Cell::new(saved.viewport_anchor.0),
+            viewport_anchor_y: Cell::new(saved.viewport_anchor.1),
+            scroll_setting: Cell::new(saved.scroll_setting),
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
         Ok(())
     }
 }

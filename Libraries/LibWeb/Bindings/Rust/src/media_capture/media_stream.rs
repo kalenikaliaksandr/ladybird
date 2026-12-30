@@ -23,6 +23,7 @@ use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_i
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::EventInit;
 use crate::html::media_stream_playback::MediaStreamPlayback;
+use crate::snapshot::prelude::*;
 
 // https://w3c.github.io/mediacapture-main/#mediastream
 #[derive(Trace)]
@@ -292,4 +293,48 @@ pub extern "C" fn web_rust_media_stream_add_track(stream: &InterfaceCell, track:
     stream
         .implementation::<MediaStream>()
         .add_track_steps(Vm::of_this_thread(), AnyMediaStreamTrack::from_abi(track));
+}
+
+/// https://w3c.github.io/mediacapture-main/#mediastream
+#[derive(Snapshot, Trace)]
+pub(crate) struct SavedMediaStream {
+    #[snapshot("event target")]
+    event_target: CppEventTarget,
+    #[snapshot("id")]
+    id: Utf16String,
+    #[snapshot("track set")]
+    tracks: Vec<AnyMediaStreamTrack>,
+}
+
+impl SavedInterface for MediaStream {
+    type Saved = SavedMediaStream;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            event_target,
+            id,
+            tracks,
+            // NB: Whatever plays the stream is refused.
+            observers: _,
+        } = self;
+        SavedMediaStream {
+            event_target: event_target.clone(),
+            id: id.clone(),
+            tracks: tracks.borrow().clone(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            event_target: saved.event_target,
+            id: saved.id,
+            tracks: GcRefCell::new(saved.tracks),
+            observers: RefCell::new(Vec::new()),
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Its tracks know nothing of it.
+        Ok(())
+    }
 }

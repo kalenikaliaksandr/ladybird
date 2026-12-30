@@ -2567,3 +2567,104 @@ pub(crate) fn update_animation_references(main_thread: &mut MainThread<'_>, docu
         }
     });
 }
+
+/// The timeline of an SVG document fragment, as page snapshots have it. Its times are in milliseconds.
+/// https://svgwg.org/specs/animations/#SVGElementTimelinebeginAttribute
+pub struct SavedSvgTimeline {
+    pub has_begun: bool,
+    pub is_paused: bool,
+    pub time_to_seek_to_once_begun: Option<f64>,
+    /// The current time of the timeline while it is paused.
+    pub paused_time: f64,
+    /// Where on the timeline of the document it began.
+    pub zero_time: f64,
+}
+
+/// The timeline of an svg element that defines one.
+pub fn saved_svg_timeline(cx: impl OnMainThread, svg: &NodeCell) -> Option<SavedSvgTimeline> {
+    let time_container = svg_time_container(node(cx, svg))?;
+    let TimeContainer {
+        animations: _,
+        has_begun,
+        is_paused,
+        time_to_seek_to_once_begun,
+        paused_time,
+        zero_time,
+    } = &*time_container;
+    Some(SavedSvgTimeline {
+        has_begun: has_begun.get(),
+        is_paused: is_paused.get(),
+        time_to_seek_to_once_begun: time_to_seek_to_once_begun.get(),
+        paused_time: paused_time.get(),
+        zero_time: zero_time.get(),
+    })
+}
+
+/// Gives the svg element of a loaded page the timeline that it had.
+pub fn restore_svg_timeline(cx: impl OnMainThread, svg: &NodeCell, saved: &SavedSvgTimeline) {
+    let (mut main_thread, svg) = bindings_main_thread_and_node(cx, svg);
+    let Smil::Svg(slot) = ensure_smil(&mut main_thread, svg, || Smil::Svg(RefCell::default())) else {
+        return;
+    };
+    let time_container = slot.borrow_mut().get_or_insert_default().clone();
+    time_container.has_begun.set(saved.has_begun);
+    time_container.is_paused.set(saved.is_paused);
+    time_container
+        .time_to_seek_to_once_begun
+        .set(saved.time_to_seek_to_once_begun);
+    time_container.paused_time.set(saved.paused_time);
+    time_container.zero_time.set(saved.zero_time);
+    time_container.synchronize_animations();
+}
+
+/// What script and its events did to an SVG animation element, as page snapshots have it. Its times are in milliseconds
+/// on the timeline of the SVG document fragment.
+#[derive(Default, PartialEq)]
+pub struct SavedSvgAnimation {
+    pub begin_instance_time_from_dom: Option<f64>,
+    pub end_instance_time_from_dom: Option<f64>,
+    /// What the page knows by the time events that it was sent.
+    pub is_active_by_events: bool,
+    pub begin_time_by_events: Option<f64>,
+    pub iteration_by_events: f64,
+    pub last_time_of_events: Option<f64>,
+}
+
+/// The state of an SVG animation element, or None for others and new ones.
+pub fn saved_svg_animation(cx: impl OnMainThread, element: &NodeCell) -> Option<SavedSvgAnimation> {
+    let AnimationElementState {
+        animation: _,
+        begin_instance_time_from_dom,
+        end_instance_time_from_dom,
+        time_events_reported_active,
+        time_events_begin_time,
+        time_events_iteration,
+        time_events_last_checked_time,
+        referenced_motion_path_vertices: _,
+    } = element_state(node(cx, element))?;
+    let saved = SavedSvgAnimation {
+        begin_instance_time_from_dom: begin_instance_time_from_dom.get(),
+        end_instance_time_from_dom: end_instance_time_from_dom.get(),
+        is_active_by_events: time_events_reported_active.get(),
+        begin_time_by_events: time_events_begin_time.get(),
+        iteration_by_events: time_events_iteration.get(),
+        last_time_of_events: time_events_last_checked_time.get(),
+    };
+    (saved != SavedSvgAnimation::default()).then_some(saved)
+}
+
+pub fn restore_svg_animation(cx: impl OnMainThread, element: &NodeCell, saved: &SavedSvgAnimation) {
+    let (mut main_thread, element) = bindings_main_thread_and_node(cx, element);
+    let state = ensure_element_state(&mut main_thread, element);
+    state
+        .begin_instance_time_from_dom
+        .set(saved.begin_instance_time_from_dom);
+    state.end_instance_time_from_dom.set(saved.end_instance_time_from_dom);
+    state.time_events_reported_active.set(saved.is_active_by_events);
+    state.time_events_begin_time.set(saved.begin_time_by_events);
+    state.time_events_iteration.set(saved.iteration_by_events);
+    state.time_events_last_checked_time.set(saved.last_time_of_events);
+    if element.is_connected() {
+        update_animation(&mut main_thread, element);
+    }
+}

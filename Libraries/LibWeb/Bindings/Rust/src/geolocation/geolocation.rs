@@ -11,7 +11,7 @@ use core::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Trace, Vm};
+use libjs_rust::api::{DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Trace, Vm};
 use libweb_rust::dom::bindings::{DocumentFollower, DocumentStateChange};
 
 use crate::bindings::WebIdlResult;
@@ -34,6 +34,7 @@ use crate::permissions_api::permission_status::PermissionState;
 use crate::permissions_api::permissions::{DeviceIsNamed, permission_state, request_permission_to_use};
 use crate::permissions_policy::permissions_policy::PolicyControlledFeature;
 use crate::platform::timer::CppTimer;
+use crate::snapshot::prelude::*;
 
 thread_local! {
     static NEXT_WATCH_ID: Cell<u32> = const { Cell::new(0) };
@@ -1012,5 +1013,139 @@ impl libjs_rust::api::native_steps::OnceSteps for PermissionTimeout {
     fn run(self, vm: &Vm) {
         let Self { request } = self;
         PositionRequest::timeout_elapsed(request, vm);
+    }
+}
+
+/// https://w3c.github.io/geolocation/#dom-positionoptions
+#[derive(Snapshot)]
+struct SavedPositionOptions {
+    #[snapshot("enableHighAccuracy")]
+    enable_high_accuracy: bool,
+    #[snapshot("timeout")]
+    timeout: u32,
+    #[snapshot("maximumAge")]
+    maximum_age: u32,
+}
+
+#[derive(Snapshot, Trace)]
+struct SavedWatch {
+    #[snapshot("watchId")]
+    watch_id: u32,
+    #[snapshot("successCallback")]
+    success_callback: CallbackFunction,
+    #[snapshot("errorCallback")]
+    error_callback: Option<CallbackFunction>,
+    #[gc(untraced)]
+    #[snapshot("options")]
+    options: SavedPositionOptions,
+}
+
+/// https://w3c.github.io/geolocation/#geolocation_interface
+#[derive(Snapshot, Trace)]
+pub(crate) struct SavedGeolocation {
+    #[snapshot("[[watchIDs]]")]
+    watches: Vec<SavedWatch>,
+    #[snapshot("last watchId")]
+    last_watch_id: u32,
+    #[snapshot("[[cachedPosition]]")]
+    cached_position: Option<Ref<GeolocationPosition>>,
+}
+
+/// What a request for a position is lost with, unless it is that of a watch, which asks again.
+pub(crate) fn what_would_be_lost_of_request(request: PositionRequestRef) -> Option<&'static str> {
+    let is_of_page = request.arguments.watch_id.is_none() && !request.completed.get();
+    is_of_page.then_some("a position that the page has asked for")
+}
+
+pub(crate) fn what_would_be_lost_of_visibility_wait(cell: Gc<libjs_rust::api::CellHeader>) -> Option<&'static str> {
+    // SAFETY: The caller looked at the name of the class.
+    let wait: VisibilityWaitRef = unsafe { cell.cast_unchecked() };
+    let is_of_page = wait.arguments.watch_id.is_none() && wait.document_follower.borrow().is_some();
+    is_of_page.then_some("a position that the page has asked for")
+}
+
+impl Geolocation {
+    pub(crate) fn to_saved(&self, writer: &mut Writer<'_>) -> SavedGeolocation {
+        let Self {
+            window: _,
+            watch_ids,
+            watch_position_data,
+            // NB: The watches ask again for the position.
+            pending_watch_position_requests: requests_of_watches,
+            cached_position,
+            timeout_timers,
+            visibility_waits: _,
+            next_timeout_timer: _,
+        } = self;
+        let watch_ids = watch_ids.borrow();
+        let requests_of_watches = requests_of_watches.borrow();
+        let is_of_watch = |token: u64| {
+            requests_of_watches
+                .values()
+                .any(|request| request.timeout_timer.get() == Some(token))
+        };
+        let timeout_timers = timeout_timers.borrow();
+        if timeout_timers
+            .iter()
+            .any(|(token, watch_id, _)| watch_id.is_none() && !is_of_watch(*token))
+        {
+            writer.refuse("a position that the page has asked for");
+        }
+        let watch_position_data = watch_position_data.borrow();
+        let mut watches: Vec<_> = watch_position_data
+            .iter()
+            .filter(|(watch_id, _)| watch_ids.contains(watch_id))
+            .map(|(watch_id, data)| SavedWatch {
+                watch_id: *watch_id,
+                success_callback: data.success_callback.clone(),
+                error_callback: data.error_callback.clone(),
+                options: SavedPositionOptions {
+                    enable_high_accuracy: data.options.enable_high_accuracy,
+                    timeout: data.options.timeout,
+                    maximum_age: data.options.maximum_age,
+                },
+            })
+            .collect();
+        watches.sort_by_key(|watch| watch.watch_id);
+        SavedGeolocation {
+            watches,
+            last_watch_id: NEXT_WATCH_ID.get(),
+            cached_position: *cached_position.borrow(),
+        }
+    }
+
+    /// Has the watches of a loaded page ask for the position again. No page may be being loaded.
+    pub(crate) fn restore(this: Ref<Self>, vm: &Vm, _: &DeferGc<'_>, saved: SavedGeolocation) {
+        *this.cached_position.borrow_mut(vm) = saved.cached_position;
+        NEXT_WATCH_ID.set(NEXT_WATCH_ID.get().max(saved.last_watch_id));
+        for watch in saved.watches {
+            let watch_id = watch.watch_id;
+            let options = PositionOptions {
+                enable_high_accuracy: watch.options.enable_high_accuracy,
+                timeout: watch.options.timeout,
+                maximum_age: watch.options.maximum_age,
+            };
+            this.watch_ids.borrow_mut().insert(watch_id);
+            this.watch_position_data.borrow_mut(vm).insert(
+                watch_id,
+                WatchPositionData {
+                    success_callback: watch.success_callback.clone(),
+                    error_callback: watch.error_callback.clone(),
+                    options,
+                    observes_emulated_position_data: false,
+                    observed_document: None,
+                },
+            );
+            Self::request_a_position(
+                this,
+                vm,
+                PositionRequestArguments {
+                    success_callback: watch.success_callback,
+                    error_callback: watch.error_callback,
+                    options,
+                    watch_id: Some(watch_id),
+                },
+            );
+        }
     }
 }

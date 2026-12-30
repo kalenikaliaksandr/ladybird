@@ -547,10 +547,15 @@ impl RareExtras {
         );
         lack(aria_references.is_set(), "an ARIA attribute set to an element");
         lack(crate::html::popover::is_showing(node), "a popover that is open");
-        lack(
-            node.is_document() && crate::dom::top_layer::top_layer_len(node) != 0,
-            "an element in the top layer",
-        );
+        // NB: A page that is loaded has no element in fullscreen, and is told so.
+        let is_in_fullscreen =
+            |index| crate::dom::fullscreen::fullscreen_flag(crate::dom::top_layer::top_layer_element(node, index));
+        let mut top_layer = 0..if node.is_document() {
+            crate::dom::top_layer::top_layer_len(node)
+        } else {
+            0
+        };
+        lack(!top_layer.all(is_in_fullscreen), "an element in the top layer");
         lack(form_values.is_set(), "a form value of a form-associated custom element");
         lack(input_extras.has_files(), "an input element with chosen files");
         lack(

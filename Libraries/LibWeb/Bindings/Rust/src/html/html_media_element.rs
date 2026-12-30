@@ -26,6 +26,7 @@ use libweb_rust::dom::bindings::{
 };
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::node_class::NodeClassId;
+use libweb_rust::dom::page_snapshot::media_has_tracks_of_saved_page;
 use libweb_rust::media_element_playback_manager;
 
 use crate::bindings::conversions::UsvString;
@@ -569,7 +570,7 @@ pub(crate) fn update_playback_of_audio_track(this: &DomNode, audio_track: &Audio
     };
 
     let track = audio_track.base().track_in_playback_manager();
-    if playback_manager.audio_tracks().contains(track) {
+    if playback_manager.audio_tracks().contains(&track) {
         if enabled {
             playback_manager.enable_an_audio_track(track.identifier() as u64);
         } else {
@@ -615,7 +616,7 @@ pub(crate) fn select_video_track(this: &DomNode, video_track: Option<Ref<VideoTr
     if let Some(video_track) = &video_track
         && !playback_manager
             .video_tracks()
-            .contains(video_track.base().track_in_playback_manager())
+            .contains(&video_track.base().track_in_playback_manager())
     {
         return;
     }
@@ -630,7 +631,7 @@ pub(crate) fn select_video_track(this: &DomNode, video_track: Option<Ref<VideoTr
         let track = video_track.base().track_in_playback_manager();
         dom_bindings::attach_selected_video_track_sink(this.on_main_thread(), this.cell(), track.identifier() as u64);
         if track.video_data().pixel_width != 0 && track.video_data().pixel_height != 0 {
-            set_intrinsic_video_dimensions(this, track);
+            set_intrinsic_video_dimensions(this, &track);
         }
     } else {
         let had_video_sink = dom_bindings::release_active_video_sink(this.on_main_thread(), this.cell());
@@ -655,7 +656,7 @@ fn set_intrinsic_video_dimensions(this: &DomNode, track: &Track) {
 fn set_video_dimensions_from_selected_video_track(element: &NodeCell) {
     let this = DomNode::from(element);
     if let Some(video_track) = selected_video_track(&this) {
-        set_intrinsic_video_dimensions(&this, video_track.base().track_in_playback_manager());
+        set_intrinsic_video_dimensions(&this, &video_track.base().track_in_playback_manager());
     }
 }
 
@@ -771,6 +772,22 @@ fn dispatch_track_event(vm: &Vm, list: &CppEventTarget, name: &'static str, trac
 
 /// https://html.spec.whatwg.org/multipage/media.html#media-data-processing-steps-list
 fn on_audio_track_added(vm: &Vm, this: &DomNode, track: &Track) {
+    if media_has_tracks_of_saved_page(this.on_main_thread(), this.cell()) {
+        let id = Utf16String::from_utf8(&track.identifier().to_string());
+        let audio_track = audio_track_list(this)
+            .audio_tracks()
+            .iter()
+            .find(|track| track.base().id_equals(&id))
+            .copied();
+        if let Some(audio_track) = audio_track {
+            audio_track.base().set_track_in_playback_manager(track);
+            if audio_track.enabled_value() {
+                update_playback_of_audio_track(this, &audio_track, true);
+            }
+            return;
+        }
+    }
+
     // 1. Create an AudioTrack object to represent the audio track.
     let audio_track = AudioTrack::create(vm, this, track);
 
@@ -818,6 +835,22 @@ fn on_audio_track_added(vm: &Vm, this: &DomNode, track: &Track) {
 
 /// https://html.spec.whatwg.org/multipage/media.html#media-data-processing-steps-list
 fn on_video_track_added(vm: &Vm, this: &DomNode, track: &Track) {
+    if media_has_tracks_of_saved_page(this.on_main_thread(), this.cell()) {
+        let id = Utf16String::from_utf8(&track.identifier().to_string());
+        let video_track = video_track_list(this)
+            .video_tracks()
+            .iter()
+            .find(|track| track.base().id_equals(&id))
+            .copied();
+        if let Some(video_track) = video_track {
+            video_track.base().set_track_in_playback_manager(track);
+            if video_track.selected_value() {
+                select_video_track(this, Some(video_track));
+            }
+            return;
+        }
+    }
+
     // 1. Create a VideoTrack object to represent the video track.
     let video_track = VideoTrack::create(vm, this, track);
 

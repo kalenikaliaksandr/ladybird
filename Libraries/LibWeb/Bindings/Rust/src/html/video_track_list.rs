@@ -11,7 +11,8 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{GcRefCell, RecordedCell, Trace, Vm};
+use libjs_rust::api::{DeferGc, GcRefCell, RecordedCell, Trace, Vm};
+use libweb_rust::dom::node_ref::NodeRef;
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::cpp_cell::CppCell;
@@ -20,6 +21,7 @@ use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::html::html_media_element;
 use crate::html::video_track::VideoTrack;
+use crate::snapshot::prelude::*;
 
 // https://html.spec.whatwg.org/multipage/media.html#videotracklist
 #[derive(Trace)]
@@ -158,5 +160,35 @@ impl VideoTrackList {
             .map_or(-1, |index| {
                 i32::try_from(index).expect("a list has fewer tracks than an index can name")
             })
+    }
+}
+
+impl VideoTrackList {
+    pub(crate) fn media_element_of_snapshot(&self) -> Option<NodeRef> {
+        // SAFETY: The media element is a live node.
+        self.media_element
+            .as_ref()
+            .map(|element| unsafe { SavedNodeRef::of_cell(element) }.0)
+    }
+
+    pub(crate) fn tracks_of_snapshot(&self, _: &DeferGc<'_>) -> Vec<Ref<VideoTrack>> {
+        let Self {
+            event_target: _,
+            this: _,
+            video_tracks,
+            media_element: _,
+        } = self;
+        video_tracks.borrow().clone()
+    }
+
+    pub(crate) fn restore_tracks(&self, vm: &Vm, _: &DeferGc<'_>, tracks: Vec<Ref<VideoTrack>>) {
+        *self.video_tracks.borrow_mut(vm) = tracks;
+    }
+
+    /// Tells the tracks that they are in the list, once they have their state.
+    pub(crate) fn after_load_of_snapshot(&self, vm: &Vm) {
+        for track in self.video_tracks.borrow().iter() {
+            track.add_video_track_list(vm, self.this());
+        }
     }
 }

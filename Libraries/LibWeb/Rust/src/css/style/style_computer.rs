@@ -1164,6 +1164,10 @@ pub(super) fn sample_transition_step_for_installed_record(
     target: AbstractElement,
     before_change_style: Option<Arc<Record>>,
 ) -> Option<AnimationWorkingSet> {
+    // NB: The elements of a saved page have entered it already.
+    if crate::dom::page_snapshot::is_loading_a_page() {
+        return None;
+    }
     let installed_style = target.held_style(main_thread)?;
     let node = target.element.style_node_id()?;
 

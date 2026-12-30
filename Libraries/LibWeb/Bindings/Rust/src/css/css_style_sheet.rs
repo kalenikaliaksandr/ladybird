@@ -12,6 +12,7 @@ use ak::Utf16String;
 use libjs_rust::api::{GcRefCell, Trace, Vm};
 use libweb_rust::dom::bindings::OnMainThread;
 use libweb_rust::fonts::ScopeSheet;
+use libweb_rust::while_keeping_pending_shorthands;
 use libweb_rust::{
     NativeMediaList, NativeRuleList, NativeRuleType, NativeStyleSheet, NativeStyleSheetFlag, StyleSheetSource, domurl,
 };
@@ -458,11 +459,10 @@ impl CSSStyleSheet {
         let vm = writer.vm();
         let texts = |sheet: &Self| -> Vec<Utf16String> {
             let rules = sheet.rule_list(vm);
-            (0..rules.native_length())
-                .map(|index| rules.rule_at(vm, index).serialized(vm))
-                .collect()
+            let texts = (0..rules.native_length()).map(|index| rules.rule_at(vm, index).serialized(vm));
+            texts.collect()
         };
-        let rules = texts(self);
+        let rules = while_keeping_pending_shorthands(|| texts(self));
         let mut text = RuleText::default();
         for rule in &rules {
             text.push(rule);
@@ -481,7 +481,7 @@ impl CSSStyleSheet {
         );
         let is_same = copy.is_ok_and(|copy| {
             copy.set_rules_from_text(vm, on_main_thread(), text.clone());
-            texts(&copy) == rules
+            while_keeping_pending_shorthands(|| texts(&copy)) == rules && texts(&copy) == texts(self)
         });
         if !is_same {
             writer.refuse("a style sheet changed by script whose rules do not survive their serialization");

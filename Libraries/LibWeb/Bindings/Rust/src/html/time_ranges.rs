@@ -12,6 +12,7 @@ use libjs_rust::api::{Trace, Vm};
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
+use crate::snapshot::prelude::*;
 
 #[derive(Clone, Copy)]
 pub(crate) struct TimeRange {
@@ -66,5 +67,35 @@ impl TimeRanges {
         // The end(index) method must return the position of the end of the indexth range represented by the object,
         // in seconds measured from the start of the timeline that the object covers.
         Ok(self.range(index)?.end)
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#timeranges
+#[derive(Snapshot)]
+pub(crate) struct SavedTimeRanges {
+    #[snapshot("ranges")]
+    ranges: Vec<(f64, f64)>,
+}
+
+impl SavedInterface for TimeRanges {
+    type Saved = SavedTimeRanges;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self { ranges } = self;
+        SavedTimeRanges {
+            ranges: ranges.iter().map(|range| (range.start, range.end)).collect(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let ranges = saved.ranges.into_iter().map(|(start, end)| TimeRange { start, end });
+        Ok(Self {
+            ranges: ranges.collect(),
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
+        Ok(())
     }
 }

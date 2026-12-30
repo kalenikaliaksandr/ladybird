@@ -369,3 +369,17 @@ pub(crate) fn handle_gamepad_disconnected(vm: &Vm, window: &CppWindow, handle: u
         },
     );
 }
+
+impl NavigatorGamepad {
+    /// What a page snapshot would lose, which has no gamepads.
+    pub(crate) fn what_would_be_lost(&self) -> Option<&'static str> {
+        let Self {
+            has_gamepad_gesture,
+            gamepads,
+            // NB: The browser says again what is connected.
+            available_gamepads: _,
+        } = self;
+        let has_gamepads = has_gamepad_gesture.get() || gamepads.borrow().iter().any(Option::is_some);
+        has_gamepads.then_some("a Gamepad that the page has seen")
+    }
+}

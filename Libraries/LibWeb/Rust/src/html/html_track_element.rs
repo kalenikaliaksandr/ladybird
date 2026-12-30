@@ -68,6 +68,12 @@ pub(crate) fn text_track(track: NodeRef) -> InterfaceObjectRef {
         .expect("a track element has a text track once it is created")
 }
 
+/// Gives the track element of a loaded page the text track that it had.
+pub(crate) fn restore_text_track(track: NodeRef, text_track: InterfaceObjectRef) {
+    // SAFETY: The payload of a track element is a TrackCore.
+    unsafe { track.payload::<TrackCore>() }.text_track.set(text_track);
+}
+
 fn as_media_element(node: Option<NodeRef>) -> Option<NodeRef> {
     node.filter(|node| node.class_id().is_a(NodeClassId::HTMLMediaElement))
 }

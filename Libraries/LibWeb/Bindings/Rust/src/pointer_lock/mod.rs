@@ -579,3 +579,30 @@ fn release_pointer_lock(vm: &Vm, page_id: u64) {
 fn lose_pointer_lock(vm: &Vm, page_id: u64) {
     exit_pointer_lock(vm, page_id, LockEnd::Lost);
 }
+
+/// The document whose pointer is locked, for a page snapshot, or what a page snapshot would lose.
+pub(crate) fn document_of_pointer_lock() -> Result<Option<DomNode>, &'static str> {
+    let Some((locks, _)) = POINTER_LOCKS.get() else {
+        return Ok(None);
+    };
+    if !locks.pending_requests.borrow().is_empty() {
+        return Err("a request to lock the pointer that is under way");
+    }
+    let locks = locks.locks.borrow();
+    let target = locks.values().next().map(|state| state.target);
+    Ok(target.map(|target| node_document(target, on_main_thread(Vm::of_this_thread()))))
+}
+
+/// Tells a loaded page that the pointer is locked no more.
+pub(crate) fn tell_page_of_end_of_pointer_lock(vm: &Vm, document: DomNode) {
+    let realm = realm_of_node_document(document.cell());
+    queue_a_global_task(
+        vm,
+        realm.global_object(),
+        TaskSource::UserInteraction,
+        document,
+        |_, document| {
+            fire_a_pointer_lock_event(document, "pointerlockchange");
+        },
+    );
+}

@@ -11,25 +11,30 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use libjs_rust::api::{CellRoot, EmbedderCell, GcRefCell, Trace, Vm};
+use libjs_rust::api::{CellHeader, CellRoot, EmbedderCell, Gc, GcRefCell, Trace, Vm};
 use libweb_webaudio::rendering::realtime_audio_renderer::{RealtimeAudioRenderer, RealtimeAudioRendererClient};
 
 use super::audio_destination_node::AudioDestinationNode;
 use super::audio_listener::AudioListener;
 use super::audio_node::AudioNodeOptions;
+use super::audio_param::AudioParam;
 use super::base_audio_context::{AnyBaseAudioContext, AudioContextState, BaseAudioContext};
 use super::media_element_audio_source_node::MediaElementAudioSourceNode;
 use super::media_stream_audio_destination_node::MediaStreamAudioDestinationNode;
 use super::media_stream_audio_source_node::{MediaStreamAudioSourceNode, MediaStreamAudioSourceOptions};
 use crate::bindings::conversions::CppInterface;
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::with_temporary_execution_context_and_callbacks;
 use crate::bindings::interface::{Ref, Wrappable, Wrapped, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
-use crate::bindings::world::{self, StoredPromise};
+use crate::bindings::world::{self, StoredPromise, with_call_context};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::html::autoplay::system_allows_media_playback;
 use crate::media_capture::media_stream::MediaStream;
+use crate::snapshot::interfaces;
+use crate::snapshot::parts::EventTargetState;
+use crate::snapshot::prelude::*;
 
 #[derive(Clone, Copy)]
 pub(crate) enum AudioContextLatencyCategory {
@@ -611,3 +616,303 @@ impl AudioContext {
         MediaStreamAudioDestinationNode::create(cx, self.this(), &AudioNodeOptions::default())
     }
 }
+
+/// https://webaudio.github.io/web-audio-api/#AudioContext
+/// One that has not run yet, as contexts are that wait for the user.
+#[derive(Snapshot, Trace)]
+struct SavedAudioContext {
+    #[snapshot("closed")]
+    is_closed: bool,
+    #[snapshot("[[suspended by user]]")]
+    suspended_by_user: bool,
+    #[snapshot("[[pending promises]]")]
+    pending_promises: Vec<StoredPromise>,
+    #[snapshot("[[pending resume promises]]")]
+    pending_resume_promises: Vec<StoredPromise>,
+}
+
+impl AudioContext {
+    fn to_saved(&self, writer: &mut Writer<'_>) -> SavedAudioContext {
+        let Self {
+            context,
+            // NB: Both are constants.
+            base_latency: _,
+            output_latency: _,
+            pending_resume_promises,
+            suspended_by_user,
+            renderer,
+        } = self;
+        if let Some(what) = context.what_a_snapshot_lacks() {
+            writer.refuse(what);
+        } else if renderer.borrow().is_some() {
+            writer.refuse("an AudioContext that has run");
+        }
+        SavedAudioContext {
+            is_closed: context.control_state() == AudioContextState::Closed,
+            suspended_by_user: suspended_by_user.get(),
+            pending_promises: context.pending_promises.borrow().clone(),
+            pending_resume_promises: pending_resume_promises.borrow().clone(),
+        }
+    }
+
+    /// Whether script or the user would miss a context that nothing refers to.
+    pub(crate) fn what_would_be_lost(&self) -> Option<&'static str> {
+        let has_promises = !self.context.pending_promises.borrow().is_empty();
+        let lacks = self.context.what_a_snapshot_lacks();
+        lacks.or_else(|| has_promises.then_some("an AudioContext that a promise waits for"))
+    }
+
+    fn new_for_snapshot(loader: &mut Loader<'_>, sample_rate: f32) -> Result<Ref<Self>, Refusal> {
+        let window = window_from_global_object(loader.realm().global_object()).expect("the page has a window");
+        let context = allocate(loader.vm(), |defer_gc| Self {
+            context: BaseAudioContext::new(defer_gc, window, sample_rate),
+            base_latency: 0.,
+            output_latency: 0.,
+            pending_resume_promises: GcRefCell::new(Vec::new()),
+            suspended_by_user: Cell::new(false),
+            renderer: RefCell::new(None),
+        });
+        let any = AnyBaseAudioContext::AudioContext(context);
+        context
+            .context
+            .listener
+            .set(Some(AudioListener::create(loader.vm(), any)));
+        let destination = with_call_context(loader.vm(), loader.realm(), |cx| {
+            AudioDestinationNode::create(cx, any, 2)
+        });
+        let destination = destination.map_err(|_| Refusal::new("an AudioContext cannot be made"))?;
+        context.context.destination.set(Some(destination));
+        Ok(context)
+    }
+}
+
+/// The kinds of the context, and of what comes with one: its destination, its listener and the parameters of that.
+fn write_head_and_target(
+    writer: &mut Writer<'_>,
+    write: impl FnOnce(&mut Writer<'_>),
+    event_target: Option<&CppEventTarget>,
+) {
+    writer.write_head(write);
+    if let Some(event_target) = event_target {
+        writer.enter_field("event target");
+        EventTargetState::of_target(writer, event_target.cell()).write(writer);
+    }
+}
+
+fn restore_event_target(
+    loader: &mut Loader<'_>,
+    wire: &Wire,
+    event_target: impl FnOnce() -> CppEventTarget + 'static,
+) -> Result<(), Refusal> {
+    if let Some(state) = Option::<EventTargetState>::read(loader, wire)? {
+        after_insertion(loader, Stage::Listeners, move |loader| {
+            state.restore_to(loader, event_target().cell());
+            Ok(())
+        });
+    }
+    Ok(())
+}
+
+fn context_of_head(loader: &mut Loader<'_>) -> Result<Ref<AudioContext>, Refusal> {
+    loader.read_gc::<EmbedderCell<Wrapped<AudioContext>>>()
+}
+
+fn is_of_audio_context(context: AnyBaseAudioContext) -> Option<Ref<AudioContext>> {
+    match context {
+        AnyBaseAudioContext::AudioContext(context) => Some(context),
+        _ => None,
+    }
+}
+
+pub(crate) struct AudioContextKind;
+
+impl KindByHand for AudioContextKind {
+    const NAME: &'static str = "AudioContext";
+    const FIELD_COUNT: usize = 2;
+
+    fn fields(fields: &mut Vec<Field>) {
+        fields.push(Field::new("event target", Wire::optional(EventTargetState::wire())));
+        fields.push(Field::new("state", SavedAudioContext::wire()));
+    }
+
+    fn write(writer: &mut Writer<'_>, cell: Gc<CellHeader>) {
+        // SAFETY: The kind is that of contexts.
+        let context: Ref<AudioContext> = unsafe { cell.cast_unchecked() };
+        let sample_rate = f64::from(context.context.sample_rate_value());
+        let event_target = context.context.event_target().clone();
+        write_head_and_target(writer, |writer| writer.write_double(sample_rate), Some(&event_target));
+        writer.enter_field("state");
+        context.to_saved(writer).write(writer);
+        let (destination, listener) = (context.context.destination_value(), context.context.listener_value());
+        if !destination.is_as_new_destination() {
+            writer.refuse(CHANGED_DESTINATION);
+        }
+        if !listener.params().iter().all(|param| param.is_as_new_one_of_listener()) {
+            writer.refuse(MOVED_LISTENER);
+        }
+        interfaces::refer_to_wrapper(&**context, writer);
+        interfaces::refer_to_wrapper(&**destination, writer);
+        interfaces::refer_to_wrapper(&**listener, writer);
+        for param in listener.params() {
+            interfaces::refer_to_wrapper(&**param, writer);
+        }
+    }
+
+    fn make(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
+        #[expect(clippy::cast_possible_truncation, reason = "the number was of the type")]
+        let sample_rate = loader.read_double()? as f32;
+        if BaseAudioContext::verify_sample_rate(sample_rate).is_err() {
+            return Err(Refusal::damaged("the sample rate of an AudioContext is none"));
+        }
+        AudioContext::new_for_snapshot(loader, sample_rate).map(Gc::upcast)
+    }
+
+    fn read_field(cell: Gc<CellHeader>, index: usize, loader: &mut Loader<'_>, wire: &Wire) -> Result<(), Refusal> {
+        // SAFETY: The kind is that of contexts.
+        let context: Ref<AudioContext> = unsafe { cell.cast_unchecked() };
+        if index == 0 {
+            return restore_event_target(loader, wire, move || context.context.event_target().clone());
+        }
+        let saved = SavedAudioContext::read(loader, wire)?;
+        if saved.is_closed {
+            context.context.set_state(AudioContextState::Closed);
+            context.context.set_control_state(AudioContextState::Closed);
+            context.context.set_rendering_state(AudioContextState::Closed);
+        }
+        context.suspended_by_user.set(saved.suspended_by_user);
+        *context.context.pending_promises.borrow_mut(loader.vm()) = saved.pending_promises;
+        *context.pending_resume_promises.borrow_mut(loader.vm()) = saved.pending_resume_promises;
+        Ok(())
+    }
+}
+
+pub(crate) struct AudioDestinationNodeKind;
+
+impl KindByHand for AudioDestinationNodeKind {
+    const NAME: &'static str = "AudioDestinationNode";
+    const FIELD_COUNT: usize = 1;
+
+    fn fields(fields: &mut Vec<Field>) {
+        fields.push(Field::new("event target", Wire::optional(EventTargetState::wire())));
+    }
+
+    fn write(writer: &mut Writer<'_>, cell: Gc<CellHeader>) {
+        // SAFETY: The kind is that of destinations.
+        let node: Ref<AudioDestinationNode> = unsafe { cell.cast_unchecked() };
+        let Some(context) = is_of_audio_context(node.context_value()) else {
+            writer.refuse("the destination of an OfflineAudioContext");
+            return;
+        };
+        if !node.is_as_new_destination() {
+            writer.refuse(CHANGED_DESTINATION);
+        }
+        let event_target = node.event_target().clone();
+        write_head_and_target(
+            writer,
+            |writer| writer.write_cell(context.upcast()),
+            Some(&event_target),
+        );
+    }
+
+    fn make(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
+        Ok(context_of_head(loader)?.context.destination_value().upcast())
+    }
+
+    fn read_field(cell: Gc<CellHeader>, _: usize, loader: &mut Loader<'_>, wire: &Wire) -> Result<(), Refusal> {
+        // SAFETY: The kind is that of destinations.
+        let node: Ref<AudioDestinationNode> = unsafe { cell.cast_unchecked() };
+        restore_event_target(loader, wire, move || node.event_target().clone())
+    }
+}
+
+pub(crate) struct AudioListenerKind;
+
+impl KindByHand for AudioListenerKind {
+    const NAME: &'static str = "AudioListener";
+    const FIELD_COUNT: usize = 0;
+
+    fn fields(_: &mut Vec<Field>) {}
+
+    fn write(writer: &mut Writer<'_>, cell: Gc<CellHeader>) {
+        // SAFETY: The kind is that of listeners.
+        let listener: Ref<AudioListener> = unsafe { cell.cast_unchecked() };
+        let Some(context) = is_of_audio_context(listener.forward_x.context_value()) else {
+            writer.refuse("the listener of an OfflineAudioContext");
+            return;
+        };
+        if !listener.params().iter().all(|param| param.is_as_new_one_of_listener()) {
+            writer.refuse(MOVED_LISTENER);
+        }
+        write_head_and_target(writer, |writer| writer.write_cell(context.upcast()), None);
+    }
+
+    fn make(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
+        Ok(context_of_head(loader)?.context.listener_value().upcast())
+    }
+
+    fn read_field(_: Gc<CellHeader>, _: usize, _: &mut Loader<'_>, _: &Wire) -> Result<(), Refusal> {
+        Ok(())
+    }
+}
+
+pub(crate) struct AudioParamKind;
+
+impl KindByHand for AudioParamKind {
+    const NAME: &'static str = "AudioParam";
+    const FIELD_COUNT: usize = 0;
+
+    fn fields(_: &mut Vec<Field>) {}
+
+    fn write(writer: &mut Writer<'_>, cell: Gc<CellHeader>) {
+        // SAFETY: The kind is that of parameters.
+        let param: Ref<AudioParam> = unsafe { cell.cast_unchecked() };
+        let context = is_of_audio_context(param.context_value());
+        let position = context.and_then(|context| {
+            let listener = context.context.listener_value();
+            listener.params().iter().position(|other| *other == param)
+        });
+        let (Some(context), Some(position)) = (context, position) else {
+            writer.refuse("an AudioParam of a node");
+            return;
+        };
+        if !param.is_as_new_one_of_listener() {
+            writer.refuse(MOVED_LISTENER);
+        }
+        write_head_and_target(
+            writer,
+            |writer| {
+                writer.write_cell(context.upcast());
+                writer.write_text(ak::Utf16String::from_utf8(PARAMS_OF_LISTENER[position]).as_units());
+            },
+            None,
+        );
+    }
+
+    fn make(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
+        let context = context_of_head(loader)?;
+        let name = to_utf8(&loader.read_text()?);
+        let position = PARAMS_OF_LISTENER.iter().position(|other| *other == name);
+        let position = position.ok_or_else(|| Refusal::unknown_choice("parameter of an AudioListener", &name))?;
+        Ok(context.context.listener_value().params()[position].upcast())
+    }
+
+    fn read_field(_: Gc<CellHeader>, _: usize, _: &mut Loader<'_>, _: &Wire) -> Result<(), Refusal> {
+        Ok(())
+    }
+}
+
+const CHANGED_DESTINATION: &str = "an AudioDestinationNode with channels that script chose";
+const MOVED_LISTENER: &str = "an AudioListener that script has moved";
+
+/// The attributes of an AudioListener in the order of AudioListener::params().
+const PARAMS_OF_LISTENER: [&str; 9] = [
+    "forwardX",
+    "forwardY",
+    "forwardZ",
+    "positionX",
+    "positionY",
+    "positionZ",
+    "upX",
+    "upY",
+    "upZ",
+];

@@ -15,12 +15,13 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String};
-use libjs_rust::api::{GcRefCell, MarkedVec, Trace, Vm};
+use libjs_rust::api::{DeferGc, GcRefCell, MarkedVec, Trace, Vm};
 use libweb_rust::dom::bindings::{
     MediaFlag, MediaNumber, MediaSteps, TaskRetention, TimeMarchesOnReason, compare_document_position, fire_an_event,
     media_flag, media_number, media_steps, queue_media_time_update_event_if_due,
 };
 use libweb_rust::dom::node::NodeCell;
+use libweb_rust::dom::node_ref::NodeRef;
 use libweb_rust::dom::queries::DOCUMENT_POSITION_FOLLOWING;
 
 use crate::bindings::WebIdlResult;
@@ -38,6 +39,7 @@ use crate::html::html_media_element::{
 use crate::html::text_track::{ReadinessState, TextTrack, TextTrackKind, TextTrackMode};
 use crate::html::text_track_cue::AnyTextTrackCue;
 use crate::html::track_event::VideoTrackOrAudioTrackOrTextTrack;
+use crate::snapshot::prelude::*;
 
 // https://html.spec.whatwg.org/multipage/media.html#texttracklist
 #[derive(Trace)]
@@ -655,4 +657,63 @@ pub(crate) fn add_text_track(
 
     // 6. Return the new TextTrack object.
     text_track
+}
+
+/// What a page snapshot has of a list of text tracks besides its listeners.
+#[derive(Snapshot, Trace)]
+pub(crate) struct SavedTextTrackList {
+    #[snapshot("text tracks")]
+    text_tracks: Vec<Ref<TextTrack>>,
+    #[snapshot("list of newly introduced cues")]
+    list_of_newly_introduced_cues: Vec<AnyTextTrackCue>,
+    #[snapshot("position at which time marched on last")]
+    time_marches_on_last_time: Option<f64>,
+    #[snapshot("did-perform-automatic-track-selection flag")]
+    did_perform_automatic_track_selection: bool,
+}
+
+impl TextTrackList {
+    pub(crate) fn media_element_of_snapshot(&self) -> Option<NodeRef> {
+        // SAFETY: The media element is a live node.
+        self.media_element
+            .as_ref()
+            .map(|element| unsafe { SavedNodeRef::of_cell(element) }.0)
+    }
+
+    pub(crate) fn is_as_new(&self) -> bool {
+        self.text_tracks.borrow().is_empty()
+            && self.list_of_newly_introduced_cues.borrow().is_empty()
+            && self.time_marches_on_last_time.get().is_none()
+            && !self.did_perform_automatic_track_selection.get()
+    }
+
+    pub(crate) fn to_saved(&self, writer: &mut Writer<'_>) -> SavedTextTrackList {
+        let Self {
+            event_target: _,
+            text_tracks,
+            media_element: _,
+            list_of_newly_introduced_cues,
+            time_marches_on_last_time,
+            blocked_on_parser,
+            did_perform_automatic_track_selection,
+            automatic_track_selection_task_queued,
+        } = self;
+        if blocked_on_parser.get() || automatic_track_selection_task_queued.get() {
+            writer.refuse("a list of text tracks that is about to load");
+        }
+        SavedTextTrackList {
+            text_tracks: text_tracks.borrow().clone(),
+            list_of_newly_introduced_cues: list_of_newly_introduced_cues.borrow().clone(),
+            time_marches_on_last_time: time_marches_on_last_time.get(),
+            did_perform_automatic_track_selection: did_perform_automatic_track_selection.get(),
+        }
+    }
+
+    pub(crate) fn restore(&self, vm: &Vm, _: &DeferGc<'_>, saved: SavedTextTrackList) {
+        *self.text_tracks.borrow_mut(vm) = saved.text_tracks;
+        *self.list_of_newly_introduced_cues.borrow_mut(vm) = saved.list_of_newly_introduced_cues;
+        self.time_marches_on_last_time.set(saved.time_marches_on_last_time);
+        self.did_perform_automatic_track_selection
+            .set(saved.did_perform_automatic_track_selection);
+    }
 }

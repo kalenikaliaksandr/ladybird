@@ -88,6 +88,10 @@ impl PendingAnimationEvents {
         }
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pending.is_empty() && self.provisional.is_empty()
+    }
+
     pub(crate) fn has_provisional_events(&self) -> bool {
         !self.provisional.is_empty()
     }

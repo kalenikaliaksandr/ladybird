@@ -210,6 +210,10 @@ impl Window {
         }
     }
 
+    pub(crate) fn media_devices_if_created(&self) -> Option<Ref<MediaDevices>> {
+        self.media_devices.get()
+    }
+
     pub(crate) fn stop_all_media_sources(&self) {
         if let Some(media_devices) = self.media_devices.get() {
             media_devices.stop_all_sources();

@@ -395,8 +395,22 @@ impl<'a> Builtins<'a> {
         is_changed
     }
 
-    /// Whether an own property of a built-in object is as the realm made it.
+    /// Whether an own property of a built-in object is as the realm made it. If only its attributes are not, what it holds
+    /// still has the name of the place.
     fn is_same_property(
+        &mut self,
+        vm: &Vm,
+        page: Gc<Object>,
+        new: Gc<Object>,
+        key: &PropertyKey,
+        parent: u32,
+        queue: &mut VecDeque<(Gc<Object>, Gc<Object>)>,
+    ) -> bool {
+        let attributes_of = |object: Gc<Object>| object.property_as_stored(key).map(|property| property.attributes);
+        self.holds_the_same(vm, page, new, key, parent, queue) && attributes_of(page) == attributes_of(new)
+    }
+
+    fn holds_the_same(
         &mut self,
         vm: &Vm,
         page: Gc<Object>,
@@ -409,9 +423,6 @@ impl<'a> Builtins<'a> {
         else {
             return false;
         };
-        if page_property.attributes != new_property.attributes {
-            return false;
-        }
         match page.unmade_property(vm, key, page_property.value) {
             // NB: Nothing read it, so nothing can have changed it.
             Some(UnmadeProperty::Native(page)) => {

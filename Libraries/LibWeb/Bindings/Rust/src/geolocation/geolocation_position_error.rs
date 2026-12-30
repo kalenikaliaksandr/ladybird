@@ -14,6 +14,7 @@ use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::geolocation::geolocation_position_error_code::GeolocationPositionErrorCode;
+use crate::snapshot::prelude::*;
 
 // https://w3c.github.io/geolocation/#dom-geolocationpositionerror
 #[derive(Trace)]
@@ -42,5 +43,36 @@ impl GeolocationPositionError {
             GeolocationPositionErrorCode::Timeout => b"Timeout",
         };
         Ok(Utf16String::from_ascii(message))
+    }
+}
+
+named_values!(GeolocationPositionErrorCode {
+    GeolocationPositionErrorCode::PermissionDenied => "PERMISSION_DENIED",
+    GeolocationPositionErrorCode::PositionUnavailable => "POSITION_UNAVAILABLE",
+    GeolocationPositionErrorCode::Timeout => "TIMEOUT",
+});
+
+/// https://w3c.github.io/geolocation/#dom-geolocationpositionerror
+#[derive(Snapshot)]
+pub(crate) struct SavedGeolocationPositionError {
+    #[snapshot("code")]
+    code: GeolocationPositionErrorCode,
+}
+
+impl SavedInterface for GeolocationPositionError {
+    type Saved = SavedGeolocationPositionError;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self { code } = self;
+        SavedGeolocationPositionError { code: *code }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self { code: saved.code })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
+        Ok(())
     }
 }

@@ -16,6 +16,7 @@ use crate::css::property_metadata::{
 use crate::css::style_value::{RetainedPropertyIdList, RetainedStyleValueData, RetainedStyleValueDataList};
 use crate::css::style_value::{ShorthandPayload, StyleValueBox};
 use crate::css::style_value_arc::StyleValueArc;
+use std::cell::Cell;
 use std::collections::HashSet;
 
 fn append_property_to_already_serialized(already_serialized: &mut HashSet<u16>, property: u16) {
@@ -90,10 +91,15 @@ fn awaits_substitution(value: &StyleValueData) -> bool {
 /// The shorthand and the value that the shorthand was written with, which a longhand that pends it holds. A longhand of
 /// a shorthand nested in the one written pends the nested shorthand, which pends the written one in turn.
 fn written_shorthand(value: &RetainedStyleValueData) -> Option<(u16, &RetainedStyleValueData)> {
+    written_shorthand_of(value.data())
+}
+
+/// As written_shorthand().
+pub fn written_shorthand_of(value: &StyleValueData) -> Option<(u16, &RetainedStyleValueData)> {
     let StyleValueData::PendingSubstitution {
         original_shorthand,
         original_shorthand_value,
-    } = value.data()
+    } = value
     else {
         return None;
     };
@@ -227,6 +233,33 @@ pub(crate) fn required_webkit_box_alias(property: u16, value: &StyleValueData) -
     required.then_some(alias)
 }
 
+thread_local! {
+    static KEEPS_PENDING_SHORTHANDS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `steps`, for which declaration blocks serialize to what parses as the same block, for a page that is saved. The
+/// text of CSSOM has nothing for the longhands that wait for the variables of a shorthand which a later declaration
+/// overrides in part.
+pub fn while_keeping_pending_shorthands<R>(steps: impl FnOnce() -> R) -> R {
+    let before = KEEPS_PENDING_SHORTHANDS.replace(true);
+    let result = steps();
+    KEEPS_PENDING_SHORTHANDS.set(before);
+    result
+}
+
+/// The shorthands that longhands of the block wait for, with their values as written and whether they are important.
+fn pending_shorthands<'a>(declarations: &[DeclarationRef<'a>]) -> Vec<(u16, &'a RetainedStyleValueData, bool)> {
+    let mut shorthands = Vec::new();
+    for declaration in declarations {
+        if let Some((shorthand, value)) = written_shorthand_of(declaration.value)
+            && !shorthands.contains(&(shorthand, value, declaration.important))
+        {
+            shorthands.push((shorthand, value, declaration.important));
+        }
+    }
+    shorthands
+}
+
 // https://drafts.csswg.org/cssom/#serialize-a-css-declaration-block
 pub fn serialize_a_css_declaration_block(block: &DeclarationBlockHeader) -> TextSink {
     // 1. Let list be an empty array.
@@ -255,6 +288,12 @@ pub fn serialize_a_css_declaration_block(block: &DeclarationBlockHeader) -> Text
     }
 
     let declarations: Vec<DeclarationRef> = block.properties().iter().collect();
+    let mut pending_shorthands = if KEEPS_PENDING_SHORTHANDS.get() {
+        pending_shorthands(&declarations)
+    } else {
+        Vec::new()
+    };
+    let has_pending_shorthands = !pending_shorthands.is_empty();
 
     // 3. Declaration loop: For each CSS declaration declaration in declaration block's declarations, follow these
     //    substeps:
@@ -264,6 +303,24 @@ pub fn serialize_a_css_declaration_block(block: &DeclarationBlockHeader) -> Text
 
         // 2. If property is in already serialized, continue with the steps labeled declaration loop.
         if already_serialized.contains(&property) {
+            continue;
+        }
+
+        // NB: A shorthand comes before what overrides a part of it, wherever the block has that. An important declaration
+        //     does so from before the shorthand as well.
+        pending_shorthands.retain(|(shorthand, value, important)| {
+            let is_due = written_shorthand_of(declaration.value) == Some((*shorthand, *value))
+                || *important == declaration.important
+                    && expanded_longhands_for_shorthand(*shorthand).contains(&property);
+            if is_due {
+                let mut text = TextSink::new();
+                serialize_style_value(&mut text, value.data(), SerializationMode::Normal);
+                let name = StringUnits::Ascii(property_name(*shorthand).as_bytes());
+                serialize_a_css_declaration(&mut list, &name, text, *important);
+            }
+            !is_due
+        });
+        if has_pending_shorthands && written_shorthand_of(declaration.value).is_some() {
             continue;
         }
 

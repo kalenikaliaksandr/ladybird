@@ -9,8 +9,8 @@
 use core::cell::Cell;
 
 use ak::Utf16String;
-use ak::time::MonotonicTime;
-use libjs_rust::api::{GcRefCell, Must, PrimitiveString, PropertyKey, Trace, Value, Vm};
+use ak::time::{Duration, MonotonicTime};
+use libjs_rust::api::{DeferGc, GcRefCell, Must, PrimitiveString, PropertyKey, Trace, Value, Vm};
 
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::global_object::CppWindow;
@@ -23,6 +23,7 @@ use crate::bindings::{Exception, WebIdlResult};
 use crate::media_session::active_media_session::session_state_changed;
 use crate::media_session::media_metadata::MediaMetadata;
 use crate::page::state::PageState;
+use crate::snapshot::prelude::*;
 
 // https://w3c.github.io/mediasession/#enumdef-mediasessionplaybackstate
 #[repr(u8)]
@@ -35,7 +36,7 @@ pub(crate) enum MediaSessionPlaybackState {
 
 // https://w3c.github.io/mediasession/#enumdef-mediasessionaction
 #[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Trace)]
 pub(crate) enum MediaSessionAction {
     Play,
     Pause,
@@ -353,5 +354,108 @@ impl MediaSessionActionDetails {
             }
             handler.invoke_and_report(vm, (), (Value::from_object(details_object),));
         });
+    }
+}
+
+named_values!(MediaSessionPlaybackState {
+    MediaSessionPlaybackState::None => "none",
+    MediaSessionPlaybackState::Paused => "paused",
+    MediaSessionPlaybackState::Playing => "playing",
+});
+named_values!(MediaSessionAction {
+    MediaSessionAction::Play => "play",
+    MediaSessionAction::Pause => "pause",
+    MediaSessionAction::Seekbackward => "seekbackward",
+    MediaSessionAction::Seekforward => "seekforward",
+    MediaSessionAction::Previoustrack => "previoustrack",
+    MediaSessionAction::Nexttrack => "nexttrack",
+    MediaSessionAction::Skipad => "skipad",
+    MediaSessionAction::Stop => "stop",
+    MediaSessionAction::Seekto => "seekto",
+    MediaSessionAction::Togglemicrophone => "togglemicrophone",
+    MediaSessionAction::Togglecamera => "togglecamera",
+    MediaSessionAction::Togglescreenshare => "togglescreenshare",
+    MediaSessionAction::Hangup => "hangup",
+    MediaSessionAction::Previousslide => "previousslide",
+    MediaSessionAction::Nextslide => "nextslide",
+    MediaSessionAction::Enterpictureinpicture => "enterpictureinpicture",
+    MediaSessionAction::Voiceactivity => "voiceactivity",
+});
+
+/// https://w3c.github.io/mediasession/#position-state
+#[derive(Snapshot)]
+struct SavedPositionState {
+    #[snapshot("duration")]
+    duration: NumberButNan,
+    #[snapshot("playbackRate")]
+    playback_rate: f64,
+    #[snapshot("position")]
+    position: f64,
+    // NB: The media stands still while the page is in a file, so the time in between does not count.
+    #[snapshot("milliseconds since the last position updated time")]
+    age: FiniteNumber,
+}
+
+/// https://w3c.github.io/mediasession/#mediasession
+#[derive(Snapshot, Trace)]
+pub(crate) struct SavedMediaSession {
+    #[snapshot("metadata")]
+    metadata: Option<Ref<MediaMetadata>>,
+    #[gc(untraced)]
+    #[snapshot("playbackState")]
+    playback_state: MediaSessionPlaybackState,
+    #[snapshot("supported media session actions")]
+    action_handlers: Vec<(MediaSessionAction, CallbackFunction)>,
+    #[gc(untraced)]
+    #[snapshot("position state")]
+    position_state: Option<SavedPositionState>,
+}
+
+impl MediaSession {
+    pub(crate) fn to_saved(&self, _: &mut Writer<'_>) -> SavedMediaSession {
+        let Self {
+            window: _,
+            metadata,
+            playback_state,
+            action_handlers,
+            position_state,
+        } = self;
+        let now = MonotonicTime::now();
+        let position_state = position_state.get().map(|state| SavedPositionState {
+            duration: NumberButNan(state.duration),
+            playback_rate: state.playback_rate,
+            position: state.position,
+            age: FiniteNumber((now - state.last_position_updated_time).to_seconds_f64() * 1000.0),
+        });
+        let action_handlers = action_handlers.borrow();
+        SavedMediaSession {
+            metadata: *metadata.borrow(),
+            playback_state: playback_state.get(),
+            action_handlers: action_handlers
+                .iter()
+                .map(|entry| (entry.action, entry.handler.clone()))
+                .collect(),
+            position_state,
+        }
+    }
+
+    pub(crate) fn restore(this: Ref<Self>, vm: &Vm, _: &DeferGc<'_>, saved: SavedMediaSession) {
+        if let Some(metadata) = saved.metadata {
+            metadata.set_media_session(vm, Some(this));
+        }
+        *this.metadata.borrow_mut(vm) = saved.metadata;
+        this.playback_state.set(saved.playback_state);
+        let action_handlers = saved.action_handlers.into_iter();
+        *this.action_handlers.borrow_mut(vm) = action_handlers
+            .map(|(action, handler)| ActionHandler { action, handler })
+            .collect();
+        let now = MonotonicTime::now();
+        this.position_state.set(saved.position_state.map(|state| PositionState {
+            duration: state.duration.0,
+            playback_rate: state.playback_rate,
+            position: state.position,
+            last_position_updated_time: now - Duration::from_seconds_f64(state.age.0 / 1000.0),
+        }));
+        this.state_changed();
     }
 }

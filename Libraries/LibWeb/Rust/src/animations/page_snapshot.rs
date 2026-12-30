@@ -4,44 +4,80 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Where the CSS animations of an element are, for page snapshots. The style of the element makes the animations again.
+//! What a page snapshot has of the CSS animations and transitions of an element. The style of a loaded page makes its
+//! CSS animations anew, and where they are then is no more than time that passed: one with an end is at its end, and
+//! one without starts over. So a file only names those whose events are still to come, as pages wait for these.
 
 use core::ptr::NonNull;
 
 use ak::Utf16String;
 
-use super::animation::{AnimationHandle, AnimationKind, AnimationRecord};
-use super::ffi::{perform_host_effects, web_animation_perform_host_effect};
+use super::animated_style_updates::{animations_of, request_rendering_update};
+use super::animation::{
+    AnimationHandle, AnimationKind, CSS_ANIMATION_PLAY_STATE_PAUSED, CssTransitionState, OwningElement, TransitionPhase,
+};
+use super::animation_frame::append_pending_animation_event;
+use super::bindings_api::parse_pseudo_element_selector;
+use super::css_events::FfiCssEventType;
+use super::effect::{EffectFlag, resolve_effect_timing};
+use super::ffi::{
+    perform_host_effects, prepare_to_observe_css_animation_events, pseudo_element_serialization,
+    web_animation_perform_host_effect,
+};
+use super::host_effects::PlaybackEventType;
+use super::pending_animation_events::{
+    FfiPendingAnimationEvent, PendingAnimationEvent, PendingAnimationEventKind, TimeEventType,
+};
 use super::procedures;
 use super::timeline_host::default_document_timeline;
-use super::timing::{AnimationEffectPhase, AnimationPlayState, TimeValue, TimeValueType};
+use super::timing::time_value::{max, min};
+use super::timing::{self, AnimationEffectPhase, OptionalTimeValue, TimeValue, TimeValueType};
+use crate::css::property_metadata::{property_id, property_id_from_name};
+use crate::css::retained_fly_string::RetainedUtf16FlyString;
+use crate::css::style_value::RetainedStyleValueData;
 use crate::dom::bindings::main_thread_and_node;
 use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::stage::OnMainThread;
+use libwebcommon_rust::high_resolution_time::clocks::unsafe_shared_current_time;
 
-/// https://drafts.csswg.org/css-animations-2/#the-CSSAnimation-interface
-/// The times are in milliseconds, and those of the timeline count from the time origin of the document.
-pub struct SavedCssAnimation {
+/// A CSS animation with an event still to come that time alone brings: it has an end and has not ended, or it has not
+/// begun.
+pub struct UnfinishedCssAnimation {
     /// The pseudo-element, or the empty string for the element itself.
     pub pseudo_element: Utf16String,
     pub name: Utf16String,
-    pub start_time: Option<f64>,
-    pub hold_time: Option<f64>,
-    /// The phase and the iteration that events were last dispatched for: "before", "active", "after" or "idle".
-    pub phase: &'static str,
-    pub iteration: f64,
+    /// Its position in the computed value of `animation-name`.
+    pub position: u32,
+    /// Whether its animationstart event was fired.
+    pub has_begun: bool,
 }
 
-const PHASES: [(AnimationEffectPhase, &str); 4] = [
-    (AnimationEffectPhase::Before, "before"),
-    (AnimationEffectPhase::Active, "active"),
-    (AnimationEffectPhase::After, "after"),
-    (AnimationEffectPhase::Idle, "idle"),
+/// A CSS transition whose events were not all fired.
+pub struct UnfinishedCssTransition {
+    pub pseudo_element: Utf16String,
+    pub property: Utf16String,
+    /// The types of the events still to come, with their elapsed times in seconds.
+    pub events_to_come: Vec<(&'static str, f64)>,
+}
+
+pub struct SavedCssAnimations {
+    pub unfinished: Vec<UnfinishedCssAnimation>,
+    pub transitions: Vec<UnfinishedCssTransition>,
+}
+
+const TRANSITION_EVENTS: [(FfiCssEventType, &str); 3] = [
+    (FfiCssEventType::TransitionRun, "transitionrun"),
+    (FfiCssEventType::TransitionStart, "transitionstart"),
+    (FfiCssEventType::TransitionEnd, "transitionend"),
 ];
 
-pub fn animation_phase_of_name(name: &str) -> Option<&'static str> {
-    PHASES.iter().find(|(_, other)| *other == name).map(|(_, name)| *name)
+/// The type of an event of a transition by its name in a file.
+pub fn transition_event_of_name(name: &str) -> Option<&'static str> {
+    TRANSITION_EVENTS
+        .iter()
+        .find(|(_, other)| *other == name)
+        .map(|(_, name)| *name)
 }
 
 fn css_animations(element: NodeRef) -> Vec<AnimationHandle> {
@@ -56,119 +92,310 @@ fn css_animations(element: NodeRef) -> Vec<AnimationHandle> {
     all
 }
 
-fn pseudo_element_and_name(record: &AnimationRecord) -> Option<(Utf16String, Utf16String)> {
-    let AnimationKind::CssAnimation(state) = record.kind() else {
-        return None;
-    };
-    let pseudo_element = record.effect().map(|effect| {
-        let effect = effect.borrow();
-        effect
-            .pseudo_element()
-            .map(|pseudo_element| Utf16String::from_utf16(&pseudo_element.serialization.to_utf16()))
-    });
-    Some((
-        pseudo_element.flatten().unwrap_or_default(),
-        Utf16String::from_utf16(&state.name.to_utf16()),
-    ))
+fn to_utf16_string(string: &RetainedUtf16FlyString) -> Utf16String {
+    Utf16String::from_utf16(&string.to_utf16())
 }
 
-/// The CSS animations of `element` that have begun, or what of them a file has no place for.
-pub fn saved_css_animations(cx: impl OnMainThread, element: &NodeCell) -> Result<Vec<SavedCssAnimation>, &'static str> {
-    let (_main_thread, element) = main_thread_and_node(cx, element);
-    if element
-        .element_animations()
-        .is_some_and(|animations| animations.has_running_transitions())
-    {
-        return Err("a CSS transition that is under way");
+fn pseudo_element_of(animation: &AnimationHandle) -> Utf16String {
+    let owner = animation.borrow().owning_element();
+    let serialization = pseudo_element_serialization(owner.and_then(|owner| owner.pseudo_element));
+    if serialization.raw() == 0 {
+        Utf16String::default()
+    } else {
+        to_utf16_string(&serialization)
     }
-    let mut saved = Vec::new();
-    for animation in css_animations(element) {
+}
+
+fn follows_document_timeline(element: NodeRef, animation: &AnimationHandle) -> bool {
+    let document = NonNull::from(element.document().cell()).cast();
+    animation
+        .borrow()
+        .timeline()
+        .is_none_or(|timeline| timeline.ptr_eq(&default_document_timeline(document)))
+}
+
+fn is_endless(animation: &AnimationHandle) -> bool {
+    let effect = animation.borrow().effect().cloned();
+    effect.is_some_and(|effect| timing::end_time(&effect.borrow().timing()).value.is_infinite())
+}
+
+/// The phase and the iteration that the animation is in now.
+fn phase_and_iteration_of_now(animation: &AnimationHandle) -> (AnimationEffectPhase, f64) {
+    let (effect, local_time) = {
         let record = animation.borrow();
-        let (Some((pseudo_element, name)), AnimationKind::CssAnimation(state)) =
-            (pseudo_element_and_name(&record), record.kind())
-        else {
-            continue;
+        (record.effect().cloned(), record.current_time())
+    };
+    let Some(effect) = effect else {
+        return (AnimationEffectPhase::Idle, 0.0);
+    };
+    let fill_mode = effect.borrow().timing().fill_mode;
+    let resolved = resolve_effect_timing(&effect, local_time, fill_mode, Some(animation), false);
+    (resolved.phase, resolved.current_iteration.unwrap_or(0.0))
+}
+
+/// The phase that the page knows of by the events it was sent.
+fn phase_by_events(animation: &AnimationHandle) -> AnimationEffectPhase {
+    let effect = animation.borrow().effect().cloned();
+    let Some(effect) = effect else {
+        return AnimationEffectPhase::Idle;
+    };
+    // NB: Without listeners, frames do not look at what events there would be.
+    if effect.borrow().has_flag(EffectFlag::PerFrameAnimationTickWasSkipped) {
+        return phase_and_iteration_of_now(animation).0;
+    }
+    effect.borrow().previous_phase
+}
+
+/// The CSS animations and transitions of `element`, if it has any, or what of them a file has no place for.
+pub fn saved_css_animations(
+    cx: impl OnMainThread,
+    element: &NodeCell,
+) -> Result<Option<SavedCssAnimations>, &'static str> {
+    let (_main_thread, element) = main_thread_and_node(cx, element);
+    let animations = css_animations(element);
+    let transitions = element
+        .element_animations()
+        .map(|animations| animations.transitions_of_all_owners())
+        .unwrap_or_default();
+    let mut saved = SavedCssAnimations {
+        unfinished: Vec::new(),
+        transitions: Vec::new(),
+    };
+    for animation in &animations {
+        let (name, position, flags, playback_rate) = {
+            let record = animation.borrow();
+            let state = record.css_animation();
+            (
+                to_utf16_string(&state.name),
+                state.name_index,
+                state.flags,
+                record.playback().playback_rate,
+            )
         };
-        if state.flags != 0 {
+        let ignores_css_keyframes = {
+            let record = animation.borrow();
+            record
+                .effect()
+                .is_none_or(|effect| effect.borrow().ignores_css_keyframes())
+        };
+        if flags != 0 || playback_rate != 1.0 || ignores_css_keyframes {
             return Err("a CSS animation that script changed");
         }
-        let is_of_document_timeline = record.timeline().is_none_or(|timeline| {
-            timeline.ptr_eq(&default_document_timeline(
-                NonNull::from(element.document().cell()).cast(),
-            ))
-        });
-        if !is_of_document_timeline {
-            return Err("a CSS animation that follows a scroll or view timeline");
-        }
-        let playback = record.playback();
-        let milliseconds = |time: Option<TimeValue>| {
-            time.filter(|time| time.r#type == TimeValueType::Milliseconds)
-                .map(|time| time.value)
-        };
-        let (start_time, hold_time) = (
-            milliseconds(playback.start_time.get()),
-            milliseconds(playback.hold_time.get()),
-        );
-        // NB: One that is still to begin begins in the loaded page.
-        if start_time.is_none() && playback.has_pending_play_task {
-            continue;
-        }
-        let Some(effect) = record.effect() else {
-            continue;
-        };
-        let effect = effect.borrow();
-        let (_, phase) = PHASES
-            .iter()
-            .find(|(phase, _)| *phase == effect.previous_phase)
-            .expect("all phases have names");
-        saved.push(SavedCssAnimation {
-            pseudo_element,
-            name,
-            start_time,
-            hold_time,
-            phase,
-            iteration: effect.previous_current_iteration,
-        });
-    }
-    Ok(saved)
-}
-
-/// Puts the CSS animations that the style of `element` just made to where they were, without the events of beginning.
-pub fn restore_css_animations(cx: impl OnMainThread, element: &NodeCell, saved: &[SavedCssAnimation]) {
-    let (_main_thread, element) = main_thread_and_node(cx, element);
-    let mut saved: Vec<_> = saved.iter().collect();
-    for animation in css_animations(element) {
-        let key = pseudo_element_and_name(&animation.borrow());
-        let Some(index) = saved.iter().position(|saved| {
-            key.as_ref()
-                .is_some_and(|(pseudo_element, name)| *pseudo_element == saved.pseudo_element && *name == saved.name)
-        }) else {
-            continue;
-        };
-        let saved = saved.remove(index);
-        let effect = animation.borrow().effect().cloned();
-        if let Some(effect) = effect {
-            let mut effect = effect.borrow_mut();
-            if let Some((phase, _)) = PHASES.iter().find(|(_, name)| *name == saved.phase) {
-                effect.previous_phase = *phase;
+        let phase = phase_by_events(animation);
+        if !follows_document_timeline(element, animation) {
+            // NB: The scroll position says where it is.
+            if phase != phase_and_iteration_of_now(animation).0 {
+                return Err("events of a CSS animation that are still to be delivered");
             }
-            effect.previous_current_iteration = saved.iteration;
+            continue;
         }
-        let result = procedures::run(&animation, |procedures| {
-            procedures.restore_times(
-                saved.start_time.map(TimeValue::milliseconds),
-                saved.hold_time.map(TimeValue::milliseconds),
-            );
-            Ok(())
-        });
-        if let Ok(((), effects)) = result {
-            perform_host_effects(effects, web_animation_perform_host_effect);
+        let has_begun = matches!(phase, AnimationEffectPhase::Active | AnimationEffectPhase::After);
+        if !has_begun || (!is_endless(animation) && phase != AnimationEffectPhase::After) {
+            saved.unfinished.push(UnfinishedCssAnimation {
+                pseudo_element: pseudo_element_of(animation),
+                name,
+                position,
+                has_begun,
+            });
         }
+    }
+    for transition in &transitions {
+        let events_to_come = events_to_come_of_transition(transition);
+        if !events_to_come.is_empty() {
+            saved.transitions.push(UnfinishedCssTransition {
+                pseudo_element: pseudo_element_of(transition),
+                property: Utf16String::from_utf16(&transition.borrow().css_transition().property_name()),
+                events_to_come,
+            });
+        }
+    }
+    Ok((!animations.is_empty() || !saved.transitions.is_empty()).then_some(saved))
+}
+
+/// https://drafts.csswg.org/css-transitions-2/#event-dispatch
+/// The events that the transition still sends if it runs to its end.
+fn events_to_come_of_transition(transition: &AnimationHandle) -> Vec<(&'static str, f64)> {
+    let record = transition.borrow();
+    let phase = record.css_transition().previous_phase;
+    let is_canceled = record.playback().is_idle_at_any_timeline_time();
+    if is_canceled || phase == TransitionPhase::After {
+        return Vec::new();
+    }
+    let Some(effect_timing) = record.effect().map(|effect| effect.borrow().timing()) else {
+        return Vec::new();
+    };
+    let zero = TimeValue::milliseconds(0.0);
+    let active_duration = timing::active_duration(&effect_timing);
+    let interval_start = max(min(-effect_timing.start_delay, active_duration), zero).value / 1000.0;
+    let interval_end = max(
+        min(
+            timing::end_time(&effect_timing) - effect_timing.start_delay,
+            active_duration,
+        ),
+        zero,
+    )
+    .value
+        / 1000.0;
+    let mut events = Vec::new();
+    if phase == TransitionPhase::Idle {
+        events.push(("transitionrun", interval_start));
+    }
+    if phase != TransitionPhase::Active {
+        events.push(("transitionstart", interval_start));
+    }
+    events.push(("transitionend", interval_end));
+    events
+}
+
+fn seek_to(animation: &AnimationHandle, time: TimeValue) {
+    if let Ok(((), effects)) = procedures::run(animation, |procedures| procedures.set_current_time(Some(time))) {
+        perform_host_effects(effects, web_animation_perform_host_effect);
     }
 }
 
-/// Whether the transition has neither ended nor been canceled.
-pub(super) fn is_under_way(transition: &AnimationHandle) -> bool {
-    let transition = transition.borrow();
-    transition.play_state() != AnimationPlayState::Idle && !transition.playback().is_finished
+fn set_phase_by_events(animation: &AnimationHandle, phase: AnimationEffectPhase, iteration: f64) {
+    if let Some(effect) = animation.borrow().effect() {
+        let mut effect = effect.borrow_mut();
+        effect.previous_phase = phase;
+        effect.previous_current_iteration = iteration;
+        effect.set_flag(EffectFlag::PerFrameAnimationTickWasSkipped, false);
+    }
+}
+
+/// Puts the CSS animations that the style of `element` just made to where time has brought them, and has the events that
+/// are still to come sent. Those that the page was sent already are not sent again.
+pub fn restore_css_animations(cx: impl OnMainThread, element: &NodeCell, saved: SavedCssAnimations) {
+    let (_main_thread, element) = main_thread_and_node(cx, element);
+    for animation in css_animations(element) {
+        if !follows_document_timeline(element, &animation) {
+            if let Some(effect) = animation.borrow().effect() {
+                effect
+                    .borrow_mut()
+                    .set_flag(EffectFlag::PerFrameAnimationTickWasSkipped, true);
+            }
+            continue;
+        }
+        let (name, position, is_paused, start_delay, end) = {
+            let record = animation.borrow();
+            let state = record.css_animation();
+            let Some(timing) = record.effect().map(|effect| effect.borrow().timing()) else {
+                continue;
+            };
+            (
+                to_utf16_string(&state.name),
+                state.name_index,
+                state.last_css_play_state == Some(CSS_ANIMATION_PLAY_STATE_PAUSED),
+                timing.start_delay,
+                timing::end_time(&timing),
+            )
+        };
+        if start_delay.r#type != TimeValueType::Milliseconds {
+            continue;
+        }
+        let pseudo_element = pseudo_element_of(&animation);
+        let unfinished = saved
+            .unfinished
+            .iter()
+            .find(|saved| saved.position == position && saved.name == name && saved.pseudo_element == pseudo_element);
+        let is_endless = end.value.is_infinite();
+        let has_begun = unfinished.is_none_or(|unfinished| unfinished.has_begun);
+        let has_ended = !is_endless && unfinished.is_none();
+        if has_ended || !(is_paused || is_endless) {
+            seek_to(&animation, end);
+        } else if has_begun {
+            seek_to(&animation, max(start_delay, TimeValue::milliseconds(0.0)));
+        } else {
+            continue;
+        }
+        if has_ended || is_paused || is_endless {
+            let (phase, iteration) = phase_and_iteration_of_now(&animation);
+            set_phase_by_events(&animation, phase, iteration);
+        } else if has_begun {
+            set_phase_by_events(&animation, AnimationEffectPhase::Active, 0.0);
+        } else {
+            set_phase_by_events(&animation, AnimationEffectPhase::Idle, 0.0);
+        }
+    }
+    for transition in saved.transitions {
+        send_events_of_transition(element, &transition);
+    }
+    request_rendering_update(element.document());
+}
+
+/// The CSS animations of a loaded document that follow a scroll position are at that position, and the page knows.
+pub fn finish_restoring_css_animations(cx: impl OnMainThread, document: &NodeCell) {
+    let (_main_thread, document) = main_thread_and_node(cx, document);
+    prepare_to_observe_css_animation_events(document);
+}
+
+/// Whether the document has events of animations to dispatch in its next frame.
+pub fn has_animation_events_to_dispatch(cx: impl OnMainThread, document: &NodeCell) -> bool {
+    let (_main_thread, document) = main_thread_and_node(cx, document);
+    // SAFETY: The document is live, and the borrow ends here.
+    !unsafe { &*animations_of(document) }.pending_events.is_empty()
+}
+
+/// The transition itself is over: the element has the style that it led to.
+fn send_events_of_transition(element: NodeRef, saved: &UnfinishedCssTransition) {
+    let property_name = saved.property.to_utf16();
+    let Some(property_id) = property_id_from_name(&property_name) else {
+        return;
+    };
+    let is_custom = property_id == property_id::CUSTOM;
+    let pseudo_element = if saved.pseudo_element.is_empty() {
+        None
+    } else {
+        let Some(pseudo_element) = parse_pseudo_element_selector(&saved.pseudo_element) else {
+            return;
+        };
+        Some(pseudo_element.kind)
+    };
+    let transition = AnimationHandle::new(AnimationKind::CssTransition(CssTransitionState {
+        custom_property_name: if is_custom {
+            RetainedUtf16FlyString::from_utf16(&property_name)
+        } else {
+            RetainedUtf16FlyString::none()
+        },
+        generation: 0,
+        start_time: 0.0,
+        start_value: RetainedStyleValueData::none(),
+        end_value: RetainedStyleValueData::none(),
+        reversing_adjusted_start_value: RetainedStyleValueData::none(),
+        reversing_shortening_factor: 1.0,
+        property_id,
+        previous_phase: TransitionPhase::After,
+        provisional: false,
+        initial_ready_time: None,
+        adopted_from_lane: false,
+        dropped_by_style: false,
+        revived_by_script: false,
+        effect_started_with: None,
+    }));
+    transition.borrow_mut().set_owning_element(Some(OwningElement {
+        element: NonNull::from(element.cell()).cast(),
+        pseudo_element,
+    }));
+    for (name, elapsed_time) in &saved.events_to_come {
+        let Some((css_event_type, _)) = TRANSITION_EVENTS.iter().find(|(_, other)| other == name) else {
+            continue;
+        };
+        append_pending_animation_event(
+            element.document(),
+            PendingAnimationEvent {
+                animation: transition.clone(),
+                event: FfiPendingAnimationEvent {
+                    kind: PendingAnimationEventKind::Css,
+                    css_event_type: *css_event_type,
+                    playback_event_type: PlaybackEventType::Finish,
+                    time_event_type: TimeEventType::Begin,
+                    detail: 0,
+                    elapsed_time: *elapsed_time,
+                    current_time: OptionalTimeValue::UNRESOLVED,
+                    timeline_time: OptionalTimeValue::UNRESOLVED,
+                    scheduled_event_time: None.into(),
+                    unsafe_creation_time: unsafe_shared_current_time(),
+                },
+            },
+        );
+    }
 }

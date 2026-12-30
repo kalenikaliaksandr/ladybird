@@ -518,6 +518,7 @@ impl NativeFunction {
             && self.builtin() == other.builtin()
             && self.initial_name() == other.initial_name()
             && self.name() == other.name()
+            && self.steps().map(Kept::name) == other.steps().map(Kept::name)
     }
 
     pub fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {

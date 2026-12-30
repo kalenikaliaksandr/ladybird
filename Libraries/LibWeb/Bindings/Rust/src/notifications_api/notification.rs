@@ -51,6 +51,7 @@ use crate::permissions::permissions::PermissionName;
 use crate::permissions_api::permission_status::PermissionState;
 use crate::permissions_api::permissions::{DeviceIsNamed, request_permission_to_use};
 use crate::platform::timer::CppTimer;
+use crate::snapshot::prelude::*;
 
 unsafe extern "C" {
     fn web_notifications_api_show_notification(
@@ -1114,5 +1115,170 @@ impl libjs_rust::api::native_steps::OnceSteps for IconFetchTimeout {
         let Self { notification: this } = self;
         this.stop_icon_fetch(vm);
         Notification::display(this, vm);
+    }
+}
+
+named_values!(NotificationDirection {
+    NotificationDirection::Auto => "auto",
+    NotificationDirection::Ltr => "ltr",
+    NotificationDirection::Rtl => "rtl",
+});
+
+/// https://notifications.spec.whatwg.org/#concept-notification
+#[derive(Snapshot)]
+pub(crate) struct SavedNotification {
+    #[snapshot("event target")]
+    event_target: CppEventTarget,
+    #[snapshot("title")]
+    title: Utf16String,
+    #[snapshot("direction")]
+    direction: NotificationDirection,
+    #[snapshot("language")]
+    language: Utf16String,
+    #[snapshot("body")]
+    body: Utf16String,
+    #[snapshot("navigation URL")]
+    navigation_url: Option<SavedUrl>,
+    #[snapshot("tag")]
+    tag: Utf16String,
+    #[snapshot("timestamp")]
+    timestamp: u64,
+    #[snapshot("renotify preference")]
+    renotify_preference: bool,
+    #[snapshot("silent preference")]
+    silent_preference: Option<bool>,
+    #[snapshot("require interaction preference")]
+    require_interaction_preference: bool,
+    #[snapshot("image URL")]
+    image_url: Option<SavedUrl>,
+    #[snapshot("icon URL")]
+    icon_url: Option<SavedUrl>,
+    #[snapshot("badge URL")]
+    badge_url: Option<SavedUrl>,
+    /// The user no longer sees one of a page that was loaded, and the page is told.
+    #[snapshot("state")]
+    state: State,
+}
+
+named_values!(State {
+    State::Idle => "not shown",
+    State::Pending => "about to be shown",
+    State::Showing => "shown",
+    State::Closing => "about to be closed",
+    State::Closed => "closed",
+});
+
+impl SavedInterface for Notification {
+    type Saved = SavedNotification;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            event_target,
+            notification,
+            // NB: No notification of a page has actions.
+            actions_arrays: _,
+            // NB: That of the record.
+            realm: _,
+            window: _,
+            state,
+            id: _,
+            icon: _,
+            fetch_timeout: _,
+        } = self;
+        let ConceptNotification {
+            title,
+            direction,
+            language,
+            body,
+            navigation_url,
+            tag,
+            data,
+            timestamp,
+            origin: _,
+            renotify_preference,
+            silent_preference,
+            require_interaction_preference,
+            image_url,
+            icon_url,
+            badge_url,
+            actions,
+        } = notification;
+        let has_data = with_call_context(writer.vm(), writer.realm(), |cx| {
+            let data_of_none = structured_serialize_for_storage(cx, Value::NULL).unwrap_or_default();
+            *data != data_of_none
+        });
+        if has_data {
+            writer.refuse("a Notification with data");
+        }
+        if !actions.is_empty() {
+            writer.refuse("a Notification with actions");
+        }
+        if state.get() == State::Pending {
+            writer.refuse("a Notification that is about to be shown");
+        }
+        let url = |url: &Option<Url>| url.clone().map(SavedUrl);
+        SavedNotification {
+            event_target: event_target.clone(),
+            title: title.clone(),
+            direction: *direction,
+            language: language.clone(),
+            body: body.clone(),
+            navigation_url: url(navigation_url),
+            tag: tag.clone(),
+            timestamp: *timestamp,
+            renotify_preference: *renotify_preference,
+            silent_preference: *silent_preference,
+            require_interaction_preference: *require_interaction_preference,
+            image_url: url(image_url),
+            icon_url: url(icon_url),
+            badge_url: url(badge_url),
+            state: state.get(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let data = with_call_context(loader.vm(), loader.realm(), |cx| {
+            structured_serialize_for_storage(cx, Value::NULL)
+        });
+        let url = |url: Option<SavedUrl>| url.map(|url| url.0);
+        Ok(Self {
+            event_target: saved.event_target,
+            notification: ConceptNotification {
+                title: saved.title,
+                direction: saved.direction,
+                language: saved.language,
+                body: saved.body,
+                navigation_url: url(saved.navigation_url),
+                tag: saved.tag,
+                data: data.unwrap_or_default(),
+                timestamp: saved.timestamp,
+                origin: relevant_settings_object(loader.realm().global_object()).origin(),
+                renotify_preference: saved.renotify_preference,
+                silent_preference: saved.silent_preference,
+                require_interaction_preference: saved.require_interaction_preference,
+                image_url: url(saved.image_url),
+                icon_url: url(saved.icon_url),
+                badge_url: url(saved.badge_url),
+                actions: Vec::new(),
+            },
+            actions_arrays: WorldArrays::default(),
+            realm: loader.realm(),
+            window: window_from_global_object(loader.realm().global_object()),
+            state: Cell::new(saved.state),
+            id: Cell::new(0),
+            icon: RefCell::default(),
+            icon_fetch: GcRefCell::new(None),
+            fetch_timeout: GcRefCell::new(None),
+        })
+    }
+
+    fn after_load(this: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        once_loaded(loader, move |vm, _| {
+            if matches!(this.state.get(), State::Pending | State::Showing | State::Closing) {
+                this.state.set(State::Closed);
+                Self::queue_task_to_fire_event(this, vm, "close");
+            }
+        });
+        Ok(())
     }
 }

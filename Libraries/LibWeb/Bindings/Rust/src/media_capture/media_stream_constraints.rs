@@ -203,3 +203,100 @@ pub(crate) struct MediaTrackSettings {
     pub(crate) sample_size: Option<u32>,
     pub(crate) width: Option<u32>,
 }
+
+impl MediaTrackConstraintSet {
+    pub(crate) fn is_empty(&self) -> bool {
+        let Self {
+            aspect_ratio,
+            auto_gain_control,
+            background_blur,
+            channel_count,
+            cursor,
+            device_id,
+            display_surface,
+            echo_cancellation,
+            facing_mode,
+            frame_rate,
+            group_id,
+            height,
+            latency,
+            logical_surface,
+            noise_suppression,
+            resize_mode,
+            sample_rate,
+            sample_size,
+            width,
+        } = self;
+        aspect_ratio.is_none()
+            && auto_gain_control.is_none()
+            && background_blur.is_none()
+            && channel_count.is_none()
+            && cursor.is_none()
+            && device_id.is_none()
+            && display_surface.is_none()
+            && echo_cancellation.is_none()
+            && facing_mode.is_none()
+            && frame_rate.is_none()
+            && group_id.is_none()
+            && height.is_none()
+            && latency.is_none()
+            && logical_surface.is_none()
+            && noise_suppression.is_none()
+            && resize_mode.is_none()
+            && sample_rate.is_none()
+            && sample_size.is_none()
+            && width.is_none()
+    }
+}
+
+impl MediaTrackConstraints {
+    pub(crate) fn is_empty(&self) -> bool {
+        let Self { parent, advanced } = self;
+        parent.is_empty() && advanced.is_none()
+    }
+}
+
+impl MediaTrackCapabilities {
+    pub(crate) fn is_empty(&self) -> bool {
+        let Self {
+            aspect_ratio,
+            auto_gain_control,
+            background_blur,
+            channel_count,
+            cursor,
+            device_id,
+            display_surface,
+            echo_cancellation,
+            facing_mode,
+            frame_rate,
+            group_id,
+            height,
+            latency,
+            logical_surface,
+            noise_suppression,
+            resize_mode,
+            sample_rate,
+            sample_size,
+            width,
+        } = self;
+        aspect_ratio.is_none()
+            && auto_gain_control.is_none()
+            && background_blur.is_none()
+            && channel_count.is_none()
+            && cursor.is_none()
+            && device_id.is_none()
+            && display_surface.is_none()
+            && echo_cancellation.is_none()
+            && facing_mode.is_none()
+            && frame_rate.is_none()
+            && group_id.is_none()
+            && height.is_none()
+            && latency.is_none()
+            && logical_surface.is_none()
+            && noise_suppression.is_none()
+            && resize_mode.is_none()
+            && sample_rate.is_none()
+            && sample_size.is_none()
+            && width.is_none()
+    }
+}

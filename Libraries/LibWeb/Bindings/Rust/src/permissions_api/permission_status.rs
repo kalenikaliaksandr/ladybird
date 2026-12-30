@@ -222,10 +222,9 @@ impl SavedInterface for PermissionStatus {
 
     fn after_load(this: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal> {
         // NB: The user may have decided otherwise meanwhile, which the page hears as if it had been open.
-        after_insertion(loader, Stage::Observers, move |loader| {
+        once_loaded(loader, move |vm, _| {
             Self::event_listener_list_changed(this);
-            Self::update_from_store(this, loader.vm());
-            Ok(())
+            Self::update_from_store(this, vm);
         });
         Ok(())
     }

@@ -57,7 +57,7 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-fn pseudo_element_serialization(pseudo_element: Option<u8>) -> RetainedUtf16FlyString {
+pub(super) fn pseudo_element_serialization(pseudo_element: Option<u8>) -> RetainedUtf16FlyString {
     match pseudo_element.map(crate::css::selector::pseudo_element_from_ffi) {
         Some(crate::css::selector::PseudoElementType::UnknownWebKit) => RetainedUtf16FlyString::from_utf16(&[]),
         Some(pseudo_element) => {

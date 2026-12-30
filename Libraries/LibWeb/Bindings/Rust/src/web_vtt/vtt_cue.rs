@@ -18,7 +18,8 @@ use crate::bindings::conversions::CppInterface;
 use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
-use crate::html::text_track_cue::TextTrackCue;
+use crate::html::text_track_cue::{SavedTextTrackCue, TextTrackCue};
+use crate::snapshot::prelude::*;
 use crate::web_vtt::settings::CueSettings;
 use crate::web_vtt::vtt_region::VTTRegion;
 
@@ -363,6 +364,121 @@ impl VTTCue {
     // https://w3c.github.io/webvtt/#dom-vttcue-text
     pub(crate) fn set_text(&self, _: &BrandedCallContext<'_>, value: Utf16String) -> WebIdlResult<()> {
         *self.text.borrow_mut() = value;
+        Ok(())
+    }
+}
+
+named_values!(WritingDirection {
+    WritingDirection::Horizontal => "horizontal",
+    WritingDirection::VerticalGrowingLeft => "vertical growing left",
+    WritingDirection::VerticalGrowingRight => "vertical growing right",
+});
+named_values!(LineAlignSetting {
+    LineAlignSetting::Start => "start",
+    LineAlignSetting::Center => "center",
+    LineAlignSetting::End => "end",
+});
+named_values!(PositionAlignSetting {
+    PositionAlignSetting::LineLeft => "line-left",
+    PositionAlignSetting::Center => "center",
+    PositionAlignSetting::LineRight => "line-right",
+    PositionAlignSetting::Auto => "auto",
+});
+named_values!(AlignSetting {
+    AlignSetting::Start => "start",
+    AlignSetting::Center => "center",
+    AlignSetting::End => "end",
+    AlignSetting::Left => "left",
+    AlignSetting::Right => "right",
+});
+
+/// https://w3c.github.io/webvtt/#webvtt-cue
+#[derive(Snapshot)]
+pub(crate) struct SavedVTTCue {
+    #[snapshot("text track cue")]
+    cue: SavedTextTrackCue,
+    #[snapshot("cue text")]
+    text: Utf16String,
+    /// None is auto.
+    #[snapshot("line")]
+    line: Option<f64>,
+    /// None is auto.
+    #[snapshot("position")]
+    position: Option<f64>,
+    #[snapshot("size")]
+    size: f64,
+    #[snapshot("writing direction")]
+    writing_direction: WritingDirection,
+    #[snapshot("snap-to-lines flag")]
+    snap_to_lines: bool,
+    #[snapshot("line alignment")]
+    line_alignment: LineAlignSetting,
+    #[snapshot("position alignment")]
+    position_alignment: PositionAlignSetting,
+    #[snapshot("text alignment")]
+    text_alignment: AlignSetting,
+    #[snapshot("region")]
+    region: Option<Ref<VTTRegion>>,
+}
+
+impl SavedInterface for VTTCue {
+    type Saved = SavedVTTCue;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            cue,
+            text,
+            line,
+            position,
+            size,
+            writing_direction,
+            snap_to_lines,
+            line_alignment,
+            position_alignment,
+            text_alignment,
+            region,
+        } = self;
+        let number = |setting: &Cell<LineAndPositionSetting>| match setting.get() {
+            LineAndPositionSetting::Double(number) => Some(number),
+            LineAndPositionSetting::AutoKeyword(AutoKeyword::Auto) => None,
+        };
+        SavedVTTCue {
+            cue: cue.to_saved(),
+            text: text.borrow().clone(),
+            line: number(line),
+            position: number(position),
+            size: size.get(),
+            writing_direction: writing_direction.get(),
+            snap_to_lines: snap_to_lines.get(),
+            line_alignment: line_alignment.get(),
+            position_alignment: position_alignment.get(),
+            text_alignment: text_alignment.get(),
+            region: region.get(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let setting = |number: Option<f64>| {
+            let auto = LineAndPositionSetting::AutoKeyword(AutoKeyword::Auto);
+            Cell::new(number.map_or(auto, LineAndPositionSetting::Double))
+        };
+        Ok(Self {
+            cue: TextTrackCue::from_saved(saved.cue),
+            text: RefCell::new(saved.text),
+            line: setting(saved.line),
+            position: setting(saved.position),
+            size: Cell::new(saved.size),
+            writing_direction: Cell::new(saved.writing_direction),
+            snap_to_lines: Cell::new(saved.snap_to_lines),
+            line_alignment: Cell::new(saved.line_alignment),
+            position_alignment: Cell::new(saved.position_alignment),
+            text_alignment: Cell::new(saved.text_alignment),
+            region: RecordedCell::new(saved.region),
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Its text track has it in its lists.
         Ok(())
     }
 }

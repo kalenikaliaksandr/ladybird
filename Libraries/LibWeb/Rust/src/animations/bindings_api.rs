@@ -24,7 +24,7 @@ use super::ffi::{SCROLLER_NEAREST, retained_view_inset};
 use super::ffi::{invalidate, run_procedure, run_procedure_on};
 use super::host_effects::perform_host_effects;
 use super::keyframes::{KeyframeProperty, KeyframeSet, NamedRangeKeyframeOffset, ProcessedKeyframe, key_of_offset};
-use super::procedures::{self, AnimationError};
+use super::procedures::{self, AnimationError, Procedures};
 use super::timeline::{TimelineHandle, TimelineKind, ViewTimelineInset, ViewTimelineInsetEdge};
 use super::timing::{AnimationEffectTiming, FillMode, SpecifiedEffectTiming, TimeValue};
 use crate::css::absolutize::{Absolutized, absolutize_with_element_facts};
@@ -817,6 +817,11 @@ impl TimelineRecordRef {
         self.0.document()
     }
 
+    #[must_use]
+    pub fn is_of_document(&self, document: &NodeCell) -> bool {
+        self.document() == NonNull::from(document).cast()
+    }
+
     /// Which interface the timeline is an object of.
     #[must_use]
     pub fn kind(&self) -> TimelineInterfaceKind {
@@ -1493,4 +1498,157 @@ pub unsafe fn append_pending_animation_event(
 /// The name of the host's `CSS::PseudoElement` `kind`, without its colons.
 pub fn pseudo_element_name(kind: u8) -> &'static str {
     crate::css::selector::pseudo_element_from_ffi(kind).name()
+}
+
+/// The times and the state of an animation that script made, as page snapshots have them.
+/// https://www.w3.org/TR/web-animations-1/#animations
+pub struct SavedAnimationState {
+    pub playback: super::timing::AnimationPlayback,
+    pub previous_current_time: Option<TimeValue>,
+    pub auto_align_start_time: bool,
+    /// https://www.w3.org/TR/web-animations-1/#global-animation-list
+    /// A number that orders the animations of a page.
+    pub global_animation_list_order: u64,
+}
+
+impl AnimationRecordRef {
+    #[must_use]
+    pub fn state_for_snapshot(&self) -> SavedAnimationState {
+        let record = self.cell().borrow();
+        SavedAnimationState {
+            playback: *record.playback(),
+            previous_current_time: record.previous_current_time,
+            auto_align_start_time: record.auto_align_start_time,
+            global_animation_list_order: record.global_animation_list_order().0,
+        }
+    }
+
+    /// Gives a new animation of a loaded page what it had. No promise is settled and no event is sent for it.
+    pub fn restore_from_snapshot(
+        &self,
+        effect: Option<&EffectRecordRef>,
+        timeline: Option<&TimelineRecordRef>,
+        saved: SavedAnimationState,
+    ) {
+        // NB: One that was replaced has no part in the style of its target any more.
+        let is_removed = saved.playback.replace_state == AnimationReplaceState::Removed;
+        let run = |procedure: &dyn Fn(&mut Procedures<'_>)| {
+            let result = procedures::run(self.handle(), |procedures| {
+                procedure(procedures);
+                Ok(())
+            });
+            let ((), effects) = result.expect("the procedure does not throw");
+            if !is_removed {
+                perform_host_effects(effects);
+            }
+        };
+        let effect = effect.map(|effect| effect.0.clone());
+        let timeline = timeline.map(|timeline| timeline.0.clone());
+        run(&|procedures| procedures.set_timeline(timeline.clone()));
+        self.cell()
+            .borrow_mut()
+            .restore_global_animation_list_order(saved.global_animation_list_order);
+        run(&|procedures| procedures.set_the_associated_effect(effect.as_ref(), invalidate(true)));
+        run(&|procedures| {
+            procedures.restore_playback(saved.playback, saved.previous_current_time, saved.auto_align_start_time);
+        });
+    }
+}
+
+impl EffectRecordRef {
+    /// Whether the effect is that of a CSS animation or a CSS transition.
+    #[must_use]
+    pub fn is_of_css(&self) -> bool {
+        let of_css = |animation: AnimationRecordRef| animation.kind() != AnimationInterfaceKind::Script;
+        self.keyframes_from_css() || self.associated_animation().is_some_and(of_css)
+    }
+}
+
+/// How script described a timeline, if it did and a page snapshot has a place for it.
+pub enum SavedTimelineDescription {
+    Document {
+        origin_time: f64,
+    },
+    Scroll {
+        source: Option<NonNull<c_void>>,
+        axis: u8,
+    },
+    /// The start and the end inset: a length and a percentage, or none for auto.
+    View {
+        subject: NonNull<c_void>,
+        axis: u8,
+        inset: [Option<(f64, f64)>; 2],
+    },
+}
+
+impl TimelineRecordRef {
+    #[must_use]
+    pub fn is_default_of_document(&self) -> bool {
+        self.0
+            .ptr_eq(&super::timeline_host::default_document_timeline(self.document()))
+    }
+
+    #[must_use]
+    pub fn description_for_snapshot(&self) -> Option<SavedTimelineDescription> {
+        use super::timeline::ScrollTimelineSource;
+        let record = self.0.borrow();
+        let scroll = match &record.kind {
+            TimelineKind::Document { origin_time } => {
+                return Some(SavedTimelineDescription::Document {
+                    origin_time: *origin_time,
+                });
+            }
+            TimelineKind::Internal { .. } => return None,
+            TimelineKind::Scroll(scroll) => scroll,
+        };
+        match (&scroll.source, &scroll.view) {
+            (ScrollTimelineSource::Element(source), None) => Some(SavedTimelineDescription::Scroll {
+                source: *source,
+                axis: scroll.axis,
+            }),
+            (
+                ScrollTimelineSource::Anonymous {
+                    target,
+                    pseudo_element: None,
+                    ..
+                },
+                Some(view),
+            ) => {
+                let edge = |edge: &ViewTimelineInsetEdge| {
+                    let has_place = edge.calculated.optional_data().is_none();
+                    has_place.then_some((!edge.is_auto).then_some((edge.px, edge.percentage)))
+                };
+                Some(SavedTimelineDescription::View {
+                    subject: *target,
+                    axis: scroll.axis,
+                    inset: [edge(&view.inset.start)?, edge(&view.inset.end)?],
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+impl ViewTimelineInsetValue {
+    /// The insets of a page snapshot.
+    #[must_use]
+    pub fn of_saved(inset: [Option<(f64, f64)>; 2]) -> Self {
+        let edge = |edge: Option<(f64, f64)>| {
+            let (px, percentage) = edge.unwrap_or_default();
+            ViewTimelineInsetEdge {
+                is_auto: edge.is_none(),
+                px,
+                percentage,
+                calculated: RetainedStyleValueData::none(),
+            }
+        };
+        let [start, end] = inset.map(edge);
+        Self(ViewTimelineInset { start, end })
+    }
+}
+
+/// Whether the two are values of the same property that are the same.
+#[must_use]
+pub fn property_values_are_equal(a: &StyleValue, b: &StyleValue) -> bool {
+    crate::css::style_value::optional_style_values_equal(a.optional_data(), b.optional_data())
 }

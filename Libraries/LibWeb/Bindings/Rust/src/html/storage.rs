@@ -453,7 +453,7 @@ pub(crate) fn restore_storage(loader: &mut Loader<'_>, window: &CppWindow, saved
         return Ok(());
     }
     let window = window.clone();
-    once_loaded(loader, move |vm| {
+    once_loaded(loader, move |vm, _| {
         if let Some(storage) = window_storage(vm, &window, storage_type) {
             changes
                 .into_iter()

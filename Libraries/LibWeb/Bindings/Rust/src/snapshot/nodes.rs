@@ -12,6 +12,7 @@ use core::ptr::NonNull;
 use ak::Utf16FlyString;
 use libjs_rust::api::snapshot::{self, EmbedderDecision};
 use libjs_rust::api::{CellHeader, Gc};
+use libweb_rust::animation_snapshot;
 use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::node_ref::NodeRef;
@@ -527,6 +528,9 @@ pub(super) fn check_document(writer: &mut Writer<'_>, document: &CppDocument) {
     }
     if let Some(reason) = dom_snapshot::what_keeps_document_from_a_snapshot(cx, document.cell()) {
         writer.refuse(reason);
+    }
+    if animation_snapshot::has_animation_events_to_dispatch(cx, document.cell()) {
+        writer.refuse("events of animations that are still to be delivered");
     }
 }
 

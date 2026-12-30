@@ -352,10 +352,9 @@ impl ElementAnimations {
         }
     }
 
-    pub(crate) fn has_running_transitions(&self) -> bool {
-        self.owners
-            .iter()
-            .any(|owner| owner.transitions.iter().any(super::page_snapshot::is_under_way))
+    pub(crate) fn transitions_of_all_owners(&self) -> Vec<AnimationHandle> {
+        let transitions = self.owners.iter().flat_map(|owner| &owner.transitions);
+        transitions.cloned().collect()
     }
 
     pub(crate) fn has_css_animations_or_transitions(&self) -> bool {

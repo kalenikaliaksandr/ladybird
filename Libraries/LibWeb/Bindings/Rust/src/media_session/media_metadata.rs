@@ -24,6 +24,7 @@ use crate::bindings::world::{BrandedCallContext, StoredValue};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::media_session::chapter_information::{ChapterInformation, ChapterInformationInit};
 use crate::media_session::media_session::MediaSession;
+use crate::snapshot::prelude::*;
 
 // https://w3c.github.io/mediasession/#dictdef-mediaimage
 #[derive(Clone)]
@@ -312,5 +313,104 @@ impl MediaMetadata {
         // NB: The deferred update reads the active session's metadata, so metadata detached before it runs isn't
         //     reported.
         session.state_changed();
+    }
+}
+
+/// https://w3c.github.io/mediasession/#dictdef-mediaimage
+#[derive(Snapshot)]
+pub(crate) struct SavedMediaImage {
+    #[snapshot("src")]
+    src: Utf16String,
+    #[snapshot("sizes")]
+    sizes: Utf16String,
+    #[snapshot("type")]
+    r#type: Utf16String,
+}
+
+impl SavedMediaImage {
+    pub(crate) fn of(image: &MediaImage) -> Self {
+        let MediaImage { src, sizes, r#type } = image;
+        Self {
+            src: src.as_utf16_string().clone(),
+            sizes: sizes.clone(),
+            r#type: r#type.clone(),
+        }
+    }
+}
+
+impl From<SavedMediaImage> for MediaImage {
+    fn from(saved: SavedMediaImage) -> Self {
+        Self {
+            src: UsvString::from_utf16_string(&saved.src),
+            sizes: saved.sizes,
+            r#type: saved.r#type,
+        }
+    }
+}
+
+/// https://w3c.github.io/mediasession/#mediametadata
+#[derive(Snapshot, Trace)]
+pub(crate) struct SavedMediaMetadata {
+    #[snapshot("title")]
+    title: Utf16String,
+    #[snapshot("artist")]
+    artist: Utf16String,
+    #[snapshot("album")]
+    album: Utf16String,
+    #[gc(untraced)]
+    #[snapshot("artwork images")]
+    artwork_images: Vec<SavedMediaImage>,
+    #[snapshot("converted artwork images")]
+    converted_artwork_images: WorldArrays,
+    #[snapshot("chapter information")]
+    chapter_information: Vec<Ref<ChapterInformation>>,
+    #[snapshot("chapterInfo")]
+    chapter_information_arrays: WorldArrays,
+}
+
+impl SavedInterface for MediaMetadata {
+    type Saved = SavedMediaMetadata;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            title,
+            artist,
+            album,
+            artwork_images,
+            artwork_version: _,
+            converted_artwork_images,
+            chapter_information,
+            chapter_information_arrays,
+            // NB: The state of the media session says whose metadata it has.
+            media_session: _,
+        } = self;
+        SavedMediaMetadata {
+            title: title.borrow().clone(),
+            artist: artist.borrow().clone(),
+            album: album.borrow().clone(),
+            artwork_images: artwork_images.borrow().iter().map(SavedMediaImage::of).collect(),
+            converted_artwork_images: converted_artwork_images.clone_for_snapshot(writer.defer_gc()),
+            chapter_information: chapter_information.clone(),
+            chapter_information_arrays: chapter_information_arrays.clone_for_snapshot(writer.defer_gc()),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            title: RefCell::new(saved.title),
+            artist: RefCell::new(saved.artist),
+            album: RefCell::new(saved.album),
+            artwork_images: RefCell::new(saved.artwork_images.into_iter().map(Into::into).collect()),
+            artwork_version: Cell::new(0),
+            converted_artwork_images: saved.converted_artwork_images,
+            chapter_information: saved.chapter_information,
+            chapter_information_arrays: saved.chapter_information_arrays,
+            media_session: GcRefCell::new(None),
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: The media session sets itself as that of its metadata.
+        Ok(())
     }
 }

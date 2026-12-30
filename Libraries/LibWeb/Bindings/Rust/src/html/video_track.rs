@@ -13,14 +13,16 @@ use core::cell::Cell;
 use ak::Utf16String;
 use libjs_rust::api::{GcRefCell, RecordedCell, Trace, Vm};
 use libmedia_rust::track::Track;
+use libmedia_rust::track_type::TrackType;
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::dom_node::DomNode;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::html::html_media_element;
-use crate::html::media_track::MediaTrackBase;
+use crate::html::media_track::{MediaTrackBase, SavedMediaTrack};
 use crate::html::video_track_list::VideoTrackList;
+use crate::snapshot::prelude::*;
 
 // https://html.spec.whatwg.org/multipage/media.html#videotrack
 #[derive(Trace)]
@@ -208,6 +210,47 @@ impl VideoTrack {
     // https://html.spec.whatwg.org/multipage/media.html#dom-videotrack-selected
     pub(crate) fn set_selected(&self, cx: &BrandedCallContext<'_>, value: bool) -> WebIdlResult<()> {
         self.set_selected_value(cx.vm(), value);
+        Ok(())
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#videotrack
+#[derive(Snapshot)]
+pub(crate) struct SavedVideoTrack {
+    #[snapshot("track")]
+    track: SavedMediaTrack,
+    #[snapshot("selected")]
+    selected: bool,
+}
+
+impl SavedInterface for VideoTrack {
+    type Saved = SavedVideoTrack;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            base,
+            this: _,
+            selected,
+            // NB: The record of the list has its tracks.
+            video_track_lists: _,
+        } = self;
+        SavedVideoTrack {
+            track: base.to_saved(writer),
+            selected: selected.get(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            base: MediaTrackBase::from_saved(saved.track, TrackType::Video)?,
+            this: RecordedCell::new(None),
+            selected: Cell::new(saved.selected),
+            video_track_lists: GcRefCell::new(Vec::new()),
+        })
+    }
+
+    fn after_load(track: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        track.this.set(Some(track));
         Ok(())
     }
 }

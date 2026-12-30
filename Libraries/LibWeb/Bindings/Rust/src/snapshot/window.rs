@@ -157,7 +157,7 @@ pub(super) fn is_worker(realm: Gc<Realm>) -> bool {
     window_from_global_object(realm.global_object()).is_none()
 }
 
-fn window_of(realm: Gc<Realm>) -> CppWindow {
+pub(super) fn window_of(realm: Gc<Realm>) -> CppWindow {
     window_from_global_object(realm.global_object()).expect("the page has a window")
 }
 

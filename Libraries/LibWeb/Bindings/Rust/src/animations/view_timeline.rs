@@ -9,14 +9,15 @@
 use ak::Utf16String;
 use libjs_rust::api::{MarkedVec, Trace, Visitor};
 use libweb_rust::web_animations::{
-    PROPERTY_ID_VIEW_TIMELINE_INSET, TimelineDescription, TimelineRecordRef, ViewTimelineInsetEdgeValue,
-    ViewTimelineInsetValue, absolutize_style_value, parse_property_value, style_value_has_relative_length,
+    PROPERTY_ID_VIEW_TIMELINE_INSET, SavedTimelineDescription, TimelineDescription, TimelineRecordRef,
+    ViewTimelineInsetEdgeValue, ViewTimelineInsetValue, absolutize_style_value, parse_property_value,
+    style_value_has_relative_length,
 };
 
 use super::animation_timeline::{
     AnimationTimeline, did_create_timeline, element_of_wrapper, element_wrapper, finalize_timeline,
 };
-use super::scroll_timeline::{ScrollAxis, ScrollTimeline};
+use super::scroll_timeline::{ScrollAxis, ScrollTimeline, host_pointer_of, saved_element};
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::global_object::realm_window_associated_document;
 use crate::bindings::interface::{Ref, Wrappable, allocate, cell_into_abi, inherits};
@@ -25,6 +26,7 @@ use crate::bindings::{Exception, WebIdlResult};
 use crate::css::css_keyword_value::CSSKeywordValue;
 use crate::css::css_numeric_value::AnyCSSNumericValue;
 use crate::css::css_unit_value::CSSUnitValue;
+use crate::snapshot::prelude::*;
 
 /// The union (CSSNumericValue or CSSKeywordValue or DOMString) of the members of a sequence inset.
 #[derive(Clone)]
@@ -228,5 +230,60 @@ impl ViewTimeline {
             end,
             "px",
         )))
+    }
+}
+
+/// https://drafts.csswg.org/scroll-animations-1/#viewtimeline
+#[derive(Snapshot)]
+pub(crate) struct SavedViewTimeline {
+    #[snapshot("subject")]
+    subject: SavedNodeRef,
+    #[snapshot("axis")]
+    axis: ScrollAxis,
+    /// In pixels and in percent of the scrollport, or none for auto.
+    #[snapshot("start inset")]
+    start_inset: Option<(f64, f64)>,
+    #[snapshot("end inset")]
+    end_inset: Option<(f64, f64)>,
+}
+
+impl SavedInterface for ViewTimeline {
+    type Saved = Option<SavedViewTimeline>;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self { scroll_timeline } = self;
+        let record = scroll_timeline.timeline().record();
+        let document = realm_window_associated_document(writer.realm());
+        if !record.is_of_document(document.cell()) {
+            writer.refuse("a ViewTimeline of another document");
+        }
+        let Some(SavedTimelineDescription::View { subject, axis, inset }) = record.description_for_snapshot() else {
+            writer.refuse("a ViewTimeline that a style sheet made, or with a calculation as its inset");
+            return None;
+        };
+        let [start_inset, end_inset] = inset;
+        Some(SavedViewTimeline {
+            subject: saved_element(subject),
+            axis: ScrollAxis::from_host(axis),
+            start_inset,
+            end_inset,
+        })
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let saved = saved.ok_or_else(|| Refusal::damaged("a ViewTimeline without a subject"))?;
+        let description = TimelineDescription::View {
+            subject: host_pointer_of(saved.subject),
+            axis: saved.axis as u8,
+            inset: ViewTimelineInsetValue::of_saved([saved.start_inset, saved.end_inset]),
+        };
+        let document = realm_window_associated_document(loader.realm());
+        let record = TimelineRecordRef::new(document.cell(), description);
+        Ok(Self::from_timeline(AnimationTimeline::new(record)))
+    }
+
+    fn after_load(this: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        did_create_timeline(cell_into_abi(this));
+        Ok(())
     }
 }

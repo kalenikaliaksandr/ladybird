@@ -389,6 +389,14 @@ impl Navigator {
         Ok(self.associated_media_session(cx.vm()))
     }
 
+    pub(crate) fn media_session_if_any(&self) -> Option<Ref<MediaSession>> {
+        self.media_session.get().copied()
+    }
+
+    pub(crate) fn geolocation_if_any(&self) -> Option<Ref<Geolocation>> {
+        self.geolocation.get().copied()
+    }
+
     pub(crate) fn associated_media_session(&self, vm: &Vm) -> Ref<MediaSession> {
         *self
             .media_session

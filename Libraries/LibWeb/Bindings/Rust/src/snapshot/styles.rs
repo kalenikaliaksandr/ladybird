@@ -7,9 +7,10 @@
 //! Style sheets, and what of styles is made again: fonts and rules.
 // FIXME: The page sees `document.fonts` load the fonts of its sheets again.
 
+use ak::Utf16String;
 use libjs_rust::api::Trace;
 use libweb_rust::dom::node_ref::NodeRef;
-use libweb_rust::dom::page_snapshot::{self as dom_snapshot, SavedSheetOwner};
+use libweb_rust::dom::page_snapshot::{self as dom_snapshot, SavedInlineStyle, SavedOverride, SavedSheetOwner};
 use libweb_rust::html::link::LinkFlags;
 
 use super::groups::object;
@@ -17,19 +18,25 @@ use super::groups::{Group, NOTHING};
 use super::interfaces::interface_by_hand;
 use super::parts::{NodePart, part};
 use super::prelude::*;
+use crate::bindings::dom_node::DomNode;
 use crate::bindings::interface::Ref;
-use crate::bindings::world::on_main_thread;
+use crate::bindings::world::{on_main_thread, with_call_context};
 use crate::css::css_style_sheet::CSSStyleSheet;
 use crate::css::font_face::FontFace;
 use crate::css::link_style::sheet_of;
 use crate::dom::adopted_style_sheets::{restore_adopted_style_sheets, saved_adopted_style_sheets};
+use crate::html::html_or_svg_or_math_ml_element::style;
 
 pub(super) const GROUP: Group = Group {
     kinds: &[interface_by_hand::<
         CSSStyleSheet,
         crate::css::css_style_sheet::StyleSheetKind,
     >()],
-    node_parts: &[part::<AdoptedStyleSheets>(), part::<SheetOwnerState>()],
+    node_parts: &[
+        part::<AdoptedStyleSheets>(),
+        part::<InlineStyle>(),
+        part::<SheetOwnerState>(),
+    ],
     made_again: &[
         "CSSFontFaceDescriptors",
         "CSSFunctionDescriptors",
@@ -121,6 +128,79 @@ impl NodePart for SheetOwnerState {
             let sheet = self.sheet.as_ref().map(|sheet| sheet.native());
             dom_snapshot::restore_sheet_owner(on_main_thread(loader.vm()), node.cell(), &saved, sheet);
             Ok(())
+        });
+        Ok(())
+    }
+}
+
+/// https://drafts.csswg.org/cssom/#dom-elementcssinlinestyle-style, if the style attribute does not say all of it.
+#[derive(Snapshot)]
+struct InlineStyle {
+    #[snapshot("declarations")]
+    text: Utf16String,
+    #[snapshot("declarations in place of a part of a shorthand")]
+    overrides: Vec<Override>,
+}
+
+#[derive(Snapshot)]
+struct Override {
+    #[snapshot("property")]
+    property: Utf16String,
+    #[snapshot("value")]
+    value: Utf16String,
+    #[snapshot("important flag")]
+    is_important: bool,
+}
+
+impl NodePart for InlineStyle {
+    const NAME: &'static str = "inline style";
+
+    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
+        if !node.is_element() {
+            return None;
+        }
+        let saved = dom_snapshot::inline_style_beyond_attribute(on_main_thread(writer.vm()), node.cell());
+        let saved = saved.unwrap_or_else(|what| {
+            writer.refuse(what);
+            None
+        });
+        let SavedInlineStyle { text, overrides } = saved?;
+        let overrides = overrides.into_iter().map(|declaration| Override {
+            property: declaration.property,
+            value: declaration.value,
+            is_important: declaration.is_important,
+        });
+        Some(Self {
+            text,
+            overrides: overrides.collect(),
+        })
+    }
+
+    fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        after_insertion(loader, Stage::Elements, move |loader| {
+            let overrides = self.overrides.into_iter().map(|declaration| SavedOverride {
+                property: declaration.property,
+                value: declaration.value,
+                is_important: declaration.is_important,
+            });
+            let saved = SavedInlineStyle {
+                text: self.text,
+                overrides: overrides.collect(),
+            };
+            let style =
+                with_call_context(loader.vm(), loader.realm(), |cx| style(&DomNode::from(node.cell()), cx)).ok();
+            let in_quirks_mode = dom_snapshot::is_in_quirks_mode(on_main_thread(loader.vm()), node.cell());
+            // NB: The attribute stays as it is.
+            style
+                .and_then(|style| {
+                    style
+                        .declaration
+                        .declared()
+                        .map(|style| saved.put_into(style.block(), in_quirks_mode))
+                })
+                .filter(|is_known| *is_known)
+                .map(drop)
+                .ok_or_else(|| Refusal::new("this build reads an inline style otherwise"))
         });
         Ok(())
     }

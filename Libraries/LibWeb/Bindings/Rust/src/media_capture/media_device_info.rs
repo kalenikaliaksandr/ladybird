@@ -11,8 +11,9 @@ use libjs_rust::api::{PropertyKey, Trace, Value};
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::ToJs;
-use crate::bindings::interface::{Wrappable, create_dictionary_object, set_dictionary_member};
+use crate::bindings::interface::{Ref, Wrappable, create_dictionary_object, set_dictionary_member};
 use crate::bindings::world::{self, BrandedCallContext, ToWorldValue};
+use crate::snapshot::prelude::*;
 
 // https://w3c.github.io/mediacapture-main/#dom-mediadevicekind
 #[repr(u8)]
@@ -102,5 +103,57 @@ impl MediaDeviceInfo {
             set_dictionary_member(cx, result, &PropertyKey::from_utf8(name), value)?;
         }
         Ok(Value::from_object(result).to_world_value(call_cx))
+    }
+}
+
+named_values!(MediaDeviceKind {
+    MediaDeviceKind::Audioinput => "audioinput",
+    MediaDeviceKind::Audiooutput => "audiooutput",
+    MediaDeviceKind::Videoinput => "videoinput",
+});
+
+/// https://w3c.github.io/mediacapture-main/#device-info
+#[derive(Snapshot)]
+pub(crate) struct SavedMediaDeviceInfo {
+    #[snapshot("deviceId")]
+    device_id: Utf16String,
+    #[snapshot("kind")]
+    kind: MediaDeviceKind,
+    #[snapshot("label")]
+    label: Utf16String,
+    #[snapshot("groupId")]
+    group_id: Utf16String,
+}
+
+impl SavedInterface for MediaDeviceInfo {
+    type Saved = SavedMediaDeviceInfo;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            device_id,
+            kind,
+            label,
+            group_id,
+        } = self;
+        SavedMediaDeviceInfo {
+            device_id: device_id.clone(),
+            kind: *kind,
+            label: label.clone(),
+            group_id: group_id.clone(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            device_id: saved.device_id,
+            kind: saved.kind,
+            label: saved.label,
+            group_id: saved.group_id,
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
+        Ok(())
     }
 }

@@ -73,6 +73,7 @@ use crate::html::media_presentation::{
     hold_presented_video_frame_for_callbacks, push_video_paint_facts, release_presented_video_frame_held_for_callbacks,
     sync_video_sink_ticking, video_frame_counts, video_frame_counts_since_last_load, video_sink_ticking_inputs_changed,
 };
+use crate::html::media_snapshot::ready_state_for_page;
 use crate::html::presentational_hints::attribute;
 use crate::layout::used_values::OptionalCssPixels;
 use crate::page;
@@ -344,12 +345,32 @@ pub(crate) fn set_intrinsic_video_dimensions(
     update_representation(main_thread, video);
 }
 
+/// Names the state of a video element that a page snapshot has no place for.
+pub(super) fn what_a_snapshot_lacks(video: NodeRef) -> Option<&'static str> {
+    let core = video_core(&video);
+    if core.picture_in_picture_window.get().is_some() || !core.pending_picture_in_picture_promises.borrow().is_empty() {
+        return Some("a video element with a Picture-in-Picture window");
+    }
+    if !core.list_of_video_frame_request_callbacks.borrow().is_empty() {
+        return Some("a callback of requestVideoFrameCallback()");
+    }
+    None
+}
+
+/// Fetches the poster frame of an element of a loaded page.
+pub(super) fn determine_poster_frame_again(main_thread: &mut MainThread<'_>, video: NodeRef) {
+    let poster = attribute(as_element(main_thread, video), ak::fly_string_raw!("poster"));
+    if let Some(poster) = poster.map(|poster| poster.to_utf16_string()) {
+        determine_element_poster_frame(main_thread, video, Some(poster));
+    }
+}
+
 /// https://html.spec.whatwg.org/multipage/media.html#dom-video-videowidth
 pub(crate) fn video_width(video: NodeRef) -> u32 {
     // The videoWidth IDL attribute must return the intrinsic width of the video in CSS pixels. The videoHeight IDL
     // attribute must return the intrinsic height of the video in CSS pixels. If the element's readyState attribute
     // is HAVE_NOTHING, then the attributes must return 0.
-    if media_core(&video).ready_state.get() == HAVE_NOTHING {
+    if ready_state_for_page(&video) == HAVE_NOTHING {
         return 0;
     }
     // AD-HOC: If the natural dimensions are not available, return 0. The non-normative text says that it should
@@ -366,7 +387,7 @@ pub(crate) fn video_height(video: NodeRef) -> u32 {
     // The videoWidth IDL attribute must return the intrinsic width of the video in CSS pixels. The videoHeight IDL
     // attribute must return the intrinsic height of the video in CSS pixels. If the element's readyState attribute
     // is HAVE_NOTHING, then the attributes must return 0.
-    if media_core(&video).ready_state.get() == HAVE_NOTHING {
+    if ready_state_for_page(&video) == HAVE_NOTHING {
         return 0;
     }
     // AD-HOC: If the natural dimensions are not available, return 0. The non-normative text says that it should

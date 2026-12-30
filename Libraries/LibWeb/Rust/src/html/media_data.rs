@@ -105,6 +105,10 @@ use crate::html::media::set_ready_state;
 use crate::html::media::set_show_poster;
 use crate::html::media::step;
 use crate::html::media::take_pending_play_promises;
+use crate::html::media_snapshot::forget_resource_of_saved_page;
+use crate::html::media_snapshot::has_to_seek_to_start;
+use crate::html::media_snapshot::has_tracks_of_saved_page;
+use crate::html::media_snapshot::page_has_heard;
 use crate::html::presentational_hints::attribute;
 use crate::stage::MainThread;
 
@@ -427,10 +431,13 @@ pub(crate) fn update_download_suspension(main_thread: &mut MainThread<'_>, eleme
             if !is_current_remote_fetch(&element, &suspended_fetch_data) || !download_is_suspended(&element) {
                 return;
             }
+            let page_has_heard = page_has_heard(&element, ak::fly_string_raw!("suspend"));
             set_network_state(main_thread, element, NETWORK_IDLE);
             // NB: A suspended download lets the readyState reach HAVE_ENOUGH_DATA.
             update_ready_state(main_thread, element);
-            fire_media_event(main_thread, element, ak::fly_string_raw!("suspend"));
+            if !page_has_heard {
+                fire_media_event(main_thread, element, ak::fly_string_raw!("suspend"));
+            }
         },
     );
 
@@ -484,6 +491,7 @@ fn wait_for_an_implementation_defined_event_before_fetching_the_resource(
     fetch_generation: u32,
 ) {
     media_core(&element).set(MEDIA_WAITING_FOR_AN_IMPLEMENTATION_DEFINED_EVENT, true);
+    let page_has_heard = page_has_heard(&element, ak::fly_string_raw!("suspend"));
 
     // 1. Set the networkState to NETWORK_IDLE.
     set_network_state(main_thread, element, NETWORK_IDLE);
@@ -494,7 +502,7 @@ fn wait_for_an_implementation_defined_event_before_fetching_the_resource(
         element,
         TaskRetention::DroppedWithDocument,
         move |main_thread, element| {
-            if still_waits_for_an_implementation_defined_event(&element, fetch_generation) {
+            if !page_has_heard && still_waits_for_an_implementation_defined_event(&element, fetch_generation) {
                 fire_media_event(main_thread, element, ak::fly_string_raw!("suspend"));
             }
         },
@@ -1306,6 +1314,7 @@ fn maybe_complete_remote_fetch(main_thread: &mut MainThread<'_>, element: NodeRe
 /// longer HAVE_NOTHING), with `code` and `message` for the MediaError.
 /// https://html.spec.whatwg.org/multipage/media.html#media-data-processing-steps-list
 fn fatal_error_after_metadata(main_thread: &mut MainThread<'_>, element: NodeRef, code: u8, message: &Utf16String) {
+    forget_resource_of_saved_page(element);
     // 1. The user agent should cancel the fetching process.
     cancel_the_fetching_process(element);
 
@@ -1331,7 +1340,10 @@ fn process_media_data(main_thread: &mut MainThread<'_>, element: NodeRef, fetchi
         // -> Once the entire media resource has been fetched (but potentially before any of it has been decoded)
         MediaFetchingStatus::Complete => {
             // Fire an event named progress at the media element.
-            fire_media_event(main_thread, element, ak::fly_string_raw!("progress"));
+            let page_has_heard = page_has_heard(&element, ak::fly_string_raw!("suspend"));
+            if !page_has_heard {
+                fire_media_event(main_thread, element, ak::fly_string_raw!("progress"));
+            }
 
             // AD-HOC: Don't reset network state to idle if a new load started. The remote fetch data is installed in
             //         a task after the load starts, so a check that there is one suffices.
@@ -1341,7 +1353,9 @@ fn process_media_data(main_thread: &mut MainThread<'_>, element: NodeRef, fetchi
 
             // Set the networkState to NETWORK_IDLE and fire an event named suspend at the media element.
             set_network_state(main_thread, element, NETWORK_IDLE);
-            fire_media_event(main_thread, element, ak::fly_string_raw!("suspend"));
+            if !page_has_heard {
+                fire_media_event(main_thread, element, ak::fly_string_raw!("suspend"));
+            }
 
             update_ready_state(main_thread, element);
         }
@@ -1575,7 +1589,7 @@ pub(crate) fn metadata_parsed(main_thread: &mut MainThread<'_>, element: NodeRef
     // 8. If the media element's default playback start position is greater than zero, then seek to that time, and let
     //    jumped be true.
     let default_playback_start_position = media_core(&element).default_playback_start_position.get();
-    let _jumped = if default_playback_start_position > 0.0 {
+    let _jumped = if default_playback_start_position > 0.0 || has_to_seek_to_start(&element) {
         seek_element_accurately(main_thread, element, default_playback_start_position);
         true
     } else {
@@ -1590,11 +1604,15 @@ pub(crate) fn metadata_parsed(main_thread: &mut MainThread<'_>, element: NodeRef
     //            time, then set the initial playback position to that time and, if jumped is still false, seek to that
     //            time.
 
-    // 12. If there is no enabled audio track, then enable an audio track. This will cause a change event to be fired.
-    (ops().enable_an_audio_track_if_none_is_enabled)(element.cell());
+    if !has_tracks_of_saved_page(&element) {
+        // 12. If there is no enabled audio track, then enable an audio track. This will cause a change event to be
+        //     fired.
+        (ops().enable_an_audio_track_if_none_is_enabled)(element.cell());
 
-    // 13. If there is no selected video track, then select a video track. This will cause a change event to be fired.
-    (ops().select_a_video_track_if_none_is_selected)(element.cell());
+        // 13. If there is no selected video track, then select a video track. This will cause a change event to be
+        //     fired.
+        (ops().select_a_video_track_if_none_is_selected)(element.cell());
+    }
 
     // AD-HOC: Now that we've enabled one of each available track type, the playback manager can be started. If this
     //         causes the playback manager to exit the initial state, the ready state should change.
@@ -1638,6 +1656,7 @@ pub(crate) fn dedicated_media_source_failure_steps(
     message: &Utf16String,
 ) {
     let promises = take_pending_play_promises(element);
+    forget_resource_of_saved_page(element);
 
     // 1. Set the error attribute to the result of creating a MediaError with MEDIA_ERR_SRC_NOT_SUPPORTED.
     set_error(main_thread, element, MEDIA_ERR_SRC_NOT_SUPPORTED, message);

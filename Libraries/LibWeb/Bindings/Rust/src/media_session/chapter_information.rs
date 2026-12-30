@@ -13,7 +13,8 @@ use crate::bindings::conversions::{FrozenArray, WorldArrays};
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
-use crate::media_session::media_metadata::{MediaImage, convert_artwork, frozen_array_of_images};
+use crate::media_session::media_metadata::{MediaImage, SavedMediaImage, convert_artwork, frozen_array_of_images};
+use crate::snapshot::prelude::*;
 
 // https://w3c.github.io/mediasession/#dictdef-chapterinformationinit
 pub(crate) struct ChapterInformationInit {
@@ -82,5 +83,52 @@ impl ChapterInformation {
         // On getting, it MUST return the ChapterInformation's artwork images.
         self.artwork_arrays
             .get_or_create(cx, || Ok(frozen_array_of_images(cx, &self.artwork_images, false)))
+    }
+}
+
+/// https://w3c.github.io/mediasession/#chapterinformation
+#[derive(Snapshot, Trace)]
+pub(crate) struct SavedChapterInformation {
+    #[snapshot("title")]
+    title: Utf16String,
+    #[snapshot("startTime")]
+    start_time: f64,
+    #[gc(untraced)]
+    #[snapshot("artwork images")]
+    artwork_images: Vec<SavedMediaImage>,
+    #[snapshot("artwork")]
+    artwork_arrays: WorldArrays,
+}
+
+impl SavedInterface for ChapterInformation {
+    type Saved = SavedChapterInformation;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            title,
+            start_time,
+            artwork_images,
+            artwork_arrays,
+        } = self;
+        SavedChapterInformation {
+            title: title.clone(),
+            start_time: *start_time,
+            artwork_images: artwork_images.iter().map(SavedMediaImage::of).collect(),
+            artwork_arrays: artwork_arrays.clone_for_snapshot(writer.defer_gc()),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            title: saved.title,
+            start_time: saved.start_time,
+            artwork_images: saved.artwork_images.into_iter().map(Into::into).collect(),
+            artwork_arrays: saved.artwork_arrays,
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
+        Ok(())
     }
 }
