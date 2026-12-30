@@ -121,17 +121,22 @@ impl CustomPropertyRegistration {
         computed_initial_value
     }
 
+    fn initial_value_for_reparse(&self) -> Option<TextSink> {
+        let initial_value = self.initial_value.as_ref()?;
+        let mut sink = TextSink::new();
+        serialize_style_value(
+            &mut sink,
+            initial_value.data(),
+            SerializationMode::ResolvedValueForReparse,
+        );
+        Some(sink)
+    }
+
     fn to_registered_custom_property(&self, document: NodeRef) -> RegisteredCustomProperty {
         RegisteredCustomProperty {
             syntax: self.syntax.clone(),
             inherits: self.inherit,
-            initial_source: self.initial_value.as_ref().map(|initial_value| {
-                let mut sink = TextSink::new();
-                serialize_style_value(
-                    &mut sink,
-                    initial_value.data(),
-                    SerializationMode::ResolvedValueForReparse,
-                );
+            initial_source: self.initial_value_for_reparse().map(|sink| {
                 RetainedString::from_utf16(&sink.into_utf16())
                     .expect("invalid registered custom property initial value")
             }),
@@ -155,6 +160,35 @@ pub fn is_registered(cx: impl OnMainThread, document: &NodeCell, name: &ak::Utf1
         .registered_property_set
         .borrow()
         .contains_key(&Utf16FlyString::from_utf16(&name.to_utf16()))
+}
+
+/// A registration as CSS.registerProperty() takes it.
+pub struct RegisteredPropertyAsText {
+    pub name: ak::Utf16String,
+    pub syntax: ak::Utf16String,
+    pub inherits: bool,
+    pub initial_value: Option<ak::Utf16String>,
+}
+
+/// The [[registeredPropertySet]] slot of `document`, by name.
+/// https://drafts.css-houdini.org/css-properties-values-api/#dom-window-registeredpropertyset-slot
+pub fn registered_property_set(cx: impl OnMainThread, document: &NodeCell) -> Vec<RegisteredPropertyAsText> {
+    let document = crate::dom::bindings::node(cx, document);
+    let mut registrations: Vec<_> = style_of(&document)
+        .registered_property_set
+        .borrow()
+        .iter()
+        .map(|(name, registration)| RegisteredPropertyAsText {
+            name: name.clone().into(),
+            syntax: registration.syntax.to_text(),
+            inherits: registration.inherit,
+            initial_value: registration
+                .initial_value_for_reparse()
+                .map(TextSink::into_utf16_string),
+        })
+        .collect();
+    registrations.sort_by(|first, second| first.name.to_utf16().cmp(&second.name.to_utf16()));
+    registrations
 }
 
 /// Appends a registration to the [[registeredPropertySet]] slot of `document`.

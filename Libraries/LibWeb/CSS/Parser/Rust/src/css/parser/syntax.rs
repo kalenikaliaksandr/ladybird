@@ -477,6 +477,12 @@ impl SyntaxNode {
     pub(crate) fn serialize_to(&self, sink: &mut TextSink) {
         serialize_syntax(self, sink);
     }
+
+    pub fn to_text(&self) -> ak::Utf16String {
+        let mut sink = TextSink::new();
+        self.serialize_to(&mut sink);
+        sink.into_utf16_string()
+    }
 }
 
 #[cfg(test)]

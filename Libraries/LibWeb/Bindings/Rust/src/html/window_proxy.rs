@@ -69,6 +69,18 @@ unsafe extern "C" {
     );
 }
 
+/// The origin of the Window that the RemoteWindow stands for.
+///
+/// # Safety
+///
+/// `remote_window` must be a live HTML::RemoteWindow.
+pub(crate) unsafe fn origin_of_remote_window(remote_window: NonNull<c_void>) -> Origin {
+    let mut origin: Option<Origin> = None;
+    // SAFETY: Guaranteed by the caller, and the origin outlives the call.
+    unsafe { web_html_remote_window_origin(remote_window.as_ptr(), (&raw mut origin).cast(), on_origin) };
+    origin.expect("C++ lends the origin")
+}
+
 /// A new HTML::WindowProxy without a [[Window]].
 pub(crate) fn create_window_proxy() -> NonNull<c_void> {
     // SAFETY: LibWeb returns a live WindowProxy.
@@ -452,14 +464,8 @@ impl WindowProxy {
     fn window_origin(self) -> Origin {
         match self.window() {
             WindowOrRemoteWindow::Window(window) => associated_document_of(&window).origin(),
-            WindowOrRemoteWindow::RemoteWindow(remote_window) => {
-                let mut origin: Option<Origin> = None;
-                // SAFETY: The RemoteWindow is live, and the origin outlives the call.
-                unsafe {
-                    web_html_remote_window_origin(remote_window.as_ptr(), (&raw mut origin).cast(), on_origin);
-                }
-                origin.expect("C++ lends the origin")
-            }
+            // SAFETY: The WindowProxy keeps its RemoteWindow alive.
+            WindowOrRemoteWindow::RemoteWindow(remote_window) => unsafe { origin_of_remote_window(remote_window) },
         }
     }
 

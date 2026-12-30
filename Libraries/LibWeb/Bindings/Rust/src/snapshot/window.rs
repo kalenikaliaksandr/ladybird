@@ -18,6 +18,7 @@ use crate::bindings::global_object::CppWindow;
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::realm_data::{RealmData, realm_data};
 use crate::bindings::world::{on_main_thread, with_call_context};
+use crate::css::css::SavedRegisteredProperty;
 use crate::html::animation_frame_callbacks::{AnimationFrameCallbacks, SavedAnimationFrameCallbacks};
 use crate::html::import_map::SavedImportMap;
 use crate::html::module_map::{SavedModule, restore_module_map, saved_module_map};
@@ -271,6 +272,21 @@ pub(super) const PARTS: &[WindowPart] = &[
             let data = realm_data(loader.vm(), loader.realm());
             restore_module_map(loader.defer_gc(), &mut data.module_map.borrow_mut(loader.vm()), saved);
             Ok(())
+        },
+    },
+    WindowPart {
+        name: "registered custom properties",
+        wire: Vec::<SavedRegisteredProperty>::wire,
+        write: |writer, _| {
+            let document = window_of(writer.realm()).associated_document();
+            let registered = SavedRegisteredProperty::all_of(on_main_thread(writer.vm()), document.cell());
+            registered.write(writer);
+        },
+        read: |loader, wire| {
+            let saved = Vec::<SavedRegisteredProperty>::read(loader, wire)?;
+            with_call_context(loader.vm(), loader.realm(), |cx| {
+                saved.into_iter().try_for_each(|registered| registered.restore(cx))
+            })
         },
     },
     WindowPart {

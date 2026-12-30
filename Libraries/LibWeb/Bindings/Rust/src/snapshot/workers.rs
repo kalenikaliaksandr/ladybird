@@ -813,6 +813,7 @@ const PARTS_OF_WINDOWS_ONLY: &[&str] = &[
     "import map",
     "media devices",
     "media session",
+    "registered custom properties",
     "requests for passkeys with conditional mediation",
     "storage areas",
 ];

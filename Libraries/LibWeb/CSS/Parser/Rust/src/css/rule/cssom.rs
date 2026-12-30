@@ -193,12 +193,6 @@ fn value_text(value: &StyleValueArc) -> Utf16String {
     sink.into_utf16_string()
 }
 
-fn syntax_text(syntax: &SyntaxNode) -> Utf16String {
-    let mut sink = TextSink::new();
-    syntax.serialize_to(&mut sink);
-    sink.into_utf16_string()
-}
-
 /// https://drafts.csswg.org/css-mixins-1/#serialize-a-css-type
 fn serialize_a_css_type(sink: &mut TextSink, syntax: &SyntaxNode) {
     // To serialize a CSS type, return the concatenation of the following:
@@ -642,7 +636,7 @@ impl NativeRule {
                 // type
                 // The type of the function parameter, represented as a syntax string, or "*" if the parameter has no
                 // type.
-                parameter_type: syntax_text(&parameter.syntax),
+                parameter_type: parameter.syntax.to_text(),
 
                 // defaultValue
                 // The default value of the function parameter, or `null` if the argument does not have a default.
@@ -656,7 +650,7 @@ impl NativeRule {
         // The return type of the custom function, represented as a syntax string. If the custom function has no return
         // type, returns "*".
         // NB: We always store a return type (defaulting to "*")
-        syntax_text(&self.function().return_type)
+        self.function().return_type.to_text()
     }
 
     /// The text of the prelude of a @function rule, as the steps 1 to 5 of

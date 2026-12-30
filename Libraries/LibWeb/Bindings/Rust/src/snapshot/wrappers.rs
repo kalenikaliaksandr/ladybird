@@ -37,7 +37,9 @@ use crate::bindings::global_object::CppWindow;
 use crate::bindings::world::{on_main_thread, with_call_context};
 use crate::bindings::wrapper::preserve_wrapper;
 use crate::dom::element::get_attribute_node_ns;
-use crate::html::window_proxy::{WINDOW_PROXY_CLASS, window_in_this_process, window_proxy_core};
+use crate::html::window_proxy::{
+    WINDOW_PROXY_CLASS, origin_of_remote_window, window_in_this_process, window_proxy_core,
+};
 use libweb_rust::dom::page_snapshot as dom_snapshot;
 use libweb_rust::html::navigable_container;
 
@@ -187,9 +189,16 @@ pub(super) fn decide(writer: &mut Writer<'_>, object: Gc<Object>) -> EmbedderDec
         return EmbedderDecision::BuiltIn;
     }
     if is_host_instance_of(&object, &WINDOW_PROXY_CLASS) {
-        return match realm_of_window_proxy(object).is_some() || frame_of_window_proxy(writer, object).is_some() {
-            true => EmbedderDecision::Kind(&WINDOW_PROXY_KIND),
-            false => EmbedderDecision::Refused(
+        if realm_of_window_proxy(object).is_some() {
+            return EmbedderDecision::Kind(&WINDOW_PROXY_KIND);
+        }
+        return match place_of_window_of_another_process(object) {
+            Some(PlaceOfRemoteWindow::Closed) => EmbedderDecision::Kind(&WINDOW_PROXY_KIND),
+            _ if frame_of_window_proxy(writer, object).is_some() => EmbedderDecision::Kind(&WINDOW_PROXY_KIND),
+            Some(PlaceOfRemoteWindow::InsideOfFrameOfAnotherProcess) => EmbedderDecision::Refused(
+                "WindowProxy: the window of a frame inside of a frame of another process".to_string(),
+            ),
+            _ => EmbedderDecision::Refused(
                 "WindowProxy: a window of another process that no frame of the page has".to_string(),
             ),
         };
@@ -406,6 +415,50 @@ impl KindByHand for WrapperKind {
     }
 }
 
+#[expect(dead_code, reason = "C++ constructs the variants")]
+#[repr(u8)]
+#[derive(Clone, Copy)]
+enum PlaceOfRemoteWindow {
+    /// Its navigable is destroyed, and no other one takes its place.
+    Closed,
+    InsideOfFrameOfAnotherProcess,
+    Elsewhere,
+}
+
+unsafe extern "C" {
+    fn web_page_snapshot_place_of_remote_window(remote_window: NonNull<c_void>) -> PlaceOfRemoteWindow;
+    /// The WindowProxy of a window that another process had, and that is closed. No origin is an opaque one.
+    fn web_page_snapshot_make_closed_window(
+        document: *mut c_void,
+        origin: *const u8,
+        origin_length: usize,
+    ) -> *mut c_void;
+}
+
+fn remote_window_of(object: Gc<Object>) -> Option<NonNull<c_void>> {
+    window_proxy_core(&window_proxy_from_object(object)?).remote_window()
+}
+
+fn place_of_window_of_another_process(object: Gc<Object>) -> Option<PlaceOfRemoteWindow> {
+    // SAFETY: The WindowProxy keeps its RemoteWindow alive.
+    remote_window_of(object).map(|remote_window| unsafe { web_page_snapshot_place_of_remote_window(remote_window) })
+}
+
+/// The origin that a closed window of another process had, or no text for an opaque one, if the object is that of such a
+/// window.
+fn origin_of_closed_window(object: Gc<Object>) -> Option<Utf16String> {
+    let is_closed = matches!(
+        place_of_window_of_another_process(object),
+        Some(PlaceOfRemoteWindow::Closed)
+    );
+    // SAFETY: The WindowProxy keeps its RemoteWindow alive.
+    let origin = unsafe { origin_of_remote_window(remote_window_of(object).filter(|_| is_closed)?) };
+    Some(match origin.is_opaque() {
+        true => Utf16String::default(),
+        false => Utf16String::from_utf8(&origin.serialize()),
+    })
+}
+
 /// The iframe element whose document is in another process, and whose WindowProxy the object is.
 fn frame_of_window_proxy(writer: &mut Writer<'_>, object: Gc<Object>) -> Option<NodeRef> {
     let cx = on_main_thread(writer.vm());
@@ -432,9 +485,12 @@ enum WindowProxyHead {
     OfPage {},
     #[snapshot("window of a frame")]
     OfFrame { frame: SavedNodeRef },
+    #[snapshot("closed window of another process")]
+    Closed { origin: Utf16String },
 }
 
-/// The WindowProxy of a window of the page, or of a frame whose document another process has.
+/// The WindowProxy of a window of the page, of a frame whose document another process has, or of one that another process
+/// had until it was closed.
 pub(super) struct WindowProxyKind;
 
 impl KindByHand for WindowProxyKind {
@@ -451,6 +507,8 @@ impl KindByHand for WindowProxyKind {
         let object = cell.downcast::<Object>().expect("the kind is one of objects");
         let head = if realm_of_window_proxy(object).is_some() {
             WindowProxyHead::OfPage {}
+        } else if let Some(origin) = origin_of_closed_window(object) {
+            WindowProxyHead::Closed { origin }
         } else if let Some(frame) = frame_of_window_proxy(writer, object) {
             WindowProxyHead::OfFrame {
                 frame: SavedNodeRef(frame),
@@ -474,8 +532,14 @@ impl KindByHand for WindowProxyKind {
             WindowProxyHead::OfFrame { frame } => {
                 navigable_container::content_window(on_main_thread(loader.vm()), frame.0.cell())
             }
+            WindowProxyHead::Closed { origin } => {
+                let origin = to_utf8(&origin);
+                let document = super::document_of_page(loader);
+                // SAFETY: The document is live, and the text outlives the call.
+                unsafe { web_page_snapshot_make_closed_window(document.as_ptr(), origin.as_ptr(), origin.len()) }
+            }
         };
-        // SAFETY: The navigable of the frame keeps its WindowProxy alive.
+        // SAFETY: The navigable of the frame keeps its WindowProxy alive, and one that was just made is on the stack.
         let object = unsafe { window_proxy_of_realm(window_proxy, loader.realm()) };
         Ok(object
             .ok_or_else(|| Refusal::damaged("a frame has no window"))?

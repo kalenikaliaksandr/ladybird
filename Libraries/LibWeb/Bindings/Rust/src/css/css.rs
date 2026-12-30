@@ -11,7 +11,9 @@
 use ak::Utf16String;
 use libweb_rust::at_rule_id;
 use libweb_rust::custom_property_registration;
-use libweb_rust::typed_om::{self, RegisteredSyntax};
+use libweb_rust::dom::bindings::OnMainThread;
+use libweb_rust::dom::node::NodeCell;
+use libweb_rust::typed_om::{self, RegisteredSyntax, RetainedStyleValue};
 
 use super::css_rule::RuleText;
 use super::css_unit_value::CSSUnitValue;
@@ -20,6 +22,8 @@ use crate::bindings::global_object::realm_window_associated_document;
 use crate::bindings::interface::Ref;
 use crate::bindings::world::{BrandedCallContext, on_main_thread};
 use crate::bindings::{Exception, WebIdlResult};
+use crate::snapshot::prelude::*;
+use crate::snapshot::to_utf8;
 
 // https://drafts.css-houdini.org/css-properties-values-api-1/#dictdef-propertydefinition
 pub(crate) struct PropertyDefinition {
@@ -27,6 +31,48 @@ pub(crate) struct PropertyDefinition {
     pub(crate) syntax: Utf16String,
     pub(crate) inherits: bool,
     pub(crate) initial_value: Option<Utf16String>,
+}
+
+/// A custom property that script registered, as it is registered again.
+#[derive(Snapshot)]
+pub(crate) struct SavedRegisteredProperty {
+    #[snapshot("name")]
+    name: Utf16String,
+    #[snapshot("syntax")]
+    syntax: Utf16String,
+    #[snapshot("inherits")]
+    inherits: bool,
+    #[snapshot("initial value")]
+    initial_value: Option<Utf16String>,
+}
+
+impl SavedRegisteredProperty {
+    pub(crate) fn all_of(cx: impl OnMainThread, document: &NodeCell) -> Vec<Self> {
+        let registrations = custom_property_registration::registered_property_set(cx, document).into_iter();
+        registrations
+            .map(|registration| Self {
+                name: registration.name,
+                syntax: registration.syntax,
+                inherits: registration.inherits,
+                initial_value: registration.initial_value,
+            })
+            .collect()
+    }
+
+    pub(crate) fn restore(self, cx: &BrandedCallContext<'_>) -> Result<(), Refusal> {
+        let definition = PropertyDefinition {
+            name: self.name.clone(),
+            syntax: self.syntax,
+            inherits: self.inherits,
+            initial_value: self.initial_value,
+        };
+        CSS::register_property(cx, definition).map_err(|_| {
+            Refusal::new(format!(
+                "the custom property {} cannot be registered again",
+                to_utf8(&self.name)
+            ))
+        })
+    }
 }
 
 /// https://drafts.csswg.org/cssom-view/#enumdef-scrollbehavior

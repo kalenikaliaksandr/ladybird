@@ -60,6 +60,8 @@
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/MessagePort.h>
 #include <LibWeb/HTML/Navigable.h>
+#include <LibWeb/HTML/RemoteNavigable.h>
+#include <LibWeb/HTML/RemoteWindow.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/ClassicScript.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
@@ -1285,6 +1287,13 @@ void web_internals_gc_async(bool move_cells, WebIDL::Promise&);
 bool web_internals_freeze_page(HTML::Window&, u32 milliseconds, WebIDL::Promise&);
 void web_page_snapshot_save_once_quiet(HTML::Window&, FlatPtr path, double limit);
 u8 const* web_page_snapshot_class_name(GC::Cell const&, size_t& length);
+enum class PlaceOfRemoteWindow : u8 {
+    Closed,
+    InsideOfFrameOfAnotherProcess,
+    Elsewhere,
+};
+PlaceOfRemoteWindow web_page_snapshot_place_of_remote_window(HTML::RemoteWindow const&);
+HTML::WindowProxy* web_page_snapshot_make_closed_window(DOM::Document&, u8 const* origin, size_t origin_length);
 void web_page_snapshot_for_each_cell(void* context, void (*callback)(void* context, GC::Cell&));
 // Implemented in Bindings/Rust/src/snapshot/mod.rs. Returns false if the page has something to do first, unless it is the last try.
 bool web_page_snapshot_save(DOM::Document&, FlatPtr path, bool is_last_try);
@@ -2238,6 +2247,37 @@ u8 const* web_page_snapshot_class_name(GC::Cell const& cell, size_t& length)
     auto name = GC::class_name_of(cell);
     length = name.length();
     return name.bytes().data();
+}
+
+PlaceOfRemoteWindow web_page_snapshot_place_of_remote_window(HTML::RemoteWindow const& window)
+{
+    auto navigable = window.navigable();
+    if (!navigable)
+        return PlaceOfRemoteWindow::Closed;
+    auto parent = navigable->parent();
+    return parent && is<HTML::RemoteNavigable>(*parent) ? PlaceOfRemoteWindow::InsideOfFrameOfAnotherProcess : PlaceOfRemoteWindow::Elsewhere;
+}
+
+HTML::WindowProxy* web_page_snapshot_make_closed_window(DOM::Document& document, u8 const* origin, size_t origin_length)
+{
+    auto url = URL::Parser::basic_parse(StringView { origin, origin_length });
+    auto origin_of_window = url.has_value() ? url->origin() : URL::Origin::create_opaque();
+    HTML::ReplicatedNavigableState state {
+        .target_name = {},
+        .active_document_url = URL::about_blank(),
+        .active_document_origin = origin_of_window,
+        .top_level_creation_url = URL::about_blank(),
+        .top_level_origin = origin_of_window,
+        .browsing_context_group_id = {},
+        .opener_policy = {},
+        .container = {},
+        .compositor_context_id = {},
+    };
+    auto& page = document.page();
+    auto navigable = HTML::RemoteNavigable::create(page, page.client().allocate_cross_process_id(), nullptr, move(state));
+    navigable->set_has_been_destroyed();
+    navigable->remove_from_all_remote_navigables();
+    return navigable->active_window_proxy().ptr();
 }
 
 void web_page_snapshot_for_each_cell(void* context, void (*callback)(void* context, GC::Cell&))
