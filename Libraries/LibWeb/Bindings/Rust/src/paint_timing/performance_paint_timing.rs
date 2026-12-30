@@ -13,7 +13,9 @@ use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
 use crate::paint_timing::paint_timing_mixin::{PaintTimingInfo, PaintTimingMixin, default_paint_timestamp};
+use crate::performance_timeline::performance_entry::SavedPerformanceEntry;
 use crate::performance_timeline::performance_entry::{AnyPerformanceEntry, PerformanceEntry};
+use crate::snapshot::prelude::*;
 
 /// https://w3c.github.io/paint-timing/#sec-PerformancePaintTiming
 #[derive(Trace)]
@@ -55,5 +57,30 @@ impl PerformancePaintTiming {
 
     pub(crate) fn presentation_time(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<f64>> {
         Ok(self.paint_timing_mixin.presentation_time())
+    }
+}
+
+impl SavedInterface for PerformancePaintTiming {
+    /// The entry and the paint timing info.
+    type Saved = (SavedPerformanceEntry, PaintTimingInfo);
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            entry,
+            paint_timing_mixin,
+        } = self;
+        (entry.saved(), *paint_timing_mixin.paint_timing_info())
+    }
+
+    fn from_saved((entry, info): Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            entry: PerformanceEntry::of_saved(entry),
+            paint_timing_mixin: PaintTimingMixin::new(info),
+        })
+    }
+
+    fn after_load(this: crate::bindings::interface::Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        this.entry.set_object(AnyPerformanceEntry::PerformancePaintTiming(this));
+        Ok(())
     }
 }

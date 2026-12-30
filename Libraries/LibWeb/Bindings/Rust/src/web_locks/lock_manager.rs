@@ -20,6 +20,7 @@ use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::abort_signal::{AbortAlgorithm, AbortSignal};
+use crate::snapshot::prelude::*;
 use crate::web_locks::abstract_operations::{obtain_lock_manager, queue_web_locks_callback_task, queue_web_locks_task};
 use crate::web_locks::agent::{self, keep_lock, keep_request, next_entry_id};
 use crate::web_locks::lock::{LOCK_DATA_CLASS, Lock, LockData, LockDataRef};
@@ -414,8 +415,9 @@ fn promise_rejected_with_exception<'w>(cx: &BrandedCallContext<'w>, exception: E
 }
 
 /// When lock’s waiting promise settles, enqueue the steps to release the lock, https://w3c.github.io/web-locks/#concept-lock
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct WaitingPromiseOfLock {
+    #[snapshot("lock")]
     lock: LockDataRef,
 }
 

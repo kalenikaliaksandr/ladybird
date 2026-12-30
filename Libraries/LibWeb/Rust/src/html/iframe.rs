@@ -70,6 +70,8 @@ pub(crate) struct IFrameCore {
     /// The id of the navigation whose response the pending resource timing is for.
     pending_resource_timing_navigation_id: RefCell<Option<ak::Utf16String>>,
     lazy_load_resumption_steps: RefCell<Option<LazyLoadResumptionSteps>>,
+    /// Whether the page has had the load event that is to come, as the frame of a saved page loads again.
+    loads_again_in_silence: Cell<bool>,
 }
 
 // SAFETY: No field holds a cell.
@@ -140,6 +142,11 @@ pub(crate) fn post_connection_steps(main_thread: &mut MainThread<'_>, iframe: No
         iframe_core(&iframe)
             .iframe_sandboxing_flag_set
             .set(parse_a_sandboxing_directive(sandbox.units()));
+    }
+
+    // NB: The loader of a page made the navigable already, and what it shows is in the file.
+    if crate::dom::page_snapshot::is_loading_a_page() {
+        return;
     }
 
     // 3. Create a new child navigable for insertedNode.
@@ -258,6 +265,11 @@ fn process_the_iframe_attributes(
     iframe: NodeRef,
     initial_insertion: InitialInsertion,
 ) {
+    // NB: What the frame shows is in the file of the page.
+    if crate::dom::page_snapshot::is_loading_a_page() {
+        return;
+    }
+
     if content_navigable(iframe).is_none() {
         return;
     }
@@ -483,6 +495,9 @@ pub(crate) fn run_iframe_load_event_steps(main_thread: &mut MainThread<'_>, ifra
         core.pending_resource_timing_navigation_id.replace(None);
     }
 
+    if core.loads_again_in_silence.replace(false) {
+        return;
+    }
     // 5. Set childDocument's iframe load in progress flag.
     if let Some(child_document) = child_document {
         child_document
@@ -551,4 +566,10 @@ pub unsafe extern "C" fn rust_html_iframe_element_clear_pending_resource_timing_
     {
         core.pending_resource_timing_start_time.set(None);
     }
+}
+
+/// Has the frame of a loaded page show its document again, of which the page hears nothing.
+pub(crate) fn load_again_in_silence(main_thread: &mut MainThread<'_>, iframe: NodeRef) {
+    iframe_core(&iframe).loads_again_in_silence.set(true);
+    process_the_iframe_attributes(main_thread, iframe, InitialInsertion::Yes);
 }

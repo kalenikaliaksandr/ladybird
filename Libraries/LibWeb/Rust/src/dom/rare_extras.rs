@@ -242,6 +242,7 @@ pub(crate) struct RarerExtras {
     /// The CONTENT_VISIBILITY_AUTO_* flags of an element, see element_visibility.rs.
     pub(super) content_visibility_auto_state: Cell<u8>,
     /// The view transition tree of a document, or the pseudo-element an element of such a tree stands for.
+    #[snapshot(quiet = "ViewTransitionRuns")]
     pub(crate) view_transition: ViewTransitionField,
 }
 
@@ -467,5 +468,115 @@ pub unsafe extern "C" fn rust_dom_rare_extras_destroy(field: &RareExtrasField) {
     } else if !extras.is_null() {
         // SAFETY: The extras were allocated as a Box, and nothing reads them anymore.
         drop(unsafe { Box::from_raw(extras.cast::<RareExtras>()) });
+    }
+}
+
+impl RareExtras {
+    /// Names what `node` keeps in its extras that a page snapshot has no place for. Both structs are taken apart without
+    /// `..`, so that a new field does not compile until somebody says what becomes of it.
+    fn what_a_snapshot_lacks(&self, node: NodeRef, lacks: &mut Vec<&'static str>) {
+        let Self {
+            // Made again: collections, the lists of forms, animations and computed styles.
+            collections: _,
+            collections_by_tag_name: _,
+            form_lists: _,
+            // Written as parts of the node.
+            form_association: _,
+            custom_element: _,
+            custom_element_reaction_queue: _,
+            // FIXME: What a pseudo-element was scrolled to, and random() values of elements without a style, are lost.
+            pseudo_elements: _,
+            element_style: _,
+            rarer,
+        } = self;
+        let Some(rarer) = rarer.get() else {
+            return;
+        };
+        let RarerExtras {
+            // Caches and registries that are made again.
+            hyperlink_url: _,
+            list_item_renumbers: _,
+            radio_button_groups: _,
+            reflected_objects: _,
+            part_names: _,
+            speculative_fetch_urls: _,
+            image_elements: _,
+            segmenters: _,
+            // Written as parts of the node.
+            constraint_validation,
+            attached_internals: _,
+            nonce: _,
+            custom_states: _,
+            document_focus: _,
+            element_scroll: _,
+            // FIXME: A date that is typed in part, the area that a scroller snapped to, highlighted text of the URL's
+            //        fragment, and what content-visibility was last reported are lost.
+            date_time_fields: _,
+            document_scroll_state: _,
+            document_fragment: _,
+            content_visibility_auto_state: _,
+            // The rest is refused.
+            explicitly_set_attr_elements,
+            aria_references,
+            popover: _,
+            popover_lists: _,
+            dialog_lists: _,
+            top_layer: _,
+            pending_fullscreen_events: _,
+            form_values,
+            canvas_context,
+            input_extras,
+            document_scripts,
+            document_translator: _,
+            navigable_container,
+            manual_slot_assignment,
+        } = &**rarer;
+        let mut lack = |is_there: bool, what| {
+            if is_there {
+                lacks.push(what);
+            }
+        };
+        lack(
+            constraint_validation.has_state_of_internals(),
+            "validity of a form-associated custom element",
+        );
+        lack(
+            explicitly_set_attr_elements.is_set(),
+            "popoverTargetElement or commandForElement set to an element",
+        );
+        lack(aria_references.is_set(), "an ARIA attribute set to an element");
+        lack(crate::html::popover::is_showing(node), "a popover that is open");
+        lack(
+            node.is_document() && crate::dom::top_layer::top_layer_len(node) != 0,
+            "an element in the top layer",
+        );
+        lack(form_values.is_set(), "a form value of a form-associated custom element");
+        lack(canvas_context.context.get().is_some(), "a canvas with a context");
+        lack(input_extras.has_files(), "an input element with chosen files");
+        lack(
+            document_scripts.has_scripts_to_run(),
+            "a script that is still to be loaded or run",
+        );
+        let is_iframe = node.class_id() == NodeClassId::HTMLIFrameElement;
+        lack(
+            navigable_container.has_navigable() && !is_iframe,
+            "an object, embed or frame element with a document",
+        );
+        // NB: The user agent assigns the children of details and select elements again.
+        // SAFETY: The extras keep the slot alive.
+        let slot = manual_slot_assignment
+            .get()
+            .map(|slot| unsafe { NodeRef::from_pointer(slot) });
+        lack(
+            slot.is_some_and(|slot| !slot.root().is_user_agent_internal_shadow_root()),
+            "a node that is assigned to a slot by script",
+        );
+    }
+}
+
+/// Names what `node` has besides what a page snapshot writes of it.
+pub(super) fn what_a_snapshot_lacks_of_extras(node: NodeRef, lacks: &mut Vec<&'static str>) {
+    if let Some(extras) = rare_extras(node) {
+        extras.what_a_snapshot_lacks(node, lacks);
     }
 }

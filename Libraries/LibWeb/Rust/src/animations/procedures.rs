@@ -476,6 +476,19 @@ impl Procedures<'_> {
         self.update_finished_state(DidSeek::Yes, SynchronouslyNotify::No, Invalidate::Yes, None);
     }
 
+    /// Puts an animation of a loaded page to where it was, which ends a pending play or pause.
+    pub(crate) fn restore_times(&mut self, start_time: Option<TimeValue>, hold_time: Option<TimeValue>) {
+        self.set_auto_align_start_time(false);
+        self.set_start_time(start_time);
+        self.set_hold_time(hold_time);
+        if self.pending() {
+            self.set_has_pending_play_task(false);
+            self.set_has_pending_pause_task(false);
+            self.emit(HostEffectKind::ResolveReadyPromise);
+        }
+        self.update_finished_state(DidSeek::No, SynchronouslyNotify::No, Invalidate::Yes, None);
+    }
+
     /// https://www.w3.org/TR/web-animations-1/#set-the-playback-rate
     pub(crate) fn set_playback_rate(&mut self, new_playback_rate: f64) -> Result<(), AnimationError> {
         // 1. Clear any pending playback rate on animation.

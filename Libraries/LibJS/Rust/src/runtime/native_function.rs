@@ -99,7 +99,7 @@ unsafe impl SnapshotState for NativeFunction {
     fn write_state(&self, writer: &mut Writer<'_>) {
         self.base.base.write_state(writer);
         writer.enter_field("[[Realm]]");
-        if self.realm() != writer.js().realm {
+        if self.realm() != writer.realm() {
             writer.refuse("a function of another realm");
         }
         self.name.get().write(writer);
@@ -108,7 +108,7 @@ unsafe impl SnapshotState for NativeFunction {
 
     unsafe fn initialize(this: *mut Self, class: *const core::ffi::c_void, loader: &mut Loader<'_>) {
         let class: &'static crate::gc::class::Class = unsafe { &*class.cast() };
-        let realm = loader.js().realm;
+        let realm = loader.realm();
         let function =
             NativeFunction::new_with_realm(loader.vm(), class, Some(realm.function_prototype()), realm, None);
         // SAFETY: The caller passes the storage of a native function.

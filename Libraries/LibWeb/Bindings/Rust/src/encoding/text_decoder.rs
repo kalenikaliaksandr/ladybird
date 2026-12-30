@@ -16,6 +16,7 @@ use crate::bindings::conversions::{BufferSource, UsvString};
 use crate::bindings::interface::Wrappable;
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
+use crate::snapshot::prelude::*;
 use crate::webidl::buffers::AllowSharedBufferSource;
 
 /// The dictionary TextDecoderOptions of Encoding/TextDecoder.idl, whose members the bindings convert.
@@ -117,5 +118,46 @@ impl TextDecoder {
         };
         let decoded = decoded.map_err(|DecodingFailed| Exception::type_error("Decoding failed"))?;
         Ok(UsvString::from_utf16_replacing_lone_surrogates(&decoded))
+    }
+}
+
+/// https://encoding.spec.whatwg.org/#interface-textdecoder
+#[derive(Snapshot)]
+pub(crate) struct SavedTextDecoder {
+    #[snapshot("encoding")]
+    encoding: Utf16String,
+    #[snapshot("is fatal")]
+    fatal: bool,
+    #[snapshot("ignore BOM")]
+    ignore_bom: bool,
+}
+
+impl SavedInterface for TextDecoder {
+    type Saved = SavedTextDecoder;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self { decoder } = self;
+        let decoder = decoder.borrow();
+        if decoder.is_in_stream() {
+            writer.refuse("TextDecoder: one in the middle of a stream");
+        }
+        SavedTextDecoder {
+            encoding: Utf16String::from_ascii(decoder.encoding().name().as_bytes()),
+            fatal: decoder.fatal(),
+            ignore_bom: decoder.ignore_bom(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let encoding = encoding_for_label(saved.encoding.as_units())
+            .ok_or_else(|| Refusal::unknown_choice("encoding", &crate::snapshot::to_utf8(&saved.encoding)))?;
+        Ok(Self {
+            decoder: RefCell::new(StreamingDecoder::new(encoding, saved.fatal, saved.ignore_bom)),
+        })
+    }
+
+    fn after_load(_: crate::bindings::interface::Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
+        Ok(())
     }
 }

@@ -44,6 +44,18 @@ impl<T> EmbedderCell<T> {
     pub const VALUE_OFFSET: usize = core::mem::offset_of!(Self, value);
 }
 
+impl<T: EmbedderValue> EmbedderCell<T> {
+    /// Gives a cell that allocate_unfilled_embedder_cell() made its value.
+    ///
+    /// # Safety
+    ///
+    /// The cell must have none yet.
+    pub(crate) unsafe fn fill(cell: NonNull<Self>, value: T) {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { (&raw mut (*cell.as_ptr()).value).write(value) };
+    }
+}
+
 impl<T> Deref for EmbedderCell<T> {
     type Target = T;
 

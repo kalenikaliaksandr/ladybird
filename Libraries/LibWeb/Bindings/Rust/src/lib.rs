@@ -156,6 +156,8 @@ pub(crate) mod server_timing;
 #[cfg(not(test))]
 pub(crate) mod service_worker;
 #[cfg(not(test))]
+pub(crate) mod snapshot;
+#[cfg(not(test))]
 pub(crate) mod speech;
 pub(crate) mod storage_api;
 #[cfg(not(test))]

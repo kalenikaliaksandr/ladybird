@@ -23,6 +23,7 @@ use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::promise::exception_value;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
 use crate::bindings::{Exception, MustNotThrow, WebIdlResult};
+use crate::snapshot::prelude::*;
 use crate::streams::abstract_operations::{
     can_copy_data_block_bytes_buffer, can_transfer_array_buffer, transfer_array_buffer,
 };
@@ -1955,8 +1956,9 @@ pub(crate) fn set_up_readable_byte_stream_controller_from_underlying_source(
 }
 
 /// When pullPromise settles in ReadableByteStreamControllerCallPullIfNeeded, https://streams.spec.whatwg.org/#readable-byte-stream-controller-call-pull-if-needed
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct ByteStreamPullSettled {
+    #[snapshot("controller")]
     controller: Ref<ReadableByteStreamController>,
 }
 
@@ -1989,8 +1991,9 @@ impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for B
 }
 
 /// When startPromise settles in SetUpReadableByteStreamController, https://streams.spec.whatwg.org/#set-up-readable-byte-stream-controller
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct ByteStreamStartSettled {
+    #[snapshot("controller")]
     controller: Ref<ReadableByteStreamController>,
 }
 

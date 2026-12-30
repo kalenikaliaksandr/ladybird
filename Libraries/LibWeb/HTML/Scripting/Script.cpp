@@ -22,6 +22,7 @@ FlatPtr web_html_script_error_to_rethrow_description(Script const&);
 // Called by the Rust bindings, in Libraries/LibWeb/Bindings/Rust/src/html/scripts.rs and
 // Libraries/LibWeb/Bindings/Rust/src/html/exception_reporting.rs.
 GC::Cell* web_html_script_javascript_state(Script&);
+void web_page_snapshot_describe_script(Script&, size_t* base_url, size_t* filename, bool* has_muted_errors);
 void web_html_script_set_javascript_state(Script&, GC::Cell&);
 RustScriptSources** web_html_script_sources_of_script(Script&);
 void web_html_did_register_javascript_source(Script&, u64 script_id, bool is_inline_source, size_t source_line_number, size_t source_length);
@@ -59,6 +60,13 @@ void Script::visit_edges(Visitor& visitor)
     Base::visit_edges(visitor);
     visitor.visit(m_settings);
     visitor.visit(m_javascript_state);
+}
+
+void web_page_snapshot_describe_script(Script& script, size_t* base_url, size_t* filename, bool* has_muted_errors)
+{
+    *base_url = Utf16String::from_utf8(script.base_url().has_value() ? script.base_url()->serialize() : "about:blank"_string).into_raw();
+    *filename = Utf16String { script.display_filename() }.into_raw();
+    *has_muted_errors = is<ClassicScript>(script) && as<ClassicScript>(script).muted_errors() == ClassicScript::MutedErrors::Yes;
 }
 
 GC::Cell* web_html_script_javascript_state(Script& script)

@@ -417,6 +417,15 @@ pub struct Collection {
 }
 
 impl Collection {
+    /// The root of the collection, and its nodes if it is static, for a page snapshot.
+    pub fn describe_for_snapshot(
+        &self,
+        cx: impl crate::stage::OnMainThread,
+    ) -> (Option<NodeRef>, Option<Vec<NodeRef>>) {
+        let main_thread = crate::dom::bindings::main_thread(cx);
+        self.core.describe_for_snapshot(&main_thread)
+    }
+
     /// A collection rooted at `root`.
     ///
     /// # Safety
@@ -436,6 +445,13 @@ impl Collection {
             names,
             named_elements: Cell::new(None),
         }
+    }
+
+    /// A static collection of the nodes of a loaded page.
+    pub fn of_snapshot(cx: impl crate::stage::OnMainThread, nodes: &[NodeRef]) -> Self {
+        let _ = crate::dom::bindings::main_thread(cx);
+        // SAFETY: The caller runs on the main thread, has live nodes, and collects no garbage while it loads a page.
+        unsafe { Self::new_static(nodes.iter().map(|node| node.cell())) }
     }
 
     /// A static collection of `nodes`.
@@ -481,6 +497,20 @@ impl Collection {
 }
 
 impl CollectionCore {
+    fn describe_for_snapshot(&self, _: &MainThread<'_>) -> (Option<NodeRef>, Option<Vec<NodeRef>>) {
+        if !self.is_static() {
+            return (Some(self.root()), None);
+        }
+        // SAFETY: The list of a static collection has as many live nodes as its length says.
+        let nodes = unsafe { ak::slice_from_raw_parts(self.list.get(), self.length.get() as usize) };
+        // SAFETY: As above.
+        let nodes = nodes
+            .iter()
+            .filter_map(|node| node.get())
+            .map(|node| unsafe { NodeRef::from_pointer(node) });
+        (None, Some(nodes.collect()))
+    }
+
     // The fields the direct indexed getters use, relative to the collection's cell.
     pub const LENGTH_OFFSET: usize = COLLECTION_OFFSET + offset_of!(Self, length);
     pub const ITEMS_OFFSET: usize = COLLECTION_OFFSET + offset_of!(Self, list);

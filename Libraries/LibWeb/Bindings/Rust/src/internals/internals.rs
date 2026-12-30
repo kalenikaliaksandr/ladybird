@@ -513,6 +513,7 @@ unsafe extern "C" {
     safe fn web_internals_release_memory();
     fn web_internals_gc_async(move_cells: bool, promise: *mut c_void);
     fn web_internals_freeze_page(window: *mut c_void, milliseconds: u32, promise: *mut c_void) -> bool;
+    fn web_page_snapshot_save_once_quiet(window: *mut c_void, path: usize, limit: f64);
     safe fn web_internals_worker_agent_count() -> u32;
     safe fn web_internals_network_body_pump_count() -> u32;
     safe fn web_internals_speculative_request_count() -> u64;
@@ -4397,6 +4398,12 @@ impl Internals {
         let promise = promise.raw();
         // SAFETY: The promise is live.
         unsafe { web_internals_gc_async(move_cells, promise.as_ptr().cast()) };
+        Ok(())
+    }
+
+    pub(crate) fn save_page(&self, _: &BrandedCallContext<'_>, path: Utf16String, limit: f64) -> WebIdlResult<()> {
+        // SAFETY: The window is live, and the path is lent for the call.
+        unsafe { web_page_snapshot_save_once_quiet(self.window.as_ptr(), path.raw_identity(), limit) };
         Ok(())
     }
 

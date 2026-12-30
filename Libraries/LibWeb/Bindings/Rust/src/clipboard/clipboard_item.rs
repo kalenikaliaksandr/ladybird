@@ -24,6 +24,7 @@ use crate::clipboard::clipboard::{
     SystemClipboardItem, clipboard_item_data_blob, os_specific_well_known_format, string_to_code_points,
 };
 use crate::file_api::blob::{AnyBlob, Blob};
+use crate::snapshot::prelude::*;
 
 pub(crate) const WEB_CUSTOM_FORMAT_PREFIX: &str = "web ";
 
@@ -526,10 +527,13 @@ fn get_type_in_parallel(vm: &Vm, steps: GetTypeInParallel) {
 }
 
 /// When representationDataPromise settles during ClipboardItem.getType(), https://w3c.github.io/clipboard-apis/#dom-clipboarditem-gettype
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct GetRepresentation {
+    #[snapshot("promise")]
     promise: StoredPromise,
+    #[snapshot("item")]
     item: Ref<ClipboardItem>,
+    #[snapshot("index")]
     index: usize,
 }
 

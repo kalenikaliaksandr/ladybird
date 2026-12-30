@@ -368,6 +368,8 @@ pub struct CodeLoader<'a> {
     made_layouts: HashMap<u32, Arc<EnvironmentLayout>, RandomState>,
     paused_codes: Vec<String>,
     private_scopes: HashMap<Gc<SharedFunctionInstanceData>, Rc<PrivateScope>, RandomState>,
+    /// The sources of evals, by their addresses. A class around a direct eval is in another source.
+    sources_of_evals: std::collections::HashSet<*const SourceCode>,
 }
 
 impl<'a> CodeLoader<'a> {
@@ -384,6 +386,7 @@ impl<'a> CodeLoader<'a> {
             made_layouts: HashMap::default(),
             paused_codes: Vec::new(),
             private_scopes: HashMap::default(),
+            sources_of_evals: std::collections::HashSet::new(),
         }
     }
 
@@ -407,9 +410,13 @@ impl<'a> CodeLoader<'a> {
         })?;
         loader.read_apart(sources, |loader| {
             for number in 0..source_count {
-                let module = modules.iter().find(|(source, _)| *source as usize == number);
-                let source = read_source(loader, module.map(|(_, filename)| filename))?;
+                let module = modules.iter().position(|(source, _)| *source as usize == number);
+                if let Some(index) = module {
+                    loader.enter_context_of(kinds::SOURCE_TEXT_MODULE, index)?;
+                }
+                let source = read_source(loader, module.map(|index| &modules[index].1))?;
                 loader.js_mut().code.sources.push(source);
+                loader.leave_context()?;
             }
             Ok(())
         })?;
@@ -542,7 +549,8 @@ impl<'a> CodeLoader<'a> {
         }
         make_environments(loader)?;
         let mut cells = Vec::with_capacity(functions.len());
-        for function in &functions {
+        for (index, function) in functions.iter().enumerate() {
+            loader.enter_context_of(kinds::FUNCTION, index)?;
             let shared = loader.js().code.function(function.code)?;
             let environment = function
                 .environment
@@ -551,7 +559,7 @@ impl<'a> CodeLoader<'a> {
             cells.push(
                 EcmascriptFunctionObject::create_loaded(
                     loader.vm(),
-                    loader.js().realm,
+                    loader.realm(),
                     shared,
                     environment,
                     function.flags,
@@ -559,6 +567,7 @@ impl<'a> CodeLoader<'a> {
                 .upcast(),
             );
         }
+        loader.leave_context()?;
         loader.install(kinds::FUNCTION, cells)?;
         Ok(())
     }
@@ -657,13 +666,16 @@ fn read_source<'a>(
         SourceCode::create(filename, text.clone())
     };
     source.set_has_muted_errors(has_muted_errors);
+    if matches!(context, SourceContext::Eval { .. }) {
+        loader.js_mut().code.sources_of_evals.insert(Rc::as_ptr(&source));
+    }
     let recompiled = recompile_source(&text, context, initial_line_number)
         .map_err(|error| Refusal::new(format!("this build finds an error in the source of {name:?}: {error}")))?;
     let module = recompiled.module.map(|compiled| {
         let filename = Utf16View::of_string(module_filename.unwrap_or(source.filename())).to_utf8();
         SourceTextModule::create(
             vm,
-            loader.js().realm,
+            loader.realm(),
             &filename,
             compiled,
             source.clone(),
@@ -1216,8 +1228,11 @@ pub const SOURCE_TEXT_MODULE: Kind = Kind {
     meaning: 1,
     retired: &[],
     parts: &[Part {
-        count: 1,
-        fields: |fields| fields.push(Field::new("evaluated module", EvaluatedModule::wire())),
+        count: 2,
+        fields: |fields| {
+            fields.push(Field::new("evaluated module", EvaluatedModule::wire()));
+            fields.push(Field::new("[[HostDefined]]", Wire::optional(Wire::Reference)));
+        },
         write: |cell, writer| {
             let cell = header(cell);
             let module: Gc<SourceTextModule> = cell.downcast().expect("the kind is that of modules");
@@ -1233,10 +1248,18 @@ pub const SOURCE_TEXT_MODULE: Kind = Kind {
                 Ok(state) => state.write(writer),
                 Err(why) => writer.refuse(why),
             }
+            writer.enter_field("[[HostDefined]]");
+            writer.write_optional_reference(cell_kept_for_embedder(module.host_defined()));
         },
-        read_field: |cell, _, loader, wire| {
+        read_field: |cell, index, loader, wire| {
             let cell = header(cell);
             let module: Gc<SourceTextModule> = cell.downcast().expect("the kind is that of modules");
+            if index == 1 {
+                if let Some(host_defined) = loader.read_optional_reference()? {
+                    module.set_loaded_host_defined(host_defined.as_non_null().cast());
+                }
+                return Ok(());
+            }
             let state = EvaluatedModule::read(loader, wire)?;
             module.set_evaluated_state(loader.vm(), loader.defer_gc(), state);
             Ok(())
@@ -1393,25 +1416,31 @@ pub const SCRIPT: Kind = Kind {
     meaning: 1,
     retired: &[],
     parts: &[Part {
-        count: 1,
-        fields: |fields| fields.push(Field::new("[[LoadedModules]]", SavedModules::wire())),
+        count: 2,
+        fields: |fields| {
+            fields.push(Field::new("[[LoadedModules]]", SavedModules::wire()));
+            fields.push(Field::new("[[HostDefined]]", Wire::optional(Wire::Reference)));
+        },
         write: |cell, writer| {
             let cell = header(cell);
             let script: Gc<Script> = cell.downcast().expect("the kind is that of scripts");
-            if script.host_defined().is_some() {
-                writer.refuse("the [[HostDefined]] of a script");
-            }
             let source = number_of_source(writer, script.source_code(), None, SourceContext::Script);
             if !writer.is_searching() {
                 writer.write_head(|writer| writer.write_unsigned(u64::from(source)));
             }
             writer.enter_field("[[LoadedModules]]");
             SavedModules(script.loaded_modules().borrow().clone()).write(writer);
+            writer.enter_field("[[HostDefined]]");
+            writer.write_optional_reference(cell_kept_for_embedder(script.host_defined()));
         },
-        read_field: |cell, _, loader, wire| {
+        read_field: |cell, index, loader, wire| {
             let cell = header(cell);
             let script: Gc<Script> = cell.downcast().expect("the kind is that of scripts");
-            script.loaded_modules().replace(SavedModules::read(loader, wire)?.0);
+            if index == 0 {
+                script.loaded_modules().replace(SavedModules::read(loader, wire)?.0);
+            } else if let Some(host_defined) = loader.read_optional_reference()? {
+                script.set_loaded_host_defined(host_defined.as_non_null().cast());
+            }
             Ok(())
         },
         set_initial: |_, _, _| {},
@@ -1420,23 +1449,33 @@ pub const SCRIPT: Kind = Kind {
     after_load: |_, _| Ok(()),
 };
 
+/// The cell in the [[HostDefined]] of a cell of the language.
+pub fn cell_kept_for_embedder(cell: Option<core::ptr::NonNull<core::ffi::c_void>>) -> Option<Gc<CellHeader>> {
+    // SAFETY: What a [[HostDefined]] holds is a live cell.
+    cell.map(|cell| unsafe { Gc::from_non_null(cell.cast()) })
+}
+
 fn make_scripts(loader: &mut Loader<'_>) -> Result<(), Refusal> {
     let sources = read_heads(loader, kinds::SCRIPT, |loader| loader.read_index())?;
     let mut cells = Vec::with_capacity(sources.len());
-    for source in sources {
-        let (vm, realm) = (loader.vm(), loader.js().realm);
+    for (index, source) in sources.into_iter().enumerate() {
+        loader.enter_context_of(kinds::SCRIPT, index)?;
+        let (vm, realm) = (loader.vm(), loader.realm());
         let source = loader
             .js_mut()
             .code
             .sources
             .get_mut(source as usize)
             .ok_or_else(|| Refusal::damaged("a source is out of bounds"))?;
-        let script = *source.record.get_or_insert_with(|| {
+        let of_realm = source.record.filter(|script| script.realm() == realm);
+        let script = of_realm.unwrap_or_else(|| {
             let filename = Utf16View::of_string(source.source.filename()).to_utf8();
             Script::create_loaded(vm, realm, source.source.clone(), filename)
         });
+        source.record.get_or_insert(script);
         cells.push(script.upcast());
     }
+    loader.leave_context()?;
     loader.install(kinds::SCRIPT, cells)?;
     Ok(())
 }
@@ -1513,6 +1552,10 @@ impl CodeLoader<'_> {
 
         let mut checked = std::collections::HashSet::new();
         let mut identities = std::collections::HashSet::new();
+        // The environments that were compared with the class that made them, and those of a class around a direct eval,
+        // whose source does not have the class.
+        let mut compared = std::collections::HashSet::new();
+        let mut around_direct_evals = Vec::new();
         for &cell in loader.cells_of(kinds::PRIVATE_ENVIRONMENT) {
             let environment = header(cell)
                 .downcast::<PrivateEnvironment>()
@@ -1548,8 +1591,16 @@ impl CodeLoader<'_> {
                         return Err(Refusal::damaged("private names differ from the class in the source"));
                     }
                 }
+                compared.insert(environment);
                 actual = environment.outer_environment();
                 expected = scope.outer.as_ref();
+            }
+            let source = function.shared_data().source_code();
+            if expected.is_none() && source.is_some_and(|source| self.sources_of_evals.contains(&Rc::as_ptr(&source))) {
+                while let Some(environment) = actual {
+                    around_direct_evals.push(environment);
+                    actual = environment.outer_environment();
+                }
             }
             if actual.is_some() || expected.is_some() {
                 return Err(Refusal::damaged(
@@ -1584,6 +1635,14 @@ impl CodeLoader<'_> {
             for index in 0..function.private_methods_count() {
                 check(&function.private_method(index).key)?;
             }
+        }
+        if around_direct_evals
+            .iter()
+            .any(|environment| !compared.contains(environment))
+        {
+            return Err(Refusal::new(
+                "a function of a direct eval inside a class that no other function of the page is of",
+            ));
         }
         Ok(())
     }

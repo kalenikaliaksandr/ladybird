@@ -35,17 +35,24 @@ mod validation;
 pub use libsnapshot_rust::stream;
 mod writer;
 
-use crate::gc::class::Class;
+pub use crate::gc::class::{Class, GcCell, block_class_pointer_at, class_of};
+pub use crate::gc::class_id::ClassId;
 use crate::layout::cell::CellHeader;
-pub use builtins::BuiltinSlots;
+pub use builtins::{BuiltinSlots, has_changes, read_changes, wire_of_changes, write_changes};
 pub use code::{CodeLoader, name_of_function, place_of, write_function_code};
 pub use description::describe;
 pub use frames::{GeneratorBrand, HasPausedFunction};
-pub use kinds::{ExtraState, InCell, of as kind_of};
+pub use kinds::{
+    Embedder, EmbedderDecision, ExtraState, InCell, KindByHand, StateOfEmbedderCell, embedder, header, kind_by_hand,
+    kind_of_embedder_cell, kind_of_embedder_cell_with, of as kind_of, set_embedder,
+};
 pub use libsnapshot_rust::writer::MAGIC;
-pub use libsnapshot_rust::{Field, Loader, Refusal, Snapshot as SnapshotState, SnapshotField, Wire, Writer};
-pub use loader::{JsLoader, load_realm};
-pub use writer::{JsWriter, write_realm};
+pub use libsnapshot_rust::{
+    AnyCell, Context, Field, Kept, Kind, Loader, Part, Refusal, Snapshot as SnapshotState, Snapshot, SnapshotField,
+    StandsFor, Wire, Writer,
+};
+pub use loader::{JsLoader, load_realm, load_realm_with};
+pub use writer::{JsWriter, write_realm, write_realm_with};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ValueType {

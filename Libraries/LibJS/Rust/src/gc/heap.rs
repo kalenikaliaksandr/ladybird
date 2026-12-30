@@ -18,6 +18,7 @@ use libgc_api::layout::MIN_CELL_SIZE;
 use super::class::{BLOCK_CLASS_OFFSET, BLOCK_CLASS_TAIL_TAG, BLOCK_SIZE, CellTypeInfo, Class, GcCell};
 use super::class_id::{CLASS_COUNT, ClassId};
 use super::defer_gc::DeferGc;
+use super::embedder_cell::{EmbedderCell, EmbedderValue};
 use crate::build_configuration::HEAP_REGION_OFFSET_MASK;
 use crate::layout::cell::{CellHeader, Gc};
 
@@ -283,6 +284,26 @@ impl Heap {
             if class.shares_allocator() {
                 storage.add(1).cast::<&'static Class>().write(class);
             }
+            Gc::from_non_null(storage)
+        }
+    }
+
+    /// A cell for a T of the embedder whose value is all zeros, for a caller that keeps collections deferred until it has
+    /// filled the cell.
+    pub(crate) fn allocate_unfilled_embedder_cell<T: EmbedderValue>(&self) -> Gc<EmbedderCell<T>> {
+        let defer_gc = DeferGc::of_heap(self);
+        let allocator = self.embedder_class_allocator(T::CLASS.class()).allocator;
+        // SAFETY: The heap and the allocator are live, and the allocator hands out storage for cells of the class.
+        unsafe {
+            let storage = self
+                .take_from_local_free_list(allocator, size_of::<EmbedderCell<T>>(), AllocationKind::Cell(&defer_gc))
+                .or_else(|| NonNull::new(capi::gc_heap_allocate_cell(self.raw.as_ptr(), allocator.raw.as_ptr())))
+                .expect("LibGC allocates the cell")
+                .cast::<EmbedderCell<T>>();
+            storage.write_bytes(0, 1);
+            storage
+                .cast::<CellHeader>()
+                .write(CellHeader::for_class(T::CLASS.class()));
             Gc::from_non_null(storage)
         }
     }

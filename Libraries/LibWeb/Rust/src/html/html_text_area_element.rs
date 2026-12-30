@@ -180,6 +180,16 @@ fn take_value_before_first_user_edit(text_area: NodeRef) -> Option<ak::Utf16Stri
     Some(text_area_core(&text_area).replace_value_before_first_user_edit(ak::Utf16String::default()))
 }
 
+/// The value of `text_area` before the first user edit that no change event has committed yet, for a page snapshot.
+pub(crate) fn value_before_first_user_edit(text_area: NodeRef) -> Option<ak::Utf16String> {
+    let has_edit = text_control_core(&text_area).has(TEXT_AREA_HAS_UNCOMMITTED_USER_EDIT);
+    has_edit.then(|| {
+        text_area_core(&text_area)
+            .value_before_first_user_edit
+            .to_utf16_string()
+    })
+}
+
 /// Notes that a user edit changed the value of `text_area` from `previous_value`, so that it has a pending change.
 pub(crate) fn record_user_edit(text_area: NodeRef, previous_value: &ak::Utf16String) {
     // NB: set_range_text() already updated the raw value, so callers supply the pre-edit value.

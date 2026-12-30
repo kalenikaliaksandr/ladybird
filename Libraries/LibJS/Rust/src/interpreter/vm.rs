@@ -2558,6 +2558,10 @@ impl Vm {
         *self.empty_realm.get_or_init(|| Realm::create_empty(self))
     }
 
+    pub fn empty_realm_if_created(&self) -> Option<Gc<Realm>> {
+        self.empty_realm.get().copied()
+    }
+
     pub fn single_ascii_character_string(&self, character: u8) -> Gc<PrimitiveString> {
         assert!(character < 0x80);
         self.single_ascii_character_strings

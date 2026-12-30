@@ -19,17 +19,23 @@ use libweb_rust::dom::event_listeners::{
 
 use crate::bindings::callback::CallbackTypeData;
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
+use crate::snapshot::prelude::*;
+use libweb_rust::dom::event_listeners::EventListenerFlags;
 
 /// https://dom.spec.whatwg.org/#concept-event-listener
 // NOTE: The spec calls this "event listener", and it's *importantly* not the same as "EventListener"
 // NB: Only adding the listener uses its signal, so the listener does not keep it.
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
 pub(crate) struct DomEventListener {
+    #[snapshot("flags", with = EventListenerFlags)]
     flags: Cell<u8>,
     /// The cell the callback was given in, which C++ code that added the listener may hold weakly.
+    #[snapshot(made_again = "the engine adds its own listeners again", init = NullableMember::new(None))]
     callback_cell: NullableMember<EmbedderCell<CallbackTypeData>>,
+    #[snapshot("type")]
     r#type: Utf16FlyString,
+    #[snapshot("callback")]
     callback: CallbackTypeData,
 }
 
@@ -72,4 +78,17 @@ pub(crate) fn event_listener_ref(listener: Gc<EmbedderCell<DomEventListener>>) -
     let cell = NonNull::new(listener.as_ptr().cast()).expect("a cell has an address");
     // SAFETY: The listener is live, and its layout is asserted above.
     unsafe { EventListenerRef::from_raw(cell) }
+}
+
+impl DomEventListener {
+    /// Whether the engine added the listener for itself.
+    pub(crate) fn is_of_engine(&self) -> bool {
+        crate::webidl::callback_type::is_callback_of_engine(self.callback.callback_object())
+    }
+
+    /// The cell behind a reference of libweb_rust to a listener.
+    pub(crate) fn of_ref(listener: EventListenerRef) -> Gc<EmbedderCell<Self>> {
+        // SAFETY: Every listener is a cell that create() or the loader of page snapshots made.
+        unsafe { Gc::from_non_null(listener.cell().cast()) }
+    }
 }

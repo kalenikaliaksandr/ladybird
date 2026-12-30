@@ -61,6 +61,8 @@ use crate::bindings::world_value::{
     value_for_world_of_call,
 };
 use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::snapshot::Kind;
+use crate::snapshot::prelude::*;
 
 /// The brand of the values of one call: a lifetime that is invariant, so that the compiler never shortens or extends
 /// it to match another, and that names no data.
@@ -300,6 +302,15 @@ impl StoredValue {
         Self(value.value)
     }
 
+    /// The value as it is stored, for a page snapshot, which script sees nothing of.
+    pub(crate) fn raw_for_snapshot(self) -> raw::Value {
+        self.0
+    }
+
+    pub(crate) fn from_snapshot(value: raw::Value) -> Self {
+        Self(value)
+    }
+
     /// The value as script of the world of the call sees it: the value itself if it is no object or an object of that
     /// world, the wrapper of the same platform object in that world, or else a structured clone of the value in the
     /// realm of the call, or null if the value cannot be cloned.
@@ -371,6 +382,15 @@ impl ToJs for StoredValue {
 pub(crate) struct StoredPromise(WebIdlPromise);
 
 impl StoredPromise {
+    /// The promise as it is stored, for a page snapshot.
+    pub(crate) fn raw_for_snapshot(&self) -> WebIdlPromise {
+        self.0
+    }
+
+    pub(crate) fn from_snapshot(promise: WebIdlPromise) -> Self {
+        Self(promise)
+    }
+
     /// A new promise in the realm, https://webidl.spec.whatwg.org/#a-new-promise
     pub(crate) fn create(vm: &Vm, realm: Gc<raw::Realm>) -> Self {
         Self(create_promise(vm, realm))
@@ -542,10 +562,13 @@ pub(crate) trait WorldPromiseSteps: for<'p> PromiseSteps<BrandedCallContext<'p>,
 
 impl<S: for<'p> PromiseSteps<BrandedCallContext<'p>, Value<'p>, Exception>> WorldPromiseSteps for S {}
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Snapshot)]
 enum Upon {
+    #[snapshot("settlement")]
     Settlement,
+    #[snapshot("fulfillment")]
     Fulfillment,
+    #[snapshot("rejection")]
     Rejection,
 }
 
@@ -561,6 +584,31 @@ impl<S: Listed> WorldReaction<S> {
     pub(super) fn steps(&self) -> &S {
         &self.steps
     }
+}
+
+impl<S: Listed + SnapshotField> SnapshotField for WorldReaction<S> {
+    fn wire() -> Wire {
+        Wire::Record(vec![Field::new("steps", S::wire()), Field::new("upon", Upon::wire())])
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        let Self { steps, upon } = self;
+        steps.write(writer);
+        upon.write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let wires = wire.fields()?;
+        Ok(Self {
+            steps: S::read(loader, &wires[0].wire)?,
+            upon: Upon::read(loader, &wires[1].wire)?,
+        })
+    }
+}
+
+/// For the list of waiting steps: steps that Promise::react() and its like were given.
+pub(super) const fn world_reaction<S: WorldPromiseSteps + SnapshotField>(name: &'static str) -> Kind {
+    super::promise::reaction::<WorldReaction<S>>(name)
 }
 
 impl<S: WorldPromiseSteps> PromiseSteps<BrandedCallContext<'_>, raw::Value, Exception> for WorldReaction<S> {

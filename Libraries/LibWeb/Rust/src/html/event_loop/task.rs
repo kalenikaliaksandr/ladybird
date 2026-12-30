@@ -98,6 +98,19 @@ impl Drop for UniqueTaskSource {
     }
 }
 
+/// Whether the task must not be queued, because a saved page is being loaded: what the steps that make its nodes would
+/// queue has happened to the page already.
+fn note_task_of_loading(node: NodeRef) -> bool {
+    let is_loading = crate::dom::page_snapshot::is_loading_a_page();
+    if is_loading && std::env::var_os("LADYBIRD_TRACE_PAGE_LOADING").is_some() {
+        eprintln!(
+            "PAGE SNAPSHOT: dropped a task for a node of class {}",
+            node.class_id().index()
+        );
+    }
+    is_loading
+}
+
 // NB: The garbage collector does not trace these, so they must not capture a cell.
 type NodeTaskSteps = Box<dyn FnOnce(&mut MainThread<'_>, NodeRef, Option<NodeRef>)>;
 
@@ -131,6 +144,9 @@ pub(crate) fn queue_an_element_task_with_another_node(
     task_source: TaskSource,
     steps: impl FnOnce(&mut MainThread<'_>, NodeRef, Option<NodeRef>) + 'static,
 ) -> u64 {
+    if note_task_of_loading(element) {
+        return 0;
+    }
     // SAFETY: The nodes are live, and C++ takes the steps.
     unsafe {
         web_html_queue_a_global_task(
@@ -150,6 +166,9 @@ pub(crate) fn queue_a_media_element_task(
     retention: TaskRetention,
     steps: impl FnOnce(&mut MainThread<'_>, NodeRef) + 'static,
 ) {
+    if note_task_of_loading(element) {
+        return;
+    }
     // SAFETY: The element is a live media element, and C++ takes the steps.
     unsafe { web_html_queue_a_media_element_task(element, retention, into_raw_of_one_node(steps)) };
 }
@@ -190,6 +209,9 @@ pub(crate) fn queue_a_global_task(
     task_source: TaskSource,
     steps: impl FnOnce(&mut MainThread<'_>, NodeRef) + 'static,
 ) {
+    if note_task_of_loading(node) {
+        return;
+    }
     // SAFETY: The node is live, and C++ takes the steps.
     unsafe {
         web_html_queue_a_global_task(
@@ -233,6 +255,9 @@ pub(crate) fn queue_an_element_task_with_discard_steps(
     steps: impl FnOnce(&mut MainThread<'_>, NodeRef) + 'static,
     discard_steps: impl FnOnce(&mut MainThread<'_>, NodeRef) + 'static,
 ) {
+    if note_task_of_loading(element) {
+        return;
+    }
     // SAFETY: The element is live, and C++ takes the steps.
     unsafe {
         web_html_queue_a_global_task(

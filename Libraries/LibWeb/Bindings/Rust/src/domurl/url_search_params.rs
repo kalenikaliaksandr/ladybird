@@ -20,6 +20,8 @@ use crate::bindings::interface::{Ref, Wrappable, implementation_of};
 use crate::bindings::iterable::{IterationKind, PairIterable};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
+use crate::snapshot::prelude::*;
+use ak::Utf16String;
 
 /// The union (sequence<sequence<USVString>> or record<USVString, USVString> or USVString) of
 /// DOMURL/URLSearchParams.idl, whose members the bindings convert.
@@ -292,5 +294,49 @@ impl PairIterable for URLSearchParams {
         // The value pairs to iterate over are this's list's tuples with the key being the name and the value being the
         // value.
         cell::Ref::map(target.list.borrow(), Vec::as_slice)
+    }
+}
+
+/// https://url.spec.whatwg.org/#interface-urlsearchparams
+#[derive(Snapshot)]
+pub(crate) struct SavedURLSearchParams {
+    #[snapshot("list")]
+    list: Vec<(Utf16String, Utf16String)>,
+    #[snapshot("URL object")]
+    url_object: Option<Ref<URL>>,
+}
+
+impl SavedInterface for URLSearchParams {
+    type Saved = SavedURLSearchParams;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self { list, url_object } = self;
+        let text = |string: &UsvString| Utf16String::from(string.clone());
+        SavedURLSearchParams {
+            list: list
+                .borrow()
+                .iter()
+                .map(|(name, value)| (text(name), text(value)))
+                .collect(),
+            url_object: url_object.get(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let list = saved.list.into_iter().map(|(name, value)| {
+            (
+                UsvString::from_utf16_string(&name),
+                UsvString::from_utf16_string(&value),
+            )
+        });
+        Ok(Self {
+            list: RefCell::new(list.collect()),
+            url_object: RecordedCell::new(saved.url_object),
+        })
+    }
+
+    fn after_load(_: crate::bindings::interface::Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
+        Ok(())
     }
 }

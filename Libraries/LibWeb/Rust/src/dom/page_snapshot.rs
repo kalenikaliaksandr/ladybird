@@ -1,0 +1,1228 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The DOM as page snapshots have it (crate::snapshot of the bindings): what a node is without its state, and making it
+//! again.
+//!
+//! The algorithms of the DOM standard fetch, prepare scripts, upgrade custom elements and queue events, which has all
+//! happened to a saved page already. So while a page is loaded, is_loading_a_page() is true, and the places where the
+//! algorithms call the steps of a class of elements ask runs_insertion_steps() first: the steps that only keep the
+//! registries of the tree run, as for any insertion, and the others do not.
+
+use core::cell::Cell;
+use core::ptr::NonNull;
+
+use ak::{Utf16FlyString, Utf16String};
+
+use super::attributes::{ParserAttribute, append_initial_attributes, release_qualified_name, synchronize_attribute};
+use super::bindings::OnMainThreadByContract;
+use super::bindings::{OnMainThread, event_target, main_thread, main_thread_and_node, node};
+use super::cssom_view;
+use super::element::{CustomElementState, custom_element_state, set_custom_element_state};
+use super::element_core::{OPTION_DIRTINESS, OPTION_SELECTEDNESS, OptionFlags};
+use super::element_factory::{ElementRegistry, create_an_uncustomized_element, with_qualified_name};
+use super::element_interface::{html_element_interface, mathml_element_interface, svg_element_interface};
+use super::event_handlers::{SavedEventHandler, restore_event_handlers, saved_event_handlers};
+use super::event_listeners::{EventListenerRef, append_event_listener, forget_event_listeners, saved_event_listeners};
+use super::event_target::{EVENT_TARGET_IS_RUST_EVENT_TARGET, EventTargetCell, EventTargetRef, RustEventTargetCore};
+use super::insert::insert_as_children_of_unobservable_fragment;
+use super::links::{append_loaded_child, finish_element_for_parser};
+use super::mutation_observers;
+use super::node::NodeCell;
+use super::node_class::NodeClassId;
+use super::node_core::NodeType;
+use super::node_objects;
+use super::node_ref::NodeRef;
+use super::prefix::CharacterDataPrefix;
+use super::prefix::prefix_of;
+use super::qualified_name;
+use super::range::{RangeCell, RangeCore};
+use super::shadow_root::{AttachShadowRootOptions, attach_a_shadow_root, core_of};
+use super::slots::{
+    SHADOW_ROOT_AVAILABLE_TO_ELEMENT_INTERNALS, SHADOW_ROOT_CLONABLE, SHADOW_ROOT_DECLARATIVE,
+    SHADOW_ROOT_DELEGATES_FOCUS, SHADOW_ROOT_KEEP_CUSTOM_ELEMENT_REGISTRY_NULL, SHADOW_ROOT_SERIALIZABLE,
+    SLOT_ASSIGNMENT_MANUAL, SLOT_ASSIGNMENT_NAMED, ShadowRootFlags,
+};
+use crate::css::style::scope_sheets::ScopeSheet;
+use crate::css::style::sheet_input;
+use crate::css::style_sheet::{NativeStyleSheet, NativeStyleSheetFlag};
+use crate::html::custom_element_registry::{
+    CustomElementDefinition, CustomElementRegistry, custom_element_definition, is_value,
+    look_up_a_custom_element_registry, set_custom_element_definition,
+};
+use crate::html::focus;
+use crate::html::link::LinkFlags;
+use crate::html::style_element::is_style_element_class;
+use crate::html::text_control::{InputFlags, TextAreaFlags, is_text_control, text_control_core};
+use crate::html::{html_text_area_element, link, option, script, style_element};
+use crate::namespace;
+use crate::selection::core::{SelectionCore, SelectionDirection};
+use crate::stage::MainThread;
+use libsnapshot_rust::bits::FlagsOf;
+use liburl_rust::RustUrl;
+
+pub use crate::html::media::SavedMedia;
+
+thread_local! {
+    static IS_LOADING: Cell<bool> = const { Cell::new(false) };
+    static FRAMES_THAT_LOAD_AGAIN: core::cell::RefCell<Vec<NodeRef>> = const { core::cell::RefCell::new(Vec::new()) };
+    static MEDIA_THAT_LOADS_AGAIN: core::cell::RefCell<Vec<(NodeRef, SavedMedia)>> =
+        const { core::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether a saved page is being loaded.
+#[inline]
+pub fn is_loading_a_page() -> bool {
+    IS_LOADING.get()
+}
+
+/// Runs `steps` as part of loading a saved page.
+pub fn while_loading_a_page<R>(steps: impl FnOnce() -> R) -> R {
+    let before = IS_LOADING.replace(true);
+    let result = steps();
+    IS_LOADING.set(before);
+    // NB: Inserting the trees is such a part of loading, too.
+    if before {
+        return result;
+    }
+    for (element, saved) in MEDIA_THAT_LOADS_AGAIN.take() {
+        // SAFETY: Pages are loaded on the main thread.
+        let mut main_thread = crate::dom::bindings::main_thread(unsafe { OnMainThreadByContract::new() });
+        crate::html::media::restore_media(&mut main_thread, element, &saved);
+    }
+    for frame in FRAMES_THAT_LOAD_AGAIN.take() {
+        // SAFETY: Pages are loaded on the main thread.
+        let mut main_thread = crate::dom::bindings::main_thread(unsafe { OnMainThreadByContract::new() });
+        crate::html::iframe::load_again_in_silence(&mut main_thread, frame);
+    }
+    result
+}
+
+/// Has the frame of an iframe element load its document again once the page is loaded.
+pub fn load_frame_again_later(element: NodeRef) {
+    FRAMES_THAT_LOAD_AGAIN.with_borrow_mut(|frames| frames.push(element));
+}
+
+/// Whether another process has the document of an iframe element.
+pub fn is_frame_of_another_process(cx: impl OnMainThread, element: &NodeCell) -> bool {
+    let element = node(cx, element);
+    element.class_id() == NodeClassId::HTMLIFrameElement
+        && crate::html::navigable_container::content_navigable(element)
+            .is_some_and(|navigable| navigable.as_local().is_none())
+}
+
+/// The state of a video or audio element, or None for other elements and those that refuse.
+pub fn saved_media(cx: impl OnMainThread, element: &NodeCell) -> Option<SavedMedia> {
+    let element = node(cx, element);
+    let is_media = element.class_id().is_a(NodeClassId::HTMLMediaElement);
+    is_media
+        .then(|| crate::html::media::saved_media(element).ok())
+        .flatten()
+}
+
+/// Restores a video or audio element once the page is loaded, as nothing starts to load before.
+pub fn restore_media_later(element: NodeRef, saved: SavedMedia) {
+    MEDIA_THAT_LOADS_AGAIN.with_borrow_mut(|media| media.push((element, saved)));
+}
+
+/// Whether the insertion steps of a class only keep registries of the tree, so that they also run for the nodes of a
+/// saved page. Those of the others have an effect that the page has already seen, and its result is in the file.
+pub(super) fn insertion_steps_only_keep_registries(class: NodeClassId) -> bool {
+    use NodeClassId as Class;
+    !matches!(
+        class,
+        // These fetch, or parse what was fetched, and fire load events.
+        Class::HTMLLinkElement
+            | Class::HTMLStyleElement
+            | Class::SVGStyleElement
+            | Class::HTMLImageElement
+            | Class::HTMLSourceElement
+            | Class::HTMLTrackElement
+            // The base URL was frozen when the page set it.
+            | Class::HTMLDialogElement
+            | Class::HTMLMarqueeElement
+    )
+}
+
+/// An attribute of an element.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct SavedAttribute {
+    pub namespace: Option<Utf16FlyString>,
+    pub prefix: Option<Utf16FlyString>,
+    pub local_name: Utf16FlyString,
+    pub value: Utf16String,
+}
+
+/// What a node is, without its children and without state that is not in its attributes.
+pub enum SavedNode {
+    Document,
+    DocumentFragment,
+    ShadowRoot,
+    Element {
+        namespace: Option<Utf16FlyString>,
+        prefix: Option<Utf16FlyString>,
+        local_name: Utf16FlyString,
+        is_value: Option<Utf16FlyString>,
+        attributes: Vec<SavedAttribute>,
+    },
+    Text(Utf16String),
+    CDATASection(Utf16String),
+    Comment(Utf16String),
+    ProcessingInstruction {
+        target: Utf16FlyString,
+        data: Utf16String,
+    },
+    DocumentType {
+        name: Utf16FlyString,
+        public_id: Utf16String,
+        system_id: Utf16String,
+    },
+    Attribute,
+}
+
+fn data_of(node: NodeRef) -> Utf16String {
+    // SAFETY: The caller has a node with character data, which starts with the prefix.
+    unsafe { prefix_of::<CharacterDataPrefix, _>(node.cell()) }
+        .core
+        .data()
+        .to_utf16_string()
+}
+
+/// What `this` is.
+///
+/// NB: Reading the style attribute writes to it what script changed in the declarations, which script cannot tell.
+pub fn describe_node(cx: impl OnMainThread, this: &NodeCell) -> SavedNode {
+    let (mut main_thread, node) = main_thread_and_node(cx, this);
+    match node.node_type() {
+        NodeType::ELEMENT_NODE => {
+            synchronize_attribute(&mut main_thread, node, || true);
+            let core = node.element_core().expect("the node is an element");
+            let name = core.qualified_name().parts();
+            SavedNode::Element {
+                namespace: name.namespace().map(|namespace| namespace.to_fly_string()),
+                prefix: name.prefix().map(|prefix| prefix.to_fly_string()),
+                local_name: name.local_name().to_fly_string(),
+                is_value: is_value(node),
+                attributes: core
+                    .attributes()
+                    .iter()
+                    .map(|attribute| {
+                        let name = attribute.name().parts();
+                        SavedAttribute {
+                            namespace: name.namespace().map(|namespace| namespace.to_fly_string()),
+                            prefix: name.prefix().map(|prefix| prefix.to_fly_string()),
+                            local_name: name.local_name().to_fly_string(),
+                            value: attribute.value().to_utf16_string(),
+                        }
+                    })
+                    .collect(),
+            }
+        }
+        NodeType::TEXT_NODE => SavedNode::Text(data_of(node)),
+        NodeType::CDATA_SECTION_NODE => SavedNode::CDATASection(data_of(node)),
+        NodeType::COMMENT_NODE => SavedNode::Comment(data_of(node)),
+        NodeType::PROCESSING_INSTRUCTION_NODE => SavedNode::ProcessingInstruction {
+            target: node
+                .processing_instruction_core()
+                .expect("the node is a processing instruction")
+                .target()
+                .to_fly_string(),
+            data: data_of(node),
+        },
+        NodeType::DOCUMENT_TYPE_NODE => {
+            let core = node.document_type_core().expect("the node is a doctype");
+            SavedNode::DocumentType {
+                name: core.name().to_fly_string(),
+                public_id: core.public_id().to_utf16_string(),
+                system_id: core.system_id().to_utf16_string(),
+            }
+        }
+        NodeType::DOCUMENT_NODE => SavedNode::Document,
+        NodeType::DOCUMENT_FRAGMENT_NODE if node.is_shadow_root() => SavedNode::ShadowRoot,
+        NodeType::DOCUMENT_FRAGMENT_NODE => SavedNode::DocumentFragment,
+        _ => SavedNode::Attribute,
+    }
+}
+
+/// Makes a node of `document` that nothing refers to yet, as describe_node() described it. Runs no script.
+/// `frame` is the element of the node, if it was made before with its window.
+pub fn make_node(
+    cx: impl OnMainThread,
+    document: &NodeCell,
+    saved: SavedNode,
+    frame: Option<NodeRef>,
+) -> Option<NodeRef> {
+    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    let main_thread = &mut main_thread;
+    Some(match saved {
+        SavedNode::Element {
+            namespace,
+            prefix,
+            local_name,
+            is_value,
+            attributes,
+        } => {
+            if is_value.is_some() {
+                return None;
+            }
+            if let Some(frame) = frame {
+                // NB: Its navigable needed the name.
+                super::attributes::remove_an_attribute_by_name(
+                    main_thread,
+                    frame,
+                    super::strings::BorrowedString::of(&Utf16String::from_utf8("name")),
+                );
+                set_attributes(main_thread, frame, attributes);
+                return Some(frame);
+            }
+            let element = with_qualified_name(
+                main_thread,
+                &local_name,
+                prefix.as_ref(),
+                namespace.as_ref(),
+                |main_thread, name| {
+                    let is = |other: &Utf16FlyString| namespace.as_ref() == Some(other);
+                    let interface = if is(&namespace::HTML) {
+                        html_element_interface(name.local_name())
+                    } else if is(&namespace::SVG) {
+                        svg_element_interface(name.local_name())
+                    } else if is(&namespace::MATHML) {
+                        mathml_element_interface(name.local_name())
+                    } else {
+                        NodeClassId::Element
+                    };
+                    let registry = ElementRegistry::of_document(document);
+                    create_an_uncustomized_element(main_thread, document, interface.into(), name, registry)
+                },
+            );
+            set_attributes(main_thread, element, attributes);
+            element
+        }
+        SavedNode::Text(data) => node_objects::create_text(main_thread, document, data),
+        SavedNode::CDATASection(data) => node_objects::create_cdata_section(main_thread, document, data),
+        SavedNode::Comment(data) => node_objects::create_comment(main_thread, document, data),
+        SavedNode::ProcessingInstruction { target, data } => {
+            node_objects::create_processing_instruction(main_thread, document, data, target)
+        }
+        SavedNode::DocumentType {
+            name,
+            public_id,
+            system_id,
+        } => node_objects::create_document_type(main_thread, document, name, public_id, system_id),
+        SavedNode::DocumentFragment => node_objects::create_document_fragment(main_thread, document),
+        SavedNode::Document | SavedNode::ShadowRoot | SavedNode::Attribute => return None,
+    })
+}
+
+fn set_attributes(main_thread: &mut MainThread<'_>, element: NodeRef, attributes: Vec<SavedAttribute>) {
+    let raw = |string: &Option<Utf16FlyString>| string.as_ref().map_or(0, Utf16FlyString::raw_identity);
+    if attributes.is_empty() {
+        return;
+    }
+    let attributes: Vec<ParserAttribute> = attributes
+        .into_iter()
+        .map(|attribute| ParserAttribute {
+            // SAFETY: The strings are live for the call.
+            name: unsafe {
+                qualified_name::ensure(
+                    main_thread,
+                    attribute.local_name.raw_identity(),
+                    raw(&attribute.prefix),
+                    raw(&attribute.namespace),
+                )
+            },
+            value: attribute.value,
+        })
+        .collect();
+    let shared_lists = crate::dom::document::shared_element_data_cache(element.document());
+    // SAFETY: The element is new and the names are held for the call. The document keeps the lists, which nothing else
+    //         borrows.
+    unsafe { append_initial_attributes(main_thread, element, &attributes, shared_lists, None) };
+    for attribute in &attributes {
+        release_qualified_name(main_thread, attribute.name);
+    }
+}
+
+/// Appends `child`, which has no parent, to the children of `parent`, a node that make_node() made and that is in no
+/// document yet. Runs no steps.
+pub fn append_child(cx: impl OnMainThread, parent: &NodeCell, child: &NodeCell) {
+    let (main_thread, parent) = main_thread_and_node(cx, parent);
+    append_loaded_child(parent, NodeRef::from_cell(child, &main_thread));
+}
+
+/// Finishes the elements of a tree, given in tree order, once each has its children.
+pub fn finish_elements(nodes: &[NodeRef]) {
+    for node in nodes.iter().rev() {
+        if node.is_element() && node.parent().is_some_and(NodeRef::is_element) {
+            finish_element_for_parser(*node);
+        }
+    }
+}
+
+/// Inserts the children of a loaded tree's root into the document, or a shadow root, that the root stands for.
+pub fn insert_children(cx: impl OnMainThread, parent: &NodeCell, children: &[NodeRef]) {
+    let (mut main_thread, parent) = main_thread_and_node(cx, parent);
+    while_loading_a_page(|| insert_as_children_of_unobservable_fragment(&mut main_thread, children, parent));
+}
+
+/// The custom element state, and whether the element's registry is the global one of its document.
+pub fn custom_element_state_of(cx: impl OnMainThread, element: &NodeCell) -> (CustomElementState, bool) {
+    let element = node(cx, element);
+    // NB: The contents of templates have none, like their document.
+    let uses_registry_of_document = crate::html::custom_element_registry::custom_element_registry(element)
+        == CustomElementRegistry::of_document(element.document());
+    (custom_element_state(element), uses_registry_of_document)
+}
+
+pub fn restore_custom_element_state(cx: impl OnMainThread, element: &NodeCell, state: CustomElementState) {
+    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    set_custom_element_state(&mut main_thread, element, state);
+}
+
+/// All nodes of the tree that `root` is the root of, in tree order.
+pub fn nodes_of_tree(cx: impl OnMainThread, root: &NodeCell) -> Vec<NodeRef> {
+    node(cx, root).inclusive_descendants().collect()
+}
+
+/// The cell of a node.
+pub fn pointer_to(node: NodeRef) -> NonNull<NodeCell> {
+    NonNull::from(node.cell())
+}
+
+/// The event listener list and the event handler map of an event target.
+pub struct SavedEventTarget {
+    pub listeners: Vec<EventListenerRef>,
+    pub handlers: Vec<SavedEventHandler>,
+}
+
+/// What script added to an event target, or None if script of another world did.
+pub fn saved_event_target(cx: impl OnMainThread, target: &EventTargetCell) -> Option<SavedEventTarget> {
+    let target = event_target(cx, target);
+    Some(SavedEventTarget {
+        listeners: saved_event_listeners(&target),
+        handlers: saved_event_handlers(&target)?,
+    })
+}
+
+/// Gives an event target the listeners and handlers of a saved one, in place of those that making it gave it.
+pub fn restore_event_target(cx: impl OnMainThread, target: &EventTargetCell, saved: SavedEventTarget) {
+    let mut main_thread = main_thread(cx);
+    let target = EventTargetRef::from_cell(target, &main_thread);
+    forget_event_listeners(&target);
+    restore_event_handlers(&target, saved.handlers);
+    for listener in saved.listeners {
+        append_event_listener(&mut main_thread, target, listener);
+    }
+}
+
+/// The types that LibGC tells the cells of nodes made in Rust from others by, see gc_allocator_create().
+static TYPES_OF_NODES: std::sync::RwLock<Vec<usize>> = std::sync::RwLock::new(Vec::new());
+
+pub(super) fn remember_type_of_nodes(foreign_type: *const core::ffi::c_void) {
+    let mut types = TYPES_OF_NODES.write().expect("nothing panics with the lock");
+    if let Err(index) = types.binary_search(&foreign_type.addr()) {
+        types.insert(index, foreign_type.addr());
+    }
+}
+
+/// The node whose cell starts at `cell`, if it is one. `foreign_type` is the one LibGC has for the block of the cell, or
+/// null for a cell of a C++ class.
+///
+/// # Safety
+///
+/// The cell must be live.
+pub unsafe fn node_of_cell(
+    cell: NonNull<core::ffi::c_void>,
+    foreign_type: *const core::ffi::c_void,
+) -> Option<NodeRef> {
+    let is_made_in_rust = TYPES_OF_NODES
+        .read()
+        .expect("nothing panics with the lock")
+        .binary_search(&foreign_type.addr())
+        .is_ok();
+    // SAFETY: The caller has a live cell, and the header of every cell of a C++ class has the class of a node or NotANode.
+    unsafe {
+        if !is_made_in_rust && !(foreign_type.is_null() && NodeClassId::of_cell(cell.as_ptr()).is_a(NodeClassId::Node))
+        {
+            return None;
+        }
+        Some(NodeRef::from_cell_unchecked(cell.cast()))
+    }
+}
+
+/// What the root of a tree is, without its attributes if it is an element.
+pub fn describe_root(cx: impl OnMainThread, root: &NodeCell) -> SavedNode {
+    if describes_an_element(root) {
+        return SavedNode::Text(Utf16String::default());
+    }
+    describe_node(cx, root)
+}
+
+pub fn is_user_agent_shadow_root(root: NodeRef) -> bool {
+    root.is_user_agent_internal_shadow_root()
+}
+
+/// https://dom.spec.whatwg.org/#shadowroot
+pub struct SavedShadowRoot {
+    pub closed: bool,
+    pub slot_assignment_is_manual: bool,
+    pub flags: ShadowRootFlags,
+    pub has_registry_of_its_own: bool,
+}
+
+pub fn saved_shadow_root(root: NodeRef) -> SavedShadowRoot {
+    let core = core_of(&root);
+    let has = |flag| core.flags() & flag != 0;
+    SavedShadowRoot {
+        closed: root.is_closed_shadow_root(),
+        slot_assignment_is_manual: core.slot_assignment() == SLOT_ASSIGNMENT_MANUAL,
+        flags: ShadowRootFlags(core.flags()),
+        has_registry_of_its_own: has(SHADOW_ROOT_KEEP_CUSTOM_ELEMENT_REGISTRY_NULL)
+            || look_up_a_custom_element_registry(root) != CustomElementRegistry::of_document(root.document()),
+    }
+}
+
+/// Attaches a shadow root without children to a new element.
+pub fn make_shadow_root(cx: impl OnMainThread, host: &NodeCell, saved: &SavedShadowRoot) -> Option<NodeRef> {
+    let (mut main_thread, host) = main_thread_and_node(cx, host);
+    let options = AttachShadowRootOptions {
+        closed: saved.closed,
+        delegates_focus: saved.flags.0 & SHADOW_ROOT_DELEGATES_FOCUS != 0,
+        serializable: saved.flags.0 & SHADOW_ROOT_SERIALIZABLE != 0,
+        slot_assignment: if saved.slot_assignment_is_manual {
+            SLOT_ASSIGNMENT_MANUAL
+        } else {
+            SLOT_ASSIGNMENT_NAMED
+        },
+        clonable: saved.flags.0 & SHADOW_ROOT_CLONABLE != 0,
+        registry: CustomElementRegistry::of_document(host.document()),
+    };
+    attach_a_shadow_root(&mut main_thread, host, &options).ok()?;
+    let root = host.shadow_root()?;
+    // NB: The options have the others.
+    let set_later = SHADOW_ROOT_DECLARATIVE | SHADOW_ROOT_AVAILABLE_TO_ELEMENT_INTERNALS;
+    core_of(&root).add_flags(saved.flags.0 & set_later);
+    Some(root)
+}
+
+/// What the document is in the middle of, by name, that a file has no room for.
+pub fn what_keeps_document_from_a_snapshot(cx: impl OnMainThread, document: &NodeCell) -> Option<&'static str> {
+    let document = node(cx, document);
+    let core = document.document_core();
+    if !core.custom_element_registry_is_global() {
+        return Some("a document with a scoped custom element registry");
+    }
+    if core.has_lifecycle_flag(super::node_core::DocumentLifecycleFlag::WillDeclarativelyRefresh) {
+        return Some("a refresh of the page that is still to come");
+    }
+    if core.flags() & super::node_core::DOCUMENT_IS_HTML_DOCUMENT == 0 {
+        return Some("a document of XML");
+    }
+    None
+}
+
+fn describes_an_element(cell: &NodeCell) -> bool {
+    // SAFETY: The reference is to a live node.
+    unsafe { NodeRef::from_cell_unchecked(NonNull::from(cell)) }.is_element()
+}
+
+/// The flags of a text control, whose word input and textarea elements use differently.
+#[derive(Clone, Copy, libsnapshot_rust::Snapshot)]
+pub enum TextControlFlagsOf {
+    #[snapshot("input")]
+    Input(#[snapshot("flags")] InputFlags),
+    #[snapshot("textarea")]
+    TextArea(#[snapshot("flags")] TextAreaFlags),
+}
+
+/// The value and the flags of an input or textarea element.
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html
+pub struct SavedTextControl {
+    pub value: Utf16String,
+    pub flags: TextControlFlagsOf,
+    /// Of a textarea element with an edit that no change event has committed yet.
+    pub value_before_first_user_edit: Option<Utf16String>,
+    pub selection_direction: u8,
+    pub selection_anchor: u32,
+    pub selection_focus: u32,
+}
+
+pub fn saved_text_control(cx: impl OnMainThread, element: &NodeCell) -> Option<SavedTextControl> {
+    let element = node(cx, element);
+    if !is_text_control(&element) {
+        return None;
+    }
+    let core = text_control_core(&element);
+    let is_text_area = element.class_id().is_a(NodeClassId::HTMLTextAreaElement);
+    Some(SavedTextControl {
+        value: core.value.to_utf16_string(),
+        flags: if is_text_area {
+            TextControlFlagsOf::TextArea(TextAreaFlags(core.flags.get()))
+        } else {
+            TextControlFlagsOf::Input(InputFlags(core.flags.get()))
+        },
+        value_before_first_user_edit: is_text_area
+            .then(|| html_text_area_element::value_before_first_user_edit(element))
+            .flatten(),
+        selection_direction: core.selection_direction.get(),
+        selection_anchor: core.selection_start.get(),
+        selection_focus: core.selection_end.get(),
+    })
+}
+
+/// Gives the control of a loaded page its value and flags as they were, without sanitizing the value or telling anybody
+/// but what shows it. Returns false if the file has the state of another control.
+pub fn restore_text_control(cx: impl OnMainThread, element: &NodeCell, saved: SavedTextControl) -> bool {
+    let element = node(cx, element);
+    let core = text_control_core(&element);
+    let is_text_area = element.class_id().is_a(NodeClassId::HTMLTextAreaElement);
+    if let Some(value) = saved.value_before_first_user_edit {
+        if !is_text_area {
+            return false;
+        }
+        html_text_area_element::record_user_edit(element, &value);
+    }
+    match saved.flags {
+        TextControlFlagsOf::Input(flags) if !is_text_area => flags.put_into(&core.flags),
+        TextControlFlagsOf::TextArea(flags) if is_text_area => flags.put_into(&core.flags),
+        _ => return false,
+    }
+    // SAFETY: Nothing borrows the value of the control.
+    drop(unsafe { core.value.replace(saved.value) });
+    core.selection_direction.set(saved.selection_direction);
+    core.selection_start.set(saved.selection_anchor);
+    core.selection_end.set(saved.selection_focus);
+    true
+}
+
+pub fn is_option(node: NodeRef) -> bool {
+    option::is_option(node)
+}
+
+/// The flags of an option, and a number that orders options by when they were last selected.
+pub fn saved_option(option: NodeRef) -> (OptionFlags, u64) {
+    let selectedness = if option::selectedness(option) {
+        OPTION_SELECTEDNESS
+    } else {
+        0
+    };
+    let dirtiness = if option::dirtiness(option) { OPTION_DIRTINESS } else { 0 };
+    (
+        OptionFlags(selectedness | dirtiness),
+        option::selectedness_update_index(option),
+    )
+}
+
+pub fn restore_option(cx: impl OnMainThread, option: &NodeCell, OptionFlags(flags): OptionFlags) {
+    let (mut main_thread, option) = main_thread_and_node(cx, option);
+    option::set_selectedness(&mut main_thread, option, flags & OPTION_SELECTEDNESS != 0);
+    option::set_dirtiness(option, flags & OPTION_DIRTINESS != 0);
+    option::update_selection_label(&mut main_thread, option);
+}
+
+pub use crate::html::script::{SavedScript, ScriptFlags};
+
+/// The state of a script element, or what it is in the middle of. None for other elements.
+pub fn saved_script(cx: impl OnMainThread, element: &NodeCell) -> Option<Result<SavedScript, &'static str>> {
+    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    if !is_script(element) {
+        return None;
+    }
+    Some(script::saved_script(&mut main_thread, element))
+}
+
+pub fn restore_script(cx: impl OnMainThread, element: &NodeCell, saved: SavedScript) -> bool {
+    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    script::restore_script(&mut main_thread, element, saved)
+}
+
+fn is_script(element: NodeRef) -> bool {
+    element.class_id().is_a(NodeClassId::HTMLScriptElement) || element.class_id().is_a(NodeClassId::SVGScriptElement)
+}
+
+/// A style sheet, without its rules.
+pub struct SavedSheet {
+    pub location: Option<Utf16String>,
+    pub base_url: Option<Utf16String>,
+    pub media_text: Utf16String,
+    pub flags: FlagsOf<NativeStyleSheetFlag>,
+}
+
+/// What a link or style element knows of its style sheet.
+pub struct SavedSheetOwner {
+    /// Of a link element.
+    pub link_flags: Option<LinkFlags>,
+    pub has_sheet: bool,
+}
+
+unsafe extern "C" {
+    fn web_page_snapshot_describe_style_sheet(
+        companion: *const core::ffi::c_void,
+        location: *mut usize,
+        base_url: *mut usize,
+    );
+    fn web_page_snapshot_make_style_sheet(
+        document: super::node_ref::RawNodeRef,
+        text: usize,
+        location: Option<&RustUrl>,
+        base_url: Option<&RustUrl>,
+    ) -> NonNull<core::ffi::c_void>;
+}
+
+fn is_link_or_style(element: NodeRef) -> bool {
+    element.class_id().is_a(NodeClassId::HTMLLinkElement) || is_style_element_class(element.class_id())
+}
+
+/// The sheet of a link or style element, or None for other elements. An error says what keeps it from being saved.
+pub fn saved_sheet_owner(cx: impl OnMainThread, element: &NodeCell) -> Option<Result<SavedSheetOwner, &'static str>> {
+    let element = node(cx, element);
+    if !is_link_or_style(element) {
+        return None;
+    }
+    let (sheet, link_flags) = if element.class_id().is_a(NodeClassId::HTMLLinkElement) {
+        let saved = link::saved_link(element);
+        if let Some(busy) = saved.busy {
+            return Some(Err(busy));
+        }
+        (saved.sheet, Some(saved.flags))
+    } else {
+        (style_element::saved_sheet(element), None)
+    };
+    Some(Ok(SavedSheetOwner {
+        link_flags,
+        has_sheet: sheet.is_some(),
+    }))
+}
+
+/// A sheet without its rules, or what of it a file has no place for.
+pub fn saved_sheet(sheet: &NativeStyleSheet) -> Result<SavedSheet, &'static str> {
+    if sheet.has_imports() {
+        return Err("a style sheet with @import");
+    }
+    let (location, base_url) = location_and_base_url_of_sheet(sheet);
+    Ok(SavedSheet {
+        location,
+        base_url,
+        media_text: sheet.media().media_text(),
+        flags: FlagsOf::new(sheet.flags()),
+    })
+}
+
+pub fn location_and_base_url_of_sheet(sheet: &NativeStyleSheet) -> (Option<Utf16String>, Option<Utf16String>) {
+    let (mut location, mut base_url) = (0, 0);
+    // SAFETY: The sheet has a live companion, and the strings that C++ hands over are taken once.
+    unsafe {
+        web_page_snapshot_describe_style_sheet(sheet.companion(), &raw mut location, &raw mut base_url);
+        let take = |raw: usize| (raw != 0).then(|| Utf16String::from_raw_owned(raw));
+        (take(location), take(base_url))
+    }
+}
+
+/// The text that a style element's sheet is made from, if the sheet is that of its children.
+pub fn child_text(cx: impl OnMainThread, element: &NodeCell) -> Utf16String {
+    let (main_thread, element) = main_thread_and_node(cx, element);
+    crate::dom::queries::child_text_content(&main_thread, element)
+}
+
+/// Parses the sheet of a link or style element, which attach_sheet() gives to the element. None if a URL is none.
+pub fn make_sheet(
+    cx: impl OnMainThread,
+    element: &NodeCell,
+    saved: &SavedSheet,
+    text: &Utf16String,
+) -> Option<ScopeSheet> {
+    let element = node(cx, element);
+    let parse = |url: &Option<Utf16String>| match url {
+        None => Some(None),
+        Some(url) => liburl_rust::basic_parse(
+            &String::from_utf16_lossy(&url.to_utf16()),
+            liburl_rust::BasicParseOptions::new(),
+        )
+        .map(Some),
+    };
+    let (location, base_url) = (parse(&saved.location)?, parse(&saved.base_url)?);
+    // SAFETY: The document is live, the strings and URLs are lent for the call, and C++ returns a live sheet with a
+    //         reference to its state, which the caller takes over.
+    let sheet = unsafe {
+        let sheet = web_page_snapshot_make_style_sheet(
+            element.document(),
+            text.raw_identity(),
+            location.as_ref().map(RustUrl::from_url).as_ref(),
+            base_url.as_ref().map(RustUrl::from_url).as_ref(),
+        );
+        ScopeSheet::adopt(sheet.cast::<NativeStyleSheet>().as_ref())
+    };
+    let native = sheet.retained();
+    native.media().set_media_text(saved.media_text.as_units());
+    for flag in [
+        NativeStyleSheetFlag::Alternate,
+        NativeStyleSheetFlag::Disabled,
+        NativeStyleSheetFlag::OriginClean,
+    ] {
+        native.set_flag(flag, saved.flags.word & flag as u8 != 0);
+    }
+    Some(sheet)
+}
+
+/// Gives a link or style element what it knows of its sheet, and the sheet, once it is in its document. Fetches nothing.
+pub fn restore_sheet_owner(
+    cx: impl OnMainThread,
+    element: &NodeCell,
+    saved: &SavedSheetOwner,
+    sheet: Option<&NativeStyleSheet>,
+) {
+    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    let is_link = element.class_id().is_a(NodeClassId::HTMLLinkElement);
+    if let Some(flags) = saved.link_flags.filter(|_| is_link) {
+        link::restore_link(element, flags);
+    }
+    let Some(sheet) = sheet else {
+        return;
+    };
+    let has = |flag| sheet.flag(flag);
+    let (media_text, disabled) = (sheet.media().media_text(), has(NativeStyleSheetFlag::Disabled));
+    let (alternate, origin_clean) = (
+        has(NativeStyleSheetFlag::Alternate),
+        has(NativeStyleSheetFlag::OriginClean),
+    );
+    if is_link {
+        link::restore_sheet(element, ScopeSheet::new(sheet), origin_clean);
+    } else {
+        style_element::restore_sheet(&mut main_thread, element, ScopeSheet::new(sheet));
+    }
+    // NB: The element gives its sheet its own media and flags, which script may have changed since.
+    // SAFETY: The steps run on the main thread.
+    let cx = unsafe { OnMainThreadByContract::new() };
+    if sheet.media().media_text() != media_text {
+        sheet.media().set_media_text(media_text.as_units());
+        sheet_input::media_changed(cx, sheet, false);
+    }
+    sheet.set_flag(NativeStyleSheetFlag::Alternate, alternate);
+    if has(NativeStyleSheetFlag::Disabled) != disabled {
+        sheet_input::set_disabled(cx, sheet, disabled);
+    }
+}
+
+/// The object of an interface implemented in Rust that owns the event target, if one does.
+pub fn owner_of_event_target(cx: impl OnMainThread, target: &EventTargetCell) -> Option<NonNull<core::ffi::c_void>> {
+    let target = event_target(cx, target);
+    if target.core().flags() & EVENT_TARGET_IS_RUST_EVENT_TARGET == 0 {
+        return None;
+    }
+    // SAFETY: The flag says that the event target is one that an object of Rust owns.
+    Some(unsafe { RustEventTargetCore::of(NonNull::from(target.cell()).cast()) }.owner())
+}
+
+/// The start and the end of a range.
+pub fn saved_range(cx: impl OnMainThread, range: &RangeCore) -> ((NodeRef, u32), (NodeRef, u32)) {
+    let _ = cx;
+    // SAFETY: A range keeps its nodes alive.
+    unsafe {
+        (
+            (NodeRef::from_pointer(range.start_container()), range.start_offset()),
+            (NodeRef::from_pointer(range.end_container()), range.end_offset()),
+        )
+    }
+}
+
+const SELECTION_DIRECTIONS: [(SelectionDirection, &str); 3] = [
+    (SelectionDirection::Forwards, "forwards"),
+    (SelectionDirection::Backwards, "backwards"),
+    (SelectionDirection::Directionless, "directionless"),
+];
+
+/// The range of a selection, whether it spans trees, and its direction.
+pub fn saved_selection(selection: &SelectionCore) -> (Option<NonNull<RangeCell>>, bool, &'static str) {
+    let direction = selection.direction();
+    let name = SELECTION_DIRECTIONS.iter().find(|(value, _)| *value == direction);
+    (
+        selection.range(),
+        selection.has_composed_range(),
+        name.expect("every direction has a name").1,
+    )
+}
+
+pub fn restore_selection_range(cx: impl OnMainThread, selection: &SelectionCore, range: Option<NonNull<RangeCell>>) {
+    selection.restore_range(&mut main_thread(cx), range);
+}
+
+pub fn restore_selection_direction(selection: &SelectionCore, direction: &str) -> bool {
+    let Some((direction, _)) = SELECTION_DIRECTIONS.iter().find(|(_, name)| *name == direction) else {
+        return false;
+    };
+    selection.restore_direction(*direction);
+    true
+}
+
+/// The cell of the document's Selection object.
+pub fn selection_of(cx: impl OnMainThread, document: &NodeCell) -> Option<NonNull<core::ffi::c_void>> {
+    node(cx, document).document_core().selection_cell()
+}
+
+/// The cell of the document's CustomElementRegistry object.
+pub fn custom_element_registry_of(cx: impl OnMainThread, document: &NodeCell) -> Option<NonNull<core::ffi::c_void>> {
+    CustomElementRegistry::of_document(node(cx, document)).map(CustomElementRegistry::cell)
+}
+
+pub use super::mutation_observers::SavedRegisteredObserver;
+
+/// The registered observer list of a node, or what of it a file cannot have.
+pub fn saved_registered_observers(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+) -> Result<Vec<SavedRegisteredObserver>, &'static str> {
+    mutation_observers::saved_registered_observers(node(cx, this))
+}
+
+pub fn restore_registered_observer(cx: impl OnMainThread, this: &NodeCell, saved: SavedRegisteredObserver) {
+    let (mut main_thread, node) = main_thread_and_node(cx, this);
+    mutation_observers::restore_registered_observer(&mut main_thread, node, saved);
+}
+
+/// Whether an element has custom element reactions that are still to be invoked.
+pub fn has_reactions(cx: impl OnMainThread, element: &NodeCell) -> bool {
+    crate::html::custom_element_reactions::has_reactions(node(cx, element))
+}
+
+/// The cell of the custom element definition of an element.
+pub fn custom_element_definition_of(cx: impl OnMainThread, element: &NodeCell) -> Option<NonNull<core::ffi::c_void>> {
+    custom_element_definition(node(cx, element)).map(CustomElementDefinition::cell)
+}
+
+pub fn restore_custom_element(
+    cx: impl OnMainThread,
+    element: &NodeCell,
+    state: CustomElementState,
+    definition: Option<NonNull<core::ffi::c_void>>,
+) {
+    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    // SAFETY: The caller passes a live definition.
+    let definition = definition.map(|definition| unsafe { CustomElementDefinition::from_cell(definition) });
+    set_custom_element_definition(&mut main_thread, element, definition);
+    set_custom_element_state(&mut main_thread, element, state);
+}
+
+unsafe extern "C" {
+    fn web_page_snapshot_document_state(
+        document: super::node_ref::RawNodeRef,
+        quirks_mode: &mut u8,
+        scroll_x: &mut i32,
+        scroll_y: &mut i32,
+    );
+    fn web_page_snapshot_restore_document_state(
+        document: super::node_ref::RawNodeRef,
+        quirks_mode: u8,
+        scroll_x: i32,
+        scroll_y: i32,
+    );
+}
+
+/// The state of a document that is not in its nodes.
+/// https://dom.spec.whatwg.org/#document
+pub struct SavedDocument {
+    /// "no-quirks", "limited-quirks" or "quirks".
+    pub mode: &'static str,
+    pub encoding: Utf16String,
+    pub referrer: Utf16String,
+    /// The raw value of the scroll position of the viewport.
+    pub viewport_scroll_offset: (i32, i32),
+    pub focused_area: Option<NodeRef>,
+    /// What moved the focus last.
+    pub focus_trigger: &'static str,
+    pub flags: SavedDocumentFlags,
+}
+
+pub const DOCUMENT_MODES: [&str; 3] = ["no-quirks", "limited-quirks", "quirks"];
+
+pub fn saved_document(cx: impl OnMainThread, document: &NodeCell) -> SavedDocument {
+    let document = node(cx, document);
+    let (mut quirks_mode, mut scroll_x, mut scroll_y) = (0, 0, 0);
+    // SAFETY: The document is live.
+    unsafe {
+        web_page_snapshot_document_state(document, &mut quirks_mode, &mut scroll_x, &mut scroll_y);
+    }
+    let core = document.document_core();
+    SavedDocument {
+        mode: DOCUMENT_MODES[usize::from(quirks_mode)],
+        encoding: Utf16String::from_utf8(document.document_object().encoding_or_default()),
+        referrer: core.referrer().to_utf16_string(),
+        viewport_scroll_offset: (scroll_x, scroll_y),
+        focused_area: core.focused_area(),
+        focus_trigger: focus::last_focus_trigger_name(document),
+        flags: core.saved_flags(),
+    }
+}
+
+/// Gives the document of a loaded page its mode, which the nodes that are made next depend on.
+pub use super::node_core::SavedDocumentFlags;
+
+pub fn restore_document_flags(cx: impl OnMainThread, document: &NodeCell, flags: SavedDocumentFlags) {
+    node(cx, document).document_core().restore_flags(flags);
+}
+
+pub fn restore_document(cx: impl OnMainThread, document: &NodeCell, mode: &str, offset: (i32, i32)) -> bool {
+    let document = node(cx, document);
+    let Some(mode) = DOCUMENT_MODES.iter().position(|name| *name == mode) else {
+        return false;
+    };
+    // SAFETY: The document is live.
+    unsafe { web_page_snapshot_restore_document_state(document, mode as u8, offset.0, offset.1) };
+    true
+}
+
+/// Focuses the element that had the focus, without events.
+pub fn restore_focus(cx: impl OnMainThread, document: &NodeCell, focused_area: NodeRef, trigger: &str) -> bool {
+    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    focus::set_focused_area(&mut main_thread, document, Some(focused_area), true);
+    focus::restore_last_focus_trigger(&mut main_thread, document, trigger)
+}
+
+/// The raw value of what an element has scrolled to.
+pub fn element_scroll_offset(cx: impl OnMainThread, element: &NodeCell) -> (i32, i32) {
+    let offset = cssom_view::element_scroll_offset(node(cx, element));
+    (offset.x.raw_value(), offset.y.raw_value())
+}
+
+pub fn restore_element_scroll_offset(cx: impl OnMainThread, element: &NodeCell, offset: (i32, i32)) {
+    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    cssom_view::restore_element_scroll_offset(&mut main_thread, element, offset);
+}
+
+pub fn restore_document_encoding(cx: impl OnMainThread, document: &NodeCell, encoding: &Utf16String) {
+    node(cx, document).document_core().set_encoding(encoding.clone());
+}
+
+/// The classes of elements that hold state of their own which a page snapshot has, or that hold none that is lost. An
+/// element with a payload of another class is refused.
+fn class_with_state_is_known(class: NodeClassId) -> bool {
+    use NodeClassId as Class;
+    matches!(
+        class,
+        Class::HTMLAnchorElement
+            | Class::HTMLAreaElement
+            | Class::HTMLDetailsElement
+            | Class::HTMLFormElement
+            | Class::HTMLImageElement
+            | Class::HTMLInputElement
+            | Class::HTMLLinkElement
+            | Class::HTMLMeterElement
+            | Class::HTMLOptionElement
+            | Class::HTMLProgressElement
+            | Class::HTMLScriptElement
+            | Class::HTMLSelectElement
+            | Class::HTMLSlotElement
+            | Class::HTMLStyleElement
+            | Class::HTMLTemplateElement
+            | Class::HTMLTextAreaElement
+    )
+}
+
+/// Names the state of a node that a page snapshot has no place for.
+pub fn what_a_snapshot_lacks(cx: impl OnMainThread, this: &NodeCell) -> Vec<&'static str> {
+    use NodeClassId as Class;
+    let (main_thread, node) = main_thread_and_node(cx, this);
+    let mut lacks = Vec::new();
+    super::rare_extras::what_a_snapshot_lacks_of_extras(node, &mut lacks);
+    let class = node.class_id();
+    if !node.is_element() || class_with_state_is_known(class) {
+        return lacks;
+    }
+    if class.is_a(Class::HTMLMediaElement) {
+        lacks.extend(crate::html::media::saved_media(node).err());
+    } else if class == Class::HTMLDialogElement {
+        if crate::html::dialog::is_modal(node) || !crate::html::dialog::return_value(node).is_empty() {
+            lacks.push("a dialog that is modal or has a return value");
+        }
+    } else if class == Class::HTMLOutputElement {
+        if crate::html::output::has_default_value_override(node) {
+            lacks.push("an output element whose value script set");
+        }
+    } else if class == Class::HTMLIFrameElement {
+        // NB: One without a navigable is not in a document.
+    } else if class.is_a(Class::SVGAnimationElement) {
+        lacks.push("an SVG animation");
+    } else if super::element_steps::has_payload(class) {
+        lacks.push("an object, embed, frame, track or marquee element");
+    }
+    let _ = main_thread;
+    lacks
+}
+
+pub fn is_template(node: NodeRef) -> bool {
+    node.class_id() == NodeClassId::HTMLTemplateElement
+}
+
+/// The contents of a template element, and the document that owns them.
+pub fn template_contents(cx: impl OnMainThread, template: &NodeCell) -> NodeRef {
+    crate::html::template::template_contents(node(cx, template))
+}
+
+/// The state of the image of an img element: whether the page has had its load or error event. None for other elements.
+pub fn saved_image(cx: impl OnMainThread, element: &NodeCell) -> Option<Result<bool, &'static str>> {
+    let element = node(cx, element);
+    if element.class_id() != NodeClassId::HTMLImageElement {
+        return None;
+    }
+    let (is_done, busy) = crate::html::image::saved_image(element);
+    Some(busy.map_or(Ok(is_done), Err))
+}
+
+pub fn restore_image(cx: impl OnMainThread, element: &NodeCell, has_had_its_event: bool) {
+    crate::html::image::restore_image(node(cx, element), has_had_its_event);
+}
+
+/// The [[CryptographicNonce]] of an element if its attribute does not say it.
+pub fn nonce_to_save(cx: impl OnMainThread, element: &NodeCell) -> Option<Utf16String> {
+    let (_, element) = main_thread_and_node(cx, element);
+    let nonce = crate::html::html_or_svg_element::nonce(element);
+    let core = element.element_core()?;
+    let is_in_attribute = core.attributes().iter().any(|attribute| {
+        attribute.name().parts().local_name().raw_identity() == ak::fly_string_raw!("nonce")
+            && attribute.value().to_utf16_string() == nonce
+    });
+    (!nonce.is_empty() && !is_in_attribute).then_some(nonce)
+}
+
+pub fn restore_nonce(cx: impl OnMainThread, element: &NodeCell, nonce: Utf16String) {
+    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    crate::html::html_or_svg_element::set_nonce(&mut main_thread, element, nonce);
+}
+
+pub fn custom_validity_message(cx: impl OnMainThread, element: &NodeCell) -> Option<Utf16String> {
+    crate::html::constraint_validation::custom_validity_error_message(node(cx, element))
+}
+
+pub fn restore_custom_validity_message(cx: impl OnMainThread, element: &NodeCell, message: &Utf16String) {
+    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    crate::html::constraint_validation::set_custom_validity(&mut main_thread, element, &message.to_utf16());
+}
+
+/// The form owner of an element that the algorithm would not find again.
+pub fn form_owner_to_save(cx: impl OnMainThread, element: &NodeCell) -> Option<Option<NodeRef>> {
+    crate::html::form_owner::form_owner_to_save(node(cx, element))
+}
+
+pub fn restore_form_owner(cx: impl OnMainThread, element: &NodeCell, owner: Option<NodeRef>) {
+    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    crate::html::form_owner::restore_form_owner(&mut main_thread, element, owner);
+}
+
+/// The cell of the ElementInternals of an element.
+pub fn attached_internals(cx: impl OnMainThread, element: &NodeCell) -> Option<NonNull<core::ffi::c_void>> {
+    super::rare_extras::rare_extras(node(cx, element))?
+        .rarer()?
+        .attached_internals
+        .get()
+}
+
+pub fn restore_attached_internals(cx: impl OnMainThread, element: &NodeCell, internals: NonNull<core::ffi::c_void>) {
+    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    super::rare_extras::ensure_rare_extras(&mut main_thread, element)
+        .ensure_rarer()
+        .attached_internals
+        .set(internals);
+}
+
+/// The document that has the contents of the templates of `document`.
+pub fn document_of_template_contents(cx: impl OnMainThread, document: &NodeCell) -> NodeRef {
+    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    super::hooks::appropriate_template_contents_owner_document(&mut main_thread, document)
+}
+
+/// Whether `document` is an HTML document that nothing shows, as DOMImplementation makes them.
+pub fn is_html_document_without_window(cx: impl OnMainThread, document: &NodeCell) -> bool {
+    let document = node(cx, document);
+    let core = document.document_core();
+    !core.has_browsing_context() && core.flags() & super::node_core::DOCUMENT_IS_HTML_DOCUMENT != 0
+}
+
+pub fn restore_document_url(cx: impl OnMainThread, document: &NodeCell, url: liburl_rust::Url) {
+    node(cx, document).document_core().url.set(std::rc::Rc::new(url));
+}
+
+/// The shadow root of an element, unless the user agent made it for itself.
+pub fn shadow_root_of_page(node: NodeRef) -> Option<NodeRef> {
+    node.shadow_root().filter(|root| !is_user_agent_shadow_root(*root))
+}
+
+pub fn has_style_attribute_without_effect(cx: impl OnMainThread, element: &NodeCell) -> bool {
+    super::element::has_style_attribute_without_effect(node(cx, element))
+}
+
+pub fn drop_declarations_of_style_attribute(cx: impl OnMainThread, element: &NodeCell) {
+    super::element::drop_declarations_of_style_attribute(node(cx, element));
+}
+
+/// The document that an iframe element of this process shows.
+pub fn content_document_of_frame(cx: impl OnMainThread, element: &NodeCell) -> Option<NodeRef> {
+    let element = node(cx, element);
+    if element.class_id() != NodeClassId::HTMLIFrameElement {
+        return None;
+    }
+    crate::html::navigable_container::content_navigable(element)?
+        .as_local()?
+        .active_document()
+}
+
+/// The element whose frame shows the document.
+pub fn container_of_document(cx: impl OnMainThread, document: &NodeCell) -> Option<NodeRef> {
+    crate::html::navigable_container::container_of_node_navigable(node(cx, document))
+}
+
+pub fn name_of_frame(element: NodeRef) -> Option<Utf16String> {
+    let mut attributes = element.element_core()?.attributes().iter();
+    let name = attributes.find(|attribute| {
+        let name = attribute.name().parts();
+        name.namespace().is_none() && name.local_name().raw_identity() == ak::fly_string_raw!("name")
+    })?;
+    Some(name.value().to_utf16_string())
+}
+
+/// Makes an iframe element with a window, and returns both. A frame that is gone only has a document with a window.
+pub fn make_frame(
+    cx: impl OnMainThread,
+    parent: &NodeCell,
+    name: Option<&Utf16String>,
+    is_gone: bool,
+) -> (NodeRef, NodeRef) {
+    let (mut main_thread, parent) = main_thread_and_node(cx, parent);
+    let main_thread = &mut main_thread;
+    let local_name = Utf16FlyString::from_utf8("iframe");
+    let element = with_qualified_name(
+        main_thread,
+        &local_name,
+        None,
+        Some(&namespace::HTML),
+        |main_thread, name| {
+            let registry = ElementRegistry::of_document(parent);
+            create_an_uncustomized_element(
+                main_thread,
+                parent,
+                NodeClassId::HTMLIFrameElement.into(),
+                name,
+                registry,
+            )
+        },
+    );
+    if let Some(name) = name {
+        let attribute = SavedAttribute {
+            namespace: None,
+            prefix: None,
+            local_name: Utf16FlyString::from_utf8("name"),
+            value: name.clone(),
+        };
+        set_attributes(main_thread, element, vec![attribute]);
+    }
+    let document = crate::html::navigable_container::make_window_of_loaded_frame(main_thread, element, !is_gone);
+    (element, document)
+}
+
+pub fn remove_all_children(cx: impl OnMainThread, parent: &NodeCell) {
+    let (mut main_thread, parent) = main_thread_and_node(cx, parent);
+    while let Some(child) = parent.first_child() {
+        super::remove::remove(&mut main_thread, child, true);
+    }
+}

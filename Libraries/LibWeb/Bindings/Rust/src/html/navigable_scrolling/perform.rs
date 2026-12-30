@@ -1158,6 +1158,10 @@ pub(crate) struct ViewportScrolled {
 }
 
 impl WaitForAllCallbacks for ViewportScrolled {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
     fn success(&self, vm: &Vm) {
         let Self { scroll_promise } = *self;
         scroll_promise.resolve(vm, Value::UNDEFINED);

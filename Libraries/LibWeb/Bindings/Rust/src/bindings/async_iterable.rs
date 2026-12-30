@@ -24,6 +24,7 @@ use crate::bindings::intrinsics::ensure_iterator_prototype_object;
 use crate::bindings::promise::{WebIdlPromise, create_promise};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::StoredPromise;
+use crate::snapshot::prelude::*;
 
 /// What the steps that get the next iteration result fulfill their promise with at the end of the iteration,
 /// https://webidl.spec.whatwg.org/#end-of-iteration
@@ -554,9 +555,11 @@ impl<T: DefaultAsyncIteratorClasses> NativeClosure for ReturnAfterOngoing<T> {
 }
 
 /// Upon fulfillment, create the return iterator result object, https://webidl.spec.whatwg.org/#es-asynchronous-iterator-prototype-object
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
 pub(crate) struct ReturnIterationResult {
+    #[snapshot("realm")]
     realm: Gc<Realm>,
+    #[snapshot("value")]
     value: Value,
 }
 

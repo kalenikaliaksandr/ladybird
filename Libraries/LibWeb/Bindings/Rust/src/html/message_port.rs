@@ -43,6 +43,7 @@ use crate::html::structured_serialize::transfer_record::{PortMessage, TransferRe
 use crate::html::structured_serialize::{
     TransferListEntry, structured_deserialize_with_transfer, structured_serialize_with_transfer,
 };
+use crate::snapshot::prelude::*;
 
 /// The dictionary StructuredSerializeOptions of HTML/MessagePort.idl, whose members the bindings convert.
 pub(crate) struct StructuredSerializeOptions<'vm> {
@@ -962,5 +963,79 @@ impl MessagePortTransport {
             }
         }
         peer_eof
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/web-messaging.html#message-ports, for a port whose other end is on the page.
+#[derive(Snapshot)]
+pub(crate) struct SavedMessagePort {
+    #[snapshot("event target")]
+    event_target: CppEventTarget,
+    #[snapshot("entangled port")]
+    remote_port: Option<Ref<MessagePort>>,
+    #[snapshot("was entangled")]
+    has_ever_been_entangled: bool,
+    #[snapshot("port message queue is enabled")]
+    enabled: bool,
+}
+
+impl SavedInterface for MessagePort {
+    type Saved = SavedMessagePort;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            event_target,
+            realm: _,
+            message_event_target,
+            remote_port,
+            has_been_shipped,
+            has_ever_been_entangled,
+            fail_next_transfer_for_testing: _,
+            transport,
+            port_message_queue,
+            pending_outgoing_messages,
+            message_task_generation: _,
+            should_shutdown_on_enable,
+            enabled,
+            keep_alive: _,
+            detached,
+        } = self;
+        if transport.borrow().is_some()
+            || has_been_shipped.get()
+            || detached.get()
+            || should_shutdown_on_enable.get()
+            || !core::ptr::eq(message_event_target.borrow().cell(), event_target.cell())
+        {
+            writer.refuse("MessagePort: one that is connected to another process or worker");
+        }
+        if !port_message_queue.borrow().is_empty() || !pending_outgoing_messages.borrow().is_empty() {
+            writer.refuse("MessagePort: a message on its way");
+        }
+        SavedMessagePort {
+            event_target: event_target.clone(),
+            remote_port: remote_port.get(),
+            has_ever_been_entangled: has_ever_been_entangled.get(),
+            enabled: enabled.get(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let realm = loader.realm();
+        let this = DeferGc::scope(loader.vm(), |defer_gc| Self::new(defer_gc, realm));
+        this.message_event_target
+            .borrow_mut(loader.vm())
+            .clone_from(&saved.event_target);
+        this.remote_port.set(saved.remote_port);
+        this.has_ever_been_entangled.set(saved.has_ever_been_entangled);
+        this.enabled.set(saved.enabled);
+        Ok(Self {
+            event_target: saved.event_target,
+            ..this
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: created() tells the agent of it.
+        Ok(())
     }
 }

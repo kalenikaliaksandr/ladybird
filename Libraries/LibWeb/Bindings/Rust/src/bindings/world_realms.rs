@@ -207,3 +207,11 @@ pub unsafe extern "C" fn web_bindings_realm_of_wrapper_world_for_window(
         .as_non_null()
         .cast()
 }
+
+/// Lets go of the realm that a Window has in the world, for one that was only made to look at.
+pub(crate) fn forget_realm_of_world(vm: &Vm, principal_realm: Gc<Realm>, world: WrapperWorld) {
+    let data = realm_data(vm, principal_realm);
+    data.world_realms
+        .borrow_mut(vm)
+        .retain(|world_realm| world_realm.world != world);
+}

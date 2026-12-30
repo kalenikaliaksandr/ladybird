@@ -13,7 +13,9 @@ use libjs_rust::api::{Trace, Value, Vm};
 use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
 use crate::bindings::world::{self, BrandedCallContext, StoredValue};
+use crate::performance_timeline::performance_entry::SavedPerformanceEntry;
 use crate::performance_timeline::performance_entry::{AnyPerformanceEntry, PerformanceEntry};
+use crate::snapshot::prelude::*;
 
 // https://w3c.github.io/user-timing/#extensions-performance-interface
 #[derive(Default)]
@@ -67,5 +69,28 @@ impl PerformanceMeasure {
         let any_entry = AnyPerformanceEntry::PerformanceMeasure(entry);
         any_entry.entry().set_object(any_entry);
         entry
+    }
+}
+
+impl SavedInterface for PerformanceMeasure {
+    /// The entry and its detail.
+    type Saved = (SavedPerformanceEntry, StoredValue);
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self { entry, detail } = self;
+        (entry.saved(), *detail)
+    }
+
+    fn from_saved((entry, detail): Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            entry: PerformanceEntry::of_saved(entry),
+            detail,
+        })
+    }
+
+    fn after_load(this: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: The performance timeline is restored with its window.
+        this.entry.set_object(AnyPerformanceEntry::PerformanceMeasure(this));
+        Ok(())
     }
 }

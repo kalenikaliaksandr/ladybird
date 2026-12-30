@@ -21,6 +21,7 @@ use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue};
 use crate::bindings::{Exception, MustNotThrow, WebIdlResult};
 use crate::file_system::file_system_writable_file_stream::FileSystemWritableFileStream;
+use crate::snapshot::prelude::*;
 use crate::streams::abstract_operations::is_non_negative_number;
 use crate::streams::algorithms::{AbortAlgorithm, CloseAlgorithm, SizeAlgorithm, StartAlgorithm, WriteAlgorithm};
 use crate::streams::cross_realm_transform::{
@@ -1070,9 +1071,11 @@ pub(crate) fn writable_stream_update_backpressure(
 }
 
 /// When the abort algorithm settles in WritableStreamFinishErroring, https://streams.spec.whatwg.org/#writable-stream-finish-erroring
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct AbortRequestSettled {
+    #[snapshot("stream")]
     stream: Ref<WritableStream>,
+    #[snapshot("promise")]
     abort_promise: StoredPromise,
 }
 

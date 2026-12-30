@@ -15,6 +15,7 @@ use crate::bindings::callback::{CallbackFunction, TypedCallbackFunction};
 #[cfg(web_idl_bindings)]
 use crate::bindings::conversions::FromJs;
 use crate::bindings::conversions::UsvString;
+use crate::bindings::conversions::{to_dom_string, to_usv_string};
 use crate::bindings::dom_node::DomNode;
 use crate::bindings::interface::{Ref, Wrappable, create_dictionary_object, wrap};
 use crate::bindings::pending_exception::set_pending_exception;
@@ -29,6 +30,7 @@ use crate::html::sanitizer_configuration::{
     SanitizerConfiguration, SanitizerInput, get_a_sanitizer_from_sanitizer_input,
 };
 use crate::html::window_or_worker_global_scope::trusted_types;
+use crate::snapshot::prelude::*;
 use crate::trusted_types::require_trusted_types_for_directive::{
     does_sink_require_trusted_types, should_sink_type_mismatch_violation_be_blocked_by_content_security_policy,
 };
@@ -41,6 +43,7 @@ use crate::trusted_types::trusted_script_url::TrustedScriptURL;
 use crate::trusted_types::trusted_type_policy_factory::{
     HTML_NAMESPACE, SVG_NAMESPACE, get_trusted_type_data_for_attribute,
 };
+use libjs_rust::api::ThrowCompletionOr;
 
 /// https://w3c.github.io/trusted-types/dist/spec/#trusted-type-policy-options
 pub(crate) struct TrustedTypePolicyOptions {
@@ -1000,5 +1003,77 @@ pub unsafe extern "C" fn web_rust_trusted_types_get_trusted_types_compliant_attr
             2
         }
         Err(_) => unreachable!("the Trusted Types algorithms throw only TypeErrors"),
+    }
+}
+
+/// https://w3c.github.io/trusted-types/dist/spec/#trusted-type-policy
+#[derive(Snapshot)]
+pub(crate) struct SavedTrustedTypePolicy {
+    #[snapshot("name")]
+    name: Utf16String,
+    #[snapshot("createHTML")]
+    create_html: Option<CallbackFunction>,
+    #[snapshot("createScript")]
+    create_script: Option<CallbackFunction>,
+    #[snapshot("createScriptURL")]
+    create_script_url: Option<CallbackFunction>,
+    #[snapshot("createParserOptions")]
+    create_parser_options: Option<CallbackFunction>,
+}
+
+impl SavedInterface for TrustedTypePolicy {
+    type Saved = SavedTrustedTypePolicy;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            realm: _,
+            name,
+            create_html,
+            create_script,
+            create_script_url,
+            create_parser_options,
+        } = self;
+        SavedTrustedTypePolicy {
+            name: name.clone(),
+            create_html: create_html.as_ref().map(TypedCallbackFunction::callback_for_snapshot),
+            create_script: create_script.as_ref().map(TypedCallbackFunction::callback_for_snapshot),
+            create_script_url: create_script_url
+                .as_ref()
+                .map(TypedCallbackFunction::callback_for_snapshot),
+            create_parser_options: create_parser_options.clone(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        fn optional_dom_string(vm: &Vm, value: Value) -> ThrowCompletionOr<Option<Utf16String>> {
+            if value.is_nullish() {
+                Ok(None)
+            } else {
+                to_dom_string(vm, value).map(Some)
+            }
+        }
+        fn optional_usv_string(vm: &Vm, value: Value) -> ThrowCompletionOr<Option<UsvString>> {
+            if value.is_nullish() {
+                Ok(None)
+            } else {
+                to_usv_string(vm, value).map(Some)
+            }
+        }
+        let of_strings = |callback| TypedCallbackFunction::from_snapshot(callback, optional_dom_string);
+        Ok(Self {
+            realm: loader.realm(),
+            name: saved.name,
+            create_html: saved.create_html.map(of_strings),
+            create_script: saved.create_script.map(of_strings),
+            create_script_url: saved
+                .create_script_url
+                .map(|callback| TypedCallbackFunction::from_snapshot(callback, optional_usv_string)),
+            create_parser_options: saved.create_parser_options,
+        })
+    }
+
+    fn after_load(_: crate::bindings::interface::Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
+        Ok(())
     }
 }

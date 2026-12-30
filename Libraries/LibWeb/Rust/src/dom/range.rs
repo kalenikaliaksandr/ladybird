@@ -1327,6 +1327,15 @@ fn static_range_is_valid(main_thread: &MainThread<'_>, range: &RangeCore) -> boo
             != RelativeBoundaryPointPosition::After
 }
 
+impl RangeCell {
+    /// Says that the range is that of the selection of a loaded page.
+    pub(crate) fn note_association_with_selection(&self) {
+        self.live_core()
+            .range()
+            .set_flag(RANGE_IS_ASSOCIATED_WITH_SELECTION, true);
+    }
+}
+
 /// Returns whether the range was associated with a selection before.
 pub(crate) fn set_is_associated_with_selection(range: &RangeCell, is_associated: bool) -> bool {
     let core = range.live_core().range();

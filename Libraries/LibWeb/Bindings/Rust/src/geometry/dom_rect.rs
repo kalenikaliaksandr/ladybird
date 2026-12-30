@@ -16,6 +16,7 @@ use crate::bindings::structured_data::{Serializable, SerializationReader, Serial
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::element::CppElement;
+use crate::snapshot::prelude::*;
 
 #[derive(Trace)]
 #[repr(C)]
@@ -175,5 +176,29 @@ impl Serializable for DOMRect {
             rect: deserialize_rect(serialized)?,
             reflection: GcRefCell::new(ViewBoxReflection::None),
         })
+    }
+}
+
+impl SavedInterface for DOMRect {
+    type Saved = <DOMRectReadOnly as SavedInterface>::Saved;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self { rect, reflection } = self;
+        if !matches!(*reflection.borrow(), ViewBoxReflection::None) {
+            writer.refuse("a DOMRect of an SVGAnimatedRect");
+        }
+        rect.to_saved(writer)
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            rect: DOMRectReadOnly::from_saved(saved, loader)?,
+            reflection: GcRefCell::new(ViewBoxReflection::None),
+        })
+    }
+
+    fn after_load(_: crate::bindings::interface::Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
+        Ok(())
     }
 }

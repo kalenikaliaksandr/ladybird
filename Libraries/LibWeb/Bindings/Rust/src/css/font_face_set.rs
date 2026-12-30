@@ -39,6 +39,7 @@ use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValu
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::document::CppDocument;
 use crate::dom::event::EventInit;
+use crate::snapshot::prelude::*;
 
 unsafe extern "C" {
     /// Records with the rendering statistics of `document`, where they are kept, that it waits for `count` fonts.
@@ -793,9 +794,11 @@ impl Setlike for FontFaceSet {
 }
 
 /// When all the promises to load the font faces have settled.
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct FontFacesLoaded {
+    #[snapshot("promise")]
     promise: StoredPromise,
+    #[snapshot("font face list")]
     font_face_list: StoredValue,
 }
 

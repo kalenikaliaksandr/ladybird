@@ -18,6 +18,7 @@ use libweb_rust::dom::node_class::NodeClassId;
 use super::document_resize_observers::{register_resize_observer, unregister_resize_observer};
 use super::element_registrations;
 use super::resize_observation::ResizeObservation;
+use super::resize_observation::SavedResizeObservation;
 use super::resize_observer_entry::ResizeObserverEntry;
 use crate::bindings::WebIdlResult;
 use crate::bindings::callback::CallbackFunction;
@@ -28,6 +29,7 @@ use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::{Ref, Wrappable};
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::document::{CppDocument, WeakCppDocument};
+use crate::snapshot::prelude::*;
 
 unsafe extern "C" {
     /// The serial number of the first rendering update that gathers the resize observations that are made now.
@@ -271,5 +273,93 @@ impl ResizeObserver {
     // https://drafts.csswg.org/resize-observer-1/#resize-observer-callback
     pub(crate) fn invoke_callback(this: Ref<Self>, vm: &Vm, entries: &MarkedVec<'_, Ref<ResizeObserverEntry>>) {
         this.callback.invoke_and_report(vm, this, (entries, this));
+    }
+}
+
+/// https://drafts.csswg.org/resize-observer-1/#resize-observer-interface
+#[derive(Snapshot)]
+pub(crate) struct SavedResizeObserver {
+    #[snapshot("[[callback]]")]
+    callback: CallbackFunction,
+    #[snapshot("[[observationTargets]]")]
+    targets: Vec<SavedResizeObservation>,
+}
+
+impl SavedInterface for ResizeObserver {
+    type Saved = SavedResizeObserver;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            callback,
+            observation_targets,
+            // NB: These are gathered anew in each rendering update.
+            active_targets: _,
+            skipped_targets: _,
+            document: _,
+            is_registered: _,
+        } = self;
+        SavedResizeObserver {
+            callback: callback.clone(),
+            targets: observation_targets
+                .borrow()
+                .iter()
+                .filter_map(|target| target.to_saved())
+                .collect(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let vm = loader.vm();
+        let targets = saved
+            .targets
+            .iter()
+            .map(|target| Rc::new(ResizeObservation::from_saved(vm, target)));
+        Ok(Self {
+            callback: saved.callback,
+            observation_targets: RefCell::new(targets.collect()),
+            active_targets: RefCell::default(),
+            skipped_targets: RefCell::default(),
+            document: RefCell::new(Some(document_of_page(loader).downgrade(vm))),
+            is_registered: Cell::new(false),
+        })
+    }
+
+    fn after_load(this: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        after_insertion(loader, Stage::Observers, move |loader| {
+            let targets: Vec<CppCell> = this
+                .observation_targets
+                .borrow()
+                .iter()
+                .filter_map(|target| target.target())
+                .collect();
+            if !targets.is_empty() {
+                for target in targets {
+                    element_registrations::register_resize_observer(loader.vm(), &target, this);
+                }
+                register_resize_observer(loader.vm(), &document_of_page(loader), this);
+                this.is_registered.set(true);
+            }
+            Ok(())
+        });
+        Ok(())
+    }
+}
+
+named_values!(ResizeObserverBoxOptions {
+    ResizeObserverBoxOptions::BorderBox => "border-box",
+    ResizeObserverBoxOptions::ContentBox => "content-box",
+    ResizeObserverBoxOptions::DevicePixelContentBox => "device-pixel-content-box",
+});
+
+impl ResizeObserver {
+    pub(crate) fn realm_for_snapshot(&self) -> Option<libjs_rust::api::Gc<libjs_rust::api::Realm>> {
+        Some(
+            self.document
+                .borrow()
+                .as_ref()?
+                .get()?
+                .relevant_settings_object()
+                .realm(),
+        )
     }
 }

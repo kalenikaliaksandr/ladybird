@@ -1799,3 +1799,34 @@ pub fn type_matches_destination(type_: Utf16StringUnits<'_>, destination: Option
         || (destination == RequestDestination::Style && essence_is("text", "css"))
         || (destination == RequestDestination::Track && essence_is("text", "vtt"))
 }
+
+/// What a page snapshot has of a link element besides its attributes.
+pub(crate) struct SavedLink {
+    pub(crate) flags: LinkFlags,
+    pub(crate) sheet: Option<Rc<NativeStyleSheet>>,
+    /// Whether the element is in the middle of something, by name.
+    pub(crate) busy: Option<&'static str>,
+}
+
+pub(crate) fn saved_link(link: NodeRef) -> SavedLink {
+    let core = link_core(&link);
+    SavedLink {
+        flags: LinkFlags(core.flags.get()),
+        sheet: core.loaded_style_sheet.get(),
+        busy: if core.has(LINK_STYLE_SHEET_PROCESSING_PENDING) {
+            Some("a style sheet that is still to be loaded")
+        } else if core.style_sheet_kept_while_disabled.is_some() {
+            Some("a link that keeps its sheet while it is disabled")
+        } else {
+            None
+        },
+    }
+}
+
+pub(crate) fn restore_link(link: NodeRef, flags: LinkFlags) {
+    flags.put_into(&link_core(&link).flags);
+}
+
+pub(crate) fn restore_sheet(link: NodeRef, sheet: ScopeSheet, origin_clean: bool) {
+    associate_style_sheet(link, sheet, origin_clean);
+}

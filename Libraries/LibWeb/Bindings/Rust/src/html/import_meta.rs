@@ -19,6 +19,7 @@ use libjs_rust::api::{
 use crate::bindings::cpp_cell::CppCell;
 use crate::html::fetching::{base_url_of_script, resolve_a_module_specifier};
 use crate::html::scripts::javascript_state_of;
+use crate::snapshot::prelude::*;
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#hostgetimportmetaproperties
 pub(crate) fn host_get_import_meta_properties(
@@ -94,8 +95,9 @@ pub(crate) fn host_get_supported_import_attributes(_: &Vm) -> Vec<Utf16String> {
 }
 
 /// Resolve a module specifier relative to the script of import.meta.resolve().
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
 pub(crate) struct ResolveModuleSpecifier {
+    #[snapshot("module script")]
     module_script: CppCell,
 }
 

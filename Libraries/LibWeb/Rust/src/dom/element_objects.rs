@@ -714,6 +714,7 @@ pub unsafe extern "C" fn rust_dom_register_element_objects(hooks: &'static Eleme
 unsafe fn allocator_of_class(type_info: &'static CellTypeInfo, name: &'static str, flags: u32) -> Allocator {
     // SAFETY: The allocator lives for the rest of the process, as the heaps it allocates from may, and the address of the
     //         type info, which lives as long, is unique to the class. Guaranteed by the caller.
+    super::page_snapshot::remember_type_of_nodes(core::ptr::from_ref(type_info).cast());
     let allocator = unsafe { Allocator::new(type_info, name, core::ptr::from_ref(type_info).cast()) };
     if flags & (NODE_OBJECT_PAYLOAD_HAS_EDGES | NODE_OBJECT_PAYLOAD_HAS_EXTERNAL_MEMORY) != 0 {
         // SAFETY: The allocator is live, and no heap allocated from it yet.

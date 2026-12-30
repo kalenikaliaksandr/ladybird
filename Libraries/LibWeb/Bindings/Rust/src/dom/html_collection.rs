@@ -111,3 +111,12 @@ pub(crate) enum AnyHTMLCollection {
     HTMLFormControlsCollection(Ref<HTMLFormControlsCollection>),
     HTMLOptionsCollection(Ref<HTMLOptionsCollection>),
 }
+
+impl HTMLCollection {
+    /// The root of the collection, for a page snapshot.
+    pub(crate) fn node_of_snapshot(&self, vm: &Vm) -> Option<libweb_rust::dom::node_ref::NodeRef> {
+        self.collection
+            .describe_for_snapshot(crate::bindings::world::on_main_thread(vm))
+            .0
+    }
+}

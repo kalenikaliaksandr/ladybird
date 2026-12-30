@@ -9,16 +9,18 @@
 
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
+use core::marker::PhantomData;
 use core::ptr::NonNull;
 use libjs_rust::api::native_steps::{
     Kept, Listed, NativeClosure, OnceSteps as OnceAlgorithm, PromiseContext, PromiseSteps,
 };
-use libjs_rust::api::ref_cell_for_trace;
+use libjs_rust::api::snapshot::{StateOfEmbedderCell, kind_of_embedder_cell_with};
+use libjs_rust::api::{native_steps, ref_cell_for_trace};
 use std::rc::Rc;
 
 use libjs_rust::api::{
-    Array, CellRoot, DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, Gc, Must, NativeFunction, Object, Promise,
-    PromiseCapability, PromiseState, PropertyKey, Realm, RejectionOperation, Trace, Value, Visitor, Vm, call,
+    Array, CellHeader, CellRoot, DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, Gc, Must, NativeFunction, Object,
+    Promise, PromiseCapability, PromiseState, PropertyKey, Realm, RejectionOperation, Trace, Value, Visitor, Vm, call,
     new_promise_capability, safe_promise_resolve,
 };
 use libweb_rust::dom::bindings::UniqueTaskSource;
@@ -35,6 +37,8 @@ use crate::bindings::world::{BrandedCallContext, StoredValue, value_for_world_of
 use crate::bindings::world_boundary::verify_value_is_of_world_of_realm;
 use crate::bindings::{CallContext, Exception};
 use crate::html::microtask_queue::queue_a_microtask_to_call;
+use crate::snapshot::Kind;
+use crate::snapshot::prelude::*;
 
 /// A Promise<T> value, https://webidl.spec.whatwg.org/#idl-promise
 pub(crate) type WebIdlPromise = Gc<PromiseCapability>;
@@ -304,6 +308,40 @@ impl<S: Listed> PromiseReaction<S> {
     }
 }
 
+impl<S: Listed + SnapshotField> SnapshotField for PromiseReaction<S> {
+    fn wire() -> Wire {
+        Wire::Record(vec![
+            Field::new("realm", Wire::Reference),
+            Field::new("steps", S::wire()),
+            Field::new("upon rejection", Wire::Boolean),
+        ])
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        let Self { realm, steps, rejected } = self;
+        realm.write(writer);
+        steps.write(writer);
+        rejected.write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let wires = wire.fields()?;
+        Ok(Self {
+            realm: SnapshotField::read(loader, &wires[0].wire)?,
+            steps: S::read(loader, &wires[1].wire)?,
+            rejected: bool::read(loader, &wires[2].wire)?,
+        })
+    }
+}
+
+/// For the list of waiting steps: steps that react_to_promise() was given, which the two functions hold that it makes.
+pub(super) const fn reaction<S>(name: &'static str) -> Kind
+where
+    S: for<'p> PromiseSteps<BrandedCallContext<'p>, Value, Exception> + SnapshotField,
+{
+    native_steps::function::<PromiseReaction<S>>(name)
+}
+
 impl<S: for<'p> PromiseSteps<BrandedCallContext<'p>, Value, Exception>> NativeClosure for PromiseReaction<S> {
     fn call(&self, vm: &Vm) -> libjs_rust::api::ThrowCompletionOr<Value> {
         let cx = CallContext::new(vm, self.realm);
@@ -445,6 +483,7 @@ unsafe impl Trace for WaitForAllSteps {
 }
 
 pub(crate) trait WaitForAllCallbacks: Kept {
+    fn as_any(&self) -> &dyn core::any::Any;
     fn success(&self, vm: &Vm);
     fn failure(&self, vm: &Vm, reason: Value);
 }
@@ -492,6 +531,106 @@ impl WaitForAll {
         });
     }
 }
+
+impl WaitForAll {
+    fn write_state(&self, writer: &mut Writer<'_>) {
+        let Self {
+            steps: _,
+            realm,
+            rejected,
+            total,
+            fulfilled_count,
+        } = self;
+        realm.write(writer);
+        rejected.write(writer);
+        total.write(writer);
+        fulfilled_count.write(writer);
+    }
+
+    fn read_state(steps: WaitForAllSteps, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        fn next<T: SnapshotField>(loader: &mut Loader<'_>) -> Result<T, Refusal> {
+            T::read(loader, &T::wire())
+        }
+        Ok(Self {
+            steps,
+            realm: next(loader)?,
+            rejected: next(loader)?,
+            total: next(loader)?,
+            fulfilled_count: next(loader)?,
+        })
+    }
+
+    fn wire_of_state(steps: Wire) -> Wire {
+        Wire::Record(vec![
+            Field::new("steps", steps),
+            Field::new("realm", Wire::Reference),
+            Field::new("rejected", Wire::Boolean),
+            Field::new("total", Wire::Unsigned),
+            Field::new("fulfilledCount", Wire::Unsigned),
+        ])
+    }
+}
+
+/// What is waited for is a promise for the values, see get_promise_for_wait_for_all().
+struct SettlesPromise;
+
+impl StateOfEmbedderCell for SettlesPromise {
+    type Value = WaitForAll;
+
+    fn wire() -> Wire {
+        WaitForAll::wire_of_state(Wire::Record(vec![
+            Field::new("promise", Wire::Reference),
+            Field::new("result", Wire::Reference),
+        ]))
+    }
+
+    fn write(cell: &WaitForAll, writer: &mut Writer<'_>) {
+        if let WaitForAllSteps::SettlePromise { promise, result } = &cell.steps {
+            promise.write(writer);
+            result.write(writer);
+        }
+        cell.write_state(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<WaitForAll, Refusal> {
+        let steps = WaitForAllSteps::SettlePromise {
+            promise: WebIdlPromise::read(loader, wire)?,
+            result: SnapshotField::read(loader, wire)?,
+        };
+        WaitForAll::read_state(steps, loader)
+    }
+}
+
+/// Steps of type S that wait_for_all() was given.
+struct WaitForAllOf<S>(PhantomData<S>);
+
+impl<S: WaitForAllCallbacks + SnapshotField> StateOfEmbedderCell for WaitForAllOf<S> {
+    type Value = WaitForAll;
+
+    fn wire() -> Wire {
+        WaitForAll::wire_of_state(S::wire())
+    }
+
+    fn write(cell: &WaitForAll, writer: &mut Writer<'_>) {
+        if let WaitForAllSteps::Steps(steps) = &cell.steps {
+            steps_of_type::<S>(steps.as_any()).write(writer);
+        }
+        cell.write_state(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<WaitForAll, Refusal> {
+        let steps = S::read(loader, &wire.fields()?[0].wire)?;
+        WaitForAll::read_state(WaitForAllSteps::Steps(Box::new(steps)), loader)
+    }
+}
+
+/// For the list of waiting steps: steps that wait_for_all() was given.
+pub(super) const fn waiting_for_all<S: WaitForAllCallbacks + SnapshotField>(name: &'static str) -> Kind {
+    kind_of_embedder_cell_with::<WaitForAllOf<S>>(name)
+}
+
+static PROMISE_FOR_WAIT_FOR_ALL: Kind =
+    kind_of_embedder_cell_with::<SettlesPromise>("webidl/get a promise to wait for all/successSteps and failureSteps");
 
 /// Waits for all of the promises, https://webidl.spec.whatwg.org/#wait-for-all, then performs the success steps, which
 /// ignore the results, or the failure steps given the reason, with the captures.
@@ -573,8 +712,9 @@ fn wait_for_all_with_steps(
 }
 
 /// Reject the first time any promise rejects, https://webidl.spec.whatwg.org/#wait-for-all
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
 pub(crate) struct WaitForAllRejected {
+    #[snapshot("wait for all")]
     state: Gc<EmbedderCell<WaitForAll>>,
 }
 
@@ -598,9 +738,11 @@ impl NativeClosure for WaitForAllRejected {
 }
 
 /// Set result[promiseIndex] and count the fulfillment, https://webidl.spec.whatwg.org/#wait-for-all
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
 pub(crate) struct WaitForAllFulfilled {
+    #[snapshot("wait for all")]
     state: Gc<EmbedderCell<WaitForAll>>,
+    #[snapshot("promiseIndex")]
     promise_index: u32,
 }
 
@@ -719,10 +861,15 @@ impl EmbedderValue for PendingSteps {
 }
 
 trait Waiting: Kept {
+    fn as_any(&self) -> &dyn core::any::Any;
     fn run(&self, vm: &Vm);
 }
 
 impl<S: OnceAlgorithm> Waiting for S {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
     fn run(&self, vm: &Vm) {
         self.clone().run(vm);
     }
@@ -752,9 +899,91 @@ impl EmbedderValue for WaitingSteps {
     const CLASS: &'static EmbedderClass<Self> = &WAITING_STEPS_CLASS;
 }
 
+fn steps_of_type<S: 'static>(steps: &dyn core::any::Any) -> &S {
+    steps.downcast_ref().expect("the kind of a cell is that of its steps")
+}
+
+/// Steps of type S that run once, of a timer for example.
+struct OnceStepsOf<S>(PhantomData<S>);
+
+impl<S: OnceAlgorithm + SnapshotField> StateOfEmbedderCell for OnceStepsOf<S> {
+    type Value = WaitingSteps;
+
+    fn wire() -> Wire {
+        S::wire()
+    }
+
+    fn write(cell: &WaitingSteps, writer: &mut Writer<'_>) {
+        if let Some(steps) = &*cell.0.borrow() {
+            steps_of_type::<S>(steps.as_any()).write(writer);
+        }
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<WaitingSteps, Refusal> {
+        Ok(WaitingSteps(RefCell::new(Some(Box::new(S::read(loader, wire)?)))))
+    }
+}
+
+/// For the list of waiting steps: steps that OnceSteps::new() was given.
+pub(super) const fn once<S: OnceAlgorithm + SnapshotField>(name: &'static str) -> Kind {
+    kind_of_embedder_cell_with::<OnceStepsOf<S>>(name)
+}
+
+/// Steps that ran, which somebody still refers to.
+struct StepsThatRan;
+
+impl StateOfEmbedderCell for StepsThatRan {
+    type Value = WaitingSteps;
+
+    fn wire() -> Wire {
+        Wire::Record(Vec::new())
+    }
+
+    fn write(_: &WaitingSteps, _: &mut Writer<'_>) {}
+
+    fn read(_: &mut Loader<'_>, _: &Wire) -> Result<WaitingSteps, Refusal> {
+        Ok(WaitingSteps(RefCell::new(None)))
+    }
+}
+
+static STEPS_THAT_RAN: Kind = kind_of_embedder_cell_with::<StepsThatRan>("steps that ran");
+
+/// The kinds of cells that hold steps, besides those that the list of waiting steps defines.
+pub(crate) static KINDS_OF_WAITING_CELLS: [&Kind; 2] = [&PROMISE_FOR_WAIT_FOR_ALL, &STEPS_THAT_RAN];
+
+/// The kind of a cell that holds steps, or why no file has them. None if the cell is another one.
+pub(crate) fn kind_of_waiting_cell(cell: Gc<CellHeader>) -> Option<Result<&'static Kind, String>> {
+    if let Some(cell) = cell.downcast::<EmbedderCell<WaitingSteps>>() {
+        return Some(match &*cell.0.borrow() {
+            Some(steps) => native_steps::kind_of_steps(steps.as_ref()),
+            None => Ok(&STEPS_THAT_RAN),
+        });
+    }
+    let cell = cell.downcast::<EmbedderCell<WaitForAll>>()?;
+    Some(match &cell.steps {
+        WaitForAllSteps::SettlePromise { .. } => Ok(&PROMISE_FOR_WAIT_FOR_ALL),
+        WaitForAllSteps::Steps(steps) => native_steps::kind_of_steps(steps.as_ref()),
+    })
+}
+
+/// What a page loses with a cell of steps that nothing in its file refers to: whoever holds it has no place for it there.
+pub(crate) fn what_is_lost_with_waiting_steps(cell: Gc<CellHeader>) -> Option<String> {
+    let cell = cell.downcast::<EmbedderCell<WaitingSteps>>()?;
+    let steps = cell.0.borrow();
+    let steps = steps.as_ref()?;
+    let name = steps.name();
+    match steps.answer() {
+        native_steps::Answer::MadeAgain(_) => None,
+        native_steps::Answer::Written(_) | native_steps::Answer::PartOf(_) => {
+            Some(format!("{name}: waits, and nothing in the page's file would tell"))
+        }
+        _ => native_steps::kind_of_steps(steps.as_ref()).err(),
+    }
+}
+
 /// A single invocation shared by the waiter's copies, including those held outside the heap.
-#[derive(Clone, Copy, Trace)]
-pub(crate) struct OnceSteps(Gc<EmbedderCell<WaitingSteps>>);
+#[derive(Clone, Copy, Trace, Snapshot)]
+pub(crate) struct OnceSteps(#[snapshot("steps")] Gc<EmbedderCell<WaitingSteps>>);
 
 impl OnceSteps {
     pub(crate) fn new<S: OnceAlgorithm>(vm: &Vm, steps: S) -> Self {

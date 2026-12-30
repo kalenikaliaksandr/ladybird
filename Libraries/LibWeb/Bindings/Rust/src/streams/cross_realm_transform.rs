@@ -22,6 +22,7 @@ use crate::bindings::world::{self, StoredPromise};
 use crate::bindings::{Exception, MustNotThrow, WebIdlResult};
 use crate::html::message_event::MessageEvent;
 use crate::html::message_port::MessagePort;
+use crate::snapshot::prelude::*;
 use crate::streams::algorithms::{
     AbortAlgorithm, CancelAlgorithm, CloseAlgorithm, PullAlgorithm, SizeAlgorithm, StartAlgorithm, WriteAlgorithm,
 };
@@ -436,10 +437,13 @@ pub(crate) fn deserialize_message_port(
 }
 
 /// Upon fulfillment of backpressurePromise in SetUpCrossRealmTransformWritable, https://streams.spec.whatwg.org/#abstract-opdef-setupcrossrealmtransformwritable
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct BackpressureSettled {
+    #[snapshot("state")]
     state: Gc<EmbedderCell<CrossRealmWritableState>>,
+    #[snapshot("backpressurePromise")]
     reaction_promise: StoredPromise,
+    #[snapshot("chunk")]
     chunk: Value,
 }
 

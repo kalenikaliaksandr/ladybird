@@ -168,6 +168,32 @@ impl<T: Trace> Wrapped<T> {
 const _: () =
     assert!(Wrapped::<()>::MAIN_WORLD_WRAPPER_OFFSET_IN_CELL == direct_getters::RUST_MAIN_WORLD_WRAPPER_OFFSET);
 
+impl<T: Trace> Wrapped<T> {
+    /// The value of the cell of an object that a page snapshot has, which gets its wrapper when script needs one.
+    pub(crate) fn of_snapshot(implementation: T) -> Self {
+        Self {
+            main_world_wrapper: RecordedCell::new(None),
+            implementation,
+        }
+    }
+}
+
+/// Runs `fill`, which gives the cell of an object of a page snapshot its value. Script of the page may know the object
+/// already by a wrapper, which was made before the object had a value, and so without the EventTarget that it owns.
+pub(crate) fn fill_object_of_snapshot<T: Interface, E>(
+    object: Ref<T>,
+    fill: impl FnOnce() -> Result<(), E>,
+) -> Result<(), E> {
+    let wrapper = object.main_world_wrapper.get();
+    fill()?;
+    if let Some(wrapper) = wrapper {
+        object.main_world_wrapper.set(Some(wrapper));
+        // SAFETY: The EventTarget is live, as the object owns it.
+        unsafe { wrapper.wrappable.set(object.cpp_parent()) };
+    }
+    Ok(())
+}
+
 impl<T: Trace> Deref for Wrapped<T> {
     type Target = T;
 
@@ -583,6 +609,13 @@ pub(crate) fn wrap<T: Interface>(cx: &BrandedCallContext<'_>, object: Ref<T>) ->
     )
 }
 
+/// The wrapper in the realm of an object of a page snapshot that has no value yet, and so cannot be asked for its
+/// EventTarget or its realm. fill_object_of_snapshot() gives it the first, and the second is that of the snapshot.
+pub(crate) fn wrap_object_without_value<T: Interface>(vm: &Vm, realm: Gc<Realm>, object: Ref<T>) -> Gc<Object> {
+    let object = ObjectToWrap::with_cpp_parent(&object, None);
+    find_or_create_wrapper(vm, realm, None, &object)
+}
+
 /// What creating the wrapper of an object of an interface reads of the object, so that all interfaces share the code
 /// that does so.
 struct ObjectToWrap<'a> {
@@ -598,11 +631,15 @@ struct ObjectToWrap<'a> {
 
 impl<'a> ObjectToWrap<'a> {
     fn new<T: Interface>(object: &'a Ref<T>) -> Self {
+        Self::with_cpp_parent(object, object.cpp_parent())
+    }
+
+    fn with_cpp_parent<T: Interface>(object: &'a Ref<T>, cpp_parent: Option<NonNull<c_void>>) -> Self {
         Self {
             // SAFETY: The object is a live cell.
             cell: unsafe { Gc::from_non_null(object.as_non_null().cast()) },
             main_world_wrapper: &object.main_world_wrapper,
-            cpp_parent: object.cpp_parent(),
+            cpp_parent,
             interface_name: T::INTERFACE_NAME,
             unforgeable_members_interface: T::UNFORGEABLE_MEMBERS_INTERFACE,
             wrapper_class: T::wrapper_class(),

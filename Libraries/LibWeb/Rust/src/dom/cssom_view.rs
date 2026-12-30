@@ -2960,3 +2960,12 @@ pub fn set_needs_media_query_list_evaluation(cx: impl OnMainThread, document: &N
     let (_, document) = crate::dom::bindings::main_thread_and_node(cx, document);
     document.document_core().set_needs_media_query_list_evaluation();
 }
+
+/// Has an element of a loaded page where it was scrolled to, given as raw values, before its first layout.
+pub(super) fn restore_element_scroll_offset(main_thread: &mut MainThread<'_>, element: NodeRef, offset: (i32, i32)) {
+    let offset = CssPixelPoint {
+        x: CssPixels::from_raw(offset.0),
+        y: CssPixels::from_raw(offset.1),
+    };
+    store_element_scroll_offset(main_thread, element, offset);
+}

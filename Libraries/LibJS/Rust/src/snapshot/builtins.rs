@@ -22,6 +22,7 @@ use super::kinds::{Kind, Part, header};
 use super::writer::describe_key;
 use super::{Loader, Refusal, Writer};
 use crate::console::Console;
+use crate::embedding::host::host_object::host_class_of;
 use crate::gc::class::class_of;
 use crate::gc::class_id::ClassId;
 use crate::gc::defer_gc::DeferGc;
@@ -201,9 +202,11 @@ enum Step {
     Prototype,
 }
 
-/// An object of the new realm, how the walk got there, and the object of the page's realm it stands for, if any.
+/// An object of a new realm, how the walk got there, and the object of the page's realm it stands for, if any.
 struct Node {
     new: Gc<Object>,
+    /// The number of the realm.
+    realm: u32,
     parent: Option<(u32, Step)>,
     root: Option<&'static str>,
     page: Option<Gc<Object>>,
@@ -215,8 +218,9 @@ pub struct Builtins<'a> {
     of_new: HashMap<usize, u32, RandomState>,
     of_page: HashMap<usize, u32, RandomState>,
     changed: Vec<Gc<Object>>,
-    /// Whether `nodes` has every built-in object of the new realm, rather than those that the page's realm has as well.
-    is_complete: bool,
+    /// How many of `nodes` were walked to have every built-in object of the new realms, rather than those that the
+    /// page's realms have as well.
+    completed: usize,
 }
 
 fn address<T>(cell: Gc<T>) -> usize {
@@ -224,17 +228,30 @@ fn address<T>(cell: Gc<T>) -> usize {
 }
 
 impl<'a> Builtins<'a> {
-    /// Finds the built-in objects of the page's realm and the changes to them. This makes functions of the new realm
-    /// that nothing read yet, but none of the page's, and the built-in types of both.
-    pub fn compare(vm: &Vm, defer_gc: &'a DeferGc<'a>, page_realm: Gc<Realm>, new_realm: Gc<Realm>) -> Self {
-        let mut builtins = Self {
+    pub fn new(defer_gc: &'a DeferGc<'a>) -> Self {
+        Self {
             defer_gc,
             nodes: Vec::new(),
             of_new: HashMap::default(),
             of_page: HashMap::default(),
             changed: Vec::new(),
-            is_complete: false,
-        };
+            completed: 0,
+        }
+    }
+
+    /// Finds the built-in objects of a realm of the page, whose number is `realm`, and returns those that are changed.
+    /// This makes functions of the new realm that nothing read yet, but none of the page's, and the built-in types of
+    /// both. Each realm of the page needs a new realm of its own.
+    pub fn compare(
+        &mut self,
+        vm: &Vm,
+        defer_gc: &DeferGc<'_>,
+        realm: u32,
+        page_realm: Gc<Realm>,
+        new_realm: Gc<Realm>,
+    ) -> Vec<Gc<Object>> {
+        let builtins = self;
+        let first = builtins.nodes.len();
         let mut queue = VecDeque::new();
         // NB: Prototypes that no property leads to come last, so that names say as much as they can.
         let mut prototypes = VecDeque::new();
@@ -243,7 +260,7 @@ impl<'a> Builtins<'a> {
             if builtins.of_new.contains_key(&address(new)) {
                 continue;
             }
-            builtins.add(new, Some(page), None, Some(name));
+            builtins.add(new, realm, Some(page), None, Some(name));
             queue.push_back((page, new));
         }
         loop {
@@ -264,6 +281,7 @@ impl<'a> Builtins<'a> {
                 let parent = builtins.of_new[&address(new)];
                 builtins.add(
                     new_prototype,
+                    realm,
                     Some(page_prototype),
                     Some((parent, Step::Prototype)),
                     None,
@@ -271,7 +289,7 @@ impl<'a> Builtins<'a> {
                 queue.push_back((page_prototype, new_prototype));
             }
         }
-        for index in 0..builtins.nodes.len() {
+        for index in first..builtins.nodes.len() {
             let node = &builtins.nodes[index];
             if let Some(page) = node.page
                 && (!builtins.stands_for(page.prototype(), node.new.prototype()) || has_changed_slots(page))
@@ -280,12 +298,13 @@ impl<'a> Builtins<'a> {
                 builtins.changed.push(page);
             }
         }
-        builtins
+        core::mem::take(&mut builtins.changed)
     }
 
     fn add(
         &mut self,
         new: Gc<Object>,
+        realm: u32,
         page: Option<Gc<Object>>,
         parent: Option<(u32, Step)>,
         root: Option<&'static str>,
@@ -293,6 +312,7 @@ impl<'a> Builtins<'a> {
         let index = self.nodes.len() as u32;
         self.nodes.push(Node {
             new,
+            realm,
             parent,
             root,
             page,
@@ -320,10 +340,6 @@ impl<'a> Builtins<'a> {
         self.of_page.contains_key(&address(cell))
     }
 
-    pub fn changed(&self, _: &DeferGc<'_>) -> Vec<Gc<Object>> {
-        self.changed.clone()
-    }
-
     /// Whether the object of the page at the end of `step` from `parent` stands for the one of the new realm. The first
     /// time the walk gets to both, it does if they are of the same nature, and the walk goes on from there.
     fn is_same_object(
@@ -343,7 +359,8 @@ impl<'a> Builtins<'a> {
         if !has_same_nature(page, new) {
             return false;
         }
-        self.add(new, Some(page), Some((parent, step)), None);
+        let realm = self.nodes[parent as usize].realm;
+        self.add(new, realm, Some(page), Some((parent, step)), None);
         queue.push_back((page, new));
         true
     }
@@ -467,8 +484,8 @@ impl<'a> Builtins<'a> {
     }
 
     /// Gives a built-in object its name that the page took from its place, for example to call it from what it put
-    /// there. Returns false if no object of a new realm is of the same nature.
-    pub fn find_displaced(&mut self, vm: &Vm, cell: Gc<CellHeader>) -> bool {
+    /// there. Returns false if no object of the new realm with the number `realm` is of the same nature.
+    pub fn find_displaced(&mut self, vm: &Vm, realm: u32, cell: Gc<CellHeader>) -> bool {
         let Some(page) = cell.downcast::<Object>() else {
             return false;
         };
@@ -478,7 +495,7 @@ impl<'a> Builtins<'a> {
         let node = self
             .nodes
             .iter()
-            .position(|node| node.page.is_none() && has_same_nature(page, node.new));
+            .position(|node| node.realm == realm && node.page.is_none() && has_same_nature(page, node.new));
         let Some(node) = node else {
             return false;
         };
@@ -487,13 +504,9 @@ impl<'a> Builtins<'a> {
         true
     }
 
-    /// Walks all of the new realm.
+    /// Walks all of the new realms.
     fn complete(&mut self, vm: &Vm, defer_gc: &DeferGc<'_>) {
-        if self.is_complete {
-            return;
-        }
-        self.is_complete = true;
-        let mut index = 0;
+        let mut index = self.completed;
         while index < self.nodes.len() {
             let new = self.nodes[index].new;
             for key in keys_of(defer_gc, new) {
@@ -518,11 +531,13 @@ impl<'a> Builtins<'a> {
             }
             index += 1;
         }
+        self.completed = index;
     }
 
     fn add_new(&mut self, new: Gc<Object>, parent: usize, step: Step) {
         if !self.of_new.contains_key(&address(new)) {
-            self.add(new, None, Some((parent as u32, step)), None);
+            let realm = self.nodes[parent].realm;
+            self.add(new, realm, None, Some((parent as u32, step)), None);
         }
     }
 
@@ -546,8 +561,13 @@ impl<'a> Builtins<'a> {
     }
 
     pub fn name_of(&self, defer_gc: &DeferGc<'_>, cell: Gc<CellHeader>) -> Option<String> {
-        let (root, steps) = self.way_to(defer_gc, *self.of_page.get(&address(cell))?);
-        Some(name_of_way(root, &steps))
+        let node = *self.of_page.get(&address(cell))?;
+        let (root, steps) = self.way_to(defer_gc, node);
+        let name = name_of_way(root, &steps);
+        Some(match self.nodes[node as usize].realm {
+            0 => name,
+            realm => format!("realm {realm}: {name}"),
+        })
     }
 }
 
@@ -604,6 +624,11 @@ fn has_same_nature(page: Gc<Object>, new: Gc<Object>) -> bool {
         new.downcast::<NativeJavaScriptBackedFunction>(),
     ) {
         return page.shared_data().name() == new.shared_data().name();
+    }
+    // NB: A host class table says what an object of the embedder is, and there is one for each interface.
+    let table_of = |object: Gc<Object>| host_class_of(&object).map(core::ptr::from_ref);
+    if table_of(page) != table_of(new) {
+        return false;
     }
     match (page.downcast::<NativeFunction>(), new.downcast::<NativeFunction>()) {
         (Some(page), Some(new)) => page.runs_the_same_code_as(&new),
@@ -860,7 +885,7 @@ fn find_builtin(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
     let Some((_, find)) = ROOTS.iter().find(|(name, _)| *name == root_name) else {
         return Err(Refusal::new(format!("this build has no built-in object {root_name}")));
     };
-    let mut object = find(vm, loader.js().realm);
+    let mut object = find(vm, loader.realm());
     let mut steps = Vec::new();
     for _ in 0..loader.read_count()? {
         let step = match loader.read_byte()? {
@@ -988,4 +1013,90 @@ fn read_builtin(cell: Gc<CellHeader>, index: usize, loader: &mut Loader<'_>, wir
         _ => unreachable!("the kind has no such field"),
     }
     Ok(())
+}
+
+/// What script did to an object of the embedder that is no built-in one, but starts out with a [[Prototype]] and
+/// properties that the embedder gives it: `new` is its counterpart in the new realm.
+pub fn wire_of_changes() -> Wire {
+    Wire::optional(Wire::Record(vec![
+        Field::new("[[Prototype]]", Wire::optional(Wire::optional(Wire::Reference))),
+        Field::new("is no longer extensible", Wire::Boolean),
+        Field::new(
+            "defined",
+            Wire::list(Wire::Record(vec![
+                Field::new("key", Wire::PropertyKey),
+                Field::new("attributes", Wire::Unsigned),
+                Field::new("value", Wire::PropertyValue),
+            ])),
+        ),
+    ]))
+}
+
+/// The own properties of `page` that `new` does not have. Those that both have are not configurable, so they are the
+/// same.
+fn keys_that_script_added(defer_gc: &DeferGc<'_>, page: Gc<Object>, new: Gc<Object>) -> Vec<PropertyKey> {
+    let mut keys = keys_of(defer_gc, page);
+    if !keys.is_empty() {
+        let initial = keys_of(defer_gc, new);
+        keys.retain(|key| !initial.contains(key));
+    }
+    keys
+}
+
+pub fn has_changes(writer: &Writer<'_>, page: Gc<Object>, new: Gc<Object>) -> bool {
+    !writer.js().builtins.stands_for(page.prototype(), new.prototype())
+        || page.extensible() != new.extensible()
+        || !keys_that_script_added(writer.defer_gc(), page, new).is_empty()
+}
+
+pub fn write_changes(writer: &mut Writer<'_>, page: Gc<Object>, new: Gc<Object>) {
+    let is_changed = has_changes(writer, page, new);
+    writer.write_boolean(is_changed);
+    if !is_changed {
+        return;
+    }
+    writer.enter_field("[[Prototype]]");
+    let has_same_prototype = writer.js().builtins.stands_for(page.prototype(), new.prototype());
+    writer.write_boolean(!has_same_prototype);
+    if !has_same_prototype {
+        writer.write_optional_reference(page.prototype().map(Gc::upcast));
+    }
+    writer.write_boolean(new.extensible() && !page.extensible());
+    let keys = keys_that_script_added(writer.defer_gc(), page, new);
+    writer.write_unsigned(keys.len() as u64);
+    for key in &keys {
+        let property = page.storage_get(writer.vm(), key).expect("the object has the property");
+        writer.write_property_key(key);
+        writer.write_unsigned(u64::from(property.attributes.bits()));
+        writer.property(Some(key));
+        writer.write_value_as(property.value, super::ValueType::Property);
+    }
+    writer.property(None);
+}
+
+/// Does to `object` what script did to the one of write_changes(). Returns whether it did anything.
+pub fn read_changes(loader: &mut Loader<'_>, object: Gc<Object>) -> Result<bool, Refusal> {
+    let vm = loader.vm();
+    if !loader.read_boolean()? {
+        return Ok(false);
+    }
+    if loader.read_boolean()? {
+        let prototype = loader.read_boolean()?.then(|| loader.read_gc::<Object>()).transpose()?;
+        object.set_prototype(vm, prototype);
+    }
+    let is_no_longer_extensible = loader.read_boolean()?;
+    let mut keys = HashSet::new();
+    for _ in 0..loader.read_count()? {
+        let key = loader.read_storage_key()?;
+        if !keys.insert(key.clone()) {
+            return Err(Refusal::damaged("a property key occurs twice"));
+        }
+        let attributes = super::object::read_attributes(loader)?;
+        let value = loader.read_value_as(super::ValueType::Property)?;
+        object.storage_set(vm, &key, ValueAndAttributes::new(value, attributes));
+    }
+    if is_no_longer_extensible {
+        object.set_non_extensible(vm);
+    }
+    Ok(true)
 }

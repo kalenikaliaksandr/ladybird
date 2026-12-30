@@ -28,7 +28,8 @@ use crate::dom::node_ref::NodeRef;
 use crate::dom::queries::is_shadow_including_inclusive_descendant_of;
 use crate::dom::range::{
     RangeCell, RangeException, RelativeBoundaryPointPosition, StartOrEnd, position_of_boundary_point,
-    range_boundary_points, set_is_composed_range_of_selection, start_and_end_after_setting,
+    range_boundary_points, set_is_associated_with_selection, set_is_composed_range_of_selection,
+    start_and_end_after_setting,
 };
 use crate::dom::trace::{InterfaceObjectRef, WrappableMember};
 use crate::html::text_control::selected_text_of_active_text_control;
@@ -359,6 +360,25 @@ impl SelectionCore {
 
     /// Sets the range of the selection to a new range whose start and end are `start` and `end`, as the methods do once
     /// they set the start and the end of their new range.
+    /// Whether the selection spans trees.
+    pub fn has_composed_range(&self) -> bool {
+        self.composed_range.get().is_some()
+    }
+
+    /// Gives the selection of a loaded page its range, and tells nobody.
+    pub(crate) fn restore_range(&self, _: &mut MainThread<'_>, range: Option<NonNull<RangeCell>>) {
+        if let Some(range) = range {
+            self.range.set(range.cast());
+            range_of_member(&self.range)
+                .expect("the range was just set")
+                .note_association_with_selection();
+        }
+    }
+
+    pub(crate) fn restore_direction(&self, direction: SelectionDirection) {
+        self.direction.set(direction);
+    }
+
     fn set_new_range(&self, main_thread: &mut MainThread<'_>, (start, end): (BoundaryPoint, BoundaryPoint)) {
         let range = hooks::create_range(main_thread, start.0, start.1, end.0, end.1);
         self.set_range(main_thread, Some(range), None);

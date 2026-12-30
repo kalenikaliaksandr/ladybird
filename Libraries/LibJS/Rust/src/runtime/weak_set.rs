@@ -108,7 +108,7 @@ impl WeakSet {
 
     #[allow(clippy::unnecessary_wraps, reason = "what runs after a load may refuse")]
     fn register_loaded(&self, loader: &mut Loader<'_>) -> Result<(), Refusal> {
-        WeakSet::initialize(self, loader.vm(), loader.js().realm);
+        WeakSet::initialize(self, loader.vm(), loader.realm());
         Ok(())
     }
 

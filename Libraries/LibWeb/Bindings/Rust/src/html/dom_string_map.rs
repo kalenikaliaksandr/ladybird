@@ -15,6 +15,7 @@ use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::element::{CppElement, is_valid_attribute_local_name};
+use libweb_rust::dom::node_ref::NodeRef;
 
 #[derive(Trace)]
 pub(crate) struct DOMStringMap {
@@ -292,4 +293,11 @@ fn data_attribute_name_matches_property_name(attribute_name: Utf16View<'_>, prop
     }
 
     property_name_index == property_name.length_in_code_units()
+}
+
+impl DOMStringMap {
+    /// The element whose data this is, for a page snapshot.
+    pub(crate) fn node_of_snapshot(&self) -> NodeRef {
+        self.associated_element.node_of_snapshot()
+    }
 }

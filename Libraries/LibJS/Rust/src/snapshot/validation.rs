@@ -51,7 +51,7 @@ fn check<T>(
     Ok(())
 }
 
-pub fn check_chains(loader: &Loader<'_>) -> Result<(), Refusal> {
+pub fn check_prototype_chains(loader: &Loader<'_>) -> Result<(), Refusal> {
     // Every ordinary prototype edge ends at a prototype from a property list. Only built-ins have separate patches.
     let prototypes = loader
         .js()
@@ -63,7 +63,11 @@ pub fn check_chains(loader: &Loader<'_>) -> Result<(), Refusal> {
         prototypes,
         |object| object.prototype(),
         "a prototype chain contains a cycle",
-    )?;
+    )
+}
+
+pub fn check_chains(loader: &Loader<'_>) -> Result<(), Refusal> {
+    check_prototype_chains(loader)?;
     check(
         loader.defer_gc(),
         cells::<PrivateEnvironment>(loader, kinds::PRIVATE_ENVIRONMENT),

@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibCore/Environment.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/File.h>
 #include <LibFetch/ContentSecurityPolicy/Directives/DirectiveOperations.h>
 #include <LibFetch/ContentSecurityPolicy/RequestViolation.h>
 #include <LibFetch/Fetch/Engine/NetworkTransportHandle.h>
@@ -52,6 +54,17 @@ RefPtr<NavigationParamsCreation> NavigationParamsCreation::start(BrowsingSession
     return creation;
 }
 
+// The file of LADYBIRD_LOAD_PAGE, which only the first navigation of the process gets.
+static Optional<ByteString> take_path_of_saved_page()
+{
+    static bool s_is_taken = false;
+    auto path = Core::Environment::get("LADYBIRD_LOAD_PAGE"sv);
+    if (s_is_taken || !path.has_value() || path->is_empty())
+        return {};
+    s_is_taken = true;
+    return ByteString { *path };
+}
+
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#attempt-to-populate-the-history-entry's-document
 ErrorOr<void> NavigationParamsCreation::create_the_navigation_params(RefPtr<Web::Fetch::Infrastructure::ClientContextSnapshot const> source_client_context)
 {
@@ -63,6 +76,12 @@ ErrorOr<void> NavigationParamsCreation::create_the_navigation_params(RefPtr<Web:
     if (entry.document_state.resource.has<Utf16String>()) {
         create_navigation_params_from_a_srcdoc_resource();
         return {};
+    }
+
+    // A process that was started to load a saved page asks nobody for its first page.
+    if (m_navigable.is_top_level_traversable() && Web::Fetch::Infrastructure::is_http_or_https_scheme(entry.url.scheme())) {
+        if (auto path = take_path_of_saved_page(); path.has_value())
+            return create_navigation_params_of_a_saved_page(*path);
     }
 
     // 2. Otherwise, if all of the following are true:
@@ -326,6 +345,72 @@ void NavigationParamsCreation::create_navigation_params_from_a_srcdoc_resource()
         .opener_policy = move(coop),
         .about_base_url = entry.document_state.about_base_url,
     };
+}
+
+// The navigation params that fetching gave the document when its page was saved, with an empty body. The file beside the
+// page has the status and the headers of the response, one in a line.
+ErrorOr<void> NavigationParamsCreation::create_navigation_params_of_a_saved_page(ByteString const& path)
+{
+    auto const& entry = m_population_request.history_entry;
+    auto const& target_snapshot_params = m_population_request.target_snapshot_params;
+
+    auto file = TRY(Core::File::open(ByteString::formatted("{}.response", path), Core::File::OpenMode::Read));
+    auto bytes = TRY(file->read_until_eof());
+    auto contents = ByteString { bytes.bytes() };
+    auto lines = contents.split('\n');
+    if (lines.is_empty())
+        return Error::from_string_literal("The saved page has no response");
+
+    auto response = Web::Fetch::Infrastructure::Response::create();
+    response->set_url_list({ entry.url });
+    response->set_status(lines.first().to_number<u16>().value_or(200));
+    for (auto const& line : lines.span().slice(1)) {
+        auto colon = line.find(':');
+        if (!colon.has_value())
+            return Error::from_string_literal("The response of the saved page is damaged");
+        response->header_list()->append({ line.substring(0, *colon), line.substring(*colon + 1) });
+    }
+
+    auto reserved_client = create_a_navigation_reserved_client(m_navigable, entry.url);
+    auto is_a_non_secure_context = reserved_client.context->is_secure_context == Web::Fetch::Infrastructure::ReservedClientContext::IsSecureContext::No;
+    auto response_policy_container = Web::HTML::create_a_policy_container_from_a_fetch_response(*response, {}, is_a_non_secure_context);
+    auto sandboxing_flags = target_snapshot_params.sandboxing_flags | response_policy_container->csp_list.csp_derived_sandboxing_flags();
+    auto origin = Web::HTML::determine_the_origin(entry.url, sandboxing_flags, entry.document_state.initiator_origin);
+    auto opener_policy = Web::HTML::obtain_an_opener_policy(*response->header_list(), is_a_non_secure_context);
+
+    auto const& active_document = m_navigable.active_document();
+    Web::HTML::OpenerPolicyEnforcementResult current_enforcement_result {
+        .url = m_navigable.active_document_url(),
+        .origin = active_document.origin(),
+        .opener_policy = active_document.opener_policy(),
+        .current_context_is_navigation_source = false,
+    };
+    auto coop_enforcement_result = Web::HTML::enforce_a_responses_opener_policy(active_document.is_initial_about_blank(), entry.url, origin, opener_policy, current_enforcement_result);
+    auto policy_container = Web::HTML::determine_navigation_params_policy_container(entry.url, {}, {}, {}, response_policy_container);
+
+    m_result.navigation_params = NavigationParams {
+        .request = {},
+        .response = move(response),
+        // NB: Nothing reads it, but an error status without a body gets an error page.
+        .response_body = MUST(ByteBuffer::copy("<!-- a saved page -->"sv.bytes())),
+        .fetch_timing_info = {},
+        .coop_enforcement_result = move(coop_enforcement_result),
+        .reserved_environment = Web::HTML::NavigationEnvironmentDescriptor {
+            .id = reserved_client.id,
+            .creation_url = reserved_client.context->environment.creation_url,
+            .top_level_creation_url = reserved_client.context->environment.top_level_creation_url,
+            .top_level_origin = reserved_client.context->environment.top_level_origin,
+            .is_secure_context = !is_a_non_secure_context,
+        },
+        .reserved_environment_lifetime = reserved_client.lifetime,
+        .origin = move(origin),
+        .policy_container = move(policy_container),
+        .final_sandboxing_flag_set = sandboxing_flags,
+        .iframe_element_referrer_policy = target_snapshot_params.iframe_element_referrer_policy,
+        .opener_policy = move(opener_policy),
+        .about_base_url = entry.document_state.about_base_url,
+    };
+    return {};
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#create-navigation-params-by-fetching

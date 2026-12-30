@@ -32,6 +32,7 @@ use crate::html::environments::{clean_up_after_running_script, prepare_to_run_sc
 use crate::html::exception_reporting::{OmitError, report_an_exception, report_an_exception_for_script};
 use crate::html::microtask_queue::{perform_a_microtask_checkpoint, verify_script_is_allowed};
 use crate::html::scripts::javascript_state_of;
+use crate::snapshot::prelude::*;
 use crate::web_extensions::extension_api::encode_script_result;
 use crate::webidl::dom_exception::AnyDOMException;
 use crate::webidl::quota_exceeded_error;
@@ -456,8 +457,9 @@ impl<'p> PromiseSteps<BrandedCallContext<'p>, Value, Exception> for InjectedScri
 }
 
 /// When evaluationPromise settles during the steps to run a module script, https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct ModuleEvaluated {
+    #[snapshot("script")]
     script: Gc<EmbedderCell<ScriptToReportFor>>,
 }
 

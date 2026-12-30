@@ -347,6 +347,26 @@ pub(super) fn create_new_child_navigable(main_thread: &mut MainThread<'_>, eleme
     unsafe { web_html_append_the_steps_for_creating_a_child_navigable(element, navigable) };
 }
 
+/// The first document of the frame of an iframe element of a loaded page, which is not in the tree yet. Without a
+/// navigable, it is as the document of a frame that was removed.
+pub(crate) fn make_window_of_loaded_frame(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    has_navigable: bool,
+) -> NodeRef {
+    if !has_navigable {
+        let document =
+            (navigation_hooks::hooks(main_thread).create_a_new_browsing_context_and_document)(element.cell());
+        // SAFETY: The bindings give a live document.
+        return unsafe { NodeRef::from_cell(document.as_ref(), main_thread) };
+    }
+    create_new_child_navigable(main_thread, element);
+    let navigable = content_navigable(element).and_then(NavigableRef::as_local);
+    navigable
+        .and_then(LocalNavigableRef::active_document)
+        .expect("a new navigable has a document")
+}
+
 /// Can run script.
 /// https://html.spec.whatwg.org/multipage/document-sequences.html#destroy-a-child-navigable
 pub(super) fn destroy_the_child_navigable(main_thread: &mut MainThread<'_>, container: NodeRef) {
@@ -921,4 +941,12 @@ pub extern "C" fn rust_html_navigable_container_set_reported_viewport(
     let (mut main_thread, container) = container.enter();
     let state = ensure_state(&mut main_thread, container);
     state.reported_viewport.replace(Some(viewport)) != Some(viewport)
+}
+
+impl NavigableContainerField {
+    pub(crate) fn has_navigable(&self) -> bool {
+        self.0
+            .get()
+            .is_some_and(|state| state.content_navigable.get().is_some())
+    }
 }

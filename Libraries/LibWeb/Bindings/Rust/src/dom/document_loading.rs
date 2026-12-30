@@ -17,6 +17,7 @@ use std::rc::Rc;
 use ak::{Span, Utf16FlyString, Utf16String};
 use encoding_rs::{Encoding, UTF_8};
 use libhttp_rust::header_list::HeaderList;
+use libjs_rust::api::native_steps::OnceSteps as OnceAlgorithm;
 use libjs_rust::api::{Trace, Value, Vm};
 use liburl_rust::Url;
 use liburl_rust::url::ExcludeFragment;
@@ -35,13 +36,14 @@ use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 
 use super::incremental_document_parser::ParserHost;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
-use crate::bindings::interface::wrap;
+use crate::bindings::interface::{Ref, wrap};
 use crate::bindings::promise::{
     OnceSteps, TaskSource, deferred_invoke, pending_steps, queue_a_global_task, run_pending_steps,
 };
 use crate::bindings::world::{on_main_thread, with_call_context};
 use crate::dom::custom_event::CustomEvent;
 use crate::dom::document::CppDocument;
+use crate::dom::event::AnyEvent;
 use crate::dom::event_target::dispatch;
 use crate::fetch::body::{ProcessBody, fully_read};
 use crate::fetch::headers::Guard;
@@ -52,7 +54,7 @@ use crate::fetch::response::Response;
 use crate::html::html_link_element::{LinkHeaderPhase, process_link_headers};
 use crate::html::navigation_params::CppNavigationParams;
 use crate::html::shared_resource_request::create_from_image_response_body;
-use crate::webidl::callback_type::add_native_event_listener;
+use crate::webidl::callback_type::{NativeEventListener, add_native_event_listener};
 
 unsafe extern "C" {
     /// Runs `steps` with `cell` once scripts may run for the document.
@@ -146,6 +148,18 @@ impl ResponseLinkHeaders {
     }
 }
 
+unsafe extern "C" {
+    fn web_page_snapshot_load_once_complete(document: *mut c_void);
+}
+
+/// Whether the next document of the navigable is the one for the page of LADYBIRD_LOAD_PAGE, which there is one of.
+fn takes_saved_page(navigable: Option<&crate::html::navigable::CppNavigable>) -> bool {
+    static IS_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    navigable.is_some_and(crate::html::navigable::CppNavigable::is_top_level_traversable)
+        && crate::snapshot::file_to_load().is_some()
+        && !IS_TAKEN.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// https://html.spec.whatwg.org/multipage/document-lifecycle.html#navigate-html
 fn load_html_document(vm: &Vm, document: &CppDocument, navigation_params: &CppNavigationParams) {
     // To load an HTML document, given navigation params navigationParams:
@@ -158,6 +172,19 @@ fn load_html_document(vm: &Vm, document: &CppDocument, navigation_params: &CppNa
     let url = url.serialize(ExcludeFragment::No);
     let mime_type = extract_mime_type(&*response.describe().header_list.borrow());
     let transport_layer_charset = mime_type.as_ref().and_then(charset);
+
+    {
+        let description = response.describe();
+        crate::snapshot::remember_response(document, description.status, description.header_list.borrow().headers());
+    }
+
+    // A process that was started to load a saved page loads nothing instead of the response, and then the page.
+    if url.starts_with("http") && takes_saved_page(navigable.as_ref()) {
+        dom_bindings::document_run_the_end_without_an_html_parser(on_main_thread(vm), document.cell());
+        // SAFETY: The document is live.
+        unsafe { web_page_snapshot_load_once_complete(document.as_ptr()) };
+        return;
+    }
 
     // 2. If document's URL is about:blank, then populate with html/head/body given document.
     // FIXME: The additional check for a non-empty body fixes issues with loading javascript urls in iframes, which
@@ -508,18 +535,16 @@ fn load_media_document(vm: &Vm, document: &CppDocument, navigation_params: &CppN
     //        However, if we don't, then we get stuck in HTMLParser::the_end() waiting for the media file to load, which
     //        never happens.
     let body = fields.body.expect("the response of a navigation has a body");
+    let steps = StopParsingMediaDocument {
+        document: document.clone(),
+    };
     if kind == MediaDocumentKind::Image {
         // INTEROP: All major engines present the image from the response that was navigated to rather than fetching it
         //          again. A second fetch would be subject to the Content-Security-Policy of that same response.
-        let stop_parsing = OnceSteps::new(vm, document.clone(), |vm, document| {
-            dom_bindings::document_run_the_end_without_an_html_parser(on_main_thread(vm), document.cell());
-        });
+        let stop_parsing = OnceSteps::new(vm, steps);
         let request = create_from_image_response_body(vm, document, document.url(), &body, false, Some(stop_parsing));
         set_resource_from_navigation_response(on_main_thread(vm), host.cell(), request);
     } else {
-        let steps = StopParsingMediaDocument {
-            document: document.clone(),
-        };
         fully_read(vm, realm, &body, steps, realm);
     }
 

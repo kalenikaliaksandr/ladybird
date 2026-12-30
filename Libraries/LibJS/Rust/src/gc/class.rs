@@ -397,6 +397,10 @@ impl Class {
     /// derived at run time have the ids and the depth of the class they extend.
     #[inline]
     pub fn is_class_of<T: GcCell>(&self) -> bool {
+        // NB: The classes of an embedder have one id between them, and nothing extends them.
+        if const { matches!(T::CLASS.id, ClassId::EmbedderCell) } {
+            return core::ptr::eq(self, T::CLASS);
+        }
         self.ids_by_depth[const { T::CLASS.depth as usize }] == T::CLASS.id
     }
 

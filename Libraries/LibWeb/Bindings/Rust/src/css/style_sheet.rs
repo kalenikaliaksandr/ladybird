@@ -147,3 +147,18 @@ impl StyleSheet {
         Ok(())
     }
 }
+
+impl StyleSheet {
+    /// The cell of the owner node.
+    ///
+    /// # Safety
+    ///
+    /// As owner_node_cell().
+    pub(crate) unsafe fn owner_node_of_snapshot(
+        &self,
+        cx: impl libweb_rust::dom::bindings::OnMainThread,
+    ) -> Option<&libweb_rust::dom::node::NodeCell> {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { self.sheet.owner_node_cell(cx) }
+    }
+}

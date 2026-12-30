@@ -121,10 +121,10 @@ libsnapshot_rust::state_bits! {
         pub INPUT_PICKER_IS_OPEN = 6, quiet "OpenPicker";
         /// The checkedness of an input element before its legacy-pre-activation behavior ran.
         /// https://html.spec.whatwg.org/multipage/input.html#the-input-element:legacy-pre-activation-behavior
-        pub INPUT_CHECKED_BEFORE_LEGACY_PRE_ACTIVATION_BEHAVIOR = 10, quiet "StepRuns LegacyPreActivationCheckedness";
+        pub INPUT_CHECKED_BEFORE_LEGACY_PRE_ACTIVATION_BEHAVIOR = 10, made_again "the next click sets it before it reads it";
         /// The indeterminateness of an input element before its legacy-pre-activation behavior ran.
         pub INPUT_INDETERMINATE_BEFORE_LEGACY_PRE_ACTIVATION_BEHAVIOR = 11,
-            quiet "StepRuns LegacyPreActivationIndeterminateness";
+            made_again "the next click sets it before it reads it";
         /// Whether an input element has changes to its value that it did not commit yet, as by firing a change event.
         pub INPUT_HAS_UNCOMMITTED_CHANGES = 13, saved "uncommitted changes";
         /// Whether the fragment parser is appending the attributes of an input element that it made.

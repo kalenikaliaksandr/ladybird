@@ -2044,6 +2044,18 @@ AK::JsonObject Heap::census()
     return census;
 }
 
+void Heap::for_each_cell(AK::Function<void(Cell&)> const& callback)
+{
+    finish_pending_incremental_sweep();
+    give_back_local_free_lists();
+    for (auto& allocator : m_all_cell_allocators) {
+        allocator.for_each_block([&](HeapBlock& block) {
+            for_each_allocated_cell(block, [&](Cell* cell) { callback(*cell); });
+            return IterationDecision::Continue;
+        });
+    }
+}
+
 void Heap::enqueue_post_gc_task(AK::Function<void()> task)
 {
     m_post_gc_tasks.append(move(task));

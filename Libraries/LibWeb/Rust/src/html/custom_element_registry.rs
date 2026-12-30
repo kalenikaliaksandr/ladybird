@@ -295,7 +295,7 @@ fn ensure_fields<'a>(main_thread: &mut MainThread<'_>, element: NodeRef) -> &'a 
 
 /// The custom element registry of `element`.
 /// https://dom.spec.whatwg.org/#element-custom-element-registry
-fn custom_element_registry(element: NodeRef) -> Option<CustomElementRegistry> {
+pub(crate) fn custom_element_registry(element: NodeRef) -> Option<CustomElementRegistry> {
     let core = element.element_core().expect("an element has an element core");
     if core.flags() & ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY != 0 {
         let document = element.document();

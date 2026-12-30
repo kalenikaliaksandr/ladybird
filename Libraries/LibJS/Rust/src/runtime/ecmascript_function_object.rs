@@ -352,9 +352,9 @@ impl EcmascriptFunctionObject {
         let function = as_ecmascript_function(&object);
         let shape = match function.kind() {
             // NB: These start with their properties, which are those of the snapshot here.
-            FunctionKind::Generator | FunctionKind::AsyncGenerator => loader.js().realm.empty_object_shape(),
+            FunctionKind::Generator | FunctionKind::AsyncGenerator => loader.realm().empty_object_shape(),
             FunctionKind::Normal | FunctionKind::Async => Self::premade_shape(
-                loader.js().realm,
+                loader.realm(),
                 function.shared_data(),
                 function.has_flag(ecmascript_function_flags::IS_METHOD),
             ),

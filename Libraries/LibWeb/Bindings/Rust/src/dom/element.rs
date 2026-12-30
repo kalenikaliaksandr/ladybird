@@ -1548,3 +1548,11 @@ pub unsafe extern "C" fn web_rust_dom_element_set_outer_html(element: &NodeCell,
     let cx = unsafe { OnMainThreadByContract::new() };
     set_outer_html_to_compliant_input(&node_of(element), cx, &html, None).is_ok()
 }
+
+impl CppElement {
+    /// The element as libweb_rust knows it.
+    pub(crate) fn node_of_snapshot(&self) -> libweb_rust::dom::node_ref::NodeRef {
+        // SAFETY: The cell is that of an element.
+        unsafe { crate::snapshot::fields::SavedNodeRef::of_cell(&self.0) }.0
+    }
+}

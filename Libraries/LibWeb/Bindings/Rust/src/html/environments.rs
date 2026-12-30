@@ -716,7 +716,8 @@ pub(crate) fn initialize_window_web_interfaces(realm: Gc<Realm>) {
     // The pages of an extension and its content scripts get the extension API's chrome object instead.
     // SAFETY: The function takes nothing.
     if !unsafe { web_extensions_process_hosts_extension_pages() }
-        && crate::bindings::realm_data::wrapper_world_of(Vm::of_this_thread(), realm).is_main_world()
+        && (crate::bindings::realm_data::wrapper_world_of(Vm::of_this_thread(), realm).is_main_world()
+            || crate::snapshot::is_making_realm_to_compare_with())
         && crate::bindings::interface::navigator_compatibility_mode_is(
             crate::bindings::interface::NavigatorCompatibilityMode::Chrome,
         )

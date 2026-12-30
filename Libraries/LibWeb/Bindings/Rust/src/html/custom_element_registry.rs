@@ -36,9 +36,11 @@ use crate::html::custom_element_algorithms::{
     construct_autonomous_custom_element_and_report, upgrade_an_element_and_report,
 };
 use crate::html::custom_element_reactions::invoke_callback_reaction;
+use crate::snapshot::prelude::*;
 use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::node_class::NodeClassId;
+use libweb_rust::dom::page_snapshot as dom_snapshot;
 use libweb_rust::dom::strings::BorrowedString;
 use libweb_rust::html::custom_element_registry::{self as engine, LifecycleCallback};
 
@@ -272,6 +274,10 @@ impl CustomElementRegistry {
             element_definition_is_running: Cell::new(false),
             when_defined_promise_map: GcRefCell::new(Vec::new()),
         })
+    }
+
+    pub(crate) fn has_definitions(&self) -> bool {
+        !self.custom_element_definitions.borrow().is_empty() || !self.when_defined_promise_map.borrow().is_empty()
     }
 
     // https://html.spec.whatwg.org/multipage/custom-elements.html#dom-customelementregistry
@@ -839,4 +845,168 @@ pub unsafe extern "C" fn web_rust_custom_element_registry_create_global(document
     // SAFETY: The caller passes a live Document.
     let document = unsafe { CppDocument::from_raw(document) };
     cell_into_abi(CustomElementRegistry::create(vm, Some(document), false))
+}
+
+/// https://html.spec.whatwg.org/multipage/custom-elements.html#custom-element-definition
+#[derive(Snapshot, Trace)]
+struct SavedDefinition {
+    #[snapshot("name")]
+    name: Utf16FlyString,
+    #[snapshot("local name")]
+    local_name: Utf16FlyString,
+    #[snapshot("constructor")]
+    constructor: CallbackFunction,
+    #[snapshot("observed attributes")]
+    observed_attributes: Vec<Utf16FlyString>,
+    /// By the names of the callbacks.
+    #[snapshot("lifecycle callbacks")]
+    lifecycle_callbacks: Vec<(Utf16FlyString, CallbackFunction)>,
+    #[snapshot("form-associated")]
+    form_associated: bool,
+    #[snapshot("disable internals")]
+    disable_internals: bool,
+    #[snapshot("disable shadow")]
+    disable_shadow: bool,
+}
+
+impl SnapshotField for CustomElementDefinition {
+    fn wire() -> Wire {
+        SavedDefinition::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        let Self {
+            name,
+            local_name,
+            constructor,
+            observed_attributes,
+            lifecycle_callbacks,
+            construction_stack,
+            form_associated,
+            disable_internals,
+            disable_shadow,
+        } = self;
+        if !construction_stack.borrow().is_empty() {
+            writer.refuse("a custom element that is being constructed");
+        }
+        let callbacks = LIFECYCLE_CALLBACKS.iter().filter_map(|&callback| {
+            let function = lifecycle_callbacks[callback as usize].clone()?;
+            Some((lifecycle_callback_name(callback).as_string().clone(), function))
+        });
+        SavedDefinition {
+            name: name.clone(),
+            local_name: local_name.clone(),
+            constructor: constructor.clone(),
+            observed_attributes: observed_attributes.clone(),
+            lifecycle_callbacks: callbacks.collect(),
+            form_associated: *form_associated,
+            disable_internals: *disable_internals,
+            disable_shadow: *disable_shadow,
+        }
+        .write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let saved = SavedDefinition::read(loader, wire)?;
+        let mut lifecycle_callbacks = [const { None }; LIFECYCLE_CALLBACK_COUNT];
+        for (name, function) in saved.lifecycle_callbacks {
+            let callback = LIFECYCLE_CALLBACKS
+                .iter()
+                .find(|callback| *lifecycle_callback_name(**callback).as_string() == name)
+                .ok_or_else(|| Refusal::new("this build does not know a lifecycle callback of the file"))?;
+            lifecycle_callbacks[*callback as usize] = Some(function);
+        }
+        Ok(Self {
+            name: saved.name,
+            local_name: saved.local_name,
+            constructor: saved.constructor,
+            observed_attributes: saved.observed_attributes,
+            lifecycle_callbacks,
+            construction_stack: GcRefCell::default(),
+            form_associated: saved.form_associated,
+            disable_internals: saved.disable_internals,
+            disable_shadow: saved.disable_shadow,
+        })
+    }
+}
+
+const LIFECYCLE_CALLBACKS: [LifecycleCallback; LIFECYCLE_CALLBACK_COUNT] = [
+    LifecycleCallback::ConnectedCallback,
+    LifecycleCallback::DisconnectedCallback,
+    LifecycleCallback::ConnectedMoveCallback,
+    LifecycleCallback::AdoptedCallback,
+    LifecycleCallback::AttributeChangedCallback,
+    LifecycleCallback::FormAssociatedCallback,
+    LifecycleCallback::FormResetCallback,
+    LifecycleCallback::FormDisabledCallback,
+    LifecycleCallback::FormStateRestoreCallback,
+];
+
+/// The registry of the page, which its document has from the start.
+pub(crate) struct RegistryKind;
+
+impl KindByHand for RegistryKind {
+    const NAME: &'static str = "CustomElementRegistry";
+    const FIELD_COUNT: usize = 2;
+
+    fn fields(fields: &mut Vec<Field>) {
+        fields.push(Field::new("custom element definition set", Wire::list(Wire::Reference)));
+        fields.push(Field::new(
+            "when-defined promise map",
+            Vec::<(Utf16FlyString, StoredPromise)>::wire(),
+        ));
+    }
+
+    fn write(writer: &mut Writer<'_>, cell: Gc<CellHeader>) {
+        // SAFETY: The kind is that of registries.
+        let registry: Ref<CustomElementRegistry> = unsafe { cell.cast_unchecked() };
+        let CustomElementRegistry {
+            global_document,
+            is_scoped,
+            scoped_documents: _,
+            custom_element_definitions,
+            element_definition_is_running,
+            when_defined_promise_map,
+        } = &***registry;
+        if *is_scoped || global_document.is_none() {
+            writer.refuse("a scoped custom element registry");
+        }
+        if element_definition_is_running.get() {
+            writer.refuse("a custom element that is being defined");
+        }
+        custom_element_definitions.borrow().write(writer);
+        writer.enter_field("when-defined promise map");
+        let promises = when_defined_promise_map.borrow();
+        writer.write_unsigned(promises.len() as u64);
+        for WhenDefinedPromise { name, promise } in &*promises {
+            name.write(writer);
+            promise.write(writer);
+        }
+    }
+
+    fn make(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
+        let document = document_of_page(loader);
+        let registry = dom_snapshot::custom_element_registry_of(
+            crate::bindings::world::on_main_thread(loader.vm()),
+            document.cell(),
+        )
+        .ok_or_else(|| Refusal::new("the new document has no custom element registry"))?;
+        // SAFETY: The registry is a live cell.
+        Ok(unsafe { Gc::from_non_null(registry.cast()) })
+    }
+
+    fn read_field(cell: Gc<CellHeader>, index: usize, loader: &mut Loader<'_>, wire: &Wire) -> Result<(), Refusal> {
+        // SAFETY: The kind is that of registries.
+        let registry: Ref<CustomElementRegistry> = unsafe { cell.cast_unchecked() };
+        if index == 0 {
+            *registry.custom_element_definitions.borrow_mut(loader.vm()) = Vec::<DefinitionRef>::read(loader, wire)?;
+        } else {
+            let promises = Vec::<(Utf16FlyString, StoredPromise)>::read(loader, wire)?;
+            *registry.when_defined_promise_map.borrow_mut(loader.vm()) = promises
+                .into_iter()
+                .map(|(name, promise)| WhenDefinedPromise { name, promise })
+                .collect();
+        }
+        Ok(())
+    }
 }

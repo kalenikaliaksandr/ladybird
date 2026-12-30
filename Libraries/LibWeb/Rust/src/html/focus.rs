@@ -3393,3 +3393,27 @@ pub(crate) fn publish_is_in_focused_text_control(
     }
     crate::layout::layout_changes::set_identity_in_focused_text_control(host, style_node, is_in_focused_text_control);
 }
+
+const FOCUS_TRIGGER_NAMES: [(FocusTrigger, &str); 4] = [
+    (FocusTrigger::Click, "click"),
+    (FocusTrigger::Key, "key"),
+    (FocusTrigger::Script, "script"),
+    (FocusTrigger::Other, "other"),
+];
+
+/// What moved focus last in the document, by a name for page snapshots.
+pub(crate) fn last_focus_trigger_name(document: NodeRef) -> &'static str {
+    let trigger = document_focus(document).map_or(FocusTrigger::Other, |focus| focus.last_focus_trigger.get());
+    let name = FOCUS_TRIGGER_NAMES.iter().find(|(value, _)| *value == trigger);
+    name.expect("every trigger has a name").1
+}
+
+pub(crate) fn restore_last_focus_trigger(main_thread: &mut MainThread<'_>, document: NodeRef, name: &str) -> bool {
+    let Some((trigger, _)) = FOCUS_TRIGGER_NAMES.iter().find(|(_, other)| *other == name) else {
+        return false;
+    };
+    ensure_document_focus(main_thread, document)
+        .last_focus_trigger
+        .set(*trigger);
+    true
+}

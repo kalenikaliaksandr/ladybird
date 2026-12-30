@@ -24,9 +24,11 @@ use crate::paint_timing::paint_timing::{
     has_dispatched_scroll_or_input_event, is_exposed_for_paint_timing,
 };
 use crate::paint_timing::paint_timing_mixin::{PaintTimingInfo, PaintTimingMixin, default_paint_timestamp};
+use crate::performance_timeline::performance_entry::SavedPerformanceEntry;
 use crate::performance_timeline::performance_entry::{AnyPerformanceEntry, PerformanceEntry};
 use crate::performance_timeline::performance_timeline::PerformanceTimeline;
 use crate::resize_observer::resize_observation::element_node_cell;
+use crate::snapshot::prelude::*;
 
 /// https://w3c.github.io/largest-contentful-paint/#sec-largest-contentful-paint-interface
 #[derive(Trace)]
@@ -475,4 +477,69 @@ pub(crate) fn report_largest_contentful_paint(
     let timeline = PerformanceTimeline::of(vm, window.realm());
     timeline.queue_performance_entry(vm, &entry);
     timeline.add_performance_entry(vm, &entry, true);
+}
+
+/// https://w3c.github.io/largest-contentful-paint/#largestcontentfulpaint
+#[derive(Snapshot)]
+pub(crate) struct SavedLargestContentfulPaint {
+    #[snapshot("entry")]
+    entry: SavedPerformanceEntry,
+    #[snapshot("paint timing info")]
+    paint_timing_info: PaintTimingInfo,
+    #[snapshot("size")]
+    size: u32,
+    #[snapshot("loadTime")]
+    load_time: f64,
+    #[snapshot("id")]
+    id: Utf16String,
+    #[snapshot("url")]
+    url: Utf16String,
+    #[snapshot("element")]
+    element: Option<SavedNodeRef>,
+}
+
+impl SavedInterface for LargestContentfulPaint {
+    type Saved = SavedLargestContentfulPaint;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            entry,
+            paint_timing_mixin,
+            size,
+            load_time,
+            id,
+            url,
+            element,
+        } = self;
+        SavedLargestContentfulPaint {
+            entry: entry.saved(),
+            paint_timing_info: *paint_timing_mixin.paint_timing_info(),
+            size: *size,
+            load_time: *load_time,
+            id: id.clone(),
+            url: url.clone(),
+            // SAFETY: The cell is an element.
+            element: element.get().map(|element| unsafe { SavedNodeRef::of_cell(&element) }),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            entry: PerformanceEntry::of_saved(saved.entry),
+            paint_timing_mixin: PaintTimingMixin::new(saved.paint_timing_info),
+            size: saved.size,
+            load_time: saved.load_time,
+            id: saved.id,
+            url: saved.url,
+            element: match saved.element {
+                Some(element) => WeakCppCell::new(loader.vm(), &element.to_cell()),
+                None => WeakCppCell::of_nothing(),
+            },
+        })
+    }
+
+    fn after_load(this: crate::bindings::interface::Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        this.entry.set_object(AnyPerformanceEntry::LargestContentfulPaint(this));
+        Ok(())
+    }
 }

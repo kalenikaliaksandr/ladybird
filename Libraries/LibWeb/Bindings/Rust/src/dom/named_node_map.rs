@@ -198,3 +198,10 @@ pub extern "C" fn web_named_node_map_create(element: &LentCppCell<cpp_class::Ele
         core: NamedNodeMapCore::new(element),
     }))
 }
+
+impl NamedNodeMap {
+    /// The element whose attributes these are, for a page snapshot.
+    pub(crate) fn node_of_snapshot(&self, _: &libjs_rust::api::Vm) -> Option<libweb_rust::dom::node_ref::NodeRef> {
+        self.core.element_for_snapshot()
+    }
+}

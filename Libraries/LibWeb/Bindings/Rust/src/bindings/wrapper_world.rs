@@ -144,6 +144,11 @@ pub(crate) fn extension_world(vm: &Vm, name: &Utf16String) -> WrapperWorld {
     world
 }
 
+/// Has the next extension_world() with the name make another world.
+pub(crate) fn forget_extension_world(vm: &Vm, name: &Utf16String) {
+    agent_data(vm).extension_worlds.borrow_mut(vm).remove(name);
+}
+
 /// extension_world(), for C++.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_bindings_extension_world(name: LentUtf16String<'_>) -> NonNull<c_void> {

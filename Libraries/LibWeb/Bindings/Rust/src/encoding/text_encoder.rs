@@ -20,6 +20,7 @@ use crate::bindings::conversions::UsvString;
 use crate::bindings::interface::Wrappable;
 use crate::bindings::world::BrandedCallContext;
 use crate::encoding::utf8::{self, EncodeIntoProgress};
+use crate::snapshot::prelude::*;
 
 /// A TextEncoder has no state: it always encodes UTF-8.
 #[derive(Trace)]
@@ -172,5 +173,20 @@ impl TextEncoder {
             })
         };
         Ok(encode_into_result(progress))
+    }
+}
+
+impl SavedInterface for TextEncoder {
+    type Saved = ();
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {}
+
+    fn from_saved((): (), _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self)
+    }
+
+    fn after_load(_: crate::bindings::interface::Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
+        Ok(())
     }
 }

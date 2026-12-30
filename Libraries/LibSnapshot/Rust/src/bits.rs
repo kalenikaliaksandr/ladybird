@@ -50,6 +50,13 @@ impl<F: Flags> FlagsOf<F> {
     pub fn new(word: F::Word) -> Self {
         Self { word, of: PhantomData }
     }
+
+    /// Gives a word the flags that a file has, as they are here, and leaves its other flags alone.
+    pub fn put_into(&self, word: &Cell<F::Word>) {
+        let saved = saved_bits(F::BITS).fold(0, |saved, bit| saved | bit.mask);
+        let merged = word.get().into() & !saved | self.word.into() & saved;
+        word.set(F::Word::try_from(merged).unwrap_or_else(|_| unreachable!("both are words of the type")));
+    }
 }
 
 impl<F: Flags> SnapshotField for FlagsOf<F> {
@@ -237,6 +244,14 @@ macro_rules! state_bits {
 
             fn read(loader: &mut $crate::Loader<'_>, wire: &$crate::Wire) -> Result<Self, $crate::Refusal> {
                 Ok(Self($crate::bits::FlagsOf::<Self>::read(loader, wire)?.word))
+            }
+        }
+
+        #[allow(dead_code)]
+        impl $name {
+            /// See FlagsOf::put_into().
+            pub fn put_into(self, word: &::core::cell::Cell<$word>) {
+                $crate::bits::FlagsOf::<Self>::new(self.0).put_into(word);
             }
         }
 

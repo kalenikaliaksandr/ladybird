@@ -25,6 +25,7 @@ use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue};
 use crate::bindings::{Exception, MustNotThrow, WebIdlResult};
 use crate::dom::abort_signal::{AbortAlgorithm, AbortSignal};
+use crate::snapshot::prelude::*;
 use crate::streams::read_request::ReadRequest;
 use crate::streams::readable_stream::{
     ReadableStream, ReadableStreamState, acquire_readable_stream_default_reader, is_readable_stream_locked,
@@ -43,29 +44,37 @@ use crate::streams::writable_stream_default_writer::{
 };
 
 /// The action that the pipe shuts down with, https://streams.spec.whatwg.org/#rs-pipeTo-shutdown-with-action
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 enum ShutdownAction {
     /// ! WritableStreamAbort(dest, source.[[storedError]])
+    #[snapshot("WritableStreamAbort")]
     AbortDestination,
     /// ! ReadableStreamCancel(source, dest.[[storedError]])
+    #[snapshot("ReadableStreamCancel with the stored error of dest")]
     CancelSourceWithDestinationError,
     /// ! ReadableStreamCancel(source, destClosed)
+    #[snapshot("ReadableStreamCancel with destClosed")]
     CancelSource(StoredValue),
     /// ! WritableStreamDefaultWriterCloseWithErrorPropagation(writer)
+    #[snapshot("WritableStreamDefaultWriterCloseWithErrorPropagation")]
     CloseDestination,
     /// Getting a promise to wait for all of the actions of the abortAlgorithm, given the signal's abort reason.
+    #[snapshot("actions of the abortAlgorithm")]
     AbortAlgorithm(StoredValue),
 }
 
 /// What shutting down the pipe does once every chunk that has been read has been written.
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 enum ShutdownSteps {
     /// The steps of shutting down with an action, passing along originalError if it was given.
+    #[snapshot("shut down with an action")]
     WithAction {
         action: ShutdownAction,
+        #[snapshot("originalError")]
         original_error: Option<StoredValue>,
     },
     /// The steps of shutting down, passing along error if it was given.
+    #[snapshot("shut down")]
     WithoutAction { error: Option<StoredValue> },
 }
 
@@ -595,8 +604,9 @@ pub(crate) fn readable_stream_pipe_to(
 }
 
 /// When the writer’s ready promise settles in ReadableStreamPipeTo, https://streams.spec.whatwg.org/#readable-stream-pipe-to
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct WriterReady {
+    #[snapshot("pipe")]
     pipe: PipeToRef,
 }
 
@@ -613,9 +623,11 @@ impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for W
 }
 
 /// When p settles while shutting down with an action, https://streams.spec.whatwg.org/#rs-pipeTo-shutdown
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct ShutdownActionSettled {
+    #[snapshot("pipe")]
     pipe: PipeToRef,
+    #[snapshot("originalError")]
     original_error: Option<StoredValue>,
 }
 
@@ -641,9 +653,11 @@ impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for S
 }
 
 /// When the last write settles while shutting down, https://streams.spec.whatwg.org/#rs-pipeTo-shutdown
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct LastWriteSettled {
+    #[snapshot("pipe")]
     pipe: PipeToRef,
+    #[snapshot("steps")]
     steps: ShutdownSteps,
 }
 
@@ -660,8 +674,9 @@ impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for L
 }
 
 /// When the reader’s closed promise settles in ReadableStreamPipeTo, https://streams.spec.whatwg.org/#readable-stream-pipe-to
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct SourceClosed {
+    #[snapshot("pipe")]
     pipe: PipeToRef,
 }
 
@@ -676,8 +691,9 @@ impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for S
 }
 
 /// When the writer’s closed promise settles in ReadableStreamPipeTo, https://streams.spec.whatwg.org/#readable-stream-pipe-to
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct DestinationClosed {
+    #[snapshot("pipe")]
     pipe: PipeToRef,
 }
 
@@ -692,9 +708,11 @@ impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for D
 }
 
 /// Abort both sides of the pipe when the signal aborts, https://streams.spec.whatwg.org/#readable-stream-pipe-to
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
 pub(crate) struct AbortPipe {
+    #[snapshot("this")]
     this: PipeToRef,
+    #[snapshot("signal")]
     signal: Ref<AbortSignal>,
 }
 

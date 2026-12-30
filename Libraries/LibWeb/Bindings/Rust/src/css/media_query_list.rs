@@ -27,6 +27,7 @@ use crate::css::document_media_query_lists::add_media_query_list;
 use crate::css::media_query_list_event::{MediaQueryListEvent, MediaQueryListEventInit};
 use crate::dom::document::CppDocument;
 use crate::dom::event::EventInit;
+use crate::snapshot::prelude::*;
 
 const CHANGE: &str = "change";
 
@@ -173,6 +174,59 @@ impl MediaQueryList {
             self.event_target
                 .remove_event_listener_without_options(CHANGE, &callback);
         }
+        Ok(())
+    }
+}
+
+/// https://drafts.csswg.org/cssom-view/#mediaquerylist
+#[derive(Snapshot)]
+pub(crate) struct SavedMediaQueryList {
+    #[snapshot("event target")]
+    event_target: CppEventTarget,
+    #[snapshot("media")]
+    media: Utf16String,
+    #[snapshot("matches")]
+    matches: bool,
+    #[snapshot("has changed state")]
+    has_changed_state: bool,
+}
+
+impl SavedInterface for MediaQueryList {
+    type Saved = SavedMediaQueryList;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            event_target,
+            realm,
+            document: _,
+            media,
+            matches,
+            has_changed_state,
+        } = self;
+        if *realm != writer.realm() {
+            writer.refuse("a MediaQueryList of another document");
+        }
+        SavedMediaQueryList {
+            event_target: event_target.clone(),
+            media: media.media_text(),
+            matches: matches.get(),
+            has_changed_state: has_changed_state.get(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            event_target: saved.event_target,
+            realm: loader.realm(),
+            document: document_of_page(loader),
+            media: libweb_rust::NativeMediaList::parse(saved.media.as_units()).queries(),
+            matches: Cell::new(saved.matches),
+            has_changed_state: Cell::new(saved.has_changed_state),
+        })
+    }
+
+    fn after_load(this: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        add_media_query_list(loader.vm(), on_main_thread(loader.vm()), this.document.cell(), this);
         Ok(())
     }
 }

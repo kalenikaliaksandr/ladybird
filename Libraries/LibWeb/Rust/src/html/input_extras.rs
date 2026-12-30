@@ -87,3 +87,10 @@ pub(crate) fn selected_coordinate_string(input: NodeRef) -> ak::Utf16String {
     let (x, y) = selected_coordinate(input);
     ak::Utf16String::from_ascii(format!("{x},{y}").as_bytes())
 }
+
+impl InputExtrasField {
+    /// Whether the user chose files.
+    pub(crate) fn has_files(&self) -> bool {
+        self.0.get().is_some_and(|extras| extras.selected_files.get().is_some())
+    }
+}

@@ -160,7 +160,7 @@ libsnapshot_rust::state_bits! {
         /// https://html.spec.whatwg.org/multipage/scripting.html#concept-script-external
         SCRIPT_FROM_AN_EXTERNAL_FILE = 2, saved "from an external file";
         /// https://html.spec.whatwg.org/multipage/scripting.html#ready-to-be-parser-executed
-        SCRIPT_READY_TO_BE_PARSER_EXECUTED = 3, quiet "DocumentLoads";
+        SCRIPT_READY_TO_BE_PARSER_EXECUTED = 3, made_again "only the parser of a document that loads asks for it";
         /// Whether the parser is changing the children of the element.
         SCRIPT_PARSER_IS_CHANGING_CHILDREN = 4, quiet "DocumentLoads";
         /// Whether anything but the parser ever changed the children of the element.
@@ -1827,4 +1827,75 @@ pub(crate) fn cloning_steps(
 mod ffi_test_stubs {
     #[unsafe(no_mangle)]
     extern "C" fn web_dom_document_schedule_html_parser_end_check(_document: std::ptr::NonNull<super::NodeCell>) {}
+}
+
+/// What a page snapshot has of a script element besides its attributes and children.
+pub struct SavedScript {
+    pub flags: ScriptFlags,
+    pub had_duplicate_attribute: bool,
+    pub script_type: &'static str,
+    pub source_line_number: u32,
+    pub script_text: ak::Utf16String,
+}
+
+const SCRIPT_TYPE_NAMES: [(ScriptType, &str); 4] = [
+    (ScriptType::Null, "null"),
+    (ScriptType::Classic, "classic"),
+    (ScriptType::Module, "module"),
+    (ScriptType::ImportMap, "importmap"),
+];
+
+/// The state of the script element, or what it is in the middle of.
+pub(crate) fn saved_script(main_thread: &mut MainThread<'_>, element: NodeRef) -> Result<SavedScript, &'static str> {
+    let core = script_core(main_thread, element);
+    let has = |flag| core.flags.get() & flag != 0;
+    if core.document_load_event_delayer.borrow().is_some()
+        || has(SCRIPT_PARSER_IS_CHANGING_CHILDREN)
+        || has(SCRIPT_READY_TO_BE_PARSER_EXECUTED) && !has(SCRIPT_ALREADY_STARTED)
+    {
+        return Err("a script that is still to be loaded or run");
+    }
+    let script_type = core.script_type.get();
+    Ok(SavedScript {
+        flags: ScriptFlags(core.flags.get()),
+        had_duplicate_attribute: core.had_duplicate_attribute_during_tokenization.get(),
+        script_type: SCRIPT_TYPE_NAMES
+            .iter()
+            .find(|(value, _)| *value == script_type)
+            .map(|(_, name)| *name)
+            .ok_or("a script of a type without a name")?,
+        source_line_number: core.source_line_number.get(),
+        script_text: core.script_text.borrow().clone(),
+    })
+}
+
+pub(crate) fn restore_script(main_thread: &mut MainThread<'_>, element: NodeRef, saved: SavedScript) -> bool {
+    let core = script_core(main_thread, element);
+    saved.flags.put_into(&core.flags);
+    core.had_duplicate_attribute_during_tokenization
+        .set(saved.had_duplicate_attribute);
+    let Some((script_type, _)) = SCRIPT_TYPE_NAMES.iter().find(|(_, name)| *name == saved.script_type) else {
+        return false;
+    };
+    core.script_type.set(*script_type);
+    core.source_line_number.set(saved.source_line_number);
+    core.script_text.replace(saved.script_text);
+    true
+}
+
+impl DocumentScriptsField {
+    /// Whether a script of the document is still to be loaded or run.
+    pub(crate) fn has_scripts_to_run(&self) -> bool {
+        self.0.get().is_some_and(|scripts| {
+            scripts.pending_parsing_blocking_script.get().is_some()
+                || [
+                    &scripts.scripts_to_execute_when_parsing_has_finished,
+                    &scripts.scripts_to_execute_in_order_as_soon_as_possible,
+                    &scripts.scripts_to_execute_as_soon_as_possible,
+                    &scripts.scripts_waiting_for_parsing,
+                ]
+                .iter()
+                .any(|list| !list.is_empty())
+        })
+    }
 }

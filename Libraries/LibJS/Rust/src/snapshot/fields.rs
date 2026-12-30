@@ -165,24 +165,23 @@ impl SnapshotField for RegExpFlags {
     }
 }
 
-/// A cell of the embedder, which only the embedder could write.
+/// A cell of the embedder.
 impl SnapshotField for ForeignCellSlot {
     fn wire() -> Wire {
-        Wire::Boolean
+        Wire::optional(Wire::Reference)
     }
 
     fn write(&self, writer: &mut Writer<'_>) {
-        if self.get().is_some() {
-            writer.refuse("a cell of the embedder");
-        }
-        writer.write_boolean(false);
+        writer.write_optional_reference(super::code::cell_kept_for_embedder(self.get()));
     }
 
     fn read(loader: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
-        if loader.read_boolean()? {
-            return Err(Refusal::damaged("a field claims to hold a cell of the embedder"));
+        let slot = ForeignCellSlot::empty();
+        if let Some(cell) = loader.read_optional_reference()? {
+            // SAFETY: The loader has only live cells.
+            unsafe { slot.set(Some(cell.as_non_null().cast())) };
         }
-        Ok(ForeignCellSlot::empty())
+        Ok(slot)
     }
 }
 

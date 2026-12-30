@@ -304,6 +304,11 @@ impl Module {
         self.host_defined.get()
     }
 
+    pub fn set_loaded_host_defined(&self, cell: NonNull<c_void>) {
+        // SAFETY: The loader of snapshots passes a live cell.
+        unsafe { self.host_defined.set(Some(cell)) };
+    }
+
     pub fn environment(&self) -> Option<Gc<ModuleEnvironment>> {
         self.environment.get()
     }

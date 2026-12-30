@@ -19,6 +19,7 @@ use crate::fetch::infrastructure::fetch_timing_info::CppFetchTimingInfo;
 use crate::performance_timeline::performance_entry::AnyPerformanceEntry;
 use crate::performance_timeline::performance_timeline::PerformanceTimeline;
 use crate::resource_timing::performance_resource_timing::{CacheState, PerformanceResourceTiming, ResponseBodyInfo};
+use crate::snapshot::prelude::*;
 
 /// https://w3c.github.io/navigation-timing/#dom-navigationtimingtype
 #[derive(Clone, Copy)]
@@ -239,4 +240,59 @@ pub(crate) fn create_the_navigation_timing_entry(
 
     // 12. Add navigationTimingEntry to global's performance entry buffer.
     PerformanceTimeline::of(vm, realm).add_performance_entry(vm, &entry, false);
+}
+
+/// https://w3c.github.io/navigation-timing/#dom-performancenavigationtiming, for the document of the page.
+#[derive(Snapshot)]
+pub(crate) struct SavedNavigationTiming {
+    #[snapshot("resource timing")]
+    resource_timing: <PerformanceResourceTiming as SavedInterface>::Saved,
+    #[snapshot("redirect count")]
+    redirect_count: u32,
+    /// "navigate", "reload" or "back_forward".
+    #[snapshot("type")]
+    navigation_type: ak::Utf16String,
+}
+
+impl SavedInterface for PerformanceNavigationTiming {
+    type Saved = SavedNavigationTiming;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            resource_timing,
+            document: _,
+            redirect_count,
+            navigation_type,
+        } = self;
+        SavedNavigationTiming {
+            resource_timing: resource_timing.to_saved(writer),
+            redirect_count: u32::from(*redirect_count),
+            navigation_type: ak::Utf16String::from_utf8(match navigation_type {
+                NavigationTimingType::Navigate => "navigate",
+                NavigationTimingType::Reload => "reload",
+                NavigationTimingType::BackForward => "back_forward",
+            }),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            resource_timing: PerformanceResourceTiming::from_saved(saved.resource_timing, loader)?,
+            document: crate::snapshot::document_of_page(loader),
+            redirect_count: u16::try_from(saved.redirect_count)
+                .map_err(|_| Refusal::damaged("a redirect count is too large"))?,
+            navigation_type: match crate::snapshot::to_utf8(&saved.navigation_type).as_str() {
+                "navigate" => NavigationTimingType::Navigate,
+                "reload" => NavigationTimingType::Reload,
+                "back_forward" => NavigationTimingType::BackForward,
+                other => return Err(Refusal::unknown_choice("navigation type", other)),
+            },
+        })
+    }
+
+    fn after_load(this: crate::bindings::interface::Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        this.resource_timing
+            .set_object_of_snapshot(AnyPerformanceEntry::PerformanceNavigationTiming(this));
+        Ok(())
+    }
 }

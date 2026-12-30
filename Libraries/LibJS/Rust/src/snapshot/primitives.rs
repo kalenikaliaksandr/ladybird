@@ -77,7 +77,7 @@ macro_rules! define_well_known_symbol_names {
                     return Some(stringify!($symbol_name));
                 }
             )*
-            (Intl::fallback_symbol(writer.vm(), writer.js().realm).as_symbol() == symbol)
+            (Intl::fallback_symbol(writer.vm(), writer.realm()).as_symbol() == symbol)
                 .then_some("%Intl%.[[FallbackSymbol]]")
         }
 
@@ -85,7 +85,7 @@ macro_rules! define_well_known_symbol_names {
             let symbols = loader.vm().well_known_symbols();
             match name {
                 $(stringify!($symbol_name) => Some(symbols.$snake_name),)*
-                "%Intl%.[[FallbackSymbol]]" => Some(Intl::fallback_symbol(loader.vm(), loader.js().realm).as_symbol()),
+                "%Intl%.[[FallbackSymbol]]" => Some(Intl::fallback_symbol(loader.vm(), loader.realm()).as_symbol()),
                 _ => None,
             }
         }
@@ -170,11 +170,21 @@ pub const BIGINT: Kind = made_whole!(
 pub const REALM: Kind = made_whole!(
     "Realm",
     |writer, cell| {
-        if cell != writer.js().realm.upcast() {
-            writer.refuse("another realm");
+        if cell != writer.js().realms[0].upcast() && !writer.is_searching() {
+            writer.write_head(|writer| {
+                // SAFETY: The kind is that of realms.
+                let realm = unsafe { cell.cast_unchecked() };
+                if let Some(embedder) = super::kinds::embedder() {
+                    (embedder.describe_realm)(writer, realm);
+                }
+            });
         }
     },
-    |loader| Ok(loader.js().realm.upcast()),
+    |loader| match super::kinds::embedder() {
+        _ if loader.cells_of(super::kinds::REALM).is_empty() => Ok(loader.realm().upcast()),
+        Some(embedder) => (embedder.make_realm)(loader).map(Gc::upcast),
+        None => Err(Refusal::new("only an embedder can make a second realm")),
+    },
 );
 
 /// The global environment of the realm, which the loading process has already. Its state is what scripts declared with
@@ -198,9 +208,7 @@ pub const GLOBAL_ENVIRONMENT: Kind = Kind {
         write: |cell, writer| {
             let cell = header(cell);
             let environment: Gc<GlobalEnvironment> = cell.downcast().expect("the kind is that of global environments");
-            if environment != writer.js().realm.global_environment() {
-                return writer.refuse("the global environment of another realm");
-            }
+            debug_assert!(environment == writer.realm().global_environment());
             writer.enter_field("a top-level declaration");
             let bindings = environment.declarative_record().describe_bindings(writer.defer_gc());
             writer.write_unsigned(bindings.len() as u64);
@@ -215,7 +223,7 @@ pub const GLOBAL_ENVIRONMENT: Kind = Kind {
             writer.property(None);
         },
         read_field: |_, _, loader, _| {
-            let record = loader.js().realm.global_environment().declarative_record();
+            let record = loader.realm().global_environment().declarative_record();
             for _ in 0..loader.read_count()? {
                 let name = loader.read_name()?;
                 let flags = loader.read_byte()?;
@@ -235,7 +243,7 @@ pub const GLOBAL_ENVIRONMENT: Kind = Kind {
         },
         set_initial: |_, _, _| {},
     }],
-    make: |loader| Ok(loader.js().realm.global_environment().as_non_null().cast()),
+    make: |loader| Ok(loader.realm().global_environment().as_non_null().cast()),
     after_load: |_, _| Ok(()),
 };
 

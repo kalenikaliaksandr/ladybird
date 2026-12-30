@@ -126,6 +126,14 @@ impl Drop for NamedNodeMapCore {
 }
 
 impl NamedNodeMapCore {
+    /// The element of the map, for a page snapshot.
+    pub fn element_for_snapshot(&self) -> Option<NodeRef> {
+        // SAFETY: The map keeps its element alive.
+        self.element
+            .get()
+            .map(|element| unsafe { NodeRef::from_pointer(element) })
+    }
+
     pub fn new(element: &NodeCell) -> Self {
         // SAFETY: The caller passes a live element, on the main thread.
         let (_, element) = unsafe { main_thread_and_node(element) };

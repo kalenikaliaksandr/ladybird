@@ -17,6 +17,7 @@ use libweb_rust::dom::observer_geometry::{BoxSize, ObservedBox, calculate_box_si
 
 use super::resize_observer::ResizeObserverBoxOptions;
 use crate::bindings::cpp_cell::{CppCell, WeakCppCell};
+use crate::snapshot::prelude::*;
 
 /// https://drafts.csswg.org/resize-observer-1/#calculate-box-size
 pub(crate) fn compute_box_size(
@@ -124,5 +125,44 @@ impl ResizeObservation {
         // 2. Return true if currentSize is not equal to the first entry in this.lastReportedSizes.
         // 3. Return false.
         self.last_reported_size.get() != current_size
+    }
+}
+
+/// https://drafts.csswg.org/resize-observer-1/#resize-observation-interface
+#[derive(Snapshot)]
+pub(crate) struct SavedResizeObservation {
+    #[snapshot("target")]
+    pub(super) target: SavedNodeRef,
+    #[snapshot("observedBox")]
+    observed_box: ResizeObserverBoxOptions,
+    #[snapshot("lastReportedSizes")]
+    last_reported_size: (f64, f64),
+}
+
+impl ResizeObservation {
+    pub(super) fn to_saved(&self) -> Option<SavedResizeObservation> {
+        let Self {
+            target,
+            observed_box,
+            last_reported_size,
+            first_rendering_update_to_gather: _,
+        } = self;
+        let size = last_reported_size.get();
+        Some(SavedResizeObservation {
+            // SAFETY: Targets are elements.
+            target: unsafe { SavedNodeRef::of_cell(&target.get()?) },
+            observed_box: *observed_box,
+            last_reported_size: (size.inline_size, size.block_size),
+        })
+    }
+
+    pub(super) fn from_saved(vm: &libjs_rust::api::Vm, saved: &SavedResizeObservation) -> Self {
+        let observation = Self::new(WeakCppCell::new(vm, &saved.target.to_cell()), saved.observed_box);
+        let (inline_size, block_size) = saved.last_reported_size;
+        observation.last_reported_size.set(BoxSize {
+            inline_size,
+            block_size,
+        });
+        observation
     }
 }

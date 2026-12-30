@@ -31,9 +31,11 @@ use crate::bindings::realm_data::{is_of_another_world, realm_data, weak_map_in};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::{on_main_thread, with_call_context};
 use crate::css::css_style_sheet::CSSStyleSheet;
+use crate::snapshot::prelude::*;
 use crate::webidl::observable_array::{
     ObservableArrayType, append, clear, element_value, observable_array_hooks, set_the_length,
 };
+use libjs_rust::api::Realm;
 use libweb_rust::NativeStyleSheetFlag;
 use libweb_rust::dom::bindings::OnMainThreadByContract;
 use libweb_rust::dom::node::NodeCell;
@@ -375,5 +377,33 @@ pub(crate) fn set_adopted_style_sheets(
     }
 
     //     6. Return undefined.
+    Ok(())
+}
+
+/// The adopted style sheets of the document or shadow root, for a page snapshot.
+pub(crate) fn saved_adopted_style_sheets(writer: &mut Writer<'_>, node: &NodeCell) -> Vec<Ref<CSSStyleSheet>> {
+    let Some(array) = scope_sheets::adopted_style_sheets(on_main_thread(writer.vm()), node) else {
+        return Vec::new();
+    };
+    let array = array_from_cell(array);
+    let sheets: Vec<_> = sheets_from(array, 0).map(|(_, sheet)| sheet).collect();
+    if sheets.len() != array.indexed_array_like_size() as usize {
+        writer.refuse("adoptedStyleSheets: something that is no style sheet");
+    }
+    sheets
+}
+
+pub(crate) fn restore_adopted_style_sheets(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    node: &NodeCell,
+    sheets: &[Ref<CSSStyleSheet>],
+) -> Result<(), Refusal> {
+    let array = adopted_style_sheets_of(vm, core::ptr::from_ref(node).cast_mut().cast());
+    for sheet in sheets {
+        let sheet = with_call_context(vm, realm, |cx| wrap(cx, *sheet));
+        append::<AdoptedStyleSheets>(vm, array, Value::from_object(sheet))
+            .map_err(|_| Refusal::damaged("a style sheet cannot be adopted"))?;
+    }
     Ok(())
 }

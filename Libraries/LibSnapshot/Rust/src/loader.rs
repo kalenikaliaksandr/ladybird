@@ -25,6 +25,8 @@ struct Section<'a> {
     kind: &'static Kind,
     plan: Plan,
     count: usize,
+    /// Where the cells of each context end, and the number of the context, see Cells::context_of().
+    contexts: Vec<(usize, u32)>,
     heads: ByteReader<'a>,
     records: ByteReader<'a>,
     cells: Vec<AnyCell>,
@@ -36,6 +38,10 @@ pub struct Loader<'a> {
     /// Tables owned by the crate that knows the cells.
     pub context: Kept<'a>,
     index_of_record: usize,
+    cell_of_record: Option<AnyCell>,
+    context_of_record: u32,
+    /// Makes the context with the number the one of the cell that is made or read next.
+    pub enter_context: fn(&mut Loader<'a>, u32) -> Result<(), Refusal>,
     /// The VM that the cells are made in, for the crates that know its type.
     pub vm: *const c_void,
     pub input: ByteReader<'a>,
@@ -103,6 +109,19 @@ impl<'a> Loader<'a> {
             let meaning = input.index()?;
             let fields = read_fields(&mut input, 0)?;
             let count = input.index()? as usize;
+            let mut contexts = Vec::new();
+            let mut end = 0;
+            for _ in 0..input.count()? {
+                let (length, context) = (input.index()? as usize, input.index()?);
+                if length == 0 || length > count - end {
+                    return Err(Refusal::damaged("a kind has cells of more contexts than it has cells"));
+                }
+                end += length;
+                contexts.push((end, context));
+            }
+            if end != count {
+                return Err(Refusal::damaged("a cell has no context"));
+            }
             let heads = ByteReader::new(input.length_and_bytes()?);
             let records = ByteReader::new(input.length_and_bytes()?);
             if count > (heads.remaining() + records.remaining()).max(1) {
@@ -120,6 +139,7 @@ impl<'a> Loader<'a> {
                     kind,
                     plan,
                     count,
+                    contexts,
                     heads,
                     records,
                     cells: Vec::new(),
@@ -141,6 +161,9 @@ impl<'a> Loader<'a> {
             _deferral: deferral,
             context: Kept::nothing(deferral),
             index_of_record: 0,
+            cell_of_record: None,
+            context_of_record: 0,
+            enter_context: |_, _| Ok(()),
             vm,
             input,
             sections,
@@ -296,6 +319,37 @@ impl<'a> Loader<'a> {
 
     // The steps.
 
+    fn enter(&mut self, context: u32) -> Result<(), Refusal> {
+        if self.context_of_record != context {
+            self.context_of_record = context;
+            (self.enter_context)(self, context)?;
+        }
+        Ok(())
+    }
+
+    /// Makes the context of a cell of the kind the current one, for a kind whose cells are not made one by one.
+    pub fn enter_context_of(&mut self, kind: &Kind, index: usize) -> Result<(), Refusal> {
+        match self.section_number(kind) {
+            Some(place) => self.enter_context_in(place, index),
+            None => Ok(()),
+        }
+    }
+
+    #[inline]
+    fn enter_context_in(&mut self, place: usize, index: usize) -> Result<(), Refusal> {
+        let contexts = &self.sections[place].contexts;
+        let at = match contexts.len() {
+            1 => 0,
+            _ => contexts.partition_point(|(end, _)| *end <= index),
+        };
+        let context = contexts.get(at).map_or(0, |(_, context)| *context);
+        self.enter(context)
+    }
+
+    pub fn leave_context(&mut self) -> Result<(), Refusal> {
+        self.enter(0)
+    }
+
     pub fn read_apart<R>(
         &mut self,
         input: ByteReader<'a>,
@@ -340,6 +394,11 @@ impl<'a> Loader<'a> {
         self.index_of_record
     }
 
+    /// The cell whose record is being read.
+    pub fn cell_of_record(&self) -> Option<AnyCell> {
+        self.cell_of_record
+    }
+
     pub fn section_number(&self, kind: &Kind) -> Option<usize> {
         self.sections.iter().position(|s| s.kind == kind)
     }
@@ -369,11 +428,12 @@ impl<'a> Loader<'a> {
         let Section { count, heads, .. } = self.sections[place];
         self.sections[place].cells.reserve(count);
         self.read_apart(heads, |loader| {
-            for _ in 0..count {
+            for index in 0..count {
+                loader.enter_context_in(place, index)?;
                 let cell = (kind.make)(loader)?;
                 loader.sections[place].cells.push(cell);
             }
-            Ok(())
+            loader.leave_context()
         })
     }
 
@@ -397,7 +457,9 @@ impl<'a> Loader<'a> {
         self.read_apart(records, |loader| {
             for index in 0..loader.sections[place].cells.len() {
                 loader.index_of_record = index;
+                loader.enter_context_in(place, index)?;
                 let cell = loader.sections[place].cells[index];
+                loader.cell_of_record = Some(cell);
                 for (field, wire) in &fields {
                     if let Some((part, index)) = field {
                         // SAFETY: make() made the cell and the plan visits this field once.
@@ -411,7 +473,8 @@ impl<'a> Loader<'a> {
                     unsafe { kind.set_initial(cell, own, loader) };
                 }
             }
-            Ok(())
+            loader.cell_of_record = None;
+            loader.leave_context()
         })
         .map_err(|refusal| Refusal::at(refusal.what, kind.name))
     }
@@ -424,11 +487,12 @@ impl<'a> Loader<'a> {
                 continue;
             };
             for index in 0..self.sections[place].cells.len() {
+                self.enter_context_in(place, index)?;
                 let (kind, cell) = (self.sections[place].kind, self.sections[place].cells[index]);
                 (kind.after_load)(cell, self)?;
             }
         }
-        Ok(())
+        self.leave_context()
     }
 
     #[inline]

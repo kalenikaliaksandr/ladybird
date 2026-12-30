@@ -210,6 +210,11 @@ pub struct EventListenerRef {
 }
 
 impl EventListenerRef {
+    /// The start of the listener's cell.
+    pub fn cell(self) -> NonNull<EventListenerCell> {
+        self.cell
+    }
+
     /// The listener `compressed` names.
     #[inline(always)]
     fn from_compressed(compressed: NonZeroU32) -> Self {
@@ -663,6 +668,23 @@ pub(super) fn with_cloned_listeners(
         Some(index) => with_cloned_listeners(target, type_raw, legacy_type_raw, Some(&chunk), index, f),
         None => f(&chunk),
     }
+}
+
+/// The event listener list of `target`, for a page snapshot.
+pub(super) fn saved_event_listeners(target: &EventTargetRef) -> Vec<EventListenerRef> {
+    // SAFETY: The target is alive for as long as the reference is held.
+    let list = unsafe { target.prefix().data.listener_list() };
+    list.map_or_else(Vec::new, |list| (0..list.len()).map(|index| list.get(index)).collect())
+}
+
+/// Forgets all listeners of `target`, which is one of a page that is being loaded.
+pub(super) fn forget_event_listeners(target: &EventTargetRef) {
+    if saved_event_listeners(target).is_empty() {
+        return;
+    }
+    // SAFETY: See EventListenerList::pointers().
+    unsafe { (*ensure_listener_list(target).0.get()).clear() };
+    target.core().set_listener_types(0, 0);
 }
 
 /// Appends `listener`, which `target`'s event listener list has no match for, and runs the steps that follow.

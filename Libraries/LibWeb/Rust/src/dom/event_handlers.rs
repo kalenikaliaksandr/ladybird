@@ -1026,3 +1026,56 @@ pub extern "C" fn rust_dom_erase_all_event_listeners_and_handlers(event_target: 
     let (mut main_thread, event_target) = event_target.enter();
     erase_all_event_listeners_and_handlers(&mut main_thread, event_target);
 }
+
+/// An event handler of the main world as page snapshots have it.
+pub struct SavedEventHandler {
+    pub name: Utf16FlyString,
+    pub value: SavedEventHandlerValue,
+    pub listener: Option<super::event_listeners::EventListenerRef>,
+}
+
+pub enum SavedEventHandlerValue {
+    /// The text of an internal raw uncompiled handler.
+    Uncompiled(Utf16String),
+    /// A WebIDL::CallbackType, or null.
+    Callback(Option<NonNull<c_void>>),
+}
+
+/// The event handler map of `target`, for a page snapshot, or None if script of another world set one.
+pub(super) fn saved_event_handlers(target: &EventTargetRef) -> Option<Vec<SavedEventHandler>> {
+    let Some(maps) = event_handler_maps(target) else {
+        return Some(Vec::new());
+    };
+    if !maps.other_worlds().is_empty() {
+        return None;
+    }
+    let handlers = maps.main.handlers().iter().map(|handler| SavedEventHandler {
+        name: handler.name.clone(),
+        // SAFETY: See EventHandler::callback().
+        value: match unsafe { &*handler.value.get() } {
+            EventHandlerValue::Uncompiled(body) => SavedEventHandlerValue::Uncompiled(body.clone()),
+            EventHandlerValue::Callback(callback) => SavedEventHandlerValue::Callback(callback.get()),
+        },
+        listener: handler.listener.get(),
+    });
+    Some(handlers.collect())
+}
+
+/// Makes `handlers` the event handler map of `target`, without any steps.
+pub(super) fn restore_event_handlers(target: &EventTargetRef, handlers: Vec<SavedEventHandler>) {
+    if handlers.is_empty() && event_handler_maps(target).is_none() {
+        return;
+    }
+    let map = &ensure_event_handler_maps(target).main;
+    // SAFETY: See EventHandlerMap::handlers().
+    unsafe { (*map.0.get()).clear() };
+    for SavedEventHandler { name, value, listener } in handlers {
+        let value = match value {
+            SavedEventHandlerValue::Uncompiled(body) => EventHandlerValue::Uncompiled(body),
+            SavedEventHandlerValue::Callback(callback) => EventHandlerValue::Callback(CellMember::new(callback)),
+        };
+        let handler = EventHandler::new(name, value);
+        handler.listener.set(listener);
+        map.push(handler);
+    }
+}

@@ -121,3 +121,9 @@ fn ensure_form_values(cx: impl OnMainThread, this: &NodeCell) -> &FormValues {
         .0
         .get_or_init(Box::default)
 }
+
+impl FormValuesField {
+    pub(crate) fn is_set(&self) -> bool {
+        self.0.get().is_some()
+    }
+}

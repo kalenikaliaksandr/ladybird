@@ -159,6 +159,7 @@ unsafe fn allocator_of<T: NodeObject>() -> Allocator {
     // SAFETY: The allocator lives for the rest of the process, as the heaps it allocates from may, and the address of
     //         the type info, which lives as long, is unique to the type.
     unsafe {
+        super::page_snapshot::remember_type_of_nodes(core::ptr::from_ref(T::TYPE_INFO).cast());
         let allocator = Allocator::new(T::TYPE_INFO, T::NAME, core::ptr::from_ref(T::TYPE_INFO).cast());
         capi::gc_allocator_set_traced_on_owner_thread_only(allocator.as_raw());
         // NB: The fields of a node dirty it as the memory they hold outside the heap changes.
@@ -243,6 +244,7 @@ unsafe fn payload_allocator_of<T: PayloadObject>(index: usize) -> Allocator {
     //         the process, at an address unique to the class.
     unsafe {
         let type_info: &'static CellTypeInfo = (*PAYLOAD_TYPE_INFOS.0.get())[index].write(type_info);
+        super::page_snapshot::remember_type_of_nodes(core::ptr::from_ref(type_info).cast());
         let allocator = Allocator::new(type_info, name, core::ptr::from_ref(type_info).cast());
         capi::gc_allocator_set_traced_on_owner_thread_only(allocator.as_raw());
         allocator

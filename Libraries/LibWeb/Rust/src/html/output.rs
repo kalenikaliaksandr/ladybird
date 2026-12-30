@@ -175,3 +175,9 @@ pub(crate) fn attribute_change_steps(
     };
     (node_object_hooks::hooks().dom_token_list_attribute_changed)(list);
 }
+
+/// Whether script set the value of the output element.
+pub(crate) fn has_default_value_override(output: NodeRef) -> bool {
+    // SAFETY: Nothing changes the string while this looks at it.
+    unsafe { (*output_core(&output).default_value_override.get()).is_some() }
+}

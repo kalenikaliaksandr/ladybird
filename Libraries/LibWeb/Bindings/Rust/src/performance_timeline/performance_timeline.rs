@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 
 use ak::Utf16String;
 use libjs_rust::api::{
-    EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Realm, RecordedCell, Trace, Vm,
+    DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Realm, RecordedCell, Trace, Vm,
 };
 
 use crate::bindings::environment_settings_object::relevant_settings_object;
@@ -27,6 +27,9 @@ use crate::bindings::realm_data::realm_data;
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::Event;
 use crate::high_resolution_time::performance::Performance;
+use crate::largest_contentful_paint::largest_contentful_paint::LargestContentfulPaint;
+use crate::navigation_timing::performance_navigation_timing::PerformanceNavigationTiming;
+use crate::paint_timing::performance_paint_timing::PerformancePaintTiming;
 use crate::performance_timeline::entry_types::supported_entry_types;
 use crate::performance_timeline::performance_entry::{
     AnyPerformanceEntry, filter_buffer_by_name_and_type, sort_in_chronological_order,
@@ -34,6 +37,10 @@ use crate::performance_timeline::performance_entry::{
 use crate::performance_timeline::performance_entry_tuple::PerformanceEntryTuple;
 use crate::performance_timeline::performance_observer::PerformanceObserver;
 use crate::performance_timeline::performance_observer_entry_list::PerformanceObserverEntryList;
+use crate::resource_timing::performance_resource_timing::PerformanceResourceTiming;
+use crate::snapshot::prelude::*;
+use crate::user_timing::performance_mark::PerformanceMark;
+use crate::user_timing::performance_measure::PerformanceMeasure;
 
 #[derive(Trace)]
 pub(crate) struct PerformanceTimeline {
@@ -539,6 +546,82 @@ impl PerformanceTimeline {
             // 4. Remove entry from resource timing secondary buffer.
             // 5. Decrement resource timing secondary buffer current size by 1.
             secondary_buffer.pop_front();
+        }
+    }
+}
+
+/// The entries of the page, https://w3c.github.io/performance-timeline/#dfn-performance-entry-buffer-map.
+// FIXME: The loaded page has its own event timings and visibility state entries.
+#[derive(Snapshot, Trace)]
+pub(crate) struct SavedPerformanceEntries {
+    #[snapshot("marks")]
+    marks: Vec<Ref<PerformanceMark>>,
+    #[snapshot("measures")]
+    measures: Vec<Ref<PerformanceMeasure>>,
+    #[snapshot("resources")]
+    resources: Vec<Ref<PerformanceResourceTiming>>,
+    #[snapshot("navigation")]
+    navigations: Vec<Ref<PerformanceNavigationTiming>>,
+    #[snapshot("paints")]
+    paints: Vec<Ref<PerformancePaintTiming>>,
+    #[snapshot("largest contentful paints")]
+    largest_contentful_paints: Vec<Ref<LargestContentfulPaint>>,
+}
+
+impl PerformanceTimeline {
+    pub(crate) fn saved_entries(&self, writer: &mut Writer<'_>) -> SavedPerformanceEntries {
+        if self.performance_observer_task_queued.get() {
+            writer.refuse("entries of a PerformanceObserver that are still to be delivered");
+        }
+        let mut saved = SavedPerformanceEntries {
+            marks: Vec::new(),
+            measures: Vec::new(),
+            resources: Vec::new(),
+            navigations: Vec::new(),
+            paints: Vec::new(),
+            largest_contentful_paints: Vec::new(),
+        };
+        for tuple in self.performance_entry_buffer_map.borrow().iter() {
+            for entry in &tuple.performance_entry_buffer {
+                match *entry {
+                    AnyPerformanceEntry::PerformanceMark(entry) => saved.marks.push(entry),
+                    AnyPerformanceEntry::PerformanceMeasure(entry) => saved.measures.push(entry),
+                    AnyPerformanceEntry::PerformanceResourceTiming(entry) => saved.resources.push(entry),
+                    AnyPerformanceEntry::PerformanceNavigationTiming(entry) => saved.navigations.push(entry),
+                    AnyPerformanceEntry::PerformancePaintTiming(entry) => saved.paints.push(entry),
+                    AnyPerformanceEntry::LargestContentfulPaint(entry) => saved.largest_contentful_paints.push(entry),
+                    AnyPerformanceEntry::PerformanceEventTiming(_) | AnyPerformanceEntry::VisibilityStateEntry(_) => {}
+                }
+            }
+        }
+        saved
+    }
+
+    pub(crate) fn restore_entries(&self, vm: &Vm, _: &DeferGc<'_>, saved: SavedPerformanceEntries) {
+        let marks = saved.marks.into_iter().map(AnyPerformanceEntry::PerformanceMark);
+        let measures = saved.measures.into_iter().map(AnyPerformanceEntry::PerformanceMeasure);
+        let resources = saved
+            .resources
+            .into_iter()
+            .map(AnyPerformanceEntry::PerformanceResourceTiming);
+        let navigations = saved
+            .navigations
+            .into_iter()
+            .map(AnyPerformanceEntry::PerformanceNavigationTiming);
+        let paints = saved
+            .paints
+            .into_iter()
+            .map(AnyPerformanceEntry::PerformancePaintTiming);
+        let largest_contentful_paints = saved
+            .largest_contentful_paints
+            .into_iter()
+            .map(AnyPerformanceEntry::LargestContentfulPaint);
+        for entry_type in ["resource", "navigation", "paint", "largest-contentful-paint"] {
+            self.clear_performance_entry_buffer(vm, &Utf16String::from_utf8(entry_type));
+        }
+        let entries = marks.chain(measures).chain(resources).chain(navigations).chain(paints);
+        for entry in entries.chain(largest_contentful_paints) {
+            self.add_performance_entry(vm, &entry, false);
         }
     }
 }

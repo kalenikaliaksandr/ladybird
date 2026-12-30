@@ -567,3 +567,16 @@ pub(crate) fn aria_attribute_change_steps(main_thread: &mut MainThread<'_>, elem
         ReflectedElementAttribute::AriaActiveDescendant,
     );
 }
+
+impl ExplicitlySetAttrElements {
+    /// Whether script set one of them to an element that is alive.
+    pub(crate) fn is_set(&self) -> bool {
+        self.popover_target.get().is_some() || self.command_for.get().is_some()
+    }
+}
+
+impl AriaReferencesField {
+    pub(crate) fn is_set(&self) -> bool {
+        self.0.get().is_some()
+    }
+}

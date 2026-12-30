@@ -18,6 +18,7 @@ use crate::bindings::dom_node::wrap_wrappable;
 use crate::bindings::interface::{Ref, Wrappable};
 use crate::bindings::world::BrandedCallContext;
 use crate::geometry::dom_rect_read_only::DOMRectReadOnly;
+use crate::snapshot::prelude::*;
 
 // https://w3c.github.io/IntersectionObserver/#intersectionobserverentry
 #[derive(Trace)]
@@ -101,57 +102,64 @@ impl IntersectionObserverEntry {
     }
 }
 
-/// The callback of the lazy load intersection observer of the document, for C++: a WebIDL::CallbackType of a built-in
-/// function in the realm of the document's relevant settings object, which is its callback context.
-/// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#lazy-load-intersection-observer
-#[unsafe(no_mangle)]
-pub extern "C" fn web_intersection_observer_create_lazy_load_callback(
-    document: &LentCppCell<cpp_class::Document>,
-    settings_object: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
-) -> *mut c_void {
-    let vm = settings_object.vm();
-    let settings_object = CppEnvironmentSettingsObject::from_lent(settings_object);
-    // The callback is these steps, with arguments entries and observer:
-    let function = NativeFunction::create_with_name(
-        vm,
-        settings_object.realm(),
-        &Default::default(),
-        LazyLoadObserver {
-            document: CppCell::from_lent(document),
-        },
-    );
-    create_callback_type(vm, function.upcast(), &settings_object)
+/// https://www.w3.org/TR/intersection-observer/#intersectionobserverentry
+#[derive(Snapshot)]
+pub(crate) struct SavedIntersectionObserverEntry {
+    #[snapshot("time")]
+    time: f64,
+    #[snapshot("rootBounds")]
+    root_bounds: Option<Ref<DOMRectReadOnly>>,
+    #[snapshot("boundingClientRect")]
+    bounding_client_rect: Ref<DOMRectReadOnly>,
+    #[snapshot("intersectionRect")]
+    intersection_rect: Ref<DOMRectReadOnly>,
+    #[snapshot("isIntersecting")]
+    is_intersecting: bool,
+    #[snapshot("intersectionRatio")]
+    intersection_ratio: f64,
+    #[snapshot("target")]
+    target: SavedNodeRef,
 }
 
-/// Run the lazy load resumption steps for intersecting targets, https://html.spec.whatwg.org/multipage/urls-and-fetching.html#lazy-load-intersection-observer
-#[derive(Trace)]
-pub(crate) struct LazyLoadObserver {
-    document: CppCell,
-}
+impl SavedInterface for IntersectionObserverEntry {
+    type Saved = SavedIntersectionObserverEntry;
 
-impl NativeClosure for LazyLoadObserver {
-    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
-        let document = &self.document;
-        let entries = vm.argument(0).as_object();
-        let length = u32::try_from(length_of_array_like(vm, &entries).must()).expect("the entries fit an array");
-
-        // 1. For each entry in entries:
-        for index in 0..length {
-            let entry = entries
-                .get_without_side_effects(vm, &PropertyKey::from(index))
-                .as_object();
-            let entry = implementation_if_wrapper::<IntersectionObserverEntry>(entry)
-                .expect("the callback is invoked with IntersectionObserverEntry objects");
-            // SAFETY: The function keeps the document alive, and the entry keeps its target alive.
-            unsafe {
-                process_lazy_load_intersection_observer_entry(
-                    on_main_thread(vm),
-                    document.non_null().cast().as_ref(),
-                    entry.target.non_null().cast().as_ref(),
-                    entry.is_intersecting,
-                );
-            }
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            time,
+            root_bounds,
+            bounding_client_rect,
+            intersection_rect,
+            is_intersecting,
+            intersection_ratio,
+            target,
+        } = self;
+        SavedIntersectionObserverEntry {
+            time: *time,
+            root_bounds: *root_bounds,
+            bounding_client_rect: *bounding_client_rect,
+            intersection_rect: *intersection_rect,
+            is_intersecting: *is_intersecting,
+            intersection_ratio: *intersection_ratio,
+            // SAFETY: The target is an element.
+            target: unsafe { SavedNodeRef::of_cell(target) },
         }
-        Ok(Value::UNDEFINED)
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            time: saved.time,
+            root_bounds: saved.root_bounds,
+            bounding_client_rect: saved.bounding_client_rect,
+            intersection_rect: saved.intersection_rect,
+            is_intersecting: saved.is_intersecting,
+            intersection_ratio: saved.intersection_ratio,
+            target: saved.target.to_cell(),
+        })
+    }
+
+    fn after_load(_: crate::bindings::interface::Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
+        Ok(())
     }
 }

@@ -16,6 +16,7 @@ use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
 use crate::bindings::world::BrandedCallContext;
+use crate::snapshot::prelude::*;
 
 /// An object of DOMRectReadOnly or of DOMRect, which inherits from it.
 #[derive(Clone, Copy, Trace)]
@@ -191,4 +192,28 @@ pub(crate) fn deserialize_rect(serialized: &mut SerializationReader) -> WebIdlRe
     let height = serialized.read_f64()?;
 
     Ok(DOMRectReadOnly::new(x, y, width, height))
+}
+
+impl SavedInterface for DOMRectReadOnly {
+    /// x, y, width and height, https://drafts.fxtf.org/geometry/#dom-domrectreadonly-domrect
+    type Saved = ((f64, f64), (f64, f64));
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self { x, y, width, height } = self;
+        ((x.get(), y.get()), (width.get(), height.get()))
+    }
+
+    fn from_saved(((x, y), (width, height)): Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            x: Cell::new(x),
+            y: Cell::new(y),
+            width: Cell::new(width),
+            height: Cell::new(height),
+        })
+    }
+
+    fn after_load(_: crate::bindings::interface::Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
+        Ok(())
+    }
 }

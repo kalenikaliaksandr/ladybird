@@ -744,3 +744,20 @@ pub(crate) fn associate_with_parser_form(main_thread: &mut MainThread<'_>, eleme
     associate(main_thread, element, Some(form));
     set_parser_inserted_flag(main_thread, element, true);
 }
+
+/// The form owner of `element` if the algorithm would not find it again, as for a control whose form the parser had
+/// closed before it. The inner option is the owner.
+pub(crate) fn form_owner_to_save(element: NodeRef) -> Option<Option<NodeRef>> {
+    if !element.class_id().is_a(NodeClassId::HTMLElement) || !is_form_associated_element(element) {
+        return None;
+    }
+    let owner = form_owner(element);
+    let has_flag =
+        association(element).is_some_and(|association| association.has_flag(FORM_ASSOCIATION_PARSER_INSERTED));
+    (has_flag && owner != nearest_form_ancestor(element, None)).then_some(owner)
+}
+
+pub(crate) fn restore_form_owner(main_thread: &mut MainThread<'_>, element: NodeRef, owner: Option<NodeRef>) {
+    set_form_owner(main_thread, element, owner);
+    set_parser_inserted_flag(main_thread, element, true);
+}

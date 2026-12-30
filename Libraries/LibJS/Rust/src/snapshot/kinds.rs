@@ -6,10 +6,15 @@
 
 //! The kinds of cells a file has, and the decision for every class of cells.
 
-use super::{Field, JsLoader, Loader, Refusal, SnapshotState, Wire, Writer};
+use core::marker::PhantomData;
+use std::sync::OnceLock;
+
+use super::{Field, JsLoader, Loader, Refusal, SnapshotField, SnapshotState, Wire, Writer};
 use crate::gc::class::{Extends, GcCell};
 use crate::gc::class_id::ClassId;
+use crate::gc::embedder_cell::{EmbedderCell, EmbedderValue};
 use crate::layout::cell::{CellHeader, Gc};
+use crate::layout::realm::Realm;
 use crate::runtime::native_steps::KINDS_OF_STEPS;
 use libsnapshot_rust::kind::PlaceOf;
 pub use libsnapshot_rust::{AnyCell, Kind, Part};
@@ -99,18 +104,175 @@ macro_rules! define_kinds {
     };
 }
 
+/// A kind of cells of the embedder that hold a T each, whose form in the file the type says itself. `after_load` runs
+/// once all cells have their state.
+pub const fn kind_of_embedder_cell<T: EmbedderValue + SnapshotField>(
+    name: &'static str,
+    after_load: fn(AnyCell, &mut Loader<'_>) -> Result<(), Refusal>,
+) -> Kind {
+    struct ByItself<T>(PhantomData<T>);
+
+    impl<T: EmbedderValue + SnapshotField> StateOfEmbedderCell for ByItself<T> {
+        type Value = T;
+
+        fn wire() -> Wire {
+            T::wire()
+        }
+
+        fn write(value: &T, writer: &mut Writer<'_>) {
+            value.write(writer);
+        }
+
+        fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<T, Refusal> {
+            T::read(loader, wire)
+        }
+    }
+
+    Kind {
+        after_load,
+        ..kind_of_embedder_cell_with::<ByItself<T>>(name)
+    }
+}
+
+/// The form in a file of some of the cells of the embedder that hold a Value, where cells of one class are of several
+/// kinds.
+pub trait StateOfEmbedderCell {
+    type Value: EmbedderValue;
+
+    fn wire() -> Wire;
+    fn write(value: &Self::Value, writer: &mut Writer<'_>);
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self::Value, Refusal>;
+}
+
+pub const fn kind_of_embedder_cell_with<S: StateOfEmbedderCell>(name: &'static str) -> Kind {
+    Kind {
+        name,
+        meaning: 1,
+        retired: &[],
+        parts: const {
+            &[Part {
+                count: 1,
+                fields: |fields| fields.push(Field::new("state", S::wire())),
+                write: |cell, writer| {
+                    writer.enter_field("state");
+                    // SAFETY: The embedder has the kind for cells of the class of the type.
+                    S::write(unsafe { cell.cast::<EmbedderCell<S::Value>>().as_ref() }, writer);
+                },
+                read_field: |cell, _, loader, wire| {
+                    let value = S::read(loader, wire)?;
+                    // SAFETY: allocate_unfilled_embedder_cell() made the cell, and it has no value yet.
+                    unsafe { EmbedderCell::<S::Value>::fill(cell.cast(), value) };
+                    Ok(())
+                },
+                set_initial: |_, _, _| {},
+            }]
+        },
+        make: |loader| {
+            let cell = loader.vm().heap().allocate_unfilled_embedder_cell::<S::Value>();
+            Ok(cell.as_non_null().cast())
+        },
+        after_load: |_, _| Ok(()),
+    }
+}
+
+/// A kind of cells that are made in a way of their own, or that a new realm has already, for kind_by_hand().
+pub trait KindByHand {
+    const NAME: &'static str;
+    /// How many fields() adds.
+    const FIELD_COUNT: usize;
+
+    fn fields(fields: &mut Vec<Field>);
+
+    /// Writes the fields in their order, and with Writer::write_head() what make() needs.
+    fn write(writer: &mut Writer<'_>, cell: Gc<CellHeader>);
+
+    fn make(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal>;
+
+    fn read_field(cell: Gc<CellHeader>, index: usize, loader: &mut Loader<'_>, wire: &Wire) -> Result<(), Refusal>;
+
+    fn after_load(_: Gc<CellHeader>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        Ok(())
+    }
+}
+
+pub const fn kind_by_hand<K: KindByHand>() -> Kind {
+    Kind {
+        name: K::NAME,
+        meaning: 1,
+        retired: &[],
+        parts: const {
+            &[Part {
+                count: K::FIELD_COUNT,
+                fields: K::fields,
+                write: |cell, writer| K::write(writer, header(cell)),
+                read_field: |cell, index, loader, wire| K::read_field(header(cell), index, loader, wire),
+                set_initial: |_, _, _| {},
+            }]
+        },
+        make: |loader| Ok(K::make(loader)?.as_non_null().cast()),
+        after_load: |cell, loader| K::after_load(header(cell), loader),
+    }
+}
+
+/// What an embedder adds to page snapshots: the kinds of its own cells, and what it says about cells that the language
+/// does not know.
+pub struct Embedder {
+    /// In the order in which their cells are made.
+    pub kinds: fn() -> Vec<&'static Kind>,
+    /// Whether the cell is one that the embedder allocates without telling LibGC a class of this library.
+    pub has_no_class: fn(Gc<CellHeader>) -> bool,
+    pub decide: fn(&mut Writer<'_>, Gc<CellHeader>) -> EmbedderDecision,
+    /// The realm that a cell of the embedder is of, if it is of one: its record is written and read with that realm.
+    pub realm_of: fn(Gc<CellHeader>) -> Option<Gc<Realm>>,
+    /// Makes a new realm to compare another realm of the page with, or refuses.
+    pub add_realm: fn(&mut Writer<'_>, Gc<Realm>) -> Option<Gc<Realm>>,
+    /// Refers to what the page keeps for a realm that was added.
+    pub add_roots_of_realm: fn(&mut Writer<'_>, Gc<Realm>),
+    /// Writes what make_realm() needs to make a realm like it.
+    pub describe_realm: fn(&mut Writer<'_>, Gc<Realm>),
+    pub make_realm: fn(&mut Loader<'_>) -> Result<Gc<Realm>, Refusal>,
+    /// Runs before the first cell of a file is made, and once all have their state.
+    pub start_loading: fn(&mut Loader<'_>) -> Result<(), Refusal>,
+    pub finish_loading: fn(&mut Loader<'_>) -> Result<(), Refusal>,
+}
+
+pub enum EmbedderDecision {
+    Kind(&'static Kind),
+    /// The embedder gave the cell a number itself.
+    Met,
+    BuiltIn,
+    Refused(String),
+}
+
+static EMBEDDER: OnceLock<&'static Embedder> = OnceLock::new();
+
+pub fn set_embedder(embedder: &'static Embedder) {
+    EMBEDDER.get_or_init(|| embedder);
+}
+
+pub fn embedder() -> Option<&'static Embedder> {
+    EMBEDDER.get().copied()
+}
+
 /// Every kind that a file can have, in the order in which their cells are made and read.
-pub fn all_kinds() -> impl Iterator<Item = &'static Kind> {
-    let of_steps = KINDS_OF_STEPS.iter().copied().flatten();
-    KINDS.iter().copied().chain(of_steps)
+pub fn all_kinds() -> &'static [&'static Kind] {
+    static ALL: OnceLock<Vec<&'static Kind>> = OnceLock::new();
+    ALL.get_or_init(|| {
+        let mut kinds = KINDS.to_vec();
+        kinds.extend(KINDS_OF_STEPS.iter().flatten());
+        if let Some(embedder) = embedder() {
+            kinds.extend((embedder.kinds)());
+        }
+        kinds
+    })
 }
 
 pub fn find_kind(name: &str) -> Option<&'static Kind> {
-    all_kinds().find(|kind| kind.name == name)
+    all_kinds().iter().copied().find(|kind| kind.name == name)
 }
 
 pub fn check_kinds() -> Result<(), Refusal> {
-    for kind in all_kinds() {
+    for &kind in all_kinds() {
         let mut fields = kind.fields();
         let mut names = std::collections::HashSet::new();
         if find_kind(kind.name) != Some(kind) || fields.iter().any(|field| !names.insert(field.name.clone())) {
@@ -250,13 +412,15 @@ pub enum Decision {
     Steps,
     /// Nothing that is written refers to them: they are made again, or are part of the record of another cell.
     Internal,
+    /// The embedder decides.
+    Embedder,
     Refused(&'static str),
 }
 
 /// The decision for each class. There is no other arm on purpose: a new class of cells does not compile until
 /// somebody decides what a snapshot does with it.
 pub fn decision_for(class: ClassId) -> Decision {
-    use Decision::{BuiltIn, Internal, Kind, Refused, Steps};
+    use Decision::{BuiltIn, Embedder, Internal, Kind, Refused, Steps};
     const TODO: &str = "this kind of cell is not in snapshots yet";
     match class {
         ClassId::PrimitiveString
@@ -586,10 +750,10 @@ pub fn decision_for(class: ClassId) -> Decision {
         | ClassId::HostFunction
         | ClassId::HostArray
         | ClassId::HostModule
-        | ClassId::EmbedderCell => Refused("only an embedder has these"),
+        | ClassId::EmbedderCell => Embedder,
 
-        ClassId::DirectGetterFunction | ClassId::Console | ClassId::ConsoleClient | ClassId::SyntheticModule => {
-            Refused(TODO)
-        }
+        ClassId::DirectGetterFunction => BuiltIn,
+
+        ClassId::Console | ClassId::ConsoleClient | ClassId::SyntheticModule => Refused(TODO),
     }
 }

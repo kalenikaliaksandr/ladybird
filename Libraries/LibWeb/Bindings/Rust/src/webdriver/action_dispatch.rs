@@ -1463,6 +1463,10 @@ pub(crate) struct TickActionsSettled {
 }
 
 impl WaitForAllCallbacks for TickActionsSettled {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
     fn success(&self, vm: &Vm) {
         queue_the_next_tick(vm, self.executor);
     }

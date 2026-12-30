@@ -24,6 +24,7 @@ use crate::bindings::interface::{Ref, Wrappable, allocate, interface_cell, inter
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::element::CppElement;
+use libweb_rust::dom::node_ref::NodeRef;
 
 #[derive(Trace)]
 pub(crate) struct DOMTokenList {
@@ -509,4 +510,11 @@ pub(crate) fn dom_token_list_attribute_changed(list: InterfaceObjectRef) {
     interface_cell(&list)
         .implementation::<DOMTokenList>()
         .associated_attribute_changed();
+}
+
+impl DOMTokenList {
+    /// The element whose tokens these are, for a page snapshot.
+    pub(crate) fn node_of_snapshot(&self) -> NodeRef {
+        self.associated_element.node_of_snapshot()
+    }
 }

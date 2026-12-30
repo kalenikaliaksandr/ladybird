@@ -23,7 +23,7 @@ use crate::runtime::ecmascript_function_object::as_ecmascript_function_object;
 use crate::runtime::environment::{Environment, EnvironmentMethods, ThisBindingStatus};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
-use crate::snapshot::{Loader, Refusal, SnapshotField, Wire, Writer};
+use crate::snapshot::{JsLoader, Loader, Refusal, SnapshotField, Wire, Writer};
 
 pub(crate) fn fields_of_function_state(fields: &mut Vec<Field>) {
     fields.push(Field::new("[[ThisValue]]", Wire::Value));
@@ -71,6 +71,10 @@ pub const FUNCTION_ENVIRONMENT_FUNCTION_OBJECT_OFFSET: usize =
 /// Where a function environment's [[ThisValue]] is.
 pub const FUNCTION_ENVIRONMENT_THIS_VALUE_OFFSET: usize = core::mem::offset_of!(FunctionEnvironment, this_value);
 
+fn is_body_of_a_module(function: Gc<FunctionObject>) -> bool {
+    as_ecmascript_function_object(function).is_some_and(|function| function.shared_data().source_code().is_none())
+}
+
 impl FunctionEnvironment {
     pub fn create(
         vm: &Vm,
@@ -98,7 +102,12 @@ impl FunctionEnvironment {
         self.this_value.write(writer);
         self.this_binding_status().write(writer);
         writer.enter_field("[[FunctionObject]]");
-        self.function_object.write(writer);
+        // NB: The body of a module with a top-level await is a function that nothing can call again, without a source text
+        //     of its own. Only its environment, which other functions may be in, names it.
+        let function = self.function_object.get();
+        function
+            .filter(|function| !is_body_of_a_module(*function))
+            .write(writer);
         writer.enter_field("[[NewTarget]]");
         self.new_target.write(writer);
     }
@@ -112,7 +121,14 @@ impl FunctionEnvironment {
         match index {
             0 => self.this_value.set(Value::read(loader, wire)?),
             1 => self.set_this_binding_status(ThisBindingStatus::read(loader, wire)?),
-            2 => self.function_object.set(Option::read(loader, wire)?),
+            2 => {
+                let function = Option::<Gc<FunctionObject>>::read(loader, wire)?;
+                self.function_object.set(function.or_else(|| {
+                    // NB: It has no [[HomeObject]] either, which is all that code in the environment asks for.
+                    let prototype: Gc<Object> = loader.realm().intrinsics().function_prototype(loader.vm());
+                    prototype.downcast::<FunctionObject>()
+                }));
+            }
             _ => self.new_target.set(Option::read(loader, wire)?),
         }
         Ok(())

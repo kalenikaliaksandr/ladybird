@@ -6971,6 +6971,16 @@ pub struct IntersectionObserverMargin {
     pub is_percentage: bool,
 }
 
+impl IntersectionObserverMargin {
+    pub fn to_snapshot(&self) -> (bool, f64) {
+        (self.is_percentage, self.value)
+    }
+
+    pub fn of_snapshot(is_percentage: bool, value: f64) -> Self {
+        Self { value, is_percentage }
+    }
+}
+
 // https://w3c.github.io/IntersectionObserver/#parse-a-margin
 pub fn parse_an_intersection_observer_margin(
     margin_string: &ak::Utf16String,

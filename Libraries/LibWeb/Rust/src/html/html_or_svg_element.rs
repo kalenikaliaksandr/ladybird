@@ -119,6 +119,7 @@ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: N
     )
     .is_some()
         && is_in_a_document_tree(inserted_node)
+        && !crate::dom::page_snapshot::is_loading_a_page()
     {
         register_an_autofocus_candidate(main_thread, inserted_node);
     }

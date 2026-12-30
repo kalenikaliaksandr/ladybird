@@ -14,7 +14,7 @@
 use ak::Utf16FlyString;
 
 use super::code::CodeLoader;
-use super::kinds::{self, Kind, all_kinds, header};
+use super::kinds::{self, Kind, all_kinds, embedder, header};
 use super::object::PropertyListLoader;
 use super::stream::ByteReader;
 use super::writer::value_tag;
@@ -35,7 +35,11 @@ use libsnapshot_rust::{Context, Kept, Loader};
 
 pub struct RealmLoader<'a> {
     pub defer_gc: &'a DeferGc<'a>,
+    /// The realm of the cell that is being made or given its state, or of the page.
     pub realm: Gc<Realm>,
+    realm_of_page: Gc<Realm>,
+    /// What the embedder keeps while it loads.
+    pub embedder_state: Kept<'a>,
     pub code: CodeLoader<'a>,
     pub property_lists: PropertyListLoader<'a>,
     pub builtin_patches: std::collections::HashMap<Gc<Object>, super::builtins::BuiltinPatch<'a>>,
@@ -55,6 +59,14 @@ pub trait JsLoader<'a> {
     fn defer_gc(&self) -> &'a DeferGc<'a> {
         self.js().defer_gc
     }
+    /// The realm of the cell that is being made or given its state, or of the page.
+    fn realm(&self) -> Gc<Realm> {
+        self.js().realm
+    }
+    fn set_realm(&mut self, realm: Gc<Realm>) {
+        self.js_mut().realm = realm;
+    }
+    fn realm_with_number(&self, number: u32) -> Result<Gc<Realm>, Refusal>;
     fn install(&mut self, kind: &'static Kind, cells: Vec<Gc<CellHeader>>) -> Result<(), Refusal>;
     #[inline]
     fn read_value(&mut self) -> Result<Value, Refusal> {
@@ -89,6 +101,13 @@ impl<'a> JsLoader<'a> for Loader<'a> {
     }
     fn js_mut(&mut self) -> &mut RealmLoader<'a> {
         self.context.get_mut::<RealmLoader<'static>>().expect("loading a realm")
+    }
+    fn realm_with_number(&self, number: u32) -> Result<Gc<Realm>, Refusal> {
+        if number == 0 {
+            return Ok(self.js().realm_of_page);
+        }
+        let realm = self.cell(kinds::REALM, number)?.downcast();
+        realm.ok_or_else(|| Refusal::damaged("the file does not have a realm that it refers to"))
     }
     #[inline]
     fn read_binding_value(&mut self) -> Result<Value, Refusal> {
@@ -235,6 +254,9 @@ impl<'a> JsLoader<'a> for Loader<'a> {
 }
 
 fn load(loader: &mut Loader<'_>) -> Result<(), Refusal> {
+    if let Some(embedder) = embedder() {
+        (embedder.start_loading)(loader)?;
+    }
     // SAFETY: A collection is deferred and the process exits on refusal. Only CodeLoader makes the
     // functions, scripts, modules and environments. All cells are made before any record is read.
     unsafe {
@@ -251,13 +273,13 @@ fn load(loader: &mut Loader<'_>) -> Result<(), Refusal> {
         let templates = CodeLoader::read(loader)?;
         PropertyListLoader::read(loader)?;
         CodeLoader::make_functions_and_environments(loader)?;
-        for kind in all_kinds() {
+        for &kind in all_kinds() {
             if loader.cells_of(kind).is_empty() {
                 loader.make_cells(kind)?;
             }
         }
         PropertyListLoader::find_prototypes(loader)?;
-        for kind in all_kinds() {
+        for &kind in all_kinds() {
             if kind != kinds::BUILTIN && kind != kinds::GLOBAL_ENVIRONMENT {
                 loader.read_records(kind)?;
             }
@@ -265,12 +287,20 @@ fn load(loader: &mut Loader<'_>) -> Result<(), Refusal> {
         let weak_entries = ByteReader::new(loader.input.length_and_bytes()?);
         loader.read_apart(weak_entries, super::primitives::read_weak_entries)?;
         CodeLoader::release_code(loader, templates)?;
+        super::validation::check_chains(loader)?;
+        loader.js().code.check_private_names(loader)?;
+        loader.finish(all_kinds())?;
+        if let Some(embedder) = embedder() {
+            (embedder.finish_loading)(loader)?;
+        }
+        let realm_of_page = loader.js().realm_of_page;
+        loader.set_realm(realm_of_page);
+        // NB: The page's changes to the built-in objects come last, when all that they are made of has its state, and when
+        //     nothing that finishes an object can get to the page's functions through them.
         loader.read_records(kinds::GLOBAL_ENVIRONMENT)?;
         loader.read_records(kinds::BUILTIN)?;
         super::builtins::finish_patches(loader)?;
-        super::validation::check_chains(loader)?;
-        loader.js().code.check_private_names(loader)?;
-        loader.finish(&all_kinds().collect::<Vec<_>>())?;
+        super::validation::check_prototype_chains(loader)?;
     }
     let mut flags = ByteReader::new(loader.input.length_and_bytes()?);
     let stored_modules = ByteReader::new(loader.input.length_and_bytes()?);
@@ -278,9 +308,7 @@ fn load(loader: &mut Loader<'_>) -> Result<(), Refusal> {
         while !loader.input.is_at_end() {
             let filename = loader.input.name()?.to_owned();
             let module = loader.read_gc()?;
-            loader
-                .vm()
-                .store_module_of_snapshot(loader.js().realm, filename, module);
+            loader.vm().store_module_of_snapshot(loader.realm(), filename, module);
         }
         Ok(())
     })?;
@@ -332,6 +360,16 @@ fn value_of_cell(cell: Gc<CellHeader>, ty: ValueType) -> Result<Value, Refusal> 
 ///
 /// If this refuses, the realm may have some of the state already and must not be used any more.
 pub fn load_realm(vm: &Vm, realm: Gc<Realm>, file: &[u8]) -> Result<(), Vec<Refusal>> {
+    DeferGc::scope(vm, |defer_gc| load_realm_with(vm, defer_gc, realm, file).map(|_| ()))
+}
+
+/// As load_realm(), for an embedder that goes on with cells that nothing else keeps alive yet. Returns its state.
+pub fn load_realm_with<'a>(
+    vm: &'a Vm,
+    defer_gc: &'a DeferGc<'a>,
+    realm: Gc<Realm>,
+    file: &'a [u8],
+) -> Result<Kept<'a>, Vec<Refusal>> {
     let file = super::checked_body(file).map_err(|reason| vec![reason])?;
     let mut input = ByteReader::new(file);
     if input.raw(MAGIC.len()).ok() != Some(&MAGIC[..]) {
@@ -339,22 +377,29 @@ pub fn load_realm(vm: &Vm, realm: Gc<Realm>, file: &[u8]) -> Result<(), Vec<Refu
     }
     let count = input.count().map_err(|e| vec![e])?;
     let table = input.length_and_bytes().map_err(|e| vec![e])?;
-    DeferGc::scope(vm, |defer_gc| {
-        let mut loader = Loader::from_input(defer_gc, core::ptr::from_ref(vm).cast(), input, &kinds::find_kind)?;
-        let names = read_names(count, table).map_err(|e| vec![e])?;
-        loader.set_short_references(&[kinds::STRING, kinds::OBJECT, kinds::ARRAY, kinds::FUNCTION]);
-        let context = RealmLoader {
-            defer_gc,
-            realm,
-            names,
-            dense_elements: Vec::new(),
-            code: CodeLoader::new(defer_gc),
-            property_lists: PropertyListLoader::new(defer_gc),
-            builtin_patches: Default::default(),
-        };
-        loader.context = Kept::new::<RealmLoader<'static>>(defer_gc, context);
-        load(&mut loader).map_err(|e| vec![e])
-    })
+    let mut loader = Loader::from_input(defer_gc, core::ptr::from_ref(vm).cast(), input, &kinds::find_kind)?;
+    let names = read_names(count, table).map_err(|e| vec![e])?;
+    loader.set_short_references(&[kinds::STRING, kinds::OBJECT, kinds::ARRAY, kinds::FUNCTION]);
+    loader.enter_context = |loader, number| {
+        let realm = loader.realm_with_number(number)?;
+        loader.set_realm(realm);
+        Ok(())
+    };
+    let context = RealmLoader {
+        defer_gc,
+        realm,
+        realm_of_page: realm,
+        embedder_state: Kept::nothing(defer_gc),
+        names,
+        dense_elements: Vec::new(),
+        code: CodeLoader::new(defer_gc),
+        property_lists: PropertyListLoader::new(defer_gc),
+        builtin_patches: Default::default(),
+    };
+    loader.context = Kept::new::<RealmLoader<'static>>(defer_gc, context);
+    load(&mut loader).map_err(|e| vec![e])?;
+    let nothing = Kept::nothing(defer_gc);
+    Ok(core::mem::replace(&mut loader.js_mut().embedder_state, nothing))
 }
 
 fn read_names(count: usize, table: &[u8]) -> Result<Vec<Utf16FlyString>, Refusal> {

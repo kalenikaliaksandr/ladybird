@@ -21,6 +21,7 @@ use crate::html::callback_map::CallbackMap;
 use crate::html::visibility_state::VisibilityState;
 use crate::html::window_or_worker_global_scope::CppWindowOrWorkerGlobalScope;
 use crate::request_idle_callback::idle_deadline::IdleDeadline;
+use crate::snapshot::prelude::*;
 
 unsafe extern "C" {
     fn web_html_event_loop_did_request_idle_callback();
@@ -45,6 +46,12 @@ pub(crate) struct WindowIdleCallbacks {
     runnable_idle_callbacks: GcRefCell<CallbackMap<IdleCallback>>,
     /// https://w3c.github.io/requestidlecallback/#dfn-idle-callback-identifier
     idle_callback_identifier: Cell<u32>,
+}
+
+impl WindowIdleCallbacks {
+    pub(crate) fn has_callbacks(&self) -> bool {
+        !self.idle_request_callbacks.borrow().is_empty() || !self.runnable_idle_callbacks.borrow().is_empty()
+    }
 }
 
 static WINDOW_IDLE_CALLBACKS_CLASS: EmbedderClass<WindowIdleCallbacks> = EmbedderClass::new("WindowIdleCallbacks");
@@ -280,9 +287,11 @@ pub extern "C" fn web_html_window_start_an_idle_period(window: &LentCppCell<cpp_
 }
 
 /// Invoke the idle callback timeout algorithm, https://w3c.github.io/requestidlecallback/#dom-window-requestidlecallback
-#[derive(Clone, Trace)]
+#[derive(Clone, Trace, Snapshot)]
 pub(crate) struct IdleCallbackTimeout {
+    #[snapshot("window")]
     window: CppWindow,
+    #[snapshot("handle")]
     handle: u32,
 }
 

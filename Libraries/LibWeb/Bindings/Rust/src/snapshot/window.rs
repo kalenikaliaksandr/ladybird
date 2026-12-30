@@ -1,0 +1,365 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! What a window keeps for its script besides its global object.
+
+use libjs_rust::api::{CellHeader, DeferGc, Gc, Realm, Trace, Vm};
+use libweb_rust::dom::bindings::EventTargetCell;
+
+use super::groups::GROUPS;
+use super::parts::EventTargetState;
+use super::wrappers::{cell_behind, follow};
+use super::{Field, JsLoader, JsWriter, KindByHand, SnapshotField, Stage, Wire, Writer, after_insertion};
+use super::{Loader, Refusal, Snapshot, leftovers, new_realm_for, nodes, views};
+use crate::bindings::global_object::CppWindow;
+use crate::bindings::global_object::window_from_global_object;
+use crate::bindings::realm_data::{RealmData, realm_data};
+use crate::bindings::world::{on_main_thread, with_call_context};
+use crate::html::animation_frame_callbacks::{AnimationFrameCallbacks, SavedAnimationFrameCallbacks};
+use crate::html::module_map::{SavedModule, restore_module_map, saved_module_map};
+use crate::html::timers::{GlobalTimers, SavedTimers, timers_of};
+use crate::html::window_or_worker_global_scope::trusted_types;
+use crate::trusted_types::trusted_type_policy_factory::SavedTrustedTypePolicyFactory;
+use ak::Utf16String;
+use libweb_rust::dom::page_snapshot as dom_snapshot;
+
+/// The cell that stands for the window in a file: the one that has the data of its realm.
+pub(super) fn cell_of(realm: Gc<Realm>) -> Option<Gc<CellHeader>> {
+    realm.embedder_data::<RealmData>().map(Gc::upcast)
+}
+
+/// Refuses what the realm keeps that has no place in a file yet, unless it is as in a new realm.
+fn check(writer: &mut Writer<'_>, data: &RealmData) {
+    let RealmData {
+        wrapper_world: _,
+        // NB: The world that page snapshots compare the realm with is one of these.
+        world_realms: _,
+        intrinsics: _,
+        count_queuing_strategy_size_function: _,
+        byte_length_queuing_strategy_size_function: _,
+        webassembly_error_prototypes: _,
+        webassembly_error_constructors: _,
+        webassembly_js_tag: _,
+        // FIXME: The loaded page has the entries of its own load.
+        performance_timeline: _,
+        performance_observer_supported_entry_types: _,
+        event_timing_state: _,
+        idle_callbacks,
+        animation_frame_callbacks: _,
+        timers: _,
+        // NB: The objects are found again by the attributes of the window.
+        global_scope_objects: _,
+        paint_timing_state: _,
+        navigator_gamepad: _,
+        pdf_viewer_plugin_objects: _,
+        pdf_viewer_mime_type_objects: _,
+        about_to_be_notified_rejected_promises,
+        outstanding_rejected_promises_weak_set: _,
+        has_no_decoded_svg_documents: _,
+        world_value_clones: _,
+        page_access_active: _,
+        extension_request_sites: _,
+        adopted_style_sheets_views: _,
+        adopted_style_sheets_world_views: _,
+        world_promise_mirrors: _,
+        import_map,
+        resolved_module_set: _,
+        module_map: _,
+        file_system_held_paths: _,
+        service_worker_objects,
+        service_worker_registration_objects,
+        service_worker_container: _,
+        service_worker_client_message_queue: _,
+        service_worker_pending_requests,
+    } = data;
+    let has_import_map = {
+        let import_map = import_map.borrow();
+        !import_map.imports.is_empty() || !import_map.scopes.is_empty() || !import_map.integrity.is_empty()
+    };
+    for (is_there, what) in [
+        (
+            idle_callbacks.get().is_some_and(|callbacks| callbacks.has_callbacks()),
+            "a callback of requestIdleCallback()",
+        ),
+        (
+            !about_to_be_notified_rejected_promises.borrow().is_empty(),
+            "a rejected promise whose event is still to come",
+        ),
+        (has_import_map, "an import map"),
+        (
+            !service_worker_objects.borrow().is_empty(),
+            "ServiceWorker: an object of the window",
+        ),
+        (
+            !service_worker_registration_objects.borrow().is_empty(),
+            "ServiceWorkerRegistration: an object of the window",
+        ),
+        (
+            !service_worker_pending_requests.borrow().is_empty(),
+            "a request about service workers that is under way",
+        ),
+    ] {
+        if is_there {
+            writer.refuse(what);
+        }
+    }
+}
+
+/// A field of the record of the window.
+pub(super) struct WindowPart {
+    pub(super) name: &'static str,
+    pub(super) wire: fn() -> Wire,
+    pub(super) write: fn(&mut Writer<'_>, &RealmData),
+    pub(super) read: fn(&mut Loader<'_>, &Wire) -> Result<(), Refusal>,
+}
+
+fn all_parts() -> impl Iterator<Item = &'static WindowPart> {
+    GROUPS.iter().flat_map(|group| group.window_parts)
+}
+
+const fn count_of_window_parts() -> usize {
+    let (mut count, mut group) = (0, 0);
+    while group < GROUPS.len() {
+        count += GROUPS[group].window_parts.len();
+        group += 1;
+    }
+    count
+}
+
+pub(super) struct WindowKind;
+
+impl KindByHand for WindowKind {
+    const NAME: &'static str = "window";
+    const FIELD_COUNT: usize = count_of_window_parts();
+
+    fn fields(fields: &mut Vec<Field>) {
+        fields.extend(all_parts().map(|part| Field::new(part.name, (part.wire)())));
+    }
+
+    fn write(writer: &mut Writer<'_>, _: Gc<CellHeader>) {
+        let data = realm_data(writer.vm(), writer.realm());
+        check(writer, &data);
+        for part in all_parts() {
+            writer.enter_field(part.name);
+            (part.write)(writer, &data);
+        }
+        writer.enter_field("");
+        if super::web_page_snapshot_has_tasks() {
+            writer.refuse("a task that is still to run");
+        }
+    }
+
+    fn make(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
+        Ok(realm_data(loader.vm(), loader.realm()).upcast())
+    }
+
+    fn read_field(_: Gc<CellHeader>, index: usize, loader: &mut Loader<'_>, wire: &Wire) -> Result<(), Refusal> {
+        let part = all_parts()
+            .nth(index)
+            .ok_or_else(|| Refusal::damaged("a window has too many fields"))?;
+        (part.read)(loader, wire)
+    }
+}
+
+fn window_of(realm: Gc<Realm>) -> CppWindow {
+    window_from_global_object(realm.global_object()).expect("the page has a window")
+}
+
+/// The parts that belong to no group of their own.
+pub(super) const PARTS: &[WindowPart] = &[
+    WindowPart {
+        name: "animation frame callbacks",
+        wire: || Wire::optional(SavedAnimationFrameCallbacks::wire()),
+        write: |writer, data| {
+            let callbacks = data
+                .animation_frame_callbacks
+                .get()
+                .map(|callbacks| callbacks.saved(writer));
+            callbacks.write(writer);
+        },
+        read: |loader, wire| {
+            if let Some(saved) = Option::<SavedAnimationFrameCallbacks>::read(loader, wire)? {
+                after_insertion(loader, Stage::Observers, move |loader| {
+                    AnimationFrameCallbacks::restore(loader.vm(), loader.defer_gc(), &window_of(loader.realm()), saved);
+                    Ok(())
+                });
+            }
+            Ok(())
+        },
+    },
+    WindowPart {
+        name: "event target",
+        wire: || Wire::optional(EventTargetState::wire()),
+        write: |writer, _| {
+            let window = window_of(writer.realm());
+            EventTargetState::of_target(writer, window.event_target_cell()).write(writer);
+        },
+        read: |loader, wire| {
+            if let Some(state) = Option::<EventTargetState>::read(loader, wire)? {
+                after_insertion(loader, Stage::Listeners, move |loader| {
+                    let window = window_of(loader.realm());
+                    state.restore_to(loader, window.event_target_cell());
+                    Ok(())
+                });
+            }
+            Ok(())
+        },
+    },
+    WindowPart {
+        name: "event targets of the window",
+        wire: Vec::<OwnedEventTarget>::wire,
+        write: |writer, _| {
+            let targets = event_targets_of_window(writer);
+            targets.write(writer);
+        },
+        read: |loader, wire| {
+            let saved = Vec::<OwnedEventTarget>::read(loader, wire)?;
+            if !saved.is_empty() {
+                after_insertion(loader, Stage::Listeners, move |loader| {
+                    restore_event_targets(loader, saved)
+                });
+            }
+            Ok(())
+        },
+    },
+    WindowPart {
+        name: "history.state",
+        wire: || Wire::Value,
+        write: |writer, _| {
+            let history = window_of(writer.realm()).associated_document().history();
+            writer.write_value(history.state_for_snapshot());
+        },
+        read: |loader, _| {
+            let state = loader.read_value()?;
+            if !state.is_null() {
+                after_insertion(loader, Stage::Elements, move |loader| {
+                    let history = window_of(loader.realm()).associated_document().history();
+                    with_call_context(loader.vm(), loader.realm(), |cx| history.restore_state(cx, state))
+                        .then_some(())
+                        .ok_or_else(|| Refusal::new("history.state cannot be set"))
+                });
+            }
+            Ok(())
+        },
+    },
+    WindowPart {
+        name: "module map",
+        wire: Vec::<SavedModule>::wire,
+        write: |writer, data| {
+            let modules = saved_module_map(writer, &data.module_map.borrow());
+            modules.write(writer);
+        },
+        read: |loader, wire| {
+            let saved = Vec::<SavedModule>::read(loader, wire)?;
+            let data = realm_data(loader.vm(), loader.realm());
+            restore_module_map(loader.defer_gc(), &mut data.module_map.borrow_mut(loader.vm()), saved);
+            Ok(())
+        },
+    },
+    WindowPart {
+        name: "timers",
+        wire: || Wire::optional(SavedTimers::wire()),
+        write: |writer, data| {
+            let timers = data.timers.get().map(|timers| timers.saved(writer));
+            timers.write(writer);
+        },
+        read: |loader, wire| {
+            if let Some(saved) = Option::<SavedTimers>::read(loader, wire)? {
+                after_insertion(loader, Stage::Observers, move |loader| {
+                    let timers = timers_of(loader.vm(), loader.realm().global_object());
+                    GlobalTimers::restore(timers, loader.vm(), loader.defer_gc(), saved)
+                });
+            }
+            Ok(())
+        },
+    },
+    WindowPart {
+        name: "trusted type policies",
+        wire: || Wire::optional(SavedTrustedTypePolicyFactory::wire()),
+        write: |writer, _| {
+            let policies = trusted_types(writer.realm().global_object());
+            Some(policies.saved()).write(writer);
+        },
+        read: |loader, wire| {
+            if let Some(saved) = Option::<SavedTrustedTypePolicyFactory>::read(loader, wire)? {
+                trusted_types(loader.realm().global_object()).restore(saved);
+            }
+            Ok(())
+        },
+    },
+];
+
+/// What script added to an object that the window has one of, such as `navigation`.
+#[derive(Snapshot, Trace)]
+struct OwnedEventTarget {
+    /// The attributes that lead from the window to the object.
+    #[snapshot("way")]
+    way: Vec<Utf16String>,
+    #[snapshot("event target")]
+    state: EventTargetState,
+}
+
+/// The event targets that objects of Rust own, by the cells of the objects.
+fn event_targets_by_owner(vm: &Vm, _: &DeferGc<'_>) -> Vec<(Gc<CellHeader>, *const EventTargetCell)> {
+    let mut targets = Vec::new();
+    leftovers::for_each_cell(&mut |cell| {
+        if super::is_cpp_cell(cell) || nodes::as_node(cell).is_some() || super::name_of_cell(cell) != "RustEventTarget"
+        {
+            return;
+        }
+        let target: *const EventTargetCell = cell.as_ptr().cast();
+        // SAFETY: The name is that of the class of the cell.
+        if let Some(owner) = dom_snapshot::owner_of_event_target(on_main_thread(vm), unsafe { &*target }) {
+            // SAFETY: An event target keeps its owner alive.
+            targets.push((unsafe { Gc::from_non_null(owner.cast()) }, target));
+        }
+    });
+    targets
+}
+
+fn event_targets_of_window(writer: &mut Writer<'_>) -> Vec<OwnedEventTarget> {
+    let global_object = new_realm_for(writer, writer.realm()).global_object();
+    let mut saved = Vec::new();
+    for (owner, target) in event_targets_by_owner(writer.vm(), writer.defer_gc()) {
+        let name = super::name_of_cell(owner);
+        let way = views::WAYS_FROM_WINDOW.iter().find(|(class, way)| {
+            *class == name && follow(writer.vm(), global_object, way).and_then(cell_behind) == Some(owner)
+        });
+        let Some((_, way)) = way else {
+            continue;
+        };
+        // SAFETY: The target is live.
+        if let Some(state) = EventTargetState::of_target(writer, unsafe { &*target }) {
+            saved.push(OwnedEventTarget {
+                way: way.iter().map(|attribute| Utf16String::from_utf8(attribute)).collect(),
+                state,
+            });
+        }
+    }
+    saved.sort_by_key(|target| target.way.iter().map(super::to_utf8).collect::<Vec<_>>());
+    saved
+}
+
+fn restore_event_targets(loader: &mut Loader<'_>, saved: Vec<OwnedEventTarget>) -> Result<(), Refusal> {
+    let mut owners = Vec::with_capacity(saved.len());
+    for target in saved {
+        let way: Vec<String> = target.way.iter().map(super::to_utf8).collect();
+        let owner = follow(loader.vm(), loader.realm().global_object(), &way)
+            .and_then(cell_behind)
+            .ok_or_else(|| Refusal::new(format!("this build has no {}", way.join("."))))?;
+        owners.push((owner, target.state));
+    }
+    let targets = event_targets_by_owner(loader.vm(), loader.defer_gc());
+    for (owner, state) in owners {
+        let (_, target) = targets
+            .iter()
+            .find(|(other, _)| *other == owner)
+            .ok_or_else(|| Refusal::new("an object of the window is no event target in this build"))?;
+        // SAFETY: The target is live, as its owner is.
+        state.restore_to(loader, unsafe { &**target });
+    }
+    Ok(())
+}

@@ -17,6 +17,7 @@ use crate::bindings::promise::exception_value;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
 use crate::bindings::{Exception, MustNotThrow, WebIdlResult};
 use crate::dom::abort_signal::AbortSignal;
+use crate::snapshot::prelude::*;
 use crate::streams::algorithms::{AbortAlgorithm, CloseAlgorithm, SizeAlgorithm, StartAlgorithm, WriteAlgorithm};
 use crate::streams::queue_with_sizes::QueueWithSizes;
 use crate::streams::underlying_sink::UnderlyingSink;
@@ -569,9 +570,11 @@ pub(crate) fn writable_stream_default_controller_write(
 }
 
 /// When startPromise settles in SetUpWritableStreamDefaultController, https://streams.spec.whatwg.org/#set-up-writable-stream-default-controller
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct SinkStartSettled {
+    #[snapshot("controller")]
     controller: Ref<WritableStreamDefaultController>,
+    #[snapshot("stream")]
     stream: Ref<WritableStream>,
 }
 
@@ -617,8 +620,9 @@ impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for S
 }
 
 /// When sinkClosePromise settles in WritableStreamDefaultControllerProcessClose, https://streams.spec.whatwg.org/#writable-stream-default-controller-process-close
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct SinkCloseSettled {
+    #[snapshot("stream")]
     stream: Ref<WritableStream>,
 }
 
@@ -642,9 +646,11 @@ impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for S
 }
 
 /// When sinkWritePromise settles in WritableStreamDefaultControllerProcessWrite, https://streams.spec.whatwg.org/#writable-stream-default-controller-process-write
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct SinkWriteSettled {
+    #[snapshot("controller")]
     controller: Ref<WritableStreamDefaultController>,
+    #[snapshot("stream")]
     stream: Ref<WritableStream>,
 }
 

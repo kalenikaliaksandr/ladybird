@@ -17,11 +17,12 @@ use foldhash::fast::RandomState;
 
 use super::builtins::Builtins;
 use super::code::CodeWriter;
-use super::kinds::{self, Decision, Kind, all_kinds, decision_for, header};
+use super::kinds::{self, Decision, EmbedderDecision, Kind, all_kinds, decision_for, embedder, header};
 use super::object::PropertyListWriter;
 use super::stream::ByteWriter;
 use super::{MAGIC, Refusal, ValueType};
 use crate::gc::class::class_of;
+use crate::gc::class_id::ClassId;
 use crate::gc::defer_gc::DeferGc;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
@@ -29,10 +30,13 @@ use crate::layout::object::Object;
 use crate::layout::realm::Realm;
 use crate::layout::value::Value;
 use crate::runtime::accessor::Accessor;
+use crate::runtime::global_environment::GlobalEnvironment;
+use crate::runtime::module::Module;
 use crate::runtime::native_function::NativeFunction;
 use crate::runtime::native_steps::kind_of_steps;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::symbol::Symbol;
+use crate::script::Script;
 use libsnapshot_rust::numbers::Reference;
 use libsnapshot_rust::writer::Cells;
 use libsnapshot_rust::{AnyCell, Context, Kept, Rule, Writer};
@@ -60,12 +64,17 @@ pub mod value_tag {
 
 pub struct RealmWriter<'a> {
     pub defer_gc: &'a DeferGc<'a>,
+    /// The realm of the cell whose record is being written, or of the page.
     pub realm: Gc<Realm>,
+    /// The realms that the file has. The first is that of the page, and the others were added as the walk got to them.
+    pub realms: Vec<Gc<Realm>>,
     pub builtins: Builtins<'a>,
     pub code: CodeWriter<'a>,
     pub property_lists: PropertyListWriter,
     names: HashMap<Utf16FlyString, u32, RandomState>,
     name_table: ByteWriter,
+    /// What the embedder keeps while it writes.
+    pub embedder_state: Kept<'a>,
 }
 
 impl Context for RealmWriter<'static> {
@@ -83,34 +92,90 @@ impl Cells for Runtime<'_> {
             Decision::Internal => Rule::MadeAgain("the engine"),
             Decision::BuiltIn => Rule::Written(kinds::BUILTIN),
             Decision::Steps => kind_of_function(header(cell)).map_or(Rule::Refused("a native function"), Rule::Written),
+            Decision::Embedder => Rule::Refused("only an embedder has these"),
             Decision::Refused(reason) => Rule::Refused(reason),
         }
     }
+
     fn prepare(&self, writer: &mut Writer<'_>, address: AnyCell) -> Option<&'static Kind> {
         let cell = header(address);
+        if let Some(realm) = writer.realm_of(cell) {
+            writer.number_of_realm(realm)?;
+            // NB: Adding a realm has the walk go on to all that its window keeps.
+            if writer.met(cell).is_some() {
+                return None;
+            }
+        }
         if writer.js().builtins.knows(cell) {
             return Some(kinds::BUILTIN);
         }
+        if embedder().is_some_and(|embedder| (embedder.has_no_class)(cell)) {
+            return self.prepare_cell_of_embedder(writer, cell);
+        }
         writer.meet_prototypes_of(cell);
         let class = class_of(cell);
-        match decision_for(class.id) {
+        let refusal = match decision_for(class.id) {
+            Decision::Embedder => return self.prepare_cell_of_embedder(writer, cell),
             Decision::Kind(kind) => return Some(kind),
-            Decision::BuiltIn => {
-                if writer.js_mut().builtins.find_displaced(self.0, cell) {
-                    return Some(kinds::BUILTIN);
-                }
-                writer.refuse(format!("{}: a built-in object without a name", class.name));
-            }
+            Decision::BuiltIn if writer.find_displaced(cell) => return Some(kinds::BUILTIN),
+            Decision::BuiltIn => format!("{}: a built-in object without a name", class.name),
             Decision::Steps => match kind_of_function(cell) {
                 Ok(kind) => return Some(kind),
-                Err(_) if writer.js_mut().builtins.find_displaced(self.0, cell) => return Some(kinds::BUILTIN),
-                Err(reason) => writer.refuse(reason),
+                Err(_) if writer.find_displaced(cell) => return Some(kinds::BUILTIN),
+                Err(reason) => reason,
             },
-            Decision::Internal => writer.refuse(format!("{}: internal to the engine, and still reachable", class.name)),
-            Decision::Refused(reason) => writer.refuse(format!("{}: {reason}", class.name)),
-        }
+            Decision::Internal => format!("{}: internal to the engine, and still reachable", class.name),
+            Decision::Refused(reason) => format!("{}: {reason}", class.name),
+        };
+        writer.refuse_cell(address, refusal);
         None
     }
+
+    fn context_of(&self, writer: &mut Writer<'_>, cell: AnyCell, kind: &'static Kind) -> Option<u32> {
+        // NB: The realms themselves are made one after the other, in the realm of the page.
+        if kind == kinds::REALM {
+            return Some(0);
+        }
+        let cell = header(cell);
+        match writer.realm_of(cell) {
+            Some(realm) => writer.number_of_realm(realm),
+            // NB: Which realm such a cell is of is only known by what leads to it.
+            None if is_cell_of_embedder(cell) => writer.number_of_realm(writer.realm()),
+            None => Some(0),
+        }
+    }
+
+    fn enter_context(&self, writer: &mut Writer<'_>, realm: u32) {
+        let js = writer.js_mut();
+        js.realm = js.realms[realm as usize];
+    }
+
+    fn name_of(&self, writer: &Writer<'_>, cell: AnyCell) -> Option<String> {
+        writer.js().builtins.name_of(writer.defer_gc(), header(cell))
+    }
+}
+
+impl Runtime<'_> {
+    #[cold]
+    fn prepare_cell_of_embedder(&self, writer: &mut Writer<'_>, cell: Gc<CellHeader>) -> Option<&'static Kind> {
+        let refusal = match embedder() {
+            None => format!("{}: only an embedder has these", class_of(cell).name),
+            Some(embedder) => match (embedder.decide)(writer, cell) {
+                EmbedderDecision::Kind(kind) => return Some(kind),
+                EmbedderDecision::Met => return None,
+                EmbedderDecision::BuiltIn if writer.find_displaced(cell) => return Some(kinds::BUILTIN),
+                EmbedderDecision::BuiltIn => "a built-in object of the embedder without a name".to_string(),
+                EmbedderDecision::Refused(what) => what,
+            },
+        };
+        writer.refuse_cell(cell.as_non_null().cast(), refusal);
+        None
+    }
+}
+
+/// Whether only the embedder knows what the cell holds.
+fn is_cell_of_embedder(cell: Gc<CellHeader>) -> bool {
+    embedder().is_some_and(|embedder| (embedder.has_no_class)(cell)) || class_of(cell).id == ClassId::EmbedderCell
 }
 
 fn kind_of_function(cell: Gc<CellHeader>) -> Result<&'static Kind, String> {
@@ -129,6 +194,16 @@ pub trait JsWriter<'vm> {
     fn defer_gc(&self) -> &'vm DeferGc<'vm> {
         self.js().defer_gc
     }
+    /// The realm of the cell whose record is being written, or of the page.
+    fn realm(&self) -> Gc<Realm> {
+        self.js().realm
+    }
+    /// The realm that the state of a cell is of. Cells of the language without one, like environments, are of none.
+    fn realm_of(&self, cell: Gc<CellHeader>) -> Option<Gc<Realm>>;
+    /// The number of a realm, which is added to the file now if this is the first time the walk gets to it.
+    fn number_of_realm(&mut self, realm: Gc<Realm>) -> Option<u32>;
+    /// Gives a built-in object its name that the page took from its place.
+    fn find_displaced(&mut self, cell: Gc<CellHeader>) -> bool;
     #[inline]
     fn write_value(&mut self, value: Value) {
         self.write_value_as(value, ValueType::Language);
@@ -159,6 +234,74 @@ impl<'vm> JsWriter<'vm> for Writer<'vm> {
     fn js_mut(&mut self) -> &mut RealmWriter<'vm> {
         self.context.get_mut::<RealmWriter<'static>>().expect("writing a realm")
     }
+    fn realm_of(&self, cell: Gc<CellHeader>) -> Option<Gc<Realm>> {
+        if let Some(embedder) = embedder()
+            && is_cell_of_embedder(cell)
+        {
+            return (embedder.realm_of)(cell);
+        }
+        if let Some(object) = cell.downcast::<Object>() {
+            let is_of_embedder = class_of(cell).id == ClassId::HostObject;
+            let realm = is_of_embedder
+                .then(embedder)
+                .flatten()
+                .and_then(|embedder| (embedder.realm_of)(cell));
+            // NB: Windows of other processes are of no realm that has a global object.
+            let realm_of_shape = || Some(object.shape().realm());
+            return realm
+                .or_else(|| realm_of_shape().filter(|realm| Some(*realm) != self.vm().empty_realm_if_created()));
+        }
+        if let Some(script) = cell.downcast::<Script>() {
+            return Some(script.realm());
+        }
+        if let Some(module) = cell.downcast::<Module>() {
+            return Some(module.realm());
+        }
+        if cell.downcast::<GlobalEnvironment>().is_some() {
+            let mut realms = self.js().realms.iter().copied();
+            return realms.find(|realm| cell == realm.global_environment().upcast());
+        }
+        cell.downcast::<Realm>()
+    }
+
+    fn number_of_realm(&mut self, realm: Gc<Realm>) -> Option<u32> {
+        if let Some(number) = self.js().realms.iter().position(|other| *other == realm) {
+            return Some(number as u32);
+        }
+        if self.is_searching() {
+            return None;
+        }
+        let Some(new_realm) = embedder().and_then(|embedder| (embedder.add_realm)(self, realm)) else {
+            self.refuse("an object of another realm");
+            return None;
+        };
+        let vm = self.vm();
+        let number = self.js().realms.len() as u32;
+        self.js_mut().realms.push(realm);
+        let field = self.current_field();
+        self.enter_field("a realm that the page reaches");
+        let realm_before = core::mem::replace(&mut self.js_mut().realm, realm);
+        self.reference_to(realm.as_non_null().cast(), Some(kinds::REALM));
+        let defer_gc = self.defer_gc();
+        for changed in self.js_mut().builtins.compare(vm, defer_gc, number, realm, new_realm) {
+            self.reference(changed.upcast());
+        }
+        self.reference(realm.global_object().upcast());
+        self.reference(realm.global_environment().upcast());
+        if let Some(embedder) = embedder() {
+            (embedder.add_roots_of_realm)(self, realm);
+        }
+        self.enter_field(field);
+        self.js_mut().realm = realm_before;
+        Some(number)
+    }
+
+    fn find_displaced(&mut self, cell: Gc<CellHeader>) -> bool {
+        let vm = self.vm();
+        let realm = self.realm_of(cell).and_then(|realm| self.number_of_realm(realm));
+        realm.is_some_and(|realm| self.js_mut().builtins.find_displaced(vm, realm, cell))
+    }
+
     fn reference(&mut self, cell: Gc<CellHeader>) -> Option<Reference> {
         self.reference_to(cell.as_non_null().cast(), None)
     }
@@ -336,13 +479,10 @@ impl<'vm> JsWriter<'vm> for Writer<'vm> {
         loop {
             let found = self.write_apart(|writer| entries.write_what_became_reachable(writer));
             entries.output.raw(&found.bytes);
-            if found.bytes.is_empty() || self.is_refused() {
+            if found.bytes.is_empty() {
                 break;
             }
             self.write_everything_met();
-            if self.is_refused() {
-                break;
-            }
         }
         entries.output
     }
@@ -354,7 +494,7 @@ impl<'vm> JsWriter<'vm> for Writer<'vm> {
         if std::env::var_os("LIBJS_CHECK_STATE").is_none() {
             return output;
         }
-        for kind in all_kinds() {
+        for &kind in all_kinds() {
             for (index, cell) in self.cells_met(kind).enumerate() {
                 if kind != kinds::BUILTIN
                     && let Some(object) = header(cell).downcast::<Object>()
@@ -408,6 +548,18 @@ pub fn describe_key(key: &PropertyKey) -> String {
 /// Writes the state of `realm`, which `make_realm` can make a new one of, as the loading process will: what differs
 /// between the two is what the page changed.
 pub fn write_realm(vm: &Vm, realm: Gc<Realm>, make_realm: &dyn Fn(&Vm) -> Gc<Realm>) -> Result<Vec<u8>, Vec<Refusal>> {
+    write_realm_with(vm, realm, make_realm, |_| {}, |_| {})
+}
+
+/// As write_realm(), for an embedder that has more roots than the realm, which `add_roots` refers to, and that has a
+/// look at what the walk met in `after_walk`.
+pub fn write_realm_with(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    make_realm: &dyn Fn(&Vm) -> Gc<Realm>,
+    add_roots: impl FnOnce(&mut Writer<'_>),
+    after_walk: impl FnOnce(&mut Writer<'_>),
+) -> Result<Vec<u8>, Vec<Refusal>> {
     if std::env::var_os("LIBJS_CHECK_STATE").is_some() {
         kinds::check_kinds().map_err(|reason| vec![reason])?;
     }
@@ -418,22 +570,27 @@ pub fn write_realm(vm: &Vm, realm: Gc<Realm>, make_realm: &dyn Fn(&Vm) -> Gc<Rea
     vm.heap().collect_garbage();
     let new_realm = make_realm(vm);
     DeferGc::scope(vm, |defer_gc| {
-        let builtins = Builtins::compare(vm, defer_gc, realm, new_realm);
+        let mut builtins = Builtins::new(defer_gc);
+        let changed = builtins.compare(vm, defer_gc, 0, realm, new_realm);
         let runtime = Runtime(vm);
         let mut writer = Writer::new(defer_gc, &runtime, &[]);
         let context = RealmWriter {
             defer_gc,
             realm,
+            realms: vec![realm],
             builtins,
             code: CodeWriter::new(defer_gc),
             property_lists: PropertyListWriter::default(),
             names: HashMap::default(),
             name_table: ByteWriter::default(),
+            embedder_state: Kept::nothing(defer_gc),
         };
         writer.context = Kept::new::<RealmWriter<'static>>(defer_gc, context);
         writer.enter_field("the global object");
+        // NB: The first realm that the file has is that of the page.
+        writer.reference_to(realm.as_non_null().cast(), Some(kinds::REALM));
         writer.reference(realm.global_object().upcast());
-        for changed in writer.js().builtins.changed(defer_gc) {
+        for changed in changed {
             writer.reference(changed.upcast());
         }
         writer.reference(realm.global_environment().upcast());
@@ -444,13 +601,12 @@ pub fn write_realm(vm: &Vm, realm: Gc<Realm>, make_realm: &dyn Fn(&Vm) -> Gc<Rea
                 writer.write_cell(module.upcast());
             }
         });
+        add_roots(&mut writer);
         writer.write_everything_met();
-        let mut weak_entries = ByteWriter::default();
-        if !writer.is_refused() {
-            weak_entries = writer.write_weak_entries();
-            super::code::write_template_objects(&mut writer);
-            writer.write_everything_met();
-        }
+        let weak_entries = writer.write_weak_entries();
+        super::code::write_template_objects(&mut writer);
+        writer.write_everything_met();
+        after_walk(&mut writer);
         writer.finish(&weak_entries, &stored_modules)
     })
 }

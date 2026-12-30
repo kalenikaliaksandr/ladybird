@@ -35,7 +35,7 @@ use crate::html::navigation::{
 };
 use crate::html::navigation_type::NavigationType;
 use crate::html::scripts::about_blank;
-use crate::webidl::callback_type::add_native_event_listener;
+use crate::webidl::callback_type::{NativeEventListener, add_native_event_listener};
 
 unsafe extern "C" {
     fn web_html_history_document_window(document: *mut c_void) -> *mut c_void;
@@ -455,28 +455,51 @@ pub extern "C" fn web_html_listen_for_go_back(document: &LentCppCell<cpp_class::
         vm,
         button.cell(),
         ak::fly_string!("click"),
-        document,
-        |_, document, _| {
-            let is_active_document = |active: CppDocument| active.as_ptr() == document.as_ptr();
-            let Some(navigable) = document
-                .navigable()
-                .filter(|navigable| navigable.active_document().is_some_and(is_active_document))
-            else {
-                return;
-            };
-            if document.history().index() > 0 {
-                // SAFETY: The Document is live.
-                unsafe { web_html_history_traverse_the_history_by_delta(document.as_ptr(), -1) };
-                return;
-            }
-            let params = NavigateParams {
-                history_handling: NavigationHistoryBehavior::Replace,
-                user_involvement: UserNavigationInvolvement::Activation,
-                ..Default::default()
-            };
-            navigable
-                .navigate(&about_blank(), document, &params)
-                .unwrap_or_else(|_| panic!("a document may navigate its own navigable"));
-        },
+        GoBackFromErrorPage { document },
     );
+}
+
+#[derive(Trace)]
+pub(crate) struct GoBackFromErrorPage {
+    document: CppDocument,
+}
+
+impl NativeEventListener for GoBackFromErrorPage {
+    fn handle_event(&self, _: &Vm, _: AnyEvent) {
+        let Self { document } = self;
+        let is_active_document = |active: CppDocument| active.as_ptr() == document.as_ptr();
+        let Some(navigable) = document
+            .navigable()
+            .filter(|navigable| navigable.active_document().is_some_and(is_active_document))
+        else {
+            return;
+        };
+        if document.history().index() > 0 {
+            // SAFETY: The Document is live.
+            unsafe { web_html_history_traverse_the_history_by_delta(document.as_ptr(), -1) };
+            return;
+        }
+        let params = NavigateParams {
+            history_handling: NavigationHistoryBehavior::Replace,
+            user_involvement: UserNavigationInvolvement::Activation,
+            ..Default::default()
+        };
+        navigable
+            .navigate(&about_blank(), document, &params)
+            .unwrap_or_else(|_| panic!("a document may navigate its own navigable"));
+    }
+}
+
+impl History {
+    pub(crate) fn state_for_snapshot(&self) -> Value {
+        self.state.get().raw_for_snapshot()
+    }
+
+    /// Gives the session history entry and the object the state that the page had.
+    // FIXME: Hub has the entries, and keeps their state.
+    pub(crate) fn restore_state(&self, cx: &BrandedCallContext<'_>, state: Value) -> bool {
+        let result = self.shared_history_push_replace_state(cx, state, None, HistoryHandlingBehavior::Replace);
+        self.state.set(StoredValue::from_snapshot(state));
+        result.is_ok()
+    }
 }

@@ -785,6 +785,11 @@ fn run_custom_element_steps_of_insertion(main_thread: &mut MainThread<'_>, inclu
             registry.append_scoped_document(inclusive_descendant.document());
         }
 
+        // NB: An element of a saved page had its reactions, and gets its definition from the file.
+        if super::page_snapshot::is_loading_a_page() {
+            return;
+        }
+
         // 2. If inclusiveDescendant is custom, then enqueue a custom element callback reaction with
         //    inclusiveDescendant, callback name "connectedCallback", and « ».
         if is_custom(inclusive_descendant) {

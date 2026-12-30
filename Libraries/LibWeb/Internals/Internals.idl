@@ -48,6 +48,9 @@ interface Internals {
     undefined takePicturesOfCanvases();
     // Closes the connections of this process to the Compositor, those of its workers included.
     undefined disconnectCompositor();
+    // Writes the page to a file once the current task is over and the page has nothing else to do, or after limit
+    // milliseconds, and then says how it went in a file of the same name with ".result" behind it.
+    undefined savePage(DOMString path, optional double limit = 5000);
     // Lets go of the image decoder of this process, as if it had crashed.
     undefined disconnectImageDecoder();
     // Discards every decoded image frame that can be decoded again, and returns how many were discarded.

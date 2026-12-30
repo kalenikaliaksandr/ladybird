@@ -17,6 +17,7 @@ use crate::bindings::interface::{Interface, Ref, Wrappable, allocate, implementa
 use crate::bindings::world::{self, BrandedCallContext};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::html::global_event_handlers::is_event_handler_content_attribute;
+use crate::snapshot::prelude::*;
 use crate::trusted_types::require_trusted_types_for_directive::should_trusted_type_policy_creation_be_blocked_by_content_security_policy;
 use crate::trusted_types::trusted_html::TrustedHTML;
 use crate::trusted_types::trusted_script::TrustedScript;
@@ -376,4 +377,42 @@ pub(crate) fn get_trusted_type_data_for_attribute(
         trusted_type: *trusted_type,
         sink: Utf16String::from_utf8(sink),
     })
+}
+
+/// https://w3c.github.io/trusted-types/dist/spec/#trusted-type-policy-factory
+#[derive(Snapshot)]
+pub(crate) struct SavedTrustedTypePolicyFactory {
+    #[snapshot("created policy names")]
+    created_policy_names: Vec<Utf16String>,
+    #[snapshot("default policy")]
+    default_policy: Option<Ref<TrustedTypePolicy>>,
+    #[snapshot("empty HTML")]
+    empty_html: Option<Ref<TrustedHTML>>,
+    #[snapshot("empty script")]
+    empty_script: Option<Ref<TrustedScript>>,
+}
+
+impl TrustedTypePolicyFactory {
+    pub(crate) fn saved(&self) -> SavedTrustedTypePolicyFactory {
+        let Self {
+            realm: _,
+            created_policy_names,
+            default_policy,
+            empty_html,
+            empty_script,
+        } = self;
+        SavedTrustedTypePolicyFactory {
+            created_policy_names: created_policy_names.borrow().clone(),
+            default_policy: default_policy.get(),
+            empty_html: empty_html.get(),
+            empty_script: empty_script.get(),
+        }
+    }
+
+    pub(crate) fn restore(&self, saved: SavedTrustedTypePolicyFactory) {
+        *self.created_policy_names.borrow_mut() = saved.created_policy_names;
+        self.default_policy.set(saved.default_policy);
+        self.empty_html.set(saved.empty_html);
+        self.empty_script.set(saved.empty_script);
+    }
 }

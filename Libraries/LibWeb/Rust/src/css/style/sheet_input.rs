@@ -1076,6 +1076,7 @@ fn record_rule_removed(
 
 /// `rule`, a style rule of `sheet`, kept its place and its declarations, and changed what it selects.
 pub fn style_rule_selector_changed(_: impl OnMainThread, sheet: &NativeStyleSheet, rule: &NativeRule) {
+    sheet.set_flag(crate::css::style_sheet::NativeStyleSheetFlag::ChangedByScript, true);
     let sheet = &*sheet.retained();
     record_rule_selector_changed(sheet, rule);
     invalidate_owners(sheet);
@@ -1137,6 +1138,7 @@ pub fn rule_removed(
     rule: &NativeRule,
     detached_import: Option<&NativeStyleSheet>,
 ) {
+    sheet.set_flag(crate::css::style_sheet::NativeStyleSheetFlag::ChangedByScript, true);
     let sheet = &*sheet.retained();
     if rule.rule_type == NativeRuleType::Import {
         sheet_imports::remove_import(&mut MainThread::of(cx), sheet, rule);
@@ -1146,6 +1148,7 @@ pub fn rule_removed(
 
 /// What `rule`, a rule of `sheet`, declares changed.
 pub fn rule_declarations_changed(_: impl OnMainThread, sheet: &NativeStyleSheet, rule: &NativeRule) {
+    sheet.set_flag(crate::css::style_sheet::NativeStyleSheetFlag::ChangedByScript, true);
     let sheet = &*sheet.retained();
     record_rule_declarations_changed(sheet, rule);
     // What a style rule's declarations say is published for the rule itself, so the scope's rule cache is still good:
@@ -1163,6 +1166,7 @@ pub fn rule_declarations_changed(_: impl OnMainThread, sheet: &NativeStyleSheet,
 
 /// The rules of `sheet` were replaced, by `replace()` or `replaceSync()`.
 pub fn rules_replaced(_: impl OnMainThread, sheet: &NativeStyleSheet) {
+    sheet.set_flag(crate::css::style_sheet::NativeStyleSheetFlag::ChangedByScript, false);
     let sheet = &*sheet.retained();
     record_rules_replaced(sheet);
     invalidate_owners(sheet);
@@ -1344,6 +1348,7 @@ fn in_starting_style(rule: &NativeRule) -> bool {
 }
 
 pub fn rule_inserted(cx: impl OnMainThread, sheet: &NativeStyleSheet, index: usize, rule: &Rc<NativeRule>) {
+    sheet.set_flag(crate::css::style_sheet::NativeStyleSheetFlag::ChangedByScript, true);
     let sheet = &*sheet.retained();
     let import = (rule.rule_type == NativeRuleType::Import).then(|| sheet_imports::collect_import(sheet, rule.clone()));
     rule_edited(sheet, None, index, rule, true, None);
@@ -1368,6 +1373,7 @@ pub fn nested_rules_changed(
     inserted: Option<&NativeRule>,
     removed: Option<&NativeRule>,
 ) {
+    sheet.set_flag(crate::css::style_sheet::NativeStyleSheetFlag::ChangedByScript, true);
     let sheet = &*sheet.retained();
     if let Some(rule) = inserted.or(removed) {
         rule_edited(sheet, Some(parent), index, rule, inserted.is_some(), None);
@@ -1376,6 +1382,7 @@ pub fn nested_rules_changed(
 
 /// The keyframes of `rule`, a keyframes rule of `sheet`, changed.
 pub fn keyframes_rule_changed(_: impl OnMainThread, sheet: &NativeStyleSheet, rule: &NativeRule) {
+    sheet.set_flag(crate::css::style_sheet::NativeStyleSheetFlag::ChangedByScript, true);
     record_rule_declarations_changed(sheet, rule);
     invalidate_owners(sheet);
 }
@@ -1388,6 +1395,7 @@ pub fn keyframes_rule_will_rename(_: impl OnMainThread, sheet: &NativeStyleSheet
 }
 
 pub fn keyframes_rule_renamed(_: impl OnMainThread, sheet: &NativeStyleSheet, rule: &NativeRule) {
+    sheet.set_flag(crate::css::style_sheet::NativeStyleSheetFlag::ChangedByScript, true);
     let parent = rule.parent();
     let list = parent
         .as_ref()
@@ -1400,6 +1408,7 @@ pub fn keyframes_rule_renamed(_: impl OnMainThread, sheet: &NativeStyleSheet, ru
 
 /// A descriptor of `rule`, a counter style rule of `sheet`, changed.
 pub fn counter_style_rule_changed(_: impl OnMainThread, sheet: &NativeStyleSheet, rule: &NativeRule) {
+    sheet.set_flag(crate::css::style_sheet::NativeStyleSheetFlag::ChangedByScript, true);
     invalidate_counter_style_caches(sheet, None);
     record_rule_declarations_changed(sheet, rule);
 }

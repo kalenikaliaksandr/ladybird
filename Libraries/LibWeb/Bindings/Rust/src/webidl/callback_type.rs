@@ -12,12 +12,12 @@ use libjs_rust::api::{Gc, NativeFunction, Object, PropertyKey, ThrowCompletionOr
 use libweb_rust::dom::bindings::{self as dom_bindings, ListenerSteps};
 use libweb_rust::dom::node::NodeCell;
 
-use libjs_rust::api::native_steps::NativeClosure;
-use libjs_rust::api::{NativeFunction, PropertyKey, ThrowCompletionOr, Trace, Value, Vm};
-
-use crate::bindings::callback::CallbackFunction;
-use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
-use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
+use crate::bindings::callback::CallbackInterface;
+use crate::bindings::cpp_cell::{CppCell, WeakCppCell};
+use crate::bindings::dom_node::DomNode;
+use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
+use crate::bindings::interface::realm_of_node_document;
+use crate::bindings::world::on_main_thread;
 use crate::dom::event::AnyEvent;
 use crate::dom::event_target::{FlattenedOptions, add_an_event_listener};
 
@@ -123,8 +123,9 @@ pub(crate) fn listen_for_events(
     add_native_event_listener(vm, target, event_type, listener);
 }
 
-native_callback!(DocumentCallback);
-native_callback!(InputCallback);
-native_callback!(MediaCallback);
-native_callback!(PdfCallback);
-native_callback!(OtherCallback);
+/// Whether the object is the callback of a listener that the engine added for itself, and adds again with what it is for.
+pub(crate) fn is_callback_of_engine(callback: Gc<Object>) -> bool {
+    let function = callback.downcast::<NativeFunction>();
+    let steps = function.as_ref().and_then(|function| function.steps());
+    steps.is_some_and(|steps| matches!(steps.answer(), Answer::MadeAgain(_)))
+}

@@ -40,7 +40,9 @@ use crate::html::import_meta::{host_get_import_meta_properties, host_get_support
 use crate::html::module_loading::host_load_imported_module;
 use crate::html::promise_rejection_tracking::host_promise_rejection_tracker;
 use crate::indexed_db::internal::algorithms::cleanup_indexed_database_transactions;
+use crate::snapshot::prelude::*;
 use crate::web_assembly::memory::{host_grow_shared_array_buffer, host_resize_array_buffer};
+use libjs_rust::api::{CellHeader, Module, Script};
 
 unsafe extern "C" {
     /// Runs the steps of a microtask that C++ queued, a GC::Function<void()>, in the decoded SVG document if it is not
@@ -779,3 +781,72 @@ pub extern "C" fn web_html_restore_the_javascript_execution_context_stack() {
 pub extern "C" fn web_html_javascript_execution_context_stack_is_empty() -> bool {
     Vm::of_this_thread().execution_context_stack_size() == 0
 }
+
+/// The [[HostDefined]] of a job callback in a page snapshot.
+#[derive(Snapshot)]
+struct SavedHostDefined {
+    #[snapshot("[[IncumbentSettings]]")]
+    incumbent_settings: CppEnvironmentSettingsObject,
+    /// None if [[ActiveScriptContext]] is null, else its ScriptOrModule, if it has one.
+    #[snapshot("[[ActiveScriptContext]]")]
+    active_script: Option<ForeignCellSlot>,
+}
+
+impl SnapshotField for JobCallbackHostDefined {
+    fn wire() -> Wire {
+        SavedHostDefined::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        let Self {
+            incumbent_settings,
+            active_script_realm,
+            active_script_or_module,
+        } = self;
+        SavedHostDefined {
+            incumbent_settings: incumbent_settings.clone(),
+            active_script: active_script_realm.map(|_| {
+                let slot = ForeignCellSlot::empty();
+                let cell = match active_script_or_module {
+                    ScriptOrModule::Empty => None,
+                    ScriptOrModule::Script(script) => Some(script.as_non_null().cast()),
+                    ScriptOrModule::Module(module) => Some(module.as_non_null().cast()),
+                };
+                // SAFETY: The job callback keeps its script alive.
+                unsafe { slot.set(cell) };
+                slot
+            }),
+        }
+        .write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let saved = SavedHostDefined::read(loader, wire)?;
+        let script = saved.active_script.as_ref().and_then(ForeignCellSlot::get);
+        let active_script_or_module = match script {
+            None => ScriptOrModule::Empty,
+            Some(cell) => {
+                // SAFETY: The slot has a live cell.
+                let cell = unsafe { Gc::<CellHeader>::from_non_null(cell.cast()) };
+                match (cell.downcast::<Script>(), cell.downcast::<Module>()) {
+                    (Some(script), _) => ScriptOrModule::Script(script),
+                    (_, Some(module)) => ScriptOrModule::Module(module),
+                    _ => return Err(Refusal::damaged("the script of a job callback is none")),
+                }
+            }
+        };
+        Ok(Self {
+            incumbent_settings: saved.incumbent_settings,
+            active_script_realm: match active_script_or_module {
+                ScriptOrModule::Script(script) => Some(script.realm()),
+                ScriptOrModule::Module(module) => Some(module.realm()),
+                ScriptOrModule::Empty => saved.active_script.is_some().then_some(loader.realm()),
+            },
+            active_script_or_module,
+        })
+    }
+}
+
+/// The class of the cells, for the list of kinds.
+pub(crate) const JOB_CALLBACK_HOST_DEFINED: crate::snapshot::interfaces::InterfaceKind =
+    crate::snapshot::interfaces::internal::<JobCallbackHostDefined>("host data of a job callback");

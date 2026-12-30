@@ -208,7 +208,7 @@ unsafe impl SnapshotState for TypedArrayBase {
 
     unsafe fn initialize(this: *mut Self, class: *const core::ffi::c_void, loader: &mut Loader<'_>) {
         let class: &'static crate::gc::class::Class = unsafe { &*class.cast() };
-        let (vm, realm) = (loader.vm(), loader.js().realm);
+        let (vm, realm) = (loader.vm(), loader.realm());
         let typed_array = TypedArrayBase::new(
             vm,
             realm,
@@ -231,11 +231,11 @@ unsafe impl SnapshotState for TypedArrayBase {
                     loader,
                     typed_array.upcast(),
                     Some(|loader, _, prototype| {
-                        let (vm, intrinsics) = (loader.vm(), loader.js().realm.intrinsics());
+                        let (vm, intrinsics) = (loader.vm(), loader.realm().intrinsics());
                         match prototype {
                             Some(prototype) => intrinsics.shape_for_new_typed_array(vm, prototype),
                             None => intrinsics
-                                .shape_for_new_typed_array(vm, loader.js().realm.object_prototype())
+                                .shape_for_new_typed_array(vm, loader.realm().object_prototype())
                                 .create_prototype_transition(vm, None),
                         }
                     }),

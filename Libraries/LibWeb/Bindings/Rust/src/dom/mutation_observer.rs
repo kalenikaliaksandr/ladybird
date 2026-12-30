@@ -39,6 +39,7 @@ use crate::dom::node::node_of;
 use crate::dom::node_list::create_static_node_list;
 use crate::html::environments::agent_data;
 use crate::html::microtask_queue::{queue_a_microtask_to_notify_mutation_observers, realm_is_of_frozen_document};
+use crate::snapshot::prelude::*;
 
 /// What a similar-origin window agent keeps for the mutation observers and the slots of its nodes.
 #[derive(Default, Trace)]
@@ -531,4 +532,63 @@ fn signal_a_slot_change(slot: &NodeCell) {
 
     // 2. Queue a mutation observer microtask.
     agent.mutation_observers.queue_a_mutation_observer_microtask(vm);
+}
+
+/// https://dom.spec.whatwg.org/#interface-mutationobserver. The registrations are in the records of the nodes.
+#[derive(Snapshot)]
+pub(crate) struct SavedMutationObserver {
+    #[snapshot("callback")]
+    callback: CallbackFunction,
+    /// Which of two observers was made first.
+    #[snapshot("creation index")]
+    creation_index: u64,
+}
+
+impl SavedInterface for MutationObserver {
+    type Saved = SavedMutationObserver;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            callback,
+            creation_index,
+            // NB: The nodes have the registrations.
+            node_list: _,
+            transient_node_set,
+            record_queue,
+        } = self;
+        if !record_queue.borrow().is_empty() {
+            writer.refuse("records of a MutationObserver that are still to be delivered");
+        }
+        if transient_node_set.borrow().iter().any(|node| node.get().is_some()) {
+            writer.refuse("a transient registered observer");
+        }
+        SavedMutationObserver {
+            callback: callback.clone(),
+            creation_index: *creation_index,
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let counter = &agent_data(loader.vm()).mutation_observers.mutation_observer_counter;
+        counter.set(counter.get().max(saved.creation_index + 1));
+        Ok(Self {
+            callback: saved.callback,
+            creation_index: saved.creation_index,
+            node_list: RefCell::default(),
+            transient_node_set: RefCell::default(),
+            record_queue: GcRefCell::default(),
+        })
+    }
+
+    fn after_load(_: crate::bindings::interface::Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
+        Ok(())
+    }
+}
+
+impl MutationObserver {
+    /// Notes that a node of a loaded page has the observer in its registered observer list.
+    pub(crate) fn add_node_of_snapshot(&self, vm: &Vm, node: &CppCell) {
+        self.node_list.borrow_mut().push(WeakCppCell::new(vm, node));
+    }
 }

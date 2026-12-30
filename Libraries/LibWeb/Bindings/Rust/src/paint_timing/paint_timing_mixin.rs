@@ -7,11 +7,13 @@
 //! PaintTimingMixin, https://w3c.github.io/paint-timing/#sec-PaintTimingMixin
 
 /// https://w3c.github.io/paint-timing/#paint-timing-info
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, crate::snapshot::Snapshot)]
 pub(crate) struct PaintTimingInfo {
     /// https://w3c.github.io/paint-timing/#paint-timing-info-rendering-update-end-time
+    #[snapshot("rendering update end time")]
     pub(crate) rendering_update_end_time: f64,
     /// https://w3c.github.io/paint-timing/#paint-timing-info-implementation-defined-presentation-time
+    #[snapshot("implementation-defined presentation time")]
     pub(crate) implementation_defined_presentation_time: Option<f64>,
 }
 

@@ -16,6 +16,7 @@
 #include <LibCamera/ClientConnection.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/System.h>
+#include <LibCore/ThreadEventQueue.h>
 #include <LibCore/TimeZone.h>
 #include <LibCore/Timer.h>
 #include <LibFetch/Fetch/Fetching/NetworkBodyPump.h>
@@ -1282,6 +1283,17 @@ void web_internals_gc_young();
 void web_internals_release_memory();
 void web_internals_gc_async(bool move_cells, WebIDL::Promise&);
 bool web_internals_freeze_page(HTML::Window&, u32 milliseconds, WebIDL::Promise&);
+void web_page_snapshot_save_once_quiet(HTML::Window&, FlatPtr path, double limit);
+u8 const* web_page_snapshot_class_name(GC::Cell const&, size_t& length);
+void web_page_snapshot_for_each_cell(void* context, void (*callback)(void* context, GC::Cell&));
+// Implemented in Bindings/Rust/src/snapshot/mod.rs. Returns false if the page has something to do first, unless it is the last try.
+bool web_page_snapshot_save(DOM::Document&, FlatPtr path, bool is_last_try);
+bool web_page_snapshot_load(DOM::Document&);
+void web_page_snapshot_update_layout(DOM::Document&);
+bool web_page_snapshot_has_tasks();
+void web_page_snapshot_document_state(DOM::Document&, u8& quirks_mode, i32& scroll_x, i32& scroll_y);
+void web_page_snapshot_restore_document_state(DOM::Document&, u8 quirks_mode, i32 scroll_x, i32 scroll_y);
+void web_page_snapshot_load_once_complete(DOM::Document&);
 u32 web_internals_worker_agent_count();
 u32 web_internals_network_body_pump_count();
 u64 web_internals_speculative_request_count();
@@ -2090,6 +2102,97 @@ bool web_internals_freeze_page(HTML::Window& window, u32 milliseconds, WebIDL::P
 void web_internals_gc_async(bool move_cells, WebIDL::Promise& promise)
 {
     collect_garbage_from_the_outermost_event_loop_turn(move_cells ? MoveCells::Yes : MoveCells::No, GC::make_root(promise));
+}
+
+// The timer of the next try to save or load a page, of which there is one at a time.
+static RefPtr<Core::Timer>& page_snapshot_timer()
+{
+    static NeverDestroyed<RefPtr<Core::Timer>> timer;
+    return *timer;
+}
+
+static void save_page_once_quiet(GC::Root<HTML::Window> window, Utf16String path, MonotonicTime deadline)
+{
+    Core::deferred_invoke([window = move(window), path = move(path), deadline]() mutable {
+        auto is_last_try = MonotonicTime::now() >= deadline;
+        // A nested event loop has script waiting further up the stack, so wait for it to finish.
+        if (!Core::ThreadEventQueue::current().is_processing_nested()) {
+            auto& event_loop = HTML::main_thread_event_loop();
+            auto is_quiet = event_loop.microtask_queue_empty() && event_loop.task_queue().is_empty();
+            if (is_quiet || is_last_try) {
+                // NB: Nothing further up the stack holds a cell that is not rooted, and a word there that only looks like one would
+                //     keep something alive that the page can no longer reach.
+                GC::Heap::the().collect_garbage_without_scanning_the_stack();
+                if (web_page_snapshot_save(window->associated_document(), path.raw_identity(), is_last_try))
+                    return;
+            }
+        }
+        page_snapshot_timer() = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(20), [window = move(window), path = move(path), deadline]() mutable {
+            save_page_once_quiet(move(window), move(path), deadline);
+        });
+        page_snapshot_timer()->start();
+    });
+}
+
+void web_page_snapshot_save_once_quiet(HTML::Window& window, FlatPtr path, double limit)
+{
+    save_page_once_quiet(GC::make_root(window), Utf16String::from_raw(path), MonotonicTime::now() + AK::Duration::from_milliseconds(static_cast<i64>(limit)));
+}
+
+static void load_page_once_complete(GC::Root<DOM::Document> document)
+{
+    page_snapshot_timer() = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(1), [document = move(document)]() mutable {
+        // NB: The timer dies with the next one, and with it what this holds.
+        auto root = move(document);
+        if (Core::ThreadEventQueue::current().is_processing_nested() || !web_page_snapshot_load(*root))
+            Core::deferred_invoke([root = move(root)]() mutable { load_page_once_complete(move(root)); });
+    });
+    page_snapshot_timer()->start();
+}
+
+// Loads the page of LADYBIRD_LOAD_PAGE into the document as soon as its own load, of nothing, is over.
+void web_page_snapshot_load_once_complete(DOM::Document& document)
+{
+    load_page_once_complete(GC::make_root(document));
+}
+
+bool web_page_snapshot_has_tasks()
+{
+    auto& event_loop = HTML::main_thread_event_loop();
+    return !event_loop.microtask_queue_empty() || !event_loop.task_queue().is_empty();
+}
+
+void web_page_snapshot_update_layout(DOM::Document& document)
+{
+    document.update_layout(DOM::UpdateLayoutReason::Debugging);
+}
+
+void web_page_snapshot_document_state(DOM::Document& document, u8& quirks_mode, i32& scroll_x, i32& scroll_y)
+{
+    quirks_mode = to_underlying(document.mode());
+    auto navigable = document.navigable();
+    auto offset = navigable ? navigable->viewport_scroll_offset() : CSSPixelPoint {};
+    scroll_x = offset.x().raw_value();
+    scroll_y = offset.y().raw_value();
+}
+
+void web_page_snapshot_restore_document_state(DOM::Document& document, u8 quirks_mode, i32 scroll_x, i32 scroll_y)
+{
+    document.set_quirks_mode(static_cast<DOM::QuirksMode>(quirks_mode));
+    if (auto navigable = document.navigable())
+        navigable->restore_viewport_scroll_offset({ CSSPixels::from_raw(scroll_x), CSSPixels::from_raw(scroll_y) });
+}
+
+u8 const* web_page_snapshot_class_name(GC::Cell const& cell, size_t& length)
+{
+    auto name = GC::class_name_of(cell);
+    length = name.length();
+    return name.bytes().data();
+}
+
+void web_page_snapshot_for_each_cell(void* context, void (*callback)(void* context, GC::Cell&))
+{
+    GC::Heap::the().for_each_cell([&](GC::Cell& cell) { callback(context, cell); });
 }
 
 u32 web_internals_worker_agent_count()

@@ -26,6 +26,7 @@ use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue};
 use crate::bindings::{Exception, MustNotThrow, WebIdlResult};
 use crate::dom::abort_signal::AbortSignal;
+use crate::snapshot::prelude::*;
 use crate::streams::algorithms::{CancelAlgorithm, PullAlgorithm, SizeAlgorithm, StartAlgorithm};
 use crate::streams::cross_realm_transform::{
     create_entangled_ports, deserialize_message_port, serialize_message_port, set_up_cross_realm_transform_readable,
@@ -102,7 +103,7 @@ pub(crate) struct ReadableStreamIteratorOptions {
 }
 
 /// https://streams.spec.whatwg.org/#typedefdef-readablestreamreader
-#[derive(Clone, Copy, PartialEq, Trace)]
+#[derive(Clone, Copy, PartialEq, Trace, Snapshot)]
 pub(crate) enum ReadableStreamReader {
     ReadableStreamDefaultReader(Ref<ReadableStreamDefaultReader>),
     ReadableStreamBYOBReader(Ref<ReadableStreamBYOBReader>),
@@ -1448,8 +1449,9 @@ pub(crate) fn create_array_from_list(cx: &BrandedCallContext<'_>, values: &[Valu
 }
 
 /// When nextPromise settles in ReadableStreamFromIterable, https://streams.spec.whatwg.org/#readable-stream-from-iterable
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct IteratorNextSettled {
+    #[snapshot("stream")]
     stream: Ref<ReadableStream>,
 }
 
@@ -1492,7 +1494,7 @@ impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for I
 }
 
 /// When returnPromise settles in ReadableStreamFromIterable, https://streams.spec.whatwg.org/#readable-stream-from-iterable
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct IteratorReturnSettled;
 
 impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for IteratorReturnSettled {
@@ -1508,7 +1510,7 @@ impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for I
 }
 
 /// When sourceCancelPromise settles in ReadableStreamCancel, https://streams.spec.whatwg.org/#readable-stream-cancel
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct SourceCancelSettled;
 
 impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for SourceCancelSettled {

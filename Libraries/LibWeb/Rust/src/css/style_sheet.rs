@@ -42,6 +42,8 @@ libsnapshot_rust::state_bits! {
         DisallowModification = 16, saved "disallow modification flag";
         /// Whether the sheet was injected into its document from outside of it, as by a WebExtension.
         Injected = 32, made_again "the document supplies injected sheets";
+        /// Whether script changed the rules since the sheet was parsed, so that its source text no longer says them.
+        ChangedByScript = 64, made_again "the file has the rules of such a sheet as its source text";
     }
 }
 
@@ -162,6 +164,10 @@ impl NativeStyleSheet {
     pub(crate) fn retained(&self) -> Rc<Self> {
         // SAFETY: Every native sheet is made by NativeStyleSheet::new(), so an Rc owns it.
         unsafe { Self::retained_from_raw(self) }
+    }
+
+    pub(crate) fn flags(&self) -> u8 {
+        self.flags.get()
     }
 
     pub fn flag(&self, flag: NativeStyleSheetFlag) -> bool {
@@ -295,6 +301,11 @@ impl NativeStyleSheet {
 
     pub(crate) fn media_matches(&self) -> bool {
         self.media.matches()
+    }
+
+    /// Whether the sheet has an import rule, which loads its sheet, has loaded it, or failed to.
+    pub(crate) fn has_imports(&self) -> bool {
+        !self.imports_by_rule.borrow().is_empty()
     }
 
     pub(crate) fn rules(&self) -> &NativeRuleList {
@@ -1778,5 +1789,19 @@ mod tests {
         drop(parsed);
         drop(child);
         assert!(leaf.upgrade().is_none());
+    }
+}
+
+impl NativeStyleSheet {
+    /// The text that the sheet was parsed from, unless script changed its rules since.
+    pub fn unchanged_source_text(&self) -> Option<ak::Utf16String> {
+        if self.flag(NativeStyleSheetFlag::ChangedByScript) {
+            return None;
+        }
+        self.rules().source_text()
+    }
+
+    pub fn media_text(&self) -> ak::Utf16String {
+        self.media().media_text()
     }
 }

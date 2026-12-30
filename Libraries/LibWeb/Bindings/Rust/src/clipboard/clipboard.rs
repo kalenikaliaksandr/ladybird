@@ -979,46 +979,15 @@ pub(crate) struct AddRepresentationToItemList {
     index: usize,
 }
 
-impl WaitForAllCallbacks for WriteItem {
-    fn success(&self, vm: &Vm) {
-        let Self { data, index } = *self;
-        with_temporary_execution_context(data.realm, || {
-            let clipboard_item = data.data[index];
-            let clean_item_list = MarkedVec::new(vm);
-            for representation in clipboard_item.representations(vm).values().iter() {
-                let value = fulfilled_value_in_realm(vm, data.realm, representation.data.raw());
-
-                // If v is a DOMString, make a Blob of its UTF-8 bytes with the representation's MIME type.
-                let blob = if value.is_string() {
-                    let bytes = String::from_utf16_lossy(&value.as_string().utf16_string().to_utf16()).into_bytes();
-                    AnyBlob::Blob(allocate(vm, |_| Blob::new(bytes, representation.mime_type.clone())))
-                } else if value.is_object()
-                    && let Some(blob) = clipboard_item_data_blob(value)
-                {
-                    blob
-                } else {
-                    continue;
-                };
-
-                // 2. Reject a type outside the mandatory and optional data types.
-                let mime_type = blob.type_string();
-                if !ClipboardItem::supports_type(mime_type) {
-                    data.promise.reject_with_exception(
-                        vm,
-                        Exception::dom(
-                            "NotAllowedError",
-                            &format!(
-                                "Clipboard item type {} is not allowed",
-                                String::from_utf16_lossy(&mime_type.to_utf16())
-                            ),
-                        ),
-                    );
-                    return;
-                }
-
-                // FIXME: Sanitize the blob if needed.
-                clean_item_list.push(blob);
-            }
+impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for AddRepresentationToItemList {
+    // 1. If representationDataPromise was fulfilled with value v, then:
+    fn fulfilled(self, cx: &BrandedCallContext<'p>, value: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        let Self {
+            item_list,
+            clipboard_item,
+            index,
+        } = self;
+        let vm = cx.vm();
 
         // 1. If v is a DOMString, then follow the below steps:
         if value.raw().is_string() {

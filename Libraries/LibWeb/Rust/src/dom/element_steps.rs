@@ -38,6 +38,7 @@ use super::node_class::NODE_CLASS_HAS_REMOVING_STEPS;
 use super::node_class::NODE_CLASS_ID_COUNT;
 use super::node_class::NodeClassId;
 use super::node_ref::NodeRef;
+use super::page_snapshot::{insertion_steps_only_keep_registries, is_loading_a_page};
 use super::qualified_name::QualifiedNameImpl;
 use super::rooted_nodes::RootedNodes;
 use super::slots;
@@ -1329,7 +1330,9 @@ pub(super) fn run_insertion_steps(
     if node.class_id().is_a(NodeClassId::SVGElement) {
         svg::svg_element::insertion_steps(main_thread, node);
     }
-    if let Some(insertion_steps) = element_steps(node.class_id()).insertion_steps {
+    if let Some(insertion_steps) = element_steps(node.class_id()).insertion_steps
+        && (!is_loading_a_page() || insertion_steps_only_keep_registries(node.class_id()))
+    {
         insertion_steps(main_thread, node);
     }
 }
@@ -1386,7 +1389,10 @@ pub(super) fn run_moving_steps(
 ///
 /// Can run script, allocate and change the tree.
 pub(super) fn run_post_connection_steps(main_thread: &mut MainThread<'_>, node: NodeRef) {
-    if let Some(post_connection_steps) = element_steps(node.class_id()).post_connection_steps {
+    // NB: They run scripts and navigate frames, which a saved page has done.
+    if let Some(post_connection_steps) = element_steps(node.class_id()).post_connection_steps
+        && !is_loading_a_page()
+    {
         post_connection_steps(main_thread, node);
     }
 }
@@ -1587,4 +1593,9 @@ pub(crate) fn element_box_kind(main_thread: &mut MainThread<'_>, element: NodeRe
         None if super::view_transition_tree::shows_captured_image(element) => ElementBoxKind::Image,
         None => ElementBoxKind::FromDisplay,
     }
+}
+
+/// Whether the elements of the class have a state of their own in a payload.
+pub(super) fn has_payload(class: NodeClassId) -> bool {
+    element_steps(class).payload.is_some()
 }

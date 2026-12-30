@@ -365,7 +365,7 @@ impl FinalizationRegistry {
     /// Registers the registry, and has it called for the targets that died with the process that wrote the snapshot.
     #[allow(clippy::unnecessary_wraps, reason = "what runs after a load may refuse")]
     fn register_loaded(&self, loader: &mut Loader<'_>) -> Result<(), Refusal> {
-        FinalizationRegistry::initialize(self, loader.vm(), loader.js().realm);
+        FinalizationRegistry::initialize(self, loader.vm(), loader.realm());
         if self.has_empty_cells() {
             loader.vm().host_enqueue_finalization_registry_cleanup_job()(loader.vm(), Gc::from_ref(self));
         }

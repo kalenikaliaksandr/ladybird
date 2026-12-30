@@ -183,3 +183,18 @@ impl DOMImplementation {
         Ok(true)
     }
 }
+
+/// The first two steps of createHTMLDocument(), for a page snapshot.
+pub(crate) fn new_html_document_without_window(associated_document: &CppDocument) -> CppDocument {
+    // SAFETY: The associated document is live, and LibWeb returns a live HTMLDocument.
+    let document =
+        unsafe { CppDocument::from_raw(web_dom_implementation_new_html_document(associated_document.as_ptr())) };
+    document.set_content_type("text/html");
+    document
+}
+
+impl DOMImplementation {
+    pub(crate) fn node_of_snapshot(&self) -> Option<libweb_rust::dom::node_ref::NodeRef> {
+        crate::snapshot::as_node(crate::snapshot::cell_of(self.associated_document.cell()))
+    }
+}

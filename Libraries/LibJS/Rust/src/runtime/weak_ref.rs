@@ -80,7 +80,7 @@ impl WeakRef {
 
     #[allow(clippy::unnecessary_wraps, reason = "what runs after a load may refuse")]
     fn register_loaded(&self, loader: &mut Loader<'_>) -> Result<(), Refusal> {
-        WeakRef::initialize(self, loader.vm(), loader.js().realm);
+        WeakRef::initialize(self, loader.vm(), loader.realm());
         Ok(())
     }
 

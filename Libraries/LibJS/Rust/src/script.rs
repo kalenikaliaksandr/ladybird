@@ -238,6 +238,11 @@ impl Script {
         &self.loaded_modules
     }
 
+    pub(crate) fn set_loaded_host_defined(&self, cell: NonNull<c_void>) {
+        // SAFETY: The loader of snapshots passes a live cell.
+        unsafe { self.host_defined.set(Some(cell)) };
+    }
+
     pub fn host_defined(&self) -> Option<NonNull<c_void>> {
         self.host_defined.get()
     }

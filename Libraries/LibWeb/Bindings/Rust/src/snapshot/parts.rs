@@ -1,0 +1,892 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The state of nodes that is not in their attributes and children. Few nodes have any, so the record of a node is a
+//! list of the parts it has, each by its name.
+
+use ak::{Utf16FlyString, Utf16String};
+use core::ptr::NonNull;
+use libjs_rust::api::{EmbedderCell, Gc, Trace, Value};
+use libweb_rust::dom::bindings::{self as dom_bindings, EventTargetCell};
+use libweb_rust::dom::element::CustomElementState;
+use libweb_rust::dom::event_handlers::{SavedEventHandler, SavedEventHandlerValue};
+use libweb_rust::dom::node_ref::NodeRef;
+use libweb_rust::dom::page_snapshot::{self as dom_snapshot, SavedEventTarget, SavedScript, SavedTextControl};
+
+use super::fields::SavedNodeRef;
+use super::fields::SavedUrl;
+use super::groups::GROUPS;
+use super::{
+    Field, JsLoader, JsWriter, Loader, Refusal, Snapshot, SnapshotField, Stage, Wire, Writer, after_insertion, to_utf8,
+};
+use super::{document_for, page_writer, realm_of_document};
+use crate::bindings::callback::CallbackFunction;
+use crate::bindings::cpp_cell::CppCell;
+use crate::bindings::environment_settings_object::settings_object_of_realm;
+use crate::bindings::interface::Ref;
+use crate::bindings::world::{StoredValue, on_main_thread};
+use crate::bindings::wrapper::{main_world_wrapper, wrapper_is_preserved};
+use crate::dom::dom_event_listener::{DomEventListener, DomEventListenerInit, event_listener_ref};
+use crate::dom::event_handler_processing::create_event_handler_listener_function;
+use crate::dom::mutation_observer::MutationObserver;
+use crate::html::custom_element_registry::CustomElementDefinition;
+use crate::html::element_internals::ElementInternals;
+use crate::navigation_timing::performance_timing::estimated_monotonic_time_of_the_unix_epoch;
+use libweb_rust::dom::element_core::OptionFlags;
+use libweb_rust::dom::mutation_observers::MutationObserverOptions;
+use libweb_rust::dom::node_core::DocumentLoadTimingInfo;
+use libweb_rust::dom::page_snapshot::{SavedDocumentFlags, ScriptFlags, TextControlFlagsOf};
+
+/// A part of the state of nodes.
+pub(super) trait NodePart: SnapshotField + 'static {
+    const NAME: &'static str;
+
+    /// The part of the node, or None if the node has nothing to say, as a new one of its kind has not.
+    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self>;
+
+    /// Gives the part to a node that is not in its document yet.
+    fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal>;
+}
+
+pub(super) struct Part {
+    name: &'static str,
+    wire: fn() -> Wire,
+    write_if_any: fn(&mut Writer<'_>, NodeRef, u64) -> bool,
+    read: fn(&mut Loader<'_>, NodeRef, &Wire) -> Result<(), Refusal>,
+}
+
+pub(super) const fn part<P: NodePart>() -> Part {
+    Part {
+        name: P::NAME,
+        wire: P::wire,
+        write_if_any: |writer, node, index| {
+            let Some(part) = P::of(writer, node) else {
+                return false;
+            };
+            writer.write_unsigned(index);
+            part.write(writer);
+            true
+        },
+        read: |loader, node, wire| P::read(loader, wire)?.restore(loader, node),
+    }
+}
+
+/// The parts that belong to no group of their own.
+pub(super) const PARTS: &[Part] = &[
+    part::<CustomElement>(),
+    part::<DocumentState>(),
+    part::<EventTargetState>(),
+    part::<KeptWrapper>(),
+    part::<OptionState>(),
+    part::<OtherDocumentState>(),
+    part::<RegisteredObservers>(),
+    part::<ScriptState>(),
+    part::<ScrollOffset>(),
+    part::<SmallThings>(),
+    part::<TemplateContents>(),
+    part::<TextControlState>(),
+];
+
+fn all_parts() -> impl Iterator<Item = &'static Part> {
+    GROUPS.iter().flat_map(|group| group.node_parts)
+}
+
+pub(super) fn wire() -> Wire {
+    let part_wires =
+        all_parts().map(|part| Field::new(part.name, Wire::Record(vec![Field::new("state", (part.wire)())])));
+    Wire::list(Wire::Choice(part_wires.collect()))
+}
+
+pub(super) fn write(writer: &mut Writer<'_>, node: NodeRef) {
+    let mut count = 0;
+    let parts = writer.write_apart(|writer| {
+        for (index, part) in all_parts().enumerate() {
+            writer.enter_field(part.name);
+            count += u64::from((part.write_if_any)(writer, node, index as u64));
+        }
+    });
+    writer.write_unsigned(count);
+    writer.write_raw(&parts);
+}
+
+pub(super) fn read(loader: &mut Loader<'_>, node: NodeRef, wire: &Wire) -> Result<(), Refusal> {
+    let choices = wire.element()?;
+    for _ in 0..loader.read_count()? {
+        let (name, fields) = choices.choice(loader.read_index()?)?;
+        let part = all_parts()
+            .find(|part| part.name == name)
+            .ok_or_else(|| Refusal::unknown_choice("part of a node", name))?;
+        let [Field { wire, .. }] = fields else {
+            return Err(Refusal::damaged("a part of a node has more than one state"));
+        };
+        (part.read)(loader, node, wire)?;
+    }
+    Ok(())
+}
+
+/// An entry of an event listener list. https://dom.spec.whatwg.org/#eventtarget-event-listener-list
+#[derive(Snapshot, Trace)]
+enum ListEntry {
+    #[snapshot("listener")]
+    Listener {
+        listener: Gc<EmbedderCell<DomEventListener>>,
+    },
+    /// The one that calls an event handler, https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-listener
+    #[snapshot("event handler")]
+    Handler { name: Utf16FlyString },
+}
+
+/// https://html.spec.whatwg.org/multipage/webappapis.html#event-handlers
+#[derive(Snapshot, Trace)]
+struct HandlerState {
+    #[snapshot("name")]
+    name: Utf16FlyString,
+    #[snapshot("internal raw uncompiled handler")]
+    uncompiled: Option<Utf16String>,
+    #[snapshot("callback")]
+    callback: Option<CallbackFunction>,
+}
+
+/// What script added to an event target, whether it is a node or not.
+#[derive(Snapshot, Trace)]
+pub(super) struct EventTargetState {
+    #[snapshot("event listener list")]
+    listeners: Vec<ListEntry>,
+    #[snapshot("event handler map")]
+    handlers: Vec<HandlerState>,
+}
+
+impl EventTargetState {
+    pub(super) fn of_target(writer: &mut Writer<'_>, target: &EventTargetCell) -> Option<Self> {
+        let Some(saved) = dom_snapshot::saved_event_target(on_main_thread(writer.vm()), target) else {
+            writer.refuse("event handlers of an extension");
+            return None;
+        };
+        // NB: The engine adds its own, such as those of media controls, again with what they are for.
+        let is_of_script = |listener: &&_| !DomEventListener::of_ref(**listener).is_of_engine();
+        let listeners: Vec<_> = saved.listeners.iter().filter(is_of_script).collect();
+        if listeners.is_empty() && saved.handlers.is_empty() {
+            return None;
+        }
+        let entry_of = |listener| {
+            let of_handler = saved.handlers.iter().find(|handler| handler.listener == Some(listener));
+            match of_handler {
+                Some(handler) => ListEntry::Handler {
+                    name: handler.name.clone(),
+                },
+                None => ListEntry::Listener {
+                    listener: DomEventListener::of_ref(listener),
+                },
+            }
+        };
+        let listeners = listeners.into_iter().map(|listener| entry_of(*listener)).collect();
+        let handlers = saved.handlers.iter().map(|handler| {
+            let (uncompiled, callback) = match &handler.value {
+                SavedEventHandlerValue::Uncompiled(body) => (Some(body.clone()), None),
+                SavedEventHandlerValue::Callback(callback) => {
+                    // SAFETY: The value of a handler is a live WebIDL::CallbackType.
+                    let callback = callback.map(|callback| unsafe { CallbackFunction::from_raw(callback.as_ptr()) });
+                    (None, callback)
+                }
+            };
+            HandlerState {
+                name: handler.name.clone(),
+                uncompiled,
+                callback,
+            }
+        });
+        Some(Self {
+            handlers: handlers.collect(),
+            listeners,
+        })
+    }
+
+    pub(super) fn restore_to(self, loader: &mut Loader<'_>, target: &EventTargetCell) {
+        let (vm, realm) = (loader.vm(), loader.realm());
+        let settings_object = settings_object_of_realm(vm, realm);
+        let mut handlers: Vec<SavedEventHandler> = self
+            .handlers
+            .into_iter()
+            .map(|handler| SavedEventHandler {
+                name: handler.name,
+                value: match (handler.uncompiled, handler.callback) {
+                    (Some(body), _) => SavedEventHandlerValue::Uncompiled(body),
+                    (None, callback) => {
+                        SavedEventHandlerValue::Callback(callback.and_then(|callback| NonNull::new(callback.as_ptr())))
+                    }
+                },
+                listener: None,
+            })
+            .collect();
+        let listeners = self
+            .listeners
+            .into_iter()
+            .map(|entry| match entry {
+                ListEntry::Listener { listener } => event_listener_ref(listener),
+                ListEntry::Handler { name } => {
+                    let function = create_event_handler_listener_function(vm, realm);
+                    let init = DomEventListenerInit {
+                        r#type: name.clone(),
+                        callback_cell: None,
+                        capture: false,
+                        passive: None,
+                        once: false,
+                    };
+                    let listener = event_listener_ref(DomEventListener::create(vm, function, &settings_object, init));
+                    if let Some(handler) = handlers.iter_mut().find(|handler| handler.name == name) {
+                        handler.listener = Some(listener);
+                    }
+                    listener
+                }
+            })
+            .collect();
+        dom_snapshot::restore_event_target(on_main_thread(vm), target, SavedEventTarget { listeners, handlers });
+    }
+}
+
+/// A node as an event target.
+fn event_target_of(node: &NodeRef) -> &EventTargetCell {
+    // SAFETY: Every node starts with its event target.
+    unsafe { NonNull::from(node.cell()).cast::<EventTargetCell>().as_ref() }
+}
+
+impl NodePart for EventTargetState {
+    const NAME: &'static str = "event target";
+
+    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
+        Self::of_target(writer, event_target_of(&node))
+    }
+
+    fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        // NB: What a list keeps of its listeners it reads from their records, which may still be to come.
+        after_insertion(loader, Stage::Listeners, move |loader| {
+            self.restore_to(loader, event_target_of(&node));
+            Ok(())
+        });
+        Ok(())
+    }
+}
+
+/// The object that script knows the node by, if script gave it something to keep.
+#[derive(Snapshot)]
+struct KeptWrapper {
+    #[snapshot("object")]
+    object: StoredValue,
+}
+
+impl NodePart for KeptWrapper {
+    const NAME: &'static str = "object of script";
+
+    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
+        // SAFETY: The node is live.
+        let object = unsafe { main_world_wrapper(NonNull::from(node.cell()).cast()) }?;
+        wrapper_is_preserved(writer.vm(), object).then(|| Self {
+            object: Value::from_object(object).into(),
+        })
+    }
+
+    fn restore(self, _: &mut Loader<'_>, _: NodeRef) -> Result<(), Refusal> {
+        // NB: The object is preserved as its own record is read.
+        Ok(())
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/scripting.html#script-processing-model
+#[derive(Snapshot)]
+struct ScriptState {
+    #[snapshot("flags")]
+    flags: ScriptFlags,
+    #[snapshot("had a duplicate attribute")]
+    had_duplicate_attribute: bool,
+    #[snapshot("type")]
+    script_type: Utf16String,
+    #[snapshot("line")]
+    source_line_number: u32,
+    #[snapshot("[[ScriptText]]")]
+    script_text: Utf16String,
+}
+
+impl NodePart for ScriptState {
+    const NAME: &'static str = "script";
+
+    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
+        let saved = match dom_snapshot::saved_script(on_main_thread(writer.vm()), node.cell())? {
+            Ok(saved) => saved,
+            Err(what) => {
+                writer.refuse(what);
+                return None;
+            }
+        };
+        let SavedScript {
+            flags,
+            had_duplicate_attribute,
+            script_type,
+            source_line_number,
+            script_text,
+        } = saved;
+        Some(Self {
+            flags,
+            had_duplicate_attribute,
+            script_type: Utf16String::from_utf8(script_type),
+            source_line_number,
+            script_text,
+        })
+    }
+
+    fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        const TYPES: [&str; 4] = ["null", "classic", "module", "importmap"];
+        let script_type = to_utf8(&self.script_type);
+        let Some(script_type) = TYPES.into_iter().find(|name| *name == script_type) else {
+            return Err(Refusal::unknown_choice("type of a script", &script_type));
+        };
+        let saved = SavedScript {
+            flags: self.flags,
+            had_duplicate_attribute: self.had_duplicate_attribute,
+            script_type,
+            source_line_number: self.source_line_number,
+            script_text: self.script_text,
+        };
+        if !dom_snapshot::restore_script(on_main_thread(loader.vm()), node.cell(), saved) {
+            return Err(Refusal::new("the state of a script for something that is no script"));
+        }
+        Ok(())
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html
+#[derive(Snapshot, Clone)]
+struct TextControlState {
+    #[snapshot("value")]
+    value: Utf16String,
+    #[snapshot("flags")]
+    flags: TextControlFlagsOf,
+    #[snapshot("value before the first user edit")]
+    value_before_first_user_edit: Option<Utf16String>,
+    #[snapshot("selection direction")]
+    selection_direction: Utf16String,
+    #[snapshot("selection anchor")]
+    selection_anchor: u32,
+    #[snapshot("selection focus")]
+    selection_focus: u32,
+}
+
+const SELECTION_DIRECTIONS: [&str; 3] = ["forward", "backward", "none"];
+
+impl TextControlState {
+    fn put_into(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        let direction = to_utf8(&self.selection_direction);
+        let selection_direction = SELECTION_DIRECTIONS
+            .iter()
+            .position(|name| *name == direction)
+            .ok_or_else(|| Refusal::unknown_choice("selection direction", &direction))?;
+        let saved = SavedTextControl {
+            value: self.value,
+            flags: self.flags,
+            value_before_first_user_edit: self.value_before_first_user_edit,
+            selection_direction: selection_direction as u8,
+            selection_anchor: self.selection_anchor,
+            selection_focus: self.selection_focus,
+        };
+        dom_snapshot::restore_text_control(on_main_thread(loader.vm()), node.cell(), saved)
+            .then_some(())
+            .ok_or_else(|| Refusal::damaged("the state of another text control"))
+    }
+}
+
+impl NodePart for TextControlState {
+    const NAME: &'static str = "input or textarea";
+
+    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
+        let SavedTextControl {
+            value,
+            flags,
+            value_before_first_user_edit,
+            selection_direction,
+            selection_anchor,
+            selection_focus,
+        } = dom_snapshot::saved_text_control(on_main_thread(writer.vm()), node.cell())?;
+        Some(Self {
+            value,
+            flags,
+            value_before_first_user_edit,
+            selection_direction: Utf16String::from_utf8(SELECTION_DIRECTIONS[usize::from(selection_direction)]),
+            selection_anchor,
+            selection_focus,
+        })
+    }
+
+    fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        // NB: The shadow tree of the control is made from its value as it is inserted, which can move the selection.
+        self.clone().put_into(loader, node)?;
+        after_insertion(loader, Stage::Elements, move |loader| self.put_into(loader, node));
+        Ok(())
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/form-elements.html#the-option-element
+#[derive(Snapshot)]
+struct OptionState {
+    #[snapshot("flags")]
+    flags: OptionFlags,
+}
+
+impl NodePart for OptionState {
+    const NAME: &'static str = "option";
+
+    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
+        let _ = writer;
+        if !dom_snapshot::is_option(node) {
+            return None;
+        }
+        // FIXME: Which of several selected options was selected last is not in the file.
+        let (flags, _) = dom_snapshot::saved_option(node);
+        Some(Self { flags })
+    }
+
+    fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        after_insertion(loader, Stage::Elements, move |loader| {
+            dom_snapshot::restore_option(on_main_thread(loader.vm()), node.cell(), self.flags);
+            Ok(())
+        });
+        Ok(())
+    }
+}
+
+/// https://dom.spec.whatwg.org/#registered-observer
+#[derive(Snapshot, Trace)]
+struct Registration {
+    #[snapshot("observer")]
+    observer: Ref<MutationObserver>,
+    #[gc(untraced = "the options hold no cells")]
+    #[snapshot("options")]
+    options: MutationObserverOptions,
+    #[snapshot("attributeFilter")]
+    attribute_filter: Option<Vec<Utf16FlyString>>,
+}
+
+/// https://dom.spec.whatwg.org/#registered-observer-list
+#[derive(Snapshot, Trace)]
+struct RegisteredObservers {
+    #[snapshot("registrations")]
+    registrations: Vec<Registration>,
+}
+
+impl NodePart for RegisteredObservers {
+    const NAME: &'static str = "registered observer list";
+
+    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
+        let observers = match dom_snapshot::saved_registered_observers(on_main_thread(writer.vm()), node.cell()) {
+            Ok(observers) => observers,
+            Err(what) => {
+                writer.refuse(what);
+                return None;
+            }
+        };
+        if observers.is_empty() {
+            return None;
+        }
+        let registrations = observers.into_iter().map(|observer| Registration {
+            // SAFETY: The list holds live MutationObserver cells.
+            observer: unsafe { Gc::from_non_null(observer.observer.cast()) },
+            options: observer.options,
+            attribute_filter: observer.attribute_filter,
+        });
+        Some(Self {
+            registrations: registrations.collect(),
+        })
+    }
+
+    fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        // NB: What inserts the nodes of the page is no mutation that an observer hears of.
+        after_insertion(loader, Stage::Observers, move |loader| {
+            for registration in self.registrations {
+                let observer = registration.observer;
+                let saved = dom_snapshot::SavedRegisteredObserver {
+                    observer: observer.as_non_null().cast(),
+                    options: registration.options,
+                    attribute_filter: registration.attribute_filter,
+                };
+                dom_snapshot::restore_registered_observer(on_main_thread(loader.vm()), node.cell(), saved);
+                observer.add_node_of_snapshot(loader.vm(), &CppCell::of_node(node.cell()));
+            }
+            Ok(())
+        });
+        Ok(())
+    }
+}
+
+pub(super) fn fly_to_utf8(string: &Utf16FlyString) -> String {
+    to_utf8(&Utf16String::from(string))
+}
+
+const CUSTOM_ELEMENT_STATES: [(CustomElementState, &str); 5] = [
+    (CustomElementState::Undefined, "undefined"),
+    (CustomElementState::Failed, "failed"),
+    (CustomElementState::Uncustomized, "uncustomized"),
+    (CustomElementState::Precustomized, "precustomized"),
+    (CustomElementState::Custom, "custom"),
+];
+
+/// https://dom.spec.whatwg.org/#concept-element-custom-element-state, unless it is "uncustomized".
+#[derive(Snapshot)]
+struct CustomElement {
+    #[snapshot("custom element state")]
+    state: Utf16FlyString,
+    #[snapshot("custom element definition")]
+    definition: Option<Gc<EmbedderCell<CustomElementDefinition>>>,
+}
+
+impl NodePart for CustomElement {
+    const NAME: &'static str = "custom element";
+
+    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
+        if !node.is_element() {
+            return None;
+        }
+        let cx = on_main_thread(writer.vm());
+        let (state, uses_registry_of_document) = dom_snapshot::custom_element_state_of(cx, node.cell());
+        if !uses_registry_of_document {
+            writer.refuse("an element with a scoped custom element registry");
+        }
+        if state == CustomElementState::Uncustomized {
+            return None;
+        }
+        if dom_snapshot::has_reactions(cx, node.cell()) {
+            writer.refuse("a reaction of a custom element that is still to come");
+        }
+        let (_, name) = CUSTOM_ELEMENT_STATES.iter().find(|(value, _)| *value == state)?;
+        let definition = dom_snapshot::custom_element_definition_of(cx, node.cell());
+        Some(Self {
+            state: Utf16FlyString::from_utf8(name),
+            // SAFETY: The element keeps its definition alive.
+            definition: definition.map(|definition| unsafe { Gc::from_non_null(definition.cast()) }),
+        })
+    }
+
+    fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        let name = fly_to_utf8(&self.state);
+        let (state, _) = CUSTOM_ELEMENT_STATES
+            .iter()
+            .find(|(_, other)| *other == name)
+            .ok_or_else(|| Refusal::unknown_choice("custom element state", &name))?;
+        let definition = self.definition.map(|definition| definition.as_non_null().cast());
+        dom_snapshot::restore_custom_element(on_main_thread(loader.vm()), node.cell(), *state, definition);
+        Ok(())
+    }
+}
+
+/// https://dom.spec.whatwg.org/#document, without what the navigation to its URL gives it.
+#[derive(Snapshot)]
+struct DocumentState {
+    #[snapshot("mode")]
+    mode: Utf16FlyString,
+    #[snapshot("encoding")]
+    encoding: Utf16String,
+    #[snapshot("referrer")]
+    referrer: Utf16String,
+    /// In units of 1/64 CSS pixel.
+    #[snapshot("scroll position")]
+    scroll_position: (i32, i32),
+    #[snapshot("focused area")]
+    focused_area: Option<SavedNodeRef>,
+    #[snapshot("what moved the focus last")]
+    focus_trigger: Utf16FlyString,
+    /// In milliseconds since the Unix epoch.
+    #[snapshot("time origin")]
+    time_origin: f64,
+    /// When it was parsed and loaded, in milliseconds since the time origin.
+    #[snapshot("load timing info")]
+    load_timing: Vec<f64>,
+    /// The URL of the document of a frame. That of the page is where the browser navigates to.
+    #[snapshot("URL")]
+    url: Option<SavedUrl>,
+    #[snapshot("flags")]
+    flags: SavedDocumentFlags,
+}
+
+fn is_document_of_window(writer: &mut Writer<'_>, document: NodeRef) -> bool {
+    let of_window = document_for(writer, realm_of_document(document));
+    of_window.is_some_and(|of_window| core::ptr::eq(of_window.cell(), document.cell()))
+}
+
+/// The moments of the load timing info of a document after its navigation start time.
+fn load_moments(info: &mut DocumentLoadTimingInfo) -> [&mut f64; 7] {
+    let DocumentLoadTimingInfo {
+        navigation_start_time: _,
+        dom_interactive_time,
+        dom_content_loaded_event_start_time,
+        dom_content_loaded_event_end_time,
+        dom_complete_time,
+        load_event_start_time,
+        load_event_end_time,
+        dom_loading_time,
+    } = info;
+    [
+        dom_interactive_time,
+        dom_content_loaded_event_start_time,
+        dom_content_loaded_event_end_time,
+        dom_complete_time,
+        load_event_start_time,
+        load_event_end_time,
+        dom_loading_time,
+    ]
+}
+
+impl NodePart for DocumentState {
+    const NAME: &'static str = "document";
+
+    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
+        if !node.is_document() || !is_document_of_window(writer, node) {
+            return None;
+        }
+        let is_of_frame = !core::ptr::eq(node.cell(), page_writer(writer).windows[0].document.cell());
+        let saved = dom_snapshot::saved_document(on_main_thread(writer.vm()), node.cell());
+        let focused_area = saved.focused_area.filter(|area| {
+            let is_of_user_agent = dom_snapshot::is_user_agent_shadow_root(area.root());
+            if is_of_user_agent {
+                writer.refuse("focus inside a shadow tree of the user agent");
+            }
+            !is_of_user_agent
+        });
+        let mut load_timing = dom_bindings::document_load_timing_info(on_main_thread(writer.vm()), node.cell());
+        Some(Self {
+            mode: Utf16FlyString::from_utf8(saved.mode),
+            encoding: saved.encoding,
+            referrer: saved.referrer,
+            scroll_position: saved.viewport_scroll_offset,
+            focused_area: focused_area.map(SavedNodeRef),
+            focus_trigger: Utf16FlyString::from_utf8(saved.focus_trigger),
+            time_origin: load_timing.navigation_start_time - estimated_monotonic_time_of_the_unix_epoch(),
+            load_timing: load_moments(&mut load_timing).map(|moment| *moment).to_vec(),
+            url: is_of_frame
+                .then(|| SavedUrl((*dom_bindings::document_url(on_main_thread(writer.vm()), node.cell())).clone())),
+            flags: saved.flags,
+        })
+    }
+
+    fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        let cx = on_main_thread(loader.vm());
+        let mode = fly_to_utf8(&self.mode);
+        if !dom_snapshot::restore_document(cx, node.cell(), &mode, self.scroll_position) {
+            return Err(Refusal::unknown_choice("mode of a document", &mode));
+        }
+        let mut load_timing = DocumentLoadTimingInfo {
+            navigation_start_time: self.time_origin + estimated_monotonic_time_of_the_unix_epoch(),
+            ..Default::default()
+        };
+        for (moment, saved) in load_moments(&mut load_timing).into_iter().zip(self.load_timing) {
+            *moment = saved;
+        }
+        dom_bindings::set_document_load_timing_info(cx, node.cell(), load_timing);
+        dom_bindings::set_document_referrer(cx, node.cell(), self.referrer);
+        if let Some(url) = self.url {
+            dom_snapshot::restore_document_url(cx, node.cell(), url.0);
+        }
+        dom_snapshot::restore_document_flags(cx, node.cell(), self.flags);
+        dom_snapshot::restore_document_encoding(cx, node.cell(), &self.encoding);
+        if let Some(focused_area) = self.focused_area {
+            let trigger = fly_to_utf8(&self.focus_trigger);
+            after_insertion(loader, Stage::Interaction, move |loader| {
+                let cx = on_main_thread(loader.vm());
+                if !dom_snapshot::restore_focus(cx, node.cell(), focused_area.0, &trigger) {
+                    return Err(Refusal::unknown_choice("reason for a focus", &trigger));
+                }
+                Ok(())
+            });
+        }
+        Ok(())
+    }
+}
+
+/// A document that nothing shows. https://dom.spec.whatwg.org/#concept-document
+#[derive(Snapshot)]
+struct OtherDocumentState {
+    #[snapshot("mode")]
+    mode: Utf16FlyString,
+    #[snapshot("encoding")]
+    encoding: Utf16String,
+    #[snapshot("content type")]
+    content_type: Utf16FlyString,
+    #[snapshot("URL")]
+    url: SavedUrl,
+}
+
+impl NodePart for OtherDocumentState {
+    const NAME: &'static str = "document without a window";
+
+    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
+        if !node.is_document() || is_document_of_window(writer, node) {
+            return None;
+        }
+        let cx = on_main_thread(writer.vm());
+        let saved = dom_snapshot::saved_document(cx, node.cell());
+        Some(Self {
+            mode: Utf16FlyString::from_utf8(saved.mode),
+            encoding: saved.encoding,
+            content_type: dom_bindings::document_content_type(cx, node.cell()),
+            url: SavedUrl((*dom_bindings::document_url(cx, node.cell())).clone()),
+        })
+    }
+
+    fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        let cx = on_main_thread(loader.vm());
+        let mode = fly_to_utf8(&self.mode);
+        if !dom_snapshot::restore_document(cx, node.cell(), &mode, (0, 0)) {
+            return Err(Refusal::unknown_choice("mode of a document", &mode));
+        }
+        dom_bindings::set_document_content_type(cx, node.cell(), self.content_type);
+        dom_snapshot::restore_document_encoding(cx, node.cell(), &self.encoding);
+        dom_snapshot::restore_document_url(cx, node.cell(), self.url.0);
+        Ok(())
+    }
+}
+
+/// What an element has scrolled to, in units of 1/64 CSS pixel.
+#[derive(Snapshot)]
+struct ScrollOffset {
+    #[snapshot("scroll position")]
+    offset: (i32, i32),
+}
+
+impl NodePart for ScrollOffset {
+    const NAME: &'static str = "scrolled element";
+
+    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
+        if !node.is_element() {
+            return None;
+        }
+        let offset = dom_snapshot::element_scroll_offset(on_main_thread(writer.vm()), node.cell());
+        (offset != (0, 0)).then_some(Self { offset })
+    }
+
+    fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        after_insertion(loader, Stage::Interaction, move |loader| {
+            dom_snapshot::restore_element_scroll_offset(on_main_thread(loader.vm()), node.cell(), self.offset);
+            Ok(())
+        });
+        Ok(())
+    }
+}
+
+/// The contents of a template element. https://html.spec.whatwg.org/multipage/scripting.html#template-contents
+#[derive(Snapshot)]
+struct TemplateContents {
+    #[snapshot("template contents")]
+    contents: SavedNodeRef,
+}
+
+impl NodePart for TemplateContents {
+    const NAME: &'static str = "template";
+
+    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
+        if !dom_snapshot::is_template(node) {
+            return None;
+        }
+        let contents = dom_snapshot::template_contents(on_main_thread(writer.vm()), node.cell());
+        Some(Self {
+            contents: SavedNodeRef(contents),
+        })
+    }
+
+    fn restore(self, _: &mut Loader<'_>, _: NodeRef) -> Result<(), Refusal> {
+        // NB: The fragment is that of the template already: nodes::make_node() asks the template for it.
+        Ok(())
+    }
+}
+
+/// What a few elements have besides, each with its own way into the element.
+#[derive(Snapshot)]
+struct SmallThings {
+    /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#cryptographicnonce, unless the attribute says it.
+    #[snapshot("[[CryptographicNonce]]")]
+    nonce: Option<Utf16String>,
+    #[snapshot("custom validity error message")]
+    custom_validity_message: Option<Utf16String>,
+    /// Whether the page has had the load or error event for the image, for img elements.
+    #[snapshot("image has had its event")]
+    image_has_had_its_event: Option<bool>,
+    /// None inside is null.
+    #[snapshot("form owner given by the parser")]
+    form_owner: Option<Option<SavedNodeRef>>,
+    #[snapshot("states set")]
+    custom_states: Vec<Utf16FlyString>,
+    #[snapshot("attached internals")]
+    attached_internals: Option<Ref<ElementInternals>>,
+    /// Because a policy blocked it, or because nothing in it is valid.
+    #[snapshot("style attribute has no declarations")]
+    has_style_attribute_without_effect: bool,
+}
+
+impl NodePart for SmallThings {
+    const NAME: &'static str = "element";
+
+    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
+        let cx = on_main_thread(writer.vm());
+        for what in dom_snapshot::what_a_snapshot_lacks(cx, node.cell()) {
+            writer.refuse(what);
+        }
+        if !node.is_element() {
+            return None;
+        }
+        let image_has_had_its_event = match dom_snapshot::saved_image(cx, node.cell()) {
+            Some(Err(what)) => {
+                writer.refuse(what);
+                None
+            }
+            Some(Ok(has_had_its_event)) => Some(has_had_its_event),
+            None => None,
+        };
+        let this = Self {
+            nonce: dom_snapshot::nonce_to_save(cx, node.cell()),
+            custom_validity_message: dom_snapshot::custom_validity_message(cx, node.cell()),
+            image_has_had_its_event,
+            form_owner: dom_snapshot::form_owner_to_save(cx, node.cell()).map(|owner| owner.map(SavedNodeRef)),
+            custom_states: libweb_rust::html::custom_states::custom_states(cx, node.cell()),
+            attached_internals: dom_snapshot::attached_internals(cx, node.cell())
+                // SAFETY: The element keeps its ElementInternals alive.
+                .map(|internals| unsafe { Gc::from_non_null(internals.cast()) }),
+            has_style_attribute_without_effect: dom_snapshot::has_style_attribute_without_effect(cx, node.cell()),
+        };
+        let has_any = this.nonce.is_some()
+            || this.custom_validity_message.is_some()
+            || this.image_has_had_its_event.is_some()
+            || this.form_owner.is_some()
+            || !this.custom_states.is_empty()
+            || this.attached_internals.is_some()
+            || this.has_style_attribute_without_effect;
+        has_any.then_some(this)
+    }
+
+    fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        let cx = on_main_thread(loader.vm());
+        if let Some(has_had_its_event) = self.image_has_had_its_event {
+            dom_snapshot::restore_image(cx, node.cell(), has_had_its_event);
+        }
+        if self.has_style_attribute_without_effect {
+            dom_snapshot::drop_declarations_of_style_attribute(cx, node.cell());
+        }
+        after_insertion(loader, Stage::Elements, move |loader| {
+            let cx = on_main_thread(loader.vm());
+            if let Some(nonce) = self.nonce {
+                dom_snapshot::restore_nonce(cx, node.cell(), nonce);
+            }
+            if let Some(message) = &self.custom_validity_message {
+                dom_snapshot::restore_custom_validity_message(cx, node.cell(), message);
+            }
+            if let Some(owner) = self.form_owner {
+                dom_snapshot::restore_form_owner(cx, node.cell(), owner.map(|owner| owner.0));
+            }
+            for state in self.custom_states {
+                libweb_rust::html::custom_states::add_custom_state(cx, node.cell(), state);
+            }
+            if let Some(internals) = self.attached_internals {
+                dom_snapshot::restore_attached_internals(cx, node.cell(), internals.as_non_null().cast());
+            }
+            Ok(())
+        });
+        Ok(())
+    }
+}

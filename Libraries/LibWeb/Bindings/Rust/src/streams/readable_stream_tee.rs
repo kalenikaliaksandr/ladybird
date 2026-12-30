@@ -20,6 +20,7 @@ use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, StoredPromise, StoredValue};
 use crate::bindings::{Exception, MustNotThrow, WebIdlResult};
+use crate::snapshot::prelude::*;
 use crate::streams::abstract_operations::{clone_as_uint8_array, structured_clone};
 use crate::streams::algorithms::{CancelAlgorithm, PullAlgorithm, StartAlgorithm};
 use crate::streams::read_request::{ReadIntoRequest, ReadRequest};
@@ -1043,9 +1044,11 @@ pub(crate) fn readable_byte_stream_tee(
 }
 
 /// Forward the rejection of the reader’s closed promise in ReadableByteStreamTee, https://streams.spec.whatwg.org/#abstract-opdef-readablebytestreamtee
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct ForwardReaderError {
+    #[snapshot("state")]
     state: Gc<EmbedderCell<ByteTeeState>>,
+    #[snapshot("thisReader")]
     this_reader: ReadableStreamReader,
 }
 
@@ -1078,8 +1081,9 @@ impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for F
 }
 
 /// When the reader’s closed promise rejects in ReadableStreamDefaultTee, https://streams.spec.whatwg.org/#abstract-opdef-readablestreamdefaulttee
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct TeeReaderClosed {
+    #[snapshot("state")]
     state: Gc<EmbedderCell<DefaultTeeState>>,
 }
 

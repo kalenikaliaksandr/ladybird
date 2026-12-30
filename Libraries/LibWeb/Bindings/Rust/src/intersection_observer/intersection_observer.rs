@@ -33,6 +33,7 @@ use crate::bindings::world::on_main_thread;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::document::{CppDocument, WeakCppDocument};
 use crate::resize_observer::resize_observation::element_node_cell;
+use crate::snapshot::prelude::*;
 use libweb_rust::{
     IntersectionObserverMargin, parse_an_intersection_observer_margin, serialize_intersection_observer_margins,
 };
@@ -519,4 +520,164 @@ fn node_document(node: &CppCell, cx: impl OnMainThread) -> *mut c_void {
     core::ptr::from_ref(document.as_ref().map_or(cell, |document| document.cell()))
         .cast_mut()
         .cast()
+}
+
+/// https://www.w3.org/TR/intersection-observer/#intersectionobserverregistration
+#[derive(Snapshot)]
+struct SavedObservationTarget {
+    #[snapshot("target")]
+    target: SavedNodeRef,
+    #[snapshot("previousThresholdIndex")]
+    previous_threshold_index: Option<usize>,
+    #[snapshot("previousIsIntersecting")]
+    previous_is_intersecting: bool,
+}
+
+/// https://www.w3.org/TR/intersection-observer/#intersection-observer-interface
+#[derive(Snapshot)]
+pub(crate) struct SavedIntersectionObserver {
+    #[snapshot("[[callback]]")]
+    callback: CallbackFunction,
+    #[snapshot("root")]
+    root: Option<SavedNodeRef>,
+    #[snapshot("[[rootMargin]]")]
+    root_margin: Vec<(bool, f64)>,
+    #[snapshot("[[scrollMargin]]")]
+    scroll_margin: Vec<(bool, f64)>,
+    #[snapshot("thresholds")]
+    thresholds: Vec<f64>,
+    #[snapshot("[[delay]]")]
+    delay: i32,
+    #[snapshot("[[trackVisibility]]")]
+    track_visibility: bool,
+    #[snapshot("[[ObservationTargets]]")]
+    targets: Vec<SavedObservationTarget>,
+}
+
+fn margins_of_snapshot(margins: Vec<(bool, f64)>) -> Result<[IntersectionObserverMargin; 4], Refusal> {
+    let margins: Vec<_> = margins
+        .into_iter()
+        .map(|(is_percentage, value)| IntersectionObserverMargin::of_snapshot(is_percentage, value))
+        .collect();
+    <[_; 4]>::try_from(margins).map_err(|_| Refusal::damaged("an IntersectionObserver has not four margins"))
+}
+
+impl SavedInterface for IntersectionObserver {
+    type Saved = SavedIntersectionObserver;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            callback,
+            root,
+            root_margin,
+            scroll_margin,
+            thresholds,
+            // FIXME: Script that kept `observer.thresholds` finds another array there.
+            thresholds_arrays: _,
+            delay,
+            track_visibility,
+            queued_entries,
+            observation_targets,
+            document: _,
+        } = self;
+        if !queued_entries.borrow().is_empty() {
+            writer.refuse("entries of an IntersectionObserver that are still to be delivered");
+        }
+        SavedIntersectionObserver {
+            callback: callback.clone(),
+            // SAFETY: The root is a node.
+            root: root.as_ref().map(|root| unsafe { SavedNodeRef::of_cell(root) }),
+            root_margin: root_margin
+                .iter()
+                .map(IntersectionObserverMargin::to_snapshot)
+                .collect(),
+            scroll_margin: scroll_margin
+                .iter()
+                .map(IntersectionObserverMargin::to_snapshot)
+                .collect(),
+            thresholds: thresholds.clone(),
+            delay: *delay,
+            track_visibility: *track_visibility,
+            targets: observation_targets
+                .borrow()
+                .iter()
+                .filter_map(|target| {
+                    Some(SavedObservationTarget {
+                        // SAFETY: Targets are elements.
+                        target: unsafe { SavedNodeRef::of_cell(&target.target.get()?) },
+                        previous_threshold_index: target.previous_threshold_index,
+                        previous_is_intersecting: target.previous_is_intersecting,
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let vm = loader.vm();
+        let document = document_of_page(loader);
+        Ok(Self {
+            callback: saved.callback,
+            root: saved.root.map(SavedNodeRef::to_cell),
+            root_margin: margins_of_snapshot(saved.root_margin)?,
+            scroll_margin: margins_of_snapshot(saved.scroll_margin)?,
+            thresholds: saved.thresholds,
+            thresholds_arrays: WorldArrays::default(),
+            delay: saved.delay,
+            track_visibility: saved.track_visibility,
+            queued_entries: GcRefCell::default(),
+            observation_targets: RefCell::new(
+                saved
+                    .targets
+                    .into_iter()
+                    .map(|target| ObservationTarget {
+                        target: WeakCppCell::new(vm, &target.target.to_cell()),
+                        previous_threshold_index: target.previous_threshold_index,
+                        previous_is_intersecting: target.previous_is_intersecting,
+                        first_rendering_update: 0,
+                    })
+                    .collect(),
+            ),
+            document: document.downgrade(vm),
+        })
+    }
+
+    fn after_load(this: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        after_insertion(loader, Stage::Observers, move |loader| {
+            let vm = loader.vm();
+            let document = document_of_page(loader);
+            if let Some(root) = &this.root {
+                dom_bindings::note_intersection_observer_root(on_main_thread(vm), element_node_cell(root));
+            }
+            register_intersection_observer(vm, &document, this);
+            // SAFETY: The document is live.
+            let first_rendering_update = unsafe { web_intersection_observer_first_rendering_update(document.as_ptr()) };
+            let mut targets = Vec::new();
+            for target in this.observation_targets.borrow_mut().iter_mut() {
+                target.first_rendering_update = first_rendering_update;
+                targets.extend(target.target.get());
+            }
+            for target in targets {
+                element_registrations::register_intersection_observer(vm, &target, this);
+                // SAFETY: The document and the target are live.
+                unsafe { web_intersection_observer_did_observe(document.as_ptr(), target.as_ptr()) };
+            }
+            Ok(())
+        });
+        Ok(())
+    }
+}
+
+impl IntersectionObserver {
+    /// Whether script made the observer, rather than the document for itself.
+    pub(crate) fn is_of_script(&self) -> bool {
+        libjs_rust::api::snapshot::class_of(self.callback.callback_object()).id
+            != libjs_rust::api::snapshot::ClassId::CapturingNativeFunction
+    }
+}
+
+impl IntersectionObserver {
+    pub(crate) fn realm_for_snapshot(&self) -> Option<libjs_rust::api::Gc<libjs_rust::api::Realm>> {
+        Some(self.document.get()?.relevant_settings_object().realm())
+    }
 }

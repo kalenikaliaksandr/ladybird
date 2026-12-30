@@ -16,6 +16,7 @@ use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::promise::exception_value;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
 use crate::bindings::{Exception, WebIdlResult};
+use crate::snapshot::prelude::*;
 use crate::streams::algorithms::{CancelAlgorithm, PullAlgorithm, SizeAlgorithm, StartAlgorithm};
 use crate::streams::queue_with_sizes::QueueWithSizes;
 use crate::streams::read_request::ReadRequest;
@@ -582,8 +583,9 @@ pub(crate) fn set_up_readable_stream_default_controller_from_underlying_source(
 }
 
 /// When pullPromise settles in ReadableStreamDefaultControllerCallPullIfNeeded, https://streams.spec.whatwg.org/#readable-stream-default-controller-call-pull-if-needed
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct DefaultPullSettled {
+    #[snapshot("controller")]
     controller: Ref<ReadableStreamDefaultController>,
 }
 
@@ -614,8 +616,9 @@ impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for D
 }
 
 /// When startPromise settles in SetUpReadableStreamDefaultController, https://streams.spec.whatwg.org/#set-up-readable-stream-default-controller
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct DefaultStartSettled {
+    #[snapshot("controller")]
     controller: Ref<ReadableStreamDefaultController>,
 }
 

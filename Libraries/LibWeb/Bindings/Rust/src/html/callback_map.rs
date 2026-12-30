@@ -52,6 +52,10 @@ impl<T: Trace + 'static> CallbackMap<T> {
         }
     }
 
+    pub(crate) fn get(&self, handle: u32) -> Option<&T> {
+        self.callbacks.get(&handle)
+    }
+
     pub(crate) fn get_mut(&mut self, handle: u32) -> Option<&mut T> {
         self.callbacks.get_mut(&handle)
     }

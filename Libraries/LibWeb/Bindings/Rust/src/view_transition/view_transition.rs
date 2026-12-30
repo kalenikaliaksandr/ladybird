@@ -42,6 +42,7 @@ use crate::dom::document::CppDocument;
 use crate::dom::element::CppElement;
 use crate::dom::node::node_of;
 use crate::html::window_or_worker_global_scope::CppWindowOrWorkerGlobalScope;
+use crate::snapshot::prelude::*;
 
 /// https://drafts.csswg.org/css-view-transitions-2/#dictdef-startviewtransitionoptions
 pub(crate) struct StartViewTransitionOptions {
@@ -1407,7 +1408,7 @@ impl OnceSteps for UpdateCallbackTimedOut {
 }
 
 /// When the update callback finishes after the view transition was skipped, https://drafts.csswg.org/css-view-transitions-1/#skip-the-view-transition
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct SkippedTransition;
 
 impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for SkippedTransition {

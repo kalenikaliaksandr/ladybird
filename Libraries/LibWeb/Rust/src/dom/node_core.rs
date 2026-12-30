@@ -16,7 +16,7 @@ use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use core::num::NonZeroU32;
 use core::ptr::NonNull;
-use libweb_html_tokenizer::parser::QuirksMode;
+use libsnapshot_rust::bits::FlagsOf;
 use std::rc::Rc;
 
 use libgc_api::Trace;
@@ -962,7 +962,7 @@ libsnapshot_rust::state_bits! {
         /// https://html.spec.whatwg.org/multipage/document-lifecycle.html#concept-document-salvageable
         IsUnsalvageable = 1 << 2, saved "unsalvageable";
         /// Whether the document completely loaded without a node navigable, whose steps wait for one.
-        CompletelyLoadedIsDeferred = 1 << 3, quiet "DocumentLoads";
+        CompletelyLoadedIsDeferred = 1 << 3, saved "completely loaded without a node navigable";
         /// https://html.spec.whatwg.org/multipage/semantics.html#will-declaratively-refresh
         WillDeclarativelyRefresh = 1 << 4, saved "will declaratively refresh";
         IsFrozen = 1 << 5, made_again "a loaded page is held frozen until it goes on";
@@ -1370,7 +1370,40 @@ const _: () = assert!(
 //     and the number of things delaying the load event take what was padding.
 const _: () = assert!(size_of::<DocumentCore>() == 856);
 
+/// The flags of a document, for a page snapshot.
+#[derive(libsnapshot_rust::Snapshot)]
+pub struct SavedDocumentFlags {
+    #[snapshot("loading")]
+    loading: FlagsOf<DocumentLoadingFlag>,
+    #[snapshot("lifecycle")]
+    lifecycle: FlagsOf<DocumentLifecycleFlag>,
+    #[snapshot("opening")]
+    open: DocumentOpenFlags,
+    #[snapshot("editing")]
+    editing: DocumentEditingFlags,
+    #[snapshot("other")]
+    extra: DocumentExtraFlags,
+}
+
 impl DocumentCore {
+    pub(super) fn saved_flags(&self) -> SavedDocumentFlags {
+        SavedDocumentFlags {
+            loading: FlagsOf::new(self.loading_flags.get()),
+            lifecycle: FlagsOf::new(self.lifecycle_flags.get()),
+            open: DocumentOpenFlags(self.open_flags.get()),
+            editing: DocumentEditingFlags(self.editing_flags.get()),
+            extra: DocumentExtraFlags(self.extra_flags.get()),
+        }
+    }
+
+    pub(super) fn restore_flags(&self, saved: SavedDocumentFlags) {
+        saved.loading.put_into(&self.loading_flags);
+        saved.lifecycle.put_into(&self.lifecycle_flags);
+        saved.open.put_into(&self.open_flags);
+        saved.editing.put_into(&self.editing_flags);
+        saved.extra.put_into(&self.extra_flags);
+    }
+
     pub(super) const CURRENT_SCRIPT_OFFSET: usize = core::mem::offset_of!(DocumentCore, current_script);
 
     /// The core of a new document with the URL `url` allocated in `heap`, which has no flags, Window, live ranges,

@@ -20,8 +20,10 @@ pub type AnyCell = NonNull<c_void>;
 pub struct Refusal {
     /// What is in the way, by name.
     pub what: String,
-    /// Where: how the page leads to the cell, or which field of which kind it is.
+    /// Where: how the page leads to the first such cell, or which field of which kind it is.
     pub path: String,
+    /// How often it is in the way.
+    pub times: u32,
 }
 
 impl Refusal {
@@ -33,6 +35,7 @@ impl Refusal {
         Self {
             what: what.into(),
             path: path.into(),
+            times: 1,
         }
     }
 
@@ -54,6 +57,9 @@ impl Refusal {
 impl Display for Refusal {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.what)?;
+        if self.times != 1 {
+            write!(formatter, " ×{}", self.times)?;
+        }
         if !self.path.is_empty() {
             write!(formatter, " (at {})", self.path)?;
         }

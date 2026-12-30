@@ -126,7 +126,7 @@ fn ensure_state<'a>(main_thread: &mut MainThread<'_>, element: NodeRef) -> &'a C
 
 /// The custom validity error message of `element`, which is empty unless it was set.
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#custom-validity-error-message
-fn custom_validity_error_message(element: NodeRef) -> Option<ak::Utf16String> {
+pub(crate) fn custom_validity_error_message(element: NodeRef) -> Option<ak::Utf16String> {
     peek_string(&state(element)?.custom_validity_error_message)
 }
 
@@ -583,4 +583,11 @@ pub extern "C" fn rust_html_validation_message_to_show(element: EntryNode<'_>) -
 pub extern "C" fn rust_html_face_validation_anchor(element: EntryNode<'_>) -> *const NodeCell {
     let (_, element) = element.enter();
     face_validation_anchor(element).map_or(core::ptr::null(), |anchor| anchor.cell() as *const NodeCell)
+}
+
+impl ConstraintValidationState {
+    /// Whether ElementInternals.setValidity() left something.
+    pub(crate) fn has_state_of_internals(&self) -> bool {
+        self.face_validity_flags.get() != 0
+    }
 }

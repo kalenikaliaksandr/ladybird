@@ -643,3 +643,14 @@ pub(super) fn is_implicitly_potentially_render_blocking(main_thread: &mut MainTh
     // parser.
     style_core(main_thread, element).parser_document() == Some(element.document())
 }
+
+/// Gives a style element of a saved page its sheet, without the steps that wait for what the sheet loads.
+pub(crate) fn restore_sheet(main_thread: &mut MainThread<'_>, element: NodeRef, sheet: ScopeSheet) {
+    let core = style_core(main_thread, element);
+    let sheet_ref = sheet.retained();
+    core.associated_css_style_sheet.set(Some(sheet));
+    // SAFETY: The steps run on the main thread.
+    let cx = unsafe { OnMainThreadByContract::new() };
+    scope_sheets::style_element_add_sheet(cx, element, &sheet_ref, None);
+    evaluate_associated_style_sheet_media_queries(element, core);
+}

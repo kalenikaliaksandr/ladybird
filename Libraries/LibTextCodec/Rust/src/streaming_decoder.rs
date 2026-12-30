@@ -19,6 +19,7 @@ pub struct StreamingDecoder {
     fatal: bool,
     ignore_bom: bool,
     bom_seen: bool,
+    is_in_stream: bool,
     decoder: Decoder,
 }
 
@@ -29,6 +30,7 @@ impl StreamingDecoder {
             fatal,
             ignore_bom,
             bom_seen: false,
+            is_in_stream: false,
             decoder: encoding.new_decoder_without_bom_handling(),
         }
     }
@@ -39,6 +41,11 @@ impl StreamingDecoder {
 
     pub fn fatal(&self) -> bool {
         self.fatal
+    }
+
+    /// Whether the last input was not the end of its stream, so that the decoder may keep some of it.
+    pub fn is_in_stream(&self) -> bool {
+        self.is_in_stream
     }
 
     pub fn ignore_bom(&self) -> bool {
@@ -71,7 +78,8 @@ impl StreamingDecoder {
         if let Ok(output) = &mut decoded {
             self.remove_bom_from_output(output);
         }
-        if decoded.is_err() || !more_input_follows {
+        self.is_in_stream = decoded.is_ok() && more_input_follows;
+        if !self.is_in_stream {
             self.start_over();
         }
         decoded

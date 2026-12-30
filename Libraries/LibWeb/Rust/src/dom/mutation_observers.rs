@@ -1022,3 +1022,51 @@ mod tests {
         unsafe { rust_dom_registered_observer_list_destroy(&list) };
     }
 }
+
+/// A registered observer that is not transient, as page snapshots have it.
+pub struct SavedRegisteredObserver {
+    /// A MutationObserver cell.
+    pub observer: core::ptr::NonNull<core::ffi::c_void>,
+    pub options: MutationObserverOptions,
+    pub attribute_filter: Option<Vec<ak::Utf16FlyString>>,
+}
+
+pub(super) fn saved_registered_observers(node: NodeRef) -> Result<Vec<SavedRegisteredObserver>, &'static str> {
+    let Some(list) = registered_observer_list(node) else {
+        return Ok(Vec::new());
+    };
+    let entries = list.entries().iter().map(|entry| {
+        if entry.source.get().is_some() {
+            return Err("a transient registered observer");
+        }
+        let options = entry.options.get();
+        let address = libgc_api::member::decompress(heap_region_base(), entry.observer.compressed());
+        Ok(SavedRegisteredObserver {
+            observer: core::ptr::NonNull::new(core::ptr::with_exposed_provenance_mut(address))
+                .expect("an entry has an observer"),
+            options: MutationObserverOptions(options),
+            attribute_filter: (options & OBSERVE_HAS_ATTRIBUTE_FILTER != 0).then(|| entry.clone_attribute_filter()),
+        })
+    });
+    entries.collect()
+}
+
+/// Appends a registered observer of a loaded page.
+pub(super) fn restore_registered_observer(
+    main_thread: &mut MainThread<'_>,
+    node: NodeRef,
+    saved: SavedRegisteredObserver,
+) {
+    // SAFETY: The caller passes a live MutationObserver cell.
+    let observer = compress_observer(unsafe { saved.observer.cast::<MutationObserverCell>().as_ref() });
+    append_registered_observer(
+        main_thread,
+        node,
+        RegisteredObserverInit {
+            observer,
+            source: None,
+            options: saved.options.0,
+            attribute_filter: saved.attribute_filter.unwrap_or_default(),
+        },
+    );
+}

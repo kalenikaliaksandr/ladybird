@@ -46,11 +46,34 @@ pub trait Cells {
 
     /// The VM, for the crates that know its type.
     fn vm(&self) -> *const c_void;
+
+    /// The number of the context that the record of a cell is written and read in, such as the realm that the cell is of.
+    /// Finding out may have the walk go on to other cells, or refuse the page, which gives None.
+    fn context_of(&self, _: &mut Writer<'_>, _: AnyCell, _: &'static Kind) -> Option<u32> {
+        Some(0)
+    }
+
+    /// Makes the context with the number the one of the record that is written next.
+    fn enter_context(&self, _: &mut Writer<'_>, _: u32) {}
+
+    /// What a refusal calls a cell that the walk started from.
+    fn name_of(&self, _: &Writer<'_>, _: AnyCell) -> Option<String> {
+        None
+    }
+}
+
+/// A cell that the walk met.
+#[derive(Clone, Copy)]
+struct Met {
+    cell: AnyCell,
+    /// The record that led to it first.
+    by: Option<Reference>,
+    context: u32,
 }
 
 struct Section {
     kind: &'static Kind,
-    cells: Vec<(AnyCell, Option<Reference>)>,
+    cells: Vec<Met>,
     written: usize,
     /// What the loader needs to make the cells, before any of them has its state.
     heads: ByteWriter,
@@ -69,6 +92,7 @@ pub struct Writer<'a> {
     weak_targets: Vec<Option<AnyCell>>,
     /// The cell whose record is being written, and the field.
     writing: Option<Reference>,
+    context_of_record: u32,
     current_field: &'static str,
     refusals: Vec<Refusal>,
     search: Option<Search>,
@@ -99,6 +123,7 @@ impl<'a> Writer<'a> {
             numbers: Numbers::default(),
             weak_targets: Vec::new(),
             writing: None,
+            context_of_record: 0,
             current_field: "",
             refusals: Vec::new(),
             search: None,
@@ -183,6 +208,11 @@ impl<'a> Writer<'a> {
         self.current_field = name;
     }
 
+    #[inline]
+    pub fn current_field(&self) -> &'static str {
+        self.current_field
+    }
+
     pub fn is_refused(&self) -> bool {
         !self.refusals.is_empty()
     }
@@ -201,23 +231,48 @@ impl<'a> Writer<'a> {
         core::mem::replace(&mut self.output, output)
     }
 
+    /// Writes what write_apart() returned.
+    pub fn write_raw(&mut self, output: &ByteWriter) {
+        self.output.raw(&output.bytes);
+    }
+
     /// Notes what keeps the page from being written. The walk goes on, to find everything else that does.
     pub fn refuse(&mut self, what: impl Into<String>) {
-        if self.search.is_some() || self.refusals.len() == MOST_REFUSALS {
+        self.refuse_because_of(None, what.into());
+    }
+
+    /// refuse() because of a cell that the current record refers to.
+    pub fn refuse_cell(&mut self, cell: AnyCell, what: impl Into<String>) {
+        self.refuse_because_of(Some(cell), what.into());
+    }
+
+    fn refuse_because_of(&mut self, cell: Option<AnyCell>, what: String) {
+        if self.search.is_some() {
             return;
         }
-        let what = what.into();
-        let mut path = vec![self.current_field.to_string()];
+        if let Some(known) = self.refusals.iter_mut().find(|refusal| refusal.what == what) {
+            known.times += 1;
+            return;
+        }
+        if self.refusals.len() == MOST_REFUSALS {
+            return;
+        }
+        let mut path = Vec::new();
+        match (cell, self.writing) {
+            (Some(cell), Some(from)) => path.push(self.field_that_leads_to(cell, from)),
+            _ => path.push(self.current_field.to_string()),
+        }
         let mut at = self.writing;
         while let Some(reference) = at {
             let section = &self.sections[usize::from(reference.kind)];
-            let (cell, by) = section.cells[reference.index as usize];
+            let (Met { cell, by, .. }, kind) = (section.cells[reference.index as usize], section.kind);
             path.push(match by {
                 Some(by) => self.field_that_leads_to(cell, by),
-                None => section.kind.name.to_string(),
+                None => self.cells.name_of(self, cell).unwrap_or_else(|| kind.name.to_string()),
             });
             at = by.filter(|_| path.len() < 40);
         }
+        path.retain(|step| !step.is_empty());
         path.reverse();
         self.refusals.push(Refusal::at(what, &path.join(" → ")));
     }
@@ -225,14 +280,18 @@ impl<'a> Writer<'a> {
     /// Writes the record of `from` once more, to nowhere, to see which of its fields leads to the cell.
     fn field_that_leads_to(&mut self, target: AnyCell, from: Reference) -> String {
         let section = &self.sections[usize::from(from.kind)];
-        let (kind, (cell, _)) = (section.kind, section.cells[from.index as usize]);
+        let (kind, Met { cell, context, .. }) = (section.kind, section.cells[from.index as usize]);
         self.search = Some(Search {
             target,
             found: None,
             property: None,
         });
         let (output, field) = (core::mem::take(&mut self.output), self.current_field);
+        let context_before = self.context_of_record;
+        self.enter_context(context);
+        self.current_field = "";
         kind.write(cell, self);
+        self.enter_context(context_before);
         (self.output, self.current_field) = (output, field);
         self.search
             .take()
@@ -253,6 +312,13 @@ impl<'a> Writer<'a> {
     }
 
     // The walk.
+
+    fn enter_context(&mut self, context: u32) {
+        if self.context_of_record != context {
+            self.context_of_record = context;
+            self.cells.enter_context(self, context);
+        }
+    }
 
     fn section_of(&mut self, kind: &'static Kind) -> u16 {
         let known = self
@@ -286,7 +352,7 @@ impl<'a> Writer<'a> {
         self.sections
             .iter()
             .filter(move |s| s.kind == kind)
-            .flat_map(|s| s.cells.iter().map(|m| m.0))
+            .flat_map(|s| s.cells.iter().map(|met| met.cell))
     }
 
     #[inline]
@@ -300,17 +366,31 @@ impl<'a> Writer<'a> {
         if let Some(reference) = self.numbers.get(cell) {
             return Some(reference);
         }
-        let kind = match kind {
-            Some(kind) => kind,
-            None => self.cells.prepare(self, cell)?,
-        };
+        self.meet(cell, kind)
+    }
+
+    fn meet(&mut self, cell: AnyCell, kind: Option<&'static Kind>) -> Option<Reference> {
+        let kind = kind.or_else(|| self.cells.prepare(self, cell));
+        // NB: What prepares a cell may have the walk get to the cell on another way.
+        if let Some(reference) = self.numbers.get(cell) {
+            return Some(reference);
+        }
+        let kind = kind?;
+        let context = self.cells.context_of(self, cell, kind)?;
+        if let Some(reference) = self.numbers.get(cell) {
+            return Some(reference);
+        }
         let place = self.section_of(kind);
         let cells = &mut self.sections[usize::from(place)].cells;
         let reference = Reference {
             kind: place,
             index: u32::try_from(cells.len()).expect("a page has fewer than 2^32 cells of a kind"),
         };
-        cells.push((cell, self.writing));
+        cells.push(Met {
+            cell,
+            by: self.writing,
+            context,
+        });
         self.numbers.insert(cell, reference);
         Some(reference)
     }
@@ -318,7 +398,11 @@ impl<'a> Writer<'a> {
     /// Gives the file a record of a kind that has Part::ABOUT.
     pub fn add_record(&mut self, kind: &'static Kind, about: AnyCell) {
         let section = usize::from(self.section_of(kind));
-        self.sections[section].cells.push((about, self.writing));
+        self.sections[section].cells.push(Met {
+            cell: about,
+            by: self.writing,
+            context: self.context_of_record,
+        });
     }
 
     pub fn write_everything_met(&mut self) {
@@ -327,7 +411,7 @@ impl<'a> Writer<'a> {
             let mut place = 0;
             while place < self.sections.len() {
                 let section = &mut self.sections[place];
-                let Some(&(cell, _)) = section.cells.get(section.written) else {
+                let Some(&Met { cell, context, .. }) = section.cells.get(section.written) else {
                     place += 1;
                     continue;
                 };
@@ -338,12 +422,14 @@ impl<'a> Writer<'a> {
                     index: section.written as u32,
                 });
                 section.written += 1;
-                core::mem::swap(&mut self.output, &mut section.records);
+                self.enter_context(context);
+                core::mem::swap(&mut self.output, &mut self.sections[place].records);
                 self.current_field = "";
                 kind.write(cell, self);
                 core::mem::swap(&mut self.output, &mut self.sections[place].records);
             }
             self.writing = None;
+            self.enter_context(0);
             if done {
                 break;
             }
@@ -372,6 +458,12 @@ impl<'a> Writer<'a> {
             file.unsigned(u64::from(section.kind.meaning));
             write_fields(&section.kind.fields(), file);
             file.unsigned(section.cells.len() as u64);
+            let contexts: Vec<&[Met]> = section.cells.chunk_by(|a, b| a.context == b.context).collect();
+            file.unsigned(contexts.len() as u64);
+            for cells in contexts {
+                file.unsigned(cells.len() as u64);
+                file.unsigned(u64::from(cells[0].context));
+            }
             file.length_and_bytes(&section.heads.bytes);
             file.length_and_bytes(&section.records.bytes);
         }

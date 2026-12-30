@@ -382,6 +382,9 @@ libsnapshot_rust::state_bits! {
         /// Whether the muted state of the element is true or false, which MEDIA_MUTED then holds, rather than "default".
         /// https://html.spec.whatwg.org/multipage/media.html#concept-media-muted-state
         pub MEDIA_MUTED_STATE_IS_SET = 23, saved "muted state is set";
+        /// Whether the page has had the events of loading the media resource up to the ready state in the flag's value, as it was
+        /// saved then. A saved page has no media resources, so they load again.
+        pub(crate) MEDIA_LOADS_AGAIN_IN_SILENCE = 24, made_again "loading sets it for media whose events the page has had";
     }
 }
 
@@ -652,6 +655,10 @@ pub(crate) fn attribute_change_steps(
 ) {
     let local_name = name.local_name().raw_identity();
     if local_name == ak::fly_string_raw!("src") {
+        if crate::dom::page_snapshot::is_loading_a_page() {
+            return;
+        }
+        media_core(&element).set(MEDIA_LOADS_AGAIN_IN_SILENCE, false);
         // https://html.spec.whatwg.org/multipage/media.html#attr-media-src
         // If a src attribute of a media element is set or changed, the user agent must invoke the media element's media
         // element load algorithm. (Removing the src attribute does not do this, even if there are source elements
@@ -747,6 +754,9 @@ pub(crate) fn step(main_thread: &mut MainThread<'_>, element: NodeRef, step: Med
 /// Queues a media element task given `element` to fire an event of the type `event_type`, the raw word of an interned
 /// string that is never freed, at `element`.
 pub(super) fn queue_firing_an_event(main_thread: &mut MainThread<'_>, element: NodeRef, event_type: usize) {
+    if media_core(&element).has(MEDIA_LOADS_AGAIN_IN_SILENCE) {
+        return;
+    }
     queue_a_media_element_task(
         main_thread,
         element,
@@ -765,6 +775,9 @@ pub(super) fn fire_media_event(main_thread: &mut MainThread<'_>, element: NodeRe
 }
 
 fn queue_time_update_event(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    if media_core(&element).has(MEDIA_LOADS_AGAIN_IN_SILENCE) {
+        return;
+    }
     queue_a_media_element_task(
         main_thread,
         element,
@@ -1506,6 +1519,7 @@ fn upon_has_ended_playback_possibly_changed(main_thread: &mut MainThread<'_>, el
 
 /// https://html.spec.whatwg.org/multipage/media.html#internal-play-steps
 pub(crate) fn play_element(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    media_core(&element).set(MEDIA_LOADS_AGAIN_IN_SILENCE, false);
     // 1. If the media element's networkState attribute has the value NETWORK_EMPTY, invoke the media element's
     //    resource selection algorithm.
     if media_core(&element).network_state.get() == NETWORK_EMPTY {
@@ -3039,6 +3053,7 @@ pub extern "C" fn rust_html_media_update_ended_attribute(element: EntryNode<'_>)
 /// https://html.spec.whatwg.org/multipage/media.html#dom-media-load
 pub(crate) fn load(main_thread: &mut MainThread<'_>, element: NodeRef) -> MediaException {
     // When the load() method on a media element is invoked, the user agent must run the media element load algorithm.
+    media_core(&element).set(MEDIA_LOADS_AGAIN_IN_SILENCE, false);
     let exception = load_element(main_thread, element);
     if exception != MediaException::None {
         return exception;
@@ -3067,4 +3082,77 @@ pub(crate) fn set_src_object(
 
     // and then invoke the element's media element load algorithm.
     load_element(main_thread, element)
+}
+
+/// The state of a media element that has not played, for a page snapshot.
+pub struct SavedMedia {
+    pub volume: f64,
+    pub playback_rate: f64,
+    pub default_playback_rate: f64,
+    pub muted: bool,
+    pub muted_state_is_set: bool,
+    pub can_autoplay: bool,
+    pub show_poster: bool,
+    /// Whether it has a media resource, or looked for one.
+    pub has_resource: bool,
+}
+
+pub(crate) fn saved_media(element: NodeRef) -> Result<SavedMedia, &'static str> {
+    let core = media_core(&element);
+    let is_busy = [
+        MEDIA_SEEKING,
+        MEDIA_ENDED,
+        MEDIA_HAS_STARTED_PLAYBACK,
+        MEDIA_RUNNING_TIME_UPDATE_EVENT_HANDLER,
+    ];
+    if !core.has(MEDIA_PAUSED)
+        || is_busy.into_iter().any(|flag| core.has(flag))
+        || core.official_playback_position.get() != 0.0
+    {
+        return Err("a video or audio element that plays or has played");
+    }
+    if core.has(MEDIA_PLAYS_MEDIA_STREAM)
+        || core.assigned_media_provider_object.get().is_some()
+        || core.attached_media_source.get().is_some()
+    {
+        return Err("a video or audio element whose media script provides");
+    }
+    if core.network_state.get() == NETWORK_LOADING
+        && core.ready_state.get() == HAVE_NOTHING
+        && !core.has(MEDIA_LOADS_AGAIN_IN_SILENCE)
+    {
+        return Err("a video or audio element that is about to load");
+    }
+    Ok(SavedMedia {
+        volume: core.volume.get(),
+        playback_rate: core.playback_rate.get(),
+        default_playback_rate: core.default_playback_rate.get(),
+        muted: core.has(MEDIA_MUTED),
+        muted_state_is_set: core.has(MEDIA_MUTED_STATE_IS_SET),
+        can_autoplay: core.has(MEDIA_CAN_AUTOPLAY),
+        show_poster: core.has(MEDIA_SHOW_POSTER),
+        has_resource: core.network_state.get() != NETWORK_EMPTY,
+    })
+}
+
+/// Gives a media element of a loaded page its state, and has its media resource load again, of which the page hears
+/// nothing.
+pub(crate) fn restore_media(main_thread: &mut MainThread<'_>, element: NodeRef, saved: &SavedMedia) {
+    let core = media_core(&element);
+    core.set(MEDIA_LOADS_AGAIN_IN_SILENCE, saved.has_resource);
+    if saved.has_resource {
+        load_element(main_thread, element);
+    }
+    let core = media_core(&element);
+    core.volume.set(saved.volume);
+    core.playback_rate.set(saved.playback_rate);
+    core.default_playback_rate.set(saved.default_playback_rate);
+    for (flag, is_set) in [
+        (MEDIA_MUTED, saved.muted),
+        (MEDIA_MUTED_STATE_IS_SET, saved.muted_state_is_set),
+        (MEDIA_CAN_AUTOPLAY, saved.can_autoplay),
+        (MEDIA_SHOW_POSTER, saved.show_poster),
+    ] {
+        core.set(flag, is_set);
+    }
 }

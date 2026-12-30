@@ -21,6 +21,7 @@ use super::html_label_element::labels_of;
 use super::validity_state::ValidityState;
 use crate::bindings::attr_associated_elements::CachedAttrAssociatedElementsObjects;
 use crate::bindings::conversions::{CppInterface, UsvString};
+use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::dom_node::DomNode;
 use crate::bindings::interface::{Ref, Wrappable, allocate, interface_object_ref};
 use crate::bindings::world::BrandedCallContext;
@@ -29,6 +30,7 @@ use crate::dom::document_or_shadow_root::states_set;
 use crate::dom::node::node_of;
 use crate::dom::node_list::NodeList;
 use crate::file_api::file::File;
+use crate::snapshot::prelude::*;
 use crate::xhr::form_data::FormData;
 
 /// https://html.spec.whatwg.org/multipage/custom-elements.html#validitystateflags
@@ -325,5 +327,27 @@ impl ElementInternals {
     pub(crate) fn states(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<CustomStateSet>> {
         // The states getter steps are to return this's target element's states set.
         Ok(states_set(&self.target_element, cx))
+    }
+}
+
+impl SavedInterface for ElementInternals {
+    /// The target element.
+    type Saved = SavedNodeRef;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        // SAFETY: The target is an element.
+        unsafe { SavedNodeRef::of_cell(&CppCell::of_node(self.target_element.cell())) }
+    }
+
+    fn from_saved(target: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            target_element: DomNode::from(target.0),
+            cached_attr_associated_elements_objects: CachedAttrAssociatedElementsObjects::default(),
+        })
+    }
+
+    fn after_load(_: crate::bindings::interface::Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
+        Ok(())
     }
 }

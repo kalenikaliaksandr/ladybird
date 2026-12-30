@@ -201,6 +201,8 @@ public:
     // Per allocator: its blocks, its live cells and bytes, and per class the live cells and the edges to cells they
     // visit. Finishes any pending sweep first.
     AK::JsonObject census();
+    // Calls back with each cell that is allocated, for page snapshots. Finishes any pending sweep first.
+    void for_each_cell(AK::Function<void(Cell&)> const&);
 
     void register_sweep_callback(AK::Function<void()>);
     // The callback runs before every collection that a timer starts, and may allocate.

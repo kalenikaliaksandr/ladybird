@@ -18,6 +18,7 @@ use crate::bindings::structured_data::{TransferDataReader, TransferDataWriter, T
 use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue, ToWorldValue};
 use crate::bindings::{Exception, MustNotThrow, WebIdlResult};
+use crate::snapshot::prelude::*;
 use crate::streams::algorithms::{
     AbortAlgorithm, CancelAlgorithm, CloseAlgorithm, FlushAlgorithm, PullAlgorithm, SizeAlgorithm, StartAlgorithm,
     TransformAlgorithm, WriteAlgorithm,
@@ -750,10 +751,13 @@ pub(crate) fn transform_stream_default_source_pull_algorithm(
 }
 
 /// When backpressureChangePromise settles in TransformStreamDefaultSinkWriteAlgorithm, https://streams.spec.whatwg.org/#transform-stream-default-sink-write-algorithm
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct BackpressureChangeSettled {
+    #[snapshot("stream")]
     stream: Ref<TransformStream>,
+    #[snapshot("controller")]
     controller: Ref<TransformStreamDefaultController>,
+    #[snapshot("chunk")]
     chunk: StoredValue,
 }
 
@@ -785,10 +789,13 @@ impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for B
 }
 
 /// When cancelPromise settles in TransformStreamDefaultSinkAbortAlgorithm, https://streams.spec.whatwg.org/#transform-stream-default-sink-abort-algorithm
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct SinkCancelSettled {
+    #[snapshot("readable")]
     readable: Ref<ReadableStream>,
+    #[snapshot("controller")]
     controller: Ref<TransformStreamDefaultController>,
+    #[snapshot("reason")]
     reason: StoredValue,
 }
 
@@ -851,9 +858,11 @@ impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for S
 }
 
 /// When flushPromise settles in TransformStreamDefaultSinkCloseAlgorithm, https://streams.spec.whatwg.org/#transform-stream-default-sink-close-algorithm
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct FlushSettled {
+    #[snapshot("controller")]
     controller: Ref<TransformStreamDefaultController>,
+    #[snapshot("readable")]
     readable: Ref<ReadableStream>,
 }
 
@@ -904,11 +913,15 @@ impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for F
 }
 
 /// When cancelPromise settles in TransformStreamDefaultSourceCancelAlgorithm, https://streams.spec.whatwg.org/#transform-stream-default-source-cancel
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct SourceCancelAlgorithmSettled {
+    #[snapshot("stream")]
     stream: Ref<TransformStream>,
+    #[snapshot("writable")]
     writable: Ref<WritableStream>,
+    #[snapshot("controller")]
     controller: Ref<TransformStreamDefaultController>,
+    #[snapshot("reason")]
     reason: StoredValue,
 }
 

@@ -15,7 +15,8 @@ use ak::Utf16String;
 use ak::time::{Duration, MonotonicTime};
 use libgc_api::visitor::EdgeStores;
 use libjs_rust::api::{
-    EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, Object, Realm, Trace, Utf16View, Value, Visitor, Vm,
+    DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, ForeignCellSlot, Gc, GcRefCell, Object, Realm, Trace,
+    Utf16View, Value, Visitor, Vm,
 };
 
 use crate::bindings::WebIdlResult;
@@ -43,6 +44,7 @@ use crate::html::script_fetch_options::ScriptFetchOptions;
 use crate::html::scripts::{create_a_classic_script, javascript_state_of};
 use crate::html::window_or_worker_global_scope::TimerHandler;
 use crate::platform::timer::CppTimer;
+use crate::snapshot::prelude::*;
 use crate::trusted_types::trusted_type_policy::{
     SCRIPT_SINK_GROUP, TrustedType, TrustedTypeName, TrustedTypeOrString, get_trusted_type_compliant_string,
 };
@@ -1161,5 +1163,163 @@ pub(crate) struct ActiveTimer {
 impl libjs_rust::api::native_steps::OnceSteps for ActiveTimer {
     fn run(self, vm: &Vm) {
         platform_timer_fired(vm, self.timer);
+    }
+}
+
+/// A timer of the map of setTimeout and setInterval IDs in a page snapshot.
+/// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#map-of-settimeout-and-setinterval-ids
+#[derive(Snapshot, Trace)]
+struct SavedTimer {
+    #[snapshot("id")]
+    id: i32,
+    #[snapshot("handler")]
+    function: Option<CallbackFunction>,
+    #[snapshot("handler that is a string")]
+    string: Option<Utf16String>,
+    #[snapshot("arguments")]
+    arguments: Option<Vec<StoredValue>>,
+    #[snapshot("timeout")]
+    timeout: i32,
+    #[snapshot("repeat")]
+    repeat: bool,
+    #[snapshot("timer nesting level")]
+    nesting_level: u32,
+    #[snapshot("milliseconds left")]
+    remaining: f64,
+    #[snapshot("initiating script")]
+    initiating_script: ForeignCellSlot,
+}
+
+/// A wait of run steps after a timeout for another specification.
+/// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#run-steps-after-a-timeout
+#[derive(Snapshot, Trace)]
+struct SavedTimeout {
+    #[snapshot("timerKey")]
+    timer_key: i32,
+    #[snapshot("milliseconds left")]
+    remaining: u64,
+    #[snapshot("completionStep")]
+    steps: OnceSteps,
+}
+
+/// The timers of a window in a page snapshot.
+#[derive(Snapshot, Trace)]
+pub(crate) struct SavedTimers {
+    #[snapshot("next id")]
+    next_timer_id: i32,
+    #[snapshot("timers")]
+    timers: Vec<SavedTimer>,
+    #[snapshot("timeouts of other standards")]
+    timeouts: Vec<SavedTimeout>,
+}
+
+impl GlobalTimers {
+    pub(crate) fn saved(&self, writer: &mut Writer<'_>) -> SavedTimers {
+        let now = unsafe_shared_current_time();
+        let mut timers = Vec::new();
+        let mut timeouts = Vec::new();
+        for (&id, timer) in &*self.timers.borrow() {
+            let left_of_wait = (timer.deadline.get() - now).max(0.0);
+            let completion_step = timer.completion_step.borrow();
+            let (task, nesting_level) = match &*completion_step {
+                CompletionStep::QueueTimerTask { task, nesting_level } => (task, nesting_level),
+                CompletionStep::WaitPart { remaining, steps } => {
+                    timeouts.push(SavedTimeout {
+                        timer_key: id,
+                        remaining: left_of_wait.ceil() as u64 + remaining,
+                        steps: *steps,
+                    });
+                    continue;
+                }
+            };
+            if timer.has_queued_firing.get() {
+                writer.refuse("a timer whose task is queued");
+            }
+            let TimerTask {
+                handler,
+                timeout,
+                arguments,
+                world_realm,
+                repeat,
+                id: _,
+                initiating_script,
+            } = &***task;
+            if world_realm.is_some() {
+                writer.refuse("a timer of an extension");
+            }
+            let (function, string) = match handler {
+                TaskHandler::Function(function) => (Some(function.clone()), None),
+                TaskHandler::String(string) => (None, Some(string.clone())),
+            };
+            let slot = ForeignCellSlot::empty();
+            // SAFETY: The task keeps its initiating script alive.
+            unsafe { slot.set(initiating_script.as_ref().map(CppCell::non_null)) };
+            timers.push(SavedTimer {
+                id,
+                function,
+                string,
+                arguments: arguments.map(|arguments| arguments.values.to_vec()),
+                timeout: *timeout,
+                repeat: *repeat,
+                nesting_level: *nesting_level,
+                remaining: left_of_wait,
+                initiating_script: slot,
+            });
+        }
+        // NB: Timers that are due at the same moment fire in the order in which they were set.
+        timers.sort_by(|a, b| a.remaining.total_cmp(&b.remaining).then(a.id.cmp(&b.id)));
+        timeouts.sort_by_key(|timeout| (timeout.remaining, timeout.timer_key));
+        SavedTimers {
+            next_timer_id: self.next_timer_id.get(),
+            timers,
+            timeouts,
+        }
+    }
+
+    /// Sets the timers of a saved page again, each with what was left of its wait.
+    pub(crate) fn restore(this: GlobalTimersRef, vm: &Vm, _: &DeferGc<'_>, saved: SavedTimers) -> Result<(), Refusal> {
+        this.next_timer_id.set(saved.next_timer_id);
+        for timeout in saved.timeouts {
+            this.internal_timer_ids.borrow_mut().insert(timeout.timer_key);
+            this.run_internal_timer(vm, timeout.timer_key, timeout.remaining, timeout.steps);
+        }
+        for timer in saved.timers {
+            let handler = match (timer.function, timer.string) {
+                (Some(function), _) => TaskHandler::Function(function),
+                (None, Some(string)) => TaskHandler::String(string),
+                (None, None) => return Err(Refusal::damaged("a timer has no handler")),
+            };
+            let task = TIMER_TASK_CLASS.allocate(vm, |_| TimerTask {
+                handler,
+                timeout: timer.timeout,
+                arguments: timer.arguments.map(|values| TimerArguments::create(vm, &values)),
+                world_realm: None,
+                repeat: timer.repeat,
+                id: timer.id,
+                // SAFETY: The slot has a live cell.
+                initiating_script: timer
+                    .initiating_script
+                    .get()
+                    .map(|script| unsafe { CppCell::from_raw(script.as_ptr()) }),
+            });
+            let throttling_class = if timer.nesting_level > 6 {
+                TimerThrottlingClass::Chained
+            } else {
+                TimerThrottlingClass::Delayed
+            };
+            // NB: A repeating timer takes its own interval again as it fires.
+            this.run_steps_after_a_timeout_impl(
+                vm,
+                timer.remaining.ceil() as i32,
+                throttling_class,
+                CompletionStep::QueueTimerTask {
+                    task,
+                    nesting_level: timer.nesting_level,
+                },
+                Some(timer.id),
+                timer.repeat,
+            );
+        }
+        Ok(())
     }
 }

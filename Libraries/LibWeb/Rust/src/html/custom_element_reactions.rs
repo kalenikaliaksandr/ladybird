@@ -643,3 +643,15 @@ fn invoke_custom_element_reactions(
         }
     }
 }
+
+/// Whether the custom element reaction queue of `element` has a reaction.
+pub(crate) fn has_reactions(element: NodeRef) -> bool {
+    rare_extras(element).is_some_and(|extras| {
+        // SAFETY: See CustomElementReactionQueueField::append().
+        extras
+            .custom_element_reaction_queue
+            .0
+            .get()
+            .is_some_and(|queue| unsafe { !(*queue.get()).is_empty() })
+    })
+}

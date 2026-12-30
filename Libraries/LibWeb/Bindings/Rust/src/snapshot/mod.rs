@@ -1,0 +1,712 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! Writes a page to a file, object by object, and loads it in another process.
+//!
+//! libjs_rust::api::snapshot walks the realm and has the format. This module tells it about the cells of LibWeb:
+//!
+//! - `nodes` has the DOM: a node is met with its whole tree, and all nodes are made before any of them has its state.
+//! - `parts` has the state of nodes that is not in their attributes and children.
+//! - `wrappers` has the objects that script holds, and the ones that are only a way to something else, like
+//!   `navigator` or `element.classList`, which are found again by that way.
+//! - `groups` lists what there is, by groups with a file each: kinds of cells, parts of nodes and of the window, and
+//!   what is made again. `interfaces` has what such kinds share.
+//! - `window` has what a window keeps for its script, such as timers.
+//! - `leftovers` looks at everything that is alive once the walk is done, and refuses what nobody decided about.
+
+mod animations;
+mod browser;
+mod canvas;
+mod channels;
+mod databases;
+mod elements;
+mod events;
+mod fetch;
+pub(crate) mod fields;
+mod groups;
+pub(crate) mod interfaces;
+mod leftovers;
+mod media;
+pub(crate) mod nodes;
+mod observers;
+pub(crate) mod parts;
+mod performance;
+mod small_objects;
+mod styles;
+mod views;
+mod window;
+mod wrappers;
+
+use core::cell::RefCell;
+use core::ffi::c_void;
+use core::ptr::NonNull;
+use std::collections::HashMap;
+
+use libjs_rust::api::snapshot::{self, Context, Embedder, EmbedderDecision, Kept, kind_by_hand};
+pub(crate) use libjs_rust::api::snapshot::{
+    Field, JsLoader, JsWriter, Kind, KindByHand, Loader, Refusal, Snapshot, SnapshotField, StandsFor, Wire, Writer,
+};
+use libjs_rust::api::{CellHeader, DeferGc, Deferred, Gc, Object, Realm, Vm, wrappable_of};
+use libweb_rust::dom::bindings as dom_bindings;
+use libweb_rust::dom::page_snapshot as dom_snapshot;
+
+use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
+use crate::bindings::event_target::CppEventTarget;
+use crate::bindings::global_object::window_from_global_object;
+use crate::bindings::interface::with_temporary_execution_context;
+use crate::bindings::world::on_main_thread;
+use crate::bindings::world_realms::{forget_realm_of_world, realm_of_world_for_window};
+use crate::bindings::wrapper_world::{extension_world, forget_extension_world};
+use crate::dom::document::CppDocument;
+use libweb_rust::animation_snapshot::{SavedCssAnimation, restore_css_animations};
+use libweb_rust::dom::node_ref::NodeRef;
+
+/// What a file that defines a kind needs: `use crate::snapshot::prelude::*;`.
+#[allow(unused_imports, reason = "each kind needs some of it")]
+pub(crate) mod prelude {
+    pub(crate) use libjs_rust::api::{CellHeader, Gc};
+
+    pub(crate) use super::fields::{SavedEventTargetRef, SavedNodeRef, SavedUrl, named_values};
+    pub(crate) use super::interfaces::SavedInterface;
+    pub(crate) use super::{
+        Field, JsLoader, JsWriter, KindByHand, Loader, Refusal, Snapshot, SnapshotField, Stage, StandsFor, Wire,
+        Writer, after_insertion, document_of_page, note_loss, to_utf8,
+    };
+}
+
+/// A window of the page: its own, or that of a frame.
+struct PageWindow {
+    realm: Gc<Realm>,
+    /// The realm that the window's realm is compared with: the one of the same window in a world of its own.
+    new_realm: Gc<Realm>,
+    document: CppDocument,
+}
+
+/// What this module keeps while a page is written.
+pub(crate) struct PageWriter<'a> {
+    windows: Deferred<'a, Vec<PageWindow>>,
+}
+
+impl Context for PageWriter<'static> {
+    type During<'a> = PageWriter<'a>;
+}
+
+thread_local! {
+    /// What the page that was written last loses, which the user has to accept.
+    static LOSSES: RefCell<std::collections::BTreeMap<&'static str, u32>> = RefCell::default();
+}
+
+/// Notes that the page comes back without something, instead of refusing it.
+pub(crate) fn note_loss(what: &'static str) {
+    LOSSES.with_borrow_mut(|losses| *losses.entry(what).or_default() += 1);
+}
+
+/// A window that a page is loaded into.
+struct LoadedWindow {
+    realm: Gc<Realm>,
+    document: CppDocument,
+    /// The iframe element that the window is in, for the window of a frame.
+    frame: Option<NodeRef>,
+}
+
+/// What this module keeps while a page is loaded.
+pub(crate) struct PageLoader<'a> {
+    _defer_gc: &'a DeferGc<'a>,
+    windows: Vec<LoadedWindow>,
+    nodes: nodes::NodeLoader,
+    /// The event targets that objects own, by the objects.
+    event_targets: HashMap<Gc<CellHeader>, CppEventTarget>,
+    /// What can only be done once the nodes are in the document, in the order in which the records asked for it.
+    after_insertion: Vec<AfterInsertion>,
+    /// What starts something, which nothing does while a page is loaded.
+    once_loaded: Vec<StepsOnceLoaded>,
+    /// The style of the elements makes the animations, so they come last.
+    css_animations: Vec<(NodeRef, Vec<SavedCssAnimation>)>,
+}
+
+impl Context for PageLoader<'static> {
+    type During<'a> = PageLoader<'a>;
+}
+
+type StepsOnceLoaded = Box<dyn FnOnce(&Vm)>;
+
+type AfterInsertion = (
+    Stage,
+    Gc<Realm>,
+    Box<dyn FnOnce(&mut Loader<'_>) -> Result<(), Refusal>>,
+);
+
+thread_local! {
+    static DOCUMENT_TO_LOAD_INTO: RefCell<Option<CppDocument>> = const { RefCell::new(None) };
+}
+
+thread_local! {
+    static IS_MAKING_REALM_TO_COMPARE_WITH: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Whether the realm that is being made has to have all that the realm of a page has, although it is of another world.
+pub(crate) fn is_making_realm_to_compare_with() -> bool {
+    IS_MAKING_REALM_TO_COMPARE_WITH.get()
+}
+
+pub(crate) fn page_writer<'a, 'during>(writer: &'a mut Writer<'during>) -> &'a mut PageWriter<'during> {
+    writer
+        .js_mut()
+        .embedder_state
+        .get_mut::<PageWriter<'static>>()
+        .expect("a page is being written")
+}
+
+pub(crate) fn page_loader<'a, 'during>(loader: &'a mut Loader<'during>) -> &'a mut PageLoader<'during> {
+    loader
+        .js_mut()
+        .embedder_state
+        .get_mut::<PageLoader<'static>>()
+        .expect("a page is being loaded")
+}
+
+/// When something of a page is put back once its nodes are in the document. Each stage may rely on the ones before it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Stage {
+    /// The state of elements, and ranges, which insertions no longer move.
+    Elements,
+    StyleSheets,
+    /// Focus, selection and scroll positions.
+    Interaction,
+    /// Listeners and handlers, so that nothing before this is heard.
+    Listeners,
+    /// Observers and what the event loop comes back to by itself.
+    Observers,
+}
+
+/// Runs `steps` in the stage, once the nodes of the page are in its document.
+pub(crate) fn after_insertion(
+    loader: &mut Loader<'_>,
+    stage: Stage,
+    steps: impl FnOnce(&mut Loader<'_>) -> Result<(), Refusal> + 'static,
+) {
+    let realm = loader.realm();
+    page_loader(loader)
+        .after_insertion
+        .push((stage, realm, Box::new(steps)));
+}
+
+/// Runs `steps` once the page is loaded, when tasks can be queued and things fetched again. They must not run script.
+#[expect(dead_code, reason = "for the kinds that reach another process")]
+pub(crate) fn once_loaded(loader: &mut Loader<'_>, steps: impl FnOnce(&Vm) + 'static) {
+    page_loader(loader).once_loaded.push(Box::new(steps));
+}
+
+/// The document of the window that the record which is being read is of.
+pub(crate) fn document_of_page(loader: &mut Loader<'_>) -> CppDocument {
+    let realm = loader.realm();
+    let window = page_loader(loader).windows.iter().find(|window| window.realm == realm);
+    window.expect("every realm of a page has a window").document.clone()
+}
+
+/// The iframe element that has the window with the number of a realm.
+fn frame_with_realm(loader: &mut Loader<'_>, realm: u32) -> Option<NodeRef> {
+    page_loader(loader).windows.get(realm as usize)?.frame
+}
+
+/// The realm that `realm` is compared with.
+fn new_realm_for(writer: &mut Writer<'_>, realm: Gc<Realm>) -> Gc<Realm> {
+    let window = page_writer(writer).windows.iter().find(|window| window.realm == realm);
+    window.expect("the realm was added to the file").new_realm
+}
+
+/// The document of the window with the realm.
+fn document_for(writer: &mut Writer<'_>, realm: Gc<Realm>) -> Option<CppDocument> {
+    let window = page_writer(writer).windows.iter().find(|window| window.realm == realm);
+    window.map(|window| window.document.clone())
+}
+
+fn realm_of_document(document: NodeRef) -> Gc<Realm> {
+    // SAFETY: The node is a live document.
+    unsafe { CppDocument::from_raw(cell_of(document.cell()).as_ptr().cast()) }
+        .relevant_settings_object()
+        .realm()
+}
+
+fn realm_of_cell(cell: Gc<CellHeader>) -> Option<Gc<Realm>> {
+    if let Some(node) = nodes::as_node(cell) {
+        return Some(realm_of_document(if node.is_document() {
+            node
+        } else {
+            node.document()
+        }));
+    }
+    if is_cpp_cell(cell) {
+        return matches!(name_of_cell(cell).as_str(), "ClassicScript" | "ModuleScript")
+            .then(|| crate::html::scripts::realm_of_script(cell.as_non_null().cast()));
+    }
+    if let Some(object) = cell.downcast::<Object>() {
+        return wrappers::realm_of_window_proxy(object);
+    }
+    interfaces::realm_of(cell)
+}
+
+/// Finds out about another window that the walk got to.
+fn add_realm(writer: &mut Writer<'_>, realm: Gc<Realm>) -> Option<Gc<Realm>> {
+    let Some(window) = window_from_global_object(realm.global_object()) else {
+        writer.refuse("a realm without a window");
+        return None;
+    };
+    let document = window.associated_document();
+    if let Some(frame) = dom_snapshot::container_of_document(on_main_thread(writer.vm()), document.cell()) {
+        // NB: The window that a frame is in is made before that of the frame.
+        writer.number_of_realm(realm_of_document(frame.document()))?;
+        if let Some(why) = what_keeps_frame_from_a_snapshot(&document, frame) {
+            writer.refuse(why);
+            return None;
+        }
+    }
+    let new_realm = make_realm_to_compare_with(writer.vm(), realm);
+    page_writer(writer).windows.push(PageWindow {
+        realm,
+        new_realm,
+        document,
+    });
+    Some(new_realm)
+}
+
+fn what_keeps_frame_from_a_snapshot(document: &CppDocument, frame: NodeRef) -> Option<&'static str> {
+    // SAFETY: The node document of a node is live.
+    let parent = unsafe { CppDocument::from_raw(cell_of(frame.document().cell()).as_ptr().cast()) };
+    if !document.origin().is_same_origin(&parent.origin()) {
+        return Some("a frame of another origin");
+    }
+    let has_policy_of_its_own = response_of(document)
+        .is_some_and(|response| response.to_ascii_lowercase().contains("\ncontent-security-policy"));
+    has_policy_of_its_own.then_some("a frame with a policy of its own")
+}
+
+/// Refers to what is alive in a window although no script leads to it.
+fn add_roots_of_window(writer: &mut Writer<'_>, realm: Gc<Realm>) {
+    let document = document_for(writer, realm).expect("the realm was added");
+    nodes::check_document(writer, &document);
+    writer.enter_field("the document");
+    nodes::meet(writer, document.cell());
+    let cx = on_main_thread(writer.vm());
+    for cell in [
+        dom_snapshot::custom_element_registry_of(cx, document.cell()),
+        dom_snapshot::selection_of(cx, document.cell()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        // SAFETY: The document keeps both alive.
+        writer.reference(unsafe { Gc::from_non_null(cell.cast()) });
+    }
+    writer.enter_field("the window");
+    if let Some(cell) = window::cell_of(realm) {
+        writer.reference(cell);
+    }
+}
+
+/// Writes how the window of a frame comes to be: the number of the realm of the document that the frame is in, whether
+/// the frame is gone, and the name of the frame.
+fn describe_realm(writer: &mut Writer<'_>, realm: Gc<Realm>) {
+    let document = document_for(writer, realm).expect("the realm was added");
+    let frame = dom_snapshot::container_of_document(on_main_thread(writer.vm()), document.cell());
+    let parent = frame.and_then(|frame| writer.number_of_realm(realm_of_document(frame.document())));
+    writer.write_unsigned(u64::from(parent.unwrap_or(0)));
+    writer.write_boolean(frame.is_none());
+    frame.and_then(dom_snapshot::name_of_frame).write(writer);
+}
+
+fn make_realm(loader: &mut Loader<'_>) -> Result<Gc<Realm>, Refusal> {
+    let parent = loader.read_unsigned()? as usize;
+    let is_gone = loader.read_boolean()?;
+    let name = Option::<ak::Utf16String>::read(loader, &Option::<ak::Utf16String>::wire())?;
+    let parent = page_loader(loader)
+        .windows
+        .get(parent)
+        .map(|window| window.document.clone());
+    let parent = parent.ok_or_else(|| Refusal::damaged("a frame comes before the document that it is in"))?;
+    let (frame, document) =
+        dom_snapshot::make_frame(on_main_thread(loader.vm()), parent.cell(), name.as_ref(), is_gone);
+    let realm = realm_of_document(document);
+    page_loader(loader).windows.push(LoadedWindow {
+        realm,
+        // SAFETY: The document is live.
+        document: unsafe { CppDocument::from_raw(cell_of(document.cell()).as_ptr().cast()) },
+        frame: (!is_gone).then_some(frame),
+    });
+    Ok(realm)
+}
+
+fn world_to_compare_with() -> ak::Utf16String {
+    ak::Utf16String::from_utf8("page snapshots")
+}
+
+fn make_realm_to_compare_with(vm: &Vm, realm: Gc<Realm>) -> Gc<Realm> {
+    let world = extension_world(vm, &world_to_compare_with());
+    let window_cell = wrappable_of(&realm.global_object()).expect("the global object of a window wraps it");
+    IS_MAKING_REALM_TO_COMPARE_WITH.set(true);
+    // SAFETY: The window is live.
+    let realm = unsafe { realm_of_world_for_window(vm, world, window_cell) };
+    IS_MAKING_REALM_TO_COMPARE_WITH.set(false);
+    realm
+}
+
+static EMBEDDER: Embedder = Embedder {
+    kinds: all_kinds,
+    has_no_class: |cell| nodes::as_node(cell).is_some() || is_cpp_cell(cell),
+    decide,
+    realm_of: realm_of_cell,
+    add_realm,
+    add_roots_of_realm: add_roots_of_window,
+    describe_realm,
+    make_realm,
+    start_loading: |loader| {
+        let document = DOCUMENT_TO_LOAD_INTO
+            .take()
+            .expect("load_page() says which document the page is loaded into");
+        let defer_gc = loader.defer_gc();
+        let state = PageLoader {
+            _defer_gc: defer_gc,
+            windows: vec![LoadedWindow {
+                realm: loader.realm(),
+                document,
+                frame: None,
+            }],
+            nodes: nodes::NodeLoader::default(),
+            event_targets: HashMap::new(),
+            after_insertion: Vec::new(),
+            once_loaded: Vec::new(),
+            css_animations: Vec::new(),
+        };
+        loader.js_mut().embedder_state = Kept::new::<PageLoader<'static>>(defer_gc, state);
+        Ok(())
+    },
+    finish_loading: |loader| {
+        nodes::insert_all(loader)?;
+        // NB: Such steps may ask for more steps.
+        loop {
+            let mut steps = core::mem::take(&mut page_loader(loader).after_insertion);
+            if steps.is_empty() {
+                break;
+            }
+            steps.sort_by_key(|(stage, _, _)| *stage);
+            for (_, realm, step) in steps {
+                loader.set_realm(realm);
+                step(loader)?;
+            }
+        }
+        let css_animations = core::mem::take(&mut page_loader(loader).css_animations);
+        if !css_animations.is_empty() {
+            // NB: The style of the elements makes the animations. A frame has its size from the document around it.
+            for window in &page_loader(loader).windows {
+                // SAFETY: The document is live.
+                unsafe { web_page_snapshot_update_layout(window.document.as_ptr()) };
+            }
+            for (element, saved) in css_animations {
+                restore_css_animations(on_main_thread(loader.vm()), element.cell(), &saved);
+            }
+        }
+        Ok(())
+    },
+};
+
+static NODE: Kind = kind_by_hand::<nodes::NodeKind>();
+static WINDOW: Kind = kind_by_hand::<window::WindowKind>();
+static CLASSIC_SCRIPT: Kind = kind_by_hand::<crate::html::scripts::ClassicScriptKind>();
+static MODULE_SCRIPT: Kind = kind_by_hand::<crate::html::scripts::ModuleScriptKind>();
+static WINDOW_PROXY: Kind = kind_by_hand::<wrappers::WindowProxyKind>();
+static WRAPPER: Kind = kind_by_hand::<wrappers::WrapperKind>();
+
+pub(crate) use nodes::{as_node, cell_of};
+
+/// The kinds of cells of LibWeb, in the order in which they are made: what a wrapper wraps comes before the wrapper.
+fn all_kinds() -> Vec<&'static Kind> {
+    let mut kinds = vec![&NODE, &WINDOW, &CLASSIC_SCRIPT, &MODULE_SCRIPT];
+    kinds.extend(interfaces::interfaces().map(|interface| &interface.kind));
+    kinds.extend(crate::bindings::waiting_steps::KINDS_OF_STEPS.iter().flatten());
+    kinds.extend(crate::bindings::promise::KINDS_OF_WAITING_CELLS);
+    kinds.extend([&WINDOW_PROXY, &WRAPPER]);
+    kinds
+}
+
+/// What a cell that the language does not know is.
+fn decide(writer: &mut Writer<'_>, cell: Gc<CellHeader>) -> EmbedderDecision {
+    if let Some(node) = nodes::as_node(cell) {
+        return nodes::meet_tree_of(writer, node);
+    }
+    if is_cpp_cell(cell) {
+        return match name_of_cell(cell).as_str() {
+            "ClassicScript" => EmbedderDecision::Kind(&CLASSIC_SCRIPT),
+            "ModuleScript" => EmbedderDecision::Kind(&MODULE_SCRIPT),
+            name => EmbedderDecision::Refused(format!("{name}: a cell of C++ that is not in snapshots yet")),
+        };
+    }
+    if let Some(object) = cell.downcast::<Object>() {
+        return wrappers::decide(writer, object);
+    }
+    if Some(cell) == window::cell_of(writer.realm()) {
+        return EmbedderDecision::Kind(&WINDOW);
+    }
+    if let Some(steps) = crate::bindings::promise::kind_of_waiting_cell(cell) {
+        return match steps {
+            Ok(kind) => EmbedderDecision::Kind(kind),
+            Err(what) => EmbedderDecision::Refused(what),
+        };
+    }
+    match interfaces::interface_of(cell) {
+        Some(interface) => EmbedderDecision::Kind(&interface.kind),
+        None => EmbedderDecision::Refused(format!(
+            "{}: this kind of cell is not in snapshots yet",
+            name_of_cell(cell)
+        )),
+    }
+}
+
+/// Whether the cell is one of LibGC's C++ classes, which have no class in Rust.
+fn is_cpp_cell(cell: Gc<CellHeader>) -> bool {
+    // SAFETY: The cell is live.
+    unsafe { snapshot::block_class_pointer_at(cell.as_ptr().cast()) }.is_null()
+}
+
+unsafe extern "C" {
+    /// The name of the class of a cell, which may be of C++ or Rust. The callee writes the length.
+    fn web_page_snapshot_class_name(cell: NonNull<c_void>, length: &mut usize) -> *const u8;
+}
+
+/// The name of the class of a cell in this build, for messages only.
+fn name_of_cell(cell: Gc<CellHeader>) -> String {
+    let mut length = 0;
+    // SAFETY: The cell is live, and the name lives forever.
+    let name = unsafe {
+        let name = web_page_snapshot_class_name(cell.as_non_null().cast(), &mut length);
+        ak::slice_from_raw_parts(name, length)
+    };
+    String::from_utf8_lossy(name).into_owned()
+}
+
+/// Writes the page of a window's document. No script may be running.
+pub(crate) fn write_page(vm: &Vm, document: &CppDocument) -> Result<Vec<u8>, Vec<Refusal>> {
+    snapshot::set_embedder(&EMBEDDER);
+    let settings_object = document.relevant_settings_object();
+    let realm = settings_object.realm();
+    if window_from_global_object(realm.global_object()).is_none() {
+        return Err(vec![Refusal::new("a document without a window of its own")]);
+    }
+    let new_realm = make_realm_to_compare_with(vm, realm);
+    // NB: Getters of the new realm say what is found by which way.
+    with_temporary_execution_context(new_realm, || {
+        snapshot::write_realm_with(
+            vm,
+            realm,
+            &|_| new_realm,
+            |writer| {
+                let defer_gc = writer.defer_gc();
+                let windows = defer_gc.cover(vec![PageWindow {
+                    realm,
+                    new_realm,
+                    document: document.clone(),
+                }]);
+                writer.js_mut().embedder_state = Kept::new::<PageWriter<'static>>(defer_gc, PageWriter { windows });
+                add_roots_of_window(writer, realm);
+                writer.enter_field("kept alive by a standard");
+                for cell in leftovers::objects_kept_by_standards(defer_gc) {
+                    writer.reference(cell);
+                }
+            },
+            |writer| {
+                leftovers::refuse_what_nobody_decided_about(writer);
+                // NB: Another save must not compare the page with realms that this one had a look at.
+                let world = extension_world(vm, &world_to_compare_with());
+                for window in page_writer(writer).windows.iter() {
+                    forget_realm_of_world(vm, window.realm, world);
+                }
+                forget_extension_world(vm, &world_to_compare_with());
+            },
+        )
+    })
+}
+
+/// Loads a page into the document, which is empty and has a realm in which no script ran.
+pub(crate) fn load_page(vm: &Vm, document: &CppDocument, file: &[u8]) -> Result<(), Vec<Refusal>> {
+    snapshot::set_embedder(&EMBEDDER);
+    let realm = document.relevant_settings_object().realm();
+    DOCUMENT_TO_LOAD_INTO.set(Some(document.clone()));
+    with_temporary_execution_context(realm, || {
+        // NB: The steps can have cells that nothing else keeps alive, so the deferral lasts until they ran.
+        DeferGc::scope(vm, |defer_gc| {
+            let mut state =
+                dom_snapshot::while_loading_a_page(|| snapshot::load_realm_with(vm, defer_gc, realm, file))?;
+            let state = state.get_mut::<PageLoader<'static>>().expect("a page was loaded");
+            for steps in core::mem::take(&mut state.once_loaded) {
+                steps(vm);
+            }
+            Ok(())
+        })
+    })
+}
+
+pub(crate) fn to_utf8(string: &ak::Utf16String) -> String {
+    libjs_rust::api::Utf16View::of_string(string).to_utf8()
+}
+
+/// Writes the page of the document to the file, and what became of it to another one beside it. Returns false if the page
+/// should have another try, because it has something to do.
+///
+/// # Safety
+///
+/// `path` must be the raw word of a string that the caller lends.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_page_snapshot_save(
+    document: &LentCppCell<cpp_class::Document>,
+    path: usize,
+    is_last_try: bool,
+) -> bool {
+    let vm = document.vm();
+    // SAFETY: Guaranteed by the caller.
+    let path = to_utf8(&unsafe { ak::Utf16String::from_raw_borrowed(path) });
+    let document = CppDocument::from_lent(document);
+    let start = std::time::Instant::now();
+    LOSSES.take();
+    let result = write_page(vm, &document);
+    let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+    let report = match &result {
+        Err(refusals) if !is_last_try && refusals.iter().any(is_busy) => return false,
+        Err(refusals) => format!("refused in {elapsed:.1} ms\n{}", list_of(refusals)),
+        Ok(_) if response_of(&document).is_none() => "refused\nthe response of the document is not known\n".to_string(),
+        Ok(file) => match std::fs::write(&path, file)
+            .and_then(|()| std::fs::write(format!("{path}.response"), response_of(&document).unwrap_or_default()))
+        {
+            Ok(()) => {
+                let losses = LOSSES
+                    .take()
+                    .into_iter()
+                    .map(|(what, count)| format!("lost: {what} ×{count}\n"));
+                format!(
+                    "saved {} bytes in {elapsed:.1} ms\n{}",
+                    file.len(),
+                    losses.collect::<String>()
+                )
+            }
+            Err(error) => format!("not written: {error}\n"),
+        },
+    };
+    let report = report + &leftovers::LIST.take();
+    // NB: The report is there at once, so that nobody reads half of it.
+    let _ = std::fs::write(format!("{path}.partial"), report);
+    let _ = std::fs::rename(format!("{path}.partial"), format!("{path}.result"));
+    true
+}
+
+unsafe extern "C" {
+    fn web_page_snapshot_update_layout(document: *mut c_void);
+    /// Whether a task or a microtask waits to run.
+    pub(crate) safe fn web_page_snapshot_has_tasks() -> bool;
+}
+
+thread_local! {
+    /// The status and headers of the responses of documents, by the documents.
+    static RESPONSES: RefCell<HashMap<usize, String>> = RefCell::default();
+}
+
+/// The headers that say something about how the response came, or that did their work when the page was loaded. A header
+/// that is not here goes into the file, such as the policies.
+const HEADERS_THAT_ARE_DONE: &[&str] = &[
+    "clear-site-data",
+    "connection",
+    "content-disposition",
+    "content-encoding",
+    "content-length",
+    "keep-alive",
+    "link",
+    "location",
+    "refresh",
+    "set-cookie",
+    "strict-transport-security",
+    "transfer-encoding",
+    "www-authenticate",
+];
+
+pub(crate) fn remember_response(document: &CppDocument, status: u16, headers: &[libhttp_rust::header::Header]) {
+    let mut lines = format!("{status}\n");
+    for header in headers {
+        let name = String::from_utf8_lossy(&header.name);
+        if !HEADERS_THAT_ARE_DONE.contains(&name.to_ascii_lowercase().as_str()) {
+            lines += &format!("{name}:{}\n", String::from_utf8_lossy(&header.value));
+        }
+    }
+    RESPONSES.with_borrow_mut(|responses| responses.insert(document.as_ptr() as usize, lines));
+}
+
+fn response_of(document: &CppDocument) -> Option<String> {
+    RESPONSES.with_borrow(|responses| responses.get(&(document.as_ptr() as usize)).cloned())
+}
+
+/// What a refusal says that another try a little later may not.
+const IS_BUSY: &[&str] = &[
+    ": is under way",
+    "DocumentLoads",
+    "ElementResourceLoads",
+    "EventIsQueued",
+    "FetchController",
+    "StepRuns",
+    "a CSS transition that is under way",
+    "a task that is still to run",
+    "are still to be delivered",
+    "is about to load",
+];
+
+fn is_busy(refusal: &Refusal) -> bool {
+    IS_BUSY.iter().any(|busy| refusal.what.contains(busy))
+}
+
+/// The refusals, one to a line.
+fn list_of(refusals: &[Refusal]) -> String {
+    refusals.iter().map(|refusal| format!("{refusal}\n")).collect()
+}
+
+/// The file of the page that this process was started to load, for a document of the top-level window.
+pub(crate) fn file_to_load() -> Option<String> {
+    std::env::var("LADYBIRD_LOAD_PAGE").ok().filter(|path| !path.is_empty())
+}
+
+/// Loads the page of the file into the document, whose own load is over, and says how it went on standard error.
+pub(crate) fn load_page_from_file(vm: &Vm, document: &CppDocument, path: &str) {
+    let start = std::time::Instant::now();
+    let result = std::fs::read(path)
+        .map_err(|error| vec![Refusal::new(error.to_string())])
+        .and_then(|file| load_page(vm, document, &file));
+    let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+    let start = std::time::Instant::now();
+    if result.is_ok() && std::env::var_os("LADYBIRD_MEASURE_PAGE").is_some() {
+        // SAFETY: The document is live.
+        unsafe { web_page_snapshot_update_layout(document.as_ptr()) };
+    }
+    let first_layout = start.elapsed().as_secs_f64() * 1000.0;
+    let report = match result {
+        Ok(()) => format!("loaded in {elapsed:.1} ms, first style and layout {first_layout:.1} ms\n"),
+        Err(refusals) => format!("not loaded: {}", list_of(&refusals)),
+    };
+    eprintln!("PAGE SNAPSHOT: {report}");
+    let _ = std::fs::write(format!("{path}.load-result"), report);
+}
+
+/// Loads the page that this process was started to load into the document. Returns false if the document's own load is not
+/// over yet.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_page_snapshot_load(document: &LentCppCell<cpp_class::Document>) -> bool {
+    let vm = document.vm();
+    let document = CppDocument::from_lent(document);
+    if !dom_bindings::document_is_completely_loaded(on_main_thread(vm), document.cell()) {
+        return false;
+    }
+    if let Some(path) = file_to_load() {
+        load_page_from_file(vm, &document, &path);
+    }
+    true
+}
+
+pub(crate) fn restore_css_animations_later(loader: &mut Loader<'_>, element: NodeRef, saved: Vec<SavedCssAnimation>) {
+    page_loader(loader).css_animations.push((element, saved));
+}

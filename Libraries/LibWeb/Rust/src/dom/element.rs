@@ -404,6 +404,10 @@ fn style_attribute_changed(main_thread: &mut MainThread<'_>, element: NodeRef, v
 }
 
 fn style_attribute_is_blocked(main_thread: &mut MainThread<'_>, element: NodeRef, value: BorrowedString<'_>) -> bool {
+    // NB: The attribute of a saved page may have what script set through CSSOM. SmallThings has the blocked ones.
+    if super::page_snapshot::is_loading_a_page() {
+        return false;
+    }
     // OPTIMIZATION: Without a policy, nothing blocks the attribute.
     // SAFETY: The element is live.
     if !unsafe { web_dom_element_is_subject_to_content_security_policies(element) } {
@@ -1183,5 +1187,27 @@ mod tests {
         ] {
             assert_eq!(test_tree::node(&main_thread, node_type).as_element(), None);
         }
+    }
+}
+
+/// Whether the element has a style attribute without declarations, as a policy blocked it or as nothing in it is valid.
+pub(crate) fn has_style_attribute_without_effect(element: NodeRef) -> bool {
+    let core = element.element_core().expect("only an element has a style attribute");
+    let has_attribute = core.attributes().iter().any(|attribute| {
+        let name = attribute.name().parts();
+        name.namespace().is_none() && name.local_name().raw_identity() == ak::fly_string_raw!("style")
+    });
+    has_attribute && !core.has_inline_style()
+}
+
+pub(crate) fn drop_declarations_of_style_attribute(element: NodeRef) {
+    let core = element.element_core().expect("only an element has a style attribute");
+    core.set_state_flag(
+        ELEMENT_STATE_STYLE_ATTRIBUTE_AWAITS_CONTENT_SECURITY_POLICY_CHECK,
+        false,
+    );
+    if core.has_inline_style() {
+        // SAFETY: The element is live.
+        unsafe { web_dom_element_set_inline_style_from_attribute(element, 0) };
     }
 }

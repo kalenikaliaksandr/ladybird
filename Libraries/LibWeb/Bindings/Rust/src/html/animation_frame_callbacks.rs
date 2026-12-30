@@ -11,18 +11,20 @@ use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
-use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, Realm, Trace, Vm};
+use libjs_rust::api::{DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, Realm, Trace, Vm};
 use libweb_rust::dom::event_target::EventTargetCell;
 use libweb_rust::html::window_hooks::AnimationFrameSteps;
 
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
+use crate::bindings::global_object::CppWindow;
 use crate::bindings::realm_data::{RealmData, realm_data};
 use crate::bindings::world::on_main_thread;
 use crate::bindings::wrapper::main_world_wrapper;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::html::callback_map::CallbackMap;
 use crate::html::dedicated_worker_global_scope::DedicatedWorkerGlobalScope;
+use crate::snapshot::prelude::*;
 
 unsafe extern "C" {
     fn web_html_run_animation_frame_steps(steps: *mut c_void, now: f64);
@@ -361,5 +363,56 @@ pub extern "C" fn web_html_window_remove_animation_frame_steps(window: &LentCppC
     // SAFETY: C++ lends a live Window.
     if let Some(animation_frame_callbacks) = unsafe { animation_frame_callbacks_if_any(NonNull::from(window).cast()) } {
         animation_frame_callbacks.remove(window.vm(), handle);
+    }
+}
+
+/// The callbacks of requestAnimationFrame() in a page snapshot, by handle, in the order they run.
+#[derive(Snapshot, Trace)]
+pub(crate) struct SavedAnimationFrameCallbacks {
+    #[snapshot("animation frame callback identifier")]
+    identifier: u32,
+    #[snapshot("list of animation frame callbacks")]
+    callbacks: Vec<(u32, CallbackFunction)>,
+}
+
+impl AnimationFrameCallbacks {
+    pub(crate) fn saved(&self, writer: &mut Writer<'_>) -> SavedAnimationFrameCallbacks {
+        let Self {
+            animation_frame_callback_identifier,
+            callbacks,
+            after_callbacks,
+            executing_after_callbacks,
+        } = self;
+        if !after_callbacks.borrow().is_empty() || !executing_after_callbacks.borrow().is_empty() {
+            writer.refuse("steps of the engine that wait for the next frame");
+        }
+        let callbacks = callbacks.borrow();
+        let mut saved = Vec::new();
+        for handle in callbacks.keys() {
+            match callbacks.get(handle) {
+                Some(AnimationFrameCallback::Script(callback)) => saved.push((handle, callback.clone())),
+                _ => writer.refuse("steps of the engine that wait for the next frame"),
+            }
+        }
+        SavedAnimationFrameCallbacks {
+            identifier: animation_frame_callback_identifier.get(),
+            callbacks: saved,
+        }
+    }
+
+    /// Asks for the callbacks of a saved page again.
+    pub(crate) fn restore(vm: &Vm, _: &DeferGc<'_>, window: &CppWindow, saved: SavedAnimationFrameCallbacks) {
+        // SAFETY: The window is live.
+        let callbacks = unsafe { animation_frame_callbacks_of(vm, window.non_null()) };
+        for (handle, callback) in saved.callbacks {
+            callbacks
+                .animation_frame_callback_identifier
+                .set(handle.wrapping_sub(1));
+            // SAFETY: As above.
+            unsafe {
+                request_window_animation_frame(vm, window.non_null(), AnimationFrameCallback::Script(callback));
+            }
+        }
+        callbacks.animation_frame_callback_identifier.set(saved.identifier);
     }
 }

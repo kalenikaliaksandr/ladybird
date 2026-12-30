@@ -13,6 +13,7 @@ use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Ref, Wrappable};
 use crate::bindings::world::BrandedCallContext;
 use crate::html::message_port::MessagePort;
+use crate::snapshot::prelude::*;
 
 // https://html.spec.whatwg.org/multipage/web-messaging.html#messagechannel
 #[derive(Trace)]
@@ -57,5 +58,39 @@ impl MessageChannel {
     pub(crate) fn port2(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<MessagePort>> {
         // The port2 getter steps are to return this's port 2.
         Ok(self.port2)
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/web-messaging.html#message-channels
+#[derive(Snapshot)]
+pub(crate) struct SavedMessageChannel {
+    #[snapshot("port 1")]
+    port1: Ref<MessagePort>,
+    #[snapshot("port 2")]
+    port2: Ref<MessagePort>,
+}
+
+impl SavedInterface for MessageChannel {
+    type Saved = SavedMessageChannel;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self { realm: _, port1, port2 } = self;
+        SavedMessageChannel {
+            port1: *port1,
+            port2: *port2,
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            realm: loader.realm(),
+            port1: saved.port1,
+            port2: saved.port2,
+        })
+    }
+
+    fn after_load(_: crate::bindings::interface::Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
+        Ok(())
     }
 }

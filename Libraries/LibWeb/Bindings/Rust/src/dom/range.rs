@@ -39,7 +39,9 @@ use crate::html::html_insertion::{
     FragmentFastPath, FragmentParserMode, InsertionOptions, fragment_parsing_algorithm_steps,
     get_trusted_type_compliant_input_for_legacy_sink,
 };
+use crate::snapshot::prelude::*;
 use crate::trusted_types::trusted_html::TrustedHTMLOrDOMString;
+use libweb_rust::dom::page_snapshot as dom_snapshot;
 
 #[inline(always)]
 fn check_range_exception(exception: RangeException, argument: u32) -> WebIdlResult<()> {
@@ -511,4 +513,50 @@ pub unsafe extern "C" fn web_dom_range_create(
         (start_container, start_offset),
         (end_container, end_offset),
     ))
+}
+
+/// https://dom.spec.whatwg.org/#concept-range
+#[derive(Snapshot)]
+pub(crate) struct SavedRange {
+    #[snapshot("start node")]
+    start_node: SavedNodeRef,
+    #[snapshot("start offset")]
+    start_offset: u32,
+    #[snapshot("end node")]
+    end_node: SavedNodeRef,
+    #[snapshot("end offset")]
+    end_offset: u32,
+}
+
+impl SavedInterface for Range {
+    type Saved = SavedRange;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let cx = crate::bindings::world::on_main_thread(writer.vm());
+        let ((start_node, start_offset), (end_node, end_offset)) = dom_snapshot::saved_range(cx, self.core.range());
+        SavedRange {
+            start_node: SavedNodeRef(start_node),
+            start_offset,
+            end_node: SavedNodeRef(end_node),
+            end_offset,
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let start = (saved.start_node.0.cell(), saved.start_offset);
+        let end = (saved.end_node.0.cell(), saved.end_offset);
+        Ok(Self {
+            core: new_live_range_core(crate::bindings::world::on_main_thread(loader.vm()), start, end),
+        })
+    }
+
+    fn after_load(this: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Inserting nodes would move a range that is live already.
+        after_insertion(loader, Stage::Elements, move |_| {
+            // SAFETY: The range is live, and holds the core.
+            unsafe { register_live_range(this.as_non_null().cast(), &this.core) };
+            Ok(())
+        });
+        Ok(())
+    }
 }

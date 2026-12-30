@@ -25,7 +25,8 @@
 //! The source code of a script's record is registered with the script registry of its responsible document
 //! (script_registry.rs), which DevTools reads it from.
 
-use crate::bindings::global_object::window_from_global_object;
+use crate::bindings::global_object::realm_window_associated_document;
+use crate::snapshot::prelude::*;
 use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
@@ -41,10 +42,12 @@ use liburl_rust::{BasicParseOptions, RustUrl, Url, basic_parse};
 use crate::bindings::conversions::ToJs;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
+use crate::bindings::environment_settings_object::settings_object_of_realm;
 use crate::bindings::interface::with_temporary_execution_context;
 use crate::bindings::world::with_call_context;
 use crate::css::css_rule::on_main_thread;
 use crate::css::css_style_sheet::{CSSStyleSheet, CSSStyleSheetInit, MediaListOrDOMString};
+use crate::fetch::infrastructure::http::requests::ParserMetadata;
 use crate::html::environments::is_scripting_disabled;
 use crate::html::script_compilation::ScriptCompilation;
 use crate::html::script_fetch_options::ScriptFetchOptions;
@@ -879,4 +882,271 @@ pub extern "C" fn web_html_script_error_to_rethrow_description(script: NonNull<c
     javascript_state_of(script)
         .error_to_rethrow()
         .to_utf16_string_without_side_effects()
+}
+
+unsafe extern "C" {
+    /// The base URL and the filename of an HTML::ClassicScript, strings whose references pass to the caller, and whether
+    /// it has muted errors.
+    fn web_page_snapshot_describe_script(
+        script: *mut c_void,
+        base_url: *mut usize,
+        filename: *mut usize,
+        has_muted_errors: *mut bool,
+    );
+}
+
+/// https://html.spec.whatwg.org/multipage/webappapis.html#classic-script, a cell of C++ and its JavaScript state.
+pub(crate) struct ClassicScriptKind;
+
+impl KindByHand for ClassicScriptKind {
+    const NAME: &'static str = "classic script";
+    const FIELD_COUNT: usize = 3;
+
+    fn fields(fields: &mut Vec<Field>) {
+        fields.push(Field::new("record", Wire::optional(Wire::Reference)));
+        fields.push(Field::new("parse error", Wire::Value));
+        fields.push(Field::new("error to rethrow", Wire::Value));
+    }
+
+    fn write(writer: &mut Writer<'_>, cell: Gc<CellHeader>) {
+        let script: NonNull<c_void> = cell.as_non_null().cast();
+        let state = javascript_state_of(script);
+        let ScriptJavaScriptState {
+            record: _,
+            parse_error,
+            // NB: Only developer tools show it.
+            parse_error_position: _,
+            error_to_rethrow,
+            world_realm,
+            fetch_options,
+        } = &**state;
+        if !writer.is_searching() {
+            let (mut base_url, mut filename, mut has_muted_errors) = (0, 0, false);
+            // SAFETY: The script is live, and the strings that C++ hands over are taken once.
+            let (base_url, filename) = unsafe {
+                web_page_snapshot_describe_script(
+                    script.as_ptr(),
+                    &raw mut base_url,
+                    &raw mut filename,
+                    &raw mut has_muted_errors,
+                );
+                (
+                    Utf16String::from_raw_owned(base_url),
+                    Utf16String::from_raw_owned(filename),
+                )
+            };
+            writer.write_head(|writer| {
+                base_url.write(writer);
+                filename.write(writer);
+                has_muted_errors.write(writer);
+                let ScriptFetchOptions {
+                    cryptographic_nonce,
+                    integrity_metadata,
+                    parser_metadata,
+                    credentials_mode,
+                    referrer_policy,
+                    render_blocking,
+                    fetch_priority,
+                } = &*fetch_options.borrow();
+                cryptographic_nonce.write(writer);
+                integrity_metadata.write(writer);
+                matches!(parser_metadata, ParserMetadata::ParserInserted).write(writer);
+                credentials_mode.write(writer);
+                referrer_policy.write(writer);
+                render_blocking.write(writer);
+                fetch_priority.write(writer);
+            });
+        }
+        if world_realm.get().is_some() {
+            writer.refuse("a script of an extension");
+        }
+        writer.enter_field("record");
+        writer.write_optional_reference(state.script_record().map(Gc::upcast));
+        writer.enter_field("parse error");
+        writer.write_value(parse_error.get());
+        writer.enter_field("error to rethrow");
+        writer.write_value(error_to_rethrow.get());
+    }
+
+    fn make(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
+        fn next<T: SnapshotField>(loader: &mut Loader<'_>) -> Result<T, Refusal> {
+            T::read(loader, &T::wire())
+        }
+        let base_url = next::<Utf16String>(loader)?;
+        let base_url = basic_parse(&crate::snapshot::to_utf8(&base_url), BasicParseOptions::new())
+            .ok_or_else(|| Refusal::damaged("the base URL of a script is none"))?;
+        let filename = next(loader)?;
+        let has_muted_errors = next(loader)?;
+        let options = ScriptFetchOptions {
+            cryptographic_nonce: next(loader)?,
+            integrity_metadata: next(loader)?,
+            parser_metadata: match next(loader)? {
+                true => ParserMetadata::ParserInserted,
+                false => ParserMetadata::NotParserInserted,
+            },
+            credentials_mode: next(loader)?,
+            referrer_policy: next(loader)?,
+            render_blocking: next(loader)?,
+            fetch_priority: next(loader)?,
+        };
+        let settings = settings_object_of_realm(loader.vm(), loader.realm());
+        let script = NewScript::classic(
+            loader.vm(),
+            filename,
+            &settings,
+            &base_url,
+            options,
+            has_muted_errors,
+            None,
+        );
+        // SAFETY: The script is a live cell.
+        Ok(unsafe { Gc::from_non_null(script.script.non_null().cast()) })
+    }
+
+    fn read_field(cell: Gc<CellHeader>, index: usize, loader: &mut Loader<'_>, _: &Wire) -> Result<(), Refusal> {
+        let state = javascript_state_of(cell.as_non_null().cast());
+        match index {
+            0 => {
+                if let Some(record) = loader.read_optional_reference()? {
+                    let record = record
+                        .downcast::<Script>()
+                        .ok_or_else(|| Refusal::damaged("the record of a script is none"))?;
+                    state.record.set(ScriptOrModule::Script(record));
+                }
+            }
+            1 => state.parse_error.set(loader.read_value()?),
+            _ => state.error_to_rethrow.set(loader.read_value()?),
+        }
+        Ok(())
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/webappapis.html#module-script, a cell of C++ and its JavaScript state.
+pub(crate) struct ModuleScriptKind;
+
+impl KindByHand for ModuleScriptKind {
+    const NAME: &'static str = "module script";
+    const FIELD_COUNT: usize = 3;
+
+    fn fields(fields: &mut Vec<Field>) {
+        fields.push(Field::new("record", Wire::optional(Wire::Reference)));
+        fields.push(Field::new("parse error", Wire::Value));
+        fields.push(Field::new("error to rethrow", Wire::Value));
+    }
+
+    fn write(writer: &mut Writer<'_>, cell: Gc<CellHeader>) {
+        let script: NonNull<c_void> = cell.as_non_null().cast();
+        let state = javascript_state_of(script);
+        let ScriptJavaScriptState {
+            record: _,
+            parse_error,
+            // NB: Only developer tools show it.
+            parse_error_position: _,
+            error_to_rethrow,
+            world_realm,
+            fetch_options,
+        } = &**state;
+        if !writer.is_searching() {
+            let (mut base_url, mut filename, mut has_muted_errors) = (0, 0, false);
+            // SAFETY: The script is live, and the strings that C++ hands over are taken once.
+            let (base_url, filename) = unsafe {
+                web_page_snapshot_describe_script(
+                    script.as_ptr(),
+                    &raw mut base_url,
+                    &raw mut filename,
+                    &raw mut has_muted_errors,
+                );
+                (
+                    Utf16String::from_raw_owned(base_url),
+                    Utf16String::from_raw_owned(filename),
+                )
+            };
+            writer.write_head(|writer| {
+                base_url.write(writer);
+                filename.write(writer);
+                has_muted_errors.write(writer);
+                let ScriptFetchOptions {
+                    cryptographic_nonce,
+                    integrity_metadata,
+                    parser_metadata,
+                    credentials_mode,
+                    referrer_policy,
+                    render_blocking,
+                    fetch_priority,
+                } = &*fetch_options.borrow();
+                cryptographic_nonce.write(writer);
+                integrity_metadata.write(writer);
+                matches!(parser_metadata, ParserMetadata::ParserInserted).write(writer);
+                credentials_mode.write(writer);
+                referrer_policy.write(writer);
+                render_blocking.write(writer);
+                fetch_priority.write(writer);
+            });
+        }
+        if world_realm.get().is_some() {
+            writer.refuse("a script of an extension");
+        }
+        writer.enter_field("record");
+        writer.write_optional_reference(state.module_record().map(Gc::upcast));
+        writer.enter_field("parse error");
+        writer.write_value(parse_error.get());
+        writer.enter_field("error to rethrow");
+        writer.write_value(error_to_rethrow.get());
+    }
+
+    fn make(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
+        fn next<T: SnapshotField>(loader: &mut Loader<'_>) -> Result<T, Refusal> {
+            T::read(loader, &T::wire())
+        }
+        let base_url = next::<Utf16String>(loader)?;
+        let base_url = basic_parse(&crate::snapshot::to_utf8(&base_url), BasicParseOptions::new())
+            .ok_or_else(|| Refusal::damaged("the base URL of a script is none"))?;
+        let filename = next(loader)?;
+        let _: bool = next(loader)?;
+        let options = ScriptFetchOptions {
+            cryptographic_nonce: next(loader)?,
+            integrity_metadata: next(loader)?,
+            parser_metadata: match next(loader)? {
+                true => ParserMetadata::ParserInserted,
+                false => ParserMetadata::NotParserInserted,
+            },
+            credentials_mode: next(loader)?,
+            referrer_policy: next(loader)?,
+            render_blocking: next(loader)?,
+            fetch_priority: next(loader)?,
+        };
+        let settings = settings_object_of_realm(loader.vm(), loader.realm());
+        let script = NewScript::module(loader.vm(), filename, &settings, Some(&base_url), options, None);
+        // SAFETY: The script is a live cell.
+        Ok(unsafe { Gc::from_non_null(script.script.non_null().cast()) })
+    }
+
+    fn read_field(cell: Gc<CellHeader>, index: usize, loader: &mut Loader<'_>, _: &Wire) -> Result<(), Refusal> {
+        let state = javascript_state_of(cell.as_non_null().cast());
+        match index {
+            0 => {
+                if let Some(record) = loader.read_optional_reference()? {
+                    let record = record
+                        .downcast::<libjs_rust::api::SourceTextModule>()
+                        .ok_or_else(|| Refusal::damaged("the record of a script is none"))?;
+                    state.record.set(ScriptOrModule::Module(record.upcast()));
+                }
+            }
+            1 => state.parse_error.set(loader.read_value()?),
+            _ => state.error_to_rethrow.set(loader.read_value()?),
+        }
+        Ok(())
+    }
+}
+
+/// The realm of the settings object of a script, for a page snapshot.
+pub(crate) fn realm_of_script(script: NonNull<c_void>) -> Gc<Realm> {
+    let state = javascript_state_of(script);
+    match state.record.get() {
+        ScriptOrModule::Script(record) => record.realm(),
+        ScriptOrModule::Module(record) => record.realm(),
+        ScriptOrModule::Empty => Vm::of_this_thread()
+            .current_realm()
+            .expect("a realm to compare with is entered"),
+    }
 }

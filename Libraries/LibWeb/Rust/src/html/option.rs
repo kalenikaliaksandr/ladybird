@@ -157,7 +157,7 @@ pub(crate) fn selectedness_update_index(option: NodeRef) -> u64 {
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#concept-option-dirtiness
 #[inline(always)]
-fn dirtiness(option: NodeRef) -> bool {
+pub(crate) fn dirtiness(option: NodeRef) -> bool {
     class_state(option) & OPTION_DIRTINESS != 0
 }
 

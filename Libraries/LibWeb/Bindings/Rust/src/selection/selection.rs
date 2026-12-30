@@ -32,6 +32,8 @@ use crate::dom::document::CppDocument;
 use crate::dom::node_iterator::node_of_wrapper;
 use crate::dom::range::{Range, range_exception};
 use crate::dom::static_range::StaticRange;
+use crate::snapshot::prelude::*;
+use libweb_rust::dom::page_snapshot as dom_snapshot;
 
 fn object_of_range(range: &RangeCell) -> Ref<Range> {
     // SAFETY: The range of a selection is a live Range.
@@ -146,6 +148,10 @@ impl Selection {
     }
 
     // https://w3c.github.io/selection-api/#dom-selection-rangecount
+    pub(crate) fn has_range(&self) -> bool {
+        !self.core.is_empty()
+    }
+
     pub(crate) fn range_count(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
         Ok(u32::from(!self.core.is_empty()))
     }
@@ -459,4 +465,72 @@ pub extern "C" fn web_dom_document_create_selection(document: &LentCppCell<cpp_c
         core: SelectionCore::new(document.cell()),
     });
     selection_core::associate_with_document(on_main_thread(vm), document.cell(), interface_object_ref(selection));
+}
+
+/// https://w3c.github.io/selection-api/#selection-interface, which the document of a page has from the start.
+pub(crate) struct SelectionKind;
+
+impl KindByHand for SelectionKind {
+    const NAME: &'static str = "Selection";
+    const FIELD_COUNT: usize = 2;
+
+    fn fields(fields: &mut Vec<Field>) {
+        fields.push(Field::new("range", Wire::optional(Wire::Reference)));
+        fields.push(Field::new("direction", Wire::Bytes));
+    }
+
+    fn write(writer: &mut Writer<'_>, cell: Gc<CellHeader>) {
+        // SAFETY: The kind is that of selections.
+        let selection: Ref<Selection> = unsafe { cell.cast_unchecked() };
+        let (range, has_composed_range, direction) = dom_snapshot::saved_selection(&selection.core);
+        if has_composed_range {
+            writer.refuse("a selection across shadow trees");
+        }
+        writer.write_optional_reference(range.map(|range| {
+            // SAFETY: The selection keeps its range alive.
+            unsafe { libjs_rust::api::Gc::from_non_null(range.cast()) }
+        }));
+        writer.write_bytes(direction.as_bytes());
+    }
+
+    fn make(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
+        let document = document_of_page(loader);
+        let selection =
+            dom_snapshot::selection_of(crate::bindings::world::on_main_thread(loader.vm()), document.cell())
+                .ok_or_else(|| Refusal::new("the new document has no selection"))?;
+        // SAFETY: The selection is a live cell.
+        Ok(unsafe { libjs_rust::api::Gc::from_non_null(selection.cast()) })
+    }
+
+    fn read_field(cell: Gc<CellHeader>, index: usize, loader: &mut Loader<'_>, _: &Wire) -> Result<(), Refusal> {
+        // SAFETY: The kind is that of selections.
+        let selection: Ref<Selection> = unsafe { cell.cast_unchecked() };
+        if index == 0 {
+            let range = loader.read_optional_reference()?;
+            after_insertion(loader, Stage::Interaction, move |loader| {
+                let range = range.map(|range| range.as_non_null().cast());
+                dom_snapshot::restore_selection_range(
+                    crate::bindings::world::on_main_thread(loader.vm()),
+                    &selection.core,
+                    range,
+                );
+                Ok(())
+            });
+        } else {
+            let direction = String::from_utf8_lossy(loader.read_bytes()?).into_owned();
+            if !dom_snapshot::restore_selection_direction(&selection.core, &direction) {
+                return Err(Refusal::unknown_choice("direction of a selection", &direction));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Selection {
+    pub(crate) fn realm_for_snapshot(&self) -> libjs_rust::api::Gc<libjs_rust::api::Realm> {
+        // SAFETY: The document of a selection is live.
+        let document =
+            unsafe { crate::dom::document::CppDocument::from_raw(selection_core::document_cell(&self.core).as_ptr()) };
+        document.relevant_settings_object().realm()
+    }
 }

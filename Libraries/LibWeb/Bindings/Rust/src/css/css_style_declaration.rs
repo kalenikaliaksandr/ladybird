@@ -596,3 +596,15 @@ impl CSSStyleDeclaration {
         Ok(self.parent_rule_object())
     }
 }
+
+impl CSSStyleDeclaration {
+    /// The element whose inline style this is, for a page snapshot.
+    pub(crate) fn node_of_snapshot(&self) -> Option<libweb_rust::dom::node_ref::NodeRef> {
+        match self {
+            Self::Declared(declared) => {
+                crate::snapshot::nodes::as_node(crate::snapshot::nodes::cell_of(declared.owner_node()?))
+            }
+            Self::Computed(_) | Self::Descriptors(..) => None,
+        }
+    }
+}

@@ -21,6 +21,7 @@ use crate::navigation_timing::performance_navigation_timing::PerformanceNavigati
 use crate::paint_timing::performance_paint_timing::PerformancePaintTiming;
 use crate::performance_timeline::performance_observer::PerformanceObserverInit;
 use crate::resource_timing::performance_resource_timing::PerformanceResourceTiming;
+use crate::snapshot::prelude::*;
 use crate::user_timing::performance_mark::PerformanceMark;
 use crate::user_timing::performance_measure::PerformanceMeasure;
 
@@ -220,4 +221,39 @@ pub(crate) fn filter_buffer_by_name_and_type<'vm>(
 
     // 4. Return result.
     result
+}
+
+/// https://w3c.github.io/performance-timeline/#dom-performanceentry
+#[derive(Snapshot)]
+pub(crate) struct SavedPerformanceEntry {
+    #[snapshot("name")]
+    name: Utf16String,
+    #[snapshot("entry type")]
+    entry_type: Utf16String,
+    #[snapshot("start time")]
+    start_time: f64,
+    #[snapshot("duration")]
+    duration: f64,
+}
+
+impl PerformanceEntry {
+    pub(crate) fn saved(&self) -> SavedPerformanceEntry {
+        let Self {
+            name,
+            entry_type,
+            start_time,
+            duration,
+            object: _,
+        } = self;
+        SavedPerformanceEntry {
+            name: name.clone(),
+            entry_type: entry_type.clone(),
+            start_time: *start_time,
+            duration: *duration,
+        }
+    }
+
+    pub(crate) fn of_saved(saved: SavedPerformanceEntry) -> Self {
+        Self::new(saved.name, saved.entry_type, saved.start_time, saved.duration)
+    }
 }

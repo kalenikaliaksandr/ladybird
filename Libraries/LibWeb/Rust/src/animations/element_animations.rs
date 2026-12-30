@@ -352,6 +352,12 @@ impl ElementAnimations {
         }
     }
 
+    pub(crate) fn has_running_transitions(&self) -> bool {
+        self.owners
+            .iter()
+            .any(|owner| owner.transitions.iter().any(super::page_snapshot::is_under_way))
+    }
+
     pub(crate) fn has_css_animations_or_transitions(&self) -> bool {
         self.has_css_defined_animations || self.owners.iter().any(|owner| !owner.transitions.is_empty())
     }

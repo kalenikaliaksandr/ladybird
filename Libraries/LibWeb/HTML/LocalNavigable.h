@@ -249,6 +249,8 @@ public:
     void clamp_viewport_scroll_offset();
     // The viewport's part of storing a scroll offset of it, which answers whether the offset moved the viewport.
     bool store_viewport_scroll_offset(DOM::Document&, CSSPixelPoint);
+    // For the document of a loaded page, which was scrolled there before it was saved, so that no event says it again.
+    void restore_viewport_scroll_offset(CSSPixelPoint scroll_offset) { m_viewport_scroll_offset = scroll_offset; }
     bool store_scroll_offset(Web::AsyncScrollNodeStableID, CSSPixelPoint, Painting::CompositorScrollRequest);
     // The scrolls of the boxes of this navigable, a cell of Bindings/Rust/src/html/navigable_scrolling.
     GC::ForeignCell& scrolling();

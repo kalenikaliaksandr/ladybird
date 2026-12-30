@@ -24,7 +24,7 @@ use super::font_computer::disconnect_font_faces_in_sheet;
 use super::media_list::MediaList;
 use super::style_sheet::StyleSheet;
 use crate::bindings::conversions::UsvString;
-use crate::bindings::global_object::window_from_global_object;
+use crate::bindings::global_object::{realm_window_associated_document, window_from_global_object};
 use crate::bindings::interface::{
     Ref, Wrappable, allocate, inherits, interface_cell, interface_object_ref, realm_of_node_document,
     with_temporary_execution_context_and_callbacks,
@@ -33,7 +33,12 @@ use crate::bindings::promise::deferred_invoke;
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::StoredPromise;
 use crate::bindings::{Exception, WebIdlResult};
+use crate::css::link_style::sheet_of;
 use crate::dom::document::CppDocument;
+use crate::fetch::request::ReferrerPolicy;
+use crate::snapshot::prelude::*;
+use libweb_rust::dom::node_ref::NodeRef;
+use libweb_rust::dom::page_snapshot::{self as dom_snapshot, SavedSheet};
 
 /// The union (MediaList or DOMString) of CSSStyleSheetInit.
 pub(crate) enum MediaListOrDOMString {
@@ -440,5 +445,144 @@ impl CSSStyleSheet {
     pub(crate) fn remove_rule(&self, cx: &BrandedCallContext<'_>, index: Option<u32>) -> WebIdlResult<()> {
         // The removeRule(index) method must run the same steps as deleteRule().
         self.delete_rule(cx, index.unwrap_or(0))
+    }
+}
+
+impl CSSStyleSheet {
+    /// A text that the rules of the sheet can be parsed from: the source text, or what the rules serialize to if script
+    /// changed them.
+    pub(crate) fn text_for_snapshot(&self, writer: &mut Writer<'_>) -> Utf16String {
+        if let Some(text) = self.native().unchanged_source_text() {
+            return text;
+        }
+        let vm = writer.vm();
+        let texts = |sheet: &Self| -> Vec<Utf16String> {
+            let rules = sheet.rule_list(vm);
+            (0..rules.native_length())
+                .map(|index| rules.rule_at(vm, index).serialized(vm))
+                .collect()
+        };
+        let rules = texts(self);
+        let mut text = RuleText::default();
+        for rule in &rules {
+            text.push(rule);
+            text.push_str("\n");
+        }
+        let text = text.finish();
+        let options = CSSStyleSheetInit {
+            base_url: None,
+            media: MediaListOrDOMString::DOMString(Utf16String::default()),
+            disabled: false,
+        };
+        let copy = Self::create_constructed(
+            on_main_thread(),
+            realm_window_associated_document(writer.realm()),
+            options,
+        );
+        let is_same = copy.is_ok_and(|copy| {
+            copy.set_rules_from_text(vm, on_main_thread(), text.clone());
+            texts(&copy) == rules
+        });
+        if !is_same {
+            writer.refuse("a style sheet changed by script whose rules do not survive their serialization");
+        }
+        text
+    }
+
+    /// The node that the sheet is the sheet of.
+    pub(crate) fn owner_of_snapshot(&self) -> Option<NodeRef> {
+        // SAFETY: The sheet keeps its owner alive.
+        let owner = unsafe { self.style_sheet.owner_node_of_snapshot(on_main_thread()) }?;
+        crate::snapshot::as_node(crate::snapshot::cell_of(owner))
+    }
+}
+
+/// Style sheets, all of whose state is in the head, as what is about a sheet needs one when it is made.
+pub(crate) struct StyleSheetKind;
+
+impl KindByHand for StyleSheetKind {
+    const NAME: &'static str = "CSSStyleSheet";
+    const FIELD_COUNT: usize = 0;
+
+    fn fields(_: &mut Vec<Field>) {}
+
+    fn write(writer: &mut Writer<'_>, cell: Gc<CellHeader>) {
+        // SAFETY: The kind is that of style sheets.
+        let sheet: Ref<CSSStyleSheet> = unsafe { cell.cast_unchecked() };
+        let native = sheet.native();
+        let is_constructed = native.flag(NativeStyleSheetFlag::Constructed);
+        let owner = if is_constructed {
+            None
+        } else {
+            sheet.owner_of_snapshot()
+        };
+        let is_sheet_of_owner = |owner: NodeRef| sheet_of(on_main_thread(), owner.cell()) == Some(sheet);
+        if !is_constructed && !owner.is_some_and(is_sheet_of_owner) {
+            writer.refuse("CSSStyleSheet: one that its element has no more, or that a rule imports");
+        }
+        if native.flag(NativeStyleSheetFlag::DisallowModification) {
+            writer.refuse("CSSStyleSheet: replace() is still under way");
+        }
+        let owner_cell = owner.map(|owner| crate::snapshot::cell_of(owner.cell()));
+        if writer.is_searching() {
+            writer.enter_field("ownerNode");
+            writer.write_optional_reference(owner_cell);
+            return;
+        }
+        let SavedSheet {
+            location,
+            base_url,
+            fetched_referrer_policy,
+            media_text,
+            flags,
+        } = match dom_snapshot::saved_sheet(native) {
+            Ok(saved) => saved,
+            Err(what) => {
+                writer.refuse(what);
+                return;
+            }
+        };
+        let text = sheet.text_for_snapshot(writer);
+        let is_text_of_owner = location.is_none()
+            && owner.is_some_and(|owner| dom_snapshot::child_text(on_main_thread(), owner.cell()) == text);
+        writer.write_head(|writer| {
+            writer.write_optional_reference(owner_cell);
+            location.write(writer);
+            base_url.write(writer);
+            media_text.write(writer);
+            flags.write(writer);
+            (!is_text_of_owner).then_some(text).write(writer);
+        });
+    }
+
+    fn make(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
+        fn next<T: SnapshotField>(loader: &mut Loader<'_>) -> Result<T, Refusal> {
+            T::read(loader, &T::wire())
+        }
+        let owner = loader.read_optional_reference()?;
+        let saved = SavedSheet {
+            location: next(loader)?,
+            base_url: next(loader)?,
+            media_text: next(loader)?,
+            flags: next(loader)?,
+        };
+        let text: Option<Utf16String> = next(loader)?;
+        let bad_url = || Refusal::damaged("the URL of a style sheet is none");
+        let Some(owner) = owner else {
+            let document = realm_window_associated_document(loader.realm());
+            let sheet =
+                CSSStyleSheet::create_constructed(on_main_thread(), document, options).map_err(|_| bad_url())?;
+            sheet.set_rules_from_text(loader.vm(), on_main_thread(), text.unwrap_or_default());
+            return Ok(sheet.upcast());
+        };
+        let owner =
+            crate::snapshot::as_node(owner).ok_or_else(|| Refusal::damaged("the owner of a sheet is no node"))?;
+        let text = text.unwrap_or_else(|| dom_snapshot::child_text(on_main_thread(), owner.cell()));
+        let sheet = dom_snapshot::make_sheet(on_main_thread(), owner.cell(), &saved, &text).ok_or_else(bad_url)?;
+        Ok(CSSStyleSheet::of_native(loader.vm(), &sheet).upcast())
+    }
+
+    fn read_field(_: Gc<CellHeader>, _: usize, _: &mut Loader<'_>, _: &Wire) -> Result<(), Refusal> {
+        Ok(())
     }
 }

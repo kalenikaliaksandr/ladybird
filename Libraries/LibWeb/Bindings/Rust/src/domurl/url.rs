@@ -25,6 +25,7 @@ use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::file_api::blob::AnyBlob;
 use crate::media_source_extensions::media_source::AnyMediaSource;
+use crate::snapshot::prelude::*;
 
 unsafe extern "C" {
     /// Adds an entry to the blob URL store for the Blob or File whose cell the call borrows, and returns the URL as a
@@ -473,6 +474,44 @@ impl URL {
         // 3. Set this's URL's fragment to the empty string.
         // 4. Basic URL parse input with this's URL as url and fragment state as state override.
         url.parse_and_set_fragment(input);
+        Ok(())
+    }
+}
+
+/// https://url.spec.whatwg.org/#url-class
+#[derive(Snapshot)]
+pub(crate) struct SavedURL {
+    #[snapshot("URL")]
+    url: Utf16String,
+    #[snapshot("query object")]
+    query: Option<Ref<URLSearchParams>>,
+}
+
+impl SavedInterface for URL {
+    type Saved = SavedURL;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            url,
+            serialized: _,
+            query,
+        } = self;
+        SavedURL {
+            url: Utf16String::from_utf8(&String::from_utf8_lossy(url.borrow().serialize_bytes())),
+            query: query.get(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let url = parse_api_url(UsvString::from_utf16_string(&saved.url), None)
+            .ok_or_else(|| Refusal::damaged("a URL is none"))?;
+        let this = Self::initialize(url);
+        this.query.set(saved.query);
+        Ok(this)
+    }
+
+    fn after_load(_: crate::bindings::interface::Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
         Ok(())
     }
 }

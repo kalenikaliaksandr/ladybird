@@ -60,6 +60,7 @@ class Snapshot:
         self.kinds = {}
         self.meaning = {}
         self.fields = {}
+        self.realms = {}
         self.heads = {}
         self.records = {}
         for index in range(reader.number()):
@@ -69,6 +70,12 @@ class Snapshot:
             reader.number()
             self.fields[name] = reader.fields()
             reader.number()
+            # How many cells in a row are of which realm.
+            start = reader.offset
+            for _ in range(reader.number()):
+                reader.number()
+                reader.number()
+            self.realms[name] = memoryview(self.data)[start : reader.offset]
             self.heads[name] = reader.block()
             self.records[name] = reader.block()
         for _ in range(reader.number()):
@@ -120,6 +127,26 @@ class StateTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), expected)
         return page
+
+    def test_realms_of_cells(self):
+        page = self.save("var o = {};")
+        realms = page.realms["Object"]
+        self.assertEqual((realms[0], realms[2]), (1, 0))
+        realms[2] = 7
+        self.refuse(page, "a reference is out of bounds")
+        page = self.save("var o = {};")
+        page.realms["Object"][1] += 1
+        self.refuse(page, "cells")
+
+    def test_direct_eval_in_a_class(self):
+        self.check_restored(
+            """
+class C { #x = eval("() => new.target"); #y = eval("() => this.#x"); x() { return this.#x(); } y() { return this.#y() === this.#x; } }
+var c = new C();
+""",
+            "c.x() === undefined && c.y()",
+            "true",
+        )
 
     def test_array_prototype_length(self):
         self.check_restored("Array.prototype.length = 5;", "Array.prototype.length", "5")

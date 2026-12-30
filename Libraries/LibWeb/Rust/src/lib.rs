@@ -70,6 +70,7 @@ pub mod webdriver;
 // What libweb_bindings_rust, whose interfaces are implemented in Rust, uses of this crate.
 pub use animations::animation::AnimationRecordRef;
 pub use animations::bindings_api as web_animations;
+pub use animations::page_snapshot as animation_snapshot;
 pub use css::custom_property_registration;
 pub use css::declaration_block::{
     CssomDeclarationContext, DeclarationBlock as NativeDeclarationBlock, SharedDeclarationBlock,

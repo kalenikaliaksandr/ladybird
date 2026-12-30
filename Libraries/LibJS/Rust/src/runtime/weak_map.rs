@@ -119,7 +119,7 @@ impl WeakMap {
 
     #[allow(clippy::unnecessary_wraps, reason = "what runs after a load may refuse")]
     fn register_loaded(&self, loader: &mut Loader<'_>) -> Result<(), Refusal> {
-        WeakMap::initialize(self, loader.vm(), loader.js().realm);
+        WeakMap::initialize(self, loader.vm(), loader.realm());
         Ok(())
     }
 

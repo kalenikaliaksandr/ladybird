@@ -664,6 +664,10 @@ pub(crate) struct WheelSettled {
 }
 
 impl WaitForAllCallbacks for WheelSettled {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
     fn success(&self, vm: &Vm) {
         let Self { answer } = *self;
         answer.resolve(vm, Value::UNDEFINED);

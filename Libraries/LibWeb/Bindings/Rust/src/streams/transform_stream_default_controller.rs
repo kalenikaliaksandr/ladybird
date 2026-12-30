@@ -15,6 +15,7 @@ use crate::bindings::promise::exception_value;
 use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
 use crate::bindings::{Exception, WebIdlResult};
+use crate::snapshot::prelude::*;
 use crate::streams::algorithms::{CancelAlgorithm, FlushAlgorithm, TransformAlgorithm};
 use crate::streams::readable_stream_default_controller::{
     readable_stream_default_controller_can_close_or_enqueue, readable_stream_default_controller_close,
@@ -354,8 +355,9 @@ pub(crate) fn transform_stream_default_controller_terminate(
 }
 
 /// When transformPromise settles in TransformStreamDefaultControllerPerformTransform, https://streams.spec.whatwg.org/#transform-stream-default-controller-perform-transform
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct TransformSettled {
+    #[snapshot("controller")]
     controller: Ref<TransformStreamDefaultController>,
 }
 

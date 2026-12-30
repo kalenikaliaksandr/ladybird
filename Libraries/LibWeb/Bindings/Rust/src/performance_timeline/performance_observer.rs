@@ -23,6 +23,7 @@ use crate::performance_timeline::entry_types::supported_entry_types;
 use crate::performance_timeline::performance_entry::AnyPerformanceEntry;
 use crate::performance_timeline::performance_observer_entry_list::PerformanceObserverEntryList;
 use crate::performance_timeline::performance_timeline::PerformanceTimeline;
+use crate::snapshot::prelude::*;
 
 // https://w3c.github.io/performance-timeline/#dom-performanceobserverinit
 #[derive(Clone, Default)]
@@ -349,5 +350,109 @@ impl PerformanceObserver {
             );
             Ok(())
         })
+    }
+}
+
+/// https://w3c.github.io/performance-timeline/#dictdef-performanceobserverinit
+#[derive(Snapshot)]
+struct SavedOptions {
+    #[snapshot("entryTypes")]
+    entry_types: Option<Vec<Utf16String>>,
+    #[snapshot("type")]
+    r#type: Option<Utf16String>,
+    #[snapshot("buffered")]
+    buffered: Option<bool>,
+    #[snapshot("durationThreshold")]
+    duration_threshold: Option<f64>,
+}
+
+/// https://w3c.github.io/performance-timeline/#dom-performanceobserver
+#[derive(Snapshot)]
+pub(crate) struct SavedPerformanceObserver {
+    #[snapshot("observer callback")]
+    callback: CallbackFunction,
+    #[snapshot("observer type")]
+    observer_type: ObserverType,
+    #[snapshot("requires dropped entries")]
+    requires_dropped_entries: bool,
+    #[snapshot("options list")]
+    options_list: Vec<SavedOptions>,
+}
+
+named_values!(ObserverType {
+    ObserverType::Undefined => "undefined",
+    ObserverType::Single => "single",
+    ObserverType::Multiple => "multiple",
+});
+
+impl PerformanceObserver {
+    /// Whether the global object of the observer has it registered, which keeps it alive.
+    pub(crate) fn is_registered(this: Ref<Self>) -> bool {
+        PerformanceTimeline::of(Vm::of_this_thread(), this.realm).has_registered_performance_observer(this)
+    }
+}
+
+impl SavedInterface for PerformanceObserver {
+    type Saved = SavedPerformanceObserver;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            realm: _,
+            callback,
+            observer_buffer,
+            observer_type,
+            requires_dropped_entries,
+            options_list,
+        } = self;
+        if !observer_buffer.borrow().is_empty() {
+            writer.refuse("entries of a PerformanceObserver that are still to be delivered");
+        }
+        let options = options_list.borrow();
+        let options = options.iter().map(|options| {
+            let PerformanceObserverInit {
+                entry_types,
+                r#type,
+                // NB: The buffered entries have been delivered.
+                buffered,
+                duration_threshold,
+            } = options;
+            SavedOptions {
+                entry_types: entry_types.clone(),
+                r#type: r#type.clone(),
+                buffered: *buffered,
+                duration_threshold: *duration_threshold,
+            }
+        });
+        SavedPerformanceObserver {
+            callback: callback.clone(),
+            observer_type: observer_type.get(),
+            requires_dropped_entries: requires_dropped_entries.get(),
+            options_list: options.collect(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let options = saved.options_list.into_iter().map(|options| PerformanceObserverInit {
+            entry_types: options.entry_types,
+            r#type: options.r#type,
+            buffered: options.buffered,
+            duration_threshold: options.duration_threshold,
+        });
+        Ok(Self {
+            realm: loader.realm(),
+            callback: saved.callback,
+            observer_buffer: GcRefCell::default(),
+            observer_type: Cell::new(saved.observer_type),
+            requires_dropped_entries: Cell::new(saved.requires_dropped_entries),
+            options_list: RefCell::new(options.collect()),
+        })
+    }
+
+    fn after_load(this: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: disconnect() empties the options list, and nothing else does.
+        if !this.options_list.borrow().is_empty() {
+            PerformanceTimeline::of(loader.vm(), this.realm).register_performance_observer(loader.vm(), this);
+        }
+        Ok(())
     }
 }

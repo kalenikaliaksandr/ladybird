@@ -217,6 +217,9 @@ libsnapshot_rust::state_bits! {
         pub(super) IMAGE_SHOWS_AT_NATURAL_SIZE = 3, saved "shown at natural size";
         /// Whether the img element was inserted into the picture element that is its parent.
         pub(super) IMAGE_IS_CHILD_OF_PICTURE = 4, made_again "from the parent picture element";
+        /// Whether the page has had the event for the image that the img element is loading, as it was saved with the image. A
+        /// saved page has no images, so they load again.
+        IMAGE_LOADS_AGAIN_IN_SILENCE = 5, made_again "loading sets it for an image whose event the page has had";
     }
 }
 
@@ -551,6 +554,9 @@ impl Image<'_> {
     /// Tells paint timing that `request` became completely available and fires an event named load at the img element.
     fn fire_load_event(self, main_thread: &mut MainThread<'_>, request: &ImageRequest) {
         self.process_an_image_that_finished_loading(main_thread, request);
+        if self.take_silence() {
+            return;
+        }
         fire_an_event(main_thread, self.img, LOAD, 0);
     }
 
@@ -576,7 +582,16 @@ impl Image<'_> {
         (image_hooks::hooks(main_thread).restart_the_animation)(image_data);
     }
 
+    fn take_silence(self) -> bool {
+        let is_silent = self.core.has(IMAGE_LOADS_AGAIN_IN_SILENCE);
+        self.core.set(IMAGE_LOADS_AGAIN_IN_SILENCE, false);
+        is_silent
+    }
+
     fn fire_error_event(self, main_thread: &mut MainThread<'_>) {
+        if self.take_silence() {
+            return;
+        }
         fire_an_event(main_thread, self.img, ERROR, 0);
     }
 
@@ -1967,6 +1982,10 @@ pub fn referrer_policy_attribute_state(value: Option<Utf16StringUnits<'_>>) -> u
 /// IMAGE_CONTINUATION_* `flags`.
 /// https://html.spec.whatwg.org/multipage/images.html#relevant-mutations
 pub(super) fn update_the_image_data_for_relevant_mutation(main_thread: &mut MainThread<'_>, img: NodeRef, flags: u8) {
+    // NB: What a page changes itself, it hears of.
+    if !crate::dom::page_snapshot::is_loading_a_page() {
+        image_of(img).core.set(IMAGE_LOADS_AGAIN_IN_SILENCE, false);
+    }
     // NB: Step 2 waits for a fully active document, but dimension hints follow DOM changes right away.
     update_dimension_attribute_source(main_thread, img);
     // NB: This selects a source for the viewport as it is, so only another viewport is a change in the environment.
@@ -2425,4 +2444,28 @@ pub unsafe extern "C" fn rust_html_mark_boxes_of_images_associated_with_area(
         false
     });
     repaint
+}
+
+/// Whether an img element has had the event for its image, and whether something is under way that a page snapshot cannot
+/// say.
+pub(crate) fn saved_image(img: NodeRef) -> (bool, Option<&'static str>) {
+    let core = image_core(&img);
+    let is_done = core.current_request.borrow().as_ref().is_some_and(|request| {
+        matches!(
+            request.state(),
+            IMAGE_REQUEST_STATE_COMPLETELY_AVAILABLE | IMAGE_REQUEST_STATE_BROKEN
+        )
+    });
+    let busy = if !core.decodes_waiting_for_lazy_load.borrow().is_empty() {
+        Some("a decode() call that waits for an image")
+    } else if core.pending_request.borrow().is_some() || core.update_that_owes_error_event.get() != 0 && !is_done {
+        Some("an image that changes")
+    } else {
+        None
+    };
+    (is_done, busy)
+}
+
+pub(crate) fn restore_image(img: NodeRef, has_had_its_event: bool) {
+    image_core(&img).set(IMAGE_LOADS_AGAIN_IN_SILENCE, has_had_its_event);
 }

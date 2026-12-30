@@ -519,13 +519,27 @@ fn choice(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<TokenStream2
             |word, _| Err(syn::Error::new_spanned(word, "a variant has a name and nothing else")),
         )?;
         let members: Vec<Member> = variant.fields.members().collect();
-        let names: Vec<String> = members
-            .iter()
-            .map(|member| match member {
+        let mut names: Vec<String> = Vec::new();
+        for (field, member) in variant.fields.iter().zip(&members) {
+            let mut name = match member {
                 Member::Named(ident) => ident.to_string(),
                 Member::Unnamed(index) => index.index.to_string(),
-            })
-            .collect();
+            };
+            for_each_item(
+                &field.attrs,
+                |text| {
+                    name = text.value();
+                    Ok(())
+                },
+                |word, _| {
+                    Err(syn::Error::new_spanned(
+                        word,
+                        "a field of a variant has a name and nothing else",
+                    ))
+                },
+            )?;
+            names.push(name);
+        }
         let types: Vec<&Type> = variant.fields.iter().map(|field| &field.ty).collect();
         let bindings: Vec<_> = (0..members.len()).map(|index| format_ident!("field_{index}")).collect();
         let places = 0..members.len();

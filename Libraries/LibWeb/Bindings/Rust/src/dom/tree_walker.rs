@@ -15,10 +15,14 @@ use libweb_rust::dom::traversal::{self, TraverserCore, TreeWalkerCore, TreeWalke
 
 use super::node_iterator::{NodeFilter, filter_to_js, node_of_wrapper, node_to_js, traverse_with_filter};
 use crate::bindings::WebIdlResult;
+use crate::bindings::callback::CallbackFunction;
 use crate::bindings::conversions::CppInterface;
+use crate::bindings::conversions::to_unsigned_short;
 use crate::bindings::dom_node::DomNode;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::on_main_thread;
+use crate::snapshot::prelude::*;
 
 // https://dom.spec.whatwg.org/#treewalker
 #[derive(Trace)]
@@ -130,5 +134,52 @@ impl TreeWalker {
     // https://dom.spec.whatwg.org/#dom-treewalker-nextnode
     pub(crate) fn next_node(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<CppInterface>> {
         self.traverse(cx, TreeWalkerTraversal::NextNode)
+    }
+}
+
+/// https://dom.spec.whatwg.org/#treewalker
+#[derive(Snapshot)]
+pub(crate) struct SavedTreeWalker {
+    #[snapshot("root")]
+    root: SavedNodeRef,
+    #[snapshot("whatToShow")]
+    what_to_show: u32,
+    #[snapshot("current")]
+    current: SavedNodeRef,
+    #[snapshot("filter")]
+    filter: Option<CallbackFunction>,
+}
+
+impl SavedInterface for TreeWalker {
+    type Saved = SavedTreeWalker;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self { core, filter } = self;
+        let node =
+            |cell| SavedNodeRef(crate::snapshot::as_node(crate::snapshot::cell_of(cell)).expect("a node is one"));
+        SavedTreeWalker {
+            root: node(traversal::traverser_root(core.traverser())),
+            what_to_show: traversal::traverser_what_to_show(core.traverser()),
+            current: node(core.current_node()),
+            filter: filter.as_ref().map(NodeFilter::callback_for_snapshot),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let core =
+            traversal::new_tree_walker_core(on_main_thread(loader.vm()), saved.root.0.cell(), saved.what_to_show);
+        // SAFETY: The node is live, and the loader runs on the main thread.
+        unsafe { core.set_current_node(saved.current.0.cell()) };
+        Ok(Self {
+            core,
+            filter: saved
+                .filter
+                .map(|filter| NodeFilter::from_snapshot(filter, "acceptNode", to_unsigned_short)),
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
+        Ok(())
     }
 }

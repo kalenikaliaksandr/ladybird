@@ -72,7 +72,7 @@ fn property_list_of(writer: &mut Writer<'_>, object: &Object) -> (u32, Slots) {
         properties.push((key.clone(), metadata));
         ControlFlow::Continue(())
     });
-    if shape.realm() != writer.js().realm {
+    if shape.realm() != writer.realm() {
         writer.refuse("an object of another realm");
     }
     let bytes = writer.write_apart(|writer| {
@@ -270,7 +270,7 @@ impl<'a> PropertyListLoader<'a> {
 }
 
 fn root_shape_with_prototype(loader: &Loader<'_>, prototype: Option<Gc<Object>>, flags: u8) -> Gc<Shape> {
-    let (vm, realm) = (loader.vm(), loader.js().realm);
+    let (vm, realm) = (loader.vm(), loader.realm());
     if flags & HAS_PARAMETER_MAP != 0 {
         let root = Shape::create(vm, realm);
         root.set_has_parameter_map();
@@ -502,7 +502,7 @@ unsafe impl SnapshotState for Object {
         );
         let object = Object::new_with_shape(
             class,
-            loader.js().realm.empty_object_shape(),
+            loader.realm().empty_object_shape(),
             if interferes {
                 MayInterfereWithIndexedPropertyAccess::Yes
             } else {
@@ -563,7 +563,7 @@ pub const OBJECT: Kind = Kind {
         let count = loader
             .read_index()?
             .min(MAX_TRANSITIONS_BEFORE_CONVERTING_TO_DICTIONARY);
-        let shape = loader.js().realm.empty_object_shape();
+        let shape = loader.realm().empty_object_shape();
         Ok(Object::create_with_premade_shape_and_reserve(loader.vm(), shape, count)
             .as_non_null()
             .cast())
@@ -621,7 +621,7 @@ pub const ARRAY: Kind = Kind {
             .intrinsics()
             .new_array_shape_if_created()
             .expect("a new realm has the shape of arrays");
-        Ok(Array::create_with_premade_shape(loader.vm(), loader.js().realm, shape)
+        Ok(Array::create_with_premade_shape(loader.vm(), loader.realm(), shape)
             .as_non_null()
             .cast())
     },

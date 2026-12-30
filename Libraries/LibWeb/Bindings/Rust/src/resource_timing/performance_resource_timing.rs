@@ -16,14 +16,18 @@ use libjs_rust::api::{Gc, MarkedVec, Realm, Trace, Vm};
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::{ByteString, FrozenArray};
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
+use crate::bindings::environment_settings_object::settings_object_of_realm;
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
 use crate::bindings::interface::{Wrappable, allocate, inherits};
 use crate::bindings::lent_string::LentUtf16FlyString;
 use crate::bindings::world::BrandedCallContext;
 use crate::fetch::infrastructure::fetch_timing_info::CppFetchTimingInfo;
+use crate::fetch::infrastructure::fetch_timing_info::SavedFetchTimingInfo;
+use crate::performance_timeline::performance_entry::SavedPerformanceEntry;
 use crate::performance_timeline::performance_entry::{AnyPerformanceEntry, PerformanceEntry};
 use crate::performance_timeline::performance_timeline::PerformanceTimeline;
 use crate::server_timing::performance_server_timing::parse_a_server_timing_header_field;
+use crate::snapshot::prelude::*;
 
 /// https://w3c.github.io/resource-timing/#dom-renderblockingstatustype
 #[derive(Clone, Copy)]
@@ -530,5 +534,101 @@ pub unsafe extern "C" fn web_rust_resource_timing_mark_resource_timing(
             response_status,
             delivery_type.to_utf16_fly_string().into(),
         );
+    }
+}
+
+/// https://w3c.github.io/resource-timing/#dom-performanceresourcetiming
+#[derive(Snapshot)]
+pub(crate) struct SavedResourceTiming {
+    #[snapshot("entry")]
+    entry: SavedPerformanceEntry,
+    #[snapshot("initiatorType")]
+    initiator_type: Utf16String,
+    #[snapshot("timing info")]
+    timing_info: SavedFetchTimingInfo,
+    #[snapshot("encoded size")]
+    encoded_size: u64,
+    #[snapshot("decoded size")]
+    decoded_size: u64,
+    #[snapshot("content type")]
+    content_type: Utf16String,
+    /// "", "local" or "validated".
+    #[snapshot("cache mode")]
+    cache_mode: Utf16String,
+    #[snapshot("responseStatus")]
+    response_status: u32,
+    #[snapshot("deliveryType")]
+    delivery_type: Utf16String,
+}
+
+impl PerformanceResourceTiming {
+    pub(crate) fn set_object_of_snapshot(&self, object: AnyPerformanceEntry) {
+        self.entry.set_object(object);
+    }
+}
+
+impl SavedInterface for PerformanceResourceTiming {
+    type Saved = SavedResourceTiming;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            entry,
+            initiator_type,
+            timing_info,
+            time_origin,
+            response_body_info:
+                ResponseBodyInfo {
+                    encoded_size,
+                    decoded_size,
+                    content_type,
+                },
+            cache_mode,
+            response_status,
+            delivery_type,
+        } = self;
+        SavedResourceTiming {
+            entry: entry.saved(),
+            initiator_type: initiator_type.clone(),
+            timing_info: timing_info.saved(*time_origin),
+            encoded_size: *encoded_size,
+            decoded_size: *decoded_size,
+            content_type: content_type.clone(),
+            cache_mode: Utf16String::from_utf8(match cache_mode {
+                None => "",
+                Some(CacheState::Local) => "local",
+                Some(CacheState::Validated) => "validated",
+            }),
+            response_status: u32::from(*response_status),
+            delivery_type: delivery_type.clone(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let time_origin = settings_object_of_realm(loader.vm(), loader.realm()).time_origin();
+        Ok(Self {
+            entry: PerformanceEntry::of_saved(saved.entry),
+            initiator_type: saved.initiator_type,
+            timing_info: CppFetchTimingInfo::of_saved(&saved.timing_info, time_origin),
+            time_origin,
+            response_body_info: ResponseBodyInfo {
+                encoded_size: saved.encoded_size,
+                decoded_size: saved.decoded_size,
+                content_type: saved.content_type,
+            },
+            cache_mode: match crate::snapshot::to_utf8(&saved.cache_mode).as_str() {
+                "" => None,
+                "local" => Some(CacheState::Local),
+                "validated" => Some(CacheState::Validated),
+                other => return Err(Refusal::unknown_choice("cache mode", other)),
+            },
+            response_status: u16::try_from(saved.response_status)
+                .map_err(|_| Refusal::damaged("a response status is too large"))?,
+            delivery_type: saved.delivery_type,
+        })
+    }
+
+    fn after_load(this: crate::bindings::interface::Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        this.set_object_of_snapshot(AnyPerformanceEntry::PerformanceResourceTiming(this));
+        Ok(())
     }
 }

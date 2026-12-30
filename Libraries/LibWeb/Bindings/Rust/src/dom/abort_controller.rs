@@ -17,6 +17,7 @@ use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext};
 use crate::dom::abort_signal::AbortSignal;
 use crate::fetch::fetch_method::deserialize_a_serialized_abort_reason;
+use crate::snapshot::prelude::*;
 
 #[derive(Trace)]
 pub(crate) struct AbortController {
@@ -99,4 +100,21 @@ pub unsafe extern "C" fn web_rust_abort_controller_abort_with_serialized_reason(
     let reason = unsafe { deserialize_a_serialized_abort_reason(vm, realm, abort_reason) };
     let controller = controller.object::<AbortController>();
     with_call_context(vm, realm, |cx| controller.signal_abort(cx, Some(reason)));
+}
+
+impl SavedInterface for AbortController {
+    type Saved = Ref<AbortSignal>;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        self.signal
+    }
+
+    fn from_saved(signal: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self { signal })
+    }
+
+    fn after_load(_: crate::bindings::interface::Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
+        Ok(())
+    }
 }

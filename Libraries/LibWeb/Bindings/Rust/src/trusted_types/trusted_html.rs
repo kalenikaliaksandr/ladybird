@@ -13,6 +13,7 @@ use libjs_rust::api::{Trace, Vm};
 use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
+use crate::snapshot::prelude::*;
 use crate::trusted_types::trusted_type_policy::{TrustedType, TrustedTypeOrString};
 
 /// (TrustedHTML or DOMString), which the IDL of several interfaces names without a typedef.
@@ -58,5 +59,24 @@ impl TrustedHTML {
     pub(crate) fn to_json(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         // 1. return the associated data value.
         self.to_string(cx)
+    }
+}
+
+impl SavedInterface for TrustedHTML {
+    /// The data.
+    type Saved = (Utf16String, ());
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self { data } = self;
+        (data.clone(), ())
+    }
+
+    fn from_saved((data, ()): Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self { data })
+    }
+
+    fn after_load(_: crate::bindings::interface::Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
+        Ok(())
     }
 }

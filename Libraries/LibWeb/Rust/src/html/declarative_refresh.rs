@@ -52,6 +52,9 @@ unsafe extern "C" {
 /// https://html.spec.whatwg.org/multipage/semantics.html#shared-declarative-refresh-steps
 pub(crate) fn shared_declarative_refresh_steps(document: NodeRef, input: Utf16StringUnits<'_>, meta: Option<NodeRef>) {
     let core = document.document_core();
+    if crate::dom::page_snapshot::is_loading_a_page() {
+        return;
+    }
 
     // 1. If document's will declaratively refresh is true, then return.
     if core.has_lifecycle_flag(DocumentLifecycleFlag::WillDeclarativelyRefresh) {

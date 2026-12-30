@@ -29,6 +29,7 @@ use crate::bindings::promise::{
 use crate::bindings::world::{BrandedCallContext, StoredPromise, with_call_context};
 use crate::bindings::wrapper::wrap_rust_interface_object;
 use crate::bindings::{Exception, WebIdlResult};
+use crate::snapshot::prelude::*;
 use crate::webidl::dom_exception::{AnyDOMException, web_dom_exception_create};
 
 unsafe extern "C" {
@@ -382,8 +383,9 @@ impl<'p> PromiseSteps<BrandedCallContext<'p>, Value, Exception> for CppPromiseSe
 }
 
 /// Invoke the success or error callback of getUserMedia(), https://webidl.spec.whatwg.org/#dfn-perform-steps-once-promise-is-settled
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct UserMediaSettled {
+    #[snapshot("callbacks")]
     callbacks: Gc<EmbedderCell<PromiseReactionCallbacks>>,
 }
 

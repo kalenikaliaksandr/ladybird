@@ -44,7 +44,7 @@ pub struct SheetEngineState {
     /// from the one it replaces.
     pub(super) occurrence_id: Cell<u64>,
     /// https://drafts.csswg.org/cssom/#concept-css-style-sheet-title
-    pub(super) title: StringField,
+    pub(crate) title: StringField,
     /// The sheet number of the sheet's program, or 0 while it has none. A constructed sheet keeps its number per
     /// document instead, see SheetInputs.
     pub(super) engine_sheet_id: Cell<u32>,

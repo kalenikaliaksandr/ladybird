@@ -26,19 +26,25 @@ use crate::dom::event::Event;
 use crate::dom::event_target::remove_an_event_listener_of_aborted_signal;
 use crate::fetch::fetch_method::FetchedBodies;
 use crate::html::close_watcher::CloseWatcher;
+use crate::snapshot::prelude::*;
 
-#[derive(Clone, Trace)]
+#[derive(Clone, Trace, Snapshot)]
 pub(crate) enum AbortAlgorithm {
+    #[snapshot("function")]
     Rust(Gc<NativeFunction>),
     /// Steps that run without an execution context of their own.
+    #[snapshot("steps")]
     Steps(OnceSteps),
     // NB: A signal often outlives what the algorithms below act on, by as much as the page lives. They hold it weakly,
     //     and have nothing to do once it died.
     /// The abort steps that adding an event listener adds.
+    #[snapshot("dom/add an event listener/signal")]
     RemoveEventListener(RemoveEventListener),
     /// The abort steps that the constructor of CloseWatcher adds.
+    #[snapshot("html/CloseWatcher constructor/signal")]
     DestroyCloseWatcher(DestroyCloseWatcher),
     /// What is left of the abort steps of a fetch() call once its fetch has ended.
+    #[snapshot("fetch/fetch()/abort after the response")]
     AbortFetchedBodies(AbortFetchedBodies),
 }
 
@@ -477,9 +483,11 @@ impl AbortSignal {
 }
 
 /// Signal abort with a TimeoutError after the timeout, https://dom.spec.whatwg.org/#dom-abortsignal-timeout
-#[derive(Clone, Trace)]
+#[derive(Clone, Trace, Snapshot)]
 pub(crate) struct TimeoutOfSignal {
+    #[snapshot("realm")]
     realm: Gc<Realm>,
+    #[snapshot("signal")]
     signal: Ref<AbortSignal>,
 }
 
@@ -501,20 +509,106 @@ impl libjs_rust::api::native_steps::OnceSteps for TimeoutOfSignal {
 }
 
 /// When the signal aborts, remove the event listener, https://dom.spec.whatwg.org/#add-an-event-listener
-#[derive(Clone, Trace)]
+#[derive(Clone, Trace, Snapshot)]
 pub(crate) struct RemoveEventListener {
+    #[snapshot("event target")]
     pub(crate) event_target: WeakCppEventTarget,
+    #[snapshot("listener")]
     pub(crate) listener: GcWeak<EmbedderCell<DomEventListener>>,
 }
 
 /// When the signal aborts, destroy the close watcher, https://html.spec.whatwg.org/multipage/interaction.html#dom-closewatcher
-#[derive(Clone, Trace)]
+#[derive(Clone, Trace, Snapshot)]
 pub(crate) struct DestroyCloseWatcher {
+    #[snapshot("closeWatcher")]
     pub(crate) close_watcher: GcWeak<EmbedderCell<Wrapped<CloseWatcher>>>,
 }
 
 /// When the signal aborts after the response, abort the bodies, https://fetch.spec.whatwg.org/#dom-global-fetch
-#[derive(Clone, Trace)]
+#[derive(Clone, Trace, Snapshot)]
 pub(crate) struct AbortFetchedBodies {
+    #[snapshot("bodies")]
     pub(crate) bodies: Gc<EmbedderCell<FetchedBodies>>,
+}
+
+/// https://dom.spec.whatwg.org/#interface-AbortSignal
+#[derive(Snapshot, Trace)]
+pub(crate) struct SavedAbortSignal {
+    #[snapshot("event target")]
+    event_target: CppEventTarget,
+    #[snapshot("abort reason")]
+    abort_reason: StoredValue,
+    #[snapshot("abort algorithms")]
+    abort_algorithms: Vec<AbortAlgorithm>,
+    #[snapshot("source signals")]
+    source_signals: Vec<Ref<AbortSignal>>,
+    #[snapshot("dependent signals")]
+    dependent_signals: Vec<Ref<AbortSignal>>,
+    #[snapshot("dependent")]
+    dependent: bool,
+}
+
+impl SavedInterface for AbortSignal {
+    type Saved = SavedAbortSignal;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            event_target,
+            abort_reason,
+            abort_algorithms,
+            live_abort_algorithms_after_pruning: _,
+            next_abort_algorithm_id: _,
+            source_signals,
+            dependent_signals,
+            live_dependent_signals_after_pruning: _,
+            kept_dependent_signals: _,
+            kept_by_source_signals: _,
+            dependent,
+        } = self;
+        // NB: What acts on something that died does nothing.
+        let abort_algorithms = abort_algorithms.borrow();
+        let algorithms = abort_algorithms.iter().map(|(_, algorithm)| algorithm);
+        let algorithms = algorithms.filter(|algorithm| !algorithm.is_dead()).cloned().collect();
+        SavedAbortSignal {
+            event_target: event_target.clone(),
+            abort_reason: abort_reason.get(),
+            abort_algorithms: algorithms,
+            source_signals: source_signals.borrow().clone(),
+            dependent_signals: dependent_signals.borrow().iter().filter_map(GcWeak::get).collect(),
+            dependent: dependent.get(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let vm = loader.vm();
+        let algorithms: Vec<(u64, AbortAlgorithm)> = (0..).zip(saved.abort_algorithms).collect();
+        let dependent_signals = saved
+            .dependent_signals
+            .into_iter()
+            .map(|signal| GcWeak::new(vm.heap(), signal));
+        Ok(Self {
+            event_target: saved.event_target,
+            abort_reason: RecordedCell::new(saved.abort_reason),
+            live_abort_algorithms_after_pruning: Cell::new(0),
+            next_abort_algorithm_id: Cell::new(algorithms.len() as u64),
+            abort_algorithms: GcRefCell::new(algorithms),
+            source_signals: GcRefCell::new(saved.source_signals),
+            dependent_signals: RefCell::new(dependent_signals.collect()),
+            live_dependent_signals_after_pruning: Cell::new(0),
+            kept_dependent_signals: GcRefCell::default(),
+            kept_by_source_signals: Cell::new(false),
+            dependent: Cell::new(saved.dependent),
+        })
+    }
+
+    fn after_load(this: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        if this.dependent.get() {
+            this.event_target.set_event_listener_list_changed_steps::<Self>();
+        }
+        after_insertion(loader, Stage::Observers, move |loader| {
+            Self::update_whether_source_signals_keep_this_alive(this, loader.vm());
+            Ok(())
+        });
+        Ok(())
+    }
 }

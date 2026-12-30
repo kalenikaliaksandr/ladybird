@@ -19,6 +19,7 @@ use crate::bindings::dom_node::wrap_node;
 use crate::bindings::interface::{Ref, Wrappable, Wrapped, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::node::node_of;
+use crate::snapshot::prelude::*;
 
 // https://dom.spec.whatwg.org/#interface-nodelist
 #[derive(Trace)]
@@ -77,4 +78,47 @@ pub(crate) fn create_static_node_list(vm: &Vm, nodes: &[NodeRef]) -> Ref<NodeLis
     allocate(vm, |_| {
         NodeList::new(unsafe { Collection::new_static(nodes.iter().map(NodeRef::cell)) })
     })
+}
+
+impl NodeList {
+    /// The root of a live collection, for a page snapshot.
+    pub(crate) fn node_of_snapshot(&self, vm: &Vm) -> Option<libweb_rust::dom::node_ref::NodeRef> {
+        self.collection
+            .describe_for_snapshot(crate::bindings::world::on_main_thread(vm))
+            .0
+    }
+}
+
+/// A static collection, by its nodes. https://dom.spec.whatwg.org/#concept-collection-static
+#[derive(Snapshot)]
+pub(crate) struct SavedNodeList {
+    #[snapshot("nodes")]
+    nodes: Vec<SavedNodeRef>,
+}
+
+impl SavedInterface for NodeList {
+    type Saved = SavedNodeList;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let cx = crate::bindings::world::on_main_thread(writer.vm());
+        let (_, nodes) = self.collection.describe_for_snapshot(cx);
+        if nodes.is_none() {
+            writer.refuse("NodeList: a live collection that is no attribute of a node");
+        }
+        let nodes = nodes.unwrap_or_default().into_iter().map(SavedNodeRef);
+        SavedNodeList { nodes: nodes.collect() }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let cx = crate::bindings::world::on_main_thread(loader.vm());
+        let nodes: Vec<_> = saved.nodes.iter().map(|node| node.0).collect();
+        Ok(Self {
+            collection: Collection::of_snapshot(cx, &nodes),
+        })
+    }
+
+    fn after_load(_: crate::bindings::interface::Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
+        Ok(())
+    }
 }

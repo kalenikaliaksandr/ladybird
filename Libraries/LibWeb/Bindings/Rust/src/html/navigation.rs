@@ -70,6 +70,7 @@ use crate::html::navigation_precommit_controller::NavigationPrecommitController;
 use crate::html::navigation_transition::NavigationTransition;
 use crate::html::navigation_type::NavigationType;
 use crate::html::structured_serialize::structured_serialize_for_storage;
+use crate::snapshot::prelude::*;
 use crate::webidl::quota_exceeded_error;
 use crate::xhr::form_data::FormData;
 
@@ -2402,14 +2403,21 @@ pub extern "C" fn web_rust_navigation_traversal_completed(
 }
 
 /// When all the promises returned by the navigate event’s intercept handlers settle, https://html.spec.whatwg.org/multipage/nav-history-apis.html#navigate-event-intercept-commit-handler-steps
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct InterceptHandlersSettled {
+    #[snapshot("navigation")]
     navigation: Ref<Navigation>,
+    #[snapshot("event")]
     event: Ref<NavigateEvent>,
+    #[snapshot("apiMethodTracker")]
     api_method_tracker: Option<TrackerRef>,
 }
 
 impl WaitForAllCallbacks for InterceptHandlersSettled {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
     fn success(&self, vm: &Vm) {
         let Self {
             navigation,
@@ -2468,14 +2476,21 @@ impl WaitForAllCallbacks for InterceptHandlersSettled {
 }
 
 /// When all the promises returned by the navigate event’s precommit handlers settle.
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct PrecommitHandlersSettled {
+    #[snapshot("navigation")]
     navigation: Ref<Navigation>,
+    #[snapshot("event")]
     event: Ref<NavigateEvent>,
+    #[snapshot("apiMethodTracker")]
     api_method_tracker: Option<TrackerRef>,
 }
 
 impl WaitForAllCallbacks for PrecommitHandlersSettled {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
     fn success(&self, vm: &Vm) {
         let Self {
             navigation,

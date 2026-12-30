@@ -130,6 +130,13 @@ pub(crate) fn create_callback_type(
 #[derive(Clone, Copy, Trace)]
 struct CallbackType(Gc<EmbedderCell<CallbackTypeData>>);
 
+impl CallbackFunction {
+    /// What the callback holds, for a page snapshot.
+    pub(crate) fn data_for_snapshot(&self) -> &CallbackTypeData {
+        &self.0
+    }
+}
+
 impl CallbackType {
     /// A new WebIDL::CallbackType of the object, with the callback context.
     fn create(vm: &Vm, callback: Gc<Object>, callback_context: &CppEnvironmentSettingsObject) -> Self {
@@ -824,6 +831,22 @@ pub(crate) struct TypedCallbackInterface<T: 'static> {
 }
 
 impl<T> TypedCallbackInterface<T> {
+    pub(crate) fn callback_for_snapshot(&self) -> CallbackFunction {
+        CallbackFunction(self.callback.0)
+    }
+
+    pub(crate) fn from_snapshot(
+        callback: CallbackFunction,
+        operation_name: &'static str,
+        convert: fn(&Vm, Value) -> ThrowCompletionOr<T>,
+    ) -> Self {
+        Self {
+            callback: CallbackInterface(callback.0),
+            operation_name,
+            convert,
+        }
+    }
+
     /// The callback interface value of a JS value, https://webidl.spec.whatwg.org/#js-callback-interface, whose
     /// operation `operation_name` has a result that `convert` converts to the return type.
     pub(crate) fn from_js(
@@ -927,5 +950,15 @@ impl PromiseCallbackFunction {
             Err(error) => create_rejected_promise(vm, relevant_realm, error.value()),
         };
         promise.into()
+    }
+}
+
+impl<T> TypedCallbackFunction<T> {
+    pub(crate) fn callback_for_snapshot(&self) -> CallbackFunction {
+        self.callback.clone()
+    }
+
+    pub(crate) fn from_snapshot(callback: CallbackFunction, convert: fn(&Vm, Value) -> ThrowCompletionOr<T>) -> Self {
+        Self { callback, convert }
     }
 }

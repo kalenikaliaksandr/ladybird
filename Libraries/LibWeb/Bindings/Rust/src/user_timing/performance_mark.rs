@@ -18,7 +18,9 @@ use crate::bindings::world::{self, BrandedCallContext, StoredValue};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::html::window_or_worker_global_scope::structured_clone;
 use crate::navigation_timing::performance_timing::is_performance_timing_attribute;
+use crate::performance_timeline::performance_entry::SavedPerformanceEntry;
 use crate::performance_timeline::performance_entry::{AnyPerformanceEntry, PerformanceEntry};
+use crate::snapshot::prelude::*;
 
 // https://w3c.github.io/user-timing/#dictdef-performancemarkoptions
 pub(crate) struct PerformanceMarkOptions {
@@ -122,4 +124,27 @@ pub(crate) fn run_the_performance_mark_constructor(
     let any_entry = AnyPerformanceEntry::PerformanceMark(entry);
     any_entry.entry().set_object(any_entry);
     Ok(entry)
+}
+
+impl SavedInterface for PerformanceMark {
+    /// The entry and its detail.
+    type Saved = (SavedPerformanceEntry, StoredValue);
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self { entry, detail } = self;
+        (entry.saved(), *detail)
+    }
+
+    fn from_saved((entry, detail): Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            entry: PerformanceEntry::of_saved(entry),
+            detail,
+        })
+    }
+
+    fn after_load(this: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: The performance timeline is restored with its window.
+        this.entry.set_object(AnyPerformanceEntry::PerformanceMark(this));
+        Ok(())
+    }
 }

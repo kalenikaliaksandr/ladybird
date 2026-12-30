@@ -31,6 +31,7 @@ use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValu
 use crate::bindings::{Exception, MustNotThrow, WebIdlResult};
 use crate::fetch::body::ConsumeBodyType;
 use crate::fetch::response::{Response, is_ok_status};
+use crate::snapshot::prelude::*;
 use crate::web_assembly::builtins::validate_builtins_and_imported_strings;
 use crate::web_assembly::errors::{WebAssemblyError, error_constructor, throw_webassembly_error};
 use crate::web_assembly::exported_function::exported_function_address;
@@ -545,9 +546,11 @@ impl WebAssembly {
 }
 
 /// When promiseOfModule settles while instantiating a promise of a module, https://webassembly.github.io/spec/js-api/#instantiate-a-promise-of-a-module
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct ModulePromiseSettled {
+    #[snapshot("promise")]
     promise: StoredPromise,
+    #[snapshot("importObject")]
     import_object: Option<StoredValue>,
 }
 
@@ -579,9 +582,11 @@ impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for M
 }
 
 /// When innerPromise settles while instantiating a promise of a module, https://webassembly.github.io/spec/js-api/#instantiate-a-promise-of-a-module
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct InnerPromiseSettled {
+    #[snapshot("promise")]
     promise: StoredPromise,
+    #[snapshot("module")]
     module_object: Ref<Module>,
 }
 
@@ -622,9 +627,11 @@ impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for I
 }
 
 /// When source settles while compiling a potential WebAssembly response, https://webassembly.github.io/spec/web-api/index.html#compile-a-potential-webassembly-response
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct ResponseSourceSettled {
+    #[snapshot("promise")]
     return_value: StoredPromise,
+    #[snapshot("options")]
     options: Gc<EmbedderCell<WebAssemblyCompileOptions>>,
 }
 
@@ -660,9 +667,11 @@ impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for R
 }
 
 /// When bodyPromise settles while compiling a potential WebAssembly response, https://webassembly.github.io/spec/web-api/index.html#compile-a-potential-webassembly-response
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct ResponseBodySettled {
+    #[snapshot("promise")]
     return_value: StoredPromise,
+    #[snapshot("options")]
     options: Gc<EmbedderCell<WebAssemblyCompileOptions>>,
 }
 

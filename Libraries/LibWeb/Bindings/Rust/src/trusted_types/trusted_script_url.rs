@@ -14,6 +14,7 @@ use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::UsvString;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
+use crate::snapshot::prelude::*;
 use crate::trusted_types::trusted_type_policy::{TrustedType, TrustedTypeOrString};
 
 /// (TrustedScriptURL or USVString), the script URL that the Worker constructor takes.
@@ -60,5 +61,24 @@ impl TrustedScriptURL {
     pub(crate) fn to_json(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<UsvString> {
         // 1. return the associated data value.
         Ok(UsvString::from_utf16_string(&self.to_string(cx)?))
+    }
+}
+
+impl SavedInterface for TrustedScriptURL {
+    /// The data.
+    type Saved = (Utf16String, ());
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self { data } = self;
+        (data.clone(), ())
+    }
+
+    fn from_saved((data, ()): Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self { data })
+    }
+
+    fn after_load(_: crate::bindings::interface::Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
+        Ok(())
     }
 }

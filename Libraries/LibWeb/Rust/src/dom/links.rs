@@ -233,6 +233,12 @@ pub(crate) fn append_new_child_for_parser(parent: NodeRef, node: NodeRef) {
     node_core.set_root(parent.core().root());
 }
 
+/// As append_new_child_for_parser(), for the nodes of a saved page, whose elements the loader made and has not inserted
+/// yet. The parent has to be an element.
+pub(super) fn append_loaded_child(parent: NodeRef, node: NodeRef) {
+    append_new_child_for_parser(parent, node);
+}
+
 /// Closes an element the fragment parser made and returns the enclosing element, if any.
 /// Only the completed tree can be queried. Fold each element's filter into its parent's
 /// once, with all its descendants included, instead of walking up from each new child.
