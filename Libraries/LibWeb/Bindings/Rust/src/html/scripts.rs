@@ -180,6 +180,14 @@ impl ScriptJavaScriptState {
     }
 }
 
+/// Whether the script is a module script whose module did not run, or not to its end.
+pub(crate) fn has_module_that_is_yet_to_be_evaluated(script: NonNull<c_void>) -> bool {
+    match javascript_state_of(script).record.get() {
+        ScriptOrModule::Module(module) => module.is_yet_to_be_evaluated(),
+        _ => false,
+    }
+}
+
 /// The JavaScript state of the live HTML::Script, which every script gets when it is created.
 pub(crate) fn javascript_state_of(script: NonNull<c_void>) -> Gc<EmbedderCell<ScriptJavaScriptState>> {
     // SAFETY: The script is live.

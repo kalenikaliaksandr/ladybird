@@ -1782,6 +1782,39 @@ pub(crate) fn perform_url_and_history_update_steps(
     );
 }
 
+/// Gives the document of a frame that was loaded from a snapshot the session history entry that its navigation to
+/// `url` would have given it. The entry replaces the one of the initial about:blank that the frame was made with.
+pub(crate) fn replace_the_history_entry_of_a_loaded_frame(vm: &Vm, document: &CppDocument, url: &Url) {
+    let Some(navigable) = document.navigable() else {
+        return;
+    };
+    let entry_to_replace = navigable
+        .active_session_history_entry()
+        .expect("the navigable has an active session history entry");
+    let entry = SessionHistoryEntry::create(entry_to_replace.directive_state());
+    entry.set_url(url.clone());
+    entry.set_classic_history_api_state(entry_to_replace.classic_history_api_state().to_vec());
+    entry.set_document_state(entry_to_replace.document_state());
+    entry.set_navigation_api_key(entry_to_replace.navigation_api_key());
+    dom_bindings::set_document_latest_entry(on_main_thread(vm), document.cell(), entry.clone());
+    navigable
+        .as_local_navigable_ref()
+        .set_active_session_history_entry(entry.clone());
+    let window = document.window().expect("the document has a Window");
+    window
+        .state()
+        .navigation(vm)
+        .initialize_the_navigation_api_entries_for_a_new_document(vm, &[Rc::as_ptr(&entry)], &entry);
+    navigable.finalize_a_same_document_navigation(
+        &entry,
+        Some(&entry_to_replace),
+        HistoryHandlingBehavior::Replace,
+        UserNavigationInvolvement::None,
+        &entry_to_replace,
+        SameDocumentNavigationKind::UrlAndHistoryUpdate,
+    );
+}
+
 /// For LocalNavigable.cpp.
 ///
 /// # Safety

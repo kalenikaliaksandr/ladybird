@@ -14,6 +14,7 @@ use liburl_rust::Url;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::realm_data::realm_data;
 use crate::html::fetching::OnFetchScriptComplete;
+use crate::html::scripts::{has_module_that_is_yet_to_be_evaluated, realm_of_script};
 use crate::snapshot::prelude::*;
 use libjs_rust::api::ForeignCellSlot;
 
@@ -99,6 +100,11 @@ pub(crate) fn saved_module_map(writer: &mut Writer<'_>, module_map: &ModuleMap) 
             writer.refuse("a module that is being fetched");
             continue;
         };
+        // NB: One that was only preloaded is fetched again for whoever imports it. If something waits for one, it refers
+        //     to it, and says so.
+        if has_module_that_is_yet_to_be_evaluated(script.non_null()) {
+            continue;
+        }
         let slot = ForeignCellSlot::empty();
         // SAFETY: The module map keeps the script alive.
         unsafe { slot.set(Some(script.non_null())) };
@@ -110,6 +116,20 @@ pub(crate) fn saved_module_map(writer: &mut Writer<'_>, module_map: &ModuleMap) 
     }
     saved.sort_by(|a, b| a.url.0.serialize_path().cmp(b.url.0.serialize_path()));
     saved
+}
+
+/// Whether script would miss a module script that nothing in the page refers to: it may be about to run.
+pub(crate) fn what_would_be_lost_with_module_script(cell: Gc<CellHeader>) -> Option<String> {
+    let script = cell.as_non_null().cast();
+    if !has_module_that_is_yet_to_be_evaluated(script) {
+        return None;
+    }
+    let is_preloaded = realm_data(Vm::of_this_thread(), realm_of_script(script))
+        .module_map
+        .borrow()
+        .values()
+        .any(|entry| matches!(entry, ModuleMapEntry::ModuleScript(other) if other.non_null() == script));
+    (!is_preloaded).then(|| "a module script that did not run yet".to_string())
 }
 
 pub(crate) fn restore_module_map(_: &DeferGc<'_>, module_map: &mut ModuleMap, saved: Vec<SavedModule>) {

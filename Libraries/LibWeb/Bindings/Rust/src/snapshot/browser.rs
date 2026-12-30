@@ -50,6 +50,7 @@ pub(super) const GROUP: Group = Group {
         "MediaDevices",
         "MimeType",
         "MimeTypeArray",
+        "ModuleScript",
         "NavigableScrolling",
         "Navigation",
         "NavigationActivation",
@@ -95,9 +96,15 @@ pub(super) const GROUP: Group = Group {
         "WindowState",
         "WrapperWorld",
     ],
-    what_would_be_lost: &[(
-        "WaitingSteps",
-        crate::bindings::promise::what_is_lost_with_waiting_steps,
-    )],
+    what_would_be_lost: &[
+        (
+            "ModuleScript",
+            crate::html::module_map::what_would_be_lost_with_module_script,
+        ),
+        (
+            "WaitingSteps",
+            crate::bindings::promise::what_is_lost_with_waiting_steps,
+        ),
+    ],
     ..NOTHING
 };

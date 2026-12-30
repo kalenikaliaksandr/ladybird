@@ -364,6 +364,14 @@ void ConnectionFromClient::disconnect_from_indexed_db(u64 client_id)
     async_disconnect_from_indexed_db(client_id);
 }
 
+ByteBuffer ConnectionFromClient::inspect_indexed_db(u64 client_id, ReadonlyBytes inspection)
+{
+    auto response = send_sync_but_allow_failure<Messages::WebWorkerClient::IndexedDbInspect>(client_id, MUST(ByteBuffer::copy(inspection)));
+    if (!response)
+        return {};
+    return response->take_result();
+}
+
 Web::Page& ConnectionFromClient::page()
 {
     return m_page_host->page();

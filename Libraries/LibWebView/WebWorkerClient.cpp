@@ -660,6 +660,16 @@ void WebWorkerClient::disconnect_from_indexed_db(u64 client_id)
     IndexedDBRegistry::the().disconnect(*this, client_id);
 }
 
+Messages::WebWorkerClient::IndexedDbInspectResponse WebWorkerClient::indexed_db_inspect(u64 client_id, ByteBuffer inspection)
+{
+    auto result = IndexedDBRegistry::the().inspect(*this, client_id, inspection.bytes());
+    if (!result.has_value()) {
+        did_misbehave("indexed_db_inspect"sv, "the question is for another process's client, or doesn't decode"sv);
+        return ByteBuffer {};
+    }
+    return result.release_value();
+}
+
 void WebWorkerClient::indexed_db_events(u64 client_id, ByteBuffer events)
 {
     async_indexed_db_events(client_id, events.bytes());

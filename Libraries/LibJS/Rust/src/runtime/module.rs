@@ -31,7 +31,7 @@ use crate::layout::member::RecordedCell;
 use crate::layout::object::Object;
 use crate::layout::realm::Realm;
 use crate::runtime::completion::{Throw, ThrowCompletionOr};
-use crate::runtime::cyclic_module::{CyclicModule, continue_dynamic_import, continue_module_loading};
+use crate::runtime::cyclic_module::{CyclicModule, ModuleStatus, continue_dynamic_import, continue_module_loading};
 use crate::runtime::module_environment::ModuleEnvironment;
 use crate::runtime::module_loading::{ImportedModulePayload, ImportedModuleReferrer};
 use crate::runtime::module_namespace_object::ModuleNamespaceObject;
@@ -290,6 +290,12 @@ impl Module {
 
     pub fn as_cyclic_module(&self) -> Option<&CyclicModule> {
         self.downcast_ref::<CyclicModule>()
+    }
+
+    /// Whether the module has steps of its own, and they did not all run.
+    pub fn is_yet_to_be_evaluated(&self) -> bool {
+        self.as_cyclic_module()
+            .is_some_and(|module| module.status() != ModuleStatus::Evaluated)
     }
 
     pub fn realm(&self) -> Gc<Realm> {

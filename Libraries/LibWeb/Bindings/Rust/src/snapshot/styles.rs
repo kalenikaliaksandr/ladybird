@@ -13,6 +13,7 @@ use libweb_rust::dom::node_ref::NodeRef;
 use libweb_rust::dom::page_snapshot::{self as dom_snapshot, SavedInlineStyle, SavedOverride, SavedSheetOwner};
 use libweb_rust::html::link::LinkFlags;
 
+use super::as_document;
 use super::groups::object;
 use super::groups::{Group, NOTHING};
 use super::interfaces::{interface, interface_by_hand};
@@ -26,7 +27,6 @@ use crate::css::font_face::FontFace;
 use crate::css::font_face_set::FontFaceSet;
 use crate::css::link_style::sheet_of;
 use crate::dom::adopted_style_sheets::{restore_adopted_style_sheets, saved_adopted_style_sheets};
-use crate::dom::document::CppDocument;
 use crate::html::html_or_svg_or_math_ml_element::style;
 
 pub(super) const GROUP: Group = Group {
@@ -103,10 +103,7 @@ struct FontsAddedByScript {
 }
 
 fn fonts_of_document(document: NodeRef) -> Ref<FontFaceSet> {
-    // SAFETY: The caller passes a document, which is live.
-    unsafe { CppDocument::from_raw(core::ptr::from_ref(document.cell()).cast_mut().cast()) }
-        .font_computer()
-        .fonts()
+    as_document(document).font_computer().fonts()
 }
 
 impl NodePart for FontsAddedByScript {

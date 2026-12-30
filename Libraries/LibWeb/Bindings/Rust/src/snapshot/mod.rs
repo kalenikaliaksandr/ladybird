@@ -257,11 +257,15 @@ fn document_for(writer: &mut Writer<'_>, realm: Gc<Realm>) -> Option<CppDocument
     window?.document.clone()
 }
 
-fn realm_of_document(document: NodeRef) -> Gc<Realm> {
+/// The document that a node is.
+fn as_document(node: NodeRef) -> CppDocument {
+    assert!(node.is_document());
     // SAFETY: The node is a live document.
-    unsafe { CppDocument::from_raw(cell_of(document.cell()).as_ptr().cast()) }
-        .relevant_settings_object()
-        .realm()
+    unsafe { CppDocument::from_raw(cell_of(node.cell()).as_ptr().cast()) }
+}
+
+fn realm_of_document(document: NodeRef) -> Gc<Realm> {
+    as_document(document).relevant_settings_object().realm()
 }
 
 fn realm_of_cell(cell: Gc<CellHeader>) -> Option<Gc<Realm>> {
@@ -307,9 +311,10 @@ fn add_realm(writer: &mut Writer<'_>, realm: Gc<Realm>) -> Option<Gc<Realm>> {
 }
 
 fn what_keeps_frame_from_a_snapshot(document: &CppDocument, frame: NodeRef) -> Option<&'static str> {
-    // SAFETY: The node document of a node is live.
-    let parent = unsafe { CppDocument::from_raw(cell_of(frame.document().cell()).as_ptr().cast()) };
-    if !document.origin().is_same_origin(&parent.origin()) {
+    if !document
+        .origin()
+        .is_same_origin(&as_document(frame.document()).origin())
+    {
         return Some("a frame of another origin");
     }
     let has_policy_of_its_own = response_of(document)
@@ -369,8 +374,7 @@ fn make_realm(loader: &mut Loader<'_>) -> Result<Gc<Realm>, Refusal> {
     let realm = realm_of_document(document);
     page_loader(loader).windows.push(LoadedWindow {
         realm,
-        // SAFETY: The document is live.
-        document: Some(unsafe { CppDocument::from_raw(cell_of(document.cell()).as_ptr().cast()) }),
+        document: Some(as_document(document)),
         frame: (!is_gone).then_some(frame),
     });
     Ok(realm)

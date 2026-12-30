@@ -22,7 +22,7 @@ use super::groups::GROUPS;
 use super::{
     Field, JsLoader, JsWriter, Loader, Refusal, Snapshot, SnapshotField, Stage, Wire, Writer, after_insertion, to_utf8,
 };
-use super::{document_for, page_writer, realm_of_document};
+use super::{as_document, document_for, once_loaded, page_writer, realm_of_document};
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::environment_settings_object::settings_object_of_realm;
@@ -35,6 +35,7 @@ use crate::dom::event_handler_processing::create_event_handler_listener_function
 use crate::dom::mutation_observer::MutationObserver;
 use crate::html::custom_element_registry::CustomElementDefinition;
 use crate::html::element_internals::ElementInternals;
+use crate::html::navigable::replace_the_history_entry_of_a_loaded_frame;
 use crate::navigation_timing::performance_timing::estimated_monotonic_time_of_the_unix_epoch;
 use libweb_rust::dom::element_core::OptionFlags;
 use libweb_rust::dom::mutation_observers::MutationObserverOptions;
@@ -706,7 +707,11 @@ impl NodePart for DocumentState {
         dom_bindings::set_document_load_timing_info(cx, node.cell(), load_timing);
         dom_bindings::set_document_referrer(cx, node.cell(), self.referrer);
         if let Some(url) = self.url {
-            dom_snapshot::restore_document_url(cx, node.cell(), url.0);
+            dom_snapshot::restore_document_url(cx, node.cell(), url.0.clone());
+            let document = as_document(node);
+            once_loaded(loader, move |vm, _| {
+                replace_the_history_entry_of_a_loaded_frame(vm, &document, &url.0);
+            });
         }
         dom_snapshot::restore_document_flags(cx, node.cell(), self.flags);
         dom_snapshot::restore_document_encoding(cx, node.cell(), &self.encoding);
