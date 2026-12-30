@@ -38,6 +38,7 @@ use crate::css::link_style::sheet_of;
 use crate::dom::document::CppDocument;
 use crate::fetch::request::ReferrerPolicy;
 use crate::snapshot::prelude::*;
+use libsnapshot_rust::bits::FlagsOf;
 use libweb_rust::dom::node_ref::NodeRef;
 use libweb_rust::dom::page_snapshot::{self as dom_snapshot, SavedSheet};
 
@@ -500,9 +501,36 @@ impl CSSStyleSheet {
 /// Style sheets, all of whose state is in the head, as what is about a sheet needs one when it is made.
 pub(crate) struct StyleSheetKind;
 
+#[derive(Snapshot)]
+struct StyleSheetHead {
+    #[snapshot("ownerNode")]
+    owner: Option<SavedNodeRef>,
+    #[snapshot("location")]
+    location: Option<Utf16String>,
+    #[snapshot("constructor base URL")]
+    base_url: Option<Utf16String>,
+    /// Of the response that the sheet was fetched from.
+    #[snapshot(
+        "referrer policy",
+        absent_before = "what such a sheet names loads with the policy of the page"
+    )]
+    fetched_referrer_policy: Option<ReferrerPolicy>,
+    #[snapshot("media")]
+    media_text: Utf16String,
+    #[snapshot("flags")]
+    flags: FlagsOf<NativeStyleSheetFlag>,
+    /// None if it is the text of the owner.
+    #[snapshot("CSS rules")]
+    text: Option<Utf16String>,
+}
+
 impl KindByHand for StyleSheetKind {
     const NAME: &'static str = "CSSStyleSheet";
     const FIELD_COUNT: usize = 0;
+
+    fn head() -> Wire {
+        StyleSheetHead::wire()
+    }
 
     fn fields(_: &mut Vec<Field>) {}
 
@@ -545,28 +573,36 @@ impl KindByHand for StyleSheetKind {
         let text = sheet.text_for_snapshot(writer);
         let is_text_of_owner = location.is_none()
             && owner.is_some_and(|owner| dom_snapshot::child_text(on_main_thread(), owner.cell()) == text);
-        writer.write_head(|writer| {
-            writer.write_optional_reference(owner_cell);
-            location.write(writer);
-            base_url.write(writer);
-            media_text.write(writer);
-            flags.write(writer);
-            (!is_text_of_owner).then_some(text).write(writer);
-        });
+        let head = StyleSheetHead {
+            owner: owner.map(SavedNodeRef),
+            location,
+            base_url,
+            fetched_referrer_policy: fetched_referrer_policy.map(ReferrerPolicy::from_record),
+            media_text,
+            flags,
+            text: (!is_text_of_owner).then_some(text),
+        };
+        writer.write_head(|writer| head.write(writer));
     }
 
     fn make(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
-        fn next<T: SnapshotField>(loader: &mut Loader<'_>) -> Result<T, Refusal> {
-            T::read(loader, &T::wire())
-        }
-        let owner = loader.read_optional_reference()?;
+        let wire = loader.head_wire();
+        let StyleSheetHead {
+            owner,
+            location,
+            base_url,
+            fetched_referrer_policy,
+            media_text,
+            flags,
+            text,
+        } = StyleSheetHead::read(loader, &wire)?;
         let saved = SavedSheet {
-            location: next(loader)?,
-            base_url: next(loader)?,
-            media_text: next(loader)?,
-            flags: next(loader)?,
+            location,
+            base_url,
+            fetched_referrer_policy: fetched_referrer_policy.map(ReferrerPolicy::to_record),
+            media_text,
+            flags,
         };
-        let text: Option<Utf16String> = next(loader)?;
         let bad_url = || Refusal::damaged("the URL of a style sheet is none");
         let Some(owner) = owner else {
             let document = realm_window_associated_document(loader.realm());
@@ -575,8 +611,7 @@ impl KindByHand for StyleSheetKind {
             sheet.set_rules_from_text(loader.vm(), on_main_thread(), text.unwrap_or_default());
             return Ok(sheet.upcast());
         };
-        let owner =
-            crate::snapshot::as_node(owner).ok_or_else(|| Refusal::damaged("the owner of a sheet is no node"))?;
+        let SavedNodeRef(owner) = owner;
         let text = text.unwrap_or_else(|| dom_snapshot::child_text(on_main_thread(), owner.cell()));
         let sheet = dom_snapshot::make_sheet(on_main_thread(), owner.cell(), &saved, &text).ok_or_else(bad_url)?;
         Ok(CSSStyleSheet::of_native(loader.vm(), &sheet).upcast())

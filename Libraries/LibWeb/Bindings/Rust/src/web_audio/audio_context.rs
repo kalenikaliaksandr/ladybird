@@ -730,6 +730,11 @@ impl KindByHand for AudioContextKind {
     const NAME: &'static str = "AudioContext";
     const FIELD_COUNT: usize = 2;
 
+    /// The sample rate.
+    fn head() -> Wire {
+        Wire::Double
+    }
+
     fn fields(fields: &mut Vec<Field>) {
         fields.push(Field::new("event target", Wire::optional(EventTargetState::wire())));
         fields.push(Field::new("state", SavedAudioContext::wire()));
@@ -792,6 +797,11 @@ impl KindByHand for AudioDestinationNodeKind {
     const NAME: &'static str = "AudioDestinationNode";
     const FIELD_COUNT: usize = 1;
 
+    /// The context.
+    fn head() -> Wire {
+        Wire::Reference
+    }
+
     fn fields(fields: &mut Vec<Field>) {
         fields.push(Field::new("event target", Wire::optional(EventTargetState::wire())));
     }
@@ -831,6 +841,11 @@ impl KindByHand for AudioListenerKind {
     const NAME: &'static str = "AudioListener";
     const FIELD_COUNT: usize = 0;
 
+    /// The context.
+    fn head() -> Wire {
+        Wire::Reference
+    }
+
     fn fields(_: &mut Vec<Field>) {}
 
     fn write(writer: &mut Writer<'_>, cell: Gc<CellHeader>) {
@@ -860,6 +875,13 @@ pub(crate) struct AudioParamKind;
 impl KindByHand for AudioParamKind {
     const NAME: &'static str = "AudioParam";
     const FIELD_COUNT: usize = 0;
+
+    fn head() -> Wire {
+        Wire::Record(vec![
+            Field::new("context", Wire::Reference),
+            Field::new("attribute of the listener", Wire::Text),
+        ])
+    }
 
     fn fields(_: &mut Vec<Field>) {}
 

@@ -360,6 +360,34 @@ impl SharedFunctionInstanceData {
         shared
     }
 
+    /// The same function where the code around it made other environments, so that it is compiled for those. Functions made
+    /// by running the code around it again are none of its business.
+    pub(crate) fn in_other_environments(
+        &self,
+        vm: &Vm,
+        environment: Option<Arc<crate::bytecode::codegen::EnclosingEnvironmentScope>>,
+    ) -> Gc<SharedFunctionInstanceData> {
+        let payload = self.payload().expect("the function is one of a source");
+        let description = SharedFunctionDescription {
+            name: self.name(),
+            payload: Arc::new(payload.in_other_environments(environment)),
+        };
+        let other = Self::create_from_owned_description(vm, description, self.strict(), self.source_code().as_ref());
+        if self.is_class_constructor() {
+            other.initialize_class_constructor(
+                self.metadata_bit(asm_call_metadata::IS_DERIVED_CONSTRUCTOR),
+                self.storage.source_text_offset.get(),
+                self.storage.source_text_length.get(),
+            );
+        }
+        other.set_class_field_initializer_name(self.class_field_initializer_name());
+        if let Some(text) = self.source_text_owner() {
+            other.set_source_text_owner(text);
+        }
+        other.script_or_module.set(self.script_or_module.get());
+        other
+    }
+
     /// Shared data whose executable the caller supplies, as for the wrapper of a module with top-level await.
     #[allow(clippy::too_many_arguments)]
     pub fn create_without_compile_input(

@@ -24,7 +24,8 @@ use syn::{Data, DeriveInput, Expr, Fields, Index, LitInt, LitStr, Member, Path, 
 /// `made_again = "from what"`, `part_of = "what"` or `waited_for = "Name"`.
 ///
 /// A struct without any of these is one field of others, and so is an enum, whose variants go by their own name or by
-/// `#[snapshot("name")]`.
+/// `#[snapshot("name")]`. Such a struct can have `retired` fields too. Its fields are in the file in the order of their
+/// names, so that the order in the type means nothing.
 ///
 /// Every field has to say what it is, or the type does not compile:
 /// - `#[snapshot("[[DateValue]]")]`: the snapshot has it, under that name. With `with = TYPE`, a type that StandsFor the
@@ -238,7 +239,15 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
     }
     match (&input.data, &info.kind) {
         (Data::Struct(data), Some(kind)) => state_of_cell(input, &info, kind, &data.fields),
-        (Data::Struct(data), None) => record(input, &data.fields),
+        (Data::Struct(data), None) => {
+            if info.meaning.is_some() || info.after.is_some() {
+                return Err(syn::Error::new_spanned(
+                    name,
+                    "only a kind has a meaning and steps after loading",
+                ));
+            }
+            record(input, &info, &data.fields)
+        }
         (Data::Enum(data), None) => choice(input, data),
         _ => Err(syn::Error::new_spanned(name, "the state of a kind is a struct")),
     }
@@ -450,25 +459,20 @@ fn state_of_cell(input: &DeriveInput, info: &TypeInfo, kind: &str, fields: &Fiel
     })
 }
 
-fn record(input: &DeriveInput, fields: &Fields) -> syn::Result<TokenStream2> {
+/// The name that files know a field by, or none for one that they do not have.
+fn name_in_file(field: &FieldInfo) -> Option<&str> {
+    match &field.answer {
+        Answer::Written { name, .. } => Some(name),
+        _ => None,
+    }
+}
+
+fn record(input: &DeriveInput, info: &TypeInfo, fields: &Fields) -> syn::Result<TokenStream2> {
     let name = &input.ident;
     let (impl_generics, type_generics, where_clause) = input.generics.split_for_impl();
-    let infos = field_infos(fields.iter().enumerate())?;
-    if let Some(field) = infos.iter().find(|field| {
-        matches!(
-            &field.answer,
-            Answer::Written {
-                absent_before: Some(_),
-                ..
-            }
-        )
-    }) {
-        return Err(syn::Error::new(
-            field.ty.span(),
-            "only a field of a kind can be absent from a file",
-        ));
-    }
-    let (wires, writes) = (wires(&infos), writes(&infos));
+    let mut infos = field_infos(fields.iter().enumerate())?;
+    infos.sort_by(|a, b| name_in_file(a).cmp(&name_in_file(b)));
+    let (wires, writes, retired) = (wires(&infos), writes(&infos), &info.retired);
     let mut place = 0_usize;
     let reads = infos.iter().map(|field| {
         let (member, initial) = (&field.member, &field.initial);
@@ -480,10 +484,66 @@ fn record(input: &DeriveInput, fields: &Fields) -> syn::Result<TokenStream2> {
         let read = read_of(&field.ty, with.as_deref(), &quote!(&wires[#index].wire));
         quote!(#member: #read)
     });
+    let written: Vec<_> = infos.iter().filter(|field| name_in_file(field).is_some()).collect();
+    let is_absent_before = |field: &FieldInfo| {
+        matches!(
+            &field.answer,
+            Answer::Written {
+                absent_before: Some(_),
+                ..
+            }
+        )
+    };
+    let reads_other_fields = !retired.is_empty() || written.iter().any(|field| is_absent_before(field));
+    let read_by_place = reads_other_fields.then(|| {
+        let slots: Vec<_> = (0..written.len()).map(|index| format_ident!("field_{index}")).collect();
+        let types = written.iter().map(|field| &field.ty);
+        let reads = written.iter().zip(&slots).enumerate().map(|(index, (field, slot))| {
+            let Answer::Written { with, .. } = &field.answer else {
+                unreachable!()
+            };
+            let read = read_of(&field.ty, with.as_deref(), &quote!(wire));
+            quote!(::core::option::Option::Some(#index) => #slot = ::core::option::Option::Some(#read))
+        });
+        let mut next = slots.iter();
+        let members = infos.iter().map(|field| {
+            let (member, initial) = (&field.member, &field.initial);
+            if name_in_file(field).is_none() {
+                return quote!(#member: #initial);
+            }
+            let slot = next.next().expect("each written field has a slot");
+            let otherwise = if is_absent_before(field) {
+                quote!(#initial)
+            } else {
+                quote!(return ::core::result::Result::Err(::libsnapshot_rust::Refusal::damaged("a field is missing")))
+            };
+            quote! {
+                #member: match #slot {
+                    ::core::option::Option::Some(value) => value,
+                    ::core::option::Option::None => #otherwise,
+                }
+            }
+        });
+        quote! {
+            if let ::core::option::Option::Some(fields) = wire.fields_by_place() {
+                #(let mut #slots: ::core::option::Option<#types> = ::core::option::Option::None;)*
+                for (place, wire) in fields {
+                    match place {
+                        #(#reads,)*
+                        _ => loader.skip(wire)?,
+                    }
+                }
+                return ::core::result::Result::Ok(Self { #(#members),* });
+            }
+        }
+    });
+    let retired = retired
+        .iter()
+        .map(|field| quote!(::libsnapshot_rust::Field::retired #field));
     Ok(quote! {
         impl #impl_generics ::libsnapshot_rust::SnapshotField for #name #type_generics #where_clause {
             fn wire() -> ::libsnapshot_rust::Wire {
-                ::libsnapshot_rust::Wire::Record(::std::vec![#(#wires),*])
+                ::libsnapshot_rust::Wire::RecordByName(::std::vec![#(#wires,)* #(#retired,)*])
             }
 
             fn write(&self, writer: &mut ::libsnapshot_rust::Writer<'_>) {
@@ -494,6 +554,7 @@ fn record(input: &DeriveInput, fields: &Fields) -> syn::Result<TokenStream2> {
                 loader: &mut ::libsnapshot_rust::Loader<'_>,
                 wire: &::libsnapshot_rust::Wire,
             ) -> ::core::result::Result<Self, ::libsnapshot_rust::Refusal> {
+                #read_by_place
                 // NB: plan_for() found the same fields in the same order.
                 #[allow(unused_variables)]
                 let wires = wire.fields()?;
@@ -518,10 +579,9 @@ fn choice(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<TokenStream2
             },
             |word, _| Err(syn::Error::new_spanned(word, "a variant has a name and nothing else")),
         )?;
-        let members: Vec<Member> = variant.fields.members().collect();
-        let mut names: Vec<String> = Vec::new();
-        for (field, member) in variant.fields.iter().zip(&members) {
-            let mut name = match member {
+        let mut fields = Vec::new();
+        for (field, member) in variant.fields.iter().zip(variant.fields.members()) {
+            let mut name = match &member {
                 Member::Named(ident) => ident.to_string(),
                 Member::Unnamed(index) => index.index.to_string(),
             };
@@ -538,9 +598,12 @@ fn choice(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<TokenStream2
                     ))
                 },
             )?;
-            names.push(name);
+            fields.push((name, member, &field.ty));
         }
-        let types: Vec<&Type> = variant.fields.iter().map(|field| &field.ty).collect();
+        fields.sort_by(|(a, ..), (b, ..)| a.cmp(b));
+        let names: Vec<&String> = fields.iter().map(|(name, ..)| name).collect();
+        let members: Vec<&Member> = fields.iter().map(|(_, member, _)| member).collect();
+        let types: Vec<&Type> = fields.iter().map(|(_, _, ty)| *ty).collect();
         let bindings: Vec<_> = (0..members.len()).map(|index| format_ident!("field_{index}")).collect();
         let places = 0..members.len();
         wires.push(

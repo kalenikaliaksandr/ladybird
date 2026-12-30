@@ -18,7 +18,7 @@ use crate::layout::cell::{CellHeader, Gc};
 use crate::layout::object::Object;
 use crate::layout::realm::Realm;
 use crate::runtime::native_steps::KINDS_OF_STEPS;
-use libsnapshot_rust::kind::PlaceOf;
+use libsnapshot_rust::kind::{PlaceOf, no_head};
 pub use libsnapshot_rust::{AnyCell, Kind, Part};
 
 pub struct InCell;
@@ -37,6 +37,7 @@ pub const fn of<T: SnapshotState + GcCell + Extends<CellHeader>>() -> Kind {
     Kind {
         name: T::KIND,
         meaning: T::MEANING,
+        head: no_head,
         retired: T::RETIRED,
         parts: const { &[Part::of::<T, InCell>()] },
         make: |loader| Ok(make_cell::<T>(loader).as_non_null().cast()),
@@ -150,6 +151,7 @@ pub const fn kind_of_embedder_cell_with<S: StateOfEmbedderCell>(name: &'static s
     Kind {
         name,
         meaning: 1,
+        head: no_head,
         retired: &[],
         parts: const {
             &[Part {
@@ -182,8 +184,16 @@ pub trait KindByHand {
     const NAME: &'static str;
     /// How many fields() adds.
     const FIELD_COUNT: usize;
+    /// See Kind::retired. A field with an absent_before() starts out as make() leaves it.
+    const RETIRED: &'static [(&'static str, &'static str)] = &[];
 
     fn fields(fields: &mut Vec<Field>);
+
+    /// The type of what make() reads, which gets it from Loader::head_wire(): that is how the file has it. A kind that
+    /// writes a head and does not say what is in it is refused when it is saved.
+    fn head() -> Wire {
+        no_head()
+    }
 
     /// Writes the fields in their order, and with Writer::write_head() what make() needs.
     fn write(writer: &mut Writer<'_>, cell: Gc<CellHeader>);
@@ -201,7 +211,8 @@ pub const fn kind_by_hand<K: KindByHand>() -> Kind {
     Kind {
         name: K::NAME,
         meaning: 1,
-        retired: &[],
+        head: K::head,
+        retired: K::RETIRED,
         parts: const {
             &[Part {
                 count: K::FIELD_COUNT,
@@ -231,9 +242,10 @@ pub struct Embedder {
     pub add_realm: fn(&mut Writer<'_>, Gc<Realm>) -> Option<Gc<Realm>>,
     /// Refers to what the page keeps for a realm that was added.
     pub add_roots_of_realm: fn(&mut Writer<'_>, Gc<Realm>),
-    /// Writes what make_realm() needs to make a realm like it.
+    /// Writes what make_realm() needs to make a realm like it, which wire_of_realm() is the type of.
     pub describe_realm: fn(&mut Writer<'_>, Gc<Realm>),
-    pub make_realm: fn(&mut Loader<'_>) -> Result<Gc<Realm>, Refusal>,
+    pub wire_of_realm: fn() -> Wire,
+    pub make_realm: fn(&mut Loader<'_>, &Wire) -> Result<Gc<Realm>, Refusal>,
     /// Runs before the first cell of a file is made, and once all have their state.
     pub start_loading: fn(&mut Loader<'_>) -> Result<(), Refusal>,
     pub finish_loading: fn(&mut Loader<'_>) -> Result<(), Refusal>,
@@ -297,7 +309,7 @@ pub fn check_kinds() -> Result<(), Refusal> {
             return Err(Refusal::at("duplicate kind or field name", kind.name));
         }
         fields.reverse();
-        if let Err(errors) = libsnapshot_rust::wire::plan_for(kind, kind.meaning, &fields) {
+        if let Err(errors) = libsnapshot_rust::wire::plan_for(kind, kind.meaning, &(kind.head)(), &fields) {
             return Err(Refusal::at(format!("inconsistent kind: {errors:?}"), kind.name));
         }
     }

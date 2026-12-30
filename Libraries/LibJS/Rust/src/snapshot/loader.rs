@@ -17,7 +17,7 @@ use super::code::CodeLoader;
 use super::kinds::{self, Kind, all_kinds, embedder, header};
 use super::object::PropertyListLoader;
 use super::stream::ByteReader;
-use super::writer::value_tag;
+use super::writer::{FLAGS_TO_CHECK, NAMES, STORED_MODULES, WEAK_ENTRIES, value_tag};
 use super::{MAGIC, Refusal, ValueType};
 use crate::gc::class::{Extends, GcCell, class_of};
 use crate::gc::defer_gc::DeferGc;
@@ -31,6 +31,7 @@ use crate::runtime::environment::Environment;
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::symbol::Symbol;
+use libsnapshot_rust::wire::Table;
 use libsnapshot_rust::{Context, Kept, Loader};
 
 pub struct RealmLoader<'a> {
@@ -284,8 +285,10 @@ fn load(loader: &mut Loader<'_>) -> Result<(), Refusal> {
                 loader.read_records(kind)?;
             }
         }
-        let weak_entries = ByteReader::new(loader.input.length_and_bytes()?);
-        loader.read_apart(weak_entries, super::primitives::read_weak_entries)?;
+        let weak_entries = loader.take_table(WEAK_ENTRIES);
+        loader.read_apart(weak_entries.entries, |loader| {
+            super::primitives::read_weak_entries(loader, &weak_entries.wire)
+        })?;
         CodeLoader::release_code(loader, templates)?;
         super::validation::check_chains(loader)?;
         loader.js().code.check_private_names(loader)?;
@@ -302,9 +305,8 @@ fn load(loader: &mut Loader<'_>) -> Result<(), Refusal> {
         super::builtins::finish_patches(loader)?;
         super::validation::check_prototype_chains(loader)?;
     }
-    let mut flags = ByteReader::new(loader.input.length_and_bytes()?);
-    let stored_modules = ByteReader::new(loader.input.length_and_bytes()?);
-    loader.read_apart(stored_modules, |loader| {
+    let stored_modules = loader.take_table(STORED_MODULES);
+    loader.read_apart(stored_modules.entries, |loader| {
         while !loader.input.is_at_end() {
             let filename = loader.input.name()?.to_owned();
             let module = loader.read_gc()?;
@@ -312,11 +314,12 @@ fn load(loader: &mut Loader<'_>) -> Result<(), Refusal> {
         }
         Ok(())
     })?;
+    let mut flags = loader.take_table(FLAGS_TO_CHECK).entries;
     while !flags.is_at_end() {
         let (kind, index) = (flags.index()?, flags.index()?);
         let (before, class_bits_before) = (
             u16::try_from(flags.unsigned()?).map_err(|_| Refusal::damaged("object flags overflow"))?,
-            flags.byte()?,
+            u8::try_from(flags.unsigned()?).map_err(|_| Refusal::damaged("class bits overflow"))?,
         );
         let object = loader.cell(loader.kind_of_number(kind)?, index)?.downcast::<Object>();
         let object = object.ok_or_else(|| Refusal::damaged("flags are about something that is no object"))?;
@@ -375,10 +378,23 @@ pub fn load_realm_with<'a>(
     if input.raw(MAGIC.len()).ok() != Some(&MAGIC[..]) {
         return Err(vec![Refusal::new("this is not a snapshot of this format")]);
     }
-    let count = input.count().map_err(|e| vec![e])?;
-    let table = input.length_and_bytes().map_err(|e| vec![e])?;
-    let mut loader = Loader::from_input(defer_gc, core::ptr::from_ref(vm).cast(), input, &kinds::find_kind)?;
-    let names = read_names(count, table).map_err(|e| vec![e])?;
+    let tables = [super::writer::TABLES, super::code::TABLES].concat();
+    let mut loader = Loader::from_input(
+        defer_gc,
+        core::ptr::from_ref(vm).cast(),
+        input,
+        &kinds::find_kind,
+        &tables,
+    )?;
+    super::writer::check_forms(&mut loader).map_err(|e| vec![e])?;
+    let lengths = super::object::lengths_of_property_lists(&loader).map_err(|e| vec![e])?;
+    loader.refuse_unreadable(&mut |input, wire| {
+        super::writer::skip_language_type(input, wire, &|list| lengths.get(list as usize).copied())
+    })?;
+    let names = read_names(loader.take_table(NAMES)).map_err(|e| vec![e])?;
+    loader.skip_language_type = |loader, input, wire| {
+        super::writer::skip_language_type(input, wire, &|list| loader.js().property_lists.count_of(list))
+    };
     loader.set_short_references(&[kinds::STRING, kinds::OBJECT, kinds::ARRAY, kinds::FUNCTION]);
     loader.enter_context = |loader, number| {
         let realm = loader.realm_with_number(number)?;
@@ -402,12 +418,11 @@ pub fn load_realm_with<'a>(
     Ok(core::mem::replace(&mut loader.js_mut().embedder_state, nothing))
 }
 
-fn read_names(count: usize, table: &[u8]) -> Result<Vec<Utf16FlyString>, Refusal> {
-    let mut names = ByteReader::new(table);
-    let result = (0..count)
-        .map(|_| Ok(Utf16FlyString::from_utf16_string(&names.text()?)))
+fn read_names(mut table: Table<'_>) -> Result<Vec<Utf16FlyString>, Refusal> {
+    let result = (0..table.count)
+        .map(|_| Ok(Utf16FlyString::from_utf16_string(&table.entries.text()?)))
         .collect::<Result<_, Refusal>>()?;
-    if !names.is_at_end() {
+    if !table.entries.is_at_end() {
         return Err(Refusal::damaged("extra names"));
     }
     Ok(result)

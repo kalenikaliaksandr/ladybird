@@ -19,6 +19,7 @@ use super::builtins::Builtins;
 use super::code::CodeWriter;
 use super::kinds::{self, Decision, EmbedderDecision, Kind, all_kinds, decision_for, embedder, header};
 use super::object::PropertyListWriter;
+use super::primitives::WeakEntries;
 use super::stream::ByteWriter;
 use super::{MAGIC, Refusal, ValueType};
 use crate::gc::class::class_of;
@@ -37,29 +38,99 @@ use crate::runtime::native_steps::kind_of_steps;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::symbol::Symbol;
 use crate::script::Script;
+use libsnapshot_rust::loader::{Loader, OwnTable};
 use libsnapshot_rust::numbers::Reference;
+use libsnapshot_rust::stream::ByteReader;
+use libsnapshot_rust::wire::{Field, Wire, write_table};
 use libsnapshot_rust::writer::Cells;
 use libsnapshot_rust::{AnyCell, Context, Kept, Rule, Writer};
 
-/// The first byte of a value. Those from SMALL_INTEGER on are integers of their own.
-pub mod value_tag {
-    pub const EMPTY: u8 = 0;
-    pub const UNDEFINED: u8 = 1;
-    pub const NULL: u8 = 2;
-    pub const FALSE: u8 = 3;
-    pub const TRUE: u8 = 4;
-    pub const DOUBLE: u8 = 5;
-    pub const INTEGER: u8 = 6;
+macro_rules! value_tags {
+    ($($(#[$attribute:meta])* $tag:ident = $number:literal $meaning:literal;)*) => {
+        /// The first byte of a value. Those from SMALL_INTEGER on are integers of their own.
+        pub mod value_tag {
+            $($(#[$attribute])* pub const $tag: u8 = $number;)*
+        }
+
+        const MEANINGS_OF_VALUE_TAGS: &[(u8, &str)] = &[$(($number, $meaning)),*];
+    };
+}
+
+value_tags! {
+    EMPTY = 0 "hole";
+    UNDEFINED = 1 "undefined";
+    NULL = 2 "null";
+    FALSE = 3 "false";
+    TRUE = 4 "true";
+    DOUBLE = 5 "Number as double";
+    INTEGER = 6 "Number as signed";
     /// A cell of any kind: the number of the kind, then of the cell.
-    pub const REFERENCE: u8 = 7;
-    pub const ACCESSOR: u8 = 8;
+    REFERENCE = 7 "reference";
+    ACCESSOR = 8 "accessor: [[Get]] and [[Set]] as values";
     /// The kinds that most values are.
-    pub const STRING: u8 = 9;
-    pub const OBJECT: u8 = 10;
-    pub const ARRAY: u8 = 11;
-    pub const FUNCTION: u8 = 12;
-    pub const HOLES: u8 = 13;
-    pub const SMALL_INTEGER: u8 = 128;
+    STRING = 9 "String by its number";
+    OBJECT = 10 "Object by its number";
+    ARRAY = 11 "Array by its number";
+    FUNCTION = 12 "Function by its number";
+    HOLES = 13 "in dense elements: a count of holes";
+    SMALL_INTEGER = 128 "Number, from here on the byte less 128";
+}
+
+pub const NAMES: &str = "names";
+const FORMS: &str = "forms of what the language defines";
+pub const WEAK_ENTRIES: &str = "entries of weak collections";
+pub const STORED_MODULES: &str = "modules of the host";
+pub const FLAGS_TO_CHECK: &str = "flags to check";
+
+/// The tables besides those of `code`, in the order in which they are in a file.
+pub const TABLES: &[OwnTable] = &[
+    (NAMES, || Wire::Text),
+    (FORMS, || Wire::Bytes),
+    (super::object::PROPERTY_LISTS, super::object::wire_of_property_list),
+    (WEAK_ENTRIES, super::primitives::wire_of_weak_entry),
+    (STORED_MODULES, || {
+        Wire::Record(vec![
+            Field::new("name", Wire::Bytes),
+            Field::new("module", Wire::Reference),
+        ])
+    }),
+    (FLAGS_TO_CHECK, || {
+        let fields = ["kind", "index", "flags of an object", "class bits"];
+        Wire::Record(fields.map(|name| Field::new(name, Wire::Unsigned)).to_vec())
+    }),
+];
+
+/// What the types that only this crate knows are written as, for the build that reads them. A type that is written in
+/// another way needs other words here.
+fn forms() -> Vec<String> {
+    let mut forms: Vec<String> = MEANINGS_OF_VALUE_TAGS
+        .iter()
+        .map(|(tag, meaning)| format!("value {tag}: {meaning}"))
+        .collect();
+    forms.extend(
+        [
+            "property key: four times the number of a name, an index and 1, the number of a Symbol and 2, or of a Private \
+             Name and 3",
+            "object: number of its list of properties, their values, elements",
+            "elements 0: none",
+            "elements 1: count, then values and holes",
+            "elements 2: length, then a list of index, attributes and value",
+        ]
+        .map(str::to_string),
+    );
+    forms
+}
+
+/// Refuses a file whose values are written in a way that this build does not know. This build may know more.
+pub fn check_forms(loader: &mut Loader<'_>) -> Result<(), Refusal> {
+    let (own, mut table) = (forms(), loader.take_table(FORMS));
+    for _ in 0..table.count {
+        let form = table.entries.name()?;
+        if !own.iter().any(|own| own == form) {
+            return Err(Refusal::at("this build does not know the form", form));
+        }
+    }
+    Ok(())
 }
 
 pub struct RealmWriter<'a> {
@@ -153,6 +224,10 @@ impl Cells for Runtime<'_> {
     fn name_of(&self, writer: &Writer<'_>, cell: AnyCell) -> Option<String> {
         writer.js().builtins.name_of(writer.defer_gc(), header(cell))
     }
+
+    fn skip_language_type(&self, writer: &Writer<'_>, input: &mut ByteReader<'_>, wire: &Wire) -> Result<(), Refusal> {
+        skip_language_type(input, wire, &|list| writer.js().property_lists.count_of(list))
+    }
 }
 
 impl Runtime<'_> {
@@ -219,9 +294,13 @@ pub trait JsWriter<'vm> {
     fn property(&mut self, key: Option<&PropertyKey>);
     fn meet_prototypes_of(&mut self, cell: Gc<CellHeader>);
     fn is_a_builtin_or_well_known(&self, cell: Gc<CellHeader>) -> bool;
-    fn write_weak_entries(&mut self) -> ByteWriter;
-    fn flags_to_check(&self) -> ByteWriter;
-    fn finish(&mut self, weak_entries: &ByteWriter, stored_modules: &ByteWriter) -> Result<Vec<u8>, Vec<Refusal>>;
+    fn write_weak_entries(&mut self) -> WeakEntries<'vm>;
+    fn flags_to_check(&self) -> (usize, ByteWriter);
+    fn finish(
+        &mut self,
+        weak_entries: &WeakEntries,
+        stored_modules: (usize, &ByteWriter),
+    ) -> Result<Vec<u8>, Vec<Refusal>>;
 }
 
 impl<'vm> JsWriter<'vm> for Writer<'vm> {
@@ -474,8 +553,8 @@ impl<'vm> JsWriter<'vm> for Writer<'vm> {
 
     /// Entries of weak collections are state only as long as something else reaches what they are about, and an entry
     /// that is can lead to more that is reached.
-    fn write_weak_entries(&mut self) -> ByteWriter {
-        let mut entries = super::primitives::WeakEntries::new(self.defer_gc());
+    fn write_weak_entries(&mut self) -> WeakEntries<'vm> {
+        let mut entries = WeakEntries::new(self.defer_gc());
         loop {
             let found = self.write_apart(|writer| entries.write_what_became_reachable(writer));
             entries.output.raw(&found.bytes);
@@ -484,48 +563,125 @@ impl<'vm> JsWriter<'vm> for Writer<'vm> {
             }
             self.write_everything_met();
         }
-        entries.output
+        entries
     }
 
     /// For tests with one build, which LIBJS_CHECK_STATE asks for: the flags and class bits that the engine keeps for each
     /// object, which the loader has to come to by itself. They are no part of the format, and other files have none.
-    fn flags_to_check(&self) -> ByteWriter {
-        let mut output = ByteWriter::default();
+    fn flags_to_check(&self) -> (usize, ByteWriter) {
+        let (mut count, mut output) = (0, ByteWriter::default());
         if std::env::var_os("LIBJS_CHECK_STATE").is_none() {
-            return output;
+            return (count, output);
         }
         for &kind in all_kinds() {
             for (index, cell) in self.cells_met(kind).enumerate() {
+                let has_class = !embedder().is_some_and(|embedder| (embedder.has_no_class)(header(cell)));
                 if kind != kinds::BUILTIN
+                    && has_class
                     && let Some(object) = header(cell).downcast::<Object>()
                 {
                     let reference = self.reference_if_met(cell).expect("a numbered cell");
                     output.unsigned(reference.kind.into());
                     output.unsigned(index as u64);
                     output.unsigned(object.flags.get().into());
-                    output.byte(object.class_bits.get());
+                    output.unsigned(object.class_bits.get().into());
+                    count += 1;
                 }
             }
         }
-        output
+        (count, output)
     }
 
-    fn finish(&mut self, weak_entries: &ByteWriter, stored_modules: &ByteWriter) -> Result<Vec<u8>, Vec<Refusal>> {
+    fn finish(
+        &mut self,
+        weak_entries: &WeakEntries,
+        (module_count, stored_modules): (usize, &ByteWriter),
+    ) -> Result<Vec<u8>, Vec<Refusal>> {
+        if std::env::var_os("LIBJS_CHECK_STATE").is_some() && !self.is_refused() {
+            self.check_descriptions().map_err(|refusal| vec![refusal])?;
+        }
+        let scopes = super::code::write_scopes(self);
         let mut file = ByteWriter::default();
         file.raw(MAGIC);
-        file.unsigned(self.js().names.len() as u64);
-        file.length_and_bytes(&self.js().name_table.bytes);
         self.write_sections(&mut file)?;
-        self.js().code.finish(&mut file);
-        self.js().property_lists.finish(&mut file);
-        file.length_and_bytes(&weak_entries.bytes);
-        file.length_and_bytes(&self.flags_to_check().bytes);
-        file.length_and_bytes(&stored_modules.bytes);
+        let js = self.js();
+        file.unsigned((TABLES.len() + super::code::TABLES.len()) as u64);
+        let mut forms_table = ByteWriter::default();
+        let forms = forms();
+        forms.iter().for_each(|form| forms_table.name(form));
+        let (flag_count, flags) = self.flags_to_check();
+        let tables = [
+            (NAMES, js.names.len(), &js.name_table),
+            (FORMS, forms.len(), &forms_table),
+            (WEAK_ENTRIES, weak_entries.count, &weak_entries.output),
+            (STORED_MODULES, module_count, stored_modules),
+            (FLAGS_TO_CHECK, flag_count, &flags),
+        ];
+        for (name, count, entries) in tables {
+            let (_, wire) = TABLES
+                .iter()
+                .find(|(known, _)| *known == name)
+                .expect("the table is listed");
+            write_table(&mut file, name, &wire(), count, &entries.bytes);
+        }
+        js.property_lists.finish(&mut file);
+        js.code.finish(&scopes, &mut file);
         if super::check_file() {
             let checksum = super::checksum(&file.bytes);
             file.raw(&checksum);
         }
         Ok(file.bytes)
+    }
+}
+
+/// Goes past a value of a type that only this crate knows. `count_of` says how many properties a list of them has.
+pub fn skip_language_type(
+    input: &mut ByteReader<'_>,
+    wire: &Wire,
+    count_of: &dyn Fn(u32) -> Option<usize>,
+) -> Result<(), Refusal> {
+    fn skip_value(input: &mut ByteReader<'_>) -> Result<(), Refusal> {
+        match input.byte()? {
+            value_tag::STRING..=value_tag::FUNCTION | value_tag::INTEGER => input.unsigned().map(drop),
+            value_tag::DOUBLE => input.double().map(drop),
+            value_tag::REFERENCE => libsnapshot_rust::numbers::read_reference(input).map(drop),
+            value_tag::ACCESSOR => skip_value(input).and_then(|()| skip_value(input)),
+            value_tag::EMPTY..=value_tag::TRUE | value_tag::SMALL_INTEGER.. => Ok(()),
+            _ => Err(Refusal::damaged("a value has an unknown type")),
+        }
+    }
+    match wire {
+        Wire::PropertyKey => return input.unsigned().map(drop),
+        Wire::Object => {}
+        _ => return skip_value(input),
+    }
+    let count = count_of(input.index()?).ok_or_else(|| Refusal::damaged("a property list is out of bounds"))?;
+    (0..count).try_for_each(|_| skip_value(input))?;
+    match input.byte()? {
+        0 => Ok(()),
+        1 => {
+            let (size, mut index) = (input.unsigned()?, 0);
+            while index < size {
+                let mut ahead = *input;
+                if ahead.byte()? == value_tag::HOLES {
+                    index += ahead.unsigned()?.max(1);
+                    *input = ahead;
+                } else {
+                    skip_value(input)?;
+                    index += 1;
+                }
+            }
+            Ok(())
+        }
+        2 => {
+            input.unsigned()?;
+            (0..input.count()?).try_for_each(|_| {
+                input.unsigned()?;
+                input.byte()?;
+                skip_value(input)
+            })
+        }
+        _ => Err(Refusal::damaged("an object has unknown elements")),
     }
 }
 
@@ -595,8 +751,10 @@ pub fn write_realm_with(
         }
         writer.reference(realm.global_environment().upcast());
         writer.enter_field("the modules of the host");
+        let modules = vm.stored_modules_for_snapshot(defer_gc);
+        let module_count = modules.len();
         let stored_modules = writer.write_apart(|writer| {
-            for (filename, module) in vm.stored_modules_for_snapshot(defer_gc) {
+            for (filename, module) in modules {
                 writer.write_bytes(filename.as_bytes());
                 writer.write_cell(module.upcast());
             }
@@ -607,7 +765,7 @@ pub fn write_realm_with(
         super::code::write_template_objects(&mut writer);
         writer.write_everything_met();
         after_walk(&mut writer);
-        writer.finish(&weak_entries, &stored_modules)
+        writer.finish(&weak_entries, (module_count, &stored_modules))
     })
 }
 

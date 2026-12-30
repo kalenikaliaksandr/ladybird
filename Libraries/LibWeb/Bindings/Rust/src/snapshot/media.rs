@@ -588,6 +588,11 @@ impl<L: TrackList> KindByHand for TrackListKind<L> {
     const NAME: &'static str = L::NAME_IN_FILES;
     const FIELD_COUNT: usize = 2;
 
+    /// The media element.
+    fn head() -> Wire {
+        Wire::Reference
+    }
+
     fn fields(fields: &mut Vec<Field>) {
         fields.push(Field::new("tracks", L::Saved::wire()));
         fields.push(Field::new("event target", Wire::optional(EventTargetState::wire())));

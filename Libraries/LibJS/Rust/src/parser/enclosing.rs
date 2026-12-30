@@ -7,8 +7,11 @@
 //! What the code that a compile job compiled leaves for the functions nested in it, which get compiled later: how the
 //! names that they capture resolve.
 
+use crate::ast::DeclarationKind;
 use crate::ast::Name;
 use crate::ast::Resolution;
+use crate::bytecode::codegen::EnclosingEnvironmentScope;
+use crate::layout::environment::BINDING_FLAG_INITIALIZED_TO_UNDEFINED;
 use libjs_parser::columns::NONE;
 use libjs_parser::token::N_DOT_UNBOUND;
 use std::sync::Arc;
@@ -62,6 +65,36 @@ pub struct EnclosingCode {
     parent: Option<Arc<EnclosingCode>>,
     /// Whether what this code leaves unbound can go through a direct `eval` of its own.
     has_direct_eval: bool,
+    /// For a function out of a file, whose surrounding code was not compiled: the environments that it runs in, which
+    /// say all there is to know.
+    loaded_environments: Option<LoadedEnvironments>,
+}
+
+struct LoadedEnvironments(Option<Arc<EnclosingEnvironmentScope>>);
+
+impl LoadedEnvironments {
+    fn resolution(&self, script: &super::ScriptData, name: Name) -> Resolution {
+        let mut resolution = Resolution::default();
+        let text = script.names.text(name).to_utf16_fly_string();
+        let mut next = self.0.as_ref();
+        while let Some(environment) = next {
+            if let Some(layout) = environment.layout()
+                && let Some(index) = layout.names.get_index_of(&text)
+            {
+                // NB: No other binding is known to have its value whenever this code runs.
+                if layout.flags[index] & BINDING_FLAG_INITIALIZED_TO_UNDEFINED != 0 {
+                    resolution.set_declaration_kind(DeclarationKind::Var);
+                }
+                return resolution;
+            }
+            if environment.stops_unresolved_lookups() {
+                resolution.set_is_inside_scope_with_eval();
+                return resolution;
+            }
+            next = environment.parent();
+        }
+        script.resolution_in_program(name)
+    }
 }
 
 impl EnclosingCode {
@@ -83,6 +116,18 @@ impl EnclosingCode {
             resolutions: OuterResolutions::new(entries),
             parent,
             has_direct_eval,
+            loaded_environments: None,
+        })
+    }
+
+    /// What is around a function that a file had, which runs in `environment`.
+    pub(crate) fn of_loaded_function(environment: Option<Arc<EnclosingEnvironmentScope>>) -> Arc<Self> {
+        Arc::new(Self {
+            row: NONE,
+            resolutions: OuterResolutions::new(&mut []),
+            parent: None,
+            has_direct_eval: false,
+            loaded_environments: Some(LoadedEnvironments(environment)),
         })
     }
 
@@ -99,6 +144,9 @@ impl EnclosingCode {
         let mut resolution = loop {
             if let Some(resolution) = enclosing.resolutions.get(function, name) {
                 break resolution;
+            }
+            if let Some(environments) = &enclosing.loaded_environments {
+                break environments.resolution(script, name);
             }
             // NB: The name goes through all the scopes of this code that are around the function.
             let Some(parent) = &enclosing.parent else {

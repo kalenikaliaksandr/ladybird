@@ -22,13 +22,14 @@ use libweb_rust::dom::bindings::{self as dom_bindings, AttrNamePart, EventTarget
 use libweb_rust::dom::node_core::NodeType;
 use libweb_rust::dom::node_ref::NodeRef;
 
+use super::fields::{SavedCell, SavedNodeRef};
 use super::page_writer;
 use super::parts::EventTargetState;
 use super::views::WayFromSheet;
 use super::{
-    Field, JsLoader, JsWriter, KindByHand, Loader, Refusal, SnapshotField, Stage, WINDOW_PROXY as WINDOW_PROXY_KIND,
-    WRAPPER as WRAPPER_KIND, Wire, Writer, after_insertion, interfaces, leftovers, name_of_cell, new_realm_for, nodes,
-    to_utf8, views,
+    Field, JsLoader, JsWriter, KindByHand, Loader, Refusal, Snapshot, SnapshotField, Stage,
+    WINDOW_PROXY as WINDOW_PROXY_KIND, WRAPPER as WRAPPER_KIND, Wire, Writer, after_insertion, interfaces, leftovers,
+    name_of_cell, new_realm_for, nodes, to_utf8, views,
 };
 use crate::bindings::conversions::{window_proxy_cell, window_proxy_from_object, window_proxy_of_realm};
 use crate::bindings::dom_node::{DomNode, wrap_node_in_realm};
@@ -83,13 +84,6 @@ impl AttributeOfElement {
         })
     }
 }
-
-const NODE: u8 = 0;
-const INTERFACE: u8 = 1;
-const WAY_FROM_WINDOW: u8 = 2;
-const WAY_FROM_NODE: u8 = 3;
-const WAY_FROM_SHEET: u8 = 4;
-const ATTRIBUTE: u8 = 5;
 
 /// The object itself, or the cell behind it, as an address that tells objects of any world apart.
 pub(super) fn cell_behind(object: Gc<Object>) -> Option<Gc<CellHeader>> {
@@ -242,11 +236,40 @@ pub(super) fn event_target_of_object(object: &Object) -> Option<NonNull<EventTar
     wrappable_of(object).map(NonNull::cast)
 }
 
+/// Which object it is.
+#[derive(Snapshot)]
+enum WrapperHead {
+    #[snapshot("of a node")]
+    Node { node: SavedNodeRef },
+    #[snapshot("of an object of its own kind")]
+    Interface { cell: SavedCell },
+    /// The attributes that lead to it.
+    #[snapshot("found from the window")]
+    WayFromWindow { way: Vec<Utf16String> },
+    #[snapshot("found from a node")]
+    WayFromNode { node: SavedNodeRef, attribute: Utf16String },
+    /// Attributes, and indices in lists of rules.
+    #[snapshot("found from a style sheet")]
+    WayFromSheet { sheet: SavedCell, steps: Vec<Utf16String> },
+    /// The Attr node of an element for one of its attributes.
+    #[snapshot("attribute of an element")]
+    Attribute {
+        element: SavedNodeRef,
+        namespace: Option<Utf16String>,
+        #[snapshot("local name")]
+        local_name: Utf16String,
+    },
+}
+
 pub(super) struct WrapperKind;
 
 impl KindByHand for WrapperKind {
     const NAME: &'static str = "platform object";
     const FIELD_COUNT: usize = 2;
+
+    fn head() -> Wire {
+        WrapperHead::wire()
+    }
 
     fn fields(fields: &mut Vec<Field>) {
         fields.push(Field::new("changes by script", snapshot::wire_of_changes()));
@@ -277,46 +300,33 @@ impl KindByHand for WrapperKind {
                 Subject::WayFromWindow(_) => {}
             }
         } else {
-            writer.write_head(|writer| match &subject {
-                Subject::Node(node) => {
-                    writer.write_byte(NODE);
-                    nodes::write_reference(writer, node.cell());
-                }
-                Subject::Interface(cell) => {
-                    writer.write_byte(INTERFACE);
-                    writer.write_cell(*cell);
-                }
-                Subject::WayFromWindow(way) => {
-                    writer.write_byte(WAY_FROM_WINDOW);
-                    writer.write_unsigned(way.len() as u64);
-                    for attribute in *way {
-                        writer.write_text(Utf16String::from_utf8(attribute).as_units());
-                    }
-                }
-                Subject::WayFromNode(node, attribute) => {
-                    writer.write_byte(WAY_FROM_NODE);
-                    nodes::write_reference(writer, node.cell());
-                    writer.write_text(Utf16String::from_utf8(attribute).as_units());
-                }
+            let head = match &subject {
+                Subject::Node(node) => WrapperHead::Node {
+                    node: SavedNodeRef(*node),
+                },
+                Subject::Interface(cell) => WrapperHead::Interface { cell: SavedCell(*cell) },
+                Subject::WayFromWindow(way) => WrapperHead::WayFromWindow {
+                    way: way.iter().map(|attribute| Utf16String::from_utf8(attribute)).collect(),
+                },
+                Subject::WayFromNode(node, attribute) => WrapperHead::WayFromNode {
+                    node: SavedNodeRef(*node),
+                    attribute: Utf16String::from_utf8(attribute),
+                },
                 Subject::Attribute(AttributeOfElement {
                     element,
                     namespace,
                     local_name,
-                }) => {
-                    writer.write_byte(ATTRIBUTE);
-                    nodes::write_reference(writer, element.cell());
-                    namespace.write(writer);
-                    local_name.write(writer);
-                }
-                Subject::WayFromSheet(WayFromSheet { sheet, steps }) => {
-                    writer.write_byte(WAY_FROM_SHEET);
-                    writer.write_cell(sheet.upcast());
-                    writer.write_unsigned(steps.len() as u64);
-                    for step in steps {
-                        writer.write_text(Utf16String::from_utf8(step).as_units());
-                    }
-                }
-            });
+                }) => WrapperHead::Attribute {
+                    element: SavedNodeRef(*element),
+                    namespace: namespace.clone(),
+                    local_name: local_name.clone(),
+                },
+                Subject::WayFromSheet(WayFromSheet { sheet, steps }) => WrapperHead::WayFromSheet {
+                    sheet: SavedCell(sheet.upcast()),
+                    steps: steps.iter().map(|step| Utf16String::from_utf8(step)).collect(),
+                },
+            };
+            writer.write_head(|writer| head.write(writer));
         }
         writer.enter_field("changes by script");
         let (vm, new_realm) = (writer.vm(), new_realm_for(writer, object.shape().realm()));
@@ -340,44 +350,38 @@ impl KindByHand for WrapperKind {
 
     fn make(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
         let (vm, realm) = (loader.vm(), loader.realm());
-        let object = match loader.read_byte()? {
-            NODE => Some(wrap_node_in_realm(realm, nodes::read_reference(loader)?.cell())),
-            INTERFACE => {
-                let cell = loader.read_cell()?;
-                interfaces::wrap_cell(vm, realm, cell)
-            }
-            WAY_FROM_WINDOW => {
-                let way = (0..loader.read_count()?)
-                    .map(|_| Ok(to_utf8(&loader.read_text()?)))
-                    .collect::<Result<Vec<_>, Refusal>>()?;
+        let wire = loader.head_wire();
+        let object = match WrapperHead::read(loader, &wire)? {
+            WrapperHead::Node { node } => Some(wrap_node_in_realm(realm, node.0.cell())),
+            WrapperHead::Interface { cell } => interfaces::wrap_cell(vm, realm, cell.0),
+            WrapperHead::WayFromWindow { way } => {
+                let way: Vec<_> = way.iter().map(to_utf8).collect();
                 let object = follow(vm, realm.global_object(), &way);
                 if object.is_none() {
                     return Err(Refusal::new(format!("this build has no window.{}", way.join("."))));
                 }
                 object
             }
-            WAY_FROM_NODE => {
-                let node = nodes::read_reference(loader)?;
-                let attribute = to_utf8(&loader.read_text()?);
-                follow(vm, wrap_node_in_realm(realm, node.cell()), &[attribute])
+            WrapperHead::WayFromNode { node, attribute } => {
+                follow(vm, wrap_node_in_realm(realm, node.0.cell()), &[to_utf8(&attribute)])
             }
-            ATTRIBUTE => {
+            WrapperHead::Attribute {
+                element,
+                namespace,
+                local_name,
+            } => {
                 let attribute = AttributeOfElement {
-                    element: nodes::read_reference(loader)?,
-                    namespace: loader.read_boolean()?.then(|| loader.read_text()).transpose()?,
-                    local_name: loader.read_text()?,
+                    element: element.0,
+                    namespace,
+                    local_name,
                 };
                 attribute.find_in_realm(vm, realm)
             }
-            WAY_FROM_SHEET => {
-                let sheet = loader.read_cell()?;
-                let steps = (0..loader.read_count()?)
-                    .map(|_| Ok(to_utf8(&loader.read_text()?)))
-                    .collect::<Result<Vec<_>, Refusal>>()?;
-                let sheet = interfaces::wrap_cell(vm, realm, sheet);
+            WrapperHead::WayFromSheet { sheet, steps } => {
+                let steps: Vec<_> = steps.iter().map(to_utf8).collect();
+                let sheet = interfaces::wrap_cell(vm, realm, sheet.0);
                 sheet.and_then(|sheet| follow(vm, sheet, &steps))
             }
-            _ => None,
         };
         let object = object.ok_or_else(|| Refusal::damaged("an object is about nothing"))?;
         Ok(object.upcast())
@@ -421,6 +425,15 @@ fn frame_of_window_proxy(writer: &mut Writer<'_>, object: Gc<Object>) -> Option<
     })
 }
 
+/// Which window it is.
+#[derive(Snapshot)]
+enum WindowProxyHead {
+    #[snapshot("window of the page")]
+    OfPage {},
+    #[snapshot("window of a frame")]
+    OfFrame { frame: SavedNodeRef },
+}
+
 /// The WindowProxy of a window of the page, or of a frame whose document another process has.
 pub(super) struct WindowProxyKind;
 
@@ -428,30 +441,40 @@ impl KindByHand for WindowProxyKind {
     const NAME: &'static str = "WindowProxy";
     const FIELD_COUNT: usize = 0;
 
+    fn head() -> Wire {
+        WindowProxyHead::wire()
+    }
+
     fn fields(_: &mut Vec<Field>) {}
 
     fn write(writer: &mut Writer<'_>, cell: Gc<CellHeader>) {
         let object = cell.downcast::<Object>().expect("the kind is one of objects");
-        let is_of_this_process = realm_of_window_proxy(object).is_some();
-        let frame = if is_of_this_process {
-            None
+        let head = if realm_of_window_proxy(object).is_some() {
+            WindowProxyHead::OfPage {}
+        } else if let Some(frame) = frame_of_window_proxy(writer, object) {
+            WindowProxyHead::OfFrame {
+                frame: SavedNodeRef(frame),
+            }
         } else {
-            frame_of_window_proxy(writer, object)
+            return writer.refuse("WindowProxy: a window whose frame is gone");
         };
-        let frame = frame.map(|frame| super::cell_of(frame.cell()));
-        if writer.is_searching() {
-            writer.write_optional_reference(frame);
-        } else {
-            writer.write_head(|writer| writer.write_optional_reference(frame));
+        if !writer.is_searching() {
+            writer.write_head(|writer| head.write(writer));
+        } else if let WindowProxyHead::OfFrame { frame } = &head {
+            nodes::reference_to(writer, frame.0.cell());
         }
     }
 
     fn make(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
-        let Some(frame) = loader.read_optional_reference()? else {
-            return Ok(loader.realm().global_environment().global_this_value().upcast());
+        let wire = loader.head_wire();
+        let window_proxy = match WindowProxyHead::read(loader, &wire)? {
+            WindowProxyHead::OfPage {} => {
+                return Ok(loader.realm().global_environment().global_this_value().upcast());
+            }
+            WindowProxyHead::OfFrame { frame } => {
+                navigable_container::content_window(on_main_thread(loader.vm()), frame.0.cell())
+            }
         };
-        let frame = nodes::as_node(frame).ok_or_else(|| Refusal::damaged("a window is that of no frame"))?;
-        let window_proxy = navigable_container::content_window(on_main_thread(loader.vm()), frame.cell());
         // SAFETY: The navigable of the frame keeps its WindowProxy alive.
         let object = unsafe { window_proxy_of_realm(window_proxy, loader.realm()) };
         Ok(object

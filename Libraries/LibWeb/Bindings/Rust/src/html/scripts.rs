@@ -48,6 +48,7 @@ use crate::bindings::world::with_call_context;
 use crate::css::css_rule::on_main_thread;
 use crate::css::css_style_sheet::{CSSStyleSheet, CSSStyleSheetInit, MediaListOrDOMString};
 use crate::fetch::infrastructure::http::requests::ParserMetadata;
+use crate::fetch::request::{ReferrerPolicy, RequestCredentials, RequestPriority};
 use crate::html::environments::is_scripting_disabled;
 use crate::html::script_compilation::ScriptCompilation;
 use crate::html::script_fetch_options::ScriptFetchOptions;
@@ -903,12 +904,102 @@ unsafe extern "C" {
     );
 }
 
+/// What a script is made from.
+#[derive(Snapshot)]
+struct ScriptHead {
+    #[snapshot("base URL")]
+    base_url: Utf16String,
+    #[snapshot("filename")]
+    filename: Utf16String,
+    #[snapshot("muted errors")]
+    has_muted_errors: bool,
+    #[snapshot("cryptographic nonce")]
+    cryptographic_nonce: Utf16String,
+    #[snapshot("integrity metadata")]
+    integrity_metadata: Utf16String,
+    #[snapshot("is parser-inserted")]
+    is_parser_inserted: bool,
+    #[snapshot("credentials mode")]
+    credentials_mode: RequestCredentials,
+    #[snapshot("referrer policy")]
+    referrer_policy: ReferrerPolicy,
+    #[snapshot("render-blocking")]
+    render_blocking: bool,
+    #[snapshot("fetch priority")]
+    fetch_priority: RequestPriority,
+}
+
+impl ScriptHead {
+    fn of(script: NonNull<c_void>, options: &ScriptFetchOptions) -> Self {
+        let (mut base_url, mut filename, mut has_muted_errors) = (0, 0, false);
+        // SAFETY: The script is live, and the strings that C++ hands over are taken once.
+        let (base_url, filename) = unsafe {
+            web_page_snapshot_describe_script(
+                script.as_ptr(),
+                &raw mut base_url,
+                &raw mut filename,
+                &raw mut has_muted_errors,
+            );
+            (
+                Utf16String::from_raw_owned(base_url),
+                Utf16String::from_raw_owned(filename),
+            )
+        };
+        let ScriptFetchOptions {
+            cryptographic_nonce,
+            integrity_metadata,
+            parser_metadata,
+            credentials_mode,
+            referrer_policy,
+            render_blocking,
+            fetch_priority,
+        } = options.clone();
+        Self {
+            base_url,
+            filename,
+            has_muted_errors,
+            cryptographic_nonce,
+            integrity_metadata,
+            is_parser_inserted: matches!(parser_metadata, ParserMetadata::ParserInserted),
+            credentials_mode,
+            referrer_policy,
+            render_blocking,
+            fetch_priority,
+        }
+    }
+
+    /// The head of the script that is made now, with its base URL and fetch options.
+    fn read_next(loader: &mut Loader<'_>) -> Result<(Self, Url, ScriptFetchOptions), Refusal> {
+        let wire = loader.head_wire();
+        let head = Self::read(loader, &wire)?;
+        let base_url = basic_parse(&crate::snapshot::to_utf8(&head.base_url), BasicParseOptions::new())
+            .ok_or_else(|| Refusal::damaged("the base URL of a script is none"))?;
+        let options = ScriptFetchOptions {
+            cryptographic_nonce: head.cryptographic_nonce.clone(),
+            integrity_metadata: head.integrity_metadata.clone(),
+            parser_metadata: match head.is_parser_inserted {
+                true => ParserMetadata::ParserInserted,
+                false => ParserMetadata::NotParserInserted,
+            },
+            credentials_mode: head.credentials_mode,
+            referrer_policy: head.referrer_policy,
+            render_blocking: head.render_blocking,
+            fetch_priority: head.fetch_priority,
+        };
+        Ok((head, base_url, options))
+    }
+}
+
 /// https://html.spec.whatwg.org/multipage/webappapis.html#classic-script, a cell of C++ and its JavaScript state.
 pub(crate) struct ClassicScriptKind;
 
 impl KindByHand for ClassicScriptKind {
     const NAME: &'static str = "classic script";
     const FIELD_COUNT: usize = 3;
+
+    fn head() -> Wire {
+        ScriptHead::wire()
+    }
 
     fn fields(fields: &mut Vec<Field>) {
         fields.push(Field::new("record", Wire::optional(Wire::Reference)));
@@ -929,41 +1020,8 @@ impl KindByHand for ClassicScriptKind {
             fetch_options,
         } = &**state;
         if !writer.is_searching() {
-            let (mut base_url, mut filename, mut has_muted_errors) = (0, 0, false);
-            // SAFETY: The script is live, and the strings that C++ hands over are taken once.
-            let (base_url, filename) = unsafe {
-                web_page_snapshot_describe_script(
-                    script.as_ptr(),
-                    &raw mut base_url,
-                    &raw mut filename,
-                    &raw mut has_muted_errors,
-                );
-                (
-                    Utf16String::from_raw_owned(base_url),
-                    Utf16String::from_raw_owned(filename),
-                )
-            };
-            writer.write_head(|writer| {
-                base_url.write(writer);
-                filename.write(writer);
-                has_muted_errors.write(writer);
-                let ScriptFetchOptions {
-                    cryptographic_nonce,
-                    integrity_metadata,
-                    parser_metadata,
-                    credentials_mode,
-                    referrer_policy,
-                    render_blocking,
-                    fetch_priority,
-                } = &*fetch_options.borrow();
-                cryptographic_nonce.write(writer);
-                integrity_metadata.write(writer);
-                matches!(parser_metadata, ParserMetadata::ParserInserted).write(writer);
-                credentials_mode.write(writer);
-                referrer_policy.write(writer);
-                render_blocking.write(writer);
-                fetch_priority.write(writer);
-            });
+            let head = ScriptHead::of(script, fetch_options);
+            writer.write_head(|writer| head.write(writer));
         }
         if world_realm.get().is_some() {
             writer.refuse("a script of an extension");
@@ -977,34 +1035,15 @@ impl KindByHand for ClassicScriptKind {
     }
 
     fn make(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
-        fn next<T: SnapshotField>(loader: &mut Loader<'_>) -> Result<T, Refusal> {
-            T::read(loader, &T::wire())
-        }
-        let base_url = next::<Utf16String>(loader)?;
-        let base_url = basic_parse(&crate::snapshot::to_utf8(&base_url), BasicParseOptions::new())
-            .ok_or_else(|| Refusal::damaged("the base URL of a script is none"))?;
-        let filename = next(loader)?;
-        let has_muted_errors = next(loader)?;
-        let options = ScriptFetchOptions {
-            cryptographic_nonce: next(loader)?,
-            integrity_metadata: next(loader)?,
-            parser_metadata: match next(loader)? {
-                true => ParserMetadata::ParserInserted,
-                false => ParserMetadata::NotParserInserted,
-            },
-            credentials_mode: next(loader)?,
-            referrer_policy: next(loader)?,
-            render_blocking: next(loader)?,
-            fetch_priority: next(loader)?,
-        };
+        let (head, base_url, options) = ScriptHead::read_next(loader)?;
         let settings = settings_object_of_realm(loader.vm(), loader.realm());
         let script = NewScript::classic(
             loader.vm(),
-            filename,
+            head.filename,
             &settings,
             &base_url,
             options,
-            has_muted_errors,
+            head.has_muted_errors,
             None,
         );
         // SAFETY: The script is a live cell.
@@ -1036,6 +1075,10 @@ impl KindByHand for ModuleScriptKind {
     const NAME: &'static str = "module script";
     const FIELD_COUNT: usize = 3;
 
+    fn head() -> Wire {
+        ScriptHead::wire()
+    }
+
     fn fields(fields: &mut Vec<Field>) {
         fields.push(Field::new("record", Wire::optional(Wire::Reference)));
         fields.push(Field::new("parse error", Wire::Value));
@@ -1055,41 +1098,8 @@ impl KindByHand for ModuleScriptKind {
             fetch_options,
         } = &**state;
         if !writer.is_searching() {
-            let (mut base_url, mut filename, mut has_muted_errors) = (0, 0, false);
-            // SAFETY: The script is live, and the strings that C++ hands over are taken once.
-            let (base_url, filename) = unsafe {
-                web_page_snapshot_describe_script(
-                    script.as_ptr(),
-                    &raw mut base_url,
-                    &raw mut filename,
-                    &raw mut has_muted_errors,
-                );
-                (
-                    Utf16String::from_raw_owned(base_url),
-                    Utf16String::from_raw_owned(filename),
-                )
-            };
-            writer.write_head(|writer| {
-                base_url.write(writer);
-                filename.write(writer);
-                has_muted_errors.write(writer);
-                let ScriptFetchOptions {
-                    cryptographic_nonce,
-                    integrity_metadata,
-                    parser_metadata,
-                    credentials_mode,
-                    referrer_policy,
-                    render_blocking,
-                    fetch_priority,
-                } = &*fetch_options.borrow();
-                cryptographic_nonce.write(writer);
-                integrity_metadata.write(writer);
-                matches!(parser_metadata, ParserMetadata::ParserInserted).write(writer);
-                credentials_mode.write(writer);
-                referrer_policy.write(writer);
-                render_blocking.write(writer);
-                fetch_priority.write(writer);
-            });
+            let head = ScriptHead::of(script, fetch_options);
+            writer.write_head(|writer| head.write(writer));
         }
         if world_realm.get().is_some() {
             writer.refuse("a script of an extension");
@@ -1103,28 +1113,9 @@ impl KindByHand for ModuleScriptKind {
     }
 
     fn make(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
-        fn next<T: SnapshotField>(loader: &mut Loader<'_>) -> Result<T, Refusal> {
-            T::read(loader, &T::wire())
-        }
-        let base_url = next::<Utf16String>(loader)?;
-        let base_url = basic_parse(&crate::snapshot::to_utf8(&base_url), BasicParseOptions::new())
-            .ok_or_else(|| Refusal::damaged("the base URL of a script is none"))?;
-        let filename = next(loader)?;
-        let _: bool = next(loader)?;
-        let options = ScriptFetchOptions {
-            cryptographic_nonce: next(loader)?,
-            integrity_metadata: next(loader)?,
-            parser_metadata: match next(loader)? {
-                true => ParserMetadata::ParserInserted,
-                false => ParserMetadata::NotParserInserted,
-            },
-            credentials_mode: next(loader)?,
-            referrer_policy: next(loader)?,
-            render_blocking: next(loader)?,
-            fetch_priority: next(loader)?,
-        };
+        let (head, base_url, options) = ScriptHead::read_next(loader)?;
         let settings = settings_object_of_realm(loader.vm(), loader.realm());
-        let script = NewScript::module(loader.vm(), filename, &settings, Some(&base_url), options, None);
+        let script = NewScript::module(loader.vm(), head.filename, &settings, Some(&base_url), options, None);
         // SAFETY: The script is a live cell.
         Ok(unsafe { Gc::from_non_null(script.script.non_null().cast()) })
     }

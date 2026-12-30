@@ -74,7 +74,7 @@ const _: () = assert!(size_of::<PendingSharedFunctionData>() == 32);
 
 /// A declarative environment's slots, in coordinate order. The same index serves the
 /// compiler (including lazy children) and runtime lookups by name.
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub struct EnvironmentLayout {
     pub names: indexmap::IndexSet<ak::Utf16FlyString, foldhash::quality::RandomState>,
     pub flags: smallvec::SmallVec<[u8; 8]>,
@@ -258,6 +258,7 @@ impl PendingLiteralValue {
 }
 
 /// The value that an instance field of a class starts with.
+#[derive(Clone)]
 pub enum InstanceFieldValue {
     Undefined,
     Literal(PendingLiteralValue),
@@ -266,6 +267,7 @@ pub enum InstanceFieldValue {
 }
 
 /// An instance field of a class, in the order of [[Fields]] of the constructor.
+#[derive(Clone)]
 pub struct InstanceField {
     /// Whether the field has the same name for every evaluation of the class, unlike computed and private names.
     pub has_fixed_name: bool,
@@ -273,7 +275,7 @@ pub struct InstanceField {
 }
 
 /// What the code of a class constructor adds to `this`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct InstanceElements {
     pub has_private_methods: bool,
     pub fields: Vec<InstanceField>,

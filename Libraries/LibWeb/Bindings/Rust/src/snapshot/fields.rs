@@ -6,6 +6,7 @@
 
 //! How the types of the bindings are written and read as parts of a record.
 
+use ak::Utf16FlyString;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
@@ -366,6 +367,40 @@ impl SnapshotField for StoredPromise {
 
     fn read(loader: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
         Ok(Self::from_snapshot(loader.read_gc::<PromiseCapability>()?))
+    }
+}
+
+/// A name that many records have, as its number in the table of names.
+pub(crate) struct SavedName(pub(crate) Utf16FlyString);
+
+impl SnapshotField for SavedName {
+    fn wire() -> Wire {
+        Wire::Unsigned
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        writer.write_name(&self.0);
+    }
+
+    fn read(loader: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
+        loader.read_name().map(Self)
+    }
+}
+
+/// A cell of any kind, for a field whose reader asks what it is.
+pub(crate) struct SavedCell(pub(crate) Gc<CellHeader>);
+
+impl SnapshotField for SavedCell {
+    fn wire() -> Wire {
+        Wire::Reference
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        writer.write_cell(self.0);
+    }
+
+    fn read(loader: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
+        loader.read_cell().map(Self)
     }
 }
 

@@ -689,6 +689,23 @@ fn has_changed_slots(object: Gc<Object>) -> bool {
 pub const BUILTIN: Kind = Kind {
     name: "Builtin",
     meaning: 1,
+    // The way to it, along properties from the global object or an intrinsic.
+    head: || {
+        let step = |name: &str| Field::new(name, Wire::Record(vec![Field::new("key", Wire::PropertyKey)]));
+        // NB: These are read in this order.
+        Wire::Record(vec![
+            Field::new("from", Wire::Bytes),
+            Field::new(
+                "steps",
+                Wire::list(Wire::Choice(vec![
+                    step("value of"),
+                    step("getter of"),
+                    step("setter of"),
+                    Field::new("[[Prototype]]", Wire::NOTHING),
+                ])),
+            ),
+        ])
+    },
     retired: &[],
     parts: &[Part {
         count: 8,
@@ -703,7 +720,7 @@ pub const BUILTIN: Kind = Kind {
                 "defined",
                 Wire::list(Wire::Record(vec![
                     Field::new("key", Wire::PropertyKey),
-                    Field::new("attributes", Wire::Unsigned),
+                    Field::new(super::object::ATTRIBUTES, Wire::Unsigned),
                     Field::new("value", Wire::PropertyValue),
                 ])),
             ));
@@ -748,7 +765,7 @@ fn write_builtin(writer: &mut Writer<'_>, cell: Gc<CellHeader>) {
                     Step::Setter(key) => (2, Some(key)),
                     Step::Prototype => (3, None),
                 };
-                writer.write_byte(tag);
+                writer.write_unsigned(tag);
                 if let Some(key) = key {
                     writer.write_property_key(key);
                 }
@@ -913,13 +930,15 @@ fn find_builtin(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
     };
     let mut object = root.ok_or_else(|| Refusal::new(format!("this build has no built-in object {root_name}")))?;
     let mut steps = Vec::new();
+    let wire = loader.head_wire();
+    let wire_of_step = wire.fields()?[1].wire.element()?;
     for _ in 0..loader.read_count()? {
-        let step = match loader.read_byte()? {
-            0 => Step::Value(loader.read_property_key()?),
-            1 => Step::Getter(loader.read_property_key()?),
-            2 => Step::Setter(loader.read_property_key()?),
-            3 => Step::Prototype,
-            _ => return Err(Refusal::damaged("a built-in object has an unknown step in its name")),
+        let step = match wire_of_step.choice(loader.read_index()?)?.0 {
+            "value of" => Step::Value(loader.read_property_key()?),
+            "getter of" => Step::Getter(loader.read_property_key()?),
+            "setter of" => Step::Setter(loader.read_property_key()?),
+            "[[Prototype]]" => Step::Prototype,
+            name => return Err(Refusal::unknown_choice("step in the name of a built-in object", name)),
         };
         let next = match &step {
             Step::Value(key) => object
@@ -1051,7 +1070,7 @@ pub fn wire_of_changes() -> Wire {
             "defined",
             Wire::list(Wire::Record(vec![
                 Field::new("key", Wire::PropertyKey),
-                Field::new("attributes", Wire::Unsigned),
+                Field::new(super::object::ATTRIBUTES, Wire::Unsigned),
                 Field::new("value", Wire::PropertyValue),
             ])),
         ),

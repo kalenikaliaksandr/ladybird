@@ -12,13 +12,15 @@
 
 use ak::Utf16String;
 use core::ffi::c_void;
+use std::rc::Rc;
+
 use libgc_api::DefersCollections;
 
 use crate::context::Kept;
 use crate::kind::{AnyCell, Kind, Refusal};
 use crate::numbers::Reference;
 use crate::stream::ByteReader;
-use crate::wire::{Plan, Wire, plan_for, read_fields};
+use crate::wire::{Plan, Skip, Table, Wire, plan_for, plan_for_wire, read_fields, skip};
 use crate::writer::{MAGIC, MOST_REFUSALS};
 
 /// Objects without any state have records without bytes. A damaged file must not get memory for any number of them.
@@ -26,6 +28,8 @@ const MOST_CELLS_WITHOUT_BYTES: usize = 1 << 16;
 
 struct Section<'a> {
     kind: &'static Kind,
+    /// How this build reads the heads.
+    head: Rc<Wire>,
     plan: Plan,
     count: usize,
     /// Where the cells of each context end, and the number of the context, see Cells::context_of().
@@ -51,10 +55,20 @@ pub struct Loader<'a> {
     sections: Vec<Section<'a>>,
     short_references: Vec<Option<usize>>,
     weak_targets: Vec<Option<Reference>>,
+    /// What the file has besides records, until take_table().
+    tables: Vec<Table<'a>>,
+    head: Rc<Wire>,
+    /// Whether refuse_unreadable() found nothing.
+    is_readable: bool,
+    /// Goes past a value of one of the types that only the crate of the language knows.
+    pub skip_language_type: fn(&Loader<'a>, &mut ByteReader<'a>, &Wire) -> Result<(), Refusal>,
 }
 
 // SAFETY: A loader cannot outlive the deferral that it is made with.
 unsafe impl DefersCollections for Loader<'_> {}
+
+/// The name of a table of this build, and the type of its entries.
+pub type OwnTable = (&'static str, fn() -> Wire);
 
 impl<'a> Loader<'a> {
     /// Compares the kinds of a file with those of this build, and makes nothing. `find_kind` knows every kind by its name.
@@ -68,7 +82,7 @@ impl<'a> Loader<'a> {
         if input.raw(MAGIC.len()).ok() != Some(&MAGIC[..]) {
             return Err(vec![Refusal::new("this is not a page of this format")]);
         }
-        let loader = Self::from_input(deferral, vm, input, find_kind)?;
+        let loader = Self::from_input(deferral, vm, input, find_kind, &[])?;
         if !loader.input.is_at_end() {
             return Err(vec![Refusal::damaged("it has more bytes than a page")]);
         }
@@ -80,9 +94,10 @@ impl<'a> Loader<'a> {
         vm: *const c_void,
         input: ByteReader<'a>,
         find_kind: &dyn Fn(&str) -> Option<&'static Kind>,
+        own_tables: &[OwnTable],
     ) -> Result<Self, Vec<Refusal>> {
         let mut refusals = Vec::new();
-        match Self::read_tables(deferral, vm, input, find_kind, &mut refusals) {
+        match Self::compare(deferral, vm, input, find_kind, own_tables, &mut refusals) {
             Ok(loader) if refusals.is_empty() => Ok(loader),
             Err(error) if refusals.len() < MOST_REFUSALS => {
                 refusals.push(error);
@@ -92,11 +107,12 @@ impl<'a> Loader<'a> {
         }
     }
 
-    fn read_tables(
+    fn compare(
         deferral: &'a dyn DefersCollections,
         vm: *const c_void,
         mut input: ByteReader<'a>,
         find_kind: &dyn Fn(&str) -> Option<&'static Kind>,
+        own_tables: &[OwnTable],
         refusals: &mut Vec<Refusal>,
     ) -> Result<Self, Refusal> {
         let mut sections: Vec<Section<'a>> = Vec::new();
@@ -110,6 +126,7 @@ impl<'a> Loader<'a> {
             }
             let name = input.name()?;
             let meaning = input.index()?;
+            let head = Wire::read(&mut input, 0)?;
             let fields = read_fields(&mut input, 0)?;
             let count = input.index()? as usize;
             let mut contexts = Vec::new();
@@ -137,9 +154,10 @@ impl<'a> Loader<'a> {
             if sections.iter().any(|section| core::ptr::eq(section.kind, kind)) {
                 return Err(Refusal::damaged("it has a kind twice"));
             }
-            match plan_for(kind, meaning, &fields) {
+            match plan_for(kind, meaning, &head, &fields) {
                 Ok(plan) => sections.push(Section {
                     kind,
+                    head: Rc::new(plan.head.clone()),
                     plan,
                     count,
                     contexts,
@@ -160,6 +178,29 @@ impl<'a> Loader<'a> {
                 }),
             });
         }
+        let mut tables = Vec::new();
+        for _ in 0..input.count()? {
+            let mut table = Table::read(&mut input)?;
+            let own = own_tables.iter().find(|(name, _)| *name == table.name);
+            let plan = own.map(|(name, wire)| (plan_for_wire(name, &table.wire, &wire()), wire));
+            match plan {
+                Some((Ok(plan), _)) => table.wire = plan,
+                // NB: What the entries would be does not matter if there are none.
+                Some((Err(_), wire)) if table.count == 0 => table.wire = wire(),
+                Some((Err(differences), _)) => refusals.extend(differences),
+                None if table.count == 0 => {}
+                None => refusals.push(Refusal::at("this build does not have the table", table.name)),
+            }
+            if tables.iter().any(|other: &Table<'_>| other.name == table.name) {
+                return Err(Refusal::damaged("it has a table twice"));
+            }
+            tables.push(table);
+        }
+        for (name, _) in own_tables {
+            if !tables.iter().any(|table| table.name == *name) {
+                refusals.push(Refusal::at("the file does not have the table", name));
+            }
+        }
         Ok(Self {
             _deferral: deferral,
             context: Kept::nothing(deferral),
@@ -172,6 +213,10 @@ impl<'a> Loader<'a> {
             sections,
             short_references: Vec::new(),
             weak_targets,
+            tables,
+            head: Rc::new(Wire::NOTHING),
+            is_readable: false,
+            skip_language_type: |_, _, _| Err(Refusal::new("a field of this type cannot be retired")),
         })
     }
 
@@ -282,42 +327,77 @@ impl<'a> Loader<'a> {
     }
 
     /// Goes past a field that this build no longer has.
-    fn skip(&mut self, wire: &Wire) -> Result<(), Refusal> {
-        match wire {
-            Wire::Boolean => self.read_boolean().map(drop),
-            Wire::Unsigned | Wire::Signed => self.input.unsigned().map(drop),
-            Wire::WeakReference => self.read_weak_reference().map(drop),
-            Wire::Bits(bits) => {
-                let packed = self.input.unsigned()?;
-                if bits.len() > 64 || bits.len() < 64 && packed >> bits.len() != 0 {
-                    return Err(Refusal::damaged("it has flags without a name"));
-                }
-                Ok(())
+    pub fn skip(&mut self, wire: &Wire) -> Result<(), Refusal> {
+        let mut input = self.input;
+        let mut with = Skip {
+            language_type: &mut |input, wire| (self.skip_language_type)(self, input, wire),
+            // NB: What a retired field has nobody reads.
+            unreadable: &mut |_| {},
+        };
+        skip(&mut input, wire, &mut with)?;
+        self.input = input;
+        Ok(())
+    }
+
+    /// Goes through the file to see whether any record has something that this build does not read, so that the page is
+    /// refused before the first of its cells is made, and so that no reader has to ask. Only a file of another build can
+    /// have such a thing at all. Nothing is made or read before this ran.
+    pub fn refuse_unreadable(
+        &mut self,
+        skip_language_type: &mut dyn FnMut(&mut ByteReader<'a>, &Wire) -> Result<(), Refusal>,
+    ) -> Result<(), Vec<Refusal>> {
+        let mut refusals: Vec<Refusal> = Vec::new();
+        let mut go_through = |name: &str, count: usize, input: ByteReader<'a>, wires: &[&Wire]| {
+            if !wires.iter().any(|wire| wire.has_unreadable()) {
+                return Ok(());
             }
-            Wire::Double => self.input.double().map(drop),
-            Wire::Text => self.input.text().map(drop),
-            Wire::Bytes => self.input.length_and_bytes().map(drop),
-            Wire::Reference => self.read_reference().map(drop),
-            // NB: The crate that defines the language knows how long these are. None was ever retired.
-            Wire::Value | Wire::PropertyValue | Wire::Register | Wire::PropertyKey | Wire::Object => {
-                Err(Refusal::new("a field of this type cannot be retired"))
+            let mut input = input;
+            let mut with = Skip {
+                language_type: &mut *skip_language_type,
+                unreadable: &mut |why| {
+                    if let Some(known) = refusals.iter_mut().find(|known| known.what == why) {
+                        known.times += 1;
+                    } else if refusals.len() < MOST_REFUSALS {
+                        refusals.push(Refusal::at(why, name));
+                    }
+                },
+            };
+            (0..count).try_for_each(|_| wires.iter().try_for_each(|wire| skip(&mut input, wire, &mut with)))
+        };
+        let mut go_through_all = || {
+            for section in &self.sections {
+                let Section { kind, count, plan, .. } = section;
+                let fields: Vec<_> = plan.fields.iter().map(|(_, wire)| wire).collect();
+                go_through(kind.name, *count, section.heads, &[&section.head])?;
+                go_through(kind.name, *count, section.records, &fields)?;
             }
-            Wire::Optional(of) => {
-                if self.read_boolean()? {
-                    self.skip(of)?;
-                }
-                Ok(())
+            for table in &self.tables {
+                go_through(table.name, table.count, table.entries, &[&table.wire])?;
             }
-            Wire::List(of) => (0..self.input.count()?).try_for_each(|_| self.skip(of)),
-            Wire::Record(fields) => fields.iter().try_for_each(|field| self.skip(&field.wire)),
-            Wire::Choice(choices) => {
-                let index = self.input.index()?;
-                let choice = choices
-                    .get(index as usize)
-                    .ok_or_else(|| Refusal::damaged("a choice is out of bounds"))?;
-                self.skip(&choice.wire)
-            }
-        }
+            Ok(())
+        };
+        let result: Result<(), Refusal> = go_through_all();
+        refusals.extend(result.err());
+        self.is_readable = refusals.is_empty();
+        if refusals.is_empty() { Ok(()) } else { Err(refusals) }
+    }
+
+    /// The entries of a table that is still there.
+    pub fn table(&self, name: &str) -> Option<&Table<'a>> {
+        self.tables.iter().find(|table| table.name == name)
+    }
+
+    /// The entries of one of the tables that from_input() was given.
+    pub fn take_table(&mut self, name: &str) -> Table<'a> {
+        let place = self.tables.iter().position(|table| table.name == name);
+        self.tables
+            .swap_remove(place.expect("the file was compared, and each table is taken once"))
+    }
+
+    /// How this build reads what the cells of the kind that is being made are made from.
+    #[inline]
+    pub fn head_wire(&self) -> Rc<Wire> {
+        self.head.clone()
     }
 
     // The steps.
@@ -373,6 +453,9 @@ impl<'a> Loader<'a> {
     /// Nothing may run script meanwhile. If this refuses, some cells have no state, and nothing may look at the heap
     /// again: the process ends.
     pub unsafe fn load(&mut self) -> Result<(), Refusal> {
+        let no_language = &mut |_: &mut ByteReader<'a>, _: &Wire| Err(Refusal::new("a type of a language"));
+        self.refuse_unreadable(no_language)
+            .map_err(|mut refusals| refusals.swap_remove(0))?;
         let kinds: Vec<_> = self.sections.iter().map(|s| s.kind).collect();
         for &kind in &kinds {
             unsafe {
@@ -405,9 +488,10 @@ impl<'a> Loader<'a> {
     pub fn section_number(&self, kind: &Kind) -> Option<usize> {
         self.sections.iter().position(|s| s.kind == kind)
     }
-    pub fn heads(&self, kind: &Kind) -> Option<(usize, ByteReader<'a>)> {
-        self.section_number(kind)
-            .map(|i| (self.sections[i].count, self.sections[i].heads))
+    /// How many cells of a kind there are, and what they are made from, for a kind whose cells are not made one by one.
+    pub fn heads(&self, kind: &Kind) -> Option<(usize, Rc<Wire>, ByteReader<'a>)> {
+        let section = &self.sections[self.section_number(kind)?];
+        Some((section.count, section.head.clone(), section.heads))
     }
 
     /// # Safety
@@ -428,8 +512,10 @@ impl<'a> Loader<'a> {
         let Some(place) = self.section_number(kind) else {
             return Ok(());
         };
+        assert!(self.is_readable, "a file is looked through before anything is made");
         let Section { count, heads, .. } = self.sections[place];
         self.sections[place].cells.reserve(count);
+        self.head = self.sections[place].head.clone();
         self.read_apart(heads, |loader| {
             for index in 0..count {
                 loader.enter_context_in(place, index)?;
@@ -448,7 +534,12 @@ impl<'a> Loader<'a> {
         };
         let section = &mut self.sections[place];
         let (kind, records) = (section.kind, section.records);
-        let plan = core::mem::take(&mut section.plan);
+        let read = Plan {
+            head: Wire::NOTHING,
+            fields: Vec::new(),
+            absent: Vec::new(),
+        };
+        let plan = core::mem::replace(&mut section.plan, read);
         if plan.fields.is_empty() && plan.absent.is_empty() && records.is_at_end() {
             return Ok(());
         }

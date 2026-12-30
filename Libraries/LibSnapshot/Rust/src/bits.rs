@@ -159,8 +159,10 @@ pub fn read_bits(bits: &'static [Bit], loader: &mut Loader<'_>, wire: &Wire) -> 
     }
     let mut word = 0;
     for field in saved.iter().enumerate().filter(|(place, _)| packed >> place & 1 != 0) {
-        let name = &field.1.name;
-        let bit = saved_bits(bits).find(|bit| bit.text == name);
+        let (place, name) = (field.0, &field.1.name);
+        // NB: Mostly the file has the flags as this build has them.
+        let in_its_place = saved_bits(bits).nth(place).filter(|bit| bit.text == name);
+        let bit = in_its_place.or_else(|| saved_bits(bits).find(|bit| bit.text == name));
         word |= bit
             .ok_or_else(|| Refusal::new(format!("this build does not have the flag \"{name}\"")))?
             .mask;
@@ -369,9 +371,16 @@ mod tests {
         if let Err(refusals) = writer.write_sections(&mut file) {
             return Err(refusals[0].clone());
         }
+        file.unsigned(0);
         let input = crate::stream::ByteReader::new(&file.bytes);
-        let mut loader =
-            Loader::from_input(&crate::tests::NothingIsCollected, core::ptr::null(), input, &|_| None).unwrap();
+        let mut loader = Loader::from_input(
+            &crate::tests::NothingIsCollected,
+            core::ptr::null(),
+            input,
+            &|_| None,
+            &[],
+        )
+        .unwrap();
         loader.input = crate::stream::ByteReader::new(&bytes);
         FlagsOf::<To>::read(&mut loader, &FlagsOf::<From>::wire()).map(|flags| flags.word.into())
     }

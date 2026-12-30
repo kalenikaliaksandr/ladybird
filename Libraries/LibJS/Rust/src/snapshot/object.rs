@@ -20,7 +20,7 @@ use foldhash::fast::RandomState;
 
 use super::Wire;
 use super::kinds::{self, Kind, Part, header};
-use super::stream::{ByteReader, ByteWriter};
+use super::stream::ByteWriter;
 use super::writer::value_tag;
 use super::{Loader, Refusal, SnapshotState, Writer};
 use crate::gc::class::Class;
@@ -37,6 +37,9 @@ use crate::runtime::indexed_properties::ValueAndAttributes;
 use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
+use libsnapshot_rust::kind::no_head;
+use libsnapshot_rust::numbers::read_reference;
+use libsnapshot_rust::wire::{Table, write_table};
 
 const EXTENSIBLE: u8 = 1 << 0;
 /// The object has a [[ParameterMap]] slot: it is the arguments object of a function in strict mode.
@@ -46,6 +49,7 @@ const HAS_PARAMETER_MAP: u8 = 1 << 1;
 pub struct PropertyListWriter {
     lists: ByteWriter,
     count: u32,
+    lengths: Vec<usize>,
     /// The lists that objects of a shape have, and where such objects have the values.
     of_shapes: HashMap<(usize, bool), (u32, Slots), RandomState>,
 }
@@ -53,10 +57,62 @@ pub struct PropertyListWriter {
 /// Where the objects of a shape have their values, in the order of the property list.
 type Slots = std::rc::Rc<[u32]>;
 
+pub const PROPERTY_LISTS: &str = "lists of properties";
+
+/// What an entry of the table PROPERTY_LISTS is. The names say what the bits are, as they are written and read as they are.
+pub fn wire_of_property_list() -> Wire {
+    Wire::Record(vec![
+        Field::new("flags (1 [[Extensible]], 2 has [[ParameterMap]])", Wire::Unsigned),
+        Field::new("[[Prototype]]", Wire::optional(Wire::Reference)),
+        Field::new(
+            "properties",
+            Wire::list(Wire::Record(vec![
+                Field::new("key", Wire::PropertyKey),
+                Field::new(ATTRIBUTES, Wire::Unsigned),
+            ])),
+        ),
+    ])
+}
+
+/// How many properties the objects with each list have, before the lists are read.
+pub fn lengths_of_property_lists(loader: &Loader<'_>) -> Result<Vec<usize>, Refusal> {
+    let Some(table) = loader.table(PROPERTY_LISTS) else {
+        return Ok(Vec::new());
+    };
+    let mut entries = table.entries;
+    let lengths = (0..table.count).map(|_| {
+        entries.unsigned()?;
+        if entries.byte()? != 0 {
+            read_reference(&mut entries)?;
+        }
+        let count = entries.count()?;
+        for _ in 0..count {
+            // The key, and the attributes.
+            entries.unsigned()?;
+            entries.unsigned()?;
+        }
+        Ok(count)
+    });
+    lengths.collect()
+}
+
+/// The name of a field that has the attributes of a property.
+pub const ATTRIBUTES: &str = "attributes (1 [[Writable]], 2 [[Enumerable]], 4 [[Configurable]])";
+
 impl PropertyListWriter {
     pub fn finish(&self, file: &mut ByteWriter) {
-        file.unsigned(u64::from(self.count));
-        file.length_and_bytes(&self.lists.bytes);
+        write_table(
+            file,
+            PROPERTY_LISTS,
+            &wire_of_property_list(),
+            self.count as usize,
+            &self.lists.bytes,
+        );
+    }
+
+    /// How many properties the objects with a list have.
+    pub fn count_of(&self, list: u32) -> Option<usize> {
+        self.lengths.get(list as usize).copied()
     }
 }
 
@@ -98,6 +154,7 @@ fn property_list_of(writer: &mut Writer<'_>, object: &Object) -> (u32, Slots) {
     let list = writer.js_mut().property_lists.count;
     writer.js_mut().property_lists.count += 1;
     writer.js_mut().property_lists.lists.raw(&bytes.bytes);
+    writer.js_mut().property_lists.lengths.push(properties.len());
     // NB: No other object has a dictionary shape, but nothing collects or changes one during the walk.
     writer
         .js_mut()
@@ -205,9 +262,8 @@ impl<'a> PropertyListLoader<'a> {
     }
 
     pub fn read(loader: &mut Loader<'a>) -> Result<(), Refusal> {
-        let count = loader.input.count()?;
-        let lists = ByteReader::new(loader.input.length_and_bytes()?);
-        let lists = loader.read_apart(lists, |loader| {
+        let Table { count, entries, .. } = loader.take_table(PROPERTY_LISTS);
+        let lists = loader.read_apart(entries, |loader| {
             (0..count)
                 .map(|_| {
                     let flags = loader.read_byte()?;
@@ -256,6 +312,11 @@ impl<'a> PropertyListLoader<'a> {
             loader.js_mut().property_lists.lists[index].prototype_object = prototype;
         }
         Ok(())
+    }
+
+    /// How many properties the objects with a list have.
+    pub fn count_of(&self, list: u32) -> Option<usize> {
+        Some(self.lists.get(list as usize)?.properties.len())
     }
 
     pub fn prototypes(&self) -> impl Iterator<Item = Gc<Object>> + '_ {
@@ -547,6 +608,7 @@ unsafe impl SnapshotState for FunctionObject {
 
 /// An ordinary object. Its head is the number of its properties, for how much room to make for them.
 pub const OBJECT: Kind = Kind {
+    head: || Wire::Unsigned,
     parts: &[Part {
         write: |cell, writer| {
             let cell = header(cell);
@@ -575,6 +637,7 @@ pub const OBJECT: Kind = Kind {
 pub const ARRAY: Kind = Kind {
     name: "Array",
     meaning: 1,
+    head: no_head,
     retired: &[],
     parts: &[Part {
         count: 2,

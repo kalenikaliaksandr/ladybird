@@ -102,6 +102,17 @@ pub(super) struct WindowPart {
     pub(super) read: fn(&mut Loader<'_>, &Wire) -> Result<(), Refusal>,
 }
 
+impl WindowPart {
+    /// What the record of a window or of a worker says of the part.
+    pub(super) fn field(&self) -> Field {
+        let field = Field::new(self.name, (self.wire)());
+        match PARTS_ABSENT_BEFORE.iter().find(|(name, _)| *name == self.name) {
+            Some((_, why)) => field.absent_before(why),
+            None => field,
+        }
+    }
+}
+
 pub(super) fn all_parts() -> impl Iterator<Item = &'static WindowPart> {
     GROUPS.iter().flat_map(|group| group.window_parts)
 }
@@ -115,6 +126,10 @@ const fn count_of_window_parts() -> usize {
     count
 }
 
+/// Parts of the window or of a worker that files of older builds do not have, and why the global object of a new realm is
+/// right about them.
+const PARTS_ABSENT_BEFORE: &[(&str, &str)] = &[];
+
 pub(super) struct WindowKind;
 
 impl KindByHand for WindowKind {
@@ -122,7 +137,7 @@ impl KindByHand for WindowKind {
     const FIELD_COUNT: usize = count_of_window_parts();
 
     fn fields(fields: &mut Vec<Field>) {
-        fields.extend(all_parts().map(|part| Field::new(part.name, (part.wire)())));
+        fields.extend(all_parts().map(WindowPart::field));
     }
 
     fn write(writer: &mut Writer<'_>, _: Gc<CellHeader>) {

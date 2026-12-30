@@ -4,7 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use crate::kind::AnyCell;
+use crate::kind::{AnyCell, Refusal};
+use crate::stream::ByteReader;
 
 /// The smallest cell and the size of a block of cells, see libgc_api::layout and Libraries/LibGC/HeapBlock.h.
 const SMALLEST_CELL: usize = libgc_api::layout::MIN_CELL_SIZE;
@@ -16,6 +17,12 @@ const CELLS_PER_BLOCK: usize = BLOCK_SIZE / SMALLEST_CELL;
 pub struct Reference {
     pub kind: u16,
     pub index: u32,
+}
+
+/// The two numbers of a reference, which may be of no cell of the file.
+#[inline]
+pub fn read_reference(input: &mut ByteReader<'_>) -> Result<(u32, u32), Refusal> {
+    Ok((input.index()?, input.index()?))
 }
 
 /// The references of the cells that a walk met, by the address of the cell. Those of a block are next to each other, so

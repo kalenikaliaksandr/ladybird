@@ -15,7 +15,7 @@ use super::columns::NONE;
 use super::unit::Unit;
 use ak::ZoneVec;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
 #[repr(u8)]
 pub enum ScopeKind {
     #[default]
@@ -35,7 +35,7 @@ pub enum ScopeKind {
 }
 
 /// A scope by its place in the source, which stays the same whatever build looks at the source.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
 pub struct SourceScope {
     pub kind: ScopeKind,
     /// The row of the function, or where the scope starts if it is one inside a function or the top level.

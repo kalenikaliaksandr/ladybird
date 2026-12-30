@@ -349,24 +349,35 @@ fn add_roots_of_window(writer: &mut Writer<'_>, realm: Gc<Realm>) {
     }
 }
 
-/// Writes how the window of a frame comes to be: the number of the realm of the document that the frame is in, whether
-/// the frame is gone, and the name of the frame.
+/// How the window of a frame comes to be.
+#[derive(Snapshot)]
+struct WindowOfFrame {
+    /// The number of the realm of the document that the frame is in.
+    #[snapshot("realm around it")]
+    parent: u32,
+    #[snapshot("the frame is gone")]
+    is_gone: bool,
+    #[snapshot("name")]
+    name: Option<ak::Utf16String>,
+}
+
 fn describe_realm(writer: &mut Writer<'_>, realm: Gc<Realm>) {
     let document = document_for(writer, realm).expect("the realm was added");
     let frame = dom_snapshot::container_of_document(on_main_thread(writer.vm()), document.cell());
     let parent = frame.and_then(|frame| writer.number_of_realm(realm_of_document(frame.document())));
-    writer.write_unsigned(u64::from(parent.unwrap_or(0)));
-    writer.write_boolean(frame.is_none());
-    frame.and_then(dom_snapshot::name_of_frame).write(writer);
+    let window = WindowOfFrame {
+        parent: parent.unwrap_or(0),
+        is_gone: frame.is_none(),
+        name: frame.and_then(dom_snapshot::name_of_frame),
+    };
+    window.write(writer);
 }
 
-fn make_realm(loader: &mut Loader<'_>) -> Result<Gc<Realm>, Refusal> {
-    let parent = loader.read_unsigned()? as usize;
-    let is_gone = loader.read_boolean()?;
-    let name = Option::<ak::Utf16String>::read(loader, &Option::<ak::Utf16String>::wire())?;
+fn make_realm(loader: &mut Loader<'_>, wire: &Wire) -> Result<Gc<Realm>, Refusal> {
+    let WindowOfFrame { parent, is_gone, name } = WindowOfFrame::read(loader, wire)?;
     let parent = page_loader(loader)
         .windows
-        .get(parent)
+        .get(parent as usize)
         .and_then(|window| window.document.clone());
     let parent = parent.ok_or_else(|| Refusal::damaged("a frame comes before the document that it is in"))?;
     let (frame, document) =
@@ -415,6 +426,7 @@ static EMBEDDER: Embedder = Embedder {
     add_realm,
     add_roots_of_realm: add_roots_of_window,
     describe_realm,
+    wire_of_realm: WindowOfFrame::wire,
     make_realm,
     start_loading: |loader| {
         if window::is_worker(loader.realm()) {
@@ -694,6 +706,12 @@ pub unsafe extern "C" fn web_page_snapshot_save(
         },
     };
     let report = report + &leftovers::LIST.take();
+    // For the set of stored pages, which has to have something of every kind.
+    if let Ok(body) = &result
+        && std::env::var_os("LADYBIRD_LIST_KINDS").is_some()
+    {
+        let _ = std::fs::write(format!("{path}.kinds"), snapshot::describe(body).unwrap_or_default());
+    }
     // NB: The report is there at once, so that nobody reads half of it.
     let _ = std::fs::write(format!("{path}.partial"), report);
     let _ = std::fs::rename(format!("{path}.partial"), format!("{path}.result"));

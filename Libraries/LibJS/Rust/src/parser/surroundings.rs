@@ -70,7 +70,7 @@ impl NamesOfEnvironment {
     }
 }
 
-trait CodeOfFunction {
+pub trait CodeOfFunction {
     fn is_of_code_of_function(&self) -> bool;
 }
 
@@ -125,16 +125,22 @@ impl SourceScopes {
         }
     }
 
-    pub fn script(&self) -> &Arc<ScriptData> {
-        &self.script
-    }
-
     /// The row of the function around the one at `row`, or NONE.
-    pub fn function_around(&self, row: u32) -> u32 {
+    fn function_around(&self, row: u32) -> u32 {
         self.find_outwards(self.scope_around_function[row as usize], |recorded| {
             recorded.scope.kind == ScopeKind::Parameters
         })
         .map_or(NONE, |scope| self.scopes[scope as usize].scope.of)
+    }
+
+    /// How many `with` statements are around the function at `row`.
+    pub fn with_statements_around(&self, row: u32) -> usize {
+        let mut count = 0;
+        self.find_outwards(self.scope_around_function[row as usize], |recorded| {
+            count += usize::from(recorded.scope.kind == ScopeKind::With);
+            false
+        });
+        count
     }
 
     /// The names of an environment that is of the scope `of`, unless it has one that this scope does not declare.

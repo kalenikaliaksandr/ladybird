@@ -9,7 +9,7 @@
 
 use core::ptr::NonNull;
 
-use ak::Utf16FlyString;
+use ak::Utf16String;
 use libjs_rust::api::snapshot::{self, EmbedderDecision};
 use libjs_rust::api::{CellHeader, Gc};
 use libweb_rust::animation_snapshot;
@@ -19,34 +19,101 @@ use libweb_rust::dom::node_ref::NodeRef;
 use libweb_rust::dom::page_snapshot::{self as dom_snapshot, SavedAttribute, SavedNode, SavedShadowRoot};
 use libweb_rust::dom::slots::ShadowRootFlags;
 
+use super::fields::{SavedName, SavedNodeRef};
 use super::{
-    Field, JsLoader, JsWriter, KindByHand, Loader, NODE as NODE_KIND, Refusal, SnapshotField, Wire, Writer,
+    Field, JsLoader, JsWriter, KindByHand, Loader, NODE as NODE_KIND, Refusal, Snapshot, SnapshotField, Wire, Writer,
     document_for, document_of_page, frame_with_realm, page_loader, parts, realm_of_document,
 };
 use crate::bindings::world::on_main_thread;
 use crate::dom::document::CppDocument;
 use crate::dom::dom_implementation::new_html_document_without_window;
 
-const DOCUMENT: u8 = 0;
-const ELEMENT: u8 = 1;
-const TEXT: u8 = 2;
-const COMMENT: u8 = 3;
-const CDATA_SECTION: u8 = 4;
-const PROCESSING_INSTRUCTION: u8 = 5;
-const DOCUMENT_TYPE: u8 = 6;
-const DOCUMENT_FRAGMENT: u8 = 7;
-const SHADOW_ROOT: u8 = 8;
-const TEMPLATE_CONTENTS: u8 = 9;
-/// The document that has the contents of the templates of the page.
-const DOCUMENT_OF_TEMPLATE_CONTENTS: u8 = 10;
-/// An HTML document that nothing shows.
-const DOCUMENT_WITHOUT_WINDOW: u8 = 11;
-/// Before a root whose node document is not that of its window: a reference to the document.
-const IN_DOCUMENT: u8 = 12;
-/// Before an iframe element: the number of the realm of its window.
-const FRAME: u8 = 13;
-/// Before an iframe element whose document another process has: its name.
-const FRAME_OF_ANOTHER_PROCESS: u8 = 14;
+/// What a node is made from.
+#[derive(Snapshot)]
+struct NodeHead {
+    /// Of a root whose node document is not that of its window.
+    #[snapshot("node document")]
+    document: Option<SavedNodeRef>,
+    #[snapshot("content navigable")]
+    frame: Option<FrameHead>,
+    #[snapshot("node")]
+    node: NodeToMake,
+    #[snapshot("number of children")]
+    child_count: u64,
+}
+
+/// What an iframe element shows.
+#[derive(Snapshot)]
+enum FrameHead {
+    /// The window of a realm of the file.
+    #[snapshot("of this process")]
+    Realm { realm: u32 },
+    #[snapshot("of another process")]
+    Elsewhere { name: Option<Utf16String> },
+}
+
+#[derive(Snapshot)]
+enum NodeToMake {
+    #[snapshot("document of the window")]
+    Document,
+    /// The document that has the contents of the templates of the page.
+    #[snapshot("document of template contents")]
+    DocumentOfTemplateContents,
+    /// An HTML document that nothing shows.
+    #[snapshot("document without a window")]
+    DocumentWithoutWindow,
+    #[snapshot("element")]
+    Element {
+        namespace: Option<SavedName>,
+        prefix: Option<SavedName>,
+        #[snapshot("local name")]
+        local_name: SavedName,
+        #[snapshot("is value")]
+        is_value: Option<SavedName>,
+        attributes: Vec<AttributeHead>,
+    },
+    Text {
+        data: Utf16String,
+    },
+    Comment {
+        data: Utf16String,
+    },
+    CDATASection {
+        data: Utf16String,
+    },
+    ProcessingInstruction {
+        target: SavedName,
+        data: Utf16String,
+    },
+    DocumentType {
+        name: SavedName,
+        #[snapshot("public ID")]
+        public_id: Utf16String,
+        #[snapshot("system ID")]
+        system_id: Utf16String,
+    },
+    DocumentFragment,
+    #[snapshot("template contents")]
+    TemplateContents {
+        template: SavedNodeRef,
+    },
+    ShadowRoot {
+        host: SavedNodeRef,
+        state: ShadowRootState,
+    },
+}
+
+#[derive(Snapshot)]
+struct AttributeHead {
+    #[snapshot("namespace")]
+    namespace: Option<SavedName>,
+    #[snapshot("prefix")]
+    prefix: Option<SavedName>,
+    #[snapshot("local name")]
+    local_name: SavedName,
+    #[snapshot("value")]
+    value: Utf16String,
+}
 
 /// Every node, whatever its class: which one it is follows from the name of the element.
 pub(super) struct NodeKind;
@@ -54,6 +121,10 @@ pub(super) struct NodeKind;
 impl KindByHand for NodeKind {
     const NAME: &'static str = "node";
     const FIELD_COUNT: usize = 1;
+
+    fn head() -> Wire {
+        NodeHead::wire()
+    }
 
     fn fields(fields: &mut Vec<Field>) {
         fields.push(Field::new("state", parts::wire()));
@@ -63,7 +134,11 @@ impl KindByHand for NodeKind {
         let node = as_node(cell).expect("the kind is that of nodes");
         if !writer.is_searching() {
             let saved = dom_snapshot::describe_node(on_main_thread(writer.vm()), node.cell());
-            writer.write_head(|writer| write_node(writer, node, saved));
+            writer.write_head(|writer| {
+                if let Some(head) = NodeHead::of(writer, node, saved) {
+                    head.write(writer);
+                }
+            });
         } else if node.host().is_some() {
             writer.enter_field("host");
             if let Some(host) = node.host() {
@@ -131,7 +206,7 @@ pub(super) fn meet_tree_of(writer: &mut Writer<'_>, node: NodeRef) -> EmbedderDe
     match dom_snapshot::describe_root(on_main_thread(writer.vm()), root.cell()) {
         SavedNode::Document => {
             let kind = kind_of_document(writer, root);
-            if kind == Some(DOCUMENT_WITHOUT_WINDOW)
+            if matches!(kind, Some(NodeToMake::DocumentWithoutWindow))
                 && !dom_snapshot::is_html_document_without_window(on_main_thread(writer.vm()), root.cell())
             {
                 return EmbedderDecision::Refused("another document: one of XML or with a window".to_string());
@@ -159,133 +234,126 @@ pub(super) fn meet_tree_of(writer: &mut Writer<'_>, node: NodeRef) -> EmbedderDe
     EmbedderDecision::Met
 }
 
-fn write_optional_name(writer: &mut Writer<'_>, name: Option<&Utf16FlyString>) {
-    writer.write_boolean(name.is_some());
-    if let Some(name) = name {
-        writer.write_name(name);
-    }
-}
-
-fn read_optional_name(loader: &mut Loader<'_>) -> Result<Option<Utf16FlyString>, Refusal> {
-    loader.read_boolean()?.then(|| loader.read_name()).transpose()
-}
-
 /// What a document is besides that of a window, which is None.
-fn kind_of_document(writer: &mut Writer<'_>, document: NodeRef) -> Option<u8> {
+fn kind_of_document(writer: &mut Writer<'_>, document: NodeRef) -> Option<NodeToMake> {
     let page = document_for(writer, realm_of_document(document))?;
     if core::ptr::eq(document.cell(), page.cell()) {
         return None;
     }
     let of_templates = dom_snapshot::document_of_template_contents(on_main_thread(writer.vm()), page.cell());
     Some(match core::ptr::eq(document.cell(), of_templates.cell()) {
-        true => DOCUMENT_OF_TEMPLATE_CONTENTS,
-        false => DOCUMENT_WITHOUT_WINDOW,
+        true => NodeToMake::DocumentOfTemplateContents,
+        false => NodeToMake::DocumentWithoutWindow,
     })
 }
 
-fn write_node(writer: &mut Writer<'_>, node: NodeRef, saved: SavedNode) {
-    let mut has_children = true;
-    let is_root_that_says_its_document = node.parent().is_none()
-        && match saved {
-            SavedNode::Document | SavedNode::ShadowRoot => false,
-            SavedNode::DocumentFragment => node.host().is_none(),
-            _ => true,
+impl NodeHead {
+    /// What `node`, which is `saved`, is made from. None if it cannot be saved, which refuses the page.
+    fn of(writer: &mut Writer<'_>, node: NodeRef, saved: SavedNode) -> Option<Self> {
+        let is_root_that_says_its_document = node.parent().is_none()
+            && match saved {
+                SavedNode::Document | SavedNode::ShadowRoot => false,
+                SavedNode::DocumentFragment => node.host().is_none(),
+                _ => true,
+            };
+        let says_its_document = is_root_that_says_its_document && kind_of_document(writer, node.document()).is_some();
+        let has_children = matches!(
+            saved,
+            SavedNode::Document | SavedNode::Element { .. } | SavedNode::DocumentFragment | SavedNode::ShadowRoot
+        );
+        let frame = match saved {
+            SavedNode::Element { .. } => FrameHead::of(writer, node),
+            _ => None,
         };
-    if is_root_that_says_its_document && kind_of_document(writer, node.document()).is_some() {
-        writer.write_byte(IN_DOCUMENT);
-        write_reference(writer, node.document().cell());
+        Some(Self {
+            document: says_its_document.then(|| SavedNodeRef(node.document())),
+            frame,
+            node: NodeToMake::of(writer, node, saved)?,
+            child_count: if has_children {
+                node.children().count() as u64
+            } else {
+                0
+            },
+        })
     }
-    match saved {
-        SavedNode::Document => {
-            let kind = kind_of_document(writer, node).unwrap_or(DOCUMENT);
-            writer.write_byte(kind);
+}
+
+impl FrameHead {
+    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
+        let cx = on_main_thread(writer.vm());
+        // FIXME: Each process has to write a file, and Hub has to put them together. Until then, the document loads again.
+        if dom_snapshot::is_frame_of_another_process(cx, node.cell()) {
+            super::note_loss("the state of a frame of another process, which loads again");
+            let name = dom_snapshot::name_of_frame(node);
+            return Some(Self::Elsewhere { name });
         }
-        SavedNode::Element {
-            namespace,
-            prefix,
-            local_name,
-            is_value,
-            attributes,
-        } => {
-            if let Some(content) = dom_snapshot::content_document_of_frame(on_main_thread(writer.vm()), node.cell())
-                && let Some(number) = writer.number_of_realm(realm_of_document(content))
-            {
-                writer.write_byte(FRAME);
-                writer.write_unsigned(u64::from(number));
-            }
-            // FIXME: Each process has to write a file, and Hub has to put them together. Until then, the document loads again.
-            if dom_snapshot::is_frame_of_another_process(on_main_thread(writer.vm()), node.cell()) {
-                super::note_loss("the state of a frame of another process, which loads again");
-                writer.write_byte(FRAME_OF_ANOTHER_PROCESS);
-                dom_snapshot::name_of_frame(node).write(writer);
-            }
-            writer.write_byte(ELEMENT);
-            write_optional_name(writer, namespace.as_ref());
-            write_optional_name(writer, prefix.as_ref());
-            writer.write_name(&local_name);
-            write_optional_name(writer, is_value.as_ref());
-            writer.write_unsigned(attributes.len() as u64);
-            for attribute in &attributes {
-                write_optional_name(writer, attribute.namespace.as_ref());
-                write_optional_name(writer, attribute.prefix.as_ref());
-                writer.write_name(&attribute.local_name);
-                writer.write_text(attribute.value.as_units());
-            }
-        }
-        SavedNode::Text(data) => {
-            writer.write_byte(TEXT);
-            writer.write_text(data.as_units());
-            has_children = false;
-        }
-        SavedNode::Comment(data) => {
-            writer.write_byte(COMMENT);
-            writer.write_text(data.as_units());
-            has_children = false;
-        }
-        SavedNode::CDATASection(data) => {
-            writer.write_byte(CDATA_SECTION);
-            writer.write_text(data.as_units());
-            has_children = false;
-        }
-        SavedNode::ProcessingInstruction { target, data } => {
-            writer.write_byte(PROCESSING_INSTRUCTION);
-            writer.write_name(&target);
-            writer.write_text(data.as_units());
-            has_children = false;
-        }
-        SavedNode::DocumentType {
-            name,
-            public_id,
-            system_id,
-        } => {
-            writer.write_byte(DOCUMENT_TYPE);
-            writer.write_name(&name);
-            writer.write_text(public_id.as_units());
-            writer.write_text(system_id.as_units());
-            has_children = false;
-        }
-        SavedNode::DocumentFragment => match node.host() {
-            Some(template) => {
-                writer.write_byte(TEMPLATE_CONTENTS);
-                write_reference(writer, template.cell());
-            }
-            None => writer.write_byte(DOCUMENT_FRAGMENT),
-        },
-        SavedNode::ShadowRoot => {
-            writer.write_byte(SHADOW_ROOT);
-            let host = node.host().expect("a shadow root has a host");
-            write_reference(writer, host.cell());
-            ShadowRootState::of(writer, node).write(writer);
-        }
-        SavedNode::Attribute => writer.refuse("Attr: a node of its own"),
+        let content = dom_snapshot::content_document_of_frame(cx, node.cell())?;
+        let realm = writer.number_of_realm(realm_of_document(content))?;
+        Some(Self::Realm { realm })
     }
-    if has_children {
-        writer.write_unsigned(node.children().count() as u64);
+}
+
+impl NodeToMake {
+    fn of(writer: &mut Writer<'_>, node: NodeRef, saved: SavedNode) -> Option<Self> {
+        Some(match saved {
+            SavedNode::Document => kind_of_document(writer, node).unwrap_or(Self::Document),
+            SavedNode::Element {
+                namespace,
+                prefix,
+                local_name,
+                is_value,
+                attributes,
+            } => Self::Element {
+                namespace: namespace.map(SavedName),
+                prefix: prefix.map(SavedName),
+                local_name: SavedName(local_name),
+                is_value: is_value.map(SavedName),
+                attributes: attributes
+                    .into_iter()
+                    .map(|attribute| AttributeHead {
+                        namespace: attribute.namespace.map(SavedName),
+                        prefix: attribute.prefix.map(SavedName),
+                        local_name: SavedName(attribute.local_name),
+                        value: attribute.value,
+                    })
+                    .collect(),
+            },
+            SavedNode::Text(data) => Self::Text { data },
+            SavedNode::Comment(data) => Self::Comment { data },
+            SavedNode::CDATASection(data) => Self::CDATASection { data },
+            SavedNode::ProcessingInstruction { target, data } => Self::ProcessingInstruction {
+                target: SavedName(target),
+                data,
+            },
+            SavedNode::DocumentType {
+                name,
+                public_id,
+                system_id,
+            } => Self::DocumentType {
+                name: SavedName(name),
+                public_id,
+                system_id,
+            },
+            SavedNode::DocumentFragment => match node.host() {
+                Some(template) => Self::TemplateContents {
+                    template: SavedNodeRef(template),
+                },
+                None => Self::DocumentFragment,
+            },
+            SavedNode::ShadowRoot => Self::ShadowRoot {
+                host: SavedNodeRef(node.host().expect("a shadow root has a host")),
+                state: ShadowRootState::of(writer, node),
+            },
+            SavedNode::Attribute => {
+                writer.refuse("Attr: a node of its own");
+                return None;
+            }
+        })
     }
 }
 
 /// https://dom.spec.whatwg.org/#shadowroot
-#[derive(super::Snapshot)]
+#[derive(Snapshot)]
 struct ShadowRootState {
     #[snapshot("closed")]
     closed: bool,
@@ -346,114 +414,104 @@ fn make_node(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
         Some((root, _)) => root.document(),
         None => as_node(cell_of(document.cell())).expect("a document is a node"),
     };
-    let mut has_children = true;
-    let mut collects_children = false;
-    let mut tag = loader.read_byte()?;
-    if tag == IN_DOCUMENT {
-        node_document = read_reference(loader)?;
-        if !node_document.is_document() {
+    let wire = loader.head_wire();
+    let head = NodeHead::read(loader, &wire)?;
+    if let Some(SavedNodeRef(document)) = head.document {
+        if !document.is_document() {
             return Err(Refusal::damaged("the node document of a node is none"));
         }
-        tag = loader.read_byte()?;
+        node_document = document;
     }
-    let mut frame = None;
-    if tag == FRAME {
-        let realm = loader.read_index()?;
-        frame = frame_with_realm(loader, realm);
-        if frame.is_none() {
-            return Err(Refusal::damaged("an iframe element has the window of another"));
+    let frame = match head.frame {
+        None => None,
+        Some(FrameHead::Realm { realm }) => {
+            let frame = frame_with_realm(loader, realm);
+            Some(frame.ok_or_else(|| Refusal::damaged("an iframe element has the window of another"))?)
         }
-        tag = loader.read_byte()?;
-    }
-    if tag == FRAME_OF_ANOTHER_PROCESS {
-        let name = Option::<ak::Utf16String>::read(loader, &Option::<ak::Utf16String>::wire())?;
-        let (element, _) = dom_snapshot::make_frame(cx, node_document.cell(), name.as_ref(), false);
-        dom_snapshot::load_frame_again_later(element);
-        frame = Some(element);
-        tag = loader.read_byte()?;
-    }
-    let node = match tag {
-        DOCUMENT_OF_TEMPLATE_CONTENTS => {
-            collects_children = true;
-            dom_snapshot::document_of_template_contents(cx, document.cell())
+        Some(FrameHead::Elsewhere { name }) => {
+            let (element, _) = dom_snapshot::make_frame(cx, node_document.cell(), name.as_ref(), false);
+            dom_snapshot::load_frame_again_later(element);
+            Some(element)
         }
-        DOCUMENT_WITHOUT_WINDOW => {
-            collects_children = true;
+    };
+    let has_children = !matches!(
+        head.node,
+        NodeToMake::Text { .. }
+            | NodeToMake::Comment { .. }
+            | NodeToMake::CDATASection { .. }
+            | NodeToMake::ProcessingInstruction { .. }
+            | NodeToMake::DocumentType { .. }
+    );
+    let child_count = head.child_count;
+    if (frame.is_some() && !matches!(head.node, NodeToMake::Element { .. })) || (child_count != 0 && !has_children) {
+        return Err(Refusal::damaged("a node has what nodes of its type cannot have"));
+    }
+    // NB: The nodes of the tree are put into such a node once all of them have their state.
+    let collects_children = !matches!(head.node, NodeToMake::Element { .. }) && has_children;
+    let node = match head.node {
+        NodeToMake::DocumentOfTemplateContents => dom_snapshot::document_of_template_contents(cx, document.cell()),
+        NodeToMake::DocumentWithoutWindow => {
             let other = new_html_document_without_window(&document);
             as_node(cell_of(other.cell())).expect("a document is a node")
         }
-        DOCUMENT => {
-            collects_children = true;
-            as_node(cell_of(document.cell())).expect("a document is a node")
-        }
-        TEMPLATE_CONTENTS => {
-            collects_children = true;
-            let template = read_reference(loader)?;
+        NodeToMake::Document => as_node(cell_of(document.cell())).expect("a document is a node"),
+        NodeToMake::TemplateContents {
+            template: SavedNodeRef(template),
+        } => {
             if !dom_snapshot::is_template(template) {
                 return Err(Refusal::damaged("the contents of something that is no template"));
             }
             dom_snapshot::template_contents(cx, template.cell())
         }
-        SHADOW_ROOT => {
-            collects_children = true;
-            let host = read_reference(loader)?;
-            let state = ShadowRootState::read(loader, &ShadowRootState::wire())?;
-            dom_snapshot::make_shadow_root(cx, host.cell(), &state.into_saved())
-                .ok_or_else(|| Refusal::new("this build cannot attach a shadow root to an element of the file"))?
-        }
-        _ => {
-            let saved = match tag {
-                ELEMENT => {
-                    let namespace = read_optional_name(loader)?;
-                    let prefix = read_optional_name(loader)?;
-                    let local_name = loader.read_name()?;
-                    let is_value = read_optional_name(loader)?;
-                    let attributes = (0..loader.read_count()?)
-                        .map(|_| {
-                            Ok(SavedAttribute {
-                                namespace: read_optional_name(loader)?,
-                                prefix: read_optional_name(loader)?,
-                                local_name: loader.read_name()?,
-                                value: loader.read_text()?,
-                            })
+        NodeToMake::ShadowRoot {
+            host: SavedNodeRef(host),
+            state,
+        } => dom_snapshot::make_shadow_root(cx, host.cell(), &state.into_saved())
+            .ok_or_else(|| Refusal::new("this build cannot attach a shadow root to an element of the file"))?,
+        node => {
+            let saved = match node {
+                NodeToMake::Element {
+                    namespace,
+                    prefix,
+                    local_name,
+                    is_value,
+                    attributes,
+                } => SavedNode::Element {
+                    namespace: namespace.map(|name| name.0),
+                    prefix: prefix.map(|name| name.0),
+                    local_name: local_name.0,
+                    is_value: is_value.map(|name| name.0),
+                    attributes: attributes
+                        .into_iter()
+                        .map(|attribute| SavedAttribute {
+                            namespace: attribute.namespace.map(|name| name.0),
+                            prefix: attribute.prefix.map(|name| name.0),
+                            local_name: attribute.local_name.0,
+                            value: attribute.value,
                         })
-                        .collect::<Result<_, Refusal>>()?;
-                    SavedNode::Element {
-                        namespace,
-                        prefix,
-                        local_name,
-                        is_value,
-                        attributes,
-                    }
+                        .collect(),
+                },
+                NodeToMake::Text { data } => SavedNode::Text(data),
+                NodeToMake::Comment { data } => SavedNode::Comment(data),
+                NodeToMake::CDATASection { data } => SavedNode::CDATASection(data),
+                NodeToMake::ProcessingInstruction { target, data } => {
+                    SavedNode::ProcessingInstruction { target: target.0, data }
                 }
-                DOCUMENT_FRAGMENT => {
-                    collects_children = true;
-                    SavedNode::DocumentFragment
-                }
-                _ => {
-                    has_children = false;
-                    match tag {
-                        TEXT => SavedNode::Text(loader.read_text()?),
-                        COMMENT => SavedNode::Comment(loader.read_text()?),
-                        CDATA_SECTION => SavedNode::CDATASection(loader.read_text()?),
-                        PROCESSING_INSTRUCTION => SavedNode::ProcessingInstruction {
-                            target: loader.read_name()?,
-                            data: loader.read_text()?,
-                        },
-                        DOCUMENT_TYPE => SavedNode::DocumentType {
-                            name: loader.read_name()?,
-                            public_id: loader.read_text()?,
-                            system_id: loader.read_text()?,
-                        },
-                        _ => return Err(Refusal::damaged("a node is of an unknown type")),
-                    }
-                }
+                NodeToMake::DocumentType {
+                    name,
+                    public_id,
+                    system_id,
+                } => SavedNode::DocumentType {
+                    name: name.0,
+                    public_id,
+                    system_id,
+                },
+                _ => SavedNode::DocumentFragment,
             };
             dom_snapshot::make_node(cx, node_document.cell(), saved, frame)
                 .ok_or_else(|| Refusal::new("this build cannot make a node of the file"))?
         }
     };
-    let child_count = if has_children { loader.read_unsigned()? } else { 0 };
 
     let nodes = &mut page_loader(loader).nodes;
     if nodes.open.is_empty() {

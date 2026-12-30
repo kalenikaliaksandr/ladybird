@@ -27,15 +27,40 @@ use libjs_parser::scopes::SourceScope;
 pub struct EnclosingEnvironmentScope {
     /// All bindings that the environment ends up with, once the code that creates them ends.
     layout: OnceLock<Option<Arc<EnvironmentLayout>>>,
+    /// The scope of the environment, by the id of its script, for one that ends up without bindings.
+    scope_without_bindings: (u32, SourceScope),
     imports: HashMap<ak::Utf16FlyString, u32>,
     stops_unresolved_lookups: bool,
     parent: Option<Arc<EnclosingEnvironmentScope>>,
 }
 
 impl EnclosingEnvironmentScope {
+    /// An environment that is there already, without the code that made it.
+    pub fn for_loaded_environment(
+        layout: Option<Arc<EnvironmentLayout>>,
+        scope: (u32, SourceScope),
+        imports: HashMap<ak::Utf16FlyString, u32>,
+        stops_unresolved_lookups: bool,
+        parent: Option<Arc<Self>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            layout: OnceLock::from(layout),
+            scope_without_bindings: scope,
+            imports,
+            stops_unresolved_lookups,
+            parent,
+        })
+    }
+
     /// The bindings of the environment, once the code that creates it was compiled, or None if it has none.
     pub fn layout(&self) -> Option<&Arc<EnvironmentLayout>> {
         self.layout.get()?.as_ref()
+    }
+
+    /// The scope of which script the environment is of, by the id of the script.
+    pub fn scope(&self) -> (u32, SourceScope) {
+        self.layout()
+            .map_or(self.scope_without_bindings, |layout| (layout.script_id, layout.scope))
     }
 
     /// Whether the environment can get bindings that the layout does not have, so that lookups of other names stop here.
@@ -52,7 +77,7 @@ impl EnclosingEnvironmentScope {
         self.parent.as_ref()
     }
 
-    pub fn for_module_environment(declarations: &ModuleDeclarations) -> Arc<Self> {
+    pub fn for_module_environment(declarations: &ModuleDeclarations, script_id: u32) -> Arc<Self> {
         let imports = declarations
             .import_entries
             .iter()
@@ -61,6 +86,7 @@ impl EnclosingEnvironmentScope {
             .collect();
         Arc::new(Self {
             layout: OnceLock::from(declarations.environment_layout.clone()),
+            scope_without_bindings: (script_id, SourceScope::default()),
             imports,
             stops_unresolved_lookups: false,
             parent: None,
@@ -287,6 +313,7 @@ impl Generator<'_> {
         for scope in &mut scopes[first_uncaptured..] {
             let captured_scope = Arc::new(EnclosingEnvironmentScope {
                 layout: OnceLock::new(),
+                scope_without_bindings: (scope.layout.script_id, scope.layout.scope),
                 imports: HashMap::default(),
                 stops_unresolved_lookups: scope.stops_unresolved_lookups,
                 parent,

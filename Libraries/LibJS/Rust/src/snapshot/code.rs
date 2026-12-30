@@ -11,10 +11,14 @@
 //! from compiling the code around it, from the outside in, as if that code had just run.
 //!
 //! Compiled code finds the variables of the code around it by counting environments and slots. So the environments of
-//! the file, which have their bindings by name, are laid out the way this build's code expects them, and if that code
-//! expects other bindings or other environments, the file is refused.
+//! the file, which have their bindings by name, are laid out the way this build's code expects them. Each says which scope
+//! of a source it is of, as one of another scope can have the same names.
 
 use crate::snapshot::{Field, JsLoader, JsWriter};
+use libsnapshot_rust::bits::{Bit, Flags, FlagsOf, Verdict, check};
+use libsnapshot_rust::kind::no_head;
+use libsnapshot_rust::loader::OwnTable;
+use libsnapshot_rust::wire::write_table;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -22,6 +26,7 @@ use std::sync::Arc;
 use ak::{Utf16FlyString, Utf16String};
 use foldhash::fast::RandomState;
 use libjs_parser::columns::function_flag;
+use libjs_parser::scopes::{ScopeKind, SourceScope};
 
 use super::Wire;
 use super::kinds::{self, Kind, Part, header, make_cell};
@@ -31,7 +36,7 @@ use crate::ast::ProgramType;
 use crate::bytecode::codegen::EnclosingEnvironmentScope;
 use crate::bytecode::executable::Executable;
 use crate::bytecode::executable_data::EnvironmentLayout;
-use crate::compile::{SourceContext, recompile_source};
+use crate::compile::{SourceContext, recompile_source, scopes_of_recompiled_source};
 use crate::gc::class::class_of;
 use crate::gc::defer_gc::{DeferGc, Deferred};
 use crate::layout::cell::{CellHeader, Gc};
@@ -44,8 +49,11 @@ use crate::layout::function_object::{SharedFunctionInstanceData, ecmascript_func
 use crate::layout::value::Value;
 use crate::layout_forward::ForeignCellSlot;
 use crate::parser::ScriptData;
+use crate::parser::surroundings::{CodeOfFunction, SourceScopes, Surrounding};
 use crate::runtime::declarative_environment::BindingDescription;
-use crate::runtime::ecmascript_function_object::{ClassData, EcmascriptFunctionObject, LoadedFunctionFlags};
+use crate::runtime::ecmascript_function_object::{
+    ClassData, EcmascriptFunctionObject, LoadedFunctionFlags, as_ecmascript_function_object,
+};
 use crate::runtime::function_environment::FunctionEnvironment;
 use crate::runtime::module::Module;
 use crate::runtime::module_environment::ModuleEnvironment;
@@ -60,16 +68,62 @@ use crate::utf16::Utf16View;
 /// The flags of a binding that the specification knows.
 const BINDING_FLAGS: u8 = BINDING_FLAG_MUTABLE | BINDING_FLAG_STRICT | BINDING_FLAG_CAN_BE_DELETED;
 
-// The format has these bits as they are. If the engine numbers them differently one day, write and read them through a
-// table here, so that older files keep their meaning.
+const fn saved(flag: u8, name: &'static str) -> Bit {
+    Bit {
+        mask: flag as u64,
+        verdict: Verdict::Saved,
+        text: name,
+        absent_before: None,
+    }
+}
+
+/// The words of flags in the head of a function and in a list of bindings, of which a file has each flag by its name.
+pub struct BindingFlags;
+
+impl Flags for BindingFlags {
+    type Word = u8;
+    const BITS: &'static [Bit] = &[
+        saved(BINDING_FLAG_STRICT, "strict"),
+        saved(BINDING_FLAG_MUTABLE, "mutable"),
+        saved(BINDING_FLAG_CAN_BE_DELETED, "can be deleted"),
+        Bit {
+            verdict: Verdict::MadeAgain,
+            ..saved(BINDING_FLAG_INITIALIZED_TO_UNDEFINED, "the binding has its value")
+        },
+    ];
+}
+
+impl BindingFlags {
+    pub fn write(writer: &mut Writer<'_>, flags: u8) {
+        FlagsOf::<Self>::new(flags).write(writer);
+    }
+}
+
+struct FunctionFlags;
+
+impl Flags for FunctionFlags {
+    type Word = u8;
+    const BITS: &'static [Bit] = &[
+        saved(
+            ecmascript_function_flags::MAY_NEED_LAZY_PROTOTYPE_INSTANTIATION,
+            "nothing asked for its prototype property",
+        ),
+        saved(ecmascript_function_flags::IS_METHOD, "is a method"),
+        saved(
+            ecmascript_function_flags::HAS_LAZY_LENGTH_AND_NAME,
+            "nothing asked for its length and name",
+        ),
+        saved(
+            ecmascript_function_flags::HAS_RARE_DATA,
+            "has a private environment, home object or class",
+        ),
+        saved(ecmascript_function_flags::HAS_CUSTOM_NAME, "was given a name"),
+    ];
+}
+
 const _: () = {
-    assert!(BINDING_FLAG_STRICT == 1 && BINDING_FLAG_MUTABLE == 2 && BINDING_FLAG_CAN_BE_DELETED == 4);
-    assert!(BINDING_FLAG_INITIALIZED_TO_UNDEFINED == 8);
-    assert!(ecmascript_function_flags::MAY_NEED_LAZY_PROTOTYPE_INSTANTIATION == 1);
-    assert!(ecmascript_function_flags::IS_METHOD == 2);
-    assert!(ecmascript_function_flags::HAS_LAZY_LENGTH_AND_NAME == 4);
-    assert!(ecmascript_function_flags::HAS_RARE_DATA == 8);
-    assert!(ecmascript_function_flags::HAS_CUSTOM_NAME == 16);
+    check(BindingFlags::BITS);
+    check(FunctionFlags::BITS);
 };
 
 /// What code is a function, as the specification has them: more than one can have the same text.
@@ -79,6 +133,7 @@ mod role {
     pub const STATIC_BLOCK: u8 = 2;
     pub const DEFAULT_CONSTRUCTOR: u8 = 3;
 
+    // NB: The place of each is its number above.
     pub const NAMES: [&str; 4] = ["function", "field initializer", "static block", "default constructor"];
 }
 
@@ -100,6 +155,148 @@ pub fn place_of(script: &ScriptData, row: u32) -> Place {
     (index.start[row as usize], index.end[row as usize], role)
 }
 
+// The tables. Their entries are written and read by hand, field by field in this order.
+
+const SOURCES: &str = "sources";
+const FUNCTIONS: &str = "functions";
+const BINDING_LISTS: &str = "lists of bindings";
+const SCOPES: &str = "scopes of the lists of bindings";
+const TEMPLATES: &str = "template objects";
+const PAUSED_CODES: &str = "codes of paused functions";
+
+pub const TABLES: &[OwnTable] = &[
+    (SOURCES, || {
+        Wire::Record(vec![
+            Field::new("context", SourceContext::wire()),
+            Field::new("first line", Wire::Unsigned),
+            Field::new("filename", Wire::Text),
+            Field::new("the code named itself", Wire::Boolean),
+            Field::new("has muted errors", Wire::Boolean),
+            Field::new("text", Wire::Text),
+        ])
+    }),
+    (FUNCTIONS, || {
+        Wire::Record(vec![
+            Field::new("source", Wire::Unsigned),
+            Field::new("place", wire_of_place()),
+            Field::new("[[ScriptOrModule]]", Wire::optional(Wire::Reference)),
+        ])
+    }),
+    (BINDING_LISTS, || {
+        Wire::Record(vec![
+            Field::new("is of a catch clause", Wire::Boolean),
+            Field::new(
+                "bindings",
+                Wire::list(Wire::Record(vec![
+                    Field::new("name", Wire::Unsigned),
+                    Field::new("flags", FlagsOf::<BindingFlags>::wire()),
+                ])),
+            ),
+        ])
+    }),
+    (SCOPES, || Wire::optional(wire_of_scope())),
+    (TEMPLATES, || {
+        Wire::Record(vec![
+            Field::new("function", Wire::Unsigned),
+            Field::new("which of its template literals", Wire::Unsigned),
+            Field::new("object", Wire::Reference),
+        ])
+    }),
+    (PAUSED_CODES, || Wire::Bytes),
+];
+
+fn wire_of_place() -> Wire {
+    let roles = role::NAMES.map(|name| Field::new(name, Wire::NOTHING));
+    Wire::Record(vec![
+        Field::new("start", Wire::Unsigned),
+        Field::new("length", Wire::Unsigned),
+        Field::new("role", Wire::Choice(roles.to_vec())),
+    ])
+}
+
+fn write_place(writer: &mut Writer<'_>, (start, end, role): Place) {
+    writer.write_unsigned(u64::from(start));
+    writer.write_unsigned(u64::from(end - start));
+    writer.write_unsigned(u64::from(role));
+}
+
+fn read_place(loader: &mut Loader<'_>, wire: &Wire) -> Result<Place, Refusal> {
+    let start = loader.read_index()?;
+    let length = loader.read_index()?;
+    let (name, _) = wire.fields()?[2].wire.choice(loader.read_index()?)?;
+    let role = role::NAMES.iter().position(|known| *known == name);
+    let role = role.ok_or_else(|| Refusal::unknown_choice("role of a function", name))?;
+    let end = start.checked_add(length);
+    Ok((start, end.ok_or_else(Refusal::truncated)?, role as u8))
+}
+
+/// Which scope of which source an environment is of, see libjs_parser::scopes.
+fn wire_of_scope() -> Wire {
+    let of_function = |name: &str| Field::new(name, Wire::Record(vec![Field::new("function", wire_of_place())]));
+    let of_code = |name: &str| Field::new(name, Wire::Record(vec![Field::new("start", Wire::Unsigned)]));
+    Wire::Record(vec![
+        Field::new("source", Wire::Unsigned),
+        Field::new(
+            "scope",
+            // NB: write_scope() has the numbers.
+            Wire::Choice(vec![
+                Field::new("program", Wire::NOTHING),
+                Field::new("program that waits", Wire::NOTHING),
+                of_function("function"),
+                of_function("parameters"),
+                of_function("body"),
+                of_function("own name"),
+                of_code("class"),
+                of_code("block"),
+            ]),
+        ),
+    ])
+}
+
+fn write_scope(writer: &mut Writer<'_>, source: u32, script: &ScriptData, SourceScope { kind, of }: SourceScope) {
+    let choice = match kind {
+        ScopeKind::Program => 0,
+        // NB: The code of a module with a top-level await runs as a function without a row.
+        ScopeKind::Function if of == NO_ROW => 1,
+        ScopeKind::Function => 2,
+        ScopeKind::Parameters => 3,
+        ScopeKind::Body => 4,
+        ScopeKind::OwnName => 5,
+        ScopeKind::Class => 6,
+        ScopeKind::Block => 7,
+        ScopeKind::With => return writer.refuse("the bindings of a with statement"),
+    };
+    writer.write_unsigned(u64::from(source));
+    writer.write_unsigned(choice);
+    match choice {
+        2..6 => write_place(writer, place_of(script, of)),
+        6.. => writer.write_unsigned(u64::from(of)),
+        _ => {}
+    }
+}
+
+/// Reads the scope of a list of bindings, and the number of its source.
+fn read_scope(loader: &mut Loader<'_>, wire: &Wire) -> Result<(u32, SourceScope), Refusal> {
+    let source = loader.read_index()?;
+    let (name, fields) = wire.fields()?[1].wire.choice(loader.read_index()?)?;
+    let of_function = |loader: &mut Loader<'_>| {
+        let place = read_place(loader, &fields[0].wire)?;
+        loader.js().code.source(source)?.row_at(place)
+    };
+    let (kind, of) = match name {
+        "program" => (ScopeKind::Program, 0),
+        "program that waits" => (ScopeKind::Function, NO_ROW),
+        "function" => (ScopeKind::Function, of_function(loader)?),
+        "parameters" => (ScopeKind::Parameters, of_function(loader)?),
+        "body" => (ScopeKind::Body, of_function(loader)?),
+        "own name" => (ScopeKind::OwnName, of_function(loader)?),
+        "class" => (ScopeKind::Class, loader.read_index()?),
+        "block" => (ScopeKind::Block, loader.read_index()?),
+        name => return Err(Refusal::unknown_choice("scope", name)),
+    };
+    Ok((source, SourceScope { kind, of }))
+}
+
 // Writing.
 
 pub struct CodeWriter<'a> {
@@ -111,13 +308,18 @@ pub struct CodeWriter<'a> {
     function_numbers: HashMap<usize, u32, RandomState>,
     functions_met: Deferred<'a, Vec<Gc<SharedFunctionInstanceData>>>,
     binding_lists: ByteWriter,
-    binding_list_numbers: HashMap<Vec<u8>, u32, RandomState>,
+    binding_list_numbers: HashMap<(Vec<u8>, ScopeOfScript), u32, RandomState>,
+    /// The scope that each list is of, by the id of the script. Which source that is may only be known at the end.
+    scopes: Vec<ScopeOfScript>,
+    scripts: HashMap<u32, (u32, Arc<ScriptData>), RandomState>,
     of_layouts: HashMap<*const EnvironmentLayout, u32, RandomState>,
     templates: ByteWriter,
-    template_count: u64,
+    template_count: usize,
     paused_codes: ByteWriter,
     paused_code_numbers: HashMap<String, u32, RandomState>,
 }
+
+type ScopeOfScript = Option<(u32, SourceScope)>;
 
 impl<'a> CodeWriter<'a> {
     pub fn new(defer_gc: &'a DeferGc<'a>) -> Self {
@@ -130,6 +332,8 @@ impl<'a> CodeWriter<'a> {
             functions_met: defer_gc.cover(Vec::new()),
             binding_lists: ByteWriter::default(),
             binding_list_numbers: HashMap::default(),
+            scopes: Vec::new(),
+            scripts: HashMap::default(),
             of_layouts: HashMap::default(),
             templates: ByteWriter::default(),
             template_count: 0,
@@ -149,18 +353,40 @@ impl<'a> CodeWriter<'a> {
         next
     }
 
-    pub fn finish(&self, file: &mut ByteWriter) {
-        for (count, table) in [
-            (self.kept_sources.len() as u64, &self.sources),
-            (self.functions_met.len() as u64, &self.functions),
-            (self.binding_list_numbers.len() as u64, &self.binding_lists),
-            (self.template_count, &self.templates),
-            (self.paused_code_numbers.len() as u64, &self.paused_codes),
-        ] {
-            file.unsigned(count);
-            file.length_and_bytes(&table.bytes);
+    pub fn finish(&self, scopes: &ByteWriter, file: &mut ByteWriter) {
+        let tables = [
+            (SOURCES, self.kept_sources.len(), &self.sources),
+            (FUNCTIONS, self.functions_met.len(), &self.functions),
+            (BINDING_LISTS, self.scopes.len(), &self.binding_lists),
+            (SCOPES, self.scopes.len(), scopes),
+            (TEMPLATES, self.template_count, &self.templates),
+            (PAUSED_CODES, self.paused_code_numbers.len(), &self.paused_codes),
+        ];
+        for (name, count, entries) in tables {
+            let (_, wire) = TABLES
+                .iter()
+                .find(|(known, _)| *known == name)
+                .expect("the table is listed");
+            write_table(file, name, &wire(), count, &entries.bytes);
         }
     }
+}
+
+/// The scopes of the lists of bindings. A script that the file does not have can only be one whose functions are all gone.
+/// What is left of it can only be asked for by name, by a direct eval.
+pub fn write_scopes(writer: &mut Writer<'_>) -> ByteWriter {
+    let scopes = core::mem::take(&mut writer.js_mut().code.scopes);
+    let written = writer.write_apart(|writer| {
+        for scope in &scopes {
+            let known = scope.and_then(|(script, scope)| Some((writer.js().code.scripts.get(&script)?.clone(), scope)));
+            writer.write_boolean(known.is_some());
+            if let Some(((source, script), scope)) = known {
+                write_scope(writer, source, &script, scope);
+            }
+        }
+    });
+    writer.js_mut().code.scopes = scopes;
+    written
 }
 
 /// The number of a source. `script` is what its parse left, which only a script whose functions are all gone lacks.
@@ -205,13 +431,15 @@ fn number_of_function(writer: &mut Writer<'_>, shared: Gc<SharedFunctionInstance
         return 0;
     };
     let source = number_of_source(writer, &source, Some(&payload.script), SourceContext::Script);
-    let (start, end, role) = place_of(&payload.script, payload.row.0);
+    let scripts = &mut writer.js_mut().code.scripts;
+    scripts
+        .entry(payload.script.id)
+        .or_insert_with(|| (source, payload.script.clone()));
+    let place = place_of(&payload.script, payload.row.0);
     writer.enter_field("[[ScriptOrModule]]");
     let entry = writer.write_apart(|writer| {
         writer.write_unsigned(u64::from(source));
-        writer.write_unsigned(u64::from(start));
-        writer.write_unsigned(u64::from(end - start));
-        writer.write_byte(role);
+        write_place(writer, place);
         let script_or_module = match shared.script_or_module.get() {
             ScriptOrModule::Empty => None,
             ScriptOrModule::Script(script) => Some(script.upcast::<CellHeader>()),
@@ -233,8 +461,22 @@ fn number_of_bindings(
     writer: &mut Writer<'_>,
     environment: &DeclarativeEnvironment,
     bindings: &[BindingDescription],
+    function: Option<Gc<SharedFunctionInstanceData>>,
 ) -> u32 {
     let shape = environment.shape.get();
+    // NB: An environment without bindings has no layout. That of a function knows the function.
+    let scope = match (shape, function.and_then(|function| function.payload())) {
+        // NB: Only layouts that a file had without a scope are of no script.
+        (Some(shape), _) => (shape.storage.script_id != 0).then_some((shape.storage.script_id, shape.storage.scope)),
+        (None, Some(payload)) => {
+            let scope = SourceScope {
+                kind: ScopeKind::Function,
+                of: payload.row.0,
+            };
+            Some((payload.script.id, scope))
+        }
+        (None, None) => None,
+    };
     let layout = shape
         .filter(|shape| shape.size() == bindings.len())
         .map(|shape| Arc::as_ptr(&shape.storage));
@@ -248,18 +490,16 @@ fn number_of_bindings(
         writer.write_unsigned(bindings.len() as u64);
         for binding in bindings {
             writer.write_name(&binding.name);
-            writer.write_byte(binding.flags & BINDING_FLAGS);
+            BindingFlags::write(writer, binding.flags);
         }
     });
-    let next = writer.js_mut().code.binding_list_numbers.len() as u32;
-    let number = *writer
-        .js_mut()
-        .code
-        .binding_list_numbers
-        .entry(entry.bytes.clone())
-        .or_insert(next);
+    let code = &mut writer.js_mut().code;
+    let next = code.scopes.len() as u32;
+    let key = (entry.bytes.clone(), scope);
+    let number = *code.binding_list_numbers.entry(key).or_insert(next);
     if number == next {
-        writer.js_mut().code.binding_lists.raw(&entry.bytes);
+        code.binding_lists.raw(&entry.bytes);
+        code.scopes.push(scope);
     }
     if let Some(layout) = layout {
         writer.js_mut().code.of_layouts.insert(layout, number);
@@ -305,6 +545,9 @@ pub fn write_template_objects(writer: &mut Writer<'_>) {
 struct LoadedSource<'a> {
     source: Rc<SourceCode>,
     script: Option<Arc<ScriptData>>,
+    context: SourceContext,
+    /// Made when a function closes over other environments than this build's code would have made.
+    scopes: Option<Rc<SourceScopes>>,
     /// The Script Record of a source that is a script.
     record: Option<Gc<Script>>,
     /// The Source Text Module Record of one that is a module.
@@ -320,15 +563,49 @@ struct LoadedSource<'a> {
 
 const NO_ROW: u32 = u32::MAX;
 
+impl LoadedSource<'_> {
+    fn row_at(&self, place: Place) -> Result<u32, Refusal> {
+        let (start, _, role) = place;
+        let Some(&row) = self.rows.get(&place) else {
+            let position = self.script.as_ref().map(|script| script.positions.position(start));
+            return Err(Refusal::new(format!(
+                "this build has no {} at {}:{}:{}",
+                role::NAMES.get(role as usize).unwrap_or(&"function"),
+                Utf16View::of_string(self.source.filename()).to_utf8(),
+                position.map_or(0, |position| position.line),
+                position.map_or(0, |position| position.column),
+            )));
+        };
+        if self.ambiguous_places.contains(&place) {
+            return Err(Refusal::new(
+                "a source has two functions with the same text at the same place",
+            ));
+        }
+        Ok(row)
+    }
+
+    /// Whether what a function in the source finds around the code of the source is only looked up by name.
+    fn is_of_eval(&self) -> bool {
+        matches!(self.context, SourceContext::Eval { .. })
+    }
+}
+
 struct LoadedFunction {
     source: u32,
     row: u32,
     shared: Gc<SharedFunctionInstanceData>,
+    /// Why some of the functions with this code do not close over what this build's code around it makes, and have shared
+    /// data of their own.
+    misfit: Option<Rc<str>>,
 }
 
 struct BindingList {
     is_catch_environment: bool,
     bindings: Vec<(Utf16FlyString, u8)>,
+    /// The scope that environments with these bindings are of, and the number of its source.
+    scope: Option<(u32, SourceScope)>,
+    /// How this build's code has them, if it has them all. Else they are in the order that the file has them in.
+    layout: Option<Arc<EnvironmentLayout>>,
 }
 
 /// What is known of an environment before its cell is made.
@@ -336,10 +613,19 @@ struct EnvironmentHead {
     walk: usize,
     outer: Option<(&'static Kind, u32)>,
     bindings: u32,
-    /// What the code of this build that makes the environment has in it, once a function that closes over it told.
-    layout: Option<Arc<EnvironmentLayout>>,
-    scope: *const EnclosingEnvironmentScope,
+    compared: Option<Comparison>,
+    /// What functions that do not fit this build's code are compiled in.
+    as_scope: Option<Arc<EnclosingEnvironmentScope>>,
 }
+
+/// What an environment was compared with, and why it or one around it is another, if it is.
+struct Comparison {
+    expected: *const EnclosingEnvironmentScope,
+    misfit: Option<Rc<str>>,
+}
+
+/// An environment of the file, before its cell is made.
+type EnvironmentNumber = (&'static Kind, u32);
 
 struct FunctionHead {
     code: u32,
@@ -365,11 +651,12 @@ pub struct CodeLoader<'a> {
     /// The code that paused functions go on in.
     kept_executables: std::collections::HashSet<(u32, u32)>,
     shapes: HashMap<*const EnvironmentLayout, Gc<EnvironmentShape>, RandomState>,
-    made_layouts: HashMap<u32, Arc<EnvironmentLayout>, RandomState>,
     paused_codes: Vec<String>,
     private_scopes: HashMap<Gc<SharedFunctionInstanceData>, Rc<PrivateScope>, RandomState>,
     /// The sources of evals, by their addresses. A class around a direct eval is in another source.
     sources_of_evals: std::collections::HashSet<*const SourceCode>,
+    /// The shared data of functions that do not fit this build's code: by the number of the function, and what it is in.
+    misfits: HashMap<(u32, *const EnclosingEnvironmentScope), Gc<SharedFunctionInstanceData>, RandomState>,
 }
 
 impl<'a> CodeLoader<'a> {
@@ -383,38 +670,32 @@ impl<'a> CodeLoader<'a> {
             executables: HashMap::default(),
             kept_executables: std::collections::HashSet::new(),
             shapes: HashMap::default(),
-            made_layouts: HashMap::default(),
             paused_codes: Vec::new(),
             private_scopes: HashMap::default(),
             sources_of_evals: std::collections::HashSet::new(),
+            misfits: HashMap::default(),
         }
     }
 
     /// Reads the tables of the code, compiles the code around the functions, and finds the functions in it.
     pub fn read(loader: &mut Loader<'a>) -> Result<(usize, ByteReader<'a>), Refusal> {
-        fn table<'a>(loader: &mut Loader<'a>) -> Result<(usize, ByteReader<'a>), Refusal> {
-            let count = loader.input.count()?;
-            Ok((count, ByteReader::new(loader.input.length_and_bytes()?)))
-        }
-        let (source_count, sources) = table(loader)?;
-        let (function_count, functions) = table(loader)?;
-        let (binding_list_count, binding_lists) = table(loader)?;
-        let templates = table(loader)?;
-        let (paused_code_count, mut paused_codes) = table(loader)?;
-        for _ in 0..paused_code_count {
-            loader.js_mut().code.paused_codes.push(paused_codes.name()?.to_owned());
+        let [sources, functions, binding_lists, scopes, templates, paused_codes] =
+            [SOURCES, FUNCTIONS, BINDING_LISTS, SCOPES, TEMPLATES, PAUSED_CODES].map(|name| loader.take_table(name));
+        let mut codes = paused_codes.entries;
+        for _ in 0..paused_codes.count {
+            loader.js_mut().code.paused_codes.push(codes.name()?.to_owned());
         }
 
-        let modules = read_heads(loader, kinds::SOURCE_TEXT_MODULE, |loader| {
+        let modules = read_heads(loader, kinds::SOURCE_TEXT_MODULE, |loader, _| {
             Ok((loader.read_index()?, loader.read_text()?))
         })?;
-        loader.read_apart(sources, |loader| {
-            for number in 0..source_count {
+        loader.read_apart(sources.entries, |loader| {
+            for number in 0..sources.count {
                 let module = modules.iter().position(|(source, _)| *source as usize == number);
                 if let Some(index) = module {
                     loader.enter_context_of(kinds::SOURCE_TEXT_MODULE, index)?;
                 }
-                let source = read_source(loader, module.map(|index| &modules[index].1))?;
+                let source = read_source(loader, &sources.wire, module.map(|index| &modules[index].1))?;
                 loader.js_mut().code.sources.push(source);
                 loader.leave_context()?;
             }
@@ -436,15 +717,19 @@ impl<'a> CodeLoader<'a> {
             })
             .collect::<Result<_, Refusal>>()?;
         loader.install(kinds::SOURCE_TEXT_MODULE, modules)?;
-        loader.read_apart(functions, |loader| {
-            for _ in 0..function_count {
-                let function = read_function(loader)?;
+        loader.read_apart(functions.entries, |loader| {
+            for _ in 0..functions.count {
+                let function = read_function(loader, &functions.wire)?;
                 loader.js_mut().code.functions.push(function);
             }
             Ok(())
         })?;
-        loader.read_apart(binding_lists, |loader| {
-            for _ in 0..binding_list_count {
+        if scopes.count != binding_lists.count {
+            return Err(Refusal::damaged("a list of bindings has no scope"));
+        }
+        let wire_of_flags = &binding_lists.wire.fields()?[1].wire.element()?.fields()?[1].wire;
+        loader.read_apart(binding_lists.entries, |loader| {
+            for _ in 0..binding_lists.count {
                 let is_catch_environment = loader.read_boolean()?;
                 let mut bindings = Vec::new();
                 let mut names = std::collections::HashSet::new();
@@ -453,20 +738,28 @@ impl<'a> CodeLoader<'a> {
                     if !names.insert(name.clone()) {
                         return Err(Refusal::damaged("an environment has a binding twice"));
                     }
-                    let flags = loader.read_byte()?;
-                    if flags & !BINDING_FLAGS != 0 {
-                        return Err(Refusal::damaged("a binding has unknown flags"));
-                    }
+                    let flags = FlagsOf::<BindingFlags>::read(loader, wire_of_flags)?.word;
                     bindings.push((name, flags));
                 }
                 loader.js_mut().code.binding_lists.push(BindingList {
                     is_catch_environment,
                     bindings,
+                    scope: None,
+                    layout: None,
                 });
             }
             Ok(())
         })?;
-        Ok(templates)
+        loader.read_apart(scopes.entries, |loader| {
+            for list in 0..scopes.count {
+                if loader.read_boolean()? {
+                    let scope = read_scope(loader, scopes.wire.element()?)?;
+                    loader.js_mut().code.binding_lists[list].scope = Some(scope);
+                }
+            }
+            Ok(())
+        })?;
+        Ok((templates.count, templates.entries))
     }
 
     pub fn paused_code(&self, number: u32) -> Result<&str, Refusal> {
@@ -474,6 +767,29 @@ impl<'a> CodeLoader<'a> {
             .get(number as usize)
             .map(String::as_str)
             .ok_or_else(|| Refusal::damaged("the code of a paused function is out of bounds"))
+    }
+
+    fn source(&self, number: u32) -> Result<&LoadedSource<'a>, Refusal> {
+        self.sources
+            .get(number as usize)
+            .ok_or_else(|| Refusal::damaged("a source is out of bounds"))
+    }
+
+    fn binding_list(&self, number: u32) -> Result<&BindingList, Refusal> {
+        self.binding_lists
+            .get(number as usize)
+            .ok_or_else(|| Refusal::damaged("a list of bindings is out of bounds"))
+    }
+
+    fn environment(&self, (kind, index): EnvironmentNumber) -> Result<&EnvironmentHead, Refusal> {
+        self.environments
+            .get(&kind)
+            .and_then(|heads| heads.get(index as usize))
+            .ok_or_else(|| Refusal::damaged("an environment is out of bounds, or something else"))
+    }
+
+    fn environment_mut(&mut self, (kind, index): EnvironmentNumber) -> &mut EnvironmentHead {
+        &mut self.environments.get_mut(&kind).expect("the environment was there")[index as usize]
     }
 
     pub fn function(&self, number: u32) -> Result<Gc<SharedFunctionInstanceData>, Refusal> {
@@ -487,7 +803,7 @@ impl<'a> CodeLoader<'a> {
     /// Makes the cells of all environments and functions, laid out for the code of this build.
     pub fn make_functions_and_environments(loader: &mut Loader<'_>) -> Result<(), Refusal> {
         for kind in ENVIRONMENT_KINDS {
-            let heads = read_heads(loader, kind, |loader| {
+            let heads = read_heads(loader, kind, |loader, _| {
                 let outer = read_raw_reference(loader)?;
                 let bindings = if kind == kinds::OBJECT_ENVIRONMENT {
                     0
@@ -498,8 +814,8 @@ impl<'a> CodeLoader<'a> {
                     walk: 0,
                     outer,
                     bindings,
-                    layout: None,
-                    scope: core::ptr::null(),
+                    compared: None,
+                    as_scope: None,
                 })
             })?;
             loader.js_mut().code.environments.insert(kind, heads);
@@ -534,24 +850,33 @@ impl<'a> CodeLoader<'a> {
                 }
             }
         }
-        let functions = read_heads(loader, kinds::FUNCTION, |loader| {
+        let functions = read_heads(loader, kinds::FUNCTION, |loader, wire| {
             Ok(FunctionHead {
                 code: loader.read_index()?,
                 environment: read_raw_reference(loader)?,
-                flags: LoadedFunctionFlags(loader.read_byte()?),
+                flags: LoadedFunctionFlags(FlagsOf::<FunctionFlags>::read(loader, &wire.fields()?[2].wire)?.word),
             })
         })?;
-        for function in &functions {
-            if function.flags.0 & !31 != 0 {
-                return Err(Refusal::damaged("a function has unknown flags"));
+        let mut misfits = Vec::new();
+        for (index, function) in functions.iter().enumerate() {
+            if let Some(misfit) = compare_environments(loader, function)? {
+                misfits.push((index, misfit));
             }
-            compare_environments(loader, function)?;
+        }
+        // NB: These come second, as an environment that some function fits has the layout of this build's code.
+        let mut shared_of_misfits: HashMap<_, _, RandomState> = HashMap::default();
+        for (index, misfit) in misfits {
+            let shared = compile_in_loaded_environments(loader, &functions[index], misfit)?;
+            shared_of_misfits.insert(index, shared);
         }
         make_environments(loader)?;
         let mut cells = Vec::with_capacity(functions.len());
         for (index, function) in functions.iter().enumerate() {
             loader.enter_context_of(kinds::FUNCTION, index)?;
-            let shared = loader.js().code.function(function.code)?;
+            let shared = match shared_of_misfits.get(&index) {
+                Some(&shared) => shared,
+                None => loader.js().code.function(function.code)?,
+            };
             let environment = function
                 .environment
                 .map(|(kind, index)| environment_cell(loader, kind, index))
@@ -574,12 +899,7 @@ impl<'a> CodeLoader<'a> {
 
     /// The code that a paused function goes on in, compiled by this build.
     pub fn executable_to_go_on_in(loader: &mut Loader<'_>, function: u32) -> Result<Gc<Executable>, Refusal> {
-        let function = loader
-            .js()
-            .code
-            .functions
-            .get(function as usize)
-            .ok_or_else(|| Refusal::damaged("a function is out of bounds"))?;
+        let function = function_that_fits(loader, function, "is paused")?;
         let (source, row) = (function.source, function.row);
         let shared = function.shared;
         loader.js_mut().code.kept_executables.insert((source, row));
@@ -593,12 +913,7 @@ impl<'a> CodeLoader<'a> {
         loader: &mut Loader<'_>,
         function: u32,
     ) -> Result<Gc<SharedFunctionInstanceData>, Refusal> {
-        let function = loader
-            .js()
-            .code
-            .functions
-            .get(function as usize)
-            .ok_or_else(|| Refusal::damaged("a function is out of bounds"))?;
+        let function = function_that_fits(loader, function, "has an arguments object")?;
         let (source, row, shared) = (function.source, function.row, function.shared);
         compile(loader, source, row)?;
         Ok(shared)
@@ -628,12 +943,28 @@ impl<'a> CodeLoader<'a> {
 fn read_heads<'a, T>(
     loader: &mut Loader<'a>,
     kind: &'static Kind,
-    mut read: impl FnMut(&mut Loader<'a>) -> Result<T, Refusal>,
+    mut read: impl FnMut(&mut Loader<'a>, &Wire) -> Result<T, Refusal>,
 ) -> Result<Vec<T>, Refusal> {
-    let Some((count, heads)) = loader.heads(kind) else {
+    let Some((count, wire, heads)) = loader.heads(kind) else {
         return Ok(Vec::new());
     };
-    loader.read_apart(heads, |loader| (0..count).map(|_| read(loader)).collect())
+    loader.read_apart(heads, |loader| (0..count).map(|_| read(loader, &wire)).collect())
+}
+
+/// A function whose code this build compiled as it always does. What a function does that closes over other environments
+/// than that code makes cannot go on in it.
+fn function_that_fits<'a>(loader: &'a Loader<'_>, number: u32, does: &str) -> Result<&'a LoadedFunction, Refusal> {
+    let functions = &loader.js().code.functions;
+    let function = functions
+        .get(number as usize)
+        .ok_or_else(|| Refusal::damaged("a function is out of bounds"))?;
+    match &function.misfit {
+        None => Ok(function),
+        Some(misfit) => Err(Refusal::new(format!(
+            "{misfit}, for {}, which {does}",
+            name_of_function(function.shared)
+        ))),
+    }
 }
 
 /// A reference to a cell that is not made yet.
@@ -650,10 +981,11 @@ fn read_raw_reference(loader: &mut Loader<'_>) -> Result<Option<(&'static Kind, 
 /// Reads a source and compiles its top-level code. `module_filename` is what a Module Record of it is known by.
 fn read_source<'a>(
     loader: &mut Loader<'a>,
+    wire: &Wire,
     module_filename: Option<&Utf16String>,
 ) -> Result<LoadedSource<'a>, Refusal> {
     let vm = loader.vm();
-    let context = SourceContext::read(loader, &SourceContext::wire())?;
+    let context = SourceContext::read(loader, &wire.fields()?[0].wire)?;
     let initial_line_number = loader.read_index()?;
     let filename = loader.read_text()?;
     let is_named_by_its_code = loader.read_boolean()?;
@@ -685,6 +1017,8 @@ fn read_source<'a>(
     let mut loaded = LoadedSource {
         source: source.clone(),
         script: recompiled.script.clone(),
+        context,
+        scopes: None,
         record: None,
         module,
         rows: HashMap::default(),
@@ -840,34 +1174,11 @@ pub fn name_of_function(shared: Gc<SharedFunctionInstanceData>) -> String {
     }
 }
 
-fn read_function(loader: &mut Loader<'_>) -> Result<LoadedFunction, Refusal> {
+fn read_function(loader: &mut Loader<'_>, wire: &Wire) -> Result<LoadedFunction, Refusal> {
     let source = loader.read_index()?;
-    let start = loader.read_index()?;
-    let length = loader.read_index()?;
-    let role = loader.read_byte()?;
+    let place = read_place(loader, &wire.fields()?[1].wire)?;
     let script_or_module = read_raw_reference(loader)?;
-    let loaded = loader
-        .js()
-        .code
-        .sources
-        .get(source as usize)
-        .ok_or_else(|| Refusal::damaged("a source is out of bounds"))?;
-    let place = (start, start.wrapping_add(length), role);
-    let Some(&row) = loaded.rows.get(&place) else {
-        let position = loaded.script.as_ref().map(|script| script.positions.position(start));
-        return Err(Refusal::new(format!(
-            "this build has no {} at {}:{}:{}",
-            role::NAMES.get(role as usize).unwrap_or(&"function"),
-            Utf16View::of_string(loaded.source.filename()).to_utf8(),
-            position.map_or(0, |position| position.line),
-            position.map_or(0, |position| position.column),
-        )));
-    };
-    if loaded.ambiguous_places.contains(&place) {
-        return Err(Refusal::new(
-            "a source has two functions with the same text at the same place",
-        ));
-    }
+    let row = loader.js().code.source(source)?.row_at(place)?;
     let shared = find_function(loader, source, row)?;
     let script_or_module = script_or_module
         .map(|(kind, index)| loader.cell(kind, index))
@@ -883,19 +1194,19 @@ fn read_function(loader: &mut Loader<'_>) -> Result<LoadedFunction, Refusal> {
                 return Err(Refusal::damaged("a function has a [[ScriptOrModule]] that is neither"));
             });
     }
-    Ok(LoadedFunction { source, row, shared })
+    Ok(LoadedFunction {
+        source,
+        row,
+        shared,
+        misfit: None,
+    })
 }
 
 fn read_template_object(loader: &mut Loader<'_>) -> Result<(), Refusal> {
     let function = loader.read_index()?;
     let template = loader.read_index()? as usize;
     let object = loader.read_gc()?;
-    let function = loader
-        .js()
-        .code
-        .functions
-        .get(function as usize)
-        .ok_or_else(|| Refusal::damaged("a function is out of bounds"))?;
+    let function = function_that_fits(loader, function, "has a template object")?;
     let (source, row, shared) = (function.source, function.row, function.shared);
     let executable = compile(loader, source, row)?;
     let Some(cache) = executable.template_object_caches_slice().get(template) else {
@@ -917,74 +1228,308 @@ fn environment_cell(loader: &Loader<'_>, kind: &'static Kind, index: u32) -> Res
         .ok_or_else(|| Refusal::damaged("an environment is something else"))
 }
 
-/// Walks the environments that a function closes over next to those that this build's code expects there. Each gets the
-/// layout that the code expects, if it has the same bindings.
-fn compare_environments(loader: &mut Loader<'_>, function: &FunctionHead) -> Result<(), Refusal> {
-    let shared = loader.js().code.function(function.code)?;
+/// Why the environments that a function closes over are not those that this build's code around it makes, if they are not.
+/// Walks both next to each other, from the inside out. A list of bindings that this build's code has as well gets the
+/// layout from there.
+fn compare_environments(loader: &mut Loader<'_>, function: &FunctionHead) -> Result<Option<Rc<str>>, Refusal> {
+    let code = &loader.js().code;
+    let source = code
+        .functions
+        .get(function.code as usize)
+        .map(|function| function.source);
+    let source = source.ok_or_else(|| Refusal::damaged("a function is out of bounds"))?;
+    let shared = code.function(function.code)?;
     let payload = shared
         .payload()
         .ok_or_else(|| Refusal::damaged("a function has no source"))?;
-    let refuse = |why: String| Err(Refusal::new(format!("{why}, for {}", name_of_function(shared))));
-    let mut scope = payload.enclosing_environment_scope.as_ref();
+    let mut expected = payload.enclosing_environment_scope.clone();
     let mut environment = function.environment;
-    while let Some(expected) = scope {
-        let Some((kind, index)) = environment else {
-            return refuse("this build expects one more environment".to_string());
+    let mut walked = Vec::new();
+    let misfit = loop {
+        let (scope, number) = match (&expected, environment) {
+            (Some(scope), Some(number)) if number.0 != kinds::GLOBAL_ENVIRONMENT => (scope.clone(), number),
+            (Some(_), _) => break Some("this build expects one more environment".into()),
+            (None, _) => break what_is_left_over(loader, source, environment)?.map(Rc::from),
         };
-        let code = &mut loader.js_mut().code;
-        let Some(heads) = code.environments.get_mut(&kind) else {
-            return refuse("this build expects one more environment".to_string());
-        };
-        let head = heads
-            .get_mut(index as usize)
-            .ok_or_else(|| Refusal::damaged("an environment is out of bounds"))?;
-        if core::ptr::eq(head.scope, Arc::as_ptr(expected)) {
+        let head = loader.js().code.environment(number)?;
+        if let Some(Comparison { expected, misfit }) = &head.compared {
             // NB: The rest of the way was compared for another function already.
-            return Ok(());
+            break match core::ptr::eq(*expected, Arc::as_ptr(&scope)) {
+                true => misfit.clone(),
+                false => Some("this build expects two different environments in place of one".into()),
+            };
         }
-        if !head.scope.is_null() {
-            return refuse("this build expects two different environments in place of one".to_string());
+        let (outer, list) = (head.outer, head.bindings);
+        walked.push((number, Arc::as_ptr(&scope)));
+        if let Some(misfit) = misfit_of_environment(&loader.js().code, number.0, list, &scope)? {
+            break Some(misfit.into());
         }
-        let bindings = if kind == kinds::OBJECT_ENVIRONMENT {
-            &[][..]
+        if number.0 != kinds::OBJECT_ENVIRONMENT {
+            loader.js_mut().code.binding_lists[list as usize].layout = scope.layout().cloned();
+        }
+        environment = outer;
+        expected = scope.parent().cloned();
+    };
+    for (number, expected) in walked {
+        let misfit = misfit.clone();
+        loader.js_mut().code.environment_mut(number).compared = Some(Comparison { expected, misfit });
+    }
+    Ok(misfit)
+}
+
+/// Why an environment is not the one that this build has in its place.
+fn misfit_of_environment(
+    code: &CodeLoader,
+    kind: &'static Kind,
+    list: u32,
+    expected: &EnclosingEnvironmentScope,
+) -> Result<Option<String>, Refusal> {
+    let (script_id, expected_scope) = expected.scope();
+    let is_of_object = kind == kinds::OBJECT_ENVIRONMENT;
+    if is_of_object != (expected_scope.kind == ScopeKind::With) {
+        return Ok(Some("this build expects an environment of another kind".to_string()));
+    }
+    if is_of_object {
+        return Ok(None);
+    }
+    let list = code.binding_list(list)?;
+    let expected_count = expected.layout().map_or(0, |layout| layout.names.len());
+    let is_of_scope = match list.scope {
+        Some((source, scope)) => {
+            code.source(source)?
+                .script
+                .as_ref()
+                .is_some_and(|script| script.id == script_id)
+                && (scope == expected_scope
+                    // NB: Nothing says of an environment without bindings whether the function has others.
+                    || (expected_count == 0
+                        && scope.of == expected_scope.of
+                        && scope.is_of_code_of_function()
+                        && expected_scope.is_of_code_of_function()))
+        }
+        // NB: What an eval declares is found by name.
+        None => {
+            expected_count == 0
+                && (list.bindings.is_empty()
+                    || expected.stops_unresolved_lookups()
+                        && list
+                            .bindings
+                            .iter()
+                            .all(|(_, flags)| flags & BINDING_FLAG_CAN_BE_DELETED != 0))
+        }
+    };
+    if !is_of_scope {
+        return Ok(Some("this build expects an environment of another scope".to_string()));
+    }
+    let find = |name: &Utf16FlyString| list.bindings.iter().find(|(other, _)| other == name);
+    for index in 0..expected_count {
+        let layout = expected.layout().expect("an environment with bindings has a layout");
+        let name = &layout.names[index];
+        let flags = layout.flags[index] & BINDING_FLAGS;
+        if find(name).is_none_or(|(_, other_flags)| *other_flags != flags) {
+            return Ok(Some(format!(
+                "this build expects a binding {} in an environment that has none like it",
+                Utf16View::of_fly_string(name).to_utf8()
+            )));
+        }
+    }
+    let is_expected = |name| {
+        expected.layout().is_some_and(|layout| layout.names.contains(name)) || expected.imports().contains_key(name)
+    };
+    if list.bindings.len() != expected_count
+        && !expected.stops_unresolved_lookups()
+        && let Some((extra, _)) = list.bindings.iter().find(|(name, _)| !is_expected(name))
+    {
+        return Ok(Some(format!(
+            "this build expects no binding {} in an environment that has it",
+            Utf16View::of_fly_string(extra).to_utf8()
+        )));
+    }
+    Ok(None)
+}
+
+/// Why there is more around a function than its source has, if there is. `environment` is what comes after the last one
+/// that the source makes.
+fn what_is_left_over(
+    loader: &Loader<'_>,
+    source: u32,
+    mut environment: Option<EnvironmentNumber>,
+) -> Result<Option<String>, Refusal> {
+    let source = loader.js().code.source(source)?;
+    // NB: An event handler that is an attribute runs in the environments of the element, its form and the document.
+    if source.context == SourceContext::DynamicFunction {
+        while let Some((kind, index)) = environment.filter(|(kind, _)| *kind == kinds::OBJECT_ENVIRONMENT) {
+            environment = loader.js().code.environment((kind, index))?.outer;
+        }
+    }
+    Ok(match environment {
+        None => None,
+        Some((kind, _)) if kind == kinds::GLOBAL_ENVIRONMENT => None,
+        // NB: An eval makes an environment of its own, which its code finds everything further out through by name.
+        Some(number) if source.is_of_eval() => {
+            let list = loader.js().code.environment(number)?.bindings;
+            let is_made_by_eval =
+                number.0 == kinds::DECLARATIVE_ENVIRONMENT && loader.js().code.binding_list(list)?.scope.is_none();
+            (!is_made_by_eval).then(|| "this build expects the environment of an eval".to_string())
+        }
+        Some(_) => Some("this build expects fewer environments".to_string()),
+    })
+}
+
+/// Shared data for a function that closes over other environments than this build's code around it makes, as the build that
+/// wrote the file decided otherwise about which variables get into them. If these are environments that the source has
+/// around the function, with everything that it needs, the function is compiled for what they have. If not, the file is
+/// refused: a variable that is missing would be found as another one of the same name.
+fn compile_in_loaded_environments(
+    loader: &mut Loader<'_>,
+    head: &FunctionHead,
+    misfit: Rc<str>,
+) -> Result<Gc<SharedFunctionInstanceData>, Refusal> {
+    let vm = loader.vm();
+    let &LoadedFunction {
+        source: source_number,
+        row,
+        shared,
+        ..
+    } = &loader.js().code.functions[head.code as usize];
+    let payload = shared
+        .payload()
+        .expect("the environments of the function were compared");
+    let refuse = |why: String| Refusal::new(format!("{misfit}, and {why}, for {}", name_of_function(shared)));
+    let scopes = scopes_of_source(loader, source_number)?;
+
+    // The environments that the source makes, from the inside out, and what is around them.
+    let mut around = Vec::new();
+    let mut statements = scopes.with_statements_around(row);
+    let mut next = head.environment;
+    while let Some(number) = next.filter(|(kind, _)| *kind != kinds::GLOBAL_ENVIRONMENT) {
+        let environment = loader.js().code.environment(number)?;
+        if number.0 == kinds::OBJECT_ENVIRONMENT {
+            if statements == 0 {
+                break;
+            }
+            statements -= 1;
         } else {
-            &code
-                .binding_lists
-                .get(head.bindings as usize)
-                .ok_or_else(|| Refusal::damaged("a list of bindings is out of bounds"))?
-                .bindings
-        };
-        let layout = expected.layout();
-        let expected_count = layout.map_or(0, |layout| layout.names.len());
-        let find = |name: &Utf16FlyString| bindings.iter().find(|(other, _)| other == name);
-        for index in 0..expected_count {
-            let layout = layout.expect("an environment with bindings has a layout");
-            let name = &layout.names[index];
-            let flags = layout.flags[index] & BINDING_FLAGS;
-            if find(name).is_none_or(|(_, other_flags)| *other_flags != flags) {
-                return refuse(format!(
-                    "this build expects a binding {} in an environment that has none like it",
-                    Utf16View::of_fly_string(name).to_utf8()
-                ));
+            let list = loader.js().code.binding_list(environment.bindings)?;
+            match list.scope {
+                Some((source, _)) if source != source_number => break,
+                None if loader.js().code.source(source_number)?.is_of_eval() => break,
+                None if !list.bindings.is_empty() => {
+                    return Err(refuse("an environment does not say what it is of".to_string()));
+                }
+                _ => {}
             }
         }
-        let is_expected =
-            |name| layout.is_some_and(|layout| layout.names.contains(name)) || expected.imports().contains_key(name);
-        if bindings.len() != expected_count
-            && !expected.stops_unresolved_lookups()
-            && let Some((extra, _)) = bindings.iter().find(|(name, _)| !is_expected(name))
-        {
-            return refuse(format!(
-                "this build expects no binding {} in an environment that has it",
-                Utf16View::of_fly_string(extra).to_utf8()
-            ));
-        }
-        head.scope = Arc::as_ptr(expected);
-        head.layout = layout.cloned();
-        environment = head.outer;
-        scope = expected.parent();
+        around.push(number);
+        next = environment.outer;
     }
-    Ok(())
+    if let Some(why) = what_is_left_over(loader, source_number, next)? {
+        return Err(refuse(why));
+    }
+
+    let code = &loader.js().code;
+    let mut names = Vec::new();
+    for &number in &around {
+        if number.0 == kinds::OBJECT_ENVIRONMENT {
+            names.push(None);
+            continue;
+        }
+        let list = code.binding_list(code.environment(number)?.bindings)?;
+        let declared = list
+            .bindings
+            .iter()
+            .filter(|(_, flags)| flags & BINDING_FLAG_CAN_BE_DELETED == 0);
+        names.push(match list.scope {
+            Some((_, scope)) => Some(
+                scopes
+                    .check_environment(scope, declared.map(|(name, _)| name))
+                    .map(Some)
+                    .map_err(refuse)?,
+            ),
+            None => Some(None),
+        });
+    }
+    let surroundings: Vec<_> = names
+        .iter()
+        .map(|names| match names {
+            None => Surrounding::With,
+            Some(None) => Surrounding::Empty,
+            Some(Some(names)) => Surrounding::Bindings(names),
+        })
+        .collect();
+    scopes.check_function(row, &surroundings).map_err(refuse)?;
+
+    // The function is compiled for these, laid out as their cells will be.
+    let imports = {
+        let mut outermost = payload.enclosing_environment_scope.as_ref();
+        while let Some(parent) = outermost.and_then(|scope| scope.parent()) {
+            outermost = Some(parent);
+        }
+        outermost.map(|scope| scope.imports().clone()).unwrap_or_default()
+    };
+    let mut enclosing: Option<Arc<EnclosingEnvironmentScope>> = None;
+    for &number in around.iter().rev() {
+        let environment = loader.js().code.environment(number)?;
+        if let Some(scope) = &environment.as_scope {
+            enclosing = Some(scope.clone());
+            continue;
+        }
+        let list = environment.bindings;
+        let is_of_object = number.0 == kinds::OBJECT_ENVIRONMENT;
+        let layout = match is_of_object {
+            true => None,
+            false => layout_of_list(&mut loader.js_mut().code, list)?,
+        };
+        let scope = match is_of_object {
+            true => None,
+            false => loader.js().code.binding_list(list)?.scope.map(|(_, scope)| scope),
+        };
+        let stops_unresolved_lookups =
+            is_of_object || scope.is_some_and(|scope| scopes.can_get_bindings_from_eval(scope));
+        let is_of_module = number.0 == kinds::MODULE_ENVIRONMENT;
+        let imports = if is_of_module {
+            imports.clone()
+        } else {
+            Default::default()
+        };
+        let scope = EnclosingEnvironmentScope::for_loaded_environment(
+            layout,
+            (payload.script.id, scope.unwrap_or_default()),
+            imports,
+            stops_unresolved_lookups,
+            enclosing,
+        );
+        loader.js_mut().code.environment_mut(number).as_scope = Some(scope.clone());
+        enclosing = Some(scope);
+    }
+    let key = (head.code, enclosing.as_ref().map_or(core::ptr::null(), Arc::as_ptr));
+    if let Some(&known) = loader.js().code.misfits.get(&key) {
+        return Ok(known);
+    }
+    let own = shared.in_other_environments(vm, enclosing);
+    let code = &mut loader.js_mut().code;
+    if let Some(private_scope) = code.private_scopes.get(&shared).cloned() {
+        code.private_scopes.insert(own, private_scope);
+    }
+    code.misfits.insert(key, own);
+    code.functions[head.code as usize].misfit = Some(misfit);
+    Ok(own)
+}
+
+/// The scopes of a source, and what each of them declares.
+fn scopes_of_source(loader: &mut Loader<'_>, number: u32) -> Result<Rc<SourceScopes>, Refusal> {
+    let source = loader.js().code.source(number)?;
+    if let Some(scopes) = &source.scopes {
+        return Ok(scopes.clone());
+    }
+    let first_line = source
+        .script
+        .as_ref()
+        .map_or(1, |script| script.positions.initial_line_number());
+    let scopes = scopes_of_recompiled_source(&source.source.code(), source.context, first_line);
+    let scopes = Rc::new(scopes.map_err(|error| Refusal::new(format!("a source parses differently: {error}")))?);
+    loader.js_mut().code.sources[number as usize].scopes = Some(scopes.clone());
+    Ok(scopes)
 }
 
 fn make_environments(loader: &mut Loader<'_>) -> Result<(), Refusal> {
@@ -998,11 +1543,8 @@ fn make_environments(loader: &mut Loader<'_>) -> Result<(), Refusal> {
                 cells.push(make_cell::<ObjectEnvironment>(loader).upcast());
                 continue;
             }
-            let (list, layout) = (head.bindings, head.layout.clone());
-            let layout = match layout {
-                Some(layout) => Some(layout),
-                None => layout_of_list(&mut loader.js_mut().code, list)?,
-            };
+            let list = head.bindings;
+            let layout = layout_of_list(&mut loader.js_mut().code, list)?;
             let shape = layout.map(|layout| {
                 *loader
                     .js_mut()
@@ -1035,30 +1577,36 @@ fn make_environments(loader: &mut Loader<'_>) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// A layout for an environment that no function closes over by slots, or that only code that looks for names knows.
-fn layout_of_list(code: &mut CodeLoader<'_>, list: u32) -> Result<Option<Arc<EnvironmentLayout>>, Refusal> {
-    if let Some(layout) = code.made_layouts.get(&list) {
+/// How the environments with a list of bindings are laid out: as this build's code expects them, or as the file has them,
+/// if no function that fits this build's code closes over one.
+fn layout_of_list(code: &mut CodeLoader<'_>, number: u32) -> Result<Option<Arc<EnvironmentLayout>>, Refusal> {
+    let list = code.binding_list(number)?;
+    if let Some(layout) = &list.layout {
         return Ok(Some(layout.clone()));
     }
-    let bindings = code
-        .binding_lists
-        .get(list as usize)
-        .ok_or_else(|| Refusal::damaged("a list of bindings is out of bounds"))?;
-    let deletable = bindings
+    // NB: Bindings that can go away again are not part of a layout. The environment gets them one by one.
+    let mut bindings = list
         .bindings
         .iter()
-        .any(|(_, flags)| flags & BINDING_FLAG_CAN_BE_DELETED != 0);
-    if deletable || (bindings.bindings.is_empty() && !bindings.is_catch_environment) {
-        // NB: Bindings that can go away again are not part of a layout. The environment gets them one by one.
+        .filter(|(_, flags)| flags & BINDING_FLAG_CAN_BE_DELETED == 0)
+        .peekable();
+    if bindings.peek().is_none() && !list.is_catch_environment {
         return Ok(None);
     }
-    let mut layout = EnvironmentLayout::default();
-    layout.is_catch_environment = bindings.is_catch_environment;
-    for (name, flags) in &bindings.bindings {
+    let (script_id, scope) = match list.scope {
+        Some((source, scope)) => (
+            code.source(source)?.script.as_ref().map_or(0, |script| script.id),
+            scope,
+        ),
+        None => (0, SourceScope::default()),
+    };
+    let mut layout = EnvironmentLayout::new(script_id, scope);
+    layout.is_catch_environment = list.is_catch_environment;
+    for (name, flags) in bindings {
         layout.add_binding(name.clone(), *flags);
     }
     let layout = Arc::new(layout);
-    code.made_layouts.insert(list, layout.clone());
+    code.binding_lists[number as usize].layout = Some(layout.clone());
     Ok(Some(layout))
 }
 
@@ -1081,9 +1629,15 @@ fn write_environment_head(
     });
 }
 
-fn write_bindings(writer: &mut Writer<'_>, kind: &'static Kind, environment: &DeclarativeEnvironment) {
+/// `function` is the one that the environment is of, for a function environment.
+fn write_bindings(
+    writer: &mut Writer<'_>,
+    kind: &'static Kind,
+    environment: &DeclarativeEnvironment,
+    function: Option<Gc<SharedFunctionInstanceData>>,
+) {
     let bindings = environment.describe_bindings(writer.defer_gc());
-    let number = number_of_bindings(writer, environment, &bindings);
+    let number = number_of_bindings(writer, environment, &bindings, function);
     write_environment_head(writer, kind, environment, Some(number));
     writer.write_unsigned(bindings.len() as u64);
     for binding in &bindings {
@@ -1129,6 +1683,12 @@ const VALUES: (&str, fn() -> Wire) = ("bindings", || Wire::list(Wire::optional(W
 pub const DECLARATIVE_ENVIRONMENT: Kind = Kind {
     name: "DeclarativeEnvironment",
     meaning: 1,
+    head: || {
+        Wire::Record(vec![
+            Field::new("[[OuterEnv]]", Wire::optional(Wire::Reference)),
+            Field::new("list of bindings", Wire::Unsigned),
+        ])
+    },
     retired: &[],
     parts: &[Part {
         count: 3,
@@ -1139,7 +1699,7 @@ pub const DECLARATIVE_ENVIRONMENT: Kind = Kind {
         write: |cell, writer| {
             let cell = header(cell);
             let environment: Gc<DeclarativeEnvironment> = cell.downcast().expect("the kind is one of environments");
-            write_bindings(writer, kinds::DECLARATIVE_ENVIRONMENT, &environment);
+            write_bindings(writer, kinds::DECLARATIVE_ENVIRONMENT, &environment, None);
             environment.write_rare_state(writer);
         },
         read_field: |cell, index, loader, wire| {
@@ -1162,6 +1722,7 @@ pub const DECLARATIVE_ENVIRONMENT: Kind = Kind {
 pub const FUNCTION_ENVIRONMENT: Kind = Kind {
     name: "FunctionEnvironment",
     meaning: 1,
+    head: DECLARATIVE_ENVIRONMENT.head,
     retired: &[],
     parts: &[Part {
         count: 7,
@@ -1172,7 +1733,9 @@ pub const FUNCTION_ENVIRONMENT: Kind = Kind {
         write: |cell, writer| {
             let cell = header(cell);
             let environment: Gc<FunctionEnvironment> = cell.downcast().expect("the kind is one of environments");
-            write_bindings(writer, kinds::FUNCTION_ENVIRONMENT, &environment);
+            let function = as_ecmascript_function_object(environment.function_object());
+            let function = function.map(|function| function.shared_data());
+            write_bindings(writer, kinds::FUNCTION_ENVIRONMENT, &environment, function);
             environment.write_rare_state(writer);
             environment.write_function_state(writer);
         },
@@ -1203,7 +1766,7 @@ pub const MODULE_ENVIRONMENT: Kind = Kind {
         write: |cell, writer| {
             let cell = header(cell);
             let environment: Gc<ModuleEnvironment> = cell.downcast().expect("the kind is one of environments");
-            write_bindings(writer, kinds::MODULE_ENVIRONMENT, &environment);
+            write_bindings(writer, kinds::MODULE_ENVIRONMENT, &environment, None);
             environment.write_rare_state(writer);
         },
         read_field: |cell, index, loader, wire| {
@@ -1227,6 +1790,12 @@ pub const MODULE_ENVIRONMENT: Kind = Kind {
 pub const SOURCE_TEXT_MODULE: Kind = Kind {
     name: "SourceTextModule",
     meaning: 1,
+    head: || {
+        Wire::Record(vec![
+            Field::new("source", Wire::Unsigned),
+            Field::new("filename", Wire::Text),
+        ])
+    },
     retired: &[],
     parts: &[Part {
         count: 2,
@@ -1277,6 +1846,7 @@ pub const SOURCE_TEXT_MODULE: Kind = Kind {
 
 /// The environment of a `with` statement.
 pub const OBJECT_ENVIRONMENT: Kind = Kind {
+    head: || Wire::Record(vec![Field::new("[[OuterEnv]]", Wire::optional(Wire::Reference))]),
     parts: &[Part {
         write: |cell, writer| {
             let cell = header(cell);
@@ -1294,6 +1864,7 @@ pub const OBJECT_ENVIRONMENT: Kind = Kind {
 pub const PRIVATE_ENVIRONMENT: Kind = Kind {
     name: "PrivateEnvironment",
     meaning: 1,
+    head: no_head,
     retired: &[],
     parts: &[Part {
         count: 2,
@@ -1336,6 +1907,13 @@ pub const PRIVATE_ENVIRONMENT: Kind = Kind {
 pub const FUNCTION: Kind = Kind {
     name: "Function",
     meaning: 1,
+    head: || {
+        Wire::Record(vec![
+            Field::new("function", Wire::Unsigned),
+            Field::new("[[Environment]]", Wire::optional(Wire::Reference)),
+            Field::new("flags", FlagsOf::<FunctionFlags>::wire()),
+        ])
+    },
     retired: &[],
     parts: &[Part {
         count: 4,
@@ -1358,7 +1936,15 @@ pub const FUNCTION: Kind = Kind {
                 writer.write_head(|writer| {
                     writer.write_unsigned(u64::from(number));
                     writer.write_optional_reference(function.environment().map(Gc::upcast));
-                    writer.write_byte(function.flags_to_load().0);
+                    let flags = function.flags_to_load().0;
+                    if FunctionFlags::BITS
+                        .iter()
+                        .fold(flags, |rest, flag| rest & !flag.mask as u8)
+                        != 0
+                    {
+                        writer.refuse("a function has a flag that no file has a name for");
+                    }
+                    FlagsOf::<FunctionFlags>::new(flags).write(writer);
                 });
             }
             writer.enter_field("[[PrivateEnvironment]]");
@@ -1415,6 +2001,7 @@ pub const FUNCTION: Kind = Kind {
 pub const SCRIPT: Kind = Kind {
     name: "Script",
     meaning: 1,
+    head: || Wire::Record(vec![Field::new("source", Wire::Unsigned)]),
     retired: &[],
     parts: &[Part {
         count: 2,
@@ -1457,7 +2044,7 @@ pub fn cell_kept_for_embedder(cell: Option<core::ptr::NonNull<core::ffi::c_void>
 }
 
 fn make_scripts(loader: &mut Loader<'_>) -> Result<(), Refusal> {
-    let sources = read_heads(loader, kinds::SCRIPT, |loader| loader.read_index())?;
+    let sources = read_heads(loader, kinds::SCRIPT, |loader, _| loader.read_index())?;
     let mut cells = Vec::with_capacity(sources.len());
     for (index, source) in sources.into_iter().enumerate() {
         loader.enter_context_of(kinds::SCRIPT, index)?;

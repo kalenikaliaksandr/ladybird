@@ -885,7 +885,7 @@ impl KindByHand for WorkerGlobalScopeKind {
     const FIELD_COUNT: usize = count_of_parts();
 
     fn fields(fields: &mut Vec<Field>) {
-        fields.extend(parts().map(|part| Field::new(part.name, (part.wire)())));
+        fields.extend(parts().map(WindowPart::field));
     }
 
     fn write(writer: &mut Writer<'_>, _: Gc<CellHeader>) {

@@ -105,6 +105,8 @@ pub struct Kind {
     pub name: &'static str,
     /// Goes up when a field goes on to mean something else under its old name.
     pub meaning: u32,
+    /// What make() reads, which Writer::write_head() wrote. See no_head() for a kind that makes its cells from nothing.
+    pub head: fn() -> Wire,
     /// Fields that files of older builds may still have, and why nothing is lost without them.
     pub retired: &'static [(&'static str, &'static str)],
     pub parts: &'static [Part],
@@ -112,6 +114,11 @@ pub struct Kind {
     pub make: fn(&mut Loader<'_>) -> Result<AnyCell, Refusal>,
     /// Runs once every cell of the file has its state.
     pub after_load: fn(AnyCell, &mut Loader<'_>) -> Result<(), Refusal>,
+}
+
+/// For a kind whose cells are made from nothing but their type.
+pub fn no_head() -> Wire {
+    Wire::NOTHING
 }
 
 /// The state of a type, which `#[derive(Snapshot)]` implements from the names it gives the fields.
@@ -219,6 +226,7 @@ impl Part {
 
     /// For the kinds that are records about cells which something else makes, as those of elements, of which the file
     /// has the names and the tree in one place: which cell the record is about.
+    /// The head of such a kind is `|| Wire::Reference`.
     pub const ABOUT: Self = Self {
         fields: |_| {},
         count: 0,
@@ -300,6 +308,10 @@ impl Display for Kind {
             write!(formatter, ", meaning {}", self.meaning)?;
         }
         formatter.write_str("\n")?;
+        let head = (self.head)();
+        if !head.is_nothing() {
+            writeln!(formatter, "    made from: {head}")?;
+        }
         for field in self.fields() {
             write!(formatter, "    {}: {}", field.name, field.wire)?;
             match field.absent_before {

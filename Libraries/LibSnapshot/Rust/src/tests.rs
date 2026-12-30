@@ -11,9 +11,9 @@ use std::collections::VecDeque;
 
 use ak::Utf16String;
 
-use crate::kind::{AnyCell, Kind, Part, PlaceOf, Refusal, Rule};
+use crate::kind::{AnyCell, Kind, Part, PlaceOf, Refusal, Rule, no_head};
 use crate::loader::Loader;
-use crate::wire::{Field, Wire, plan_for};
+use crate::wire::{Field, Wire, plan_for, plan_for_wire};
 use crate::writer::{Cells, Writer};
 use crate::{Snapshot, SnapshotField, state_bits};
 
@@ -122,6 +122,7 @@ macro_rules! test_kinds {
                 static KIND: Kind = Kind {
                     name: $type::KIND,
                     meaning: $type::MEANING,
+                    head: no_head,
                     retired: $type::RETIRED,
                     parts: const { &[Part::of::<$type, Whole>()] },
                     make: make::<$type>,
@@ -344,7 +345,7 @@ fn a_difference_refuses_the_page_unless_it_has_a_reason() {
         .unwrap();
     assert_eq!(words(&refusals), ["this build does not have the kind (at Timer)"]);
 
-    let plan = plan_for(LaterTimer::CELL_KIND, 1, &Timer::CELL_KIND.fields()).unwrap();
+    let plan = plan_for(LaterTimer::CELL_KIND, 1, &Wire::NOTHING, &Timer::CELL_KIND.fields()).unwrap();
     assert_eq!((plan.fields, plan.absent), (vec![(None, Wire::Double)], vec![0]));
     let timer = storage::<LaterTimer>();
     // SAFETY: The storage is new, and the field is the one that may be absent.
@@ -440,10 +441,18 @@ fn flags_go_by_their_names() {
         };
         flags.retain(|flag| flag.name != bit.name);
         flags.push(bit);
-        assert!(plan_for(Media::CELL_KIND, 1, &[Field::new("flags", Wire::Bits(flags))]).is_err());
+        assert!(
+            plan_for(
+                Media::CELL_KIND,
+                1,
+                &Wire::NOTHING,
+                &[Field::new("flags", Wire::Bits(flags))]
+            )
+            .is_err()
+        );
     }
     let older = [Field::new("flags", OlderFlags::wire())];
-    let refusals = plan_for(Media::CELL_KIND, 1, &older).unwrap_err();
+    let refusals = plan_for(Media::CELL_KIND, 1, &Wire::NOTHING, &older).unwrap_err();
     assert_eq!(
         words(&refusals),
         ["the file does not have it (at Media, flags, muted state is set)"]
@@ -481,7 +490,7 @@ fn the_plan_uses_names_and_distinguishes_value_types() {
     let kind = Signal::CELL_KIND;
     let mut fields = kind.fields();
     fields.reverse();
-    let plan = plan_for(kind, kind.meaning, &fields).expect("only the order changed");
+    let plan = plan_for(kind, kind.meaning, &Wire::NOTHING, &fields).expect("only the order changed");
     for (index, (place, _)) in plan.fields.iter().rev().enumerate() {
         assert_eq!(*place, Some(index));
     }
@@ -492,7 +501,7 @@ fn the_plan_uses_names_and_distinguishes_value_types() {
         let saved = crate::wire::read_fields(&mut input, 0).expect("a single field");
         assert_eq!(saved[0].wire, wire);
         fields[0].wire = wire;
-        assert!(plan_for(kind, kind.meaning, &fields).is_err());
+        assert!(plan_for(kind, kind.meaning, &Wire::NOTHING, &fields).is_err());
     }
 }
 
@@ -526,11 +535,397 @@ fn differences_are_limited_to_two_hundred() {
     let fields = (0..256)
         .map(|i| Field::new(i.to_string(), Wire::Boolean))
         .collect::<Vec<_>>();
-    let differences = plan_for(Timer::CELL_KIND, 1, &fields).expect_err("unknown fields");
+    let differences = plan_for(Timer::CELL_KIND, 1, &Wire::NOTHING, &fields).expect_err("unknown fields");
     assert_eq!(differences.len(), 200);
     let mut writer = Writer::new(&NothingIsCollected, &TestCells, &[]);
     for i in 0..256 {
         writer.refuse(i.to_string());
     }
     assert_eq!(writer.write(&[]).expect_err("the walk refused").len(), 200);
+}
+
+/// A build and a later one, whose changes are those of `later`. `saved` is what the older one writes for `value`, and the
+/// result is what the later one makes of it.
+fn sent_to_a_later_build<Older: SnapshotField, Later: SnapshotField>(value: &Older) -> Result<Later, Vec<String>> {
+    let mut writer = Writer::new(&NothingIsCollected, &TestCells, &[]);
+    let bytes = writer.write_apart(|writer| value.write(writer));
+    let mut types = crate::stream::ByteWriter::default();
+    Older::wire().write(&mut types);
+    let saved = Wire::read(&mut crate::stream::ByteReader::new(&types.bytes), 0).expect("the type was just written");
+    let plan = plan_for_wire("state", &saved, &Later::wire()).map_err(|refusals| words(&refusals))?;
+    let mut file = crate::stream::ByteWriter::default();
+    file.raw(crate::writer::MAGIC);
+    writer.write_sections(&mut file).expect("nothing was refused");
+    file.unsigned(0);
+    let mut loader = Loader::new(&NothingIsCollected, core::ptr::null(), &file.bytes, &known)
+        .expect("the file is one of this build");
+    let bytes = crate::stream::ByteReader::new(&bytes.bytes);
+    loader
+        .read_apart(bytes, |loader| Later::read(loader, &plan))
+        .map_err(|refusal| words(&[refusal]))
+}
+
+#[test]
+fn a_record_inside_a_field_can_change_for_a_reason() {
+    #[derive(Snapshot)]
+    struct Older {
+        #[snapshot("volume")]
+        volume: f64,
+        #[snapshot("cache of names")]
+        names: Vec<Utf16String>,
+        #[snapshot("muted")]
+        muted: bool,
+    }
+    #[derive(Snapshot, Debug, PartialEq)]
+    #[snapshot(retired("cache of names", "it is worked out from the tree"))]
+    struct Later {
+        #[snapshot("muted")]
+        muted: bool,
+        #[snapshot(
+            "playback rate",
+            absent_before = "no build before this one could change it",
+            init = 1.0
+        )]
+        rate: f64,
+        #[snapshot("volume")]
+        volume: f64,
+        #[snapshot(made_again = "layout")]
+        width: u32,
+    }
+    #[derive(Snapshot, Debug)]
+    #[allow(dead_code)]
+    struct Unexplained {
+        #[snapshot("volume")]
+        volume: f64,
+        #[snapshot("rate")]
+        rate: f64,
+        #[snapshot("muted")]
+        muted: u32,
+    }
+    let older = Older {
+        volume: 0.5,
+        names: vec![Utf16String::from_utf8("a"), Utf16String::from_utf8("b")],
+        muted: true,
+    };
+    let later = Later {
+        muted: true,
+        rate: 1.0,
+        volume: 0.5,
+        width: 0,
+    };
+    assert_eq!(sent_to_a_later_build::<_, Later>(&older), Ok(later));
+    assert_eq!(
+        sent_to_a_later_build::<_, Unexplained>(&older).unwrap_err(),
+        [
+            "the file does not have it (at state, rate)",
+            "this build does not have it (at state, cache of names)",
+            "boolean became unsigned (at state, muted)",
+        ]
+    );
+}
+
+/// The order of the fields in a type is not in the file.
+#[test]
+fn a_record_can_be_written_in_another_order() {
+    #[derive(Snapshot)]
+    struct Before {
+        #[snapshot("b")]
+        first: u32,
+        #[snapshot("a")]
+        second: Option<Utf16String>,
+    }
+    #[derive(Snapshot, Debug, PartialEq)]
+    struct After {
+        #[snapshot("a")]
+        text: Option<Utf16String>,
+        #[snapshot("b")]
+        number: u32,
+    }
+    assert_eq!(Before::wire(), After::wire());
+    let after = sent_to_a_later_build::<_, After>(&Before { first: 7, second: None });
+    assert_eq!(after, Ok(After { text: None, number: 7 }));
+}
+
+/// A record that something reads by the places of its fields, whatever the file says of it.
+struct ByHand(u32, u32);
+
+impl SnapshotField for ByHand {
+    fn wire() -> Wire {
+        Wire::Record(vec![Field::new("x", Wire::Unsigned), Field::new("y", Wire::Unsigned)])
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        writer.write_unsigned(self.0.into());
+        writer.write_unsigned(self.1.into());
+    }
+
+    fn read(loader: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
+        Ok(Self(loader.read_index()?, loader.read_index()?))
+    }
+}
+
+#[test]
+fn a_record_that_is_read_by_place_never_changes() {
+    #[derive(Snapshot)]
+    struct Turned {
+        #[snapshot("y")]
+        y: u32,
+        #[snapshot("x")]
+        x: u32,
+    }
+    struct OtherOrder;
+    impl SnapshotField for OtherOrder {
+        fn wire() -> Wire {
+            Wire::Record(vec![Field::new("y", Wire::Unsigned), Field::new("x", Wire::Unsigned)])
+        }
+        fn write(&self, writer: &mut Writer<'_>) {
+            writer.write_unsigned(1);
+            writer.write_unsigned(2);
+        }
+        fn read(_: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
+            unreachable!("only the older build has it")
+        }
+    }
+    assert!(sent_to_a_later_build::<_, ByHand>(&ByHand(1, 2)).is_ok_and(|read| read.0 == 1 && read.1 == 2));
+    assert!(sent_to_a_later_build::<_, ByHand>(&Turned { x: 1, y: 2 }).is_ok_and(|read| read.0 == 1 && read.1 == 2));
+    let refused = sent_to_a_later_build::<_, ByHand>(&OtherOrder);
+    assert_eq!(
+        refused.map(|_| ()).unwrap_err(),
+        ["(y: unsigned, x: unsigned) became (x: unsigned, y: unsigned) (at state)"]
+    );
+}
+
+#[test]
+fn a_changed_choice_only_matters_to_a_record_that_has_it() {
+    #[derive(Snapshot)]
+    enum Older {
+        Kept { value: u32 },
+        Gone,
+        Changed { value: u32 },
+    }
+    #[derive(Snapshot, Debug, PartialEq)]
+    enum Later {
+        New,
+        Changed { value: Utf16String },
+        Kept { value: u32 },
+    }
+    let send = |value| sent_to_a_later_build::<Older, Later>(&value);
+    assert_eq!(send(Older::Kept { value: 3 }), Ok(Later::Kept { value: 3 }));
+    assert_eq!(send(Older::Gone).unwrap_err(), ["this build has no \"Gone\" in state"]);
+    assert_eq!(
+        send(Older::Changed { value: 3 }).unwrap_err(),
+        ["this build has another \"Changed\" in state: unsigned became text: value"]
+    );
+}
+
+#[test]
+fn a_changed_head_refuses_and_an_undescribed_one_is_not_written() {
+    static KIND: Kind = Kind {
+        name: "Named",
+        meaning: 1,
+        head: || Wire::Text,
+        retired: &[],
+        parts: &[Part {
+            fields: |_| {},
+            count: 0,
+            write: |_, writer| writer.write_head(|writer| writer.write_text(Utf16String::from_utf8("a").as_units())),
+            read_field: |_, _, _, _| Ok(()),
+            set_initial: |_, _, _| {},
+        }],
+        make: |loader| loader.read_text().map(|_| storage::<Timer>().cast()),
+        after_load: |_, _| Ok(()),
+    };
+    static LATER: Kind = Kind {
+        head: || {
+            Wire::Record(vec![
+                Field::new("name", Wire::Text),
+                Field::new("length", Wire::Unsigned),
+            ])
+        },
+        ..KIND_TO_CHANGE
+    };
+    static UNDESCRIBED: Kind = Kind {
+        head: no_head,
+        ..KIND_TO_CHANGE
+    };
+    const KIND_TO_CHANGE: Kind = Kind {
+        name: "Named",
+        meaning: 1,
+        head: no_head,
+        retired: &[],
+        parts: &[Part {
+            fields: |_| {},
+            count: 0,
+            write: |_, writer| writer.write_head(|writer| writer.write_text(Utf16String::from_utf8("a").as_units())),
+            read_field: |_, _, _, _| Ok(()),
+            set_initial: |_, _, _| {},
+        }],
+        make: |_| unreachable!("the heads were compared"),
+        after_load: |_, _| Ok(()),
+    };
+    let save = |kind: &'static Kind| {
+        let mut writer = Writer::new(&NothingIsCollected, &TestCells, &[]);
+        writer.reference_to(storage::<Timer>().cast(), Some(kind));
+        writer.write_everything_met();
+        writer.check_descriptions().map_err(|refusal| vec![refusal])?;
+        writer.write(&[])
+    };
+    let file = save(&KIND).expect("the kind says what its head is");
+    let mut loader =
+        Loader::new(&NothingIsCollected, core::ptr::null(), &file, &|_| Some(&KIND)).expect("nothing changed");
+    // SAFETY: As in load().
+    unsafe { loader.load() }.expect("nothing changed");
+    let refusals = Loader::new(&NothingIsCollected, core::ptr::null(), &file, &|_| Some(&LATER))
+        .err()
+        .expect("the head changed");
+    assert_eq!(
+        words(&refusals),
+        ["text became (name: text, length: unsigned) (at Named, head)"]
+    );
+    let refusals = save(&UNDESCRIBED).expect_err("the head is not described");
+    assert_eq!(
+        words(&refusals),
+        ["the kind Named has a head and does not say what is in it (at Named)"]
+    );
+}
+
+#[test]
+fn what_is_written_is_what_the_kind_says() {
+    let mut writer = Writer::new(&NothingIsCollected, &TestCells, &[]);
+    writer.reference_to(graph().0.cast(), None);
+    writer.write_everything_met();
+    assert_eq!(writer.check_descriptions(), Ok(()));
+    static LIAR: Kind = Kind {
+        name: "Liar",
+        meaning: 1,
+        head: no_head,
+        retired: &[],
+        parts: &[Part {
+            fields: |fields| fields.push(Field::new("count", Wire::Unsigned)),
+            count: 1,
+            write: |_, writer| writer.write_double(1.0),
+            read_field: |_, _, _, _| Ok(()),
+            set_initial: |_, _, _| {},
+        }],
+        make: |_| Ok(storage::<Timer>().cast()),
+        after_load: |_, _| Ok(()),
+    };
+    writer.reference_to(storage::<Timer>().cast(), Some(&LIAR));
+    writer.write_everything_met();
+    assert_eq!(
+        writer.check_descriptions(),
+        Err(Refusal::at("more was written than is described", "Liar"))
+    );
+}
+
+/// A signal whose algorithms a later build knows others of.
+#[derive(Snapshot)]
+#[snapshot(kind = "Signal")]
+#[repr(C)]
+struct LaterSignal {
+    header: Header,
+    #[snapshot("abort reason")]
+    reason: RefCell<Option<Utf16String>>,
+    #[snapshot("abort algorithms")]
+    algorithms: RefCell<Vec<(u64, LaterAlgorithm)>>,
+    #[snapshot("source signals")]
+    sources: RefCell<VecDeque<To<Signal>>>,
+    #[snapshot("timer")]
+    timer: Cell<Option<To<Timer>>>,
+}
+
+#[derive(Snapshot)]
+enum LaterAlgorithm {
+    New,
+    Nothing,
+    Steps(Utf16String),
+}
+
+test_kinds!(LaterSignal);
+
+#[test]
+fn a_page_with_an_unknown_choice_is_refused_before_a_cell_is_made() {
+    let find = |name: &str| match name {
+        "Signal" => Some(LaterSignal::CELL_KIND),
+        name => known(name),
+    };
+    let refusals = |page: To<Signal>| {
+        let file = save(page).unwrap();
+        let mut loader = Loader::new(&NothingIsCollected, core::ptr::null(), &file, &find).unwrap();
+        loader
+            .refuse_unreadable(&mut |_, _| unreachable!("no field is of a language"))
+            .map_err(|refusals| words(&refusals))
+    };
+    let first = graph();
+    first.algorithms.borrow_mut().push((11, Algorithm::Steps(1)));
+    assert_eq!(
+        refusals(first).unwrap_err(),
+        [
+            "this build has no \"remove an event listener\" in Signal, abort algorithms, 1 (at Signal)",
+            "this build has another \"Steps\" in Signal, abort algorithms, 1: unsigned became text: 0 ×2 (at Signal)",
+        ]
+    );
+    let second = graph();
+    second
+        .algorithms
+        .borrow_mut()
+        .retain(|(_, algorithm)| *algorithm == Algorithm::Nothing);
+    assert_eq!(refusals(second), Ok(()));
+}
+
+#[test]
+fn what_an_optional_field_or_a_list_holds_only_matters_if_it_is_there() {
+    #[derive(Snapshot)]
+    struct Older {
+        #[snapshot("timers")]
+        timers: Option<u32>,
+        #[snapshot("names")]
+        names: Vec<Utf16String>,
+    }
+    #[derive(Snapshot, Debug, PartialEq)]
+    struct Later {
+        #[snapshot("timers")]
+        timers: Option<Utf16String>,
+        #[snapshot("names")]
+        names: Vec<(u32, u32)>,
+    }
+    let empty = Older {
+        timers: None,
+        names: Vec::new(),
+    };
+    let later = Later {
+        timers: None,
+        names: Vec::new(),
+    };
+    assert_eq!(sent_to_a_later_build::<_, Later>(&empty), Ok(later));
+    let plan = plan_for_wire("state", &saved_type::<Older>(), &Later::wire()).unwrap();
+    assert!(plan.has_unreadable());
+    let mut reasons = Vec::new();
+    let mut with = crate::wire::Skip {
+        language_type: &mut |_, _| unreachable!("no field is of a language"),
+        unreadable: &mut |why| reasons.push(why.to_string()),
+    };
+    let full = Older {
+        timers: Some(3),
+        names: vec![Utf16String::from_utf8("a")],
+    };
+    let bytes = Writer::new(&NothingIsCollected, &TestCells, &[])
+        .write_apart(|writer| full.write(writer))
+        .bytes;
+    let mut input = crate::stream::ByteReader::new(&bytes);
+    crate::wire::skip(&mut input, &plan, &mut with).unwrap();
+    assert!(input.is_at_end());
+    assert_eq!(
+        reasons,
+        [
+            "this build has another state, names: text became (0: unsigned, 1: unsigned)",
+            "this build has another state, timers: unsigned became text",
+        ]
+    );
+}
+
+fn saved_type<T: SnapshotField>() -> Wire {
+    let mut types = crate::stream::ByteWriter::default();
+    T::wire().write(&mut types);
+    Wire::read(&mut crate::stream::ByteReader::new(&types.bytes), 0).expect("the type was just written")
 }

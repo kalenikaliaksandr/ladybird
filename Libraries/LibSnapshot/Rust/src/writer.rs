@@ -18,10 +18,10 @@ use libgc_api::DefersCollections;
 use crate::context::Kept;
 use crate::kind::{AnyCell, Kind, Refusal, Rule};
 use crate::numbers::{Numbers, Reference};
-use crate::stream::ByteWriter;
-use crate::wire::write_fields;
+use crate::stream::{ByteReader, ByteWriter};
+use crate::wire::{Skip, Wire, skip, write_fields};
 
-pub const MAGIC: &[u8; 8] = b"LBPAGE\x00\x01";
+pub const MAGIC: &[u8; 8] = b"LBPAGE\x00\x02";
 
 /// What the crate that defines the cells says about them.
 pub trait Cells {
@@ -56,6 +56,11 @@ pub trait Cells {
     /// Makes the context with the number the one of the record that is written next.
     fn enter_context(&self, _: &mut Writer<'_>, _: u32) {}
 
+    /// Goes past a value of one of the types that only the crate of the language knows, for check_descriptions().
+    fn skip_language_type(&self, _: &Writer<'_>, _: &mut ByteReader<'_>, _: &Wire) -> Result<(), Refusal> {
+        Err(Refusal::new("a type of a language that has none"))
+    }
+
     /// What a refusal calls a cell that the walk started from.
     fn name_of(&self, _: &Writer<'_>, _: AnyCell) -> Option<String> {
         None
@@ -77,6 +82,7 @@ struct Section {
     written: usize,
     /// What the loader needs to make the cells, before any of them has its state.
     heads: ByteWriter,
+    says_what_heads_have: bool,
     records: ByteWriter,
 }
 
@@ -306,6 +312,11 @@ impl<'a> Writer<'a> {
             return;
         }
         let kind = usize::from(self.writing.expect("a record is being written").kind);
+        if !self.sections[kind].says_what_heads_have {
+            // NB: Another build could not tell that it reads something else.
+            let name = self.sections[kind].kind.name;
+            return self.refuse(format!("the kind {name} has a head and does not say what is in it"));
+        }
         let output = core::mem::replace(&mut self.output, core::mem::take(&mut self.sections[kind].heads));
         write(self);
         self.sections[kind].heads = core::mem::replace(&mut self.output, output);
@@ -331,6 +342,7 @@ impl<'a> Writer<'a> {
                 cells: Vec::new(),
                 written: 0,
                 heads: ByteWriter::default(),
+                says_what_heads_have: !(kind.head)().is_nothing(),
                 records: ByteWriter::default(),
             });
             self.sections.len() - 1
@@ -445,7 +457,48 @@ impl<'a> Writer<'a> {
         let mut file = ByteWriter::default();
         file.raw(MAGIC);
         self.write_sections(&mut file)?;
+        // NB: The crates that have tables write them here.
+        file.unsigned(0);
         Ok(file.bytes)
+    }
+
+    /// Reads what was written by what the kinds say of it, which is what another build compares: for tests, as one that
+    /// is not true would have that build load something else in silence.
+    pub fn check_descriptions(&self) -> Result<(), Refusal> {
+        let mut with = Skip {
+            language_type: &mut |input, wire| self.cells.skip_language_type(self, input, wire),
+            unreadable: &mut |_| unreachable!("a build reads what it wrote"),
+        };
+        for Section {
+            kind,
+            cells,
+            heads,
+            records,
+            ..
+        } in &self.sections
+        {
+            let (head, fields) = ((kind.head)(), kind.fields());
+            let (mut heads, mut records) = (ByteReader::new(&heads.bytes), ByteReader::new(&records.bytes));
+            for index in 0..cells.len() {
+                let mut check = || {
+                    if !head.is_nothing() {
+                        skip(&mut heads, &head, &mut with)?;
+                    }
+                    let mut fields = fields.iter();
+                    fields.try_for_each(|field| skip(&mut records, &field.wire, &mut with))
+                };
+                check().map_err(|refusal: Refusal| {
+                    Refusal::at(
+                        format!("not written as described: {refusal}"),
+                        &format!("{} {index}", kind.name),
+                    )
+                })?;
+            }
+            if !heads.is_at_end() || !records.is_at_end() {
+                return Err(Refusal::at("more was written than is described", kind.name));
+            }
+        }
+        Ok(())
     }
 
     pub fn write_sections(&mut self, file: &mut ByteWriter) -> Result<(), Vec<Refusal>> {
@@ -456,6 +509,7 @@ impl<'a> Writer<'a> {
         for section in &self.sections {
             file.name(section.kind.name);
             file.unsigned(u64::from(section.kind.meaning));
+            (section.kind.head)().write(file);
             write_fields(&section.kind.fields(), file);
             file.unsigned(section.cells.len() as u64);
             let contexts: Vec<&[Met]> = section.cells.chunk_by(|a, b| a.context == b.context).collect();

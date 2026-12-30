@@ -824,7 +824,8 @@ fn collect_module_declarations(
     // NB: The code of the module itself notes its stores like that of its functions does, as it links.
     layout.track_assignments(&[]);
     declarations.environment_layout = (!layout.names.is_empty()).then(|| Arc::new(layout));
-    let module_environment_scope = bytecode::codegen::EnclosingEnvironmentScope::for_module_environment(&declarations);
+    let module_environment_scope =
+        bytecode::codegen::EnclosingEnvironmentScope::for_module_environment(&declarations, tree.script.id);
     let enclosing_code = EnclosingCode::of_program();
     for (slot, row, name) in functions {
         let description = SharedFunctionDescription::new(
@@ -1000,6 +1001,23 @@ impl FunctionPayload {
         drop(compiled);
         self.script.remove_retained_code_size(code.memory_size());
         Some(*code)
+    }
+
+    /// The same function where the code around it made other environments.
+    #[cfg(not(test))]
+    pub(crate) fn in_other_environments(
+        &self,
+        environment: Option<Arc<bytecode::codegen::EnclosingEnvironmentScope>>,
+    ) -> Self {
+        Self {
+            script: self.script.clone(),
+            row: self.row,
+            enclosing_code: EnclosingCode::of_loaded_function(environment.clone()),
+            enclosing_environment_scope: environment,
+            instance_elements: self.instance_elements.clone(),
+            compiled: Mutex::new(None),
+            was_called: AtomicBool::new(false),
+        }
     }
 
     /// Drops the code that compiled ahead for the function, unless a call came to have the code.
@@ -1245,7 +1263,7 @@ fn generate_function(
 
 /// What a source was compiled as, which decides together with its text what its functions are.
 #[cfg(not(test))]
-#[derive(Clone, Copy, libsnapshot_rust::Snapshot)]
+#[derive(Clone, Copy, PartialEq, Eq, libsnapshot_rust::Snapshot)]
 pub enum SourceContext {
     Script,
     Module,
@@ -1286,6 +1304,51 @@ impl SourceContext {
         }
         Self::Script
     }
+
+    fn parse_options(self, initial_line_number: u32) -> ParseOptions {
+        let mut options = ParseOptions::new(match self {
+            Self::Module => ProgramType::Module,
+            _ => ProgramType::Script,
+        });
+        match self {
+            Self::Script | Self::Module => options.initial_line_number = initial_line_number,
+            Self::Eval {
+                is_strict,
+                in_function,
+                may_look_up_super,
+                may_call_super,
+                in_class_field_initializer,
+            } => {
+                options.starts_in_strict_mode = is_strict;
+                options.initiated_by_eval = true;
+                options.in_eval_function_context = in_function;
+                options.allow_super_property_lookup = may_look_up_super;
+                options.allow_super_constructor_call = may_call_super;
+                options.in_class_field_initializer = in_class_field_initializer;
+            }
+            Self::DynamicFunction => options.suppress_globals = true,
+        }
+        options
+    }
+}
+
+/// The scopes of a source that was compiled in another process, and what they declare.
+#[cfg(not(test))]
+pub fn scopes_of_recompiled_source(
+    source: &ak::Utf16String,
+    context: SourceContext,
+    initial_line_number: u32,
+) -> Result<crate::parser::surroundings::SourceScopes, String> {
+    crate::parser::surroundings::SourceScopes::parse(source, context.parse_options(initial_line_number))
+        .map_err(describe_first_error)
+}
+
+#[cfg(not(test))]
+fn describe_first_error(errors: Vec<ParseError>) -> String {
+    errors
+        .first()
+        .map(|error| format!("{} ({}:{})", error.message, error.line, error.column))
+        .unwrap_or_default()
 }
 
 /// A source that was compiled in another process, compiled again.
@@ -1305,12 +1368,7 @@ pub fn recompile_source(
     context: SourceContext,
     initial_line_number: u32,
 ) -> Result<RecompiledSource, String> {
-    let describe = |errors: Vec<ParseError>| {
-        errors
-            .first()
-            .map(|error| format!("{} ({}:{})", error.message, error.line, error.column))
-            .unwrap_or_default()
-    };
+    let describe = describe_first_error;
     match context {
         SourceContext::Script | SourceContext::Module => {
             let program_type = if matches!(context, SourceContext::Script) {
@@ -1345,33 +1403,20 @@ pub fn recompile_source(
                 },
             })
         }
-        SourceContext::Eval {
-            is_strict,
-            in_function,
-            may_look_up_super,
-            may_call_super,
-            in_class_field_initializer,
-        } => {
-            let mut options = ParseOptions::new(ProgramType::Script);
-            options.starts_in_strict_mode = is_strict;
-            options.initiated_by_eval = true;
-            options.in_eval_function_context = in_function;
-            options.allow_super_property_lookup = may_look_up_super;
-            options.allow_super_constructor_call = may_call_super;
-            options.in_class_field_initializer = in_class_field_initializer;
-            with_parsed_tree(source, &options, |tree, top_level_rows| RecompiledSource {
+        SourceContext::Eval { .. } => with_parsed_tree(
+            source,
+            &context.parse_options(initial_line_number),
+            |tree, top_level_rows| RecompiledSource {
                 script: Some(tree.script.clone()),
                 executable: Some(Arc::new(compile_program(tree, top_level_rows, None))),
                 functions_to_initialize: collect_script_declarations(tree).functions_to_initialize,
                 is_strict: tree.is_strict_mode(),
                 module: None,
-            })
-            .map_err(describe)
-        }
+            },
+        )
+        .map_err(describe),
         SourceContext::DynamicFunction => {
-            let mut options = ParseOptions::new(ProgramType::Script);
-            options.suppress_globals = true;
-            with_parsed_tree(source, &options, |tree, _| {
+            with_parsed_tree(source, &context.parse_options(initial_line_number), |tree, _| {
                 let function = describe_dynamic_function(tree)?;
                 Ok(RecompiledSource {
                     script: Some(tree.script.clone()),

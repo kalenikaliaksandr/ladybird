@@ -34,14 +34,28 @@ use crate::runtime::function_object::FunctionObject;
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
 use crate::runtime::property_key::PropertyKey;
 
-/// What code a frame runs.
+/// What code a frame runs, in the order of the choices that wire_of_code() has.
 mod code_of_frame {
     /// None: a built-in function made the frame for steps that are not JavaScript.
-    pub const NATIVE: u8 = 0;
+    pub const NATIVE: u64 = 0;
     /// That of a function of a source.
-    pub const FUNCTION: u8 = 1;
+    pub const FUNCTION: u64 = 1;
     /// That of a built-in function that is written in JavaScript.
-    pub const BUILT_IN_FUNCTION: u8 = 2;
+    pub const BUILT_IN_FUNCTION: u64 = 2;
+}
+
+fn wire_of_code() -> Wire {
+    let code_of = |function| {
+        Wire::Record(vec![
+            Field::new("function", function),
+            Field::new("code", Wire::Unsigned),
+        ])
+    };
+    Wire::Choice(vec![
+        Field::new("native steps", Wire::NOTHING),
+        Field::new("function", code_of(Wire::Unsigned)),
+        Field::new("built-in function", code_of(Wire::Reference)),
+    ])
 }
 
 fn executable_of(context: &ExecutionContext) -> Option<Gc<Executable>> {
@@ -62,14 +76,14 @@ fn described_code_of(function: Gc<FunctionObject>, executable: &Executable) -> O
 /// Writes which code a paused function goes on in, and the number of the text of it.
 fn write_code(writer: &mut Writer<'_>, context: &ExecutionContext) {
     let Some(executable) = executable_of(context) else {
-        return writer.write_byte(code_of_frame::NATIVE);
+        return writer.write_unsigned(code_of_frame::NATIVE);
     };
     let function = context.function.get();
     if let Some(function) = function.and_then(as_ecmascript_function_object) {
-        writer.write_byte(code_of_frame::FUNCTION);
+        writer.write_unsigned(code_of_frame::FUNCTION);
         write_function_code(writer, function.shared_data());
     } else if let Some(function) = function.and_then(Gc::downcast::<NativeJavaScriptBackedFunction>) {
-        writer.write_byte(code_of_frame::BUILT_IN_FUNCTION);
+        writer.write_unsigned(code_of_frame::BUILT_IN_FUNCTION);
         writer.write_cell(function.upcast());
     } else {
         return writer.refuse("a paused top-level await of a module");
@@ -83,15 +97,16 @@ fn write_code(writer: &mut Writer<'_>, context: &ExecutionContext) {
 
 /// Compiles the function that the next code belongs to, and compares its text with that of the code that was paused.
 fn read_code(loader: &mut Loader<'_>) -> Result<(), Refusal> {
-    let (executable, shared, name) = match loader.read_byte()? {
-        code_of_frame::NATIVE => return Ok(()),
-        code_of_frame::FUNCTION => {
+    let (wire, choice) = (loader.head_wire(), loader.read_index()?);
+    let (executable, shared, name) = match wire.choice(choice)?.0 {
+        "native steps" => return Ok(()),
+        "function" => {
             let number = loader.read_index()?;
             let executable = CodeLoader::executable_to_go_on_in(loader, number)?;
             let shared = loader.js().code.function(number)?;
             (executable, shared, name_of_function(shared))
         }
-        code_of_frame::BUILT_IN_FUNCTION => {
+        "built-in function" => {
             let function = loader.read_gc::<NativeJavaScriptBackedFunction>()?;
             let executable = function
                 .bytecode_executable(loader.vm())
@@ -99,7 +114,7 @@ fn read_code(loader: &mut Loader<'_>) -> Result<(), Refusal> {
             let name = crate::utf16::Utf16View::of_fly_string(&function.name()).to_utf8();
             (executable, function.shared_data(), name)
         }
-        _ => return Err(Refusal::damaged("a paused function runs unknown code")),
+        name => return Err(Refusal::unknown_choice("code of a paused function", name)),
     };
     let number = loader.read_index()?;
     let paused = loader.js().code.paused_code(number)?;
@@ -116,6 +131,7 @@ fn read_code(loader: &mut Loader<'_>) -> Result<(), Refusal> {
 /// A kind of cell that has a paused function. The head has the code, which is compared before any cell gets its state.
 pub const fn kind_with_paused_function<T: SnapshotState + GcCell + Extends<CellHeader> + HasPausedFunction>() -> Kind {
     Kind {
+        head: wire_of_code,
         parts: const {
             &[Part {
                 write: |cell, writer| {
@@ -130,7 +146,7 @@ pub const fn kind_with_paused_function<T: SnapshotState + GcCell + Extends<CellH
                                 write_code(writer, context);
                             });
                             if !has_code {
-                                writer.write_byte(code_of_frame::NATIVE);
+                                writer.write_unsigned(code_of_frame::NATIVE);
                             }
                         });
                     }
@@ -392,6 +408,7 @@ impl SnapshotField for OwnedExecutionContext {
 pub const PROPERTY_ENUMERATION: Kind = Kind {
     name: "PropertyEnumeration",
     meaning: 1,
+    head: || Wire::list(Wire::PropertyKey),
     retired: &[],
     parts: &[Part {
         count: 0,
