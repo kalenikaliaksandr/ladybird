@@ -187,6 +187,9 @@ pub struct JitState {
     /// Whether the collection in progress patches the code once it is over (see
     /// `relocate_code_once_collection_is_over()`).
     relocates_code: Cell<bool>,
+    /// Whether the collection in progress keeps no cell alive just because code that no frame runs embeds it (see
+    /// `Vm::collect_garbage_that_only_jit_code_holds()`).
+    idle_code_holds_no_cells: Cell<bool>,
     /// With the "stress-invalidate" option, how many more tier-up checks happen before the next invalidation.
     stress_invalidation_countdown: Cell<u32>,
     /// With the "coverage" option, how often each coverage key was counted.
@@ -262,6 +265,7 @@ impl JitState {
             held_compile_results: RefCell::default(),
             codes_detached_in_collection: RefCell::default(),
             defers_code_drops: Cell::new(false),
+            idle_code_holds_no_cells: Cell::new(false),
             relocates_code: Cell::new(false),
             stress_invalidation_countdown,
             coverage: RefCell::default(),
@@ -359,6 +363,14 @@ impl JitState {
         self.stress_invalidation_countdown
             .set(self.stress_random.between(1, self.options.stress_invalidate));
         true
+    }
+
+    pub(crate) fn idle_code_holds_no_cells(&self) -> bool {
+        self.idle_code_holds_no_cells.get()
+    }
+
+    pub(crate) fn set_idle_code_holds_no_cells(&self, idle_code_holds_no_cells: bool) {
+        self.idle_code_holds_no_cells.set(idle_code_holds_no_cells);
     }
 
     /// Where code that is detached from its executable now goes to be dropped once the collection in progress is

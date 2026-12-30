@@ -666,6 +666,18 @@ pub(crate) fn to_utf8(string: &ak::Utf16String) -> String {
     libjs_rust::api::Utf16View::of_string(string).to_utf8()
 }
 
+/// Frees what no script can reach before a page or a worker is written.
+///
+/// # Safety
+///
+/// Nothing further up the stack may hold a cell that is not rooted. A word there that only looks like one would keep
+/// something alive.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_page_snapshot_collect_garbage() {
+    // SAFETY: Guaranteed by the caller.
+    unsafe { Vm::of_this_thread().collect_garbage_that_only_jit_code_holds() };
+}
+
 /// Writes the page of the document to the file, and what became of it to another one beside it. Returns false if the page
 /// should have another try, because it has something to do.
 ///
@@ -684,11 +696,16 @@ pub unsafe extern "C" fn web_page_snapshot_save(
     let document = CppDocument::from_lent(document);
     let start = std::time::Instant::now();
     LOSSES.take();
+    leftovers::forget_the_refused_cells();
     let result = write_page(vm, &document);
     let elapsed = start.elapsed().as_secs_f64() * 1000.0;
     let report = match &result {
         Err(refusals) if !is_last_try && refusals.iter().any(is_busy) => return false,
-        Err(refusals) => format!("refused in {elapsed:.1} ms\n{}", list_of(refusals)),
+        Err(refusals) => format!(
+            "refused in {elapsed:.1} ms\n{}{}",
+            list_of(refusals),
+            leftovers::describe_what_holds_the_refused_cells()
+        ),
         Ok(_) if response_of(&document).is_none() => "refused\nthe response of the document is not known\n".to_string(),
         Ok(body) => match write_file(&path, body, &response_to_load_with(&document)) {
             Ok(()) => {

@@ -1479,6 +1479,19 @@ impl Vm {
         &self.roots
     }
 
+    /// Collects garbage without scanning the stack, and without the cells that are alive only because JIT code that no
+    /// frame runs embeds them, which script can no longer reach. Such code is dropped, and other code stays.
+    ///
+    /// # Safety
+    ///
+    /// As for Heap::collect_garbage_without_scanning_the_stack().
+    pub unsafe fn collect_garbage_that_only_jit_code_holds(&self) {
+        self.jit.set_idle_code_holds_no_cells(true);
+        // SAFETY: Guaranteed by the caller.
+        unsafe { self.heap().collect_garbage_without_scanning_the_stack() };
+        self.jit.set_idle_code_holds_no_cells(false);
+    }
+
     fn gather_roots<'c>(&'c self, visitor: &mut Visitor<'c>) {
         self.code_flushing.begin_pass(self);
         self.jit.trace(visitor);

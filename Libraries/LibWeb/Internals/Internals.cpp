@@ -1286,6 +1286,7 @@ void web_internals_release_memory();
 void web_internals_gc_async(bool move_cells, WebIDL::Promise&);
 bool web_internals_freeze_page(HTML::Window&, u32 milliseconds, WebIDL::Promise&);
 void web_page_snapshot_save_once_quiet(HTML::Window&, FlatPtr path, double limit);
+void web_page_snapshot_collect_garbage();
 u8 const* web_page_snapshot_class_name(GC::Cell const&, size_t& length);
 enum class PlaceOfRemoteWindow : u8 {
     Closed,
@@ -1295,6 +1296,7 @@ enum class PlaceOfRemoteWindow : u8 {
 PlaceOfRemoteWindow web_page_snapshot_place_of_remote_window(HTML::RemoteWindow const&);
 HTML::WindowProxy* web_page_snapshot_make_closed_window(DOM::Document&, u8 const* origin, size_t origin_length);
 void web_page_snapshot_for_each_cell(void* context, void (*callback)(void* context, GC::Cell&));
+void web_page_snapshot_for_each_way_to(void* context, bool (*is_target)(void* context, GC::Cell const&), void (*callback)(void* context, GC::Cell const&, u8 const* way, size_t length));
 // Implemented in Bindings/Rust/src/snapshot/mod.rs. Returns false if the page has something to do first, unless it is the last try.
 bool web_page_snapshot_save(DOM::Document&, FlatPtr path, bool is_last_try);
 bool web_page_snapshot_load(DOM::Document&);
@@ -2155,9 +2157,7 @@ static void save_page_between_pumps(PageToSave save)
         }
         auto& page = save.window->page();
         page.freeze_documents();
-        // NB: Nothing further up the stack holds a cell that is not rooted, and a word there that only looks like one would
-        //     keep something alive that the page can no longer reach.
-        GC::Heap::the().collect_garbage_without_scanning_the_stack();
+        web_page_snapshot_collect_garbage();
         auto is_done = web_page_snapshot_save(save.window->associated_document(), save.path.raw_identity(), save.is_last_try());
         page.thaw_documents();
         if (!is_done) {
@@ -2283,6 +2283,20 @@ HTML::WindowProxy* web_page_snapshot_make_closed_window(DOM::Document& document,
 void web_page_snapshot_for_each_cell(void* context, void (*callback)(void* context, GC::Cell&))
 {
     GC::Heap::the().for_each_cell([&](GC::Cell& cell) { callback(context, cell); });
+}
+
+// Calls back with the shortest way from a root to each of the cells that is_target accepts, for a few of them.
+void web_page_snapshot_for_each_way_to(void* context, bool (*is_target)(void* context, GC::Cell const&), void (*callback)(void* context, GC::Cell const&, u8 const* way, size_t length))
+{
+    static constexpr size_t max_ways = 50;
+    auto paths = GC::Heap::the().find_retaining_paths([&](GC::Cell& cell) { return is_target(context, cell); }, max_ways);
+    for (auto const& path : paths) {
+        StringBuilder way;
+        way.append(GC::Heap::describe_root(path.root));
+        for (auto const& step : path.steps)
+            way.appendff(" → {}", step.class_name);
+        callback(context, *path.steps.last().cell, way.string_view().bytes().data(), way.length());
+    }
 }
 
 u32 web_internals_worker_agent_count()

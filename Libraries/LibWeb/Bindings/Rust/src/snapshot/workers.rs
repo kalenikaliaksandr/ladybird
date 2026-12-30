@@ -438,8 +438,12 @@ pub(crate) fn saved_running_worker(writer: &mut Writer<'_>, agent: &CppCell) -> 
         // NB: check_page() refuses the page then.
         None => return None,
         Some(Err(refusals)) => {
-            for refusal in refusals.lines() {
-                writer.refuse(format!("in a worker: {refusal}"));
+            for line in refusals.lines() {
+                match line.strip_prefix(leftovers::HELD) {
+                    Some(way) => leftovers::HELD_IN_WORKERS
+                        .with_borrow_mut(|held| *held += &format!("{}in a worker: {way}\n", leftovers::HELD)),
+                    None => writer.refuse(format!("in a worker: {line}")),
+                }
             }
             return None;
         }
@@ -584,6 +588,7 @@ pub(super) fn load_page_with_workers<T>(load: impl FnOnce() -> Result<T, Vec<Ref
 
 fn write_worker(vm: &Vm, global_scope: WorkerGlobalScopeRef) -> Result<SavedAgent, String> {
     snapshot::set_embedder(&EMBEDDER);
+    leftovers::forget_the_refused_cells();
     let settings_object = global_scope.relevant_settings_object();
     let realm = settings_object.realm();
     let Some((status, headers)) = global_scope.response_for_snapshot() else {
@@ -635,7 +640,9 @@ fn write_worker(vm: &Vm, global_scope: WorkerGlobalScopeRef) -> Result<SavedAgen
         has_own_controller: matches!(global_scope.url().scheme(), "http" | "https")
             && active_service_worker_of(realm).is_some(),
         time_origin: settings_object.time_origin() - estimated_monotonic_time_of_the_unix_epoch(),
-        file: SavedBytes(file.map_err(|refusals| super::list_of(&refusals))?),
+        file: SavedBytes(
+            file.map_err(|refusals| super::list_of(&refusals) + &leftovers::describe_what_holds_the_refused_cells())?,
+        ),
     })
 }
 

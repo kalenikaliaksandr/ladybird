@@ -32,6 +32,7 @@ WorkerAgentParent* web_page_snapshot_run_worker(DOM::EventTarget*, URL::FFI::Rus
 // Defined in Bindings/Rust/src/snapshot/workers.rs.
 void web_page_snapshot_leave_meeting(void* meeting);
 void web_page_snapshot_worker_is_busy(void* meeting);
+void web_page_snapshot_collect_garbage();
 void web_page_snapshot_rest(void* meeting, WorkerGlobalScope*);
 void web_page_snapshot_lend_saved_worker(void* meeting, void* context, void (*)(void*, URL::FFI::RustUrl const*, u16 status, double unsafe_worker_creation_time, bool has_own_controller), void (*)(void*, ReadonlyBytes name, ReadonlyBytes value));
 bool web_page_snapshot_load_worker(void* meeting, WorkerGlobalScope*);
@@ -125,8 +126,7 @@ void PageSnapshotMeeting::rest_while_page_is_saved(WorkerGlobalScope& global_sco
         say_that_worker_is_busy();
         return;
     }
-    // NB: As for the page, see Internals.cpp.
-    GC::Heap::the().collect_garbage_without_scanning_the_stack();
+    web_page_snapshot_collect_garbage();
     web_page_snapshot_rest(m_meeting, &global_scope);
 }
 

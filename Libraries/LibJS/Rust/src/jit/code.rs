@@ -402,14 +402,30 @@ impl JitCode {
         }
     }
 
+    /// Visits the cells that were made for the code, which nothing else holds.
+    fn trace_cells_of_its_own<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        // SAFETY: Nothing writes the list while a collection traces it.
+        for materialized in unsafe { ref_cell_for_trace(&self.materialized_objects) } {
+            // SAFETY: Only the main thread changes the list, which runs no code during a collection, and only dropping
+            //         the code frees it, which a sweep callback defers until the collection is over if it moves cells.
+            unsafe { visitor.visit_owned(&materialized.object) };
+        }
+        for slot in &self.sample_slots {
+            // SAFETY: Nothing writes the slots, and only dropping the code frees them, which a sweep callback defers until
+            //         the collection is over if it moves cells (see `Executable::drop_jit_code_that_lost_embedded_cells()`).
+            unsafe { visitor.visit_owned_values(core::slice::from_ref(&**slot)) };
+        }
+    }
+
     /// Hands the slots of the cells that `trace()` visited without keeping them in place to the collection, which moves
-    /// cells, for code that survived it, and so did every cell it holds.
-    pub fn record_cell_slots(&self, sweep: &Sweep<'_>) {
+    /// cells, for code that survived it, and so did every cell it holds. If `trace()` did not run, as idle code holds no
+    /// cells in this collection, the slots of all cells are handed over.
+    pub fn record_cell_slots(&self, sweep: &Sweep<'_>, idle_code_holds_no_cells: bool) {
         // SAFETY: The code is dropped only once the collection is over (see
         //         `Executable::drop_jit_code_that_lost_embedded_cells()`), and nothing changes the slots meanwhile.
         unsafe {
             for cell in &self.embedded_cells {
-                if realm_of_embedded_cell(*cell).is_some() {
+                if idle_code_holds_no_cells || realm_of_embedded_cell(*cell).is_some() {
                     sweep.record_slot(cell);
                 }
             }
@@ -421,6 +437,7 @@ impl JitCode {
                 match &snapshot.function {
                     Some(InlinedFunction::Ecmascript(function)) => sweep.record_slot(function),
                     Some(InlinedFunction::Builtin(function)) => sweep.record_slot(function),
+                    None if idle_code_holds_no_cells => {}
                     None => continue,
                 }
                 sweep.record_slot(&snapshot.executable);
@@ -701,12 +718,6 @@ unsafe impl Trace for JitCode {
             // SAFETY: See above.
             unsafe { visitor.visit_ephemeron_cell_without_pinning(function, cell) };
         }
-        // SAFETY: Nothing writes the list while a collection traces it.
-        for materialized in unsafe { ref_cell_for_trace(&self.materialized_objects) } {
-            // SAFETY: Only the main thread changes the list, which runs no code during a collection, and only dropping
-            //         the code frees it, which a sweep callback defers until the collection is over if it moves cells.
-            unsafe { visitor.visit_owned(&materialized.object) };
-        }
         // NB: The executables of inlined calls are held like the cells of their functions, and the slots of the ones
         //     that survived are handed to the collection (see `record_cell_slots()`). Code reads the executables
         //     through these slots, or through embedded cells that `relocate()` patches.
@@ -724,11 +735,7 @@ unsafe impl Trace for JitCode {
                 }
             }
         }
-        for slot in &self.sample_slots {
-            // SAFETY: Nothing writes the slots, and only dropping the code frees them, which a sweep callback defers until
-            //         the collection is over if it moves cells (see `Executable::drop_jit_code_that_lost_embedded_cells()`).
-            unsafe { visitor.visit_owned_values(core::slice::from_ref(&**slot)) };
-        }
+        self.trace_cells_of_its_own(visitor);
     }
 }
 
@@ -945,7 +952,13 @@ impl Executable {
 
     /// Visits the cells the executable's attached JIT code keeps alive.
     pub fn trace_jit_code<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        if let Some(code) = self.jit_code(Vm::of_cell(self)) {
+        let vm = Vm::of_cell(self);
+        let Some(code) = self.jit_code(vm) else {
+            return;
+        };
+        if vm.jit.idle_code_holds_no_cells() {
+            code.trace_cells_of_its_own(visitor);
+        } else {
             code.trace(visitor);
         }
     }
@@ -1213,7 +1226,7 @@ impl Executable {
         };
         if !code.lost_embedded_cell(sweep) {
             if sweep.moves_cells() {
-                code.record_cell_slots(sweep);
+                code.record_cell_slots(sweep, vm.jit.idle_code_holds_no_cells());
                 vm.jit.relocate_code_once_collection_is_over(vm);
             }
             return;

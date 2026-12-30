@@ -28,11 +28,57 @@ unsafe extern "C" {
         context: *mut c_void,
         callback: unsafe extern "C" fn(*mut c_void, NonNull<c_void>),
     );
+    fn web_page_snapshot_for_each_way_to(
+        context: *mut c_void,
+        is_target: unsafe extern "C" fn(*mut c_void, NonNull<c_void>) -> bool,
+        callback: unsafe extern "C" fn(*mut c_void, NonNull<c_void>, *const u8, usize),
+    );
 }
 
 thread_local! {
     /// For whoever looks for state that is missing: all classes of cells that the walk did not meet.
     pub(super) static LIST: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// What describe_what_holds_the_refused_cells() said in the workers of the page.
+    pub(super) static HELD_IN_WORKERS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// A cell of each class that the page was refused for.
+    static REFUSED: std::cell::RefCell<Vec<(String, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Begins the lines of describe_what_holds_the_refused_cells().
+pub(super) const HELD: &str = "held: ";
+
+pub(super) fn forget_the_refused_cells() {
+    REFUSED.take();
+    HELD_IN_WORKERS.take();
+}
+
+/// Says for each class of cells that refuse_what_nobody_decided_about() refused the page for what keeps one of them alive.
+/// Garbage must not have been collected since.
+pub(super) fn describe_what_holds_the_refused_cells() -> String {
+    unsafe extern "C" fn is_target(context: *mut c_void, cell: NonNull<c_void>) -> bool {
+        // SAFETY: The context is the state below.
+        let (refused, _) = unsafe { &*context.cast::<(Vec<(String, usize)>, String)>() };
+        refused.iter().any(|(_, refused)| *refused == cell.as_ptr() as usize)
+    }
+    unsafe extern "C" fn on_way(context: *mut c_void, _: NonNull<c_void>, way: *const u8, length: usize) {
+        // SAFETY: The context is the state below, and the text is lent for the call.
+        let ((_, list), way) = unsafe {
+            (
+                &mut *context.cast::<(Vec<(String, usize)>, String)>(),
+                ak::slice_from_raw_parts(way, length),
+            )
+        };
+        *list += &format!("{HELD}{}\n", String::from_utf8_lossy(way));
+    }
+
+    let (refused, held_in_workers) = (REFUSED.take(), HELD_IN_WORKERS.take());
+    if refused.is_empty() {
+        return held_in_workers;
+    }
+    let mut state = (refused, held_in_workers);
+    // SAFETY: The callbacks run only during the call.
+    unsafe { web_page_snapshot_for_each_way_to((&raw mut state).cast(), is_target, on_way) };
+    state.1
 }
 
 pub(super) fn refuse_what_nobody_decided_about(writer: &mut Writer<'_>) {
@@ -43,6 +89,7 @@ pub(super) fn refuse_what_nobody_decided_about(writer: &mut Writer<'_>) {
     }
 
     let mut alive: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+    let mut examples: BTreeMap<String, usize> = BTreeMap::new();
     let mut nodes_of_user_agent: BTreeMap<String, u32> = BTreeMap::new();
     let mut lost: Vec<String> = Vec::new();
     let mut count = |cell: Gc<CellHeader>| {
@@ -61,6 +108,9 @@ pub(super) fn refuse_what_nobody_decided_about(writer: &mut Writer<'_>) {
         if is_unmet && let Some(what) = state_of(writer, cell, &name) {
             lost.push(what);
         }
+        if is_unmet {
+            examples.insert(name.clone(), cell.as_ptr() as usize);
+        }
         let counts = alive.entry(name).or_default();
         counts.0 += 1;
         counts.1 += u32::from(is_unmet);
@@ -78,6 +128,7 @@ pub(super) fn refuse_what_nobody_decided_about(writer: &mut Writer<'_>) {
             writer.refuse(format!(
                 "{name}: {unmet} are alive, and nothing in the page's file would tell"
             ));
+            REFUSED.with_borrow_mut(|refused| refused.push((name.clone(), examples[name])));
         }
     }
     if std::env::var_os("LADYBIRD_LIST_UNMET_CELLS").is_some() {

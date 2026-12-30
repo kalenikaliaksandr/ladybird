@@ -50,6 +50,8 @@ impl JitState {
 
     pub fn abandon_compile_jobs(&self) {}
 
+    pub fn set_idle_code_holds_no_cells(&self, _idle_code_holds_no_cells: bool) {}
+
     pub fn flush_coverage(&self) {}
 
     pub fn print_hint_stats(&self) {}
