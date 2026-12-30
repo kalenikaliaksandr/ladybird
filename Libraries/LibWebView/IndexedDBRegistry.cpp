@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/QuickSort.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/IndexedDBRegistry.h>
 #include <LibWebView/IndexedDBStore.h>
@@ -33,10 +34,41 @@ Web::IndexedDB::Backend& IndexedDBRegistry::backend_of_client(Client const& clie
 
 Optional<u64> IndexedDBRegistry::connect(BrowsingSession& session, String const& storage_key, IndexedDBClientOwner& owner)
 {
+    if (m_next_client_id == NumericLimits<u64>::max())
+        return {};
     auto client_id = ++m_next_client_id;
-    m_clients.set(client_id, { session.id(), &owner });
+    m_clients.set(client_id, { session.id(), storage_key, &owner });
     backend_for_session(session).connect_client(client_id, storage_key);
     return client_id;
+}
+
+ErrorOr<Vector<ParkedIndexedDBClient>> IndexedDBRegistry::clients_of(IndexedDBClientOwner const& owner) const
+{
+    Vector<ParkedIndexedDBClient> clients;
+    for (auto const& [id, client] : m_clients) {
+        if (client.owner != &owner)
+            continue;
+        auto backend = m_backends.get(client.session_id);
+        if (!backend.has_value())
+            return Error::from_string_literal("IndexedDBSessionGone");
+        clients.append({ id, client.storage_key, TRY((*backend)->connections_of(id)) });
+    }
+    quick_sort(clients, [](auto const& a, auto const& b) { return a.id < b.id; });
+    return clients;
+}
+
+ErrorOr<void> IndexedDBRegistry::connect_again(BrowsingSession& session, ParkedIndexedDBClient const& client, IndexedDBClientOwner& owner)
+{
+    if (!client.id || client.id == NumericLimits<u64>::max() || m_clients.contains(client.id))
+        return Error::from_string_literal("InvalidIndexedDBClient");
+    if (client.storage_key.is_empty())
+        return Error::from_string_literal("InvalidIndexedDBStorageKey");
+    auto& backend = backend_for_session(session);
+    TRY(backend.connect_again(client.id, client.storage_key, client.connections));
+    m_next_client_id = max(m_next_client_id, client.id);
+    m_clients.set(client.id, { session.id(), client.storage_key, &owner });
+    deliver_events(backend);
+    return {};
 }
 
 bool IndexedDBRegistry::handle_request(IndexedDBClientOwner& owner, u64 client_id, ReadonlyBytes request)
@@ -141,6 +173,8 @@ bool IndexedDBRegistry::clear_storage_keys(BrowsingSession& session, ReadonlySpa
             success = false;
     }
     deliver_events(backend);
+    for (auto const& storage_key : storage_keys)
+        PageKeeper::database_was_replaced(session.id(), storage_key, {});
     return success;
 }
 

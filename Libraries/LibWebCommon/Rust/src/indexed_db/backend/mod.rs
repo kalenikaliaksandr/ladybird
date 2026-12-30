@@ -39,6 +39,25 @@ pub type RequestId = u64;
 /// A connection to a database, https://w3c.github.io/IndexedDB/#connection, as the backend numbers them.
 pub type ConnectionId = u64;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParkedConnection {
+    pub id: ConnectionId,
+    pub name: Name,
+    pub version: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum IndexedDbRestoreError {
+    None,
+    InvalidClient,
+    InvalidConnection,
+    ClientBusy,
+    DatabaseBusy,
+    DatabaseUnreadable,
+    InvalidStorageKey,
+}
+
 /// A transaction, as the agent that created it numbers its transactions. The backend numbers the upgrade transactions
 /// it creates from UPGRADE_TRANSACTION_ID_BASE up, so no agent's number can collide with one of them.
 pub type TransactionId = u64;
@@ -670,7 +689,9 @@ impl Backend {
             .as_ref()
             .is_none_or(|persistence| persistence.borrow_mut().delete_storage_key(storage_key));
         if deleted_all {
-            self.databases.remove(storage_key);
+            let deleted = self.databases.remove(storage_key).into_iter().flatten();
+            self.replaced
+                .extend(deleted.map(|database| (storage_key.to_owned(), database.name)));
             self.unreadable.retain(|(key, _)| key != storage_key);
             // A client whose first load failed can now write to this empty key. A later
             // usage query must not load a second copy of what the client writes.
@@ -755,6 +776,101 @@ impl Backend {
     pub fn connect_client(&mut self, client: ClientId, storage_key: String) {
         self.load_storage_key(&storage_key);
         self.clients.insert(client, storage_key);
+    }
+
+    pub fn connections_of(&self, client: ClientId) -> Result<Vec<ParkedConnection>, IndexedDbRestoreError> {
+        let key = self.clients.get(&client).ok_or(IndexedDbRestoreError::InvalidClient)?;
+        if self.transactions.keys().any(|(owner, _)| *owner == client)
+            || self.events.iter().any(|(owner, _)| *owner == client)
+            || self.queues.get(key).is_some_and(|queues| queues.values().flatten().any(|entry| {
+                matches!(entry.pending, Pending::Open { client: owner, .. } | Pending::Delete { client: owner, .. } if owner == client)
+            }))
+        {
+            return Err(IndexedDbRestoreError::ClientBusy);
+        }
+
+        let mut connections = Vec::new();
+        for (&id, connection) in &self.connections {
+            if connection.client != client {
+                continue;
+            }
+            if connection.close_pending
+                || self
+                    .queue(&(key.clone(), connection.database.clone()))
+                    .is_some_and(|q| !q.is_empty())
+            {
+                return Err(IndexedDbRestoreError::DatabaseBusy);
+            }
+            let database = self
+                .database(key, &connection.database)
+                .ok_or(IndexedDbRestoreError::InvalidConnection)?;
+            connections.push(ParkedConnection {
+                id,
+                name: database.name.clone(),
+                version: database.version,
+            });
+        }
+        connections.sort_unstable_by_key(|connection| connection.id);
+        Ok(connections)
+    }
+
+    pub fn connect_again(
+        &mut self,
+        client: ClientId,
+        storage_key: String,
+        connections: &[ParkedConnection],
+    ) -> Result<(), IndexedDbRestoreError> {
+        if client == 0 || self.clients.contains_key(&client) {
+            return Err(IndexedDbRestoreError::InvalidClient);
+        }
+        self.load_storage_key(&storage_key);
+        if self.unavailable.contains(&storage_key) {
+            return Err(IndexedDbRestoreError::DatabaseUnreadable);
+        }
+
+        // Do not join the connection set halfway through a version change or a deletion.
+        let mut ids = HashSet::new();
+        for saved in connections {
+            if saved.id == 0
+                || saved.id == u64::MAX
+                || saved.version == 0
+                || !ids.insert(saved.id)
+                || self.connections.contains_key(&saved.id)
+                || self.stale_acknowledgements.contains_key(&saved.id)
+            {
+                return Err(IndexedDbRestoreError::InvalidConnection);
+            }
+            let key = (storage_key.clone(), saved.name.clone());
+            if self.unreadable.contains(&key) {
+                return Err(IndexedDbRestoreError::DatabaseUnreadable);
+            }
+            if self.queue(&key).is_some_and(|queue| !queue.is_empty()) {
+                return Err(IndexedDbRestoreError::DatabaseBusy);
+            }
+        }
+
+        self.clients.insert(client, storage_key.clone());
+        for saved in connections {
+            self.next_connection_id = self.next_connection_id.max(saved.id);
+            let Some(database) = self
+                .database_mut(&storage_key, &saved.name)
+                .filter(|db| db.version == saved.version)
+            else {
+                self.events.push((client, Event::ForcedClose { connection: saved.id }));
+                continue;
+            };
+            database.connections.push(saved.id);
+            self.connections.insert(
+                saved.id,
+                Connection {
+                    client,
+                    storage_key: storage_key.clone(),
+                    database: saved.name.clone(),
+                    close_pending: false,
+                },
+            );
+        }
+        Ok(())
     }
 
     /// The bytes that a storage key's databases hold, which is what counts against its quota.
@@ -1101,6 +1217,17 @@ impl Backend {
                     return true;
                 }
 
+                let Some(connection) = self.next_connection_id.checked_add(1) else {
+                    self.events.push((
+                        client,
+                        Event::OpenFailed {
+                            request,
+                            error: Error::new(ErrorKind::Unknown, "No connection ids remain"),
+                        },
+                    ));
+                    return true;
+                };
+
                 // 4. Let db be the database named name in storageKey, or null otherwise.
                 // 5. If version is undefined, let version be 1 if db is null, or db's version otherwise.
                 // 6. If db is null, let db be a new database with name name, version 0 (zero), and with no object
@@ -1138,8 +1265,7 @@ impl Backend {
 
                 // 8. Let connection be a new connection to db.
                 // NB: The agent sets connection's version in step 9.
-                self.next_connection_id += 1;
-                let connection = self.next_connection_id;
+                self.next_connection_id = connection;
                 self.connections.insert(
                     connection,
                     Connection {

@@ -64,6 +64,41 @@ NonnullRefPtr<CanonicalBrowsingContextGroup> CanonicalBrowsingContextGroup::crea
     return adopt_ref(*new CanonicalBrowsingContextGroup);
 }
 
+ErrorOr<NonnullRefPtr<CanonicalBrowsingContextGroup>> CanonicalBrowsingContextGroup::take_back_group(u64 id)
+{
+    auto& set = user_agent_browsing_context_group_set();
+    if (!id || id == NumericLimits<u64>::max() || any_of(set.groups, [&](auto const& group) { return group->id() == id; }))
+        return Error::from_string_literal("InvalidBrowsingContextGroupId");
+    auto group = create();
+    group->m_id = id;
+    set.next_group_id = max(set.next_group_id, id + 1);
+    set.groups.append(group);
+    return group;
+}
+
+ErrorOr<NonnullRefPtr<CanonicalSimilarOriginWindowAgent>> CanonicalBrowsingContextGroup::take_back_agent(URL::Origin const& origin, bool origin_keyed, u64 id)
+{
+    if (!id || !m_id || (!origin_keyed && (origin.is_opaque() || m_cross_origin_isolation_mode != Web::HTML::CrossOriginIsolationMode::None)))
+        return Error::from_string_literal("InvalidAgentClusterKey");
+    auto key = origin_keyed ? AgentClusterKey { origin } : AgentClusterKey { URL::Site::obtain(origin) };
+    if (auto historical = m_historical_agent_cluster_key_map.get(origin); historical.has_value() && *historical != key)
+        return Error::from_string_literal("AgentClusterKeyChanged");
+    if (auto existing = m_agent_cluster_map.get(key); existing.has_value()) {
+        if (existing->similar_origin_window_agent->agent_cluster_id() != id)
+            return Error::from_string_literal("AgentClusterIdChanged");
+        return obtain_similar_origin_window_agent(origin, origin_keyed);
+    }
+    for (auto const& group : user_agent_browsing_context_group_set().groups) {
+        for (auto const& cluster : group->m_agent_cluster_map) {
+            if (cluster.value.similar_origin_window_agent->agent_cluster_id() == id)
+                return Error::from_string_literal("AgentClusterIdInUse");
+        }
+    }
+    auto agent = obtain_similar_origin_window_agent(origin, origin_keyed);
+    agent->m_agent_cluster_id = id;
+    return agent;
+}
+
 void CanonicalBrowsingContextGroup::append_to_user_agent_browsing_context_group_set(CanonicalBrowsingContextGroup& group)
 {
     auto& set = user_agent_browsing_context_group_set();

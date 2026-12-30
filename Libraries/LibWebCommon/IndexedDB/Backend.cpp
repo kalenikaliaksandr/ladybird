@@ -81,6 +81,45 @@ void Backend::connect_client(u64 client_id, StringView storage_key)
     FFI::rust_indexed_db_backend_connect_client(m_backend, client_id, reinterpret_cast<u8 const*>(storage_key.characters_without_null_termination()), storage_key.length());
 }
 
+static ErrorOr<void> check_restore_result(FFI::IndexedDbRestoreError error)
+{
+    using enum FFI::IndexedDbRestoreError;
+    switch (error) {
+    case None:
+        return {};
+    case InvalidClient:
+        return Error::from_string_literal("InvalidIndexedDBClient");
+    case InvalidConnection:
+        return Error::from_string_literal("InvalidIndexedDBConnection");
+    case ClientBusy:
+        return Error::from_string_literal("IndexedDBClientBusy");
+    case DatabaseBusy:
+        return Error::from_string_literal("IndexedDBDatabaseBusy");
+    case DatabaseUnreadable:
+        return Error::from_string_literal("IndexedDBDatabaseUnreadable");
+    case InvalidStorageKey:
+        return Error::from_string_literal("InvalidIndexedDBStorageKey");
+    }
+    return Error::from_string_literal("UnknownIndexedDBRestoreError");
+}
+
+ErrorOr<Vector<ParkedConnection>> Backend::connections_of(u64 client_id) const
+{
+    Vector<ParkedConnection> connections;
+    TRY(check_restore_result(FFI::rust_indexed_db_backend_connections_of(m_backend, client_id, &connections, [](void* sink, FFI::IndexedDbConnection connection) {
+        static_cast<Vector<ParkedConnection>*>(sink)->append({ connection.id, Vector<u16>(connection.name), connection.version });
+    })));
+    return connections;
+}
+
+ErrorOr<void> Backend::connect_again(u64 client_id, StringView storage_key, ReadonlySpan<ParkedConnection> connections)
+{
+    Vector<FFI::IndexedDbConnection> saved;
+    for (auto const& connection : connections)
+        saved.append({ connection.id, connection.name.span(), connection.version });
+    return check_restore_result(FFI::rust_indexed_db_backend_connect_again(m_backend, client_id, storage_key.bytes(), saved.span()));
+}
+
 void Backend::disconnect_client(u64 client_id)
 {
     FFI::rust_indexed_db_backend_disconnect_client(m_backend, client_id);

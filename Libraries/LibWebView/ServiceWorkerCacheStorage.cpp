@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/QuickSort.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Responses.h>
 #include <LibFetch/ServiceWorker/FetchEventTypes.h>
 #include <LibHTTP/HeaderList.h>
@@ -791,6 +792,37 @@ CacheStorageResult ServiceWorkerCacheStorage::batch(ServiceWorkerPartition const
 
     // 3. Return resultList.
     return removed_any_items;
+}
+
+Vector<CacheId> ServiceWorkerCacheStorage::cache_objects_of(Web::HTML::EnvironmentId const& client) const
+{
+    Vector<CacheId> objects;
+    for (auto const& [id, cache] : m_caches) {
+        for (auto const& entry : cache->clients_with_cache_objects) {
+            if (entry.client == client) {
+                for (size_t i = 0; i < entry.count; ++i)
+                    objects.append(id);
+            }
+        }
+    }
+    quick_sort(objects);
+    return objects;
+}
+
+ErrorOr<void> ServiceWorkerCacheStorage::take_back_client(ServiceWorkerPartition const& partition, Web::HTML::EnvironmentId const& client, ReadonlySpan<CacheId> objects)
+{
+    if (client.is_empty() || !cache_objects_of(client).is_empty())
+        return Error::from_string_literal("InvalidCacheClient");
+    HashMap<CacheId, size_t> counts;
+    for (auto id : objects) {
+        auto cache = m_caches.get(id);
+        if (!cache.has_value() || (*cache)->partition != partition || !(*cache)->is_in_name_to_cache_map)
+            return Error::from_string_literal("CacheObjectUnavailable");
+        ++counts.ensure(id);
+    }
+    for (auto const& [id, count] : counts)
+        (*m_caches.get(id))->clients_with_cache_objects.append({ client, count });
+    return {};
 }
 
 void ServiceWorkerCacheStorage::client_released_cache_objects(Web::HTML::EnvironmentId const& client, ReadonlySpan<CacheId> caches)

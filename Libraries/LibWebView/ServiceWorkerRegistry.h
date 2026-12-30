@@ -98,6 +98,12 @@ public:
     static void navigable_did_activate_document(CanonicalNavigable const&, Optional<Utf16String const&> navigation_id);
     static Optional<Web::ServiceWorker::ServiceWorkerDescriptor> client_inherits_active_service_worker(Web::HTML::EnvironmentId const& client_id, Web::HTML::EnvironmentId const& creator_id);
     static void client_has_no_active_service_worker(Web::HTML::EnvironmentId const&);
+    struct ClientState {
+        Optional<Web::ServiceWorker::ServiceWorkerId> controller;
+        Vector<Web::ServiceWorker::CacheId> cache_objects;
+    };
+    ClientState client_state(Web::HTML::EnvironmentId const&) const;
+    ErrorOr<Optional<Web::ServiceWorker::ServiceWorkerDescriptor>> take_back_client(CanonicalEnvironmentSettingsObject const&, Optional<Web::ServiceWorker::ServiceWorkerId> controller, ReadonlySpan<Web::ServiceWorker::CacheId>);
     static Optional<Web::ServiceWorker::ServiceWorkerDescriptor> active_service_worker_of_client(Web::HTML::EnvironmentId const&);
 
     void schedule_job(ServiceWorkerClientEnvironment const&, Web::ServiceWorker::ServiceWorkerJobRequest, IPC::Reply<Web::ServiceWorker::ServiceWorkerJobResult> reply);

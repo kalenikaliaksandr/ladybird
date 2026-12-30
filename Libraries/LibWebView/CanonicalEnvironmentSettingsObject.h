@@ -21,6 +21,7 @@ class WEBVIEW_API CanonicalEnvironmentSettingsObject {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
+    static bool id_is_in_use(Web::HTML::EnvironmentId const&);
     virtual ~CanonicalEnvironmentSettingsObject();
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-id

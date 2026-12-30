@@ -13,7 +13,9 @@ use libipc_rust::wire::{Decoder, Encoder};
 
 use crate::indexed_db::backend::inspection::Inspection;
 use crate::indexed_db::backend::persistence::{DatabaseRowSink, Persistence, RecordRowSink, RowValue, Write};
-use crate::indexed_db::backend::{Backend, ClientId, Error, ErrorKind, Event, Limits, Request};
+use crate::indexed_db::backend::{
+    Backend, ClientId, Error, ErrorKind, Event, IndexedDbRestoreError, Limits, ParkedConnection, Request,
+};
 use crate::rust_panic::abort_on_panic;
 
 pub struct IndexedDbBackend(Backend);
@@ -311,6 +313,77 @@ pub unsafe extern "C" fn rust_indexed_db_backend_connect_client(
             .0
             .connect_client(client, String::from_utf8_lossy(bytes).into_owned());
     });
+}
+
+#[repr(C)]
+pub struct IndexedDbConnection<'a> {
+    pub id: u64,
+    pub name: ak::Span<'a, u16>,
+    pub version: u64,
+}
+
+/// # Safety
+///
+/// The caller lends a live backend and sink. The sink copies each name during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_indexed_db_backend_connections_of(
+    backend: *const IndexedDbBackend,
+    client: ClientId,
+    sink: *mut c_void,
+    append: unsafe extern "C" fn(*mut c_void, IndexedDbConnection<'_>),
+) -> IndexedDbRestoreError {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends the backend.
+        let connections = match unsafe { &*backend }.0.connections_of(client) {
+            Ok(connections) => connections,
+            Err(error) => return error,
+        };
+        for saved in connections {
+            // SAFETY: The sink copies the borrowed name immediately.
+            unsafe {
+                append(
+                    sink,
+                    IndexedDbConnection {
+                        id: saved.id,
+                        name: ak::Span::new(&saved.name.0),
+                        version: saved.version,
+                    },
+                );
+            };
+        }
+        IndexedDbRestoreError::None
+    })
+}
+
+/// # Safety
+///
+/// The caller lends the backend exclusively and all spans for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_indexed_db_backend_connect_again(
+    backend: *mut IndexedDbBackend,
+    client: ClientId,
+    key: ak::Span<'_, u8>,
+    connections: ak::Span<'_, IndexedDbConnection<'_>>,
+) -> IndexedDbRestoreError {
+    abort_on_panic(|| {
+        let Ok(key) = str::from_utf8(key.as_slice()) else {
+            return IndexedDbRestoreError::InvalidStorageKey;
+        };
+        let saved: Vec<_> = connections
+            .as_slice()
+            .iter()
+            .map(|connection| ParkedConnection {
+                id: connection.id,
+                name: libipc_rust::wire::Utf16String(connection.name.as_slice().to_vec()),
+                version: connection.version,
+            })
+            .collect();
+        // SAFETY: The caller lends the backend exclusively.
+        match unsafe { &mut *backend }.0.connect_again(client, key.to_owned(), &saved) {
+            Ok(()) => IndexedDbRestoreError::None,
+            Err(error) => error,
+        }
+    })
 }
 
 /// # Safety

@@ -54,6 +54,12 @@ public:
     virtual bool delete_storage_key(StringView storage_key) = 0;
 };
 
+struct ParkedConnection {
+    u64 id;
+    Vector<u16> name;
+    u64 version;
+};
+
 class WEBCOMMON_API Backend {
     AK_MAKE_NONCOPYABLE(Backend);
     AK_MAKE_NONMOVABLE(Backend);
@@ -69,6 +75,8 @@ public:
     ~Backend();
 
     void connect_client(u64 client_id, StringView storage_key);
+    ErrorOr<Vector<ParkedConnection>> connections_of(u64 client_id) const;
+    ErrorOr<void> connect_again(u64 client_id, StringView storage_key, ReadonlySpan<ParkedConnection>);
     void disconnect_client(u64 client_id);
 
     // Returns false for bytes that don't decode as a request.

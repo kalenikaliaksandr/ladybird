@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/CharacterTypes.h>
+#include <AK/QuickSort.h>
 #include <AK/Random.h>
 #include <LibWebCommon/FileAPI/BlobURLStore.h>
 #include <LibWebView/BlobURLStore.h>
@@ -48,6 +50,43 @@ Web::FileAPI::AddedBlobURLEntry BlobURLStore::add_an_entry(Web::FileAPI::Seriali
 
     // 5. Return url.
     return { .url = move(url), .token = token };
+}
+
+Vector<ParkedBlobURL> BlobURLStore::entries_added_by(BlobURLEntryOwner const& owner) const
+{
+    Vector<ParkedBlobURL> entries;
+    if (!owner_pointer(owner))
+        return entries;
+    for (auto const& [url, entry] : m_entries) {
+        if (owner_pointer(entry.added_by) == owner_pointer(owner))
+            entries.append({ url, entry.entry, entry.added_by_local_file_content, entry.content_script_precursor, entry.revoked });
+    }
+    quick_sort(entries, [](auto const& a, auto const& b) { return a.url < b.url; });
+    return entries;
+}
+
+ErrorOr<void> BlobURLStore::put_back(ParkedBlobURL saved, BlobURLEntryOwner owner)
+{
+    if (!owner_pointer(owner) || m_entries.contains(saved.url))
+        return Error::from_string_literal("InvalidBlobURLOwnerOrCollision");
+    auto serialized = saved.entry.origin.serialize();
+    auto prefix = TRY(String::formatted("blob:{}/", serialized == "null"sv ? "ladybird"sv : serialized.bytes_as_string_view()));
+    auto url = TRY(saved.url.utf16_view().to_utf8());
+    if (!url.starts_with_bytes(prefix) || url.byte_count() != prefix.byte_count() + 36)
+        return Error::from_string_literal("InvalidBlobURL");
+    auto uuid = url.bytes_as_string_view().substring_view(prefix.byte_count());
+    for (size_t i = 0; i < uuid.length(); ++i) {
+        bool hyphen = i == 8 || i == 13 || i == 18 || i == 23;
+        if (hyphen ? uuid[i] != '-' : !is_ascii_hex_digit(uuid[i]))
+            return Error::from_string_literal("InvalidBlobURL");
+    }
+    if (auto token = token_of(saved.entry); token.has_value()) {
+        if (!*token || m_entry_urls_by_token.contains(*token))
+            return Error::from_string_literal("InvalidBlobURLToken");
+        m_entry_urls_by_token.set(*token, saved.url);
+    }
+    m_entries.set(move(saved.url), Entry { move(saved.entry), move(owner), saved.added_by_local_file_content, move(saved.content_script_precursor), saved.revoked });
+    return {};
 }
 
 void BlobURLStore::remove_entry(Utf16String const& url)

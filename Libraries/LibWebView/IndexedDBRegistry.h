@@ -27,6 +27,12 @@ public:
     virtual void indexed_db_events(u64 client_id, ByteBuffer events) = 0;
 };
 
+struct ParkedIndexedDBClient {
+    u64 id;
+    String storage_key;
+    Vector<Web::IndexedDB::ParkedConnection> connections;
+};
+
 // Hub binds clients to storage keys derived from their environments; agents can't choose a storage key.
 class WEBVIEW_API IndexedDBRegistry {
 public:
@@ -35,6 +41,9 @@ public:
     static IndexedDBRegistry& the();
 
     Optional<u64> connect(BrowsingSession&, String const& storage_key, IndexedDBClientOwner&);
+
+    ErrorOr<Vector<ParkedIndexedDBClient>> clients_of(IndexedDBClientOwner const&) const;
+    ErrorOr<void> connect_again(BrowsingSession&, ParkedIndexedDBClient const&, IndexedDBClientOwner&);
 
     // Returns false for a request that doesn't decode, which marks the process that sent it as misbehaving.
     bool handle_request(IndexedDBClientOwner&, u64 client_id, ReadonlyBytes request);
@@ -59,6 +68,7 @@ private:
 
     struct Client {
         u64 session_id { 0 };
+        String storage_key;
         IndexedDBClientOwner* owner { nullptr };
     };
 

@@ -53,6 +53,8 @@ public:
 
     // Runs the steps for the client, which is of the partition.
     Web::ServiceWorker::CacheStorageResult perform(ServiceWorkerPartition const&, Web::HTML::EnvironmentId const& client, Web::ServiceWorker::CacheStorageRequest const&);
+    Vector<Web::ServiceWorker::CacheId> cache_objects_of(Web::HTML::EnvironmentId const&) const;
+    ErrorOr<void> take_back_client(ServiceWorkerPartition const&, Web::HTML::EnvironmentId const&, ReadonlySpan<Web::ServiceWorker::CacheId>);
     void client_was_discarded(Web::HTML::EnvironmentId const& client);
     void client_released_cache_objects(Web::HTML::EnvironmentId const& client, ReadonlySpan<Web::ServiceWorker::CacheId>);
     void remove_caches_of_storage_key(Web::StorageAPI::StorageKey const&);

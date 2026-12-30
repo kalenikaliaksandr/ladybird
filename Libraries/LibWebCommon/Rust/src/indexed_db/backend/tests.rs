@@ -2871,3 +2871,92 @@ fn prevunique_reads_no_value_of_a_record_that_it_walks_past() {
     assert_eq!(records[0].primary_key.value_as_double(), 1.0);
     assert_eq!(records[0].value, Some(value(&large(1))));
 }
+
+#[test]
+fn reconnecting_keeps_the_connection_and_reads_current_data() {
+    let mut h = Harness::new();
+    let client = h.client();
+    let id = h.database_with_records(client, &[(1.0, b"saved")]);
+    let saved = h.backend.connections_of(client).expect("idle database");
+    h.backend.disconnect_client(client);
+    let other = h.client();
+    let (writer, _) = h.open(other, "db", None);
+    h.transaction(other, writer, 1, &["store"], Mode::ReadWrite);
+    h.put(other, 1, "store", Some(number(1.0)), b"current").expect("write");
+    h.commit(other, 1);
+    h.backend
+        .connect_again(client, STORAGE_KEY.into(), &saved)
+        .expect("same version");
+    assert_eq!(h.backend.connections_of(client), Ok(saved));
+    h.transaction(client, id, 1, &["store"], Mode::ReadOnly);
+    assert_eq!(h.get(client, 1, "store", number(1.0)), Some(b"current".to_vec()));
+}
+
+#[test]
+fn reconnecting_refuses_an_upgrade_then_closes_changed_and_missing_databases() {
+    let mut h = Harness::new();
+    let client = h.client();
+    let id = h.database_with_records(client, &[]);
+    let mut saved = h.backend.connections_of(client).expect("idle");
+    h.backend.disconnect_client(client);
+    let other = h.client();
+    let (_, upgrade) = h.open(other, "db", Some(2));
+    assert_eq!(
+        h.backend.connect_again(client, STORAGE_KEY.into(), &saved),
+        Err(IndexedDbRestoreError::DatabaseBusy)
+    );
+    assert!(!h.backend.clients.contains_key(&client));
+    h.commit(other, upgrade.expect("upgrade"));
+    saved.push(ParkedConnection {
+        id: 99,
+        name: name("gone"),
+        version: 1,
+    });
+    h.backend
+        .connect_again(client, STORAGE_KEY.into(), &saved)
+        .expect("forced closes");
+    assert!(matches!(
+        h.events().as_slice(),
+        [(first, Event::ForcedClose { connection }), (second, Event::ForcedClose { connection: 99 })]
+            if *first == client && *second == client && *connection == id
+    ));
+    assert_eq!(h.backend.connections_of(client), Ok(vec![]));
+    assert_eq!(h.open(client, "db", None).0, 100);
+}
+
+#[test]
+fn invalid_return_is_atomic_and_does_not_replace_a_live_connection() {
+    let mut h = Harness::new();
+    let first = h.client();
+    let id = h.database_with_records(first, &[]);
+    let saved = h.backend.connections_of(first).expect("idle");
+    assert_eq!(
+        h.backend.connect_again(first, STORAGE_KEY.into(), &saved),
+        Err(IndexedDbRestoreError::InvalidClient)
+    );
+    let second = first + 1;
+    let valid = ParkedConnection {
+        id: 42,
+        name: name("db"),
+        version: 1,
+    };
+    for bad in [id, 0, 42, u64::MAX] {
+        let invalid = ParkedConnection {
+            id: bad,
+            ..valid.clone()
+        };
+        assert_eq!(
+            h.backend
+                .connect_again(second, STORAGE_KEY.into(), &[valid.clone(), invalid]),
+            Err(IndexedDbRestoreError::InvalidConnection)
+        );
+        assert_eq!(h.backend.connections_of(first), Ok(saved.clone()));
+        assert!(!h.backend.clients.contains_key(&second));
+        assert!(!h.backend.connections.contains_key(&42));
+        assert!(h.events().is_empty());
+    }
+    h.backend
+        .connect_again(second, STORAGE_KEY.into(), &[valid])
+        .expect("free id");
+    assert_eq!(h.open(second, "db", None).0, 43);
+}

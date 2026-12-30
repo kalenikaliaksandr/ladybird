@@ -42,6 +42,174 @@ WorkerAgentManager& WorkerAgentManager::the()
     return manager;
 }
 
+ErrorOr<Vector<WorkerAgentManager::ParkedWorker>> WorkerAgentManager::workers_of(WebContentClient const& host) const
+{
+    Vector<ParkedWorker> workers;
+    auto& session = host.session();
+    for (auto const& client : m_clients) {
+        if (client->host() != &host)
+            continue;
+        auto* settings = client->inside_settings();
+        if (!settings || !settings->execution_ready_flag() || !settings->outside_settings_id().has_value())
+            return Error::from_string_literal("WorkerNotReady");
+        Optional<ParkedSharedWorker> shared;
+        if (client->agent_type() == Web::HTML::AgentType::SharedWorker) {
+            auto agent = m_agents.get(client->agent_id());
+            if (!agent.has_value() || agent->client != client || agent->closing || agent->pending_start.has_value() || agent->script_fetch || agent->owners.is_empty())
+                return Error::from_string_literal("SharedWorkerNotReady");
+            Vector<ParkedOwner> owners;
+            for (auto const& owner : agent->owners) {
+                if (!owner.client || !owner.client->cross_process_id_namespace().has_value())
+                    return Error::from_string_literal("WorkerOwnerGone");
+                owners.append({ *owner.client->cross_process_id_namespace(), owner.page_id, owner.token });
+            }
+            shared = ParkedSharedWorker { agent->shared_worker_key, move(owners), agent->worker_type, agent->credentials, agent->extended_lifetime };
+        } else if (client->agent_type() != Web::HTML::AgentType::DedicatedWorker) {
+            return Error::from_string_literal("UnsupportedWorkerAgent");
+        }
+
+        auto url = settings->creation_url();
+        if (!url.has_value())
+            return Error::from_string_literal("WorkerCreationURLMissing");
+        auto state = session.service_worker_registry->client_state(settings->id());
+        workers.append(ParkedWorker {
+            .agent_id = client->agent_id(),
+            .agent_type = client->agent_type(),
+            .environment_id = settings->id(),
+            .environment = {
+                .origin = settings->origin(),
+                .creation_url = url.release_value(),
+                .top_level_origin = settings->top_level_origin(),
+                .has_cross_site_ancestor = settings->has_cross_site_ancestor(),
+                .is_secure_context = settings->is_secure_context(),
+                .is_part_of_the_browser = settings->is_part_of_the_browser(),
+                .prohibits_mixed_security_contexts = settings->prohibits_mixed_security_contexts(),
+                .site_for_cookies = settings->site_for_cookies(),
+            },
+            .outside_settings_id = *settings->outside_settings_id(),
+            .permission_origins = client->permission_origins(),
+            .shared_worker = move(shared),
+            .indexed_db_clients = TRY(IndexedDBRegistry::the().clients_of(*client)),
+            .blob_urls = session.blob_url_store->entries_added_by(WeakPtr<WebWorkerClient> { *client }),
+            .controller = state.controller,
+            .cache_objects = move(state.cache_objects),
+        });
+    }
+    return workers;
+}
+
+ErrorOr<WorkerAgentManager::ReturnedWorker> WorkerAgentManager::take_back_worker(WebContentClient& host, ParkedWorker saved, IPC::ChannelEnd<WebWorkerClientEndpoint> end)
+{
+    auto& session = host.session();
+    auto const& environment = saved.environment;
+    if (saved.environment_id.is_empty() || saved.outside_settings_id.is_empty() || saved.environment_id == saved.outside_settings_id || CanonicalEnvironmentSettingsObject::id_is_in_use(saved.environment_id))
+        return Error::from_string_literal("InvalidWorkerEnvironment");
+    if (has_reached_worker_limit(host.is_private(), environment.top_level_origin))
+        return Error::from_string_literal("WorkerLimit");
+    for (auto const& origin : saved.permission_origins) {
+        if (origin.is_opaque() || !environment.top_level_origin.has_value() || !origin.is_same_origin(*environment.top_level_origin))
+            return Error::from_string_literal("WorkerPermissionOriginMismatch");
+    }
+
+    Vector<Owner> owners;
+    auto* creator = &host;
+    if (saved.agent_type == Web::HTML::AgentType::SharedWorker && saved.shared_worker.has_value()) {
+        auto& shared = *saved.shared_worker;
+        shared.key.session_id = session.id();
+        if (!saved.agent_id || saved.agent_id == NumericLimits<u64>::max() || m_shared_workers.contains(shared.key) || m_agents.contains(saved.agent_id)
+            || any_of(m_clients, [&](auto const& client) { return client->agent_id() == saved.agent_id; }))
+            return Error::from_string_literal("InvalidSharedWorkerId");
+        for (auto const& owner : shared.owners) {
+            WebContentClient* renderer = nullptr;
+            WebContentClient::for_each_client([&](WebContentClient& candidate) {
+                if (candidate.cross_process_id_namespace() == owner.renderer_namespace && &candidate.session() == &session && candidate.page(owner.page_id)) {
+                    renderer = &candidate;
+                    return IterationDecision::Break;
+                }
+                return IterationDecision::Continue;
+            });
+            if (!renderer)
+                return Error::from_string_literal("WorkerOwnerGone");
+            Owner identity { *renderer, owner.page_id, owner.token };
+            if (any_of(owners, [&](auto const& other) { return is_same_owner(other, identity); }))
+                return Error::from_string_literal("DuplicateWorkerOwner");
+            owners.append(move(identity));
+        }
+        if (owners.is_empty())
+            return Error::from_string_literal("WorkerOwnerGone");
+        creator = owners.first().client.ptr();
+    } else if (saved.agent_type != Web::HTML::AgentType::DedicatedWorker || saved.agent_id || saved.shared_worker.has_value()) {
+        return Error::from_string_literal("InvalidWorkerAgent");
+    }
+
+    auto outside = creator->hosted_environment(saved.outside_settings_id);
+    auto const* sites = &creator->request_server_site_bindings();
+    if (!outside.has_value() && !saved.shared_worker.has_value()) {
+        for (auto& client : m_clients) {
+            if (client->host() == &host && client->inside_settings() && client->inside_settings()->id() == saved.outside_settings_id) {
+                outside = *client->inside_settings();
+                sites = &client->request_server_site_bindings();
+                break;
+            }
+        }
+    }
+    if (!outside.has_value() || outside->top_level_origin() != environment.top_level_origin || outside->is_secure_context() != environment.is_secure_context
+        || outside->is_part_of_the_browser() != environment.is_part_of_the_browser || (!environment.origin.is_opaque() && !environment.origin.is_same_origin(outside->origin())))
+        return Error::from_string_literal("WorkerOutsideSettingsMismatch");
+    if (saved.shared_worker.has_value()) {
+        auto const& key = saved.shared_worker->key;
+        if (key.storage_key != obtain_a_storage_key_for_non_storage_purposes(*outside) || key.top_level_site != network_isolation_top_level_site(*outside)
+            || key.has_cross_site_ancestor != outside->has_cross_site_ancestor())
+            return Error::from_string_literal("SharedWorkerPartitionMismatch");
+    }
+
+    auto settings = make<CanonicalWorkerEnvironmentSettingsObject>(move(saved.environment), move(saved.environment_id));
+    settings->set_outside_settings_id(move(saved.outside_settings_id));
+    settings->set_execution_ready_flag(true);
+    auto may_read_local_files = settings->origin().is_file_origin() && creator->may_read_local_files();
+    auto client = TRY(end.connect<WebWorkerClient>(session, saved.agent_id, saved.agent_type));
+    client->set_host(host);
+    client->set_inside_settings(move(settings), may_read_local_files);
+    client->set_permission_origins({}, move(saved.permission_origins));
+    client->request_server_site_bindings().bind_sites_of(*sites);
+
+    auto& inside = *client->inside_settings();
+    for (auto const& database : saved.indexed_db_clients) {
+        auto key = obtain_a_storage_key(inside);
+        if (!key.has_value() || key->to_string() != database.storage_key)
+            return Error::from_string_literal("WorkerStorageKeyMismatch");
+        TRY(IndexedDBRegistry::the().connect_again(session, database, *client));
+    }
+    for (auto& blob : saved.blob_urls) {
+        if (!blob.entry.origin.is_same_origin(inside.origin()) || (blob.added_by_local_file_content == AddedByLocalFileContent::Yes && !may_read_local_files))
+            return Error::from_string_literal("WorkerBlobOriginMismatch");
+        TRY(session.blob_url_store->put_back(move(blob), WeakPtr<WebWorkerClient> { *client }));
+    }
+    auto controller = TRY(session.service_worker_registry->take_back_client(inside, saved.controller, saved.cache_objects));
+    if (saved.shared_worker.has_value()) {
+        auto& shared = *saved.shared_worker;
+        m_next_agent_id = max(m_next_agent_id, saved.agent_id);
+        m_shared_workers.set(shared.key, saved.agent_id);
+        WorkerAgent agent {
+            .id = saved.agent_id,
+            .client = client,
+            .worker_type = shared.type,
+            .credentials = shared.credentials,
+            .extended_lifetime = shared.extended_lifetime,
+            .extended_lifetime_timer = {},
+            .shared_worker_key = move(shared.key),
+            .owners = move(owners),
+            .script_fetch = {},
+            .pending_start = {},
+            .outside_settings_owner = {},
+        };
+        m_agents.set(saved.agent_id, move(agent));
+    }
+    m_clients.append(client);
+    host.did_change_activity();
+    return ReturnedWorker { move(client), move(controller) };
+}
+
 // https://html.spec.whatwg.org/multipage/workers.html#dom-sharedworker
 // NB: The owner names outside settings, an environment its page hosts, and the request carries the settings that the
 //     Hub built from its records of them.
@@ -155,7 +323,7 @@ WorkerAgentManager::StartedWorkerAgent WorkerAgentManager::start_worker_agent(We
         return { worker_global_scope->id, {}, worker_global_scope->client->host() == &owner_client };
     }
 
-    if (has_reached_worker_limit(is_private, outside_settings))
+    if (m_next_agent_id == NumericLimits<u64>::max() || has_reached_worker_limit(is_private, outside_settings))
         return {};
 
     // 11.6. Otherwise, in parallel, run a worker given worker, urlRecord, outsideSettings, outsidePort, and options.
@@ -634,6 +802,8 @@ bool WorkerAgentManager::runs_alone_in_its_host(WebWorkerClient const& client) c
 
 ErrorOr<WorkerAgentManager::ServiceWorkerAgent> WorkerAgentManager::start_service_worker_agent(BrowsingSession& session, URL::Origin origin, URL::URL script_url, Optional<URL::Origin> top_level_origin, bool has_cross_site_ancestor)
 {
+    if (m_next_agent_id == NumericLimits<u64>::max())
+        return Error::from_string_literal("WorkerAgentIdsExhausted");
     if (has_reached_worker_limit(session.is_private(), top_level_origin))
         return Error::from_string_literal("The top-level site runs too many workers");
 

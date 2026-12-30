@@ -116,6 +116,22 @@ void GamepadManager::page_did_start_using_gamepads(WebContentPage& page)
     update_polling_state();
 }
 
+bool GamepadManager::page_uses_gamepads(WebContentPage const& page) const
+{
+    auto consumer = m_consumers.get(&page.client());
+    return consumer.has_value() && (*consumer)->pages_using_gamepads.contains(page.id());
+}
+
+ErrorOr<void> GamepadManager::page_came_back(WebContentPage& page)
+{
+    if (page_uses_gamepads(page))
+        return Error::from_string_literal("GamepadPageAlreadyRegistered");
+    page_did_start_using_gamepads(page);
+    if (!page_uses_gamepads(page))
+        return Error::from_string_literal("GamepadSourceUnavailable");
+    return {};
+}
+
 void GamepadManager::page_closed(WebContentPage& page)
 {
     auto consumer = m_consumers.get(&page.client());

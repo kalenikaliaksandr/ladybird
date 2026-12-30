@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/Badge.h>
 #include <AK/ByteString.h>
 #include <AK/OwnPtr.h>
 #include <AK/StringView.h>
@@ -34,6 +35,8 @@ class ServiceWorkerFetchClientEndpoint;
 
 namespace WebView {
 
+class WorkerAgentManager;
+
 class WEBVIEW_API WebWorkerClient final
     : public IPC::ConnectionToServer<WebWorkerClientEndpoint, WebWorkerServerEndpoint>
     , public WebWorkerClientEndpoint
@@ -52,6 +55,7 @@ public:
     Web::HTML::AgentType agent_type() const { return m_agent_type; }
 
     // The sites this worker asked for the permissions of: at most its top-level site.
+    void set_permission_origins(Badge<WorkerAgentManager>, Vector<URL::Origin> origins) { m_permission_origins = move(origins); }
     Vector<URL::Origin> const& permission_origins() const { return m_permission_origins; }
     RequestServerSiteBindings& request_server_site_bindings() { return m_request_server_site_bindings; }
     void remove_blob_url_entries();

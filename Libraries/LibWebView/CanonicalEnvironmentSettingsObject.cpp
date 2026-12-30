@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/HashMap.h>
+#include <AK/NeverDestroyed.h>
 #include <LibURL/ExtensionScheme.h>
 #include <LibURL/Site.h>
 #include <LibWebCommon/HTML/BrowsingContext.h>
@@ -17,6 +19,17 @@
 
 namespace WebView {
 
+static auto& live_environment_ids()
+{
+    static NeverDestroyed<HashMap<String, size_t>> ids;
+    return *ids;
+}
+
+bool CanonicalEnvironmentSettingsObject::id_is_in_use(Web::HTML::EnvironmentId const& id)
+{
+    return live_environment_ids().contains(id.to_string());
+}
+
 static u64 s_next_creation_order { 1 };
 
 static bool is_potentially_trustworthy(URL::Origin const& origin)
@@ -28,10 +41,14 @@ CanonicalEnvironmentSettingsObject::CanonicalEnvironmentSettingsObject(Web::HTML
     : m_id(move(id))
     , m_creation_order(s_next_creation_order++)
 {
+    ++live_environment_ids().ensure(m_id.to_string());
 }
 
 CanonicalEnvironmentSettingsObject::~CanonicalEnvironmentSettingsObject()
 {
+    auto& ids = live_environment_ids();
+    if (!--ids.find(m_id.to_string())->value)
+        ids.remove(m_id.to_string());
     ServiceWorkerRegistry::environment_was_discarded(m_id);
 }
 

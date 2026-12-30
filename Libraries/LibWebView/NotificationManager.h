@@ -48,6 +48,8 @@ public:
     // The page's document is gone: The notification stays up, and a click on it opens the site in a new tab.
     void abandon(WebContentPage&, u64 page_notification_id);
     void click_handled(WebContentPage&, u64 page_notification_id, bool into_focus);
+    Vector<u64> shown_notifications(WebContentPage const&) const;
+    ErrorOr<Vector<u64>> page_came_back(WebContentPage&, ReadonlySpan<u64> shown_notifications);
     void page_did_close(WebContentPage&);
     // Drops everything a page's tests left behind: its live notifications and the clicks it owes an answer for.
     void reset_page_for_testing(WebContentPage&);

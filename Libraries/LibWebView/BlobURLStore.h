@@ -26,12 +26,22 @@ enum class AddedByLocalFileContent : u8 {
     Yes,
 };
 
+struct ParkedBlobURL {
+    Utf16String url;
+    Web::FileAPI::SerializedBlobURLEntry entry;
+    AddedByLocalFileContent added_by_local_file_content;
+    String content_script_precursor;
+    bool revoked;
+};
+
 // https://w3c.github.io/FileAPI/#BlobURLStore
 class WEBVIEW_API BlobURLStore : public Weakable<BlobURLStore> {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
     Web::FileAPI::AddedBlobURLEntry add_an_entry(Web::FileAPI::SerializedBlobURLEntry, URL::Origin const& settings_origin, BlobURLEntryOwner added_by, AddedByLocalFileContent = AddedByLocalFileContent::No, String content_script_precursor = {});
+    Vector<ParkedBlobURL> entries_added_by(BlobURLEntryOwner const&) const;
+    ErrorOr<void> put_back(ParkedBlobURL, BlobURLEntryOwner);
     void remove_entries(Vector<Utf16String> const& urls, URL::Origin const& environment_origin, BlobURLEntryOwner const& removed_by);
     void remove_entries_added_by(BlobURLEntryOwner const&);
     void remove_entries_added_by(Vector<Utf16String> const& urls, BlobURLEntryOwner const&);
