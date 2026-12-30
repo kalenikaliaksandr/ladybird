@@ -28,6 +28,7 @@ mod events;
 pub(crate) mod fetch;
 pub(crate) mod fields;
 mod groups;
+mod images;
 pub(crate) mod interfaces;
 mod leftovers;
 mod media;
@@ -112,6 +113,7 @@ pub(crate) struct PageWriter<'a> {
     /// The live cells that all windows of the page look for, once one of them did.
     known_cells: OnceCell<Rc<KnownCells<'a>>>,
     pub(crate) fetch: fetch::FetchWriter<'a>,
+    images: images::ImageWriter,
     web_assembly: web_assembly::WriterState<'a>,
 }
 
@@ -122,6 +124,7 @@ impl<'a> PageWriter<'a> {
             event_targets_of_windows: HashSet::new(),
             known_cells: OnceCell::new(),
             fetch: fetch::FetchWriter::new(defer_gc),
+            images: images::ImageWriter::default(),
             web_assembly: web_assembly::WriterState::new(defer_gc),
         }
     }
@@ -300,7 +303,7 @@ fn realm_of_cell(cell: Gc<CellHeader>) -> Option<Gc<Realm>> {
     if let Some(object) = cell.downcast::<Object>() {
         return wrappers::realm_of_window_proxy(object);
     }
-    interfaces::realm_of(cell)
+    images::realm_of(cell).or_else(|| interfaces::realm_of(cell))
 }
 
 /// Finds out about another window that the walk got to.
@@ -527,6 +530,7 @@ static EMBEDDER: Embedder = Embedder {
     },
 };
 
+static IMAGE: Kind = kind_by_hand::<images::RequestKind>();
 static NODE: Kind = kind_by_hand::<nodes::NodeKind>();
 static WINDOW: Kind = kind_by_hand::<window::WindowKind>();
 static CLASSIC_SCRIPT: Kind = kind_by_hand::<crate::html::scripts::ClassicScriptKind>();
@@ -537,9 +541,10 @@ static WORKER_GLOBAL_SCOPE: Kind = kind_by_hand::<workers::WorkerGlobalScopeKind
 
 pub(crate) use nodes::{as_node, cell_of};
 
-/// The kinds of cells of LibWeb, in the order in which they are made: what a wrapper wraps comes before the wrapper.
+/// The kinds of cells of LibWeb, in the order in which they are made: what a wrapper wraps comes before the wrapper, and an
+/// image before the nodes that ask for one.
 fn all_kinds() -> Vec<&'static Kind> {
-    let mut kinds = vec![&NODE, &WINDOW, &CLASSIC_SCRIPT, &MODULE_SCRIPT];
+    let mut kinds = vec![&IMAGE, &NODE, &WINDOW, &CLASSIC_SCRIPT, &MODULE_SCRIPT];
     kinds.extend(web_assembly::KINDS);
     kinds.extend(interfaces::interfaces().map(|interface| &interface.kind));
     kinds.extend(crate::bindings::waiting_steps::KINDS_OF_STEPS.iter().flatten());
@@ -579,6 +584,9 @@ fn decide(writer: &mut Writer<'_>, cell: Gc<CellHeader>) -> EmbedderDecision {
             Ok(kind) => EmbedderDecision::Kind(kind),
             Err(what) => EmbedderDecision::Refused(what),
         };
+    }
+    if images::is_request(cell) {
+        return EmbedderDecision::Kind(&IMAGE);
     }
     match interfaces::interface_of(cell) {
         Some(interface) => EmbedderDecision::Kind(&interface.kind),

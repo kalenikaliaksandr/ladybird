@@ -27,7 +27,7 @@ use libcore_rust::anonymous_buffer::AnonymousBuffer;
 use libgc_api::WeakImpl;
 use libgc_api::capi::GCWeakImpl;
 use libgfx_rust::image_frame::ImageFrameHandle;
-use libimagedecoderclient_rust::client::DecodedImage;
+use libimagedecoderclient_rust::client::{DecodedImage, share_encoded_data};
 use libimagedecoderclient_rust::image::IntSize;
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, ExternalMemorySize, Gc, Trace, Visitor, Vm};
 use liburl_rust::{RustUrl, Url};
@@ -43,12 +43,15 @@ use libweb_rust::html::decoded_image::{
     DecodedImageKind, ImageClients, VectorImagePaint, VectorSizing,
 };
 use libweb_rust::html::image_hooks::{FfiNaturalSize, FfiVectorImageKey};
+use libweb_rust::image_decoder;
 
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::promise::deferred_invoke;
 use crate::bindings::world::on_main_thread;
 use crate::dom::document::CppDocument;
+use crate::html::shared_resource_request::viewport_size_of;
 use crate::html::visibility_state::VisibilityState;
+use crate::snapshot::prelude::{SavedBytes, Snapshot};
 
 unsafe extern "C" {
     /// Decodes the SVG image at `url` whose file has the bytes, and calls `on_decoded` with it, or with none if that
@@ -643,6 +646,146 @@ pub(crate) fn create_from_decoded_image(
         clients,
         content: Content::Bitmap(image),
     })))
+}
+
+/// What a page snapshot has of an image, https://html.spec.whatwg.org/multipage/images.html#img-req-data
+#[derive(Snapshot)]
+pub(crate) enum SavedImage {
+    #[snapshot("still raster image")]
+    Still {
+        #[snapshot("natural size")]
+        natural_size: (i32, i32),
+        #[snapshot("can be decoded at reduced sizes")]
+        can_decode_at_reduced_sizes: bool,
+        #[snapshot("file")]
+        file: SavedBytes,
+    },
+    #[snapshot("animated raster image")]
+    Animated {
+        #[snapshot("frame durations")]
+        frame_durations: Vec<u32>,
+        #[snapshot("loop count")]
+        loop_count: u32,
+        #[snapshot("file")]
+        file: SavedBytes,
+    },
+    /// The request has its file.
+    #[snapshot("vector image")]
+    Vector {},
+}
+
+/// The size of the file of a raster image, or of what is left of an image without one.
+pub(crate) fn size_of_raster_file(image_data: DecodedImageDataRef) -> usize {
+    match &data_from_ref(image_data).content {
+        Content::Bitmap(image) => image.size_of_file(),
+        Content::AnimatedBitmap(animated) => animated.image.size_of_file(),
+        Content::Vector(_) => 0,
+    }
+}
+
+/// None for an image whose file nothing has.
+pub(crate) fn saved_image(image_data: DecodedImageDataRef) -> Option<SavedImage> {
+    let data = data_from_ref(image_data);
+    match &data.content {
+        Content::Bitmap(image) => {
+            let (file, can_decode_at_reduced_sizes) = image.file()?;
+            Some(SavedImage::Still {
+                natural_size: (data.facts.natural_width, data.facts.natural_height),
+                can_decode_at_reduced_sizes,
+                file: SavedBytes(file),
+            })
+        }
+        Content::AnimatedBitmap(animated) => {
+            let (file, frame_durations, loop_count) = animated.image.file()?;
+            Some(SavedImage::Animated {
+                frame_durations,
+                loop_count,
+                file: SavedBytes(file),
+            })
+        }
+        Content::Vector(_) => Some(SavedImage::Vector {}),
+    }
+}
+
+/// The raster image of a page snapshot. A still one is decoded once something draws it, and has its size at once.
+pub(crate) fn raster_image_from_snapshot(
+    vm: &Vm,
+    document: &CppDocument,
+    saved: SavedImage,
+) -> Option<DecodedImageDataRef> {
+    let (natural_size, can_decode_at_reduced_sizes, frame_durations, loop_count, file) = match saved {
+        SavedImage::Still {
+            natural_size: (width, height),
+            can_decode_at_reduced_sizes,
+            file,
+        } if width > 0 && height > 0 => (
+            IntSize { width, height },
+            can_decode_at_reduced_sizes,
+            Vec::new(),
+            0,
+            file,
+        ),
+        SavedImage::Animated {
+            frame_durations,
+            loop_count,
+            file,
+        } if frame_durations.len() > 1 => (IntSize::default(), false, frame_durations, loop_count, file),
+        _ => return None,
+    };
+    let file = share_encoded_data(&file.0);
+    if file.size() == 0 {
+        return None;
+    }
+    let is_animated = !frame_durations.is_empty();
+    let first_frame = match is_animated {
+        true => Some(image_decoder::decode_first_frame_synchronously(file.share(), true).ok()?),
+        false => None,
+    };
+    let image = DecodedImage {
+        natural_size,
+        can_decode_at_reduced_sizes,
+        frame_durations,
+        loop_count,
+        first_frame,
+    };
+    create_from_decoded_image(vm, document, image, file, viewport_size_of(document))
+}
+
+/// Image data of the size that draws nothing, for an image that is still to come.
+pub(crate) fn placeholder_image(vm: &Vm, natural_size: (i32, i32)) -> DecodedImageDataRef {
+    let clients = Rc::new(ImageClients::default());
+    let image = bitmap_image::create(
+        clients.clone(),
+        None,
+        natural_size,
+        false,
+        1,
+        false,
+        AnonymousBuffer::empty(),
+    );
+    let facts = facts(DecodedImageKind::Bitmap, natural_size, Rc::as_ptr(&image).cast());
+    ref_to(DECODED_IMAGE_DATA_CLASS.allocate(vm, |_| DecodedImageData {
+        facts,
+        clients,
+        content: Content::Bitmap(image),
+    }))
+}
+
+/// The natural size of an image in whole CSS pixels, if it has one.
+pub(crate) fn natural_size_in_pixels(image_data: DecodedImageDataRef) -> Option<(i32, i32)> {
+    let data = data_from_ref(image_data);
+    if let Content::Vector(vector) = &data.content {
+        let size = vector.natural_size();
+        if !size.width.has_value || !size.height.has_value {
+            return None;
+        }
+        let (width, height) = (size.width.value, size.height.value);
+        let in_pixels = (width.to_int(), height.to_int());
+        let is_exact = CssPixels::from_integer(in_pixels.0.into()) == width
+            && CssPixels::from_integer(in_pixels.1.into()) == height;
+        return is_exact.then_some(in_pixels);
+    }
+    Some((data.facts.natural_width, data.facts.natural_height))
 }
 
 fn create_animated_bitmap(

@@ -12,8 +12,8 @@ use libjs_rust::api::{CellHeader, EmbedderCell, Gc, Realm};
 use super::interfaces::InterfaceKind;
 use super::parts::Part;
 use super::window::WindowPart;
-use super::{animations, browser, canvas, channels, databases, elements, events, fetch, media, observers, performance};
-use super::{restrictions, small_objects, styles, web_assembly};
+use super::{animations, browser, canvas, channels, databases, elements, events, fetch, images, media, observers};
+use super::{performance, restrictions, small_objects, styles, web_assembly};
 use crate::bindings::interface::{Interface, Ref, Wrapped};
 
 /// All lists are in alphabetical order, with one entry in a line.
@@ -49,7 +49,7 @@ pub(super) const NOTHING: Group = Group {
 };
 
 // NB: A static, as the address of a kind says which one it is.
-pub(super) static GROUPS: [Group; 17] = [
+pub(super) static GROUPS: [Group; 18] = [
     animations::GROUP,
     browser::GROUP,
     canvas::GROUP,
@@ -60,6 +60,7 @@ pub(super) static GROUPS: [Group; 17] = [
     events::GROUP,
     events::SMALL_OBJECTS,
     fetch::GROUP,
+    images::GROUP,
     media::GROUP,
     observers::GROUP,
     performance::GROUP,

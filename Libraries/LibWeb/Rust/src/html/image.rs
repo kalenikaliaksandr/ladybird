@@ -73,6 +73,7 @@ use crate::html::lazy_loading_element::{
 };
 use crate::html::microsyntaxes::parse_non_negative_integer_units;
 use crate::html::presentational_hints::attribute;
+use crate::html::source::is_picture;
 use crate::html::source_set;
 use crate::layout::replaced_sizing::{SizeWithAspectRatio, run_default_sizing_algorithm};
 use crate::layout::used_values::FfiCssPixelSize;
@@ -216,9 +217,9 @@ libsnapshot_rust::state_bits! {
         /// Whether the img element of an image document shows its image at its natural size instead of fitting the viewport.
         pub(super) IMAGE_SHOWS_AT_NATURAL_SIZE = 3, saved "shown at natural size";
         /// Whether the img element was inserted into the picture element that is its parent.
-        pub(super) IMAGE_IS_CHILD_OF_PICTURE = 4, made_again "from the parent picture element";
-        /// Whether the page has had the event for the image that the img element is loading, as it was saved with the image. A
-        /// saved page has no images, so they load again.
+        pub(super) IMAGE_IS_CHILD_OF_PICTURE = 4, saved "child of a picture";
+        /// Whether the page has had the load event for the image that the img element loads, as it was saved with the image. One
+        /// that is too large for the file of the page loads again.
         IMAGE_LOADS_AGAIN_IN_SILENCE = 5, made_again "loading sets it for an image whose event the page has had";
     }
 }
@@ -589,9 +590,8 @@ impl Image<'_> {
     }
 
     fn fire_error_event(self, main_thread: &mut MainThread<'_>) {
-        if self.take_silence() {
-            return;
-        }
+        // NB: The page has had the load event for an image that loads again in silence, and is told that it is gone.
+        self.take_silence();
         fire_an_event(main_thread, self.img, ERROR, 0);
     }
 
@@ -1661,6 +1661,11 @@ pub(crate) fn complete(main_thread: &mut MainThread<'_>, img: NodeRef) -> bool {
         return true;
     }
 
+    // NB: The page has had this image, and nothing told it that the image loads again.
+    if image.core.has(IMAGE_LOADS_AGAIN_IN_SILENCE) {
+        return true;
+    }
+
     // AD-HOC: HTML only checks the requests, but a script can read complete before the microtask starts the next load.
     if image.core.has(IMAGE_UPDATE_QUEUED) {
         return false;
@@ -2446,6 +2451,11 @@ pub unsafe extern "C" fn rust_html_mark_boxes_of_images_associated_with_area(
     repaint
 }
 
+/// Whether an img element could load its image again.
+pub(crate) fn can_load_again(img: NodeRef) -> bool {
+    is_fully_active(img.document())
+}
+
 /// Whether an img element has had the event for its image, and whether something is under way that a page snapshot cannot
 /// say.
 pub(crate) fn saved_image(img: NodeRef) -> (bool, Option<&'static str>) {
@@ -2466,6 +2476,129 @@ pub(crate) fn saved_image(img: NodeRef) -> (bool, Option<&'static str>) {
     (is_done, busy)
 }
 
+/// What an img element knows apart from its images.
+#[derive(libsnapshot_rust::Snapshot)]
+pub struct SavedImageElement {
+    #[snapshot("flags")]
+    flags: ImageFlags,
+    /// In raw CSS pixels.
+    #[snapshot("last auto-sizes width")]
+    last_auto_sizes_width: Option<i32>,
+}
+
+/// None if a new img element knows as much. One in a picture element takes its dimensions from there after loading.
+pub(crate) fn saved_image_element(img: NodeRef) -> Option<SavedImageElement> {
+    let core = image_core(&img);
+    let flags = ImageFlags(core.flags.get());
+    let last_auto_sizes_width = core.last_auto_sizes_width.get().map(CssPixels::raw_value);
+    let is_in_picture = img.parent().is_some_and(is_picture);
+    (flags.0 != 0 || last_auto_sizes_width.is_some() || is_in_picture).then_some(SavedImageElement {
+        flags,
+        last_auto_sizes_width,
+    })
+}
+
+/// False for a state that no img element has.
+pub(crate) fn restore_image_element(img: NodeRef, saved: SavedImageElement) -> bool {
+    if saved.last_auto_sizes_width.is_some_and(|width| width < 0) {
+        return false;
+    }
+    let core = image_core(&img);
+    saved.flags.put_into(&core.flags);
+    core.last_auto_sizes_width
+        .set(saved.last_auto_sizes_width.map(CssPixels::from_raw));
+    true
+}
+
 pub(crate) fn restore_image(img: NodeRef, has_had_its_event: bool) {
     image_core(&img).set(IMAGE_LOADS_AGAIN_IN_SILENCE, has_had_its_event);
+}
+
+/// The current request of an img element that is done with it, as a page snapshot has it.
+pub struct SavedImageRequest {
+    pub current_url: ak::Utf16String,
+    pub last_selected_source: Option<ak::Utf16String>,
+    pub current_pixel_density: f64,
+    /// None for a broken image.
+    pub image_data: Option<DecodedImageDataRef>,
+    /// The request that `image_data` is of, if the img element still has it.
+    pub shared_resource_request: Option<SharedResourceRequestRef>,
+    /// Whether the element only shows `image_data` until it has loaded its image again.
+    pub loads_again: bool,
+    /// Whether an "update the image data" that is newer than `image_data` waits until the node document is fully active.
+    pub has_waiting_update: bool,
+}
+
+pub(crate) fn saved_image_request(img: NodeRef) -> Option<SavedImageRequest> {
+    let core = image_core(&img);
+    let request = core.current_request_if_made()?;
+    let image_data = match request.state() {
+        IMAGE_REQUEST_STATE_COMPLETELY_AVAILABLE => Some(request.image_data()?),
+        IMAGE_REQUEST_STATE_BROKEN => None,
+        _ => return None,
+    };
+    Some(SavedImageRequest {
+        current_url: request.current_url(),
+        last_selected_source: core.last_selected_source.borrow().clone(),
+        current_pixel_density: request.current_pixel_density().into(),
+        image_data,
+        shared_resource_request: request.shared_resource_request().filter(|shared_resource_request| {
+            image_data.is_some() && shared_resource_request.image_data() == image_data
+        }),
+        loads_again: false,
+        has_waiting_update: core.flags_of_waiting_update.get().is_some(),
+    })
+}
+
+fn add_restored_image_to_available_images(main_thread: &mut MainThread<'_>, image: Image<'_>) {
+    let request = image.current_request();
+    let document = image.img.document();
+    let (Some(image_data), Some(shared_resource_request)) = (request.image_data(), request.shared_resource_request())
+    else {
+        return;
+    };
+    let is_of_document = image.is_fully_active()
+        && (image_hooks::hooks(main_thread).shared_resource_requests.is_of_document)(
+            document.cell(),
+            shared_resource_request,
+        );
+    if is_of_document {
+        let key = image.available_image_key(request.current_url(), image.core.cors_setting.get(), document);
+        document.document_core().available_images().with(|images| {
+            images.add(key, image_data, true);
+        });
+    }
+}
+
+/// Makes the current request of an img element completely available or broken, which the page has had the event for.
+pub(crate) fn restore_image_request(main_thread: &mut MainThread<'_>, img: NodeRef, saved: SavedImageRequest) {
+    let image = image_of(img);
+    let core = image.core;
+    let request = core.new_request();
+    request.current_url.replace(saved.current_url);
+    request.set_current_pixel_density(saved.current_pixel_density);
+    request.set_image_data(saved.image_data);
+    request.set_state(match saved.image_data {
+        Some(_) => IMAGE_REQUEST_STATE_COMPLETELY_AVAILABLE,
+        None => IMAGE_REQUEST_STATE_BROKEN,
+    });
+    request.shared_resource_request.set(saved.shared_resource_request);
+    core.last_selected_source.replace(saved.last_selected_source);
+    image.unregister_with_decoded_image_data();
+    core.current_request.replace(Some(request));
+    image.register_with_decoded_image_data();
+    core.set(IMAGE_LOADS_AGAIN_IN_SILENCE, saved.loads_again);
+    if !saved.loads_again {
+        // NB: The attributes had an update queued, which finds that another one started after it.
+        core.update_the_image_data_count
+            .set(core.update_the_image_data_count.get() + 1);
+        core.set(IMAGE_UPDATE_QUEUED, false);
+        if !saved.has_waiting_update {
+            core.flags_of_waiting_update.set(None);
+        }
+        core.pending_request.replace(None);
+        core.clear_load_event_delayer();
+        add_restored_image_to_available_images(main_thread, image);
+    }
+    image.image_data_changed(main_thread);
 }

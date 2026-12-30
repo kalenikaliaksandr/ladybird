@@ -664,7 +664,20 @@ impl SharedResourceRequest {
     }
 }
 
-fn viewport_size_of(document: &CppDocument) -> Option<IntSize> {
+/// Ends a new request with the image that a page snapshot has for it, which nothing waits for yet.
+pub(crate) fn finish_with_saved_image(
+    request: RequestRef,
+    image_data: DecodedImageDataRef,
+    is_cors_cross_origin: bool,
+) {
+    image_data.facts().is_cors_cross_origin.set(is_cors_cross_origin);
+    // SAFETY: The image data is live.
+    unsafe { request.facts.image_data.set(Some(image_data.cell())) };
+    request.facts.state.set(State::Finished);
+    request.stop_delaying_load_event();
+}
+
+pub(crate) fn viewport_size_of(document: &CppDocument) -> Option<IntSize> {
     let mut size = IntSize::default();
     // SAFETY: The document is live.
     let has_size = unsafe { web_html_document_viewport_size_in_device_pixels(document.as_ptr(), &mut size) };

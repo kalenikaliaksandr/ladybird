@@ -93,7 +93,7 @@ pub(super) fn set_dimension_attribute_source(main_thread: &mut MainThread<'_>, i
 }
 
 /// Has the dimension attribute source of `img` follow the source elements of its picture element.
-pub(super) fn update_dimension_attribute_source(main_thread: &mut MainThread<'_>, img: NodeRef) {
+pub(crate) fn update_dimension_attribute_source(main_thread: &mut MainThread<'_>, img: NodeRef) {
     let source = source_set::select_dimension_attribute_source(main_thread, img);
     set_dimension_attribute_source(main_thread, img, source);
 }

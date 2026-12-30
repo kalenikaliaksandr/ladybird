@@ -159,8 +159,18 @@ impl EncodedImageHandle {
         drop(old_frame);
     }
 
+    pub(crate) fn can_decode_at_reduced_sizes(&self) -> bool {
+        self.0.can_decode_at_reduced_sizes
+    }
+
     pub(crate) fn is_animated(&self) -> bool {
         lock(&self.0.animation).is_some()
+    }
+
+    pub(crate) fn frame_durations_and_loop_count(&self) -> Option<(Vec<u32>, u32)> {
+        lock(&self.0.animation)
+            .as_ref()
+            .map(|animation| (animation.frame_durations_in_milliseconds.clone(), animation.loop_count))
     }
 
     pub(crate) fn frame_count_and_loop_count(&self) -> (usize, u32) {

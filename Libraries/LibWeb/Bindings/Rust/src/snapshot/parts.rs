@@ -628,7 +628,7 @@ struct DocumentState {
     flags: SavedDocumentFlags,
 }
 
-fn is_document_of_window(writer: &mut Writer<'_>, document: NodeRef) -> bool {
+pub(super) fn is_document_of_window(writer: &mut Writer<'_>, document: NodeRef) -> bool {
     let of_window = document_for(writer, realm_of_document(document));
     of_window.is_some_and(|of_window| core::ptr::eq(of_window.cell(), document.cell()))
 }

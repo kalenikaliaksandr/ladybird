@@ -68,7 +68,7 @@ impl SharedResourceRequestRef {
     }
 
     /// The decoded image data of the request, if it has loaded.
-    pub(crate) fn image_data(self) -> Option<DecodedImageDataRef> {
+    pub fn image_data(self) -> Option<DecodedImageDataRef> {
         // SAFETY: The facts of a shared resource request start with its image data, or null.
         unsafe {
             self.0

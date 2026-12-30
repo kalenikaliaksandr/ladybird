@@ -2804,7 +2804,7 @@ libsnapshot_rust::state_bits! {
         pub NODE_IS_PASSWORD_INPUT_TEXT = 5, made_again "rebuild the password input shadow tree";
         /// Whether the node is a source element that was inserted into its picture parent and hasn't been removed from it
         /// since, see source.rs.
-        pub NODE_IS_SOURCE_IN_PICTURE = 6, made_again "from the parent picture element";
+        pub NODE_IS_SOURCE_IN_PICTURE = 6, saved "source in a picture";
         /// Whether the node is a Text node that holds spelling markers, which Rust keeps, see editing/spelling.rs.
         pub NODE_HAS_SPELLING_MARKERS = 7, made_again "spell checking runs again";
     }
@@ -2969,6 +2969,10 @@ impl NodeCore {
         } else {
             flags & !NODE_HAS_SPELLING_MARKERS
         });
+    }
+
+    pub(crate) fn is_source_in_picture(&self) -> bool {
+        self.flags.get() & NODE_IS_SOURCE_IN_PICTURE != 0
     }
 
     /// Sets or clears NODE_IS_SOURCE_IN_PICTURE, and answers whether it was set.

@@ -250,6 +250,7 @@ pub(crate) fn is_opaque(frame: &ImageFrameHandle) -> bool {
 
 pub struct BitmapImage {
     unpremultiplied: UnpremultipliedFrame,
+    /// The file of an image that does not keep it in `still_image`.
     small_image_bytes: Option<Box<[u8]>>,
     opaque: Cell<Option<bool>>,
     /// The clients of the image data that owns this.
@@ -510,6 +511,22 @@ impl BitmapImage {
         Some(self.unpremultiplied.store(frame))
     }
 
+    pub fn size_of_file(&self) -> usize {
+        let small_image = self.small_image_bytes.as_ref().map_or(0, |bytes| bytes.len());
+        self.still_image
+            .as_ref()
+            .map_or(small_image, EncodedImageHandle::encoded_data_size)
+    }
+
+    /// The file of the image, and whether it can be decoded at reduced sizes.
+    pub fn file(&self) -> Option<(Vec<u8>, bool)> {
+        if let Some(still_image) = &self.still_image {
+            let file = still_image.encoded_data().map_read_only().ok()?.try_to_vec().ok()?;
+            return Some((file, still_image.can_decode_at_reduced_sizes()));
+        }
+        Some((self.small_image_bytes.as_deref()?.to_vec(), false))
+    }
+
     /// The color of the image's one pixel, as a Gfx::Color has it, if it has just the one.
     pub(crate) fn color_if_single_pixel_bitmap(&self) -> Option<u32> {
         if self.natural_size != (1, 1) {
@@ -692,10 +709,10 @@ pub fn create(
         * usize::try_from(natural_size.1).unwrap_or(0)
         * core::mem::size_of::<u32>();
     let frame_is_reduced = reduction_denominator != 1;
-    let keeps_encoded_data =
-        frame.is_none() || frame_is_reduced || natural_size_in_bytes >= MINIMUM_DISCARDABLE_FRAME_SIZE;
+    let keeps_encoded_data = encoded_data.size() != 0
+        && (frame.is_none() || frame_is_reduced || natural_size_in_bytes >= MINIMUM_DISCARDABLE_FRAME_SIZE);
     let opaque = frame.as_ref().filter(|_| !keeps_encoded_data).map(is_opaque);
-    let small_image_bytes = if opaque == Some(false) {
+    let small_image_bytes = if !keeps_encoded_data {
         encoded_data
             .map_read_only()
             .ok()

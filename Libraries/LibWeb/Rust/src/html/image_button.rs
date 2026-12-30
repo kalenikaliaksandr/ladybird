@@ -11,7 +11,8 @@
 //! The image of an input element in the Image Button state,
 //! https://html.spec.whatwg.org/multipage/input.html#image-button-state-(type=image)
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
+use core::ffi::c_void;
 
 use libgc_api::Trace;
 
@@ -19,7 +20,8 @@ use super::event_loop::task::{TaskSource, queue_an_element_task};
 use super::image::{CORS_SETTING_NO_CORS, Dimensions, default_size_of_image, determine_the_dimensions};
 use super::image_hooks::ImageElementFetchEnd;
 use super::image_provider::{
-    ElementImage, SharedResourceRequestRef, fetch_image, shared_resource_request_for_url, shown_image,
+    ElementImage, SharedResourceRequestRef, fetch_image, shared_resource_request_for_url,
+    shared_resource_request_is_pending, shown_image,
 };
 use super::input_extras::{ensure_input_extras, input_extras};
 use super::input_shadow_tree::update_image_button_alt_text_shadow_tree;
@@ -33,7 +35,8 @@ use crate::dom::element::as_element;
 use crate::dom::element_core::INPUT_TYPE_STATE_IMAGE_BUTTON;
 use crate::dom::layout_invalidation::LayoutTreeUpdateReason;
 use crate::dom::layout_invalidation::set_needs_layout_tree_update;
-use crate::dom::node_ref::NodeRef;
+use crate::dom::node_ref::{NodeRef, RawNodeRef};
+use crate::dom::page_snapshot::is_loading_a_page;
 use crate::stage::MainThread;
 
 /// The state that an input element keeps once it was in the Image Button state.
@@ -43,6 +46,10 @@ pub(crate) struct ImageButtonState {
     load_event_delayer: RefCell<Option<DocumentLoadEventDelayer>>,
     /// The value of the src attribute that the element last handled in the Image Button state.
     last_src_value: RefCell<ak::Utf16String>,
+    /// Whether the page had the event for the image before it was saved.
+    loads_again_in_silence: Cell<bool>,
+    /// Whether the event that the page has had is the error event, so that only another one of these is silent.
+    had_failed: Cell<bool>,
 }
 
 // SAFETY: Visits the image in place. The other fields hold no cells, as the delayer holds its document weakly.
@@ -60,6 +67,31 @@ fn image_button_state<'a>(input: NodeRef) -> Option<&'a ImageButtonState> {
 /// The shared resource request of the image that `input` shows, if it has one.
 pub(crate) fn resource_request(input: NodeRef) -> Option<SharedResourceRequestRef> {
     image_button_state(input)?.image.resource_request()
+}
+
+/// Whether `input` has had the event for its image, if it has an image.
+pub(crate) fn has_had_its_event(input: NodeRef) -> Option<bool> {
+    resource_request(input)?;
+    Some(!shared_resource_request_is_pending(input))
+}
+
+pub(crate) fn load_again_in_silence(main_thread: &mut MainThread<'_>, input: NodeRef) {
+    ensure_input_extras(main_thread, input)
+        .image_button
+        .loads_again_in_silence
+        .set(true);
+}
+
+pub(crate) fn image_failed(input: NodeRef) -> bool {
+    has_had_its_event(input) == Some(true)
+        && resource_request(input).is_some_and(|request| request.image_data().is_none())
+}
+
+pub(crate) fn expect_image_to_fail(main_thread: &mut MainThread<'_>, input: NodeRef) {
+    ensure_input_extras(main_thread, input)
+        .image_button
+        .had_failed
+        .set(true);
 }
 
 pub(crate) fn finalize(input: NodeRef) {
@@ -134,6 +166,9 @@ fn handle_src_attribute(main_thread: &mut MainThread<'_>, input: NodeRef, value:
     }
 
     let state = &ensure_input_extras(main_thread, input).image_button;
+    if !is_loading_a_page() {
+        state.loads_again_in_silence.set(false);
+    }
 
     // 1. Let url be the result of encoding-parsing a URL given the src attribute's value, relative to the element's
     //    node document.
@@ -169,6 +204,7 @@ fn handle_src_attribute(main_thread: &mut MainThread<'_>, input: NodeRef, value:
 pub(crate) fn image_fetch_ended(main_thread: &mut MainThread<'_>, input: NodeRef, fetch_end: ImageElementFetchEnd) {
     let state = image_button_state(input).expect("an image button that fetched has its state");
 
+    let has_failed = matches!(fetch_end, ImageElementFetchEnd::Failed);
     let event = match fetch_end {
         // 1. If the download was successful and the image is available, queue an element task on the user interaction
         //    task source given the input element to fire an event named load at the input element.
@@ -193,7 +229,13 @@ pub(crate) fn image_fetch_ended(main_thread: &mut MainThread<'_>, input: NodeRef
         input,
         TaskSource::UserInteraction,
         move |main_thread, input| {
-            fire_an_event(main_thread, input, event, 0);
+            let is_silent = image_button_state(input).is_some_and(|state| {
+                let is_event_that_page_has_had = state.had_failed.take() == has_failed;
+                state.loads_again_in_silence.take() && is_event_that_page_has_had
+            });
+            if !is_silent {
+                fire_an_event(main_thread, input, event, 0);
+            }
         },
     );
     state.load_event_delayer.replace(None);

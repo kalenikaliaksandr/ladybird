@@ -63,14 +63,16 @@ use crate::html::focus;
 use crate::html::link::LinkFlags;
 use crate::html::style_element::is_style_element_class;
 use crate::html::text_control::{InputFlags, TextAreaFlags, is_text_control, text_control_core};
-use crate::html::{html_text_area_element, link, option, script, style_element};
+use crate::html::{html_text_area_element, image_button, link, option, script, style_element};
 use crate::namespace;
 use crate::selection::core::{SelectionCore, SelectionDirection};
 use crate::stage::MainThread;
+use crate::svg::svg_image_element;
 use crate::{CssomDeclarationContext, NativeDeclarationBlock};
 use libsnapshot_rust::bits::FlagsOf;
 use liburl_rust::RustUrl;
 
+pub use crate::html::image::{SavedImageElement, SavedImageRequest};
 pub use crate::html::media_snapshot::{SavedMedia, media_state_of_name};
 
 thread_local! {
@@ -105,6 +107,14 @@ pub fn while_loading_a_page<R>(steps: impl FnOnce() -> R) -> R {
         let mut main_thread = crate::dom::bindings::main_thread(unsafe { OnMainThreadByContract::new() });
         crate::html::iframe::load_again_in_silence(&mut main_thread, frame);
     }
+    result
+}
+
+/// Runs `steps` in the middle of loading a page as usual, for a document that is parsed for it.
+pub fn outside_of_the_page_being_loaded<R>(steps: impl FnOnce() -> R) -> R {
+    let before = IS_LOADING.replace(false);
+    let result = steps();
+    IS_LOADING.set(before);
     result
 }
 
@@ -1107,15 +1117,108 @@ pub fn template_contents(cx: impl OnMainThread, template: &NodeCell) -> NodeRef 
 /// The state of the image of an img element: whether the page has had its load or error event. None for other elements.
 pub fn saved_image(cx: impl OnMainThread, element: &NodeCell) -> Option<Result<bool, &'static str>> {
     let element = node(cx, element);
-    if element.class_id() != NodeClassId::HTMLImageElement {
-        return None;
+    match element.class_id() {
+        NodeClassId::HTMLImageElement => {
+            let (is_done, busy) = crate::html::image::saved_image(element);
+            Some(busy.map_or(Ok(is_done), Err))
+        }
+        NodeClassId::HTMLInputElement => image_button::has_had_its_event(element).map(Ok),
+        NodeClassId::SVGImageElement => svg_image_element::has_had_its_event(element).map(Ok),
+        _ => None,
     }
-    let (is_done, busy) = crate::html::image::saved_image(element);
-    Some(busy.map_or(Ok(is_done), Err))
+}
+
+/// The image that an img element shows.
+pub fn saved_image_request(cx: impl OnMainThread, element: &NodeCell) -> Option<SavedImageRequest> {
+    let element = node(cx, element);
+    (element.class_id() == NodeClassId::HTMLImageElement)
+        .then(|| crate::html::image::saved_image_request(element))
+        .flatten()
+}
+
+/// Whether an img element could load its image again, which it does not in a document that is not shown.
+pub fn image_can_load_again(cx: impl OnMainThread, img: &NodeCell) -> bool {
+    crate::html::image::can_load_again(node(cx, img))
+}
+
+/// False for an element that is no img element.
+pub fn restore_image_request(cx: impl OnMainThread, element: &NodeCell, saved: SavedImageRequest) -> bool {
+    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    let is_image = element.class_id() == NodeClassId::HTMLImageElement;
+    if is_image {
+        crate::html::image::restore_image_request(&mut main_thread, element, saved);
+    }
+    is_image
+}
+
+pub fn saved_image_element(cx: impl OnMainThread, element: &NodeCell) -> Option<SavedImageElement> {
+    let element = node(cx, element);
+    (element.class_id() == NodeClassId::HTMLImageElement)
+        .then(|| crate::html::image::saved_image_element(element))
+        .flatten()
+}
+
+/// False for an element that cannot have the state.
+pub fn restore_image_element(cx: impl OnMainThread, element: &NodeCell, saved: SavedImageElement) -> bool {
+    let element = node(cx, element);
+    element.class_id() == NodeClassId::HTMLImageElement && crate::html::image::restore_image_element(element, saved)
+}
+
+/// Has an img element of a loaded page follow the source elements of its picture element, as its insertion steps would.
+pub fn update_dimension_attribute_source(cx: impl OnMainThread, img: &NodeCell) {
+    let (mut main_thread, img) = main_thread_and_node(cx, img);
+    crate::html::html_image_element::update_dimension_attribute_source(&mut main_thread, img);
+}
+
+/// Whether the insertion of a source element into its picture element was a change for the images of that.
+pub fn is_source_in_picture(cx: impl OnMainThread, element: &NodeCell) -> bool {
+    let element = node(cx, element);
+    element.class_id() == NodeClassId::HTMLSourceElement && element.core().is_source_in_picture()
+}
+
+/// False for an element that is no source element.
+pub fn restore_source_in_picture(cx: impl OnMainThread, element: &NodeCell) -> bool {
+    let element = node(cx, element);
+    let is_source = element.class_id() == NodeClassId::HTMLSourceElement;
+    if is_source {
+        element.replace_is_source_in_picture(true);
+    }
+    is_source
+}
+
+/// Whether the image of an image button or an SVG image element failed to load.
+pub fn image_failed(cx: impl OnMainThread, element: &NodeCell) -> bool {
+    let element = node(cx, element);
+    match element.class_id() {
+        NodeClassId::HTMLInputElement => image_button::image_failed(element),
+        NodeClassId::SVGImageElement => svg_image_element::image_failed(element),
+        _ => false,
+    }
+}
+
+/// Has an image button or an SVG image element say that its image loaded, and not that it failed again. False for others.
+pub fn expect_image_to_fail(cx: impl OnMainThread, element: &NodeCell) -> bool {
+    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    match element.class_id() {
+        NodeClassId::HTMLInputElement => image_button::expect_image_to_fail(&mut main_thread, element),
+        NodeClassId::SVGImageElement => svg_image_element::expect_image_to_fail(&mut main_thread, element),
+        _ => return false,
+    }
+    true
 }
 
 pub fn restore_image(cx: impl OnMainThread, element: &NodeCell, has_had_its_event: bool) {
-    crate::html::image::restore_image(node(cx, element), has_had_its_event);
+    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    match element.class_id() {
+        NodeClassId::HTMLImageElement => crate::html::image::restore_image(element, has_had_its_event),
+        NodeClassId::HTMLInputElement if has_had_its_event => {
+            image_button::load_again_in_silence(&mut main_thread, element);
+        }
+        NodeClassId::SVGImageElement if has_had_its_event => {
+            svg_image_element::load_again_in_silence(&mut main_thread, element);
+        }
+        _ => {}
+    }
 }
 
 /// The [[CryptographicNonce]] of an element if its attribute does not say it.

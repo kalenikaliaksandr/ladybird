@@ -20,7 +20,8 @@ use crate::dom::dispatch::{ERROR, LOAD, fire_an_event};
 use crate::dom::document::is_temporary_document_for_fragment_parsing;
 use crate::dom::document_load_event_delayer::DocumentLoadEventDelayer;
 use crate::dom::element::as_element;
-use crate::dom::node_ref::NodeRef;
+use crate::dom::node_ref::{NodeRef, RawNodeRef};
+use crate::dom::page_snapshot::is_loading_a_page;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::strings::BorrowedString;
 use crate::html::event_loop::task::{TaskSource, queue_an_element_task};
@@ -29,6 +30,7 @@ use crate::html::image::CORS_SETTING_NO_CORS;
 use crate::html::image_hooks::{self, ImageElementFetchEnd};
 use crate::html::image_provider::{
     ElementImage, SharedResourceRequestRef, fetch_image, shared_resource_request_for_url,
+    shared_resource_request_is_pending,
 };
 use crate::stage::MainThread;
 use crate::svg::use_element::{ensure_svg_image_state, svg_image_state};
@@ -53,6 +55,10 @@ pub(crate) struct ImageElementState {
     current_fetch_id: Cell<u64>,
     pending_event: Cell<Option<PendingEvent>>,
     current_event_task_id: Cell<u64>,
+    /// Whether the page had the event for the image before it was saved.
+    loads_again_in_silence: Cell<bool>,
+    /// Whether the event that the page has had is the error event, so that only another one of these is silent.
+    had_failed: Cell<bool>,
 }
 
 // SAFETY: Visits the image in place. The other fields hold no cells, as the delayer holds its document weakly.
@@ -66,6 +72,28 @@ unsafe impl Trace for ImageElementState {
 /// The shared resource request of the image that `image` shows, if it has one.
 pub(crate) fn resource_request(image: NodeRef) -> Option<SharedResourceRequestRef> {
     svg_image_state(image)?.image.resource_request()
+}
+
+/// Whether `image` has had the event for its image, if it has an image.
+pub(crate) fn has_had_its_event(image: NodeRef) -> Option<bool> {
+    let state = svg_image_state(image)?;
+    state.image.resource_request()?;
+    Some(state.pending_event.get().is_none() && !shared_resource_request_is_pending(image))
+}
+
+pub(crate) fn load_again_in_silence(main_thread: &mut MainThread<'_>, image: NodeRef) {
+    ensure_svg_image_state(main_thread, image)
+        .loads_again_in_silence
+        .set(true);
+}
+
+pub(crate) fn image_failed(image: NodeRef) -> bool {
+    has_had_its_event(image) == Some(true)
+        && resource_request(image).is_some_and(|request| request.image_data().is_none())
+}
+
+pub(crate) fn expect_image_to_fail(main_thread: &mut MainThread<'_>, image: NodeRef) {
+    ensure_svg_image_state(main_thread, image).had_failed.set(true);
 }
 
 pub(crate) fn finalize(image: NodeRef) {
@@ -124,6 +152,9 @@ fn process_the_url(main_thread: &mut MainThread<'_>, image: NodeRef, href: Optio
     }
 
     let state = ensure_svg_image_state(main_thread, image);
+    if !is_loading_a_page() {
+        state.loads_again_in_silence.set(false);
+    }
     let url = href.and_then(|href| image.document_object().encoding_parse_url(href.as_units()));
     state.href.replace(url.clone());
     match url {
@@ -246,6 +277,10 @@ fn fire_pending_event(main_thread: &mut MainThread<'_>, image: NodeRef, task_id:
         return;
     }
     state.load_event_delayer.replace(None);
+    let is_event_that_page_has_had = state.had_failed.take() == matches!(event, FetchEvent::Error);
+    if state.loads_again_in_silence.take() && is_event_that_page_has_had {
+        return;
+    }
     let event_type = match event {
         FetchEvent::Load => LOAD,
         FetchEvent::Error => ERROR,

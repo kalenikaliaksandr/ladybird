@@ -59,6 +59,17 @@ impl AnimatedImage {
         self.image.frame_count_and_loop_count()
     }
 
+    pub fn size_of_file(&self) -> usize {
+        self.image.encoded_data_size()
+    }
+
+    /// The file of the image, the durations of its frames in milliseconds, and its loop count.
+    pub fn file(&self) -> Option<(Vec<u8>, Vec<u32>, u32)> {
+        let file = self.image.encoded_data().map_read_only().ok()?.try_to_vec().ok()?;
+        let (frame_durations, loop_count) = self.image.frame_durations_and_loop_count()?;
+        Some((file, frame_durations, loop_count))
+    }
+
     pub fn first_frame(&self) -> &ImageFrameHandle {
         &self.first_frame
     }
