@@ -26,6 +26,8 @@ use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_i
 use crate::bindings::world::{self, BrandedCallContext, StoredValue};
 use crate::fetch::request::RequestCredentials;
 use crate::html::message_port::{MessagePort, StructuredSerializeOptions};
+use crate::snapshot::prelude::*;
+use crate::snapshot::workers::{self, SavedRunningWorker};
 use crate::trusted_types::trusted_script_url::TrustedScriptURLOrUSVString;
 use crate::trusted_types::trusted_type_policy::{
     SCRIPT_SINK_GROUP, TrustedTypeName, TrustedTypeOrString, get_trusted_type_compliant_string,
@@ -93,6 +95,10 @@ impl Worker {
     /// The WorkerAgentParent that runs the worker, until the worker is terminated.
     pub(crate) fn agent(&self) -> Option<CppCell> {
         self.agent.borrow().clone()
+    }
+
+    pub(crate) fn realm(&self) -> Gc<Realm> {
+        self.realm
     }
 
     // https://html.spec.whatwg.org/multipage/workers.html#dom-worker
@@ -221,4 +227,57 @@ pub extern "C" fn web_rust_worker_agent(worker: &InterfaceCell) -> *mut c_void {
         .implementation::<Worker>()
         .agent()
         .map_or(core::ptr::null_mut(), |agent| agent.as_ptr())
+}
+
+/// https://html.spec.whatwg.org/multipage/workers.html#worker
+#[derive(Snapshot)]
+pub(crate) struct SavedWorker {
+    #[snapshot("event target")]
+    event_target: CppEventTarget,
+    #[snapshot("outside port")]
+    outside_port: Ref<MessagePort>,
+    /// None for one that has ended.
+    #[snapshot("running worker")]
+    running_worker: Option<SavedRunningWorker>,
+}
+
+impl SavedInterface for Worker {
+    type Saved = SavedWorker;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            event_target,
+            // NB: That of the record.
+            realm: _,
+            outside_port,
+            agent,
+        } = self;
+        let agent = agent.borrow().clone();
+        SavedWorker {
+            event_target: event_target.clone(),
+            outside_port: *outside_port,
+            running_worker: agent.and_then(|agent| workers::saved_running_worker(writer, &agent)),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        if let Some(running_worker) = saved.running_worker {
+            workers::start_later(saved.outside_port, running_worker);
+        }
+        Ok(Self {
+            event_target: saved.event_target,
+            realm: loader.realm(),
+            outside_port: saved.outside_port,
+            agent: GcRefCell::new(None),
+        })
+    }
+
+    fn after_load(this: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        this.outside_port.set_message_event_target(this.event_target.clone());
+        after_insertion(loader, Stage::Observers, move |loader| {
+            *this.agent.borrow_mut(loader.vm()) = workers::start(loader, this.event_target.cell(), this.outside_port)?;
+            Ok(())
+        });
+        Ok(())
+    }
 }

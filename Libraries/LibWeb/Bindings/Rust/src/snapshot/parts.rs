@@ -635,6 +635,13 @@ fn load_moments(info: &mut DocumentLoadTimingInfo) -> [&mut f64; 7] {
     ]
 }
 
+fn is_document_of_page(writer: &mut Writer<'_>, node: NodeRef) -> bool {
+    page_writer(writer).windows[0]
+        .document
+        .as_ref()
+        .is_some_and(|document| core::ptr::eq(node.cell(), document.cell()))
+}
+
 impl NodePart for DocumentState {
     const NAME: &'static str = "document";
 
@@ -642,7 +649,7 @@ impl NodePart for DocumentState {
         if !node.is_document() || !is_document_of_window(writer, node) {
             return None;
         }
-        let is_of_frame = !core::ptr::eq(node.cell(), page_writer(writer).windows[0].document.cell());
+        let is_of_frame = !is_document_of_page(writer, node);
         let saved = dom_snapshot::saved_document(on_main_thread(writer.vm()), node.cell());
         let focused_area = saved.focused_area.filter(|area| {
             let is_of_user_agent = dom_snapshot::is_user_agent_shadow_root(area.root());

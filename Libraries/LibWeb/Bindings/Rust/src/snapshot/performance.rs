@@ -52,8 +52,7 @@ pub(super) const GROUP: Group = Group {
                         loader.vm(),
                         loader.defer_gc(),
                         saved,
-                    );
-                    Ok(())
+                    )
                 });
             }
             Ok(())

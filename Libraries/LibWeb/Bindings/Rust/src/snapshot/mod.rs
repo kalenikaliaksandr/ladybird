@@ -30,14 +30,17 @@ mod groups;
 pub(crate) mod interfaces;
 mod leftovers;
 mod media;
+pub(crate) mod messages;
 pub(crate) mod nodes;
 mod observers;
 pub(crate) mod parts;
 mod performance;
+pub(crate) mod service_workers;
 mod small_objects;
 mod styles;
 mod views;
 mod window;
+pub(crate) mod workers;
 mod wrappers;
 
 use core::cell::RefCell;
@@ -83,7 +86,8 @@ struct PageWindow {
     realm: Gc<Realm>,
     /// The realm that the window's realm is compared with: the one of the same window in a world of its own.
     new_realm: Gc<Realm>,
-    document: CppDocument,
+    /// None for the realm of a worker, which is a file of its own.
+    document: Option<CppDocument>,
 }
 
 /// What this module keeps while a page is written.
@@ -108,7 +112,8 @@ pub(crate) fn note_loss(what: &'static str) {
 /// A window that a page is loaded into.
 struct LoadedWindow {
     realm: Gc<Realm>,
-    document: CppDocument,
+    /// None for the realm of a worker.
+    document: Option<CppDocument>,
     /// The iframe element that the window is in, for the window of a frame.
     frame: Option<NodeRef>,
 }
@@ -151,6 +156,13 @@ thread_local! {
 /// Whether the realm that is being made has to have all that the realm of a page has, although it is of another world.
 pub(crate) fn is_making_realm_to_compare_with() -> bool {
     IS_MAKING_REALM_TO_COMPARE_WITH.get()
+}
+
+fn while_making_realm_to_compare_with<R>(make: impl FnOnce() -> R) -> R {
+    IS_MAKING_REALM_TO_COMPARE_WITH.set(true);
+    let realm = make();
+    IS_MAKING_REALM_TO_COMPARE_WITH.set(false);
+    realm
 }
 
 pub(crate) fn page_writer<'a, 'during>(writer: &'a mut Writer<'during>) -> &'a mut PageWriter<'during> {
@@ -204,7 +216,11 @@ pub(crate) fn once_loaded(loader: &mut Loader<'_>, steps: impl FnOnce(&Vm) + 'st
 pub(crate) fn document_of_page(loader: &mut Loader<'_>) -> CppDocument {
     let realm = loader.realm();
     let window = page_loader(loader).windows.iter().find(|window| window.realm == realm);
-    window.expect("every realm of a page has a window").document.clone()
+    let window = window.expect("every realm of a page has a window");
+    window
+        .document
+        .clone()
+        .expect("only a window has what asks for its document")
 }
 
 /// The iframe element that has the window with the number of a realm.
@@ -221,7 +237,7 @@ fn new_realm_for(writer: &mut Writer<'_>, realm: Gc<Realm>) -> Gc<Realm> {
 /// The document of the window with the realm.
 fn document_for(writer: &mut Writer<'_>, realm: Gc<Realm>) -> Option<CppDocument> {
     let window = page_writer(writer).windows.iter().find(|window| window.realm == realm);
-    window.map(|window| window.document.clone())
+    window?.document.clone()
 }
 
 fn realm_of_document(document: NodeRef) -> Gc<Realm> {
@@ -268,7 +284,7 @@ fn add_realm(writer: &mut Writer<'_>, realm: Gc<Realm>) -> Option<Gc<Realm>> {
     page_writer(writer).windows.push(PageWindow {
         realm,
         new_realm,
-        document,
+        document: Some(document),
     });
     Some(new_realm)
 }
@@ -325,7 +341,7 @@ fn make_realm(loader: &mut Loader<'_>) -> Result<Gc<Realm>, Refusal> {
     let parent = page_loader(loader)
         .windows
         .get(parent)
-        .map(|window| window.document.clone());
+        .and_then(|window| window.document.clone());
     let parent = parent.ok_or_else(|| Refusal::damaged("a frame comes before the document that it is in"))?;
     let (frame, document) =
         dom_snapshot::make_frame(on_main_thread(loader.vm()), parent.cell(), name.as_ref(), is_gone);
@@ -333,7 +349,7 @@ fn make_realm(loader: &mut Loader<'_>) -> Result<Gc<Realm>, Refusal> {
     page_loader(loader).windows.push(LoadedWindow {
         realm,
         // SAFETY: The document is live.
-        document: unsafe { CppDocument::from_raw(cell_of(document.cell()).as_ptr().cast()) },
+        document: Some(unsafe { CppDocument::from_raw(cell_of(document.cell()).as_ptr().cast()) }),
         frame: (!is_gone).then_some(frame),
     });
     Ok(realm)
@@ -346,11 +362,8 @@ fn world_to_compare_with() -> ak::Utf16String {
 fn make_realm_to_compare_with(vm: &Vm, realm: Gc<Realm>) -> Gc<Realm> {
     let world = extension_world(vm, &world_to_compare_with());
     let window_cell = wrappable_of(&realm.global_object()).expect("the global object of a window wraps it");
-    IS_MAKING_REALM_TO_COMPARE_WITH.set(true);
     // SAFETY: The window is live.
-    let realm = unsafe { realm_of_world_for_window(vm, world, window_cell) };
-    IS_MAKING_REALM_TO_COMPARE_WITH.set(false);
-    realm
+    while_making_realm_to_compare_with(|| unsafe { realm_of_world_for_window(vm, world, window_cell) })
 }
 
 static EMBEDDER: Embedder = Embedder {
@@ -364,15 +377,15 @@ static EMBEDDER: Embedder = Embedder {
     describe_realm,
     make_realm,
     start_loading: |loader| {
-        let document = DOCUMENT_TO_LOAD_INTO
-            .take()
-            .expect("load_page() says which document the page is loaded into");
+        if window::is_worker(loader.realm()) {
+            workers::check_kinds(loader)?;
+        }
         let defer_gc = loader.defer_gc();
         let state = PageLoader {
             _defer_gc: defer_gc,
             windows: vec![LoadedWindow {
                 realm: loader.realm(),
-                document,
+                document: DOCUMENT_TO_LOAD_INTO.take(),
                 frame: None,
             }],
             nodes: nodes::NodeLoader::default(),
@@ -401,9 +414,13 @@ static EMBEDDER: Embedder = Embedder {
         let css_animations = core::mem::take(&mut page_loader(loader).css_animations);
         if !css_animations.is_empty() {
             // NB: The style of the elements makes the animations. A frame has its size from the document around it.
-            for window in &page_loader(loader).windows {
+            for document in page_loader(loader)
+                .windows
+                .iter()
+                .filter_map(|window| window.document.as_ref())
+            {
                 // SAFETY: The document is live.
-                unsafe { web_page_snapshot_update_layout(window.document.as_ptr()) };
+                unsafe { web_page_snapshot_update_layout(document.as_ptr()) };
             }
             for (element, saved) in css_animations {
                 restore_css_animations(on_main_thread(loader.vm()), element.cell(), &saved);
@@ -419,6 +436,7 @@ static CLASSIC_SCRIPT: Kind = kind_by_hand::<crate::html::scripts::ClassicScript
 static MODULE_SCRIPT: Kind = kind_by_hand::<crate::html::scripts::ModuleScriptKind>();
 static WINDOW_PROXY: Kind = kind_by_hand::<wrappers::WindowProxyKind>();
 static WRAPPER: Kind = kind_by_hand::<wrappers::WrapperKind>();
+static WORKER_GLOBAL_SCOPE: Kind = kind_by_hand::<workers::WorkerGlobalScopeKind>();
 
 pub(crate) use nodes::{as_node, cell_of};
 
@@ -428,7 +446,7 @@ fn all_kinds() -> Vec<&'static Kind> {
     kinds.extend(interfaces::interfaces().map(|interface| &interface.kind));
     kinds.extend(crate::bindings::waiting_steps::KINDS_OF_STEPS.iter().flatten());
     kinds.extend(crate::bindings::promise::KINDS_OF_WAITING_CELLS);
-    kinds.extend([&WINDOW_PROXY, &WRAPPER]);
+    kinds.extend([&WINDOW_PROXY, &WRAPPER, &WORKER_GLOBAL_SCOPE]);
     kinds
 }
 
@@ -448,7 +466,10 @@ fn decide(writer: &mut Writer<'_>, cell: Gc<CellHeader>) -> EmbedderDecision {
         return wrappers::decide(writer, object);
     }
     if Some(cell) == window::cell_of(writer.realm()) {
-        return EmbedderDecision::Kind(&WINDOW);
+        return EmbedderDecision::Kind(match window::is_worker(writer.realm()) {
+            true => &WORKER_GLOBAL_SCOPE,
+            false => &WINDOW,
+        });
     }
     if let Some(steps) = crate::bindings::promise::kind_of_waiting_cell(cell) {
         return match steps {
@@ -497,7 +518,7 @@ pub(crate) fn write_page(vm: &Vm, document: &CppDocument) -> Result<Vec<u8>, Vec
     }
     let new_realm = make_realm_to_compare_with(vm, realm);
     // NB: Getters of the new realm say what is found by which way.
-    with_temporary_execution_context(new_realm, || {
+    let write = || {
         snapshot::write_realm_with(
             vm,
             realm,
@@ -507,7 +528,7 @@ pub(crate) fn write_page(vm: &Vm, document: &CppDocument) -> Result<Vec<u8>, Vec
                 let windows = defer_gc.cover(vec![PageWindow {
                     realm,
                     new_realm,
-                    document: document.clone(),
+                    document: Some(document.clone()),
                 }]);
                 writer.js_mut().embedder_state = Kept::new::<PageWriter<'static>>(defer_gc, PageWriter { windows });
                 add_roots_of_window(writer, realm);
@@ -517,16 +538,23 @@ pub(crate) fn write_page(vm: &Vm, document: &CppDocument) -> Result<Vec<u8>, Vec
                 }
             },
             |writer| {
+                workers::check_page(writer);
                 leftovers::refuse_what_nobody_decided_about(writer);
-                // NB: Another save must not compare the page with realms that this one had a look at.
-                let world = extension_world(vm, &world_to_compare_with());
-                for window in page_writer(writer).windows.iter() {
-                    forget_realm_of_world(vm, window.realm, world);
-                }
-                forget_extension_world(vm, &world_to_compare_with());
+                forget_realms_to_compare_with(writer);
             },
         )
-    })
+    };
+    workers::while_workers_rest(vm, realm, || with_temporary_execution_context(new_realm, write))
+}
+
+/// Another save must not compare the page with realms that this one had a look at.
+fn forget_realms_to_compare_with(writer: &mut Writer<'_>) {
+    let vm = writer.vm();
+    let world = extension_world(vm, &world_to_compare_with());
+    for window in page_writer(writer).windows.iter() {
+        forget_realm_of_world(vm, window.realm, world);
+    }
+    forget_extension_world(vm, &world_to_compare_with());
 }
 
 /// Loads a page into the document, which is empty and has a realm in which no script ran.
@@ -534,18 +562,34 @@ pub(crate) fn load_page(vm: &Vm, document: &CppDocument, file: &[u8]) -> Result<
     snapshot::set_embedder(&EMBEDDER);
     let realm = document.relevant_settings_object().realm();
     DOCUMENT_TO_LOAD_INTO.set(Some(document.clone()));
-    with_temporary_execution_context(realm, || {
-        // NB: The steps can have cells that nothing else keeps alive, so the deferral lasts until they ran.
-        DeferGc::scope(vm, |defer_gc| {
-            let mut state =
-                dom_snapshot::while_loading_a_page(|| snapshot::load_realm_with(vm, defer_gc, realm, file))?;
-            let state = state.get_mut::<PageLoader<'static>>().expect("a page was loaded");
-            for steps in core::mem::take(&mut state.once_loaded) {
-                steps(vm);
-            }
-            Ok(())
-        })
+    // NB: The steps can have cells that nothing else keeps alive, so the deferral lasts until they ran.
+    DeferGc::scope(vm, |defer_gc| {
+        let state = workers::load_page_with_workers(|| load_agent(vm, defer_gc, realm, file))?;
+        run_steps_once_loaded(vm, realm, state);
+        Ok(())
     })
+}
+
+/// Loads the file of a page or a worker into its realm, and returns what run_steps_once_loaded() goes on with.
+fn load_agent<'a>(
+    vm: &'a Vm,
+    defer_gc: &'a DeferGc<'a>,
+    realm: Gc<Realm>,
+    file: &'a [u8],
+) -> Result<Kept<'a>, Vec<Refusal>> {
+    with_temporary_execution_context(realm, || {
+        dom_snapshot::while_loading_a_page(|| snapshot::load_realm_with(vm, defer_gc, realm, file))
+    })
+}
+
+/// Runs what records of the agent asked once_loaded() for.
+fn run_steps_once_loaded(vm: &Vm, realm: Gc<Realm>, mut state: Kept<'_>) {
+    let state = state.get_mut::<PageLoader<'static>>().expect("an agent was loaded");
+    with_temporary_execution_context(realm, || {
+        for steps in core::mem::take(&mut state.once_loaded) {
+            steps(vm);
+        }
+    });
 }
 
 pub(crate) fn to_utf8(string: &ak::Utf16String) -> String {
@@ -576,7 +620,7 @@ pub unsafe extern "C" fn web_page_snapshot_save(
         Err(refusals) if !is_last_try && refusals.iter().any(is_busy) => return false,
         Err(refusals) => format!("refused in {elapsed:.1} ms\n{}", list_of(refusals)),
         Ok(_) if response_of(&document).is_none() => "refused\nthe response of the document is not known\n".to_string(),
-        Ok(body) => match write_file(&path, body, &response_of(&document).unwrap_or_default()) {
+        Ok(body) => match write_file(&path, body, &response_to_load_with(&document)) {
             Ok(()) => {
                 let losses = LOSSES
                     .take()
@@ -627,15 +671,32 @@ const HEADERS_THAT_ARE_DONE: &[&str] = &[
     "www-authenticate",
 ];
 
+/// The line that has the browser process give the loaded page a service worker that controls it. No header has no name.
+const CONTROLLED_BY_SERVICE_WORKER: &str = ":controlled by a service worker\n";
+
+pub(crate) fn is_done_header(name: &[u8]) -> bool {
+    HEADERS_THAT_ARE_DONE.contains(&String::from_utf8_lossy(name).to_ascii_lowercase().as_str())
+}
+
 pub(crate) fn remember_response(document: &CppDocument, status: u16, headers: &[libhttp_rust::header::Header]) {
     let mut lines = format!("{status}\n");
     for header in headers {
         let name = String::from_utf8_lossy(&header.name);
-        if !HEADERS_THAT_ARE_DONE.contains(&name.to_ascii_lowercase().as_str()) {
+        if !is_done_header(&header.name) {
             lines += &format!("{name}:{}\n", String::from_utf8_lossy(&header.value));
         }
     }
     RESPONSES.with_borrow_mut(|responses| responses.insert(document.as_ptr() as usize, lines));
+}
+
+/// The response of a document as the browser process gives it to the page that is loaded.
+fn response_to_load_with(document: &CppDocument) -> String {
+    let controlled = if service_workers::has_controller(document) {
+        CONTROLLED_BY_SERVICE_WORKER
+    } else {
+        ""
+    };
+    response_of(document).unwrap_or_default() + controlled
 }
 
 fn response_of(document: &CppDocument) -> Option<String> {
@@ -644,6 +705,10 @@ fn response_of(document: &CppDocument) -> Option<String> {
 
 /// What a refusal says that another try a little later may not.
 const IS_BUSY: &[&str] = &[
+    workers::BROADCAST_IS_ON_ITS_WAY,
+    workers::EVENT_IS_WAITING,
+    workers::WORKER_IS_BUSY,
+    service_workers::REQUEST_IS_UNDER_WAY,
     ": is under way",
     "DocumentLoads",
     "ElementResourceLoads",
@@ -653,6 +718,9 @@ const IS_BUSY: &[&str] = &[
     "a CSS transition that is under way",
     "a task that is still to run",
     "are still to be delivered",
+    "is still to be delivered",
+    "of IndexedDB that is under way",
+    "of a service worker on its way",
     "is about to load",
 ];
 

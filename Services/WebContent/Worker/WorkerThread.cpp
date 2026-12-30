@@ -126,13 +126,13 @@ ErrorOr<void> start_worker_thread(IPC::ChannelEnd<WebWorkerServerEndpoint> worke
     return start_thread(move(worker_end), agent_type, nullptr);
 }
 
-ErrorOr<StartedDedicatedWorkerThread> start_dedicated_worker_thread(Web::HTML::WorkerAgentOwnerToken owner_token, Optional<Web::CompositorContextId> display_tick_context_id)
+ErrorOr<StartedDedicatedWorkerThread> start_dedicated_worker_thread(Web::HTML::WorkerAgentOwnerToken owner_token, Optional<Web::CompositorContextId> display_tick_context_id, Web::HTML::PageSnapshotMeeting saved_worker)
 {
     if (s_worker_thread_count >= Web::HTML::maximum_worker_count)
         return Error::from_string_literal("This process already runs as many workers as it may");
 
     auto channel = TRY((IPC::create_channel<WebWorkerServerEndpoint, WebWorkerClientEndpoint>()));
-    auto link = DedicatedWorkerThreadLink::create(owner_token, display_tick_context_id);
+    auto link = DedicatedWorkerThreadLink::create(owner_token, display_tick_context_id, move(saved_worker));
     TRY(start_thread(move(channel.first), Web::HTML::AgentType::DedicatedWorker, link));
     return StartedDedicatedWorkerThread { move(link), move(channel.second) };
 }

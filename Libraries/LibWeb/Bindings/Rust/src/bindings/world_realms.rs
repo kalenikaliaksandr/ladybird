@@ -21,7 +21,9 @@ use libjs_rust::api::{EmbedderCell, Gc, Realm, Trace, Vm, wrappable_of};
 use libweb_rust::dom::bindings::{self as dom_bindings, EventTargetCell};
 use libweb_rust::html::environments::CrossOriginIsolationMode;
 
+use crate::bindings::environment_settings_object::settings_object_of_realm;
 use crate::bindings::global_object::CppWindow;
+use crate::bindings::intrinsics::initialize_global_object;
 use crate::bindings::realm_data::realm_data;
 use crate::bindings::wrapper::main_world_wrapper;
 use crate::bindings::wrapper_world::WrapperWorld;
@@ -135,6 +137,35 @@ unsafe fn create_a_realm_of_world_for_window(
     initialize_window_web_interfaces(realm);
     follow_window_of_global_this_value(vm, realm);
     execution_context
+}
+
+/// The realm that the worker whose principal realm it is has in the world, a world other than the main one, which this
+/// creates if the worker has none. No script of a browser extension runs there: it is for page snapshots to compare with.
+pub(crate) fn realm_of_world_for_worker(vm: &Vm, world: WrapperWorld, principal_realm: Gc<Realm>) -> Gc<Realm> {
+    if let Some(execution_context) = find_world_realm(vm, principal_realm, world) {
+        return execution_context.realm();
+    }
+    let settings_object = settings_object_of_realm(vm, principal_realm);
+    let global_scope = wrappable_of(&principal_realm.global_object()).expect("the global object of a worker wraps it");
+    // SAFETY: The realm keeps the global scope alive.
+    let execution_context = unsafe {
+        create_a_new_javascript_realm(
+            vm,
+            settings_object.core().agent_cluster_cross_origin_isolation_mode() == CrossOriginIsolationMode::None,
+            global_scope,
+            None,
+        )
+    };
+    set_host_defined_of_new_realm(vm, execution_context, &settings_object, world);
+    realm_data(vm, principal_realm)
+        .world_realms
+        .borrow_mut(vm)
+        .push(WorldRealm {
+            world,
+            execution_context,
+        });
+    initialize_global_object(vm, execution_context.realm());
+    execution_context.realm()
 }
 
 /// The realm execution context, a RealmExecutionContext cell, of the realm that the Window, given as its

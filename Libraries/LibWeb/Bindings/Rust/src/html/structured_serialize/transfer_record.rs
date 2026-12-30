@@ -93,6 +93,25 @@ pub(crate) struct PortMessage {
 }
 
 impl PortMessage {
+    pub(crate) fn of_bytes(bytes: Vec<u8>) -> Self {
+        let mut message = Self::default();
+        message.bytes = bytes;
+        message
+    }
+
+    /// The bytes of the message, if they are all that it is: it transfers nothing and shares nothing.
+    pub(crate) fn only_bytes(&self) -> Option<&[u8]> {
+        let Self {
+            bytes,
+            data_holders,
+            shared_memory,
+            shared_bytes,
+            shared_store_pin,
+        } = self;
+        (data_holders.is_empty() && shared_memory.is_empty() && shared_bytes.is_empty() && shared_store_pin.is_none())
+            .then_some(bytes)
+    }
+
     pub(crate) fn encode_into(mut self, encoder: &mut Encoder) -> Result<(), EncodeError> {
         encoder.encode(self.bytes.as_slice())?;
         encoder.encode_owned(core::mem::take(&mut self.data_holders))?;
@@ -193,6 +212,24 @@ impl Drop for PortMessage {
 }
 
 impl TransferRecord {
+    /// The bytes of the record, if they are all that it is, as for PortMessage::only_bytes().
+    pub(crate) fn only_bytes(&self) -> Option<Vec<u8>> {
+        let serialized = self.serialized.borrow();
+        let MessageRecord {
+            bytes,
+            shared_array_buffers,
+            shared_memory,
+            shared_bytes,
+            shared_store_pin,
+        } = serialized.as_ref()?;
+        (self.data_holders.borrow().is_empty()
+            && shared_array_buffers.is_empty()
+            && shared_memory.is_empty()
+            && shared_bytes.is_empty()
+            && shared_store_pin.is_none())
+        .then(|| bytes.clone())
+    }
+
     pub(crate) fn discard(record: TransferRecordRef) {
         record.serialized.replace(None);
         record.data_holders.borrow_mut().clear();

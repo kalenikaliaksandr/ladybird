@@ -32,7 +32,7 @@ pub(super) fn cell_of(realm: Gc<Realm>) -> Option<Gc<CellHeader>> {
 }
 
 /// Refuses what the realm keeps that has no place in a file yet, unless it is as in a new realm.
-fn check(writer: &mut Writer<'_>, data: &RealmData) {
+pub(super) fn check(writer: &mut Writer<'_>, data: &RealmData) {
     let RealmData {
         wrapper_world: _,
         // NB: The world that page snapshots compare the realm with is one of these.
@@ -69,11 +69,12 @@ fn check(writer: &mut Writer<'_>, data: &RealmData) {
         resolved_module_set: _,
         module_map: _,
         file_system_held_paths: _,
-        service_worker_objects,
-        service_worker_registration_objects,
+        // NB: service_workers.rs has them.
+        service_worker_objects: _,
+        service_worker_registration_objects: _,
         service_worker_container: _,
         service_worker_client_message_queue: _,
-        service_worker_pending_requests,
+        service_worker_pending_requests: _,
     } = data;
     let has_import_map = {
         let import_map = import_map.borrow();
@@ -89,18 +90,6 @@ fn check(writer: &mut Writer<'_>, data: &RealmData) {
             "a rejected promise whose event is still to come",
         ),
         (has_import_map, "an import map"),
-        (
-            !service_worker_objects.borrow().is_empty(),
-            "ServiceWorker: an object of the window",
-        ),
-        (
-            !service_worker_registration_objects.borrow().is_empty(),
-            "ServiceWorkerRegistration: an object of the window",
-        ),
-        (
-            !service_worker_pending_requests.borrow().is_empty(),
-            "a request about service workers that is under way",
-        ),
     ] {
         if is_there {
             writer.refuse(what);
@@ -116,7 +105,7 @@ pub(super) struct WindowPart {
     pub(super) read: fn(&mut Loader<'_>, &Wire) -> Result<(), Refusal>,
 }
 
-fn all_parts() -> impl Iterator<Item = &'static WindowPart> {
+pub(super) fn all_parts() -> impl Iterator<Item = &'static WindowPart> {
     GROUPS.iter().flat_map(|group| group.window_parts)
 }
 
@@ -162,6 +151,10 @@ impl KindByHand for WindowKind {
             .ok_or_else(|| Refusal::damaged("a window has too many fields"))?;
         (part.read)(loader, wire)
     }
+}
+
+pub(super) fn is_worker(realm: Gc<Realm>) -> bool {
+    window_from_global_object(realm.global_object()).is_none()
 }
 
 fn window_of(realm: Gc<Realm>) -> CppWindow {

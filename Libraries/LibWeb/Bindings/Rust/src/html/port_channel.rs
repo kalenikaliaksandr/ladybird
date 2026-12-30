@@ -77,6 +77,14 @@ pub(crate) enum PeerState {
     Transport(TransportHandle),
 }
 
+/// What look() found.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PeerLooksLike {
+    Connected,
+    Gone,
+    InOtherProcess,
+}
+
 /// One end of a channel, which is what a MessagePortTransport or a data holder owns. Dropping it closes the end, and
 /// what the end has sent stays readable for the peer.
 pub(crate) struct PortChannelEnd {
@@ -110,6 +118,30 @@ impl PortChannelEnd {
 
     fn peer_index(&self) -> usize {
         1 - self.index
+    }
+
+    /// What tells the channel apart from others for as long as an end of it is there, and the end from its peer.
+    pub(crate) fn address_of_channel_and_side(&self) -> (usize, usize) {
+        (Arc::as_ptr(&self.sides).addr(), self.index)
+    }
+
+    /// Lends the messages that wait for this end, which stay there, and tells what became of the peer.
+    pub(crate) fn look<R>(&self, steps: impl FnOnce(&VecDeque<PortMessage>, PeerLooksLike) -> R) -> R {
+        let sides = lock(&self.sides);
+        let side = &sides[self.index];
+        let peer = if side.transport.is_some() {
+            PeerLooksLike::InOtherProcess
+        } else if sides[self.peer_index()].is_gone {
+            PeerLooksLike::Gone
+        } else {
+            PeerLooksLike::Connected
+        };
+        steps(&side.queue, peer)
+    }
+
+    /// Has the messages wait for this end, which is new.
+    pub(crate) fn set_queue(&self, messages: Vec<PortMessage>) {
+        lock(&self.sides)[self.index].queue = messages.into();
     }
 
     /// Sets what tells the owner of this end that there is something to read, or nothing for an end on its way to another

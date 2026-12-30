@@ -22,7 +22,6 @@ use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::Ref;
 use crate::html::storage::{SavedStorage, restore_storage, saved_storages};
 use crate::indexed_db::internal::storage::StorageRef;
-use crate::service_worker::service_worker_container::{PendingRequestRef, is_under_way};
 use crate::web_rtc::rtc_error::RTCError;
 use crate::webidl::dom_exception::{AnyDOMException, DOMException};
 use crate::webidl::quota_exceeded_error::QuotaExceededError;
@@ -66,22 +65,11 @@ pub(super) const GROUP: Group = Group {
         // https://w3c.github.io/IndexedDB/#database-interface has the rules for when a connection must not be collected.
         all_of::<crate::indexed_db::idb_database::IDBDatabase>(),
     ],
-    made_again: &[
-        // The steps that read the body of a response for a cache keep the request until they are collected.
-        "ServiceWorkerPendingRequest",
-    ],
-    what_would_be_lost: &[
-        ("IndexedDBStorage", |cell| {
-            // SAFETY: The name is that of the class of the cell.
-            let storage: StorageRef = unsafe { cell.cast_unchecked() };
-            storage.remote().what_is_under_way().map(str::to_string)
-        }),
-        ("ServiceWorkerPendingRequest", |cell| {
-            // SAFETY: As above.
-            let request: PendingRequestRef = unsafe { cell.cast_unchecked() };
-            is_under_way(request).then(|| "a request about service workers that is under way".to_string())
-        }),
-    ],
+    what_would_be_lost: &[("IndexedDBStorage", |cell| {
+        // SAFETY: The name is that of the class of the cell.
+        let storage: StorageRef = unsafe { cell.cast_unchecked() };
+        storage.remote().what_is_under_way().map(str::to_string)
+    })],
     ..NOTHING
 };
 

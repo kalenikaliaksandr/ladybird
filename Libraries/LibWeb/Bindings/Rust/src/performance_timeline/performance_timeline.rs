@@ -597,7 +597,12 @@ impl PerformanceTimeline {
         saved
     }
 
-    pub(crate) fn restore_entries(&self, vm: &Vm, _: &DeferGc<'_>, saved: SavedPerformanceEntries) {
+    pub(crate) fn restore_entries(
+        &self,
+        vm: &Vm,
+        _: &DeferGc<'_>,
+        saved: SavedPerformanceEntries,
+    ) -> Result<(), Refusal> {
         let marks = saved.marks.into_iter().map(AnyPerformanceEntry::PerformanceMark);
         let measures = saved.measures.into_iter().map(AnyPerformanceEntry::PerformanceMeasure);
         let resources = saved
@@ -616,12 +621,25 @@ impl PerformanceTimeline {
             .largest_contentful_paints
             .into_iter()
             .map(AnyPerformanceEntry::LargestContentfulPaint);
-        for entry_type in ["resource", "navigation", "paint", "largest-contentful-paint"] {
-            self.clear_performance_entry_buffer(vm, &Utf16String::from_utf8(entry_type));
+        // NB: A worker supports fewer types than a window, and its file has no entries of the others.
+        let is_supported = |entry_type: &Utf16String| {
+            let map = self.performance_entry_buffer_map.borrow();
+            map.iter().any(|tuple| tuple.entry_type == *entry_type)
+        };
+        for entry_type in ["resource", "navigation", "paint", "largest-contentful-paint"].map(Utf16String::from_utf8) {
+            if is_supported(&entry_type) {
+                self.clear_performance_entry_buffer(vm, &entry_type);
+            }
         }
         let entries = marks.chain(measures).chain(resources).chain(navigations).chain(paints);
         for entry in entries.chain(largest_contentful_paints) {
+            if !is_supported(&entry.entry_type()) {
+                return Err(Refusal::damaged(
+                    "a performance entry of a type that the global does not support",
+                ));
+            }
             self.add_performance_entry(vm, &entry, false);
         }
+        Ok(())
     }
 }

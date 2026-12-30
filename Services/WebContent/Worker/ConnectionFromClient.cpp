@@ -382,6 +382,8 @@ void ConnectionFromClient::start_worker(URL::URL url, Web::HTML::WorkerType type
         return;
 
     m_worker_host = make_ref_counted<WorkerHost>(move(url), type, move(name));
+    if (m_dedicated_worker_thread_link)
+        m_worker_host->set_saved_worker(m_dedicated_worker_thread_link->take_saved_worker());
 
     bool const is_shared = agent_type == Web::HTML::AgentType::SharedWorker;
     VERIFY(is_shared || agent_type == Web::HTML::AgentType::DedicatedWorker);
@@ -701,6 +703,15 @@ Web::HTML::DedicatedWorkerGlobalScope* ConnectionFromClient::dedicated_worker_gl
     if (!m_worker_host)
         return nullptr;
     return as_if<Web::HTML::DedicatedWorkerGlobalScope>(m_worker_host->global_scope().ptr());
+}
+
+void ConnectionFromClient::rest_while_page_is_saved(Web::HTML::PageSnapshotMeeting const& meeting)
+{
+    auto global_scope = m_worker_host ? m_worker_host->global_scope() : nullptr;
+    if (!global_scope || !m_worker_host->script_has_run())
+        meeting.say_that_worker_is_busy();
+    else
+        meeting.rest_while_page_is_saved(*global_scope);
 }
 
 void ConnectionFromClient::display_ticked()

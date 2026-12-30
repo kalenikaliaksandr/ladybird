@@ -11,6 +11,7 @@ use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
+use ak::Utf16String;
 use libjs_rust::api::{Gc, Realm, RecordedCell, Trace, Vm};
 
 use crate::bindings::conversions::UsvString;
@@ -27,6 +28,7 @@ use crate::service_worker::navigation_preload_manager::NavigationPreloadManager;
 use crate::service_worker::service_worker::{ServiceWorker, ServiceWorkerState, get_the_service_worker_object};
 use crate::service_worker::service_worker_container::{ServiceWorkerJobType, schedule_job};
 use crate::service_worker::{LiveObjects, ServiceWorkerDescriptor, ServiceWorkerRegistrationSnapshot};
+use crate::snapshot::prelude::*;
 
 // https://w3c.github.io/ServiceWorker/#enumdef-serviceworkerupdateviacache
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -56,7 +58,9 @@ pub(crate) struct ServiceWorkerRegistration {
     realm: Gc<Realm>,
 
     // https://w3c.github.io/ServiceWorker/#serviceworkerregistration-service-worker-registration
-    id: u64,
+    // NB: That of a saved page may have another one by now.
+    #[gc(untraced)]
+    id: Cell<u64>,
     #[gc(untraced)]
     scope_url: UsvString,
     #[gc(untraced)]
@@ -144,7 +148,7 @@ impl ServiceWorkerRegistration {
         if let Some(manager) = self.navigation_preload.get() {
             return Ok(manager);
         }
-        let manager = NavigationPreloadManager::create(cx.vm(), self.realm, self.id);
+        let manager = NavigationPreloadManager::create(cx.vm(), self.realm, self.id.get());
         self.navigation_preload.set(Some(manager));
         Ok(manager)
     }
@@ -216,7 +220,7 @@ impl ServiceWorkerRegistration {
             Some(&newest_worker.script_url_string()),
             WorkerType::Classic,
             self.update_via_cache.get(),
-            Some(self.id),
+            Some(self.id.get()),
         );
 
         // 9. Return promise.
@@ -254,6 +258,36 @@ impl ServiceWorkerRegistration {
     }
 }
 
+impl ServiceWorkerRegistration {
+    /// Tells the object of a saved page what the registration with its scope is now, or None if there is none.
+    pub(crate) fn registration_is_known(&self, vm: &Vm, registrations: &[ServiceWorkerRegistrationSnapshot]) {
+        let scope_url = self.scope_url.to_utf8();
+        let registration = registrations
+            .iter()
+            .find(|registration| registration.scope_url == scope_url);
+        if let Some(registration) = registration {
+            self.id.set(registration.id);
+            self.update_via_cache.set(registration.update_via_cache);
+        }
+        for (attribute, worker) in [
+            (
+                &self.installing,
+                registration.and_then(|registration| registration.installing_worker.as_ref()),
+            ),
+            (
+                &self.waiting,
+                registration.and_then(|registration| registration.waiting_worker.as_ref()),
+            ),
+            (
+                &self.active,
+                registration.and_then(|registration| registration.active_worker.as_ref()),
+            ),
+        ] {
+            attribute.set(worker.map(|worker| get_the_service_worker_object(vm, self.realm, worker)));
+        }
+    }
+}
+
 // https://w3c.github.io/ServiceWorker/#update-registration-state-algorithm
 pub(crate) fn service_worker_registration_state_changed(
     vm: &Vm,
@@ -269,7 +303,7 @@ pub(crate) fn service_worker_registration_state_changed(
     // NB: The waiting and active attributes are set in the same way.
     let objects = REGISTRATION_OBJECTS.with_borrow(|objects| {
         objects.matching(vm, |object| {
-            settings_object_of_realm(vm, object.realm).realm() == realm && object.id == registration_id
+            settings_object_of_realm(vm, object.realm).realm() == realm && object.id.get() == registration_id
         })
     });
     for registration_object in objects.values().iter() {
@@ -293,7 +327,7 @@ pub(crate) fn service_worker_registration_update_via_cache_changed(
 ) {
     let objects = REGISTRATION_OBJECTS.with_borrow(|objects| {
         objects.matching(vm, |object| {
-            settings_object_of_realm(vm, object.realm).realm() == realm && object.id == registration_id
+            settings_object_of_realm(vm, object.realm).realm() == realm && object.id.get() == registration_id
         })
     });
     for registration_object in objects.values().iter() {
@@ -310,7 +344,7 @@ pub(crate) fn service_worker_update_found(vm: &Vm, realm: Gc<Realm>, registratio
     //    worker registration is registration.
     let objects = REGISTRATION_OBJECTS.with_borrow(|objects| {
         objects.matching(vm, |object| {
-            settings_object_of_realm(vm, object.realm).realm() == realm && object.id == registration_id
+            settings_object_of_realm(vm, object.realm).realm() == realm && object.id.get() == registration_id
         })
     });
 
@@ -334,7 +368,7 @@ pub(crate) fn get_the_service_worker_registration_object(
         .service_worker_registration_objects
         .borrow()
         .iter()
-        .find(|object| object.id == registration.id)
+        .find(|object| object.id.get() == registration.id && object.scope_url.to_utf8() == registration.scope_url)
     {
         // NB: A register or update job can have changed the registration's update via cache mode.
         registration_object.update_via_cache.set(registration.update_via_cache);
@@ -352,7 +386,7 @@ pub(crate) fn get_the_service_worker_registration_object(
     let registration_object = allocate(vm, |_| ServiceWorkerRegistration {
         event_target: CppEventTarget::new(),
         realm,
-        id: registration.id,
+        id: Cell::new(registration.id),
         scope_url: UsvString::from_utf8(&registration.scope_url),
         update_via_cache: Cell::new(registration.update_via_cache),
         installing: RecordedCell::new(None),
@@ -392,4 +426,80 @@ pub(crate) fn get_the_service_worker_registration_object(
 
     // 3. Return objectMap[registration].
     registration_object
+}
+
+named_values!(ServiceWorkerUpdateViaCache {
+    ServiceWorkerUpdateViaCache::Imports => "imports",
+    ServiceWorkerUpdateViaCache::All => "all",
+    ServiceWorkerUpdateViaCache::None => "none",
+});
+
+/// https://w3c.github.io/ServiceWorker/#serviceworkerregistration-interface
+#[derive(Snapshot)]
+pub(crate) struct SavedServiceWorkerRegistration {
+    #[snapshot("event target")]
+    event_target: CppEventTarget,
+    /// The number that the browser has for the service worker registration in its store.
+    #[snapshot("id")]
+    id: u64,
+    #[snapshot("scope url")]
+    scope_url: Utf16String,
+    #[snapshot("update via cache mode")]
+    update_via_cache: ServiceWorkerUpdateViaCache,
+    #[snapshot("installing")]
+    installing: Option<Ref<ServiceWorker>>,
+    #[snapshot("waiting")]
+    waiting: Option<Ref<ServiceWorker>>,
+    #[snapshot("active")]
+    active: Option<Ref<ServiceWorker>>,
+}
+
+impl SavedInterface for ServiceWorkerRegistration {
+    type Saved = SavedServiceWorkerRegistration;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            event_target,
+            // NB: That of the record.
+            realm: _,
+            id,
+            scope_url,
+            update_via_cache,
+            installing,
+            waiting,
+            active,
+            navigation_preload,
+        } = self;
+        if navigation_preload.get().is_some() {
+            writer.refuse("NavigationPreloadManager: one that the page asked for");
+        }
+        SavedServiceWorkerRegistration {
+            event_target: event_target.clone(),
+            id: id.get(),
+            scope_url: scope_url.clone().into(),
+            update_via_cache: update_via_cache.get(),
+            installing: installing.get(),
+            waiting: waiting.get(),
+            active: active.get(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            event_target: saved.event_target,
+            realm: loader.realm(),
+            id: Cell::new(saved.id),
+            scope_url: UsvString::from_utf16_string(&saved.scope_url),
+            update_via_cache: Cell::new(saved.update_via_cache),
+            installing: RecordedCell::new(saved.installing),
+            waiting: RecordedCell::new(saved.waiting),
+            active: RecordedCell::new(saved.active),
+            navigation_preload: RecordedCell::new(None),
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: The record of the window says which objects are in its map.
+        Ok(())
+    }
 }

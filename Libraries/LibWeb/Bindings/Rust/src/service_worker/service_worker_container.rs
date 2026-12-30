@@ -48,6 +48,7 @@ use crate::service_worker::service_worker_registration::{
     ServiceWorkerUpdateViaCache, get_the_service_worker_registration_object,
 };
 use crate::service_worker::{ServiceWorkerDescriptor, ServiceWorkerRegistrationSnapshot};
+use crate::snapshot::prelude::*;
 use crate::trusted_types::trusted_script_url::TrustedScriptURLOrUSVString;
 use crate::trusted_types::trusted_type_policy::{
     SCRIPT_SINK_GROUP, TrustedTypeName, TrustedTypeOrString, get_trusted_type_compliant_string,
@@ -113,6 +114,9 @@ pub(crate) struct ServiceWorkerContainer {
     // https://w3c.github.io/ServiceWorker/#serviceworkercontainer-ready-promise
     // NB: There is a ready promise for each wrapper world that asked for one.
     ready_promises: GcRefCell<Vec<(Gc<Realm>, StoredPromise)>>,
+
+    /// Whether the client is a page that had another controller when it was saved, which it is still to be told.
+    has_other_controller_than_when_saved: Cell<bool>,
 }
 
 impl Wrappable for ServiceWorkerContainer {
@@ -195,6 +199,8 @@ pub(crate) enum ServiceWorkerRequestKind {
     CacheStorageDelete,
     CacheStorageKeys,
     CacheStorageMatch,
+    /// Of a saved page that was loaded, for what became of the objects that it has.
+    NewsOfSavedObjects,
 }
 
 // SAFETY: A kind of request holds no cells.
@@ -314,6 +320,56 @@ impl EmbedderValue for RegistrationLookup {
     const CLASS: &'static EmbedderClass<Self> = &REGISTRATION_LOOKUP_CLASS;
 }
 
+/// https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-active-service-worker
+pub(crate) fn active_service_worker_of(realm: Gc<Realm>) -> Option<ServiceWorkerDescriptor> {
+    unsafe extern "C" fn on_service_worker(ctx: *mut c_void, id: u64, script_url: ak::Span<'_, u8>, state: u8) {
+        // SAFETY: ctx is the service worker below, and LibWeb lends the script URL for the call.
+        unsafe {
+            *ctx.cast::<Option<ServiceWorkerDescriptor>>() = Some(ServiceWorkerDescriptor {
+                id,
+                script_url: String::from_utf8_lossy(script_url.as_slice()).into_owned(),
+                state: ServiceWorkerState::from_u8(state).expect("LibWeb passes a ServiceWorkerState"),
+            });
+        }
+    }
+
+    let mut active_service_worker: Option<ServiceWorkerDescriptor> = None;
+    // SAFETY: The realm is live, and the service worker outlives the call.
+    unsafe {
+        web_service_worker_active_service_worker(
+            settings_object_of_realm(Vm::of_this_thread(), realm).as_ptr(),
+            (&raw mut active_service_worker).cast(),
+            on_service_worker,
+        );
+    }
+    active_service_worker
+}
+
+/// Asks the Hub for the registrations that the objects of a saved page may be about, which take_news() gets.
+pub(crate) fn request_news_of_saved_objects(vm: &Vm, realm: Gc<Realm>) {
+    // NB: Nobody gets the promise.
+    let promise = StoredPromise::create(vm, realm);
+    let callback = add_pending_request(vm, promise, ServiceWorkerRequestKind::NewsOfSavedObjects);
+    // SAFETY: The realm is live.
+    unsafe {
+        web_service_worker_request_registrations(
+            settings_object_of_realm(vm, realm).as_ptr(),
+            callback.as_non_null().cast(),
+            ak::Span::default(),
+        );
+    };
+}
+
+impl ClientMessageQueue {
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled.get()
+    }
+
+    pub(crate) fn has_messages(&self) -> bool {
+        !self.messages.borrow().is_empty()
+    }
+}
+
 impl ServiceWorkerContainer {
     pub(crate) fn of_service_worker_client(vm: &Vm, realm: Gc<Realm>) -> Ref<Self> {
         let data = realm_data(vm, realm);
@@ -324,34 +380,55 @@ impl ServiceWorkerContainer {
             event_target: CppEventTarget::new(),
             realm,
             ready_promises: GcRefCell::new(Vec::new()),
+            has_other_controller_than_when_saved: Cell::new(false),
         })
+    }
+
+    /// The ready promise of the page, if script asked for it.
+    pub(crate) fn saved_ready_promise(&self, writer: &mut Writer<'_>) -> Option<StoredPromise> {
+        let Self {
+            // NB: The record of the window has it.
+            event_target: _,
+            realm,
+            ready_promises,
+            // NB: The request for news is pending until it is told.
+            has_other_controller_than_when_saved: _,
+        } = self;
+        let ready_promises = ready_promises.borrow();
+        if ready_promises.iter().any(|(promise_realm, _)| promise_realm != realm) {
+            writer.refuse("a ready promise of an extension");
+        }
+        ready_promises.first().map(|(_, promise)| *promise)
+    }
+
+    /// Gives the container of a saved page its ready promise, and asks for the registration again if it is pending.
+    pub(crate) fn restore_ready_promise(&self, vm: &Vm, ready_promise: StoredPromise) {
+        self.ready_promises.borrow_mut(vm).push((self.realm, ready_promise));
+        if ready_promise.is_pending() {
+            self.request_ready(vm, ready_promise);
+        }
+    }
+
+    pub(crate) fn note_other_controller_than_when_saved(&self) {
+        self.has_other_controller_than_when_saved.set(true);
+    }
+
+    pub(crate) fn take_other_controller_than_when_saved(&self) -> bool {
+        self.has_other_controller_than_when_saved.take()
+    }
+
+    fn request_ready(&self, vm: &Vm, ready_promise: StoredPromise) {
+        let callback = add_pending_request(vm, ready_promise, ServiceWorkerRequestKind::Ready);
+        let settings_object = settings_object_of_realm(vm, self.realm);
+        // SAFETY: The settings object is live.
+        unsafe { web_service_worker_request_ready(settings_object.as_ptr(), callback.as_non_null().cast()) };
     }
 
     // https://w3c.github.io/ServiceWorker/#navigator-service-worker-controller
     pub(crate) fn controller(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<Ref<ServiceWorker>>> {
-        unsafe extern "C" fn on_service_worker(ctx: *mut c_void, id: u64, script_url: ak::Span<'_, u8>, state: u8) {
-            // SAFETY: ctx is the service worker below, and LibWeb lends the script URL for the call.
-            unsafe {
-                *ctx.cast::<Option<ServiceWorkerDescriptor>>() = Some(ServiceWorkerDescriptor {
-                    id,
-                    script_url: String::from_utf8_lossy(script_url.as_slice()).into_owned(),
-                    state: ServiceWorkerState::from_u8(state).expect("LibWeb passes a ServiceWorkerState"),
-                });
-            }
-        }
-
         // 1. Let client be this's service worker client.
         // 2. If client's active service worker is null, then return null.
-        let mut active_service_worker: Option<ServiceWorkerDescriptor> = None;
-        // SAFETY: The realm is live, and the service worker outlives the call.
-        unsafe {
-            web_service_worker_active_service_worker(
-                settings_object_of_realm(Vm::of_this_thread(), self.realm).as_ptr(),
-                (&raw mut active_service_worker).cast(),
-                on_service_worker,
-            );
-        }
-        let Some(active_service_worker) = active_service_worker else {
+        let Some(active_service_worker) = active_service_worker_of(self.realm) else {
             return Ok(None);
         };
 
@@ -387,10 +464,7 @@ impl ServiceWorkerContainer {
 
         // 3. If readyPromise is pending, run the following substeps in parallel:
         // NB: The Hub runs the substeps once for each new promise, and answers when it can resolve the promise.
-        let callback = add_pending_request(vm, ready_promise, ServiceWorkerRequestKind::Ready);
-        let settings_object = settings_object_of_realm(vm, self.realm);
-        // SAFETY: The settings object is live.
-        unsafe { web_service_worker_request_ready(settings_object.as_ptr(), callback.as_non_null().cast()) };
+        self.request_ready(vm, ready_promise);
 
         // 4. Return readyPromise.
         // NOTE: The returned ready promise will never reject. If it does not resolve in this algorithm, it will
@@ -779,6 +853,9 @@ pub(crate) fn service_worker_registration_lookup_finished(
         lookup,
         |vm, lookup| {
             let realm = lookup.promise.realm();
+            if lookup.kind == ServiceWorkerRequestKind::NewsOfSavedObjects {
+                return crate::snapshot::service_workers::take_news(vm, realm, &lookup.registrations);
+            }
             with_temporary_execution_context_and_callbacks(realm, || resolve_registration_lookup(vm, realm, &lookup));
         },
     );

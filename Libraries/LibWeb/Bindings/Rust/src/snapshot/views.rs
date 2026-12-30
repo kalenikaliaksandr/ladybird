@@ -54,6 +54,8 @@ pub(super) const WAYS_FROM_WINDOW: &[(&str, &[&str])] = &[
     ("BarProp", &["statusbar"]),
     ("BarProp", &["toolbar"]),
     ("External", &["external"]),
+    ("WorkerLocation", &["location"]),
+    ("WorkerNavigator", &["navigator"]),
     ("StorageManager", &["navigator", "storage"]),
     ("UserActivation", &["navigator", "userActivation"]),
     ("PluginArray", &["navigator", "plugins"]),

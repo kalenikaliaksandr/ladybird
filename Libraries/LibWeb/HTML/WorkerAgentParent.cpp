@@ -59,10 +59,10 @@ static Optional<CompositorContextId> display_tick_context_id_of_owner(Bindings::
 
 GC::Ref<WorkerAgentParent> WorkerAgentParent::create(URL::URL url, WorkerOptions const& options, bool extended_lifetime,
     GC::Ptr<MessagePort> outside_port, GC::Ref<EnvironmentSettingsObject> outside_settings,
-    GC::Ref<DOM::EventTarget> worker_event_target, AgentType agent_type)
+    GC::Ref<DOM::EventTarget> worker_event_target, AgentType agent_type, PageSnapshotMeeting saved_worker)
 {
     auto agent = GC::Heap::the().allocate<WorkerAgentParent>(move(url), options, extended_lifetime, outside_port, outside_settings, worker_event_target, agent_type);
-    agent->start();
+    agent->start(move(saved_worker));
     return agent;
 }
 
@@ -80,22 +80,27 @@ WorkerAgentParent::WorkerAgentParent(URL::URL url, WorkerOptions const& options,
 {
 }
 
-void WorkerAgentParent::start()
+void WorkerAgentParent::start(PageSnapshotMeeting saved_worker)
 {
     m_outside_settings->add_owned_worker_agent(*this);
 
-    m_message_port = MessagePort::create(*m_outside_settings);
-    m_message_port->entangle_with(*m_outside_port);
+    Optional<TransferDataEncoder> data_holder;
+    // NB: The ports of a saved worker are entangled already.
+    if (!saved_worker) {
+        auto message_port = MessagePort::create(*m_outside_settings);
+        message_port->entangle_with(*m_outside_port);
 
-    // NB: A dedicated worker always runs in the process of its owner, and the browser process picks that of a shared one.
-    auto [data_holder, parked_end_token] = MUST(m_message_port->transfer_to_worker(*m_outside_settings,
-        m_agent_type == AgentType::DedicatedWorker ? MessagePort::WorkerMayBeInOtherProcess::No : MessagePort::WorkerMayBeInOtherProcess::Yes));
-    m_parked_end_token = parked_end_token;
+        // NB: A dedicated worker always runs in the process of its owner, and the browser process picks that of a shared one.
+        auto transferred_port = MUST(message_port->transfer_to_worker(*m_outside_settings,
+            m_agent_type == AgentType::DedicatedWorker ? MessagePort::WorkerMayBeInOtherProcess::No : MessagePort::WorkerMayBeInOtherProcess::Yes));
+        data_holder.emplace(move(transferred_port.data_holder));
+        m_parked_end_token = transferred_port.parked_end_token;
 
-    // FIXME: Specification says this supposed to happen in step 11 of onComplete handler defined in https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
-    //        but that would require introducing a new IPC message type to communicate this from the worker to its owner,
-    //        so let's do it here for now.
-    m_outside_port->enable();
+        // FIXME: Specification says this supposed to happen in step 11 of onComplete handler defined in https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
+        //        but that would require introducing a new IPC message type to communicate this from the worker to its owner,
+        //        so let's do it here for now.
+        m_outside_port->enable();
+    }
 
     // NB: The browser process runs steps 8 and 9 on its record of outsideSettings.
     WorkerAgentStartRequest request {
@@ -105,7 +110,7 @@ void WorkerAgentParent::start()
         .credentials = m_worker_options.credentials,
         .name = m_worker_options.name.to_utf8(),
         .extended_lifetime = m_extended_lifetime,
-        .outside_port = move(data_holder),
+        .outside_port = data_holder.has_value() ? data_holder.release_value() : TransferDataEncoder {},
         .outside_settings = m_outside_settings->settings_for_the_hub(),
         .owner_token = m_owner_token,
     };
@@ -114,7 +119,7 @@ void WorkerAgentParent::start()
     auto& page_client = m_outside_settings->page().client();
 
     if (m_agent_type == AgentType::DedicatedWorker) {
-        m_dedicated_worker_thread_link = page_client.start_dedicated_worker(move(request), display_tick_context_id_of_owner(m_outside_settings->global_object_impl()));
+        m_dedicated_worker_thread_link = page_client.start_dedicated_worker(move(request), display_tick_context_id_of_owner(m_outside_settings->global_object_impl()), move(saved_worker));
         if (!m_dedicated_worker_thread_link) {
             dispatch_error_event();
             forget_agent();
@@ -267,7 +272,6 @@ void WorkerAgentParent::finalize()
 void WorkerAgentParent::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
-    visitor.visit(m_message_port);
     visitor.visit(m_outside_port);
     visitor.visit(m_outside_settings);
     visitor.visit(m_worker_event_target);

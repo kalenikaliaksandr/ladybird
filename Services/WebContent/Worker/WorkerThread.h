@@ -12,6 +12,7 @@
 #include <AK/Optional.h>
 #include <LibIPC/ChannelEnd.h>
 #include <LibWeb/Forward.h>
+#include <LibWeb/HTML/DedicatedWorkerThreadLink.h>
 #include <LibWebCommon/HTML/WorkerAgentForward.h>
 #include <LibWebCommon/HTML/WorkerTypes.h>
 #include <LibWebCommon/Page/CompositorContextId.h>
@@ -30,7 +31,7 @@ struct StartedDedicatedWorkerThread {
     NonnullRefPtr<Web::HTML::DedicatedWorkerThreadLink> link;
     IPC::ChannelEnd<WebWorkerClientEndpoint> browser_end;
 };
-ErrorOr<StartedDedicatedWorkerThread> start_dedicated_worker_thread(Web::HTML::WorkerAgentOwnerToken, Optional<Web::CompositorContextId> display_tick_context_id);
+ErrorOr<StartedDedicatedWorkerThread> start_dedicated_worker_thread(Web::HTML::WorkerAgentOwnerToken, Optional<Web::CompositorContextId> display_tick_context_id, Web::HTML::PageSnapshotMeeting saved_worker);
 
 // Whether the calling thread is one start_worker_thread() started. This can be asked from a signal handler.
 bool is_worker_thread();

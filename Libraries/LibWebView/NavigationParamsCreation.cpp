@@ -364,7 +364,13 @@ ErrorOr<void> NavigationParamsCreation::create_navigation_params_of_a_saved_page
     auto response = Web::Fetch::Infrastructure::Response::create();
     response->set_url_list({ entry.url });
     response->set_status(lines.first().to_number<u16>().value_or(200));
+    auto has_controller = false;
     for (auto const& line : lines.span().slice(1)) {
+        // NB: No header has no name.
+        if (line.starts_with(':')) {
+            has_controller = true;
+            continue;
+        }
         auto colon = line.find(':');
         if (!colon.has_value())
             return Error::from_string_literal("The response of the saved page is damaged");
@@ -372,6 +378,8 @@ ErrorOr<void> NavigationParamsCreation::create_navigation_params_of_a_saved_page
     }
 
     auto reserved_client = create_a_navigation_reserved_client(m_navigable, entry.url);
+    if (has_controller)
+        m_session->service_worker_registry->control_client_of_saved_page(*reserved_client.context, entry.url);
     auto is_a_non_secure_context = reserved_client.context->is_secure_context == Web::Fetch::Infrastructure::ReservedClientContext::IsSecureContext::No;
     auto response_policy_container = Web::HTML::create_a_policy_container_from_a_fetch_response(*response, {}, is_a_non_secure_context);
     auto sandboxing_flags = target_snapshot_params.sandboxing_flags | response_policy_container->csp_list.csp_derived_sandboxing_flags();

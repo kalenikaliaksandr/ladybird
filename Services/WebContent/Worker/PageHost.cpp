@@ -212,12 +212,12 @@ Optional<Web::FileAPI::SerializedBlobURLEntry> PageHost::page_did_request_blob_u
 }
 
 // A nested worker follows the display that its own worker follows.
-RefPtr<Web::HTML::DedicatedWorkerThreadLink> PageHost::start_dedicated_worker(Web::HTML::WorkerAgentStartRequest&& request, Optional<Web::CompositorContextId>)
+RefPtr<Web::HTML::DedicatedWorkerThreadLink> PageHost::start_dedicated_worker(Web::HTML::WorkerAgentStartRequest&& request, Optional<Web::CompositorContextId>, Web::HTML::PageSnapshotMeeting saved_worker)
 {
     Optional<Web::CompositorContextId> display_tick_context_id;
     if (auto* link = m_client.dedicated_worker_thread_link())
         display_tick_context_id = link->display_tick_context_id();
-    auto started_thread = start_dedicated_worker_thread(request.owner_token, display_tick_context_id);
+    auto started_thread = start_dedicated_worker_thread(request.owner_token, display_tick_context_id, move(saved_worker));
     if (started_thread.is_error()) {
         dbgln("Unable to start a dedicated worker: {}", started_thread.error());
         return {};

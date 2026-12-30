@@ -92,6 +92,9 @@ public:
     void cancel_hub_fetch_event(HubFetchEventId);
 
     void cancel_navigation_preload(HubFetchEventId);
+
+    // Gives the client of a saved page that had a controller the active worker of the registration that matches its URL now.
+    void control_client_of_saved_page(Web::Fetch::Infrastructure::ReservedClientContext const&, URL::URL const&);
     Optional<Web::ServiceWorker::ServiceWorkerControllerMatch> match_reserved_client_of_worker(ServiceWorkerClientEnvironment const&, URL::URL const& url);
     static Optional<Web::ServiceWorker::ServiceWorkerDescriptor> reserved_client_became_window(Web::HTML::EnvironmentId const& reserved_client_id, Web::HTML::EnvironmentId const& window_id);
     static void environment_became_execution_ready(Web::HTML::EnvironmentId const&);

@@ -178,6 +178,13 @@ impl<T: Trace> Wrapped<T> {
     }
 }
 
+impl<T: Trace> Wrapped<T> {
+    /// The object by which script of the main world knows it, if there is one.
+    pub(crate) fn main_world_wrapper(&self) -> Option<Gc<Object>> {
+        self.main_world_wrapper.get().map(Gc::upcast)
+    }
+}
+
 /// Runs `fill`, which gives the cell of an object of a page snapshot its value. Script of the page may know the object
 /// already by a wrapper, which was made before the object had a value, and so without the EventTarget that it owns.
 pub(crate) fn fill_object_of_snapshot<T: Interface, E>(

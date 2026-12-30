@@ -433,6 +433,10 @@ impl StoredPromise {
         cx.operation_promise(promise_object(self.0))
     }
 
+    pub(crate) fn is_pending(self) -> bool {
+        promise_object(self.0).state() == raw::PromiseState::Pending
+    }
+
     /// The realm of the promise, which its reactions run in.
     pub(crate) fn realm(self) -> Gc<raw::Realm> {
         promise_realm(self.0)

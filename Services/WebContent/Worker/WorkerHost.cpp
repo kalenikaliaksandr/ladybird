@@ -148,11 +148,57 @@ static void process_main_script_response(GC::Ref<Web::HTML::WorkerGlobalScope> w
     process_custom_fetch_response->function()(response, body_bytes);
 }
 
+void WorkerHost::run_saved_worker(GC::Ref<Web::Page> page, Web::HTML::RemoteEnvironmentSettings const& outside_settings)
+{
+    GC::Ref const worker_global_scope { *m_worker_global_scope };
+    GC::Ref const inside_settings { *m_inside_settings };
+    auto saved_worker = m_saved_worker.saved_worker();
+
+    worker_global_scope->set_url(saved_worker.url);
+    inside_settings->set_creation_url(saved_worker.url);
+    auto response = response_from_worker_script_response({ .url = saved_worker.url, .status = saved_worker.status, .header_list = move(saved_worker.header_list), .body = {} });
+    auto ignore_script = GC::create_function(GC::Heap::the(), [](GC::Ref<Web::Fetch::Infrastructure::ResponseView>, Web::Fetch::Infrastructure::FetchAlgorithms::BodyBytes) { });
+    process_main_script_response(worker_global_scope, inside_settings, outside_settings, false, false, ignore_script, response, Empty {});
+
+    inside_settings->set_execution_ready(true);
+    as<WebWorker::PageHost>(page->client()).did_set_execution_ready_flag(inside_settings->creation_url());
+
+    if (!saved_worker.has_own_controller) {
+        load_saved_worker(page);
+        return;
+    }
+    // NB: The fetch of its script would find the service worker otherwise.
+    auto on_match = GC::create_function(GC::Heap::the(), GC::captures(RefPtr<WorkerHost> { *this }, page), [](auto& self, auto& page, Optional<Web::ServiceWorker::ServiceWorkerControllerMatch> match) {
+        if (!self->m_inside_settings)
+            return;
+        if (match.has_value())
+            self->m_inside_settings->active_service_worker = move(match->active_worker);
+        self->load_saved_worker(page);
+    });
+    (void)page->client().page_did_request_service_worker_match(inside_settings->id(), saved_worker.url, on_match);
+}
+
+void WorkerHost::load_saved_worker(GC::Ref<Web::Page> page)
+{
+    // NB: This waits until all of the page is loaded, and is false if the page is not.
+    if (!m_saved_worker.load_saved_worker(*m_worker_global_scope)) {
+        terminate();
+        return;
+    }
+    m_saved_worker = {};
+    notify_script_ran();
+    as<WebWorker::PageHost>(page->client()).did_finish_loading_worker_script();
+    m_inside_settings->responsible_event_loop().schedule();
+}
+
 // https://whatpr.org/html/12837/workers.html#run-a-worker-from-a-main-script-response
 void WorkerHost::run(GC::Ref<Web::Page> page, Web::HTML::TransferDataEncoder message_port_data, Web::HTML::SerializedEnvironmentSettingsObject const& outside_settings_snapshot, Web::HTML::RequestCredentials credentials, bool is_shared, URL::Origin origin, Web::HTML::EnvironmentId environment_id, bool has_process_to_itself, Web::HighResolutionTime::DOMHighResTimeStamp unsafe_worker_creation_time, Optional<Web::ServiceWorker::ServiceWorkerDescriptor> active_service_worker, Optional<MainScriptResponse> script_response)
 {
     // 1. Let is shared be true if worker is a SharedWorker object, and false otherwise.
     m_is_shared = is_shared;
+
+    if (m_saved_worker)
+        unsafe_worker_creation_time = m_saved_worker.saved_worker().unsafe_worker_creation_time;
 
     // 2. Let owner be the relevant owner to add given outside settings.
     auto owner = relevant_owner_to_add(outside_settings_snapshot);
@@ -222,6 +268,11 @@ void WorkerHost::run(GC::Ref<Web::Page> page, Web::HTML::TransferDataEncoder mes
     //         call importScripts().
     else {
         worker_global_scope->set_type(m_type);
+    }
+
+    if (m_saved_worker) {
+        run_saved_worker(page, outside_settings);
+        return;
     }
 
     // 11. Let destination be "sharedworker" if is shared is true, and "worker" otherwise.

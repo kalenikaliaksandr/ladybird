@@ -14,15 +14,16 @@
 
 namespace WebWorker {
 
-NonnullRefPtr<DedicatedWorkerThreadLink> DedicatedWorkerThreadLink::create(Web::HTML::WorkerAgentOwnerToken owner_token, Optional<Web::CompositorContextId> display_tick_context_id)
+NonnullRefPtr<DedicatedWorkerThreadLink> DedicatedWorkerThreadLink::create(Web::HTML::WorkerAgentOwnerToken owner_token, Optional<Web::CompositorContextId> display_tick_context_id, Web::HTML::PageSnapshotMeeting saved_worker)
 {
-    return adopt_ref(*new DedicatedWorkerThreadLink(owner_token, display_tick_context_id));
+    return adopt_ref(*new DedicatedWorkerThreadLink(owner_token, display_tick_context_id, move(saved_worker)));
 }
 
-DedicatedWorkerThreadLink::DedicatedWorkerThreadLink(Web::HTML::WorkerAgentOwnerToken owner_token, Optional<Web::CompositorContextId> display_tick_context_id)
+DedicatedWorkerThreadLink::DedicatedWorkerThreadLink(Web::HTML::WorkerAgentOwnerToken owner_token, Optional<Web::CompositorContextId> display_tick_context_id, Web::HTML::PageSnapshotMeeting saved_worker)
     : m_owner_token(owner_token)
     , m_display_tick_context_id(display_tick_context_id)
     , m_owner_event_loop(Core::EventLoop::current_weak())
+    , m_saved_worker(move(saved_worker))
 {
 }
 
@@ -89,6 +90,13 @@ void DedicatedWorkerThreadLink::terminate()
 
     post_to_worker([](ConnectionFromClient& connection) {
         connection.close_worker();
+    });
+}
+
+void DedicatedWorkerThreadLink::call_to_rest_while_page_is_saved(Web::HTML::PageSnapshotMeeting meeting)
+{
+    post_to_worker([meeting = move(meeting)](ConnectionFromClient& connection) {
+        connection.rest_while_page_is_saved(meeting);
     });
 }
 

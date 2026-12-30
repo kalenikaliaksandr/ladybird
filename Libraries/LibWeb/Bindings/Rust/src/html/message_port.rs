@@ -28,6 +28,7 @@ use libjs_rust::api::{
 };
 
 use crate::bindings::event_target::{CppEventTarget, set_event_handler_attribute};
+use crate::bindings::global_object::worker_global_scope_from_global_object;
 use crate::bindings::interface::{
     Interface, Ref, Wrappable, Wrapped, allocate, implementation_if_wrapper, implementation_of,
     with_temporary_execution_context,
@@ -38,11 +39,12 @@ use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredValue};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::html::message_event::{MessageEvent, MessageEventInit};
-use crate::html::port_channel::{PeerState, PortChannelEnd, Wake};
+use crate::html::port_channel::{PeerLooksLike, PeerState, PortChannelEnd, Wake};
 use crate::html::structured_serialize::transfer_record::{PortMessage, TransferRecord, TransferRecordRef};
 use crate::html::structured_serialize::{
     TransferListEntry, structured_deserialize_with_transfer, structured_serialize_with_transfer,
 };
+use crate::snapshot::messages::SavedMessage;
 use crate::snapshot::prelude::*;
 
 /// The dictionary StructuredSerializeOptions of HTML/MessagePort.idl, whose members the bindings convert.
@@ -259,6 +261,11 @@ impl MessagePort {
             return;
         }
         *keep_alive = None;
+    }
+
+    /// Whether the port is alive although script may have no way to it, as something can still be heard from it.
+    pub(crate) fn is_kept_alive(&self) -> bool {
+        self.keep_alive.borrow().is_some()
     }
 
     fn is_entangled(&self) -> bool {
@@ -842,6 +849,19 @@ struct MessagePortTransport {
 }
 
 impl MessagePortTransport {
+    /// One that wakes nobody, for a port that is still to have its cell.
+    fn without_port(end: PortChannelEnd) -> Self {
+        Self {
+            connection: RefCell::new(Connection::Channel(end)),
+            channel_leftovers: RefCell::new(VecDeque::new()),
+            is_closed: Cell::new(false),
+            read_hook: Rc::new(ReadHook {
+                port: GcWeak::null(),
+                is_pending: Arc::new(AtomicBool::new(false)),
+            }),
+        }
+    }
+
     fn is_channel(&self) -> bool {
         matches!(&*self.connection.borrow(), Connection::Channel(_))
     }
@@ -966,17 +986,107 @@ impl MessagePortTransport {
     }
 }
 
-/// https://html.spec.whatwg.org/multipage/web-messaging.html#message-ports, for a port whose other end is on the page.
+/// Where the messages of a port are heard, https://html.spec.whatwg.org/multipage/web-messaging.html#message-event-target
+enum SavedMessageEventTarget {
+    ThePortItself,
+    /// The Worker whose outside port it is, which sets itself.
+    Worker,
+    /// The global object, whose inside port it is.
+    GlobalObject,
+}
+
+named_values!(SavedMessageEventTarget {
+    SavedMessageEventTarget::ThePortItself => "the port itself",
+    SavedMessageEventTarget::Worker => "a Worker",
+    SavedMessageEventTarget::GlobalObject => "the global object",
+});
+
+/// https://html.spec.whatwg.org/multipage/web-messaging.html#message-ports
 #[derive(Snapshot)]
 pub(crate) struct SavedMessagePort {
     #[snapshot("event target")]
     event_target: CppEventTarget,
+    #[snapshot("message event target")]
+    message_event_target: SavedMessageEventTarget,
+    /// The port that it is entangled with, if that one is of the same agent.
     #[snapshot("entangled port")]
     remote_port: Option<Ref<MessagePort>>,
+    /// The channel to the port that it is entangled with, if that one is of another agent of the page.
+    #[snapshot("channel to another agent")]
+    channel: Option<u64>,
+    #[snapshot("has been shipped")]
+    has_been_shipped: bool,
+    #[snapshot("[[Detached]]")]
+    detached: bool,
     #[snapshot("was entangled")]
     has_ever_been_entangled: bool,
+    #[snapshot("closes once its port message queue is enabled")]
+    should_shutdown_on_enable: bool,
     #[snapshot("port message queue is enabled")]
     enabled: bool,
+    #[snapshot("port message queue")]
+    port_message_queue: Vec<SavedMessage>,
+}
+
+impl MessagePort {
+    fn saved_message_event_target(&self, writer: &mut Writer<'_>) -> SavedMessageEventTarget {
+        let target = self.message_event_target.borrow();
+        if core::ptr::eq(target.cell(), self.event_target.cell()) {
+            return SavedMessageEventTarget::ThePortItself;
+        }
+        if worker_global_scope_from_global_object(writer.realm().global_object())
+            .is_some_and(|global_scope| core::ptr::eq(global_scope.event_target().cell(), target.cell()))
+        {
+            return SavedMessageEventTarget::GlobalObject;
+        }
+        if !crate::snapshot::workers::is_event_target_of_worker(writer.vm(), target.cell()) {
+            writer.refuse("MessagePort: one whose messages are heard by something else");
+        }
+        SavedMessageEventTarget::Worker
+    }
+
+    /// The channel to the port at the other end, if that one is there and of another agent of the page, and the messages
+    /// that wait in it.
+    fn saved_channel(&self, writer: &mut Writer<'_>) -> (Option<u64>, Vec<Option<Vec<u8>>>) {
+        let transport = self.transport.borrow();
+        let Some(transport) = &*transport else {
+            return (None, Vec::new());
+        };
+        if transport.is_closed.get() {
+            return (None, Vec::new());
+        }
+        let connection = transport.connection.borrow();
+        let Connection::Channel(end) = &*connection else {
+            writer.refuse("MessagePort: its other end is in another process");
+            return (None, Vec::new());
+        };
+        if !transport.channel_leftovers.borrow().is_empty() {
+            writer.refuse("MessagePort: a message on its way from another process");
+        }
+        end.look(|messages, peer| {
+            let messages = messages
+                .iter()
+                .map(|message| message.only_bytes().map(<[u8]>::to_vec))
+                .collect();
+            match peer {
+                PeerLooksLike::Connected => {
+                    let has_number = crate::snapshot::workers::number_of_channel(end);
+                    if has_number.is_none() {
+                        writer.refuse("MessagePort: its other end is not in the page");
+                    }
+                    (has_number, messages)
+                }
+                PeerLooksLike::Gone => {
+                    writer.refuse("MessagePort: that its other end went away is still to be delivered");
+                    (None, messages)
+                }
+                PeerLooksLike::InOtherProcess => {
+                    writer.refuse("MessagePort: its other end is in another process");
+                    (None, messages)
+                }
+            }
+        })
+    }
 }
 
 impl SavedInterface for MessagePort {
@@ -985,57 +1095,104 @@ impl SavedInterface for MessagePort {
     fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
         let Self {
             event_target,
+            // NB: That of the record.
             realm: _,
-            message_event_target,
+            message_event_target: _,
             remote_port,
             has_been_shipped,
             has_ever_been_entangled,
             fail_next_transfer_for_testing: _,
-            transport,
+            transport: _,
             port_message_queue,
             pending_outgoing_messages,
+            // NB: It tells tasks apart, and none is queued.
             message_task_generation: _,
             should_shutdown_on_enable,
             enabled,
             keep_alive: _,
             detached,
         } = self;
-        if transport.borrow().is_some()
-            || has_been_shipped.get()
-            || detached.get()
-            || should_shutdown_on_enable.get()
-            || !core::ptr::eq(message_event_target.borrow().cell(), event_target.cell())
-        {
-            writer.refuse("MessagePort: one that is connected to another process or worker");
+        if !pending_outgoing_messages.borrow().is_empty() {
+            writer.refuse("MessagePort: a message for a port that is still to be entangled");
         }
-        if !port_message_queue.borrow().is_empty() || !pending_outgoing_messages.borrow().is_empty() {
-            writer.refuse("MessagePort: a message on its way");
+        let mut messages: Vec<_> = port_message_queue
+            .borrow()
+            .iter()
+            .map(|record| record.only_bytes())
+            .collect();
+        if enabled.get() && !messages.is_empty() {
+            writer.refuse("a task that is still to run");
         }
+        let (channel, waiting) = self.saved_channel(writer);
+        messages.extend(waiting);
         SavedMessagePort {
             event_target: event_target.clone(),
+            message_event_target: self.saved_message_event_target(writer),
             remote_port: remote_port.get(),
+            channel,
+            has_been_shipped: has_been_shipped.get(),
+            detached: detached.get(),
             has_ever_been_entangled: has_ever_been_entangled.get(),
+            should_shutdown_on_enable: should_shutdown_on_enable.get(),
             enabled: enabled.get(),
+            port_message_queue: messages
+                .into_iter()
+                .filter_map(|message| SavedMessage::of(writer, message))
+                .collect(),
         }
     }
 
     fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
-        let realm = loader.realm();
-        let this = DeferGc::scope(loader.vm(), |defer_gc| Self::new(defer_gc, realm));
-        this.message_event_target
-            .borrow_mut(loader.vm())
-            .clone_from(&saved.event_target);
+        let (vm, realm) = (loader.vm(), loader.realm());
+        let mut messages = Vec::with_capacity(saved.port_message_queue.len());
+        for message in saved.port_message_queue {
+            messages.push(PortMessage::of_bytes(message.into_bytes(vm, realm)?));
+        }
+        let this = DeferGc::scope(vm, |defer_gc| Self::new(defer_gc, realm));
+        this.message_event_target.borrow_mut(vm).clone_from(&saved.event_target);
+        if let SavedMessageEventTarget::GlobalObject = saved.message_event_target {
+            let global_scope = worker_global_scope_from_global_object(realm.global_object())
+                .ok_or_else(|| Refusal::damaged("a window has an inside port"))?;
+            this.message_event_target
+                .borrow_mut(vm)
+                .clone_from(global_scope.event_target());
+        }
         this.remote_port.set(saved.remote_port);
+        this.has_been_shipped.set(saved.has_been_shipped);
         this.has_ever_been_entangled.set(saved.has_ever_been_entangled);
+        this.should_shutdown_on_enable.set(saved.should_shutdown_on_enable);
         this.enabled.set(saved.enabled);
+        this.detached.set(saved.detached);
+        if let Some(number) = saved.channel {
+            let end = crate::snapshot::workers::take_end_of_channel(number)
+                .ok_or_else(|| Refusal::damaged("a channel has more than two ends"))?;
+            // NB: The port reads them from there once it has its transport and the page is loaded.
+            end.set_queue(messages);
+            *this.transport.borrow_mut() = Some(MessagePortTransport::without_port(end));
+        } else {
+            if saved.enabled && !messages.is_empty() {
+                return Err(Refusal::damaged("a message waits in a queue that is enabled"));
+            }
+            let mut port_message_queue = this.port_message_queue.borrow_mut(vm);
+            port_message_queue.extend(
+                messages
+                    .into_iter()
+                    .map(|message| TransferRecord::from_port_message(vm, message)),
+            );
+        }
         Ok(Self {
             event_target: saved.event_target,
             ..this
         })
     }
 
-    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+    fn after_load(this: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal> {
         // NB: created() tells the agent of it.
+        let transport = this.transport.borrow_mut().take();
+        if let Some(released) = transport.and_then(|transport| transport.release_for_transfer()) {
+            *this.transport.borrow_mut() = Some(released.create_transport(loader.vm(), this));
+            Self::update_keep_alive(this);
+        }
         Ok(())
     }
 }

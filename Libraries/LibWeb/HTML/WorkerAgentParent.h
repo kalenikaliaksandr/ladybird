@@ -35,7 +35,7 @@ class WorkerAgentParent : public GC::Cell {
 public:
     static GC::Ref<WorkerAgentParent> create(URL::URL, WorkerOptions const&, bool extended_lifetime,
         GC::Ptr<MessagePort> outside_port, GC::Ref<EnvironmentSettingsObject> outside_settings,
-        GC::Ref<DOM::EventTarget> worker_event_target, AgentType);
+        GC::Ref<DOM::EventTarget> worker_event_target, AgentType, PageSnapshotMeeting saved_worker = {});
 
     static WEB_API void did_fail_loading_worker_script(WorkerAgentOwnerToken);
     static WEB_API void did_report_worker_exception(WorkerAgentOwnerToken, Utf16String message, Utf16String filename, u32 lineno, u32 colno);
@@ -47,6 +47,10 @@ public:
     void terminate();
 
     RefPtr<DedicatedWorkerThreadLink> dedicated_worker_thread_link() const { return m_dedicated_worker_thread_link; }
+
+    WorkerAgentOwnerToken owner_token() const { return m_owner_token; }
+    WorkerOptions const& worker_options() const { return m_worker_options; }
+    URL::URL const& url() const { return m_url; }
 
 protected:
     virtual void visit_edges(Cell::Visitor&) override;
@@ -65,7 +69,7 @@ private:
         GC::Ref<EnvironmentSettingsObject> outside_settings, GC::Ref<DOM::EventTarget> worker_event_target,
         AgentType);
 
-    void start();
+    void start(PageSnapshotMeeting saved_worker);
     void forget_agent();
     void give_up_on_parked_end();
     void dispatch_error_event();
@@ -83,7 +87,6 @@ private:
     WorkerAgentOwnerToken m_owner_token { 0 };
     u64 m_parked_end_token { 0 };
 
-    GC::Ptr<MessagePort> m_message_port;
     GC::Ptr<MessagePort> m_outside_port;
     GC::Ref<EnvironmentSettingsObject> m_outside_settings;
     GC::Ref<DOM::EventTarget> m_worker_event_target;

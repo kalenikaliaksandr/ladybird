@@ -24,6 +24,7 @@ use crate::bindings::wrapper::main_world_wrapper;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::html::callback_map::CallbackMap;
 use crate::html::dedicated_worker_global_scope::DedicatedWorkerGlobalScope;
+use crate::html::worker_global_scope::WorkerGlobalScopeRef;
 use crate::snapshot::prelude::*;
 
 unsafe extern "C" {
@@ -414,5 +415,30 @@ impl AnimationFrameCallbacks {
             }
         }
         callbacks.animation_frame_callback_identifier.set(saved.identifier);
+    }
+
+    /// As restore(), for a dedicated worker.
+    pub(crate) fn restore_of_worker(
+        vm: &Vm,
+        _: &DeferGc<'_>,
+        global_scope: WorkerGlobalScopeRef,
+        saved: SavedAnimationFrameCallbacks,
+    ) {
+        let global_scope = NonNull::new(global_scope.event_target().as_ptr()).expect("a CppEventTarget holds a cell");
+        // SAFETY: The global scope is live.
+        let callbacks = unsafe { animation_frame_callbacks_of(vm, global_scope) };
+        callbacks.animation_frame_callback_identifier.set(saved.identifier);
+        if saved.callbacks.is_empty() {
+            return;
+        }
+        let mut list = callbacks.callbacks.borrow_mut(vm);
+        for (handle, callback) in saved.callbacks {
+            list.push(handle, AnimationFrameCallback::Script(callback));
+        }
+        drop(list);
+        // SAFETY: As above.
+        DedicatedWorkerGlobalScope::schedule_rendering_update(unsafe {
+            DedicatedWorkerGlobalScope::of(global_scope.as_ptr())
+        });
     }
 }

@@ -11,7 +11,8 @@ use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
-use libjs_rust::api::{Gc, MarkedVec, Realm, Trace, Value, Vm};
+use ak::Utf16String;
+use libjs_rust::api::{Gc, GcRefCell, MarkedVec, Realm, Trace, Value, Vm};
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::UsvString;
@@ -22,9 +23,10 @@ use crate::bindings::realm_data::realm_data;
 use crate::bindings::world::{self, BrandedCallContext, StoredValue};
 use crate::dom::event::Event;
 use crate::html::message_port::StructuredSerializeOptions;
-use crate::html::structured_serialize::transfer_record::TransferRecord;
+use crate::html::structured_serialize::transfer_record::{TransferRecord, TransferRecordRef};
 use crate::html::structured_serialize::{TransferListEntry, structured_serialize_with_transfer};
 use crate::service_worker::{LiveObjects, ServiceWorkerDescriptor};
+use crate::snapshot::prelude::*;
 
 unsafe extern "C" {
     /// Sends the message to the service worker, with the realm's settings object as its source. LibWeb takes the
@@ -74,6 +76,10 @@ pub(crate) struct ServiceWorker {
     script_url: UsvString,
     #[gc(untraced)]
     state: Cell<ServiceWorkerState>,
+
+    /// The messages for the service worker of an object of a saved page, until the Hub said whether that is still the one
+    /// with the id.
+    messages_until_worker_is_known: GcRefCell<Option<Vec<TransferRecordRef>>>,
 }
 
 impl Wrappable for ServiceWorker {
@@ -164,6 +170,16 @@ impl ServiceWorker {
         //    any exceptions.
         let serialize_with_transfer_result = structured_serialize_with_transfer(cx, message, transfer)?;
 
+        if let Some(messages) = &mut *self.messages_until_worker_is_known.borrow_mut(cx.vm()) {
+            messages.push(serialize_with_transfer_result);
+            return Ok(());
+        }
+        self.send_message(cx.vm(), serialize_with_transfer_result);
+        Ok(())
+    }
+
+    // https://w3c.github.io/ServiceWorker/#service-worker-postmessage-options
+    fn send_message(&self, vm: &Vm, serialize_with_transfer_result: TransferRecordRef) {
         // 5. If the result of running the Should Skip Event algorithm with "message" and serviceWorker is true, then
         //    return.
         // 6. Run these substeps in parallel:
@@ -173,10 +189,42 @@ impl ServiceWorker {
             web_service_worker_post_message_to_service_worker(
                 settings_object_of_realm(Vm::of_this_thread(), self.realm).as_ptr(),
                 self.id,
-                TransferRecord::into_cpp(serialize_with_transfer_result, cx.vm()).into_raw(),
+                TransferRecord::into_cpp(serialize_with_transfer_result, vm).into_raw(),
             );
         }
-        Ok(())
+    }
+
+    /// Tells the object of a saved page what its service worker is now, or None if there is none with its id and script
+    /// URL any more.
+    pub(crate) fn worker_is_known(&self, vm: &Vm, worker: Option<&ServiceWorkerDescriptor>) {
+        // NB: Sending one allocates.
+        let to_send = MarkedVec::new(vm);
+        match &*self.messages_until_worker_is_known.borrow() {
+            Some(messages) => to_send.extend_from_slice(messages),
+            None => return,
+        }
+        *self.messages_until_worker_is_known.borrow_mut(vm) = None;
+        for &message in to_send.values().iter() {
+            if worker.is_some() {
+                self.send_message(vm, message);
+            } else {
+                TransferRecord::discard(message);
+            }
+        }
+        let state = worker.map_or(ServiceWorkerState::Redundant, |worker| worker.state);
+        if self.state.replace(state) != state {
+            self.fire_statechange();
+        }
+    }
+
+    fn fire_statechange(&self) {
+        let event = Event::create("statechange", false, false, false);
+        event.core().set_is_trusted(true);
+        self.event_target.dispatch_event(event);
+    }
+
+    pub(crate) fn is_the_one_of(&self, worker: &ServiceWorkerDescriptor) -> bool {
+        self.id == worker.id && self.script_url_string() == worker.script_url
     }
 }
 
@@ -192,7 +240,7 @@ pub(crate) fn get_the_service_worker_object(
         .service_worker_objects
         .borrow()
         .iter()
-        .find(|object| object.id == service_worker.id)
+        .find(|object| object.is_the_one_of(service_worker))
     {
         // 3. Return objectMap[serviceWorker].
         return *service_worker_object;
@@ -207,6 +255,7 @@ pub(crate) fn get_the_service_worker_object(
         id: service_worker.id,
         script_url: UsvString::from_utf8(&service_worker.script_url),
         state: Cell::new(service_worker.state),
+        messages_until_worker_is_known: GcRefCell::new(None),
     });
 
     // 3. Return objectMap[serviceWorker].
@@ -231,8 +280,70 @@ pub(crate) fn service_worker_state_changed(vm: &Vm, realm: Gc<Realm>, worker: &S
         worker_object.state.set(worker.state);
 
         // 5. Fire an event named statechange at workerObj.
-        let event = Event::create("statechange", false, false, false);
-        event.core().set_is_trusted(true);
-        worker_object.event_target.dispatch_event(event);
+        worker_object.fire_statechange();
+    }
+}
+
+named_values!(ServiceWorkerState {
+    ServiceWorkerState::Parsed => "parsed",
+    ServiceWorkerState::Installing => "installing",
+    ServiceWorkerState::Installed => "installed",
+    ServiceWorkerState::Activating => "activating",
+    ServiceWorkerState::Activated => "activated",
+    ServiceWorkerState::Redundant => "redundant",
+});
+
+/// https://w3c.github.io/ServiceWorker/#serviceworker-interface
+#[derive(Snapshot)]
+pub(crate) struct SavedServiceWorker {
+    #[snapshot("event target")]
+    event_target: CppEventTarget,
+    /// The number that the browser has for the service worker in its store.
+    #[snapshot("id")]
+    id: u64,
+    #[snapshot("script url")]
+    script_url: Utf16String,
+    #[snapshot("state")]
+    state: ServiceWorkerState,
+}
+
+impl SavedInterface for ServiceWorker {
+    type Saved = SavedServiceWorker;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            event_target,
+            // NB: That of the record.
+            realm: _,
+            id,
+            script_url,
+            state,
+            messages_until_worker_is_known,
+        } = self;
+        if messages_until_worker_is_known.borrow().is_some() {
+            writer.refuse(crate::snapshot::service_workers::REQUEST_IS_UNDER_WAY);
+        }
+        SavedServiceWorker {
+            event_target: event_target.clone(),
+            id: *id,
+            script_url: script_url.clone().into(),
+            state: state.get(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            event_target: saved.event_target,
+            realm: loader.realm(),
+            id: saved.id,
+            script_url: UsvString::from_utf16_string(&saved.script_url),
+            state: Cell::new(saved.state),
+            messages_until_worker_is_known: GcRefCell::new(Some(Vec::new())),
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: The record of the window says which objects are in its map.
+        Ok(())
     }
 }

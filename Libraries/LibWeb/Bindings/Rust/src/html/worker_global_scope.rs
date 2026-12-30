@@ -15,6 +15,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
+use libhttp_rust::header::Header;
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, RecordedCell, Trace, Value, Vm};
 use liburl_rust::origin::{OpaqueOriginKind, Origin};
 use liburl_rust::{FfiOrigin, RustUrl, Url};
@@ -114,6 +115,11 @@ pub(crate) struct WorkerGlobalScope {
 
     // https://html.spec.whatwg.org/multipage/workers.html#dom-workerglobalscope-closing
     closing: Cell<bool>,
+
+    /// The status and the headers of the response that the policy container was initialized from, which a page snapshot
+    /// has for the worker to initialize it from again.
+    #[gc(untraced)]
+    response_of_policy_container: RefCell<Option<(u16, Vec<Header>)>>,
 }
 
 pub(crate) type WorkerGlobalScopeRef = Gc<EmbedderCell<WorkerGlobalScope>>;
@@ -206,6 +212,18 @@ impl WorkerGlobalScope {
 
     pub(crate) fn internal_port(&self) -> Ref<MessagePort> {
         self.internal_port.get().expect("a dedicated worker has an inside port")
+    }
+
+    pub(crate) fn set_internal_port(&self, port: Ref<MessagePort>) {
+        self.internal_port.set(Some(port));
+    }
+
+    pub(crate) fn response_for_snapshot(&self) -> Option<(u16, Vec<Header>)> {
+        let mut response = self.response_of_policy_container.borrow().clone()?;
+        response
+            .1
+            .retain(|header| !crate::snapshot::is_done_header(&header.name));
+        Some(response)
     }
 
     pub(crate) fn url(&self) -> Url {
@@ -334,6 +352,10 @@ impl WorkerGlobalScope {
 
     // https://html.spec.whatwg.org/multipage/browsers.html#initialize-worker-policy-container
     fn initialize_policy_container(&self, response: &CppResponseView, environment: &CppEnvironmentSettingsObject) {
+        let description = response.describe();
+        let headers = description.header_list.borrow().headers().to_vec();
+        *self.response_of_policy_container.borrow_mut() = Some((description.status, headers));
+
         let owner_set = self.owner_set.borrow();
 
         // 1. If workerGlobalScope's url is local but its scheme is not "blob":
@@ -484,6 +506,7 @@ pub unsafe extern "C" fn web_html_worker_global_scope_create(
         policy_container: RefCell::new(unsafe { CppPolicyContainer::adopt(policy_container.as_ptr()) }),
         cross_origin_isolated_capability: Cell::new(false),
         closing: Cell::new(false),
+        response_of_policy_container: RefCell::new(None),
     })
 }
 
@@ -497,7 +520,7 @@ pub extern "C" fn web_html_worker_global_scope_set_internal_port(
     global_scope: WorkerGlobalScopeRef,
     port: &InterfaceCell,
 ) {
-    global_scope.internal_port.set(Some(port.object()));
+    global_scope.set_internal_port(port.object());
 }
 
 /// Step 11.5.7 of the SharedWorker constructor, https://html.spec.whatwg.org/multipage/workers.html#dom-sharedworker

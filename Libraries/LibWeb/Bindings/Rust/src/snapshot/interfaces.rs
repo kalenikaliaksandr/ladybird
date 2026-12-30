@@ -11,7 +11,7 @@ use libjs_rust::api::{CellHeader, EmbedderCell, EmbedderValue, Gc, Object, Realm
 use libweb_rust::dom::page_snapshot::is_loading_a_page;
 
 use super::groups::GROUPS;
-use super::{JsLoader, Kind, KindByHand, Loader, Refusal, SnapshotField, Wire, Writer};
+use super::{JsLoader, JsWriter, Kind, KindByHand, Loader, Refusal, SnapshotField, Wire, Writer};
 use crate::bindings::interface::{Interface, Ref, Wrapped, fill_object_of_snapshot, wrap, wrap_object_without_value};
 use crate::bindings::world::{StoredValue, with_call_context};
 
@@ -20,7 +20,7 @@ pub(crate) struct InterfaceKind {
     class: fn() -> &'static Class,
     realm_of: fn(Gc<CellHeader>) -> Option<Gc<Realm>>,
     /// The object that script of a realm knows the cell by, for cells that script can have.
-    wrap: Option<WrapCell>,
+    pub(super) wrap: Option<WrapCell>,
 }
 
 type WrapCell = fn(&Vm, Gc<Realm>, Gc<CellHeader>) -> StoredValue;
@@ -56,6 +56,11 @@ impl<T: SavedInterface> SnapshotField for Wrapped<T> {
 
     fn write(&self, writer: &mut Writer<'_>) {
         T::to_saved(self, writer).write(writer);
+        // NB: Script may have the object only by way of others that return it, and still have given it something to keep.
+        if let Some(object) = self.main_world_wrapper() {
+            writer.enter_field("object of script");
+            writer.reference(object.upcast());
+        }
     }
 
     fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
@@ -142,4 +147,8 @@ pub(super) fn wrap_cell(vm: &Vm, realm: Gc<Realm>, cell: Gc<CellHeader>) -> Opti
     interface_of(cell)?
         .wrap
         .map(|wrap| wrap(vm, realm, cell).raw_for_snapshot().as_object())
+}
+
+pub(crate) fn is_of_interface<T: Interface>(cell: Gc<CellHeader>) -> bool {
+    core::ptr::eq(<EmbedderCell<Wrapped<T>> as GcCell>::CLASS, class_of(cell))
 }

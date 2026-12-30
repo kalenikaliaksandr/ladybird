@@ -75,6 +75,8 @@ public:
     void rtc_transform_give_audio_to(u64 transform_id, NonnullRefPtr<Web::WebRTC::TransformedAudioSink>);
     RefPtr<Web::WebRTC::TransformedAudioSink> audio_sink_of_rtc_transform(u64 transform_id);
 
+    void rest_while_page_is_saved(Web::HTML::PageSnapshotMeeting const&);
+
     void display_ticked();
     void display_tick_was_refused();
 

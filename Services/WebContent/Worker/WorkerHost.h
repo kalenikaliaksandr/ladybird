@@ -13,6 +13,7 @@
 #include <LibURL/URL.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Forward.h>
+#include <LibWeb/HTML/DedicatedWorkerThreadLink.h>
 #include <LibWeb/HTML/Scripting/WorkerEnvironmentSettingsObject.h>
 #include <LibWeb/HTML/StructuredSerialize.h>
 #include <LibWeb/HTML/WorkerGlobalScope.h>
@@ -46,6 +47,9 @@ public:
     void run(GC::Ref<Web::Page>, Web::HTML::TransferDataEncoder message_port_data, Web::HTML::SerializedEnvironmentSettingsObject const&, Web::HTML::RequestCredentials, bool is_shared, URL::Origin origin, Web::HTML::EnvironmentId environment_id, bool has_process_to_itself, Web::HighResolutionTime::DOMHighResTimeStamp unsafe_worker_creation_time, Optional<Web::ServiceWorker::ServiceWorkerDescriptor> active_service_worker, Optional<MainScriptResponse> script_response);
     void connect_shared_worker(Web::HTML::TransferDataEncoder message_port_data, Web::HTML::SerializedEnvironmentSettingsObject);
 
+    // Has run() go on from the state that the worker of a saved page had, in which its script has run.
+    void set_saved_worker(Web::HTML::PageSnapshotMeeting saved_worker) { m_saved_worker = move(saved_worker); }
+
     void terminate();
     void run_closing_steps();
 
@@ -70,6 +74,8 @@ private:
 
     void connect_shared_worker_impl(Web::HTML::TransferDataEncoder message_port_data, Web::HTML::SerializedEnvironmentSettingsObject const&, ShouldAppendOwner);
     void flush_pending_shared_worker_connections();
+    void run_saved_worker(GC::Ref<Web::Page>, Web::HTML::RemoteEnvironmentSettings const& outside_settings);
+    void load_saved_worker(GC::Ref<Web::Page>);
 
     GC::Root<Web::HTML::WorkerGlobalScope> m_worker_global_scope;
     GC::Root<Web::HTML::WorkerEnvironmentSettingsObject> m_inside_settings;
@@ -81,6 +87,8 @@ private:
     bool m_accepting_shared_worker_connections { false };
     // WorkerHost is only touched on the worker's thread.
     Vector<PendingSharedWorkerConnection> m_pending_shared_worker_connections;
+
+    Web::HTML::PageSnapshotMeeting m_saved_worker;
 
     bool m_script_has_run { false };
     GC::Root<GC::Function<void()>> m_on_script_ready;

@@ -26,7 +26,7 @@ namespace WebWorker {
 
 class DedicatedWorkerThreadLink final : public Web::HTML::DedicatedWorkerThreadLink {
 public:
-    static NonnullRefPtr<DedicatedWorkerThreadLink> create(Web::HTML::WorkerAgentOwnerToken, Optional<Web::CompositorContextId> display_tick_context_id);
+    static NonnullRefPtr<DedicatedWorkerThreadLink> create(Web::HTML::WorkerAgentOwnerToken, Optional<Web::CompositorContextId> display_tick_context_id, Web::HTML::PageSnapshotMeeting saved_worker);
     virtual ~DedicatedWorkerThreadLink() override;
 
     Optional<Web::CompositorContextId> display_tick_context_id() const { return m_display_tick_context_id; }
@@ -43,11 +43,15 @@ public:
     void report_death_to_owner();
 
     virtual void terminate() override;
+    virtual void call_to_rest_while_page_is_saved(Web::HTML::PageSnapshotMeeting) override;
 
     virtual void rtc_transform_init(u64 transform_id, Web::HTML::SerializedTransferRecord options_record) override;
     virtual void rtc_transform_teardown(u64 transform_id) override;
     virtual void rtc_transform_encoded_frame(u64 transform_id, Web::WebRTC::EncodedFrame) override;
     virtual void rtc_transform_give_audio_to(u64 transform_id, NonnullRefPtr<Web::WebRTC::TransformedAudioSink>) override;
+
+    // Called on the worker's thread, once.
+    Web::HTML::PageSnapshotMeeting take_saved_worker() { return move(m_saved_worker); }
 
     // Called on the worker's thread.
     void did_write_rtc_transform_encoded_frame(u64 transform_id, Web::WebRTC::EncodedFrame);
@@ -56,7 +60,7 @@ public:
     virtual void display_tick_was_refused() override;
 
 private:
-    DedicatedWorkerThreadLink(Web::HTML::WorkerAgentOwnerToken, Optional<Web::CompositorContextId> display_tick_context_id);
+    DedicatedWorkerThreadLink(Web::HTML::WorkerAgentOwnerToken, Optional<Web::CompositorContextId> display_tick_context_id, Web::HTML::PageSnapshotMeeting saved_worker);
 
     void post_to_owner(Function<void()>);
 
@@ -74,6 +78,9 @@ private:
     Vector<WorkerConnectionTask> m_tasks_posted_before_worker_attached;
 
     ConnectionFromClient* m_worker_connection { nullptr };
+
+    // The state of a worker of a saved page, which the worker goes on from instead of fetching its script.
+    Web::HTML::PageSnapshotMeeting m_saved_worker;
 };
 
 }

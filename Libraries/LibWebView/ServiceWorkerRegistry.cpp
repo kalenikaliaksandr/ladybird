@@ -315,6 +315,20 @@ Optional<ServiceWorkerRegistry::HubFetchEventId> ServiceWorkerRegistry::handle_f
     return handle_fetch(partition_of_reserved_client_of_navigation(reserved_client), reserved_client.id, request, move(frame), move(on_complete));
 }
 
+void ServiceWorkerRegistry::control_client_of_saved_page(Web::Fetch::Infrastructure::ReservedClientContext const& reserved_client, URL::URL const& url)
+{
+    auto partition = partition_of_reserved_client_of_navigation(reserved_client);
+    if (!partition.has_value() || !url.origin().is_same_origin(partition->storage_key.origin))
+        return;
+    auto const* registration = match_service_worker_registration(*partition, url);
+    if (!registration || !registration->active_worker.has_value())
+        return;
+    m_controlled_clients.append(ControlledClient {
+        .id = reserved_client.id,
+        .active_service_worker = *registration->active_worker,
+    });
+}
+
 // https://w3c.github.io/ServiceWorker/#on-fetch-request-algorithm
 Optional<ServiceWorkerRegistry::HubFetchEventId> ServiceWorkerRegistry::handle_fetch_of_worker_script(CanonicalWorkerEnvironmentSettingsObject const& reserved_client, Web::Fetch::Infrastructure::Request const& request, Function<void(Web::ServiceWorker::FetchEventResult)> on_complete)
 {

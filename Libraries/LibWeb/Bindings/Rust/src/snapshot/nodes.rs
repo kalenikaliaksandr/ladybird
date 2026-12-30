@@ -492,6 +492,9 @@ fn make_node(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
 /// trees connect.
 pub(super) fn insert_all(loader: &mut Loader<'_>) -> Result<(), Refusal> {
     let cx = on_main_thread(loader.vm());
+    let Some(page) = page_loader(loader).windows[0].document.clone() else {
+        return Ok(());
+    };
     let nodes = &mut page_loader(loader).nodes;
     if !nodes.open.is_empty() {
         return Err(Refusal::damaged("a node has fewer children than it says"));
@@ -501,10 +504,13 @@ pub(super) fn insert_all(loader: &mut Loader<'_>) -> Result<(), Refusal> {
         .partition(|tree| tree.root.is_document());
     // NB: The document of the page comes last, so that the frames in it have what they show. A new document of a frame is
     //     not empty.
-    let page = as_node(cell_of(page_loader(loader).windows[0].document.cell())).expect("a document is a node");
+    let page = as_node(cell_of(page.cell())).expect("a document is a node");
     let (of_page, of_frames): (Vec<_>, Vec<_>) = documents.into_iter().partition(|tree| tree.root == page);
-    for window in &page_loader(loader).windows[1..] {
-        dom_snapshot::remove_all_children(cx, window.document.cell());
+    let documents_of_frames = page_loader(loader).windows[1..]
+        .iter()
+        .filter_map(|window| window.document.as_ref());
+    for document in documents_of_frames {
+        dom_snapshot::remove_all_children(cx, document.cell());
     }
     for tree in others.iter().chain(&of_frames).chain(&of_page) {
         dom_snapshot::insert_children(cx, tree.root.cell(), &tree.children);

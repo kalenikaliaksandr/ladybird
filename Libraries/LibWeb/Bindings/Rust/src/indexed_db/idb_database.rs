@@ -557,15 +557,13 @@ impl SavedInterface for IDBDatabase {
             state,
             object_store_set,
             associated_database,
-            realm,
+            // NB: That of the record.
+            realm: _,
             transactions,
             // NB: The numbers of the connection in the backend, which gives a loaded one new ones.
             remote_client: _,
             remote_id: _,
         } = self;
-        if *realm != writer.realm() {
-            writer.refuse("a connection to a database of another document");
-        }
         let is_open = state.get() == ConnectionState::Open;
         if !transactions.borrow().is_empty()
             || !pending_transaction_waits.borrow().is_empty()

@@ -11,6 +11,8 @@
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use ak::Utf16String;
 use libjs_rust::api::{
@@ -32,6 +34,7 @@ use crate::html::message_event::{MessageEvent, MessageEventInit};
 use crate::html::structured_serialize::message_record::MessageRecord;
 use crate::html::structured_serialize::{structured_deserialize_message, structured_serialize_for_message};
 use crate::html::window_or_worker_global_scope::global_scope_objects;
+use crate::snapshot::prelude::*;
 use crate::storage_api::storage_key::{StorageKey, obtain_a_storage_key_for_non_storage_purposes};
 
 unsafe extern "C" {
@@ -80,6 +83,10 @@ pub(crate) struct BroadcastChannel {
     origin: Origin,
     #[gc(untraced)]
     storage_key: StorageKey,
+
+    /// Goes up with each channel of the agent that is created.
+    #[gc(untraced)]
+    creation_number: u64,
 }
 
 impl Wrappable for BroadcastChannel {
@@ -110,6 +117,7 @@ impl EventListenerListChanged for BroadcastChannel {
 struct BroadcastChannels {
     channels: Vec<GcWeak<EmbedderCell<Wrapped<BroadcastChannel>>>>,
     live_after_pruning: usize,
+    last_creation_number: u64,
 }
 
 impl BroadcastChannels {
@@ -122,6 +130,18 @@ impl BroadcastChannels {
         }
         self.channels.push(GcWeak::new(vm.heap(), channel));
     }
+
+    fn next_creation_number(&mut self) -> u64 {
+        self.last_creation_number += 1;
+        self.last_creation_number
+    }
+
+    /// The channels of a saved page come in any order.
+    fn put_loaded_in_order(&mut self, channel: Ref<BroadcastChannel>) {
+        self.last_creation_number = self.last_creation_number.max(channel.creation_number);
+        self.channels
+            .sort_by_key(|channel| channel.get().map(|channel| channel.creation_number));
+    }
 }
 
 thread_local! {
@@ -129,8 +149,21 @@ thread_local! {
         RefCell::new(BroadcastChannels {
             channels: Vec::new(),
             live_after_pruning: 0,
+            last_creation_number: 0,
         })
     };
+}
+
+/// When an agent of the process last posted a message, which goes to other agents by way of the browser process.
+static LAST_MESSAGE_TO_OTHER_AGENTS: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Whether an agent of the process posted a message so short a time ago that the others may not have it.
+pub(crate) fn a_message_may_be_on_its_way_to_another_agent() -> bool {
+    const LIMIT: Duration = Duration::from_millis(100);
+    let last_message = *LAST_MESSAGE_TO_OTHER_AGENTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    last_message.is_some_and(|last_message| last_message.elapsed() < LIMIT)
 }
 
 /// Forgets the channels of the thread's agent, whose references into its heap have to go before the heap does.
@@ -157,6 +190,7 @@ impl BroadcastChannel {
             storage_key: obtain_a_storage_key_for_non_storage_purposes(&relevant_settings_object(
                 realm.global_object(),
             )),
+            creation_number: BROADCAST_CHANNELS.with_borrow_mut(BroadcastChannels::next_creation_number),
         });
         Ok(channel)
     }
@@ -187,13 +221,17 @@ impl BroadcastChannel {
     }
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#broadcasting-to-other-browsing-contexts
+    pub(crate) fn is_strongly_referenced(&self) -> bool {
+        !self.closed_flag.get()
+            && (self.event_target.has_event_listener("message") || self.event_target.has_event_listener("messageerror"))
+    }
+
+    // https://html.spec.whatwg.org/multipage/web-messaging.html#broadcasting-to-other-browsing-contexts
     fn update_strong_reference_from_relevant_global_object(&self) {
         // While a BroadcastChannel object whose closed flag is false has an event listener registered for message or
         // messageerror events, there must be a strong reference from the BroadcastChannel object's relevant global object
         // to the BroadcastChannel object itself.
-        let strongly_referenced = !self.closed_flag.get()
-            && (self.event_target.has_event_listener("message")
-                || self.event_target.has_event_listener("messageerror"));
+        let strongly_referenced = self.is_strongly_referenced();
         let vm = Vm::of_this_thread();
         let objects = global_scope_objects(vm, settings_object_of_realm(vm, self.realm).realm());
         let mut channels = objects.strongly_referenced_broadcast_channels.borrow_mut(vm);
@@ -249,6 +287,9 @@ impl BroadcastChannel {
         // Steps 6-9.
         Self::deliver_message_locally(cx.vm(), message, Some(*this));
 
+        *LAST_MESSAGE_TO_OTHER_AGENTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
         let settings_object = settings_object_of_realm(cx.vm(), this.realm);
         // SAFETY: The settings object is live, the name and the bytes are lent for the call, and the call takes over the
         //         duplicated descriptor.
@@ -344,6 +385,69 @@ impl BroadcastChannel {
         self.closed_flag.set(true);
 
         self.update_strong_reference_from_relevant_global_object();
+        Ok(())
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/web-messaging.html#broadcastchannel
+#[derive(Snapshot)]
+pub(crate) struct SavedBroadcastChannel {
+    #[snapshot("event target")]
+    event_target: CppEventTarget,
+    #[snapshot("channel name")]
+    channel_name: Utf16String,
+    #[snapshot("closed flag")]
+    closed_flag: bool,
+    /// The channels of an agent hear a message in the order in which they were created.
+    #[snapshot("creation order")]
+    creation_number: u64,
+}
+
+impl SavedInterface for BroadcastChannel {
+    type Saved = SavedBroadcastChannel;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            event_target,
+            // NB: That of the record.
+            realm: _,
+            channel_name,
+            closed_flag,
+            // NB: Both are those of the page.
+            origin: _,
+            storage_key: _,
+            creation_number,
+        } = self;
+        SavedBroadcastChannel {
+            event_target: event_target.clone(),
+            channel_name: channel_name.clone(),
+            closed_flag: closed_flag.get(),
+            creation_number: *creation_number,
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let realm = loader.realm();
+        Ok(Self {
+            event_target: saved.event_target,
+            realm,
+            channel_name: saved.channel_name,
+            closed_flag: Cell::new(saved.closed_flag),
+            origin: settings_object_of_realm(loader.vm(), realm).origin(),
+            storage_key: obtain_a_storage_key_for_non_storage_purposes(&relevant_settings_object(
+                realm.global_object(),
+            )),
+            creation_number: saved.creation_number,
+        })
+    }
+
+    fn after_load(this: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        BROADCAST_CHANNELS.with_borrow_mut(|channels| channels.put_loaded_in_order(this));
+        // NB: The list of its listeners is made without those steps.
+        after_insertion(loader, Stage::Observers, move |_| {
+            this.update_strong_reference_from_relevant_global_object();
+            Ok(())
+        });
         Ok(())
     }
 }

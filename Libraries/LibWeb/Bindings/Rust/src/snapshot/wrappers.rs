@@ -282,7 +282,7 @@ fn frame_of_window_proxy(writer: &mut Writer<'_>, object: Gc<Object>) -> Option<
     let documents: Vec<_> = page_writer(writer)
         .windows
         .iter()
-        .map(|window| window.document.clone())
+        .filter_map(|window| window.document.clone())
         .collect();
     documents.iter().find_map(|document| {
         dom_snapshot::nodes_of_tree(cx, document.cell())

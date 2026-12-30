@@ -365,6 +365,7 @@ impl SnapshotField for CppWindow {
 }
 
 /// Bytes that are no list of numbers to a reader.
+#[derive(Clone)]
 pub(crate) struct SavedBytes(pub(crate) Vec<u8>);
 
 impl SnapshotField for SavedBytes {

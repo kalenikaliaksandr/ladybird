@@ -1291,6 +1291,7 @@ bool web_page_snapshot_save(DOM::Document&, FlatPtr path, bool is_last_try);
 bool web_page_snapshot_load(DOM::Document&);
 void web_page_snapshot_update_layout(DOM::Document&);
 bool web_page_snapshot_has_tasks();
+bool web_page_snapshot_has_events();
 void web_page_snapshot_document_state(DOM::Document&, u8& quirks_mode, i32& scroll_x, i32& scroll_y);
 void web_page_snapshot_restore_document_state(DOM::Document&, u8 quirks_mode, i32 scroll_x, i32 scroll_y);
 void web_page_snapshot_load_once_complete(DOM::Document&);
@@ -2200,8 +2201,15 @@ void web_page_snapshot_load_once_complete(DOM::Document& document)
 
 bool web_page_snapshot_has_tasks()
 {
-    auto& event_loop = HTML::main_thread_event_loop();
+    auto& event_loop = HTML::current_event_loop();
     return !event_loop.microtask_queue_empty() || !event_loop.task_queue().is_empty();
+}
+
+// Whether something that another thread or process sent waits for the thread to get to it, besides the event that runs.
+bool web_page_snapshot_has_events()
+{
+    auto const& event_queue = Core::ThreadEventQueue::current();
+    return event_queue.has_pending_events() || event_queue.has_undispatched_events();
 }
 
 void web_page_snapshot_update_layout(DOM::Document& document)
