@@ -37,6 +37,8 @@
         await first;
         await printClipboard();
 
+        await internals.gcAsync();
+        println("Collected while the second write() waits");
         pending.resolve("second");
         await second;
         await printClipboard();

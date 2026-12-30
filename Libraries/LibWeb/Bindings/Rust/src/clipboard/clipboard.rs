@@ -25,7 +25,7 @@ use crate::bindings::interface::{
     Interface, Ref, Wrappable, allocate, implementation_if, with_temporary_execution_context,
     with_temporary_execution_context_and_callbacks, wrap,
 };
-use crate::bindings::promise::{TaskSource, deferred_invoke, queue_a_global_task, wait_for_all};
+use crate::bindings::promise::{TaskSource, WaitForAllCallbacks, deferred_invoke, queue_a_global_task, wait_for_all};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, StoredPromise};
@@ -940,7 +940,7 @@ fn write_task(vm: &Vm, data: Gc<EmbedderCell<WriteData>>, item_index: usize) {
             // 2. React to representationDataPromise:
             let reaction = representation_data_promise.react(
                 vm,
-                WriteRepresentation {
+                AddRepresentationToItemList {
                     item_list,
                     clipboard_item,
                     index,
@@ -957,53 +957,12 @@ fn write_task(vm: &Vm, data: Gc<EmbedderCell<WriteData>>, item_index: usize) {
             vm,
             realm,
             &reactions.values(),
-            (data_list, item_index, clipboard_item, item_list),
-            |vm, (data_list, item_index, clipboard_item, item_list)| {
-                let realm = data_list.realm;
-                let promise = data_list.promise;
-                let clean_item_list = MarkedVec::new(vm);
-
-                // 2. For each blob in itemList:
-                for blob in item_list.blobs.borrow().iter().flatten() {
-                    // 1. Let type be the blob’s type.
-                    let r#type = blob.type_string();
-
-                    // 2. If type is not in the mandatory data types or optional data types list, then reject p with
-                    //    "NotAllowedError" DOMException in realm and abort these steps.
-                    if !ClipboardItem::supports_type(r#type) {
-                        promise.reject_with_exception(
-                            vm,
-                            Exception::dom(
-                                "NotAllowedError",
-                                &format!(
-                                    "Clipboard item type {} is not allowed",
-                                    String::from_utf16_lossy(&r#type.to_utf16())
-                                ),
-                            ),
-                        );
-                        return;
-                    }
-
-                    // 3. Let cleanItem be an optionally sanitized copy of blob.
-                    let clean_item = blob.clone();
-
-                    // FIXME: 4. If sanitization was attempted and was not successfully completed, then follow the below steps:
-                    //     1. Reject p with "NotAllowedError" DOMException in realm.
-                    //     2. Abort these steps.
-
-                    // 5. Append cleanItem to cleanItemList.
-                    clean_item_list.push(clean_item);
-                }
-
-                // 3. Let option be clipboardItem’s clipboard item's presentation style.
-                let option = clipboard_item.presentation_style.get().as_str();
-
-                // 4. Write blobs and option to the clipboard with cleanItemList and option.
-                write_blobs_and_option_to_clipboard(&relevant_window(realm), &clean_item_list.values(), option);
-
-                write_task(vm, data_list, item_index + 1);
+            WriteItem {
+                data_list,
+                item_index,
+                clipboard_item,
+                item_list,
             },
-            |_, _, _| {},
         );
         return;
     }
@@ -1012,23 +971,54 @@ fn write_task(vm: &Vm, data: Gc<EmbedderCell<WriteData>>, item_index: usize) {
     promise.resolve(vm, world::Value::UNDEFINED);
 }
 
-/// When representationDataPromise settles during Clipboard.write().
+/// When representationDataPromise settles, https://w3c.github.io/clipboard-apis/#dom-clipboard-write
 #[derive(Clone, Copy, Trace)]
-pub(crate) struct WriteRepresentation {
+pub(crate) struct AddRepresentationToItemList {
     item_list: Gc<EmbedderCell<ItemList>>,
     clipboard_item: Ref<ClipboardItem>,
     index: usize,
 }
 
-impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for WriteRepresentation {
-    // 1. If representationDataPromise was fulfilled with value v, then:
-    fn fulfilled(self, cx: &BrandedCallContext<'p>, value: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
-        let Self {
-            item_list,
-            clipboard_item,
-            index,
-        } = self;
-        let vm = cx.vm();
+impl WaitForAllCallbacks for WriteItem {
+    fn success(&self, vm: &Vm) {
+        let Self { data, index } = *self;
+        with_temporary_execution_context(data.realm, || {
+            let clipboard_item = data.data[index];
+            let clean_item_list = MarkedVec::new(vm);
+            for representation in clipboard_item.representations(vm).values().iter() {
+                let value = fulfilled_value_in_realm(vm, data.realm, representation.data.raw());
+
+                // If v is a DOMString, make a Blob of its UTF-8 bytes with the representation's MIME type.
+                let blob = if value.is_string() {
+                    let bytes = String::from_utf16_lossy(&value.as_string().utf16_string().to_utf16()).into_bytes();
+                    AnyBlob::Blob(allocate(vm, |_| Blob::new(bytes, representation.mime_type.clone())))
+                } else if value.is_object()
+                    && let Some(blob) = clipboard_item_data_blob(value)
+                {
+                    blob
+                } else {
+                    continue;
+                };
+
+                // 2. Reject a type outside the mandatory and optional data types.
+                let mime_type = blob.type_string();
+                if !ClipboardItem::supports_type(mime_type) {
+                    data.promise.reject_with_exception(
+                        vm,
+                        Exception::dom(
+                            "NotAllowedError",
+                            &format!(
+                                "Clipboard item type {} is not allowed",
+                                String::from_utf16_lossy(&mime_type.to_utf16())
+                            ),
+                        ),
+                    );
+                    return;
+                }
+
+                // FIXME: Sanitize the blob if needed.
+                clean_item_list.push(blob);
+            }
 
         // 1. If v is a DOMString, then follow the below steps:
         if value.raw().is_string() {
@@ -1045,28 +1035,25 @@ impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for W
             let blob_data = allocate(vm, |_| Blob::new(data_as_bytes, mime_type));
 
             // 3. Add blobData to itemList.
-            item_list.blobs.borrow_mut(vm).push(AnyBlob::Blob(blob_data));
+            item_list.blobs.borrow_mut(vm)[index] = Some(AnyBlob::Blob(blob_data));
         }
         // 2. If v is a Blob, then add v to itemList.
         else if value.raw().is_object()
             && let Some(blob) = clipboard_item_data_blob(value.raw())
         {
-            item_list.blobs.borrow_mut(vm).push(blob);
+            item_list.blobs.borrow_mut(vm)[index] = Some(blob);
         }
 
         Ok(world::Value::UNDEFINED)
     }
+
     // 2. If representationDataPromise was rejected, then:
     fn rejected(self, cx: &BrandedCallContext<'p>, reason: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
-        let Self {
-            item_list,
-            clipboard_item: _,
-            index: _,
-        } = self;
+        let Self { item_list, .. } = self;
         let vm = cx.vm();
+        let message = reason.raw().to_utf16_string_without_side_effects();
         with_temporary_execution_context(item_list.realm, || {
             // 1. Reject p with "NotAllowedError" DOMException in realm.
-            let reason = reason.raw().to_utf16_string_without_side_effects();
             item_list.promise.reject_with_exception(
                 vm,
                 Exception::dom(
@@ -1080,9 +1067,24 @@ impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for W
         });
 
         // 2. Abort these steps.
-        // NOTE: This is handled below.
+        // NB: WriteItem only goes on once every reaction is fulfilled.
+        Err(Exception::type_error("Writing to the clipboard failed"))
+    }
+}
 
-        Ok(world::Value::UNDEFINED)
+/// When the reactions to the data of every representation of a clipboard item are fulfilled,
+/// https://w3c.github.io/clipboard-apis/#dom-clipboard-write
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct WriteItem {
+    data_list: Gc<EmbedderCell<WriteData>>,
+    item_index: usize,
+    clipboard_item: Ref<ClipboardItem>,
+    item_list: Gc<EmbedderCell<ItemList>>,
+}
+
+impl WaitForAllCallbacks for WriteItem {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
     }
 
     fn success(&self, vm: &Vm) {

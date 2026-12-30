@@ -101,7 +101,7 @@ const fn same(a: &str, b: &str) -> bool {
 
 waiting_steps! {
     CppPromiseSettled = "bridge for C++", crate::webidl::promise::CppPromiseSettled: refused "WebDriverSession", owner cpp_owner;
-    WriteRepresentation = "clipboard/Clipboard.write()/representationDataPromise", crate::clipboard::clipboard::WriteRepresentation: refused "ClipboardWrite";
+    WriteItem = "clipboard/Clipboard.write()/representationDataPromise/all", crate::clipboard::clipboard::WriteItem: refused "ClipboardWrite";
     GetRepresentation = "clipboard/ClipboardItem.getType()/representationDataPromise", crate::clipboard::clipboard_item::GetRepresentation: written;
     FontFacesLoaded = "css-font-loading/FontFaceSet.load()/all", crate::css::font_face_set::FontFacesLoaded: written;
     EndFontDisplayPeriod = "css-fonts/font display period", crate::css::font_face::EndFontDisplayPeriod: made_again "FontFace";
