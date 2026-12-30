@@ -1,0 +1,4 @@
+Flipped: 200
+Neither option fits: 200
+Live rows: 0
+After showing: 200
