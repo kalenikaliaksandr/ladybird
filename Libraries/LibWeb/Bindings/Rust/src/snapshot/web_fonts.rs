@@ -1,0 +1,129 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The fonts that the @font-face rules of a document had loaded, https://drafts.csswg.org/css-font-loading/
+//!
+//! Without them, the first layout of a loaded page would have the text in a fallback font. The faces come back with
+//! their style sheets, and one whose font is not in the file loads it again.
+
+use libgfx_rust::font_data::FontData;
+use libweb_rust::dom::node_ref::NodeRef;
+
+use super::as_document;
+use super::groups::{Group, NOTHING};
+use super::parts::{NodePart, is_document_of_window, part};
+use super::prelude::*;
+use crate::css::font_face::FaceOfRule;
+
+pub(super) const GROUP: Group = Group {
+    node_parts: &[part::<LoadedFonts>()],
+    ..NOTHING
+};
+
+/// The most that one font, and all fonts of a document, may add to the file.
+const LARGEST_FONT: usize = 8 * 1024 * 1024;
+const LARGEST_FONTS_OF_DOCUMENT: usize = 32 * 1024 * 1024;
+
+#[derive(Snapshot)]
+struct LoadedFonts {
+    /// As SFNT files.
+    #[snapshot("fonts")]
+    fonts: Vec<SavedBytes>,
+    #[snapshot("faces")]
+    faces: Vec<LoadedFace>,
+}
+
+#[derive(Snapshot)]
+struct LoadedFace {
+    #[snapshot("rule")]
+    rule: FaceOfRule,
+    #[snapshot("place of the font")]
+    font: u64,
+    #[snapshot("in the failure period")]
+    is_in_failure_period: bool,
+}
+
+impl NodePart for LoadedFonts {
+    const NAME: &'static str = "loaded fonts of rules";
+
+    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
+        if !node.is_document() || !is_document_of_window(writer, node) {
+            return None;
+        }
+        let mut saved = Self {
+            fonts: Vec::new(),
+            faces: Vec::new(),
+        };
+        let mut size = 0;
+        let mut places = std::collections::HashMap::new();
+        let faces = as_document(node)
+            .font_computer()
+            .fonts()
+            .faces_of_rules(writer.defer_gc());
+        for face in faces {
+            let (Some(font), Some(rule)) = (face.loaded_font(), face.face_of_rule(writer.vm())) else {
+                continue;
+            };
+            // NB: A rule finds the installed font that it names again at once.
+            let Some(file) = font.file_of_page() else {
+                continue;
+            };
+            if face.font_must_not_be_stored() {
+                note_loss("a web font that is not in the file and loads again");
+                continue;
+            }
+            // NB: The faces of a font that is loaded once, such as a variable one, lend the same bytes.
+            let place = places.entry(file.as_ptr_range()).or_insert_with(|| {
+                if file.len() > LARGEST_FONT || size + file.len() > LARGEST_FONTS_OF_DOCUMENT {
+                    note_loss("a web font that is not in the file and loads again");
+                    return None;
+                }
+                size += file.len();
+                saved.fonts.push(SavedBytes(file.to_vec()));
+                Some(saved.fonts.len() as u64 - 1)
+            });
+            if let Some(font) = *place {
+                saved.faces.push(LoadedFace {
+                    rule,
+                    font,
+                    is_in_failure_period: face.is_in_failure_period(),
+                });
+            }
+        }
+        (!saved.faces.is_empty()).then_some(saved)
+    }
+
+    fn restore(mut self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        // NB: By then the document has the faces of its style sheets.
+        after_insertion(loader, Stage::Interaction, move |loader| {
+            let vm = loader.vm();
+            let fonts = self
+                .fonts
+                .iter()
+                .map(|file| FontData::unpack(&file.0).and_then(|font| font.typeface(0, None)))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Refusal::damaged)?;
+            let faces = as_document(node)
+                .font_computer()
+                .fonts()
+                .faces_of_rules(loader.defer_gc());
+            for face in faces {
+                let Some(rule) = face.face_of_rule(vm) else {
+                    continue;
+                };
+                let Some(index) = self.faces.iter().position(|saved| saved.rule == rule) else {
+                    continue;
+                };
+                let saved = self.faces.remove(index);
+                let font = usize::try_from(saved.font).ok().and_then(|place| fonts.get(place));
+                let font = font.ok_or_else(|| Refusal::damaged("a font face has a font that is none"))?;
+                face.restore_loaded_font(vm, font.clone(), saved.is_in_failure_period);
+            }
+            Ok(())
+        });
+        Ok(())
+    }
+}

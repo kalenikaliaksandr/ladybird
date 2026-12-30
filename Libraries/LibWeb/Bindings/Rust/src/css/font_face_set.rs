@@ -136,6 +136,12 @@ impl FontFaceSet {
         faces.iter().copied().filter(|face| !face.is_css_connected()).collect()
     }
 
+    /// The faces of @font-face rules, in their order.
+    pub(crate) fn faces_of_rules(&self, _: &DeferGc<'_>) -> Vec<Ref<FontFace>> {
+        let faces = self.font_faces.borrow();
+        faces.iter().copied().filter(|face| face.is_css_connected()).collect()
+    }
+
     pub(crate) fn is_of_a_document(&self) -> bool {
         self.document().is_some()
     }

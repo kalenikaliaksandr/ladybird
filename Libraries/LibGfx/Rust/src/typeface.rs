@@ -339,6 +339,14 @@ impl Typeface {
         }
     }
 
+    /// The font as an SFNT file, if it came as data and not from what is installed.
+    pub fn file_of_page(&self) -> Option<&[u8]> {
+        match &self.source {
+            Source::FontData(font_data) if font_data.is_in_shared_memory() => Some(font_data.bytes()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn style_for_variations(&self, variations: &[FfiVariationAxis]) -> FfiFaceStyle {
         face::style_for_variations(self.declared_style, &self.axes, variations)
     }

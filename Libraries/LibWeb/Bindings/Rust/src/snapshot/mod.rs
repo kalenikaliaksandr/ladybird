@@ -43,6 +43,7 @@ mod small_objects;
 mod styles;
 mod views;
 pub(crate) mod web_assembly;
+mod web_fonts;
 mod window;
 pub(crate) mod workers;
 mod wrappers;

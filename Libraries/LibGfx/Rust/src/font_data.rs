@@ -85,6 +85,10 @@ impl FontData {
         unsafe { ak::slice_from_raw_parts(mapping.as_ptr(), mapping.len()) }
     }
 
+    pub(crate) fn is_in_shared_memory(&self) -> bool {
+        matches!(&*self.0, FontDataBacking::SharedMemory(_))
+    }
+
     pub(crate) fn backing(&self) -> &FontDataBacking {
         &self.0
     }

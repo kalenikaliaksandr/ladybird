@@ -174,6 +174,8 @@ pub(crate) struct FontFace {
     values: RefCell<FontFaceValues>,
     #[gc(untraced)]
     parsed_font: RefCell<Option<Arc<Typeface>>>,
+    /// Whether the response that the font is from must not be stored.
+    font_must_not_be_stored: Cell<bool>,
     /// What the face renders with right now, published for a cascade on any thread: its typeface while its font-display
     /// period has not failed.
     #[gc(untraced)]
@@ -248,6 +250,7 @@ impl FontFace {
             status: Cell::new(FontFaceLoadStatus::Unloaded),
             values: RefCell::default(),
             parsed_font: RefCell::new(None),
+            font_must_not_be_stored: Cell::new(false),
             rendering_typeface: RenderingTypeface::default(),
             font_loader: RecordedCell::new(None),
             font_download_timer_start: Cell::new(None),
@@ -626,7 +629,8 @@ impl FontFace {
     }
 
     /// Takes in the font that the load of the sources gave, if any did.
-    pub(crate) fn did_load_sources(&self, vm: &Vm, typeface: Option<Arc<Typeface>>) {
+    pub(crate) fn did_load_sources(&self, vm: &Vm, typeface: Option<Arc<Typeface>>, must_not_be_stored: bool) {
+        self.font_must_not_be_stored.set(must_not_be_stored);
         // NB: A resident typeface is available to synchronous layout immediately. Keep the
         //     observable load status, promise settlement, and FontFaceSet notifications in
         //     the queued font-loading task.
@@ -1181,6 +1185,83 @@ named_values!(FontFaceLoadStatus {
     FontFaceLoadStatus::Error => "error",
 });
 
+/// What tells the face of one @font-face rule from that of another.
+#[derive(PartialEq, Snapshot)]
+pub(crate) struct FaceOfRule {
+    #[snapshot("family")]
+    family: Utf16String,
+    #[snapshot("descriptors")]
+    descriptors: Vec<(Utf16String, Utf16String)>,
+    #[snapshot("sources")]
+    sources: Utf16String,
+    #[snapshot("base URL")]
+    base_url: Utf16String,
+}
+
+impl FontFace {
+    /// None for a face that script made.
+    pub(crate) fn face_of_rule(&self, vm: &Vm) -> Option<FaceOfRule> {
+        let connection = self.css_connection.get()?;
+        let values = self.values.borrow();
+        let sources: Vec<_> = self
+            .urls
+            .borrow()
+            .iter()
+            .map(|source| to_utf8(&source.to_text()))
+            .collect();
+        Some(FaceOfRule {
+            family: Utf16String::from(values.family()),
+            descriptors: texts_of_descriptors(&values),
+            sources: Utf16String::from_utf8(&sources.join(", ")),
+            base_url: Utf16String::from_utf8(&connection.sheet().style_resource_base_url(on_main_thread(vm))),
+        })
+    }
+
+    /// Whether the font came too late for its font-display, so that text has a fallback font instead.
+    pub(crate) fn is_in_failure_period(&self) -> bool {
+        self.font_display_failed.get()
+    }
+
+    pub(crate) fn font_must_not_be_stored(&self) -> bool {
+        self.font_must_not_be_stored.get()
+    }
+
+    pub(crate) fn loaded_font(&self) -> Option<Arc<Typeface>> {
+        let is_loaded = self.load_status() == FontFaceLoadStatus::Loaded;
+        self.parsed_font.borrow().clone().filter(|_| is_loaded)
+    }
+
+    /// Has the face of a rule represent the font that it had loaded when its page was saved, which no event says again.
+    pub(crate) fn restore_loaded_font(&self, vm: &Vm, font: Arc<Typeface>, is_in_failure_period: bool) {
+        if is_in_failure_period {
+            self.font_display_period.set(FontDisplayPeriod::Failure);
+            self.font_display_failed.set(true);
+        }
+        self.font_download_completed.set(true);
+        self.set_parsed_font(Some(font));
+        self.status.set(FontFaceLoadStatus::Loaded);
+        if let Some(font_computer) = self.font_computer(vm) {
+            font_computer.did_load_font(vm, &self.family_name());
+        }
+    }
+}
+
+/// The texts of the descriptors that are set, other than the family, by their names.
+fn texts_of_descriptors(values: &FontFaceValues) -> Vec<(Utf16String, Utf16String)> {
+    let others = FontFaceDescriptor::ALL
+        .into_iter()
+        .filter(|descriptor| *descriptor != FontFaceDescriptor::Family);
+    others
+        .filter(|descriptor| !values.text(*descriptor).is_empty())
+        .map(|descriptor| {
+            (
+                Utf16String::from_utf8(descriptor.name()),
+                values.text(descriptor).clone(),
+            )
+        })
+        .collect()
+}
+
 /// A font face that script made. The style sheets of a page make the others again.
 #[derive(Snapshot)]
 pub(crate) struct SavedFontFace {
@@ -1216,6 +1297,7 @@ impl SavedInterface for FontFace {
             status,
             values,
             parsed_font,
+            font_must_not_be_stored,
             rendering_typeface: _,
             // NB: A load that is under way starts again, and with it the timeline of the font.
             font_loader: _,
@@ -1244,18 +1326,16 @@ impl SavedInterface for FontFace {
         if is_loading_its_data || parsed_font.is_some() && font.is_none() {
             writer.refuse("FontFace: one whose font nothing has");
         }
+        if parsed_font.is_some() && font_must_not_be_stored.get() {
+            writer.refuse("FontFace: one whose font must not be stored");
+        }
         let values = values.borrow();
-        let descriptors = FontFaceDescriptor::ALL.into_iter().filter_map(|descriptor| {
-            let text = values.text(descriptor);
-            (descriptor != FontFaceDescriptor::Family && !text.is_empty())
-                .then(|| (Utf16String::from_utf8(descriptor.name()), text.clone()))
-        });
         let texts_of_urls: Vec<_> = urls.iter().map(|source| to_utf8(&source.to_text())).collect();
         SavedFontFace {
             status,
             font_status_promise: font_status_promise.get(),
             family: Utf16String::from(values.family()),
-            descriptors: descriptors.collect(),
+            descriptors: texts_of_descriptors(&values),
             urls: (!urls.is_empty()).then(|| Utf16String::from_utf8(&texts_of_urls.join(", "))),
             data: (!data.is_empty()).then(|| SavedBytes(data.to_vec())),
             font: font.map(|font| SavedBytes(font.to_vec())),

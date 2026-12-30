@@ -16,6 +16,7 @@ use libfetch_rust::infrastructure::http::request::{Destination, Mode};
 use libgfx_rust::font_data::FontData;
 use libgfx_rust::font_database::FontDatabase;
 use libgfx_rust::typeface::Typeface;
+use libhttp_rust::cache::contains_cache_control_directive;
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Trace, Vm};
 use libweb_rust::dom::document_load_event_delayer::DocumentLoadEventDelayer;
 use libweb_rust::fonts::LoadableFontSource;
@@ -92,6 +93,8 @@ pub(crate) struct FontLoader {
     fetch_controller: GcRefCell<Option<CppFetchController>>,
     subscribers: GcRefCell<Vec<Ref<FontFace>>>,
     has_received_font_data: Cell<bool>,
+    /// https://httpwg.org/specs/rfc9111.html#cache-response-directive.no-store
+    response_forbids_storing: Cell<bool>,
     has_completed: Cell<bool>,
     #[gc(untraced)]
     document_load_event_delayer: RefCell<Option<DocumentLoadEventDelayer>>,
@@ -123,6 +126,7 @@ impl FontLoader {
             fetch_controller: GcRefCell::new(None),
             subscribers: GcRefCell::new(vec![subscriber]),
             has_received_font_data: Cell::new(false),
+            response_forbids_storing: Cell::new(false),
             has_completed: Cell::new(false),
             document_load_event_delayer: RefCell::new(None),
         })
@@ -132,7 +136,7 @@ impl FontLoader {
     pub(crate) fn subscribe(&self, vm: &Vm, font_face: Ref<FontFace>) {
         if self.has_completed.get() {
             let typeface = self.typeface.borrow().clone();
-            font_face.did_load_sources(vm, typeface);
+            font_face.did_load_sources(vm, typeface, self.response_forbids_storing.get());
             return;
         }
         self.subscribers.borrow_mut(vm).push(font_face);
@@ -257,7 +261,7 @@ impl FontLoader {
         subscribers.extend_from_slice(&this.subscribers.borrow());
         this.subscribers.borrow_mut(vm).clear();
         for font_face in subscribers.values().iter() {
-            font_face.did_load_sources(vm, typeface.clone());
+            font_face.did_load_sources(vm, typeface.clone(), this.response_forbids_storing.get());
         }
         this.fetch_controller.borrow_mut(vm).take();
     }
@@ -277,7 +281,7 @@ impl WaitsForFont for FontLoader {
 struct ProcessFontResponse(FontLoaderRef);
 
 impl ProcessResponseConsumeBody for ProcessFontResponse {
-    fn process_response(&self, vm: &Vm, _: &CppResponseView, stream: BodyBytes<'_>) {
+    fn process_response(&self, vm: &Vm, response: &CppResponseView, stream: BodyBytes<'_>) {
         // 1. If stream is null, return.
         // 2. Load a font from stream according to its type.
         let loader = self.0;
@@ -286,6 +290,12 @@ impl ProcessResponseConsumeBody for ProcessFontResponse {
             return;
         };
         loader.has_received_font_data.set(true);
+        let response = response.describe_without_body();
+        let forbids_storing = response.header_list.borrow().headers().iter().any(|header| {
+            header.name.eq_ignore_ascii_case(b"cache-control")
+                && contains_cache_control_directive(&header.value, b"no-store")
+        });
+        loader.response_forbids_storing.set(forbids_storing);
         load_font(vm, data, loader.font_computer.document(), loader);
     }
 }

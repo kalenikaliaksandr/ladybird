@@ -256,7 +256,7 @@ impl FontComputer {
         font_face: Ref<FontFace>,
     ) -> Option<FontLoaderRef> {
         if sources.is_empty() {
-            font_face.did_load_sources(vm, None);
+            font_face.did_load_sources(vm, None, false);
             return None;
         }
 
