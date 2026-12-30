@@ -11,13 +11,18 @@ use ak::Utf16String;
 use libunicode_rust::calendar as icu;
 use libunicode_rust::calendar::FfiISODate;
 
+use libsnapshot_rust::Snapshot;
+
 use crate::utf16::Utf16View;
 
 /// Unicode::ISODate, 3.5.1 ISO Date Records, https://tc39.es/proposal-temporal/#sec-temporal-iso-date-records
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Snapshot)]
 pub struct ISODate {
+    #[snapshot("[[Year]]")]
     pub year: i32,
+    #[snapshot("[[Month]]")]
     pub month: u8,
+    #[snapshot("[[Day]]")]
     pub day: u8,
 }
 

@@ -8,8 +8,10 @@ use core::cell::Cell;
 
 use ak::Utf16FlyString;
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{Class, Finalize, GcCell, cast_ref, define_cell};
+use crate::gc::class_id::ClassId;
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::root::MarkedVec;
 use crate::gc::visitor::{EdgeStores, Visitor};
@@ -34,9 +36,11 @@ use crate::runtime::property_descriptor::PropertyDescriptor;
 use crate::runtime::realm::Realm;
 
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "RemainingElements")]
 pub struct RemainingElements {
     header: CellHeader,
+    #[snapshot("[[Value]]")]
     value: Cell<u64>,
 }
 
@@ -67,8 +71,11 @@ impl RemainingElements {
 }
 
 #[repr(C)]
+#[derive(Snapshot)]
+#[snapshot(kind = "PromiseValueList")]
 pub struct PromiseValueList {
     header: CellHeader,
+    #[snapshot("values")]
     values: GcRefCell<Vec<Value>>,
 }
 
@@ -131,16 +138,34 @@ impl PromiseValueList {
 /// PromiseResolvingElementFunction::resolve_element(), which each kind of element function overrides.
 type ResolveElement = fn(&PromiseResolvingElementFunction, &Vm) -> ThrowCompletionOr<Value>;
 
+/// The steps of the functions of `class`, for one that a snapshot has.
+fn resolve_element_of(class: &'static Class) -> ResolveElement {
+    match class.id {
+        ClassId::PromiseAllResolveElementFunction => promise_all_resolve_element,
+        ClassId::PromiseAllSettledResolveElementFunction => promise_all_settled_resolve_element,
+        ClassId::PromiseAllSettledRejectElementFunction => promise_all_settled_reject_element,
+        ClassId::PromiseAnyRejectElementFunction => promise_any_reject_element,
+        _ => unreachable!("{} is no class of element functions", class.name),
+    }
+}
+
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(part)]
 pub struct PromiseResolvingElementFunction {
     base: NativeFunction,
+    #[snapshot("[[Index]]")]
     index: Cell<usize>,
+    #[snapshot("[[Values]]")]
     values: RecordedCell<Gc<PromiseValueList>>,
+    #[snapshot("[[Capability]]")]
     capability: RecordedCell<Gc<PromiseCapability>>,
+    #[snapshot("[[RemainingElements]]")]
     remaining_elements: RecordedCell<Gc<RemainingElements>>,
+    #[snapshot("[[AlreadyCalled]]")]
     already_called: Cell<bool>,
     #[gc(untraced)]
+    #[snapshot(made_again = "the class of the function decides it", init = resolve_element_of(unsafe {&*class.cast()}))]
     resolve_element: ResolveElement,
 }
 
@@ -227,7 +252,8 @@ impl PromiseResolvingElementFunction {
 macro_rules! define_promise_resolving_element_function {
     ($type:ident, $resolve_element:path) => {
         #[repr(C)]
-        #[derive(Trace)]
+        #[derive(Trace, Snapshot)]
+#[snapshot(part)]
         pub struct $type {
             base: PromiseResolvingElementFunction,
         }

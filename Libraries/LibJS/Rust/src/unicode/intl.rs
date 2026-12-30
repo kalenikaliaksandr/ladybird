@@ -13,6 +13,8 @@ use core::ptr::NonNull;
 use ak::Utf16String;
 
 use super::{UnicodeTextMappingOutput, collect_text};
+use libsnapshot_rust::Snapshot;
+
 use crate::utf16::{Utf16StringBuilder, Utf16View};
 
 /// UnicodeIntlText: a borrowed string in either of AK::Utf16View's storages.
@@ -726,7 +728,7 @@ pub fn week_info_of_locale(locale: Utf16View<'_>) -> WeekInfo {
 }
 
 /// Unicode::Style.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snapshot)]
 #[repr(u8)]
 pub enum Style {
     Long,
@@ -758,7 +760,7 @@ pub fn style_to_string(style: Style) -> &'static str {
 }
 
 /// Unicode::Usage.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snapshot)]
 #[repr(u8)]
 pub enum Usage {
     Sort,
@@ -785,7 +787,7 @@ pub fn usage_to_string(usage: Usage) -> &'static str {
 }
 
 /// Unicode::Sensitivity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snapshot)]
 #[repr(u8)]
 pub enum Sensitivity {
     Base,
@@ -834,7 +836,7 @@ pub fn sensitivity_to_string(sensitivity: Sensitivity) -> &'static str {
 }
 
 /// Unicode::CaseFirst.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snapshot)]
 #[repr(u8)]
 pub enum CaseFirst {
     Upper,
@@ -949,7 +951,7 @@ impl Drop for Collator {
 }
 
 /// Unicode::ListFormatType.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snapshot)]
 #[repr(u8)]
 pub enum ListFormatType {
     Conjunction,
@@ -1063,7 +1065,7 @@ impl Drop for ListFormat {
 }
 
 /// Unicode::LanguageDisplay.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snapshot)]
 #[repr(u8)]
 pub enum LanguageDisplay {
     Standard,
@@ -1157,7 +1159,7 @@ pub fn date_time_field_display_name(locale: Utf16View<'_>, field: Utf16View<'_>,
 }
 
 /// Unicode::SegmenterGranularity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snapshot)]
 #[repr(u8)]
 pub enum SegmenterGranularity {
     Grapheme,

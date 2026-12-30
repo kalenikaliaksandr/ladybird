@@ -4,8 +4,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::snapshot::JsLoader;
 use hashbrown::HashMap;
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{ExternalMemorySize, Finalize, GcCell, define_cell};
 use crate::gc::defer_gc::DeferGc;
@@ -19,6 +21,7 @@ use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, ObjectMethods};
 use crate::runtime::realm::Realm;
+use crate::snapshot::{Loader, Refusal};
 
 /// The entries of a WeakMap. This stores cell pointers instead of object pointers to aide with sweeping. The keys are
 /// weak: the VM's sweep callback removes the entries whose key died.
@@ -38,9 +41,11 @@ unsafe impl Trace for WeakMapValues {
 }
 
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "WeakMap", after = WeakMap::register_loaded)]
 pub struct WeakMap {
     base: Object,
+    #[snapshot(made_again = "the entries come once all else is known to be reachable")]
     values: GcRefCell<WeakMapValues>,
 }
 
@@ -110,6 +115,18 @@ impl WeakMap {
         let new_size = values.0.allocation_size();
         drop(values);
         vm.heap().account_external_memory_change(old_size, new_size);
+    }
+
+    #[allow(clippy::unnecessary_wraps, reason = "what runs after a load may refuse")]
+    fn register_loaded(&self, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        WeakMap::initialize(self, loader.vm(), loader.js().realm);
+        Ok(())
+    }
+
+    pub(crate) fn for_each_entry(&self, mut callback: impl FnMut(Gc<CellHeader>, Value)) {
+        for (&key, &value) in &self.values.borrow().0 {
+            callback(key, value);
+        }
     }
 
     pub fn weak_map_remove(&self, vm: &Vm, key: Gc<CellHeader>) -> bool {

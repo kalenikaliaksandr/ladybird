@@ -103,11 +103,9 @@ impl SegmentsPrototype {
         let segmenter = segments.clone_segments_segmenter();
 
         // 4. Let string be segments.[[SegmentsString]].
-        let string = segments.segments_string();
-
         // 5. Return ! CreateSegmentIterator(segmenter, string).
         Ok(Value::from_object(SegmentIterator::create(
-            vm, realm, segmenter, string, segments,
+            vm, realm, segmenter, segments,
         )))
     }
 }

@@ -4,7 +4,7 @@
 #
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Exercise the private waiting_steps! macro with the LibJS metadata from cargo check."""
+"""Exercise native_steps! with the LibJS metadata from cargo check."""
 
 import argparse
 import subprocess
@@ -17,14 +17,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("libjs", type=Path, help="liblibjs_rust-*.rmeta from the bindings build")
     libjs = parser.parse_args().libjs.resolve()
-    bindings = Path(__file__).resolve().parents[2] / "Libraries/LibWeb/Bindings/Rust/src/bindings"
-    definitions, invocation, _ = (bindings / "waiting_steps.rs").read_text().partition("\nwaiting_steps! {")
-    if not invocation:
-        raise RuntimeError("waiting_steps! invocation not found")
-
     example = """
-use libjs_rust::api::{Trace, Visitor, Vm};
-use libjs_rust::api::native_steps::OnceSteps;
+use libjs_rust::api::{ThrowCompletionOr, Trace, Value, Visitor, Vm};
+use libjs_rust::api::native_steps::{NativeClosure, OnceSteps, function};
+use libjs_rust::api::snapshot::{Loader, Refusal, SnapshotField, Wire, Writer};
 
 #[derive(Clone)]
 struct Example;
@@ -41,20 +37,63 @@ unsafe impl Trace for Second {
 impl OnceSteps for Example {
     fn run(self, _: &Vm) {}
 }
+
+struct Function;
+
+// SAFETY: It holds no cells.
+unsafe impl Trace for Function {
+    fn trace<'a>(&'a self, _: &mut Visitor<'a>) {}
+}
+
+impl NativeClosure for Function {
+    fn call(&self, _: &Vm) -> ThrowCompletionOr<Value> {
+        Ok(Value::UNDEFINED)
+    }
+}
 """
-    valid = 'Example = "test/example", Example: written;'
+    has_a_form = """
+impl SnapshotField for Function {
+    fn wire() -> Wire {
+        Wire::Boolean
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        writer.write_boolean(true);
+    }
+
+    fn read(loader: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
+        loader.read_boolean().map(|_| Self)
+    }
+}
+"""
+    steps = '"test/example" = Example: waited_for;'
+    valid = steps + '"test/function" = Function: written function;'
+    # Each has what is declared besides the example, the list, and the error, if it must not compile.
     cases = [
-        ("control", valid, None),
-        ("unlisted", 'Second = "test/second", Second: written;', "Example` waits, but does not say"),
-        ("duplicate", valid + 'Second = "test/example", Second: written;', "two kinds of steps have the same name"),
-        ("missing_answer", 'Example = "test/example", Example: ;', "no rules expected"),
-        ("missing_lose", 'Example = "test/example", Example: lost;', "Example: Lose"),
+        ("control", has_a_form, valid, None),
+        ("unlisted", has_a_form, steps, "Function` waits, but does not say"),
+        (
+            "duplicate",
+            has_a_form,
+            valid + '"test/example" = Second: waited_for;',
+            "two kinds of steps have the same name",
+        ),
+        ("missing_answer", has_a_form, valid + '"test/second" = Second: ;', "no rules expected"),
+        ("missing_lose", has_a_form, valid + '"test/second" = Second: lost;', "Second: Lose"),
+        ("written_without_a_form", "", valid, "a page snapshot cannot write a `Function`"),
+        (
+            "part_without_a_form",
+            has_a_form,
+            valid + '"test/second" = Second: part_of "Test";',
+            "cannot write a `Second`",
+        ),
+        ("wrong_holder", has_a_form, valid + '"test/second" = Second: written function;', "Second: NativeClosure"),
     ]
     deps = libjs.parent
     with tempfile.TemporaryDirectory() as directory:
-        for name, entries, diagnostic in cases:
+        for name, more, entries, diagnostic in cases:
             source = Path(directory) / f"{name}.rs"
-            source.write_text(definitions + example + invocation + entries + "}\n")
+            source.write_text(example + more + "libjs_rust::api::native_steps! {" + entries + "}\n")
             result = subprocess.run(
                 [
                     "rustc",

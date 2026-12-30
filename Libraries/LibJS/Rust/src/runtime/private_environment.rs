@@ -6,8 +6,10 @@
 
 use ak::Utf16FlyString;
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{GcCell, define_cell};
+use crate::gc::defer_gc::DeferGc;
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
@@ -18,9 +20,11 @@ use crate::runtime::symbol::Symbol;
 
 /// A Private Name, whose private elements are the properties an object stores under its symbol, which nothing outside
 /// the engine ever sees.
-#[derive(Clone, Trace)]
+#[derive(Clone, Trace, Snapshot)]
 pub struct PrivateName {
+    #[snapshot("identity", with = PrivateSymbol)]
     pub symbol: Gc<Symbol>,
+    #[snapshot("[[Description]]")]
     pub description: Utf16FlyString,
 }
 
@@ -82,6 +86,14 @@ impl PrivateEnvironment {
         })
     }
 
+    pub(crate) fn private_names(&self, _: &DeferGc<'_>) -> Vec<PrivateName> {
+        self.storage.private_names.borrow().clone()
+    }
+
+    pub(crate) fn set_private_names(&self, _: &DeferGc<'_>, private_names: Vec<PrivateName>) {
+        self.storage.private_names.replace(private_names);
+    }
+
     fn find_private_name(&self, description: &Utf16FlyString) -> Option<PrivateName> {
         self.storage
             .private_names
@@ -128,5 +140,41 @@ impl PrivateEnvironment {
 
     pub fn outer_environment(&self) -> Option<Gc<PrivateEnvironment>> {
         self.outer.get()
+    }
+}
+
+struct PrivateSymbol(Gc<Symbol>);
+
+impl libsnapshot_rust::StandsFor<Gc<Symbol>> for PrivateSymbol {
+    fn of(field: &Gc<Symbol>, _: &crate::snapshot::Writer<'_>) -> Self {
+        Self(*field)
+    }
+
+    fn into_field(self, _: &mut crate::snapshot::Loader<'_>) -> Result<Gc<Symbol>, crate::snapshot::Refusal> {
+        Ok(self.0)
+    }
+}
+
+impl libsnapshot_rust::SnapshotField for PrivateSymbol {
+    fn wire() -> crate::snapshot::Wire {
+        crate::snapshot::Wire::Reference
+    }
+
+    fn write(&self, writer: &mut crate::snapshot::Writer<'_>) {
+        use crate::snapshot::JsWriter;
+        writer.write_cell(self.0.upcast());
+    }
+
+    fn read(
+        loader: &mut crate::snapshot::Loader<'_>,
+        _: &crate::snapshot::Wire,
+    ) -> Result<Self, crate::snapshot::Refusal> {
+        use crate::snapshot::JsLoader;
+        loader
+            .read_cell()?
+            .downcast::<Symbol>()
+            .filter(|symbol| symbol.is_private())
+            .map(Self)
+            .ok_or_else(|| crate::snapshot::Refusal::damaged("a private name has no private symbol"))
     }
 }

@@ -53,6 +53,7 @@ use crate::runtime::module_loading::{ImportedModulePayload, ImportedModuleReferr
 use crate::runtime::module_request::{ImportAttribute, ModuleRequest};
 use crate::runtime::native_function::{NativeFunction, raw_native};
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
+use crate::runtime::native_steps::NativeClosure;
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, Object, PropertyKind, StackFrameInfo};
 use crate::runtime::object_environment::{IsWithEnvironment, ObjectEnvironment};
 use crate::runtime::primitive_string::PrimitiveString;
@@ -76,6 +77,7 @@ use crate::script::LexicalBinding;
 use crate::source_code::SourceCode;
 use crate::utf16::{Utf16Display, Utf16StringBuilder, Utf16View, to_utf16_fly_string};
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 /// The Object a function object starts with.
 pub fn function_object_as_object(function: Gc<FunctionObject>) -> Gc<Object> {
@@ -2393,17 +2395,21 @@ fn decimal_digits_value(digits: Utf16View<'_>) -> usize {
 }
 
 // 2.1.1 DisposeCapability Records, https://tc39.es/proposal-explicit-resource-management/#sec-disposecapability-records
-#[derive(Default, Trace)]
+#[derive(Default, Trace, Snapshot)]
 pub struct DisposeCapability {
+    #[snapshot("[[DisposableResourceStack]]")]
     pub disposable_resource_stack: Option<Vec<DisposableResource>>, // [[DisposableResourceStack]]
 }
 
 // 2.1.2 DisposableResource Records, https://tc39.es/proposal-explicit-resource-management/#sec-disposableresource-records
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub struct DisposableResource {
+    #[snapshot("[[ResourceValue]]")]
     pub resource_value: Value, // [[ResourceValue]]
     #[gc(untraced)]
+    #[snapshot("[[Hint]]")]
     pub hint: InitializeBindingHint, // [[Hint]]
+    #[snapshot("[[DisposeMethod]]")]
     pub dispose_method: Option<Gc<FunctionObject>>, // [[DisposeMethod]]
 }
 
@@ -2536,30 +2542,7 @@ pub fn get_dispose_method(
                 //    from a synchronous @@dispose method will not be awaited and that any exception thrown will not be
                 //    thrown synchronously.
                 // 3. Return CreateBuiltinFunction(closure, 0, "", « »).
-                let closure = NativeFunction::create_anonymous(
-                    vm,
-                    (realm, method),
-                    |vm, &(realm, method): &(Gc<Realm>, Gc<FunctionObject>)| {
-                        // a. Let O be the this value.
-                        let object = vm.this_value();
-
-                        // b. Let promiseCapability be ! NewPromiseCapability(%Promise%).
-                        let promise_capability =
-                            new_promise_capability(vm, Value::from_object(realm.intrinsics().promise_constructor(vm)))
-                                .must();
-
-                        // c. Let result be Completion(Call(method, O)).
-                        // d. IfAbruptRejectPromise(result, promiseCapability).
-                        try_or_reject!(vm, promise_capability, call_function_object(vm, method, object, &[]));
-
-                        // e. Perform ? Call(promiseCapability.[[Resolve]], undefined, « undefined »).
-                        call_function_object(vm, promise_capability.resolve(), Value::UNDEFINED, &[Value::UNDEFINED])?;
-
-                        // f. Return promiseCapability.[[Promise]].
-                        Ok(Value::from_object(promise_capability.promise()))
-                    },
-                    0,
-                );
+                let closure = NativeFunction::create_anonymous_closure(vm, DisposeSynchronously { realm, method }, 0);
                 return Ok(Some(closure.upcast()));
             }
             return Ok(None);
@@ -3203,4 +3186,35 @@ pub fn to_integer_if_integral(
 
     // 3. Return ℝ(number).
     Ok(number.as_f64())
+}
+
+/// GetDisposeMethod: closure
+#[derive(Trace, Snapshot)]
+pub(crate) struct DisposeSynchronously {
+    #[snapshot("realm")]
+    realm: Gc<Realm>,
+    #[snapshot("method")]
+    method: Gc<FunctionObject>,
+}
+
+impl NativeClosure for DisposeSynchronously {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        let Self { realm, method } = *self;
+        // a. Let O be the this value.
+        let object = vm.this_value();
+
+        // b. Let promiseCapability be ! NewPromiseCapability(%Promise%).
+        let promise_capability =
+            new_promise_capability(vm, Value::from_object(realm.intrinsics().promise_constructor(vm))).must();
+
+        // c. Let result be Completion(Call(method, O)).
+        // d. IfAbruptRejectPromise(result, promiseCapability).
+        try_or_reject!(vm, promise_capability, call_function_object(vm, method, object, &[]));
+
+        // e. Perform ? Call(promiseCapability.[[Resolve]], undefined, « undefined »).
+        call_function_object(vm, promise_capability.resolve(), Value::UNDEFINED, &[Value::UNDEFINED])?;
+
+        // f. Return promiseCapability.[[Promise]].
+        Ok(Value::from_object(promise_capability.promise()))
+    }
 }

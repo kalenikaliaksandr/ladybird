@@ -4,10 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::snapshot::JsLoader;
 use core::cell::{Cell, RefCell};
 
 use ak::Utf16String;
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -17,6 +19,7 @@ use crate::layout::value::Value;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
+use crate::runtime::intl::abstract_operations::icu_locale_of_loaded;
 use crate::runtime::intl::abstract_operations::{
     canonicalize_unicode_locale_id, is_well_formed_currency_code, is_well_formed_language_tag,
     throw_invalid_language_tag, to_ascii_lowercase, to_ascii_uppercase,
@@ -25,11 +28,12 @@ use crate::runtime::intl::intl_object::{IntlObject, ResolutionOptionDescriptor};
 use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::realm::Realm;
+use crate::snapshot::{Loader, Refusal};
 use crate::unicode::intl::{self as unicode, LanguageDisplay, Style};
 use crate::utf16::Utf16View;
 
 /// DisplayNames::Type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snapshot)]
 pub enum Type {
     Invalid,
     Language,
@@ -41,7 +45,7 @@ pub enum Type {
 }
 
 /// DisplayNames::Fallback.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snapshot)]
 pub enum Fallback {
     Invalid,
     None,
@@ -50,28 +54,40 @@ pub enum Fallback {
 
 /// 12 DisplayNames Objects, https://tc39.es/ecma402/#intl-displaynames-objects
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "Intl.DisplayNames", after = DisplayNames::set_loaded_icu_locale)]
 pub struct DisplayNames {
     base: Object,
     #[gc(untraced)]
+    #[snapshot("[[Locale]]")]
     locale: RefCell<Utf16String>, // [[Locale]]
     #[gc(untraced)]
+    #[snapshot("[[Style]]")]
     style: Cell<Style>, // [[Style]]
     #[gc(untraced)]
+    #[snapshot("[[Type]]")]
     type_: Cell<Type>, // [[Type]]
     #[gc(untraced)]
+    #[snapshot("[[Fallback]]")]
     fallback: Cell<Fallback>, // [[Fallback]]
     #[gc(untraced)]
+    #[snapshot("[[LanguageDisplay]]")]
     language_display: Cell<Option<LanguageDisplay>>, // [[LanguageDisplay]]
 
     // Non-standard. Stores the ICU locale for display-name lookups.
     #[gc(untraced)]
+    #[snapshot(made_again = "made again from the slots")]
     icu_locale: RefCell<Utf16String>,
 }
 
 define_cell!(DisplayNames, Object, extends: [Object]);
 
 impl DisplayNames {
+    fn set_loaded_icu_locale(&self, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        self.set_icu_locale(icu_locale_of_loaded(loader.vm(), &self.locale(), &[])?);
+        Ok(())
+    }
+
     pub fn new(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) -> DisplayNames {
         DisplayNames {
             base: Object::new_with_prototype(

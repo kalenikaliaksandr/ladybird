@@ -7,6 +7,7 @@
 use core::cell::Cell;
 
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{Finalize, GcCell, class_of, define_cell};
 use crate::gc::gc_ref_cell::GcRefCell;
@@ -31,15 +32,22 @@ use libjs_abi::value as nan_box;
 /// It also keeps the state of a DisposeResources of an `await using` scope, which the bytecode performs one step at a
 /// time so that it can await between the steps.
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "DisposableResourceStack")]
 pub struct DisposableResourceStack {
     header: CellHeader,
+    #[snapshot("[[DisposableResourceStack]]")]
     dispose_capability: GcRefCell<DisposeCapability>,
+    #[snapshot("async disposal started")]
     async_disposal_started: Cell<bool>,
+    #[snapshot("needsAwait")]
     needs_await: Cell<bool>,
+    #[snapshot("hasAwaited")]
     has_awaited: Cell<bool>,
+    #[snapshot("is awaiting a dispose method")]
     is_awaiting_dispose_result: Cell<bool>,
     // The [[Value]] of outputCompletion while it is a throw completion, and empty while it is a normal completion.
+    #[snapshot("completion", with = Option<Value>)]
     output_completion_value: RecordedCell<Value>,
 }
 

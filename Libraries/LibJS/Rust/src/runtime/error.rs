@@ -6,6 +6,7 @@
 
 use ak::Utf16String;
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use super::completion::{Throw, ThrowCompletionOr};
 use super::error_types::ErrorType;
@@ -106,9 +107,11 @@ impl Vm {
 
 /// The Error objects, which have an [[ErrorData]] internal slot. The NativeError objects extend it.
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "Error")]
 pub struct Error {
     base: Object,
+    #[snapshot("[[ErrorData]]")]
     error_data: ErrorData,
 }
 
@@ -228,7 +231,8 @@ macro_rules! define_native_errors {
     ($($class:ident: $prototype:ident;)*) => {
         $(
             #[repr(C)]
-            #[derive(Trace)]
+            #[derive(Trace, Snapshot)]
+#[snapshot(part)]
             pub struct $class {
                 base: Error,
             }

@@ -1,0 +1,388 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! Strings, symbols and BigInts, the global environment, and what weak collections hold.
+
+use super::Wire;
+use super::kinds::{self, Kind, Part, header};
+use super::stream::{ByteWriter, Text};
+use super::{Loader, Refusal, Writer};
+use crate::gc::defer_gc::{DeferGc, Deferred};
+use crate::layout::cell::{CellHeader, Gc};
+use crate::layout::object::Object;
+use crate::layout::value::Value;
+use crate::runtime::big_int::BigInt;
+use crate::runtime::declarative_environment::BindingDescription;
+use crate::runtime::finalization_registry::FinalizationRegistry;
+use crate::runtime::global_environment::GlobalEnvironment;
+use crate::runtime::intl::intl::Intl;
+use crate::runtime::primitive_string::PrimitiveString;
+use crate::runtime::symbol::{self, Symbol, enumerate_well_known_symbols};
+use crate::runtime::weak_map::WeakMap;
+use crate::runtime::weak_ref::WeakRef;
+use crate::runtime::weak_set::WeakSet;
+use crate::snapshot::{Field, JsLoader, JsWriter};
+use crate::utf16::Utf16View;
+
+/// A kind whose cells are complete once they are made, as they refer to no others.
+macro_rules! made_whole {
+    ($name:literal,$write:expr,$make:expr,) => {
+        Kind {
+            name: $name,
+            meaning: 1,
+            retired: &[],
+            parts: &[Part {
+                count: 0,
+                fields: |_| {},
+                write: |cell, writer| {
+                    let write: fn(&mut Writer<'_>, Gc<CellHeader>) = $write;
+                    write(writer, header(cell));
+                },
+                read_field: |_, _, _, _| Ok(()),
+                set_initial: |_, _, _| {},
+            }],
+            make: |loader| {
+                let make: fn(&mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> = $make;
+                make(loader).map(|cell| cell.as_non_null().cast())
+            },
+            after_load: |_, _| Ok(()),
+        }
+    };
+}
+
+pub const STRING: Kind = made_whole!(
+    "String",
+    |writer, cell| {
+        let string: Gc<PrimitiveString> = cell.downcast().expect("the kind is that of strings");
+        writer.write_head(|writer| writer.write_text(string.utf16_string_view().as_units()));
+    },
+    |loader| {
+        let string = match loader.input.text_units()? {
+            Text::Latin1(bytes) => PrimitiveString::create_from_latin1(loader.vm(), bytes),
+            text => PrimitiveString::create(loader.vm(), text.to_utf16_string()),
+        };
+        Ok(string.upcast())
+    },
+);
+
+macro_rules! define_well_known_symbol_names {
+    ($(($symbol_name:ident, $snake_name:ident),)*) => {
+        fn intrinsic_symbol_name(writer: &Writer<'_>, symbol: Gc<Symbol>) -> Option<&'static str> {
+            let symbols = writer.vm().well_known_symbols();
+            $(
+                if symbols.$snake_name == symbol {
+                    return Some(stringify!($symbol_name));
+                }
+            )*
+            (Intl::fallback_symbol(writer.vm(), writer.js().realm).as_symbol() == symbol)
+                .then_some("%Intl%.[[FallbackSymbol]]")
+        }
+
+        fn intrinsic_symbol(loader: &Loader<'_>, name: &str) -> Option<Gc<Symbol>> {
+            let symbols = loader.vm().well_known_symbols();
+            match name {
+                $(stringify!($symbol_name) => Some(symbols.$snake_name),)*
+                "%Intl%.[[FallbackSymbol]]" => Some(Intl::fallback_symbol(loader.vm(), loader.js().realm).as_symbol()),
+                _ => None,
+            }
+        }
+    };
+}
+
+enumerate_well_known_symbols!(define_well_known_symbol_names);
+
+/// Whether a registry or the realm itself keeps the symbol alive.
+pub fn is_known_to_all(writer: &Writer<'_>, symbol: Gc<Symbol>) -> bool {
+    symbol.is_global() || intrinsic_symbol_name(writer, symbol).is_some()
+}
+
+/// A symbol is an intrinsic, one of the global symbol registry, one of the page, or a Private Name.
+pub const SYMBOL: Kind = made_whole!(
+    "Symbol",
+    |writer, cell| {
+        let symbol: Gc<Symbol> = cell.downcast().expect("the kind is that of symbols");
+        let intrinsic = intrinsic_symbol_name(writer, symbol);
+        writer.write_head(|writer| {
+            if let Some(name) = intrinsic {
+                writer.write_byte(0);
+                return writer.write_bytes(name.as_bytes());
+            }
+            writer.write_byte(match symbol.kind() {
+                symbol::Kind::Global => 1,
+                symbol::Kind::Unique => 2,
+                symbol::Kind::Private => 3,
+            });
+            writer.write_boolean(symbol.description().is_some());
+            if let Some(description) = symbol.description() {
+                writer.write_text(description.as_units());
+            }
+        });
+    },
+    |loader| {
+        let vm = loader.vm();
+        let kind = loader.read_byte()?;
+        if kind == 0 {
+            let name = loader.input.name()?;
+            return intrinsic_symbol(loader, name)
+                .map(Gc::upcast)
+                .ok_or_else(|| Refusal::new(format!("this build has no intrinsic symbol {name}")));
+        }
+        let description = loader.read_boolean()?.then(|| loader.read_text()).transpose()?;
+        Ok(match (kind, description) {
+            (1, Some(key)) => {
+                let registry = vm.global_symbol_registry();
+                registry
+                    .get(&key)
+                    .unwrap_or_else(|| {
+                        let symbol = Symbol::create(vm, Some(key.clone()), symbol::Kind::Global);
+                        registry.set(vm, &key, symbol);
+                        symbol
+                    })
+                    .upcast()
+            }
+            (2, description) => Symbol::create(vm, description, symbol::Kind::Unique).upcast(),
+            (3, None) => Symbol::create_private(vm).upcast(),
+            _ => return Err(Refusal::damaged("a symbol is of an unknown type")),
+        })
+    },
+);
+
+pub const BIGINT: Kind = made_whole!(
+    "BigInt",
+    |writer, cell| {
+        let bigint: Gc<BigInt> = cell.downcast().expect("the kind is that of BigInts");
+        writer.write_head(|writer| {
+            writer.write_boolean(bigint.is_negative());
+            writer.write_bytes(&bigint.magnitude_to_bytes_be());
+        });
+    },
+    |loader| {
+        let is_negative = loader.read_boolean()?;
+        let magnitude = loader.read_bytes()?;
+        Ok(BigInt::create_from_magnitude_bytes_be(loader.vm(), is_negative, magnitude).upcast())
+    },
+);
+
+/// The realm itself, for the cells that have a [[Realm]].
+pub const REALM: Kind = made_whole!(
+    "Realm",
+    |writer, cell| {
+        if cell != writer.js().realm.upcast() {
+            writer.refuse("another realm");
+        }
+    },
+    |loader| Ok(loader.js().realm.upcast()),
+);
+
+/// The global environment of the realm, which the loading process has already. Its state is what scripts declared with
+/// `let`, `const` and `class` at their top level.
+pub const GLOBAL_ENVIRONMENT: Kind = Kind {
+    name: "GlobalEnvironment",
+    meaning: 1,
+    retired: &[],
+    parts: &[Part {
+        count: 1,
+        fields: |fields| {
+            fields.push(Field::new(
+                "[[DeclarativeRecord]]",
+                Wire::list(Wire::Record(vec![
+                    Field::new("name", Wire::Unsigned),
+                    Field::new("flags", Wire::Unsigned),
+                    Field::new("value", Wire::optional(Wire::Value)),
+                ])),
+            ));
+        },
+        write: |cell, writer| {
+            let cell = header(cell);
+            let environment: Gc<GlobalEnvironment> = cell.downcast().expect("the kind is that of global environments");
+            if environment != writer.js().realm.global_environment() {
+                return writer.refuse("the global environment of another realm");
+            }
+            writer.enter_field("a top-level declaration");
+            let bindings = environment.declarative_record().describe_bindings(writer.defer_gc());
+            writer.write_unsigned(bindings.len() as u64);
+            for BindingDescription { name, flags, value } in bindings {
+                writer.write_name(&name);
+                writer.write_unsigned(u64::from(flags));
+                if writer.is_searching() {
+                    writer.property(Some(&crate::runtime::property_key::PropertyKey::from(name)));
+                }
+                writer.write_binding_value(value);
+            }
+            writer.property(None);
+        },
+        read_field: |_, _, loader, _| {
+            let record = loader.js().realm.global_environment().declarative_record();
+            for _ in 0..loader.read_count()? {
+                let name = loader.read_name()?;
+                let flags = loader.read_byte()?;
+                if flags & !15 != 0 {
+                    return Err(Refusal::damaged("a global binding has unknown flags"));
+                }
+                let value = loader.read_binding_value()?;
+                if record.has_binding_described(&name) {
+                    return Err(Refusal::new(format!(
+                        "a new realm already declares {}",
+                        Utf16View::of_fly_string(&name).to_utf8()
+                    )));
+                }
+                record.add_described_binding(loader.vm(), &BindingDescription { name, flags, value });
+            }
+            Ok(())
+        },
+        set_initial: |_, _, _| {},
+    }],
+    make: |loader| Ok(loader.js().realm.global_environment().as_non_null().cast()),
+    after_load: |_, _| Ok(()),
+};
+
+/// An entry of a weak collection, or a weak reference: the number of the collection, and what the entry is about.
+struct WeakEntry {
+    collection: Gc<CellHeader>,
+    about: Gc<CellHeader>,
+    part: WeakPart,
+}
+
+enum WeakPart {
+    MapEntry,
+    SetEntry,
+    WeakRefTarget,
+    FinalizationTarget(u32),
+    UnregisterToken(u32),
+}
+
+/// The entries of weak collections that nothing else led to so far.
+pub struct WeakEntries<'a> {
+    pub output: ByteWriter,
+    pending: Deferred<'a, Vec<WeakEntry>>,
+    collections_seen: [usize; 4],
+}
+
+impl<'a> WeakEntries<'a> {
+    pub fn new(defer_gc: &'a DeferGc<'a>) -> Self {
+        Self {
+            output: ByteWriter::default(),
+            pending: defer_gc.cover(Vec::new()),
+            collections_seen: [0; 4],
+        }
+    }
+
+    /// Writes the entries whose key, target or token has become part of the file since the last call. Their values may
+    /// lead to more cells.
+    pub fn write_what_became_reachable(&mut self, writer: &mut Writer<'_>) {
+        let kinds = [
+            kinds::WEAK_MAP,
+            kinds::WEAK_SET,
+            kinds::WEAK_REF,
+            kinds::FINALIZATION_REGISTRY,
+        ];
+        for (kind, seen) in kinds.into_iter().zip(&mut self.collections_seen) {
+            let collections: Vec<_> = writer.cells_met(kind).map(header).collect();
+            for &collection in &collections[*seen..] {
+                let mut add = |about, part| {
+                    self.pending.push(WeakEntry {
+                        collection,
+                        about,
+                        part,
+                    });
+                };
+                if let Some(map) = collection.downcast::<WeakMap>() {
+                    map.for_each_entry(|key, _| add(key, WeakPart::MapEntry));
+                } else if let Some(set) = collection.downcast::<WeakSet>() {
+                    set.for_each_value(|value| add(value, WeakPart::SetEntry));
+                } else if let Some(reference) = collection.downcast::<WeakRef>() {
+                    if !reference.value().is_empty() {
+                        add(reference.value().as_cell(), WeakPart::WeakRefTarget);
+                    }
+                } else if let Some(registry) = collection.downcast::<FinalizationRegistry>() {
+                    registry.for_each_weak_part(|index, is_target, cell| {
+                        add(
+                            cell,
+                            if is_target {
+                                WeakPart::FinalizationTarget(index)
+                            } else {
+                                WeakPart::UnregisterToken(index)
+                            },
+                        );
+                    });
+                }
+            }
+            *seen = collections.len();
+        }
+        self.pending.retain(|entry| {
+            if writer.met(entry.about).is_none() && !writer.is_a_builtin_or_well_known(entry.about) {
+                return true;
+            }
+            let collection = writer.met(entry.collection).expect("the collection is met").index;
+            let part = match entry.part {
+                WeakPart::MapEntry => 0,
+                WeakPart::SetEntry => 1,
+                WeakPart::WeakRefTarget => 2,
+                WeakPart::FinalizationTarget(_) => 3,
+                WeakPart::UnregisterToken(_) => 4,
+            };
+            writer.write_byte(part);
+            writer.write_unsigned(u64::from(collection));
+            writer.write_cell(entry.about);
+            match entry.part {
+                WeakPart::MapEntry => {
+                    let map: Gc<WeakMap> = entry.collection.downcast().expect("the entry is one of a WeakMap");
+                    writer.write_value(map.weak_map_get(entry.about).expect("the map has the entry"));
+                }
+                WeakPart::FinalizationTarget(index) | WeakPart::UnregisterToken(index) => {
+                    writer.write_unsigned(u64::from(index));
+                }
+                WeakPart::SetEntry | WeakPart::WeakRefTarget => {}
+            }
+            false
+        });
+    }
+}
+
+pub fn read_weak_entries(loader: &mut Loader<'_>) -> Result<(), Refusal> {
+    let vm = loader.vm();
+    while !loader.input.is_at_end() {
+        let part = loader.read_byte()?;
+        let collection = loader.read_index()?;
+        let about = loader.read_cell()?;
+        let kind = match part {
+            0 => kinds::WEAK_MAP,
+            1 => kinds::WEAK_SET,
+            2 => kinds::WEAK_REF,
+            3 | 4 => kinds::FINALIZATION_REGISTRY,
+            _ => return Err(Refusal::damaged("an entry of a weak collection is of an unknown type")),
+        };
+        if about.downcast::<Object>().is_none()
+            && !about
+                .downcast::<Symbol>()
+                .is_some_and(|symbol| !symbol.is_private() && !symbol.is_global())
+        {
+            return Err(Refusal::damaged(
+                "a weak target is not an object or a non-registered symbol",
+            ));
+        }
+        let collection = loader.cell(kind, collection)?;
+        if let Some(map) = collection.downcast::<WeakMap>() {
+            let value = loader.read_value()?;
+            map.weak_map_set(vm, about, value);
+        } else if let Some(set) = collection.downcast::<WeakSet>() {
+            set.weak_set_add(vm, about);
+        } else if let Some(reference) = collection.downcast::<WeakRef>() {
+            reference.set_loaded_target(match about.downcast::<Symbol>() {
+                Some(symbol) => Value::from_symbol(symbol),
+                None => Value::from_object(about.downcast::<Object>().ok_or_else(|| {
+                    Refusal::damaged("a WeakRef has a target that is neither an object nor a symbol")
+                })?),
+            });
+        } else if let Some(registry) = collection.downcast::<FinalizationRegistry>() {
+            let index = loader.read_index()?;
+            if !registry.set_loaded_weak_part(vm, index, part == 3, about) {
+                return Err(Refusal::damaged("a finalization record is out of bounds"));
+            }
+        }
+    }
+    Ok(())
+}

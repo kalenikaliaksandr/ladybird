@@ -5,13 +5,14 @@
  */
 
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::interpreter::execution_context::OwnedExecutionContext;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
-use crate::layout::execution_context::ScriptOrModule;
+use crate::layout::execution_context::{ExecutionContext, ScriptOrModule};
 use crate::layout::member::Member;
 use crate::layout::value::Value;
 use crate::runtime::common_property_names::NAMES;
@@ -21,19 +22,32 @@ use crate::runtime::promise_jobs::{PromiseJob, run_as_job_callback};
 use crate::runtime::promise_reaction::{PromiseReactionHandlers, ThenFunctions};
 use crate::runtime::realm::Realm;
 use crate::runtime::special_property_cache::{self, SpecialPropertyKey};
+use crate::snapshot::HasPausedFunction;
 
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "AsyncFunction")]
 pub struct AsyncFunctionDriverWrapper {
     header: CellHeader,
+    #[snapshot("[[Promise]] of the function's capability")]
     top_level_promise: Gc<Promise>,
     #[gc(owned = "the driver owns its context until the function completes or the driver dies")]
+    #[snapshot("asyncContext")]
     context: GcRefCell<Option<OwnedExecutionContext>>,
     /// The script or module that the awaits of a function without one of its own capture from its caller.
+    #[snapshot("[[ScriptOrModule]] of the caller")]
     script_or_module_of_caller: ScriptOrModule,
 }
 
 define_cell!(AsyncFunctionDriverWrapper, Other);
+
+impl HasPausedFunction for AsyncFunctionDriverWrapper {
+    fn with_paused_function(&self, with: impl FnOnce(&ExecutionContext)) {
+        if let Some(context) = &*self.context.borrow() {
+            with(context);
+        }
+    }
+}
 
 /// Whether awaiting `promise` can skip PromiseResolve and the reaction, since it is an already-settled intrinsic Promise
 /// whose constructor is the intrinsic %Promise%.

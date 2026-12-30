@@ -4,12 +4,16 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::snapshot::{Field, JsLoader};
 use core::cell::Cell;
+use core::ptr::NonNull;
 
 use ak::Utf16FlyString;
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{Class, GcCell, cast_ref, define_cell};
+use crate::gc::class_id::ClassId;
 use crate::gc::root::MarkedVec;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
@@ -47,6 +51,8 @@ use crate::runtime::realm::Realm;
 use crate::runtime::uint8_array::{Uint8ArrayConstructorHelpers, Uint8ArrayPrototypeHelpers};
 use crate::runtime::value::same_value;
 use crate::runtime::value_conversions;
+use crate::snapshot::object::read_object_from_root;
+use crate::snapshot::{Loader, Refusal, SnapshotField, SnapshotState, Wire, Writer};
 
 pub use crate::layout::object::TypedArrayBase;
 
@@ -161,12 +167,108 @@ define_cell!(TypedArrayBase, Object, extends: [Object], methods: TYPED_ARRAY_BAS
 // SAFETY: The viewed buffer in the storage is the only cell a TypedArrayBase adds to its Object.
 libgc_api::trace_fields!(unsafe TypedArrayBase { base, storage; untraced: window, kind, element_size });
 
+/// The kind of the typed arrays of `class`, for one that a snapshot has.
+fn kind_of_class(class: &'static Class) -> Kind {
+    match class.id {
+        ClassId::Uint8Array => Kind::Uint8Array,
+        ClassId::Uint8ClampedArray => Kind::Uint8ClampedArray,
+        ClassId::Uint16Array => Kind::Uint16Array,
+        ClassId::Uint32Array => Kind::Uint32Array,
+        ClassId::BigUint64Array => Kind::BigUint64Array,
+        ClassId::Int8Array => Kind::Int8Array,
+        ClassId::Int16Array => Kind::Int16Array,
+        ClassId::Int32Array => Kind::Int32Array,
+        ClassId::BigInt64Array => Kind::BigInt64Array,
+        ClassId::Float16Array => Kind::Float16Array,
+        ClassId::Float32Array => Kind::Float32Array,
+        ClassId::Float64Array => Kind::Float64Array,
+        _ => unreachable!("{} is no class of typed arrays", class.name),
+    }
+}
+
+// SAFETY: initialize() writes the whole typed array, without a buffer.
+unsafe impl SnapshotState for TypedArrayBase {
+    const KIND: &'static str = "TypedArrayBase";
+    const FIELD_COUNT: usize = Object::FIELD_COUNT + 3;
+
+    fn fields(fields: &mut Vec<Field>) {
+        Object::fields(fields);
+        fields.push(Field::new("[[ViewedArrayBuffer]]", Wire::Reference));
+        fields.push(Field::new("[[ByteLength]]", ByteLength::wire()));
+        fields.push(Field::new("window", ViewWindow::wire()));
+    }
+
+    fn write_state(&self, writer: &mut Writer<'_>) {
+        self.base.write_state(writer);
+        writer.enter_field("[[ViewedArrayBuffer]]");
+        self.viewed_array_buffer().write(writer);
+        self.byte_length().write(writer);
+        self.window.write(writer);
+    }
+
+    unsafe fn initialize(this: *mut Self, class: *const core::ffi::c_void, loader: &mut Loader<'_>) {
+        let class: &'static crate::gc::class::Class = unsafe { &*class.cast() };
+        let (vm, realm) = (loader.vm(), loader.js().realm);
+        let typed_array = TypedArrayBase::new(
+            vm,
+            realm,
+            class,
+            realm.object_prototype(),
+            0,
+            None,
+            kind_of_class(class),
+        );
+        // SAFETY: The caller passes the storage of a typed array.
+        unsafe { this.write(typed_array) };
+    }
+
+    unsafe fn read_field(this: *mut Self, index: usize, loader: &mut Loader<'_>, wire: &Wire) -> Result<(), Refusal> {
+        // SAFETY: The caller passes a live typed array.
+        let typed_array: Gc<TypedArrayBase> = unsafe { Gc::from_non_null(NonNull::new_unchecked(this)) };
+        match index - Object::FIELD_COUNT.min(index) {
+            _ if index < Object::FIELD_COUNT => {
+                return read_object_from_root(
+                    loader,
+                    typed_array.upcast(),
+                    Some(|loader, _, prototype| {
+                        let (vm, intrinsics) = (loader.vm(), loader.js().realm.intrinsics());
+                        match prototype {
+                            Some(prototype) => intrinsics.shape_for_new_typed_array(vm, prototype),
+                            None => intrinsics
+                                .shape_for_new_typed_array(vm, loader.js().realm.object_prototype())
+                                .create_prototype_transition(vm, None),
+                        }
+                    }),
+                );
+            }
+            0 => typed_array
+                .storage
+                .viewed_array_buffer
+                .set(Some(Gc::read(loader, wire)?)),
+            1 => typed_array.set_byte_length(ByteLength::read(loader, wire)?),
+            _ => {
+                let window = ViewWindow::read(loader, wire)?;
+                typed_array.window.byte_offset.set(window.byte_offset.get());
+                typed_array.set_array_length(window.length());
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The typed array an internal method of a typed array was called on.
 fn as_typed_array(object: &Object) -> &TypedArrayBase {
     cast_ref(object)
 }
 
 impl TypedArrayBase {
+    fn cache_loaded_data_offset(&self, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        self.window
+            .check_loaded_view(&self.viewed_array_buffer(), self.byte_length(), self.element_size())?;
+        self.update_cached_data_offset(loader.vm());
+        Ok(())
+    }
+
     /// TypedArray<T>(Object& prototype, size_t array_length, ArrayBuffer& array_buffer, Kind kind), for `class`, which is
     /// the class of the typed array of `kind`. One without a buffer must get it before anything else can see it.
     fn new(
@@ -1535,7 +1637,8 @@ macro_rules! define_typed_arrays {
     ($($class:ident, $snake:ident, $prototype:ident, $prototype_accessor:ident, $constructor:ident, $constructor_accessor:ident;)*) => {
         $(
             #[repr(C)]
-            #[derive(Trace)]
+            #[derive(Trace, Snapshot)]
+            #[snapshot(part, after = TypedArrayBase::cache_loaded_data_offset)]
             pub struct $class {
                 base: TypedArrayBase,
             }

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::snapshot::{Field, JsLoader};
 use core::ops::ControlFlow;
 use liballocator::Vector;
 
@@ -22,7 +23,9 @@ use crate::runtime::ecmascript_function_object::forwards_its_call;
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::weak_map::WeakMap;
-use crate::source_range::SourceRange;
+use crate::snapshot::{Loader, Refusal, SnapshotField, Wire, Writer};
+use crate::source_code::SourceCode;
+use crate::source_range::{Position, SourceRange};
 use crate::utf16::{Utf16View, utf16_string_external_memory_size};
 
 pub struct TracebackFrame {
@@ -539,5 +542,100 @@ impl ErrorDataCell {
             }
             _ => &self.error_data,
         }
+    }
+}
+
+/// The frames of a stack: names and places, without the code that was running.
+impl SnapshotField for TracebackFrame {
+    fn wire() -> Wire {
+        Wire::Record(vec![
+            Field::new("function name", Wire::Text),
+            Field::new(
+                "place",
+                Wire::optional(Wire::Record(vec![
+                    Field::new("file", Wire::Text),
+                    Field::new("the code named itself", Wire::Boolean),
+                    Field::new("line", Wire::Unsigned),
+                    Field::new("column", Wire::Unsigned),
+                ])),
+            ),
+        ])
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        self.function_name.write(writer);
+        writer.write_boolean(self.cached_source_range.is_some());
+        if let Some(SourceRange { code, start }) = &self.cached_source_range {
+            code.filename().write(writer);
+            code.is_named_by_its_code().write(writer);
+            start.line.write(writer);
+            start.column.write(writer);
+        }
+    }
+
+    fn read(loader: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
+        let function_name = loader.read_text()?;
+        let cached_source_range = loader
+            .read_boolean()?
+            .then(|| {
+                let filename = loader.read_text()?;
+                let code = if loader.read_boolean()? {
+                    SourceCode::create_for_dynamic_code(Some(filename), &Utf16String::default())
+                } else {
+                    SourceCode::create(filename, Utf16String::default())
+                };
+                let (line, column) = (loader.read_index()?, loader.read_index()?);
+                Ok::<_, Refusal>(SourceRange {
+                    code,
+                    start: Position { line, column },
+                })
+            })
+            .transpose()?;
+        Ok(Self {
+            function_name,
+            cached_source_range,
+        })
+    }
+}
+
+/// The [[ErrorData]] of an Error object, which keeps its stack string itself.
+impl SnapshotField for ErrorData {
+    fn wire() -> Wire {
+        Wire::Record(vec![
+            Field::new("frames", Vec::<TracebackFrame>::wire()),
+            Field::new("frames shown", Option::<usize>::wire()),
+            Field::new("frames for script", usize::wire()),
+            Field::new("stack", Option::<Gc<PrimitiveString>>::wire()),
+        ])
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        debug_assert!(self.caches_string);
+        self.traceback.write(writer);
+        self.shown_frame_count.write(writer);
+        self.script_visible_frame_count.write(writer);
+        self.cached_string.get().write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let wires = wire.fields()?;
+        let error_data = Self {
+            traceback: Vec::read(loader, &wires[0].wire)?,
+            shown_frame_count: Option::read(loader, &wires[1].wire)?,
+            script_visible_frame_count: usize::read(loader, &wires[2].wire)?,
+            cached_string: RecordedCell::new(Option::read(loader, &wires[3].wire)?),
+            caches_string: true,
+        };
+        let frame_count = error_data.traceback.len();
+        if error_data.shown_frame_count.unwrap_or(0) > frame_count
+            || error_data.script_visible_frame_count > frame_count
+        {
+            return Err(Refusal::damaged("an error shows more frames than it has"));
+        }
+        loader
+            .vm()
+            .heap()
+            .did_allocate_external_memory(error_data.traceback_storage_size());
+        Ok(error_data)
     }
 }

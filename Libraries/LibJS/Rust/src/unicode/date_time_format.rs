@@ -14,6 +14,8 @@ use ak::Utf16String;
 
 use super::UnicodeTextMappingOutput;
 use super::intl::{UnicodeIntlText, text_output};
+use libsnapshot_rust::Snapshot;
+
 use crate::utf16::Utf16View;
 
 /// UNICODE_CALENDAR_PATTERN_FIELD_ABSENT.
@@ -96,7 +98,7 @@ unsafe extern "C" {
 }
 
 /// Unicode::DateTimeStyle.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snapshot)]
 #[repr(u8)]
 pub enum DateTimeStyle {
     Full,
@@ -133,7 +135,7 @@ pub fn date_time_style_to_string(style: DateTimeStyle) -> &'static str {
 }
 
 /// Unicode::HourCycle.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snapshot)]
 #[repr(u8)]
 pub enum HourCycle {
     H11,
@@ -185,7 +187,7 @@ pub fn default_hour_cycle(locale: Utf16View<'_>) -> Option<HourCycle> {
 }
 
 /// Unicode::CalendarPatternStyle.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snapshot)]
 #[repr(u8)]
 pub enum CalendarPatternStyle {
     Narrow,
@@ -287,24 +289,38 @@ pub enum CalendarPatternFieldValue {
 }
 
 /// Unicode::CalendarPattern.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq, Snapshot)]
 pub struct CalendarPattern {
+    #[snapshot("[[hourCycle]]")]
     pub hour_cycle: Option<HourCycle>,
+    #[snapshot("[[hour12]]")]
     pub hour12: Option<bool>,
 
     // https://unicode.org/reports/tr35/tr35-dates.html#Calendar_Fields
+    #[snapshot("[[era]]")]
     pub era: Option<CalendarPatternStyle>,
+    #[snapshot("[[year]]")]
     pub year: Option<CalendarPatternStyle>,
+    #[snapshot("[[month]]")]
     pub month: Option<CalendarPatternStyle>,
+    #[snapshot("[[weekday]]")]
     pub weekday: Option<CalendarPatternStyle>,
+    #[snapshot("[[day]]")]
     pub day: Option<CalendarPatternStyle>,
+    #[snapshot("[[dayPeriod]]")]
     pub day_period: Option<CalendarPatternStyle>,
+    #[snapshot("[[hour]]")]
     pub hour: Option<CalendarPatternStyle>,
+    #[snapshot("[[minute]]")]
     pub minute: Option<CalendarPatternStyle>,
+    #[snapshot("[[second]]")]
     pub second: Option<CalendarPatternStyle>,
+    #[snapshot("[[fractionalSecondDigits]]")]
     pub fractional_second_digits: Option<u8>,
+    #[snapshot("[[timeZoneName]]")]
     pub time_zone_name: Option<CalendarPatternStyle>,
 
+    #[snapshot("[[pattern]]")]
     pub pattern: Option<Utf16String>,
 }
 

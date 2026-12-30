@@ -4,10 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::snapshot::JsLoader;
 use core::cell::{Cell, RefCell};
 
 use ak::Utf16String;
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{ExternalMemorySize, Finalize, GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -19,9 +21,11 @@ use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::intl::abstract_operations::create_array_of_parts;
+use crate::runtime::intl::abstract_operations::icu_locale_of_loaded;
 use crate::runtime::intl::intl_object::{IntlObject, ResolutionOptionDescriptor};
 use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
 use crate::runtime::realm::Realm;
+use crate::snapshot::{Loader, Refusal};
 use crate::unicode::intl::{self as unicode, Style};
 use crate::unicode::relative_time_format::{
     self as unicode_relative_time_format, NumericDisplay, RelativeTimeFormatPartition, TimeUnit,
@@ -30,20 +34,26 @@ use crate::utf16::Utf16View;
 
 /// 18 RelativeTimeFormat Objects, https://tc39.es/ecma402/#relativetimeformat-objects
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "Intl.RelativeTimeFormat", after = RelativeTimeFormat::make_loaded_formatter)]
 pub struct RelativeTimeFormat {
     base: Object,
     #[gc(untraced)]
+    #[snapshot("[[Locale]]")]
     locale: RefCell<Utf16String>, // [[Locale]]
     #[gc(untraced)]
+    #[snapshot("[[NumberingSystem]]")]
     numbering_system: RefCell<Utf16String>, // [[NumberingSystem]]
     #[gc(untraced)]
+    #[snapshot("[[Style]]")]
     style: Cell<Style>, // [[Style]]
     #[gc(untraced)]
+    #[snapshot("[[Numeric]]")]
     numeric: Cell<NumericDisplay>, // [[Numeric]]
 
     // Non-standard. Stores the ICU relative-time formatter for the Intl object's formatting options.
     #[gc(untraced)]
+    #[snapshot(made_again = "ICU's formatter is made again from the slots")]
     formatter: RefCell<Option<unicode_relative_time_format::RelativeTimeFormat>>,
 }
 
@@ -71,6 +81,17 @@ impl ExternalMemorySize for RelativeTimeFormat {
 }
 
 impl RelativeTimeFormat {
+    /// Makes the ICU formatter of a RelativeTimeFormat of a snapshot, as the constructor does.
+    fn make_loaded_formatter(&self, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        let icu_locale = icu_locale_of_loaded(loader.vm(), &self.locale(), &[("nu", &self.numbering_system.borrow())])?;
+        let formatter = unicode_relative_time_format::RelativeTimeFormat::create(
+            Utf16View::of_string(&icu_locale),
+            self.style.get(),
+        );
+        self.set_formatter(loader.vm(), formatter);
+        Ok(())
+    }
+
     pub fn new(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) -> RelativeTimeFormat {
         RelativeTimeFormat {
             base: Object::new_with_prototype(

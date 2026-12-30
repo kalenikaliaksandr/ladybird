@@ -10,6 +10,7 @@ use core::cell::Cell;
 use core::ops::Deref;
 
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::bytecode::executable::{PropertyLookupCache, StaticPropertyLookupCacheSite};
 use crate::gc::class::{GcCell, define_cell};
@@ -42,11 +43,14 @@ pub use libjs_abi::IteratorHint;
 /// The fields of an Iterator Record. They are cells, so that the records slow paths keep in locals and the ones
 /// IteratorRecord cells hold go through the same operations.
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
 pub struct IteratorRecordImpl {
-    done: Cell<bool>,                           // [[Done]]
+    #[snapshot("[[Done]]")]
+    done: Cell<bool>, // [[Done]]
+    #[snapshot("[[Iterator]]")]
     iterator: RecordedCell<Option<Gc<Object>>>, // [[Iterator]]
-    next_method: RecordedCell<Value>,           // [[NextMethod]]
+    #[snapshot("[[NextMethod]]")]
+    next_method: RecordedCell<Value>, // [[NextMethod]]
 }
 
 impl IteratorRecordImpl {
@@ -77,9 +81,11 @@ impl IteratorRecordImpl {
 
 // 7.4.1 Iterator Records, https://tc39.es/ecma262/#sec-iterator-records
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "IteratorRecord")]
 pub struct IteratorRecord {
     header: CellHeader,
+    #[snapshot("record")]
     record: IteratorRecordImpl,
 }
 
@@ -112,9 +118,11 @@ impl IteratorRecord {
 }
 
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "Iterator")]
 pub struct Iterator {
     base: Object,
+    #[snapshot("[[Iterated]]")]
     iterated: RecordedCell<Gc<IteratorRecord>>, // [[Iterated]]
 }
 

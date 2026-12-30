@@ -4,7 +4,11 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::snapshot::Field;
+use libsnapshot_rust::Snapshot;
+
 use crate::layout::value::Value;
+use crate::snapshot::{Loader, Refusal, SnapshotField, Wire, Writer};
 
 /// A thrown value. Throws are kept distinct from values so that one cannot be mistaken for a normal result.
 #[derive(Clone, Copy, Debug)]
@@ -44,10 +48,55 @@ pub use libjs_abi::CompletionType;
 // 6.2.4 The Completion Record Specification Type, https://tc39.es/ecma262/#sec-completion-record-specification-type
 /// A completion record, for the operations that take or return one rather than a ThrowCompletionOr, like
 /// IteratorClose. There is no [[Target]], since control flow is handled in bytecode.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Snapshot)]
 pub struct Completion {
+    #[snapshot("[[Type]]", with = CompletionKind)]
     completion_type: CompletionType, // [[Type]]
-    value: Value,                    // [[Value]]
+    #[snapshot("[[Value]]")]
+    value: Value, // [[Value]]
+}
+
+// NB: write() has the number of a choice in the list of wire().
+const _: () = {
+    assert!(CompletionType::Empty as u8 == 0 && CompletionType::Normal as u8 == 1 && CompletionType::Break as u8 == 2);
+    assert!(
+        CompletionType::Continue as u8 == 3 && CompletionType::Return as u8 == 4 && CompletionType::Throw as u8 == 5
+    );
+};
+
+struct CompletionKind(CompletionType);
+impl libsnapshot_rust::StandsFor<CompletionType> for CompletionKind {
+    fn of(field: &CompletionType, _: &Writer<'_>) -> Self {
+        Self(*field)
+    }
+    fn into_field(self, _: &mut Loader<'_>) -> Result<CompletionType, Refusal> {
+        Ok(self.0)
+    }
+}
+impl SnapshotField for CompletionKind {
+    fn wire() -> Wire {
+        Wire::Choice(
+            ["empty", "normal", "break", "continue", "return", "throw"]
+                .map(|name| Field::new(name, Wire::Record(vec![])))
+                .to_vec(),
+        )
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        writer.write_unsigned(self.0 as u64);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        Ok(Self(match wire.choice(loader.read_index()?)?.0 {
+            "empty" => CompletionType::Empty,
+            "normal" => CompletionType::Normal,
+            "break" => CompletionType::Break,
+            "continue" => CompletionType::Continue,
+            "return" => CompletionType::Return,
+            "throw" => CompletionType::Throw,
+            name => return Err(Refusal::unknown_choice("completion", name)),
+        }))
+    }
 }
 
 // SAFETY: The value is the only cell a completion reaches.

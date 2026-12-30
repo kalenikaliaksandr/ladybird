@@ -4,9 +4,11 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::snapshot::JsLoader;
 use core::cell::Cell;
 
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::gc::sweep::Sweep;
@@ -18,17 +20,21 @@ use crate::layout::value::Value;
 use crate::runtime::abstract_operations::preserve_identity_of_value_held_weakly;
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
 use crate::runtime::realm::Realm;
+use crate::snapshot::{Loader, Refusal};
 
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "WeakRef", after = WeakRef::register_loaded)]
 pub struct WeakRef {
     base: Object,
     /// The object or symbol the WeakRef refers to, which is empty once it died. It is held weakly, and
     /// remove_dead_cells() hands its slot to a collection that moves cells.
     #[gc(untraced = "remove_dead_cells() clears it once the target dies")]
+    #[snapshot(made_again = "the target comes once all else is known to be reachable", init = Cell::new(Value::EMPTY))]
     value: Cell<Value>,
     /// The execution generation in which the WeakRef last added its target to the kept objects of the VM.
     #[gc(untraced)]
+    #[snapshot(made_again = "nothing dereferenced it in this job", init = Cell::new(u64::MAX))]
     last_execution_generation: Cell<u64>,
 }
 
@@ -70,6 +76,18 @@ impl WeakRef {
     /// The target, or empty once it died, without keeping it alive for the rest of the job as deref_target() does.
     pub fn value(&self) -> Value {
         self.value.get()
+    }
+
+    #[allow(clippy::unnecessary_wraps, reason = "what runs after a load may refuse")]
+    fn register_loaded(&self, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        WeakRef::initialize(self, loader.vm(), loader.js().realm);
+        Ok(())
+    }
+
+    /// Gives a WeakRef of a snapshot its target.
+    pub(crate) fn set_loaded_target(&self, target: Value) {
+        preserve_identity_of_value_held_weakly(target);
+        self.value.set(target);
     }
 
     // 26.1.4.1 WeakRefDeref ( weakRef ), https://tc39.es/ecma262/#sec-weakrefderef

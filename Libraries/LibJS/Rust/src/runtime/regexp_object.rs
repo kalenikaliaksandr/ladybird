@@ -11,6 +11,7 @@ use ak::Utf16String;
 use ak::unicode_utils::{decode_utf16_surrogate_pair, is_utf16_high_surrogate, is_utf16_low_surrogate};
 use liballocator::Vector;
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{Finalize, GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -83,28 +84,53 @@ fn clone_cell<T: Clone>(cell: &Cell<Option<T>>) -> Option<T> {
     clone
 }
 
+#[derive(Snapshot)]
+struct OriginalSource(#[snapshot("pattern")] Option<Utf16String>);
+
+impl libsnapshot_rust::StandsFor<Cell<Option<Utf16String>>> for OriginalSource {
+    fn of(field: &Cell<Option<Utf16String>>, _: &crate::snapshot::Writer<'_>) -> Self {
+        Self(clone_cell(field))
+    }
+    fn into_field(
+        self,
+        _: &mut libsnapshot_rust::Loader<'_>,
+    ) -> Result<Cell<Option<Utf16String>>, libsnapshot_rust::Refusal> {
+        if self.0.is_none() {
+            return Err(libsnapshot_rust::Refusal::damaged("a regular expression has no source"));
+        }
+        Ok(Cell::new(self.0))
+    }
+}
+
 const LINE_SEPARATOR: u16 = 0x2028;
 const PARAGRAPH_SEPARATOR: u16 = 0x2029;
 
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "RegExp")]
 pub struct RegExpObject {
     base: Object,
     /// OPTIMIZATION: The named property of most RegExp objects is "lastIndex".
     #[gc(untraced = "the object traces its inline named storage")]
+    #[snapshot(made_again = "room for the named properties", init = unsafe { crate::snapshot::object::inline_storage(this.cast()) })]
     inline_named_storage: [Cell<Value>; 1],
     // NB: The string and the compiled pattern live in Cells (one word each, where a RefCell takes two): they are only
     //     ever read by cloning and written by replacing, never borrowed across a call.
     #[gc(untraced)]
+    #[snapshot("[[OriginalSource]]", with = OriginalSource)]
     pattern: Cell<Option<Utf16String>>, // Always Some.
     #[gc(untraced)]
+    #[snapshot("[[OriginalFlags]]")]
     flag_bits: Cell<RegExpFlags>, // [[OriginalFlags]]
     #[gc(untraced)]
+    #[snapshot("[[LegacyFeaturesEnabled]]")]
     legacy_features_enabled: Cell<bool>, // [[LegacyFeaturesEnabled]]
     // Note: This is initialized in RegExpAlloc, but will be non-null afterwards
+    #[snapshot("[[Realm]]")]
     realm: NullableMember<Realm>, // [[Realm]]
     /// The compiled pattern, which RegExp objects with the same pattern and flags share through the regex cache.
     #[gc(untraced)]
+    #[snapshot(made_again = "compiled again")]
     cached_regex: Cell<Option<Rc<EcmaScriptRegex>>>,
 }
 

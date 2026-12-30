@@ -9,6 +9,7 @@
 //! shared by every environment that one piece of code creates, or in the rare data for bindings the shape does not
 //! cover.
 
+use crate::snapshot::Field;
 use core::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
@@ -16,6 +17,7 @@ use ak::Utf16FlyString;
 use libgc_api::Trace;
 
 use crate::gc::class::{Class, GcCell, define_cell};
+use crate::gc::defer_gc::DeferGc;
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::visitor::{EdgeStores, Visitor};
 use crate::interpreter::vm::Vm;
@@ -38,11 +40,28 @@ use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::module_environment::ModuleEnvironment;
 use crate::runtime::value_storage;
+use crate::snapshot::{Loader, Refusal, SnapshotField, Wire, Writer};
 
 /// A binding an environment holds itself, by index, or an import, which a module environment resolves when it is read.
 pub(crate) enum Binding<'a> {
     Direct(usize),
     Indirect(&'a ModuleEnvironment),
+}
+
+/// A binding as a snapshot has it: its name, what the specification says about it, and its value, which is empty while it
+/// is not initialized.
+pub(crate) struct BindingDescription {
+    pub name: Utf16FlyString,
+    pub flags: u8,
+    pub value: Value,
+}
+
+/// The state of an environment besides its bindings, which few environments have.
+pub(crate) const RARE_STATE_FIELD_COUNT: usize = 2;
+
+pub(crate) fn fields_of_rare_state(fields: &mut Vec<Field>) {
+    fields.push(Field::new("[[DisposeCapability]]", DisposeCapability::wire()));
+    fields.push(Field::new("eval may add bindings", Wire::Boolean));
 }
 
 /// Extra state for dynamic bindings, disposal and JIT dependencies.
@@ -345,6 +364,74 @@ impl DeclarativeEnvironment {
             &DECLARATIVE_ENVIRONMENT_CELL_SIZES,
             |environment| environment,
         )
+    }
+
+    // What snapshots read and write.
+
+    /// The bindings, without those that were deleted.
+    pub(crate) fn describe_bindings(&self, _: &DeferGc<'_>) -> Vec<BindingDescription> {
+        (0..self.binding_count())
+            .map(|index| BindingDescription {
+                name: self.binding_name(index),
+                flags: self.binding_flags(index),
+                value: self.binding_values().get(index),
+            })
+            .filter(|binding| !binding.name.is_empty())
+            .collect()
+    }
+
+    pub(crate) fn has_binding_described(&self, name: &Utf16FlyString) -> bool {
+        self.find_binding(name).is_some()
+    }
+
+    pub(crate) fn add_described_binding(&self, vm: &Vm, binding: &BindingDescription) {
+        self.append_binding(&binding.name, binding.flags);
+        self.increment_environment_serial_number(vm);
+        self.binding_values().set(self.binding_count() - 1, binding.value);
+    }
+
+    /// Gives a binding its value, wherever the layout of the environment has it. `position` is where the snapshot has
+    /// it, which is a good guess.
+    pub(crate) fn set_loaded_binding(&self, vm: &Vm, position: usize, name: &Utf16FlyString, flags: u8, value: Value) {
+        let index = self
+            .shape
+            .get()
+            .filter(|shape| position < shape.size() && shape.binding_name(position) == name)
+            .map(|_| position)
+            .or_else(|| self.binding_index(name));
+        match index {
+            Some(index) => self.binding_values().set(index, value),
+            None => self.add_described_binding(
+                vm,
+                &BindingDescription {
+                    name: name.clone(),
+                    flags,
+                    value,
+                },
+            ),
+        }
+    }
+
+    pub(crate) fn write_rare_state(&self, writer: &mut Writer<'_>) {
+        writer.enter_field("[[DisposeCapability]]");
+        match self.dispose_capability_if_exists() {
+            Some(capability) => capability.borrow().write(writer),
+            None => DisposeCapability::default().write(writer),
+        }
+        writer.write_boolean(self.is_permanently_screwed_by_eval());
+    }
+
+    pub(crate) fn read_rare_state(&self, index: usize, loader: &mut Loader<'_>, wire: &Wire) -> Result<(), Refusal> {
+        if index == 0 {
+            let capability = DisposeCapability::read(loader, wire)?;
+            if capability.disposable_resource_stack.is_some() {
+                self.dispose_capability().replace(capability);
+            }
+            return Ok(());
+        }
+        let eval_may_add_bindings = loader.read_boolean()?;
+        self.permanently_screwed_by_eval.set(eval_may_add_bindings);
+        Ok(())
     }
 
     fn rare_data(&self) -> Option<Gc<DeclarativeEnvironmentRareData>> {

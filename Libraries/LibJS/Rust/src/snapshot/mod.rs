@@ -1,0 +1,87 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! Writes the state of a realm to a file, object by object, and loads it into a new realm of another process, which may
+//! be of another build.
+//!
+//! The file holds what the specifications define: objects with their internal slots and properties, environments with
+//! their bindings by name, functions as a position in a source text. It holds no shapes, no bytecode, no addresses and
+//! no ids of this build. What the loading build makes by itself (built-in objects, compiled code) is referred to by
+//! name, and compared where two builds could disagree. A file that this build cannot load exactly is refused, with the
+//! name of what is in the way.
+//!
+//! - LibSnapshot handles the walk, the file and schema comparison. `fields` adds the types of this runtime.
+//! - `kinds` lists the kinds of cells there are in a file, and says for each class of cells which kind it is, or why
+//!   there is none.
+//! - `writer` walks everything the realm reaches, `loader` makes the cells and gives them their state.
+//! - `object` has what all objects share, `builtins` the names of built-in objects and what the page changed on them.
+//! - `code` has sources, functions and environments, `frames` functions that are paused.
+
+#![allow(dead_code)]
+
+mod builtins;
+mod code;
+mod description;
+mod fields;
+mod frames;
+mod kinds;
+mod loader;
+pub(crate) mod object;
+mod primitives;
+mod validation;
+pub use libsnapshot_rust::stream;
+mod writer;
+
+use crate::gc::class::Class;
+use crate::layout::cell::CellHeader;
+pub use builtins::BuiltinSlots;
+pub use code::{CodeLoader, name_of_function, place_of, write_function_code};
+pub use description::describe;
+pub use frames::{GeneratorBrand, HasPausedFunction};
+pub use kinds::{ExtraState, InCell, of as kind_of};
+pub use libsnapshot_rust::writer::MAGIC;
+pub use libsnapshot_rust::{Field, Loader, Refusal, Snapshot as SnapshotState, SnapshotField, Wire, Writer};
+pub use loader::{JsLoader, load_realm};
+pub use writer::{JsWriter, write_realm};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ValueType {
+    Language,
+    Property,
+    Register,
+}
+
+/// # Safety
+/// The caller supplies storage of the class being initialized.
+pub(crate) unsafe fn initialize_header(this: *mut CellHeader, class: *const core::ffi::c_void) {
+    unsafe { this.write(CellHeader::for_class(&*class.cast::<Class>())) };
+}
+
+// The js test program has no container or seal. Tests forging records can turn this off on both sides.
+fn check_file() -> bool {
+    std::env::var_os("LIBJS_STATE_CHECKSUM").is_none_or(|value| value != "0")
+}
+
+fn checksum(bytes: &[u8]) -> [u8; 8] {
+    use core::hash::{BuildHasher, Hasher};
+    let mut hasher = foldhash::fast::FixedState::default().build_hasher();
+    hasher.write(bytes);
+    hasher.finish().to_le_bytes()
+}
+
+fn checked_body(file: &[u8]) -> Result<&[u8], Refusal> {
+    if file.len() > 1 << 30 {
+        return Err(Refusal::damaged("the snapshot exceeds 1 GiB"));
+    }
+    if !check_file() {
+        return Ok(file);
+    }
+    let (body, saved) = file.split_last_chunk::<8>().ok_or_else(Refusal::truncated)?;
+    if checksum(body) != *saved {
+        return Err(Refusal::damaged("the test checksum does not match"));
+    }
+    Ok(body)
+}

@@ -33,6 +33,7 @@ use crate::debugger::Debugger;
 use crate::embedding::hooks::Embedder;
 use crate::embedding::host::registry::HostClassRegistry;
 use crate::gc::class::{GcCell, define_cell};
+use crate::gc::defer_gc::DeferGc;
 use crate::gc::embedder_cell::{EmbedderCell, EmbedderValue};
 use crate::gc::foreign::ForeignCellSlot;
 use crate::gc::gc_ref_cell::GcRefCell;
@@ -2271,6 +2272,29 @@ impl Vm {
         self.on_promise_rejection_handled.set(callback);
     }
 
+    /// What there is on this VM besides cells, that a snapshot of a realm would not have, or None if it is at rest.
+    pub(crate) fn what_keeps_it_from_a_snapshot(&self) -> Option<&'static str> {
+        let queues = self.job_queues();
+        // NB: Tools keep the context of their realm on the stack, which runs no code.
+        let runs_code =
+            |context: &ExecutionContext| context.function.get().is_some() || context.executable.get().is_some();
+        if self.running_execution_context_if_any().is_some_and(runs_code) || self.run_executable_depth.get() != 0 {
+            Some("script is running")
+        } else if !queues.promise_jobs.borrow().is_empty() {
+            Some("a promise job is waiting to run")
+        } else if !queues.finalization_registry_cleanup_jobs.borrow().is_empty() {
+            Some("a finalization registry is waiting to be cleaned up")
+        } else if !queues.async_waits.borrow().is_empty() {
+            Some("an Atomics.waitAsync() is waiting")
+        } else if !queues.timeout_jobs.borrow().is_empty() {
+            Some("a timer of test262 is waiting")
+        } else if self.debugging_enabled() {
+            Some("a debugger is attached")
+        } else {
+            None
+        }
+    }
+
     fn job_queues(&self) -> Gc<JobQueues> {
         *self.job_queues.get().expect("the VM allocates its job queues")
     }
@@ -3156,6 +3180,19 @@ impl Vm {
 
         // f. Return importMeta.
         import_meta
+    }
+
+    pub(crate) fn stored_modules_for_snapshot(&self, _: &DeferGc<'_>) -> Vec<(String, Gc<Module>)> {
+        let loaded_modules = self.loaded_modules();
+        let modules = loaded_modules.stored_modules.borrow();
+        modules
+            .iter()
+            .map(|stored| (stored.filename.clone(), stored.module))
+            .collect()
+    }
+
+    pub(crate) fn store_module_of_snapshot(&self, realm: Gc<Realm>, filename: String, module: Gc<Module>) {
+        self.store_module(ImportedModuleReferrer::Realm(realm), filename, module);
     }
 
     fn get_stored_module(&self, filename: &str) -> Option<Gc<Module>> {

@@ -9,6 +9,7 @@ use core::ptr::NonNull;
 
 use libgc_api::Trace;
 use libjs_abi::SuspendKind;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{Class, Finalize, GcCell, define_cell};
 use crate::gc::gc_ref_cell::GcRefCell;
@@ -25,7 +26,9 @@ use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::iterator::BuiltinIteratorStep;
+use crate::runtime::iterator_helper::IteratorHelper;
 use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
+use crate::snapshot::HasPausedFunction;
 
 /// GeneratorObject::IterationResult: what resuming a generator produced.
 #[derive(Clone, Copy, Debug)]
@@ -51,7 +54,7 @@ impl IterationResult {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Trace)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Trace, Snapshot)]
 pub enum GeneratorState {
     SuspendedStart,
     SuspendedYield,
@@ -62,15 +65,29 @@ pub enum GeneratorState {
 /// The virtual GeneratorObject::execute(), which IteratorHelper overrides.
 pub type GeneratorExecuteFunction = fn(&GeneratorObject, &Vm, Completion) -> ThrowCompletionOr<IterationResult>;
 
+/// What the generators of `class` execute, for one that a snapshot has.
+fn execute_of(class: &'static Class) -> GeneratorExecuteFunction {
+    if core::ptr::eq(class, IteratorHelper::CLASS) {
+        IteratorHelper::execute
+    } else {
+        GeneratorObject::execute
+    }
+}
+
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "Generator")]
 pub struct GeneratorObject {
     base: Object,
     #[gc(owned = "the context is the generator's own, which only its finalizer frees, once the generator is dead")]
+    #[snapshot("[[GeneratorContext]]")]
     execution_context: GcRefCell<Option<OwnedExecutionContext>>,
+    #[snapshot("[[GeneratorState]]")]
     generator_state: Cell<GeneratorState>,
+    #[snapshot("[[GeneratorBrand]]", with = crate::snapshot::GeneratorBrand)]
     generator_brand: Option<&'static str>,
     #[gc(untraced)]
+    #[snapshot(made_again = "the class of the generator decides it", init = execute_of(unsafe {&*class.cast()}))]
     execute: GeneratorExecuteFunction,
 }
 
@@ -79,6 +96,14 @@ define_cell!(GeneratorObject, Object, extends: [Object], finalize: finalize);
 impl Finalize for GeneratorObject {
     fn finalize(&self) {
         drop(self.execution_context.replace(None));
+    }
+}
+
+impl HasPausedFunction for GeneratorObject {
+    fn with_paused_function(&self, with: impl FnOnce(&ExecutionContext)) {
+        if let Some(context) = &*self.execution_context.borrow() {
+            with(context);
+        }
     }
 }
 

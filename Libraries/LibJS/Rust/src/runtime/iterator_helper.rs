@@ -7,10 +7,12 @@
 use core::cell::Cell;
 
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{GcCell, cast_ref, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
+use crate::layout::execution_context::ExecutionContext;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::completion::{Completion, ThrowCompletionOr};
@@ -20,13 +22,14 @@ use crate::runtime::iterator::{IteratorRecord, iterator_close, iterator_close_al
 use crate::runtime::iterator_constructor::{ConcatIterator, ZipIterator};
 use crate::runtime::iterator_prototype::{self, FlatMapIterator, WindowsIterator};
 use crate::runtime::realm::Realm;
+use crate::snapshot::HasPausedFunction;
 
 pub const ITERATOR_HELPER_BRAND: &str = "Iterator Helper";
 
 /// The abstract closure an iterator helper runs, and the one it runs for an abrupt completion, with what they capture.
 /// The closures are functions of the files whose built-ins create them, and the state that changes as the helper runs
 /// lives in cells they capture.
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub enum IteratorHelperClosure {
     Chunks {
         iterated: Gc<IteratorRecord>,
@@ -101,15 +104,24 @@ impl IteratorHelperClosure {
 }
 
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "IteratorHelper")]
 pub struct IteratorHelper {
     base: GeneratorObject,
+    #[snapshot("closure")]
     closure: IteratorHelperClosure,
     #[gc(untraced)]
+    #[snapshot("counter")]
     counter: Cell<f64>,
 }
 
 define_cell!(IteratorHelper, Object, extends: [GeneratorObject, Object]);
+
+impl HasPausedFunction for IteratorHelper {
+    fn with_paused_function(&self, with: impl FnOnce(&ExecutionContext)) {
+        self.base.with_paused_function(with);
+    }
+}
 
 impl IteratorHelper {
     pub fn create(vm: &Vm, realm: Gc<Realm>, closure: IteratorHelperClosure) -> Gc<IteratorHelper> {
@@ -159,7 +171,11 @@ impl IteratorHelper {
         self.counter.set(self.counter.get() + 1.0);
     }
 
-    fn execute(generator: &GeneratorObject, vm: &Vm, completion: Completion) -> ThrowCompletionOr<IterationResult> {
+    pub(super) fn execute(
+        generator: &GeneratorObject,
+        vm: &Vm,
+        completion: Completion,
+    ) -> ThrowCompletionOr<IterationResult> {
         let iterator: &IteratorHelper = cast_ref(generator);
         let result = iterator.execute_closure(vm, completion);
         vm.pop_execution_context();

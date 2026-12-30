@@ -246,6 +246,14 @@ pub struct Module {
 define_cell!(Module, Other);
 
 impl Module {
+    pub(crate) fn namespace_if_created(&self) -> Option<Gc<Object>> {
+        self.namespace.get()
+    }
+
+    pub(crate) fn set_loaded_namespace(&self, namespace: Gc<Object>) {
+        self.namespace.set(Some(namespace));
+    }
+
     /// A module of `realm`, for `class`, which extends Module.
     pub fn new(class: &'static Class, realm: Gc<Realm>, filename: String, host_defined: ForeignCellSlot) -> Module {
         Module {

@@ -43,6 +43,7 @@ fn generate_rust_code(mut w: impl Write, instruction_set: &InstructionSet) -> Re
     generate_instruction_length_from_bytes(&mut w, ops, "super::operand::InstructionLengthError")?;
     generate_instruction_name_from_opcode(&mut w, ops)?;
     generate_instruction_dump_from_bytes(&mut w, ops)?;
+    generate_describe_instruction_from_bytes(&mut w, ops)?;
     generate_visit_labels_from_bytes(&mut w, ops)?;
     generate_visit_operands_from_bytes(&mut w, ops)?;
     generate_instruction_is_terminator_from_opcode(&mut w, ops)?;
@@ -258,6 +259,121 @@ fn generate_instruction_dump_from_bytes(
         writeln!(w, "        }}")?;
     }
 
+    writeln!(w, "        _ => unreachable!(\"unknown bytecode opcode\"),")?;
+    writeln!(w, "    }}")?;
+    writeln!(w, "}}")?;
+    writeln!(w)?;
+    Ok(())
+}
+
+/// How the text of compiled code shows a field that is a plain number. Every such field is listed, so that a new one fails
+/// the build until somebody says what its number means: an index into a table has to be shown as what it is the index of,
+/// as two builds can have that at different places.
+fn describer_of_number(instruction: &str, field: &str) -> Option<&'static str> {
+    Some(match (instruction, field) {
+        ("MovWide", "dst_slot") => "written_slot",
+        ("MovWide", "src_slot") => "read_slot",
+        ("NewFunction" | "NewFunctionWide", "shared_function_data_index") => "function",
+        ("NewClass", "class_blueprint_index") => "class",
+        ("CreateLexicalEnvironment" | "CreateVariableEnvironment", "layout") => "environment",
+        ("AddDisposableResource", "hint") => "disposal_hint",
+        ("NewRegExp", "flags") => "regexp_flags",
+        // NB: Code with imports is that of modules, whose paused functions are refused.
+        ("GetImport", "import_index")
+        | ("CallWithRestArguments" | "CreateRestParams", "rest_index")
+        | ("CallFieldInitializer" | "DefineField", "index")
+        | ("SetVariableBindingOfBlockFunction", "candidate")
+        | ("InitObjectLiteralProperty", "property_offset")
+        | ("WideNameIndices", "first" | "second") => "number",
+        _ => return None,
+    })
+}
+
+/// Emit the function that tells what the instruction at an offset does, for comparing the code of a paused function in
+/// two builds: its name and what each field means, without opcodes, widths, offsets, caches and feedback, which nothing
+/// that a paused function holds depends on. A field that this does not know fails the build, as leaving it out could make
+/// two different codes look the same.
+fn generate_describe_instruction_from_bytes(
+    mut w: impl Write,
+    ops: &[InstructionDefinition],
+) -> Result<(), Box<dyn std::error::Error>> {
+    writeln!(w, "#[cfg(not(test))]")?;
+    writeln!(w, "#[allow(unused_variables)]")?;
+    writeln!(
+        w,
+        "pub fn describe_instruction_from_bytes(opcode: u8, bytes: &[u8], at: usize, describer: &mut super::canonical_text::Describer<'_>) {{"
+    )?;
+    writeln!(w, "    match opcode {{")?;
+    for (i, op) in ops.iter().enumerate() {
+        writeln!(w, "        {i} => {{")?;
+        generate_field_reads(&mut w, op, READER)?;
+        writeln!(w, "            describer.instruction(\"{}\");", op.name)?;
+        for (index, f) in op.fields.iter().enumerate() {
+            let name = rust_field_name(&f.name);
+            let reads = f.mode != flapc::metadata::ParameterMode::Out;
+            let writes = f.mode != flapc::metadata::ParameterMode::In;
+            if f.is_array {
+                let count = rust_field_name(count_field_name(op, f));
+                let offset = f.offset;
+                let describe = match f.ty.trim() {
+                    "Operand" => {
+                        format!("operands(\"{name}\", bytes, at + {offset}, {count} as usize, {reads}, {writes})")
+                    }
+                    "Optional<Operand>" => {
+                        format!(
+                            "optional_operands(\"{name}\", bytes, at + {offset}, {count} as usize, {reads}, {writes})"
+                        )
+                    }
+                    "Value" => format!("values(\"{name}\", bytes, at + {offset}, {count} as usize)"),
+                    ty => return Err(format!("{}: no description of an array of {ty}", op.name).into()),
+                };
+                writeln!(w, "            describer.{describe};")?;
+                continue;
+            }
+            let is_count_of_array = op.array.as_ref().is_some_and(|array| array.count_field_index == index);
+            let (describe, value) = match f.ty.trim() {
+                "ArithFeedbackIndex"
+                | "ValueFeedbackIndex"
+                | "CallFeedbackIndex"
+                | "KeyedFeedbackIndex"
+                | "PropertyLookupCacheIndex"
+                | "ProfiledPropertyLookupCacheIndex"
+                | "GlobalVariableCacheIndex"
+                | "EnvironmentCoordinateCacheIndex"
+                | "ObjectPropertyIteratorCacheIndex"
+                | "ObjectShapeCacheIndex" => continue,
+                _ if is_count_of_array => continue,
+                "Operand" => ("operand", format!("{name}, {reads}, {writes}")),
+                "Optional<Operand>" => ("optional_operand", format!("{name}, {reads}, {writes}")),
+                "Label" => ("label", format!("{name}.0")),
+                "PropertyKeyTableIndex" => ("property_key", format!("{name}.0")),
+                "IdentifierTableIndex" => ("identifier", format!("Some({name}.0)")),
+                "Optional<IdentifierTableIndex>" => ("identifier", format!("{name}.map(|index| index.0)")),
+                "StringTableIndex" => ("string", format!("Some({name}.0)")),
+                "Optional<StringTableIndex>" => ("string", format!("{name}.map(|index| index.0)")),
+                "TemplateObjectCacheIndex" => ("template", name.clone()),
+                "EnvironmentCoordinate" => ("coordinate", format!("{name}.hops, {name}.index")),
+                "PutKind" => ("put_kind", name.clone()),
+                "ArgumentsKind" => ("arguments_kind", name.clone()),
+                "GetIteratorMode" => ("iterator_mode", name.clone()),
+                "bool" | "i32" => ("number", format!("i64::from({name})")),
+                ty @ ("u8" | "u16" | "u32") => {
+                    let describe = describer_of_number(&op.name, &name)
+                        .ok_or_else(|| format!("{}: what is the number {name}?", op.name))?;
+                    // NB: What reads a u8 from an instruction makes it a u32 already.
+                    let value = match (describe, ty) {
+                        ("number", _) => format!("i64::from({name})"),
+                        (_, "u16") => format!("u32::from({name})"),
+                        _ => name.clone(),
+                    };
+                    (describe, value)
+                }
+                ty => return Err(format!("{}: no description of a field of type {ty}", op.name).into()),
+            };
+            writeln!(w, "            describer.{describe}(\"{name}\", {value});")?;
+        }
+        writeln!(w, "        }}")?;
+    }
     writeln!(w, "        _ => unreachable!(\"unknown bytecode opcode\"),")?;
     writeln!(w, "    }}")?;
     writeln!(w, "}}")?;

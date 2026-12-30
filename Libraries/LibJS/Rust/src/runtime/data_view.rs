@@ -4,9 +4,11 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::snapshot::JsLoader;
 use core::mem::offset_of;
 
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -17,13 +19,17 @@ use crate::runtime::array_buffer::{ArrayBuffer, Order, array_buffer_byte_length}
 use crate::runtime::byte_length::ByteLength;
 use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
 use crate::runtime::realm::Realm;
+use crate::snapshot::{Loader, Refusal};
 
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "DataView", after = DataView::cache_loaded_data_offset)]
 pub struct DataView {
     base: Object,
     #[gc(untraced)]
+    #[snapshot("window")]
     window: ViewWindow,
+    #[snapshot("[[ViewedArrayBuffer]]")]
     viewed_array_buffer: RecordedCell<Gc<ArrayBuffer>>,
 }
 
@@ -33,6 +39,13 @@ define_cell!(DataView, Object, extends: [Object]);
 const _: () = assert!(offset_of!(DataView, window) == offset_of!(TypedArrayBase, window));
 
 impl DataView {
+    fn cache_loaded_data_offset(&self, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        self.window
+            .check_loaded_view(&self.viewed_array_buffer(), self.byte_length(), 1)?;
+        self.update_cached_data_offset(loader.vm());
+        Ok(())
+    }
+
     pub fn new(
         vm: &Vm,
         realm: Gc<Realm>,

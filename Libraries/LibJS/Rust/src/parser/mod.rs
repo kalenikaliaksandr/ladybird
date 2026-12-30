@@ -398,6 +398,10 @@ pub struct SourcePositions {
 }
 
 impl SourcePositions {
+    pub(crate) fn initial_line_number(&self) -> u32 {
+        self.initial_line_number
+    }
+
     /// The line and column of `offset`.
     pub(crate) fn position(&self, offset: u32) -> Position {
         self.lines

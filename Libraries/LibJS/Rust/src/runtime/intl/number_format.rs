@@ -4,10 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::snapshot::JsLoader;
 use core::cell::{Cell, RefCell};
 
 use ak::Utf16String;
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{Class, ExternalMemorySize, Finalize, GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -20,6 +22,7 @@ use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
+use crate::runtime::intl::abstract_operations::icu_locale_of_loaded;
 use crate::runtime::intl::abstract_operations::{StringOrBoolean, create_array_of_parts};
 use crate::runtime::intl::intl_object::{IntlObject, ResolutionOptionDescriptor};
 use crate::runtime::intl::mathematical_value::{MathematicalValue, MathematicalValueSymbol, bigint_to_base_10};
@@ -30,6 +33,7 @@ use crate::runtime::value::PreferredType;
 use crate::runtime::value_conversions::{
     parse_string_numeric_literal, string_to_number, unsigned_big_integer_from_base,
 };
+use crate::snapshot::{Loader, Refusal};
 use crate::unicode::intl::{self as unicode_intl, Style};
 use crate::unicode::number_format::{
     self as unicode, CompactDisplay, CurrencyDisplay, CurrencySign, DisplayOptions, Grouping, Notation,
@@ -38,7 +42,7 @@ use crate::unicode::number_format::{
 };
 use crate::utf16::Utf16View;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snapshot)]
 pub enum ComputedRoundingPriority {
     Auto,
     MorePrecision,
@@ -48,38 +52,53 @@ pub enum ComputedRoundingPriority {
 
 /// The slots Intl.NumberFormat and Intl.PluralRules share.
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(part)]
 pub struct NumberFormatBase {
     base: Object,
     #[gc(untraced)]
+    #[snapshot("[[Locale]]")]
     locale: RefCell<Utf16String>, // [[Locale]]
     #[gc(untraced)]
+    #[snapshot("[[MinimumIntegerDigits]]")]
     min_integer_digits: Cell<i32>, // [[MinimumIntegerDigits]]
     #[gc(untraced)]
+    #[snapshot("[[MinimumFractionDigits]]")]
     min_fraction_digits: Cell<Option<i32>>, // [[MinimumFractionDigits]]
     #[gc(untraced)]
+    #[snapshot("[[MaximumFractionDigits]]")]
     max_fraction_digits: Cell<Option<i32>>, // [[MaximumFractionDigits]]
     #[gc(untraced)]
+    #[snapshot("[[MinimumSignificantDigits]]")]
     min_significant_digits: Cell<Option<i32>>, // [[MinimumSignificantDigits]]
     #[gc(untraced)]
+    #[snapshot("[[MaximumSignificantDigits]]")]
     max_significant_digits: Cell<Option<i32>>, // [[MaximumSignificantDigits]]
     #[gc(untraced)]
+    #[snapshot("[[Notation]]")]
     notation: Cell<Notation>, // [[Notation]]
     #[gc(untraced)]
+    #[snapshot("[[CompactDisplay]]")]
     compact_display: Cell<Option<CompactDisplay>>, // [[CompactDisplay]]
     #[gc(untraced)]
+    #[snapshot("[[RoundingType]]")]
     rounding_type: Cell<RoundingType>, // [[RoundingType]]
     #[gc(untraced)]
+    #[snapshot("[[ComputedRoundingPriority]]")]
     computed_rounding_priority: Cell<ComputedRoundingPriority>, // [[ComputedRoundingPriority]]
     #[gc(untraced)]
+    #[snapshot("[[RoundingMode]]")]
     rounding_mode: Cell<RoundingMode>, // [[RoundingMode]]
     #[gc(untraced)]
+    #[snapshot("[[RoundingIncrement]]")]
     rounding_increment: Cell<i32>, // [[RoundingIncrement]]
     #[gc(untraced)]
+    #[snapshot("[[TrailingZeroDisplay]]")]
     trailing_zero_display: Cell<TrailingZeroDisplay>, // [[TrailingZeroDisplay]]
 
     // Non-standard. Stores the ICU number formatter for the Intl object's formatting options.
     #[gc(untraced)]
+    #[snapshot(made_again = "ICU's formatter is made again from the slots")]
     formatter: RefCell<Option<unicode::NumberFormat>>,
 }
 
@@ -352,33 +371,56 @@ impl NumberFormatBase {
 
 /// 16 NumberFormat Objects, https://tc39.es/ecma402/#numberformat-objects
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "Intl.NumberFormat", after = NumberFormat::make_loaded_formatter)]
 pub struct NumberFormat {
     base: NumberFormatBase,
     #[gc(untraced)]
+    #[snapshot("[[NumberingSystem]]")]
     numbering_system: RefCell<Utf16String>, // [[NumberingSystem]]
     #[gc(untraced)]
+    #[snapshot("[[Style]]")]
     style: Cell<NumberFormatStyle>, // [[Style]]
     #[gc(untraced)]
+    #[snapshot("[[Currency]]")]
     currency: RefCell<Option<Utf16String>>, // [[Currency]]
     #[gc(untraced)]
+    #[snapshot("[[CurrencyDisplay]]")]
     currency_display: Cell<Option<CurrencyDisplay>>, // [[CurrencyDisplay]]
     #[gc(untraced)]
+    #[snapshot("[[CurrencySign]]")]
     currency_sign: Cell<Option<CurrencySign>>, // [[CurrencySign]]
     #[gc(untraced)]
+    #[snapshot("[[Unit]]")]
     unit: RefCell<Option<Utf16String>>, // [[Unit]]
     #[gc(untraced)]
+    #[snapshot("[[UnitDisplay]]")]
     unit_display: Cell<Option<Style>>, // [[UnitDisplay]]
     #[gc(untraced)]
+    #[snapshot("[[UseGrouping]]")]
     use_grouping: Cell<Grouping>, // [[UseGrouping]]
     #[gc(untraced)]
+    #[snapshot("[[SignDisplay]]")]
     sign_display: Cell<SignDisplay>, // [[SignDisplay]]
+    #[snapshot("[[BoundFormat]]")]
     bound_format: RecordedCell<Option<Gc<NumberFormatFunction>>>, // [[BoundFormat]]
 }
 
 define_cell!(NumberFormat, Object, extends: [NumberFormatBase, Object]);
 
 impl NumberFormat {
+    /// Makes the ICU formatter of a NumberFormat of a snapshot, as the constructor does.
+    fn make_loaded_formatter(&self, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        let icu_locale = icu_locale_of_loaded(loader.vm(), &self.locale(), &[("nu", &self.numbering_system.borrow())])?;
+        let formatter = unicode::NumberFormat::create(
+            Utf16View::of_string(&icu_locale),
+            &self.display_options(),
+            &self.rounding_options(),
+        );
+        self.set_formatter(loader.vm(), formatter);
+        Ok(())
+    }
+
     pub fn new(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) -> NumberFormat {
         NumberFormat {
             base: NumberFormatBase::new(vm, realm, Self::CLASS, prototype),

@@ -89,11 +89,6 @@ impl SegmenterPrototype {
         let string = vm.argument(0).to_primitive_string(vm)?;
 
         // 4. Return ! CreateSegmentsObject(segmenter, string).
-        Ok(Value::from_object(Segments::create(
-            vm,
-            realm,
-            segmenter.clone_segmenter(),
-            string,
-        )))
+        Ok(Value::from_object(Segments::create(vm, realm, segmenter, string)))
     }
 }

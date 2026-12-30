@@ -79,6 +79,10 @@ struct Options {
     evaluate_script: String,
     use_test262_global: bool,
     expose_jit_testing: bool,
+    save_state: Option<String>,
+    load_state: Option<String>,
+    describe_state: Option<String>,
+    separate_scripts: bool,
     script_paths: Vec<String>,
 }
 
@@ -100,6 +104,10 @@ enum OptionTarget {
     EvaluateScript,
     UseTest262Global,
     ExposeJitTesting,
+    SaveState,
+    LoadState,
+    DescribeState,
+    SeparateScripts,
 }
 
 const ARGS_PARSER: ArgsParser<'static, OptionTarget> = ArgsParser {
@@ -183,6 +191,33 @@ const ARGS_PARSER: ArgsParser<'static, OptionTarget> = ArgsParser {
             None,
             OptionTarget::ExposeJitTesting,
         ),
+        option_with_value(
+            "Run the scripts, and then write the state of the realm to a file",
+            "save-state",
+            None,
+            Some("file"),
+            OptionTarget::SaveState,
+        ),
+        option_with_value(
+            "Load the state of a realm from a file before running the scripts",
+            "load-state",
+            None,
+            Some("file"),
+            OptionTarget::LoadState,
+        ),
+        option_with_value(
+            "Say what is in a file that --save-state wrote",
+            "describe-state",
+            None,
+            Some("file"),
+            OptionTarget::DescribeState,
+        ),
+        option(
+            "Run each file as a script of its own, which --save-state and --load-state do as well",
+            "separate-scripts",
+            None,
+            OptionTarget::SeparateScripts,
+        ),
     ],
     positional_arguments: &[PositionalArgument {
         name: "scripts",
@@ -211,6 +246,10 @@ impl Options {
             OptionTarget::EvaluateScript => self.evaluate_script = value.to_string(),
             OptionTarget::UseTest262Global => self.use_test262_global = true,
             OptionTarget::ExposeJitTesting => self.expose_jit_testing = true,
+            OptionTarget::SaveState => self.save_state = Some(value.to_string()),
+            OptionTarget::LoadState => self.load_state = Some(value.to_string()),
+            OptionTarget::DescribeState => self.describe_state = Some(value.to_string()),
+            OptionTarget::SeparateScripts => self.separate_scripts = true,
         }
         true
     }
@@ -1988,7 +2027,24 @@ fn ladybird_main(arguments: &[String], line_editor: Option<JSLineEditor>) -> c_i
         }));
     }
 
-    if options.evaluate_script.is_empty() && options.script_paths.is_empty() {
+    if let Some(path) = &options.describe_state {
+        return match std::fs::read(path)
+            .map_err(|error| error.to_string())
+            .and_then(|file| crate::snapshot::describe(&file).map_err(|refusal| refusal.to_string()))
+        {
+            Ok(description) => {
+                standard_output::out(description.as_bytes());
+                0
+            }
+            Err(error) => {
+                report_runtime_error(&error);
+                1
+            }
+        };
+    }
+
+    let has_state = options.save_state.is_some() || options.load_state.is_some();
+    if options.evaluate_script.is_empty() && options.script_paths.is_empty() && !has_state {
         let Some(line_editor) = &line_editor else {
             eprintln!("REPL functionality is not supported on this platform");
             unreachable!("the REPL is only supported with a line editor");
@@ -2002,21 +2058,29 @@ fn ladybird_main(arguments: &[String], line_editor: Option<JSLineEditor>) -> c_i
         };
     }
 
-    let root_execution_context = if options.use_test262_global {
-        initialize_realm_with_global_object(vm, &|realm| Test262GlobalObject::allocate(vm, realm).upcast())
-    } else {
-        initialize_realm_with_global_object(vm, &|realm| ScriptObject::allocate(vm, realm).upcast())
+    let make_realm = |vm: &'static Vm| {
+        let root_execution_context = if options.use_test262_global {
+            initialize_realm_with_global_object(vm, &|realm| Test262GlobalObject::allocate(vm, realm).upcast())
+        } else {
+            initialize_realm_with_global_object(vm, &|realm| ScriptObject::allocate(vm, realm).upcast())
+        };
+        if options.expose_jit_testing {
+            let realm = root_execution_context.realm();
+            crate::jit::testing::define_jit_testing_object(vm, realm, &realm.global_object());
+        }
+        root_execution_context
     };
-
+    let root_execution_context = make_realm(vm);
     let realm = root_execution_context.realm();
-    if options.expose_jit_testing {
-        crate::jit::testing::define_jit_testing_object(vm, realm, &realm.global_object());
-    }
     let console_object = realm.intrinsics().console_object(vm);
     let console_client = ReplConsoleClient::create(vm, console_object.console());
     console_object.console().set_client(console_client.upcast());
     vm.heap()
         .set_should_collect_on_every_allocation(options.gc_on_every_allocation);
+
+    if has_state || options.separate_scripts {
+        return run_with_state(vm, realm, &options, &|_| make_realm(vm).realm());
+    }
 
     let (source_name, source) = if options.evaluate_script.is_empty() {
         let Ok(source) = read_scripts(&options.script_paths) else {
@@ -2038,6 +2102,94 @@ fn ladybird_main(arguments: &[String], line_editor: Option<JSLineEditor>) -> c_i
             report_runtime_error(&error);
             1
         }
+    }
+}
+
+/// Loads the state of a realm if asked to, runs each file as a script of its own, and saves the state if asked to. Exits
+/// with 3 if there is something that a snapshot does not have, or that this build cannot load.
+fn run_with_state(
+    vm: &'static Vm,
+    realm: Gc<Realm>,
+    options: &Options,
+    make_realm: &dyn Fn(&Vm) -> Gc<Realm>,
+) -> c_int {
+    const REFUSED: c_int = 3;
+    let report = |what: &str, file: &[u8], started: std::time::Instant| {
+        if std::env::var_os("LIBJS_TIME_STATE").is_some() {
+            let milliseconds = started.elapsed().as_secs_f64() * 1000.0;
+            eprintln!("{what} {} bytes in {milliseconds:.2} ms", file.len());
+        }
+    };
+    if let Some(path) = &options.load_state {
+        let file = match std::fs::read(path) {
+            Ok(file) => file,
+            Err(error) => {
+                report_runtime_error(&system_error_string("read", &error));
+                return 1;
+            }
+        };
+        let started = std::time::Instant::now();
+        if let Err(refusal) = crate::snapshot::load_realm(vm, realm, &file) {
+            for reason in refusal {
+                eprintln!("Not loaded: {reason}");
+            }
+            standard_output::flush();
+            // NB: The realm has part of the state, which nothing may look at, not even a collection.
+            std::process::exit(REFUSED);
+        }
+        report("loaded", &file, started);
+    }
+    let mut exit_code = 0;
+    let mut sources = Vec::new();
+    if !options.evaluate_script.is_empty() {
+        sources.push(("eval", Utf16String::from_utf8(&options.evaluate_script)));
+    }
+    for path in &options.script_paths {
+        let Ok(source) = read_script(path) else {
+            return 1;
+        };
+        sources.push((path, source));
+    }
+    for (name, source) in sources {
+        let result = if name.ends_with(".mjs") {
+            let options = Options {
+                as_module: true,
+                ..Options::default()
+            };
+            parse_and_run(vm, realm, &options, source, name, false, false)
+        } else {
+            parse_and_run(vm, realm, options, source, name, false, false)
+        };
+        match result {
+            Ok(true) => {}
+            Ok(false) => exit_code = 1,
+            Err(error) => {
+                report_runtime_error(&error);
+                return 1;
+            }
+        }
+    }
+    if let Some(path) = &options.save_state {
+        let started = std::time::Instant::now();
+        let file = match crate::snapshot::write_realm(vm, realm, make_realm) {
+            Ok(file) => file,
+            Err(refusal) => {
+                for reason in refusal {
+                    eprintln!("Not saved: {reason}");
+                }
+                return REFUSED;
+            }
+        };
+        report("saved", &file, started);
+        if let Err(error) = std::fs::write(path, &file) {
+            report_runtime_error(&write_error_string(&error));
+            return 1;
+        }
+    }
+    if exit_code == 0 {
+        EXIT_CODE.load(Ordering::Relaxed)
+    } else {
+        exit_code
     }
 }
 

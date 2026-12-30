@@ -76,6 +76,7 @@ pub use crate::layout::member::{Member, NullableMember};
 pub use crate::layout::member::{RecordedCell, RecordedOnceCell};
 pub use crate::layout::value::Value;
 pub use crate::layout_forward::{RawNativeFunctionPointer, RawNativeFunctionResult};
+pub use crate::native_steps;
 pub use crate::parser_error::ParserError;
 pub use crate::runtime::abstract_operations::{
     CanonicalIndexMode, call, can_be_held_weakly, canonical_numeric_index_string, construct,
@@ -169,6 +170,7 @@ pub use crate::runtime::value_conversions::string_to_bigint;
 pub use crate::runtime::weak_map::WeakMap;
 pub use crate::runtime::weak_set::WeakSet;
 pub use crate::script::Script;
+pub use crate::snapshot;
 pub use crate::source_code::SourceCode;
 pub use crate::standard_output;
 pub use crate::terminal::escape_for_terminal;

@@ -558,8 +558,8 @@ pub(crate) struct WorldReaction<S: Listed> {
 }
 
 impl<S: Listed> WorldReaction<S> {
-    pub(super) fn callbacks(&self) -> Option<&dyn libjs_rust::api::native_steps::Kept> {
-        Some(&self.steps)
+    pub(super) fn steps(&self) -> &S {
+        &self.steps
     }
 }
 

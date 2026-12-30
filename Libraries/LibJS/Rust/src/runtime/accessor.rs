@@ -106,6 +106,16 @@ impl Accessor {
         self.flags.get() & accessor_flag::FUNCTION_PLACEHOLDER != 0
     }
 
+    /// The index of the record that the functions are made from, if the accessor is a NativeAccessor.
+    pub(crate) fn native_record(&self) -> Option<u32> {
+        crate::gc::class::downcast_ref::<Accessor, NativeAccessor>(self).map(|accessor| accessor.record.get())
+    }
+
+    /// Whether the accessor has a function in that part that was not made yet.
+    pub(crate) fn has_unmade_part(&self, part: AccessorPart) -> bool {
+        self.flags.get() & (part.lazy_flag() | accessor_flag::SHARED) != 0
+    }
+
     /// Makes the native method that this placeholder stands for, in `realm`.
     pub fn make_function_of_placeholder(&self, vm: &Vm, realm: Gc<Realm>) -> Gc<FunctionObject> {
         assert!(self.is_function_placeholder());

@@ -9,6 +9,7 @@ use std::collections::HashSet;
 
 use ak::Utf16String;
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::bytecode::executable::StaticPropertyLookupCacheSite as Site;
 use crate::gc::class::{GcCell, cast_ref, define_cell};
@@ -37,6 +38,7 @@ use crate::runtime::property_descriptor::{PropertyDescriptor, from_property_desc
 use crate::runtime::property_key::{NonSymbolPropertyKey, PropertyKey};
 use crate::runtime::realm::Realm;
 use crate::runtime::value::same_value;
+use crate::snapshot::{Loader, Refusal};
 
 // NOTE: We can't rely on native stack overflows to catch infinite recursion in Proxy traps,
 //       since the compiler may decide to optimize tail/sibling calls into loops.
@@ -106,15 +108,37 @@ fn may_have_any_value(target: Gc<Object>, property_key: &PropertyKey) -> bool {
 }
 
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "Proxy", after = ProxyObject::mark_loaded_target)]
 pub struct ProxyObject {
     base: FunctionObject,
-    target: Member<Object>,  // [[ProxyTarget]]
+    #[snapshot("[[ProxyTarget]]")]
+    target: Member<Object>, // [[ProxyTarget]]
+    #[snapshot("[[ProxyHandler]]")]
     handler: Member<Object>, // [[ProxyHandler]]
+    #[snapshot("is revoked")]
     is_revoked: Cell<bool>,
 }
 
 impl ProxyObject {
+    /// What a proxy of a snapshot and its target know of each other, as new() has it.
+    #[allow(clippy::unnecessary_wraps, reason = "what runs after a load may refuse")]
+    fn mark_loaded_target(&self, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        self.set_has_properties_beyond_shape();
+        // NB: Another proxy may not know yet whether it is callable.
+        let mut target = self.target();
+        while let Some(proxy) = target.downcast::<ProxyObject>() {
+            target = proxy.target();
+        }
+        if !target.is_function() {
+            self.clear_is_function();
+        }
+        if let Some(array) = self.target().downcast::<Array>() {
+            array.set_is_proxy_target(true);
+        }
+        Ok(())
+    }
+
     pub(crate) const TARGET_OFFSET: usize = core::mem::offset_of!(Self, target);
     pub(crate) const HANDLER_OFFSET: usize = core::mem::offset_of!(Self, handler);
     pub(crate) const IS_REVOKED_OFFSET: usize = core::mem::offset_of!(Self, is_revoked);

@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use ak::{Utf16FlyString, Utf16String};
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 pub use crate::ast::FunctionKind;
 use crate::bytecode::executable::{Executable, TemplateObjectCache};
@@ -63,7 +64,7 @@ pub enum ConstructorKind {
 
 /// [[ClassFieldInitializerName]]: Variant<PropertyKey, PrivateName, Empty>. Only whether there is a name matters, so a
 /// Private Name is kept as its description.
-#[derive(Clone, Debug, Default, Trace)]
+#[derive(Clone, Debug, Default, Trace, Snapshot)]
 pub enum ClassFieldInitializerName {
     PropertyKey(PropertyKey),
     PrivateName(#[gc(untraced)] Utf16FlyString),
@@ -604,6 +605,43 @@ impl SharedFunctionInstanceData {
         // NB: The retained code only costs memory once no executable shares it, which forget_retained_code() checks.
         if let Some(payload) = self.payload() {
             payload.forget_retained_code(executable.code());
+        }
+    }
+
+    /// Leaves `executable`, which was only compiled to find the functions in it, as if it had been flushed: the next
+    /// compile takes over the functions and the template objects.
+    pub(crate) fn keep_what_outlives(&self, executable: Gc<Executable>) {
+        self.rare_data().flushed_code.replace(Some(Box::new(FlushedCode {
+            shared_function_data: executable.shared_function_data_slice().to_vec(),
+            template_object_caches: executable.template_object_caches_slice().to_vec(),
+        })));
+        self.set_executable(None);
+    }
+
+    /// Calls `on_function` with the functions that the code of this one creates, and `on_template_object` with the
+    /// template objects it has made and the index of each among its template literals, if the function ever ran.
+    pub(crate) fn for_each_part_of_code_that_outlives_it(
+        &self,
+        mut on_function: impl FnMut(Gc<SharedFunctionInstanceData>),
+        mut on_template_object: impl FnMut(usize, Gc<crate::runtime::array::Array>),
+    ) {
+        let mut visit = |functions: &[Gc<SharedFunctionInstanceData>], caches: &[Gc<TemplateObjectCache>]| {
+            functions.iter().copied().for_each(&mut on_function);
+            for (index, cache) in caches.iter().enumerate() {
+                if let Some(object) = cache.cached_template_object() {
+                    on_template_object(index, object);
+                }
+            }
+        };
+        if let Some(executable) = self.executable() {
+            visit(
+                executable.shared_function_data_slice(),
+                executable.template_object_caches_slice(),
+            );
+        } else if let Some(rare_data) = self.storage.rare_data.get()
+            && let Some(flushed_code) = &*rare_data.flushed_code.borrow()
+        {
+            visit(&flushed_code.shared_function_data, &flushed_code.template_object_caches);
         }
     }
 

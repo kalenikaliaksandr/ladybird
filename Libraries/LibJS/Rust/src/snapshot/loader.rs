@@ -1,0 +1,389 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! Makes the cells of a file in a new realm, and then gives them their state.
+//!
+//! What this build could disagree about with the one that wrote the file is compared first: the names of built-in
+//! objects, the positions of functions, the environments that the code around a function makes, and the code of paused
+//! functions. Then every cell is made, so that each has an address before the first reference to it is read, and only
+//! then the records are read. No script runs, and nothing collects garbage until all of it is done.
+
+use ak::Utf16FlyString;
+
+use super::code::CodeLoader;
+use super::kinds::{self, Kind, all_kinds, header};
+use super::object::PropertyListLoader;
+use super::stream::ByteReader;
+use super::writer::value_tag;
+use super::{MAGIC, Refusal, ValueType};
+use crate::gc::class::{Extends, GcCell, class_of};
+use crate::gc::defer_gc::DeferGc;
+use crate::interpreter::vm::Vm;
+use crate::layout::cell::{CellHeader, Gc};
+use crate::layout::object::Object;
+use crate::layout::realm::Realm;
+use crate::layout::value::Value;
+use crate::runtime::accessor::Accessor;
+use crate::runtime::environment::Environment;
+use crate::runtime::function_object::FunctionObject;
+use crate::runtime::property_key::PropertyKey;
+use crate::runtime::symbol::Symbol;
+use libsnapshot_rust::{Context, Kept, Loader};
+
+pub struct RealmLoader<'a> {
+    pub defer_gc: &'a DeferGc<'a>,
+    pub realm: Gc<Realm>,
+    pub code: CodeLoader<'a>,
+    pub property_lists: PropertyListLoader<'a>,
+    pub builtin_patches: std::collections::HashMap<Gc<Object>, super::builtins::BuiltinPatch<'a>>,
+    pub dense_elements: Vec<Value>,
+    names: Vec<Utf16FlyString>,
+}
+
+impl Context for RealmLoader<'static> {
+    type During<'a> = RealmLoader<'a>;
+}
+
+pub trait JsLoader<'a> {
+    fn vm(&self) -> &'a Vm;
+    fn js(&self) -> &RealmLoader<'a>;
+    fn js_mut(&mut self) -> &mut RealmLoader<'a>;
+    /// The deferral that lasts longer than the loader, for lists of cells and for functions that make some.
+    fn defer_gc(&self) -> &'a DeferGc<'a> {
+        self.js().defer_gc
+    }
+    fn install(&mut self, kind: &'static Kind, cells: Vec<Gc<CellHeader>>) -> Result<(), Refusal>;
+    #[inline]
+    fn read_value(&mut self) -> Result<Value, Refusal> {
+        self.read_value_as(ValueType::Language)
+    }
+    fn read_value_as(&mut self, ty: ValueType) -> Result<Value, Refusal>;
+    fn read_binding_value(&mut self) -> Result<Value, Refusal>;
+    fn read_accessor(&mut self) -> Result<Gc<Accessor>, Refusal>;
+    fn read_cell(&mut self) -> Result<Gc<CellHeader>, Refusal>;
+    fn read_optional_reference(&mut self) -> Result<Option<Gc<CellHeader>>, Refusal>;
+    fn read_gc<T: GcCell + Extends<CellHeader>>(&mut self) -> Result<Gc<T>, Refusal>;
+    fn read_environment(&mut self) -> Result<Option<Gc<Environment>>, Refusal>;
+    fn cell(&self, kind: &'static Kind, index: u32) -> Result<Gc<CellHeader>, Refusal>;
+    fn read_storage_key(&mut self) -> Result<PropertyKey, Refusal>;
+    fn read_property_key(&mut self) -> Result<PropertyKey, Refusal> {
+        let key = self.read_storage_key()?;
+        if key.is_private() {
+            return Err(Refusal::damaged("a private name as a public property key"));
+        }
+        Ok(key)
+    }
+    fn name(&self, index: u32) -> Result<&Utf16FlyString, Refusal>;
+    fn read_name(&mut self) -> Result<Utf16FlyString, Refusal>;
+}
+
+impl<'a> JsLoader<'a> for Loader<'a> {
+    fn vm(&self) -> &'a Vm {
+        unsafe { &*self.vm.cast() }
+    }
+    fn js(&self) -> &RealmLoader<'a> {
+        self.context.get::<RealmLoader<'static>>().expect("loading a realm")
+    }
+    fn js_mut(&mut self) -> &mut RealmLoader<'a> {
+        self.context.get_mut::<RealmLoader<'static>>().expect("loading a realm")
+    }
+    #[inline]
+    fn read_binding_value(&mut self) -> Result<Value, Refusal> {
+        if self.read_boolean()? {
+            self.read_value()
+        } else {
+            Ok(Value::EMPTY)
+        }
+    }
+
+    #[inline]
+    fn read_value_as(&mut self, ty: ValueType) -> Result<Value, Refusal> {
+        let tag = self.input.byte()?;
+        if tag >= value_tag::SMALL_INTEGER {
+            return Ok(Value::from_i32(i32::from(tag - value_tag::SMALL_INTEGER)));
+        }
+        Ok(match tag {
+            value_tag::STRING..=value_tag::FUNCTION => {
+                let cell = header(self.read_short_reference(usize::from(tag - value_tag::STRING))?);
+                if tag == value_tag::STRING {
+                    // SAFETY: The first short reference always names the string section.
+                    Value::from_string(unsafe { cell.cast_unchecked() })
+                } else {
+                    Value::from_object(cell)
+                }
+            }
+            value_tag::INTEGER => Value::from_i32(
+                i32::try_from(self.input.signed()?).map_err(|_| Refusal::damaged("an integer is too large"))?,
+            ),
+            value_tag::DOUBLE => Value::from_f64(self.input.double()?),
+            value_tag::UNDEFINED => Value::UNDEFINED,
+            value_tag::NULL => Value::NULL,
+            value_tag::TRUE => Value::TRUE,
+            value_tag::FALSE => Value::FALSE,
+            value_tag::EMPTY if ty == ValueType::Register => Value::EMPTY,
+            value_tag::EMPTY => return Err(Refusal::damaged("a hole in a language value")),
+            value_tag::REFERENCE => value_of_cell(self.read_cell()?, ty)?,
+            value_tag::ACCESSOR if ty == ValueType::Property => Value::from_accessor(self.read_accessor()?),
+            value_tag::ACCESSOR => return Err(Refusal::damaged("an accessor outside a property")),
+            _ => return Err(Refusal::damaged("a value has an unknown type")),
+        })
+    }
+
+    fn read_accessor(&mut self) -> Result<Gc<Accessor>, Refusal> {
+        let (getter, setter) = (self.read_value()?, self.read_value()?);
+        for function in [getter, setter] {
+            if !function.is_undefined()
+                && !(function.is_object() && class_of(function.as_object()).is_class_of::<FunctionObject>())
+            {
+                return Err(Refusal::damaged("an accessor has a part that is no function"));
+            }
+        }
+        // NB: The functions may not have their state yet, so this does not ask them whether they are callable.
+        let as_function = |value: Value| {
+            // SAFETY: The class of the object is one of functions, checked above.
+            value
+                .is_object()
+                .then(|| unsafe { value.as_object().cast_unchecked::<FunctionObject>() })
+        };
+        Ok(Accessor::create(
+            self.vm(),
+            as_function(getter),
+            as_function(setter),
+            None,
+        ))
+    }
+
+    #[inline]
+    fn read_cell(&mut self) -> Result<Gc<CellHeader>, Refusal> {
+        Ok(header(self.read_reference()?.0))
+    }
+
+    fn read_optional_reference(&mut self) -> Result<Option<Gc<CellHeader>>, Refusal> {
+        self.read_boolean()?.then(|| self.read_cell()).transpose()
+    }
+
+    fn read_gc<T: GcCell + Extends<CellHeader>>(&mut self) -> Result<Gc<T>, Refusal> {
+        let cell = self.read_cell()?;
+        if cell.downcast::<Symbol>().is_some_and(|symbol| symbol.is_private()) {
+            return Err(Refusal::damaged("a private name in a public reference"));
+        }
+        cell.downcast::<T>().ok_or_else(|| {
+            Refusal::new(format!(
+                "the file is damaged: a field has a {} in place of a {}",
+                class_of(cell).name,
+                T::CLASS.name
+            ))
+        })
+    }
+
+    fn read_environment(&mut self) -> Result<Option<Gc<Environment>>, Refusal> {
+        self.read_boolean()?.then(|| self.read_gc()).transpose()
+    }
+
+    #[inline]
+    fn cell(&self, kind: &'static Kind, index: u32) -> Result<Gc<CellHeader>, Refusal> {
+        self.cells_of(kind)
+            .get(index as usize)
+            .copied()
+            .map(header)
+            .ok_or_else(|| Refusal::damaged("a reference is out of bounds"))
+    }
+    fn install(&mut self, kind: &'static Kind, cells: Vec<Gc<CellHeader>>) -> Result<(), Refusal> {
+        // SAFETY: CodeLoader has made the cells for this kind in order.
+        unsafe { self.set_cells(kind, cells.into_iter().map(|cell| cell.as_non_null().cast()).collect()) }
+    }
+
+    fn read_storage_key(&mut self) -> Result<PropertyKey, Refusal> {
+        let word = self.input.unsigned()?;
+        let payload =
+            u32::try_from(word >> 2).map_err(|_| Refusal::damaged("a property key has too large a number"))?;
+        Ok(match word & 3 {
+            0 => {
+                let key = PropertyKey::from(self.name(payload)?.clone());
+                if key.is_number() {
+                    return Err(Refusal::damaged("a named property is an index"));
+                }
+                key
+            }
+            1 if payload < u32::MAX => PropertyKey::from(payload),
+            2 | 3 => {
+                // SAFETY: Every cell of the kind is a symbol.
+                let symbol = unsafe { self.cell(kinds::SYMBOL, payload)?.cast_unchecked::<Symbol>() };
+                if symbol.is_private() != (word & 3 == 3) {
+                    return Err(Refusal::damaged("a private name and a public symbol were exchanged"));
+                }
+                PropertyKey::from(symbol)
+            }
+            _ => return Err(Refusal::damaged("a property index is out of bounds")),
+        })
+    }
+
+    fn name(&self, index: u32) -> Result<&Utf16FlyString, Refusal> {
+        self.js()
+            .names
+            .get(index as usize)
+            .ok_or_else(|| Refusal::damaged("a name is out of bounds"))
+    }
+
+    fn read_name(&mut self) -> Result<Utf16FlyString, Refusal> {
+        let index = self.input.index()?;
+        self.name(index).cloned()
+    }
+}
+
+fn load(loader: &mut Loader<'_>) -> Result<(), Refusal> {
+    // SAFETY: A collection is deferred and the process exits on refusal. Only CodeLoader makes the
+    // functions, scripts, modules and environments. All cells are made before any record is read.
+    unsafe {
+        for kind in [
+            kinds::STRING,
+            kinds::SYMBOL,
+            kinds::BIG_INT,
+            kinds::REALM,
+            kinds::BUILTIN,
+            kinds::GLOBAL_ENVIRONMENT,
+        ] {
+            loader.make_cells(kind)?;
+        }
+        let templates = CodeLoader::read(loader)?;
+        PropertyListLoader::read(loader)?;
+        CodeLoader::make_functions_and_environments(loader)?;
+        for kind in all_kinds() {
+            if loader.cells_of(kind).is_empty() {
+                loader.make_cells(kind)?;
+            }
+        }
+        PropertyListLoader::find_prototypes(loader)?;
+        for kind in all_kinds() {
+            if kind != kinds::BUILTIN && kind != kinds::GLOBAL_ENVIRONMENT {
+                loader.read_records(kind)?;
+            }
+        }
+        let weak_entries = ByteReader::new(loader.input.length_and_bytes()?);
+        loader.read_apart(weak_entries, super::primitives::read_weak_entries)?;
+        CodeLoader::release_code(loader, templates)?;
+        loader.read_records(kinds::GLOBAL_ENVIRONMENT)?;
+        loader.read_records(kinds::BUILTIN)?;
+        super::builtins::finish_patches(loader)?;
+        super::validation::check_chains(loader)?;
+        loader.js().code.check_private_names(loader)?;
+        loader.finish(&all_kinds().collect::<Vec<_>>())?;
+    }
+    let mut flags = ByteReader::new(loader.input.length_and_bytes()?);
+    let stored_modules = ByteReader::new(loader.input.length_and_bytes()?);
+    loader.read_apart(stored_modules, |loader| {
+        while !loader.input.is_at_end() {
+            let filename = loader.input.name()?.to_owned();
+            let module = loader.read_gc()?;
+            loader
+                .vm()
+                .store_module_of_snapshot(loader.js().realm, filename, module);
+        }
+        Ok(())
+    })?;
+    while !flags.is_at_end() {
+        let (kind, index) = (flags.index()?, flags.index()?);
+        let (before, class_bits_before) = (
+            u16::try_from(flags.unsigned()?).map_err(|_| Refusal::damaged("object flags overflow"))?,
+            flags.byte()?,
+        );
+        let object = loader.cell(loader.kind_of_number(kind)?, index)?.downcast::<Object>();
+        let object = object.ok_or_else(|| Refusal::damaged("flags are about something that is no object"))?;
+        let (now, class_bits) = (object.flags.get(), object.class_bits.get());
+        if (now, class_bits) != (before, class_bits_before) {
+            return Err(Refusal::new(format!(
+                "TEST: {} {index} had flags {before:#x} and {class_bits_before:#x}, and has {now:#x} and {class_bits:#x}",
+                class_of(object).name
+            )));
+        }
+    }
+    if !loader.input.is_at_end() {
+        return Err(Refusal::damaged("more bytes follow the realm"));
+    }
+    Ok(())
+}
+
+/// The value that holds a cell, as the language or the interpreter has it.
+fn value_of_cell(cell: Gc<CellHeader>, ty: ValueType) -> Result<Value, Refusal> {
+    use crate::layout::cell::CellKind;
+    // SAFETY: The kind of a cell says what it is.
+    unsafe {
+        Ok(match class_of(cell).kind() {
+            CellKind::Object => Value::from_object(cell),
+            CellKind::PrimitiveString => Value::from_string(cell.cast_unchecked()),
+            CellKind::Symbol => {
+                let symbol = cell.cast_unchecked::<Symbol>();
+                if symbol.is_private() {
+                    return Err(Refusal::damaged("a private name in a value"));
+                }
+                Value::from_symbol(symbol)
+            }
+            CellKind::BigInt => Value::from_bigint(cell.cast_unchecked()),
+            CellKind::Other if ty == ValueType::Register => Value::from_internal_cell(cell),
+            _ => return Err(Refusal::damaged("an internal cell outside a register")),
+        })
+    }
+}
+
+/// Loads the state of a file into `realm`, a new one that no script ran in.
+///
+/// If this refuses, the realm may have some of the state already and must not be used any more.
+pub fn load_realm(vm: &Vm, realm: Gc<Realm>, file: &[u8]) -> Result<(), Vec<Refusal>> {
+    let file = super::checked_body(file).map_err(|reason| vec![reason])?;
+    let mut input = ByteReader::new(file);
+    if input.raw(MAGIC.len()).ok() != Some(&MAGIC[..]) {
+        return Err(vec![Refusal::new("this is not a snapshot of this format")]);
+    }
+    let count = input.count().map_err(|e| vec![e])?;
+    let table = input.length_and_bytes().map_err(|e| vec![e])?;
+    DeferGc::scope(vm, |defer_gc| {
+        let mut loader = Loader::from_input(defer_gc, core::ptr::from_ref(vm).cast(), input, &kinds::find_kind)?;
+        let names = read_names(count, table).map_err(|e| vec![e])?;
+        loader.set_short_references(&[kinds::STRING, kinds::OBJECT, kinds::ARRAY, kinds::FUNCTION]);
+        let context = RealmLoader {
+            defer_gc,
+            realm,
+            names,
+            dense_elements: Vec::new(),
+            code: CodeLoader::new(defer_gc),
+            property_lists: PropertyListLoader::new(defer_gc),
+            builtin_patches: Default::default(),
+        };
+        loader.context = Kept::new::<RealmLoader<'static>>(defer_gc, context);
+        load(&mut loader).map_err(|e| vec![e])
+    })
+}
+
+fn read_names(count: usize, table: &[u8]) -> Result<Vec<Utf16FlyString>, Refusal> {
+    let mut names = ByteReader::new(table);
+    let result = (0..count)
+        .map(|_| Ok(Utf16FlyString::from_utf16_string(&names.text()?)))
+        .collect::<Result<_, Refusal>>()?;
+    if !names.is_at_end() {
+        return Err(Refusal::damaged("extra names"));
+    }
+    Ok(result)
+}
+
+impl Gc<CellHeader> {
+    /// # Safety
+    ///
+    /// The cell must be a T.
+    pub unsafe fn cast_unchecked<T>(self) -> Gc<T> {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { Gc::from_non_null(self.as_non_null().cast()) }
+    }
+}
+
+impl Gc<Object> {
+    /// # Safety
+    ///
+    /// The object must be a T.
+    pub unsafe fn cast_unchecked<T>(self) -> Gc<T> {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { Gc::from_non_null(self.as_non_null().cast()) }
+    }
+}

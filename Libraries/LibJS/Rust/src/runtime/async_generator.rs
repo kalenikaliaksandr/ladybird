@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 
 use libgc_api::Trace;
 use libjs_abi::SuspendKind;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{Finalize, GcCell, define_cell};
 use crate::gc::gc_ref_cell::GcRefCell;
@@ -26,14 +27,16 @@ use crate::runtime::completion::{Completion, CompletionType, Must, ThrowCompleti
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::iterator::create_iterator_result_object;
 use crate::runtime::native_function::NativeFunction;
+use crate::runtime::native_steps::NativeClosure;
 use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
 use crate::runtime::promise::{Promise, promise_resolve};
 use crate::runtime::promise_capability::IntrinsicPromiseCapability;
 use crate::runtime::promise_jobs::run_as_job_callback;
 use crate::runtime::promise_reaction::{PromiseReactionHandlers, PromiseReactionType, ThenFunctions};
 use crate::runtime::realm::Realm;
+use crate::snapshot::HasPausedFunction;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Trace)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Trace, Snapshot)]
 pub enum AsyncGeneratorState {
     SuspendedStart,
     SuspendedYield,
@@ -44,14 +47,20 @@ pub enum AsyncGeneratorState {
 
 // 27.6.2 Properties of AsyncGenerator Instances, https://tc39.es/ecma262/#sec-properties-of-asyncgenerator-intances
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "AsyncGenerator")]
 pub struct AsyncGenerator {
     base: Object,
+    #[snapshot("[[AsyncGeneratorState]]")]
     async_generator_state: Cell<AsyncGeneratorState>, // [[AsyncGeneratorState]]
+    #[snapshot("[[AsyncGeneratorContext]]")]
     async_generator_context: GcRefCell<Option<OwnedExecutionContext>>, // [[AsyncGeneratorContext]]
+    #[snapshot("[[AsyncGeneratorQueue]]")]
     async_generator_queue: GcRefCell<VecDeque<AsyncGeneratorRequest>>, // [[AsyncGeneratorQueue]]
-    generator_brand: Option<&'static str>,            // [[GeneratorBrand]]
+    #[snapshot("[[GeneratorBrand]]", with = crate::snapshot::GeneratorBrand)]
+    generator_brand: Option<&'static str>, // [[GeneratorBrand]]
     /// The script or module that the last await of a generator without one of its own captured from its caller.
+    #[snapshot("[[ScriptOrModule]] of the caller")]
     script_or_module_of_caller: GcRefCell<ScriptOrModule>,
 }
 
@@ -61,6 +70,14 @@ impl Finalize for AsyncGenerator {
     fn finalize(&self) {
         drop(self.async_generator_queue.replace(VecDeque::new()));
         drop(self.async_generator_context.replace(None));
+    }
+}
+
+impl HasPausedFunction for AsyncGenerator {
+    fn with_paused_function(&self, with: impl FnOnce(&ExecutionContext)) {
+        if let Some(context) = &*self.async_generator_context.borrow() {
+            with(context);
+        }
     }
 }
 
@@ -449,24 +466,10 @@ impl AsyncGenerator {
         // 11. Let fulfilledClosure be a new Abstract Closure with parameters (value) that captures gen and performs
         //    the following steps when called:
         // 12. Let onFulfilled be CreateBuiltinFunction(fulfilledClosure, 1, "", « »).
-        let on_fulfilled = NativeFunction::create_anonymous(
+        let on_fulfilled = NativeFunction::create_anonymous_closure(
             vm,
-            self.as_gc(),
-            |vm, &generator: &Gc<AsyncGenerator>| {
-                // a. Assert: gen.[[AsyncGeneratorState]] is draining-queue.
-                assert!(generator.async_generator_state.get() == AsyncGeneratorState::DrainingQueue);
-
-                // b. Let result be NormalCompletion(value).
-                let result = Completion::normal(vm.argument(0));
-
-                // c. Perform AsyncGeneratorCompleteStep(gen, result, true).
-                generator.complete_step(vm, result, true, None);
-
-                // d. Perform AsyncGeneratorDrainQueue(gen).
-                generator.drain_queue(vm);
-
-                // e. Return NormalCompletion(undefined).
-                Ok(Value::UNDEFINED)
+            ReturnAwaited {
+                generator: self.as_gc(),
             },
             1,
         );
@@ -474,25 +477,10 @@ impl AsyncGenerator {
         // 13. Let rejectedClosure be a new Abstract Closure with parameters (reason) that captures gen and performs
         //    the following steps when called:
         // 14. Let onRejected be CreateBuiltinFunction(rejectedClosure, 1, "", « »).
-        let on_rejected = NativeFunction::create_anonymous(
+        let on_rejected = NativeFunction::create_anonymous_closure(
             vm,
-            self.as_gc(),
-            |vm, &generator: &Gc<AsyncGenerator>| {
-                // a. Assert: gen.[[AsyncGeneratorState]] is draining-queue.
-                assert!(generator.async_generator_state.get() == AsyncGeneratorState::DrainingQueue);
-
-                // b. Let result be ThrowCompletion(reason).
-                crate::embedding::completion::log_exception_if_enabled(vm, vm.argument(0));
-                let result = Completion::new(CompletionType::Throw, vm.argument(0));
-
-                // c. Perform AsyncGeneratorCompleteStep(gen, result, true).
-                generator.complete_step(vm, result, true, None);
-
-                // d. Perform AsyncGeneratorDrainQueue(gen).
-                generator.drain_queue(vm);
-
-                // e. Return NormalCompletion(undefined).
-                Ok(Value::UNDEFINED)
+            ReturnRejected {
+                generator: self.as_gc(),
             },
             1,
         );
@@ -594,5 +582,60 @@ impl AsyncGenerator {
         self.async_generator_state.set(AsyncGeneratorState::Completed);
 
         // 5. Return unused.
+    }
+}
+
+/// AsyncGeneratorAwaitReturn: fulfilledClosure
+#[derive(Trace, Snapshot)]
+pub(crate) struct ReturnAwaited {
+    #[snapshot("gen")]
+    generator: Gc<AsyncGenerator>,
+}
+
+impl NativeClosure for ReturnAwaited {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        let Self { generator } = *self;
+        // a. Assert: gen.[[AsyncGeneratorState]] is draining-queue.
+        assert!(generator.async_generator_state.get() == AsyncGeneratorState::DrainingQueue);
+
+        // b. Let result be NormalCompletion(value).
+        let result = Completion::normal(vm.argument(0));
+
+        // c. Perform AsyncGeneratorCompleteStep(gen, result, true).
+        generator.complete_step(vm, result, true, None);
+
+        // d. Perform AsyncGeneratorDrainQueue(gen).
+        generator.drain_queue(vm);
+
+        // e. Return NormalCompletion(undefined).
+        Ok(Value::UNDEFINED)
+    }
+}
+
+/// AsyncGeneratorAwaitReturn: rejectedClosure
+#[derive(Trace, Snapshot)]
+pub(crate) struct ReturnRejected {
+    #[snapshot("gen")]
+    generator: Gc<AsyncGenerator>,
+}
+
+impl NativeClosure for ReturnRejected {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        let Self { generator } = *self;
+        // a. Assert: gen.[[AsyncGeneratorState]] is draining-queue.
+        assert!(generator.async_generator_state.get() == AsyncGeneratorState::DrainingQueue);
+
+        // b. Let result be ThrowCompletion(reason).
+        crate::embedding::completion::log_exception_if_enabled(vm, vm.argument(0));
+        let result = Completion::new(CompletionType::Throw, vm.argument(0));
+
+        // c. Perform AsyncGeneratorCompleteStep(gen, result, true).
+        generator.complete_step(vm, result, true, None);
+
+        // d. Perform AsyncGeneratorDrainQueue(gen).
+        generator.drain_queue(vm);
+
+        // e. Return NormalCompletion(undefined).
+        Ok(Value::UNDEFINED)
     }
 }

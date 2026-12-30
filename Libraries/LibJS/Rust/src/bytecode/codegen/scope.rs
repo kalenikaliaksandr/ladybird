@@ -20,6 +20,7 @@ use crate::ast::FunctionKind;
 use crate::ast::Name;
 use crate::ast::Resolution;
 use crate::ast::SyntaxTree;
+use crate::bytecode::COMPILES_DIFFERENTLY;
 use crate::bytecode::executable_data::ConstantValue;
 use crate::bytecode::executable_data::EnvironmentLayout;
 use crate::bytecode::executable_data::ExecutableData;
@@ -39,6 +40,7 @@ use crate::parser::EnclosingCode;
 use crate::parser::FunctionRow;
 use crate::slice_block::SliceBlock;
 use crate::u32_from_usize;
+use crate::utf16::Utf16View;
 use libjs_parser::columns::NONE;
 use libjs_parser::columns::function_flag;
 use libjs_parser::token::N_ARGUMENTS;
@@ -636,6 +638,18 @@ impl Generator<'_> {
         self.capture_saved_lexical_environment_with_coordinates(needs_function_environment);
         self.end_head();
         self.begin_stream_temporaries();
+        self.compiles_differently = COMPILES_DIFFERENTLY && {
+            let source = self.tree.script.positions.source.get();
+            let (start, end) = (index.start[row.0 as usize] as usize, index.end[row.0 as usize] as usize);
+            std::env::var_os("LIBJS_SHIFT_REGISTERS").is_some_and(|which| which == "all")
+                || Utf16View::of_string(&source)
+                    .substring_view(start, end - start)
+                    .to_utf8()
+                    .contains("moved")
+        };
+        if self.compiles_differently {
+            self.shift_stream_temporaries();
+        }
 
         if flags & (FIELD_INITIALIZER | STATIC_BLOCK | DEFAULT_CONSTRUCTOR) == 0
             && (flags & SIMPLE_PARAMETERS == 0
@@ -685,6 +699,7 @@ impl Generator<'_> {
         let index = &script.index;
         let summary = &index.summaries[..index.program_summary_end as usize];
         self.creates_environment = false;
+        self.compiles_differently = false;
         let flags = if index.program_has_direct_eval {
             function_flag::DIRECT_EVAL
         } else {
@@ -816,11 +831,19 @@ impl Generator<'_> {
     /// Creates the environment of a scope.
     pub(super) fn enter_scope_environment(&mut self, bindings: ScopeBindings, is_catch: bool) -> ScopeEnvironment {
         let environment = self.open_scope_environment(is_catch);
+        let mut in_order = Vec::new();
         self.for_each_scope_binding(bindings, |generator, binding| {
             if binding.is_captured {
-                generator.create_lexical_variable(binding);
+                if generator.compiles_differently {
+                    in_order.push(binding);
+                } else {
+                    generator.create_lexical_variable(binding);
+                }
             }
         });
+        for binding in in_order.into_iter().rev() {
+            self.create_lexical_variable(binding);
+        }
         environment
     }
 
@@ -1074,7 +1097,11 @@ impl Generator<'_> {
             }
         }
         let mut has_environment_parameters = false;
-        for parameter in &names {
+        let mut in_order: Vec<_> = names.iter().collect();
+        if self.compiles_differently {
+            in_order.reverse();
+        }
+        for parameter in in_order {
             if parameter.is_captured && parameter.is_first {
                 has_environment_parameters = true;
                 let identifier = self.intern_identifier(parameter.name);
@@ -2008,6 +2035,38 @@ impl Generator<'_> {
         }
     }
 
+    /// See COMPILES_DIFFERENTLY. A function whose text has "planted" in it gets a fault that no instruction shows.
+    fn plant_fault_for_test(&self, function: &mut PrecompiledFunction) {
+        if !COMPILES_DIFFERENTLY {
+            return;
+        }
+        let Ok(fault) = std::env::var("LIBJS_PLANT_FAULT") else {
+            return;
+        };
+        let (index, row) = (&self.tree.script.index, self.context.scope.row as usize);
+        let source = self.tree.script.positions.source.get();
+        let (start, end) = (index.start[row] as usize, index.end[row] as usize);
+        if !Utf16View::of_string(&source)
+            .substring_view(start, end - start)
+            .to_utf8()
+            .contains("planted")
+        {
+            return;
+        }
+        let code = Arc::get_mut(&mut function.executable).expect("nothing shares the new code yet");
+        match fault.as_str() {
+            "environment" => function.metadata.function_environment_needed ^= true,
+            "functions" => code.shared_function_data.swap(0, 1),
+            "classes" => code.class_blueprints.swap(0, 1),
+            "rest" => code.rest_parameter_is_only_forwarded ^= true,
+            "constants" => {
+                let last = code.constants.len() - 1;
+                code.constants.swap(last, last - 1);
+            }
+            _ => panic!("there is no such fault"),
+        }
+    }
+
     pub(super) fn finish_function(&mut self) -> PrecompiledFunction {
         let executable = Arc::new(self.finish_executable());
         let context = &mut *self.context;
@@ -2024,7 +2083,7 @@ impl Generator<'_> {
             Box::default()
         };
         let this_from_environment = this_comes_from_environment(flags);
-        PrecompiledFunction {
+        let mut function = PrecompiledFunction {
             executable,
             metadata: FunctionSfdMetadata {
                 parameter_names,
@@ -2036,7 +2095,9 @@ impl Generator<'_> {
                 function_environment_layout: context.function_environment_layout.take(),
                 contains_eval: flags & function_flag::CONTAINS_EVAL != 0,
             },
-        }
+        };
+        self.plant_fault_for_test(&mut function);
+        function
     }
 }
 

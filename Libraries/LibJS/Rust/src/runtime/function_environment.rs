@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::snapshot::Field;
 use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, define_cell};
@@ -22,6 +23,14 @@ use crate::runtime::ecmascript_function_object::as_ecmascript_function_object;
 use crate::runtime::environment::{Environment, EnvironmentMethods, ThisBindingStatus};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
+use crate::snapshot::{Loader, Refusal, SnapshotField, Wire, Writer};
+
+pub(crate) fn fields_of_function_state(fields: &mut Vec<Field>) {
+    fields.push(Field::new("[[ThisValue]]", Wire::Value));
+    fields.push(Field::new("[[ThisBindingStatus]]", ThisBindingStatus::wire()));
+    fields.push(Field::new("[[FunctionObject]]", Wire::optional(Wire::Reference)));
+    fields.push(Field::new("[[NewTarget]]", Wire::optional(Wire::Reference)));
+}
 
 #[repr(C)]
 #[derive(Trace)]
@@ -80,6 +89,33 @@ impl FunctionEnvironment {
             &FUNCTION_ENVIRONMENT_CELL_SIZES,
             |environment| &environment.base,
         )
+    }
+
+    // What snapshots read and write.
+
+    pub(crate) fn write_function_state(&self, writer: &mut Writer<'_>) {
+        writer.enter_field("[[ThisValue]]");
+        self.this_value.write(writer);
+        self.this_binding_status().write(writer);
+        writer.enter_field("[[FunctionObject]]");
+        self.function_object.write(writer);
+        writer.enter_field("[[NewTarget]]");
+        self.new_target.write(writer);
+    }
+
+    pub(crate) fn read_function_state(
+        &self,
+        index: usize,
+        loader: &mut Loader<'_>,
+        wire: &Wire,
+    ) -> Result<(), Refusal> {
+        match index {
+            0 => self.this_value.set(Value::read(loader, wire)?),
+            1 => self.set_this_binding_status(ThisBindingStatus::read(loader, wire)?),
+            2 => self.function_object.set(Option::read(loader, wire)?),
+            _ => self.new_target.set(Option::read(loader, wire)?),
+        }
+        Ok(())
     }
 
     pub fn this_binding_status(&self) -> ThisBindingStatus {

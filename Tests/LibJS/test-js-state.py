@@ -1,0 +1,377 @@
+#!/usr/bin/env python3
+#
+# Copyright (c) 2026-present, the Ladybird developers.
+#
+# SPDX-License-Identifier: BSD-2-Clause
+
+"""Exercise the state reader on files made by the js under test."""
+
+import argparse
+import os
+import subprocess
+import tempfile
+import unittest
+
+from pathlib import Path
+
+
+class Reader:
+    def __init__(self, data):
+        self.data = data
+        self.offset = 0
+
+    def number(self):
+        value = shift = 0
+        while True:
+            byte = self.data[self.offset]
+            self.offset += 1
+            value |= (byte & 127) << shift
+            if byte < 128:
+                return value
+            shift += 7
+
+    def block(self):
+        size = self.number()
+        self.offset += size
+        return memoryview(self.data)[self.offset - size : self.offset]
+
+    def wire(self):
+        tag = self.number()
+        if tag in (12, 13):
+            self.wire()
+        elif tag in (11, 14, 15):
+            self.fields()
+
+    def fields(self):
+        start = self.offset
+        for _ in range(self.number()):
+            self.block()
+            self.wire()
+        return memoryview(self.data)[start : self.offset]
+
+
+class Snapshot:
+    def __init__(self, data):
+        self.data = bytearray(data)
+        reader = Reader(self.data)
+        reader.offset = 8
+        reader.number()
+        self.names = reader.block()
+        self.kinds = {}
+        self.meaning = {}
+        self.fields = {}
+        self.heads = {}
+        self.records = {}
+        for index in range(reader.number()):
+            name = bytes(reader.block()).decode()
+            self.kinds[name] = index
+            self.meaning[name] = reader.offset
+            reader.number()
+            self.fields[name] = reader.fields()
+            reader.number()
+            self.heads[name] = reader.block()
+            self.records[name] = reader.block()
+        for _ in range(reader.number()):
+            if reader.number():
+                reader.number()
+        self.tables = {}
+        for name in ("sources", "functions", "bindings", "templates", "codes", "properties"):
+            reader.number()
+            self.tables[name] = reader.block()
+
+
+class StateTests(unittest.TestCase):
+    js: str
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        self.file = self.directory / "page"
+        self.env = dict(os.environ, LIBJS_STATE_CHECKSUM="0")
+
+    def invoke(self, *args):
+        return subprocess.run(
+            [self.js, "-i", "-l", *args], cwd=self.directory, env=self.env, text=True, capture_output=True, timeout=10
+        )
+
+    def save(self, source):
+        (self.directory / "before.js").write_text(source)
+        result = self.invoke("--save-state", self.file, "before.js")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return Snapshot(self.file.read_bytes())
+
+    def load(self, page, script="42"):
+        self.file.write_bytes(page.data)
+        (self.directory / "after.js").write_text(script)
+        return self.invoke("--load-state", self.file, "after.js")
+
+    def refuse(self, page, reason):
+        result = self.load(page)
+        self.assertEqual(result.returncode, 3, result)
+        self.assertIn("Not loaded:", result.stderr)
+        self.assertIn(reason, result.stderr)
+        self.assertNotIn("panicked", result.stderr)
+        return result.stderr
+
+    def check_restored(self, before, after, expected):
+        page = self.save(before)
+        result = self.load(page, after)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), expected)
+        return page
+
+    def test_array_prototype_length(self):
+        self.check_restored("Array.prototype.length = 5;", "Array.prototype.length", "5")
+        self.check_restored(
+            "Array.prototype[2] = 42; Array.prototype.length = 5;",
+            "[].length === 0 && [][2] === 42 && Array.prototype.length === 5",
+            "true",
+        )
+
+    def test_array_prototype_read_only_length(self):
+        self.check_restored(
+            "Object.defineProperty(Array.prototype, 'length', {writable: false});",
+            "Object.getOwnPropertyDescriptor(Array.prototype, 'length').writable",
+            "false",
+        )
+
+    def test_displaced_intrinsics(self):
+        self.check_restored("Array.prototype.extra = 42; Array = null;", "[].extra", "42")
+        self.check_restored(
+            "Array.prototype.extra = 42; Array.prototype.constructor = null; Array = null;",
+            "[].extra === 42 && [].constructor === null && Array === null",
+            "true",
+        )
+        self.check_restored(
+            """
+Promise.prototype.done = function() { return "patched"; };
+var pending = (async () => 1)();
+Promise = class MyPromise extends Promise {};
+""",
+            "pending.done() === 'patched' && (async () => 2)().done() === 'patched'",
+            "true",
+        )
+
+    def test_builtin_property_order(self):
+        self.check_restored(
+            """
+Math.abs.extra = 1;
+delete Math.abs.name;
+Object.defineProperty(Math.abs, 'name', {value: 'abs'});
+""",
+            "Object.getOwnPropertyNames(Math.abs).join(',')",
+            '"length,extra,name"',
+        )
+        self.check_restored(
+            """
+var descriptor = Object.getOwnPropertyDescriptor(Math.abs, 'length');
+delete Math.abs.length;
+Object.defineProperty(Math.abs, 'length', descriptor);
+""",
+            "Object.getOwnPropertyNames(Math.abs).join(',')",
+            '"name,length"',
+        )
+
+    def test_intl_fallback_symbol(self):
+        for kind in ("DateTimeFormat", "NumberFormat"):
+            with self.subTest(kind=kind):
+                self.check_restored(
+                    f"""
+let ctor = Intl.{kind};
+let wrapper = ctor.call(new ctor());
+let original = Object.getOwnPropertySymbols(wrapper)[0];
+let other = Symbol('IntlLegacyConstructedSymbol');
+Intl = null;
+""",
+                    """
+let seen;
+let proxy = new Proxy(wrapper, {get(target, key) { seen = key; return target[key]; }});
+ctor.prototype.resolvedOptions.call(proxy);
+seen === original && seen !== other && seen.description === 'IntlLegacyConstructedSymbol'
+""",
+                    "true",
+                )
+
+    def test_bad_array_prototype_length(self):
+        page = self.save("Array.prototype[2] = 42; Array.prototype.length = 5;")
+        record = page.records["Builtin"]
+        self.assertEqual(bytes(record[-4:]), bytes([1, 5, 1, 0]))
+        record[-3] = 2
+        self.refuse(page, "an element exceeds the length")
+
+    def test_bad_builtin_property_order(self):
+        page = self.save(
+            "Math.abs.extra = 1; delete Math.abs.name; Object.defineProperty(Math.abs, 'name', {value:'abs'});"
+        )
+        record = page.records["Builtin"]
+        self.assertEqual(bytes(record[-5:-3]), bytes([1, 3]))
+        record[-1] = record[-2]
+        self.refuse(page, "property order does not match the keys")
+
+    def test_reordered_builtin_fields(self):
+        page = self.save("Array.prototype[2] = 42; Array.prototype.length = 5;")
+        fields = page.fields["Builtin"]
+        reader = Reader(fields)
+        self.assertEqual(reader.number(), 8)
+        for _ in range(6):
+            reader.block()
+            reader.wire()
+        fields[1:] = bytes(fields[reader.offset :]) + bytes(fields[1 : reader.offset])
+        record = page.records["Builtin"]
+        self.assertEqual(bytes(record[:8]), bytes(8))
+        record[8:] = bytes(record[-4:]) + bytes(record[8:-4])
+        result = self.load(page, "Array.prototype.length === 5 && [][2] === 42")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "true")
+
+    def test_state_other_kinds(self):
+        self.env["LIBJS_CHECK_STATE"] = "1"
+        page = self.save("var a = [17, 25]; Object.defineProperty(a, 'length', {writable: false});")
+        fields = page.fields["Array"]
+        first = 1 + 1 + len("[[Writable]] of length") + 1
+        fields[1:] = bytes(fields[first:]) + bytes(fields[1:first])
+        record = page.records["Array"]
+        record[:] = bytes(record[1:]) + bytes(record[:1])
+        result = self.load(page, "Object.getOwnPropertyDescriptor(a,'length').writable ? 0 : a[0]+a[1]")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "42")
+
+    def test_differences_are_reported_together(self):
+        page = self.save("var a = [17];")
+        page.data[page.meaning["Array"]] += 1
+        page.fields["Array"][2] = ord("x")
+        page.fields["Array"][-1] = 0
+        errors = self.refuse(page, "the fields mean something else")
+        for reason in ("the file does not have it", "this build does not have it", "became object"):
+            self.assertIn(reason, errors)
+
+    def test_language_values(self):
+        for tag, reason in [(0, "a hole"), (8, "an accessor"), (7, "an internal cell")]:
+            with self.subTest(tag=tag):
+                page = self.save("var m = new Map([[1, 2], [3, 4]]);")
+                entries = page.records["Map"]
+                self.assertEqual(bytes(entries[-4:]), bytes([129, 130, 131, 132]))
+                entries[-4] = tag
+                if tag == 7:
+                    entries[-3:-1] = bytes([page.kinds["GlobalEnvironment"], 0])
+                self.refuse(page, reason)
+
+    def test_checksum(self):
+        self.env["LIBJS_STATE_CHECKSUM"] = "1"
+        page = self.save("var a = [17];")
+        self.assertEqual(self.load(page, "a[0]").stdout.strip(), "17")
+        for index in (0, len(page.data) // 2, -1):
+            page.data[index] ^= 1
+            self.refuse(page, "checksum")
+            page.data[index] ^= 1
+
+    def test_duplicate_keys(self):
+        page = self.save("var a = {x: 1, y: 2};")
+        properties = page.tables["properties"]
+        properties[-2] = properties[-4]
+        self.refuse(page, "property list repeats")
+        page = self.save("var m = new Map([[1, 2], [3, 4]]);")
+        entries = page.records["Map"]
+        entries[-2] = entries[-4]
+        self.refuse(page, "same key twice")
+        page = self.save("var f = (function(a,b){return ()=>[a,b]})(3,4);")
+        bindings = page.tables["bindings"]
+        bindings[-2] = bindings[-4]
+        self.refuse(page, "binding twice")
+
+    def test_prototype_cycle(self):
+        page = self.save("var a = {x: 42};")
+        page.tables["properties"][2:4] = bytes([page.kinds["Object"], 0])
+        self.refuse(page, "prototype chain contains a cycle")
+
+    def test_environment_cycle(self):
+        page = self.save("var f = (function(a,b){return ()=>[a,b]})(3,4);")
+        page.heads["DeclarativeEnvironment"][1:3] = bytes([page.kinds["DeclarativeEnvironment"], 0])
+        self.refuse(page, "outer environment chain contains a cycle")
+
+    def test_target_cycles(self):
+        page = self.save("var b = (function f(){}).bind(null);")
+        bound = page.records["BoundFunction"]
+        self.assertEqual(bound[-4], page.kinds["Function"])
+        bound[-4] = page.kinds["BoundFunction"]
+        self.refuse(page, "target chain contains a cycle")
+        page = self.save("var p = new Proxy({}, {});")
+        page.records["Proxy"][2:4] = bytes([page.kinds["Proxy"], 0])
+        self.refuse(page, "target chain contains a cycle")
+
+    def test_reaction_cycle(self):
+        page = self.save("var p = new Promise(()=>{}); p.then(()=>3); p.then(()=>4);")
+        reactions = page.records["PromiseReaction"]
+        next_reference = bytes(reactions).index(bytes([1, page.kinds["PromiseReaction"], 1]))
+        reactions[next_reference + 2] = 0
+        self.refuse(page, "reaction list contains a cycle")
+
+    def test_private_symbol_cannot_escape(self):
+        page = self.save("var m = new Map([[Symbol(), 1]]);")
+        page.heads["Symbol"][0] = 3
+        self.refuse(page, "private name in a value")
+        page = self.save("var a = {[Symbol()]: 42};")
+        page.heads["Symbol"][0] = 3
+        self.refuse(page, "private name and a public symbol")
+
+    def test_private_declaration(self):
+        source = "class K { #p = 1; get p() {return this.#p;} } var k = new K();"
+        page = self.save(source)
+        self.assertEqual(self.load(page, "k.p").stdout.strip(), "1")
+        page.records["PrivateEnvironment"][-1] = ord("q")
+        self.refuse(page, "private names differ")
+        page = self.save(source)
+        page.heads["Symbol"][0] = 2
+        self.refuse(page, "private name")
+
+    def test_function_storage_mutations(self):
+        source = """
+var a = { n: 1 }; var b = Object.create(a); b.m = 2; var c = [1, , 3, "x"];
+class K { #p = 1; get p() { return this.#p; } } var k = new K();
+var m = new Map([[a, "one"], ["k", b]]); function outer(q) { let z = q; return () => z++; }
+var f = outer(5); var d = new Date(7); var e = [f, k, m];
+"""
+        page = self.save(source)
+        for offset in (4, 9, 34):
+            with self.subTest(offset=offset):
+                record = page.records["Function"]
+                self.assertEqual(record[offset], 0)
+                record[offset] ^= 1
+                self.refuse(page, "damaged")
+                record[offset] ^= 1
+
+    def test_elements(self):
+        page = self.save("var f = function(){}; f[0] = 42;")
+        result = self.load(page, "f[0]")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "42")
+        page = self.save("var a = new Uint8Array(1);")
+        page.records["Uint8Array"][1] = 1
+        self.refuse(page, "no ordinary indexed storage")
+        page = self.save("var a = [1,,2];")
+        page.records["Array"][-2] = 0
+        self.refuse(page, "holes")
+
+    def test_view_bounds(self):
+        page = self.save("var a = new Uint8Array(1);")
+        page.records["Uint8Array"][-1] = 1
+        self.refuse(page, "invalid offset or length")
+
+    def test_reference_type(self):
+        page = self.save("var b = (function f(){}).bind(null); var o = {};")
+        page.records["BoundFunction"][-4:-2] = bytes([page.kinds["Object"], 0])
+        self.refuse(page, "in place of")
+
+    def test_oversized_count(self):
+        page = self.save("var a = [17];")
+        page.data[8] = 127
+        self.refuse(page, "end")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("js", type=Path)
+    args, remaining = parser.parse_known_args()
+    StateTests.js = args.js.resolve()
+    unittest.main(argv=[__file__, *remaining])

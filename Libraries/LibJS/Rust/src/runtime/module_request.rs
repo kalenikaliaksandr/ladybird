@@ -12,6 +12,7 @@ use libgc_api::Trace;
 use crate::ast;
 use crate::layout::cell::Gc;
 use crate::runtime::module::Module;
+use crate::snapshot::{Loader, Refusal, SnapshotField, Wire, Writer};
 use crate::utf16::to_utf16_fly_string;
 
 // https://tc39.es/ecma262/#importattribute-record
@@ -71,5 +72,60 @@ impl ModuleRequest {
                 .map(|attribute| ImportAttribute::new(attribute.key.clone(), attribute.value.clone()))
                 .collect(),
         }
+    }
+}
+
+impl SnapshotField for ImportAttribute {
+    fn wire() -> Wire {
+        <(Utf16String, Utf16String)>::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        self.key.write(writer);
+        self.value.write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let (key, value) = SnapshotField::read(loader, wire)?;
+        Ok(Self { key, value })
+    }
+}
+
+/// [[LoadedModules]]: the request and the module of each record.
+#[derive(Trace)]
+pub(crate) struct SavedModules(pub LoadedModules);
+
+impl libsnapshot_rust::StandsFor<LoadedModules> for SavedModules {
+    fn of(field: &LoadedModules, _: &Writer<'_>) -> Self {
+        Self(field.clone())
+    }
+    fn into_field(self, _: &mut Loader<'_>) -> Result<LoadedModules, Refusal> {
+        Ok(self.0)
+    }
+}
+impl SnapshotField for SavedModules {
+    fn wire() -> Wire {
+        Vec::<((Utf16FlyString, Vec<ImportAttribute>), Gc<Module>)>::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        writer.write_unsigned(self.0.len() as u64);
+        for (request, module) in &self.0 {
+            request.module_specifier.write(writer);
+            request.attributes.write(writer);
+            module.write(writer);
+        }
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let records = Vec::<((Utf16FlyString, Vec<ImportAttribute>), Gc<Module>)>::read(loader, wire)?;
+        Ok(Self(
+            records
+                .into_iter()
+                .map(|((specifier, attributes), module)| {
+                    (ModuleRequest::new_with_attributes(specifier, attributes), module)
+                })
+                .collect(),
+        ))
     }
 }

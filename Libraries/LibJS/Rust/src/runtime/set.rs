@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::snapshot::{Field, JsLoader};
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{ExternalMemorySize, Finalize, GcCell, define_cell};
 use crate::gc::defer_gc::DeferGc;
@@ -22,11 +24,14 @@ use crate::runtime::keyed_collections::canonicalize_keyed_collection_key;
 use crate::runtime::map::{NoValue, Position, Storage};
 use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
 use crate::runtime::realm::Realm;
+use crate::snapshot::{Loader, Refusal, SnapshotField, Wire, Writer};
 
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "Set")]
 pub struct Set {
     base: Object,
+    #[snapshot("[[SetData]]")]
     storage: GcRefCell<Storage<NoValue>>,
 }
 
@@ -124,6 +129,27 @@ impl Set {
 pub struct ConstIterator {
     set: Gc<Set>,
     position: Position,
+}
+
+impl SnapshotField for ConstIterator {
+    fn wire() -> Wire {
+        Wire::Record(vec![
+            Field::new("set", Wire::Reference),
+            Field::new("entries gone past", Wire::Unsigned),
+        ])
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        self.set.write(writer);
+        writer.write_unsigned(self.position.passed_entries(&self.set.storage.borrow()));
+    }
+
+    fn read(loader: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
+        Ok(Self {
+            set: loader.read_gc()?,
+            position: Position::after_entries(loader.read_unsigned()?),
+        })
+    }
 }
 
 impl ConstIterator {

@@ -7,6 +7,7 @@
 use core::cell::Cell;
 
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -94,13 +95,17 @@ pub(crate) fn close_array_iterator_and_throw_abstract_operation(vm: &Vm) -> Thro
 }
 
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "ArrayIterator")]
 pub struct ArrayIterator {
     base: Object,
+    #[snapshot("[[IteratedArrayLike]]")]
     pub(crate) array: RecordedCell<Value>, // [[IteratedArrayLike]]
     #[gc(untraced)]
+    #[snapshot("[[ArrayLikeIterationKind]]")]
     pub(crate) iteration_kind: PropertyKind, // [[ArrayLikeIterationKind]]
     #[gc(untraced)]
+    #[snapshot("[[ArrayLikeNextIndex]]")]
     pub(crate) index: Cell<u64>, // [[ArrayLikeNextIndex]]
 }
 

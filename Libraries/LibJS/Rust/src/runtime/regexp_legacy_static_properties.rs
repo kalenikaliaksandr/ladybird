@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::snapshot::Field;
 use core::cell::Cell;
 
 use libgc_api::Trace;
@@ -18,6 +19,7 @@ use crate::runtime::error_types::ErrorType;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::regexp_constructor::RegExpConstructor;
 use crate::runtime::value::same_value;
+use crate::snapshot::{BuiltinSlots, Loader, Refusal, SnapshotField, Wire, Writer};
 
 const PAREN_COUNT: usize = 9;
 
@@ -277,4 +279,65 @@ pub fn invalidate_legacy_regexp_static_properties(constructor: Gc<RegExpConstruc
 
     // 2. Set the value of the following internal slots of C to empty:
     constructor.legacy_static_properties().invalidate();
+}
+
+/// What a snapshot has of the slots: the strings, and where in the matched one the others are.
+impl BuiltinSlots for RegExpLegacyStaticProperties {
+    fn wire() -> Wire {
+        Wire::Record(vec![
+            Field::new("[[RegExpInput]]", Wire::optional(Wire::Reference)),
+            Field::new("matched string", Wire::optional(Wire::Reference)),
+            Field::new("places of the slots in it", Wire::list(Wire::Signed)),
+        ])
+    }
+
+    fn are_as_new(&self) -> bool {
+        self.input.get().is_none() && self.match_source.get().is_none()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        self.input.get().write(writer);
+        self.match_source.get().write(writer);
+        let captures = self.captures.get();
+        let mut places = vec![
+            self.last_match_start.get() as i64,
+            self.last_match_end.get() as i64,
+            captures.last_paren.0.into(),
+            captures.last_paren.1.into(),
+        ];
+        places.extend(
+            captures
+                .starts
+                .iter()
+                .chain(&captures.ends)
+                .map(|&place| i64::from(place)),
+        );
+        places.write(writer);
+    }
+
+    fn read(&self, loader: &mut Loader<'_>, wire: &Wire) -> Result<(), Refusal> {
+        let wires = wire.fields()?;
+        self.input.set(Option::read(loader, &wires[0].wire)?);
+        let source: Option<Gc<PrimitiveString>> = Option::read(loader, &wires[1].wire)?;
+        let places = Vec::<i32>::read(loader, &wires[2].wire)?;
+        let length = source.map_or(0, |source| source.length_in_utf16_code_units());
+        if places.len() != 4 + 2 * PAREN_COUNT
+            || places
+                .iter()
+                .any(|&place| place < -1 || (source.is_some() && place > length as i32))
+            || places[0] < 0
+            || places[1] < places[0]
+        {
+            return Err(Refusal::damaged("a match of RegExp is out of bounds"));
+        }
+        self.match_source.set(source);
+        self.last_match_start.set(places[0] as usize);
+        self.last_match_end.set(places[1] as usize);
+        self.captures.set(LegacyCaptureSlots {
+            last_paren: (places[2], places[3]),
+            starts: core::array::from_fn(|index| places[4 + index]),
+            ends: core::array::from_fn(|index| places[4 + PAREN_COUNT + index]),
+        });
+        Ok(())
+    }
 }

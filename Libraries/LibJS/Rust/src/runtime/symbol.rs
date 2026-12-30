@@ -89,6 +89,10 @@ impl Symbol {
         self.description.as_ref()
     }
 
+    pub(crate) fn kind(&self) -> Kind {
+        self.kind
+    }
+
     pub fn is_global(&self) -> bool {
         self.kind == Kind::Global
     }

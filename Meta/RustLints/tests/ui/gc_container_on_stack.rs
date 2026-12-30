@@ -219,6 +219,17 @@ pub fn takes_defer_gc(cell: Gc<Cell>, cells: Vec<Gc<Cell>>, _: &js::DeferGc<'_>)
     cells
 }
 
+/// What only a deferral can make, for a crate that does not know DeferGc.
+pub struct Walk<'d>(&'d dyn js::gc::lint_markers::DefersCollections);
+
+unsafe impl js::gc::lint_markers::DefersCollections for Walk<'_> {}
+
+pub fn takes_walk(cell: Gc<Cell>, _: &mut Walk<'_>) -> Vec<Gc<Cell>> {
+    let local = vec![cell];
+    let closure = |_: &mut Walk<'_>| vec![cell];
+    make_cells()
+}
+
 pub fn returns_deferred<'d>(cell: Gc<Cell>, defer_gc: &'d js::DeferGc<'_>) -> js::Deferred<'d, Vec<Gc<Cell>>> {
     defer_gc.cover(vec![cell])
 }

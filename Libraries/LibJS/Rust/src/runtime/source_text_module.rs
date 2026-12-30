@@ -10,6 +10,7 @@ use std::rc::Rc;
 use ak::{ScopeGuard, Utf16FlyString};
 use indexmap::IndexSet;
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::ast::ExportEntryKind;
 use crate::ast::ProgramType;
@@ -17,6 +18,7 @@ use crate::bytecode::executable::Executable;
 use crate::compile::{CompiledModule, ModuleDeclarations, ParsedProgram, compile_module, parse};
 use crate::compile::{ModuleExportEntry, ModuleImportEntry};
 use crate::gc::class::{GcCell, define_cell};
+use crate::gc::defer_gc::DeferGc;
 use crate::gc::foreign::ForeignCellSlot;
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::root::MarkedVec;
@@ -30,6 +32,7 @@ use crate::layout::value::Value;
 use crate::parser_error::ParserError;
 use crate::runtime::abstract_operations::{call, call_function_object, dispose_resources};
 use crate::runtime::completion::{Completion, CompletionType, Must, ThrowCompletionOr};
+use crate::runtime::cyclic_module::EvaluatedModuleSlots;
 use crate::runtime::cyclic_module::{CYCLIC_MODULE_METHODS, CyclicModule, ModuleStatus};
 use crate::runtime::declarative_environment::DeclarativeEnvironment;
 use crate::runtime::ecmascript_function_object::EcmascriptFunctionObject;
@@ -45,6 +48,7 @@ use crate::runtime::module_request::ModuleRequest;
 use crate::runtime::private_environment::PrivateEnvironment;
 use crate::runtime::promise_capability::PromiseCapability;
 use crate::runtime::shared_function_instance_data::{FunctionKind, SharedFunctionInstanceData};
+use crate::snapshot::Refusal;
 use crate::source_code::SourceCode;
 
 /// The binding an import entry resolves to, which GetImport reads.
@@ -109,6 +113,98 @@ fn as_source_text_module(module: &Module) -> &SourceTextModule {
 }
 
 impl SourceTextModule {
+    // What snapshots read and write.
+
+    pub(crate) fn source_code(&self) -> &Rc<SourceCode> {
+        &self.source_code
+    }
+
+    pub(crate) fn evaluated_state(&self, defer_gc: &DeferGc<'_>) -> Result<EvaluatedModule, &'static str> {
+        if self.status() != ModuleStatus::Evaluated {
+            return Err("a module that is not evaluated yet");
+        }
+        Ok(EvaluatedModule {
+            environment: self.environment(),
+            namespace: self.namespace_if_created(),
+            import_meta: self.import_meta.get(),
+            slots: self.slots_of_evaluated_module(defer_gc),
+        })
+    }
+
+    pub(crate) fn set_evaluated_state(&self, vm: &Vm, defer_gc: &DeferGc<'_>, state: EvaluatedModule) {
+        if let Some(environment) = state.environment {
+            self.set_environment(environment);
+        }
+        if let Some(namespace) = state.namespace {
+            self.set_loaded_namespace(namespace);
+        }
+        self.import_meta.set(state.import_meta);
+        self.set_slots_of_evaluated_module(vm, defer_gc, state.slots);
+    }
+
+    pub(crate) fn top_level_executable(&self) -> Option<Gc<Executable>> {
+        self.executable
+            .get()
+            .or_else(|| self.tla_shared_data.and_then(|data| data.executable()))
+    }
+
+    /// The functions right inside the module, whether it runs as a function of its own or not.
+    pub(crate) fn functions_of_top_level_code(&self, _: &DeferGc<'_>) -> Vec<Gc<SharedFunctionInstanceData>> {
+        let executable = self.top_level_executable();
+        let nested = executable
+            .iter()
+            .flat_map(|executable| executable.shared_function_data_slice().to_vec())
+            .collect::<Vec<_>>();
+        nested
+            .into_iter()
+            .chain(self.functions_to_initialize.iter().map(|(_, function)| *function))
+            .collect()
+    }
+
+    /// Step 7 of InitializeEnvironment for a module of a snapshot, whose environment has the bindings of its own already.
+    pub(crate) fn find_imports_again(&self, vm: &Vm, _: &DeferGc<'_>) -> Result<(), Refusal> {
+        let environment = self.environment();
+        let mut imported_bindings = Vec::with_capacity(self.import_entries.len());
+        for import_entry in &self.import_entries {
+            let not_found = || {
+                let name = crate::utf16::Utf16View::of_fly_string(&import_entry.local_name).to_utf8();
+                Refusal::new(format!(
+                    "this build does not find the import {name} of {}",
+                    self.filename()
+                ))
+            };
+            let imported_module = self
+                .imported_module_if_loaded(&self.requested_modules()[import_entry.module_request_index])
+                .ok_or_else(not_found)?;
+            let Some(import_name) = &import_entry.import_name else {
+                let namespace = imported_module.get_module_namespace(vm);
+                imported_bindings.push(ImportedBinding::Resolved(ExportTarget::Namespace(namespace)));
+                continue;
+            };
+            let resolution = imported_module.resolve_export(vm, import_name);
+            let Some(module) = resolution.module.filter(|_| resolution.is_valid()) else {
+                return Err(not_found());
+            };
+            if resolution.is_namespace() {
+                let namespace = module.get_module_namespace(vm);
+                imported_bindings.push(ImportedBinding::Resolved(ExportTarget::Namespace(namespace)));
+                continue;
+            }
+            environment.ok_or_else(not_found)?.create_import_binding(
+                vm,
+                import_entry.local_name.clone(),
+                module,
+                resolution.export_name.clone(),
+            );
+            imported_bindings.push(ImportedBinding::Unresolved {
+                module,
+                binding_name: resolution.export_name,
+            });
+        }
+        *self.imported_bindings.borrow_mut(vm) = imported_bindings;
+        Ok(())
+    }
+
     // 16.2.1.7.1 ParseModule ( sourceText, realm, hostDefined ), https://tc39.es/ecma262/#sec-parsemodule
     pub fn parse(
         vm: &Vm,
@@ -838,4 +934,17 @@ impl SourceTextModule {
         // 11. Return unused.
         Ok(())
     }
+}
+
+/// What a snapshot has of a module besides its source.
+#[derive(Snapshot, Trace)]
+pub(crate) struct EvaluatedModule {
+    #[snapshot("[[Environment]]")]
+    environment: Option<Gc<ModuleEnvironment>>,
+    #[snapshot("[[Namespace]]")]
+    namespace: Option<Gc<Object>>,
+    #[snapshot("[[ImportMeta]]")]
+    import_meta: Option<Gc<Object>>,
+    #[snapshot("slots of a cyclic module")]
+    slots: EvaluatedModuleSlots,
 }

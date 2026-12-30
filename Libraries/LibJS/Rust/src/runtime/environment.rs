@@ -34,9 +34,10 @@ use crate::runtime::global_environment::GLOBAL_ENVIRONMENT_METHODS;
 use crate::runtime::module_environment::MODULE_ENVIRONMENT_METHODS;
 use crate::runtime::object_environment::OBJECT_ENVIRONMENT_METHODS;
 use libjs_abi::value as nan_box;
+use libsnapshot_rust::Snapshot;
 
 /// The [[ThisBindingStatus]] of a function Environment Record, which Environment keeps to pack better.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snapshot)]
 #[repr(u8)]
 pub enum ThisBindingStatus {
     Lexical,
@@ -56,7 +57,7 @@ impl ThisBindingStatus {
 }
 
 /// Mirrors JS::Environment::InitializeBindingHint.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snapshot)]
 pub enum InitializeBindingHint {
     Normal,
     SyncDispose,

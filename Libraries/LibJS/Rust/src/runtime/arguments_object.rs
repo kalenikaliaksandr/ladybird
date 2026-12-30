@@ -4,10 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::snapshot::{Field, JsLoader};
 use core::cell::Cell;
 
 use ak::Utf16FlyString;
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{GcCell, cast_ref, define_cell};
 use crate::interpreter::vm::Vm;
@@ -26,19 +28,26 @@ use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 use crate::runtime::shared_function_instance_data::SharedFunctionInstanceData;
 use crate::runtime::value::same_value;
+use crate::snapshot::{
+    CodeLoader, ExtraState, Loader, Refusal, SnapshotField, Wire, Writer, name_of_function, write_function_code,
+};
 
 const ARGUMENTS_OBJECT_NAMED_PROPERTY_COUNT: usize = 3;
 
 /// The arguments exotic object of a function with a simple parameter list in sloppy mode code, whose indexed
 /// properties alias the bindings of the parameters they were passed for.
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "Arguments")]
 pub struct ArgumentsObject {
     base: Object,
     /// OPTIMIZATION: The named properties of arguments objects, "length", "callee" and @@iterator, are inline.
     #[gc(untraced = "the object traces its inline named storage")]
+    #[snapshot(made_again = "room for the named properties", init = unsafe { crate::snapshot::object::inline_storage(this.cast()) })]
     inline_named_storage: [Cell<Value>; ARGUMENTS_OBJECT_NAMED_PROPERTY_COUNT],
+    #[snapshot("environment of [[ParameterMap]]")]
     environment: RecordedCell<Gc<Environment>>,
+    #[snapshot(made_again = "[[ParameterMap]] is read by itself", init = ParameterMap::empty())]
     parameter_map: ParameterMap,
 }
 
@@ -60,6 +69,14 @@ struct ParameterMap {
 const UNMAPPED_BITS_PER_VALUE: usize = 32;
 
 impl ParameterMap {
+    fn empty() -> Self {
+        Self {
+            shared_data: NullableMember::null(),
+            mapped_count: Cell::new(0),
+            unmapped: ValueStorageSlot::null(),
+        }
+    }
+
     fn is_unmapped(&self, index: usize) -> bool {
         assert!(
             index < self.mapped_count.get() as usize,
@@ -110,6 +127,60 @@ fn as_arguments_object(object: &Object) -> &ArgumentsObject {
     cast_ref(object)
 }
 
+/// The function the arguments were passed to, and the name of the parameter that each index maps to, or none for an index
+/// that maps to none.
+impl ExtraState for ArgumentsObject {
+    const NAME: &'static str = "[[ParameterMap]]";
+
+    fn wire() -> Wire {
+        Wire::Record(vec![
+            Field::new("function", Wire::Unsigned),
+            Field::new("names", Wire::list(Wire::optional(Wire::Text))),
+        ])
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        let map = &self.parameter_map;
+        let shared_data = map.shared_data.get().expect("an arguments object has a parameter map");
+        write_function_code(writer, shared_data);
+        let names: Vec<Option<Utf16FlyString>> = (0..map.mapped_count.get())
+            .map(|index| {
+                let key = PropertyKey::from(index);
+                self.parameter_map_has(&key).then(|| self.mapped_name(&key))
+            })
+            .collect();
+        names.write(writer);
+    }
+
+    fn read(&self, loader: &mut Loader<'_>, wire: &Wire) -> Result<(), Refusal> {
+        let function = loader.read_index()?;
+        let shared_data = CodeLoader::analyzed_function(loader, function)?;
+        let names = Vec::<Option<Utf16FlyString>>::read(loader, &wire.fields()?[1].wire)?;
+        let own_names = shared_data.mapped_argument_names();
+        let agrees = names.len() <= own_names.len()
+            && names
+                .iter()
+                .zip(own_names)
+                .all(|(name, own_name)| name.as_ref().is_none_or(|name| name == own_name));
+        if !agrees {
+            return Err(Refusal::new(format!(
+                "this build maps the arguments of {} to other parameters",
+                name_of_function(shared_data)
+            )));
+        }
+        if !own_names.is_empty() {
+            self.set_may_interfere_with_indexed_property_access();
+        }
+        self.set_parameter_map(shared_data, names.len());
+        for (index, name) in names.iter().enumerate() {
+            if name.is_none() && !own_names[index].is_empty() {
+                self.parameter_map.unmap(loader.vm(), index);
+            }
+        }
+        Ok(())
+    }
+}
+
 // NB: The inline named storage of an object comes right after its Object.
 const _: () = assert!(core::mem::offset_of!(ArgumentsObject, inline_named_storage) == size_of::<Object>());
 
@@ -130,11 +201,7 @@ impl ArgumentsObject {
             base,
             inline_named_storage: [const { Cell::new(Value::UNDEFINED) }; ARGUMENTS_OBJECT_NAMED_PROPERTY_COUNT],
             environment: RecordedCell::new(environment),
-            parameter_map: ParameterMap {
-                shared_data: NullableMember::null(),
-                mapped_count: Cell::new(0),
-                unmapped: ValueStorageSlot::null(),
-            },
+            parameter_map: ParameterMap::empty(),
         })
     }
 

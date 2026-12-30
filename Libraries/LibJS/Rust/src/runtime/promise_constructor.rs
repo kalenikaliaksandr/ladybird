@@ -5,6 +5,8 @@
  */
 
 use core::cell::Cell;
+use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::heap_function::create_heap_function;
 use crate::gc::root::MarkedVec;
@@ -25,6 +27,7 @@ use crate::runtime::function_object::FunctionObject;
 use crate::runtime::iterator::{IteratorHint, IteratorRecord, get_iterator, iterator_close, iterator_step_value};
 use crate::runtime::job_callback::JobCallback;
 use crate::runtime::native_function::{NativeFunction, define_constructor, raw_native};
+use crate::runtime::native_steps::NativeClosure;
 use crate::runtime::promise::{Promise, PromiseState, promise_resolve};
 use crate::runtime::promise_capability::{PromiseCapability, new_promise_capability, try_or_reject};
 use crate::runtime::promise_jobs::PromiseJob;
@@ -170,14 +173,8 @@ fn invoke_promise_all_then(
 ) -> ThrowCompletionOr<Value> {
     // OPTIMIZATION: Share the host callback used to resolve the final values array across all internal reaction jobs.
     if result_visibility == ResultVisibility::Unobservable && resolve_values_array.get().is_none() {
-        let resolve_values_array_function = NativeFunction::create_anonymous(
-            vm,
-            result_capability,
-            |vm, &result_capability: &Gc<PromiseCapability>| {
-                call_function_object(vm, result_capability.resolve(), Value::UNDEFINED, &[vm.argument(0)])
-            },
-            1,
-        );
+        let resolve_values_array_function =
+            NativeFunction::create_anonymous_closure(vm, ResolveValuesArray { result_capability }, 1);
         resolve_values_array.set(Some(vm.host_make_job_callback()(
             vm,
             resolve_values_array_function.upcast(),
@@ -814,5 +811,19 @@ impl PromiseConstructor {
 
         // 7. Return obj.
         Ok(Value::from_object(object))
+    }
+}
+
+/// Promise.all: resolve the values array
+#[derive(Trace, Snapshot)]
+pub(crate) struct ResolveValuesArray {
+    #[snapshot("resultCapability")]
+    result_capability: Gc<PromiseCapability>,
+}
+
+impl NativeClosure for ResolveValuesArray {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        let Self { result_capability } = *self;
+        call_function_object(vm, result_capability.resolve(), Value::UNDEFINED, &[vm.argument(0)])
     }
 }

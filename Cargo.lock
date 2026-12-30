@@ -2227,6 +2227,7 @@ dependencies = [
  "libjs_runtime_macros",
  "libregex_compiler",
  "libregex_rust",
+ "libsnapshot_rust",
  "libunicode_rust",
  "num-bigint 0.5.1",
  "num-integer",
@@ -2339,6 +2340,21 @@ dependencies = [
 [[package]]
 name = "libsnapshot_rust"
 version = "0.1.0"
+dependencies = [
+ "ak",
+ "foldhash 0.2.0",
+ "libgc_api",
+ "libsnapshot_rust_macros",
+]
+
+[[package]]
+name = "libsnapshot_rust_macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
+]
 
 [[package]]
 name = "libtest_rust"

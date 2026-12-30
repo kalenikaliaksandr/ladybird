@@ -4,27 +4,79 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! A word is one field with many meanings. Only the names of the saved flags go into a snapshot.
+//! Words of flags. A word is one field with many meanings, so each flag says for itself what a snapshot does with it.
+
+use core::cell::Cell;
+use core::marker::PhantomData;
+
+use crate::field::{SnapshotField, StandsFor};
+use crate::kind::Refusal;
+use crate::loader::Loader;
+use crate::wire::{Field, Wire};
+use crate::writer::Writer;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
+    /// The snapshot has the flag, by its name.
     Saved,
+    /// Loading works it out again, for the reason given.
     MadeAgain,
+    /// It is not set in a page at rest. One that is set refuses the page, by the name given.
     Quiet,
 }
 
 pub struct Bit {
     pub mask: u64,
     pub verdict: Verdict,
-    /// The name in the file, the reason for rebuilding, or the name of the refusal.
+    /// The name of the flag, or of the refusal, or the reason why it is made again.
     pub text: &'static str,
     pub absent_before: Option<&'static str>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum UnknownBit<'a> {
-    Unknown(&'a str),
-    Repeated(&'a str),
+/// What state_bits! defines. FlagsOf<Self> is the word of such flags in a record.
+pub trait Flags: Sized {
+    type Word: Copy + Into<u64> + TryFrom<u64>;
+    const BITS: &'static [Bit];
+}
+
+/// A word of flags as a record has it: `#[snapshot("flags", with = FlagsOf<DocumentLifecycleFlag>)]`. A struct of flags
+/// stands for its word by itself: `with = ScriptFlags`.
+pub struct FlagsOf<F: Flags> {
+    pub word: F::Word,
+    of: PhantomData<F>,
+}
+
+impl<F: Flags> FlagsOf<F> {
+    pub fn new(word: F::Word) -> Self {
+        Self { word, of: PhantomData }
+    }
+}
+
+impl<F: Flags> SnapshotField for FlagsOf<F> {
+    fn wire() -> Wire {
+        wire_of(F::BITS)
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        write_bits(F::BITS, self.word.into(), writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let word = F::Word::try_from(read_bits(F::BITS, loader, wire)?);
+        Ok(Self::new(
+            word.unwrap_or_else(|_| unreachable!("the flags are those of the word")),
+        ))
+    }
+}
+
+impl<F: Flags> StandsFor<Cell<F::Word>> for FlagsOf<F> {
+    fn of(field: &Cell<F::Word>, _: &Writer<'_>) -> Self {
+        Self::new(field.get())
+    }
+
+    fn into_field(self, _: &mut Loader<'_>) -> Result<Cell<F::Word>, Refusal> {
+        Ok(Cell::new(self.word))
+    }
 }
 
 const fn same_name(a: &str, b: &str) -> bool {
@@ -68,38 +120,53 @@ pub const fn check(bits: &[Bit]) {
     }
 }
 
-pub fn write_bits(bits: &[Bit], word: u64) -> Vec<&'static str> {
-    bits.iter()
-        .filter(|bit| bit.verdict == Verdict::Saved && word & bit.mask != 0)
-        .map(|bit| bit.text)
-        .collect()
+pub fn saved_bits(bits: &'static [Bit]) -> impl Iterator<Item = &'static Bit> {
+    bits.iter().filter(|bit| matches!(bit.verdict, Verdict::Saved))
 }
 
-pub fn read_bits<'a>(bits: &[Bit], names: &[&'a str]) -> Result<u64, UnknownBit<'a>> {
-    let mut word = 0;
-    for &name in names {
-        let bit = bits
-            .iter()
-            .find(|bit| bit.verdict == Verdict::Saved && bit.text == name)
-            .ok_or(UnknownBit::Unknown(name))?;
-        if word & bit.mask != 0 {
-            return Err(UnknownBit::Repeated(name));
+pub fn wire_of(bits: &'static [Bit]) -> Wire {
+    let fields = saved_bits(bits).map(|bit| Field {
+        absent_before: bit.absent_before,
+        ..Field::new(bit.text, Wire::Boolean)
+    });
+    Wire::Bits(fields.collect())
+}
+
+pub fn write_bits(bits: &'static [Bit], word: u64, writer: &mut Writer<'_>) {
+    for bit in bits {
+        if matches!(bit.verdict, Verdict::Quiet) && word & bit.mask != 0 {
+            writer.refuse(bit.text);
         }
-        word |= bit.mask;
+    }
+    let packed = saved_bits(bits).enumerate().fold(0, |packed, (place, bit)| {
+        packed | u64::from(word & bit.mask != 0) << place
+    });
+    writer.write_unsigned(packed);
+}
+
+pub fn read_bits(bits: &'static [Bit], loader: &mut Loader<'_>, wire: &Wire) -> Result<u64, Refusal> {
+    let saved = wire.fields()?;
+    let packed = loader.input.unsigned()?;
+    if saved.len() > 64 || saved.len() < 64 && packed >> saved.len() != 0 {
+        return Err(Refusal::damaged("it has flags without a name"));
+    }
+    let mut word = 0;
+    for field in saved.iter().enumerate().filter(|(place, _)| packed >> place & 1 != 0) {
+        let name = &field.1.name;
+        let bit = saved_bits(bits).find(|bit| bit.text == name);
+        word |= bit
+            .ok_or_else(|| Refusal::new(format!("this build does not have the flag \"{name}\"")))?
+            .mask;
     }
     Ok(word)
 }
 
-pub fn quiet_bits(bits: &[Bit], word: u64) -> Option<&'static str> {
-    bits.iter()
-        .find(|bit| bit.verdict == Verdict::Quiet && word & bit.mask != 0)
-        .map(|bit| bit.text)
-}
-
 /// Declares constants by bit position, or enum variants by discriminant.
-/// Check `quiet_bits` before writing. When several kinds of object share a word, each
-/// following struct adds its own bits to the first struct's set. The sets are checked
-/// separately so a bit can have a different meaning on a different kind of object.
+/// When several kinds of object share a word, each following struct adds its own bits to the first struct's set. The
+/// sets are checked separately, so a bit can have a different meaning on a different kind of object.
+///
+/// Each flag says what a page snapshot does with it: `saved "name"`, `made_again "why"` or `quiet "Name of the refusal"`,
+/// and with `absent_before "why"`, files of builds without the flag are read as if it was not set.
 ///
 /// ```compile_fail,E0080
 /// libsnapshot_rust::state_bits! {
@@ -158,6 +225,31 @@ macro_rules! state_bits {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         $vis struct $name(pub $word);
         $crate::state_bits!(@constants $word { $($flags)* });
+
+        impl $crate::SnapshotField for $name {
+            fn wire() -> $crate::Wire {
+                $crate::bits::FlagsOf::<Self>::wire()
+            }
+
+            fn write(&self, writer: &mut $crate::Writer<'_>) {
+                $crate::bits::FlagsOf::<Self>::new(self.0).write(writer);
+            }
+
+            fn read(loader: &mut $crate::Loader<'_>, wire: &$crate::Wire) -> Result<Self, $crate::Refusal> {
+                Ok(Self($crate::bits::FlagsOf::<Self>::read(loader, wire)?.word))
+            }
+        }
+
+        impl $crate::StandsFor<::core::cell::Cell<$word>> for $name {
+            fn of(field: &::core::cell::Cell<$word>, _: &$crate::Writer<'_>) -> Self {
+                Self(field.get())
+            }
+
+            fn into_field(self, _: &mut $crate::Loader<'_>) -> Result<::core::cell::Cell<$word>, $crate::Refusal> {
+                Ok(::core::cell::Cell::new(self.0))
+            }
+        }
+
         $crate::state_bits!(@word $name: $word { $($common)* $($flags)* });
     };
     (impl $name:ident: $word:ident { $($flags:tt)* }) => {
@@ -194,28 +286,17 @@ macro_rules! state_bits {
     (@methods $name:ident: $word:ident {
         $($mask:expr, $verdict:ident $text:literal $(, absent_before $why:literal)?;)*
     }) => {
-        const _: () = $crate::bits::check($name::BITS);
+        const _: () = $crate::bits::check(<$name as $crate::bits::Flags>::BITS);
 
-        #[allow(dead_code, reason = "each word exposes its snapshot operations before it has an encoder")]
-        impl $name {
-            pub const BITS: &'static [$crate::bits::Bit] = &[$($crate::bits::Bit {
+        impl $crate::bits::Flags for $name {
+            type Word = $word;
+
+            const BITS: &'static [$crate::bits::Bit] = &[$($crate::bits::Bit {
                 mask: { let mask: $word = $mask; mask as u64 },
                 verdict: $crate::state_bits!(@verdict $verdict),
                 text: $text,
                 absent_before: $crate::state_bits!(@why $($why)?),
             }),*];
-
-            pub fn write_bits(word: $word) -> ::std::vec::Vec<&'static str> {
-                $crate::bits::write_bits(Self::BITS, u64::from(word))
-            }
-
-            pub fn read_bits<'a>(names: &[&'a str]) -> ::core::result::Result<$word, $crate::bits::UnknownBit<'a>> {
-                $crate::bits::read_bits(Self::BITS, names).map(|word| word as $word)
-            }
-
-            pub fn quiet_bits(word: $word) -> ::core::option::Option<&'static str> {
-                $crate::bits::quiet_bits(Self::BITS, u64::from(word))
-            }
         }
     };
     (@verdict saved) => { $crate::bits::Verdict::Saved };
@@ -251,14 +332,41 @@ mod tests {
         }
     }
 
+    struct NoCells;
+
+    impl crate::writer::Cells for NoCells {
+        fn rule_of(&self, _: crate::AnyCell) -> crate::Rule {
+            unreachable!("flags refer to no cells")
+        }
+
+        fn vm(&self) -> *const core::ffi::c_void {
+            core::ptr::null()
+        }
+    }
+
+    /// The word that `To` reads from what `From` wrote, or the refusal of the writer.
+    fn sent<From: Flags, To: Flags>(word: From::Word) -> Result<u64, Refusal> {
+        let mut writer = Writer::new(&crate::tests::NothingIsCollected, &NoCells, &[]);
+        let bytes = writer
+            .write_apart(|writer| FlagsOf::<From>::new(word).write(writer))
+            .bytes;
+        let mut file = crate::stream::ByteWriter::default();
+        if let Err(refusals) = writer.write_sections(&mut file) {
+            return Err(refusals[0].clone());
+        }
+        let input = crate::stream::ByteReader::new(&file.bytes);
+        let mut loader =
+            Loader::from_input(&crate::tests::NothingIsCollected, core::ptr::null(), input, &|_| None).unwrap();
+        loader.input = crate::stream::ByteReader::new(&bytes);
+        FlagsOf::<To>::read(&mut loader, &FlagsOf::<From>::wire()).map(|flags| flags.word.into())
+    }
+
     #[test]
     fn names_survive_renumbering() {
-        let names = Second::write_bits(SHARED | DERIVED | EXTRA);
-        assert_eq!(names, ["shared", "extra"]);
-        assert_eq!(Other::read_bits(&names), Ok(Other::Extra as u8 | Other::Shared as u8));
-        assert_eq!(Second::read_bits(&Other::write_bits(u8::MAX)), Ok(SHARED | EXTRA));
-        assert_eq!(Other::write_bits(Other::Cache as u8), Vec::<&str>::new());
-        assert_eq!(Second::read_bits(&[]), Ok(0));
+        let word = u64::from(Other::Extra as u8 | Other::Shared as u8);
+        assert_eq!(sent::<Second, Other>(SHARED | DERIVED | EXTRA), Ok(word));
+        assert_eq!(sent::<Other, Second>(u8::MAX), Ok(u64::from(SHARED | EXTRA)));
+        assert_eq!(sent::<Other, Second>(Other::Cache as u8), Ok(0));
         assert_eq!(Common::BITS[0].absent_before, Some("formerly always false"));
         assert_eq!(First::BITS[2].absent_before, Some("no such operation"));
         assert_eq!(Other::BITS[2].absent_before, Some("no cache"));
@@ -266,15 +374,10 @@ mod tests {
 
     #[test]
     fn checks_the_kind_of_the_word() {
-        assert_eq!(First::quiet_bits(SHARED | BUSY), Some("Busy"));
-        assert_eq!(Second::quiet_bits(SHARED | EXTRA), None);
-        assert_eq!(First::write_bits(SHARED | DERIVED), ["shared"]);
-        for name in ["extra", "Busy", "from the tree", "", "SHARED"] {
-            assert_eq!(First::read_bits(&["shared", name]), Err(UnknownBit::Unknown(name)));
-        }
-        assert_eq!(
-            Second::read_bits(&["extra", "shared", "extra"]),
-            Err(UnknownBit::Repeated("extra"))
-        );
+        assert_eq!(sent::<First, First>(SHARED | BUSY).unwrap_err().what, "Busy");
+        assert_eq!(sent::<Second, Second>(SHARED | EXTRA), Ok(u64::from(SHARED | EXTRA)));
+        assert_eq!(sent::<First, First>(SHARED | DERIVED), Ok(u64::from(SHARED)));
+        let refusal = sent::<Second, First>(SHARED | EXTRA).unwrap_err();
+        assert_eq!(refusal.what, "this build does not have the flag \"extra\"");
     }
 }

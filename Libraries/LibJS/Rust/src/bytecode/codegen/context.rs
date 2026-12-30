@@ -93,6 +93,8 @@ pub struct Generator<'t> {
     pub(super) strict: bool,
     /// Whether the code can change the running lexical environment. Without that, nothing saves or restores it.
     pub(super) creates_environment: bool,
+    /// See COMPILES_DIFFERENTLY.
+    pub(super) compiles_differently: bool,
     pub(super) stack_limit: usize,
 
     pub(super) this_value_needs_resolution: bool,
@@ -162,6 +164,7 @@ impl<'t> Generator<'t> {
             current_source_offset: SourceOffset::NONE,
             strict: false,
             creates_environment: true,
+            compiles_differently: false,
             stack_limit,
             this_value_needs_resolution: true,
             enclosing_function_kind: FunctionKind::Normal,

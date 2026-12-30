@@ -31,6 +31,25 @@ pub struct EnclosingEnvironmentScope {
 }
 
 impl EnclosingEnvironmentScope {
+    /// The bindings of the environment, once the code that creates it was compiled, or None if it has none.
+    pub fn layout(&self) -> Option<&Arc<EnvironmentLayout>> {
+        self.layout.get()?.as_ref()
+    }
+
+    /// Whether the environment can get bindings that the layout does not have.
+    pub fn may_have_other_bindings(&self) -> bool {
+        self.stops_unresolved_lookups
+    }
+
+    /// Whether a name is one that the module with this environment imports.
+    pub fn imports(&self, name: &ak::Utf16FlyString) -> bool {
+        self.imports.contains_key(name)
+    }
+
+    pub fn parent(&self) -> Option<&Arc<Self>> {
+        self.parent.as_ref()
+    }
+
     pub fn for_module_environment(declarations: &ModuleDeclarations) -> Arc<Self> {
         let imports = declarations
             .import_entries

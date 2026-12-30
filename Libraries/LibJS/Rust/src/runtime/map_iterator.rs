@@ -7,6 +7,7 @@
 use core::cell::Cell;
 
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::bytecode::executable::StaticPropertyLookupCacheSite;
 use crate::bytecode::property_access::get_own_property_without_side_effects;
@@ -57,13 +58,18 @@ pub fn map_iteration_is_unobservable(vm: &Vm, realm: Gc<Realm>, iterator_method:
 }
 
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "MapIterator")]
 pub struct MapIterator {
     base: Object,
+    #[snapshot("[[IteratedMap]]")]
     map: Gc<Map>,
+    #[snapshot("is done")]
     done: Cell<bool>,
     #[gc(untraced)]
+    #[snapshot("[[MapIterationKind]]")]
     iteration_kind: PropertyKind,
+    #[snapshot("[[MapNextIndex]]")]
     iterator: ConstIterator,
 }
 

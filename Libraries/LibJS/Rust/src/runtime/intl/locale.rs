@@ -8,6 +8,7 @@ use core::cell::{Cell, RefCell};
 
 use ak::Utf16String;
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -23,26 +24,36 @@ use crate::utf16::Utf16View;
 
 /// 15 Locale Objects, https://tc39.es/ecma402/#locale-objects
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "Intl.Locale")]
 pub struct Locale {
     base: Object,
     #[gc(untraced)]
+    #[snapshot("[[Locale]]")]
     locale: RefCell<Utf16String>, // [[Locale]]
     #[gc(untraced)]
+    #[snapshot("[[Calendar]]")]
     calendar: RefCell<Option<Utf16String>>, // [[Calendar]]
     #[gc(untraced)]
+    #[snapshot("[[CaseFirst]]")]
     case_first: RefCell<Option<Utf16String>>, // [[CaseFirst]]
     #[gc(untraced)]
+    #[snapshot("[[Collation]]")]
     collation: RefCell<Option<Utf16String>>, // [[Collation]]
     #[gc(untraced)]
+    #[snapshot("[[FirstDayOfWeek]]")]
     first_day_of_week: RefCell<Option<Utf16String>>, // [[FirstDayOfWeek]]
     #[gc(untraced)]
+    #[snapshot("[[HourCycle]]")]
     hour_cycle: RefCell<Option<Utf16String>>, // [[HourCycle]]
     #[gc(untraced)]
+    #[snapshot("[[NumberingSystem]]")]
     numbering_system: RefCell<Option<Utf16String>>, // [[NumberingSystem]]
     #[gc(untraced)]
+    #[snapshot("[[Numeric]]")]
     numeric: Cell<bool>, // [[Numeric]]
     #[gc(untraced)]
+    #[snapshot(made_again = "a cache")]
     cached_locale_id: RefCell<Option<LocaleID>>,
 }
 

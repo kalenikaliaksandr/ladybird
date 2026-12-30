@@ -299,8 +299,8 @@ pub(crate) struct PromiseReaction<S: Listed> {
 }
 
 impl<S: Listed> PromiseReaction<S> {
-    pub(super) fn callbacks(&self) -> Option<&dyn libjs_rust::api::native_steps::Kept> {
-        Some(&self.steps)
+    pub(super) fn steps(&self) -> &S {
+        &self.steps
     }
 }
 
@@ -468,13 +468,6 @@ impl EmbedderValue for WaitForAll {
 }
 
 impl WaitForAll {
-    fn callbacks(&self) -> Option<&dyn Kept> {
-        match &self.steps {
-            WaitForAllSteps::SettlePromise { .. } => None,
-            WaitForAllSteps::Steps(steps) => Some(steps.as_ref()),
-        }
-    }
-
     // 2. Let successSteps be the following steps, given results:
     fn success_steps(&self, vm: &Vm) {
         let (promise, result) = match &self.steps {
@@ -585,12 +578,6 @@ pub(crate) struct WaitForAllRejected {
     state: Gc<EmbedderCell<WaitForAll>>,
 }
 
-impl WaitForAllRejected {
-    pub(super) fn callbacks(&self) -> Option<&dyn Kept> {
-        self.state.callbacks()
-    }
-}
-
 impl NativeClosure for WaitForAllRejected {
     fn call(&self, vm: &Vm) -> libjs_rust::api::ThrowCompletionOr<Value> {
         let state = self.state;
@@ -615,12 +602,6 @@ impl NativeClosure for WaitForAllRejected {
 pub(crate) struct WaitForAllFulfilled {
     state: Gc<EmbedderCell<WaitForAll>>,
     promise_index: u32,
-}
-
-impl WaitForAllFulfilled {
-    pub(super) fn callbacks(&self) -> Option<&dyn Kept> {
-        self.state.callbacks()
-    }
 }
 
 impl NativeClosure for WaitForAllFulfilled {

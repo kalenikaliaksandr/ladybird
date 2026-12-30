@@ -245,6 +245,15 @@ impl Array {
         self.class_bits.get() & array_flags::LENGTH_NOT_WRITABLE == 0
     }
 
+    pub(crate) fn set_length_is_writable(&self, length_is_writable: bool) {
+        let flags = self.class_bits.get();
+        self.class_bits.set(if length_is_writable {
+            flags & !array_flags::LENGTH_NOT_WRITABLE
+        } else {
+            flags | array_flags::LENGTH_NOT_WRITABLE
+        });
+    }
+
     pub fn is_proxy_target(&self) -> bool {
         self.class_bits.get() & array_flags::IS_PROXY_TARGET != 0
     }

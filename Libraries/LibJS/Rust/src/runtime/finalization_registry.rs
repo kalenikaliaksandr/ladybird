@@ -4,10 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::snapshot::{JsLoader, JsWriter};
 use core::hash::BuildHasher;
 
 use hashbrown::HashTable;
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{ExternalMemorySize, Finalize, GcCell, define_cell};
 use crate::gc::defer_gc::DeferGc;
@@ -23,6 +25,7 @@ use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::job_callback::JobCallback;
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, ObjectMethods};
 use crate::runtime::realm::Realm;
+use crate::snapshot::{Loader, Refusal, SnapshotField, Wire, Writer};
 
 struct FinalizationRecord {
     /// Held weakly, and cleared once it died.
@@ -214,6 +217,37 @@ impl FinalizationRecords {
     }
 }
 
+/// The held values. The targets and the tokens are weak, and come once all else is known to be reachable.
+impl SnapshotField for FinalizationRecords {
+    fn wire() -> Wire {
+        Wire::list(Wire::Value)
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        let live = || self.entries.iter().filter(|record| !record.held_value.is_empty());
+        writer.write_unsigned(live().count() as u64);
+        for record in live() {
+            writer.write_value(record.held_value);
+        }
+    }
+
+    fn read(loader: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
+        let mut records = Self::default();
+        for _ in 0..loader.read_count()? {
+            let held_value = loader.read_value()?;
+            if held_value.is_empty() {
+                return Err(Refusal::damaged("a finalization record holds nothing"));
+            }
+            records.push(FinalizationRecord {
+                target: None,
+                held_value,
+                unregister_token: None,
+            });
+        }
+        Ok(records)
+    }
+}
+
 // SAFETY: Visits the held value of every record. The targets and the unregister tokens are held weakly, and cleared in
 // remove_dead_cells() once they die, which also hands the slots of those that survived to a collection that moves cells.
 unsafe impl Trace for FinalizationRecords {
@@ -225,11 +259,15 @@ unsafe impl Trace for FinalizationRecords {
 }
 
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "FinalizationRegistry", after = FinalizationRegistry::register_loaded)]
 pub struct FinalizationRegistry {
     base: Object,
+    #[snapshot("[[Realm]]")]
     realm: Gc<Realm>,
+    #[snapshot("[[CleanupCallback]]")]
     cleanup_callback: Gc<JobCallback>,
+    #[snapshot("[[Cells]]")]
     records: GcRefCell<FinalizationRecords>,
 }
 
@@ -322,6 +360,45 @@ impl FinalizationRegistry {
                 unregister_token,
             });
         });
+    }
+
+    /// Registers the registry, and has it called for the targets that died with the process that wrote the snapshot.
+    #[allow(clippy::unnecessary_wraps, reason = "what runs after a load may refuse")]
+    fn register_loaded(&self, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        FinalizationRegistry::initialize(self, loader.vm(), loader.js().realm);
+        if self.has_empty_cells() {
+            loader.vm().host_enqueue_finalization_registry_cleanup_job()(loader.vm(), Gc::from_ref(self));
+        }
+        Ok(())
+    }
+
+    /// Calls `callback` with the index of each record and its target (true) or its unregister token.
+    pub(crate) fn for_each_weak_part(&self, mut callback: impl FnMut(u32, bool, Gc<CellHeader>)) {
+        let records = self.records.borrow();
+        let live = records.entries.iter().filter(|record| !record.held_value.is_empty());
+        for (index, record) in live.enumerate() {
+            if let Some(target) = record.target {
+                callback(index as u32, true, target);
+            }
+            if let Some(token) = record.unregister_token {
+                callback(index as u32, false, token);
+            }
+        }
+    }
+
+    /// Gives the record of a snapshot at `index` its target or its unregister token.
+    pub(crate) fn set_loaded_weak_part(&self, vm: &Vm, index: u32, is_target: bool, cell: Gc<CellHeader>) -> bool {
+        self.modify_records(vm, |records| {
+            let Some(record) = records.entries.get_mut(index as usize) else {
+                return false;
+            };
+            if is_target {
+                record.target = Some(cell);
+            } else {
+                record.unregister_token = Some(cell);
+            }
+            true
+        })
     }
 
     // Extracted from FinalizationRegistry.prototype.unregister ( unregisterToken )

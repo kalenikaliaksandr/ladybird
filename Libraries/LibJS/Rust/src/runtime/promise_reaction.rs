@@ -5,6 +5,7 @@
  */
 
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -24,7 +25,7 @@ pub enum PromiseReactionType {
 }
 
 /// The [[Handler]]s of the fulfill reaction and the reject reaction of one PerformPromiseThen.
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
 pub enum PromiseReactionHandlers {
     JobCallbacks {
         on_fulfilled: NullableMember<JobCallback>,
@@ -89,12 +90,16 @@ pub enum ThenFunctions {
 // 27.2.1.2 PromiseReaction Records, https://tc39.es/ecma262/#sec-promisereaction-records
 /// The fulfill reaction and the reject reaction of one PerformPromiseThen, which have the same [[Capability]].
 #[repr(C, align(8))]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "PromiseReaction")]
 pub struct PromiseReaction {
     header: CellHeader,
+    #[snapshot("[[Capability]]")]
     capability: NullableMember<PromiseCapability>,
+    #[snapshot("[[Handler]]")]
     handlers: PromiseReactionHandlers,
     /// The reactions that follow these in the list of a pending promise.
+    #[snapshot("the reactions added before")]
     next: NullableMember<PromiseReaction>,
 }
 

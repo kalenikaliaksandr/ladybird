@@ -4,12 +4,14 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::snapshot::JsLoader;
 use core::cell::{Cell, OnceCell, Ref};
 use core::ops::ControlFlow;
 use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String};
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::bytecode::dump_options::should_dump_bytecode;
 use crate::bytecode::executable::Executable;
@@ -51,13 +53,21 @@ use crate::runtime::shared_function_instance_data::{
 };
 use crate::utf16::to_utf16_fly_string;
 
-#[derive(Default, Trace)]
-struct ClassData {
-    fields: Vec<ClassFieldDefinition>,    // [[Fields]]
+#[derive(Default, Trace, Snapshot)]
+pub(crate) struct ClassData {
+    #[snapshot("[[Fields]]")]
+    fields: Vec<ClassFieldDefinition>, // [[Fields]]
+    #[snapshot("[[PrivateMethods]]")]
     private_methods: Vec<PrivateElement>, // [[PrivateMethods]]
     /// The [[ClassFieldInitializerName]] of an initializer of a field whose key is computed.
+    #[snapshot("[[ClassFieldInitializerName]]")]
     class_field_initializer_name: ClassFieldInitializerName,
 }
+
+/// What a snapshot has of the flags of a function: which of its first properties it has not made yet, and whether it is
+/// a method, has a name of its own, or has rare data.
+#[derive(Clone, Copy)]
+pub(crate) struct LoadedFunctionFlags(pub(crate) u8);
 
 /// The parts of a class constructor, or of a field initializer, that the interpreter does not read.
 #[derive(Default)]
@@ -290,6 +300,97 @@ impl EcmascriptFunctionObject {
             function.make_method();
         }
         function
+    }
+
+    // What snapshots read and write.
+
+    pub(crate) fn flags_to_load(&self) -> LoadedFunctionFlags {
+        LoadedFunctionFlags(self.class_bits.get() & !ecmascript_function_flags::IS_ECMASCRIPT_FUNCTION)
+    }
+
+    /// A function of a snapshot, which gets the rest of its state later.
+    pub(crate) fn create_loaded(
+        vm: &Vm,
+        realm: Gc<Realm>,
+        shared_data: Gc<SharedFunctionInstanceData>,
+        environment: Option<Gc<Environment>>,
+        flags: LoadedFunctionFlags,
+    ) -> Gc<EcmascriptFunctionObject> {
+        let make = |_: &DeferGc<'_>| {
+            let base = FunctionObject::new_with_shape(
+                Self::CLASS,
+                realm.empty_object_shape(),
+                MayInterfereWithIndexedPropertyAccess::No,
+            );
+            base.set_is_ecmascript_function_object();
+            base.class_bits
+                .set(ecmascript_function_flags::IS_ECMASCRIPT_FUNCTION | flags.0);
+            let function = Self { base };
+            function.fields().shared_data.set(Some(shared_data));
+            function.fields().environment.set(environment);
+            function
+        };
+        shared_data.note_closure_created(vm);
+        if flags.0 & ecmascript_function_flags::HAS_RARE_DATA == 0 {
+            return allocate_object(vm, make);
+        }
+        allocate_object(vm, |defer_gc| EcmascriptFunctionObjectWithRareData {
+            base: make(defer_gc),
+            private_environment: NullableMember::null(),
+            home_object: NullableMember::null(),
+            storage: EcmascriptFunctionObjectStorage::default(),
+        })
+        .upcast()
+    }
+
+    /// The shape that a function of a snapshot has before it gets its properties, for the prototype it has.
+    pub(crate) fn root_shape_for_loading(
+        loader: &crate::snapshot::Loader<'_>,
+        object: Gc<Object>,
+        prototype: Option<Gc<Object>>,
+    ) -> Gc<Shape> {
+        let function = as_ecmascript_function(&object);
+        let shape = match function.kind() {
+            // NB: These start with their properties, which are those of the snapshot here.
+            FunctionKind::Generator | FunctionKind::AsyncGenerator => loader.js().realm.empty_object_shape(),
+            FunctionKind::Normal | FunctionKind::Async => Self::premade_shape(
+                loader.js().realm,
+                function.shared_data(),
+                function.has_flag(ecmascript_function_flags::IS_METHOD),
+            ),
+        };
+        if shape.prototype() == prototype {
+            return shape;
+        }
+        shape.create_prototype_transition(loader.vm(), prototype)
+    }
+
+    pub(crate) fn set_loaded_private_environment(&self, private_environment: Option<Gc<PrivateEnvironment>>) {
+        if let Some(rare_data) = self.with_rare_data() {
+            rare_data.private_environment.set(private_environment);
+        }
+    }
+
+    pub(crate) fn set_loaded_home_object(&self, home_object: Option<Gc<Object>>) {
+        if let Some(rare_data) = self.with_rare_data() {
+            rare_data.home_object.set(home_object);
+        }
+    }
+
+    pub(crate) fn write_class_data(&self, writer: &mut crate::snapshot::Writer<'_>) {
+        let class_data = self.class_data();
+        writer.write_boolean(class_data.is_some());
+        if let Some(class_data) = class_data {
+            crate::snapshot::SnapshotField::write(&*class_data.borrow(), writer);
+        }
+    }
+
+    pub(crate) fn set_loaded_class_data(&self, _: &DeferGc<'_>, class_data: Option<ClassData>) {
+        if let Some(class_data) = class_data
+            && self.with_rare_data().is_some()
+        {
+            self.class_data_to_add_to().replace(class_data);
+        }
     }
 
     /// The function's rare data, if it is a function that has any.

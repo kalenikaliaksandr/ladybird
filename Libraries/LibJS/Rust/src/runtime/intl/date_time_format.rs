@@ -4,10 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::snapshot::JsLoader;
 use core::cell::{Cell, RefCell};
 
 use ak::Utf16String;
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{ExternalMemorySize, Finalize, GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -25,6 +27,7 @@ use crate::runtime::date::{get_utc_epoch_nanoseconds, time_clip};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::intl::abstract_operations::create_array_of_parts;
+use crate::runtime::intl::abstract_operations::icu_locale_of_loaded;
 use crate::runtime::intl::date_time_format_constructor::{OptionDefaults, OptionInherit, OptionRequired};
 use crate::runtime::intl::date_time_format_function::DateTimeFormatFunction;
 use crate::runtime::intl::intl_object::{IntlObject, ResolutionOptionDescriptor};
@@ -38,6 +41,7 @@ use crate::runtime::temporal::plain_month_day::PlainMonthDay;
 use crate::runtime::temporal::plain_time::{PlainTime, noon_time_record};
 use crate::runtime::temporal::plain_year_month::PlainYearMonth;
 use crate::runtime::temporal::zoned_date_time::ZonedDateTime;
+use crate::snapshot::{Loader, Refusal};
 use crate::unicode::date_time_format::{
     self as unicode, CalendarPattern, CalendarPatternField, CalendarPatternStyle, DateTimeFormatPartition,
     DateTimeStyle,
@@ -58,55 +62,79 @@ pub enum ValueFormatter {
 
 /// 11 DateTimeFormat Objects, https://tc39.es/ecma402/#datetimeformat-objects
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "Intl.DateTimeFormat", after = DateTimeFormat::make_loaded_formatter)]
 pub struct DateTimeFormat {
     base: Object,
     #[gc(untraced)]
+    #[snapshot("[[Locale]]")]
     locale: RefCell<Utf16String>, // [[Locale]]
     #[gc(untraced)]
+    #[snapshot("[[Calendar]]")]
     calendar: RefCell<Utf16String>, // [[Calendar]]
     #[gc(untraced)]
+    #[snapshot("[[NumberingSystem]]")]
     numbering_system: RefCell<Utf16String>, // [[NumberingSystem]]
     #[gc(untraced)]
+    #[snapshot("[[TimeZone]]")]
     time_zone: RefCell<Utf16String>, // [[TimeZone]]
     #[gc(untraced)]
+    #[snapshot("[[DateStyle]]")]
     date_style: Cell<Option<DateTimeStyle>>, // [[DateStyle]]
     #[gc(untraced)]
+    #[snapshot("[[TimeStyle]]")]
     time_style: Cell<Option<DateTimeStyle>>, // [[TimeStyle]]
     #[gc(untraced)]
+    #[snapshot("[[DateTimeFormat]]")]
     date_time_format: RefCell<CalendarPattern>, // [[DateTimeFormat]]
     #[gc(untraced)]
+    #[snapshot("[[TemporalPlainDateFormat]]")]
     temporal_plain_date_format: RefCell<Option<CalendarPattern>>, // [[TemporalPlainDateFormat]]
     #[gc(untraced)]
+    #[snapshot("[[TemporalPlainYearMonthFormat]]")]
     temporal_plain_year_month_format: RefCell<Option<CalendarPattern>>, // [[TemporalPlainYearMonthFormat]]
     #[gc(untraced)]
+    #[snapshot("[[TemporalPlainMonthDayFormat]]")]
     temporal_plain_month_day_format: RefCell<Option<CalendarPattern>>, // [[TemporalPlainMonthDayFormat]]
     #[gc(untraced)]
+    #[snapshot("[[TemporalPlainTimeFormat]]")]
     temporal_plain_time_format: RefCell<Option<CalendarPattern>>, // [[TemporalPlainTimeFormat]]
     #[gc(untraced)]
+    #[snapshot("[[TemporalPlainDateTimeFormat]]")]
     temporal_plain_date_time_format: RefCell<Option<CalendarPattern>>, // [[TemporalPlainDateTimeFormat]]
     #[gc(untraced)]
+    #[snapshot("[[TemporalInstantFormat]]")]
     temporal_instant_format: RefCell<Option<CalendarPattern>>, // [[TemporalInstantFormat]]
+    #[snapshot("[[BoundFormat]]")]
     bound_format: RecordedCell<Option<Gc<DateTimeFormatFunction>>>, // [[BoundFormat]]
 
     // Non-standard. Stores the ICU date-time formatters for the Intl object's formatting options.
     #[gc(untraced)]
+    #[snapshot(made_again = "made again from the slots")]
     icu_locale: RefCell<Utf16String>,
     #[gc(untraced)]
+    #[snapshot(made_again = "ICU's formatter is made again from the slots")]
     formatter: RefCell<Option<unicode::DateTimeFormat>>,
     #[gc(untraced)]
+    #[snapshot(made_again = "made when it is needed")]
     temporal_plain_date_formatter: RefCell<Option<unicode::DateTimeFormat>>,
     #[gc(untraced)]
+    #[snapshot(made_again = "made when it is needed")]
     temporal_plain_year_month_formatter: RefCell<Option<unicode::DateTimeFormat>>,
     #[gc(untraced)]
+    #[snapshot(made_again = "made when it is needed")]
     temporal_plain_month_day_formatter: RefCell<Option<unicode::DateTimeFormat>>,
     #[gc(untraced)]
+    #[snapshot(made_again = "made when it is needed")]
     temporal_plain_time_formatter: RefCell<Option<unicode::DateTimeFormat>>,
     #[gc(untraced)]
+    #[snapshot(made_again = "made when it is needed")]
     temporal_plain_date_time_formatter: RefCell<Option<unicode::DateTimeFormat>>,
     #[gc(untraced)]
+    #[snapshot(made_again = "made when it is needed")]
     temporal_instant_formatter: RefCell<Option<unicode::DateTimeFormat>>,
     #[gc(untraced)]
+    #[snapshot(made_again = "made again from [[TimeZone]]")]
     temporal_time_zone: RefCell<Utf16String>,
 }
 
@@ -136,6 +164,25 @@ impl ExternalMemorySize for DateTimeFormat {
 }
 
 impl DateTimeFormat {
+    /// Makes the ICU formatter of a DateTimeFormat of a snapshot from the pattern in its [[DateTimeFormat]].
+    fn make_loaded_formatter(&self, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        let icu_locale = icu_locale_of_loaded(
+            loader.vm(),
+            &self.locale(),
+            &[("ca", &self.calendar.borrow()), ("nu", &self.numbering_system.borrow())],
+        )?;
+        let icu_time_zone = icu_time_zone_of(&self.time_zone());
+        let formatter = unicode::DateTimeFormat::create_for_pattern_options(
+            Utf16View::of_string(&icu_locale),
+            Utf16View::of_string(&icu_time_zone),
+            &self.date_time_format.borrow(),
+        );
+        self.set_icu_locale(icu_locale);
+        self.set_temporal_time_zone(icu_time_zone);
+        self.set_formatter(loader.vm(), formatter);
+        Ok(())
+    }
+
     pub fn new(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) -> DateTimeFormat {
         DateTimeFormat {
             base: Object::new_with_prototype(
@@ -1245,5 +1292,19 @@ pub fn handle_date_time_value(
             // 9. Throw a TypeError exception.
             vm.throw_completion(ErrorKind::TypeError, ErrorType::IntlTemporalZonedDateTime, &[])
         }
+    }
+}
+
+/// What ICU calls a [[TimeZone]]: it wants an offset to be of the form "GMT+00:00".
+fn icu_time_zone_of(time_zone: &Utf16String) -> Utf16String {
+    let view = Utf16View::of_string(time_zone);
+    let is_offset = view
+        .code_units()
+        .next()
+        .is_some_and(|unit| unit == u16::from(b'+') || unit == u16::from(b'-'));
+    if is_offset {
+        crate::utf16::concatenate(&[Utf16View::Ascii(b"GMT"), view])
+    } else {
+        time_zone.clone()
     }
 }

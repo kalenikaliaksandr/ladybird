@@ -4,10 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::snapshot::JsLoader;
 use core::cell::{Cell, RefCell};
 
 use ak::Utf16String;
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{ExternalMemorySize, Finalize, GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -16,36 +18,48 @@ use crate::layout::member::RecordedCell;
 use crate::layout::object::Object;
 use crate::runtime::abstract_operations::OptionType;
 use crate::runtime::common_property_names::NAMES;
+use crate::runtime::intl::abstract_operations::icu_locale_of_loaded;
 use crate::runtime::intl::collator_compare_function::CollatorCompareFunction;
 use crate::runtime::intl::intl_object::{IntlObject, ResolutionOptionDescriptor};
 use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
 use crate::runtime::realm::Realm;
+use crate::snapshot::{Loader, Refusal};
 use crate::unicode::intl::{self as unicode, CaseFirst, Sensitivity, Usage};
 use crate::utf16::Utf16View;
 
 /// 10 Collator Objects, https://tc39.es/ecma402/#collator-objects
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "Intl.Collator", after = Collator::make_loaded_collator)]
 pub struct Collator {
     base: Object,
     #[gc(untraced)]
+    #[snapshot("[[Locale]]")]
     locale: RefCell<Utf16String>, // [[Locale]]
     #[gc(untraced)]
+    #[snapshot("[[Usage]]")]
     usage: Cell<Usage>, // [[Usage]]
     #[gc(untraced)]
+    #[snapshot("[[Sensitivity]]")]
     sensitivity: Cell<Sensitivity>, // [[Sensitivity]]
     #[gc(untraced)]
+    #[snapshot("[[CaseFirst]]")]
     case_first: Cell<CaseFirst>, // [[CaseFirst]]
     #[gc(untraced)]
+    #[snapshot("[[Collation]]")]
     collation: RefCell<Utf16String>, // [[Collation]]
     #[gc(untraced)]
+    #[snapshot("[[IgnorePunctuation]]")]
     ignore_punctuation: Cell<bool>, // [[IgnorePunctuation]]
     #[gc(untraced)]
+    #[snapshot("[[Numeric]]")]
     numeric: Cell<bool>, // [[Numeric]]
+    #[snapshot("[[BoundCompare]]")]
     bound_compare: RecordedCell<Option<Gc<CollatorCompareFunction>>>, // [[BoundCompare]]
 
     // Non-standard. Stores the ICU collator for the Intl object's collation options.
     #[gc(untraced)]
+    #[snapshot(made_again = "ICU's collator is made again from the slots")]
     collator: RefCell<Option<unicode::Collator>>,
 }
 
@@ -73,6 +87,28 @@ impl ExternalMemorySize for Collator {
 }
 
 impl Collator {
+    /// Makes the ICU collator of a Collator of a snapshot, as the constructor does.
+    fn make_loaded_collator(&self, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        let numeric = Utf16String::from_utf8(if self.numeric.get() { "true" } else { "false" });
+        let case_first = Utf16String::from_utf8(self.case_first_string());
+        let icu_locale = icu_locale_of_loaded(
+            loader.vm(),
+            &self.locale(),
+            &[("co", &*self.collation.borrow()), ("kf", &case_first), ("kn", &numeric)],
+        )?;
+        let collator = unicode::Collator::create(
+            Utf16View::of_string(&icu_locale),
+            self.usage.get(),
+            Utf16View::of_string(&self.collation.borrow()),
+            Some(self.sensitivity.get()),
+            self.case_first.get(),
+            self.numeric.get(),
+            Some(self.ignore_punctuation.get()),
+        );
+        self.set_collator(loader.vm(), collator);
+        Ok(())
+    }
+
     pub fn new(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) -> Collator {
         Collator {
             base: Object::new_with_prototype(

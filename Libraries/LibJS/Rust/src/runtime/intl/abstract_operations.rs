@@ -26,6 +26,7 @@ use crate::runtime::intl::locale::as_locale;
 use crate::runtime::intl::single_unit_identifiers::sanctioned_single_unit_identifiers;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
+use crate::snapshot::Refusal;
 use crate::unicode::intl::{self as unicode, Extension, Keyword, LocaleExtension, LocaleID};
 use crate::unicode::time_zone as unicode_time_zone;
 use crate::utf16::Utf16View;
@@ -1110,4 +1111,29 @@ pub fn get_number_option(
 
     // 3. Return ? DefaultNumberOption(value, minimum, maximum, fallback).
     default_number_option(vm, value, minimum, maximum, fallback)
+}
+
+/// The locale that an object of a snapshot makes its ICU parts with, as ResolveLocale makes it: its [[Locale]] with a
+/// keyword for each relevant extension key, whose values the object has in slots of their own.
+pub fn icu_locale_of_loaded(
+    vm: &Vm,
+    locale: &Utf16String,
+    keywords: &[(&str, &Utf16String)],
+) -> Result<Utf16String, Refusal> {
+    let not_a_locale = || Refusal::new("this build does not take the [[Locale]] of an Intl object");
+    let mut locale = unicode::parse_unicode_locale_id(Utf16View::of_string(locale)).ok_or_else(not_a_locale)?;
+    locale
+        .extensions
+        .retain(|extension| !matches!(extension, Extension::Locale(_)));
+    let keywords: Vec<Keyword> = keywords
+        .iter()
+        .map(|(key, value)| Keyword {
+            key: Utf16String::from_utf8(key),
+            value: (*value).clone(),
+        })
+        .collect();
+    if keywords.is_empty() {
+        return Ok(locale.to_utf16_string());
+    }
+    insert_unicode_extension_and_canonicalize(vm, locale, Vec::new(), keywords).map_err(|_| not_a_locale())
 }

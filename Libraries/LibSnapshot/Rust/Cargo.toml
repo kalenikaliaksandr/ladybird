@@ -1,7 +1,22 @@
+# Copyright (c) 2026-present, the Ladybird developers.
+#
+# SPDX-License-Identifier: BSD-2-Clause
+
 [package]
 name = "libsnapshot_rust"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+ak = { path = "../../../AK/Rust" }
+libgc_api = { path = "../../LibGC/RustAPI" }
+libsnapshot_rust_macros = { path = "macros" }
+
 [lints]
 workspace = true
+
+[dev-dependencies]
+foldhash = "0.2"

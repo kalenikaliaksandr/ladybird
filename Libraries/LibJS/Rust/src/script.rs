@@ -207,6 +207,29 @@ impl Script {
         })
     }
 
+    /// The record of a script that ran before a snapshot of its realm was taken.
+    pub(crate) fn create_loaded(
+        vm: &Vm,
+        realm: Gc<Realm>,
+        source_code: Rc<SourceCode>,
+        filename: String,
+    ) -> Gc<Script> {
+        vm.heap().allocate(|_| Script {
+            header: CellHeader::for_class(Self::CLASS),
+            realm,
+            loaded_modules: GcRefCell::default(),
+            host_defined: ForeignCellSlot::empty(),
+            executable: RecordedCell::new(None),
+            source_code,
+            var_names: Vec::new(),
+            functions_to_initialize: Vec::new(),
+            declared_function_names: HashSet::new(),
+            annex_b_candidate_names: Vec::new(),
+            lexical_bindings: Vec::new(),
+            filename,
+        })
+    }
+
     pub fn realm(&self) -> Gc<Realm> {
         self.realm
     }

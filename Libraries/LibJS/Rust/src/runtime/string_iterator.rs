@@ -8,6 +8,7 @@ use core::cell::Cell;
 
 use ak::Utf16String;
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -24,11 +25,15 @@ use crate::utf16::Utf16View;
 /// The iterator String.prototype[@@iterator] returns, which steps through the code points of `string`. `position` is
 /// the code unit offset of the next code point.
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "StringIterator")]
 pub struct StringIterator {
     base: Object,
+    #[snapshot("string")]
     string: Utf16String,
+    #[snapshot("position")]
     position: Cell<usize>,
+    #[snapshot("is done")]
     done: Cell<bool>,
 }
 

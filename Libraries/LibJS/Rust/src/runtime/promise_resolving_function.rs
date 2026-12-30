@@ -7,6 +7,7 @@
 use core::cell::Cell;
 
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{GcCell, cast_ref, define_cell};
 use crate::interpreter::vm::Vm;
@@ -23,20 +24,25 @@ use crate::runtime::object::ObjectMethods;
 use crate::runtime::promise::Promise;
 use crate::runtime::realm::Realm;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snapshot)]
 pub enum PromiseResolvingFunctionKind {
     Resolve,
     Reject,
 }
 
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "PromiseResolvingFunction")]
 pub struct PromiseResolvingFunction {
     base: NativeFunction,
+    #[snapshot("[[Promise]]")]
     promise: Member<Promise>,
+    #[snapshot("the resolve function that shares [[AlreadyResolved]]")]
     resolve_function: NullableMember<PromiseResolvingFunction>,
+    #[snapshot("[[AlreadyResolved]]")]
     already_resolved: Cell<bool>,
     #[gc(untraced)]
+    #[snapshot("resolves or rejects")]
     kind: PromiseResolvingFunctionKind,
 }
 

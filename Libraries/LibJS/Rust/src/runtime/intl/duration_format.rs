@@ -9,6 +9,7 @@ use core::cell::{Cell, RefCell};
 use ak::Utf16String;
 use ak::math;
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 use num_traits::FromPrimitive;
 
 use crate::gc::class::{GcCell, define_cell};
@@ -35,7 +36,7 @@ use crate::unicode::intl::{self as unicode, Style as UnicodeStyle};
 use crate::utf16::{Utf16StringBuilder, Utf16View};
 
 /// DurationFormat::Style.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snapshot)]
 pub enum Style {
     Long,
     Short,
@@ -44,7 +45,7 @@ pub enum Style {
 }
 
 /// DurationFormat::ValueStyle, whose first three values are those of Unicode::Style.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snapshot)]
 pub enum ValueStyle {
     Long,
     Short,
@@ -55,7 +56,7 @@ pub enum ValueStyle {
 }
 
 /// DurationFormat::Display.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snapshot)]
 pub enum Display {
     Auto,
     Always,
@@ -77,9 +78,11 @@ pub enum Unit {
 }
 
 // 13.5.6.1 Duration Unit Options Records, https://tc39.es/ecma402/#sec-durationformat-unit-options-record
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snapshot)]
 pub struct DurationUnitOptions {
+    #[snapshot("[[Style]]")]
     pub style: ValueStyle,
+    #[snapshot("[[Display]]")]
     pub display: Display,
 }
 
@@ -94,41 +97,58 @@ impl Default for DurationUnitOptions {
 
 /// 13 DurationFormat Objects, https://tc39.es/ecma402/#durationformat-objects
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "Intl.DurationFormat")]
 pub struct DurationFormat {
     base: Object,
     #[gc(untraced)]
+    #[snapshot("[[Locale]]")]
     locale: RefCell<Utf16String>, // [[Locale]]
     #[gc(untraced)]
+    #[snapshot("[[NumberingSystem]]")]
     numbering_system: RefCell<Utf16String>, // [[NumberingSystem]]
     #[gc(untraced)]
+    #[snapshot("[[HourMinutesSeparator]]")]
     hour_minute_separator: RefCell<Utf16String>, // [[HourMinutesSeparator]]
     #[gc(untraced)]
+    #[snapshot("[[MinutesSecondsSeparator]]")]
     minute_second_separator: RefCell<Utf16String>, // [[MinutesSecondsSeparator]]
 
     #[gc(untraced)]
+    #[snapshot("[[Style]]")]
     style: Cell<Style>, // [[Style]]
     #[gc(untraced)]
+    #[snapshot("[[YearsOptions]]")]
     years_options: Cell<DurationUnitOptions>, // [[YearsOptions]]
     #[gc(untraced)]
+    #[snapshot("[[MonthsOptions]]")]
     months_options: Cell<DurationUnitOptions>, // [[MonthsOptions]]
     #[gc(untraced)]
+    #[snapshot("[[WeeksOptions]]")]
     weeks_options: Cell<DurationUnitOptions>, // [[WeeksOptions]]
     #[gc(untraced)]
+    #[snapshot("[[DaysOptions]]")]
     days_options: Cell<DurationUnitOptions>, // [[DaysOptions]]
     #[gc(untraced)]
+    #[snapshot("[[HoursOptions]]")]
     hours_options: Cell<DurationUnitOptions>, // [[HoursOptions]]
     #[gc(untraced)]
+    #[snapshot("[[MinutesOptions]]")]
     minutes_options: Cell<DurationUnitOptions>, // [[MinutesOptions]]
     #[gc(untraced)]
+    #[snapshot("[[SecondsOptions]]")]
     seconds_options: Cell<DurationUnitOptions>, // [[SecondsOptions]]
     #[gc(untraced)]
+    #[snapshot("[[MillisecondsOptions]]")]
     milliseconds_options: Cell<DurationUnitOptions>, // [[MillisecondsOptions]]
     #[gc(untraced)]
+    #[snapshot("[[MicrosecondsOptions]]")]
     microseconds_options: Cell<DurationUnitOptions>, // [[MicrosecondsOptions]]
     #[gc(untraced)]
+    #[snapshot("[[NanosecondsOptions]]")]
     nanoseconds_options: Cell<DurationUnitOptions>, // [[NanosecondsOptions]]
     #[gc(untraced)]
+    #[snapshot("[[FractionalDigits]]")]
     fractional_digits: Cell<Option<u8>>, // [[FractionalDigits]]
 }
 

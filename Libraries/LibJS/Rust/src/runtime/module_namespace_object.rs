@@ -9,6 +9,7 @@ use core::cell::Cell;
 use ak::Utf16FlyString;
 use indexmap::IndexMap;
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{GcCell, cast_ref, define_cell};
 use crate::gc::root::MarkedVec;
@@ -32,6 +33,7 @@ use crate::runtime::property_descriptor::PropertyDescriptor;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 use crate::runtime::value::same_value;
+use crate::snapshot::{Loader, Refusal, SnapshotField, Wire, Writer};
 use crate::utf16::to_utf16_fly_string;
 
 /// The names of the exports, sorted, each with what it resolved to once it was read.
@@ -53,11 +55,14 @@ unsafe impl Trace for Exports {
 
 // 10.4.6 Module Namespace Exotic Objects, https://tc39.es/ecma262/#sec-module-namespace-exotic-objects
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "ModuleNamespace", after = ModuleNamespaceObject::mark_loaded)]
 pub struct ModuleNamespaceObject {
     base: Object,
+    #[snapshot("[[Module]]")]
     module: Gc<Module>, // [[Module]]
-    exports: Exports,   // [[Exports]]
+    #[snapshot("[[Exports]]")]
+    exports: Exports, // [[Exports]]
 }
 
 pub static MODULE_NAMESPACE_OBJECT_METHODS: ObjectMethods = ObjectMethods {
@@ -85,6 +90,12 @@ fn as_module_namespace_object(object: &Object) -> &ModuleNamespaceObject {
 }
 
 impl ModuleNamespaceObject {
+    #[allow(clippy::unnecessary_wraps, reason = "what runs after a load may refuse")]
+    fn mark_loaded(&self, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        self.set_has_properties_beyond_shape();
+        Ok(())
+    }
+
     pub fn create(
         vm: &Vm,
         realm: Gc<Realm>,
@@ -432,5 +443,21 @@ impl ModuleNamespaceObject {
         }
 
         Ok(exports)
+    }
+}
+
+/// The names, in order. What they resolve to is found again when they are read.
+impl SnapshotField for Exports {
+    fn wire() -> Wire {
+        Vec::<Utf16FlyString>::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        self.0.keys().cloned().collect::<Vec<_>>().write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let names = Vec::<Utf16FlyString>::read(loader, wire)?;
+        Ok(Self(names.into_iter().map(|name| (name, Cell::new(None))).collect()))
     }
 }

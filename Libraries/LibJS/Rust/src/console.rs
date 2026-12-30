@@ -6,6 +6,7 @@
 
 //! The console namespace of https://console.spec.whatwg.org, and the client a host gives it to print with.
 
+use crate::snapshot::Field;
 use core::cell::RefCell;
 use liballocator::Vector;
 use std::collections::HashMap;
@@ -31,6 +32,7 @@ use crate::runtime::object::ShouldThrowExceptions;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::print::{PrintContext, print};
 use crate::runtime::property_key::{PropertyKey, StringMayBeNumber};
+use crate::snapshot::{BuiltinSlots, Loader, Refusal, SnapshotField, Wire, Writer};
 use crate::source_code::SourceCode;
 use crate::source_range::{Position, SourceRange};
 use crate::utf16::{Utf16View, concatenate, to_utf16_fly_string};
@@ -1323,4 +1325,68 @@ fn copy_of<'vm>(vm: &'vm Vm, values: &MarkedVec<'_, Value>) -> MarkedVec<'vm, Va
         copy.push(values.get(index).expect("the index is in bounds"));
     }
     copy
+}
+
+/// What a snapshot has of the namespace object: its count map, its timer table (as the time that passed) and its group
+/// stack.
+impl BuiltinSlots for Console {
+    fn wire() -> Wire {
+        Wire::Record(vec![
+            Field::new("count map", Vec::<(Utf16FlyString, u32)>::wire()),
+            Field::new("timer table in seconds", Vec::<(Utf16FlyString, f64)>::wire()),
+            Field::new("group stack", Vec::<Utf16String>::wire()),
+        ])
+    }
+
+    fn are_as_new(&self) -> bool {
+        self.counters.borrow().is_empty()
+            && self.timer_table.borrow().is_empty()
+            && self.group_stack.borrow().is_empty()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        let counters: Vec<_> = self
+            .counters
+            .borrow()
+            .iter()
+            .map(|(label, &count)| (label.clone(), count))
+            .collect();
+        counters.write(writer);
+        let timers: Vec<_> = self
+            .timer_table
+            .borrow()
+            .iter()
+            .map(|(label, start)| (label.clone(), start.elapsed().as_secs_f64()))
+            .collect();
+        timers.write(writer);
+        let groups: Vec<_> = self
+            .group_stack
+            .borrow()
+            .iter()
+            .map(|group| group.label.clone())
+            .collect();
+        groups.write(writer);
+    }
+
+    fn read(&self, loader: &mut Loader<'_>, wire: &Wire) -> Result<(), Refusal> {
+        let wires = wire.fields()?;
+        self.counters
+            .borrow_mut()
+            .extend(Vec::<(Utf16FlyString, u32)>::read(loader, &wires[0].wire)?);
+        let now = Instant::now();
+        for (label, seconds) in Vec::<(Utf16FlyString, f64)>::read(loader, &wires[1].wire)? {
+            let elapsed = core::time::Duration::try_from_secs_f64(seconds)
+                .map_err(|_| Refusal::damaged("a timer has run for no time that there is"))?;
+            self.timer_table
+                .borrow_mut()
+                .insert(label, now.checked_sub(elapsed).unwrap_or(now));
+        }
+        self.group_stack.replace(
+            Vec::<Utf16String>::read(loader, &wires[2].wire)?
+                .into_iter()
+                .map(|label| Group { label })
+                .collect(),
+        );
+        Ok(())
+    }
 }

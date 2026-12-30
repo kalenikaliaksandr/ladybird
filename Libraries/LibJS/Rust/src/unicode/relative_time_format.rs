@@ -14,6 +14,8 @@ use ak::Utf16String;
 
 use super::UnicodeTextMappingOutput;
 use super::intl::{Style, UnicodeIntlText, text_output};
+use libsnapshot_rust::Snapshot;
+
 use crate::utf16::Utf16View;
 
 type UnicodeAppendRelativeTimeFormatPart = unsafe extern "C" fn(
@@ -78,7 +80,7 @@ pub fn time_unit_from_string(time_unit: Utf16View<'_>) -> Option<TimeUnit> {
 }
 
 /// Unicode::NumericDisplay.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snapshot)]
 #[repr(u8)]
 pub enum NumericDisplay {
     Always,

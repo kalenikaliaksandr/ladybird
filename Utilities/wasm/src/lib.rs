@@ -31,6 +31,7 @@ use ak::float_format::{format_f32, format_f64};
 use ak::{GenericLexer, ScopeGuard, Utf16String};
 use libcore_rust::args_parser::{ArgsParser, OptionDescription, PositionalArgument, option, option_with_value};
 use libgc_api::ForeignCellRoot;
+use libjs_rust::api::native_steps::NativeClosure;
 use libjs_rust::api::{
     BigInt, CellRoot, DEFAULT_ATTRIBUTES, ErrorKind, FunctionObject, Gc, MarkedVec, Must, Object, PropertyKey, Realm,
     Script, ThrowCompletionOr, Trace, Utf16View, Value as JsValue, Visitor, Vm, call, system_error_string,
@@ -357,6 +358,16 @@ unsafe impl Trace for ReentryTarget {
     fn trace<'c>(&'c self, _: &mut Visitor<'c>) {}
 }
 
+impl NativeClosure for ReentryTarget {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<JsValue> {
+        reenter(vm, self)
+    }
+}
+
+libjs_rust::api::native_steps! {
+    "wasm utility/invoke()" = ReentryTarget: refused "Utility";
+}
+
 fn type_error<T>(vm: &Vm, message: String) -> ThrowCompletionOr<T> {
     vm.throw_completion_with_message(ErrorKind::TypeError, message)
 }
@@ -485,16 +496,7 @@ impl HostFunction for JsExport {
         let reentry_this = Object::create(vm, realm, Some(realm.object_prototype()));
         let invoke_key = PropertyKey::from_utf8("invoke");
         let target = ReentryTarget(self.reentry.clone());
-        reentry_this.define_capturing_native_function(
-            vm,
-            realm,
-            &invoke_key,
-            target,
-            reenter,
-            1,
-            DEFAULT_ATTRIBUTES,
-            None,
-        );
+        reentry_this.define_native_closure(vm, realm, &invoke_key, target, 1, DEFAULT_ATTRIBUTES);
 
         let function = JsValue::from_object(self.function);
         let result = match call(vm, function, JsValue::from_object(reentry_this), &js_arguments.values()) {

@@ -4,9 +4,11 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::snapshot::JsLoader;
 use core::cell::Cell;
 
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -15,25 +17,42 @@ use crate::layout::object::Object;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
+use crate::runtime::intl::abstract_operations::icu_locale_of_loaded;
 use crate::runtime::intl::intl_object::{IntlObject, ResolutionOptionDescriptor};
 use crate::runtime::intl::mathematical_value::MathematicalValue;
 use crate::runtime::intl::number_format::NumberFormatBase;
 use crate::runtime::realm::Realm;
+use crate::snapshot::{Loader, Refusal};
 use crate::unicode::number_format::{self as unicode, PluralCategory, PluralForm};
 use crate::utf16::Utf16View;
 
 /// 17 PluralRules Objects, https://tc39.es/ecma402/#pluralrules-objects
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "Intl.PluralRules", after = PluralRules::make_loaded_formatter)]
 pub struct PluralRules {
     base: NumberFormatBase,
     #[gc(untraced)]
+    #[snapshot("[[Type]]")]
     type_: Cell<PluralForm>, // [[Type]]
 }
 
 define_cell!(PluralRules, Object, extends: [NumberFormatBase, Object]);
 
 impl PluralRules {
+    /// Makes the ICU formatter of a PluralRules of a snapshot, as the constructor does.
+    fn make_loaded_formatter(&self, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        let icu_locale = icu_locale_of_loaded(loader.vm(), &self.locale(), &[])?;
+        let mut formatter = unicode::NumberFormat::create(
+            Utf16View::of_string(&icu_locale),
+            &self.display_options(),
+            &self.rounding_options(),
+        );
+        formatter.create_plural_rules(self.type_());
+        self.set_formatter(loader.vm(), formatter);
+        Ok(())
+    }
+
     pub fn new(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) -> PluralRules {
         PluralRules {
             base: NumberFormatBase::new(vm, realm, Self::CLASS, prototype),

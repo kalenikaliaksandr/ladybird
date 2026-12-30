@@ -13,6 +13,7 @@ use ak::{Utf16FlyString, Utf16String};
 use libgc_api::Trace;
 pub use libjs_abi::PropertyKind;
 use libjs_abi::{Builtin, PutKind};
+use libsnapshot_rust::Snapshot;
 
 use crate::bytecode::executable::PropertyLookupCache;
 use crate::bytecode::property_access::{
@@ -50,6 +51,7 @@ use crate::runtime::indexed_properties::{IndexedDictionary, ValueAndAttributes};
 use crate::runtime::iterator::BuiltinIteratorNext;
 use crate::runtime::native_function::{NativeFunction, NativeFunctionMethods, RawNativeFunction};
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
+use crate::runtime::native_steps::NativeClosure;
 use crate::runtime::object_prototype::ObjectPrototype;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::private_environment::PrivateName;
@@ -65,7 +67,7 @@ use crate::runtime::value::{PreferredType, same_value};
 use crate::runtime::value_storage;
 use crate::utf16::to_utf16_fly_string;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snapshot)]
 pub enum PrivateElementKind {
     Field,
     Method,
@@ -556,6 +558,15 @@ pub enum WantedAccessorParts {
     Getter,
     Setter,
     Neither,
+}
+
+/// A property whose value the engine only makes once something reads it (see Object::unmade_property()).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnmadeProperty {
+    /// A native method or accessor, by the index of its record.
+    Native(u32),
+    /// A property defined with define_intrinsic_accessor().
+    Intrinsic,
 }
 
 /// What Object::known_own_property() knows of an own property.
@@ -4149,32 +4160,17 @@ impl Object {
         self.define_direct_property(vm, property_key, Value::from_object(function), attributes);
     }
 
-    /// define_native_function() with a native function whose behaviour captures state, see NativeFunction::create().
-    #[allow(clippy::too_many_arguments)]
-    pub fn define_capturing_native_function<C, F>(
+    /// define_native_function() with a native function whose behaviour captures state, see NativeFunction::create_closure().
+    pub fn define_native_closure<S: NativeClosure>(
         &self,
         vm: &Vm,
         realm: Gc<Realm>,
         property_key: &PropertyKey,
-        captures: C,
-        native_function: F,
+        steps: S,
         length: i32,
         attribute: PropertyAttributes,
-        builtin: Option<Builtin>,
-    ) where
-        C: Trace + 'static,
-        F: Fn(&Vm, &C) -> ThrowCompletionOr<Value> + 'static,
-    {
-        let function = NativeFunction::create(
-            vm,
-            captures,
-            native_function,
-            length,
-            property_key,
-            Some(realm),
-            None,
-            builtin,
-        );
+    ) {
+        let function = NativeFunction::create_closure(vm, steps, length, property_key, Some(realm), None);
         self.define_direct_property(vm, property_key, Value::from_object(function), attribute);
     }
 
@@ -4619,6 +4615,48 @@ impl Object {
                 },
             ],
         )
+    }
+
+    // What snapshots read and write.
+
+    /// An own property as it is stored, which makes nothing that the engine only makes when it is read.
+    pub(crate) fn property_as_stored(&self, property_key: &PropertyKey) -> Option<ValueAndAttributes> {
+        if property_key.is_number()
+            && let Some(element) = self.indexed_get(property_key.as_number())
+        {
+            return Some(element);
+        }
+        let metadata = self.shape().lookup(property_key)?;
+        Some(ValueAndAttributes {
+            value: self.get_direct(metadata.offset),
+            attributes: metadata.attributes,
+            property_offset: Some(metadata.offset),
+        })
+    }
+
+    /// What the property stored as `value` stands for, if the engine has not made its value yet.
+    pub(crate) fn unmade_property(&self, vm: &Vm, property_key: &PropertyKey, value: Value) -> Option<UnmadeProperty> {
+        if value.is_accessor() {
+            let accessor = value.as_accessor();
+            return accessor
+                .is_shared()
+                .then(|| accessor.native_record().map(UnmadeProperty::Native))
+                .flatten();
+        }
+        let is_intrinsic = value.is_undefined()
+            && self.has_intrinsic_accessors()
+            && property_key.is_string()
+            && vm
+                .intrinsic_accessors()
+                .borrow()
+                .get(&Gc::from_ref(self))
+                .is_some_and(|accessors| accessors.contains_key(property_key.as_string()));
+        is_intrinsic.then_some(UnmadeProperty::Intrinsic)
+    }
+
+    /// The part of allocate_object() that comes once the object is in the heap.
+    pub(crate) fn set_up_named_storage_of_new_object(&self) {
+        set_up_named_storage(self.as_gc());
     }
 
     // Flags

@@ -202,6 +202,11 @@ impl Value {
         unsafe { Gc::from_non_null(NonNull::new_unchecked(core::ptr::without_provenance_mut::<T>(address))) }
     }
 
+    /// A cell that is no value of the language, as registers can hold it: a cell value without a more specific tag.
+    pub(crate) fn from_internal_cell(cell: Gc<CellHeader>) -> Self {
+        Self::with_cell_tag(nan_box::IS_CELL_BIT, cell)
+    }
+
     pub fn from_object<T>(object: Gc<T>) -> Self {
         Self::with_cell_tag(nan_box::OBJECT_TAG, object)
     }

@@ -8,6 +8,7 @@ use core::cell::Cell;
 
 use ak::Utf16String;
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::embedding::host::host_object::host_object_has_impure_lookup_internal_methods;
 use crate::gc::class::{GcCell, define_cell};
@@ -336,7 +337,7 @@ pub fn safe_promise_resolve(
     Ok(Value::UNDEFINED)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Trace)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Trace, Snapshot)]
 pub enum PromiseState {
     Pending,
     Fulfilled,
@@ -357,17 +358,23 @@ pub struct ResolvingFunctions {
 
 // 27.2 Promise Objects, https://tc39.es/ecma262/#sec-promise-objects
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "Promise")]
 pub struct Promise {
     base: Object,
     // 27.2.6 Properties of Promise Instances, https://tc39.es/ecma262/#sec-properties-of-promise-instances
+    #[snapshot("[[PromiseState]]")]
     state: Cell<PromiseState>, // [[PromiseState]]
-    is_handled: Cell<bool>,    // [[PromiseIsHandled]]
+    #[snapshot("[[PromiseIsHandled]]")]
+    is_handled: Cell<bool>, // [[PromiseIsHandled]]
     /// Whether something may resolve the promise: resolving functions CreateResolvingFunctions made for it, or the
     /// direct resolve() of a promise nothing else resolves.
+    #[snapshot("something may resolve it")]
     has_resolver: Cell<bool>,
     /// [[PromiseFulfillReactions]] and [[PromiseRejectReactions]], as a list that starts at the reactions added last.
+    #[snapshot("[[PromiseFulfillReactions]] and [[PromiseRejectReactions]]")]
     reactions: NullableMember<PromiseReaction>,
+    #[snapshot("[[PromiseResult]]")]
     result: RecordedCell<Value>, // [[PromiseResult]]
 }
 

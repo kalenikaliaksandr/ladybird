@@ -7,6 +7,7 @@
 use core::cell::Cell;
 
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{Class, GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -17,9 +18,11 @@ use crate::runtime::realm::Realm;
 
 /// A Boolean object, whose [[BooleanData]] is `value`.
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "BooleanObject")]
 pub struct BooleanObject {
     base: Object,
+    #[snapshot("[[BooleanData]]")]
     value: Cell<bool>,
 }
 

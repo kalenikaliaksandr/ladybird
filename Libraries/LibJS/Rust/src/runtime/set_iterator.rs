@@ -7,6 +7,7 @@
 use core::cell::Cell;
 
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::bytecode::executable::StaticPropertyLookupCacheSite;
 use crate::bytecode::property_access::get_own_property_without_side_effects;
@@ -55,13 +56,18 @@ pub fn set_iteration_is_unobservable(vm: &Vm, realm: Gc<Realm>, iterator_method:
 }
 
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "SetIterator")]
 pub struct SetIterator {
     base: Object,
+    #[snapshot("[[IteratedSet]]")]
     set: Gc<Set>,
+    #[snapshot("is done")]
     done: Cell<bool>,
     #[gc(untraced)]
+    #[snapshot("[[SetIterationKind]]")]
     iteration_kind: PropertyKind,
+    #[snapshot("[[SetNextIndex]]")]
     iterator: ConstIterator,
 }
 

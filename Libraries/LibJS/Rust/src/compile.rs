@@ -1239,6 +1239,154 @@ fn generate_function(
 }
 
 // =============================================================================
+// Sources of snapshots
+// =============================================================================
+
+/// What a source was compiled as, which decides together with its text what its functions are.
+#[cfg(not(test))]
+#[derive(Clone, Copy, libsnapshot_rust::Snapshot)]
+pub enum SourceContext {
+    Script,
+    Module,
+    Eval {
+        is_strict: bool,
+        in_function: bool,
+        may_look_up_super: bool,
+        may_call_super: bool,
+        in_class_field_initializer: bool,
+    },
+    /// The text that a Function constructor made.
+    DynamicFunction,
+}
+
+#[cfg(not(test))]
+impl SourceContext {
+    pub fn of_script() -> Self {
+        Self::Script
+    }
+
+    pub fn of(script: &ScriptData) -> Self {
+        use libjs_parser::base::ctx;
+        let context = &script.program_context;
+        if script.program_type == ProgramType::Module {
+            return Self::Module;
+        }
+        if context.initiated_by_eval {
+            return Self::Eval {
+                is_strict: context.starts_in_strict_mode,
+                in_function: context.context & ctx::NEW_TARGET != 0,
+                may_look_up_super: context.context & ctx::SUPER_PROPERTY != 0,
+                may_call_super: context.context & ctx::SUPER_CALL != 0,
+                in_class_field_initializer: context.context & ctx::NO_ARGUMENTS != 0,
+            };
+        }
+        if context.has_no_globals {
+            return Self::DynamicFunction;
+        }
+        Self::Script
+    }
+}
+
+/// A source that was compiled in another process, compiled again.
+#[cfg(not(test))]
+pub struct RecompiledSource {
+    pub script: Option<Arc<ScriptData>>,
+    pub executable: Option<Arc<ExecutableData>>,
+    pub functions_to_initialize: Vec<SharedFunctionDescription>,
+    pub is_strict: bool,
+    pub module: Option<CompiledModule>,
+}
+
+/// Compiles the top-level code of a source that ran before, for the functions in it.
+#[cfg(not(test))]
+pub fn recompile_source(
+    source: &ak::Utf16String,
+    context: SourceContext,
+    initial_line_number: u32,
+) -> Result<RecompiledSource, String> {
+    let describe = |errors: Vec<ParseError>| {
+        errors
+            .first()
+            .map(|error| format!("{} ({}:{})", error.message, error.line, error.column))
+            .unwrap_or_default()
+    };
+    match context {
+        SourceContext::Script | SourceContext::Module => {
+            let program_type = if matches!(context, SourceContext::Script) {
+                ProgramType::Script
+            } else {
+                ProgramType::Module
+            };
+            let mut parsed = parse(source, program_type, initial_line_number as usize);
+            if parsed.has_errors() {
+                return Err(describe(core::mem::take(&mut parsed.errors)));
+            }
+            let code = parsed.into_code();
+            let is_strict = code.executable.is_strict;
+            let executable = Arc::new(code.executable);
+            Ok(match code.declarations {
+                CompiledProgramDeclarations::Script(declarations) => RecompiledSource {
+                    script: Some(code.script),
+                    executable: Some(executable),
+                    functions_to_initialize: declarations.functions_to_initialize.clone(),
+                    is_strict,
+                    module: None,
+                },
+                CompiledProgramDeclarations::Module(declarations) => RecompiledSource {
+                    script: Some(code.script),
+                    executable: None,
+                    functions_to_initialize: Vec::new(),
+                    is_strict,
+                    module: Some(CompiledModule {
+                        executable,
+                        declarations,
+                    }),
+                },
+            })
+        }
+        SourceContext::Eval {
+            is_strict,
+            in_function,
+            may_look_up_super,
+            may_call_super,
+            in_class_field_initializer,
+        } => {
+            let mut options = ParseOptions::new(ProgramType::Script);
+            options.starts_in_strict_mode = is_strict;
+            options.initiated_by_eval = true;
+            options.in_eval_function_context = in_function;
+            options.allow_super_property_lookup = may_look_up_super;
+            options.allow_super_constructor_call = may_call_super;
+            options.in_class_field_initializer = in_class_field_initializer;
+            with_parsed_tree(source, &options, |tree, top_level_rows| RecompiledSource {
+                script: Some(tree.script.clone()),
+                executable: Some(Arc::new(compile_program(tree, top_level_rows, None))),
+                functions_to_initialize: collect_script_declarations(tree).functions_to_initialize,
+                is_strict: tree.is_strict_mode(),
+                module: None,
+            })
+            .map_err(describe)
+        }
+        SourceContext::DynamicFunction => {
+            let mut options = ParseOptions::new(ProgramType::Script);
+            options.suppress_globals = true;
+            with_parsed_tree(source, &options, |tree, _| {
+                let function = describe_dynamic_function(tree)?;
+                Ok(RecompiledSource {
+                    script: Some(tree.script.clone()),
+                    executable: None,
+                    functions_to_initialize: vec![function.description],
+                    is_strict: false,
+                    module: None,
+                })
+            })
+            .and_then(|recompiled| recompiled)
+            .map_err(describe)
+        }
+    }
+}
+
+// =============================================================================
 // Declaration instantiation data
 // =============================================================================
 

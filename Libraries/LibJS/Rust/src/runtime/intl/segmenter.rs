@@ -4,10 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::snapshot::JsLoader;
 use core::cell::{Cell, RefCell};
 
 use ak::Utf16String;
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{ExternalMemorySize, Finalize, GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -16,26 +18,32 @@ use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
+use crate::runtime::intl::abstract_operations::icu_locale_of_loaded;
 use crate::runtime::intl::intl_object::{IntlObject, ResolutionOptionDescriptor};
 use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
+use crate::snapshot::{Loader, Refusal};
 use crate::unicode::intl::{self as unicode, Inclusive, SegmenterGranularity};
 use crate::utf16::Utf16View;
 
 /// 19 Segmenter Objects, https://tc39.es/ecma402/#segmenter-objects
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "Intl.Segmenter", after = Segmenter::make_loaded_segmenter)]
 pub struct Segmenter {
     base: Object,
     #[gc(untraced)]
+    #[snapshot("[[Locale]]")]
     locale: RefCell<Utf16String>, // [[Locale]]
     #[gc(untraced)]
+    #[snapshot("[[SegmenterGranularity]]")]
     segmenter_granularity: Cell<SegmenterGranularity>, // [[SegmenterGranularity]]
 
     // Non-standard. Stores the ICU segmenter for the Intl object's segmentation options.
     #[gc(untraced)]
+    #[snapshot(made_again = "ICU's segmenter is made again from the slots")]
     segmenter: RefCell<Option<unicode::Segmenter>>,
 }
 
@@ -63,6 +71,14 @@ impl ExternalMemorySize for Segmenter {
 }
 
 impl Segmenter {
+    /// Makes the ICU segmenter of a Segmenter of a snapshot, as the constructor does.
+    fn make_loaded_segmenter(&self, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        let icu_locale = icu_locale_of_loaded(loader.vm(), &self.locale(), &[])?;
+        let segmenter = unicode::Segmenter::create(Utf16View::of_string(&icu_locale), self.segmenter_granularity.get());
+        self.set_segmenter(loader.vm(), segmenter);
+        Ok(())
+    }
+
     pub fn new(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) -> Segmenter {
         Segmenter {
             base: Object::new_with_prototype(

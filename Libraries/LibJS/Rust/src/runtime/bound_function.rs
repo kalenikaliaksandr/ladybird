@@ -4,10 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::snapshot::JsLoader;
 use core::cell::Cell;
 
 use ak::Utf16String;
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{GcCell, cast_ref, define_cell};
 use crate::interpreter::vm::Vm;
@@ -22,21 +24,29 @@ use crate::runtime::function_object::{FUNCTION_OBJECT_METHODS, FunctionObject};
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ObjectMethods, StackFrameInfo, allocate_object};
 use crate::runtime::realm::Realm;
 use crate::runtime::shape::Shape;
+use crate::snapshot::{ExtraState, Loader, Refusal, SnapshotField, Wire, Writer};
 
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "BoundFunction")]
 pub struct BoundFunction {
     base: FunctionObject,
     /// OPTIMIZATION: The named properties of bound functions are "length" and "name".
     #[gc(untraced = "the object traces its inline named storage")]
+    #[snapshot(made_again = "room for the named properties", init = unsafe { crate::snapshot::object::inline_storage(this.cast()) })]
     inline_named_storage: [Cell<Value>; FUNCTION_LENGTH_AND_NAME_SLOTS],
+    #[snapshot("[[BoundTargetFunction]]")]
     bound_target_function: Member<FunctionObject>, // [[BoundTargetFunction]]
     // [[BoundArguments]], which never change once they are set: this many values, in `bound_argument_storage`, or in
     // `single_bound_argument` if there is only one.
+    #[snapshot(made_again = "part of [[BoundArguments]]", init = Cell::new(0))]
     bound_argument_count: Cell<u32>,
+    #[snapshot("[[BoundThis]]")]
     bound_this: RecordedCell<Value>, // [[BoundThis]]
     /// OPTIMIZATION: Most functions with bound arguments have one, which needs no storage of its own.
+    #[snapshot(made_again = "part of [[BoundArguments]]", init = RecordedCell::new(Value::UNDEFINED))]
     single_bound_argument: RecordedCell<Value>,
+    #[snapshot(made_again = "part of [[BoundArguments]]", init = ValueStorageSlot::null())]
     bound_argument_storage: ValueStorageSlot,
 }
 
@@ -61,6 +71,24 @@ fn as_bound_function(object: &Object) -> &BoundFunction {
     cast_ref(object)
 }
 
+impl ExtraState for BoundFunction {
+    const NAME: &'static str = "[[BoundArguments]]";
+
+    fn wire() -> Wire {
+        Wire::list(Wire::Value)
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        self.bound_arguments().to_vec().write(writer);
+    }
+
+    fn read(&self, loader: &mut Loader<'_>, wire: &Wire) -> Result<(), Refusal> {
+        let bound_arguments = Vec::<Value>::read(loader, wire)?;
+        self.set_bound_arguments(loader.vm(), &bound_arguments);
+        Ok(())
+    }
+}
+
 impl Object {
     pub fn is_bound_function(&self) -> bool {
         self.is::<BoundFunction>()
@@ -68,6 +96,20 @@ impl Object {
 }
 
 impl BoundFunction {
+    fn set_bound_arguments(&self, vm: &Vm, bound_arguments: &[Value]) {
+        let count = u32::try_from(bound_arguments.len()).expect("the bound argument count fits in u32");
+        self.bound_argument_count.set(count);
+        match bound_arguments {
+            [] => {}
+            &[argument] => self.single_bound_argument.set(argument),
+            _ => {
+                let values = self.bound_argument_storage.allocate(vm.heap(), count, Value::UNDEFINED);
+                // SAFETY: The new storage has room for the arguments, and is other memory than them.
+                unsafe { core::ptr::copy_nonoverlapping(bound_arguments.as_ptr(), values, bound_arguments.len()) };
+            }
+        }
+    }
+
     pub(crate) const TARGET_OFFSET: usize = core::mem::offset_of!(Self, bound_target_function);
     pub(crate) const THIS_OFFSET: usize = core::mem::offset_of!(Self, bound_this);
     pub(crate) const ARGUMENT_COUNT_OFFSET: usize = core::mem::offset_of!(Self, bound_argument_count);

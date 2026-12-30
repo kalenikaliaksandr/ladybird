@@ -30,6 +30,13 @@
 
 #[cfg(not(test))]
 pub mod class_blueprint;
+/// For the second build that the prototype of snapshots is tested with: functions whose text has "moved" in it, or all of
+/// them with LIBJS_SHIFT_REGISTERS=all in the environment, get their temporaries one register further on, and the
+/// bindings of their parameters and blocks in the opposite order.
+pub const COMPILES_DIFFERENTLY: bool = false;
+
+#[cfg(not(test))]
+pub mod canonical_text;
 pub mod codegen;
 pub mod constant;
 pub mod constant_fold;

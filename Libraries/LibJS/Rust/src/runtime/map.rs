@@ -4,11 +4,13 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::snapshot::{Field, JsLoader, JsWriter};
 use core::cell::Cell;
 use core::hash::BuildHasher;
 
 use hashbrown::HashTable;
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{ExternalMemorySize, Finalize, GcCell, define_cell};
 use crate::gc::defer_gc::DeferGc;
@@ -21,6 +23,7 @@ use crate::layout::value::Value;
 use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
 use crate::runtime::realm::Realm;
 use crate::runtime::value_traits::ValueTraitsKey;
+use crate::snapshot::{Loader, Refusal, SnapshotField, Wire, Writer};
 
 /// What a keyed collection keeps with each of its keys: a Map keeps a value, and a Set keeps nothing.
 pub(crate) trait StoredValue: Copy {
@@ -405,6 +408,96 @@ impl<V: StoredValue> Storage<V> {
     }
 }
 
+/// The entries in the order they were inserted, for a Map with their values.
+impl SnapshotField for Storage<Value> {
+    fn wire() -> Wire {
+        Wire::list(Wire::Record(vec![
+            Field::new("[[Key]]", Wire::Value),
+            Field::new("[[Value]]", Wire::Value),
+        ]))
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        writer.write_unsigned(self.len() as u64);
+        for entry in self.entries.iter().filter(|entry| !entry.is_removed()) {
+            writer.write_value(entry.key);
+            writer.write_value(entry.value);
+        }
+    }
+
+    fn read(loader: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
+        Self::read_entries(loader, |loader| Ok((loader.read_value()?, loader.read_value()?)))
+    }
+}
+
+impl SnapshotField for Storage<NoValue> {
+    fn wire() -> Wire {
+        Wire::list(Wire::Value)
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        writer.write_unsigned(self.len() as u64);
+        for entry in self.entries.iter().filter(|entry| !entry.is_removed()) {
+            writer.write_value(entry.key);
+        }
+    }
+
+    fn read(loader: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
+        Self::read_entries(loader, |loader| Ok((loader.read_value()?, NoValue)))
+    }
+}
+
+impl<V: StoredValue> Storage<V> {
+    fn read_entries(
+        loader: &mut Loader<'_>,
+        read: impl Fn(&mut Loader<'_>) -> Result<(Value, V), Refusal>,
+    ) -> Result<Self, Refusal> {
+        let count = loader.read_count()?;
+        let mut storage = Self::new(loader.defer_gc());
+        storage.entries.reserve_exact(count);
+        for _ in 0..count {
+            let (key, value) = read(loader)?;
+            if key.is_empty() {
+                return Err(Refusal::damaged("a collection has an empty key"));
+            }
+            let previous = storage.entries.len();
+            storage.set(key, value);
+            if storage.entries.len() == previous {
+                return Err(Refusal::damaged("a Map or Set has the same key twice"));
+            }
+        }
+        loader
+            .vm()
+            .heap()
+            .did_allocate_external_memory(storage.external_memory_size());
+        Ok(storage)
+    }
+}
+
+/// How many entries of the collection an iteration has gone past, which is where it goes on in a snapshot.
+impl Position {
+    pub(crate) fn passed_entries<V: StoredValue>(&self, storage: &Storage<V>) -> u64 {
+        let next = self.next_insertion_id.get();
+        storage
+            .entries
+            .iter()
+            .take_while(|entry| entry.insertion_id < next)
+            .filter(|entry| !entry.is_removed())
+            .count() as u64
+    }
+
+    pub(crate) fn after_entries(passed: u64) -> Self {
+        // NB: The entries of a new collection are numbered from zero, and none of them was removed. The generation makes
+        //     the first lookup find the entry.
+        Self {
+            index: Cell::new(0),
+            generation: Cell::new(u64::MAX),
+            next_insertion_id: Cell::new(passed),
+            current_insertion_id: Cell::new(None),
+        }
+    }
+}
+
 /// A position in the entries of a collection that stays valid while the collection is modified, with the visiting rules
 /// of the spec's index-based loops: entries added during iteration are visited, removed entries are skipped, and
 /// entries that were moved by a compaction or cleared are found again by their insertion ID.
@@ -491,9 +584,11 @@ pub struct Entry {
 }
 
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "Map")]
 pub struct Map {
     base: Object,
+    #[snapshot("[[MapData]]")]
     storage: GcRefCell<Storage<Value>>,
 }
 
@@ -577,6 +672,27 @@ impl Map {
             map: Gc::from_ref(self),
             position: Position::first(&self.storage.borrow()),
         }
+    }
+}
+
+impl SnapshotField for ConstIterator {
+    fn wire() -> Wire {
+        Wire::Record(vec![
+            Field::new("map", Wire::Reference),
+            Field::new("entries gone past", Wire::Unsigned),
+        ])
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        self.map.write(writer);
+        writer.write_unsigned(self.position.passed_entries(&self.map.storage.borrow()));
+    }
+
+    fn read(loader: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
+        Ok(Self {
+            map: loader.read_gc()?,
+            position: Position::after_entries(loader.read_unsigned()?),
+        })
     }
 }
 

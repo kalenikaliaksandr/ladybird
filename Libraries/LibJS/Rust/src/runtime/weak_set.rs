@@ -4,8 +4,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::snapshot::JsLoader;
 use hashbrown::HashSet;
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{ExternalMemorySize, Finalize, GcCell, define_cell};
 use crate::gc::defer_gc::DeferGc;
@@ -18,6 +20,7 @@ use crate::layout::cell::{CellHeader, Gc};
 use crate::layout::object::Object;
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, ObjectMethods};
 use crate::runtime::realm::Realm;
+use crate::snapshot::{Loader, Refusal};
 
 /// The values of a WeakSet. This stores cell pointers instead of object pointers to aide with sweeping. The values are
 /// weak: the VM's sweep callback removes the ones that died.
@@ -31,9 +34,11 @@ unsafe impl Trace for WeakSetValues {
 }
 
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "WeakSet", after = WeakSet::register_loaded)]
 pub struct WeakSet {
     base: Object,
+    #[snapshot(made_again = "the entries come once all else is known to be reachable")]
     values: GcRefCell<WeakSetValues>,
 }
 
@@ -99,6 +104,16 @@ impl WeakSet {
         let new_size = values.0.allocation_size();
         drop(values);
         vm.heap().account_external_memory_change(old_size, new_size);
+    }
+
+    #[allow(clippy::unnecessary_wraps, reason = "what runs after a load may refuse")]
+    fn register_loaded(&self, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        WeakSet::initialize(self, loader.vm(), loader.js().realm);
+        Ok(())
+    }
+
+    pub(crate) fn for_each_value(&self, callback: impl FnMut(Gc<CellHeader>)) {
+        self.values.borrow().0.iter().copied().for_each(callback);
     }
 
     pub fn weak_set_remove(&self, vm: &Vm, value: Gc<CellHeader>) -> bool {

@@ -4,10 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::snapshot::JsLoader;
 use core::cell::{Cell, RefCell};
 
 use ak::Utf16String;
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{Finalize, GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -20,27 +22,34 @@ use crate::runtime::completion::{Completion, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::intl::abstract_operations::create_array_of_parts;
+use crate::runtime::intl::abstract_operations::icu_locale_of_loaded;
 use crate::runtime::intl::intl_object::{IntlObject, ResolutionOptionDescriptor};
 use crate::runtime::iterator::{IteratorHint, get_iterator, iterator_close, iterator_step_value};
 use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
 use crate::runtime::realm::Realm;
+use crate::snapshot::{Loader, Refusal};
 use crate::unicode::intl::{self as unicode, ListFormatPartition, ListFormatType, Style};
 use crate::utf16::Utf16View;
 
 /// 14 ListFormat Objects, https://tc39.es/ecma402/#listformat-objects
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "Intl.ListFormat", after = ListFormat::make_loaded_formatter)]
 pub struct ListFormat {
     base: Object,
     #[gc(untraced)]
+    #[snapshot("[[Locale]]")]
     locale: RefCell<Utf16String>, // [[Locale]]
     #[gc(untraced)]
+    #[snapshot("[[Type]]")]
     type_: Cell<ListFormatType>, // [[Type]]
     #[gc(untraced)]
+    #[snapshot("[[Style]]")]
     style: Cell<Style>, // [[Style]]
 
     // Non-standard. Stores the ICU list formatter for the Intl object's formatting options.
     #[gc(untraced)]
+    #[snapshot(made_again = "ICU's formatter is made again from the slots")]
     formatter: RefCell<Option<unicode::ListFormat>>,
 }
 
@@ -53,6 +62,17 @@ impl Finalize for ListFormat {
 }
 
 impl ListFormat {
+    /// Makes the ICU formatter of a ListFormat of a snapshot, as the constructor does.
+    fn make_loaded_formatter(&self, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        let icu_locale = icu_locale_of_loaded(loader.vm(), &self.locale(), &[])?;
+        self.set_formatter(unicode::ListFormat::create(
+            Utf16View::of_string(&icu_locale),
+            self.type_.get(),
+            self.style.get(),
+        ));
+        Ok(())
+    }
+
     pub fn new(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) -> ListFormat {
         ListFormat {
             base: Object::new_with_prototype(

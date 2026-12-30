@@ -1596,7 +1596,7 @@ impl Executable {
             .map_or(&[], |rare_data| &rare_data.object_property_iterator_caches)
     }
 
-    fn class_blueprints(&self) -> &[ClassBlueprint] {
+    pub(crate) fn class_blueprints(&self) -> &[ClassBlueprint] {
         self.rare_data
             .get()
             .map_or(&[], |rare_data| &rare_data.class_blueprints)
