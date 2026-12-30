@@ -21,6 +21,11 @@
 
 namespace Core {
 
+enum class BetweenPumps : u8 {
+    AskAgainAfterTheNextPump,
+    Done,
+};
+
 class EventLoopImplementation;
 class ThreadEventQueue;
 class WeakEventLoopReference;
@@ -68,6 +73,9 @@ public:
 
     // Pump the event loop until some condition is met.
     void spin_until(Function<bool()>);
+
+    // On this thread, before the next pump of the outermost exec(). Retrying does not wake the loop.
+    void run_between_pumps(ESCAPING Function<BetweenPumps()>);
 
     void deferred_invoke(ESCAPING Function<void()>);
 
