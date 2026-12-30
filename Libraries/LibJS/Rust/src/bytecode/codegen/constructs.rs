@@ -210,7 +210,9 @@ impl Generator<'_> {
         let first_temporary = self.next_temporary();
         let dst = self.temporary();
         let held = self.hold_registers();
-        let environment = data.name.map(|name| self.begin_class_scope(name));
+        let environment = data
+            .name
+            .map(|name| self.begin_class_scope(name, data.source_text_start));
 
         let mut row = first_row;
         let super_class = if let Some(super_class) = data.super_class {

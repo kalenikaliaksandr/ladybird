@@ -27,6 +27,7 @@ use libjs_parser::columns::NONE;
 use libjs_parser::columns::function_flag;
 use libjs_parser::columns::tag;
 use libjs_parser::intern::NameTables;
+use libjs_parser::scopes::ScopeRecorder;
 use libjs_parser::token::N_PROTO;
 use libjs_parser::token::T;
 pub(crate) use libjs_parser::tree::CapturedName;
@@ -380,7 +381,7 @@ impl NameTable {
         })
     }
 
-    fn text(&self, name: Name) -> Utf16View<'_> {
+    pub(crate) fn text(&self, name: Name) -> Utf16View<'_> {
         let span = self.spans[name.0 as usize];
         let (start, end) = (span.start as usize, (span.start + span.length) as usize);
         if span.is_ascii {
@@ -407,6 +408,8 @@ pub struct SyntaxTree<'t> {
     pub(crate) source: ak::Utf16String,
     /// The tree itself.
     pub(crate) view: TreeView<'t>,
+    /// The scopes of the source, if the parse was asked for them.
+    pub(crate) recorded_scopes: Option<&'t ScopeRecorder<'t>>,
 }
 
 impl<'t> Deref for SyntaxTree<'t> {

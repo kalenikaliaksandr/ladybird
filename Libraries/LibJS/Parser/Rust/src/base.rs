@@ -21,6 +21,7 @@
 use super::columns::*;
 use super::intern::Interner;
 use super::intern::NameTables;
+use super::scopes::ScopeRecorder;
 use super::token::*;
 use super::tree::CapturedName;
 use super::tree::DeclarationKind;
@@ -80,11 +81,11 @@ pub(crate) struct UseRow {
 
 #[derive(Clone, Copy)]
 pub(crate) struct DeclRow {
-    name: u32,
+    pub name: u32,
     scope: u32,
-    flags: u32,
+    pub flags: u32,
     next_same_name: u32,
-    next_in_scope: u32,
+    pub next_in_scope: u32,
     /// The innermost scope a `var` of this name was written in, on the row in the function. Scopes are numbered in
     /// opening order, so that an open scope contains such a `var` exactly when this is at or above its id.
     last_var_scope: u32,
@@ -170,6 +171,15 @@ pub(crate) struct Scope {
     pub nested_arguments_access: bool,
     pub use_mark: u32,
     pub hoist_mark: u32,
+}
+
+impl Scope {
+    /// Whether a declaration with `flags` is only a `var` on its way to its function, which is where it binds.
+    #[inline(always)]
+    pub(crate) fn is_passed_through_by(&self, flags: u32) -> bool {
+        self.flags & scope_flag::VAR_SCOPE == 0
+            && flags & (decl::LEXICAL | decl::FUNCTION | decl::PARAMETER | decl::CLASS_NAME) == 0
+    }
 }
 
 /// A sloppy function declaration on its way up to the scope that Annex B.3.3 hoists it to.
@@ -412,6 +422,7 @@ pub struct Parser<'a, 'k, U: Unit> {
     pub(crate) hoists: ZoneVec<'a, Hoist>,
     /// The captures in the order they got resolved, as (index row, name).
     pub(crate) pending_captures: ZoneVec<'a, (u32, u32)>,
+    pub scope_recorder: Option<ScopeRecorder<'a>>,
     /// (index row, entry) for a binding that comes up early, and with bit 31 of the row set, (index row, ordinal) for
     /// one that is captured.
     pub(crate) pending_summaries: ZoneVec<'a, (u32, u32)>,
@@ -657,6 +668,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             annexb_function_names: ZoneVec::new_in(zone),
             hoists: ZoneVec::new_in(zone),
             pending_captures: ZoneVec::new_in(zone),
+            scope_recorder: None,
             pending_summaries: ZoneVec::new_in(zone),
             pending_scope_bindings: ZoneVec::new_in(zone),
             uses_this: false,
@@ -1501,6 +1513,9 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         self.process_hoists(current, top);
         let scope = self.scopes.pop().unwrap();
         let parent_id = self.scopes.last().map_or(NONE, |parent| parent.id);
+        if self.scope_recorder.is_some() {
+            self.record_scope(scope, parent_id);
+        }
         let mut d = scope.decl_head;
         while d != NONE {
             // SAFETY: Declaration links stay within the table.
@@ -1513,10 +1528,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             if name_only {
                 self.record_uses_as_captures(name, state.use_head, scope.id, scope.func);
             }
-            // A `var` only passes through the scopes between it and its function, which is where it binds.
-            let passing_through = scope.flags & scope_flag::VAR_SCOPE == 0
-                && flags & (decl::LEXICAL | decl::FUNCTION | decl::PARAMETER | decl::CLASS_NAME) == 0;
-            if !name_only && !passing_through {
+            if !name_only && !scope.is_passed_through_by(flags) {
                 let mut captured = scope.has_eval;
                 let mut used_in_with = false;
                 let mut head = state.use_head;
@@ -1973,6 +1985,9 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
 
     #[inline(always)]
     pub(crate) fn open_index_row(&mut self, start: u32) -> u32 {
+        if let Some(recorder) = &mut self.scope_recorder {
+            recorder.scope_around_function.push(self.cur_scope);
+        }
         let index = &mut self.index;
         let row = index.start.len() as u32;
         index.start.push(start);

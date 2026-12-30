@@ -44,6 +44,7 @@ use crate::utf16::{Utf16View, to_utf16_fly_string};
 use crate::work_zone::with_work_zone;
 use ak::Utf16String;
 use libjs_parser::base::OutOfStack;
+use libjs_parser::scopes::SourceScope;
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -750,7 +751,7 @@ fn collect_module_declarations(
     // 21. For each element d of varDeclarations, do
     // OPTIMIZATION: The layout's set of names deduplicates the BoundNames. Every
     // var slot is mutable and initialized to undefined when the record is allocated.
-    let mut layout = EnvironmentLayout::default();
+    let mut layout = EnvironmentLayout::new(tree.script.id, SourceScope::default());
     for child in &scope {
         collect_module_var_names(&child, &mut |name| {
             layout.names.insert(name.to_utf16_fly_string());

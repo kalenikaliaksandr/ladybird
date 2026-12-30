@@ -1478,11 +1478,9 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         }
         self.strict = old_strict;
         self.arguments_of_sloppy_function = was_arguments_of_sloppy_function;
-        self.class_start = saved_class_start;
         self.expect(T::RBrace);
         self.exit_class_body();
         let list = self.finish_list(mark);
-        self.close_scope();
         let default_constructor_row = if had_constructor {
             NONE
         } else {
@@ -1493,6 +1491,8 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             };
             self.class_function_row(start, start, function_flag::DEFAULT_CONSTRUCTOR | derived, name, NONE)
         };
+        self.close_scope();
+        self.class_start = saved_class_start;
         let extra = self.ast.extra.len() as u32;
         self.ast.extra.push(super_class);
         self.ast.extra.push(list);

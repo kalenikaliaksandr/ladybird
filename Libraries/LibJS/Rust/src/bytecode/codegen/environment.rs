@@ -20,6 +20,8 @@ use crate::layout::environment::{BINDING_FLAG_INITIALIZED_TO_UNDEFINED, BINDING_
 use crate::u32_from_usize;
 
 use super::context::Generator;
+use libjs_parser::scopes::ScopeKind;
+use libjs_parser::scopes::SourceScope;
 
 /// What the functions in an environment close over of it.
 pub struct EnclosingEnvironmentScope {
@@ -36,14 +38,14 @@ impl EnclosingEnvironmentScope {
         self.layout.get()?.as_ref()
     }
 
-    /// Whether the environment can get bindings that the layout does not have.
-    pub fn may_have_other_bindings(&self) -> bool {
+    /// Whether the environment can get bindings that the layout does not have, so that lookups of other names stop here.
+    pub fn stops_unresolved_lookups(&self) -> bool {
         self.stops_unresolved_lookups
     }
 
-    /// Whether a name is one that the module with this environment imports.
-    pub fn imports(&self, name: &ak::Utf16FlyString) -> bool {
-        self.imports.contains_key(name)
+    /// The names that the module with this environment imports.
+    pub fn imports(&self) -> &HashMap<ak::Utf16FlyString, u32> {
+        &self.imports
     }
 
     pub fn parent(&self) -> Option<&Arc<Self>> {
@@ -159,6 +161,7 @@ impl Generator<'_> {
             self.push_variable_environment(
                 Operand::register(Register::SAVED_LEXICAL_ENVIRONMENT),
                 EnvironmentSite::Function,
+                self.scope_of_function(ScopeKind::Function),
             );
         }
     }
@@ -172,9 +175,19 @@ impl Generator<'_> {
         }
     }
 
-    pub(super) fn push_new_lexical_environment(&mut self) {
+    pub(super) fn push_new_lexical_environment(&mut self, of: SourceScope) {
         let register = self.held_register();
-        self.create_lexical_environment(register, false);
+        self.create_lexical_environment(register, false, of);
+    }
+
+    /// What the body declares gets an environment of its own, so that the one so far is only of the parameters.
+    pub(super) fn body_gets_its_own_environment(&mut self) {
+        let shared = self.scope_of_function(ScopeKind::Function);
+        for scope in &mut self.context.environment_coordinate_scope_stack {
+            if scope.layout.scope == shared {
+                scope.layout.scope.kind = ScopeKind::Parameters;
+            }
+        }
     }
 
     fn reserve_environment_layout(&mut self) -> EnvironmentSite {
@@ -186,7 +199,12 @@ impl Generator<'_> {
         EnvironmentSite::Instruction(site)
     }
 
-    pub(super) fn create_lexical_environment(&mut self, register: Operand, is_catch_environment: bool) {
+    pub(super) fn create_lexical_environment(
+        &mut self,
+        register: Operand,
+        is_catch_environment: bool,
+        of: SourceScope,
+    ) {
         assert!(
             self.creates_environment,
             "scope analysis missed an environment of this code"
@@ -200,7 +218,7 @@ impl Generator<'_> {
                 layout,
             });
         }
-        let scope = self.push_environment_coordinate_scope(register, site);
+        let scope = self.push_environment_coordinate_scope(register, site, of);
         scope.layout.is_catch_environment = is_catch_environment;
     }
 
@@ -218,17 +236,22 @@ impl Generator<'_> {
         if let EnvironmentSite::Instruction(layout) = site {
             self.put(op::CreateVariableEnvironment { dst, layout });
         }
-        self.push_variable_environment(dst, site);
+        let of = self.scope_of_function(ScopeKind::Body);
+        self.push_variable_environment(dst, site, of);
     }
 
     pub(super) fn push_object_environment(&mut self, environment: Operand) {
-        let scope = self.push_environment_coordinate_scope(environment, EnvironmentSite::None);
+        let of = SourceScope {
+            kind: ScopeKind::With,
+            of: 0,
+        };
+        let scope = self.push_environment_coordinate_scope(environment, EnvironmentSite::None, of);
         scope.stops_unresolved_lookups = true;
     }
 
-    fn push_variable_environment(&mut self, environment: Operand, site: EnvironmentSite) {
+    fn push_variable_environment(&mut self, environment: Operand, site: EnvironmentSite, of: SourceScope) {
         let stops_unresolved_lookups = self.contains_direct_call_to_eval_in_non_strict_mode;
-        let scope = self.push_environment_coordinate_scope(environment, site);
+        let scope = self.push_environment_coordinate_scope(environment, site, of);
         scope.stops_unresolved_lookups = stops_unresolved_lookups;
         self.variable_environment_coordinate_scope_index =
             Some(self.context.environment_coordinate_scope_stack.len() - 1);
@@ -238,13 +261,15 @@ impl Generator<'_> {
         &mut self,
         environment: Operand,
         site: EnvironmentSite,
+        of: SourceScope,
     ) -> &mut EnvironmentCoordinateScope {
+        let layout = EnvironmentLayout::new(self.tree.script.id, of);
         self.context.environment_generation = self.context.environment_generation.wrapping_add(1);
         self.context
             .environment_coordinate_scope_stack
             .push_mut(EnvironmentCoordinateScope {
                 environment,
-                layout: EnvironmentLayout::default(),
+                layout,
                 site,
                 stops_unresolved_lookups: false,
                 stored_bindings: Vec::new(),

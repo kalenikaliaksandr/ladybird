@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
 use ak::Utf16String;
 use libjs_abi::ClassElementKind;
+use libjs_parser::scopes::SourceScope;
 use num_bigint::BigInt;
 
 use super::constant::AbstractOperationKind;
@@ -78,6 +79,9 @@ pub struct EnvironmentLayout {
     pub names: indexmap::IndexSet<ak::Utf16FlyString, foldhash::quality::RandomState>,
     pub flags: smallvec::SmallVec<[u8; 8]>,
     pub is_catch_environment: bool,
+    /// Which scope of which source the bindings are of. The source goes by `ScriptData::id`.
+    pub scope: SourceScope,
+    pub script_id: u32,
     /// One bit per binding: whether environments with this layout can have it assigned after it got its first value
     /// that is not undefined. The code that creates such an environment sets it for the bindings it may store to more
     /// than once. Every other store sets it before it first runs: linking code sets it for the bindings of the code
@@ -98,6 +102,20 @@ pub struct EnvironmentLayout {
 pub type OuterBindingStore = (Arc<EnvironmentLayout>, u32);
 
 impl EnvironmentLayout {
+    /// The layout of environments of a scope, so far without bindings.
+    pub(crate) fn new(script_id: u32, scope: SourceScope) -> Self {
+        Self {
+            names: indexmap::IndexSet::default(),
+            flags: smallvec::SmallVec::new(),
+            is_catch_environment: false,
+            scope,
+            script_id,
+            assigned_bindings: smallvec::SmallVec::new(),
+            has_dependent_code: AtomicBool::new(false),
+            tracking_vm: AtomicUsize::new(0),
+        }
+    }
+
     /// Starts to keep track of the assignments of all bindings, given which ones may be assigned already.
     pub(crate) fn track_assignments(&mut self, assigned_bindings: &[u64]) {
         self.assigned_bindings = (0..self.names.len().div_ceil(64))

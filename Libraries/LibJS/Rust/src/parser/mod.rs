@@ -18,6 +18,7 @@
 mod enclosing;
 mod kept;
 pub(crate) mod literals;
+pub mod surroundings;
 
 use libjs_parser::base;
 use libjs_parser::columns;
@@ -48,6 +49,7 @@ use columns::AstColumns;
 use columns::FunctionIndexBuilder;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::AtomicU8;
+use core::sync::atomic::AtomicU32;
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::AtomicUsize;
 use core::sync::atomic::Ordering;
@@ -122,6 +124,8 @@ pub(crate) fn release_idle_reparse_contexts() {
 /// All that is kept of a source once it is parsed: the source, one row for each of its functions, and the names that the
 /// rows speak of. Compile jobs on any thread parse the functions again from this.
 pub struct ScriptData {
+    /// What environments know their source by, which is one of its own for each `ScriptData`.
+    pub(crate) id: u32,
     pub(crate) index: FunctionIndex,
     pub(crate) names: NameTable,
     pub(crate) positions: Arc<SourcePositions>,
@@ -248,6 +252,7 @@ impl ScriptData {
                 eval_referenced_private_names: &[],
                 annexb_function_names: &[],
             },
+            recorded_scopes: None,
         }
     }
 
@@ -545,6 +550,8 @@ pub struct ParseOptions {
     pub suppress_globals: bool,
     /// Keep the tree of everything, for a dump of it, rather than just of what runs first.
     pub keep_whole_tree: bool,
+    /// Leave the scopes of the source in the tree, for `SourceScopes`.
+    pub records_scopes: bool,
 }
 
 impl ParseOptions {
@@ -595,6 +602,7 @@ impl ParseOptions {
             function_body: None,
             suppress_globals: false,
             keep_whole_tree: false,
+            records_scopes: false,
         }
     }
 }
@@ -653,6 +661,9 @@ fn parse_code_units<'z, U: Unit, R>(
     parser.strict |= options.starts_in_strict_mode;
     parser.initiated_by_eval = options.initiated_by_eval;
     parser.add_context(options.program_context().context);
+    if options.records_scopes {
+        parser.record_scopes();
+    }
     let root = match purpose {
         ParsePurpose::Compile | ParsePurpose::CheckSyntax => parser.parse_program(),
         ParsePurpose::CheckFunctionParameters(kind) => {
@@ -672,6 +683,7 @@ fn parse_code_units<'z, U: Unit, R>(
     if purpose == ParsePurpose::CheckSyntax {
         return Ok(None);
     }
+    let recorded_scopes = parser.scope_recorder.take().map(|recorder| &*zone.alloc(recorder));
     let index = core::mem::replace(&mut parser.index, FunctionIndexBuilder::with_capacity(zone, 0)).finish();
     let top_level_rows = parser
         .parse_top_level_rows(
@@ -691,7 +703,9 @@ fn parse_code_units<'z, U: Unit, R>(
     let annexb_function_names = parser.annexb_function_names.take().into_slice();
     let eval_referenced_private_names =
         zone.alloc_slice_from_iter(parser.eval_referenced_private_names.iter().map(|&name| Name(name)));
+    static NEXT_ID: AtomicU32 = AtomicU32::new(1);
     let script = Arc::new(ScriptData {
+        id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         index: FunctionIndex::of(&index),
         names,
         positions: Arc::new(SourcePositions {
@@ -726,6 +740,7 @@ fn parse_code_units<'z, U: Unit, R>(
         script,
         source: source.clone(),
         view,
+        recorded_scopes,
     };
     Ok(Some(job(&tree, top_level_rows)))
 }

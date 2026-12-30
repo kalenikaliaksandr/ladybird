@@ -20,6 +20,7 @@ pub mod escapes;
 mod expr;
 pub mod intern;
 mod lexer;
+pub mod scopes;
 mod stmt;
 pub mod token;
 pub mod tree;

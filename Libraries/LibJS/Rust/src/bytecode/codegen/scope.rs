@@ -43,6 +43,8 @@ use crate::u32_from_usize;
 use crate::utf16::Utf16View;
 use libjs_parser::columns::NONE;
 use libjs_parser::columns::function_flag;
+use libjs_parser::scopes::ScopeKind;
+use libjs_parser::scopes::SourceScope;
 use libjs_parser::token::N_ARGUMENTS;
 use libjs_parser::token::N_DOT_NEW_TARGET;
 use libjs_parser::token::N_DOT_SUPER;
@@ -817,20 +819,31 @@ impl Generator<'_> {
         }
     }
 
+    pub(super) fn scope_of_function(&self, kind: ScopeKind) -> SourceScope {
+        SourceScope {
+            kind,
+            of: self.context.scope.row,
+        }
+    }
+
     /// Creates an empty environment and makes it the running one.
-    fn open_scope_environment(&mut self, is_catch: bool) -> ScopeEnvironment {
+    fn open_scope_environment(&mut self, is_catch: bool, of: SourceScope) -> ScopeEnvironment {
         self.note_creates_environment();
         let parent = self.current_lexical_environment();
         let held = self.hold_registers();
         let register = self.held_register();
-        self.create_lexical_environment(register, is_catch);
+        self.create_lexical_environment(register, is_catch, of);
         self.context.scope.scope_environment_depth += 1;
         ScopeEnvironment { register, parent, held }
     }
 
     /// Creates the environment of a scope.
     pub(super) fn enter_scope_environment(&mut self, bindings: ScopeBindings, is_catch: bool) -> ScopeEnvironment {
-        let environment = self.open_scope_environment(is_catch);
+        let of = SourceScope {
+            kind: ScopeKind::Block,
+            of: bindings.position,
+        };
+        let environment = self.open_scope_environment(is_catch, of);
         let mut in_order = Vec::new();
         self.for_each_scope_binding(bindings, |generator, binding| {
             if binding.is_captured {
@@ -1027,7 +1040,8 @@ impl Generator<'_> {
                 self.note_creates_environment();
                 self.context.scope.has_parameter_expressions_with_eval = true;
                 self.in_head(|generator| {
-                    generator.push_new_lexical_environment();
+                    let of = generator.scope_of_function(ScopeKind::Parameters);
+                    generator.push_new_lexical_environment(of);
                 });
             }
             let mut first_name = 0;
@@ -1319,13 +1333,15 @@ impl Generator<'_> {
             self.note_creates_environment();
             self.keeps_own_environments = true;
             let environment = self.held_register();
+            self.body_gets_its_own_environment();
             self.in_head(|generator| generator.create_variable_environment(environment));
         }
         if self.contains_direct_call_to_eval_in_non_strict_mode && has_body_bindings {
             // NB: The lexical declarations are apart from the variables, for a `var` from an `eval` to clash with.
             self.note_creates_environment();
             self.in_head(|generator| {
-                generator.push_new_lexical_environment();
+                let of = generator.scope_of_function(ScopeKind::Body);
+                generator.push_new_lexical_environment(of);
             });
         }
         self.declare_early_bindings(early_start, early_end);
@@ -1703,7 +1719,13 @@ impl Generator<'_> {
     pub(super) fn value_of_named_function_at_row(&mut self, row: u32, name: Name) {
         let first_temporary = self.next_temporary();
         let dst = self.temporary();
-        let environment = self.open_scope_environment(false);
+        let environment = self.open_scope_environment(
+            false,
+            SourceScope {
+                kind: ScopeKind::OwnName,
+                of: row,
+            },
+        );
         let identifier = self.intern_identifier(name);
         self.create_lexical_binding(identifier, LexicalBindingKind::Immutable);
         let shared_function_data_index = self.register_nested_function(row, None);
@@ -1858,8 +1880,12 @@ impl Generator<'_> {
     }
 
     /// The scope of a class starts, whose name is a binding of its own that everything in the class sees.
-    pub(super) fn begin_class_scope(&mut self, name: Name) -> ScopeEnvironment {
-        let environment = self.open_scope_environment(false);
+    pub(super) fn begin_class_scope(&mut self, name: Name, class_start: u32) -> ScopeEnvironment {
+        let of = SourceScope {
+            kind: ScopeKind::Class,
+            of: class_start,
+        };
+        let environment = self.open_scope_environment(false, of);
         self.context.scope.block_begin();
         let binding = ScopeBinding {
             name,

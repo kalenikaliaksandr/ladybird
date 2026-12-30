@@ -968,9 +968,10 @@ fn compare_environments(loader: &mut Loader<'_>, function: &FunctionHead) -> Res
                 ));
             }
         }
-        let is_expected = |name| layout.is_some_and(|layout| layout.names.contains(name)) || expected.imports(name);
+        let is_expected =
+            |name| layout.is_some_and(|layout| layout.names.contains(name)) || expected.imports().contains_key(name);
         if bindings.len() != expected_count
-            && !expected.may_have_other_bindings()
+            && !expected.stops_unresolved_lookups()
             && let Some((extra, _)) = bindings.iter().find(|(name, _)| !is_expected(name))
         {
             return refuse(format!(
