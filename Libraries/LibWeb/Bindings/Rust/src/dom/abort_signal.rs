@@ -11,8 +11,8 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use libjs_rust::api::{
-    EmbedderCell, Gc, GcRefCell, GcWeak, MarkedVec, NativeFunction, OwnedExecutionContext, Realm, RecordedCell, Throw,
-    Trace, Value, Vm, call,
+    DeferGc, EmbedderCell, Gc, GcRefCell, GcWeak, MarkedVec, NativeFunction, OwnedExecutionContext, Realm,
+    RecordedCell, Throw, Trace, Value, Vm, call,
 };
 
 use crate::bindings::event_target::{CppEventTarget, EventListenerListChanged, WeakCppEventTarget};
@@ -24,9 +24,10 @@ use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::dom_event_listener::DomEventListener;
 use crate::dom::event::Event;
 use crate::dom::event_target::remove_an_event_listener_of_aborted_signal;
-use crate::fetch::fetch_method::FetchedBodies;
+use crate::fetch::fetch_method::{AbortOfFetchCall, FetchedBodies};
 use crate::html::close_watcher::CloseWatcher;
 use crate::snapshot::prelude::*;
+use crate::streams::readable_stream::ReadableStream;
 
 #[derive(Clone, Trace, Snapshot)]
 pub(crate) enum AbortAlgorithm {
@@ -80,6 +81,15 @@ impl AbortAlgorithm {
             }
             Self::DestroyCloseWatcher(DestroyCloseWatcher { close_watcher }) => close_watcher.get().is_none(),
             Self::AbortFetchedBodies(AbortFetchedBodies { bodies }) => bodies.are_over(),
+        }
+    }
+
+    /// Whether a loaded page has the algorithm again from the record of what it is about.
+    fn is_made_again(&self) -> bool {
+        match self {
+            Self::Steps(steps) => steps.are_made_again(),
+            Self::AbortFetchedBodies(_) => true,
+            Self::Rust(_) | Self::RemoveEventListener(_) | Self::DestroyCloseWatcher(_) => false,
         }
     }
 }
@@ -258,6 +268,37 @@ impl AbortSignal {
         this.abort_algorithms.borrow_mut(vm).push((id, abort_algorithm));
         Self::update_whether_source_signals_keep_this_alive(this, vm);
         Some(id)
+    }
+
+    /// The streams of the bodies that the abort steps of fetch() calls act on, with the numbers of the steps.
+    pub(crate) fn streams_that_fetches_abort(&self, _: &DeferGc<'_>) -> Vec<(u64, [Option<Ref<ReadableStream>>; 2])> {
+        let algorithms = self.abort_algorithms.borrow();
+        let streams = algorithms.iter().filter_map(|(id, algorithm)| match algorithm {
+            AbortAlgorithm::Steps(steps) => Some((*id, steps.downcast::<AbortOfFetchCall>()?.body_streams())),
+            AbortAlgorithm::AbortFetchedBodies(AbortFetchedBodies { bodies }) => Some((*id, bodies.body_streams())),
+            _ => None,
+        });
+        streams.collect()
+    }
+
+    pub(crate) fn fetched_bodies_of_snapshot(&self, id: u64) -> Option<Gc<EmbedderCell<FetchedBodies>>> {
+        let algorithms = self.abort_algorithms.borrow();
+        algorithms.iter().find_map(|(other_id, algorithm)| match algorithm {
+            AbortAlgorithm::AbortFetchedBodies(AbortFetchedBodies { bodies }) if *other_id == id => Some(*bodies),
+            _ => None,
+        })
+    }
+
+    /// Puts an algorithm of a page snapshot where it was among the others.
+    pub(crate) fn add_abort_algorithm_of_snapshot(this: Ref<Self>, vm: &Vm, id: u64, algorithm: AbortAlgorithm) {
+        {
+            let mut algorithms = this.abort_algorithms.borrow_mut(vm);
+            let index = algorithms.partition_point(|(other_id, _)| *other_id <= id);
+            algorithms.insert(index, (id, algorithm));
+        }
+        this.next_abort_algorithm_id
+            .set(this.next_abort_algorithm_id.get().max(id));
+        Self::update_whether_source_signals_keep_this_alive(this, vm);
     }
 
     // https://dom.spec.whatwg.org/#abortsignal-remove
@@ -538,8 +579,9 @@ pub(crate) struct SavedAbortSignal {
     event_target: CppEventTarget,
     #[snapshot("abort reason")]
     abort_reason: StoredValue,
+    /// With the numbers that say in which order they were added.
     #[snapshot("abort algorithms")]
-    abort_algorithms: Vec<AbortAlgorithm>,
+    abort_algorithms: Vec<(u64, AbortAlgorithm)>,
     #[snapshot("source signals")]
     source_signals: Vec<Ref<AbortSignal>>,
     #[snapshot("dependent signals")]
@@ -567,12 +609,12 @@ impl SavedInterface for AbortSignal {
         } = self;
         // NB: What acts on something that died does nothing.
         let abort_algorithms = abort_algorithms.borrow();
-        let algorithms = abort_algorithms.iter().map(|(_, algorithm)| algorithm);
-        let algorithms = algorithms.filter(|algorithm| !algorithm.is_dead()).cloned().collect();
+        let is_written = |algorithm: &AbortAlgorithm| !algorithm.is_dead() && !algorithm.is_made_again();
+        let algorithms = abort_algorithms.iter().filter(|(_, algorithm)| is_written(algorithm));
         SavedAbortSignal {
             event_target: event_target.clone(),
             abort_reason: abort_reason.get(),
-            abort_algorithms: algorithms,
+            abort_algorithms: algorithms.cloned().collect(),
             source_signals: source_signals.borrow().clone(),
             dependent_signals: dependent_signals.borrow().iter().filter_map(GcWeak::get).collect(),
             dependent: dependent.get(),
@@ -581,7 +623,10 @@ impl SavedInterface for AbortSignal {
 
     fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
         let vm = loader.vm();
-        let algorithms: Vec<(u64, AbortAlgorithm)> = (0..).zip(saved.abort_algorithms).collect();
+        let algorithms = saved.abort_algorithms;
+        if !algorithms.is_sorted_by(|(id, _), (next_id, _)| id < next_id) {
+            return Err(Refusal::damaged("abort algorithms are not in their order"));
+        }
         let dependent_signals = saved
             .dependent_signals
             .into_iter()
@@ -590,7 +635,7 @@ impl SavedInterface for AbortSignal {
             event_target: saved.event_target,
             abort_reason: RecordedCell::new(saved.abort_reason),
             live_abort_algorithms_after_pruning: Cell::new(0),
-            next_abort_algorithm_id: Cell::new(algorithms.len() as u64),
+            next_abort_algorithm_id: Cell::new(algorithms.last().map_or(0, |(id, _)| *id)),
             abort_algorithms: GcRefCell::new(algorithms),
             source_signals: GcRefCell::new(saved.source_signals),
             dependent_signals: RefCell::new(dependent_signals.collect()),

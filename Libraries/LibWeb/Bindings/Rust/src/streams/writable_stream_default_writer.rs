@@ -14,6 +14,7 @@ use crate::bindings::promise::exception_value;
 use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
 use crate::bindings::{Exception, WebIdlResult};
+use crate::snapshot::prelude::*;
 use crate::streams::writable_stream::{
     AnyWritableStream, WritableStream, WritableStreamState, set_up_writable_stream_default_writer,
     writable_stream_abort, writable_stream_add_write_request, writable_stream_close,
@@ -446,3 +447,9 @@ pub(crate) fn writable_stream_default_writer_write(
         promise
     })
 }
+
+saved_by_its_fields!(WritableStreamDefaultWriter as SavedWritableStreamDefaultWriter {
+    closed_promise: RecordedCell<Option<StoredPromise>> = "[[closedPromise]]",
+    ready_promise: RecordedCell<Option<StoredPromise>> = "[[readyPromise]]",
+    stream: RecordedCell<Option<Ref<WritableStream>>> = "[[stream]]",
+});

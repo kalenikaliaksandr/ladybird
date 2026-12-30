@@ -79,25 +79,38 @@ enum ShutdownSteps {
 }
 
 /// The state of a pipe, https://streams.spec.whatwg.org/#ref-for-in-parallel
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 pub(crate) struct PipeTo {
+    #[snapshot("promise")]
     promise: StoredPromise,
+    #[snapshot("source")]
     source: Ref<ReadableStream>,
+    #[snapshot("dest")]
     destination: Ref<WritableStream>,
+    #[snapshot("reader")]
     reader: Ref<ReadableStreamDefaultReader>,
+    #[snapshot("writer")]
     writer: Ref<WritableStreamDefaultWriter>,
+    #[snapshot("signal")]
     signal: GcRefCell<Option<Ref<AbortSignal>>>,
     #[gc(untraced)]
+    #[snapshot("number of abortAlgorithm")]
     signal_algorithm_id: Cell<Option<u64>>,
+    #[snapshot("last write")]
     last_write_promise: RecordedCell<Option<StoredPromise>>,
+    #[snapshot("chunks read but not yet written")]
     unwritten_chunks: GcRefCell<VecDeque<StoredValue>>,
     #[gc(untraced)]
+    #[snapshot("preventClose")]
     prevent_close: bool,
     #[gc(untraced)]
+    #[snapshot("preventAbort")]
     prevent_abort: bool,
     #[gc(untraced)]
+    #[snapshot("preventCancel")]
     prevent_cancel: bool,
     // https://streams.spec.whatwg.org/#readable-stream-pipe-to: shuttingDown
+    #[snapshot("shuttingDown")]
     shutting_down: Cell<bool>,
 }
 
@@ -146,7 +159,7 @@ impl PipeTo {
     }
 
     // abortAlgorithm
-    fn abort_algorithm(this: PipeToRef, vm: &Vm, signal: &AbortSignal) {
+    pub(crate) fn abort_algorithm(this: PipeToRef, vm: &Vm, signal: &AbortSignal) {
         with_temporary_execution_context_and_callbacks(this.promise.realm(), || {
             // 1. Let error be signal’s abort reason.
             let error = signal.reason().raw();

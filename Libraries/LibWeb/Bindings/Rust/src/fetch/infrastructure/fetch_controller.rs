@@ -11,7 +11,7 @@ use libjs_rust::api::{Gc, Realm, Root, Trace, Value, Vm};
 use crate::bindings::Exception;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, WeakCppCell, cpp_class};
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
-use crate::bindings::promise::{exception_value, pending_steps, run_pending_steps};
+use crate::bindings::promise::{exception_value, pending_stop_steps, run_pending_steps};
 use crate::html::structured_serialize::cpp::IPCSerializationRecord;
 use crate::html::structured_serialize::exports::structured_serialize_to_ipc_writer;
 
@@ -51,6 +51,7 @@ impl FetchProgress {
     const HAS_STARTED_REQUEST: u8 = 1 << 1;
     const REQUIRES_NETWORK: u8 = 1 << 2;
     const WAITS_FOR_PRELOADED_RESPONSE: u8 = 1 << 3;
+    const IS_UNDER_WAY: u8 = 1 << 4;
 
     const fn has(self, bit: u8) -> bool {
         self.0 & bit != 0
@@ -72,6 +73,10 @@ impl PartialEq for CppFetchController {
 pub(crate) struct WeakCppFetchController(WeakCppCell);
 
 impl WeakCppFetchController {
+    pub(crate) fn of_nothing() -> Self {
+        Self(WeakCppCell::of_nothing())
+    }
+
     pub(crate) fn new(vm: &Vm, controller: &CppFetchController) -> Self {
         Self(WeakCppCell::new(vm, &controller.0))
     }
@@ -163,7 +168,7 @@ impl CppFetchController {
 
     /// Sets the steps to run, once, if the fetch is stopped.
     pub(crate) fn set_stop_steps<C: Trace + Clone + 'static>(&self, vm: &Vm, captures: C, steps: fn(&Vm, C)) {
-        let cell = pending_steps(vm, captures, steps);
+        let cell = pending_stop_steps(vm, captures, steps);
         // SAFETY: The fetch controller and the cell are live.
         unsafe { web_fetch_controller_set_stop_steps(self.as_ptr(), cell, run_pending_steps) };
     }
@@ -209,6 +214,11 @@ impl CppFetchController {
     fn progress(&self) -> FetchProgress {
         // SAFETY: The fetch controller is live.
         unsafe { web_fetch_controller_progress(self.as_ptr()) }
+    }
+
+    /// Whether the fetch may still bring something: it has started, and neither ended nor been stopped.
+    pub(crate) fn is_under_way(&self) -> bool {
+        self.progress().has(FetchProgress::IS_UNDER_WAY)
     }
 
     /// Whether the controller's state is "ongoing", https://fetch.spec.whatwg.org/#fetch-controller-state

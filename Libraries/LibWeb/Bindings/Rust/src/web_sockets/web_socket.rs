@@ -39,6 +39,7 @@ use crate::dom::event::EventInit;
 use crate::file_api::blob::{Blob, BlobPart};
 use crate::html::close_event::{CloseEvent, CloseEventInit};
 use crate::html::message_event::{MessageEvent, MessageEventInit};
+use crate::snapshot::prelude::*;
 
 unsafe extern "C" {
     /// A new connection cell of the WebSocket, which C++ keeps in the WebSocket's stead.
@@ -108,6 +109,10 @@ pub(crate) struct WebSocket {
     // https://websockets.spec.whatwg.org/#make-disappear
     #[gc(untraced)]
     has_disappeared: Cell<bool>,
+
+    /// The subprotocol in use of a connection that a page snapshot does not have.
+    #[gc(untraced)]
+    protocol_of_lost_connection: RefCell<Utf16String>,
 }
 
 impl Wrappable for WebSocket {
@@ -186,6 +191,7 @@ impl WebSocket {
             binary_type: Cell::new(BinaryType::Blob),
             buffered_amount: Cell::new(0),
             has_disappeared: Cell::new(false),
+            protocol_of_lost_connection: RefCell::default(),
         });
         // SAFETY: The WebSocket is live, and C++ returns a live cell.
         let connection = unsafe { CppCell::from_raw(web_web_socket_create_connection(cell_into_abi(web_socket))) };
@@ -356,11 +362,15 @@ impl WebSocket {
 
     // https://websockets.spec.whatwg.org/#dom-websocket-protocol
     pub(crate) fn protocol(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
+        Ok(self.protocol_in_use())
+    }
+
+    fn protocol_in_use(&self) -> Utf16String {
         if !self.has_connection() {
-            return Ok(Utf16String::default());
+            return self.protocol_of_lost_connection.borrow().clone();
         }
         // SAFETY: The connection is live, and C++ passes the reference to the string to the caller.
-        Ok(unsafe { Utf16String::from_raw_owned(web_web_socket_subprotocol_in_use(self.connection())) })
+        unsafe { Utf16String::from_raw_owned(web_web_socket_subprotocol_in_use(self.connection())) }
     }
 
     // https://websockets.spec.whatwg.org/#dom-websocket-binarytype
@@ -443,7 +453,8 @@ impl WebSocket {
         //     message.
         let is_open = state == ReadyState::Open;
         let send = |bytes: &[u8], is_text: bool| -> u64 {
-            if is_open {
+            // NB: A connection that a page snapshot does not have fails as soon as the page goes on.
+            if is_open && self.has_connection() {
                 // SAFETY: The connection is live, and the bytes are lent for the call, which runs no script.
                 unsafe { web_web_socket_send(self.connection(), ak::Span::new(bytes), is_text) };
             }
@@ -782,4 +793,110 @@ pub extern "C" fn web_web_socket_on_close(web_socket: &InterfaceCell, code: u16,
     // SAFETY: C++ passes the reference to the string.
     let reason = unsafe { Utf16String::from_raw_owned(reason) };
     WebSocket::on_close(web_socket.object::<WebSocket>(), vm, code, reason, was_clean);
+}
+
+named_values!(BinaryType {
+    BinaryType::Blob => "blob",
+    BinaryType::Arraybuffer => "arraybuffer",
+});
+named_values!(ReadyState {
+    ReadyState::Connecting => "CONNECTING",
+    ReadyState::Open => "OPEN",
+    ReadyState::Closing => "CLOSING",
+    ReadyState::Closed => "CLOSED",
+});
+
+/// https://websockets.spec.whatwg.org/#websocket, without its connection
+#[derive(Snapshot)]
+pub(crate) struct SavedWebSocket {
+    #[snapshot("event target")]
+    event_target: CppEventTarget,
+    #[snapshot("url")]
+    url: SavedUrl,
+    #[snapshot("ready state")]
+    ready_state: ReadyState,
+    #[snapshot("binary type")]
+    binary_type: BinaryType,
+    #[snapshot("buffered amount")]
+    buffered_amount: u64,
+    #[snapshot("protocol in use")]
+    protocol: Utf16String,
+}
+
+impl WebSocket {
+    pub(crate) fn is_kept_alive_by_its_connection(&self) -> bool {
+        self.should_be_kept_alive()
+    }
+
+    /// Tells script that the connection is gone. The loaded page never had it.
+    fn lose_connection(this: Ref<Self>, vm: &Vm) {
+        const ABNORMAL_CLOSURE: u16 = 1006;
+        match this.ready_state.get() {
+            ReadyState::Connecting | ReadyState::Open => Self::on_error(this, vm),
+            ReadyState::Closing => {}
+            ReadyState::Closed => return,
+        }
+        Self::on_close(this, vm, ABNORMAL_CLOSURE, Utf16String::default(), false);
+    }
+}
+
+impl SavedInterface for WebSocket {
+    type Saved = SavedWebSocket;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            event_target,
+            // NB: That of the record.
+            realm: _,
+            connection: _,
+            url,
+            ready_state,
+            binary_type,
+            buffered_amount,
+            has_disappeared,
+            protocol_of_lost_connection: _,
+        } = self;
+        if has_disappeared.get() {
+            writer.refuse("a WebSocket whose document is gone");
+        }
+        let hears_of_its_end = event_target.has_event_listener("close") || event_target.has_event_listener("error");
+        if !matches!(ready_state.get(), ReadyState::Closed) && !hears_of_its_end {
+            writer.refuse("a WebSocket whose end nobody listens for");
+        }
+        SavedWebSocket {
+            event_target: event_target.clone(),
+            url: SavedUrl(url.get().expect("The constructor sets the URL").clone()),
+            ready_state: ready_state.get(),
+            binary_type: binary_type.get(),
+            buffered_amount: buffered_amount.get(),
+            protocol: self.protocol_in_use(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            event_target: saved.event_target,
+            realm: loader.realm(),
+            connection: RecordedOnceCell::new(),
+            url: OnceCell::from(saved.url.0),
+            ready_state: Cell::new(saved.ready_state),
+            binary_type: Cell::new(saved.binary_type),
+            buffered_amount: Cell::new(saved.buffered_amount),
+            has_disappeared: Cell::new(false),
+            protocol_of_lost_connection: RefCell::new(saved.protocol),
+        })
+    }
+
+    fn after_load(this: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        // SAFETY: The WebSocket is live, and C++ returns a live cell.
+        let connection = unsafe { CppCell::from_raw(web_web_socket_create_connection(cell_into_abi(this))) };
+        this.connection.get_or_init(|| connection);
+        WEB_SOCKETS.with_borrow_mut(|web_sockets| web_sockets.add(loader.vm(), this));
+        after_insertion(loader, Stage::Observers, move |loader| {
+            this.update_pending_activity();
+            Self::lose_connection(this, loader.vm());
+            Ok(())
+        });
+        Ok(())
+    }
 }

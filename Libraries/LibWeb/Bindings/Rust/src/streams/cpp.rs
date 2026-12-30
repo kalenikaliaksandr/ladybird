@@ -15,6 +15,7 @@ use crate::bindings::conversions::BufferSource;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::promise::promise_from_abi;
 use crate::bindings::world::StoredPromise;
+use crate::snapshot::prelude::*;
 use crate::webidl::dom_exception::AnyDOMException;
 
 unsafe extern "C" {
@@ -162,3 +163,7 @@ impl CppSteps {
         unsafe { web_streams_call_steps(self.0.as_ptr()) };
     }
 }
+
+refused_field!(CppPromiseAlgorithm, "a stream whose algorithm the engine has");
+refused_field!(CppReadRequest, "a stream that the engine reads");
+refused_field!(CppSteps, "steps of the engine that wait for the end of a stream");

@@ -18,7 +18,8 @@ use crate::bindings::interface::Ref;
 use crate::bindings::interface::Wrappable;
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
-use crate::encoding::text_decoder::TextDecoderOptions;
+use crate::encoding::text_decoder::{SavedDecoder, TextDecoderOptions};
+use crate::snapshot::prelude::*;
 use crate::streams::generic_transform_stream::{TransformSteps, create_and_set_up};
 use crate::streams::readable_stream::ReadableStream;
 use crate::streams::transform_stream::TransformStream;
@@ -138,7 +139,7 @@ impl TextDecoderStream {
 
 /// The decoder of a TextDecoderStream, with its I/O queue, which the algorithms of the stream's transform run on.
 #[derive(Trace)]
-struct Decoder {
+pub(crate) struct Decoder {
     #[gc(untraced)]
     decoder: RefCell<StreamingDecoder>,
 }
@@ -216,5 +217,68 @@ impl TransformSteps for Decoder {
         // NB: The decoder's I/O queue holds no more bytes, so the decoder decodes the end of the input.
         let output = self.decoder.borrow_mut().decode(&[], false).map_err(decoding_failed)?;
         enqueue_output_chunk(cx, transform, &output)
+    }
+}
+
+impl SnapshotField for Decoder {
+    fn wire() -> Wire {
+        SavedDecoder::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        SavedDecoder::of(writer, &self.decoder.borrow()).write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        Ok(Self {
+            decoder: RefCell::new(SavedDecoder::read(loader, wire)?.to_decoder()?),
+        })
+    }
+}
+
+/// https://encoding.spec.whatwg.org/#interface-textdecoderstream
+#[derive(Snapshot)]
+pub(crate) struct SavedTextDecoderStream {
+    #[snapshot("encoding")]
+    encoding: Utf16String,
+    #[snapshot("is fatal")]
+    fatal: bool,
+    #[snapshot("ignore BOM")]
+    ignore_bom: bool,
+    #[snapshot("transform")]
+    transform: Ref<TransformStream>,
+}
+
+impl SavedInterface for TextDecoderStream {
+    type Saved = SavedTextDecoderStream;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            encoding,
+            fatal,
+            ignore_bom,
+            transform,
+        } = self;
+        SavedTextDecoderStream {
+            encoding: Utf16String::from_ascii(encoding.name().as_bytes()),
+            fatal: *fatal,
+            ignore_bom: *ignore_bom,
+            transform: *transform,
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let encoding = encoding_for_label(saved.encoding.as_units());
+        Ok(Self {
+            encoding: encoding.ok_or_else(|| Refusal::unknown_choice("encoding", &to_utf8(&saved.encoding)))?,
+            fatal: saved.fatal,
+            ignore_bom: saved.ignore_bom,
+            transform: saved.transform,
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
+        Ok(())
     }
 }

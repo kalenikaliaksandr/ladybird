@@ -137,6 +137,16 @@ impl CallbackFunction {
     }
 }
 
+impl PromiseCallbackFunction {
+    pub(crate) fn data_for_snapshot(&self) -> &CallbackTypeData {
+        &self.0
+    }
+
+    pub(crate) fn from_snapshot(callback: CallbackFunction) -> Self {
+        Self(callback.0)
+    }
+}
+
 impl CallbackType {
     /// A new WebIDL::CallbackType of the object, with the callback context.
     fn create(vm: &Vm, callback: Gc<Object>, callback_context: &CppEnvironmentSettingsObject) -> Self {

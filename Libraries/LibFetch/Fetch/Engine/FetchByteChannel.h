@@ -116,6 +116,9 @@ public:
     // Returns up to limit bytes from the front of the buffer, removing none and granting no credit.
     [[nodiscard]] TakeResult peek_up_to(u64 limit);
 
+    // Lets the transport deliver until the channel buffers byte_count bytes, although nobody takes any.
+    void let_arrive(u64 byte_count);
+
     // A waiter fires once the channel buffers at least byte_count bytes, or ends.
     struct BufferedAtLeast {
         u64 byte_count;

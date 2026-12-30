@@ -7,6 +7,7 @@
 //! The File API, https://w3c.github.io/FileAPI/
 
 pub(crate) mod blob;
+pub(crate) mod blob_url_store;
 pub(crate) mod exports;
 pub(crate) mod file;
 pub(crate) mod file_list;

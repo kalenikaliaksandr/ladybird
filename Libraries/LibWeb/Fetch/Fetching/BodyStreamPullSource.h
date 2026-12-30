@@ -7,6 +7,7 @@
 #pragma once
 
 #include <AK/DistinctNumeric.h>
+#include <AK/Time.h>
 #include <LibCore/EventLoop.h>
 #include <LibFetch/Fetch/Engine/FetchByteChannel.h>
 #include <LibGC/Cell.h>
@@ -68,6 +69,10 @@ public:
     // before any byte is taken from the channel.
     void read_resource_header(Infrastructure::Body::ResourceHeaderCallback);
 
+    // What a page snapshot asks. It takes no bytes.
+    Engine::FetchByteChannel& channel_for_snapshot() { return *m_channel; }
+    AK::Duration age_for_snapshot() const { return MonotonicTime::now() - m_creation_time; }
+
 private:
     virtual void visit_edges(Visitor& visitor) override;
 
@@ -95,6 +100,7 @@ private:
     Optional<Engine::WakeTicket> m_resource_header_ticket;
     GC::Ptr<GC::Function<void(Core::ImmutableBytes, Infrastructure::Body::SniffOutcome)>> m_on_resource_header;
     bool m_has_taken_bytes { false };
+    MonotonicTime const m_creation_time { MonotonicTime::now() };
 
     // Once set, later pulls stay pending until the stream is cancelled.
     bool m_detached { false };

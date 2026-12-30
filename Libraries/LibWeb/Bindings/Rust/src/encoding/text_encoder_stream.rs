@@ -17,6 +17,7 @@ use crate::bindings::conversions::{create_uint8_array, to_dom_string};
 use crate::bindings::interface::Ref;
 use crate::bindings::interface::{Wrappable, with_temporary_execution_context};
 use crate::bindings::world::BrandedCallContext;
+use crate::snapshot::prelude::*;
 use crate::streams::generic_transform_stream::{TransformSteps, create_and_set_up};
 use crate::streams::readable_stream::ReadableStream;
 use crate::streams::transform_stream::TransformStream;
@@ -75,9 +76,10 @@ impl TextEncoderStream {
 
 /// The UTF-8 encoder of a TextEncoderStream, with its leading surrogate, which the algorithms of the stream's
 /// transform run on.
-#[derive(Trace)]
-struct Encoder {
+#[derive(Snapshot, Trace)]
+pub(crate) struct Encoder {
     // https://encoding.spec.whatwg.org/#textencoderstream-pending-high-surrogate
+    #[snapshot("leading surrogate")]
     leading_surrogate: Cell<Option<u16>>,
 }
 
@@ -201,3 +203,7 @@ impl TransformSteps for Encoder {
         Ok(())
     }
 }
+
+saved_by_its_fields!(TextEncoderStream as SavedTextEncoderStream {
+    transform: Ref<TransformStream> = "transform",
+});

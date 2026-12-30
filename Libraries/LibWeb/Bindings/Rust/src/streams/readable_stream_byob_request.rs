@@ -14,6 +14,7 @@ use crate::bindings::realm_data::is_of_another_world;
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::StoredValue;
 use crate::bindings::{Exception, WebIdlResult};
+use crate::snapshot::prelude::*;
 use crate::streams::readable_byte_stream_controller::{
     ReadableByteStreamController, readable_byte_stream_controller_respond,
     readable_byte_stream_controller_respond_with_new_view,
@@ -131,3 +132,8 @@ impl ReadableStreamBYOBRequest {
         readable_byte_stream_controller_respond_with_new_view(cx, controller, view)
     }
 }
+
+saved_by_its_fields!(ReadableStreamBYOBRequest as SavedReadableStreamBYOBRequest {
+    controller: RecordedCell<Option<Ref<ReadableByteStreamController>>> = "[[controller]]",
+    view: RecordedCell<Option<StoredValue>> = "[[view]]",
+});

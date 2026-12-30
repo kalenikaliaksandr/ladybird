@@ -7,9 +7,13 @@
 //! How the types of the bindings are written and read as parts of a record.
 
 use core::ptr::NonNull;
+
+use ak::Utf16String;
 use libgc_api::visitor::EdgeStores;
 use libjs_rust::api::snapshot::header;
-use libjs_rust::api::{CellHeader, Gc, Object, PromiseCapability, Realm, Trace, Visitor, wrappable_of};
+use libjs_rust::api::{
+    CellHeader, DeferGc, Gc, GcRefCell, Object, PromiseCapability, Realm, RecordedCell, Trace, Visitor, wrappable_of,
+};
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::node_ref::NodeRef;
 
@@ -19,8 +23,10 @@ use super::{
     Field, JsLoader, JsWriter, Loader, Refusal, SnapshotField, Stage, Wire, Writer, after_insertion, interfaces,
     is_cpp_cell, nodes, page_loader,
 };
-use crate::bindings::callback::{CallbackFunction, CallbackTypeData};
-use crate::bindings::conversions::{CppInterface, UsvString, WorldArrays, window_proxy_from_object};
+use crate::bindings::callback::{CallbackFunction, CallbackTypeData, PromiseCallbackFunction, TypedCallbackFunction};
+use crate::bindings::conversions::{
+    CppInterface, UsvString, WorldArrays, to_unrestricted_double, window_proxy_from_object,
+};
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
 use crate::bindings::event_target::{CppEventTarget, WeakCppEventTarget};
@@ -162,6 +168,145 @@ named_values!(ReferrerPolicy {
     ReferrerPolicy::StrictOriginWhenCrossOrigin => "strict-origin-when-cross-origin",
     ReferrerPolicy::UnsafeUrl => "unsafe-url",
 });
+
+/// The name of a value of an enumeration of another crate, which cannot have named_values!.
+pub(crate) fn name_in<T: Copy + PartialEq>(names: &[(T, &'static str)], value: T) -> Utf16String {
+    let name = names.iter().find(|(other, _)| *other == value);
+    // NB: The loader refuses a file with the empty name.
+    Utf16String::from_utf8(name.map_or("", |(_, name)| name))
+}
+
+pub(crate) fn value_in<T: Copy>(names: &[(T, &'static str)], name: &Utf16String) -> Result<T, Refusal> {
+    let name = super::to_utf8(name);
+    let value = names.iter().find(|(_, other)| *other == name);
+    value
+        .map(|(value, _)| *value)
+        .ok_or_else(|| Refusal::unknown_choice(core::any::type_name::<T>(), &name))
+}
+
+/// A part of a record that no file can have. It is there so that the types around it can be fields.
+macro_rules! refused_field {
+    ($type:ty, $what:literal) => {
+        impl $crate::snapshot::SnapshotField for $type {
+            fn wire() -> $crate::snapshot::Wire {
+                $crate::snapshot::Wire::Record(Vec::new())
+            }
+
+            fn write(&self, writer: &mut $crate::snapshot::Writer<'_>) {
+                writer.refuse($what);
+            }
+
+            fn read(
+                _: &mut $crate::snapshot::Loader<'_>,
+                _: &$crate::snapshot::Wire,
+            ) -> Result<Self, $crate::snapshot::Refusal> {
+                Err($crate::snapshot::Refusal::damaged(concat!("it has ", $what)))
+            }
+        }
+    };
+}
+
+pub(crate) use refused_field;
+
+/// An object of one of some interfaces, as a reference.
+macro_rules! object_of_one_of {
+    ($type:ident { $($variant:ident($interface:ty)),+ $(,)? }) => {
+        impl $crate::snapshot::SnapshotField for $type {
+            fn wire() -> $crate::snapshot::Wire {
+                $crate::snapshot::Wire::Reference
+            }
+
+            fn write(&self, writer: &mut $crate::snapshot::Writer<'_>) {
+                match self {
+                    $(Self::$variant(object) => writer.write_cell((*object).upcast()),)+
+                }
+            }
+
+            fn read(
+                loader: &mut $crate::snapshot::Loader<'_>,
+                _: &$crate::snapshot::Wire,
+            ) -> Result<Self, $crate::snapshot::Refusal> {
+                let cell = loader.read_cell()?;
+                $(if let Some(object) = cell.downcast::<libjs_rust::api::EmbedderCell<$crate::bindings::interface::Wrapped<$interface>>>() {
+                    return Ok(Self::$variant(object));
+                })+
+                Err($crate::snapshot::Refusal::damaged(concat!("something is no ", stringify!($type))))
+            }
+        }
+    };
+}
+
+pub(crate) use object_of_one_of;
+
+/// A field of an implementation, for a record that is made of a copy of it.
+pub(crate) trait CopyOfField {
+    fn copy_of_field(&self, _: &DeferGc<'_>) -> Self;
+}
+
+impl<T: Copy> CopyOfField for core::cell::Cell<T> {
+    fn copy_of_field(&self, _: &DeferGc<'_>) -> Self {
+        self.clone()
+    }
+}
+
+impl<T: Copy> CopyOfField for RecordedCell<T> {
+    fn copy_of_field(&self, _: &DeferGc<'_>) -> Self {
+        Self::new(self.get())
+    }
+}
+
+impl<T: Clone> CopyOfField for GcRefCell<T> {
+    fn copy_of_field(&self, _: &DeferGc<'_>) -> Self {
+        Self::new(self.borrow().clone())
+    }
+}
+
+impl<T: Clone> CopyOfField for core::cell::RefCell<T> {
+    fn copy_of_field(&self, _: &DeferGc<'_>) -> Self {
+        self.clone()
+    }
+}
+
+impl CopyOfField for f64 {
+    fn copy_of_field(&self, _: &DeferGc<'_>) -> Self {
+        *self
+    }
+}
+
+impl<T: Interface> CopyOfField for Ref<T> {
+    fn copy_of_field(&self, _: &DeferGc<'_>) -> Self {
+        *self
+    }
+}
+
+/// A callback function as its CallbackFunction.
+impl SnapshotField for PromiseCallbackFunction {
+    fn wire() -> Wire {
+        CallbackTypeData::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        self.data_for_snapshot().write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        CallbackFunction::read(loader, wire).map(Self::from_snapshot)
+    }
+}
+
+impl SnapshotField for TypedCallbackFunction<f64> {
+    fn wire() -> Wire {
+        CallbackTypeData::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        self.callback_for_snapshot().write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        CallbackFunction::read(loader, wire).map(|callback| Self::from_snapshot(callback, to_unrestricted_double))
+    }
+}
 
 /// A URL, as its serialization.
 pub(crate) struct SavedUrl(pub(crate) liburl_rust::Url);

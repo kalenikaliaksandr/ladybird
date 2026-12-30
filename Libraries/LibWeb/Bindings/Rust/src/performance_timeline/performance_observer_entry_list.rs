@@ -83,10 +83,8 @@ impl SnapshotField for PerformanceObserverEntryList {
     }
 
     fn write(&self, writer: &mut Writer<'_>) {
-        let Self { realm, entry_list } = self;
-        if *realm != writer.realm() {
-            writer.refuse("a PerformanceObserverEntryList of another window");
-        }
+        // NB: The realm is that of the record.
+        let Self { realm: _, entry_list } = self;
         entry_list.write(writer);
     }
 

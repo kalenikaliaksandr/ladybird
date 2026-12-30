@@ -35,6 +35,7 @@
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
+#include <LibWeb/FileAPI/BlobURLStore.h>
 #include <LibWeb/Geolocation/GeolocationPositionResult.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
@@ -197,6 +198,7 @@ PageClient::PageClient(PageHost& owner, Web::PageId id, Optional<Web::HTML::Cros
     , m_network_activity_observers(Web::HTML::surrounding_agent().network_activity_observers)
 {
     setup_palette();
+    Web::FileAPI::bring_back_blob_url_entry_in_the_user_agent_store = bring_back_blob_url_entry;
 
     // A hover of the render clock asks for its cursor on the Render thread, as the main thread does on its own: both
     // over the one connection, under the page cursor's lock.
@@ -2467,6 +2469,15 @@ Optional<Web::FileAPI::AddedBlobURLEntry> PageClient::page_did_add_blob_url_entr
         return {};
     }
     if (!response->url().has_value())
+        return {};
+    return Web::FileAPI::AddedBlobURLEntry { .url = response->take_url().release_value(), .token = response->token() };
+}
+
+Optional<Web::FileAPI::AddedBlobURLEntry> PageClient::bring_back_blob_url_entry(Web::HTML::EnvironmentSettingsObject& environment, Utf16String const& url, Web::FileAPI::SerializedBlobURLEntry const& entry)
+{
+    auto& page_client = as<PageClient>(environment.page().client());
+    auto response = page_client.client().send_sync_but_allow_failure<Messages::WebContentClient::DidBringBackBlobUrlEntry>(page_client.id(), environment.id(), url, entry);
+    if (!response || !response->url().has_value())
         return {};
     return Web::FileAPI::AddedBlobURLEntry { .url = response->take_url().release_value(), .token = response->token() };
 }

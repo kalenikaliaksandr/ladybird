@@ -6,7 +6,7 @@
 
 //! DecompressionStream, https://compression.spec.whatwg.org/#decompressionstream
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 
 use libcompress_rust::{Decompressed, Decompressor};
 use libjs_rust::api::{EmbedderClass, EmbedderValue, Trace, Value};
@@ -18,6 +18,7 @@ use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::compression::buffer_source_of_chunk;
 use crate::compression::compression_stream::CompressionFormat;
+use crate::snapshot::prelude::*;
 use crate::streams::generic_transform_stream::{TransformSteps, create_and_set_up};
 use crate::streams::readable_stream::ReadableStream;
 use crate::streams::transform_stream::TransformStream;
@@ -63,9 +64,13 @@ impl DecompressionStream {
 
 /// https://compression.spec.whatwg.org/#compression-context, which the algorithms of the stream's transform run on.
 #[derive(Trace)]
-struct DecompressionContext {
+pub(crate) struct DecompressionContext {
     #[gc(untraced)]
     decompressor: RefCell<Decompressor>,
+    #[gc(untraced)]
+    format: CompressionFormat,
+    /// Whether it was given a chunk, after which only the decompressor knows its state.
+    is_in_use: Cell<bool>,
 }
 
 static DECOMPRESSION_CONTEXT_CLASS: EmbedderClass<DecompressionContext> = EmbedderClass::new("DecompressionContext");
@@ -78,6 +83,8 @@ impl DecompressionContext {
     fn new(format: CompressionFormat) -> Self {
         Self {
             decompressor: RefCell::new(Decompressor::new(format.into())),
+            format,
+            is_in_use: Cell::new(false),
         }
     }
 
@@ -107,6 +114,7 @@ impl TransformSteps for DecompressionContext {
     ) -> WebIdlResult<()> {
         // 1. If chunk is not a BufferSource type, then throw a TypeError.
         let chunk = buffer_source_of_chunk(cx, chunk)?;
+        self.is_in_use.set(true);
 
         // 2. Let buffer be the result of decompressing chunk with ds's format and context. If this results in an error,
         //    then throw a TypeError.
@@ -165,3 +173,24 @@ impl TransformSteps for DecompressionContext {
         Ok(())
     }
 }
+
+impl SnapshotField for DecompressionContext {
+    fn wire() -> Wire {
+        CompressionFormat::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        if self.is_in_use.get() {
+            writer.refuse("DecompressionStream: one in the middle of its data");
+        }
+        self.format.write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        CompressionFormat::read(loader, wire).map(Self::new)
+    }
+}
+
+saved_by_its_fields!(DecompressionStream as SavedDecompressionStream {
+    transform: Ref<TransformStream> = "transform",
+});

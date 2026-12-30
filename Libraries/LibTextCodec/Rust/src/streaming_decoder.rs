@@ -20,7 +20,32 @@ pub struct StreamingDecoder {
     ignore_bom: bool,
     bom_seen: bool,
     is_in_stream: bool,
+    /// The last bytes of the input of a stream, for unread_end_of_stream().
+    last_bytes: Vec<u8>,
     decoder: Decoder,
+}
+
+/// As many bytes of a character as a UTF-8 decoder can keep.
+const LONGEST_UNFINISHED_UTF8_SEQUENCE: usize = 3;
+
+/// Whether the bytes start a character in UTF-8 and more have to follow, https://encoding.spec.whatwg.org/#utf-8-decoder
+fn is_unfinished_utf8_sequence(bytes: &[u8]) -> bool {
+    let Some((&lead, rest)) = bytes.split_first() else {
+        return false;
+    };
+    let (length, second) = match lead {
+        0xC2..=0xDF => (2, 0x80..=0xBF),
+        0xE0 => (3, 0xA0..=0xBF),
+        0xED => (3, 0x80..=0x9F),
+        0xE1..=0xEF => (3, 0x80..=0xBF),
+        0xF0 => (4, 0x90..=0xBF),
+        0xF1..=0xF3 => (4, 0x80..=0xBF),
+        0xF4 => (4, 0x80..=0x8F),
+        _ => return false,
+    };
+    bytes.len() < length
+        && rest.first().is_none_or(|byte| second.contains(byte))
+        && rest.iter().skip(1).all(|byte| (0x80..=0xBF).contains(byte))
 }
 
 impl StreamingDecoder {
@@ -31,6 +56,7 @@ impl StreamingDecoder {
             ignore_bom,
             bom_seen: false,
             is_in_stream: false,
+            last_bytes: Vec::new(),
             decoder: encoding.new_decoder_without_bom_handling(),
         }
     }
@@ -67,7 +93,35 @@ impl StreamingDecoder {
         if !input.is_empty() {
             self.bom_seen = true;
         }
+        self.is_in_stream = true;
+        self.last_bytes.clear();
         Some(input)
+    }
+
+    /// https://encoding.spec.whatwg.org/#textdecoder-bom-seen-flag
+    pub fn bom_seen(&self) -> bool {
+        self.bom_seen
+    }
+
+    /// The bytes of the stream that the decoder keeps until more of the input follows. None if that cannot be told from
+    /// the bytes that it was given last.
+    pub fn unread_end_of_stream(&self) -> Option<&[u8]> {
+        if !self.is_in_stream || self.encoding.is_single_byte() {
+            return Some(&[]);
+        }
+        if self.encoding != encoding_rs::UTF_8 {
+            return None;
+        }
+        let starts = 0..self.last_bytes.len();
+        let mut ends = starts.map(|start| &self.last_bytes[start..]);
+        Some(ends.find(|end| is_unfinished_utf8_sequence(end)).unwrap_or(&[]))
+    }
+
+    /// Goes on with a stream of which the decoder still has `unread_end`. Returns false if that is nothing to keep.
+    pub fn resume_stream(&mut self, bom_seen: bool, unread_end: &[u8]) -> bool {
+        let decoded = self.decode(unread_end, true);
+        self.bom_seen = bom_seen;
+        decoded.is_ok_and(|output| output.is_empty())
     }
 
     /// Decodes the next bytes of the input to UTF-16. Unless more of the input follows, the bytes are its end: the
@@ -79,6 +133,10 @@ impl StreamingDecoder {
             self.remove_bom_from_output(output);
         }
         self.is_in_stream = decoded.is_ok() && more_input_follows;
+        self.last_bytes
+            .extend_from_slice(&input[input.len().saturating_sub(LONGEST_UNFINISHED_UTF8_SEQUENCE)..]);
+        let surplus = self.last_bytes.len().saturating_sub(LONGEST_UNFINISHED_UTF8_SEQUENCE);
+        self.last_bytes.drain(..surplus);
         if !self.is_in_stream {
             self.start_over();
         }
@@ -105,6 +163,7 @@ impl StreamingDecoder {
         // NB: encoding_rs finishes a decoder for good once it has seen the end of its input.
         self.decoder = self.encoding.new_decoder_without_bom_handling();
         self.bom_seen = false;
+        self.last_bytes.clear();
     }
 
     fn decode_with_current_decoder(&mut self, input: &[u8], last: bool) -> Result<Vec<u16>, DecodingFailed> {

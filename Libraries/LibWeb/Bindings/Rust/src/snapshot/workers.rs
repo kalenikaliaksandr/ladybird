@@ -812,6 +812,7 @@ const PARTS_OF_WINDOWS_ONLY: &[&str] = &[
     "history.state",
     "media devices",
     "media session",
+    "requests for passkeys with conditional mediation",
     "storage areas",
 ];
 

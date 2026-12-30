@@ -7,7 +7,7 @@
 
 //! Headers, https://fetch.spec.whatwg.org/#headers-class
 
-use core::cell::{Cell, RefCell};
+use core::cell::{Cell, OnceCell, RefCell};
 use core::ops::Deref;
 use std::rc::Rc;
 
@@ -26,6 +26,7 @@ use crate::bindings::interface::{Ref, Wrappable, allocate, implementation_of};
 use crate::bindings::iterable::{IterationKind, PairIterable};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
+use crate::snapshot::prelude::*;
 
 /// The union (sequence<sequence<ByteString>> or record<ByteString, ByteString>) of Fetch/Headers.idl, whose members
 /// the bindings convert.
@@ -69,6 +70,18 @@ impl Guard {
     }
 }
 
+/// The header list of a Headers object, which a page snapshot shares with its request or response only once it has both.
+#[derive(Default)]
+struct SharedHeaderList(OnceCell<Rc<RefCell<HeaderList>>>);
+
+impl Deref for SharedHeaderList {
+    type Target = Rc<RefCell<HeaderList>>;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.get_or_init(Rc::default)
+    }
+}
+
 struct SortedHeaders {
     revision: HeaderListRevision,
     pairs: Rc<[(ByteString, ByteString)]>,
@@ -81,7 +94,7 @@ pub(crate) struct Headers {
     // A Headers object has an associated header list (a header list), which is initially empty.
     // NB: The request or the response whose header list it is shares it.
     #[gc(untraced)]
-    header_list: Rc<RefCell<HeaderList>>,
+    header_list: SharedHeaderList,
 
     #[gc(untraced)]
     sorted_headers: RefCell<Option<SortedHeaders>>,
@@ -99,7 +112,7 @@ impl Headers {
     /// A new Headers object whose header list is the header list and whose guard is the guard.
     pub(crate) fn create(vm: &Vm, header_list: Rc<RefCell<HeaderList>>, guard: Guard) -> Ref<Self> {
         allocate(vm, |_| Self {
-            header_list,
+            header_list: SharedHeaderList(OnceCell::from(header_list)),
             sorted_headers: RefCell::default(),
             guard: Cell::new(guard),
         })
@@ -119,7 +132,7 @@ impl Headers {
         // The new Headers(init) constructor steps are:
         // 1. Set this’s guard to "none".
         let headers = Self {
-            header_list: Rc::default(),
+            header_list: SharedHeaderList::default(),
             sorted_headers: RefCell::default(),
             guard: Cell::new(Guard::None),
         };
@@ -392,5 +405,114 @@ impl PairIterable for Headers {
             pairs: pairs.clone(),
         });
         pairs
+    }
+}
+
+named_values!(Guard {
+    Guard::Immutable => "immutable",
+    Guard::Request => "request",
+    Guard::RequestNoCors => "request-no-cors",
+    Guard::Response => "response",
+    Guard::None => "none",
+});
+
+/// https://fetch.spec.whatwg.org/#concept-header
+#[derive(Snapshot)]
+struct SavedHeader {
+    #[snapshot("name")]
+    name: SavedBytes,
+    #[snapshot("value")]
+    value: SavedBytes,
+}
+
+/// https://fetch.spec.whatwg.org/#concept-header-list
+pub(crate) struct SavedHeaderList(Vec<SavedHeader>);
+
+impl SavedHeaderList {
+    pub(crate) fn of(header_list: &HeaderList) -> Self {
+        let pairs = header_list.header_pairs();
+        let headers = pairs.map(|(name, value)| SavedHeader {
+            name: SavedBytes(name.to_vec()),
+            value: SavedBytes(value.to_vec()),
+        });
+        Self(headers.collect())
+    }
+
+    pub(crate) fn to_header_list(&self) -> Rc<RefCell<HeaderList>> {
+        let mut header_list = HeaderList::new();
+        for header in &self.0 {
+            header_list.append(Header::new(header.name.0.as_slice(), header.value.0.as_slice()));
+        }
+        Rc::new(RefCell::new(header_list))
+    }
+}
+
+impl SnapshotField for SavedHeaderList {
+    fn wire() -> Wire {
+        Vec::<SavedHeader>::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        self.0.write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        Vec::read(loader, wire).map(Self)
+    }
+}
+
+/// https://fetch.spec.whatwg.org/#headers-class
+#[derive(Snapshot)]
+pub(crate) struct SavedHeaders {
+    #[snapshot("header list")]
+    header_list: SavedHeaderList,
+    #[snapshot("guard")]
+    guard: Guard,
+}
+
+impl Headers {
+    /// Shares the header list of the request or the response of a page snapshot.
+    pub(crate) fn share_header_list(&self, header_list: &Rc<RefCell<HeaderList>>) -> Result<(), Refusal> {
+        self.header_list
+            .0
+            .set(header_list.clone())
+            .map_err(|_| Refusal::damaged("a Headers object has two header lists"))
+    }
+}
+
+impl SavedInterface for Headers {
+    type Saved = SavedHeaders;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            header_list,
+            sorted_headers: _,
+            guard,
+        } = self;
+        SavedHeaders {
+            header_list: SavedHeaderList::of(&header_list.borrow()),
+            guard: guard.get(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        page_loader(loader).fetch.header_lists.push_back(saved.header_list);
+        Ok(Self {
+            header_list: SharedHeaderList::default(),
+            sorted_headers: RefCell::default(),
+            guard: Cell::new(saved.guard),
+        })
+    }
+
+    fn after_load(this: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: This runs in the order of the records, as from_saved() did.
+        let header_list = page_loader(loader).fetch.header_lists.pop_front();
+        let header_list = header_list.ok_or_else(|| Refusal::damaged("a Headers object has no header list"))?;
+        after_insertion(loader, Stage::Elements, move |_| {
+            // NB: By now the request or the response that the object belongs to has shared its own.
+            this.header_list.0.get_or_init(|| header_list.to_header_list());
+            Ok(())
+        });
+        Ok(())
     }
 }

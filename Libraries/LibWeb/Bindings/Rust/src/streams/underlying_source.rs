@@ -15,6 +15,7 @@ use crate::bindings::callback::{CallbackFunction, PromiseCallbackFunction};
 use crate::bindings::conversions::FromJs;
 use crate::bindings::interface::{Ref, wrap};
 use crate::bindings::world::BrandedCallContext;
+use crate::snapshot::prelude::*;
 use crate::streams::readable_byte_stream_controller::ReadableByteStreamController;
 use crate::streams::readable_stream_default_controller::ReadableStreamDefaultController;
 
@@ -58,3 +59,8 @@ impl ReadableStreamController {
         })
     }
 }
+
+object_of_one_of!(ReadableStreamController {
+    ReadableStreamDefaultController(ReadableStreamDefaultController),
+    ReadableByteStreamController(ReadableByteStreamController),
+});

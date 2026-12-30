@@ -15,6 +15,7 @@ use libjs_rust::api::{Trace, Vm};
 use super::xml_http_request_event_target::XMLHttpRequestEventTarget;
 use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
+use crate::snapshot::prelude::*;
 
 // https://xhr.spec.whatwg.org/#xmlhttprequestupload
 #[derive(Trace)]
@@ -44,5 +45,34 @@ impl XMLHttpRequestUpload {
 
     pub(crate) fn event_target(&self) -> &CppEventTarget {
         self.target.event_target()
+    }
+}
+
+/// https://xhr.spec.whatwg.org/#xmlhttprequestupload
+#[derive(Snapshot)]
+pub(crate) struct SavedXMLHttpRequestUpload {
+    #[snapshot("event target")]
+    event_target: CppEventTarget,
+}
+
+impl SavedInterface for XMLHttpRequestUpload {
+    type Saved = SavedXMLHttpRequestUpload;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self { target } = self;
+        SavedXMLHttpRequestUpload {
+            event_target: target.event_target().clone(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            target: XMLHttpRequestEventTarget::of_snapshot(saved.event_target),
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Its XMLHttpRequest refers to it.
+        Ok(())
     }
 }

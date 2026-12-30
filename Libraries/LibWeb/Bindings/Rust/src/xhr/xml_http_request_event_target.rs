@@ -35,6 +35,10 @@ impl XMLHttpRequestEventTarget {
         }
     }
 
+    pub(crate) fn of_snapshot(event_target: CppEventTarget) -> Self {
+        Self { event_target }
+    }
+
     pub(crate) fn event_target(&self) -> &CppEventTarget {
         &self.event_target
     }

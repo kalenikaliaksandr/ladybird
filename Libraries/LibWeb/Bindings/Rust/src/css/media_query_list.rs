@@ -194,18 +194,16 @@ pub(crate) struct SavedMediaQueryList {
 impl SavedInterface for MediaQueryList {
     type Saved = SavedMediaQueryList;
 
-    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
         let Self {
             event_target,
-            realm,
+            // NB: That of the record.
+            realm: _,
             document: _,
             media,
             matches,
             has_changed_state,
         } = self;
-        if *realm != writer.realm() {
-            writer.refuse("a MediaQueryList of another document");
-        }
         SavedMediaQueryList {
             event_target: event_target.clone(),
             media: media.media_text(),

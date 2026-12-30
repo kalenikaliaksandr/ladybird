@@ -13,7 +13,7 @@ use core::ffi::c_void;
 use libjs_rust::api::NAMES;
 use libjs_rust::api::native_steps::PromiseSteps;
 use libjs_rust::api::{
-    Array, Gc, IteratorHint, IteratorRecord, MarkedVec, Object, Realm, RecordedCell, Trace, Value, Vm, call,
+    Array, DeferGc, Gc, IteratorHint, IteratorRecord, MarkedVec, Object, Realm, RecordedCell, Trace, Value, Vm, call,
     get_iterator, iterator_complete, iterator_next, iterator_value,
 };
 
@@ -26,6 +26,7 @@ use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue};
 use crate::bindings::{Exception, MustNotThrow, WebIdlResult};
 use crate::dom::abort_signal::AbortSignal;
+use crate::fetch::fetch_method::SavedAbortStepsOfFetch;
 use crate::snapshot::prelude::*;
 use crate::streams::algorithms::{CancelAlgorithm, PullAlgorithm, SizeAlgorithm, StartAlgorithm};
 use crate::streams::cross_realm_transform::{
@@ -33,7 +34,7 @@ use crate::streams::cross_realm_transform::{
     set_up_cross_realm_transform_writable,
 };
 use crate::streams::queuing_strategy::{QueuingStrategy, extract_high_water_mark, extract_size_algorithm};
-use crate::streams::read_request::{ReadIntoRequest, ReadRequest};
+use crate::streams::read_request::{ChunkIsFor, ReadIntoRequest, ReadRequest};
 use crate::streams::readable_byte_stream_controller::{
     ReadableByteStreamController, readable_byte_stream_controller_close, readable_byte_stream_controller_enqueue,
     readable_byte_stream_controller_enqueue_native_bytes, readable_byte_stream_controller_error,
@@ -1516,5 +1517,117 @@ pub(crate) struct SourceCancelSettled;
 impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for SourceCancelSettled {
     fn fulfilled(self, _: &BrandedCallContext<'p>, _: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
         Ok(world::Value::UNDEFINED)
+    }
+}
+
+named_values!(ReadableStreamState {
+    ReadableStreamState::Readable => "readable",
+    ReadableStreamState::Closed => "closed",
+    ReadableStreamState::Errored => "errored",
+});
+
+/// https://streams.spec.whatwg.org/#rs-internal-slots
+#[derive(Snapshot, Trace)]
+pub(crate) struct SavedReadableStream {
+    #[snapshot("realm")]
+    realm: Gc<Realm>,
+    #[snapshot("[[controller]]")]
+    controller: Option<ReadableStreamController>,
+    #[snapshot("[[Detached]]")]
+    detached: bool,
+    #[snapshot("[[disturbed]]")]
+    disturbed: bool,
+    #[snapshot("[[reader]]")]
+    reader: Option<ReadableStreamReader>,
+    #[gc(untraced)]
+    #[snapshot("[[state]]")]
+    state: ReadableStreamState,
+    #[snapshot("[[storedError]]")]
+    stored_error: StoredValue,
+    #[snapshot("abort steps of fetch()")]
+    abort_steps_of_fetch: Vec<SavedAbortStepsOfFetch>,
+}
+
+impl ReadableStream {
+    /// For whom the next chunk of the stream is, if somebody waits for one.
+    pub(crate) fn next_chunk_is_for(&self) -> Option<ChunkIsFor> {
+        if self.state() != ReadableStreamState::Readable {
+            return None;
+        }
+        match self.reader()? {
+            ReadableStreamReader::ReadableStreamDefaultReader(reader) => reader.next_chunk_is_for(),
+            ReadableStreamReader::ReadableStreamBYOBReader(reader) => {
+                (!reader.read_into_requests_is_empty()).then_some(ChunkIsFor::Script)
+            }
+        }
+    }
+
+    /// Whether the chunks of the stream are those of a response's body.
+    fn has_source_in_the_network(&self) -> bool {
+        match self.controller() {
+            Some(ReadableStreamController::ReadableByteStreamController(controller)) => {
+                controller.has_source_in_the_network()
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The streams from which script waits for something that the network brings, which keeps them alive although script may
+/// have no way to them.
+pub(crate) fn streams_that_the_network_keeps(_: &DeferGc<'_>, realm: Gc<Realm>) -> Vec<Ref<ReadableStream>> {
+    let mut streams = Vec::new();
+    for_each_object(|stream: Ref<ReadableStream>| {
+        if stream.realm() == realm
+            && stream.next_chunk_is_for() == Some(ChunkIsFor::Script)
+            && stream.has_source_in_the_network()
+        {
+            streams.push(stream);
+        }
+    });
+    streams
+}
+
+impl SavedInterface for ReadableStream {
+    type Saved = SavedReadableStream;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            realm,
+            controller,
+            detached,
+            disturbed,
+            reader,
+            state,
+            stored_error,
+        } = self;
+        SavedReadableStream {
+            realm: realm.get(),
+            controller: controller.get(),
+            detached: detached.get(),
+            disturbed: disturbed.get(),
+            reader: reader.get(),
+            state: state.get(),
+            stored_error: stored_error.get(),
+            abort_steps_of_fetch: SavedAbortStepsOfFetch::of_stream(writer, self),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        SavedAbortStepsOfFetch::remember(loader, saved.abort_steps_of_fetch);
+        Ok(Self {
+            realm: RecordedCell::new(saved.realm),
+            controller: RecordedCell::new(saved.controller),
+            detached: Cell::new(saved.detached),
+            disturbed: Cell::new(saved.disturbed),
+            reader: RecordedCell::new(saved.reader),
+            state: Cell::new(saved.state),
+            stored_error: RecordedCell::new(saved.stored_error),
+        })
+    }
+
+    fn after_load(this: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        SavedAbortStepsOfFetch::restore_for_next_stream(loader, this);
+        Ok(())
     }
 }

@@ -96,6 +96,14 @@ Messages::WebContentClient::DidAddBlobUrlEntryResponse WebContentClient::did_add
     return { {}, 0 };
 }
 
+Messages::WebContentClient::DidBringBackBlobUrlEntryResponse WebContentClient::did_bring_back_blob_url_entry(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Utf16String url, Web::FileAPI::SerializedBlobURLEntry entry)
+{
+    if (auto* page = this->page(page_id))
+        return page->did_bring_back_blob_url_entry(move(environment_id), move(url), move(entry));
+
+    return { {}, 0 };
+}
+
 void WebContentClient::did_remove_blob_url_entries(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Vector<Utf16String> urls)
 {
     if (auto* page = this->page(page_id)) {

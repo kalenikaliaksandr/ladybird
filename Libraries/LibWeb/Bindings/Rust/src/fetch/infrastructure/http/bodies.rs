@@ -15,6 +15,7 @@ use crate::bindings::interface::{Ref, cell_from_abi, cell_into_abi};
 use crate::bindings::promise::{pending_steps, run_pending_steps};
 use crate::bindings::world::with_call_context;
 use crate::file_api::blob::AnyBlob;
+use crate::snapshot::prelude::*;
 use crate::streams::algorithms::FlushAlgorithm;
 use crate::streams::readable_stream::ReadableStream;
 use crate::streams::transform_stream::TransformStream;
@@ -29,6 +30,11 @@ unsafe extern "C" {
         steps: unsafe extern "C" fn(*mut c_void),
     );
     fn web_fetch_body_stream(body: *mut c_void) -> *mut c_void;
+    fn web_fetch_body_lend_source(
+        body: *mut c_void,
+        bytes: *mut c_void,
+        on_bytes: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u8>),
+    ) -> bool;
     fn web_fetch_body_has_source(body: *mut c_void) -> bool;
     fn web_fetch_body_create_with_stream(body: *mut c_void, stream: *mut c_void) -> *mut c_void;
     fn web_fetch_body_clone(settings_object: *mut c_void, body: *mut c_void) -> *mut c_void;
@@ -47,9 +53,39 @@ pub(crate) enum BodySource<'a> {
     Blob(&'a AnyBlob),
 }
 
+/// Appends bytes that LibWeb lends for the call to the Vec<u8> of the caller.
+///
+/// # Safety
+///
+/// `bytes` must be a Vec<u8> that nothing else uses.
+pub(crate) unsafe extern "C" fn append_bytes(bytes: *mut c_void, lent: ak::Span<'_, u8>) {
+    // SAFETY: Guaranteed by the caller.
+    unsafe { (*bytes.cast::<Vec<u8>>()).extend_from_slice(lent.as_slice()) };
+}
+
 /// https://fetch.spec.whatwg.org/#concept-body
 #[derive(Clone, Trace)]
 pub(crate) struct CppBody(CppCell);
+
+/// https://fetch.spec.whatwg.org/#concept-body
+#[derive(Snapshot, Trace)]
+pub(crate) struct SavedBody {
+    #[snapshot("stream")]
+    stream: Ref<ReadableStream>,
+    #[gc(untraced)]
+    #[snapshot("source")]
+    source: Option<SavedBytes>,
+    #[snapshot("length")]
+    length: Option<u64>,
+}
+
+impl SavedBody {
+    pub(crate) fn to_body(&self) -> CppBody {
+        let source = self.source.as_ref();
+        let source = source.map(|bytes| BodySource::ByteSequence(Cow::Borrowed(&bytes.0)));
+        CppBody::create(self.stream, source.as_ref(), self.length)
+    }
+}
 
 impl CppBody {
     /// # Safety
@@ -87,6 +123,17 @@ impl CppBody {
     pub(crate) fn stream(&self) -> Ref<ReadableStream> {
         // SAFETY: The body is live, and LibWeb returns its live stream.
         unsafe { cell_from_abi(web_fetch_body_stream(self.as_ptr())) }
+    }
+
+    pub(crate) fn to_saved(&self) -> SavedBody {
+        let mut source = Vec::new();
+        // SAFETY: The body is live, and LibWeb lends the bytes for the call.
+        let has_source = unsafe { web_fetch_body_lend_source(self.as_ptr(), (&raw mut source).cast(), append_bytes) };
+        SavedBody {
+            stream: self.stream(),
+            source: has_source.then_some(SavedBytes(source)),
+            length: self.length(),
+        }
     }
 
     /// https://fetch.spec.whatwg.org/#concept-body-source

@@ -10,6 +10,7 @@
 use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
+use core::time::Duration;
 
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, Realm, Trace, Value, Visitor, Vm};
 
@@ -24,13 +25,15 @@ use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, StoredPromise};
 use crate::bindings::{Exception, MustNotThrow};
 use crate::fetch::infrastructure::fetch_controller::CppFetchController;
-use crate::fetch::infrastructure::http::bodies::CppBody;
+use crate::fetch::infrastructure::http::bodies::{CppBody, append_bytes};
 use crate::fetch::infrastructure::http::requests::CppRequest;
 use crate::fetch::infrastructure::http::response_view::CppResponseView;
 use crate::fetch::infrastructure::http::responses::{BodyBytes, ImmutableBytes};
+use crate::snapshot::prelude::*;
 use crate::streams::algorithms::{CancelAlgorithm, FlushAlgorithm, PullAlgorithm};
 use crate::streams::cpp::{CppPromiseAlgorithm, CppSteps};
 use crate::streams::read_request::ReadRequest;
+use crate::streams::readable_byte_stream_controller::EndOfTransmission;
 use crate::streams::readable_stream::{ReadableStream, ReadableStreamReader, is_readable_stream_locked};
 use crate::streams::readable_stream_default_reader::{
     ReadableStreamDefaultReader, readable_stream_default_reader_read,
@@ -45,6 +48,16 @@ unsafe extern "C" {
     /// Cancels the reading of a Fetch::Fetching::BodyStreamPullSource, and returns the fetch controller that its
     /// cancelAlgorithm aborts, or null.
     fn web_fetch_body_stream_pull_source_cancel(pull_source: *mut c_void) -> *mut c_void;
+    fn web_fetch_body_stream_pull_source_state_for_snapshot(
+        pull_source: *mut c_void,
+        age_in_milliseconds: &mut u64,
+    ) -> u8;
+    fn web_fetch_body_stream_pull_source_lend_bytes(
+        pull_source: *mut c_void,
+        bytes: *mut c_void,
+        on_bytes: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u8>),
+    );
+    fn web_fetch_body_stream_pull_source_let_arrive(pull_source: *mut c_void, byte_count: u64);
 
     /// Returns the fetch controller.
     fn web_fetch_fetch(
@@ -385,11 +398,57 @@ pub unsafe extern "C" fn web_fetch_create_body_stream(realm: NonNull<c_void>) ->
     cell_into_abi(allocate(Vm::of_this_thread(), |_| ReadableStream::new(realm)))
 }
 
+/// How long a request that is under way holds a page snapshot up. An older one is a stream or a long poll, whose
+/// connection the page loses.
+pub(crate) const AGE_OF_REQUEST_THAT_IS_LOST: Duration = Duration::from_secs(10);
+
+/// How much of a body that nobody reads is fetched for a page snapshot.
+const MOST_BYTES_TO_WAIT_FOR: u64 = 8 << 20;
+
 /// The source of the chunks of the body stream of an HTTP-network fetch, a Fetch::Fetching::BodyStreamPullSource.
 #[derive(Clone, Trace)]
 pub(crate) struct CppBodyStreamPullSource(CppCell);
 
+refused_field!(CppBodyStreamPullSource, "a stream whose bytes come from the network");
+
 impl CppBodyStreamPullSource {
+    /// The bytes that the stream does not have yet, if there are any, and how the transmission ended.
+    pub(crate) fn rest_for_snapshot(&self, writer: &mut Writer<'_>) -> (Option<Vec<u8>>, EndOfTransmission) {
+        let mut age = 0;
+        // SAFETY: The cell is a live BodyStreamPullSource, and the age outlives the call.
+        let state = unsafe { web_fetch_body_stream_pull_source_state_for_snapshot(self.0.as_ptr(), &mut age) };
+        match state {
+            // The channel is open.
+            0 => {
+                if Duration::from_millis(age) < AGE_OF_REQUEST_THAT_IS_LOST {
+                    // NB: A body that nobody reads only arrives as far as there is room for it.
+                    // SAFETY: As above.
+                    unsafe { web_fetch_body_stream_pull_source_let_arrive(self.0.as_ptr(), MOST_BYTES_TO_WAIT_FOR) };
+                    writer.refuse("a response body that is still arriving");
+                }
+                (None, EndOfTransmission::Lost)
+            }
+            // The channel is closed.
+            1 => {
+                let mut bytes = Vec::new();
+                // SAFETY: As above, and LibWeb lends the bytes for the call.
+                unsafe {
+                    web_fetch_body_stream_pull_source_lend_bytes(
+                        self.0.as_ptr(),
+                        (&raw mut bytes).cast(),
+                        append_bytes,
+                    );
+                }
+                ((!bytes.is_empty()).then_some(bytes), EndOfTransmission::DoneNormally)
+            }
+            // It failed, was canceled or belongs to another process, which the stream hears of in a moment.
+            _ => {
+                writer.refuse("a response body that is still arriving, and will not be complete");
+                (None, EndOfTransmission::Lost)
+            }
+        }
+    }
+
     /// The cancelAlgorithm of the stream, given reason.
     pub(crate) fn cancel_algorithm(&self, cx: &BrandedCallContext<'_>, reason: Value) -> StoredPromise {
         // SAFETY: The cell is a live BodyStreamPullSource, which returns a live fetch controller or null.
@@ -447,6 +506,11 @@ impl EmbedderValue for ResponseBodyForwarding {
 }
 
 impl ResponseBodyForwarding {
+    /// The stream whose chunks are forwarded.
+    pub(crate) fn source(&self) -> Option<Ref<ReadableStream>> {
+        self.reader.generic().stream()
+    }
+
     /// The pullAlgorithm of the destination, which reads one chunk of the source into it.
     pub(crate) fn pull_algorithm(this: Gc<EmbedderCell<Self>>, cx: &BrandedCallContext<'_>) -> StoredPromise {
         let promise = StoredPromise::create(cx.vm(), cx.realm());

@@ -11,6 +11,7 @@ use libjs_rust::api::{CellHeader, EmbedderCell, EmbedderValue, Gc, Object, Realm
 use libweb_rust::dom::page_snapshot::is_loading_a_page;
 
 use super::groups::GROUPS;
+use super::leftovers::{class_of_embedder_cell, for_each_cell};
 use super::{
     JsLoader, JsWriter, Kind, KindByHand, Loader, Refusal, SnapshotField, Wire, Writer, is_cpp_cell, name_of_cell,
 };
@@ -57,6 +58,60 @@ pub(crate) trait SavedInterface: Interface {
     /// object that forgets this is deaf, and nothing says so.
     fn after_load(this: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal>;
 }
+
+/// Says that the fields of the implementation of an interface are its state, each by the name of the standard.
+macro_rules! saved_by_its_fields {
+    (
+        $(#[$attribute:meta])*
+        $interface:ident as $saved:ident {
+            $($(#[$attribute_of_field:meta])* $field:ident: $type:ty = $name:tt),+ $(,)?
+        }
+        $(refused if $refusal:expr)?
+    ) => {
+        #[derive($crate::snapshot::Snapshot)]
+        $(#[$attribute])*
+        pub(crate) struct $saved {
+            $($(#[$attribute_of_field])*
+            #[snapshot($name)]
+            $field: $type,)+
+        }
+
+        impl $crate::snapshot::interfaces::SavedInterface for $interface {
+            type Saved = $saved;
+
+            fn to_saved(&self, writer: &mut $crate::snapshot::Writer<'_>) -> Self::Saved {
+                $(
+                    let refusal: fn(&Self) -> Option<&'static str> = $refusal;
+                    if let Some(what) = refusal(self) {
+                        writer.refuse(what);
+                    }
+                )?
+                let Self { $($field),+ } = self;
+                $saved {
+                    $($field: $crate::snapshot::fields::CopyOfField::copy_of_field($field, writer.defer_gc()),)+
+                }
+            }
+
+            fn from_saved(
+                saved: Self::Saved,
+                _: &mut $crate::snapshot::Loader<'_>,
+            ) -> Result<Self, $crate::snapshot::Refusal> {
+                let $saved { $($field),+ } = saved;
+                Ok(Self { $($field),+ })
+            }
+
+            fn after_load(
+                _: $crate::bindings::interface::Ref<Self>,
+                _: &mut $crate::snapshot::Loader<'_>,
+            ) -> Result<(), $crate::snapshot::Refusal> {
+                // NB: Nothing else knows of a new one.
+                Ok(())
+            }
+        }
+    };
+}
+
+pub(crate) use saved_by_its_fields;
 
 impl<T: SavedInterface> SnapshotField for Wrapped<T> {
     fn wire() -> Wire {
@@ -204,4 +259,19 @@ pub(super) fn wrap_cell(vm: &Vm, realm: Gc<Realm>, cell: Gc<CellHeader>) -> Opti
 
 pub(crate) fn is_of_interface<T: Interface>(cell: Gc<CellHeader>) -> bool {
     core::ptr::eq(<EmbedderCell<Wrapped<T>> as GcCell>::CLASS, class_of(cell))
+}
+
+/// Runs the callback for each live cell of a class.
+pub(crate) fn for_each_embedder_cell<T: EmbedderValue>(mut callback: impl FnMut(Gc<EmbedderCell<T>>)) {
+    for_each_cell(&mut |cell| {
+        if class_of_embedder_cell(cell).is_some_and(|class| core::ptr::eq(class, <EmbedderCell<T> as GcCell>::CLASS)) {
+            // SAFETY: The cell is of the class.
+            callback(unsafe { cell.cast_unchecked() });
+        }
+    });
+}
+
+/// Runs the callback for each live object of an interface.
+pub(crate) fn for_each_object<T: Interface>(callback: impl FnMut(Ref<T>)) {
+    for_each_embedder_cell::<Wrapped<T>>(callback);
 }

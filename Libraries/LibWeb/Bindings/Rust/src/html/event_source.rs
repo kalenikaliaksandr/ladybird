@@ -22,7 +22,9 @@ use liburl_rust::url::ExcludeFragment;
 use libwebcommon_rust::fetch::mime::extract_mime_type;
 
 use crate::bindings::conversions::UsvString;
-use crate::bindings::environment_settings_object::{relevant_settings_object, settings_object_of_realm};
+use crate::bindings::environment_settings_object::{
+    CppEnvironmentSettingsObject, relevant_settings_object, settings_object_of_realm,
+};
 use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{Ref, Wrappable, Wrapped, allocate};
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
@@ -41,6 +43,7 @@ use crate::html::fetch_client::FetchClient;
 use crate::html::fetching::create_a_potential_cors_request;
 use crate::html::message_event::{MessageEvent, MessageEventInit};
 use crate::platform::timer::CppTimer;
+use crate::snapshot::prelude::*;
 
 /// The processBodyChunk, the processEndOfBody and the processBodyError with which an EventSource reads the body of
 /// its response.
@@ -50,6 +53,10 @@ struct ResponseBodySteps {
 }
 
 impl ProcessBodyIncrementally for ResponseBodySteps {
+    fn belong_to_object_of_script(&self) -> bool {
+        true
+    }
+
     fn process_body_chunk(&self, vm: &Vm, bytes: &[u8]) {
         EventSource::process_body_chunk(self.event_source, vm, bytes);
     }
@@ -276,14 +283,38 @@ impl EventSource {
         let url_record = ev.url.get_or_init(|| url_record);
 
         // 6. Let corsAttributeState be Anonymous.
-        let mut cors_attribute_state = CORSSettingAttribute::Anonymous;
-
         // 7. If the value of eventSourceInitDict's withCredentials member is true, then set corsAttributeState to Use Credentials
         //    and set ev's withCredentials attribute to true.
-        if event_source_init_dict.with_credentials {
-            cors_attribute_state = CORSSettingAttribute::UseCredentials;
-            ev.with_credentials.set(true);
-        }
+        ev.with_credentials.set(event_source_init_dict.with_credentials);
+
+        // NB: These are steps 8 to 12.
+        let request = Self::create_request(url_record, ev.with_credentials.get(), settings);
+
+        // 13. Set ev's request to request.
+        let request = ev.request.get_or_init(|| request);
+
+        // 14. Let processEventSourceEndOfBody given response res be the following step: if res is not a network error, then
+        //     reestablish the connection.
+        // NB: See process_event_source_end_of_body().
+
+        // 15. Fetch request, with processResponseEndOfBody set to processEventSourceEndOfBody and processResponse set to the
+        //     following steps given response res:
+        // NB: See process_response().
+        Self::fetch(ev, request);
+        EVENT_SOURCES.with_borrow_mut(|event_sources| event_sources.add(vm, ev));
+        ev.update_pending_activity();
+
+        // 16. Return ev.
+        Ok(ev)
+    }
+
+    /// The request of an event source with the URL and withCredentials attribute, of the settings object.
+    fn create_request(url_record: &Url, with_credentials: bool, settings: CppEnvironmentSettingsObject) -> CppRequest {
+        let cors_attribute_state = if with_credentials {
+            CORSSettingAttribute::UseCredentials
+        } else {
+            CORSSettingAttribute::Anonymous
+        };
 
         // 8. Let request be the result of creating a potential-CORS request given urlRecord, the empty string, and
         //    corsAttributeState.
@@ -303,24 +334,7 @@ impl EventSource {
 
         // 12. Set request's initiator type to "other".
         request.initiator_type = Some(InitiatorType::Other);
-        let request = materialize(&request);
-
-        // 13. Set ev's request to request.
-        let request = ev.request.get_or_init(|| request);
-
-        // 14. Let processEventSourceEndOfBody given response res be the following step: if res is not a network error, then
-        //     reestablish the connection.
-        // NB: See process_event_source_end_of_body().
-
-        // 15. Fetch request, with processResponseEndOfBody set to processEventSourceEndOfBody and processResponse set to the
-        //     following steps given response res:
-        // NB: See process_response().
-        Self::fetch(ev, request);
-        EVENT_SOURCES.with_borrow_mut(|event_sources| event_sources.add(vm, ev));
-        ev.update_pending_activity();
-
-        // 16. Return ev.
-        Ok(ev)
+        materialize(&request)
     }
 
     fn fetch(this: Ref<Self>, request: &CppRequest) {
@@ -788,5 +802,128 @@ impl libjs_rust::api::native_steps::OnceSteps for ReconnectEventSource {
                 EventSource::fetch(this, request);
             },
         );
+    }
+}
+
+named_values!(ReadyState {
+    ReadyState::Connecting => "CONNECTING",
+    ReadyState::Open => "OPEN",
+    ReadyState::Closed => "CLOSED",
+});
+
+/// https://html.spec.whatwg.org/multipage/server-sent-events.html#eventsource, without its connection
+#[derive(Snapshot)]
+pub(crate) struct SavedEventSource {
+    #[snapshot("event target")]
+    event_target: CppEventTarget,
+    #[snapshot("url")]
+    url: SavedUrl,
+    #[snapshot("withCredentials")]
+    with_credentials: bool,
+    #[snapshot("readyState")]
+    ready_state: ReadyState,
+    #[snapshot("reconnection time")]
+    reconnection_time_in_milliseconds: u64,
+    #[snapshot("last event ID string")]
+    last_event_id: Utf16String,
+    /// If it waits to reestablish the connection, and has said so already.
+    #[snapshot("rest of the delay before it reestablishes the connection")]
+    rest_of_delay_in_milliseconds: Option<u64>,
+}
+
+impl EventSource {
+    pub(crate) fn is_kept_alive_by_its_connection(&self) -> bool {
+        self.ready_state.get() != ReadyState::Closed
+    }
+}
+
+impl SavedInterface for EventSource {
+    type Saved = SavedEventSource;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            event_target,
+            // NB: That of the record.
+            realm: _,
+            url,
+            // NB: The next connection sets it.
+            final_url_origin: _,
+            // NB: It follows from the URL and withCredentials.
+            request: _,
+            reconnection_time,
+            last_event_id,
+            // NB: An event that is not complete is discarded with its connection.
+            event_type: _,
+            data: _,
+            last_event_id_buffer: _,
+            with_credentials,
+            ready_state,
+            pending_data: _,
+            is_start_of_stream: _,
+            last_was_cr: _,
+            end_of_delay,
+            fetch_controller,
+            reconnection_timer: _,
+        } = self;
+        let fetch_controller = fetch_controller.borrow();
+        if let Some(fetch_controller) = &*fetch_controller {
+            page_writer(writer).fetch.know_fetch_of(fetch_controller);
+        }
+        let is_fetching = fetch_controller.as_ref().is_some_and(CppFetchController::is_under_way);
+        let rest_of_delay = end_of_delay
+            .get()
+            .filter(|_| !is_fetching && ready_state.get() == ReadyState::Connecting);
+        let as_milliseconds = |duration: Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        SavedEventSource {
+            event_target: event_target.clone(),
+            url: SavedUrl(url.get().expect("The constructor sets the URL").clone()),
+            with_credentials: with_credentials.get(),
+            ready_state: ready_state.get(),
+            reconnection_time_in_milliseconds: as_milliseconds(reconnection_time.get()),
+            last_event_id: Utf16String::from_utf8(&last_event_id.borrow()),
+            rest_of_delay_in_milliseconds: rest_of_delay
+                .map(|end| as_milliseconds(end.saturating_duration_since(Instant::now()))),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let settings = relevant_settings_object(loader.realm().global_object());
+        let request = Self::create_request(&saved.url.0, saved.with_credentials, settings);
+        let rest_of_delay = saved.rest_of_delay_in_milliseconds.map(Duration::from_millis);
+        Ok(Self {
+            event_target: saved.event_target,
+            realm: loader.realm(),
+            url: OnceCell::from(saved.url.0),
+            final_url_origin: RefCell::new(None),
+            request: OnceCell::from(request),
+            reconnection_time: Cell::new(Duration::from_millis(saved.reconnection_time_in_milliseconds)),
+            last_event_id: RefCell::new(to_utf8(&saved.last_event_id)),
+            event_type: RefCell::new(String::new()),
+            data: RefCell::new(String::new()),
+            last_event_id_buffer: RefCell::new(String::new()),
+            with_credentials: Cell::new(saved.with_credentials),
+            ready_state: Cell::new(saved.ready_state),
+            pending_data: RefCell::new(Vec::new()),
+            is_start_of_stream: Cell::new(true),
+            last_was_cr: Cell::new(false),
+            end_of_delay: Cell::new(rest_of_delay.and_then(|rest| Instant::now().checked_add(rest))),
+            fetch_controller: GcRefCell::new(None),
+            reconnection_timer: GcRefCell::new(None),
+        })
+    }
+
+    fn after_load(this: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        EVENT_SOURCES.with_borrow_mut(|event_sources| event_sources.add(loader.vm(), this));
+        after_insertion(loader, Stage::Observers, move |loader| {
+            this.update_pending_activity();
+            if this.end_of_delay.get().is_some() {
+                Self::start_the_reconnection_timer(this, loader.vm());
+            } else {
+                // NB: The connection is lost, as with a network error, unless it was closed.
+                Self::reestablish_the_connection(this, loader.vm());
+            }
+            Ok(())
+        });
+        Ok(())
     }
 }

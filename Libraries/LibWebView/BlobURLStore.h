@@ -42,6 +42,8 @@ public:
     Web::FileAPI::AddedBlobURLEntry add_an_entry(Web::FileAPI::SerializedBlobURLEntry, URL::Origin const& settings_origin, BlobURLEntryOwner added_by, AddedByLocalFileContent = AddedByLocalFileContent::No, String content_script_precursor = {});
     Vector<ParkedBlobURL> entries_added_by(BlobURLEntryOwner const&) const;
     ErrorOr<void> put_back(ParkedBlobURL, BlobURLEntryOwner);
+    // As add_an_entry(), for an entry of a page that a snapshot brings back, which had a URL. Null if no such entry can have it.
+    Optional<Web::FileAPI::AddedBlobURLEntry> bring_back_an_entry(Utf16String url, Web::FileAPI::SerializedBlobURLEntry, URL::Origin const& settings_origin, BlobURLEntryOwner added_by, AddedByLocalFileContent, String content_script_precursor);
     void remove_entries(Vector<Utf16String> const& urls, URL::Origin const& environment_origin, BlobURLEntryOwner const& removed_by);
     void remove_entries_added_by(BlobURLEntryOwner const&);
     void remove_entries_added_by(Vector<Utf16String> const& urls, BlobURLEntryOwner const&);
@@ -59,6 +61,8 @@ public:
     void release(URL::BlobURLEntry::Token);
 
 private:
+    Web::FileAPI::AddedBlobURLEntry add_an_entry_with_url(Utf16String url, Web::FileAPI::SerializedBlobURLEntry, URL::Origin const& settings_origin, BlobURLEntryOwner added_by, AddedByLocalFileContent, String content_script_precursor);
+
     struct Entry {
         Web::FileAPI::SerializedBlobURLEntry entry;
         BlobURLEntryOwner added_by;

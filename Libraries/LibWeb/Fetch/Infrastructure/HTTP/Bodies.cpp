@@ -25,6 +25,7 @@ bool web_fetch_body_length(Body*, u64* out_length);
 void web_fetch_body_sniff_bytes(Body const*, ReadonlyBytes& out_bytes);
 void web_fetch_body_wait_for_sniff_bytes(Body*, DOM::Document&, GC::Cell&, void (*steps)(GC::Cell*));
 Streams::ReadableStream* web_fetch_body_stream(Body*);
+bool web_fetch_body_lend_source(Body*, void* bytes, void (*on_bytes)(void* bytes, ReadonlyBytes));
 Body* web_fetch_body_create(Streams::ReadableStream*, FileAPI::Blob* blob_source, ReadonlyBytes const* byte_sequence_source, bool has_length, u64 length);
 
 // Defined in Bindings/Rust/src/fetch/body_init.rs.
@@ -222,11 +223,20 @@ void web_fetch_body_sniff_bytes(Body const* body, ReadonlyBytes& out_bytes)
     out_bytes = body->sniff_bytes_if_available()->bytes;
 }
 
-void web_fetch_body_wait_for_sniff_bytes(Body* body, GC::Cell& cell, void (*steps)(GC::Cell*))
+void web_fetch_body_wait_for_sniff_bytes(Body* body, DOM::Document& document, GC::Cell& cell, void (*steps)(GC::Cell*))
 {
-    body->wait_for_sniff_bytes(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { cell }, steps), [](auto& cell, auto& steps, Body::SniffBytes) {
+    body->wait_for_sniff_bytes(document, GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { cell }, steps), [](auto& cell, auto& steps, Body::SniffBytes) {
         steps(cell.ptr());
     }));
+}
+
+// Lends the bytes of the source, or returns false if it is null.
+bool web_fetch_body_lend_source(Body* body, void* bytes, void (*on_bytes)(void* bytes, ReadonlyBytes))
+{
+    if (!body->source().has_value())
+        return false;
+    on_bytes(bytes, body->source()->bytes());
+    return true;
 }
 
 Streams::ReadableStream* web_fetch_body_stream(Body* body)

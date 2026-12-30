@@ -435,6 +435,9 @@ private:
 
     void setup_palette();
     ConnectionFromClient& client() const;
+
+    // FIXME: This belongs into the PageClient of LibWeb, beside page_did_add_blob_url_entry().
+    static Optional<Web::FileAPI::AddedBlobURLEntry> bring_back_blob_url_entry(Web::HTML::EnvironmentSettingsObject&, Utf16String const& url, Web::FileAPI::SerializedBlobURLEntry const&);
     void send_dom_mutation(Web::DOM::Node const& target, WebView::Mutation mutation);
     Optional<u64> prepare_text_fragment_generation(GC::Ptr<Web::DOM::Range>);
 

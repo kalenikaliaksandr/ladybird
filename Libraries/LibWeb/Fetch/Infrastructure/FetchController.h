@@ -62,6 +62,8 @@ public:
     // Whether the fetch's engine is done with it, by when all of its body has arrived, so that there is nothing left to
     // stop. The body of a response that a service worker made can still arrive then, and an abort cancels it.
     [[nodiscard]] bool has_nothing_to_stop() const { return m_fetch_ended && !m_handle_fetch_cancel_steps; }
+    // Whether the fetch may still bring something.
+    [[nodiscard]] bool is_under_way() const { return m_control_block->is_ongoing() && !m_fetch_ended && (m_started_fetch.has_value() || m_waits_for_preloaded_response); }
     // Forgets how to cancel the body, as script has read all of it. Returns whether the fetch's engine is done as well: it
     // can still be sending the body of the request.
     bool did_read_body_to_end()

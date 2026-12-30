@@ -373,3 +373,11 @@ impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for T
         Err(Exception::Thrown(Throw::new(reason.raw())))
     }
 }
+
+saved_by_its_fields!(TransformStreamDefaultController as SavedTransformStreamDefaultController {
+    cancel_algorithm: GcRefCell<Option<CancelAlgorithm>> = "[[cancelAlgorithm]]",
+    finish_promise: RecordedCell<Option<StoredPromise>> = "[[finishPromise]]",
+    flush_algorithm: GcRefCell<Option<FlushAlgorithm>> = "[[flushAlgorithm]]",
+    transform_algorithm: GcRefCell<Option<TransformAlgorithm>> = "[[transformAlgorithm]]",
+    stream: RecordedCell<Option<Ref<TransformStream>>> = "[[stream]]",
+});

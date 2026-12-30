@@ -114,6 +114,9 @@ fn state_of(writer: &Writer<'_>, cell: Gc<CellHeader>, name: &str) -> Option<Str
             if page.event_targets_of_windows.contains(&core::ptr::from_ref(target)) {
                 return None;
             }
+            if owner.is_some_and(super::fetch::hears_nothing_any_more) {
+                return None;
+            }
             let owner = owner.map(name_of_cell);
             return Some(format!(
                 "listeners of a {} that nothing else refers to",
@@ -151,7 +154,7 @@ pub(super) fn objects_kept_by_standards(_: &DeferGc<'_>) -> Vec<Gc<CellHeader>> 
     cells
 }
 
-fn class_of_embedder_cell(cell: Gc<CellHeader>) -> Option<&'static Class> {
+pub(super) fn class_of_embedder_cell(cell: Gc<CellHeader>) -> Option<&'static Class> {
     if super::is_cpp_cell(cell) || nodes::as_node(cell).is_some() {
         return None;
     }

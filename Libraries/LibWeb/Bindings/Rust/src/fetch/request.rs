@@ -14,7 +14,7 @@ use std::rc::Rc;
 use ak::Utf16String;
 use libfetch_rust::infrastructure::http::request::{
     CredentialsMode, Destination, InitiatorType, Mode, Priority, RedirectMode, Referrer, RequestOrigin,
-    TraversableForUserPrompts,
+    RequestPolicyContainer, ResponseTainting, ServiceWorkersMode, TraversableForUserPrompts,
 };
 use libhttp_rust::cache::CacheMode;
 use libhttp_rust::header_list::HeaderListView;
@@ -35,10 +35,11 @@ use crate::dom::abort_signal::AbortSignal;
 use crate::fetch::body::{self, ConsumeBodyType};
 use crate::fetch::body_init::{BodyInit, extract_body};
 use crate::fetch::fetch_method;
-use crate::fetch::headers::{Guard, Headers, HeadersInit, isomorphic_encode};
-use crate::fetch::infrastructure::http::bodies::CppBody;
+use crate::fetch::headers::{Guard, Headers, HeadersInit, SavedHeaderList, isomorphic_encode};
+use crate::fetch::infrastructure::http::bodies::{CppBody, SavedBody};
 use crate::fetch::infrastructure::http::requests::{InfrastructureRequest, describe};
 use crate::html::fetch_client::FetchClient;
+use crate::snapshot::prelude::*;
 use crate::streams::readable_stream::ReadableStream;
 
 /// Declares an enumeration of Fetch/Request.idl, whose values cross to LibWeb as their index.
@@ -255,6 +256,14 @@ impl RequestPriority {
             Self::High => Priority::High,
             Self::Low => Priority::Low,
             Self::Auto => Priority::Auto,
+        }
+    }
+
+    fn from_record(priority: Priority) -> Self {
+        match priority {
+            Priority::High => Self::High,
+            Priority::Low => Self::Low,
+            Priority::Auto => Self::Auto,
         }
     }
 }
@@ -1090,4 +1099,251 @@ pub unsafe extern "C" fn web_rust_fetch_request_create(
         )
     };
     cell_into_abi(Request::create(vm, request, Guard::from_abi(guard), signal))
+}
+
+named_values!(RequestMode {
+    RequestMode::Navigate => "navigate",
+    RequestMode::SameOrigin => "same-origin",
+    RequestMode::NoCors => "no-cors",
+    RequestMode::Cors => "cors",
+});
+named_values!(RequestCache {
+    RequestCache::Default => "default",
+    RequestCache::NoStore => "no-store",
+    RequestCache::Reload => "reload",
+    RequestCache::NoCache => "no-cache",
+    RequestCache::ForceCache => "force-cache",
+    RequestCache::OnlyIfCached => "only-if-cached",
+});
+named_values!(RequestRedirect {
+    RequestRedirect::Follow => "follow",
+    RequestRedirect::Error => "error",
+    RequestRedirect::Manual => "manual",
+});
+
+/// https://fetch.spec.whatwg.org/#concept-request-referrer
+#[derive(Snapshot)]
+enum SavedReferrer {
+    #[snapshot("no-referrer")]
+    NoReferrer,
+    #[snapshot("client")]
+    Client,
+    #[snapshot("URL")]
+    Url { url: SavedUrl },
+}
+
+/// https://fetch.spec.whatwg.org/#request-class, with what a request that script made can have.
+#[derive(Snapshot)]
+pub(crate) struct SavedRequest {
+    #[snapshot("method")]
+    method: SavedBytes,
+    #[snapshot("URL list")]
+    url_list: Vec<SavedUrl>,
+    #[snapshot("header list")]
+    header_list: SavedHeaderList,
+    #[snapshot("unsafe-request flag")]
+    unsafe_request: bool,
+    #[snapshot("body")]
+    body: Option<SavedBody>,
+    #[snapshot("has a client")]
+    has_client: bool,
+    #[snapshot("traversable for user prompts is \"client\"")]
+    traversable_for_user_prompts_is_client: bool,
+    #[snapshot("keepalive")]
+    keepalive: bool,
+    #[snapshot("initiator type is \"fetch\"")]
+    initiator_type_is_fetch: bool,
+    #[snapshot("priority")]
+    priority: RequestPriority,
+    #[snapshot("referrer")]
+    referrer: SavedReferrer,
+    #[snapshot("referrer policy")]
+    referrer_policy: ReferrerPolicy,
+    #[snapshot("mode")]
+    mode: RequestMode,
+    #[snapshot("use-CORS-preflight flag")]
+    use_cors_preflight: bool,
+    #[snapshot("credentials mode")]
+    credentials_mode: RequestCredentials,
+    #[snapshot("cache mode")]
+    cache_mode: RequestCache,
+    #[snapshot("redirect mode")]
+    redirect_mode: RequestRedirect,
+    #[snapshot("integrity metadata")]
+    integrity_metadata: Utf16String,
+    #[snapshot("reload-navigation flag")]
+    reload_navigation: bool,
+    #[snapshot("history-navigation flag")]
+    history_navigation: bool,
+    #[snapshot("headers")]
+    headers: Ref<Headers>,
+    #[snapshot("signal")]
+    signal: Ref<AbortSignal>,
+}
+
+/// Whether what a request has that script cannot give it is as in a new request.
+fn has_only_what_script_gives(request: &InfrastructureRequest) -> bool {
+    let InfrastructureRequest {
+        method: _,
+        local_urls_only,
+        header_list: _,
+        unsafe_request: _,
+        body: _,
+        client,
+        traversable_for_user_prompts: _,
+        keepalive: _,
+        initiator_type,
+        service_workers_mode,
+        initiator,
+        destination,
+        original_destination,
+        priority: _,
+        origin,
+        top_level_navigation_initiator_origin,
+        policy_container,
+        referrer: _,
+        referrer_policy: _,
+        mode,
+        use_cors_preflight: _,
+        credentials_mode: _,
+        use_url_credentials,
+        prompts_for_credentials,
+        cache_mode: _,
+        redirect_mode: _,
+        integrity_metadata: _,
+        cryptographic_nonce_metadata,
+        parser_metadata,
+        reload_navigation: _,
+        history_navigation: _,
+        user_activation,
+        render_blocking,
+        url_list,
+        redirect_chain,
+        redirect_count,
+        response_tainting,
+        prevent_no_cache_cache_control_header_modification,
+        done,
+        timing_allow_failed,
+    } = request;
+    !local_urls_only
+        && !matches!(client, Some(FetchClient::Remote(_)))
+        && matches!(initiator_type, None | Some(InitiatorType::Fetch))
+        && *service_workers_mode == ServiceWorkersMode::All
+        && initiator.is_none()
+        && destination.is_none()
+        && original_destination.is_none()
+        && matches!(origin, RequestOrigin::Client)
+        && top_level_navigation_initiator_origin.is_none()
+        && matches!(policy_container, RequestPolicyContainer::Client)
+        && *mode != Mode::WebSocket
+        && !use_url_credentials
+        && *prompts_for_credentials
+        && cryptographic_nonce_metadata.is_empty()
+        && parser_metadata.is_none()
+        && !user_activation
+        && !render_blocking
+        && !url_list.is_empty()
+        && redirect_chain.is_empty()
+        && *redirect_count == 0
+        && *response_tainting == ResponseTainting::Basic
+        && !prevent_no_cache_cache_control_header_modification
+        && !done
+        && !timing_allow_failed
+}
+
+impl SavedInterface for Request {
+    type Saved = SavedRequest;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            request,
+            headers,
+            signal,
+        } = self;
+        if !has_only_what_script_gives(request) {
+            writer.refuse("a Request that the engine made");
+        }
+        SavedRequest {
+            method: SavedBytes(request.method.clone()),
+            url_list: request.url_list.iter().cloned().map(SavedUrl).collect(),
+            header_list: SavedHeaderList::of(&request.header_list.borrow()),
+            unsafe_request: request.unsafe_request,
+            body: request.body.as_ref().map(CppBody::to_saved),
+            has_client: request.client.is_some(),
+            traversable_for_user_prompts_is_client: request.traversable_for_user_prompts
+                == TraversableForUserPrompts::Client,
+            keepalive: request.keepalive,
+            initiator_type_is_fetch: request.initiator_type.is_some(),
+            priority: RequestPriority::from_record(request.priority),
+            referrer: match &request.referrer {
+                Referrer::NoReferrer => SavedReferrer::NoReferrer,
+                Referrer::Client => SavedReferrer::Client,
+                Referrer::Url(url) => SavedReferrer::Url {
+                    url: SavedUrl(url.clone()),
+                },
+            },
+            referrer_policy: ReferrerPolicy::from_record(request.referrer_policy),
+            // NB: Only the engine makes requests with another mode, which are refused above.
+            mode: if request.mode == Mode::WebSocket {
+                RequestMode::NoCors
+            } else {
+                RequestMode::from_record(request.mode)
+            },
+            use_cors_preflight: request.use_cors_preflight,
+            credentials_mode: RequestCredentials::from_record(request.credentials_mode),
+            cache_mode: RequestCache::from_record(request.cache_mode),
+            redirect_mode: RequestRedirect::from_record(request.redirect_mode),
+            integrity_metadata: request.integrity_metadata.clone(),
+            reload_navigation: request.reload_navigation,
+            history_navigation: request.history_navigation,
+            headers: *headers,
+            signal: *signal,
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let url = saved
+            .url_list
+            .first()
+            .ok_or_else(|| Refusal::damaged("a request has no URL"))?;
+        let mut request = InfrastructureRequest::new(url.0.clone());
+        request.method = saved.method.0;
+        request.url_list = saved.url_list.into_iter().map(|url| url.0).collect();
+        request.header_list = saved.header_list.to_header_list();
+        request.unsafe_request = saved.unsafe_request;
+        request.body = saved.body.as_ref().map(SavedBody::to_body);
+        if saved.has_client {
+            let client = settings_object_of_realm(loader.vm(), loader.realm());
+            request.client = Some(FetchClient::SettingsObject(client));
+        }
+        if !saved.traversable_for_user_prompts_is_client {
+            request.traversable_for_user_prompts = TraversableForUserPrompts::NoTraversable;
+        }
+        request.keepalive = saved.keepalive;
+        request.initiator_type = saved.initiator_type_is_fetch.then_some(InitiatorType::Fetch);
+        request.priority = saved.priority.to_record();
+        request.referrer = match saved.referrer {
+            SavedReferrer::NoReferrer => Referrer::NoReferrer,
+            SavedReferrer::Client => Referrer::Client,
+            SavedReferrer::Url { url } => Referrer::Url(url.0),
+        };
+        request.referrer_policy = saved.referrer_policy.to_record();
+        request.mode = saved.mode.to_record();
+        request.use_cors_preflight = saved.use_cors_preflight;
+        request.credentials_mode = saved.credentials_mode.to_record();
+        request.cache_mode = saved.cache_mode.to_record();
+        request.redirect_mode = saved.redirect_mode.to_record();
+        request.integrity_metadata = saved.integrity_metadata;
+        request.reload_navigation = saved.reload_navigation;
+        request.history_navigation = saved.history_navigation;
+        Ok(Self {
+            request,
+            headers: saved.headers,
+            signal: saved.signal,
+        })
+    }
+
+    fn after_load(this: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        this.headers.share_header_list(&this.request.header_list)
+    }
 }

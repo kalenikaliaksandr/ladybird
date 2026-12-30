@@ -8,17 +8,24 @@
 //! or a specification that sets a stream up, defines one, holding what its steps refer to. The steps of a variant are
 //! next to the abstract operation that defines them.
 
-use libjs_rust::api::{EmbedderCell, Gc, IteratorRecord, ThrowCompletionOr, Trace, Value, Vm};
+use libjs_rust::api::{EmbedderCell, FunctionObject, Gc, IteratorRecord, Object, ThrowCompletionOr, Trace, Value, Vm};
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::callback::{CallbackFunction, PromiseCallbackFunction, TypedCallbackFunction};
+use crate::bindings::conversions::to_unrestricted_double;
+use crate::bindings::environment_settings_object::settings_object_of_realm;
 use crate::bindings::interface::Ref;
+use crate::bindings::realm_data::realm_data;
 use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, StoredPromise, StoredValue};
 use crate::fetch::fetching::{CppBodyStreamPullSource, ResponseBodyForwarding};
 use crate::file_system::file_system_writable_file_stream::{FileSystemWritableFileStream, write_a_chunk};
 use crate::html::message_port::MessagePort;
 use crate::internals::byte_stream::UnpulledBytes;
+use crate::snapshot::prelude::*;
+use crate::streams::byte_length_queuing_strategy::byte_length_queuing_strategy_size_function;
+use crate::streams::count_queuing_strategy::count_queuing_strategy_size_function;
 use crate::streams::cpp::{CppPromiseAlgorithm, CppSteps};
 use crate::streams::cross_realm_transform::{
     CrossRealmWritableState, cross_realm_transform_abort_algorithm, cross_realm_transform_cancel_algorithm,
@@ -76,39 +83,49 @@ impl StartAlgorithm {
 }
 
 /// The pullAlgorithm of a readable stream's controller, https://streams.spec.whatwg.org/#readablestreamdefaultcontroller-pullalgorithm
-#[derive(Clone, Trace)]
+#[derive(Clone, Snapshot, Trace)]
 pub(crate) enum PullAlgorithm {
     /// An algorithm that returns a promise resolved with undefined.
+    #[snapshot("undefined")]
     ReturnsResolvedUndefined,
     /// An algorithm that returns the result of invoking `pull` with argument list « controller » and callback this
     /// value `underlying_source`.
+    #[snapshot("callback")]
     Callback {
         pull: PromiseCallbackFunction,
         underlying_source: StoredValue,
         controller: ReadableStreamController,
     },
     /// The pullAlgorithm of ReadableStreamFromIterable.
+    #[snapshot("from iterable")]
     FromIterable {
         stream: Ref<ReadableStream>,
         iterator_record: Gc<IteratorRecord>,
     },
     /// The pullAlgorithm of ReadableStreamDefaultTee.
+    #[snapshot("default tee")]
     DefaultTee(Gc<EmbedderCell<DefaultTeeState>>),
     /// The pull1Algorithm or the pull2Algorithm of ReadableByteStreamTee.
+    #[snapshot("byte tee")]
     ByteTee {
         state: Gc<EmbedderCell<ByteTeeState>>,
         for_branch2: bool,
     },
     /// The pullAlgorithm of InitializeTransformStream.
+    #[snapshot("transform stream")]
     TransformStream(Ref<TransformStream>),
     /// The pullAlgorithm of SetUpCrossRealmTransformReadable.
+    #[snapshot("cross-realm")]
     CrossRealm(Ref<MessagePort>),
     /// The pullAlgorithmWrapper of setting up a ReadableStream with byte reading support, given the pullAlgorithm that
     /// C++ set the stream up with, if any.
+    #[snapshot("with byte reading support")]
     WithByteReadingSupport(Option<CppPromiseAlgorithm>),
     /// The pullAlgorithm of the stream that the chunks of a response body are forwarded into.
+    #[snapshot("forward a response body")]
     ForwardResponseBody(Gc<EmbedderCell<ResponseBodyForwarding>>),
     /// The pullAlgorithm of a stream that a test makes of bytes.
+    #[snapshot("bytes of a test")]
     UnpulledBytes(Gc<EmbedderCell<UnpulledBytes>>),
 }
 
@@ -158,35 +175,44 @@ impl PullAlgorithm {
 
 /// The cancelAlgorithm of a readable stream's controller or of a TransformStreamDefaultController,
 /// https://streams.spec.whatwg.org/#readablestreamdefaultcontroller-cancelalgorithm
-#[derive(Clone, Trace)]
+#[derive(Clone, Snapshot, Trace)]
 pub(crate) enum CancelAlgorithm {
     /// An algorithm that returns a promise resolved with undefined.
+    #[snapshot("undefined")]
     ReturnsResolvedUndefined,
     /// An algorithm that takes an argument reason and returns the result of invoking `cancel` with argument list
     /// « reason » and callback this value `this_value`.
+    #[snapshot("callback")]
     Callback {
         cancel: PromiseCallbackFunction,
         this_value: StoredValue,
     },
     /// The cancelAlgorithm of ReadableStreamFromIterable.
+    #[snapshot("from iterable")]
     FromIterable { iterator_record: Gc<IteratorRecord> },
     /// The cancel1Algorithm or the cancel2Algorithm of ReadableStreamDefaultTee.
+    #[snapshot("default tee")]
     DefaultTee {
         state: Gc<EmbedderCell<DefaultTeeState>>,
         for_branch2: bool,
     },
     /// The cancel1Algorithm or the cancel2Algorithm of ReadableByteStreamTee.
+    #[snapshot("byte tee")]
     ByteTee {
         state: Gc<EmbedderCell<ByteTeeState>>,
         for_branch2: bool,
     },
     /// The cancelAlgorithm of InitializeTransformStream.
+    #[snapshot("transform stream")]
     TransformStream(Ref<TransformStream>),
     /// The cancelAlgorithm of SetUpCrossRealmTransformReadable.
+    #[snapshot("cross-realm")]
     CrossRealm(Ref<MessagePort>),
     /// The cancelAlgorithm of the body stream of an HTTP-network fetch.
+    #[snapshot("HTTP-network fetch")]
     BodyStreamPullSource(CppBodyStreamPullSource),
     /// The cancelAlgorithm of the stream that the chunks of a response body are forwarded into.
+    #[snapshot("forward a response body")]
     ForwardResponseBody(Gc<EmbedderCell<ResponseBodyForwarding>>),
 }
 
@@ -247,24 +273,30 @@ impl SizeAlgorithm {
 }
 
 /// The writeAlgorithm of a WritableStreamDefaultController, https://streams.spec.whatwg.org/#writablestreamdefaultcontroller-writealgorithm
-#[derive(Clone, Trace)]
+#[derive(Clone, Snapshot, Trace)]
 pub(crate) enum WriteAlgorithm {
     /// An algorithm that returns a promise resolved with undefined.
+    #[snapshot("undefined")]
     ReturnsResolvedUndefined,
     /// An algorithm that takes an argument chunk and returns the result of invoking `write` with argument list
     /// « chunk, controller » and callback this value `underlying_sink`.
+    #[snapshot("callback")]
     Callback {
         write: PromiseCallbackFunction,
         underlying_sink: StoredValue,
         controller: Ref<WritableStreamDefaultController>,
     },
     /// The writeAlgorithm of InitializeTransformStream.
+    #[snapshot("transform stream")]
     TransformStream(Ref<TransformStream>),
     /// The writeAlgorithm of SetUpCrossRealmTransformWritable.
+    #[snapshot("cross-realm")]
     CrossRealm(Gc<EmbedderCell<CrossRealmWritableState>>),
     /// The writeAlgorithm of creating a new FileSystemWritableFileStream.
+    #[snapshot("file system")]
     FileSystemWritableFileStream(Ref<FileSystemWritableFileStream>),
     /// The writeAlgorithm of the [[writable]] of an RTCRtpScriptTransformer.
+    #[snapshot("script transformer")]
     RTCRtpScriptTransformer(Ref<RTCRtpScriptTransformer>),
 }
 
@@ -287,21 +319,26 @@ impl WriteAlgorithm {
 }
 
 /// The closeAlgorithm of a WritableStreamDefaultController, https://streams.spec.whatwg.org/#writablestreamdefaultcontroller-closealgorithm
-#[derive(Clone, Trace)]
+#[derive(Clone, Snapshot, Trace)]
 pub(crate) enum CloseAlgorithm {
     /// An algorithm that returns a promise resolved with undefined.
+    #[snapshot("undefined")]
     ReturnsResolvedUndefined,
     /// An algorithm that returns the result of invoking `close` with argument list « » and callback this value
     /// `underlying_sink`.
+    #[snapshot("callback")]
     Callback {
         close: PromiseCallbackFunction,
         underlying_sink: StoredValue,
     },
     /// The closeAlgorithm of InitializeTransformStream.
+    #[snapshot("transform stream")]
     TransformStream(Ref<TransformStream>),
     /// The closeAlgorithm of SetUpCrossRealmTransformWritable.
+    #[snapshot("cross-realm")]
     CrossRealm(Ref<MessagePort>),
     /// The closeAlgorithm of creating a new FileSystemWritableFileStream.
+    #[snapshot("file system")]
     FileSystemWritableFileStream(Ref<FileSystemWritableFileStream>),
 }
 
@@ -319,21 +356,26 @@ impl CloseAlgorithm {
 }
 
 /// The abortAlgorithm of a WritableStreamDefaultController, https://streams.spec.whatwg.org/#writablestreamdefaultcontroller-abortalgorithm
-#[derive(Clone, Trace)]
+#[derive(Clone, Snapshot, Trace)]
 pub(crate) enum AbortAlgorithm {
     /// An algorithm that returns a promise resolved with undefined.
+    #[snapshot("undefined")]
     ReturnsResolvedUndefined,
     /// An algorithm that takes an argument reason and returns the result of invoking `abort` with argument list
     /// « reason » and callback this value `underlying_sink`.
+    #[snapshot("callback")]
     Callback {
         abort: PromiseCallbackFunction,
         underlying_sink: StoredValue,
     },
     /// The abortAlgorithm of InitializeTransformStream.
+    #[snapshot("transform stream")]
     TransformStream(Ref<TransformStream>),
     /// The abortAlgorithm of SetUpCrossRealmTransformWritable.
+    #[snapshot("cross-realm")]
     CrossRealm(Ref<MessagePort>),
     /// The abortAlgorithm of creating a new FileSystemWritableFileStream.
+    #[snapshot("file system")]
     FileSystemWritableFileStream(Ref<FileSystemWritableFileStream>),
 }
 
@@ -351,10 +393,11 @@ impl AbortAlgorithm {
 }
 
 /// The transformAlgorithm of a TransformStreamDefaultController, https://streams.spec.whatwg.org/#transformstreamdefaultcontroller-transformalgorithm
-#[derive(Clone, Trace)]
+#[derive(Clone, Snapshot, Trace)]
 pub(crate) enum TransformAlgorithm {
     /// An algorithm that takes an argument chunk and returns the result of invoking `transform` with argument list
     /// « chunk, controller » and callback this value `transformer`.
+    #[snapshot("callback")]
     Callback {
         transform: PromiseCallbackFunction,
         transformer: StoredValue,
@@ -362,11 +405,14 @@ pub(crate) enum TransformAlgorithm {
     },
     /// The transformAlgorithm of SetUpTransformStreamDefaultControllerFromTransformer for a transformer without a
     /// transform member, which enqueues the chunk.
+    #[snapshot("enqueue")]
     Enqueue(Ref<TransformStreamDefaultController>),
     /// The transformAlgorithmWrapper of setting up a TransformStream, given steps of an implementation in Rust.
+    #[snapshot("of a standard")]
     RustWrapper(RustTransformSteps),
     /// The transformAlgorithm of an identity TransformStream, which enqueues the chunk in the stream,
     /// https://streams.spec.whatwg.org/#create-an-identity-transformstream
+    #[snapshot("identity")]
     Identity(Ref<TransformStream>),
 }
 
@@ -405,20 +451,24 @@ impl TransformAlgorithm {
 }
 
 /// The flushAlgorithm of a TransformStreamDefaultController, https://streams.spec.whatwg.org/#transformstreamdefaultcontroller-flushalgorithm
-#[derive(Clone, Trace)]
+#[derive(Clone, Snapshot, Trace)]
 pub(crate) enum FlushAlgorithm {
     /// An algorithm that returns a promise resolved with undefined.
+    #[snapshot("undefined")]
     ReturnsResolvedUndefined,
     /// An algorithm that returns the result of invoking `flush` with argument list « controller » and callback this
     /// value `transformer`.
+    #[snapshot("callback")]
     Callback {
         flush: PromiseCallbackFunction,
         transformer: StoredValue,
         controller: Ref<TransformStreamDefaultController>,
     },
     /// The flushAlgorithmWrapper of setting up a TransformStream, given steps of an implementation in Rust.
+    #[snapshot("of a standard")]
     RustWrapper(RustTransformSteps),
     /// An algorithm that runs steps of LibWeb's C++ code and returns a promise resolved with undefined.
+    #[snapshot("steps of the engine")]
     RunSteps(CppSteps),
 }
 
@@ -438,5 +488,59 @@ impl FlushAlgorithm {
                 resolved_with_undefined(cx)
             }
         }
+    }
+}
+
+/// A SizeAlgorithm in a page snapshot. The functions of the built-in strategies are found by no name in a realm.
+#[derive(Snapshot)]
+enum SavedSizeAlgorithm {
+    #[snapshot("one")]
+    ReturnsOne,
+    #[snapshot("callback")]
+    Strategy { size: TypedCallbackFunction<f64> },
+    #[snapshot("count queuing strategy size function")]
+    CountQueuingStrategy,
+    #[snapshot("byte length queuing strategy size function")]
+    ByteLengthQueuingStrategy,
+}
+
+impl SnapshotField for SizeAlgorithm {
+    fn wire() -> Wire {
+        SavedSizeAlgorithm::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        let saved = match self {
+            Self::ReturnsOne => SavedSizeAlgorithm::ReturnsOne,
+            Self::Strategy(size) => {
+                let data = realm_data(writer.vm(), writer.realm());
+                let is = |function: Option<Gc<FunctionObject>>| {
+                    function.is_some_and(|function| function.upcast::<Object>() == size.callback_object())
+                };
+                if is(data.count_queuing_strategy_size_function.get()) {
+                    SavedSizeAlgorithm::CountQueuingStrategy
+                } else if is(data.byte_length_queuing_strategy_size_function.get()) {
+                    SavedSizeAlgorithm::ByteLengthQueuingStrategy
+                } else {
+                    SavedSizeAlgorithm::Strategy { size: size.clone() }
+                }
+            }
+        };
+        saved.write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let (vm, realm) = (loader.vm(), loader.realm());
+        let size_function = |function: fn(&BrandedCallContext<'_>) -> Gc<FunctionObject>| {
+            let function = with_call_context(vm, realm, function);
+            let callback = CallbackFunction::create(vm, function.upcast(), &settings_object_of_realm(vm, realm));
+            Self::Strategy(TypedCallbackFunction::from_snapshot(callback, to_unrestricted_double))
+        };
+        Ok(match SavedSizeAlgorithm::read(loader, wire)? {
+            SavedSizeAlgorithm::ReturnsOne => Self::ReturnsOne,
+            SavedSizeAlgorithm::Strategy { size } => Self::Strategy(size),
+            SavedSizeAlgorithm::CountQueuingStrategy => size_function(count_queuing_strategy_size_function),
+            SavedSizeAlgorithm::ByteLengthQueuingStrategy => size_function(byte_length_queuing_strategy_size_function),
+        })
     }
 }

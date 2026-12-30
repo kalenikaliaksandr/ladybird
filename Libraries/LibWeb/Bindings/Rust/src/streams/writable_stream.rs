@@ -50,14 +50,17 @@ pub(crate) enum WritableStreamState {
 }
 
 // https://streams.spec.whatwg.org/#pending-abort-request
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Snapshot, Trace)]
 pub(crate) struct PendingAbortRequest {
     // https://streams.spec.whatwg.org/#pending-abort-request-promise
+    #[snapshot("promise")]
     pub(crate) promise: StoredPromise,
     // https://streams.spec.whatwg.org/#pending-abort-request-reason
+    #[snapshot("reason")]
     pub(crate) reason: StoredValue,
     // https://streams.spec.whatwg.org/#pending-abort-request-was-already-erroring
     #[gc(untraced)]
+    #[snapshot("was already erroring")]
     pub(crate) was_already_erroring: bool,
 }
 
@@ -1103,3 +1106,26 @@ impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for A
         Ok(world::Value::UNDEFINED)
     }
 }
+
+named_values!(WritableStreamState {
+    WritableStreamState::Writable => "writable",
+    WritableStreamState::Closed => "closed",
+    WritableStreamState::Erroring => "erroring",
+    WritableStreamState::Errored => "errored",
+});
+
+saved_by_its_fields!(#[derive(Trace)] WritableStream as SavedWritableStream {
+    realm: RecordedCell<Gc<Realm>> = "realm",
+    backpressure: Cell<bool> = "[[backpressure]]",
+    close_request: RecordedCell<Option<StoredPromise>> = "[[closeRequest]]",
+    controller: RecordedCell<Option<Ref<WritableStreamDefaultController>>> = "[[controller]]",
+    detached: Cell<bool> = "[[Detached]]",
+    in_flight_write_request: RecordedCell<Option<StoredPromise>> = "[[inFlightWriteRequest]]",
+    in_flight_close_request: RecordedCell<Option<StoredPromise>> = "[[inFlightCloseRequest]]",
+    pending_abort_request: RecordedCell<Option<PendingAbortRequest>> = "[[pendingAbortRequest]]",
+    #[gc(untraced)]
+    state: Cell<WritableStreamState> = "[[state]]",
+    stored_error: RecordedCell<StoredValue> = "[[storedError]]",
+    writer: RecordedCell<Option<Ref<WritableStreamDefaultWriter>>> = "[[writer]]",
+    write_requests: GcRefCell<VecDeque<StoredPromise>> = "[[writeRequests]]",
+});

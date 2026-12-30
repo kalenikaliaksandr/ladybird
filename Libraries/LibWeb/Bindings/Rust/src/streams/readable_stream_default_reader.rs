@@ -19,8 +19,10 @@ use crate::bindings::promise::exception_value;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::fetch::body::FullyReadSteps;
+use crate::fetch::body::SavedConsumeBodySteps;
+use crate::snapshot::prelude::*;
 use crate::streams::cpp::{CppBytesSteps, CppFailureSteps, CppReadRequest};
-use crate::streams::read_request::ReadRequest;
+use crate::streams::read_request::{ChunkIsFor, ReadRequest};
 use crate::streams::readable_byte_stream_controller::ReadableByteStreamController;
 use crate::streams::readable_stream::{
     ReadableStream, ReadableStreamReader, ReadableStreamState, is_readable_stream_locked,
@@ -90,6 +92,11 @@ impl ReadableStreamDefaultReader {
 
     pub(crate) fn read_requests_len(&self) -> usize {
         self.read_requests.borrow().len()
+    }
+
+    /// For whom the next chunk is, if somebody waits for one.
+    pub(crate) fn next_chunk_is_for(&self) -> Option<ChunkIsFor> {
+        self.read_requests.borrow().front().map(ReadRequest::chunk_is_for)
     }
 
     pub(crate) fn read_requests_is_empty(&self) -> bool {
@@ -426,4 +433,59 @@ pub(crate) fn set_up_readable_stream_default_reader(
     // 3. Set reader.[[readRequests]] to a new empty list.
     reader.read_requests.borrow_mut(cx.vm()).clear();
     Ok(())
+}
+
+saved_by_its_fields!(#[derive(Trace)] ReadableStreamDefaultReader as SavedReadableStreamDefaultReader {
+    generic: ReadableStreamGenericReader = "ReadableStreamGenericReader",
+    read_requests: GcRefCell<VecDeque<ReadRequest>> = "[[readRequests]]",
+    pipe_to: RecordedCell<Option<PipeToRef>> = "pipe",
+});
+
+/// https://streams.spec.whatwg.org/#read-loop for script, which has a promise of the result.
+#[derive(Snapshot)]
+struct SavedReadLoop {
+    #[snapshot("realm")]
+    realm: Gc<Realm>,
+    #[snapshot("bytes")]
+    bytes: SavedBytes,
+    #[snapshot("consume body")]
+    steps: Option<SavedConsumeBodySteps>,
+}
+
+impl ReadLoop {
+    pub(crate) fn is_for_script(&self) -> bool {
+        matches!(&self.steps, ReadAllBytesSteps::FullyRead(steps) if steps.are_for_script())
+    }
+}
+
+impl SnapshotField for ReadLoop {
+    fn wire() -> Wire {
+        SavedReadLoop::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        let steps = match &self.steps {
+            ReadAllBytesSteps::FullyRead(steps) => steps.saved(writer),
+            ReadAllBytesSteps::Cpp { .. } | ReadAllBytesSteps::IntoPromise(_) => None,
+        };
+        if steps.is_none() {
+            writer.refuse("ReadLoop: a stream that the engine is reading");
+        }
+        let saved = SavedReadLoop {
+            realm: self.realm,
+            bytes: SavedBytes(self.bytes.borrow().clone()),
+            steps,
+        };
+        saved.write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let saved = SavedReadLoop::read(loader, wire)?;
+        let steps = saved.steps.ok_or_else(|| Refusal::damaged("nobody reads a stream"))?;
+        Ok(Self {
+            realm: saved.realm,
+            bytes: core::cell::RefCell::new(saved.bytes.0),
+            steps: ReadAllBytesSteps::FullyRead(FullyReadSteps::of_saved(loader.vm(), &steps)),
+        })
+    }
 }

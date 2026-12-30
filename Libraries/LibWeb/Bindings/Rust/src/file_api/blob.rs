@@ -31,6 +31,7 @@ use crate::bindings::world::{self, BrandedCallContext, StoredPromise, ToWorldVal
 use crate::bindings::{Exception, WebIdlResult};
 use crate::encoding::text_decoder_stream::TextDecoderStream;
 use crate::encoding::utf8;
+use crate::snapshot::prelude::*;
 use crate::streams::algorithms::{CancelAlgorithm, PullAlgorithm};
 use crate::streams::readable_stream::ReadableStream;
 use crate::streams::readable_stream_default_reader::ReadableStreamDefaultReader;
@@ -838,3 +839,48 @@ impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for B
         Ok(Value::from_object(typed_array.upcast::<Object>()).to_world_value(cx))
     }
 }
+
+/// https://w3c.github.io/FileAPI/#blob-section
+#[derive(Snapshot)]
+pub(crate) struct SavedBlob {
+    #[snapshot("byte sequence")]
+    byte_sequence: SavedBytes,
+    #[snapshot("type")]
+    r#type: Utf16String,
+}
+
+impl Blob {
+    pub(crate) fn saved(&self) -> SavedBlob {
+        let Self { byte_sequence, r#type } = self;
+        SavedBlob {
+            byte_sequence: SavedBytes(byte_sequence.borrow().as_slice().to_vec()),
+            r#type: r#type.clone(),
+        }
+    }
+
+    pub(crate) fn of_saved(saved: SavedBlob) -> Self {
+        Self::new(saved.byte_sequence.0, saved.r#type)
+    }
+}
+
+impl SavedInterface for Blob {
+    type Saved = SavedBlob;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        self.saved()
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self::of_saved(saved))
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
+        Ok(())
+    }
+}
+
+object_of_one_of!(AnyBlob {
+    Blob(Blob),
+    File(File),
+});

@@ -6,7 +6,7 @@
 
 //! CompressionStream, https://compression.spec.whatwg.org/#compressionstream
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use std::io;
 
 use libcompress_rust::{Compressor, Format};
@@ -18,6 +18,7 @@ use crate::bindings::interface::Wrappable;
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::compression::buffer_source_of_chunk;
+use crate::snapshot::prelude::*;
 use crate::streams::generic_transform_stream::{TransformSteps, create_and_set_up};
 use crate::streams::readable_stream::ReadableStream;
 use crate::streams::transform_stream::TransformStream;
@@ -83,9 +84,13 @@ impl CompressionStream {
 
 /// https://compression.spec.whatwg.org/#compression-context, which the algorithms of the stream's transform run on.
 #[derive(Trace)]
-struct CompressionContext {
+pub(crate) struct CompressionContext {
     #[gc(untraced)]
     compressor: RefCell<Compressor>,
+    #[gc(untraced)]
+    format: CompressionFormat,
+    /// Whether it was given a chunk, after which only the compressor knows its state.
+    is_in_use: Cell<bool>,
 }
 
 static COMPRESSION_CONTEXT_CLASS: EmbedderClass<CompressionContext> = EmbedderClass::new("CompressionContext");
@@ -98,6 +103,8 @@ impl CompressionContext {
     fn new(format: CompressionFormat) -> Self {
         Self {
             compressor: RefCell::new(Compressor::new(format.into())),
+            format,
+            is_in_use: Cell::new(false),
         }
     }
 }
@@ -116,6 +123,7 @@ impl TransformSteps for CompressionContext {
     ) -> WebIdlResult<()> {
         // 1. If chunk is not a BufferSource type, then throw a TypeError.
         let chunk = buffer_source_of_chunk(cx, chunk)?;
+        self.is_in_use.set(true);
 
         // 2. Let buffer be the result of compressing chunk with cs's format and context.
         // SAFETY: Compressing neither runs script nor allocates a cell.
@@ -159,3 +167,31 @@ impl TransformSteps for CompressionContext {
         Ok(())
     }
 }
+
+impl SnapshotField for CompressionContext {
+    fn wire() -> Wire {
+        CompressionFormat::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        if self.is_in_use.get() {
+            writer.refuse("CompressionStream: one in the middle of its data");
+        }
+        self.format.write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        CompressionFormat::read(loader, wire).map(Self::new)
+    }
+}
+
+saved_by_its_fields!(CompressionStream as SavedCompressionStream {
+    transform: Ref<TransformStream> = "transform",
+});
+
+named_values!(CompressionFormat {
+    CompressionFormat::Brotli => "brotli",
+    CompressionFormat::Deflate => "deflate",
+    CompressionFormat::DeflateRaw => "deflate-raw",
+    CompressionFormat::Gzip => "gzip",
+});

@@ -9,26 +9,29 @@
 
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
+use std::collections::HashMap;
+use std::time::Instant;
 
 use ak::Utf16String;
 use libfetch_rust::infrastructure::http::request::ServiceWorkersMode;
 use libjs_rust::api::{
-    EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcWeak, Realm, RecordedCell, RecordedOnceCell, Root, Trace, Value,
-    Visitor, Vm,
+    DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcWeak, Realm, RecordedCell, RecordedOnceCell, Root,
+    Trace, Value, Visitor, Vm,
 };
 use liburl_rust::FfiOrigin;
 
 use crate::bindings::environment_settings_object::settings_object_of_realm;
 use crate::bindings::global_object::is_service_worker_global_scope;
 use crate::bindings::interface::{Ref, Wrapped, with_temporary_execution_context_and_callbacks, wrap};
-use crate::bindings::promise::{OnceSteps, exception_value};
+use crate::bindings::promise::{OnceSteps, TaskSource, exception_value, is_promise_pending, queue_a_global_task};
 use crate::bindings::realm_data::wrapper_world_of;
 use crate::bindings::world::StoredPromise;
 use crate::bindings::world::with_call_context;
 use crate::bindings::{Exception, WebIdlResult};
-use crate::dom::abort_signal::{AbortAlgorithm, AbortSignal};
+use crate::dom::abort_signal::{AbortAlgorithm, AbortFetchedBodies, AbortSignal};
 use crate::fetch::fetching::{
-    self, BodyIntent, FetchAlgorithms, ProcessResponse, ProcessResponseSteps, UseParallelQueue,
+    self, AGE_OF_REQUEST_THAT_IS_LOST, BodyIntent, FetchAlgorithms, ProcessResponse, ProcessResponseSteps,
+    UseParallelQueue,
 };
 use crate::fetch::headers::Guard;
 use crate::fetch::infrastructure::fetch_controller::{CppFetchController, WeakCppFetchController};
@@ -38,7 +41,9 @@ use crate::fetch::infrastructure::http::response_view::CppResponseView;
 use crate::fetch::request::Request;
 use crate::fetch::response::Response;
 use crate::html::structured_serialize::exports::structured_deserialize_ipc_record;
+use crate::snapshot::prelude::*;
 use crate::streams::readable_stream::{ReadableStream, is_readable_stream_locked, readable_stream_cancel};
+use crate::xhr::xml_http_request::XMLHttpRequest;
 
 unsafe extern "C" {
     /// Sets the origin of the request to that of its client's wrapper world, if its URL is of that origin.
@@ -60,7 +65,7 @@ pub(crate) fn give_request_origin_of_wrapper_world(vm: &Vm, request: &CppRequest
 
 /// The state of a call of fetch() that its processResponse and its abort steps share.
 #[derive(Trace)]
-struct FetchCall {
+pub(crate) struct FetchCall {
     promise: StoredPromise,
     request_object: Ref<Request>,
     /// The request that LibFetch's C++ fetch engine fetches, which it changes as it fetches it.
@@ -78,6 +83,8 @@ struct FetchCall {
     /// for the controller to abort.
     #[gc(untraced)]
     fetch_ended: Cell<bool>,
+    #[gc(untraced)]
+    start: Instant,
 }
 
 /// The bodies of a fetch() call whose fetch has ended, for its abort steps, which only keep them alive while script can
@@ -86,7 +93,7 @@ pub(crate) struct FetchedBodies {
     /// The controller of the fetch, which reaches the Response object, and which that keeps alive.
     controller: WeakCppFetchController,
     /// The stream of the body of the request, if it is not null. The fetch has it locked.
-    request_stream: GcWeak<EmbedderCell<Wrapped<ReadableStream>>>,
+    request_stream: RefCell<GcWeak<EmbedderCell<Wrapped<ReadableStream>>>>,
     /// The stream of the body of the response, if it is not null, which script can hold without the Response object.
     response_stream: RefCell<GcWeak<EmbedderCell<Wrapped<ReadableStream>>>>,
 }
@@ -120,9 +127,18 @@ impl FetchedBodies {
         *self.response_stream.borrow_mut() = GcWeak::new(vm.heap(), stream);
     }
 
+    /// The streams of the bodies that aborting the call still acts on.
+    pub(crate) fn body_streams(&self) -> [Option<Ref<ReadableStream>>; 2] {
+        [
+            Self::readable(&self.request_stream.borrow()),
+            Self::readable(&self.response_stream.borrow()),
+        ]
+    }
+
     /// Whether aborting the fetch() call does nothing anymore.
     pub(crate) fn are_over(&self) -> bool {
-        Self::readable(&self.request_stream).is_none() && Self::readable(&self.response_stream.borrow()).is_none()
+        Self::readable(&self.request_stream.borrow()).is_none()
+            && Self::readable(&self.response_stream.borrow()).is_none()
     }
 
     /// The abort steps of a fetch() call that still do something once its fetch has ended,
@@ -131,7 +147,7 @@ impl FetchedBodies {
         // 3. Abort controller with requestObject’s signal’s abort reason.
         // NB: This stops nothing, but it reports to WebDriver BiDi that a request whose body was not read failed.
         let realm = Self::readable(&self.response_stream.borrow())
-            .or_else(|| Self::readable(&self.request_stream))
+            .or_else(|| Self::readable(&self.request_stream.borrow()))
             .map(|stream| stream.realm());
         if let (Some(controller), Some(realm)) = (self.controller.get(), realm) {
             controller.abort_with_error(vm, realm, Some(error));
@@ -143,7 +159,8 @@ impl FetchedBodies {
         // NB: The promise is settled already.
 
         // 2. If request’s body is non-null and is readable, then cancel request’s body with error.
-        if let Some(stream) = Self::readable(&self.request_stream) {
+        let request_stream = Self::readable(&self.request_stream.borrow());
+        if let Some(stream) = request_stream {
             // AD-HOC: An execution context is required for Promise functions.
             with_temporary_execution_context_and_callbacks(stream.realm(), || {
                 stream.with_context(vm, |cx| readable_stream_cancel(cx, stream, error));
@@ -196,6 +213,39 @@ impl FetchCall {
         this.let_go_if_over(vm);
     }
 
+    /// The abort steps that fetch(input, init) adds to requestObject's signal, https://fetch.spec.whatwg.org/#dom-global-fetch
+    pub(crate) fn abort(&self, vm: &Vm) {
+        // 1. Set locallyAborted to true.
+        self.locally_aborted.set(true);
+
+        // 2. Assert: controller is non-null.
+        // 3. Abort controller with requestObject’s signal’s abort reason.
+        let reason = self.request_object.abort_signal().reason().raw();
+        self.controller()
+            .abort_with_error(vm, self.relevant_realm, Some(reason));
+
+        // AD-HOC: An execution context is required for Promise functions.
+        with_temporary_execution_context_and_callbacks(self.relevant_realm, || {
+            // 4. Abort the fetch() call with p, request, responseObject, and requestObject’s signal’s abort reason.
+            abort_the_fetch_call(
+                vm,
+                self.promise,
+                self.request_body(),
+                self.response_object.get(),
+                reason,
+            );
+        });
+    }
+
+    /// The streams of the bodies that aborting the call acts on.
+    pub(crate) fn body_streams(&self) -> [Option<Ref<ReadableStream>>; 2] {
+        let response_object = self.response_object.get();
+        [
+            self.request_body().map(CppBody::stream),
+            response_object.and_then(|response_object| response_object.associated_body().map(CppBody::stream)),
+        ]
+    }
+
     /// Has the signal of the Request object and the Response object, which can both outlive the fetch() call by far, let
     /// go of this once the abort steps have nothing left to do but to abort the bodies.
     fn let_go_if_over(&self, vm: &Vm) {
@@ -227,7 +277,7 @@ impl FetchCall {
         let controller = WeakCppFetchController::new(vm, self.controller());
         let bodies = FETCHED_BODIES_CLASS.allocate(vm, |_| FetchedBodies {
             controller,
-            request_stream,
+            request_stream: RefCell::new(request_stream),
             response_stream: RefCell::new(response_stream),
         });
         let signal = self.request_object.abort_signal();
@@ -292,6 +342,7 @@ pub(crate) fn fetch(vm: &Vm, realm: Gc<Realm>, promise: StoredPromise, request_o
         locally_aborted: Cell::new(false),
         abort_algorithm_id: Cell::new(None),
         fetch_ended: Cell::new(false),
+        start: Instant::now(),
     });
 
     // NB: Step 11 is done out of order so that the controller is non-null when the abort steps run. This is not
@@ -500,33 +551,155 @@ pub(crate) struct AbortOfFetchCall {
 
 impl libjs_rust::api::native_steps::OnceSteps for AbortOfFetchCall {
     fn run(self, vm: &Vm) {
-        let Self { fetch_call } = self;
-        // 1. Set locallyAborted to true.
-        fetch_call.locally_aborted.set(true);
-
-        // 2. Assert: controller is non-null.
-        // 3. Abort controller with requestObject’s signal’s abort reason.
-        let reason = fetch_call.request_object.abort_signal().reason().raw();
-        fetch_call
-            .controller()
-            .abort_with_error(vm, fetch_call.relevant_realm, Some(reason));
-
-        // AD-HOC: An execution context is required for Promise functions.
-        with_temporary_execution_context_and_callbacks(fetch_call.relevant_realm, || {
-            // 4. Abort the fetch() call with p, request, responseObject, and requestObject’s signal’s abort reason.
-            abort_the_fetch_call(
-                vm,
-                fetch_call.promise,
-                fetch_call.request_body(),
-                fetch_call.response_object.get(),
-                reason,
-            );
-        });
+        self.fetch_call.abort(vm);
     }
 }
 
-impl libjs_rust::api::native_steps::Lose for AbortOfFetchCall {
-    fn lose(&self, losses: &mut dyn libjs_rust::api::native_steps::Losses) {
-        losses.add("fetch/reject fetch promise and error the body", &self.fetch_call);
+impl AbortOfFetchCall {
+    /// The streams of the bodies that aborting the call acts on.
+    pub(crate) fn body_streams(&self) -> [Option<Ref<ReadableStream>>; 2] {
+        self.fetch_call.body_streams()
+    }
+}
+
+/// The body of a fetch() call that a stream has.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BodyOfFetch {
+    Request,
+    Response,
+}
+
+named_values!(BodyOfFetch {
+    BodyOfFetch::Request => "request",
+    BodyOfFetch::Response => "response",
+});
+
+/// That aborting a fetch() call acts on a stream, https://fetch.spec.whatwg.org/#abort-fetch
+/// NB: The stream has this in a page snapshot, and not the signal, as only script that can reach the stream can tell.
+#[derive(Clone, Copy, Snapshot, Trace)]
+pub(crate) struct SavedAbortStepsOfFetch {
+    #[snapshot("signal")]
+    signal: Ref<AbortSignal>,
+    #[snapshot("number among the abort algorithms of signal")]
+    number: u64,
+    #[gc(untraced)]
+    #[snapshot("body")]
+    body: BodyOfFetch,
+}
+
+/// By the address of the stream.
+pub(crate) type AbortStepsOfFetches = HashMap<usize, Vec<SavedAbortStepsOfFetch>>;
+
+fn address_of_stream(stream: &ReadableStream) -> usize {
+    core::ptr::from_ref(stream).addr()
+}
+
+impl SavedAbortStepsOfFetch {
+    pub(crate) fn of_stream(writer: &mut Writer<'_>, stream: &ReadableStream) -> Vec<Self> {
+        let defer_gc = writer.defer_gc();
+        let known = page_writer(writer).fetch.abort_steps_of_fetches.get_or_insert_with(|| {
+            let mut found = AbortStepsOfFetches::new();
+            for_each_object(|signal: Ref<AbortSignal>| {
+                for (number, streams) in signal.streams_that_fetches_abort(defer_gc) {
+                    for (stream, body) in streams.into_iter().zip([BodyOfFetch::Request, BodyOfFetch::Response]) {
+                        if let Some(stream) = stream {
+                            let steps = found.entry(address_of_stream(&stream)).or_default();
+                            steps.push(Self { signal, number, body });
+                        }
+                    }
+                }
+            });
+            found
+        });
+        known.get(&address_of_stream(stream)).cloned().unwrap_or_default()
+    }
+
+    /// Keeps what the record of a stream has until the stream exists. Both happen in the order of the records.
+    pub(crate) fn remember(loader: &mut Loader<'_>, steps: Vec<Self>) {
+        page_loader(loader).fetch.abort_steps_of_fetch.push_back(steps);
+    }
+
+    pub(crate) fn restore_for_next_stream(loader: &mut Loader<'_>, stream: Ref<ReadableStream>) {
+        let vm = loader.vm();
+        let all_steps = page_loader(loader)
+            .fetch
+            .abort_steps_of_fetch
+            .pop_front()
+            .unwrap_or_default();
+        for steps in all_steps {
+            // NB: Both bodies of a call belong to the same steps.
+            let bodies = steps
+                .signal
+                .fetched_bodies_of_snapshot(steps.number)
+                .unwrap_or_else(|| {
+                    let bodies = FETCHED_BODIES_CLASS.allocate(vm, |_| FetchedBodies {
+                        controller: WeakCppFetchController::of_nothing(),
+                        request_stream: RefCell::new(GcWeak::null()),
+                        response_stream: RefCell::new(GcWeak::null()),
+                    });
+                    let algorithm = AbortAlgorithm::AbortFetchedBodies(AbortFetchedBodies { bodies });
+                    AbortSignal::add_abort_algorithm_of_snapshot(steps.signal, vm, steps.number, algorithm);
+                    bodies
+                });
+            match steps.body {
+                BodyOfFetch::Request => *bodies.request_stream.borrow_mut() = GcWeak::new(vm.heap(), stream),
+                BodyOfFetch::Response => {
+                    bodies.set_response_stream(vm, stream);
+                    page_loader(loader)
+                        .fetch
+                        .fetched_bodies
+                        .insert(address_of_stream(&stream), bodies);
+                }
+            }
+        }
+    }
+}
+
+/// What the abort steps of a loaded fetch() call know of the stream of its response.
+pub(crate) fn fetched_bodies_of_loaded_stream(
+    loader: &mut Loader<'_>,
+    stream: Ref<ReadableStream>,
+) -> Option<Gc<EmbedderCell<FetchedBodies>>> {
+    page_loader(loader)
+        .fetch
+        .fetched_bodies
+        .get(&address_of_stream(&stream))
+        .copied()
+}
+
+/// The promises of fetch() calls of the realm without a response, which the loaded page loses. A call that has not been
+/// under way for long is waited for.
+pub(crate) fn promises_of_lost_fetches(writer: &mut Writer<'_>) -> Vec<StoredPromise> {
+    // NB: The record of an XMLHttpRequest has what becomes of its fetch, and nobody can tell if there is none.
+    for_each_object(|xhr: Ref<XMLHttpRequest>| page_writer(writer).fetch.know_fetch_of(&xhr.controller_of_request()));
+    let mut promises = Vec::new();
+    for_each_embedder_cell(|call: Gc<EmbedderCell<FetchCall>>| {
+        // NB: Script has the response, or nobody, and nobody can tell what becomes of the body of the latter.
+        if let Some(controller) = call.controller.get() {
+            page_writer(writer).fetch.know_fetch_of(controller);
+        }
+        if !is_promise_pending(call.promise.raw()) || call.promise.realm() != writer.realm() {
+            return;
+        }
+        if call.start.elapsed() < AGE_OF_REQUEST_THAT_IS_LOST {
+            writer.refuse("a fetch() that is still under way");
+        }
+        if call.has_request_stream_to_cancel() {
+            writer.refuse("a fetch() that sends a stream");
+        }
+        promises.push(call.promise);
+    });
+    promises
+}
+
+/// Queues a task for each of the promises, that rejects it as one of a fetch that failed.
+pub(crate) fn tell_lost_fetches(vm: &Vm, _: &DeferGc<'_>, promises: Vec<StoredPromise>) {
+    for promise in promises {
+        let global = promise.realm().global_object();
+        queue_a_global_task(vm, global, TaskSource::Networking, promise, |vm, promise| {
+            with_temporary_execution_context_and_callbacks(promise.realm(), || {
+                promise.reject_with_exception(vm, Exception::type_error("The connection was lost"));
+            });
+        });
     }
 }

@@ -362,6 +362,20 @@ FetchByteChannel::TakeResult FetchByteChannel::peek_up_to(u64 limit)
     return result;
 }
 
+void FetchByteChannel::let_arrive(u64 byte_count)
+{
+    PendingNotifications notifications;
+    {
+        MutexLocker locker { m_mutex };
+        auto expected = m_buffered_byte_count + m_outstanding_transport_credit;
+        if (m_state.has<Open>() && !m_transport_ended && expected < byte_count) {
+            notifications.append(GrantCredit { byte_count - expected });
+            m_outstanding_transport_credit += byte_count - expected;
+        }
+    }
+    dispatch(notifications);
+}
+
 WakeTicket FetchByteChannel::arm_waiter(WakeOn wake_on)
 {
     VERIFY(m_consumer_sink);

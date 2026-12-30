@@ -15,6 +15,7 @@ use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::promise::exception_value;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
 use crate::bindings::{Exception, WebIdlResult};
+use crate::snapshot::prelude::*;
 use crate::streams::read_request::ReadIntoRequest;
 use crate::streams::readable_byte_stream_controller::readable_byte_stream_controller_pull_into;
 use crate::streams::readable_stream::{
@@ -306,3 +307,8 @@ pub(crate) fn set_up_readable_stream_byob_reader(
     reader.read_into_requests.borrow_mut(cx.vm()).clear();
     Ok(())
 }
+
+saved_by_its_fields!(#[derive(Trace)] ReadableStreamBYOBReader as SavedReadableStreamBYOBReader {
+    generic: ReadableStreamGenericReader = "ReadableStreamGenericReader",
+    read_into_requests: GcRefCell<VecDeque<ReadIntoRequest>> = "[[readIntoRequests]]",
+});

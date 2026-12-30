@@ -121,38 +121,61 @@ impl TextDecoder {
     }
 }
 
-/// https://encoding.spec.whatwg.org/#interface-textdecoder
+/// What a decoder has, https://encoding.spec.whatwg.org/#interface-mixin-textdecodercommon
 #[derive(Snapshot)]
-pub(crate) struct SavedTextDecoder {
+pub(crate) struct SavedDecoder {
     #[snapshot("encoding")]
     encoding: Utf16String,
     #[snapshot("is fatal")]
     fatal: bool,
     #[snapshot("ignore BOM")]
     ignore_bom: bool,
+    #[snapshot("do not flush")]
+    is_in_stream: bool,
+    #[snapshot("BOM seen")]
+    bom_seen: bool,
+    #[snapshot("I/O queue")]
+    unread_end: SavedBytes,
 }
 
-impl SavedInterface for TextDecoder {
-    type Saved = SavedTextDecoder;
-
-    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
-        let Self { decoder } = self;
-        let decoder = decoder.borrow();
-        if decoder.is_in_stream() {
+impl SavedDecoder {
+    pub(crate) fn of(writer: &mut Writer<'_>, decoder: &StreamingDecoder) -> Self {
+        let unread_end = decoder.unread_end_of_stream();
+        if unread_end.is_none() {
             writer.refuse("TextDecoder: one in the middle of a stream");
         }
-        SavedTextDecoder {
+        Self {
             encoding: Utf16String::from_ascii(decoder.encoding().name().as_bytes()),
             fatal: decoder.fatal(),
             ignore_bom: decoder.ignore_bom(),
+            is_in_stream: decoder.is_in_stream(),
+            bom_seen: decoder.bom_seen(),
+            unread_end: SavedBytes(unread_end.unwrap_or_default().to_vec()),
         }
     }
 
+    pub(crate) fn to_decoder(&self) -> Result<StreamingDecoder, Refusal> {
+        let encoding = encoding_for_label(self.encoding.as_units())
+            .ok_or_else(|| Refusal::unknown_choice("encoding", &crate::snapshot::to_utf8(&self.encoding)))?;
+        let mut decoder = StreamingDecoder::new(encoding, self.fatal, self.ignore_bom);
+        if self.is_in_stream && !decoder.resume_stream(self.bom_seen, &self.unread_end.0) {
+            return Err(Refusal::damaged("a decoder keeps bytes that it would decode"));
+        }
+        Ok(decoder)
+    }
+}
+
+impl SavedInterface for TextDecoder {
+    type Saved = SavedDecoder;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self { decoder } = self;
+        SavedDecoder::of(writer, &decoder.borrow())
+    }
+
     fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
-        let encoding = encoding_for_label(saved.encoding.as_units())
-            .ok_or_else(|| Refusal::unknown_choice("encoding", &crate::snapshot::to_utf8(&saved.encoding)))?;
         Ok(Self {
-            decoder: RefCell::new(StreamingDecoder::new(encoding, saved.fatal, saved.ignore_bom)),
+            decoder: RefCell::new(saved.to_decoder()?),
         })
     }
 

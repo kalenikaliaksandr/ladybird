@@ -647,3 +647,20 @@ impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for D
         Ok(world::Value::UNDEFINED)
     }
 }
+
+saved_by_its_fields!(#[derive(Trace)] ReadableStreamDefaultController as SavedReadableStreamDefaultController {
+    cancel_algorithm: GcRefCell<Option<CancelAlgorithm>> = "[[cancelAlgorithm]]",
+    close_requested: Cell<bool> = "[[closeRequested]]",
+    pull_again: Cell<bool> = "[[pullAgain]]",
+    pull_algorithm: GcRefCell<Option<PullAlgorithm>> = "[[pullAlgorithm]]",
+    pulling: Cell<bool> = "[[pulling]]",
+    queue: QueueWithSizes = "queue-with-sizes",
+    started: Cell<bool> = "[[started]]",
+    strategy_hwm: Cell<f64> = "[[strategyHWM]]",
+    strategy_size_algorithm: GcRefCell<Option<SizeAlgorithm>> = "[[strategySizeAlgorithm]]",
+    stream: RecordedCell<Option<Ref<ReadableStream>>> = "[[stream]]",
+} refused if |controller| {
+    // FIXME: The port has handlers of the engine, which only setting up the transform adds.
+    matches!(&*controller.pull_algorithm.borrow(), Some(PullAlgorithm::CrossRealm(_)))
+        .then_some("a stream that came from another realm")
+});

@@ -863,7 +863,7 @@ impl SavedInterface for OffscreenCanvas {
         if placeholder_link.get().is_some() {
             writer.refuse("OffscreenCanvas: one that draws for a canvas element (transferControlToOffscreen())");
         }
-        if *realm != writer.realm() || *environment_realm != writer.realm() {
+        if environment_realm != realm {
             writer.refuse("OffscreenCanvas: one of another document");
         }
         SavedOffscreenCanvas {

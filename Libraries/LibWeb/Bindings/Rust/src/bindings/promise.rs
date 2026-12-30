@@ -436,6 +436,10 @@ pub(crate) fn mark_promise_as_handled(vm: &Vm, promise: WebIdlPromise) {
     promise_object.set_is_handled();
 }
 
+pub(crate) fn is_promise_pending(promise: WebIdlPromise) -> bool {
+    promise_object(promise).state() == PromiseState::Pending
+}
+
 pub(crate) fn is_promise_fulfilled(promise: WebIdlPromise) -> bool {
     promise_object(promise).state() == PromiseState::Fulfilled
 }
@@ -842,7 +846,25 @@ impl<C: Trace + Clone + 'static> DeferredSteps for CapturedStepsInRealm<C> {
 }
 
 /// The cell that keeps deferred steps and what they capture alive until they run.
-struct PendingSteps(RefCell<Option<Box<dyn DeferredSteps>>>);
+pub(crate) struct PendingSteps(RefCell<Option<Box<dyn DeferredSteps>>>, StepsAreOf);
+
+/// Whom deferred steps belong to, for what a page snapshot has to say about them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StepsAreOf {
+    /// They run if a fetch is stopped or ends, so they are of no use once it is over.
+    EndOfFetch,
+    SomethingElse,
+}
+
+impl PendingSteps {
+    pub(crate) fn are_of(&self) -> StepsAreOf {
+        self.1
+    }
+
+    pub(crate) fn have_run(&self) -> bool {
+        self.0.borrow().is_none()
+    }
+}
 
 // SAFETY: The steps that have not run are all the cells this reaches.
 unsafe impl Trace for PendingSteps {
@@ -990,6 +1012,20 @@ impl OnceSteps {
         Self(WaitingSteps::allocate(vm, steps))
     }
 
+    /// The steps, if they are of the type and did not run.
+    pub(crate) fn downcast<S: OnceAlgorithm + Clone>(self) -> Option<S> {
+        let steps = self.0.0.borrow();
+        steps.as_ref()?.as_any().downcast_ref::<S>().cloned()
+    }
+
+    /// Whether a loaded page makes them again with what they belong to.
+    pub(crate) fn are_made_again(self) -> bool {
+        let steps = self.0.0.borrow();
+        steps
+            .as_ref()
+            .is_some_and(|steps| matches!(steps.answer(), native_steps::Answer::MadeAgain(_)))
+    }
+
     pub(crate) fn rooted(self) -> RootedOnceSteps {
         RootedOnceSteps(CellRoot::new(self.0))
     }
@@ -1091,13 +1127,37 @@ pub(crate) fn run_on_thread_pool<C: Trace + Clone + 'static, T: Send + 'static>(
 }
 
 pub(crate) fn pending_steps<C: Trace + Clone + 'static>(vm: &Vm, captures: C, steps: fn(&Vm, C)) -> *mut c_void {
-    PENDING_STEPS_CLASS
-        .allocate(vm, |_| {
-            let steps: Box<dyn DeferredSteps> = Box::new(CapturedSteps { captures, steps });
-            PendingSteps(RefCell::new(Some(steps)))
-        })
-        .as_ptr()
-        .cast()
+    pending_steps_of(vm, StepsAreOf::SomethingElse, captures, steps)
+}
+
+/// As pending_steps(), for the steps that a fetch controller runs if its fetch is stopped or ends.
+pub(crate) fn pending_steps_of_fetch<C: Trace + Clone + 'static>(
+    vm: &Vm,
+    captures: C,
+    steps: fn(&Vm, C),
+) -> *mut c_void {
+    pending_steps_of(vm, StepsAreOf::EndOfFetch, captures, steps)
+}
+
+fn pending_steps_of<C: Trace + Clone + 'static>(
+    vm: &Vm,
+    of: StepsAreOf,
+    captures: C,
+    steps: fn(&Vm, C),
+) -> *mut c_void {
+    allocate_pending_steps(vm, of, captures, steps).as_ptr().cast()
+}
+
+fn allocate_pending_steps<C: Trace + Clone + 'static>(
+    vm: &Vm,
+    of: StepsAreOf,
+    captures: C,
+    steps: fn(&Vm, C),
+) -> Gc<EmbedderCell<PendingSteps>> {
+    PENDING_STEPS_CLASS.allocate(vm, |_| {
+        let steps: Box<dyn DeferredSteps> = Box::new(CapturedSteps { captures, steps });
+        PendingSteps(RefCell::new(Some(steps)), of)
+    })
 }
 
 pub(crate) unsafe extern "C" fn run_pending_steps(cell: *mut c_void) {
@@ -1129,7 +1189,7 @@ pub(crate) fn in_parallel<C: Trace + Clone + 'static>(vm: &Vm, realm: Gc<Realm>,
             realm,
             steps: CapturedSteps { captures, steps },
         });
-        PendingSteps(RefCell::new(Some(steps)))
+        PendingSteps(RefCell::new(Some(steps)), StepsAreOf::SomethingElse)
     });
     // SAFETY: The cell is live.
     unsafe { web_bindings_deferred_invoke(cell.as_ptr().cast(), run_pending_steps) };

@@ -33,8 +33,8 @@ libjs_rust::api::native_steps! {
     "dom/AbortSignal.timeout()" = crate::dom::abort_signal::TimeoutOfSignal: written once;
     "dom/add an event listener/signal" = crate::dom::abort_signal::RemoveEventListener: part_of "AbortSignal";
     "ecma262/Atomics.waitAsync/timeout" = crate::html::async_wait_hooks::AsyncWaitTimeout: refused "Atomics.waitAsync";
-    "fetch/fetch()/abort" = crate::fetch::fetch_method::AbortOfFetchCall: lost;
-    "fetch/fetch()/abort after the response" = crate::dom::abort_signal::AbortFetchedBodies: part_of "AbortSignal";
+    "fetch/fetch()/abort" = crate::fetch::fetch_method::AbortOfFetchCall: made_again "ReadableStream";
+    "fetch/fetch()/abort after the response" = crate::dom::abort_signal::AbortFetchedBodies: made_again "ReadableStream";
     "file-api/read a Blob/arrayBuffer()" = crate::file_api::blob::BlobArrayBuffer: waited_for;
     "file-api/read a Blob/bytes()" = crate::file_api::blob::BlobBytes: waited_for;
     "file-api/read a Blob/text()" = crate::file_api::blob::BlobText: waited_for;
@@ -172,6 +172,6 @@ libjs_rust::api::native_steps! {
     "webidl/wait for all/rejection" = crate::bindings::promise::WaitForAllRejected: written function;
     "webrtc-pc/chain an operation" = crate::web_rtc::rtc_peer_connection::PreviousOperationSettled: refused "PeerConnectionOpen";
     "webrtc-pc/setLocalDescription()" = crate::web_rtc::rtc_peer_connection::LocalDescriptionGenerated: refused "PeerConnectionOpen";
-    "xhr/timeout" = crate::xhr::xml_http_request::SyncRequestTimeout: lost;
-    "xhr/timeout, set while the request runs" = crate::xhr::xml_http_request::RequestTimeout: lost;
+    "xhr/timeout" = crate::xhr::xml_http_request::SyncRequestTimeout: made_again "XMLHttpRequest";
+    "xhr/timeout, set while the request runs" = crate::xhr::xml_http_request::RequestTimeout: made_again "XMLHttpRequest";
 }

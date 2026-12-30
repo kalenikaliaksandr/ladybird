@@ -13,6 +13,7 @@ use crate::bindings::interface::Wrappable;
 use crate::bindings::realm_data::realm_data;
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world_boundary::web_native;
+use crate::snapshot::prelude::*;
 use crate::streams::queuing_strategy_init::QueuingStrategyInit;
 
 #[derive(Trace)]
@@ -51,7 +52,7 @@ impl CountQueuingStrategy {
 
 /// The count queuing strategy size function of the global object of the realm of the call context,
 /// https://streams.spec.whatwg.org/#count-queuing-strategy-size-function, which the first use in the realm creates.
-fn count_queuing_strategy_size_function(cx: &BrandedCallContext<'_>) -> Gc<FunctionObject> {
+pub(crate) fn count_queuing_strategy_size_function(cx: &BrandedCallContext<'_>) -> Gc<FunctionObject> {
     let data = realm_data(cx.vm(), cx.realm());
     if let Some(function) = data.count_queuing_strategy_size_function.get() {
         return function;
@@ -84,3 +85,7 @@ fn count_queuing_strategy_size_function(cx: &BrandedCallContext<'_>) -> Gc<Funct
     data.count_queuing_strategy_size_function.set(Some(function));
     function
 }
+
+saved_by_its_fields!(CountQueuingStrategy as SavedCountQueuingStrategy {
+    high_water_mark: f64 = "[[highWaterMark]]",
+});

@@ -24,7 +24,7 @@ mod channels;
 pub(crate) mod databases;
 mod elements;
 mod events;
-mod fetch;
+pub(crate) mod fetch;
 pub(crate) mod fields;
 mod groups;
 pub(crate) mod interfaces;
@@ -74,12 +74,13 @@ pub(crate) mod prelude {
     pub(crate) use libjs_rust::api::{CellHeader, Gc};
 
     pub(crate) use super::fields::{
-        ObjectOfWindow, SavedBytes, SavedEventTargetRef, SavedNodeRef, SavedUrl, named_values,
+        CopyOfField, ObjectOfWindow, SavedBytes, SavedEventTargetRef, SavedNodeRef, SavedUrl, name_in, named_values,
+        object_of_one_of, refused_field, value_in,
     };
-    pub(crate) use super::interfaces::SavedInterface;
+    pub(crate) use super::interfaces::{SavedInterface, for_each_embedder_cell, for_each_object, saved_by_its_fields};
     pub(crate) use super::{
         Field, JsLoader, JsWriter, KindByHand, Loader, Refusal, Snapshot, SnapshotField, Stage, StandsFor, Wire,
-        Writer, after_insertion, document_of_page, note_loss, once_loaded, to_utf8,
+        Writer, after_insertion, document_of_page, note_loss, once_loaded, page_loader, page_writer, to_utf8,
     };
 }
 
@@ -97,6 +98,7 @@ pub(crate) struct PageWriter<'a> {
     windows: Deferred<'a, Vec<PageWindow>>,
     /// Those of objects that a window has one of, which the record of the window has.
     event_targets_of_windows: HashSet<*const EventTargetCell>,
+    pub(crate) fetch: fetch::FetchWriter<'a>,
 }
 
 impl<'a> PageWriter<'a> {
@@ -104,6 +106,7 @@ impl<'a> PageWriter<'a> {
         Self {
             windows: defer_gc.cover(vec![window]),
             event_targets_of_windows: HashSet::new(),
+            fetch: fetch::FetchWriter::new(defer_gc),
         }
     }
 }
@@ -144,6 +147,7 @@ pub(crate) struct PageLoader<'a> {
     once_loaded: Vec<StepsOnceLoaded>,
     /// The style of the elements makes the animations, so they come last.
     css_animations: Vec<(NodeRef, Vec<SavedCssAnimation>)>,
+    pub(crate) fetch: fetch::FetchLoader<'a>,
 }
 
 impl Context for PageLoader<'static> {
@@ -410,6 +414,7 @@ static EMBEDDER: Embedder = Embedder {
             after_insertion: Vec::new(),
             once_loaded: Vec::new(),
             css_animations: Vec::new(),
+            fetch: fetch::FetchLoader::new(defer_gc),
         };
         loader.js_mut().embedder_state = Kept::new::<PageLoader<'static>>(defer_gc, state);
         Ok(())
@@ -745,6 +750,9 @@ const IS_BUSY: &[&str] = &[
     "StepRuns",
     "a CSS transition that is under way",
     "a task that is still to run",
+    "is still arriving",
+    "is still under way",
+    "that the engine is reading",
     "are still to be delivered",
     "is still to be delivered",
     "of IndexedDB that is under way",

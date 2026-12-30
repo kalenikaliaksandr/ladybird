@@ -11,12 +11,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ak::Utf16String;
 use libjs_rust::api::{MarkedVec, Trace};
 
-use super::blob::{Blob, BlobPart, BlobPropertyBag, process_blob_parts, type_from_options};
+use super::blob::{Blob, BlobPart, BlobPropertyBag, SavedBlob, process_blob_parts, type_from_options};
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::UsvString;
-use crate::bindings::interface::{Wrappable, inherits};
+use crate::bindings::interface::{Ref, Wrappable, inherits};
 use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
 use crate::bindings::world::BrandedCallContext;
+use crate::snapshot::prelude::*;
 
 /// The dictionary FilePropertyBag of FileAPI/File.idl, whose members the bindings convert.
 pub(crate) struct FilePropertyBag {
@@ -155,5 +156,46 @@ impl Serializable for File {
             name,
             last_modified,
         })
+    }
+}
+
+/// https://w3c.github.io/FileAPI/#file-section
+#[derive(Snapshot)]
+pub(crate) struct SavedFile {
+    #[snapshot("Blob")]
+    blob: SavedBlob,
+    #[snapshot("name")]
+    name: Utf16String,
+    #[snapshot("lastModified")]
+    last_modified: i64,
+}
+
+impl SavedInterface for File {
+    type Saved = SavedFile;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            blob,
+            name,
+            last_modified,
+        } = self;
+        SavedFile {
+            blob: blob.saved(),
+            name: name.clone(),
+            last_modified: *last_modified,
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            blob: Blob::of_saved(saved.blob),
+            name: saved.name,
+            last_modified: saved.last_modified,
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
+        Ok(())
     }
 }

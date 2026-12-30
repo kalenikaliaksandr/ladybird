@@ -988,3 +988,13 @@ impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for S
         Ok(world::Value::UNDEFINED)
     }
 }
+
+saved_by_its_fields!(TransformStream as SavedTransformStream {
+    realm: RecordedCell<Gc<Realm>> = "realm",
+    backpressure: Cell<Option<bool>> = "[[backpressure]]",
+    backpressure_change_promise: RecordedCell<Option<StoredPromise>> = "[[backpressureChangePromise]]",
+    controller: RecordedCell<Option<Ref<TransformStreamDefaultController>>> = "[[controller]]",
+    detached: Cell<bool> = "[[Detached]]",
+    readable: RecordedCell<Option<Ref<ReadableStream>>> = "[[readable]]",
+    writable: RecordedCell<Option<Ref<WritableStream>>> = "[[writable]]",
+});

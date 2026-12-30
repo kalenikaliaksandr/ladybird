@@ -19,9 +19,10 @@ use libjs_rust::api::{
 };
 
 use crate::bindings::conversions::{ArrayBufferView, BufferSource};
-use crate::bindings::interface::{Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate, with_temporary_execution_context_and_callbacks};
 use crate::bindings::promise::exception_value;
-use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
+use crate::bindings::promise::{TaskSource, queue_a_global_task};
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue};
 use crate::bindings::{Exception, MustNotThrow, WebIdlResult};
 use crate::snapshot::prelude::*;
 use crate::streams::abstract_operations::{
@@ -50,32 +51,41 @@ pub(crate) enum ReaderType {
 
 /// A pull-into descriptor, https://streams.spec.whatwg.org/#pull-into-descriptor, which a controller's
 /// [[pendingPullIntos]] and the steps that fill it share.
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 pub(crate) struct PullIntoDescriptor {
     // https://streams.spec.whatwg.org/#pull-into-descriptor-buffer
+    #[snapshot("buffer")]
     pub(crate) buffer: RecordedCell<Gc<ArrayBuffer>>,
     // https://streams.spec.whatwg.org/#pull-into-descriptor-buffer-byte-length
     #[gc(untraced)]
+    #[snapshot("buffer byte length")]
     pub(crate) buffer_byte_length: Cell<u64>,
     // https://streams.spec.whatwg.org/#pull-into-descriptor-byte-offset
     #[gc(untraced)]
+    #[snapshot("byte offset")]
     pub(crate) byte_offset: Cell<u64>,
     // https://streams.spec.whatwg.org/#pull-into-descriptor-byte-length
     #[gc(untraced)]
+    #[snapshot("byte length")]
     pub(crate) byte_length: Cell<u64>,
     // https://streams.spec.whatwg.org/#pull-into-descriptor-bytes-filled
     #[gc(untraced)]
+    #[snapshot("bytes filled")]
     pub(crate) bytes_filled: Cell<u64>,
     // https://streams.spec.whatwg.org/#pull-into-descriptor-minimum-fill
     #[gc(untraced)]
+    #[snapshot("minimum fill")]
     pub(crate) minimum_fill: Cell<u64>,
     // https://streams.spec.whatwg.org/#pull-into-descriptor-element-size
     #[gc(untraced)]
+    #[snapshot("element size")]
     pub(crate) element_size: Cell<u64>,
     // https://streams.spec.whatwg.org/#pull-into-descriptor-view-constructor
+    #[snapshot("view constructor")]
     pub(crate) view_constructor: Gc<FunctionObject>,
     // https://streams.spec.whatwg.org/#pull-into-descriptor-reader-type
     #[gc(untraced)]
+    #[snapshot("reader type")]
     pub(crate) reader_type: Cell<ReaderType>,
 }
 
@@ -2022,5 +2032,285 @@ impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for B
         readable_byte_stream_controller_error(cx, controller, reason.raw());
 
         Ok(world::Value::UNDEFINED)
+    }
+}
+
+named_values!(ReaderType {
+    ReaderType::Default => "default",
+    ReaderType::Byob => "byob",
+    ReaderType::None => "none",
+});
+
+/// https://streams.spec.whatwg.org/#readable-byte-stream-queue-entry, or bytes that would have been in one.
+#[derive(Snapshot, Trace)]
+pub(crate) enum SavedQueueEntry {
+    #[snapshot("entry")]
+    Entry {
+        buffer: Gc<ArrayBuffer>,
+        byte_offset: u64,
+        byte_length: u64,
+    },
+    #[snapshot("bytes")]
+    Bytes {
+        #[gc(untraced)]
+        bytes: SavedBytes,
+    },
+}
+
+/// How the transmission of the bytes of a response's body ended, for a stream that is still to be told,
+/// https://fetch.spec.whatwg.org/#concept-http-network-fetch
+#[derive(Snapshot, Trace)]
+pub(crate) enum EndOfTransmission {
+    #[snapshot("done normally")]
+    DoneNormally,
+    #[snapshot("failed")]
+    Failed { error: StoredValue },
+    /// The loaded page has no connection that could go on.
+    #[snapshot("lost")]
+    Lost,
+}
+
+/// https://streams.spec.whatwg.org/#rbs-controller-internal-slots
+#[derive(Snapshot, Trace)]
+pub(crate) struct SavedReadableByteStreamController {
+    #[snapshot("[[autoAllocateChunkSize]]")]
+    auto_allocate_chunk_size: Option<u64>,
+    #[snapshot("[[byobRequest]]")]
+    byob_request: Option<Ref<ReadableStreamBYOBRequest>>,
+    #[snapshot("[[cancelAlgorithm]]")]
+    cancel_algorithm: Option<CancelAlgorithm>,
+    #[snapshot("[[closeRequested]]")]
+    close_requested: bool,
+    #[snapshot("[[pullAgain]]")]
+    pull_again: bool,
+    #[snapshot("[[pullAlgorithm]]")]
+    pull_algorithm: Option<PullAlgorithm>,
+    #[snapshot("[[pulling]]")]
+    pulling: bool,
+    #[snapshot("[[pendingPullIntos]]")]
+    pending_pull_intos: VecDeque<PullIntoDescriptorRef>,
+    #[snapshot("[[queue]]")]
+    queue: Vec<SavedQueueEntry>,
+    #[snapshot("[[queueTotalSize]]")]
+    queue_total_size: f64,
+    #[snapshot("[[started]]")]
+    started: bool,
+    #[snapshot("[[strategyHWM]]")]
+    strategy_hwm: f64,
+    #[snapshot("[[stream]]")]
+    stream: Option<Ref<ReadableStream>>,
+    #[snapshot("end of the transmission of a response's body")]
+    end_of_transmission: Option<EndOfTransmission>,
+}
+
+impl ReadableByteStreamController {
+    fn saved_queue(&self, _: &DeferGc<'_>) -> Vec<SavedQueueEntry> {
+        let entries = self.queue.borrow();
+        let saved = entries.iter().map(|entry| SavedQueueEntry::Entry {
+            buffer: entry.buffer,
+            byte_offset: entry.byte_offset,
+            byte_length: entry.byte_length,
+        });
+        saved.collect()
+    }
+
+    pub(crate) fn has_source_in_the_network(&self) -> bool {
+        matches!(
+            &*self.pull_algorithm.borrow(),
+            Some(PullAlgorithm::ForwardResponseBody(_) | PullAlgorithm::WithByteReadingSupport(Some(_)))
+        )
+    }
+
+    /// The bytes that the network brought and that are not in the queue yet, and how they end, if the source of the
+    /// stream is the body of a response.
+    fn rest_of_response_body(&self, writer: &mut Writer<'_>) -> Option<(Vec<SavedQueueEntry>, EndOfTransmission)> {
+        match &*self.pull_algorithm.borrow() {
+            Some(PullAlgorithm::ForwardResponseBody(forwarding)) => {
+                let Some(source) = forwarding.source() else {
+                    writer.refuse("a response body whose stream has no reader");
+                    return None;
+                };
+                let controller = source.controller();
+                match (source.state(), controller) {
+                    (ReadableStreamState::Closed, _) => Some((Vec::new(), EndOfTransmission::DoneNormally)),
+                    (ReadableStreamState::Errored, _) => {
+                        let error = source.stored_error().into();
+                        Some((Vec::new(), EndOfTransmission::Failed { error }))
+                    }
+                    (
+                        ReadableStreamState::Readable,
+                        Some(ReadableStreamController::ReadableByteStreamController(controller)),
+                    ) => {
+                        let mut entries = controller.saved_queue(writer.defer_gc());
+                        let end = match controller.rest_of_response_body(writer) {
+                            Some((rest, end)) => {
+                                entries.extend(rest);
+                                end
+                            }
+                            None => {
+                                if !controller.close_requested.get() {
+                                    writer.refuse("a response body that is still arriving, from this process");
+                                }
+                                EndOfTransmission::DoneNormally
+                            }
+                        };
+                        Some((entries, end))
+                    }
+                    _ => {
+                        writer.refuse("a response body whose stream is no byte stream");
+                        None
+                    }
+                }
+            }
+            Some(PullAlgorithm::WithByteReadingSupport(Some(_))) => match &*self.cancel_algorithm.borrow() {
+                Some(CancelAlgorithm::BodyStreamPullSource(source)) => {
+                    let (bytes, end) = source.rest_for_snapshot(writer);
+                    let entry = |bytes| SavedQueueEntry::Bytes {
+                        bytes: SavedBytes(bytes),
+                    };
+                    Some((bytes.into_iter().map(entry).collect(), end))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+impl SavedInterface for ReadableByteStreamController {
+    type Saved = SavedReadableByteStreamController;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            auto_allocate_chunk_size,
+            byob_request,
+            cancel_algorithm,
+            close_requested,
+            pull_again,
+            pull_algorithm,
+            pulling,
+            pending_pull_intos,
+            queue: _,
+            queue_total_size,
+            started,
+            strategy_hwm,
+            stream,
+        } = self;
+        let mut saved = SavedReadableByteStreamController {
+            auto_allocate_chunk_size: auto_allocate_chunk_size.get(),
+            byob_request: byob_request.get(),
+            cancel_algorithm: cancel_algorithm.borrow().clone(),
+            close_requested: close_requested.get(),
+            pull_again: pull_again.get(),
+            pull_algorithm: pull_algorithm.borrow().clone(),
+            pulling: pulling.get(),
+            pending_pull_intos: pending_pull_intos.borrow().clone(),
+            queue: self.saved_queue(writer.defer_gc()),
+            queue_total_size: queue_total_size.get(),
+            started: started.get(),
+            strategy_hwm: strategy_hwm.get(),
+            stream: stream.get(),
+            end_of_transmission: None,
+        };
+        // NB: A stream that has all of its bytes and is asked to close does the same for script as one whose source
+        //     has them, so the source has no place in the file.
+        if let Some((rest, end)) = self.rest_of_response_body(writer) {
+            if saved.pulling && !matches!(end, EndOfTransmission::Lost) {
+                writer.refuse("a response body that is still arriving, in a pull");
+            }
+            for entry in rest {
+                saved.queue_total_size += match &entry {
+                    SavedQueueEntry::Entry { byte_length, .. } => *byte_length as f64,
+                    SavedQueueEntry::Bytes { bytes } => bytes.0.len() as f64,
+                };
+                saved.queue.push(entry);
+            }
+            saved.pull_algorithm = Some(PullAlgorithm::ReturnsResolvedUndefined);
+            saved.cancel_algorithm = Some(CancelAlgorithm::ReturnsResolvedUndefined);
+            (saved.pulling, saved.pull_again) = (false, false);
+            if matches!(end, EndOfTransmission::DoneNormally) && !saved.queue.is_empty() {
+                saved.close_requested = true;
+            } else {
+                saved.end_of_transmission = Some(end);
+            }
+        }
+        saved
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let (vm, realm) = (loader.vm(), loader.realm());
+        let queue = saved.queue.into_iter().map(|entry| match entry {
+            SavedQueueEntry::Entry {
+                buffer,
+                byte_offset,
+                byte_length,
+            } => ReadableByteStreamQueueEntry {
+                buffer,
+                byte_offset,
+                byte_length,
+            },
+            SavedQueueEntry::Bytes { bytes } => ReadableByteStreamQueueEntry {
+                buffer: ArrayBuffer::create_from_bytes(vm, realm, &bytes.0, ArrayBufferShared::No),
+                byte_offset: 0,
+                byte_length: bytes.0.len() as u64,
+            },
+        });
+        let queue = queue.collect();
+        if let (Some(end), Some(stream)) = (saved.end_of_transmission, saved.stream) {
+            after_insertion(loader, Stage::Observers, move |loader| {
+                end.tell(loader.vm(), stream);
+                Ok(())
+            });
+        }
+        Ok(Self {
+            auto_allocate_chunk_size: Cell::new(saved.auto_allocate_chunk_size),
+            byob_request: RecordedCell::new(saved.byob_request),
+            cancel_algorithm: GcRefCell::new(saved.cancel_algorithm),
+            close_requested: Cell::new(saved.close_requested),
+            pull_again: Cell::new(saved.pull_again),
+            pull_algorithm: GcRefCell::new(saved.pull_algorithm),
+            pulling: Cell::new(saved.pulling),
+            pending_pull_intos: GcRefCell::new(saved.pending_pull_intos),
+            queue: GcRefCell::new(queue),
+            queue_total_size: Cell::new(saved.queue_total_size),
+            started: Cell::new(saved.started),
+            strategy_hwm: Cell::new(saved.strategy_hwm),
+            stream: RecordedCell::new(saved.stream),
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
+        Ok(())
+    }
+}
+
+impl EndOfTransmission {
+    /// Queues the task that ends the stream, as the in-parallel steps of HTTP-network fetch do.
+    fn tell(self, vm: &Vm, stream: Ref<ReadableStream>) {
+        let error = match self {
+            Self::DoneNormally => None,
+            Self::Failed { error } => Some(error),
+            Self::Lost => {
+                let error = Exception::type_error("The connection of the response was lost");
+                Some(exception_value(vm, stream.realm(), error).into())
+            }
+        };
+        let global = stream.realm().global_object();
+        queue_a_global_task(
+            vm,
+            global,
+            TaskSource::Networking,
+            (stream, error),
+            |vm, (stream, error)| {
+                if !stream.is_readable() {
+                    return;
+                }
+                with_temporary_execution_context_and_callbacks(stream.realm(), || match error {
+                    Some(error) => ReadableStream::error(stream, vm, error.raw()),
+                    None => ReadableStream::close(stream, vm),
+                });
+            },
+        );
     }
 }

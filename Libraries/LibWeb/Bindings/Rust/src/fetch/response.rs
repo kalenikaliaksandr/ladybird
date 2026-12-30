@@ -8,9 +8,13 @@
 //! Response, https://fetch.spec.whatwg.org/#response-class
 
 use core::ffi::c_void;
+use std::rc::Rc;
 
 use ak::Utf16String;
-use libfetch_rust::infrastructure::http::response::ResponseType as RecordResponseType;
+use libfetch_rust::Embedder;
+use libfetch_rust::infrastructure::http::response::{
+    CacheState, RedirectTaint, Response as RecordResponse, ResponseType as RecordResponseType,
+};
 use libhttp_rust::header::Header;
 use libhttp_rust::header_list::HeaderListView;
 use libjs_rust::api::{EmbedderCell, Gc, GcRefCell, RecordedCell, Trace, Visitor, Vm};
@@ -23,11 +27,12 @@ use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::fetch::body::{self, ConsumeBodyType};
 use crate::fetch::body_init::{BodyInit, BodyWithType, extract_body};
-use crate::fetch::fetch_method::FetchedBodies;
-use crate::fetch::headers::{Guard, Headers, HeadersInit, isomorphic_encode};
+use crate::fetch::fetch_method::{FetchedBodies, fetched_bodies_of_loaded_stream};
+use crate::fetch::headers::{Guard, Headers, HeadersInit, SavedHeaderList, isomorphic_encode};
 use crate::fetch::infrastructure::fetch_controller::CppFetchController;
-use crate::fetch::infrastructure::http::bodies::CppBody;
+use crate::fetch::infrastructure::http::bodies::{CppBody, SavedBody};
 use crate::fetch::infrastructure::http::response_view::{CppResponseView, InfrastructureResponse, extract_json_body};
+use crate::snapshot::prelude::*;
 use crate::streams::readable_stream::ReadableStream;
 
 // https://fetch.spec.whatwg.org/#responsetype
@@ -478,4 +483,221 @@ pub unsafe extern "C" fn web_rust_fetch_response_create(response: *mut c_void, g
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_fetch_response_response(response: &InterfaceCell) -> *mut c_void {
     response.implementation::<Response>().engine_response().as_ptr()
+}
+
+/// The names of the values of enumerations that LibFetch has.
+const TYPES: &[(RecordResponseType, &str)] = &[
+    (RecordResponseType::Basic, "basic"),
+    (RecordResponseType::Cors, "cors"),
+    (RecordResponseType::Default, "default"),
+    (RecordResponseType::Error, "error"),
+    (RecordResponseType::Opaque, "opaque"),
+    (RecordResponseType::OpaqueRedirect, "opaqueredirect"),
+];
+const CACHE_STATES: &[(CacheState, &str)] = &[(CacheState::Local, "local"), (CacheState::Validated, "validated")];
+const REDIRECT_TAINTS: &[(RedirectTaint, &str)] = &[
+    (RedirectTaint::SameOrigin, "same-origin"),
+    (RedirectTaint::SameSite, "same-site"),
+    (RedirectTaint::CrossSite, "cross-site"),
+];
+
+/// https://fetch.spec.whatwg.org/#concept-response, without its body and its internal response.
+#[derive(Snapshot)]
+struct SavedResponseFields {
+    #[snapshot("type")]
+    r#type: Utf16String,
+    #[snapshot("aborted flag")]
+    aborted: bool,
+    #[snapshot("URL list")]
+    url_list: Vec<SavedUrl>,
+    #[snapshot("status")]
+    status: u16,
+    #[snapshot("status message")]
+    status_message: SavedBytes,
+    #[snapshot("header list")]
+    header_list: SavedHeaderList,
+    #[snapshot("cache state")]
+    cache_state: Option<Utf16String>,
+    #[snapshot("CORS-exposed header-name list")]
+    cors_exposed_header_name_list: Vec<SavedBytes>,
+    #[snapshot("range-requested flag")]
+    range_requested: bool,
+    #[snapshot("request-includes-credentials")]
+    request_includes_credentials: bool,
+    #[snapshot("timing allow passed flag")]
+    timing_allow_passed: bool,
+    #[snapshot("redirect taint")]
+    redirect_taint: Utf16String,
+    #[snapshot("padding")]
+    padding: Option<u32>,
+    #[snapshot("message of the network error")]
+    network_error_message: Option<Utf16String>,
+}
+
+impl SavedResponseFields {
+    fn of<E: Embedder>(response: &RecordResponse<E>) -> Self {
+        let RecordResponse {
+            r#type,
+            aborted,
+            url_list,
+            status,
+            status_message,
+            header_list,
+            body: _,
+            cache_state,
+            cors_exposed_header_name_list,
+            range_requested,
+            request_includes_credentials,
+            timing_allow_passed,
+            redirect_taint,
+            padding,
+            network_error_message,
+            internal_response: _,
+        } = response;
+        Self {
+            r#type: name_in(TYPES, *r#type),
+            aborted: *aborted,
+            url_list: url_list.iter().cloned().map(SavedUrl).collect(),
+            status: *status,
+            status_message: SavedBytes(status_message.clone()),
+            header_list: SavedHeaderList::of(&header_list.borrow()),
+            cache_state: cache_state.map(|cache_state| name_in(CACHE_STATES, cache_state)),
+            cors_exposed_header_name_list: cors_exposed_header_name_list.iter().cloned().map(SavedBytes).collect(),
+            range_requested: *range_requested,
+            request_includes_credentials: *request_includes_credentials,
+            timing_allow_passed: *timing_allow_passed,
+            redirect_taint: name_in(REDIRECT_TAINTS, *redirect_taint),
+            padding: *padding,
+            network_error_message: network_error_message.as_deref().map(Utf16String::from_utf8),
+        }
+    }
+
+    fn to_response(&self) -> Result<InfrastructureResponse, Refusal> {
+        let cache_state = self.cache_state.as_ref();
+        Ok(InfrastructureResponse {
+            r#type: value_in(TYPES, &self.r#type)?,
+            aborted: self.aborted,
+            url_list: self.url_list.iter().map(|url| url.0.clone()).collect(),
+            status: self.status,
+            status_message: self.status_message.0.clone(),
+            header_list: self.header_list.to_header_list(),
+            body: None,
+            cache_state: cache_state.map(|name| value_in(CACHE_STATES, name)).transpose()?,
+            cors_exposed_header_name_list: self
+                .cors_exposed_header_name_list
+                .iter()
+                .map(|name| name.0.clone())
+                .collect(),
+            range_requested: self.range_requested,
+            request_includes_credentials: self.request_includes_credentials,
+            timing_allow_passed: self.timing_allow_passed,
+            redirect_taint: value_in(REDIRECT_TAINTS, &self.redirect_taint)?,
+            padding: self.padding,
+            network_error_message: self.network_error_message.as_ref().map(to_utf8),
+            internal_response: None,
+        })
+    }
+}
+
+/// https://fetch.spec.whatwg.org/#concept-response, with a body of the kind `B`.
+#[derive(Snapshot, Trace)]
+pub(crate) struct SavedResponseRecord {
+    #[gc(untraced)]
+    #[snapshot("response")]
+    response: SavedResponseFields,
+    #[gc(untraced)]
+    #[snapshot("internal response")]
+    internal_response: Option<SavedResponseFields>,
+    /// A filtered response that hides no header has the header list of its internal response.
+    #[snapshot("header list is that of the internal response")]
+    shares_header_list: bool,
+    /// The one of the internal response if there is one.
+    #[snapshot("body")]
+    body: Option<SavedBody>,
+    /// As that of a filtered response can be when its internal response has one.
+    #[snapshot("body is null")]
+    body_is_null: bool,
+}
+
+impl SavedResponseRecord {
+    pub(crate) fn of<E: Embedder>(response: &RecordResponse<E>, body: Option<SavedBody>, body_is_null: bool) -> Self {
+        let internal_response = response.internal_response.as_deref();
+        Self {
+            response: SavedResponseFields::of(response),
+            internal_response: internal_response.map(SavedResponseFields::of),
+            shares_header_list: internal_response
+                .is_some_and(|internal_response| Rc::ptr_eq(&response.header_list, &internal_response.header_list)),
+            body,
+            body_is_null,
+        }
+    }
+
+    /// The response, whose body is given by `body`.
+    pub(crate) fn to_response(&self, body: Option<CppBody>) -> Result<InfrastructureResponse, Refusal> {
+        let mut response = self.response.to_response()?;
+        response.body = body.clone().filter(|_| !self.body_is_null);
+        if let Some(internal_response) = &self.internal_response {
+            let mut internal_response = internal_response.to_response()?;
+            internal_response.body = body;
+            if self.shares_header_list {
+                response.header_list = internal_response.header_list.clone();
+            }
+            response.internal_response = Some(Box::new(internal_response));
+        }
+        Ok(response)
+    }
+
+    pub(crate) fn body(&self) -> Option<&SavedBody> {
+        self.body.as_ref()
+    }
+}
+
+/// https://fetch.spec.whatwg.org/#response-class
+#[derive(Snapshot)]
+pub(crate) struct SavedResponse {
+    #[snapshot("response")]
+    response: SavedResponseRecord,
+    #[snapshot("headers")]
+    headers: Ref<Headers>,
+}
+
+impl SavedInterface for Response {
+    type Saved = SavedResponse;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            response,
+            headers,
+            // NB: The stream of the body has what script can tell of these.
+            fetched_bodies: _,
+            fetch_controller: _,
+        } = self;
+        let body = response.unsafe_response().body.as_ref();
+        SavedResponse {
+            response: SavedResponseRecord::of(response, body.map(CppBody::to_saved), response.body.is_none()),
+            headers: *headers,
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let body = saved.response.body().map(SavedBody::to_body);
+        Ok(Self {
+            response: saved.response.to_response(body)?,
+            headers: saved.headers,
+            fetched_bodies: RecordedCell::new(None),
+            fetch_controller: GcRefCell::new(None),
+        })
+    }
+
+    fn after_load(this: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        this.headers.share_header_list(&this.response.header_list)?;
+        after_insertion(loader, Stage::Elements, move |loader| {
+            if let Some(body) = this.associated_body() {
+                this.fetched_bodies
+                    .set(fetched_bodies_of_loaded_stream(loader, body.stream()));
+            }
+            Ok(())
+        });
+        Ok(())
+    }
 }

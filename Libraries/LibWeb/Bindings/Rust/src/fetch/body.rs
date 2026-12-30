@@ -38,6 +38,7 @@ use crate::encoding::utf8;
 use crate::fetch::infrastructure::http::bodies::CppBody;
 use crate::file_api::blob::Blob;
 use crate::file_api::file::File;
+use crate::snapshot::prelude::*;
 use crate::streams::algorithms::{CancelAlgorithm, PullAlgorithm, StartAlgorithm};
 use crate::streams::read_request::ReadRequest;
 use crate::streams::readable_stream::{
@@ -122,7 +123,7 @@ pub(crate) fn consume_body(
 
 /// The successSteps and the errorSteps of consuming a body, with what they capture.
 #[derive(Trace)]
-struct ConsumeBodySteps {
+pub(crate) struct ConsumeBodySteps {
     promise: StoredPromise,
     #[gc(untraced)]
     r#type: ConsumeBodyType,
@@ -244,12 +245,21 @@ impl ProcessBody for ConsumeBodySteps {
     fn process_body_error(&self, vm: &Vm, error: Value) {
         self.error_steps(vm, error);
     }
+
+    fn as_consume_body_steps(&self) -> Option<&ConsumeBodySteps> {
+        Some(self)
+    }
 }
 
 /// The processBody and the processBodyError of https://fetch.spec.whatwg.org/#body-fully-read
 pub(crate) trait ProcessBody: Trace + 'static {
     fn process_body(&self, vm: &Vm, bytes: Vec<u8>);
     fn process_body_error(&self, vm: &Vm, error: Value);
+
+    /// These steps, if they are those of consuming a body for script.
+    fn as_consume_body_steps(&self) -> Option<&ConsumeBodySteps> {
+        None
+    }
 }
 
 struct ProcessBodyCell(Box<dyn ProcessBody>);
@@ -282,7 +292,45 @@ struct ProcessBodyBytes {
     bytes: Rc<RefCell<Vec<u8>>>,
 }
 
+/// The steps of consuming a body, https://fetch.spec.whatwg.org/#concept-body-consume-body
+#[derive(Snapshot)]
+pub(crate) struct SavedConsumeBodySteps {
+    #[snapshot("promise")]
+    promise: StoredPromise,
+    #[snapshot("convertBytesToJSValue")]
+    r#type: ConsumeBodyType,
+}
+
 impl FullyReadSteps {
+    pub(crate) fn saved(&self, writer: &mut Writer<'_>) -> Option<SavedConsumeBodySteps> {
+        let steps = self.steps.0.as_consume_body_steps()?;
+        // NB: These need the MIME type, whose header list belongs to an object that script may not reach any more.
+        if matches!(steps.r#type, ConsumeBodyType::Blob | ConsumeBodyType::FormData) {
+            writer.refuse("a body that is read into a Blob or FormData");
+        }
+        Some(SavedConsumeBodySteps {
+            promise: steps.promise,
+            r#type: steps.r#type,
+        })
+    }
+
+    pub(crate) fn are_for_script(&self) -> bool {
+        self.steps.0.as_consume_body_steps().is_some()
+    }
+
+    pub(crate) fn of_saved(vm: &Vm, saved: &SavedConsumeBodySteps) -> Self {
+        let steps = ConsumeBodySteps {
+            promise: saved.promise,
+            r#type: saved.r#type,
+            header_list: Rc::default(),
+        };
+        // NB: The promise has no state yet, and the global object of the page is the only one there is.
+        Self {
+            steps: PROCESS_BODY_CLASS.allocate(vm, |_| ProcessBodyCell(Box::new(steps))),
+            task_destination_realm: vm.current_realm().expect("a page is loaded in its realm"),
+        }
+    }
+
     // 2. Let successSteps given a byte sequence bytes be to queue a fetch task to run processBody given bytes, with
     //    taskDestination.
     pub(crate) fn success_steps(&self, vm: &Vm, bytes: Vec<u8>) {
@@ -366,6 +414,11 @@ pub(crate) fn fully_read(
 /// The processBodyChunk, the processEndOfBody and the processBodyError of
 /// https://fetch.spec.whatwg.org/#body-incrementally-read
 pub(crate) trait ProcessBodyIncrementally: Trace + 'static {
+    /// Whether an object of an interface has what becomes of the body in a page snapshot.
+    fn belong_to_object_of_script(&self) -> bool {
+        false
+    }
+
     fn process_body_chunk(&self, vm: &Vm, bytes: &[u8]);
     fn process_end_of_body(&self, vm: &Vm);
     fn process_body_error(&self, vm: &Vm);
@@ -398,6 +451,10 @@ impl EmbedderValue for IncrementalRead {
 }
 
 impl IncrementalRead {
+    pub(crate) fn belongs_to_object_of_script(&self) -> bool {
+        self.steps.belong_to_object_of_script()
+    }
+
     // chunk steps, given chunk
     pub(crate) fn chunk_steps(this: Gc<EmbedderCell<Self>>, vm: &Vm, chunk: Value) {
         // 1. Let continueAlgorithm be null.
@@ -897,3 +954,12 @@ fn form_data_from_bytes(vm: &Vm, mime_type: Option<MimeType>, bytes: &[u8]) -> R
     // 3. Throw a TypeError.
     Err("Mime type must be 'multipart/form-data' or 'application/x-www-form-urlencoded'".into())
 }
+
+named_values!(ConsumeBodyType {
+    ConsumeBodyType::ArrayBuffer => "arrayBuffer()",
+    ConsumeBodyType::Blob => "blob()",
+    ConsumeBodyType::Bytes => "bytes()",
+    ConsumeBodyType::FormData => "formData()",
+    ConsumeBodyType::Json => "json()",
+    ConsumeBodyType::Text => "text()",
+});

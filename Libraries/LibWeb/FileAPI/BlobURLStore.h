@@ -37,6 +37,8 @@ Optional<URL::BlobURLEntry> resolve_a_blob_url(URL::URL const&);
 WEB_API Optional<SerializedBlobURLEntry> blob_url_entry_in_the_user_agent_store(Page&, URL::URL const&);
 Optional<URL::Origin> blob_url_entry_origin(Page&, URL::URL const&);
 Optional<BlobURLEntry const&> local_blob_url_entry(URL::URL const&);
+// Asks the browser process for an entry with the URL that it had when a page snapshot was made. WebContent sets it.
+WEB_API extern Optional<AddedBlobURLEntry> (*bring_back_blob_url_entry_in_the_user_agent_store)(HTML::EnvironmentSettingsObject&, Utf16String const& url, SerializedBlobURLEntry const&);
 Optional<Utf16String> add_url_for_blob_of_revoked_url(DOM::Document&, URL::URL const&);
 
 // The store is tied to the heap of the agent that goes away.

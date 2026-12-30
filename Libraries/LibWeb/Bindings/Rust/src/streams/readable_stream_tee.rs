@@ -46,15 +46,23 @@ use crate::streams::readable_stream_default_reader::{
 use crate::streams::underlying_source::ReadableStreamController;
 
 /// The variables that the algorithms of both kinds of tee have.
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 pub(crate) struct CommonTeeState {
+    #[snapshot("stream")]
     stream: Ref<ReadableStream>,
+    #[snapshot("canceled1")]
     canceled1: Cell<bool>,
+    #[snapshot("canceled2")]
     canceled2: Cell<bool>,
+    #[snapshot("reason1")]
     reason1: RecordedCell<StoredValue>,
+    #[snapshot("reason2")]
     reason2: RecordedCell<StoredValue>,
+    #[snapshot("branch1")]
     branch1: RecordedCell<Option<Ref<ReadableStream>>>,
+    #[snapshot("branch2")]
     branch2: RecordedCell<Option<Ref<ReadableStream>>>,
+    #[snapshot("cancelPromise")]
     cancel_promise: StoredPromise,
 }
 
@@ -136,13 +144,18 @@ impl CommonTeeState {
 
 /// The variables of ReadableStreamDefaultTee that its algorithms and its read request share,
 /// https://streams.spec.whatwg.org/#abstract-opdef-readablestreamdefaulttee
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 pub(crate) struct DefaultTeeState {
+    #[snapshot("branches")]
     common: CommonTeeState,
+    #[snapshot("reader")]
     reader: Ref<ReadableStreamDefaultReader>,
+    #[snapshot("reading")]
     reading: Cell<bool>,
+    #[snapshot("readAgain")]
     read_again: Cell<bool>,
     #[gc(untraced)]
+    #[snapshot("cloneForBranch2")]
     clone_for_branch2: bool,
 }
 
@@ -308,12 +321,17 @@ impl DefaultTeeState {
 
 /// The variables of ReadableByteStreamTee that its algorithms and its read requests share,
 /// https://streams.spec.whatwg.org/#abstract-opdef-readablebytestreamtee
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 pub(crate) struct ByteTeeState {
+    #[snapshot("branches")]
     common: CommonTeeState,
+    #[snapshot("reader")]
     reader: RecordedCell<ReadableStreamReader>,
+    #[snapshot("reading")]
     reading: Cell<bool>,
+    #[snapshot("readAgainForBranch1")]
     read_again_for_branch1: Cell<bool>,
+    #[snapshot("readAgainForBranch2")]
     read_again_for_branch2: Cell<bool>,
 }
 
@@ -631,12 +649,16 @@ impl ByteTeeState {
 }
 
 /// The read-into request of ReadableByteStreamTee's pullWithBYOBReader.
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 pub(crate) struct ByteTeeBYOBReadRequest {
+    #[snapshot("tee")]
     state: Gc<EmbedderCell<ByteTeeState>>,
+    #[snapshot("byobBranch")]
     byob_branch: Ref<ReadableStream>,
+    #[snapshot("otherBranch")]
     other_branch: Ref<ReadableStream>,
     #[gc(untraced)]
+    #[snapshot("forBranch2")]
     for_branch2: bool,
 }
 

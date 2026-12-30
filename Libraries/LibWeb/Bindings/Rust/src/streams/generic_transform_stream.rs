@@ -10,13 +10,18 @@
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
-use libjs_rust::api::{EmbedderCell, EmbedderValue, ForeignCellSlot, Gc, Trace, Value};
+use libjs_rust::api::{CellHeader, EmbedderCell, EmbedderValue, ForeignCellSlot, Gc, Trace, Value};
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Ref, allocate, with_temporary_execution_context_and_callbacks};
 use crate::bindings::promise::exception_value;
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::{self, StoredPromise};
+use crate::compression::compression_stream::CompressionContext;
+use crate::compression::decompression_stream::DecompressionContext;
+use crate::encoding::text_decoder_stream::Decoder;
+use crate::encoding::text_encoder_stream::Encoder;
+use crate::snapshot::prelude::*;
 use crate::streams::algorithms::{CancelAlgorithm, FlushAlgorithm, TransformAlgorithm};
 use crate::streams::transform_stream::TransformStream;
 
@@ -156,4 +161,34 @@ pub(crate) fn create_and_set_up<T: TransformSteps>(cx: &BrandedCallContext<'_>, 
         CancelAlgorithm::ReturnsResolvedUndefined,
     );
     stream
+}
+
+/// The steps as the cell that has their state, whose class says which ones they are.
+impl SnapshotField for RustTransformSteps {
+    fn wire() -> Wire {
+        Wire::Record(vec![
+            Field::new("steps", Wire::Reference),
+            Field::new("stream", Ref::<TransformStream>::wire()),
+        ])
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        // SAFETY: The slot keeps the cell alive.
+        writer.write_cell(unsafe { Gc::from_non_null(self.steps().cast()) });
+        self.stream.write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        fn of<T: TransformSteps>(cell: Gc<CellHeader>, stream: Ref<TransformStream>) -> Option<RustTransformSteps> {
+            Some(RustTransformSteps::new(cell.downcast::<EmbedderCell<T>>()?, stream))
+        }
+        let wires = wire.fields()?;
+        let cell = loader.read_cell()?;
+        let stream = Ref::read(loader, &wires[1].wire)?;
+        of::<Decoder>(cell, stream)
+            .or_else(|| of::<Encoder>(cell, stream))
+            .or_else(|| of::<CompressionContext>(cell, stream))
+            .or_else(|| of::<DecompressionContext>(cell, stream))
+            .ok_or_else(|| Refusal::damaged("the steps of a transform are none"))
+    }
 }

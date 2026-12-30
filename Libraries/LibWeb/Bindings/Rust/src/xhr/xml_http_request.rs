@@ -60,6 +60,7 @@ use crate::bindings::realm_data::wrapper_world_of;
 use crate::bindings::world::on_main_thread;
 use crate::bindings::world::{self, BrandedCallContext, StoredValue, ToWorldValue};
 use crate::bindings::wrapper_world::WrapperWorld;
+use crate::bindings::wrapper_world::main_world;
 use crate::bindings::{Exception, MustNotThrow as _, WebIdlResult};
 use crate::css::css_rule::wrap_cpp_cell;
 use crate::dom::document::CppDocument;
@@ -72,19 +73,23 @@ use crate::fetch::body_init::{
 };
 use crate::fetch::fetch_method::give_request_origin_of_wrapper_world;
 use crate::fetch::fetching::{
-    BodyIntent, FetchAlgorithms, ProcessRequestBody, ProcessRequestBodySteps, ProcessResponse,
-    ProcessResponseConsumeBody, ProcessResponseConsumeBodySteps, ProcessResponseSteps, UseParallelQueue, fetch,
+    AGE_OF_REQUEST_THAT_IS_LOST, BodyIntent, FetchAlgorithms, ProcessRequestBody, ProcessRequestBodySteps,
+    ProcessResponse, ProcessResponseConsumeBody, ProcessResponseConsumeBodySteps, ProcessResponseSteps,
+    UseParallelQueue, fetch,
 };
 use crate::fetch::infrastructure::fetch_controller::CppFetchController;
 use crate::fetch::infrastructure::http::bodies::CppBody;
 use crate::fetch::infrastructure::http::requests::{CppRequest, InfrastructureRequest, materialize};
 use crate::fetch::infrastructure::http::response_view::{CppResponseView, ResponseFields};
 use crate::fetch::infrastructure::http::responses::BodyBytes;
+use crate::fetch::response::SavedResponseRecord;
 use crate::file_api::blob::{AnyBlob, Blob};
 use crate::html::fetch_client::FetchClient;
 use crate::html::fetching::{Awaited, pause_until_over};
 use crate::html::html_insertion::{fragment_serializing_algorithm_steps, is_in_xml_document};
 use crate::platform::timer::CppTimer;
+use crate::snapshot::prelude::*;
+use crate::streams::readable_stream::{ReadableStream, ReadableStreamState};
 use libhttp_rust::header::is_forbidden_request_header;
 
 // https://xhr.spec.whatwg.org/#xmlhttprequestresponsetype
@@ -377,6 +382,10 @@ struct ResponseBodySteps {
 }
 
 impl ProcessBodyIncrementally for ResponseBodySteps {
+    fn belong_to_object_of_script(&self) -> bool {
+        true
+    }
+
     fn process_body_chunk(&self, vm: &Vm, bytes: &[u8]) {
         if self.xhr.is_fetching(self.request) {
             self.xhr.process_body_chunk(vm, self.length, bytes);
@@ -2325,12 +2334,6 @@ impl libjs_rust::api::native_steps::OnceSteps for RequestTimeout {
     }
 }
 
-impl libjs_rust::api::native_steps::Lose for RequestTimeout {
-    fn lose(&self, losses: &mut dyn libjs_rust::api::native_steps::Losses) {
-        losses.add("xhr/request error steps", &self.request);
-    }
-}
-
 /// When the synchronous request times out, https://xhr.spec.whatwg.org/#dom-xmlhttprequest-send
 #[derive(Clone, Trace)]
 pub(crate) struct SyncRequestTimeout {
@@ -2349,8 +2352,292 @@ impl libjs_rust::api::native_steps::OnceSteps for SyncRequestTimeout {
     }
 }
 
-impl libjs_rust::api::native_steps::Lose for SyncRequestTimeout {
-    fn lose(&self, losses: &mut dyn libjs_rust::api::native_steps::Losses) {
-        losses.add("xhr/request error steps", &self.request);
+named_values!(XMLHttpRequestResponseType {
+    XMLHttpRequestResponseType::Empty => "",
+    XMLHttpRequestResponseType::Arraybuffer => "arraybuffer",
+    XMLHttpRequestResponseType::Blob => "blob",
+    XMLHttpRequestResponseType::Document => "document",
+    XMLHttpRequestResponseType::Json => "json",
+    XMLHttpRequestResponseType::Text => "text",
+});
+named_values!(State {
+    State::Unsent => "unsent",
+    State::Opened => "opened",
+    State::HeadersReceived => "headers received",
+    State::Loading => "loading",
+    State::Done => "done",
+});
+
+/// https://xhr.spec.whatwg.org/#response
+#[derive(Snapshot, Trace)]
+enum SavedXhrResponse {
+    #[snapshot("network error")]
+    NetworkError { aborted: bool },
+    /// The bytes of its body are the received bytes.
+    #[snapshot("response")]
+    Response { response: Box<SavedResponseRecord> },
+}
+
+/// https://xhr.spec.whatwg.org/#response-object
+#[derive(Snapshot, Trace)]
+enum SavedResponseObject {
+    #[snapshot("null")]
+    Null,
+    #[snapshot("Document")]
+    Document { document: SavedNodeRef },
+    #[snapshot("Blob")]
+    Blob { blob: Ref<Blob> },
+    /// An ArrayBuffer, or what JSON was parsed to.
+    #[snapshot("value")]
+    Value { value: StoredValue },
+}
+
+/// https://xhr.spec.whatwg.org/#xmlhttprequest
+#[derive(Snapshot, Trace)]
+pub(crate) struct SavedXMLHttpRequest {
+    #[snapshot("event target")]
+    event_target: CppEventTarget,
+    #[snapshot("upload object")]
+    upload_object: Ref<XMLHttpRequestUpload>,
+    #[gc(untraced)]
+    #[snapshot("state")]
+    state: State,
+    #[snapshot("send() flag")]
+    send: bool,
+    #[snapshot("cross-origin credentials")]
+    cross_origin_credentials: bool,
+    #[gc(untraced)]
+    #[snapshot("response type")]
+    response_type: XMLHttpRequestResponseType,
+    #[snapshot("timeout")]
+    timeout: u32,
+    #[gc(untraced)]
+    #[snapshot("request method")]
+    request_method: SavedBytes,
+    #[gc(untraced)]
+    #[snapshot("request URL")]
+    request_url: Option<SavedUrl>,
+    #[gc(untraced)]
+    #[snapshot("author request headers")]
+    author_request_headers: Vec<(SavedBytes, SavedBytes)>,
+    #[snapshot("synchronous flag")]
+    synchronous: bool,
+    #[snapshot("upload complete flag")]
+    upload_complete: bool,
+    #[snapshot("upload listener flag")]
+    upload_listener: bool,
+    #[snapshot("timed out flag")]
+    timed_out: bool,
+    #[snapshot("response")]
+    response: SavedXhrResponse,
+    #[gc(untraced)]
+    #[snapshot("received bytes")]
+    received_bytes: SavedBytes,
+    #[snapshot("response object")]
+    response_object: SavedResponseObject,
+    #[snapshot("override MIME type")]
+    override_mime_type: Option<Utf16String>,
+}
+
+impl XMLHttpRequest {
+    pub(crate) fn is_kept_alive_by_its_request(&self) -> bool {
+        self.should_be_kept_alive()
+    }
+
+    pub(crate) fn is_under_way(&self) -> bool {
+        let state = self.state.get();
+        self.send.get() || matches!(state, State::HeadersReceived | State::Loading)
+    }
+
+    /// Whether a page snapshot has to wait for the request.
+    pub(crate) fn has_young_request(&self) -> bool {
+        let age = self.async_send_start_time.get().map(|start| start.elapsed());
+        self.is_under_way() && age.is_none_or(|age| age < AGE_OF_REQUEST_THAT_IS_LOST)
+    }
+
+    pub(crate) fn controller_of_request(&self) -> CppFetchController {
+        self.fetch_controller()
+    }
+
+    /// Queues the task that ends a request whose connection the page lost, as one of a fetch that failed.
+    fn tell_lost_request(this: Ref<Self>, vm: &Vm) {
+        let global = this.relevant_global_object();
+        queue_a_global_task(vm, global, TaskSource::Networking, this, |vm, this| {
+            // NB: Script can have called abort() or open() by now.
+            if this.is_under_way() {
+                this.set_response(Response::network_error("The connection was lost"));
+                this.handle_errors(vm).must();
+            }
+        });
+    }
+}
+
+impl SavedInterface for XMLHttpRequest {
+    type Saved = SavedXMLHttpRequest;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            target,
+            // NB: That of the record.
+            realm: _,
+            upload_object,
+            state,
+            send,
+            cross_origin_credentials,
+            response_type,
+            timeout,
+            request_method,
+            request_url,
+            author_request_headers,
+            // NB: Only send() reads it, which sets it before.
+            request_body: _,
+            synchronous,
+            upload_complete,
+            upload_listener,
+            timed_out,
+            response,
+            received_bytes,
+            response_object,
+            cached_response_objects,
+            fetch_controller: _,
+            override_mime_type,
+            // NB: These are of a request that is under way, which the loaded page loses.
+            request_body_transmitted: _,
+            last_upload_progress_timestamp: _,
+            last_download_progress_timestamp: _,
+            last_download_progress_loaded: _,
+            async_request: _,
+            fetched_request: _,
+            async_send_start_time: _,
+            timeout_timer: _,
+        } = self;
+        if self.has_young_request() {
+            writer.refuse("an XMLHttpRequest that is still under way");
+        }
+        let response = match &*response.borrow() {
+            Response::NetworkError { message: _, aborted } => SavedXhrResponse::NetworkError { aborted: *aborted },
+            Response::Fetched(view, fields) => SavedXhrResponse::Response {
+                response: Box::new(SavedResponseRecord::of(&**fields, None, view.body().is_none())),
+            },
+        };
+        let main_world = main_world(writer.vm());
+        let cached_response_objects = cached_response_objects.borrow();
+        let cached = cached_response_objects
+            .iter()
+            .find(|cached| cached.wrapper_world == main_world);
+        let response_object = match (&*response_object.borrow(), cached) {
+            // SAFETY: A document response is a document.
+            (ResponseObject::Document(document), _) => SavedResponseObject::Document {
+                document: unsafe { SavedNodeRef::of_cell(document) },
+            },
+            (ResponseObject::Blob(blob), _) => SavedResponseObject::Blob { blob: *blob },
+            (ResponseObject::Null, Some(cached)) => SavedResponseObject::Value { value: cached.object },
+            (ResponseObject::Null, None) => SavedResponseObject::Null,
+        };
+        let author_request_headers = author_request_headers.borrow();
+        let headers = author_request_headers
+            .iter()
+            .map(|(name, value)| (SavedBytes(name.clone()), SavedBytes(value.clone())));
+        SavedXMLHttpRequest {
+            event_target: target.event_target().clone(),
+            upload_object: *upload_object,
+            state: state.get(),
+            send: send.get(),
+            cross_origin_credentials: cross_origin_credentials.get(),
+            response_type: response_type.get(),
+            timeout: timeout.get(),
+            request_method: SavedBytes(request_method.borrow().clone()),
+            request_url: request_url.borrow().clone().map(SavedUrl),
+            author_request_headers: headers.collect(),
+            synchronous: synchronous.get(),
+            upload_complete: upload_complete.get(),
+            upload_listener: upload_listener.get(),
+            timed_out: timed_out.get(),
+            response,
+            received_bytes: SavedBytes(received_bytes.borrow().clone()),
+            response_object,
+            override_mime_type: override_mime_type
+                .borrow()
+                .as_ref()
+                .map(|mime_type| Utf16String::from_utf8(&mime_type.serialize())),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let (vm, realm) = (loader.vm(), loader.realm());
+        let response = match saved.response {
+            SavedXhrResponse::NetworkError { aborted: true } => Response::aborted_network_error(),
+            SavedXhrResponse::NetworkError { aborted: false } => Response::network_error("Failed to load"),
+            SavedXhrResponse::Response { response } => {
+                // NB: Everything that is asked of the body is whether there is one, as it was read to its end.
+                let stream = allocate(vm, |_| ReadableStream::new(realm));
+                stream.set_state(ReadableStreamState::Closed);
+                let response = response.to_response(Some(CppBody::create(stream, None, None)))?;
+                Response::fetched_response(CppResponseView::materialize(&response))
+            }
+        };
+        let main_world = main_world(vm);
+        let (response_object, cached_response_object) = match saved.response_object {
+            SavedResponseObject::Null => (ResponseObject::Null, None),
+            SavedResponseObject::Document { document } => (ResponseObject::Document(document.to_cell()), None),
+            SavedResponseObject::Blob { blob } => (ResponseObject::Blob(blob), None),
+            SavedResponseObject::Value { value } => (ResponseObject::Null, Some(value)),
+        };
+        let cached_response_objects = cached_response_object.into_iter().map(|object| CachedResponseObject {
+            wrapper_world: main_world,
+            object,
+        });
+        let override_mime_type = saved.override_mime_type.map(|mime_type| {
+            MimeType::parse(&string_to_code_points(&mime_type)).ok_or_else(|| Refusal::damaged("a MIME type is none"))
+        });
+        Ok(Self {
+            target: XMLHttpRequestEventTarget::of_snapshot(saved.event_target),
+            realm,
+            upload_object: saved.upload_object,
+            state: Cell::new(saved.state),
+            send: Cell::new(saved.send),
+            cross_origin_credentials: Cell::new(saved.cross_origin_credentials),
+            response_type: Cell::new(saved.response_type),
+            timeout: Cell::new(saved.timeout),
+            request_method: RefCell::new(saved.request_method.0),
+            request_url: RefCell::new(saved.request_url.map(|url| url.0)),
+            author_request_headers: RefCell::new(
+                saved
+                    .author_request_headers
+                    .into_iter()
+                    .map(|(name, value)| (name.0, value.0))
+                    .collect(),
+            ),
+            request_body: GcRefCell::new(None),
+            synchronous: Cell::new(saved.synchronous),
+            upload_complete: Cell::new(saved.upload_complete),
+            upload_listener: Cell::new(saved.upload_listener),
+            timed_out: Cell::new(saved.timed_out),
+            response: GcRefCell::new(response),
+            received_bytes: RefCell::new(saved.received_bytes.0),
+            response_object: GcRefCell::new(response_object),
+            cached_response_objects: GcRefCell::new(cached_response_objects.collect()),
+            fetch_controller: GcRefCell::new(CppFetchController::create()),
+            override_mime_type: RefCell::new(override_mime_type.transpose()?),
+            request_body_transmitted: Cell::new(0),
+            last_upload_progress_timestamp: Cell::new(None),
+            last_download_progress_timestamp: Cell::new(None),
+            last_download_progress_loaded: Cell::new(None),
+            async_request: RefCell::new(None),
+            fetched_request: Cell::new(core::ptr::null_mut()),
+            async_send_start_time: Cell::new(None),
+            timeout_timer: GcRefCell::new(None),
+        })
+    }
+
+    fn after_load(this: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        after_insertion(loader, Stage::Observers, move |loader| {
+            this.update_pending_activity();
+            if this.is_under_way() {
+                Self::tell_lost_request(this, loader.vm());
+            }
+            Ok(())
+        });
+        Ok(())
     }
 }

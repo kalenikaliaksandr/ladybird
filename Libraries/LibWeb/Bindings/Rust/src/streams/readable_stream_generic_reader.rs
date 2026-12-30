@@ -7,7 +7,7 @@
 //! ReadableStreamGenericReader, https://streams.spec.whatwg.org/#generic-reader-mixin, and the abstract operations of
 //! readers, https://streams.spec.whatwg.org/#rs-reader-abstract-ops
 
-use libjs_rust::api::{Gc, Realm, RecordedCell, Trace, Value, Vm};
+use libjs_rust::api::{DeferGc, Gc, Realm, RecordedCell, Trace, Value, Vm};
 
 use crate::bindings::interface::{Ref, with_temporary_execution_context};
 use crate::bindings::promise::exception_value;
@@ -15,6 +15,7 @@ use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, StoredPromise};
 use crate::bindings::{Exception, WebIdlResult};
+use crate::snapshot::prelude::*;
 use crate::streams::readable_byte_stream_controller::ReadableByteStreamController;
 use crate::streams::readable_stream::{
     ReadableStream, ReadableStreamReader, ReadableStreamState, readable_stream_cancel,
@@ -24,11 +25,13 @@ use crate::streams::underlying_source::ReadableStreamController;
 
 /// What a ReadableStreamDefaultReader and a ReadableStreamBYOBReader both are,
 /// https://streams.spec.whatwg.org/#readablestreamgenericreader
-#[derive(Default, Trace)]
+#[derive(Default, Snapshot, Trace)]
 pub(crate) struct ReadableStreamGenericReader {
     // https://streams.spec.whatwg.org/#readablestreamgenericreader-closedpromise
+    #[snapshot("[[closedPromise]]")]
     closed_promise: RecordedCell<Option<StoredPromise>>,
     // https://streams.spec.whatwg.org/#readablestreamgenericreader-stream
+    #[snapshot("[[stream]]")]
     stream: RecordedCell<Option<Ref<ReadableStream>>>,
 }
 
@@ -199,4 +202,13 @@ pub(crate) fn readable_stream_reader_generic_release(vm: &Vm, reader: ReadableSt
 
     // 9. Set reader.[[stream]] to undefined.
     generic.set_stream(None);
+}
+
+impl CopyOfField for ReadableStreamGenericReader {
+    fn copy_of_field(&self, defer_gc: &DeferGc<'_>) -> Self {
+        Self {
+            closed_promise: self.closed_promise.copy_of_field(defer_gc),
+            stream: self.stream.copy_of_field(defer_gc),
+        }
+    }
 }

@@ -24,6 +24,9 @@ void web_fetch_set_up_body_stream(Streams::ReadableStream* stream, Streams::Pull
 
 // Called by Bindings/Rust/src/fetch/fetching.rs.
 Infrastructure::FetchController* web_fetch_body_stream_pull_source_cancel(BodyStreamPullSource*);
+u8 web_fetch_body_stream_pull_source_state_for_snapshot(BodyStreamPullSource*, u64& age_in_milliseconds);
+void web_fetch_body_stream_pull_source_lend_bytes(BodyStreamPullSource*, void* bytes, void (*on_bytes)(void* bytes, ReadonlyBytes));
+void web_fetch_body_stream_pull_source_let_arrive(BodyStreamPullSource*, u64 byte_count);
 }
 
 GC_DEFINE_ALLOCATOR(BodyStreamPullSource);
@@ -148,6 +151,28 @@ GC::Ptr<Infrastructure::FetchController> BodyStreamPullSource::cancel()
 Infrastructure::FetchController* web_fetch_body_stream_pull_source_cancel(BodyStreamPullSource* pull_source)
 {
     return pull_source->cancel().ptr();
+}
+
+// 0 if the channel is open, 1 if it is closed, and 2 if it was given up, for Bindings/Rust/src/fetch/fetching.rs.
+u8 web_fetch_body_stream_pull_source_state_for_snapshot(BodyStreamPullSource* pull_source, u64& age_in_milliseconds)
+{
+    age_in_milliseconds = pull_source->age_for_snapshot().to_milliseconds();
+    return pull_source->channel_for_snapshot().peek_up_to(0).state.visit(
+        [](Engine::FetchByteChannel::Open) -> u8 { return 0; },
+        [](Engine::FetchByteChannel::Closed) -> u8 { return 1; },
+        [](auto const&) -> u8 { return 2; });
+}
+
+// Lends each piece of what the channel has.
+void web_fetch_body_stream_pull_source_lend_bytes(BodyStreamPullSource* pull_source, void* bytes, void (*on_bytes)(void* bytes, ReadonlyBytes))
+{
+    for (auto const& piece : pull_source->channel_for_snapshot().peek_up_to(NumericLimits<u64>::max()).taken)
+        on_bytes(bytes, piece.bytes());
+}
+
+void web_fetch_body_stream_pull_source_let_arrive(BodyStreamPullSource* pull_source, u64 byte_count)
+{
+    pull_source->channel_for_snapshot().let_arrive(byte_count);
 }
 
 void BodyStreamPullSource::watch_channel()

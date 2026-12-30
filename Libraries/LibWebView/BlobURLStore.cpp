@@ -34,6 +34,24 @@ Web::FileAPI::AddedBlobURLEntry BlobURLStore::add_an_entry(Web::FileAPI::Seriali
     // 2. Let url be the result of generating a new blob URL.
     auto url = Web::FileAPI::generate_a_new_blob_url(settings_origin);
 
+    return add_an_entry_with_url(move(url), move(entry), settings_origin, move(added_by), added_by_local_file_content, move(content_script_precursor));
+}
+
+Optional<Web::FileAPI::AddedBlobURLEntry> BlobURLStore::bring_back_an_entry(Utf16String url, Web::FileAPI::SerializedBlobURLEntry entry, URL::Origin const& settings_origin, BlobURLEntryOwner added_by, AddedByLocalFileContent added_by_local_file_content, String content_script_precursor)
+{
+    // NB: Only the UUID at the end differs between the blob URLs of an origin, so a page can name none of another one.
+    auto prefix_of = [](Utf16String const& url) {
+        auto utf8 = url.to_utf8();
+        auto view = utf8.bytes_as_string_view();
+        return ByteString { view.substring_view(0, view.find_last('/').value_or(0)) };
+    };
+    if (prefix_of(url) != prefix_of(Web::FileAPI::generate_a_new_blob_url(settings_origin)) || m_entries.contains(url))
+        return {};
+    return add_an_entry_with_url(move(url), move(entry), settings_origin, move(added_by), added_by_local_file_content, move(content_script_precursor));
+}
+
+Web::FileAPI::AddedBlobURLEntry BlobURLStore::add_an_entry_with_url(Utf16String url, Web::FileAPI::SerializedBlobURLEntry entry, URL::Origin const& settings_origin, BlobURLEntryOwner added_by, AddedByLocalFileContent added_by_local_file_content, String content_script_precursor)
+{
     // 3. Let entry be a new blob URL entry consisting of object and the current settings object.
     entry.origin = settings_origin;
 

@@ -16,8 +16,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::native_steps::NativeClosure;
-use libjs_rust::api::{EmbedderClass, EmbedderValue, NativeFunction, PropertyKey, ThrowCompletionOr, Trace, Value, Vm};
+use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, Trace, Value, Vm};
 use liburl_rust::origin::{Host, Origin};
 use liburl_rust::url::HostKind;
 
@@ -30,13 +29,14 @@ use super::public_key_credential::{
 use crate::bindings::conversions::BufferSource;
 use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::{Ref, allocate, with_temporary_execution_context, wrap};
-use crate::bindings::promise::{TaskSource, queue_a_global_task};
+use crate::bindings::promise::{OnceSteps, TaskSource, is_promise_pending, queue_a_global_task};
 use crate::bindings::world::StoredPromise;
 use crate::bindings::world::with_call_context;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::credential_management::credential::CredentialMediationRequirement;
 use crate::dom::abort_signal::{AbortAlgorithm, AbortSignal};
 use crate::dom::document::{CppDocument, is_a_registrable_domain_suffix_of_or_is_equal_to};
+use crate::snapshot::prelude::*;
 use crate::webidl::world_bytes::WorldBytes;
 
 /// What LibWeb/WebAuthentication/Ceremony.cpp takes for a registration ceremony.
@@ -129,8 +129,15 @@ pub(crate) fn is_user_verifying_platform_authenticator_available(window: &CppWin
 
 /// The promise of a ceremony that the browser process runs, and what its result needs.
 #[derive(Trace)]
-struct PendingCeremony {
+pub(crate) struct PendingCeremony {
     promise: StoredPromise,
+    window: CppWindow,
+    // What the browser process knows the ceremony by, once it runs.
+    #[gc(untraced)]
+    request_id: Cell<Option<u64>>,
+    // What an authentication ceremony asks the browser process for, and nothing for a registration ceremony.
+    #[gc(untraced)]
+    assertion_request: Option<AssertionRequest>,
     // The signal that can abort the ceremony, and its algorithm that does so, which is there until the ceremony ends.
     signal: Option<Ref<AbortSignal>>,
     #[gc(untraced)]
@@ -244,31 +251,169 @@ fn determine_rp_id(caller_origin: &Origin, requested_rp_id: Option<&Utf16String>
     }
 }
 
-/// Rejects the promise with the abort reason of the signal as soon as the signal is aborted, and tells the browser
-/// process to give up on the ceremony. A result that still comes after that settles nothing. The result is the ID of
-/// the abort algorithm, to remove it with when the ceremony ends.
-fn cancel_when_aborted(
-    vm: &Vm,
-    window: &CppWindow,
-    request_id: u64,
+type PendingCeremonyRef = Gc<EmbedderCell<PendingCeremony>>;
+
+#[derive(Clone)]
+struct AssertionRequest {
+    challenge: Vec<u8>,
+    rp_id: String,
+    allow_credential_ids: Vec<Vec<u8>>,
+    user_verification: u8,
+    same_origin_with_ancestors: bool,
+    is_conditional: bool,
+    timeout: Option<u32>,
+}
+
+impl PendingCeremony {
+    /// Has the signal, if it is aborted, reject the promise and tell the browser process to give up on the ceremony. A
+    /// result that still comes after that settles nothing.
+    fn cancel_when_aborted(this: PendingCeremonyRef, vm: &Vm) {
+        if let Some(signal) = this.signal {
+            let algorithm = AbortAlgorithm::Steps(OnceSteps::new(vm, AbortCeremony { ceremony: this }));
+            this.abort_algorithm_id
+                .set(AbortSignal::add_abort_algorithm(signal, vm, algorithm));
+        }
+    }
+
+    fn abort(&self, vm: &Vm) {
+        let signal = self.signal.expect("only its signal aborts a ceremony");
+        self.promise.reject(vm, signal.reason());
+        if let Some(request_id) = self.request_id.get() {
+            // SAFETY: The Window is live.
+            unsafe { web_authentication_cancel_ceremony(self.window.as_ptr(), request_id) };
+        }
+    }
+
+    fn ask_for_assertion(this: PendingCeremonyRef) {
+        let Some(asked) = &this.assertion_request else {
+            return;
+        };
+        let allow_credential_ids: Vec<ak::Span<'_, u8>> =
+            asked.allow_credential_ids.iter().map(|id| ak::Span::new(id)).collect();
+        let request = GetAssertionRequestAbi {
+            challenge: ak::Span::new(&asked.challenge),
+            rp_id: ak::Span::new(asked.rp_id.as_bytes()),
+            allow_credential_ids: ak::Span::new(&allow_credential_ids),
+            user_verification: asked.user_verification,
+            same_origin_with_ancestors: asked.same_origin_with_ancestors,
+            is_conditional: asked.is_conditional,
+            has_timeout: asked.timeout.is_some(),
+            timeout: asked.timeout.unwrap_or(0),
+        };
+        // SAFETY: The window and the cell are live, and the request is lent for the call.
+        let request_id = unsafe {
+            web_authentication_get_assertion(
+                this.window.as_ptr(),
+                &request,
+                this.as_ptr().cast(),
+                get_assertion_completed,
+            )
+        };
+        this.request_id.set(Some(request_id));
+    }
+
+    /// Why a page snapshot would lose the ceremony, unless SavedConditionalRequest has it: the user is asked for something.
+    pub(crate) fn would_be_lost(&self) -> bool {
+        let is_conditional = self
+            .assertion_request
+            .as_ref()
+            .is_some_and(|request| request.is_conditional);
+        is_promise_pending(self.promise.raw()) && !is_conditional
+    }
+}
+
+/// A call of navigator.credentials.get() with conditional mediation, which waits until the user picks a passkey. The
+/// loaded page asks for it again.
+#[derive(Snapshot)]
+pub(crate) struct SavedConditionalRequest {
+    #[snapshot("promise")]
     promise: StoredPromise,
-    signal: Option<Ref<AbortSignal>>,
-) -> Option<u64> {
-    let signal = signal?;
-    let algorithm = NativeFunction::create_closure(
-        vm,
-        AbortCeremony {
-            promise,
-            signal,
-            window: window.clone(),
-            request_id,
-        },
-        0,
-        const { &PropertyKey::from_constant_string("") },
-        Some(promise.realm()),
-        None,
-    );
-    AbortSignal::add_abort_algorithm(signal, vm, AbortAlgorithm::Rust(algorithm))
+    /// With the number that the abort algorithm has among those of the signal.
+    #[snapshot("signal")]
+    signal: Option<(Ref<AbortSignal>, u64)>,
+    #[snapshot("challenge")]
+    challenge: SavedBytes,
+    #[snapshot("rpId")]
+    rp_id: Utf16String,
+    #[snapshot("allowCredentials")]
+    allow_credentials: Vec<SavedBytes>,
+    #[snapshot("userVerification")]
+    user_verification: Utf16String,
+    #[snapshot("sameOriginWithAncestors")]
+    same_origin_with_ancestors: bool,
+    #[snapshot("timeout")]
+    timeout: Option<u32>,
+}
+
+impl SavedConditionalRequest {
+    pub(crate) fn all_of_page(writer: &mut Writer<'_>) -> Vec<Self> {
+        let mut saved = Vec::new();
+        for_each_embedder_cell(|ceremony: PendingCeremonyRef| {
+            let Some(request) = ceremony
+                .assertion_request
+                .as_ref()
+                .filter(|request| request.is_conditional)
+            else {
+                return;
+            };
+            if !is_promise_pending(ceremony.promise.raw()) {
+                return;
+            }
+            if ceremony.promise.realm() != writer.realm() {
+                return;
+            }
+            saved.push(Self {
+                promise: ceremony.promise,
+                signal: ceremony.signal.zip(ceremony.abort_algorithm_id.get()),
+                challenge: SavedBytes(request.challenge.clone()),
+                rp_id: Utf16String::from_utf8(&request.rp_id),
+                allow_credentials: request.allow_credential_ids.iter().cloned().map(SavedBytes).collect(),
+                user_verification: Utf16String::from_utf8(match request.user_verification {
+                    0 => "required",
+                    2 => "discouraged",
+                    _ => "preferred",
+                }),
+                same_origin_with_ancestors: request.same_origin_with_ancestors,
+                timeout: request.timeout,
+            });
+        });
+        saved
+    }
+
+    pub(crate) fn ask_again(self, loader: &mut Loader<'_>, window: CppWindow) {
+        after_insertion(loader, Stage::Observers, move |loader| {
+            let vm = loader.vm();
+            let ceremony = PENDING_CEREMONY_CLASS.allocate(vm, |_| PendingCeremony {
+                promise: self.promise,
+                window,
+                request_id: Cell::new(None),
+                assertion_request: Some(AssertionRequest {
+                    challenge: self.challenge.0,
+                    rp_id: String::from_utf16_lossy(&self.rp_id.to_utf16()),
+                    allow_credential_ids: self.allow_credentials.into_iter().map(|id| id.0).collect(),
+                    user_verification: user_verification_requirement(&self.user_verification),
+                    same_origin_with_ancestors: self.same_origin_with_ancestors,
+                    is_conditional: true,
+                    timeout: self.timeout,
+                }),
+                signal: self.signal.map(|(signal, _)| signal),
+                abort_algorithm_id: Cell::new(self.signal.map(|(_, number)| number)),
+                wants_credential_properties: false,
+            });
+            if let Some((signal, number)) = self.signal {
+                let algorithm = AbortAlgorithm::Steps(OnceSteps::new(vm, AbortCeremony { ceremony }));
+                AbortSignal::add_abort_algorithm_of_snapshot(signal, vm, number, algorithm);
+            }
+            let global = self.promise.realm().global_object();
+            queue_a_global_task(vm, global, TaskSource::DOMManipulation, ceremony, |_, ceremony| {
+                // NB: Script can have aborted it by now.
+                if is_promise_pending(ceremony.promise.raw()) {
+                    PendingCeremony::ask_for_assertion(ceremony);
+                }
+            });
+            Ok(())
+        });
+    }
 }
 
 /// Takes the pending ceremony that LibWeb hands back with the result of the browser process.
@@ -659,6 +804,9 @@ pub(crate) fn create(
 
     let ceremony = PENDING_CEREMONY_CLASS.allocate(vm, |_| PendingCeremony {
         promise,
+        window: caller.window.clone(),
+        request_id: Cell::new(None),
+        assertion_request: None,
         signal,
         abort_algorithm_id: Cell::new(None),
         wants_credential_properties,
@@ -690,9 +838,8 @@ pub(crate) fn create(
             make_credential_completed,
         )
     };
-    ceremony
-        .abort_algorithm_id
-        .set(cancel_when_aborted(vm, caller.window, request_id, promise, signal));
+    ceremony.request_id.set(Some(request_id));
+    PendingCeremony::cancel_when_aborted(ceremony, vm);
     Ok(())
 }
 
@@ -782,56 +929,34 @@ pub(crate) fn discover_from_external_source(
     // NB: The browser process runs the rest of the algorithm with its authenticators.
     let ceremony = PENDING_CEREMONY_CLASS.allocate(vm, |_| PendingCeremony {
         promise,
+        window: caller.window.clone(),
+        request_id: Cell::new(None),
+        assertion_request: Some(AssertionRequest {
+            challenge,
+            rp_id,
+            allow_credential_ids,
+            user_verification: user_verification_requirement(&pk_options.user_verification),
+            same_origin_with_ancestors: caller.same_origin_with_ancestors,
+            is_conditional,
+            timeout: pk_options.timeout,
+        }),
         signal,
         abort_algorithm_id: Cell::new(None),
         wants_credential_properties: false,
     });
-    let allow_credential_ids: Vec<ak::Span<'_, u8>> = allow_credential_ids.iter().map(|id| ak::Span::new(id)).collect();
-    let request = GetAssertionRequestAbi {
-        challenge: ak::Span::new(&challenge),
-        rp_id: ak::Span::new(rp_id.as_bytes()),
-        allow_credential_ids: ak::Span::new(&allow_credential_ids),
-        user_verification: user_verification_requirement(&pk_options.user_verification),
-        same_origin_with_ancestors: caller.same_origin_with_ancestors,
-        is_conditional,
-        has_timeout: pk_options.timeout.is_some(),
-        timeout: pk_options.timeout.unwrap_or(0),
-    };
-    // SAFETY: The window and the cell are live, and the request is lent for the call.
-    let request_id = unsafe {
-        web_authentication_get_assertion(
-            caller.window.as_ptr(),
-            &request,
-            ceremony.as_ptr().cast(),
-            get_assertion_completed,
-        )
-    };
-    ceremony
-        .abort_algorithm_id
-        .set(cancel_when_aborted(vm, caller.window, request_id, promise, signal));
+    PendingCeremony::ask_for_assertion(ceremony);
+    PendingCeremony::cancel_when_aborted(ceremony, vm);
     Ok(())
 }
 
 /// Abort the pending public key credential ceremony when the signal aborts.
-#[derive(Trace)]
+#[derive(Clone, Trace)]
 pub(crate) struct AbortCeremony {
-    promise: StoredPromise,
-    signal: Ref<AbortSignal>,
-    window: CppWindow,
-    request_id: u64,
+    ceremony: PendingCeremonyRef,
 }
 
-impl NativeClosure for AbortCeremony {
-    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
-        let Self {
-            promise,
-            signal,
-            window,
-            request_id,
-        } = self;
-        promise.reject(vm, signal.reason());
-        // SAFETY: The Window is live.
-        unsafe { web_authentication_cancel_ceremony(window.as_ptr(), *request_id) };
-        Ok(Value::UNDEFINED)
+impl libjs_rust::api::native_steps::OnceSteps for AbortCeremony {
+    fn run(self, vm: &Vm) {
+        self.ceremony.abort(vm);
     }
 }

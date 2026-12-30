@@ -20,6 +20,7 @@ use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::file_api::blob::{AnyBlob, BlobPropertyBag, EndingType};
 use crate::file_api::file::{File, FilePropertyBag};
+use crate::snapshot::prelude::*;
 
 /// https://xhr.spec.whatwg.org/#formdataentryvalue
 #[derive(Clone, Trace)]
@@ -301,5 +302,71 @@ impl crate::bindings::iterable::PairIterable for FormData {
         // The value pairs to iterate over are this’s entry list’s entries with the key being the name and the value
         // being the value.
         cell::Ref::map(target.entry_list.borrow(), Vec::as_slice)
+    }
+}
+
+/// https://xhr.spec.whatwg.org/#formdataentryvalue
+#[derive(Snapshot, Trace)]
+enum SavedEntryValue {
+    #[snapshot("File")]
+    File { file: Ref<File> },
+    #[snapshot("USVString")]
+    String { string: Utf16String },
+}
+
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-entry
+#[derive(Snapshot, Trace)]
+struct SavedEntry {
+    #[snapshot("name")]
+    name: Utf16String,
+    #[snapshot("value")]
+    value: SavedEntryValue,
+}
+
+/// https://xhr.spec.whatwg.org/#interface-formdata
+#[derive(Snapshot, Trace)]
+pub(crate) struct SavedFormData {
+    #[snapshot("entry list")]
+    entry_list: Vec<SavedEntry>,
+}
+
+impl SavedInterface for FormData {
+    type Saved = SavedFormData;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self { entry_list } = self;
+        let entry_list = entry_list.borrow();
+        let entries = entry_list.iter().map(|(name, value)| SavedEntry {
+            name: name.as_utf16_string().clone(),
+            value: match value {
+                FormDataEntryValue::File(file) => SavedEntryValue::File { file: *file },
+                FormDataEntryValue::USVString(string) => SavedEntryValue::String {
+                    string: string.as_utf16_string().clone(),
+                },
+            },
+        });
+        SavedFormData {
+            entry_list: entries.collect(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let entries = saved.entry_list.into_iter().map(|entry| {
+            let value = match entry.value {
+                SavedEntryValue::File { file } => FormDataEntryValue::File(file),
+                SavedEntryValue::String { string } => {
+                    FormDataEntryValue::USVString(UsvString::from_utf16_string(&string))
+                }
+            };
+            (UsvString::from_utf16_string(&entry.name), value)
+        });
+        Ok(Self {
+            entry_list: GcRefCell::new(entries.collect()),
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
+        Ok(())
     }
 }

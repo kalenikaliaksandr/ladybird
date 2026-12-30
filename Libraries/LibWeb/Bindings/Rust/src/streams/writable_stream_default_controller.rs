@@ -699,3 +699,18 @@ impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for S
         Ok(world::Value::UNDEFINED)
     }
 }
+
+saved_by_its_fields!(#[derive(Trace)] WritableStreamDefaultController as SavedWritableStreamDefaultController {
+    abort_algorithm: GcRefCell<Option<AbortAlgorithm>> = "[[abortAlgorithm]]",
+    close_algorithm: GcRefCell<Option<CloseAlgorithm>> = "[[closeAlgorithm]]",
+    queue: QueueWithSizes = "queue-with-sizes",
+    signal: GcRefCell<Option<Ref<AbortSignal>>> = "signal of [[abortController]]",
+    started: Cell<bool> = "[[started]]",
+    strategy_hwm: Cell<f64> = "[[strategyHWM]]",
+    strategy_size_algorithm: GcRefCell<Option<SizeAlgorithm>> = "[[strategySizeAlgorithm]]",
+    stream: RecordedCell<Option<Ref<WritableStream>>> = "[[stream]]",
+    write_algorithm: GcRefCell<Option<WriteAlgorithm>> = "[[writeAlgorithm]]",
+} refused if |controller| {
+    matches!(&*controller.write_algorithm.borrow(), Some(WriteAlgorithm::CrossRealm(_)))
+        .then_some("a stream that goes to another realm")
+});

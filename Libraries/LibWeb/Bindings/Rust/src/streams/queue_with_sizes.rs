@@ -14,23 +14,38 @@ use libjs_rust::api::{DeferGc, GcRefCell, Trace, Value, Vm};
 
 use crate::bindings::world::StoredValue;
 use crate::bindings::{Exception, WebIdlResult};
+use crate::snapshot::prelude::*;
 use crate::streams::abstract_operations::is_non_negative_number;
 
 /// https://streams.spec.whatwg.org/#value-with-size
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Snapshot, Trace)]
 pub(crate) struct ValueWithSize {
+    // NB: The close sentinel is the empty value, which no chunk is, and a file has it as that.
+    #[snapshot("value")]
     pub(crate) value: StoredValue,
     #[gc(untraced)]
+    #[snapshot("size")]
     pub(crate) size: f64,
 }
 
 /// The [[queue]] and [[queueTotalSize]] internal slots of a container,
 /// https://streams.spec.whatwg.org/#queue-with-sizes
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 pub(crate) struct QueueWithSizes {
+    #[snapshot("[[queue]]")]
     queue: GcRefCell<VecDeque<ValueWithSize>>,
     #[gc(untraced)]
+    #[snapshot("[[queueTotalSize]]")]
     queue_total_size: Cell<f64>,
+}
+
+impl CopyOfField for QueueWithSizes {
+    fn copy_of_field(&self, defer_gc: &DeferGc<'_>) -> Self {
+        Self {
+            queue: self.queue.copy_of_field(defer_gc),
+            queue_total_size: self.queue_total_size.clone(),
+        }
+    }
 }
 
 impl QueueWithSizes {

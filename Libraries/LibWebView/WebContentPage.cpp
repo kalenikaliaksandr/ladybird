@@ -5598,6 +5598,19 @@ Messages::WebContentClient::DidAddBlobUrlEntryResponse WebContentPage::did_add_b
     return { move(added_entry.url), added_entry.token };
 }
 
+Messages::WebContentClient::DidBringBackBlobUrlEntryResponse WebContentPage::did_bring_back_blob_url_entry(Web::HTML::EnvironmentId environment_id, Utf16String url, Web::FileAPI::SerializedBlobURLEntry entry)
+{
+    auto document = document_with_hosted_environment(environment_id);
+    if (!document.has_value())
+        return { {}, 0 };
+
+    auto added_by_local_file_content = client().may_read_local_files() ? AddedByLocalFileContent::Yes : AddedByLocalFileContent::No;
+    auto added_entry = client().session().blob_url_store->bring_back_an_entry(move(url), move(entry), document->origin(), WeakPtr<WebContentClient> { client() }, added_by_local_file_content, document->content_script_precursor());
+    if (!added_entry.has_value())
+        return { {}, 0 };
+    return { move(added_entry->url), added_entry->token };
+}
+
 // https://w3c.github.io/FileAPI/#dfn-revokeObjectURL
 void WebContentPage::did_remove_blob_url_entries(Web::HTML::EnvironmentId environment_id, Vector<Utf16String> urls)
 {
