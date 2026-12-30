@@ -14,6 +14,7 @@ use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::{AnyEvent, Event, EventInit, inherits_event};
+use crate::snapshot::prelude::*;
 
 const CONTENTVISIBILITYAUTOSTATECHANGE: usize = ak::fly_string_raw!("contentvisibilityautostatechange");
 
@@ -24,10 +25,12 @@ pub(crate) struct ContentVisibilityAutoStateChangeEventInit {
 }
 
 // https://drafts.csswg.org/css-contain-2/#content-visibility-auto-state-change
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct ContentVisibilityAutoStateChangeEvent {
+    #[snapshot("Event")]
     event: Event,
+    #[snapshot("skipped")]
     skipped: bool,
 }
 

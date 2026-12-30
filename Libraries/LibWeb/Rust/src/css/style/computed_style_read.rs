@@ -687,6 +687,28 @@ impl ComputedStyleDeclarations {
         }
     }
 
+    /// The pseudo-element that the declarations are of, as getComputedStyle() takes it, or the empty string for those of an
+    /// element. None if getComputedStyle() would not take it for the same.
+    pub fn pseudo_element_for_snapshot(&self, cx: impl OnMainThread, element: &NodeCell) -> Option<Utf16String> {
+        let Self {
+            pseudo_element,
+            name_argument,
+            custom_property_names: _,
+            transient_style: _,
+        } = self;
+        let Some(kind) = *pseudo_element else {
+            return Some(Utf16String::default());
+        };
+        let name = crate::animations::bindings_api::pseudo_element_name(kind);
+        let argument = name_argument
+            .as_ref()
+            .map(|argument| String::from_utf16_lossy(&Utf16String::from(argument).to_utf16()));
+        let argument = argument.map_or_else(String::new, |argument| format!("({argument})"));
+        let text = Utf16String::from_utf8(&format!("::{name}{argument}"));
+        let same = computed_style_declarations(cx, element, Some(&text))?;
+        (same.pseudo_element == *pseudo_element && same.name_argument == *name_argument).then_some(text)
+    }
+
     pub fn external_memory_size(&self) -> usize {
         let names = self.custom_property_names.borrow();
         names.as_ref().map_or(0, |names| size_of_val(names.names.as_slice()))

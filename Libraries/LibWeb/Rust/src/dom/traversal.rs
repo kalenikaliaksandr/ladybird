@@ -893,6 +893,30 @@ pub fn new_node_iterator_core(cx: impl OnMainThread, root: &NodeCell, what_to_sh
     NodeIteratorCore::new(root, what_to_show)
 }
 
+impl NodeIteratorCore {
+    /// The state of a NodeIterator of a loaded page, which is not active and so has no candidate reference.
+    pub fn of_snapshot(
+        cx: impl OnMainThread,
+        root: &NodeCell,
+        what_to_show: u32,
+        reference: &NodeCell,
+        pointer_before: bool,
+    ) -> Self {
+        let this = new_node_iterator_core(cx, root, what_to_show);
+        let (_, node) = crate::dom::bindings::main_thread_and_node(cx, reference);
+        this.set_reference(NodePointerTuple {
+            node: node.pointer(),
+            pointer_before,
+        });
+        this
+    }
+}
+
+/// https://dom.spec.whatwg.org/#concept-traversal-active
+pub fn traverser_is_active(traverser: &TraverserCore) -> bool {
+    traverser.has_flag(TRAVERSER_IS_ACTIVE)
+}
+
 /// The state of a new TreeWalker with `root` and `what_to_show`.
 pub fn new_tree_walker_core(cx: impl OnMainThread, root: &NodeCell, what_to_show: u32) -> TreeWalkerCore {
     let (_, root) = crate::dom::bindings::main_thread_and_node(cx, root);

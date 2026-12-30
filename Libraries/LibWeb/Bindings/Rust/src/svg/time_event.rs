@@ -17,13 +17,17 @@ use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit};
+use crate::snapshot::prelude::*;
 
 // https://svgwg.org/specs/animations/#InterfaceTimeEvent
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct TimeEvent {
+    #[snapshot("Event")]
     event: Event,
+    #[snapshot("view")]
     view: RecordedCell<Option<CppInterface>>,
+    #[snapshot("detail")]
     detail: Cell<i32>,
 }
 

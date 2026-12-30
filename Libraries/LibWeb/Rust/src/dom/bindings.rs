@@ -64,6 +64,7 @@ pub use super::collection::CollectionNames;
 pub use super::collection::CollectionScope;
 use super::collection::cached_collection;
 pub use super::collection::{ChildCollection, CollectionCell, CollectionRecipe};
+pub use super::collection::{SavedCollection, is_kept_by_tag_name, keep_by_tag_name, way_to_make_collections};
 pub use super::collection::{elements_by_name_recipe, elements_by_tag_name_ns_recipe};
 pub use super::dispatch::EVENT_INIT_BUBBLES;
 pub use super::dispatch::EVENT_TYPES_CONSIDERED_FOR_EVENT_TIMING;

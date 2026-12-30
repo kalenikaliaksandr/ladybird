@@ -12,6 +12,7 @@ use core::ffi::c_void;
 use core::ops::Deref;
 
 use ak::Utf16String;
+use libjs_rust::api::snapshot::SavedErrorData;
 use libjs_rust::api::{
     ErrorDataCell, Gc, Object, Realm, ThrowCompletionOr, Trace, Value, Vm, host_data_of, is_host_instance_of,
 };
@@ -23,6 +24,7 @@ use crate::bindings::interface::{Interface, InterfaceCell, Ref, Wrappable, alloc
 use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
 use crate::bindings::world::{BrandedCallContext, with_call_context};
 use crate::bindings::{Exception, WebIdlResult};
+use crate::snapshot::prelude::*;
 use crate::web_rtc::rtc_error::RTCError;
 
 // https://webidl.spec.whatwg.org/#idl-DOMException
@@ -270,4 +272,43 @@ fn legacy_code(name: &Utf16String) -> u16 {
         .iter()
         .find(|(error_name, _)| units_equal_ascii(units, error_name))
         .map_or(0, |&(_, code)| code)
+}
+
+#[derive(Snapshot)]
+struct DOMExceptionState {
+    #[snapshot("name")]
+    name: Utf16String,
+    #[snapshot("message")]
+    message: Utf16String,
+    #[snapshot("[[ErrorData]]")]
+    error_data: SavedErrorData,
+}
+
+impl SnapshotField for DOMException {
+    fn wire() -> Wire {
+        DOMExceptionState::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        let Self {
+            name,
+            message,
+            error_data,
+        } = self;
+        let state = DOMExceptionState {
+            name: name.clone(),
+            message: message.clone(),
+            error_data: SavedErrorData(*error_data),
+        };
+        state.write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let state = DOMExceptionState::read(loader, wire)?;
+        Ok(Self {
+            name: state.name,
+            message: state.message,
+            error_data: state.error_data.0,
+        })
+    }
 }

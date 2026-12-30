@@ -16,16 +16,19 @@ use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit};
+use crate::snapshot::prelude::*;
 
 pub(crate) struct WebGLContextEventInit {
     pub(crate) parent: EventInit,
     pub(crate) status_message: Utf16String,
 }
 
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct WebGLContextEvent {
+    #[snapshot("Event")]
     event: Event,
+    #[snapshot("statusMessage")]
     status_message: Utf16String,
 }
 

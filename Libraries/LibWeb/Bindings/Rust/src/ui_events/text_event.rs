@@ -14,6 +14,7 @@ use libjs_rust::api::{Trace, Vm};
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
 use crate::dom::event::AnyEvent;
+use crate::snapshot::prelude::*;
 use libweb_rust::dom::bindings::EventRef;
 use libweb_rust::dom::bindings::UserInputEventType;
 use libweb_rust::dom::event::EventKind;
@@ -26,11 +27,13 @@ use crate::dom::event::EventInterface;
 use crate::dom::event::inherits_event;
 
 // https://w3c.github.io/uievents/#textevent
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct TextEvent {
+    #[snapshot("UIEvent")]
     ui_event: UIEvent,
     #[gc(untraced)]
+    #[snapshot("data")]
     data: RefCell<Utf16String>,
 }
 

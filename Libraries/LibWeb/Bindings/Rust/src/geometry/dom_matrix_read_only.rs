@@ -33,6 +33,7 @@ use crate::bindings::interface::{Ref, Wrappable, allocate, realm_is_window};
 use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
+use crate::snapshot::prelude::*;
 
 /// The union (DOMString or sequence<unrestricted double>) of the constructors of DOMMatrixReadOnly and DOMMatrix.
 pub(crate) enum DOMStringOrUnrestrictedDoubleSequence {
@@ -1115,4 +1116,27 @@ pub(crate) fn deserialize_matrix(serialized: &mut SerializationReader) -> WebIdl
         *element = serialized.read_f64()?;
     }
     Ok(DOMMatrixReadOnly::create_3d_matrix(elements))
+}
+
+/// The elements m11, m12, m13, m14, m21, ..., m44, and is 2D. https://drafts.fxtf.org/geometry/#dommatrixreadonly
+impl SnapshotField for DOMMatrixReadOnly {
+    fn wire() -> Wire {
+        <(Vec<f64>, bool)>::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        let Self { matrix, is_2d } = self;
+        (matrix.get().to_column_major().to_vec(), is_2d.get()).write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let (elements, is_2d) = <(Vec<f64>, bool)>::read(loader, wire)?;
+        let elements = elements
+            .try_into()
+            .map_err(|_| Refusal::damaged("a matrix has other than 16 elements"))?;
+        Ok(Self {
+            matrix: Cell::new(Matrix4::from_column_major(elements)),
+            is_2d: Cell::new(is_2d),
+        })
+    }
 }

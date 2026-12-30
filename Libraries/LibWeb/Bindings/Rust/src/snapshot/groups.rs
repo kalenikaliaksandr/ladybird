@@ -49,14 +49,16 @@ pub(super) const NOTHING: Group = Group {
 };
 
 // NB: A static, as the address of a kind says which one it is.
-pub(super) static GROUPS: [Group; 13] = [
+pub(super) static GROUPS: [Group; 15] = [
     animations::GROUP,
     browser::GROUP,
     canvas::GROUP,
     channels::GROUP,
     databases::GROUP,
     elements::GROUP,
+    events::EVENTS,
     events::GROUP,
+    events::SMALL_OBJECTS,
     fetch::GROUP,
     media::GROUP,
     observers::GROUP,

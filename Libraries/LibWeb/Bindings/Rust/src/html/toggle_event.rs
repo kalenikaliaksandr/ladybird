@@ -20,6 +20,7 @@ use crate::bindings::world::BrandedCallContext;
 use crate::css::css_rule::wrap_cpp_cell;
 use crate::dom::event::inherits_event;
 use crate::dom::event::{AnyEvent, Event, EventInit};
+use crate::snapshot::prelude::*;
 
 /// The dictionary ToggleEventInit of HTML/ToggleEvent.idl.
 pub(crate) struct ToggleEventInit {
@@ -30,12 +31,16 @@ pub(crate) struct ToggleEventInit {
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#toggleevent
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct ToggleEvent {
+    #[snapshot("Event")]
     event: Event,
+    #[snapshot("oldState")]
     old_state: Utf16String,
+    #[snapshot("newState")]
     new_state: Utf16String,
+    #[snapshot("source")]
     source: Option<CppCell>,
 }
 

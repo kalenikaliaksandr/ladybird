@@ -18,10 +18,12 @@ use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
 use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
 use crate::bindings::world::BrandedCallContext;
+use crate::snapshot::prelude::*;
 
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct DOMMatrix {
+    #[snapshot("DOMMatrixReadOnly")]
     matrix: DOMMatrixReadOnly,
 }
 

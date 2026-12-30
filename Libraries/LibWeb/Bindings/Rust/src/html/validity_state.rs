@@ -21,6 +21,7 @@ use crate::bindings::WebIdlResult;
 use crate::bindings::dom_node::DomNode;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
+use crate::snapshot::prelude::*;
 
 #[derive(Trace)]
 pub(crate) struct ValidityState {
@@ -96,5 +97,24 @@ impl ValidityState {
             self.element.cell(),
             VALIDITY_ALL | VALIDITY_STOP_AT_FIRST,
         ) == 0)
+    }
+}
+
+/// The element that the object is about.
+impl SnapshotField for ValidityState {
+    fn wire() -> Wire {
+        SavedNodeRef::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        let Self { element } = self;
+        SavedNodeRef::of_node(element.cell()).write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let element = SavedNodeRef::read(loader, wire)?;
+        Ok(Self {
+            element: DomNode::from(element.0.cell()),
+        })
     }
 }

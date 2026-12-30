@@ -15,6 +15,7 @@ use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::{self, BrandedCallContext, StoredValue};
 use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit};
+use crate::snapshot::prelude::*;
 
 /// The dictionary PopStateEventInit of HTML/PopStateEvent.idl.
 pub(crate) struct PopStateEventInit {
@@ -24,11 +25,14 @@ pub(crate) struct PopStateEventInit {
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#popstateevent
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct PopStateEvent {
+    #[snapshot("Event")]
     event: Event,
+    #[snapshot("state")]
     state: StoredValue,
+    #[snapshot("hasUAVisualTransition")]
     has_ua_visual_transition: bool,
 }
 

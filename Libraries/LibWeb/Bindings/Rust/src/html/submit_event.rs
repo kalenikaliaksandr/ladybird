@@ -21,6 +21,7 @@ use crate::bindings::world::BrandedCallContext;
 use crate::css::css_rule::wrap_cpp_cell;
 use crate::dom::event::inherits_event;
 use crate::dom::event::{AnyEvent, Event, EventInit};
+use crate::snapshot::prelude::*;
 
 /// The dictionary SubmitEventInit of HTML/SubmitEvent.idl.
 pub(crate) struct SubmitEventInit {
@@ -29,10 +30,12 @@ pub(crate) struct SubmitEventInit {
 }
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#submitevent
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct SubmitEvent {
+    #[snapshot("Event")]
     event: Event,
+    #[snapshot("submitter")]
     submitter: Option<CppCell>,
 }
 

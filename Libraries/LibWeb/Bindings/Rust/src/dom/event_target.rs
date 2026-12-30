@@ -12,6 +12,7 @@
 //! The members of EventTarget that are implemented in Rust, https://dom.spec.whatwg.org/#interface-eventtarget
 
 use core::ffi::c_void;
+use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String};
 use libcompositing_rust::ipc_types::Web_UIEvents_KeyCode as KeyCode;
@@ -352,11 +353,14 @@ pub(crate) fn dispatch_event(
 /// https://dom.spec.whatwg.org/#dom-eventtarget-eventtarget
 pub(crate) fn construct(_: &BrandedCallContext<'_>) -> WebIdlResult<ConstructedCppCell> {
     // The new EventTarget() constructor steps are to do nothing.
+    Ok(ConstructedCppCell(create_event_target()))
+}
+
+/// The cell of a new EventTarget that is nothing else.
+pub(crate) fn create_event_target() -> NonNull<c_void> {
     // SAFETY: LibWeb creates a new EventTarget.
     let target = unsafe { web_dom_event_target_create_for_constructor() };
-    Ok(ConstructedCppCell(
-        core::ptr::NonNull::new(target).expect("LibWeb creates the event target"),
-    ))
+    NonNull::new(target).expect("LibWeb creates the event target")
 }
 
 /// Dispatches the event to the event target, for C++. https://dom.spec.whatwg.org/#concept-event-dispatch

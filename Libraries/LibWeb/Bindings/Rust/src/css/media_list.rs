@@ -38,6 +38,22 @@ impl Wrappable for MediaList {
 }
 
 impl MediaList {
+    /// The rule that the list is of, unless it is that of a sheet.
+    pub(crate) fn rule_of_snapshot(&self) -> Option<AnyCSSRule> {
+        match self.owner {
+            MediaListOwner::StyleSheet(_) => None,
+            MediaListOwner::Rule(rule) => Some(rule),
+        }
+    }
+
+    /// The sheet that the list is of, unless it is that of a rule.
+    pub(crate) fn sheet_of_snapshot(&self) -> Option<&NativeStyleSheet> {
+        match &self.owner {
+            MediaListOwner::StyleSheet(sheet) => Some(sheet),
+            MediaListOwner::Rule(_) => None,
+        }
+    }
+
     pub(crate) fn create_for_sheet(vm: &Vm, sheet: &NativeStyleSheet) -> Ref<Self> {
         allocate(vm, |_| Self {
             media: sheet.media_list(),

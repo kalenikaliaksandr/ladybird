@@ -70,8 +70,7 @@ pub(super) fn refuse_what_nobody_decided_about(writer: &mut Writer<'_>) {
     lost.into_iter().for_each(|what| writer.refuse(what));
     let is_made_again = |name: &str| {
         // NB: The rules are written as text.
-        (name.starts_with("CSS") && name.ends_with("Rule") || name == "CSSNestedDeclarations")
-            || GROUPS.iter().any(|group| group.made_again.contains(&name))
+        views::is_css_rule(name) || GROUPS.iter().any(|group| group.made_again.contains(&name))
     };
     for (name, (_, unmet)) in &alive {
         // NB: Nodes that nothing refers to are of the user agent, which check_nodes() looks at.

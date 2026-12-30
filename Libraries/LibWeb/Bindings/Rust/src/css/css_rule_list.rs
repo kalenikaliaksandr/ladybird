@@ -52,6 +52,11 @@ impl Wrappable for CSSRuleList {
 }
 
 impl CSSRuleList {
+    /// The rule whose child rules these are, or else the sheet whose rules they are.
+    pub(crate) fn owner_of_snapshot(&self) -> (Option<AnyCSSRule>, Option<Ref<CSSStyleSheet>>) {
+        (self.owner_rule, *self.parent_style_sheet.borrow())
+    }
+
     fn create(
         vm: &Vm,
         rules: Rc<NativeRuleList>,

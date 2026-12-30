@@ -21,10 +21,12 @@ use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::dom_node::wrap_node;
 use crate::bindings::interface::{Ref, Wrappable, Wrapped, allocate};
-use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::{BrandedCallContext, on_main_thread};
+use crate::dom::collection::LiveCollection;
 use crate::dom::node::node_of;
 use crate::html::html_form_controls_collection::HTMLFormControlsCollection;
 use crate::html::html_options_collection::HTMLOptionsCollection;
+use crate::snapshot::prelude::*;
 
 // https://dom.spec.whatwg.org/#interface-htmlcollection
 #[derive(Trace)]
@@ -118,5 +120,37 @@ impl HTMLCollection {
         self.collection
             .describe_for_snapshot(crate::bindings::world::on_main_thread(vm))
             .0
+    }
+}
+
+impl SnapshotField for HTMLCollection {
+    fn wire() -> Wire {
+        LiveCollection::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        let Self { collection } = self;
+        match LiveCollection::of(writer.vm(), collection) {
+            Some(collection) => collection.write(writer),
+            None => writer.refuse("HTMLCollection: one that no method and no attribute gives"),
+        }
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let saved = LiveCollection::read(loader, wire)?;
+        if saved.is_kept() {
+            let cell = loader.cell_of_record().expect("a record is being read");
+            after_insertion(loader, Stage::Elements, move |loader| {
+                // SAFETY: The record is that of an HTMLCollection, which is live.
+                let this: Ref<Self> = unsafe { libjs_rust::api::snapshot::header(cell).cast_unchecked() };
+                dom_bindings::keep_by_tag_name(
+                    on_main_thread(loader.vm()),
+                    &this.collection,
+                    this.as_non_null().cast(),
+                );
+                Ok(())
+            });
+        }
+        saved.to_collection(loader, false).map(Self::new)
     }
 }

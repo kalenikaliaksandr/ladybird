@@ -74,6 +74,7 @@ integer_fields! {
     u32 => Unsigned write_unsigned unsigned u64,
     u64 => Unsigned write_unsigned unsigned u64,
     usize => Unsigned write_unsigned unsigned u64,
+    i16 => Signed write_signed signed i64,
     i32 => Signed write_signed signed i64,
     i64 => Signed write_signed signed i64,
 }
@@ -89,6 +90,20 @@ impl SnapshotField for f64 {
 
     fn read(loader: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
         loader.input.double()
+    }
+}
+
+impl SnapshotField for f32 {
+    fn wire() -> Wire {
+        Wire::Double
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        writer.write_double(f64::from(*self));
+    }
+
+    fn read(loader: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
+        Ok(loader.read_double()? as f32)
     }
 }
 
@@ -195,6 +210,21 @@ macro_rules! list_fields {
 }
 
 list_fields!(Vec, VecDeque);
+
+impl<T: SnapshotField> SnapshotField for Box<[T]> {
+    fn wire() -> Wire {
+        Vec::<T>::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        writer.write_unsigned(self.len() as u64);
+        self.iter().for_each(|element| element.write(writer));
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        Vec::read(loader, wire).map(Vec::into_boxed_slice)
+    }
+}
 
 /// Fields that hold a value of another type and add nothing that a file has.
 macro_rules! holders {

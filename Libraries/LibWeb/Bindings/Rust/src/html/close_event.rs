@@ -17,6 +17,7 @@ use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit};
+use crate::snapshot::prelude::*;
 
 // https://websockets.spec.whatwg.org/#dictdef-closeeventinit
 pub(crate) struct CloseEventInit {
@@ -27,14 +28,18 @@ pub(crate) struct CloseEventInit {
 }
 
 // https://websockets.spec.whatwg.org/#the-closeevent-interface
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct CloseEvent {
+    #[snapshot("Event")]
     event: Event,
     #[gc(untraced)]
+    #[snapshot("wasClean")]
     was_clean: bool,
     #[gc(untraced)]
+    #[snapshot("code")]
     code: u16,
+    #[snapshot("reason")]
     reason: UsvString,
 }
 

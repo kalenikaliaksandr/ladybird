@@ -6,18 +6,21 @@
 
 //! The cells of LibWeb with a state of their own: objects of interfaces, and what the standards keep beside them.
 
-use libjs_rust::api::snapshot::{Class, GcCell, Part, class_of, header, kind_by_hand, kind_of_embedder_cell};
+use libjs_rust::api::snapshot::{AnyCell, Class, GcCell, Part, class_of, header, kind_by_hand, kind_of_embedder_cell};
 use libjs_rust::api::{CellHeader, EmbedderCell, EmbedderValue, Gc, Object, Realm, Value, Vm};
 use libweb_rust::dom::page_snapshot::is_loading_a_page;
 
 use super::groups::GROUPS;
-use super::{JsLoader, JsWriter, Kind, KindByHand, Loader, Refusal, SnapshotField, Wire, Writer};
+use super::{
+    JsLoader, JsWriter, Kind, KindByHand, Loader, Refusal, SnapshotField, Wire, Writer, is_cpp_cell, name_of_cell,
+};
 use crate::bindings::interface::{Interface, Ref, Wrapped, fill_object_of_snapshot, wrap, wrap_object_without_value};
 use crate::bindings::world::{StoredValue, with_call_context};
+use crate::bindings::wrapper::wrap_wrappable_in_realm;
 
 pub(crate) struct InterfaceKind {
     pub(super) kind: Kind,
-    class: fn() -> &'static Class,
+    class: CellClass,
     realm_of: fn(Gc<CellHeader>) -> Option<Gc<Realm>>,
     /// The object that script of a realm knows the cell by, for cells that script can have.
     pub(super) wrap: Option<WrapCell>,
@@ -25,11 +28,17 @@ pub(crate) struct InterfaceKind {
 
 type WrapCell = fn(&Vm, Gc<Realm>, Gc<CellHeader>) -> StoredValue;
 
+enum CellClass {
+    Rust(fn() -> &'static Class),
+    /// By the name that the class has in C++.
+    Cpp(&'static str),
+}
+
 /// A cell that script cannot have.
 pub(crate) const fn internal<T: EmbedderValue + SnapshotField>(name: &'static str) -> InterfaceKind {
     InterfaceKind {
         kind: kind_of_embedder_cell::<T>(name, |_, _| Ok(())),
-        class: || <EmbedderCell<T> as GcCell>::CLASS,
+        class: CellClass::Rust(|| <EmbedderCell<T> as GcCell>::CLASS),
         realm_of: |_| None,
         wrap: None,
     }
@@ -56,11 +65,7 @@ impl<T: SavedInterface> SnapshotField for Wrapped<T> {
 
     fn write(&self, writer: &mut Writer<'_>) {
         T::to_saved(self, writer).write(writer);
-        // NB: Script may have the object only by way of others that return it, and still have given it something to keep.
-        if let Some(object) = self.main_world_wrapper() {
-            writer.enter_field("object of script");
-            writer.reference(object.upcast());
-        }
+        refer_to_wrapper(self, writer);
     }
 
     fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
@@ -69,7 +74,21 @@ impl<T: SavedInterface> SnapshotField for Wrapped<T> {
     }
 }
 
-pub(super) const fn interface<T: SavedInterface>(name: &'static str) -> InterfaceKind {
+/// Has the walk go on to the object that script knows an object of an interface by, as it may have properties of its own
+/// although nothing else refers to it. Its record says what it is about.
+pub(super) fn refer_to_wrapper<T: Interface>(object: &Wrapped<T>, writer: &mut Writer<'_>) {
+    if let Some(wrapper) = object.main_world_wrapper() {
+        writer.enter_field("object of script");
+        writer.reference(wrapper.upcast());
+    }
+}
+
+type AfterLoad = fn(AnyCell, &mut Loader<'_>) -> Result<(), Refusal>;
+
+const fn objects_of<T: Interface>(name: &'static str, after_load: AfterLoad) -> InterfaceKind
+where
+    Wrapped<T>: SnapshotField,
+{
     InterfaceKind {
         kind: Kind {
             parts: const {
@@ -85,14 +104,9 @@ pub(super) const fn interface<T: SavedInterface>(name: &'static str) -> Interfac
                     ..part
                 }]
             },
-            ..kind_of_embedder_cell::<Wrapped<T>>(name, |cell, loader| {
-                // SAFETY: The kind has cells of the class only.
-                let this: Ref<T> = unsafe { header(cell).cast_unchecked() };
-                T::created(this, loader.vm());
-                T::after_load(this, loader)
-            })
+            ..kind_of_embedder_cell::<Wrapped<T>>(name, after_load)
         },
-        class: || <EmbedderCell<Wrapped<T>> as GcCell>::CLASS,
+        class: CellClass::Rust(|| <EmbedderCell<Wrapped<T>> as GcCell>::CLASS),
         // SAFETY: The kind has cells of the class only.
         realm_of: |cell| unsafe { cell.cast_unchecked::<EmbedderCell<Wrapped<T>>>() }.relevant_realm(),
         wrap: Some(|vm, realm, cell| {
@@ -107,11 +121,33 @@ pub(super) const fn interface<T: SavedInterface>(name: &'static str) -> Interfac
     }
 }
 
+fn created<T: Interface>(cell: AnyCell, loader: &Loader<'_>) -> Ref<T> {
+    // SAFETY: Only kinds that have cells of the class call this.
+    let this: Ref<T> = unsafe { header(cell).cast_unchecked() };
+    T::created(this, loader.vm());
+    this
+}
+
+pub(super) const fn interface<T: SavedInterface>(name: &'static str) -> InterfaceKind {
+    objects_of::<T>(name, |cell, loader| T::after_load(created(cell, loader), loader))
+}
+
+/// An interface whose objects are written field by field, and that nothing has to be told of.
+pub(super) const fn interface_by_fields<T: Interface>(name: &'static str) -> InterfaceKind
+where
+    Wrapped<T>: SnapshotField,
+{
+    objects_of::<T>(name, |cell, loader| {
+        created::<T>(cell, loader);
+        Ok(())
+    })
+}
+
 /// An interface whose one object in a window the loading process has made already.
 pub(super) const fn interface_by_hand<T: Interface, K: KindByHand>() -> InterfaceKind {
     InterfaceKind {
         kind: kind_by_hand::<K>(),
-        class: || <EmbedderCell<Wrapped<T>> as GcCell>::CLASS,
+        class: CellClass::Rust(|| <EmbedderCell<Wrapped<T>> as GcCell>::CLASS),
         // SAFETY: The kind has cells of the class only.
         realm_of: |cell| unsafe { cell.cast_unchecked::<EmbedderCell<Wrapped<T>>>() }.relevant_realm(),
         wrap: Some(|vm, realm, cell| {
@@ -122,14 +158,31 @@ pub(super) const fn interface_by_hand<T: Interface, K: KindByHand>() -> Interfac
     }
 }
 
+/// An interface that C++ implements, by the name of its class.
+pub(super) const fn cpp_interface<K: KindByHand>() -> InterfaceKind {
+    InterfaceKind {
+        kind: kind_by_hand::<K>(),
+        class: CellClass::Cpp(K::NAME),
+        realm_of: |_| None,
+        // SAFETY: The kind has cells of the class only, which the writer and the loader keep alive.
+        wrap: Some(|vm, realm, cell| {
+            Value::from_object(unsafe { wrap_wrappable_in_realm(vm, realm, cell.as_non_null().cast()) }).into()
+        }),
+    }
+}
+
 /// All interfaces of the groups, one after the other.
 pub(super) fn interfaces() -> impl Iterator<Item = &'static InterfaceKind> {
     GROUPS.iter().flat_map(|group| group.kinds)
 }
 
 pub(super) fn interface_of(cell: Gc<CellHeader>) -> Option<&'static InterfaceKind> {
+    if is_cpp_cell(cell) {
+        let name = name_of_cell(cell);
+        return interfaces().find(|interface| matches!(interface.class, CellClass::Cpp(other) if other == name));
+    }
     let class = class_of(cell);
-    interfaces().find(|interface| core::ptr::eq((interface.class)(), class))
+    interfaces().find(|interface| matches!(interface.class, CellClass::Rust(other) if core::ptr::eq(other(), class)))
 }
 
 /// The realm that an object is of, if it knows.

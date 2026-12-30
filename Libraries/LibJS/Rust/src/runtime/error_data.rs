@@ -610,7 +610,6 @@ impl SnapshotField for ErrorData {
     }
 
     fn write(&self, writer: &mut Writer<'_>) {
-        debug_assert!(self.caches_string);
         self.traceback.write(writer);
         self.shown_frame_count.write(writer);
         self.script_visible_frame_count.write(writer);
@@ -637,5 +636,24 @@ impl SnapshotField for ErrorData {
             .heap()
             .did_allocate_external_memory(error_data.traceback_storage_size());
         Ok(error_data)
+    }
+}
+
+/// The [[ErrorData]] of an object of the host, as a part of the record of the object.
+pub struct SavedErrorData(pub Gc<ErrorDataCell>);
+
+impl SnapshotField for SavedErrorData {
+    fn wire() -> Wire {
+        <(Option<Gc<Realm>>, ErrorData)>::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        self.0.realm.write(writer);
+        self.0.error_data.write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let (realm, error_data) = SnapshotField::read(loader, wire)?;
+        Ok(Self(ErrorDataCell::create(loader.vm(), error_data, realm)))
     }
 }

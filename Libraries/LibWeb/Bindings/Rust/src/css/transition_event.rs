@@ -18,6 +18,7 @@ use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit};
+use crate::snapshot::prelude::*;
 
 /// The dictionary TransitionEventInit of CSS/TransitionEvent.idl.
 pub(crate) struct TransitionEventInit {
@@ -29,15 +30,20 @@ pub(crate) struct TransitionEventInit {
 }
 
 // https://drafts.csswg.org/css-transitions-2/#interface-transitionevent-idl
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct TransitionEvent {
+    #[snapshot("Event")]
     event: Event,
     #[gc(untraced)]
+    #[snapshot("propertyName")]
     property_name: Utf16String,
+    #[snapshot("elapsedTime")]
     elapsed_time: f64,
     #[gc(untraced)]
+    #[snapshot("pseudoElement")]
     pseudo_element: Utf16String,
+    #[snapshot("animation")]
     animation: Option<EventAnimation>,
 }
 

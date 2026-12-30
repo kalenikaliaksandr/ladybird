@@ -17,6 +17,7 @@ use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit};
 use crate::html::storage::Storage;
+use crate::snapshot::prelude::*;
 
 /// The dictionary StorageEventInit of HTML/StorageEvent.idl.
 pub(crate) struct StorageEventInit {
@@ -39,10 +40,12 @@ struct StorageEventState {
 }
 
 // https://html.spec.whatwg.org/multipage/webstorage.html#storageevent
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct StorageEvent {
+    #[snapshot("Event")]
     event: Event,
+    #[snapshot("StorageEvent")]
     state: GcRefCell<StorageEventState>,
 }
 
@@ -122,5 +125,54 @@ impl StorageEvent {
             storage_area,
         };
         Ok(())
+    }
+}
+
+#[derive(Snapshot)]
+struct SavedStorageEvent {
+    #[snapshot("key")]
+    key: Option<Utf16String>,
+    #[snapshot("oldValue")]
+    old_value: Option<Utf16String>,
+    #[snapshot("newValue")]
+    new_value: Option<Utf16String>,
+    #[snapshot("url")]
+    url: UsvString,
+    #[snapshot("storageArea")]
+    storage_area: Option<ObjectOfWindow<Storage>>,
+}
+
+impl SnapshotField for StorageEventState {
+    fn wire() -> Wire {
+        SavedStorageEvent::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        let Self {
+            key,
+            old_value,
+            new_value,
+            url,
+            storage_area,
+        } = self;
+        let saved = SavedStorageEvent {
+            key: key.clone(),
+            old_value: old_value.clone(),
+            new_value: new_value.clone(),
+            url: url.clone(),
+            storage_area: storage_area.map(ObjectOfWindow),
+        };
+        saved.write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let saved = SavedStorageEvent::read(loader, wire)?;
+        Ok(Self {
+            key: saved.key,
+            old_value: saved.old_value,
+            new_value: saved.new_value,
+            url: saved.url,
+            storage_area: saved.storage_area.map(|storage_area| storage_area.0),
+        })
     }
 }

@@ -9,6 +9,7 @@
 
 //! Event, https://dom.spec.whatwg.org/#interface-event
 
+use core::any::TypeId;
 use core::ffi::c_void;
 use core::mem::offset_of;
 use core::ops::Deref;
@@ -20,7 +21,7 @@ use libjs_rust::api::{
 };
 use libweb_rust::dom::bindings::{self as dom_bindings, EventCell, EventTargetCell, OnMainThreadByContract};
 use libweb_rust::dom::direct_getters::Field;
-use libweb_rust::dom::event::{EVENT_CORE_OFFSET, EventCore, EventKind};
+use libweb_rust::dom::event::{EVENT_CORE_OFFSET, EventCore, EventKind, SavedEvent};
 use libwebcommon_rust::high_resolution_time::clocks::unsafe_shared_current_time;
 
 use crate::bindings::WebIdlResult;
@@ -28,11 +29,15 @@ use crate::bindings::conversions::{CppInterface, ToJs, window_proxy_in_realm};
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::dom_node::{DomNode, wrap_wrappable};
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{
     Inherits, InlineParent, Interface, InterfaceWrapper, Ref, Wrappable, Wrapped, allocate, cell_into_abi,
 };
 use crate::bindings::world::BrandedCallContext;
 use crate::high_resolution_time::relative_high_resolution_time;
+use crate::snapshot::prelude::*;
+use crate::ui_events::mouse_event::MouseEvent;
+use crate::ui_events::pointer_event::PointerEvent;
 use libweb_rust::dom::bindings::EventRef;
 use libweb_rust::dom::dispatch::{EVENT_INIT_BUBBLES, EVENT_INIT_CANCELABLE, EVENT_INIT_COMPOSED};
 
@@ -100,7 +105,7 @@ pub(crate) use inherits_event;
 #[repr(C)]
 pub(crate) struct Event {
     core: EventCore,
-    /// The uncoarsened moment on the monotonic clock, in milliseconds.
+    /// The uncoarsened moment on the monotonic clock, in milliseconds, or the timeStamp of an event of a loaded page.
     unsafe_creation_time: f64,
     #[gc(untraced)]
     interface_wrapper: InterfaceWrapper,
@@ -397,6 +402,9 @@ impl Event {
     }
 
     pub(crate) fn time_stamp_for(&self, settings: &CppEnvironmentSettingsObject) -> f64 {
+        if self.core.has_time_stamp_of_loaded_page() {
+            return self.unsafe_creation_time;
+        }
         let (time_origin, cross_origin_isolated_capability) = match settings.initial_document_timing() {
             Some(initial)
                 if self.unsafe_creation_time < initial.unsafe_replacement_time
@@ -486,6 +494,119 @@ impl Event {
             CppCell::from_raw(target.as_ptr().cast())
         }
     }
+}
+
+/// https://dom.spec.whatwg.org/#concept-event
+#[derive(Snapshot)]
+struct EventState {
+    #[snapshot("type")]
+    r#type: Utf16FlyString,
+    #[snapshot("target")]
+    target: Option<SavedEventTargetRef>,
+    #[snapshot("relatedTarget")]
+    related_target: Option<SavedEventTargetRef>,
+    #[snapshot("bubbles")]
+    bubbles: bool,
+    #[snapshot("cancelable")]
+    cancelable: bool,
+    #[snapshot("composed flag")]
+    composed: bool,
+    #[snapshot("stop propagation flag")]
+    stop_propagation: bool,
+    #[snapshot("stop immediate propagation flag")]
+    stop_immediate_propagation: bool,
+    #[snapshot("canceled flag")]
+    canceled: bool,
+    #[snapshot("initialized flag")]
+    initialized: bool,
+    #[snapshot("isTrusted")]
+    is_trusted: bool,
+    #[snapshot("timeStamp")]
+    time_stamp: f64,
+}
+
+/// What every event has, as a part of the record of an interface that inherits from Event.
+impl SnapshotField for Event {
+    fn wire() -> Wire {
+        EventState::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        let saved = match self.core.saved() {
+            Ok(saved) => saved,
+            Err(what) => return writer.refuse(what),
+        };
+        // SAFETY: The event keeps its targets alive.
+        let target_of = |target: Option<NonNull<EventTargetCell>>| {
+            target.map(|target| SavedEventTargetRef(unsafe { CppEventTarget::from_raw(target.as_ptr().cast()) }))
+        };
+        let state = EventState {
+            r#type: saved.r#type,
+            target: target_of(saved.target),
+            related_target: target_of(saved.related_target),
+            bubbles: saved.bubbles,
+            cancelable: saved.cancelable,
+            composed: saved.composed,
+            stop_propagation: saved.stop_propagation,
+            stop_immediate_propagation: saved.stop_immediate_propagation,
+            canceled: saved.canceled,
+            initialized: saved.initialized,
+            is_trusted: saved.is_trusted,
+            time_stamp: self.time_stamp_for(&settings_object_of_realm(writer.vm(), writer.realm())),
+        };
+        state.write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let state = EventState::read(loader, wire)?;
+        let cell_of =
+            |target: &Option<SavedEventTargetRef>| target.as_ref().map(|target| NonNull::from(target.0.cell()));
+        let saved = SavedEvent {
+            target: cell_of(&state.target),
+            related_target: cell_of(&state.related_target),
+            r#type: state.r#type,
+            bubbles: state.bubbles,
+            cancelable: state.cancelable,
+            composed: state.composed,
+            stop_propagation: state.stop_propagation,
+            stop_immediate_propagation: state.stop_immediate_propagation,
+            canceled: state.canceled,
+            initialized: state.initialized,
+            is_trusted: state.is_trusted,
+        };
+        Ok(Self {
+            core: EventCore::of_snapshot(on_main_thread(), saved),
+            unsafe_creation_time: state.time_stamp,
+            // NB: read_event() knows the interface.
+            interface_wrapper: InterfaceWrapper::of::<Self>(),
+        })
+    }
+}
+
+fn is_or_inherits_from_mouse_event<T: EventInterface>() -> bool {
+    let is = |other: TypeId| TypeId::of::<T>() == other;
+    is(TypeId::of::<MouseEvent>()) || (!is(TypeId::of::<Event>()) && is_or_inherits_from_mouse_event::<T::BaseEvent>())
+}
+
+/// Reads an object of an interface that inherits from Event.
+pub(crate) fn read_event<T: EventInterface + SnapshotField>(
+    loader: &mut Loader<'_>,
+    wire: &Wire,
+) -> Result<T, Refusal> {
+    let mut object = T::read(loader, wire)?;
+    // SAFETY: InlineParent says that the object starts with what its interface inherits from, up to its Event.
+    let event = unsafe { &mut *(&raw mut object).cast::<Event>() };
+    event.interface_wrapper = InterfaceWrapper::of::<T>();
+    event
+        .core
+        .set_kind(if TypeId::of::<T>() == TypeId::of::<PointerEvent>() {
+            EventKind::PointerEvent
+        } else if is_or_inherits_from_mouse_event::<T>() {
+            EventKind::MouseEvent
+        } else {
+            EventKind::Other
+        });
+    Ok(object)
 }
 
 /// # Safety

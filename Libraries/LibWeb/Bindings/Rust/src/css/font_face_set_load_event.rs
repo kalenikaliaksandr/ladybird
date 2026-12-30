@@ -17,6 +17,7 @@ use crate::bindings::world::BrandedCallContext;
 use crate::css::font_face::FontFace;
 use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit};
+use crate::snapshot::prelude::*;
 
 /// The dictionary FontFaceSetLoadEventInit of CSS/FontFaceSetLoadEvent.idl.
 pub(crate) struct FontFaceSetLoadEventInit<'vm> {
@@ -25,11 +26,14 @@ pub(crate) struct FontFaceSetLoadEventInit<'vm> {
 }
 
 // https://drafts.csswg.org/css-font-loading/#fontfacesetloadevent
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct FontFaceSetLoadEvent {
+    #[snapshot("Event")]
     event: Event,
+    #[snapshot("fontfaces")]
     fontfaces: Vec<Ref<FontFace>>,
+    #[snapshot("value of fontfaces")]
     fontfaces_arrays: WorldArrays,
 }
 

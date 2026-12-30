@@ -18,6 +18,8 @@ use crate::bindings::conversions::CppInterface;
 use crate::bindings::dom_node::wrap_node;
 use crate::bindings::interface::{Ref, Wrappable, Wrapped, allocate};
 use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::on_main_thread;
+use crate::dom::collection::LiveCollection;
 use crate::dom::node::node_of;
 use crate::snapshot::prelude::*;
 
@@ -89,36 +91,41 @@ impl NodeList {
     }
 }
 
-/// A static collection, by its nodes. https://dom.spec.whatwg.org/#concept-collection-static
+/// A static collection by its nodes, or a live one. https://dom.spec.whatwg.org/#interface-nodelist
 #[derive(Snapshot, Trace)]
-pub(crate) struct SavedNodeList {
-    #[snapshot("nodes")]
-    nodes: Vec<SavedNodeRef>,
+enum SavedNodeList {
+    #[snapshot("static")]
+    Static { nodes: Vec<SavedNodeRef> },
+    #[snapshot("live")]
+    Live { collection: LiveCollection },
 }
 
-impl SavedInterface for NodeList {
-    type Saved = SavedNodeList;
-
-    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
-        let cx = crate::bindings::world::on_main_thread(writer.vm());
-        let (_, nodes) = self.collection.describe_for_snapshot(cx);
-        if nodes.is_none() {
-            writer.refuse("NodeList: a live collection that is no attribute of a node");
-        }
-        let nodes = nodes.unwrap_or_default().into_iter().map(SavedNodeRef);
-        SavedNodeList { nodes: nodes.collect() }
+impl SnapshotField for NodeList {
+    fn wire() -> Wire {
+        SavedNodeList::wire()
     }
 
-    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
-        let cx = crate::bindings::world::on_main_thread(loader.vm());
-        let nodes: Vec<_> = saved.nodes.iter().map(|node| node.0).collect();
-        Ok(Self {
-            collection: Collection::of_snapshot(cx, &nodes),
-        })
+    fn write(&self, writer: &mut Writer<'_>) {
+        let Self { collection } = self;
+        let (_, nodes) = collection.describe_for_snapshot(on_main_thread(writer.vm()));
+        let saved = match (nodes, LiveCollection::of(writer.vm(), collection)) {
+            (Some(nodes), _) => SavedNodeList::Static {
+                nodes: nodes.into_iter().map(SavedNodeRef).collect(),
+            },
+            (None, Some(collection)) => SavedNodeList::Live { collection },
+            (None, None) => return writer.refuse("NodeList: a live collection that is no attribute of a node"),
+        };
+        saved.write(writer);
     }
 
-    fn after_load(_: crate::bindings::interface::Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
-        // NB: Nothing else knows of a new one.
-        Ok(())
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let collection = match SavedNodeList::read(loader, wire)? {
+            SavedNodeList::Static { nodes } => {
+                let nodes: Vec<_> = nodes.iter().map(|node| node.0).collect();
+                Collection::of_snapshot(on_main_thread(loader.vm()), &nodes)
+            }
+            SavedNodeList::Live { collection } => collection.to_collection(loader, true)?,
+        };
+        Ok(Self { collection })
     }
 }

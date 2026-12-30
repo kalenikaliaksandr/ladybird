@@ -18,7 +18,9 @@ use core::ptr::NonNull;
 use libgc_api::Trace;
 use libgc_api::visitor::EdgeStores;
 
+use super::bindings::event_target;
 use super::direct_getters::{Field, FieldKind, member};
+use super::event_target::EventTargetCell;
 use super::event_target::EventTargetMember;
 use super::event_target::EventTargetRef;
 use super::node_ref::NodeRef;
@@ -149,6 +151,8 @@ pub struct EventPath {
     event_kind: EventKind,
     /// Also in the padding. A synthetic click may carry an input time from before its own document existed.
     use_current_document_timing: Cell<bool>,
+    /// Also in the padding. The event of a loaded page has its timeStamp instead of a moment of the clock of this process.
+    has_time_stamp_of_loaded_page: bool,
 }
 
 // SAFETY: Visits the targets of every item of the path, and every touch target of it, in place.
@@ -438,6 +442,7 @@ impl EventCore {
                 touch_target_count: Cell::new(0),
                 event_kind: kind,
                 use_current_document_timing: Cell::new(false),
+                has_time_stamp_of_loaded_page: false,
             },
             r#type: FlyStringField::from_owned(r#type),
             touch_target_list: TouchTargetList(RawBuffer::new()),
@@ -475,6 +480,10 @@ impl EventCore {
 
     pub fn uses_current_document_timing(&self) -> bool {
         self.path.use_current_document_timing.get()
+    }
+
+    pub fn has_time_stamp_of_loaded_page(&self) -> bool {
+        self.path.has_time_stamp_of_loaded_page
     }
 
     #[inline(always)]
@@ -662,6 +671,106 @@ impl EventCore {
     }
 }
 
+/// An event that is not being dispatched, as a page snapshot has it. https://dom.spec.whatwg.org/#concept-event
+pub struct SavedEvent {
+    pub r#type: ak::Utf16FlyString,
+    pub target: Option<NonNull<EventTargetCell>>,
+    pub related_target: Option<NonNull<EventTargetCell>>,
+    pub bubbles: bool,
+    pub cancelable: bool,
+    pub composed: bool,
+    pub stop_propagation: bool,
+    pub stop_immediate_propagation: bool,
+    pub canceled: bool,
+    pub initialized: bool,
+    pub is_trusted: bool,
+}
+
+impl EventCore {
+    /// The state of the event, or what keeps it from having one that a file can have.
+    pub fn saved(&self) -> Result<SavedEvent, &'static str> {
+        let Self {
+            target,
+            related_target,
+            current_target,
+            event_phase,
+            bubbles,
+            cancelable,
+            stop_propagation,
+            stop_immediate_propagation,
+            canceled,
+            in_passive_listener,
+            composed,
+            initialized,
+            dispatch,
+            is_trusted,
+            is_for_one_world,
+            path,
+            r#type,
+            touch_target_list,
+        } = self;
+        if dispatch.get()
+            || in_passive_listener.get()
+            || current_target.is_some()
+            || event_phase.get() != EVENT_PHASE_NONE
+            || !path.items().is_empty()
+        {
+            return Err("an event that is being dispatched");
+        }
+        if is_for_one_world.get() {
+            return Err("an event for the script of an extension");
+        }
+        if touch_target_list.len() != 0 {
+            return Err("an event with touch targets");
+        }
+        // SAFETY: The caller has a live event, which keeps its targets alive.
+        let cell_of =
+            |member| unsafe { EventTargetRef::from_member(member) }.map(|target| NonNull::from(target.cell()));
+        Ok(SavedEvent {
+            r#type: r#type.to_fly_string(),
+            target: cell_of(target),
+            related_target: cell_of(related_target),
+            bubbles: bubbles.get(),
+            cancelable: cancelable.get(),
+            composed: composed.get(),
+            stop_propagation: stop_propagation.get(),
+            stop_immediate_propagation: stop_immediate_propagation.get(),
+            canceled: canceled.get(),
+            initialized: initialized.get(),
+            is_trusted: is_trusted.get(),
+        })
+    }
+
+    /// The core of an event of a loaded page.
+    pub fn of_snapshot(cx: impl OnMainThread, saved: SavedEvent) -> Self {
+        let mut this = Self::new(
+            EventKind::Other,
+            saved.r#type,
+            saved.bubbles,
+            saved.cancelable,
+            saved.composed,
+        );
+        // SAFETY: The caller has live event targets.
+        let target_of = |cell: Option<NonNull<EventTargetCell>>| {
+            EventTargetMember::new(cell.map(|cell| event_target(cx, unsafe { cell.as_ref() })))
+        };
+        this.target = target_of(saved.target);
+        this.related_target = target_of(saved.related_target);
+        this.stop_propagation = Cell::new(saved.stop_propagation);
+        this.stop_immediate_propagation = Cell::new(saved.stop_immediate_propagation);
+        this.canceled = Cell::new(saved.canceled);
+        this.initialized = Cell::new(saved.initialized);
+        this.is_trusted = Cell::new(saved.is_trusted);
+        this.path.has_time_stamp_of_loaded_page = true;
+        this
+    }
+
+    /// Says which interface the event of a loaded page is of.
+    pub fn set_kind(&mut self, kind: EventKind) {
+        self.path.event_kind = kind;
+    }
+}
+
 /// An event that is being dispatched, held by the code that dispatches it, which keeps it alive: the caller of the
 /// dispatch entry point roots it for as long as the dispatch takes. Its core is read anew on every access, so a read
 /// after a call that ran script sees what the script left.
@@ -771,6 +880,7 @@ const _: () = assert!(offset_of!(EventPath, touch_targets) == 16);
 const _: () = assert!(offset_of!(EventPath, touch_target_count) == 24);
 const _: () = assert!(offset_of!(EventPath, event_kind) == 28);
 const _: () = assert!(offset_of!(EventPath, use_current_document_timing) == 29);
+const _: () = assert!(offset_of!(EventPath, has_time_stamp_of_loaded_page) == 30);
 const _: () = assert!(size_of::<EventCore>() == 80 && align_of::<EventCore>() == 8);
 const _: () = assert!(offset_of!(EventCore, target) == 0);
 const _: () = assert!(offset_of!(EventCore, related_target) == 4);

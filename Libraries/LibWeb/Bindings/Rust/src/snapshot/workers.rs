@@ -36,7 +36,7 @@ use super::groups::{GROUPS, object};
 use super::parts::EventTargetState;
 use super::prelude::*;
 use super::window::{self, WindowPart};
-use super::{EMBEDDER, PageWindow, PageWriter, interfaces, leftovers};
+use super::{EMBEDDER, PageWindow, PageWriter, interfaces, leftovers, wrappers};
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::environment_settings_object::settings_object_of_realm;
 use crate::bindings::global_object::{window_from_global_object, worker_global_scope_from_global_object};
@@ -607,6 +607,10 @@ fn write_worker(vm: &Vm, global_scope: WorkerGlobalScopeRef) -> Result<SavedAgen
                 writer.enter_field("kept alive by a standard");
                 for cell in leftovers::objects_kept_by_standards(defer_gc) {
                     writer.reference(cell);
+                }
+                writer.enter_field("changed by script");
+                for object in wrappers::changed_views(writer) {
+                    writer.reference(object.upcast());
                 }
                 writer.enter_field("the worker");
                 if let Some(cell) = window::cell_of(realm) {

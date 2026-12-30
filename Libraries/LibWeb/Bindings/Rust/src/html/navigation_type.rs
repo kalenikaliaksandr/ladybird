@@ -12,3 +12,10 @@ pub(crate) enum NavigationType {
     Reload,
     Traverse,
 }
+
+crate::snapshot::fields::named_values!(NavigationType {
+    NavigationType::Push => "push",
+    NavigationType::Replace => "replace",
+    NavigationType::Reload => "reload",
+    NavigationType::Traverse => "traverse",
+});

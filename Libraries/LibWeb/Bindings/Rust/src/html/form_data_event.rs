@@ -17,6 +17,7 @@ use crate::bindings::interface::{Ref, Wrappable, allocate, interface_cell};
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::inherits_event;
 use crate::dom::event::{AnyEvent, Event, EventInit};
+use crate::snapshot::prelude::*;
 use crate::xhr::form_data::FormData;
 
 /// The dictionary FormDataEventInit of HTML/FormDataEvent.idl.
@@ -26,10 +27,12 @@ pub(crate) struct FormDataEventInit {
 }
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#formdataevent
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct FormDataEvent {
+    #[snapshot("Event")]
     event: Event,
+    #[snapshot("formData")]
     form_data: Ref<FormData>,
 }
 

@@ -18,6 +18,7 @@ use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit};
 use crate::html::navigation_history_entry::NavigationHistoryEntry;
 use crate::html::navigation_type::NavigationType;
+use crate::snapshot::prelude::*;
 
 /// The dictionary NavigationCurrentEntryChangeEventInit of HTML/NavigationCurrentEntryChangeEvent.idl.
 pub(crate) struct NavigationCurrentEntryChangeEventInit {
@@ -27,12 +28,15 @@ pub(crate) struct NavigationCurrentEntryChangeEventInit {
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#navigationcurrententrychangeevent
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct NavigationCurrentEntryChangeEvent {
+    #[snapshot("Event")]
     event: Event,
     #[gc(untraced)]
+    #[snapshot("navigationType")]
     navigation_type: Option<NavigationType>,
+    #[snapshot("from")]
     from: Ref<NavigationHistoryEntry>,
 }
 

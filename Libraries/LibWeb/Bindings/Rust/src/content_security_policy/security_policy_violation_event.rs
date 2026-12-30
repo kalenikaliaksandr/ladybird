@@ -16,6 +16,7 @@ use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit};
+use crate::snapshot::prelude::*;
 
 // https://w3c.github.io/webappsec-csp/#enumdef-securitypolicyviolationeventdisposition
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,27 +43,42 @@ pub(crate) struct SecurityPolicyViolationEventInit {
     pub(crate) column_number: u32,
 }
 
+#[derive(Snapshot)]
 struct SecurityPolicyViolationEventAttributes {
+    #[snapshot("documentURI")]
     document_uri: UsvString,
+    #[snapshot("referrer")]
     referrer: UsvString,
+    #[snapshot("blockedURI")]
     blocked_uri: UsvString,
+    #[snapshot("violatedDirective")]
     violated_directive: Utf16String,
+    #[snapshot("effectiveDirective")]
     effective_directive: Utf16String,
+    #[snapshot("originalPolicy")]
     original_policy: Utf16String,
+    #[snapshot("sourceFile")]
     source_file: UsvString,
+    #[snapshot("sample")]
     sample: Utf16String,
+    #[snapshot("disposition")]
     disposition: SecurityPolicyViolationEventDisposition,
+    #[snapshot("statusCode")]
     status_code: u16,
+    #[snapshot("lineNumber")]
     line_number: u32,
+    #[snapshot("columnNumber")]
     column_number: u32,
 }
 
 // https://w3c.github.io/webappsec-csp/#securitypolicyviolationevent
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct SecurityPolicyViolationEvent {
+    #[snapshot("Event")]
     event: Event,
     #[gc(untraced)]
+    #[snapshot("SecurityPolicyViolationEvent")]
     attributes: SecurityPolicyViolationEventAttributes,
 }
 
@@ -155,3 +171,8 @@ impl SecurityPolicyViolationEvent {
         Ok(self.attributes.column_number)
     }
 }
+
+named_values!(SecurityPolicyViolationEventDisposition {
+    SecurityPolicyViolationEventDisposition::Enforce => "enforce",
+    SecurityPolicyViolationEventDisposition::Report => "report",
+});

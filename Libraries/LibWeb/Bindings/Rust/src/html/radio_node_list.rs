@@ -18,11 +18,13 @@ use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::node_list::NodeList;
+use crate::snapshot::prelude::*;
 
 // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#radionodelist
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct RadioNodeList {
+    #[snapshot("NodeList")]
     parent: NodeList,
 }
 

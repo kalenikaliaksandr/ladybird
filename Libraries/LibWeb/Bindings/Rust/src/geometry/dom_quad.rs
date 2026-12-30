@@ -18,12 +18,17 @@ use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
 use crate::bindings::world::BrandedCallContext;
+use crate::snapshot::prelude::*;
 
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 pub(crate) struct DOMQuad {
+    #[snapshot("p1")]
     p1: Ref<DOMPoint>,
+    #[snapshot("p2")]
     p2: Ref<DOMPoint>,
+    #[snapshot("p3")]
     p3: Ref<DOMPoint>,
+    #[snapshot("p4")]
     p4: Ref<DOMPoint>,
 }
 

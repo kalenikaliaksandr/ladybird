@@ -22,7 +22,8 @@ use libweb_rust::dom::bindings::{
 };
 use libweb_rust::dom::cssom_view::ClientRect;
 use libweb_rust::dom::node::NodeCell;
-use libweb_rust::dom::range::{LiveRangeCore, new_live_range_core, register_live_range};
+use libweb_rust::dom::node_class::NodeClassId;
+use libweb_rust::dom::range::{LiveRangeCore, RangeCore, new_live_range_core, register_live_range};
 
 use crate::bindings::cpp_cell::vm_of_cell;
 use crate::bindings::dom_node::{
@@ -528,13 +529,11 @@ pub(crate) struct SavedRange {
     end_offset: u32,
 }
 
-impl SavedInterface for Range {
-    type Saved = SavedRange;
-
-    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
-        let cx = crate::bindings::world::on_main_thread(writer.vm());
-        let ((start_node, start_offset), (end_node, end_offset)) = dom_snapshot::saved_range(cx, self.core.range());
-        SavedRange {
+impl SavedRange {
+    pub(super) fn of(vm: &Vm, range: &RangeCore) -> Self {
+        let cx = crate::bindings::world::on_main_thread(vm);
+        let ((start_node, start_offset), (end_node, end_offset)) = dom_snapshot::saved_range(cx, range);
+        Self {
             start_node: SavedNodeRef(start_node),
             start_offset,
             end_node: SavedNodeRef(end_node),
@@ -542,9 +541,23 @@ impl SavedInterface for Range {
         }
     }
 
+    pub(super) fn boundary_points(&self) -> ((&NodeCell, u32), (&NodeCell, u32)) {
+        (
+            (self.start_node.0.cell(), self.start_offset),
+            (self.end_node.0.cell(), self.end_offset),
+        )
+    }
+}
+
+impl SavedInterface for Range {
+    type Saved = SavedRange;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        SavedRange::of(writer.vm(), self.core.range())
+    }
+
     fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
-        let start = (saved.start_node.0.cell(), saved.start_offset);
-        let end = (saved.end_node.0.cell(), saved.end_offset);
+        let (start, end) = saved.boundary_points();
         Ok(Self {
             core: new_live_range_core(crate::bindings::world::on_main_thread(loader.vm()), start, end),
         })

@@ -20,8 +20,9 @@ use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
 use crate::css::css_rule::wrap_cpp_cell;
 use crate::paint_timing::paint_timing::is_exposed_for_paint_timing;
-use crate::performance_timeline::performance_entry::{AnyPerformanceEntry, PerformanceEntry};
+use crate::performance_timeline::performance_entry::{AnyPerformanceEntry, PerformanceEntry, SavedPerformanceEntry};
 use crate::performance_timeline::performance_observer::PerformanceObserverInit;
+use crate::snapshot::prelude::*;
 
 /// https://w3c.github.io/event-timing/#sec-performance-event-timing
 #[derive(Trace)]
@@ -49,21 +50,31 @@ pub(crate) struct PerformanceEventTiming {
 ///               and dispatching pending Event Timing entries makes a PerformanceEventTiming only for an entry that can
 ///               be exposed. A task that dispatches many events then keeps a small record for each until the next
 ///               rendering update, instead of an object.
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 pub(crate) struct PendingEventTiming {
     #[gc(untraced)]
+    #[snapshot("name")]
     pub(crate) name: Utf16String,
+    #[snapshot("startTime")]
     pub(crate) start_time: f64,
+    #[snapshot("processingStart")]
     processing_start: f64,
+    #[snapshot("processingEnd")]
     processing_end: f64,
     /// The duration that setting the event timing entry duration gave the entry, if it has.
     #[gc(untraced)]
+    #[snapshot("duration")]
     pub(crate) duration: Option<f64>,
+    #[snapshot("cancelable")]
     cancelable: bool,
+    #[snapshot("eventTarget")]
     event_target: Option<CppCell>,
     #[gc(untraced)]
+    #[snapshot("targetSelector")]
     target_selector: Utf16String,
+    #[snapshot("interactionId")]
     pub(crate) interaction_id: u64,
+    #[snapshot("order of dispatch")]
     pub(crate) dispatch_order: u64,
 }
 
@@ -216,5 +227,74 @@ impl PerformanceEventTiming {
 
     pub(crate) fn set_target_selector(&self, target_selector: Utf16String) {
         *self.target_selector.borrow_mut() = target_selector;
+    }
+}
+
+/// https://w3c.github.io/event-timing/#sec-performance-event-timing
+#[derive(Snapshot)]
+pub(crate) struct SavedPerformanceEventTiming {
+    #[snapshot("PerformanceEntry")]
+    entry: SavedPerformanceEntry,
+    #[snapshot("processingStart")]
+    processing_start: f64,
+    #[snapshot("processingEnd")]
+    processing_end: f64,
+    #[snapshot("cancelable")]
+    cancelable: bool,
+    #[snapshot("eventTarget")]
+    event_target: Option<CppCell>,
+    #[snapshot("targetSelector")]
+    target_selector: Utf16String,
+    #[snapshot("interactionId")]
+    interaction_id: u64,
+    #[snapshot("order of dispatch")]
+    dispatch_order: u64,
+}
+
+impl SavedInterface for PerformanceEventTiming {
+    type Saved = SavedPerformanceEventTiming;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            entry,
+            processing_start,
+            processing_end,
+            cancelable,
+            event_target,
+            target_selector,
+            interaction_id,
+            dispatch_order,
+        } = self;
+        SavedPerformanceEventTiming {
+            entry: entry.saved(),
+            processing_start: *processing_start,
+            processing_end: processing_end.get(),
+            cancelable: *cancelable,
+            event_target: event_target.borrow().clone(),
+            target_selector: target_selector.borrow().clone(),
+            interaction_id: *interaction_id,
+            dispatch_order: *dispatch_order,
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        // NB: Entries of events that are still to come follow those of the file.
+        NEXT_DISPATCH_ORDER.fetch_max(saved.dispatch_order.saturating_add(1), Ordering::Relaxed);
+        Ok(Self {
+            entry: PerformanceEntry::of_saved(saved.entry),
+            processing_start: saved.processing_start,
+            processing_end: Cell::new(saved.processing_end),
+            cancelable: saved.cancelable,
+            event_target: GcRefCell::new(saved.event_target),
+            target_selector: RefCell::new(saved.target_selector),
+            interaction_id: saved.interaction_id,
+            dispatch_order: saved.dispatch_order,
+        })
+    }
+
+    fn after_load(this: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: The performance timeline is restored with its window.
+        this.entry.set_object(AnyPerformanceEntry::PerformanceEventTiming(this));
+        Ok(())
     }
 }

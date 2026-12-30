@@ -42,6 +42,10 @@ pub(crate) struct ComputedDeclarations {
 }
 
 impl ComputedDeclarations {
+    pub(crate) fn parts_for_snapshot(&self) -> (&NodeCell, &ComputedStyleDeclarations) {
+        (self.element(), &self.declarations)
+    }
+
     fn element(&self) -> &NodeCell {
         // SAFETY: The cell is that of an element, which this keeps alive.
         unsafe { self.element.non_null().cast().as_ref() }
@@ -316,7 +320,7 @@ impl CSSStyleDeclaration {
         }
     }
 
-    fn parent_rule_object(&self) -> Option<AnyCSSRule> {
+    pub(crate) fn parent_rule_object(&self) -> Option<AnyCSSRule> {
         match self {
             Self::Computed(_) => None,
             Self::Declared(declared) => declared.parent_rule(),

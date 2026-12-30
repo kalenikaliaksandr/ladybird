@@ -20,6 +20,7 @@ use crate::bindings::world::BrandedCallContext;
 use crate::css::css_rule::wrap_cpp_cell;
 use crate::dom::event::inherits_event;
 use crate::dom::event::{AnyEvent, Event, EventInit};
+use crate::snapshot::prelude::*;
 
 /// The dictionary CommandEventInit of HTML/CommandEvent.idl.
 pub(crate) struct CommandEventInit {
@@ -29,11 +30,14 @@ pub(crate) struct CommandEventInit {
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#commandevent
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct CommandEvent {
+    #[snapshot("Event")]
     event: Event,
+    #[snapshot("source")]
     source: Option<CppCell>,
+    #[snapshot("command")]
     command: Utf16String,
 }
 

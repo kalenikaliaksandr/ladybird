@@ -20,6 +20,7 @@ use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::EventInterface;
 use crate::dom::event::inherits_event;
+use crate::snapshot::prelude::*;
 use crate::ui_events::mouse_event::{MouseEvent, MouseEventData, MouseEventInit};
 use crate::ui_events::ui_event::UIEvent;
 
@@ -29,11 +30,14 @@ pub(crate) struct DragEventInit {
     pub(crate) data_transfer: Option<Ref<DataTransfer>>,
 }
 
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct DragEvent {
+    #[snapshot("MouseEvent")]
     mouse_event: MouseEvent,
+    #[snapshot("dataTransfer")]
     data_transfer: Option<Ref<DataTransfer>>,
+    #[snapshot("drag data store was changed")]
     data_drag_store_was_changed: bool,
 }
 

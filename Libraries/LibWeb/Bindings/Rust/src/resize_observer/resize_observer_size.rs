@@ -12,6 +12,7 @@ use libjs_rust::api::{Trace, Vm};
 use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
+use crate::snapshot::prelude::*;
 use libweb_rust::dom::observer_geometry::BoxSize;
 
 // https://drafts.csswg.org/resize-observer-1/#resizeobserversize
@@ -40,5 +41,32 @@ impl ResizeObserverSize {
     // https://drafts.csswg.org/resize-observer-1/#dom-resizeobserversize-blocksize
     pub(crate) fn block_size(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.size.block_size)
+    }
+}
+
+/// inlineSize and blockSize.
+impl SnapshotField for ResizeObserverSize {
+    fn wire() -> Wire {
+        <(f64, f64)>::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        let Self {
+            size: BoxSize {
+                inline_size,
+                block_size,
+            },
+        } = self;
+        (*inline_size, *block_size).write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let (inline_size, block_size) = <(f64, f64)>::read(loader, wire)?;
+        Ok(Self {
+            size: BoxSize {
+                inline_size,
+                block_size,
+            },
+        })
     }
 }

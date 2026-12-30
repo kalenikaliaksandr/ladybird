@@ -15,6 +15,7 @@ use crate::bindings::interface::{Wrappable, allocate, inherits, wrap};
 use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
 use crate::bindings::world::{BrandedCallContext, with_call_context};
 use crate::bindings::{Exception, WebIdlResult};
+use crate::snapshot::prelude::*;
 
 /// https://webidl.spec.whatwg.org/#dictdef-quotaexceedederroroptions
 pub(crate) struct QuotaExceededErrorOptions {
@@ -23,15 +24,18 @@ pub(crate) struct QuotaExceededErrorOptions {
 }
 
 // https://webidl.spec.whatwg.org/#quotaexceedederror
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct QuotaExceededError {
+    #[snapshot("DOMException")]
     dom_exception: DOMException,
     // https://webidl.spec.whatwg.org/#quotaexceedederror-quota
     #[gc(untraced)]
+    #[snapshot("quota")]
     quota: Option<f64>,
     // https://webidl.spec.whatwg.org/#quotaexceedederror-requested
     #[gc(untraced)]
+    #[snapshot("requested")]
     requested: Option<f64>,
 }
 

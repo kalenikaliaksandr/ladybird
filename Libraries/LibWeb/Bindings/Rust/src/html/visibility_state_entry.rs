@@ -10,11 +10,12 @@ use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
 use libweb_rust::dom::node::NodeCell;
 
-use crate::bindings::interface::{Wrappable, allocate, inherits};
+use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
 use crate::dom::document::document_of;
 use crate::html::visibility_state::VisibilityState;
-use crate::performance_timeline::performance_entry::{AnyPerformanceEntry, PerformanceEntry};
+use crate::performance_timeline::performance_entry::{AnyPerformanceEntry, PerformanceEntry, SavedPerformanceEntry};
 use crate::performance_timeline::performance_timeline::PerformanceTimeline;
+use crate::snapshot::prelude::*;
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#visibilitystateentry
 #[derive(Trace)]
@@ -62,4 +63,25 @@ pub(super) fn queue_visibility_state_entry(document: &NodeCell, timestamp: Optio
     let timeline = PerformanceTimeline::of(vm, realm);
     timeline.queue_performance_entry(vm, &entry);
     timeline.add_performance_entry(vm, &entry, true);
+}
+
+impl SavedInterface for VisibilityStateEntry {
+    type Saved = SavedPerformanceEntry;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self { entry } = self;
+        entry.saved()
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            entry: PerformanceEntry::of_saved(saved),
+        })
+    }
+
+    fn after_load(this: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: The performance timeline is restored with its window.
+        this.entry.set_object(AnyPerformanceEntry::VisibilityStateEntry(this));
+        Ok(())
+    }
 }

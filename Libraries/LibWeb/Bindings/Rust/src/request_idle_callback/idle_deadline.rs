@@ -16,13 +16,15 @@ use crate::bindings::WebIdlResult;
 use crate::bindings::environment_settings_object::relevant_settings_object;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
+use crate::snapshot::prelude::*;
 
 unsafe extern "C" {
     fn web_request_idle_callback_idle_deadline_deadline(settings_object: *mut c_void) -> f64;
 }
 
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 pub(crate) struct IdleDeadline {
+    #[snapshot("timeout")]
     did_timeout: bool,
 }
 

@@ -10,16 +10,18 @@
 use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String, Utf16StringUnits};
-use libjs_rust::api::{JS_HOST_CLASS_IS_HTMLDDA, Trace};
+use libjs_rust::api::{JS_HOST_CLASS_IS_HTMLDDA, Trace, Vm};
 use libweb_rust::dom::bindings::{
     self as dom_bindings, Collection, CollectionFilter, CollectionNames, CollectionScope,
 };
+
+use libweb_rust::dom::node_ref::NodeRef;
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::dom_node::{DomNode, wrap_node};
 use crate::bindings::interface::{Ref, Wrappable, allocate, cell_from_abi, cell_into_abi};
-use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::{BrandedCallContext, on_main_thread};
 use crate::dom::html_collection::HTMLCollection;
 use crate::dom::node::node_of;
 
@@ -220,4 +222,11 @@ pub(crate) fn all(this: &DomNode, cx: &BrandedCallContext<'_>) -> Ref<HTMLAllCol
     });
     // SAFETY: The document keeps the cell of its HTMLAllCollection alive.
     unsafe { cell_from_abi(all.as_ptr()) }
+}
+
+impl HTMLAllCollection {
+    /// The document of the collection, for a page snapshot.
+    pub(crate) fn node_of_snapshot(&self, vm: &Vm) -> Option<NodeRef> {
+        self.collection.describe_for_snapshot(on_main_thread(vm)).0
+    }
 }

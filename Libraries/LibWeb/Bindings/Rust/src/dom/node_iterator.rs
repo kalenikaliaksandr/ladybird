@@ -22,13 +22,15 @@ use libweb_rust::dom::traversal::{
     self, Filter, NodeFilterCall, NodeIteratorCore, NodeIteratorDirection, TraversalError, TraverserCore,
 };
 
+use crate::bindings::callback::CallbackFunction;
 use crate::bindings::callback::TypedCallbackInterface;
-use crate::bindings::conversions::CppInterface;
+use crate::bindings::conversions::{CppInterface, to_unsigned_short};
 use crate::bindings::dom_node::{DomNode, wrap_node};
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::realm_data::is_of_another_world;
-use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::{BrandedCallContext, on_main_thread};
 use crate::bindings::{Exception, WebIdlResult};
+use crate::snapshot::prelude::*;
 
 /// The node that the wrapper of a Node, which the bindings converted the value to, wraps.
 pub(crate) fn node_of_wrapper(node: CppInterface) -> DomNode {
@@ -203,6 +205,63 @@ impl NodeIterator {
         // The detach() method steps are to do nothing.
         // NOTE: Its functionality (disabling a NodeIterator object) was removed, but the method itself is preserved
         //       for compatibility.
+        Ok(())
+    }
+}
+
+/// https://dom.spec.whatwg.org/#nodeiterator
+#[derive(Snapshot)]
+pub(crate) struct SavedNodeIterator {
+    #[snapshot("root")]
+    root: SavedNodeRef,
+    #[snapshot("whatToShow")]
+    what_to_show: u32,
+    #[snapshot("filter")]
+    filter: Option<CallbackFunction>,
+    #[snapshot("reference")]
+    reference: SavedNodeRef,
+    #[snapshot("pointer before reference")]
+    pointer_before_reference: bool,
+}
+
+impl SavedInterface for NodeIterator {
+    type Saved = SavedNodeIterator;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self { core, filter } = self;
+        if traversal::traverser_is_active(core.traverser()) {
+            writer.refuse("a NodeIterator whose filter is running");
+        }
+        SavedNodeIterator {
+            root: SavedNodeRef::of_node(traversal::traverser_root(core.traverser())),
+            what_to_show: traversal::traverser_what_to_show(core.traverser()),
+            filter: filter.as_ref().map(NodeFilter::callback_for_snapshot),
+            reference: SavedNodeRef::of_node(core.reference_node()),
+            pointer_before_reference: core.pointer_before_reference_node(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let filter = |callback| NodeFilter::from_snapshot(callback, "acceptNode", to_unsigned_short);
+        Ok(Self {
+            core: NodeIteratorCore::of_snapshot(
+                on_main_thread(loader.vm()),
+                saved.root.0.cell(),
+                saved.what_to_show,
+                saved.reference.0.cell(),
+                saved.pointer_before_reference,
+            ),
+            filter: saved.filter.map(filter),
+        })
+    }
+
+    fn after_load(this: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: The node document of the root holds it, for the NodeIterator pre-remove steps.
+        after_insertion(loader, Stage::Elements, move |_| {
+            // SAFETY: The iterator is live, and holds the core.
+            unsafe { traversal::register_node_iterator(this.as_non_null().cast(), &this.core) };
+            Ok(())
+        });
         Ok(())
     }
 }

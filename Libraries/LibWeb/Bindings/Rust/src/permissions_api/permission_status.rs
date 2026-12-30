@@ -26,6 +26,7 @@ use crate::html::window_or_worker_global_scope::global_scope_objects;
 use crate::permissions::permissions::PermissionName;
 use crate::permissions_api::permission_store::register_status;
 use crate::permissions_api::permissions::{PermissionDescriptor, permission_query_algorithm, permission_state};
+use crate::snapshot::prelude::*;
 
 // https://w3c.github.io/permissions/#dom-permissionstate
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -111,6 +112,11 @@ impl PermissionStatus {
         status
     }
 
+    /// Whether the standard keeps the object alive.
+    pub(crate) fn has_change_listener(&self) -> bool {
+        self.event_target.has_event_listener("change")
+    }
+
     // https://w3c.github.io/permissions/#dom-permissionstatus-state
     pub(crate) fn state(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<PermissionState> {
         Ok(self.state.get())
@@ -159,5 +165,68 @@ impl PermissionStatus {
             let event = Event::create("change", false, false, false);
             this.event_target.dispatch_event(event);
         });
+    }
+}
+
+named_values!(PermissionState {
+    PermissionState::Granted => "granted",
+    PermissionState::Denied => "denied",
+    PermissionState::Prompt => "prompt",
+});
+
+/// https://w3c.github.io/permissions/#permissionstatus-interface
+#[derive(Snapshot)]
+pub(crate) struct SavedPermissionStatus {
+    #[snapshot("event target")]
+    event_target: CppEventTarget,
+    #[snapshot("[[query]]")]
+    name: Utf16String,
+    #[snapshot("state")]
+    state: PermissionState,
+}
+
+impl SavedInterface for PermissionStatus {
+    type Saved = SavedPermissionStatus;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            event_target,
+            // NB: That of the record.
+            realm: _,
+            name,
+            permission_name: _,
+            state,
+            query: PermissionDescriptor { name: _ },
+        } = self;
+        SavedPermissionStatus {
+            event_target: event_target.clone(),
+            name: name.clone(),
+            state: state.get(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let permission_name = PermissionName::from_name(&saved.name)
+            .ok_or_else(|| Refusal::unknown_choice("permission", &crate::snapshot::to_utf8(&saved.name)))?;
+        Ok(Self {
+            event_target: saved.event_target,
+            realm: loader.realm(),
+            query: PermissionDescriptor {
+                name: saved.name.clone(),
+            },
+            name: saved.name,
+            permission_name,
+            state: Cell::new(saved.state),
+        })
+    }
+
+    fn after_load(this: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: The user may have decided otherwise meanwhile, which the page hears as if it had been open.
+        after_insertion(loader, Stage::Observers, move |loader| {
+            Self::event_listener_list_changed(this);
+            Self::update_from_store(this, loader.vm());
+            Ok(())
+        });
+        Ok(())
     }
 }

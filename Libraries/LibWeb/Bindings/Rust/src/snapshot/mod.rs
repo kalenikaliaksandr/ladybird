@@ -73,7 +73,9 @@ use libweb_rust::dom::node_ref::NodeRef;
 pub(crate) mod prelude {
     pub(crate) use libjs_rust::api::{CellHeader, Gc};
 
-    pub(crate) use super::fields::{SavedBytes, SavedEventTargetRef, SavedNodeRef, SavedUrl, named_values};
+    pub(crate) use super::fields::{
+        ObjectOfWindow, SavedBytes, SavedEventTargetRef, SavedNodeRef, SavedUrl, named_values,
+    };
     pub(crate) use super::interfaces::SavedInterface;
     pub(crate) use super::{
         Field, JsLoader, JsWriter, KindByHand, Loader, Refusal, Snapshot, SnapshotField, Stage, StandsFor, Wire,
@@ -317,6 +319,10 @@ fn add_roots_of_window(writer: &mut Writer<'_>, realm: Gc<Realm>) {
         // SAFETY: The document keeps both alive.
         writer.reference(unsafe { Gc::from_non_null(cell.cast()) });
     }
+    writer.enter_field("changed by script");
+    for object in wrappers::changed_views(writer) {
+        writer.reference(object.upcast());
+    }
     writer.enter_field("the window");
     if let Some(cell) = window::cell_of(realm) {
         writer.reference(cell);
@@ -398,6 +404,13 @@ static EMBEDDER: Embedder = Embedder {
         Ok(())
     },
     finish_loading: |loader| {
+        if page_loader(loader)
+            .event_targets
+            .values()
+            .any(|target| !target.has_owner())
+        {
+            return Err(Refusal::damaged("an event target belongs to an object that has none"));
+        }
         nodes::insert_all(loader)?;
         // NB: Such steps may ask for more steps.
         loop {
@@ -459,7 +472,10 @@ fn decide(writer: &mut Writer<'_>, cell: Gc<CellHeader>) -> EmbedderDecision {
         return match name_of_cell(cell).as_str() {
             "ClassicScript" => EmbedderDecision::Kind(&CLASSIC_SCRIPT),
             "ModuleScript" => EmbedderDecision::Kind(&MODULE_SCRIPT),
-            name => EmbedderDecision::Refused(format!("{name}: a cell of C++ that is not in snapshots yet")),
+            name => match interfaces::interface_of(cell) {
+                Some(interface) => EmbedderDecision::Kind(&interface.kind),
+                None => EmbedderDecision::Refused(format!("{name}: a cell of C++ that is not in snapshots yet")),
+            },
         };
     }
     if let Some(object) = cell.downcast::<Object>() {

@@ -15,6 +15,7 @@ use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit};
+use crate::snapshot::prelude::*;
 
 /// The dictionary IDBVersionChangeEventInit of IndexedDB/IDBVersionChangeEvent.idl.
 pub(crate) struct IDBVersionChangeEventInit {
@@ -24,11 +25,14 @@ pub(crate) struct IDBVersionChangeEventInit {
 }
 
 // https://w3c.github.io/IndexedDB/#events
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct IDBVersionChangeEvent {
+    #[snapshot("Event")]
     event: Event,
+    #[snapshot("oldVersion")]
     old_version: u64,
+    #[snapshot("newVersion")]
     new_version: Option<u64>,
 }
 

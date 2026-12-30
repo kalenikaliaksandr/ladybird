@@ -16,6 +16,7 @@ use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::{self, BrandedCallContext, StoredValue};
 use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit};
+use crate::snapshot::prelude::*;
 
 /// The dictionary CustomEventInit of DOM/CustomEvent.idl.
 pub(crate) struct CustomEventInit {
@@ -24,11 +25,13 @@ pub(crate) struct CustomEventInit {
 }
 
 // https://dom.spec.whatwg.org/#customevent
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct CustomEvent {
+    #[snapshot("Event")]
     event: Event,
     // https://dom.spec.whatwg.org/#dom-customevent-initcustomevent-type-bubbles-cancelable-detail-detail
+    #[snapshot("detail")]
     detail: RecordedCell<StoredValue>,
 }
 

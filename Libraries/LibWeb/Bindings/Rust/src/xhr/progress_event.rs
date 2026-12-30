@@ -16,6 +16,7 @@ use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit};
+use crate::snapshot::prelude::*;
 
 // https://xhr.spec.whatwg.org/#dictdef-progresseventinit
 pub(crate) struct ProgressEventInit {
@@ -26,12 +27,16 @@ pub(crate) struct ProgressEventInit {
 }
 
 // https://xhr.spec.whatwg.org/#interface-progressevent
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct ProgressEvent {
+    #[snapshot("Event")]
     event: Event,
+    #[snapshot("lengthComputable")]
     length_computable: bool,
+    #[snapshot("loaded")]
     loaded: f64,
+    #[snapshot("total")]
     total: f64,
 }
 

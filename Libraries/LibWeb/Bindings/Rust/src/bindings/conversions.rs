@@ -16,8 +16,8 @@ use std::collections::HashMap;
 
 use ak::{Utf16FlyString, Utf16String, Utf16StringUnits, convert_valid_utf16_to_utf8, utf8_length_from_valid_utf16};
 use libjs_rust::api::{
-    Array, ArrayBuffer, ArrayBufferOrder, ArrayBufferShared, DataView, ErrorKind, ErrorType, FunctionObject, Gc,
-    GcRefCell, IntegrityLevel, MarkedVec, Must, Object, PrimitiveString, Promise, PromiseCapability, PropertyKey,
+    Array, ArrayBuffer, ArrayBufferOrder, ArrayBufferShared, DataView, DeferGc, ErrorKind, ErrorType, FunctionObject,
+    Gc, GcRefCell, IntegrityLevel, MarkedVec, Must, Object, PrimitiveString, Promise, PromiseCapability, PropertyKey,
     Realm, ThrowCompletionOr, Trace, TypedArrayBase, TypedArrayKind, Value, Vm, create_typed_array_on_buffer,
     get_iterator_from_method_impl, get_view_byte_length, host_class_of, host_data_of, is_host_instance_of,
     is_typed_array_out_of_bounds, is_view_out_of_bounds, iterated_array_like_element, iterator_step_value,
@@ -1736,6 +1736,22 @@ impl WorldArrays {
 
     pub(crate) fn clear(&self, vm: &Vm) {
         self.0.borrow_mut(vm).clear();
+    }
+
+    /// The array of the world of the realm, for a page snapshot.
+    pub(crate) fn array_for_snapshot(&self, vm: &Vm, realm: Gc<Realm>) -> Option<Gc<Object>> {
+        let world = wrapper_world_of(vm, realm);
+        let arrays = self.0.borrow();
+        let entry = arrays.iter().find(|entry| entry.world == world)?;
+        Some(entry.array.0.raw_for_snapshot().as_object())
+    }
+
+    pub(crate) fn of_snapshot(vm: &Vm, _: &DeferGc<'_>, realm: Gc<Realm>, array: Option<Gc<Object>>) -> Self {
+        let world = wrapper_world_of(vm, realm);
+        let array = array.map(FrozenArray::from_frozen_object);
+        Self(GcRefCell::new(
+            array.into_iter().map(|array| WorldArray { world, array }).collect(),
+        ))
     }
 }
 

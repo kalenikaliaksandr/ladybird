@@ -21,12 +21,13 @@ use libweb_rust::dom::node::NodeCell;
 use libwebcommon_rust::high_resolution_time::clocks::unsafe_shared_current_time;
 
 use crate::bindings::WebIdlResult;
-use crate::bindings::conversions::{CppInterface, window_proxy_cell, window_proxy_object};
+use crate::bindings::conversions::{CppInterface, window_proxy_cell, window_proxy_from_object, window_proxy_object};
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::document::document_of;
 use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit, EventInterface};
+use crate::snapshot::prelude::*;
 
 /// The dictionary UIEventInit of UIEvents/UIEvent.idl.
 #[derive(Default)]
@@ -269,5 +270,52 @@ impl UIEvent {
         self.set_view(view_arg);
         self.set_detail(detail_arg);
         Ok(())
+    }
+}
+
+#[derive(Snapshot)]
+struct SavedUIEvent {
+    #[snapshot("detail")]
+    detail: i32,
+    #[snapshot("which")]
+    which: u32,
+    #[snapshot("view")]
+    view: Option<CppInterface>,
+}
+
+impl SnapshotField for UIEvent {
+    fn wire() -> Wire {
+        <(Event, SavedUIEvent)>::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        let Self {
+            event,
+            detail,
+            which,
+            view,
+        } = self;
+        event.write(writer);
+        let saved = SavedUIEvent {
+            detail: detail.get(),
+            which: which.get(),
+            // SAFETY: The event keeps its view alive.
+            view: unsafe { window_proxy_object(view.as_ptr()) },
+        };
+        saved.write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let (event, saved) = <(Event, SavedUIEvent)>::read(loader, wire)?;
+        if saved
+            .view
+            .is_some_and(|view| window_proxy_from_object(view.wrapper()).is_none())
+        {
+            return Err(Refusal::damaged("the view of an event is no window"));
+        }
+        let this = Self::from_event(event, saved.detail);
+        this.set_which(saved.which);
+        this.set_view(saved.view);
+        Ok(this)
     }
 }

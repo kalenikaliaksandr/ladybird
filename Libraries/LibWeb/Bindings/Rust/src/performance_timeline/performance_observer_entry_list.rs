@@ -14,6 +14,7 @@ use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::performance_timeline::performance_entry::{AnyPerformanceEntry, filter_buffer_by_name_and_type};
+use crate::snapshot::prelude::*;
 
 // https://w3c.github.io/performance-timeline/#performanceobserverentrylist-interface
 #[derive(Trace)]
@@ -72,5 +73,27 @@ impl PerformanceObserverEntryList {
         // method's input type parameter otherwise.
         let entries = filter_buffer_by_name_and_type(cx, &self.entry_list, Some(&name), r#type.as_ref());
         Ok(entries)
+    }
+}
+
+/// https://w3c.github.io/performance-timeline/#dfn-entry-list
+impl SnapshotField for PerformanceObserverEntryList {
+    fn wire() -> Wire {
+        Vec::<AnyPerformanceEntry>::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        let Self { realm, entry_list } = self;
+        if *realm != writer.realm() {
+            writer.refuse("a PerformanceObserverEntryList of another window");
+        }
+        entry_list.write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        Ok(Self {
+            realm: loader.realm(),
+            entry_list: Vec::read(loader, wire)?,
+        })
     }
 }

@@ -18,6 +18,7 @@ use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::{self, BrandedCallContext, StoredValue};
 use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit};
+use crate::snapshot::prelude::*;
 
 /// The dictionary ErrorEventInit of HTML/ErrorEvent.idl.
 pub(crate) struct ErrorEventInit {
@@ -30,16 +31,23 @@ pub(crate) struct ErrorEventInit {
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#errorevent
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct ErrorEvent {
+    #[snapshot("Event")]
     event: Event,
+    #[snapshot("message")]
     message: Utf16String,
+    #[snapshot("filename")]
     filename: UsvString,
+    #[snapshot("lineno")]
     lineno: u32,
+    #[snapshot("colno")]
     colno: u32,
+    #[snapshot("error")]
     error: StoredValue,
     /// The realm of the wrapper world whose listeners alone the event is dispatched to, if it is for one world.
+    #[snapshot(made_again = "an event for the script of an extension is refused")]
     world_realm: RecordedCell<Option<Gc<Realm>>>,
 }
 

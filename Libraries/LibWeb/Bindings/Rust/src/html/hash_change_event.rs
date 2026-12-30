@@ -16,6 +16,7 @@ use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit};
+use crate::snapshot::prelude::*;
 
 /// The dictionary HashChangeEventInit of HTML/HashChangeEvent.idl.
 pub(crate) struct HashChangeEventInit {
@@ -25,11 +26,14 @@ pub(crate) struct HashChangeEventInit {
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#hashchangeevent
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct HashChangeEvent {
+    #[snapshot("Event")]
     event: Event,
+    #[snapshot("oldURL")]
     old_url: UsvString,
+    #[snapshot("newURL")]
     new_url: UsvString,
 }
 

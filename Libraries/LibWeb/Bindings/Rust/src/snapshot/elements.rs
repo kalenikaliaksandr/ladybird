@@ -21,7 +21,6 @@ pub(super) const GROUP: Group = Group {
     kinds: &[
         interface_by_hand::<CustomElementRegistry, crate::html::custom_element_registry::RegistryKind>(),
         interface::<crate::html::element_internals::ElementInternals>("ElementInternals"),
-        interface::<crate::dom::node_list::NodeList>("NodeList"),
         interface::<crate::dom::range::Range>("Range"),
         interface_by_hand::<Selection, crate::selection::selection::SelectionKind>(),
         interface::<crate::dom::tree_walker::TreeWalker>("TreeWalker"),

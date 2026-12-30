@@ -20,6 +20,7 @@ use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::EventInterface;
 use crate::dom::event::inherits_event;
+use crate::snapshot::prelude::*;
 
 /// https://w3c.github.io/uievents/#dom-wheelevent-dom_delta_pixel
 const DOM_DELTA_PIXEL: u32 = 0;
@@ -36,21 +37,28 @@ pub(crate) struct WheelEventInit {
 }
 
 // https://w3c.github.io/uievents/#interface-wheelevent
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct WheelEvent {
+    #[snapshot("MouseEvent")]
     mouse_event: MouseEvent,
     #[gc(untraced)]
+    #[snapshot("deltaX")]
     delta_x: f64,
     #[gc(untraced)]
+    #[snapshot("deltaY")]
     delta_y: f64,
     #[gc(untraced)]
+    #[snapshot("deltaZ")]
     delta_z: f64,
     #[gc(untraced)]
+    #[snapshot("deltaMode")]
     delta_mode: u32,
     #[gc(untraced)]
+    #[snapshot("wheelDeltaX")]
     wheel_delta_x: i32,
     #[gc(untraced)]
+    #[snapshot("wheelDeltaY")]
     wheel_delta_y: i32,
 }
 

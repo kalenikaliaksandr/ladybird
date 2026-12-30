@@ -32,6 +32,7 @@ use crate::bindings::realm_data::wrapper_world_if_set_up;
 use crate::bindings::world::{BrandedCallContext, on_main_thread};
 use crate::dom::event::inherits_event;
 use crate::dom::event::{AnyEvent, EventInterface};
+use crate::snapshot::prelude::*;
 
 libsnapshot_rust::state_bits! {
     pub struct MouseEventModifiers: u16 {
@@ -636,4 +637,118 @@ pub(crate) fn create_click_for_labeled_control(target: &NodeCell, original: &Eve
         .expect("a PointerEvent is a MouseEvent")
         .move_to_target(target);
     click.event_ref()
+}
+
+#[derive(Snapshot)]
+struct SavedMouseEvent {
+    #[snapshot("screenX")]
+    screen_x: f64,
+    #[snapshot("screenY")]
+    screen_y: f64,
+    #[snapshot("pageX")]
+    page_x: f64,
+    #[snapshot("pageY")]
+    page_y: f64,
+    #[snapshot("clientX")]
+    client_x: f64,
+    #[snapshot("clientY")]
+    client_y: f64,
+    #[snapshot("offsetX")]
+    offset_x: f64,
+    #[snapshot("offsetY")]
+    offset_y: f64,
+    #[snapshot("movementX")]
+    movement_x: f64,
+    #[snapshot("movementY")]
+    movement_y: f64,
+    #[snapshot("layerX")]
+    layer_x: i32,
+    #[snapshot("layerY")]
+    layer_y: i32,
+    #[snapshot("button")]
+    button: i16,
+    #[snapshot("buttons")]
+    buttons: u16,
+    #[snapshot("modifier state")]
+    modifiers: MouseEventModifiers,
+    #[snapshot("created by script of an extension")]
+    created_in_isolated_world: bool,
+    #[snapshot("occurred at a position")]
+    has_position: bool,
+}
+
+impl SnapshotField for MouseEvent {
+    fn wire() -> Wire {
+        <(UIEvent, SavedMouseEvent)>::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        let Self { ui_event, data } = self;
+        ui_event.write(writer);
+        let MouseEventData {
+            screen_x,
+            screen_y,
+            page_x,
+            page_y,
+            client_x,
+            client_y,
+            offset_x,
+            offset_y,
+            movement_x,
+            movement_y,
+            layer_x,
+            layer_y,
+            button,
+            buttons,
+            modifiers,
+            created_in_isolated_world,
+            has_position,
+        } = data.get();
+        let saved = SavedMouseEvent {
+            modifiers: MouseEventModifiers(modifiers),
+            screen_x,
+            screen_y,
+            page_x,
+            page_y,
+            client_x,
+            client_y,
+            offset_x,
+            offset_y,
+            movement_x,
+            movement_y,
+            layer_x,
+            layer_y,
+            button,
+            buttons,
+            created_in_isolated_world,
+            has_position,
+        };
+        saved.write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let (ui_event, saved) = <(UIEvent, SavedMouseEvent)>::read(loader, wire)?;
+        Ok(Self {
+            ui_event,
+            data: Cell::new(MouseEventData {
+                modifiers: saved.modifiers.0,
+                screen_x: saved.screen_x,
+                screen_y: saved.screen_y,
+                page_x: saved.page_x,
+                page_y: saved.page_y,
+                client_x: saved.client_x,
+                client_y: saved.client_y,
+                offset_x: saved.offset_x,
+                offset_y: saved.offset_y,
+                movement_x: saved.movement_x,
+                movement_y: saved.movement_y,
+                layer_x: saved.layer_x,
+                layer_y: saved.layer_y,
+                button: saved.button,
+                buttons: saved.buttons,
+                created_in_isolated_world: saved.created_in_isolated_world,
+                has_position: saved.has_position,
+            }),
+        })
+    }
 }

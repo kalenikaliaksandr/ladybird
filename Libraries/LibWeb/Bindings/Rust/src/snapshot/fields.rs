@@ -9,20 +9,27 @@
 use core::ptr::NonNull;
 use libgc_api::visitor::EdgeStores;
 use libjs_rust::api::snapshot::header;
-use libjs_rust::api::{CellHeader, Gc, Object, PromiseCapability, Trace, Visitor};
+use libjs_rust::api::{CellHeader, Gc, Object, PromiseCapability, Realm, Trace, Visitor, wrappable_of};
+use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::node_ref::NodeRef;
 
 use super::parts::EventTargetState;
+use super::wrappers::event_target_of_object;
 use super::{
-    Field, JsLoader, JsWriter, Loader, Refusal, SnapshotField, Stage, Wire, Writer, after_insertion, nodes, page_loader,
+    Field, JsLoader, JsWriter, Loader, Refusal, SnapshotField, Stage, Wire, Writer, after_insertion, interfaces,
+    is_cpp_cell, nodes, page_loader,
 };
 use crate::bindings::callback::{CallbackFunction, CallbackTypeData};
+use crate::bindings::conversions::{CppInterface, UsvString, WorldArrays, window_proxy_from_object};
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
 use crate::bindings::event_target::{CppEventTarget, WeakCppEventTarget};
-use crate::bindings::global_object::{CppWindow, window_from_global_object};
+use crate::bindings::global_object::{CppWindow, window_from_global_object, worker_global_scope_from_global_object};
+use crate::bindings::interface::{Interface, Ref, implementation_if_wrapper, wrap};
+use crate::bindings::setlike::WorldEntries;
 use crate::bindings::world::on_main_thread;
-use crate::bindings::world::{StoredPromise, StoredValue};
+use crate::bindings::world::{StoredPromise, StoredValue, with_call_context};
+use crate::bindings::wrapper::wrap_wrappable_in_realm;
 use libweb_rust::dom::page_snapshot as dom_snapshot;
 
 /// An enumeration whose values a file has by the names that the standards give them.
@@ -176,8 +183,8 @@ impl SnapshotField for SavedUrl {
     }
 }
 
-/// The event target that an object owns, by what script added to it. The object has to set itself as the owner of a loaded
-/// one in its after_load().
+/// The event target that the object of the record owns, by what script added to it. The object has to set itself as the
+/// owner of a loaded one in its after_load(). One that belongs to something else is a SavedEventTargetRef.
 impl SnapshotField for CppEventTarget {
     fn wire() -> Wire {
         Wire::optional(EventTargetState::wire())
@@ -235,6 +242,10 @@ unsafe impl Trace for SavedNodeRef {
 }
 
 impl SavedNodeRef {
+    pub(crate) fn of_node(node: &NodeCell) -> Self {
+        Self(nodes::as_node(nodes::cell_of(node)).expect("the cell of a node is that of one"))
+    }
+
     /// # Safety
     ///
     /// The cell must be that of a node.
@@ -280,7 +291,19 @@ impl SnapshotField for CppCell {
     }
 }
 
-/// An event target that a record refers to: a node, the window, or one that an object owns.
+/// The event target of the window or the worker that a realm is of.
+fn event_target_of_global_object(realm: Gc<Realm>) -> CppEventTarget {
+    let global_object = realm.global_object();
+    match window_from_global_object(global_object) {
+        Some(window) => window.as_event_target(),
+        None => worker_global_scope_from_global_object(global_object)
+            .expect("a realm of a page is of a window or a worker")
+            .event_target()
+            .clone(),
+    }
+}
+
+/// An event target that a record refers to: a node, a window, an EventTarget of script, or one that an object owns.
 pub(crate) struct SavedEventTargetRef(pub(crate) CppEventTarget);
 
 impl SnapshotField for SavedEventTargetRef {
@@ -290,31 +313,50 @@ impl SnapshotField for SavedEventTargetRef {
 
     fn write(&self, writer: &mut Writer<'_>) {
         let target = self.0.cell();
-        // SAFETY: The target is a live cell.
-        let cell: Gc<CellHeader> = unsafe { Gc::from_non_null(NonNull::from(target).cast()) };
-        let window = window_from_global_object(writer.realm().global_object()).expect("the page has a window");
-        // NB: None is the window.
-        if core::ptr::eq(window.event_target_cell(), target) {
+        // NB: None is the global object of the realm that the record is of.
+        if core::ptr::eq(event_target_of_global_object(writer.realm()).cell(), target) {
             return writer.write_optional_reference(None);
         }
-        if nodes::as_node(cell).is_some() {
+        let mut realms = writer.js().realms.iter().copied();
+        if let Some(realm) = realms.find(|realm| core::ptr::eq(event_target_of_global_object(*realm).cell(), target)) {
+            return writer.write_optional_reference(Some(realm.upcast()));
+        }
+        // SAFETY: The target is a live cell.
+        let cell: Gc<CellHeader> = unsafe { Gc::from_non_null(NonNull::from(target).cast()) };
+        // SAFETY: An event target keeps its owner alive.
+        let owner = dom_snapshot::owner_of_event_target(on_main_thread(writer.vm()), target)
+            .map(|owner| unsafe { Gc::from_non_null(owner.cast()) });
+        let Some(owner) = owner else {
+            if nodes::as_node(cell).is_none() && interfaces::interface_of(cell).is_none() {
+                return writer.refuse("an event target of a window that the page does not reach");
+            }
             return writer.write_optional_reference(Some(cell));
+        };
+        if interfaces::interface_of(owner).is_some() {
+            return writer.write_optional_reference(Some(owner));
         }
-        match dom_snapshot::owner_of_event_target(on_main_thread(writer.vm()), target) {
-            // SAFETY: An event target keeps its owner alive.
-            Some(owner) => writer.write_optional_reference(Some(unsafe { Gc::from_non_null(owner.cast()) })),
-            None => writer.refuse("an event target of C++ that is no node"),
-        }
+        // NB: An object that the window has one of has no record, but the object of script says which one it is.
+        // SAFETY: The target is live, and the realm is that of the record.
+        let object = unsafe { wrap_wrappable_in_realm(writer.vm(), writer.realm(), NonNull::from(target).cast()) };
+        writer.write_optional_reference(Some(object.upcast()));
     }
 
     fn read(loader: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
         let Some(cell) = loader.read_optional_reference()? else {
-            let window = window_from_global_object(loader.realm().global_object()).expect("the page has a window");
-            return Ok(Self(window.as_event_target()));
+            return Ok(Self(event_target_of_global_object(loader.realm())));
         };
-        if nodes::as_node(cell).is_some() {
-            // SAFETY: A node is an event target.
+        if nodes::as_node(cell).is_some() || is_cpp_cell(cell) {
+            // SAFETY: A node is an event target, and so is the one kind of C++ cells that interface_of() knows.
             return Ok(Self(unsafe { CppEventTarget::from_raw(cell.as_ptr().cast()) }));
+        }
+        if let Some(realm) = cell.downcast::<Realm>() {
+            return Ok(Self(event_target_of_global_object(realm)));
+        }
+        if let Some(object) = cell.downcast::<Object>() {
+            let target = event_target_of_object(&object)
+                .ok_or_else(|| Refusal::damaged("an event target is an object that is none"))?;
+            // SAFETY: The object keeps its event target alive.
+            return Ok(Self(unsafe { CppEventTarget::from_raw(target.as_ptr().cast()) }));
         }
         Ok(Self(event_target_owned_by(loader, cell)))
     }
@@ -379,5 +421,93 @@ impl SnapshotField for SavedBytes {
 
     fn read(loader: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
         Ok(Self(loader.read_bytes()?.to_vec()))
+    }
+}
+
+impl SnapshotField for UsvString {
+    fn wire() -> Wire {
+        Wire::Text
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        writer.write_text(self.units());
+    }
+
+    fn read(loader: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
+        Ok(Self::from_utf16_string(&loader.read_text()?))
+    }
+}
+
+/// An object of an interface that C++ implements, by the object that script knows it by.
+impl SnapshotField for CppInterface {
+    fn wire() -> Wire {
+        Wire::Reference
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        self.wrapper().write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let object = Gc::<Object>::read(loader, wire)?;
+        if wrappable_of(&object).is_none() && window_proxy_from_object(object).is_none() {
+            return Err(Refusal::damaged("an object of script in place of one of an interface"));
+        }
+        // SAFETY: The object wraps one of an interface. That it is the right one is what the writer wrote.
+        Ok(unsafe { Self::from_wrapper(object) })
+    }
+}
+
+/// The frozen array that an attribute gives, https://webidl.spec.whatwg.org/#idl-frozen-array, if script asked for it.
+impl SnapshotField for WorldArrays {
+    fn wire() -> Wire {
+        Wire::optional(Wire::Reference)
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        self.array_for_snapshot(writer.vm(), writer.realm()).write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let array = Option::<Gc<Object>>::read(loader, wire)?;
+        Ok(Self::of_snapshot(loader.vm(), loader.defer_gc(), loader.realm(), array))
+    }
+}
+
+/// As above, for an attribute that makes its array again when nothing holds it.
+impl SnapshotField for WorldEntries<Object> {
+    fn wire() -> Wire {
+        Wire::optional(Wire::Reference)
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        with_call_context(writer.vm(), writer.realm(), |cx| self.get(cx)).write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let this = Self::default();
+        let array = Option::<Gc<Object>>::read(loader, wire)?;
+        with_call_context(loader.vm(), loader.realm(), |cx| this.set(cx, array));
+        Ok(this)
+    }
+}
+
+/// An object of an interface by the object that script knows it by, for those that the window has one of. They have no
+/// record of their own, but the object says by which attribute they are found.
+pub(crate) struct ObjectOfWindow<T: Interface>(pub(crate) Ref<T>);
+
+impl<T: Interface> SnapshotField for ObjectOfWindow<T> {
+    fn wire() -> Wire {
+        Wire::Reference
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        with_call_context(writer.vm(), writer.realm(), |cx| wrap(cx, self.0)).write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let object = Gc::<Object>::read(loader, wire)?;
+        let object = implementation_if_wrapper(object).map(Self);
+        object.ok_or_else(|| Refusal::damaged("an object of another interface"))
     }
 }

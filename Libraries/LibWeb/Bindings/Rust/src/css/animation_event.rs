@@ -20,6 +20,7 @@ use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit};
+use crate::snapshot::prelude::*;
 
 /// The animation an event names, as its record. The event visits what keeps the record's object, or the elements the
 /// record names, alive.
@@ -72,15 +73,20 @@ pub(crate) struct AnimationEventInit {
 }
 
 // https://drafts.csswg.org/css-animations-2/#interface-animationevent
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct AnimationEvent {
+    #[snapshot("Event")]
     event: Event,
     #[gc(untraced)]
+    #[snapshot("animationName")]
     animation_name: Utf16String,
+    #[snapshot("elapsedTime")]
     elapsed_time: f64,
     #[gc(untraced)]
+    #[snapshot("pseudoElement")]
     pseudo_element: Utf16String,
+    #[snapshot("animation")]
     animation: Option<EventAnimation>,
 }
 
@@ -146,5 +152,19 @@ impl AnimationEvent {
 
     pub(crate) fn animation(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<AnyAnimation>> {
         Ok(self.animation.as_ref().map(|animation| animation.wrap(cx)))
+    }
+}
+
+impl SnapshotField for EventAnimation {
+    fn wire() -> Wire {
+        Wire::Record(Vec::new())
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        writer.refuse("the animation of an AnimationEvent or TransitionEvent");
+    }
+
+    fn read(_: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
+        Err(Refusal::new("the animation of an event"))
     }
 }

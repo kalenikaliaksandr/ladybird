@@ -12,9 +12,11 @@ use super::dom_rect::DOMRect;
 use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Ref, Wrappable};
 use crate::bindings::world::BrandedCallContext;
+use crate::snapshot::prelude::*;
 
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 pub(crate) struct DOMRectList {
+    #[snapshot("rectangles")]
     rects: Vec<Ref<DOMRect>>,
 }
 

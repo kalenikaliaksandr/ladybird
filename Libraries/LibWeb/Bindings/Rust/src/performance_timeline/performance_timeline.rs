@@ -26,7 +26,9 @@ use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::realm_data::realm_data;
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::Event;
+use crate::event_timing::performance_event_timing::PerformanceEventTiming;
 use crate::high_resolution_time::performance::Performance;
+use crate::html::visibility_state_entry::VisibilityStateEntry;
 use crate::largest_contentful_paint::largest_contentful_paint::LargestContentfulPaint;
 use crate::navigation_timing::performance_navigation_timing::PerformanceNavigationTiming;
 use crate::paint_timing::performance_paint_timing::PerformancePaintTiming;
@@ -566,6 +568,10 @@ pub(crate) struct SavedPerformanceEntries {
     paints: Vec<Ref<PerformancePaintTiming>>,
     #[snapshot("largest contentful paints")]
     largest_contentful_paints: Vec<Ref<LargestContentfulPaint>>,
+    #[snapshot("event timings")]
+    event_timings: Vec<Ref<PerformanceEventTiming>>,
+    #[snapshot("visibility states")]
+    visibility_states: Vec<Ref<VisibilityStateEntry>>,
 }
 
 impl PerformanceTimeline {
@@ -580,6 +586,8 @@ impl PerformanceTimeline {
             navigations: Vec::new(),
             paints: Vec::new(),
             largest_contentful_paints: Vec::new(),
+            event_timings: Vec::new(),
+            visibility_states: Vec::new(),
         };
         for tuple in self.performance_entry_buffer_map.borrow().iter() {
             for entry in &tuple.performance_entry_buffer {
@@ -590,7 +598,8 @@ impl PerformanceTimeline {
                     AnyPerformanceEntry::PerformanceNavigationTiming(entry) => saved.navigations.push(entry),
                     AnyPerformanceEntry::PerformancePaintTiming(entry) => saved.paints.push(entry),
                     AnyPerformanceEntry::LargestContentfulPaint(entry) => saved.largest_contentful_paints.push(entry),
-                    AnyPerformanceEntry::PerformanceEventTiming(_) | AnyPerformanceEntry::VisibilityStateEntry(_) => {}
+                    AnyPerformanceEntry::PerformanceEventTiming(entry) => saved.event_timings.push(entry),
+                    AnyPerformanceEntry::VisibilityStateEntry(entry) => saved.visibility_states.push(entry),
                 }
             }
         }
@@ -621,18 +630,40 @@ impl PerformanceTimeline {
             .largest_contentful_paints
             .into_iter()
             .map(AnyPerformanceEntry::LargestContentfulPaint);
+        let event_timings = saved
+            .event_timings
+            .into_iter()
+            .map(AnyPerformanceEntry::PerformanceEventTiming);
+        let visibility_states = saved
+            .visibility_states
+            .into_iter()
+            .map(AnyPerformanceEntry::VisibilityStateEntry);
         // NB: A worker supports fewer types than a window, and its file has no entries of the others.
         let is_supported = |entry_type: &Utf16String| {
             let map = self.performance_entry_buffer_map.borrow();
             map.iter().any(|tuple| tuple.entry_type == *entry_type)
         };
-        for entry_type in ["resource", "navigation", "paint", "largest-contentful-paint"].map(Utf16String::from_utf8) {
+        for entry_type in [
+            "resource",
+            "navigation",
+            "paint",
+            "largest-contentful-paint",
+            "event",
+            "first-input",
+            "visibility-state",
+        ]
+        .map(Utf16String::from_utf8)
+        {
             if is_supported(&entry_type) {
                 self.clear_performance_entry_buffer(vm, &entry_type);
             }
         }
         let entries = marks.chain(measures).chain(resources).chain(navigations).chain(paints);
-        for entry in entries.chain(largest_contentful_paints) {
+        let entries = entries
+            .chain(largest_contentful_paints)
+            .chain(event_timings)
+            .chain(visibility_states);
+        for entry in entries {
             if !is_supported(&entry.entry_type()) {
                 return Err(Refusal::damaged(
                     "a performance entry of a type that the global does not support",

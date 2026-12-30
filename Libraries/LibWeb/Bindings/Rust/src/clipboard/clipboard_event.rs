@@ -16,6 +16,7 @@ use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit};
 use crate::html::data_transfer::DataTransfer;
+use crate::snapshot::prelude::*;
 
 /// The dictionary ClipboardEventInit of Clipboard/ClipboardEvent.idl.
 pub(crate) struct ClipboardEventInit {
@@ -24,10 +25,12 @@ pub(crate) struct ClipboardEventInit {
 }
 
 // https://w3c.github.io/clipboard-apis/#clipboardevent
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct ClipboardEvent {
+    #[snapshot("Event")]
     event: Event,
+    #[snapshot("clipboardData")]
     clipboard_data: Option<Ref<DataTransfer>>,
 }
 

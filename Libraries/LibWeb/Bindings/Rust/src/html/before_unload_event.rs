@@ -19,13 +19,16 @@ use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::inherits_event;
 use crate::dom::event::{AnyEvent, Event, EventInit};
+use crate::snapshot::prelude::*;
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#beforeunloadevent
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct BeforeUnloadEvent {
+    #[snapshot("Event")]
     event: Event,
     #[gc(untraced)]
+    #[snapshot("returnValue")]
     return_value: RefCell<Utf16String>,
 }
 

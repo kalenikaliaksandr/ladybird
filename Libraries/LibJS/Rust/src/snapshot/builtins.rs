@@ -1064,6 +1064,14 @@ pub fn has_changes(writer: &Writer<'_>, page: Gc<Object>, new: Gc<Object>) -> bo
         || !keys_that_script_added(writer.defer_gc(), page, new).is_empty()
 }
 
+/// Whether script may have changed an object of the embedder. has_changes() is sure, but needs a counterpart.
+pub fn may_have_changes(writer: &Writer<'_>, object: Gc<Object>) -> bool {
+    let is_builtin = |prototype: Gc<Object>| writer.js().builtins.knows(prototype.upcast());
+    !keys_of(writer.defer_gc(), object).is_empty()
+        || !object.extensible()
+        || !object.prototype().is_some_and(is_builtin)
+}
+
 pub fn write_changes(writer: &mut Writer<'_>, page: Gc<Object>, new: Gc<Object>) {
     let is_changed = has_changes(writer, page, new);
     writer.write_boolean(is_changed);

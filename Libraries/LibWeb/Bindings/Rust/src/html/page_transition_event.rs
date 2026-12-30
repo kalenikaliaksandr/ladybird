@@ -16,6 +16,7 @@ use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::inherits_event;
 use crate::dom::event::{AnyEvent, Event, EventInit};
+use crate::snapshot::prelude::*;
 
 /// The dictionary PageTransitionEventInit of HTML/PageTransitionEvent.idl.
 pub(crate) struct PageTransitionEventInit {
@@ -24,10 +25,12 @@ pub(crate) struct PageTransitionEventInit {
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#pagetransitionevent
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct PageTransitionEvent {
+    #[snapshot("Event")]
     event: Event,
+    #[snapshot("persisted")]
     persisted: bool,
 }
 

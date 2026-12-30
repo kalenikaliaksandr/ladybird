@@ -19,22 +19,32 @@ use crate::bindings::dom_node::wrap_wrappable;
 use crate::bindings::interface::{Ref, Wrappable};
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::node_list::NodeList;
+use crate::snapshot::prelude::*;
 
 // https://dom.spec.whatwg.org/#mutationrecord
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 pub(crate) struct MutationRecord {
+    #[snapshot("target")]
     target: CppCell,
+    #[snapshot("addedNodes")]
     added_nodes: Ref<NodeList>,
+    #[snapshot("removedNodes")]
     removed_nodes: Ref<NodeList>,
+    #[snapshot("previousSibling")]
     previous_sibling: Option<CppCell>,
+    #[snapshot("nextSibling")]
     next_sibling: Option<CppCell>,
     #[gc(untraced)]
+    #[snapshot("type")]
     r#type: Utf16FlyString,
     #[gc(untraced)]
+    #[snapshot("attributeName")]
     attribute_name: Option<Utf16FlyString>,
     #[gc(untraced)]
+    #[snapshot("attributeNamespace")]
     attribute_namespace: Option<Utf16FlyString>,
     #[gc(untraced)]
+    #[snapshot("oldValue")]
     old_value: Option<Utf16String>,
 }
 

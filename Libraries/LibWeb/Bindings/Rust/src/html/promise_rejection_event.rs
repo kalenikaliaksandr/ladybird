@@ -16,6 +16,7 @@ use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::{self, BrandedCallContext, StoredValue};
 use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit};
+use crate::snapshot::prelude::*;
 
 /// The dictionary PromiseRejectionEventInit of HTML/PromiseRejectionEvent.idl.
 pub(crate) struct PromiseRejectionEventInit {
@@ -25,13 +26,17 @@ pub(crate) struct PromiseRejectionEventInit {
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#promiserejectionevent
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct PromiseRejectionEvent {
+    #[snapshot("Event")]
     event: Event,
+    #[snapshot("promise")]
     promise: StoredValue,
+    #[snapshot("reason")]
     reason: StoredValue,
     /// The realm of the wrapper world whose listeners alone the event is dispatched to, if it is for one world.
+    #[snapshot(made_again = "an event for the script of an extension is refused")]
     world_realm: RecordedCell<Option<Gc<Realm>>>,
 }
 

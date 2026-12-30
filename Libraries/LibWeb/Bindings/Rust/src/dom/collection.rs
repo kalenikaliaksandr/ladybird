@@ -11,9 +11,11 @@
 use core::ops::Range;
 use core::ptr::NonNull;
 
-use libjs_rust::api::{DeferGc, Gc, MarkedVec, Object, Value, Vm, is_host_instance_of};
+use ak::{Utf16FlyString, Utf16String};
+use libjs_rust::api::{DeferGc, Gc, MarkedVec, Object, Trace, Value, Vm, is_host_instance_of};
 use libweb_rust::dom::bindings::{
     self as dom_bindings, COLLECTION_OF_NODES, Collection, CollectionCell, CollectionFilter, CollectionRecipe,
+    SavedCollection,
 };
 use libweb_rust::dom::node::NodeCell;
 
@@ -25,6 +27,7 @@ use crate::dom::html_collection::HTMLCollection;
 use crate::dom::node_list::NodeList;
 use crate::html::html_form_controls_collection::HTMLFormControlsCollection;
 use crate::html::html_options_collection::HTMLOptionsCollection;
+use crate::snapshot::prelude::*;
 
 /// The nodes that the collection represents, in order.
 pub(crate) fn nodes_of<'v>(vm: &'v Vm, collection: &Collection) -> MarkedVec<'v, DomNode> {
@@ -100,4 +103,66 @@ pub(crate) fn new_collection(root: &NodeCell, recipe: CollectionRecipe) -> NonNu
         }
     };
     NonNull::new(cell.cast()).expect("the heap allocates the collection")
+}
+
+/// A live collection that a method or a named property made. The collections that are attributes of a node are found
+/// again by the attribute. https://dom.spec.whatwg.org/#concept-collection-live
+#[derive(Snapshot, Trace)]
+pub(crate) struct LiveCollection {
+    #[snapshot("root")]
+    root: SavedNodeRef,
+    #[snapshot("made by")]
+    made_by: Utf16String,
+    #[snapshot("name")]
+    name: Option<Utf16FlyString>,
+    #[snapshot("other name")]
+    other_name: Option<Utf16FlyString>,
+    #[snapshot("class names")]
+    class_names: Vec<Utf16FlyString>,
+    #[snapshot("class names match in any case")]
+    in_quirks_mode: bool,
+    #[snapshot("is returned for the same argument again")]
+    is_kept: bool,
+}
+
+impl LiveCollection {
+    /// None if the collection is static, or an attribute of a node.
+    pub(crate) fn of(vm: &Vm, collection: &Collection) -> Option<Self> {
+        let SavedCollection {
+            root,
+            made_by,
+            name,
+            other_name,
+            class_names,
+            in_quirks_mode,
+        } = collection.saved()?;
+        Some(Self {
+            root: SavedNodeRef(root),
+            made_by: Utf16String::from_utf8(made_by),
+            name,
+            other_name,
+            class_names,
+            in_quirks_mode,
+            is_kept: dom_bindings::is_kept_by_tag_name(on_main_thread(vm), collection),
+        })
+    }
+
+    /// The collection, for an object that is a NodeList or an HTMLCollection.
+    pub(crate) fn to_collection(&self, loader: &mut Loader<'_>, is_of_nodes: bool) -> Result<Collection, Refusal> {
+        let made_by = to_utf8(&self.made_by);
+        let unknown = || Refusal::unknown_choice("way to make a collection", &made_by);
+        let saved = SavedCollection {
+            root: self.root.0,
+            made_by: dom_bindings::way_to_make_collections(&made_by).ok_or_else(unknown)?,
+            name: self.name.clone(),
+            other_name: self.other_name.clone(),
+            class_names: self.class_names.clone(),
+            in_quirks_mode: self.in_quirks_mode,
+        };
+        Collection::of_saved(on_main_thread(loader.vm()), &saved, is_of_nodes).ok_or_else(unknown)
+    }
+
+    pub(crate) fn is_kept(&self) -> bool {
+        self.is_kept
+    }
 }

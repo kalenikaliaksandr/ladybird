@@ -14,6 +14,7 @@ use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit};
+use crate::snapshot::prelude::*;
 
 /// The dictionary MediaQueryListEventInit of CSS/MediaQueryListEvent.idl.
 pub(crate) struct MediaQueryListEventInit {
@@ -23,12 +24,15 @@ pub(crate) struct MediaQueryListEventInit {
 }
 
 // https://drafts.csswg.org/cssom-view/#mediaquerylistevent
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct MediaQueryListEvent {
+    #[snapshot("Event")]
     event: Event,
     #[gc(untraced)]
+    #[snapshot("media")]
     media: Utf16String,
+    #[snapshot("matches")]
     matches: bool,
 }
 

@@ -20,6 +20,7 @@ use crate::bindings::conversions::CppInterface;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::{AnyEvent, EventInterface, inherits_event};
+use crate::snapshot::prelude::*;
 
 /// The dictionary CompositionEventInit of UIEvents/CompositionEvent.idl.
 pub(crate) struct CompositionEventInit {
@@ -28,11 +29,13 @@ pub(crate) struct CompositionEventInit {
 }
 
 // https://w3c.github.io/uievents/#interface-compositionevent
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct CompositionEvent {
+    #[snapshot("UIEvent")]
     ui_event: UIEvent,
     #[gc(untraced)]
+    #[snapshot("data")]
     data: RefCell<Utf16String>,
 }
 

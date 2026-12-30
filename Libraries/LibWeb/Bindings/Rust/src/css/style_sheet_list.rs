@@ -13,7 +13,9 @@ use crate::bindings::WebIdlResult;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::interface::{Ref, Wrappable};
 use crate::bindings::world::BrandedCallContext;
+use crate::snapshot::prelude::*;
 use libweb_rust::dom::node::NodeCell;
+use libweb_rust::dom::node_ref::NodeRef;
 use libweb_rust::scope_sheets;
 
 #[derive(Trace)]
@@ -27,6 +29,10 @@ impl Wrappable for StyleSheetList {}
 impl StyleSheetList {
     pub(crate) fn new(node: CppCell) -> Self {
         Self { node }
+    }
+
+    pub(crate) fn node_of_snapshot(&self) -> NodeRef {
+        SavedNodeRef::of_node(self.node()).0
     }
 
     fn node(&self) -> &NodeCell {

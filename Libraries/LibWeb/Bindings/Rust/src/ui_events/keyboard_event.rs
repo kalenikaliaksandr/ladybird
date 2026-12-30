@@ -29,6 +29,8 @@ use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::inherits_event;
 use crate::dom::event::{AnyEvent, EventInit, EventInterface};
 use crate::dom::event_target::run_activation_notification_steps_before_dispatching;
+use crate::snapshot::prelude::*;
+use libsnapshot_rust::bits::FlagsOf;
 use libweb_rust::dom::bindings::EventRef;
 
 /// The KeyModifier flags of a key event from the platform, see LibWebCommon/UIEvents/KeyCode.h.
@@ -674,33 +676,46 @@ impl OtherModifiers {
 }
 
 // https://w3c.github.io/uievents/#interface-keyboardevent
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct KeyboardEvent {
+    #[snapshot("UIEvent")]
     ui_event: UIEvent,
     #[gc(untraced)]
+    #[snapshot("key")]
     key: RefCell<Utf16String>,
     #[gc(untraced)]
+    #[snapshot("code")]
     code: Utf16FlyString,
     #[gc(untraced)]
+    #[snapshot("location")]
     location: Cell<u32>,
     #[gc(untraced)]
+    #[snapshot("ctrlKey")]
     ctrl_key: Cell<bool>,
     #[gc(untraced)]
+    #[snapshot("shiftKey")]
     shift_key: Cell<bool>,
     #[gc(untraced)]
+    #[snapshot("altKey")]
     alt_key: Cell<bool>,
     #[gc(untraced)]
+    #[snapshot("metaKey")]
     meta_key: Cell<bool>,
     #[gc(untraced)]
+    #[snapshot("modifier state")]
     other_modifiers: OtherModifiers,
     #[gc(untraced)]
+    #[snapshot("repeat")]
     repeat: bool,
     #[gc(untraced)]
+    #[snapshot("isComposing")]
     is_composing: Cell<bool>,
     #[gc(untraced)]
+    #[snapshot("keyCode")]
     key_code: Cell<u32>,
     #[gc(untraced)]
+    #[snapshot("charCode")]
     char_code: u32,
 }
 
@@ -1025,4 +1040,18 @@ pub(crate) fn create_keyboard_event_for_create_event(vm: &Vm) -> Ref<KeyboardEve
 pub(crate) fn key_code(event: &EventCell) -> Option<u32> {
     let event = AnyEvent::of_cell(event).downcast::<KeyboardEvent>()?;
     Some(event.key_code.get())
+}
+
+impl SnapshotField for OtherModifiers {
+    fn wire() -> Wire {
+        FlagsOf::<Self>::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        FlagsOf::<Self>::new(self.0).write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        FlagsOf::<Self>::read(loader, wire).map(|flags| Self(flags.word))
+    }
 }

@@ -298,6 +298,10 @@ impl RustEventTargetCore {
         Some(unsafe { Self::of(NonNull::from(target.cell()).cast()) })
     }
 
+    pub fn has_owner(&self) -> bool {
+        self.owner.get().is_some()
+    }
+
     pub fn owner(&self) -> NonNull<c_void> {
         self.owner.get().expect("the event target has an owner")
     }

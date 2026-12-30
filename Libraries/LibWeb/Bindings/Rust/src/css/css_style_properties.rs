@@ -15,7 +15,7 @@ use libjs_rust::api::{
     AccessorPart, Attribute, FunctionObject, Gc, NativeAccessorFunctions, NativeFunction, Object, PropertyAttributes,
     PropertyKey, Realm, ThrowCompletionOr, Trace, Value, Vm,
 };
-use libweb_rust::computed_style_read::ComputedStyleDeclarations;
+use libweb_rust::computed_style_read::{ComputedStyleDeclarations, computed_style_declarations};
 use libweb_rust::dom::bindings::InterfaceObjectRef;
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::web_animations::CommittedStyles;
@@ -28,8 +28,9 @@ use super::css_style_declaration::{
 use crate::bindings::WebIdlResult;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::interface::{Ref, allocate, inherits, interface_cell, interface_object_ref};
-use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::{BrandedCallContext, on_main_thread};
 use crate::html::environments::agent_data;
+use crate::snapshot::prelude::*;
 
 /// The getter or the setter of the accessors of the CSS properties.
 pub(crate) type CSSPropertyFunction = fn(&Vm, &CSSPropertyAccessor) -> ThrowCompletionOr<Value>;
@@ -332,5 +333,55 @@ pub(crate) struct CSSPropertyGetter {
 impl NativeClosure for CSSPropertyGetter {
     fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
         (self.accessor.function)(vm, &self.accessor)
+    }
+}
+
+/// What getComputedStyle() returned. https://drafts.csswg.org/cssom/#dom-window-getcomputedstyle
+#[derive(Snapshot)]
+struct SavedComputedStyle {
+    #[snapshot("owner node")]
+    element: SavedNodeRef,
+    #[snapshot("pseudo-element")]
+    pseudo_element: Utf16String,
+}
+
+/// The declarations of elements and rules are found again by their attributes, and only computed ones have a record.
+impl SnapshotField for CSSStyleProperties {
+    fn wire() -> Wire {
+        Option::<SavedComputedStyle>::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        let Self { declaration } = self;
+        let CSSStyleDeclaration::Computed(computed) = declaration else {
+            return writer.refuse("CSSStyleProperties: the declarations of a rule that is in no style sheet");
+        };
+        let saved = computed.as_ref().map(|computed| {
+            let (element, declarations) = computed.parts_for_snapshot();
+            let pseudo_element = declarations.pseudo_element_for_snapshot(on_main_thread(writer.vm()), element);
+            SavedComputedStyle {
+                element: SavedNodeRef::of_node(element),
+                pseudo_element: pseudo_element.unwrap_or_else(|| {
+                    writer.refuse("a computed style of a pseudo-element without a name");
+                    Utf16String::default()
+                }),
+            }
+        });
+        saved.write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let Some(saved) = Option::<SavedComputedStyle>::read(loader, wire)? else {
+            return Ok(Self {
+                declaration: CSSStyleDeclaration::Computed(None),
+            });
+        };
+        let pseudo_element = Some(&saved.pseudo_element).filter(|text| !text.is_empty());
+        let cx = on_main_thread(loader.vm());
+        let declarations = computed_style_declarations(cx, saved.element.0.cell(), pseudo_element)
+            .ok_or_else(|| Refusal::new("this build does not know a pseudo-element of a computed style"))?;
+        Ok(Self {
+            declaration: CSSStyleDeclaration::computed(saved.element.to_cell(), Some(declarations)),
+        })
     }
 }

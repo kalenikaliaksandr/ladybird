@@ -90,7 +90,7 @@ impl PerformanceEntry {
     }
 }
 
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Snapshot, Trace)]
 pub(crate) enum AnyPerformanceEntry {
     LargestContentfulPaint(Ref<LargestContentfulPaint>),
     PerformanceEventTiming(Ref<PerformanceEventTiming>),

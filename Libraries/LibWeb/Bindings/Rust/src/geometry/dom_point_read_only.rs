@@ -20,16 +20,21 @@ use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
 use crate::bindings::world::BrandedCallContext;
+use crate::snapshot::prelude::*;
 
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 pub(crate) struct DOMPointReadOnly {
     #[gc(untraced)]
+    #[snapshot("x")]
     x: Cell<f64>,
     #[gc(untraced)]
+    #[snapshot("y")]
     y: Cell<f64>,
     #[gc(untraced)]
+    #[snapshot("z")]
     z: Cell<f64>,
     #[gc(untraced)]
+    #[snapshot("w")]
     w: Cell<f64>,
 }
 

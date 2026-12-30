@@ -77,6 +77,7 @@ use crate::html::presentational_hints::attribute_in_no_namespace;
 use crate::html::presentational_hints::has_attribute;
 use crate::html::table;
 use crate::stage::MainThread;
+use crate::stage::OnMainThread;
 
 super::trace::fields_without_cells!(
     ChildWalk,
@@ -1809,6 +1810,162 @@ pub(super) fn collection_attributes_changed(main_thread: &mut MainThread<'_>, do
             document.set_collection_attribute_version(attribute_type, stamp);
         }
     }
+}
+
+/// What makes a live collection that is no attribute of a node, by the filters that it can have.
+const WAYS_TO_MAKE_COLLECTIONS: [(CollectionFilter, &str); 12] = [
+    (CollectionFilter::All, "getElementsByTagName(*)"),
+    (
+        CollectionFilter::QualifiedName,
+        "getElementsByTagName() of an XML document",
+    ),
+    (CollectionFilter::QualifiedNameInHtmlDocument, "getElementsByTagName()"),
+    (CollectionFilter::LocalName, "getElementsByTagNameNS(*)"),
+    (
+        CollectionFilter::Namespace,
+        "getElementsByTagNameNS() of all local names",
+    ),
+    (CollectionFilter::NamespaceAndLocalName, "getElementsByTagNameNS()"),
+    (CollectionFilter::ClassNames, "getElementsByClassName()"),
+    (CollectionFilter::ElementsByName, "getElementsByName()"),
+    (CollectionFilter::AllNamedElements, "document.all.namedItem()"),
+    (
+        CollectionFilter::NamedElementsOfDocument,
+        "a named property of the document",
+    ),
+    (
+        CollectionFilter::NamedElementsOfWindow,
+        "a named property of the window",
+    ),
+    (CollectionFilter::NamedFormControls, "form.elements.namedItem()"),
+];
+
+/// A live collection as a page snapshot has it. https://dom.spec.whatwg.org/#concept-collection
+pub struct SavedCollection {
+    pub root: NodeRef,
+    pub made_by: &'static str,
+    pub name: Option<Utf16FlyString>,
+    pub other_name: Option<Utf16FlyString>,
+    pub class_names: Vec<Utf16FlyString>,
+    /// Whether the class names match in any case.
+    pub in_quirks_mode: bool,
+}
+
+impl Collection {
+    /// None for a static collection, and for one that is an attribute of its root.
+    pub fn saved(&self) -> Option<SavedCollection> {
+        let Self {
+            core,
+            names,
+            named_elements: _,
+        } = self;
+        if core.is_static() || core.scope != CollectionScope::Descendants {
+            return None;
+        }
+        let (_, made_by) = WAYS_TO_MAKE_COLLECTIONS
+            .iter()
+            .find(|(filter, _)| *filter == core.filter)?;
+        Some(SavedCollection {
+            root: core.root(),
+            made_by,
+            name: names.name.clone(),
+            other_name: names.other_name.clone(),
+            class_names: names.class_names.to_vec(),
+            in_quirks_mode: core.flags & COLLECTION_IN_QUIRKS_MODE != 0,
+        })
+    }
+
+    /// None if this build does not know what made the collection.
+    pub fn of_saved(cx: impl OnMainThread, saved: &SavedCollection, is_of_nodes: bool) -> Option<Self> {
+        let _ = crate::dom::bindings::main_thread(cx);
+        let (filter, _) = WAYS_TO_MAKE_COLLECTIONS
+            .iter()
+            .find(|(_, made_by)| *made_by == saved.made_by)?;
+        let quirks = if saved.in_quirks_mode {
+            COLLECTION_IN_QUIRKS_MODE
+        } else {
+            0
+        };
+        let of_nodes = if is_of_nodes { COLLECTION_OF_NODES } else { 0 };
+        Some(Self {
+            core: CollectionCore::new(
+                Some(saved.root),
+                CollectionScope::Descendants,
+                *filter,
+                quirks | of_nodes,
+            ),
+            names: CollectionNames {
+                name: saved.name.clone(),
+                other_name: saved.other_name.clone(),
+                class_names: saved.class_names.clone().into_boxed_slice(),
+            },
+            named_elements: Cell::new(None),
+        })
+    }
+
+    /// Whether the elements of a collection are nodes of any type, which a NodeList has.
+    pub fn is_of_nodes(&self) -> bool {
+        self.core.flags & COLLECTION_OF_NODES != 0
+    }
+}
+
+/// The name in `made_by` that this build has for what makes a collection.
+pub fn way_to_make_collections(made_by: &str) -> Option<&'static str> {
+    WAYS_TO_MAKE_COLLECTIONS
+        .iter()
+        .map(|(_, name)| *name)
+        .find(|name| *name == made_by)
+}
+
+/// The argument that getElementsByTagName() returns the collection of a loaded page for again, if it does.
+fn argument_of_kept_collection(collection: &Collection) -> Option<Utf16FlyString> {
+    match collection.core.filter {
+        CollectionFilter::All if !collection.is_of_nodes() => Some(ak::fly_string!("*")),
+        CollectionFilter::QualifiedName | CollectionFilter::QualifiedNameInHtmlDocument => {
+            collection.names.name.clone()
+        }
+        _ => None,
+    }
+}
+
+/// Whether getElementsByTagName() returns the collection for the argument that made it.
+pub fn is_kept_by_tag_name(cx: impl OnMainThread, collection: &Collection) -> bool {
+    let _ = crate::dom::bindings::main_thread(cx);
+    let cell = NonNull::from(collection)
+        .cast::<u8>()
+        .as_ptr()
+        .wrapping_sub(COLLECTION_OFFSET);
+    let root = collection.core.root();
+    argument_of_kept_collection(collection).is_some_and(|name| {
+        let collections = rare_extras(root).and_then(|extras| extras.collections_by_tag_name.get());
+        collections.is_some_and(|collections| {
+            let map = collections.map.borrow();
+            let kept = map.get(&name).and_then(|cached| cached.collection.cell());
+            kept.is_some_and(|kept| kept.as_ptr().cast::<u8>() == cell)
+        })
+    })
+}
+
+/// Has getElementsByTagName() return the collection of a loaded page, whose cell starts at `cell`.
+pub fn keep_by_tag_name(cx: impl OnMainThread, collection: &Collection, cell: NonNull<CollectionCell>) {
+    let mut main_thread = crate::dom::bindings::main_thread(cx);
+    let root = collection.core.root();
+    let Some(name) = argument_of_kept_collection(collection) else {
+        return;
+    };
+    let for_html_document = root.document().document_core().flags() & DOCUMENT_IS_HTML_DOCUMENT != 0;
+    // SAFETY: The caller has a live cell, and this runs on the main thread.
+    let weak = unsafe { WeakImpl::for_cell(cell.cast()) };
+    let collections = ensure_rare_extras(&mut main_thread, root)
+        .collections_by_tag_name
+        .get_or_init(Box::default);
+    collections.map.borrow_mut().insert(
+        name,
+        CollectionByTagName {
+            collection: weak,
+            for_html_document,
+        },
+    );
 }
 
 #[cfg(test)]

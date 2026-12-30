@@ -23,6 +23,7 @@ use crate::dom::document::relevant_window_proxy;
 use crate::dom::event::AnyEvent;
 use crate::dom::event::EventInterface;
 use crate::dom::event::inherits_event;
+use crate::snapshot::prelude::*;
 use libweb_rust::dom::bindings::EventRef;
 
 /// The dictionary FocusEventInit of UIEvents/FocusEvent.idl.
@@ -32,9 +33,10 @@ pub(crate) struct FocusEventInit {
 }
 
 // https://w3c.github.io/uievents/#interface-focusevent
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct FocusEvent {
+    #[snapshot("UIEvent")]
     ui_event: UIEvent,
 }
 

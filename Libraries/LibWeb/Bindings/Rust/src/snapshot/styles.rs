@@ -31,6 +31,10 @@ pub(super) const GROUP: Group = Group {
     >()],
     node_parts: &[part::<AdoptedStyleSheets>(), part::<SheetOwnerState>()],
     made_again: &[
+        "CSSFontFaceDescriptors",
+        "CSSFunctionDescriptors",
+        "CSSPageDescriptors",
+        "CSSPositionTryDescriptors",
         "CSSRuleList",
         "CSSStyleProperties",
         "CSSStyleRule",

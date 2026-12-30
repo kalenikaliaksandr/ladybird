@@ -19,6 +19,7 @@ use crate::dom::event::{Event, EventInit};
 use crate::html::audio_track::AudioTrack;
 use crate::html::text_track::TextTrack;
 use crate::html::video_track::VideoTrack;
+use crate::snapshot::prelude::*;
 
 /// The dictionary TrackEventInit of HTML/TrackEvent.idl.
 pub(crate) struct TrackEventInit {
@@ -28,7 +29,7 @@ pub(crate) struct TrackEventInit {
 
 /// The union (VideoTrack or AudioTrack or TextTrack) of HTML/TrackEvent.idl.
 #[allow(clippy::enum_variant_names, reason = "the variants have the interfaces’ names")]
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Snapshot, Trace)]
 pub(crate) enum VideoTrackOrAudioTrackOrTextTrack {
     VideoTrack(Ref<VideoTrack>),
     AudioTrack(Ref<AudioTrack>),
@@ -36,10 +37,12 @@ pub(crate) enum VideoTrackOrAudioTrackOrTextTrack {
 }
 
 // https://html.spec.whatwg.org/multipage/media.html#trackevent
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct TrackEvent {
+    #[snapshot("Event")]
     event: Event,
+    #[snapshot("track")]
     track: Option<VideoTrackOrAudioTrackOrTextTrack>,
 }
 

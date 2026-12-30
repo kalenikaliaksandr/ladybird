@@ -6,6 +6,7 @@
 
 //! URLPattern, https://urlpattern.spec.whatwg.org/#urlpattern
 
+use ak::Utf16String;
 use libjs_rust::api::Trace;
 use liburl_rust::pattern::{
     ComponentResult, ErrorInfo, GroupMatch, IgnoreCase, Init, Input, MatchInput, Pattern, Result as MatchResult,
@@ -15,6 +16,7 @@ use crate::bindings::conversions::UsvString;
 use crate::bindings::interface::Wrappable;
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
+use crate::snapshot::prelude::*;
 
 /// The union URLPatternInput of URLPattern/URLPattern.idl, whose members the bindings convert.
 pub(crate) enum URLPatternInput {
@@ -144,6 +146,8 @@ pub(crate) struct URLPattern {
     /// The associated URL pattern, https://urlpattern.spec.whatwg.org/#urlpattern-associated-url-pattern
     #[gc(untraced)]
     pattern: Pattern,
+    #[gc(untraced)]
+    ignore_case: bool,
 }
 
 impl Wrappable for URLPattern {}
@@ -170,7 +174,10 @@ impl URLPattern {
             IgnoreCase::No
         };
         let pattern = Pattern::create(&input, &optional_utf8(base_url), ignore_case).map_err(type_error)?;
-        Ok(Self { pattern })
+        Ok(Self {
+            pattern,
+            ignore_case: options.ignore_case,
+        })
     }
 
     // https://urlpattern.spec.whatwg.org/#dom-urlpattern-urlpattern
@@ -284,5 +291,65 @@ impl URLPattern {
         // 1. If this's associated URL pattern's has regexp groups, then return true.
         // 2. Return false.
         Ok(self.pattern.has_regexp_groups())
+    }
+}
+
+/// The pattern strings of the components of a URL pattern, in the order in which the standard lists them.
+/// https://urlpattern.spec.whatwg.org/#url-pattern-struct
+fn pattern_strings(pattern: &Pattern) -> [&String; 8] {
+    [
+        &pattern.protocol_component().pattern_string,
+        &pattern.username_component().pattern_string,
+        &pattern.password_component().pattern_string,
+        &pattern.hostname_component().pattern_string,
+        &pattern.port_component().pattern_string,
+        &pattern.pathname_component().pattern_string,
+        &pattern.search_component().pattern_string,
+        &pattern.hash_component().pattern_string,
+    ]
+}
+
+/// The pattern that the pattern strings make, if they come out as they went in.
+fn pattern_of_strings(strings: &[String], ignore_case: bool) -> Option<Pattern> {
+    let [protocol, username, password, hostname, port, pathname, search, hash] = strings else {
+        return None;
+    };
+    let init = Init {
+        protocol: Some(protocol.clone()),
+        username: Some(username.clone()),
+        password: Some(password.clone()),
+        hostname: Some(hostname.clone()),
+        port: Some(port.clone()),
+        pathname: Some(pathname.clone()),
+        search: Some(search.clone()),
+        hash: Some(hash.clone()),
+        base_url: None,
+    };
+    let ignore_case = if ignore_case { IgnoreCase::Yes } else { IgnoreCase::No };
+    let pattern = Pattern::create(&Input::Init(init), &None, ignore_case).ok()?;
+    pattern_strings(&pattern).into_iter().eq(strings).then_some(pattern)
+}
+
+impl SnapshotField for URLPattern {
+    fn wire() -> Wire {
+        <(Vec<Utf16String>, bool)>::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        let Self { pattern, ignore_case } = self;
+        let strings: Vec<String> = pattern_strings(pattern).into_iter().cloned().collect();
+        if pattern_of_strings(&strings, *ignore_case).is_none() {
+            writer.refuse("a URLPattern that its pattern strings do not make again");
+        }
+        let strings: Vec<_> = strings.iter().map(|string| Utf16String::from_utf8(string)).collect();
+        (strings, *ignore_case).write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let (strings, ignore_case) = <(Vec<Utf16String>, bool)>::read(loader, wire)?;
+        let strings: Vec<String> = strings.iter().map(crate::snapshot::to_utf8).collect();
+        let pattern = pattern_of_strings(&strings, ignore_case)
+            .ok_or_else(|| Refusal::new("this build reads a URLPattern otherwise"))?;
+        Ok(Self { pattern, ignore_case })
     }
 }

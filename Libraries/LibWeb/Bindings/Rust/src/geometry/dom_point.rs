@@ -15,6 +15,7 @@ use crate::bindings::structured_data::{Serializable, SerializationReader, Serial
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::element::CppElement;
+use crate::snapshot::prelude::*;
 
 #[derive(Trace)]
 #[repr(C)]
@@ -157,6 +158,30 @@ impl Serializable for DOMPoint {
     fn deserialization_steps(_: &BrandedCallContext<'_>, serialized: &mut SerializationReader) -> WebIdlResult<Self> {
         Ok(Self {
             point: deserialize_point(serialized)?,
+            current_translate_of: GcRefCell::new(None),
+        })
+    }
+}
+
+impl SnapshotField for DOMPoint {
+    fn wire() -> Wire {
+        DOMPointReadOnly::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        if self.is_current_translate() {
+            writer.refuse("the current translate of an svg element");
+        }
+        let Self {
+            point,
+            current_translate_of: _,
+        } = self;
+        point.write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        Ok(Self {
+            point: DOMPointReadOnly::read(loader, wire)?,
             current_translate_of: GcRefCell::new(None),
         })
     }

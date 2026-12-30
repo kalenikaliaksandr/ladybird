@@ -18,6 +18,7 @@ use crate::bindings::WebIdlResult;
 use crate::bindings::interface::Wrappable;
 use crate::bindings::world::BrandedCallContext;
 use crate::html::numbers::parse_floating_point_number;
+use crate::snapshot::prelude::*;
 
 fn consume_token<'a>(lexer: &mut GenericLexer<'a, u8>) -> &'a [u8] {
     let token = lexer.consume_while(is_http_token_code_point);
@@ -126,5 +127,35 @@ impl PerformanceServerTiming {
         Ok(Utf16String::from_utf8(
             self.params.get("desc").map_or("", String::as_str),
         ))
+    }
+}
+
+/// The metric name, and the names and values of its params. https://w3c.github.io/server-timing/#the-performanceservertiming-interface
+impl SnapshotField for PerformanceServerTiming {
+    fn wire() -> Wire {
+        <(Utf16String, Vec<(Utf16String, Utf16String)>)>::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        let Self { metric_name, params } = self;
+        let mut params: Vec<_> = params.iter().collect();
+        params.sort();
+        let to_utf16 = |text: &String| Utf16String::from_utf8(text);
+        let params: Vec<_> = params
+            .into_iter()
+            .map(|(name, value)| (to_utf16(name), to_utf16(value)))
+            .collect();
+        (to_utf16(metric_name), params).write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let (metric_name, params) = <(Utf16String, Vec<(Utf16String, Utf16String)>)>::read(loader, wire)?;
+        Ok(Self {
+            metric_name: to_utf8(&metric_name),
+            params: params
+                .iter()
+                .map(|(name, value)| (to_utf8(name), to_utf8(value)))
+                .collect(),
+        })
     }
 }

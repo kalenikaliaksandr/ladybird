@@ -23,9 +23,10 @@ use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit};
 use crate::html::message_port::MessagePort;
 use crate::service_worker::service_worker::ServiceWorker;
+use crate::snapshot::prelude::*;
 
 /// The union MessageEventSource of HTML/MessageEvent.idl, whose members the bindings convert.
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Snapshot, Trace)]
 pub(crate) enum MessageEventSource {
     WindowProxy(CppInterface),
     MessagePort(Ref<MessagePort>),
@@ -64,23 +65,31 @@ enum MessageEventOrigin {
     Null,
 }
 
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 struct MessageEventState {
+    #[snapshot("data")]
     data: StoredValue,
     #[gc(untraced)]
+    #[snapshot("origin")]
     origin: MessageEventOrigin,
     #[gc(untraced)]
+    #[snapshot("lastEventId")]
     last_event_id: Utf16String,
+    #[snapshot("source")]
     source: Option<MessageEventSource>,
+    #[snapshot("ports")]
     ports: Vec<Ref<MessagePort>>,
 }
 
 // https://html.spec.whatwg.org/multipage/comms.html#messageevent
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 #[repr(C)]
 pub(crate) struct MessageEvent {
+    #[snapshot("Event")]
     event: Event,
+    #[snapshot("MessageEvent")]
     state: GcRefCell<MessageEventState>,
+    #[snapshot("value of ports")]
     ports_arrays: WorldEntries<Object>,
 }
 
@@ -249,5 +258,48 @@ impl MessageEvent {
             MessageEventOrigin::Origin(origin) => Some(origin.clone()),
             MessageEventOrigin::String(_) | MessageEventOrigin::Null => None,
         }
+    }
+}
+
+#[derive(Snapshot)]
+enum SavedMessageEventOrigin {
+    /// A tuple origin, as its serialization.
+    #[snapshot("origin")]
+    Origin(Utf16String),
+    #[snapshot("string")]
+    String(UsvString),
+    #[snapshot("null")]
+    Null,
+}
+
+impl SnapshotField for MessageEventOrigin {
+    fn wire() -> Wire {
+        SavedMessageEventOrigin::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        let saved = match self {
+            Self::Origin(Origin::Tuple { domain: None, .. }) => {
+                let Self::Origin(origin) = self else { unreachable!() };
+                SavedMessageEventOrigin::Origin(Utf16String::from_utf8(&origin.serialize()))
+            }
+            Self::Origin(_) => return writer.refuse("a MessageEvent from an opaque origin, or one with a domain"),
+            Self::String(string) => SavedMessageEventOrigin::String(string.clone()),
+            Self::Null => SavedMessageEventOrigin::Null,
+        };
+        saved.write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        Ok(match SavedMessageEventOrigin::read(loader, wire)? {
+            SavedMessageEventOrigin::Origin(text) => {
+                let text = crate::snapshot::to_utf8(&text);
+                let url = liburl_rust::basic_parse(&text, liburl_rust::BasicParseOptions::new());
+                let origin = url.map(|url| url.origin()).filter(|origin| origin.serialize() == text);
+                Self::Origin(origin.ok_or_else(|| Refusal::damaged("an origin is none"))?)
+            }
+            SavedMessageEventOrigin::String(string) => Self::String(string),
+            SavedMessageEventOrigin::Null => Self::Null,
+        })
     }
 }

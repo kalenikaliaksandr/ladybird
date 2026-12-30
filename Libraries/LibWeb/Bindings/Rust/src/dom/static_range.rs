@@ -20,8 +20,10 @@ use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::dom_node::DomNode;
 use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
-use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::{BrandedCallContext, on_main_thread};
 use crate::dom::abstract_range::AbstractRange;
+use crate::dom::range::SavedRange;
+use crate::snapshot::prelude::*;
 
 /// The dictionary StaticRangeInit of DOM/StaticRange.idl.
 pub(crate) struct StaticRangeInit {
@@ -112,5 +114,26 @@ impl StaticRange {
             (start_container.cell(), init.start_offset),
             (end_container.cell(), init.end_offset),
         ))
+    }
+}
+
+impl SavedInterface for StaticRange {
+    type Saved = SavedRange;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self { core } = self;
+        SavedRange::of(writer.vm(), core)
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let (start, end) = saved.boundary_points();
+        Ok(Self {
+            core: new_static_range_core(on_main_thread(loader.vm()), start, end),
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
+        Ok(())
     }
 }

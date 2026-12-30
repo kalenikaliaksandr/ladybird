@@ -8,6 +8,7 @@
 //! ResizeObserverEntry, https://drafts.csswg.org/resize-observer-1/#resize-observer-entry-interface
 
 use crate::bindings::world::on_main_thread;
+use crate::snapshot::prelude::*;
 use core::ptr::NonNull;
 
 use libjs_rust::api::{MarkedVec, Trace, Vm};
@@ -25,16 +26,24 @@ use crate::bindings::world::BrandedCallContext;
 use crate::geometry::dom_rect_read_only::DOMRectReadOnly;
 
 // https://drafts.csswg.org/resize-observer-1/#resize-observer-entry-interface
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 pub(crate) struct ResizeObserverEntry {
+    #[snapshot("target")]
     target: CppCell,
     // NB: Each list of sizes holds one size.
+    #[snapshot("contentBoxSize")]
     content_box_size: Ref<ResizeObserverSize>,
+    #[snapshot("value of contentBoxSize")]
     content_box_size_arrays: WorldArrays,
+    #[snapshot("borderBoxSize")]
     border_box_size: Ref<ResizeObserverSize>,
+    #[snapshot("value of borderBoxSize")]
     border_box_size_arrays: WorldArrays,
+    #[snapshot("devicePixelContentBoxSize")]
     device_pixel_content_box_size: Ref<ResizeObserverSize>,
+    #[snapshot("value of devicePixelContentBoxSize")]
     device_pixel_content_box_size_arrays: WorldArrays,
+    #[snapshot("contentRect")]
     content_rect: Ref<DOMRectReadOnly>,
 }
 
