@@ -15,7 +15,7 @@ use libweb_webaudio::rendering::node_message::{NodeMessage, SetBufferSourceParam
 use libweb_webaudio::rendering::render_nodes::create_audio_buffer_source_render_node;
 
 use super::audio_buffer::AudioBuffer;
-use super::audio_node::{AnyAudioNode, AudioNodeDefaultOptions, AudioNodeOptions, inherits_audio_node};
+use super::audio_node::{AudioNodeDefaultOptions, AudioNodeOptions, inherits_audio_node};
 use super::audio_param::{AudioParam, AutomationRate, FixedAutomationRate};
 use super::audio_scheduled_source_node::AudioScheduledSourceNode;
 use super::base_audio_context::{AnyBaseAudioContext, AudioContextState, BaseAudioContext};
@@ -39,7 +39,7 @@ pub(crate) struct AudioBufferSourceNode {
     buffer_set: Cell<bool>,
 }
 
-inherits_audio_node!(AudioBufferSourceNode, AudioScheduledSourceNode);
+inherits_audio_node!(AudioBufferSourceNode, AudioScheduledSourceNode, playback_rate, detune);
 
 pub(crate) struct AudioBufferSourceOptions {
     pub buffer: Option<Option<Ref<AudioBuffer>>>,
@@ -257,10 +257,6 @@ impl AudioBufferSourceNode {
             loop_end: Cell::new(options.loop_end),
             buffer_set: Cell::new(false),
         });
-        node.node.set_this(AnyAudioNode::AudioBufferSourceNode(node));
-        node.node.event_target().set_owner(node);
-        node.playback_rate.set_owner(AnyAudioNode::AudioBufferSourceNode(node));
-        node.detune.set_owner(AnyAudioNode::AudioBufferSourceNode(node));
 
         node.set_buffer(cx, options.buffer.flatten())?;
 

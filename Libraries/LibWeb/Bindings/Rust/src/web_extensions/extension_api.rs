@@ -13,9 +13,10 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use ak::Utf16String;
 use ak::base64::{self, Alphabet, LastChunkHandling};
+use libjs_rust::api::native_steps::NativeClosure;
 use libjs_rust::api::{
     Array, ArrayBuffer, ArrayBufferShared, ErrorKind, MarkedVec, NativeFunction, Object, PrimitiveString, PropertyKey,
-    RawNativeFunction, ThrowCompletionOr, Trace, TypedArrayBase, TypedArrayKind, Value, Visitor, Vm, call,
+    RawNativeFunction, ThrowCompletionOr, Trace, TypedArrayBase, TypedArrayKind, Value, Vm, call,
     create_list_from_array_like,
 };
 use libweb_rust::dom::node_class::NodeClassId;
@@ -350,13 +351,6 @@ fn override_context_menu(vm: &Vm) -> ThrowCompletionOr<Value> {
 
 // Compile a tabs.onUpdated URL filter once, using the same match patterns as tabs.query().
 fn compile_tab_url_filter(vm: &Vm) -> ThrowCompletionOr<Value> {
-    struct Filter(MatchPatternSet);
-
-    // SAFETY: Match patterns contain no GC cells.
-    unsafe impl Trace for Filter {
-        fn trace(&self, _: &mut Visitor) {}
-    }
-
     let urls = create_list_from_array_like(vm, vm.argument(0), None)?;
     let mut patterns = Vec::with_capacity(urls.len());
     for &url in urls.values().iter() {
@@ -375,16 +369,7 @@ fn compile_tab_url_filter(vm: &Vm) -> ThrowCompletionOr<Value> {
             return vm.throw_completion_with_utf16_message(ErrorKind::TypeError, Utf16String::from_utf8(&error));
         }
     };
-    let matches = NativeFunction::create_anonymous(
-        vm,
-        Filter(patterns),
-        |vm, filter| {
-            let url = to_usv_string(vm, vm.argument(0))?.to_utf8();
-            let url = liburl_rust::basic_parse(&url, liburl_rust::BasicParseOptions::new());
-            Ok(Value::from_bool(url.is_some_and(|url| filter.0.matches(&url))))
-        },
-        1,
-    );
+    let matches = NativeFunction::create_anonymous_closure(vm, TabUrlFilter { patterns }, 1);
     Ok(Value::from_object(matches.upcast::<Object>()))
 }
 
@@ -649,116 +634,116 @@ pub unsafe extern "C" fn web_extensions_run_surface_script(
     let context = unsafe { CppCell::from_raw(context.as_ptr()) };
     let result = vm.run_script(record, None).and_then(|function| {
         let arguments = MarkedVec::new(vm);
-        let send = NativeFunction::create(
+        let send = NativeFunction::create_closure(
             vm,
-            context.clone(),
-            send,
+            ExtensionSend {
+                context: context.clone(),
+            },
             4,
             const { &PropertyKey::from_constant_string("send") },
             Some(realm),
             None,
-            None,
         );
         arguments.push(Value::from_object(send.upcast::<Object>()));
-        let reply = NativeFunction::create(
+        let reply = NativeFunction::create_closure(
             vm,
-            context.clone(),
-            reply,
+            ExtensionReply {
+                context: context.clone(),
+            },
             5,
             const { &PropertyKey::from_constant_string("reply") },
             Some(realm),
             None,
-            None,
         );
         arguments.push(Value::from_object(reply.upcast::<Object>()));
-        let set_handler = NativeFunction::create(
+        let set_handler = NativeFunction::create_closure(
             vm,
-            context.clone(),
-            set_handler,
+            ExtensionSetHandler {
+                context: context.clone(),
+            },
             1,
             &PropertyKey::from_utf8("setHandler"),
             Some(realm),
-            None,
             None,
         );
         arguments.push(Value::from_object(set_handler.upcast::<Object>()));
         arguments.push(Value::from_utf16_string(vm, bootstrap_json));
         arguments.push(Value::from_object(realm.global_object()));
         arguments.push(Value::from_bool(is_content_script));
-        let public_suffix = NativeFunction::create(
+        let public_suffix = NativeFunction::create_closure(
             vm,
-            context.clone(),
-            public_suffix,
+            ExtensionPublicSuffix {
+                context: context.clone(),
+            },
             3,
             &PropertyKey::from_utf8("publicSuffix"),
             Some(realm),
             None,
-            None,
         );
         arguments.push(Value::from_object(public_suffix.upcast::<Object>()));
-        let views = NativeFunction::create(
+        let views = NativeFunction::create_closure(
             vm,
-            context.clone(),
-            views,
+            ExtensionViews {
+                context: context.clone(),
+            },
             4,
             const { &PropertyKey::from_constant_string("views") },
             Some(realm),
             None,
-            None,
         );
         arguments.push(Value::from_object(views.upcast::<Object>()));
-        let control_filter = NativeFunction::create(
+        let control_filter = NativeFunction::create_closure(
             vm,
-            context.clone(),
-            control_filter,
+            ExtensionControlFilter {
+                context: context.clone(),
+            },
             3,
             &PropertyKey::from_utf8("controlFilter"),
             Some(realm),
             None,
-            None,
         );
-        let next_menu_item_id = NativeFunction::create(
+        let next_menu_item_id = NativeFunction::create_closure(
             vm,
-            context.clone(),
-            next_menu_item_id,
+            ExtensionNextMenuItemId {
+                context: context.clone(),
+            },
             0,
             &PropertyKey::from_utf8("nextMenuItemId"),
             Some(realm),
             None,
-            None,
         );
         arguments.push(Value::from_object(next_menu_item_id.upcast::<Object>()));
         arguments.push(Value::from_object(control_filter.upcast::<Object>()));
-        let encode_message = NativeFunction::create(
+        let encode_message = NativeFunction::create_closure(
             vm,
-            context.clone(),
-            encode_message,
+            ExtensionEncodeMessage {
+                context: context.clone(),
+            },
             3,
             &PropertyKey::from_utf8("encodeMessage"),
             Some(realm),
             None,
-            None,
         );
         arguments.push(Value::from_object(encode_message.upcast::<Object>()));
-        let decode_message = NativeFunction::create(
+        let decode_message = NativeFunction::create_closure(
             vm,
-            context.clone(),
-            decode_message,
+            ExtensionDecodeMessage {
+                context: context.clone(),
+            },
             1,
             &PropertyKey::from_utf8("decodeMessage"),
             Some(realm),
             None,
-            None,
         );
         arguments.push(Value::from_object(decode_message.upcast::<Object>()));
-        let target_id = NativeFunction::create(
+        let target_id = NativeFunction::create_closure(
             vm,
-            context.clone(),
-            target_id,
+            ExtensionTargetId {
+                context: context.clone(),
+            },
             2,
             &PropertyKey::from_utf8("targetId"),
             Some(realm),
-            None,
             None,
         );
         arguments.push(Value::from_object(target_id.upcast::<Object>()));
@@ -776,17 +761,8 @@ pub unsafe extern "C" fn web_extensions_run_surface_script(
             arguments.push(Value::from_object(sites.upcast::<Object>()));
         } else {
             arguments.push(Value::UNDEFINED);
-            let current_window_id = NativeFunction::create_anonymous(
-                vm,
-                context,
-                |_, context| {
-                    // SAFETY: The function keeps the context alive.
-                    Ok(Value::from_f64(
-                        unsafe { web_extensions_current_window_id(context.as_ptr()) } as f64,
-                    ))
-                },
-                0,
-            );
+            let current_window_id =
+                NativeFunction::create_anonymous_closure(vm, ExtensionCurrentWindowId { context }, 0);
             arguments.push(Value::from_object(current_window_id.upcast::<Object>()));
             arguments.push(Value::from_object(RawNativeFunction::create(
                 vm,
@@ -877,4 +853,155 @@ pub unsafe extern "C" fn web_extensions_call_handler_with_bytes(
         (),
         (kind, id, Value::NULL, Value::from_object(buffer.upcast::<Object>())),
     );
+}
+
+/// WebExtensions current_window_id.
+#[derive(Trace)]
+pub(crate) struct ExtensionCurrentWindowId {
+    context: CppCell,
+}
+
+impl NativeClosure for ExtensionCurrentWindowId {
+    fn call(&self, _: &Vm) -> ThrowCompletionOr<Value> {
+        let context = &self.context;
+        // SAFETY: The function keeps the context alive.
+        Ok(Value::from_f64(
+            unsafe { web_extensions_current_window_id(context.as_ptr()) } as f64,
+        ))
+    }
+}
+
+/// WebExtensions target_id.
+#[derive(Trace)]
+pub(crate) struct ExtensionTargetId {
+    context: CppCell,
+}
+
+impl NativeClosure for ExtensionTargetId {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        target_id(vm, &self.context)
+    }
+}
+
+/// WebExtensions decode_message.
+#[derive(Trace)]
+pub(crate) struct ExtensionDecodeMessage {
+    context: CppCell,
+}
+
+impl NativeClosure for ExtensionDecodeMessage {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        decode_message(vm, &self.context)
+    }
+}
+
+/// WebExtensions encode_message.
+#[derive(Trace)]
+pub(crate) struct ExtensionEncodeMessage {
+    context: CppCell,
+}
+
+impl NativeClosure for ExtensionEncodeMessage {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        encode_message(vm, &self.context)
+    }
+}
+
+/// WebExtensions next_menu_item_id.
+#[derive(Trace)]
+pub(crate) struct ExtensionNextMenuItemId {
+    context: CppCell,
+}
+
+impl NativeClosure for ExtensionNextMenuItemId {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        next_menu_item_id(vm, &self.context)
+    }
+}
+
+/// WebExtensions control_filter.
+#[derive(Trace)]
+pub(crate) struct ExtensionControlFilter {
+    context: CppCell,
+}
+
+impl NativeClosure for ExtensionControlFilter {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        control_filter(vm, &self.context)
+    }
+}
+
+/// WebExtensions views.
+#[derive(Trace)]
+pub(crate) struct ExtensionViews {
+    context: CppCell,
+}
+
+impl NativeClosure for ExtensionViews {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        views(vm, &self.context)
+    }
+}
+
+/// WebExtensions public_suffix.
+#[derive(Trace)]
+pub(crate) struct ExtensionPublicSuffix {
+    context: CppCell,
+}
+
+impl NativeClosure for ExtensionPublicSuffix {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        public_suffix(vm, &self.context)
+    }
+}
+
+/// WebExtensions set_handler.
+#[derive(Trace)]
+pub(crate) struct ExtensionSetHandler {
+    context: CppCell,
+}
+
+impl NativeClosure for ExtensionSetHandler {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        set_handler(vm, &self.context)
+    }
+}
+
+/// WebExtensions reply.
+#[derive(Trace)]
+pub(crate) struct ExtensionReply {
+    context: CppCell,
+}
+
+impl NativeClosure for ExtensionReply {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        reply(vm, &self.context)
+    }
+}
+
+/// WebExtensions send.
+#[derive(Trace)]
+pub(crate) struct ExtensionSend {
+    context: CppCell,
+}
+
+impl NativeClosure for ExtensionSend {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        send(vm, &self.context)
+    }
+}
+
+/// WebExtensions tabs.onUpdated/URL filter.
+#[derive(Trace)]
+pub(crate) struct TabUrlFilter {
+    #[gc(untraced)]
+    patterns: MatchPatternSet,
+}
+
+impl NativeClosure for TabUrlFilter {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        let url = to_usv_string(vm, vm.argument(0))?.to_utf8();
+        let url = liburl_rust::basic_parse(&url, liburl_rust::BasicParseOptions::new());
+        Ok(Value::from_bool(url.is_some_and(|url| self.patterns.matches(&url))))
+    }
 }

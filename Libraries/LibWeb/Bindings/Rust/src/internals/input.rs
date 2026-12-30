@@ -20,7 +20,7 @@ use libweb_rust::dom::bindings::focus;
 use libweb_rust::html::key_input::{TextEditingCommand, TextEditingCommandType};
 
 use crate::bindings::conversions::CppInterface;
-use crate::bindings::promise::{pending_steps, run_pending_steps, wait_for_all};
+use crate::bindings::promise::{WaitForAllCallbacks, pending_steps, run_pending_steps, wait_for_all};
 use crate::bindings::world::{BrandedCallContext, StoredPromise};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::document::CppDocument;
@@ -651,17 +651,26 @@ impl Internals {
             wait_for_wheel_scrolls(hosted_document, &mut |promise| promises.push(promise.raw()));
         }
         let answer = PendingAnswer::of_operation(cx, promise);
-        let resolve = |vm: &Vm, answer: PendingAnswer| answer.resolve(vm, Value::UNDEFINED);
-        wait_for_all(
-            vm,
-            answer.realm(),
-            &promises.values(),
-            answer,
-            resolve,
-            |vm, answer, _| {
-                answer.resolve(vm, Value::UNDEFINED);
-            },
-        );
+
+        wait_for_all(vm, answer.realm(), &promises.values(), WheelSettled { answer });
         Ok(())
+    }
+}
+
+/// Complete internals.wheel() when scrolling has finished.
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct WheelSettled {
+    answer: PendingAnswer,
+}
+
+impl WaitForAllCallbacks for WheelSettled {
+    fn success(&self, vm: &Vm) {
+        let Self { answer } = *self;
+        answer.resolve(vm, Value::UNDEFINED);
+    }
+
+    fn failure(&self, vm: &Vm, _: Value) {
+        let Self { answer } = *self;
+        answer.resolve(vm, Value::UNDEFINED);
     }
 }

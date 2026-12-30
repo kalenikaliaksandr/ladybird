@@ -10,6 +10,7 @@ use std::collections::HashSet;
 
 use ak::{Utf16FlyString, Utf16String};
 use indexmap::IndexMap;
+use libjs_rust::api::native_steps::{OnceSteps, PromiseSteps};
 use libjs_rust::api::{Gc, GcRefCell, MarkedVec, Realm, Trace, Vm, utf16_formatted};
 use libweb_rust::computed_style_read::computed_style_map::serialized_computed_value;
 use libweb_rust::dom::bindings::{self as dom_bindings, TreeLink};
@@ -35,9 +36,7 @@ use crate::bindings::interface::{
     Ref, Wrappable, allocate, with_temporary_execution_context, with_temporary_execution_context_and_callbacks,
 };
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
-use crate::bindings::world::{
-    self, BrandedCallContext, ReactionSteps, StoredPromise, StoredValue, Value, on_main_thread,
-};
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue, Value, on_main_thread};
 use crate::css::css_rule::RuleText;
 use crate::dom::document::CppDocument;
 use crate::dom::element::CppElement;
@@ -895,45 +894,11 @@ impl ViewTransition {
             };
 
             // 6. Let fulfillSteps be to following steps:
-            let fulfill_steps: ReactionSteps<Ref<Self>> = |cx, transition, _| {
-                let vm = cx.vm();
-                with_temporary_execution_context(transition.relevant_realm(), || {
-                    // 1. Resolve transition’s update callback done promise with undefined.
-                    transition.update_callback_done_promise.resolve(vm, ());
-
-                    // 2. Activate transition.
-                    Self::activate_view_transition(&transition, vm);
-                });
-                Ok(Value::UNDEFINED)
-            };
 
             // 7. Let rejectSteps be the following steps given reason:
-            let reject_steps: ReactionSteps<Ref<Self>> = |cx, transition, reason| {
-                let vm = cx.vm();
-                let reason = StoredValue::store(reason);
-                with_temporary_execution_context(transition.relevant_realm(), || {
-                    // 1. Reject transition’s update callback done promise with reason.
-                    transition.update_callback_done_promise.reject(vm, reason);
-
-                    // 2. If transition’s phase is "done", then return.
-                    // NOTE: This happens if transition was skipped before this point.
-                    if transition.phase() == Phase::Done {
-                        return;
-                    }
-
-                    // 3. Mark as handled transition’s ready promise.
-                    // NOTE: transition’s update callback done promise will provide the unhandledrejection. This step
-                    //       avoids a duplicate.
-                    transition.ready_promise.mark_as_handled(vm);
-
-                    // 4. Skip the view transition transition with reason.
-                    Self::skip_the_view_transition(&transition, vm, SkipReason::RejectedWith(reason));
-                });
-                Ok(Value::UNDEFINED)
-            };
 
             // 8. React to callbackPromise with fulfillSteps and rejectSteps.
-            callback_promise.react(vm, *this, Some(fulfill_steps), Some(reject_steps));
+            callback_promise.react(vm, UpdateCallbackSettled { transition: *this });
 
             // 9. To skip a transition after a timeout, the user agent may perform the following steps in parallel:
             //    1. Wait for an implementation-defined duration.
@@ -943,32 +908,7 @@ impl ViewTransition {
             CppWindowOrWorkerGlobalScope(settings).run_steps_after_a_timeout(
                 vm,
                 UPDATE_CALLBACK_TIMEOUT_IN_MILLISECONDS,
-                *this,
-                |vm, transition| {
-                    // 2. Queue a global task on the DOM manipulation task source, given transition’s relevant global
-                    //    object, to perform the following steps:
-                    queue_a_global_task(
-                        vm,
-                        transition.relevant_realm().global_object(),
-                        TaskSource::DOMManipulation,
-                        transition,
-                        |vm, transition| {
-                            // 1. If transition’s phase is "done", then return.
-                            // NOTE: This happens if transition was skipped before this point.
-                            // AD-HOC: A transition whose update callback is done in time goes on.
-                            if transition.phase() != Phase::UpdateCallbackCalled {
-                                return;
-                            }
-
-                            // 2. Skip transition with a "TimeoutError" DOMException.
-                            Self::skip_the_view_transition(
-                                &transition,
-                                vm,
-                                SkipReason::DOMException("TimeoutError", "The update callback took too long"),
-                            );
-                        },
-                    );
-                },
+                UpdateCallbackTimedOut { transition: *this },
             );
         });
     }
@@ -1045,7 +985,7 @@ impl ViewTransition {
             //       with the same reason.
             let reaction = this
                 .update_callback_done_promise
-                .upon_fulfillment(vm, (), |_, (), _| Ok(Value::UNDEFINED));
+                .upon_fulfillment(vm, SkippedTransition);
             this.finished_promise.resolve(vm, reaction);
         });
     }
@@ -1383,4 +1323,95 @@ fn has_flat_tree_ancestor_that_skips_its_contents(element: &CppElement) -> bool 
         ancestor = element.flat_tree_parent_element();
     }
     false
+}
+
+/// When the promise returned by the view transition update callback settles, https://drafts.csswg.org/css-view-transitions-1/#call-the-update-callback
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct UpdateCallbackSettled {
+    transition: Ref<ViewTransition>,
+}
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for UpdateCallbackSettled {
+    fn fulfilled(self, cx: &BrandedCallContext<'p>, _: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        let Self { transition } = self;
+        let vm = cx.vm();
+        with_temporary_execution_context(transition.relevant_realm(), || {
+            // 1. Resolve transition’s update callback done promise with undefined.
+            transition.update_callback_done_promise.resolve(vm, ());
+
+            // 2. Activate transition.
+            ViewTransition::activate_view_transition(&transition, vm);
+        });
+        Ok(Value::UNDEFINED)
+    }
+
+    fn rejected(self, cx: &BrandedCallContext<'p>, reason: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        let Self { transition } = self;
+        let vm = cx.vm();
+        let reason = StoredValue::store(reason);
+        with_temporary_execution_context(transition.relevant_realm(), || {
+            // 1. Reject transition’s update callback done promise with reason.
+            transition.update_callback_done_promise.reject(vm, reason);
+
+            // 2. If transition’s phase is "done", then return.
+            // NOTE: This happens if transition was skipped before this point.
+            if transition.phase() == Phase::Done {
+                return;
+            }
+
+            // 3. Mark as handled transition’s ready promise.
+            // NOTE: transition’s update callback done promise will provide the unhandledrejection. This step
+            //       avoids a duplicate.
+            transition.ready_promise.mark_as_handled(vm);
+
+            // 4. Skip the view transition transition with reason.
+            ViewTransition::skip_the_view_transition(&transition, vm, SkipReason::RejectedWith(reason));
+        });
+        Ok(Value::UNDEFINED)
+    }
+}
+
+/// When the update callback took too long, https://drafts.csswg.org/css-view-transitions-1/#call-the-update-callback
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct UpdateCallbackTimedOut {
+    transition: Ref<ViewTransition>,
+}
+
+impl OnceSteps for UpdateCallbackTimedOut {
+    fn run(self, vm: &Vm) {
+        let Self { transition } = self;
+        // 2. Queue a global task on the DOM manipulation task source, given transition’s relevant global object, to
+        //    perform the following steps:
+        queue_a_global_task(
+            vm,
+            transition.relevant_realm().global_object(),
+            TaskSource::DOMManipulation,
+            transition,
+            |vm, transition| {
+                // 1. If transition’s phase is "done", then return.
+                // NOTE: This happens if transition was skipped before this point.
+                // AD-HOC: A transition whose update callback is done in time goes on.
+                if transition.phase() != Phase::UpdateCallbackCalled {
+                    return;
+                }
+
+                // 2. Skip transition with a "TimeoutError" DOMException.
+                ViewTransition::skip_the_view_transition(
+                    &transition,
+                    vm,
+                    SkipReason::DOMException("TimeoutError", "The update callback took too long"),
+                );
+            },
+        );
+    }
+}
+
+/// When the update callback finishes after the view transition was skipped, https://drafts.csswg.org/css-view-transitions-1/#skip-the-view-transition
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct SkippedTransition;
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for SkippedTransition {
+    fn fulfilled(self, _: &BrandedCallContext<'p>, _: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        Ok(Value::UNDEFINED)
+    }
 }

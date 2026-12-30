@@ -10,8 +10,9 @@
 //! calls.
 
 use ak::Utf16String;
+use libjs_rust::api::native_steps::NativeClosure;
 use libjs_rust::api::{
-    ErrorKind, Gc, MarkedVec, Module, NativeFunction, Object, PropertyKey, SourceTextModule, ThrowCompletionOr,
+    ErrorKind, Gc, MarkedVec, Module, NativeFunction, Object, PropertyKey, SourceTextModule, ThrowCompletionOr, Trace,
     Utf16View, Value, Vm,
 };
 
@@ -41,14 +42,12 @@ pub(crate) fn host_get_import_meta_properties(
 
     // 4. Let steps be the following steps, given the argument specifier:
     // 5. Let resolveFunction be ! CreateBuiltinFunction(steps, 1, "resolve", « »).
-    let resolve_function = NativeFunction::create(
+    let resolve_function = NativeFunction::create_closure(
         vm,
-        module_script,
-        resolve_steps,
+        ResolveModuleSpecifier { module_script },
         1,
         const { &PropertyKey::from_constant_string("resolve") },
         Some(realm),
-        None,
         None,
     );
 
@@ -92,4 +91,16 @@ fn resolve_steps(vm: &Vm, module_script: &CppCell) -> ThrowCompletionOr<Value> {
 pub(crate) fn host_get_supported_import_attributes(_: &Vm) -> Vec<Utf16String> {
     // 1. Return « "type" ».
     vec![Utf16String::from_utf8("type")]
+}
+
+/// Resolve a module specifier relative to the script of import.meta.resolve().
+#[derive(Trace)]
+pub(crate) struct ResolveModuleSpecifier {
+    module_script: CppCell,
+}
+
+impl NativeClosure for ResolveModuleSpecifier {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        resolve_steps(vm, &self.module_script)
+    }
 }

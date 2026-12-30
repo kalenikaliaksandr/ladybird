@@ -13,6 +13,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use libjs_rust::api::NAMES;
+use libjs_rust::api::native_steps::PromiseSteps;
 use libjs_rust::api::{
     EmbedderCell, EmbedderClass, EmbedderValue, Environment, Gc, JSONObject, OwnedExecutionContext, ScriptOrModule,
     Throw, ThrowCompletionOr, Trace, Value, Vm, log_exception_if_enabled,
@@ -291,32 +292,17 @@ pub unsafe extern "C" fn web_html_run_a_classic_script_for_settled_json_result(
         return report_settled_result(on_settled, context, false, json);
     }
 
-    fn on_fulfilled(_: &BrandedCallContext<'_>, captures: (u64, usize, bool), value: Value) -> WebIdlResult<Value> {
-        let vm = Vm::of_this_thread();
-        // NB: The reaction runs as a promise job of the realm of the script, which prepared its settings object.
-        let json = json_of_result(vm, value, captures.2);
-        report_settled_result(callback_of(captures.1), captures.0, false, json);
-        Ok(Value::UNDEFINED)
-    }
-    fn on_rejected(_: &BrandedCallContext<'_>, captures: (u64, usize, bool), reason: Value) -> WebIdlResult<Value> {
-        let message = message_of_thrown_value(Vm::of_this_thread(), reason);
-        report_settled_result(callback_of(captures.1), captures.0, true, message);
-        Ok(Value::UNDEFINED)
-    }
-    fn callback_of(address: usize) -> OnResultSettled {
-        // SAFETY: The address is that of the callback that run_a_classic_script_for_settled_json_result() was given.
-        unsafe { core::mem::transmute::<usize, OnResultSettled>(address) }
-    }
-
     let realm = state.realm(&settings);
     with_temporary_execution_context_and_callbacks(realm, || {
         let promise = create_resolved_promise(vm, realm, value);
         react_to_promise(
             vm,
             promise,
-            (context, on_settled as usize, clone_result),
-            Some(on_fulfilled),
-            Some(on_rejected),
+            InjectedScriptSettled {
+                context,
+                on_settled,
+                clone_result,
+            },
         );
     });
     // NB: A promise that settled already gets its reaction in the next microtask checkpoint, which comes now rather
@@ -403,7 +389,7 @@ pub(crate) fn run_a_module_script(vm: &Vm, script: NonNull<c_void>, prevent_erro
         let script = SCRIPT_TO_REPORT_FOR_CLASS
             .allocate(vm, |_| ScriptToReportFor(unsafe { CppCell::from_raw(script.as_ptr()) }));
         with_temporary_execution_context_and_callbacks(realm, || {
-            upon_rejection(vm, evaluation_promise, script, report_rejection_for_script);
+            upon_rejection(vm, evaluation_promise, ModuleEvaluated { script });
         });
     }
 
@@ -442,4 +428,41 @@ fn report_rejection_for_script(
 pub extern "C" fn web_html_run_a_module_script(script: NonNull<c_void>, prevent_error_reporting: bool) -> *mut c_void {
     let vm = Vm::of_this_thread();
     run_a_module_script(vm, script, prevent_error_reporting).as_ptr().cast()
+}
+
+/// Report the result of the injected script when its promise settles.
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct InjectedScriptSettled {
+    context: u64,
+    #[gc(untraced)]
+    on_settled: OnResultSettled,
+    clone_result: bool,
+}
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, Value, Exception> for InjectedScriptSettled {
+    fn fulfilled(self, _: &BrandedCallContext<'p>, value: Value) -> WebIdlResult<Value> {
+        let vm = Vm::of_this_thread();
+        // NB: The reaction runs as a promise job of the realm of the script, which prepared its settings object.
+        let json = json_of_result(vm, value, self.clone_result);
+        report_settled_result(self.on_settled, self.context, false, json);
+        Ok(Value::UNDEFINED)
+    }
+
+    fn rejected(self, _: &BrandedCallContext<'p>, reason: Value) -> WebIdlResult<Value> {
+        let message = message_of_thrown_value(Vm::of_this_thread(), reason);
+        report_settled_result(self.on_settled, self.context, true, message);
+        Ok(Value::UNDEFINED)
+    }
+}
+
+/// When evaluationPromise settles during the steps to run a module script, https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct ModuleEvaluated {
+    script: Gc<EmbedderCell<ScriptToReportFor>>,
+}
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, Value, Exception> for ModuleEvaluated {
+    fn rejected(self, cx: &BrandedCallContext<'p>, reason: Value) -> WebIdlResult<Value> {
+        report_rejection_for_script(cx, self.script, reason)
+    }
 }

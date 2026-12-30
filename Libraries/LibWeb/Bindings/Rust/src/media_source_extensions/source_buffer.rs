@@ -409,6 +409,11 @@ pub(crate) struct SourceBuffer {
 }
 
 impl Wrappable for SourceBuffer {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.event_target.set_owner(this);
+        this.this.set(Some(this));
+    }
+
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         Some(self.media_source.realm())
     }
@@ -464,8 +469,6 @@ impl SourceBuffer {
             video_tracks: VideoTrackList::create(vm, None),
             text_tracks: TextTrackList::create(vm, None),
         });
-        source_buffer.event_target.set_owner(source_buffer);
-        source_buffer.this.set(Some(source_buffer));
         // The SourceBuffer clears the engine's callbacks, which refer to it, before it dies.
         let engine = SourceBufferEngine::create(media_source.media_element(), cell_into_abi(source_buffer));
         let _ = source_buffer.engine.set(engine);

@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <AK/StringView.h>
 #include <LibGC/Cell.h>
 #include <LibGC/Function.h>
 #include <LibGC/Ptr.h>
@@ -57,7 +58,7 @@ WEB_API void reject_promise(Promise const&, GC::Ref<DOMException>);
 WEB_API void reject_promise(Promise const&, SimpleException);
 // NB: The steps take neither the value nor the reason, and return nothing, so the promise this returns is fulfilled
 //     with undefined.
-WEB_API GC::Ref<Promise> react_to_promise(Promise const&, GC::Ref<GC::Function<void()>> on_fulfilled_steps, GC::Ref<GC::Function<void()>> on_rejected_steps);
+WEB_API GC::Ref<Promise> react_to_promise(Promise const&, StringView owner, GC::Ref<GC::Function<void()>> on_fulfilled_steps, GC::Ref<GC::Function<void()>> on_rejected_steps);
 WEB_API void mark_promise_as_handled(Promise const&);
 WEB_API PromiseState promise_state(Promise const&);
 

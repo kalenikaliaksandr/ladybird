@@ -11,23 +11,24 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
+use libjs_rust::api::native_steps::PromiseSteps;
 use libjs_rust::api::{
     EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, Gc, Object, PromiseState, Realm, Trace, Value, Vm,
 };
 
 use libweb_rust::dom::promise::{PromiseHooks, PromiseRef};
 
-use crate::bindings::WebIdlResult;
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
 use crate::bindings::interface::InterfaceCell;
 use crate::bindings::promise::{
-    ReactionSteps, WebIdlPromise, create_promise, create_resolved_promise, mark_promise_as_handled, promise_from_abi,
-    promise_object, promise_realm, react_to_promise, reject_promise, resolve_promise,
+    WebIdlPromise, create_promise, create_resolved_promise, mark_promise_as_handled, promise_from_abi, promise_object,
+    promise_realm, react_to_promise, reject_promise, resolve_promise,
 };
 use crate::bindings::world::{BrandedCallContext, StoredPromise, with_call_context};
 use crate::bindings::wrapper::wrap_rust_interface_object;
+use crate::bindings::{Exception, WebIdlResult};
 use crate::webidl::dom_exception::{AnyDOMException, web_dom_exception_create};
 
 unsafe extern "C" {
@@ -236,6 +237,8 @@ pub extern "C" fn web_webidl_reject_promise_with_simple_exception(
 /// The GC::Function<void()>s of C++ that a reaction performs upon fulfillment and upon rejection of a promise.
 #[derive(Trace)]
 struct CppSettlementSteps {
+    #[gc(untraced)]
+    owner: String,
     on_fulfilled: CppCell,
     on_rejected: CppCell,
 }
@@ -272,6 +275,7 @@ fn run_settlement_steps_upon_rejection(
 #[unsafe(no_mangle)]
 pub extern "C" fn web_webidl_react_to_promise_with_undefined(
     promise: *mut c_void,
+    owner: ak::Span<'_, u8>,
     on_fulfilled: NonNull<c_void>,
     on_rejected: NonNull<c_void>,
 ) -> *mut c_void {
@@ -279,18 +283,13 @@ pub extern "C" fn web_webidl_react_to_promise_with_undefined(
     // SAFETY: C++ lends a live promise.
     let promise = unsafe { promise_from_abi(promise) };
     let steps = CPP_SETTLEMENT_STEPS_CLASS.allocate(vm, |_| CppSettlementSteps {
+        owner: String::from_utf8_lossy(owner.as_slice()).into_owned(),
         // SAFETY: C++ lends live steps.
         on_fulfilled: unsafe { CppCell::from_raw(on_fulfilled.as_ptr()) },
         // SAFETY: C++ lends live steps.
         on_rejected: unsafe { CppCell::from_raw(on_rejected.as_ptr()) },
     });
-    promise_into_abi(react_to_promise(
-        vm,
-        promise,
-        steps,
-        Some(run_settlement_steps_upon_fulfillment as ReactionSteps<_>),
-        Some(run_settlement_steps_upon_rejection as ReactionSteps<_>),
-    ))
+    promise_into_abi(react_to_promise(vm, promise, CppPromiseSettled { steps }))
 }
 
 /// The [[PromiseState]] of the [[Promise]] of the promise, for C++, as a WebIDL::PromiseState: 0 for "pending", 1 for
@@ -338,13 +337,7 @@ pub(crate) fn react_to_promise_with_callbacks(
         on_fulfilled,
         on_rejected,
     });
-    react_to_promise(
-        vm,
-        promise,
-        callbacks,
-        Some(invoke_on_fulfilled_callback),
-        Some(invoke_on_rejected_callback),
-    );
+    react_to_promise(vm, promise, UserMediaSettled { callbacks });
 }
 
 #[expect(clippy::unnecessary_wraps, reason = "reaction steps can throw")]
@@ -365,4 +358,41 @@ fn invoke_on_rejected_callback(
 ) -> WebIdlResult<Value> {
     callbacks.on_rejected.invoke_and_report(cx.vm(), (), (reason,));
     Ok(Value::UNDEFINED)
+}
+
+/// Run the C++ steps upon fulfillment or rejection, https://webidl.spec.whatwg.org/#dfn-perform-steps-once-promise-is-settled
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct CppPromiseSettled {
+    steps: Gc<EmbedderCell<CppSettlementSteps>>,
+}
+impl CppPromiseSettled {
+    pub(crate) fn cpp_owner(&self) -> &str {
+        &self.steps.owner
+    }
+}
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, Value, Exception> for CppPromiseSettled {
+    fn fulfilled(self, cx: &BrandedCallContext<'p>, value: Value) -> WebIdlResult<Value> {
+        run_settlement_steps_upon_fulfillment(cx, self.steps, value)
+    }
+
+    fn rejected(self, cx: &BrandedCallContext<'p>, reason: Value) -> WebIdlResult<Value> {
+        run_settlement_steps_upon_rejection(cx, self.steps, reason)
+    }
+}
+
+/// Invoke the success or error callback of getUserMedia(), https://webidl.spec.whatwg.org/#dfn-perform-steps-once-promise-is-settled
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct UserMediaSettled {
+    callbacks: Gc<EmbedderCell<PromiseReactionCallbacks>>,
+}
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, Value, Exception> for UserMediaSettled {
+    fn fulfilled(self, cx: &BrandedCallContext<'p>, value: Value) -> WebIdlResult<Value> {
+        invoke_on_fulfilled_callback(cx, self.callbacks, value)
+    }
+
+    fn rejected(self, cx: &BrandedCallContext<'p>, reason: Value) -> WebIdlResult<Value> {
+        invoke_on_rejected_callback(cx, self.callbacks, reason)
+    }
 }

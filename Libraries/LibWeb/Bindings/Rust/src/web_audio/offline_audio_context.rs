@@ -59,6 +59,12 @@ pub(crate) struct OfflineAudioContext {
 inherits!(OfflineAudioContext, BaseAudioContext, context);
 
 impl Wrappable for OfflineAudioContext {
+    fn created(this: Ref<Self>, vm: &Vm) {
+        this.context
+            .initialize(vm, AnyBaseAudioContext::OfflineAudioContext(this));
+        this.context.event_target().set_owner(this);
+    }
+
     const TRACED_ON_OWNER_THREAD_ONLY: bool = true;
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.context.cpp_parent()
@@ -128,9 +134,6 @@ impl OfflineAudioContext {
             renderer: RefCell::new(None),
             suspend_promises: GcRefCell::new(Vec::new()),
         });
-        c.context
-            .initialize(cx.vm(), AnyBaseAudioContext::OfflineAudioContext(c));
-        c.context.event_target().set_owner(c);
         c.context.listener.set(Some(AudioListener::create(
             cx.vm(),
             AnyBaseAudioContext::OfflineAudioContext(c),

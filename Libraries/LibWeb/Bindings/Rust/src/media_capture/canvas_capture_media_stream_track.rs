@@ -34,6 +34,10 @@ pub(crate) struct CanvasCaptureMediaStreamTrack {
 inherits!(CanvasCaptureMediaStreamTrack, MediaStreamTrack, track);
 
 impl Wrappable for CanvasCaptureMediaStreamTrack {
+    fn created(this: Ref<Self>, _: &Vm) {
+        AnyMediaStreamTrack::CanvasCaptureMediaStreamTrack(this).initialize();
+    }
+
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.track.cpp_parent()
     }
@@ -41,12 +45,10 @@ impl Wrappable for CanvasCaptureMediaStreamTrack {
 
 impl CanvasCaptureMediaStreamTrack {
     pub(super) fn create(vm: &Vm, canvas: DomNode, label: Utf16String, muted: bool) -> Ref<Self> {
-        let track = allocate(vm, |_| Self {
+        allocate(vm, |_| Self {
             track: MediaStreamTrack::new(MediaStreamTrackKind::Video, label, muted),
             canvas,
-        });
-        AnyMediaStreamTrack::CanvasCaptureMediaStreamTrack(track).initialize();
-        track
+        })
     }
 
     pub(super) fn canvas_value(&self) -> DomNode {

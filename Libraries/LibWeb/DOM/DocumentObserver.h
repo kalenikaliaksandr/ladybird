@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/ByteString.h>
 #include <LibGC/Cell.h>
 #include <LibGC/Function.h>
 #include <LibGC/Ptr.h>
@@ -21,7 +22,9 @@ class WEB_API DocumentObserver final : public GC::Cell {
     GC_DECLARE_ALLOCATOR(DocumentObserver);
 
 public:
-    static GC::Ref<DocumentObserver> create(Document&);
+    static GC::Ref<DocumentObserver> create(Document&, StringView owner);
+
+    StringView owner() const { return m_owner.view(); }
 
     [[nodiscard]] GC::Ptr<GC::Function<void()>> document_became_inactive() const { return m_document_became_inactive; }
     void set_document_became_inactive(GC::Ptr<GC::Function<void()>>);
@@ -38,11 +41,13 @@ public:
     GC::Ref<Document> document() { return m_document; }
 
 private:
-    explicit DocumentObserver(Document&);
+    DocumentObserver(Document&, StringView owner);
 
     virtual void visit_edges(GC::Cell::Visitor&) override;
 
     GC::Ref<Document> m_document;
+    ByteString m_owner;
+    GC::Ptr<GC::Function<void()>> m_document_became_active;
     GC::Ptr<GC::Function<void()>> m_document_became_inactive;
     GC::Ptr<GC::Function<void()>> m_document_completely_loaded;
     GC::Ptr<GC::Function<void(HTML::DocumentReadyState)>> m_document_readiness_observer;

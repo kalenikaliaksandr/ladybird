@@ -12,7 +12,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{RecordedCell, Trace};
+use libjs_rust::api::{RecordedCell, Trace, Vm};
 
 use super::speech_grammar_list::SpeechGrammarList;
 use super::speech_recognition_error_event::{
@@ -48,6 +48,10 @@ pub(crate) struct SpeechRecognition {
 }
 
 impl Wrappable for SpeechRecognition {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.event_target.set_owner(this);
+    }
+
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
     }
@@ -69,7 +73,6 @@ impl SpeechRecognition {
             interim_results: Cell::new(false),
             max_alternatives: Cell::new(1),
         });
-        recognition.event_target.set_owner(recognition);
         Ok(recognition)
     }
 

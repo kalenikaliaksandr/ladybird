@@ -13,13 +13,13 @@ use core::ptr::NonNull;
 use std::rc::Rc;
 
 use ak::{Utf16String, Utf16StringUnits};
+use libjs_rust::api::native_steps::PromiseSteps;
 use libjs_rust::api::{
     ArrayBuffer, ArrayBufferShared, Gc, MarkedVec, Object, Realm, ThrowCompletionOr, Trace, TypedArrayKind, Value, Vm,
     create_typed_array_on_buffer,
 };
 
 use super::file::File;
-use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::{BufferSource, ToJs, UsvString};
 use crate::bindings::environment_settings_object::settings_object_of_realm;
 use crate::bindings::interface::{
@@ -28,6 +28,7 @@ use crate::bindings::interface::{
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, ToWorldValue, with_call_context};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::encoding::text_decoder_stream::TextDecoderStream;
 use crate::encoding::utf8;
 use crate::streams::algorithms::{CancelAlgorithm, PullAlgorithm};
@@ -659,25 +660,12 @@ impl Blob {
 
     // https://w3c.github.io/FileAPI/#dom-blob-text
     pub(crate) fn text<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Promise<'w>> {
-        Ok(self.read_all_bytes_then(cx, |cx, (), bytes| {
-            // NB: UTF-8 decode the bytes.
-            let bytes = array_buffer_of(bytes.raw());
-            // SAFETY: Decoding the bytes neither runs script nor allocates a cell.
-            let text = unsafe { BufferSource::ArrayBuffer(bytes).with_bytes(utf8::decode_for_js) }?;
-            Ok(text.to_js(cx)?.to_world_value(cx))
-        }))
+        Ok(self.read_all_bytes_then(cx, BlobText))
     }
 
     // https://w3c.github.io/FileAPI/#dom-blob-arraybuffer
     pub(crate) fn array_buffer<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Promise<'w>> {
-        Ok(self.read_all_bytes_then(cx, |cx, (), bytes| {
-            // NB: Return a new ArrayBuffer of the bytes.
-            let bytes = array_buffer_of(bytes.raw());
-            // SAFETY: Copying the bytes neither runs script nor allocates a cell.
-            let copy = unsafe { BufferSource::ArrayBuffer(bytes).with_bytes(<[u8]>::to_vec) };
-            let copy = ArrayBuffer::create_from_bytes(cx.vm(), cx.realm(), &copy, ArrayBufferShared::No);
-            Ok(Value::from_object(copy.upcast::<Object>()).to_world_value(cx))
-        }))
+        Ok(self.read_all_bytes_then(cx, BlobArrayBuffer))
     }
 
     // https://w3c.github.io/FileAPI/#dom-blob-textstream
@@ -703,18 +691,7 @@ impl Blob {
 
     // https://w3c.github.io/FileAPI/#dom-blob-bytes
     pub(crate) fn bytes<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Promise<'w>> {
-        Ok(self.read_all_bytes_then(cx, |cx, (), bytes| {
-            // NB: Return a new Uint8Array over the bytes.
-            let bytes = array_buffer_of(bytes.raw());
-            let typed_array = create_typed_array_on_buffer(
-                cx.vm(),
-                cx.realm(),
-                TypedArrayKind::Uint8Array,
-                bytes.byte_length(),
-                bytes,
-            );
-            Ok(Value::from_object(typed_array.upcast::<Object>()).to_world_value(cx))
-        }))
+        Ok(self.read_all_bytes_then(cx, BlobBytes))
     }
 
     /// Reads all bytes of a new stream of the blob, and returns the promise of transforming the promise of reading
@@ -722,7 +699,7 @@ impl Blob {
     fn read_all_bytes_then<'w>(
         &self,
         cx: &BrandedCallContext<'w>,
-        handler: world::ReactionSteps<()>,
+        handler: impl world::WorldPromiseSteps,
     ) -> world::Promise<'w> {
         let (vm, realm) = (cx.vm(), cx.realm());
 
@@ -738,7 +715,7 @@ impl Blob {
         //     reader and the promise of reading are of the realm of the call, so the handler runs in that realm and
         //     creates the result there, and the promise that this returns is of the world of the call.
         let promise = ReadableStreamDefaultReader::read_all_bytes_deprecated(vm, reader);
-        promise.react(vm, (), Some(handler), None).load(cx)
+        promise.upon_fulfillment(vm, handler).load(cx)
     }
 
     pub(crate) fn serialize(&self, serialized: &mut SerializationWriter) {
@@ -811,5 +788,53 @@ impl Serializable for Blob {
 
     fn deserialization_steps(_: &BrandedCallContext<'_>, serialized: &mut SerializationReader) -> WebIdlResult<Self> {
         Self::deserialize(serialized)
+    }
+}
+
+/// Upon fulfillment of the promise to read all bytes, UTF-8 decode the bytes, https://w3c.github.io/FileAPI/#dom-blob-text
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct BlobText;
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for BlobText {
+    fn fulfilled(self, cx: &BrandedCallContext<'p>, bytes: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        // NB: UTF-8 decode the bytes.
+        let bytes = array_buffer_of(bytes.raw());
+        // SAFETY: Decoding the bytes neither runs script nor allocates a cell.
+        let text = unsafe { BufferSource::ArrayBuffer(bytes).with_bytes(utf8::decode_for_js) }?;
+        Ok(text.to_js(cx)?.to_world_value(cx))
+    }
+}
+
+/// Upon fulfillment of the promise to read all bytes, return a new ArrayBuffer of the bytes, https://w3c.github.io/FileAPI/#dom-blob-arraybuffer
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct BlobArrayBuffer;
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for BlobArrayBuffer {
+    fn fulfilled(self, cx: &BrandedCallContext<'p>, bytes: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        // NB: Return a new ArrayBuffer of the bytes.
+        let bytes = array_buffer_of(bytes.raw());
+        // SAFETY: Copying the bytes neither runs script nor allocates a cell.
+        let copy = unsafe { BufferSource::ArrayBuffer(bytes).with_bytes(<[u8]>::to_vec) };
+        let copy = ArrayBuffer::create_from_bytes(cx.vm(), cx.realm(), &copy, ArrayBufferShared::No);
+        Ok(Value::from_object(copy.upcast::<Object>()).to_world_value(cx))
+    }
+}
+
+/// Upon fulfillment of the promise to read all bytes, return a new Uint8Array over the bytes, https://w3c.github.io/FileAPI/#dom-blob-bytes
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct BlobBytes;
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for BlobBytes {
+    fn fulfilled(self, cx: &BrandedCallContext<'p>, bytes: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        // NB: Return a new Uint8Array over the bytes.
+        let bytes = array_buffer_of(bytes.raw());
+        let typed_array = create_typed_array_on_buffer(
+            cx.vm(),
+            cx.realm(),
+            TypedArrayKind::Uint8Array,
+            bytes.byte_length(),
+            bytes,
+        );
+        Ok(Value::from_object(typed_array.upcast::<Object>()).to_world_value(cx))
     }
 }

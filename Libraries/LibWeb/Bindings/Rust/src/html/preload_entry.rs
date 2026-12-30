@@ -323,7 +323,7 @@ impl MapOfPreloadedResources {
         }
         let timer = this.unused_entries_timer.borrow().clone();
         let timer = timer.unwrap_or_else(|| {
-            let timer = CppTimer::create_restartable(this, Self::drop_unused_entries);
+            let timer = CppTimer::create_restartable(UnusedPreloads { resources: this });
             this.unused_entries_timer.borrow_mut(vm).replace(timer.clone());
             timer
         });
@@ -559,4 +559,16 @@ pub(crate) fn translate_a_preload_destination(destination: &Utf16String) -> Opti
     .into_iter()
     .find(|(keyword, _)| *destination == *keyword)
     .map(|(_, destination)| Some(destination))
+}
+
+/// Discard unused entries in the map of preloaded resources, https://html.spec.whatwg.org/multipage/links.html#map-of-preloaded-resources
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct UnusedPreloads {
+    resources: Gc<EmbedderCell<MapOfPreloadedResources>>,
+}
+
+impl libjs_rust::api::native_steps::OnceSteps for UnusedPreloads {
+    fn run(self, vm: &Vm) {
+        MapOfPreloadedResources::drop_unused_entries(vm, self.resources);
+    }
 }

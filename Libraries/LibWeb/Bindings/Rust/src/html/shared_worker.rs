@@ -13,7 +13,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, GcRefCell, Realm, Trace};
+use libjs_rust::api::{Gc, GcRefCell, Realm, Trace, Vm};
 use liburl_rust::RustUrl;
 
 use crate::bindings::Exception;
@@ -55,6 +55,10 @@ pub(crate) struct SharedWorker {
 }
 
 impl Wrappable for SharedWorker {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.event_target.set_owner(this);
+    }
+
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         Some(self.realm)
     }
@@ -124,7 +128,6 @@ impl SharedWorker {
             port: outside_port,
             agent: GcRefCell::new(None),
         });
-        worker.event_target.set_owner(worker);
 
         // 11. Enqueue the following steps to the shared worker manager:
         // NB: The actual shared worker manager is owned by the UI process. It will either start a new worker agent or

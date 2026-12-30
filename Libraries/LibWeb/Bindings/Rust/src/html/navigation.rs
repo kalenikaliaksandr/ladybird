@@ -42,7 +42,9 @@ use crate::bindings::interface::{
     InterfaceCell, Ref, Wrappable, allocate, cell_into_abi, with_temporary_execution_context,
     with_temporary_execution_context_and_callbacks, wrap,
 };
-use crate::bindings::promise::{TaskSource, create_promise, exception_value, queue_a_global_task, wait_for_all};
+use crate::bindings::promise::{
+    TaskSource, WaitForAllCallbacks, create_promise, exception_value, queue_a_global_task, wait_for_all,
+};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::on_main_thread;
 use crate::bindings::world::with_call_context;
@@ -261,6 +263,10 @@ pub(crate) struct Navigation {
 }
 
 impl Wrappable for Navigation {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.event_target.set_owner(this);
+    }
+
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         Some(self.window.realm())
     }
@@ -306,7 +312,7 @@ pub(crate) fn structured_serialize_session_history_state(
 
 impl Navigation {
     pub(crate) fn create(vm: &Vm, window: CppWindow) -> Ref<Self> {
-        let navigation = allocate(vm, |_| Self {
+        allocate(vm, |_| Self {
             event_target: CppEventTarget::new(),
             window,
             entry_list: GcRefCell::new(Vec::new()),
@@ -319,9 +325,7 @@ impl Navigation {
             ongoing_api_method_tracker: RecordedCell::new(None),
             upcoming_traverse_api_method_trackers: GcRefCell::new(HashMap::new()),
             was_initial_about_blank_opened: Cell::new(false),
-        });
-        navigation.event_target.set_owner(navigation);
-        navigation
+        })
     }
 
     fn realm(&self) -> Gc<Realm> {
@@ -1275,51 +1279,10 @@ impl Navigation {
             vm,
             realm,
             &promises_list.values(),
-            (self.this(vm), event, api_method_tracker),
-            |vm, (navigation, event, api_method_tracker)| {
-                // 1. If event's relevant global object's associated Document is not fully active, then abort these
-                //    steps.
-                if !event.window().associated_document().is_fully_active() {
-                    return;
-                }
-
-                // 2. If event's abort controller's signal is aborted, then abort these steps.
-                if event.abort_controller_signal_is_aborted() {
-                    return;
-                }
-
-                // 3. Assert: event equals navigation's ongoing navigate event.
-                assert!(navigation.ongoing_navigate_event.get() == Some(event));
-
-                // 4. Set navigation's ongoing navigate event to null.
-                navigation.ongoing_navigate_event.set(None);
-
-                // 6. If apiMethodTracker is non-null, then resolve the finished promise for apiMethodTracker.
-                // AD-HOC: This runs before finishing the event, since resetting the focus can start a new navigation
-                //         from a blur handler, and its inner navigate event firing algorithm asserts that no API method
-                //         tracker is ongoing.
-                if let Some(api_method_tracker) = api_method_tracker {
-                    navigation.resolve_the_finished_promise(vm, api_method_tracker);
-                }
-
-                // 5. Finish event given true.
-                event.finish(vm, true);
-
-                // 7. Fire an event named navigatesuccess at navigation.
-                let navigatesuccess = Event::create("navigatesuccess", false, false, false);
-                navigation.event_target.dispatch_event(navigatesuccess);
-
-                // 8. If navigation's transition is not null, then resolve navigation's transition's finished promise with undefined.
-                if let Some(transition) = navigation.transition.get() {
-                    transition.finished_promise().resolve(vm, ());
-                }
-
-                // 9. Set navigation's transition to null.
-                navigation.transition.set(None);
-            },
-            // and the following failure step given reason: process navigate event handler failure given event and reason.
-            |vm, (navigation, event, _), reason| {
-                navigation.process_navigate_event_handler_failure(vm, event, reason);
+            InterceptHandlersSettled {
+                navigation: self.this(vm),
+                event,
+                api_method_tracker,
             },
         );
     }
@@ -1654,12 +1617,10 @@ impl Navigation {
                     vm,
                     realm,
                     &precommit_promises_list.values(),
-                    (self.this(vm), event, api_method_tracker),
-                    |vm, (navigation, event, api_method_tracker)| {
-                        navigation.commit_a_navigate_event(vm, event, api_method_tracker);
-                    },
-                    |vm, (navigation, event, _), reason| {
-                        navigation.process_navigate_event_handler_failure(vm, event, reason);
+                    PrecommitHandlersSettled {
+                        navigation: self.this(vm),
+                        event,
+                        api_method_tracker,
                     },
                 );
             });
@@ -2437,5 +2398,99 @@ pub extern "C" fn web_rust_navigation_traversal_completed(
             "SecurityError",
             "Navigation disallowed from this origin",
         );
+    }
+}
+
+/// When all the promises returned by the navigate event’s intercept handlers settle, https://html.spec.whatwg.org/multipage/nav-history-apis.html#navigate-event-intercept-commit-handler-steps
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct InterceptHandlersSettled {
+    navigation: Ref<Navigation>,
+    event: Ref<NavigateEvent>,
+    api_method_tracker: Option<TrackerRef>,
+}
+
+impl WaitForAllCallbacks for InterceptHandlersSettled {
+    fn success(&self, vm: &Vm) {
+        let Self {
+            navigation,
+            event,
+            api_method_tracker,
+        } = *self;
+        // 1. If event's relevant global object's associated Document is not fully active, then abort these
+        //    steps.
+        if !event.window().associated_document().is_fully_active() {
+            return;
+        }
+
+        // 2. If event's abort controller's signal is aborted, then abort these steps.
+        if event.abort_controller_signal_is_aborted() {
+            return;
+        }
+
+        // 3. Assert: event equals navigation's ongoing navigate event.
+        assert!(navigation.ongoing_navigate_event.get() == Some(event));
+
+        // 4. Set navigation's ongoing navigate event to null.
+        navigation.ongoing_navigate_event.set(None);
+
+        // 6. If apiMethodTracker is non-null, then resolve the finished promise for apiMethodTracker.
+        // AD-HOC: This runs before finishing the event, since resetting the focus can start a new navigation
+        //         from a blur handler, and its inner navigate event firing algorithm asserts that no API method
+        //         tracker is ongoing.
+        if let Some(api_method_tracker) = api_method_tracker {
+            navigation.resolve_the_finished_promise(vm, api_method_tracker);
+        }
+
+        // 5. Finish event given true.
+        event.finish(vm, true);
+
+        // 7. Fire an event named navigatesuccess at navigation.
+        let navigatesuccess = Event::create("navigatesuccess", false, false, false);
+        navigation.event_target.dispatch_event(navigatesuccess);
+
+        // 8. If navigation's transition is not null, then resolve navigation's transition's finished promise with undefined.
+        if let Some(transition) = navigation.transition.get() {
+            transition.finished_promise().resolve(vm, ());
+        }
+
+        // 9. Set navigation's transition to null.
+        navigation.transition.set(None);
+    }
+    // and the following failure step given reason: process navigate event handler failure given event and reason.
+    fn failure(&self, vm: &Vm, reason: Value) {
+        let Self {
+            navigation,
+            event,
+            api_method_tracker: _,
+        } = *self;
+        navigation.process_navigate_event_handler_failure(vm, event, reason);
+    }
+}
+
+/// When all the promises returned by the navigate event’s precommit handlers settle.
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct PrecommitHandlersSettled {
+    navigation: Ref<Navigation>,
+    event: Ref<NavigateEvent>,
+    api_method_tracker: Option<TrackerRef>,
+}
+
+impl WaitForAllCallbacks for PrecommitHandlersSettled {
+    fn success(&self, vm: &Vm) {
+        let Self {
+            navigation,
+            event,
+            api_method_tracker,
+        } = *self;
+        navigation.commit_a_navigate_event(vm, event, api_method_tracker);
+    }
+
+    fn failure(&self, vm: &Vm, reason: Value) {
+        let Self {
+            navigation,
+            event,
+            api_method_tracker: _,
+        } = *self;
+        navigation.process_navigate_event_handler_failure(vm, event, reason);
     }
 }

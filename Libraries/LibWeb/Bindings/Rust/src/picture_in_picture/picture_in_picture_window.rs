@@ -44,6 +44,10 @@ pub(crate) struct PictureInPictureWindow {
 }
 
 impl Wrappable for PictureInPictureWindow {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.event_target.set_owner(this);
+    }
+
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         // NB: The relevant global object is the Window of the video's node document, if it has one.
         document_of(Vm::of_this_thread(), self.video.cell())
@@ -59,15 +63,13 @@ impl Wrappable for PictureInPictureWindow {
 impl PictureInPictureWindow {
     pub(super) fn create(vm: &Vm, video: DomNode, size: IntSize, traversable: CppNavigable) -> Ref<Self> {
         // When instantiated, an instance of PictureInPictureWindow has its state set to opened.
-        let object = allocate(vm, |_| PictureInPictureWindow {
+        allocate(vm, |_| PictureInPictureWindow {
             event_target: CppEventTarget::new(),
             video,
             traversable,
             size: Cell::new(size),
             state: Cell::new(State::Opened),
-        });
-        object.event_target.set_owner(object);
-        object
+        })
     }
 
     pub(super) fn video(&self) -> DomNode {

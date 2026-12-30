@@ -148,6 +148,11 @@ pub(crate) struct TextTrack {
 }
 
 impl Wrappable for TextTrack {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.this.set(Some(this));
+        this.event_target.set_owner(this);
+    }
+
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
     }
@@ -195,7 +200,7 @@ fn cue_order_precedes(a: &AnyTextTrackCue, b: &AnyTextTrackCue) -> bool {
 
 impl TextTrack {
     pub(crate) fn create(vm: &Vm, track_element: Option<CppCell>) -> Ref<TextTrack> {
-        let track = allocate(vm, |_| TextTrack {
+        allocate(vm, |_| TextTrack {
             event_target: CppEventTarget::new(),
             this: RecordedCell::new(None),
             kind: Cell::new(TextTrackKind::Subtitles),
@@ -221,10 +226,7 @@ impl TextTrack {
             fetch_src_generation: Cell::new(0),
             aborted_src_generation: Cell::new(None),
             awaiting_stable_state: Cell::new(false),
-        });
-        track.this.set(Some(track));
-        track.event_target.set_owner(track);
-        track
+        })
     }
 
     fn this(&self) -> Ref<TextTrack> {

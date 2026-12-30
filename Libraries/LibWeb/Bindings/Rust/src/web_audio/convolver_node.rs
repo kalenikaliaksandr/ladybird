@@ -17,9 +17,7 @@ use libweb_webaudio::rendering::node_message::{NodeMessage, SetConvolverKernel};
 use libweb_webaudio::rendering::render_nodes::create_convolver_render_node;
 
 use super::audio_buffer::AudioBuffer;
-use super::audio_node::{
-    AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, inherits_audio_node,
-};
+use super::audio_node::{AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, inherits_audio_node};
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
 use crate::bindings::interface::{Ref, allocate};
 use crate::bindings::world::BrandedCallContext;
@@ -59,8 +57,6 @@ impl ConvolverNode {
             buffer: RecordedCell::new(None),
             normalize: Cell::new(!options.disable_normalization),
         });
-        node.node.set_this(AnyAudioNode::ConvolverNode(node));
-        node.node.event_target().set_owner(node);
         node.node.queue_render_node_creation(create_convolver_render_node(
             node.node.node_id(),
             BaseAudioContext::RENDER_QUANTUM_SIZE as usize,

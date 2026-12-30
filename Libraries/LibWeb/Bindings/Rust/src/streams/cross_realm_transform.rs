@@ -7,13 +7,14 @@
 //! Transferable streams, https://streams.spec.whatwg.org/#transferrable-streams, which MessagePorts carry.
 
 use libjs_rust::api::NAMES;
+use libjs_rust::api::native_steps::{NativeClosure, PromiseSteps};
 use libjs_rust::api::{
     EmbedderCell, EmbedderClass, EmbedderValue, Gc, Must, NativeFunction, Object, PrimitiveString, PropertyKey, Realm,
-    RecordedCell, Trace, Value, Vm,
+    RecordedCell, ThrowCompletionOr, Trace, Value, Vm,
 };
 
 use crate::bindings::interface::{Ref, allocate, implementation_of, wrap};
-use crate::bindings::promise::{NativeSteps, exception_value};
+use crate::bindings::promise::exception_value;
 use crate::bindings::structured_data::{TransferDataReader, TransferDataWriter};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::with_call_context;
@@ -36,57 +37,16 @@ use crate::streams::writable_stream_default_controller::{
     writable_stream_default_controller_error_if_needed,
 };
 
-/// The steps of a port's message event handler, given the state of the transform and the data of the message.
-type MessageSteps<C> = fn(&BrandedCallContext<'_>, C, Value);
-
-/// The steps of a port's messageerror event handler, given the state of the transform.
-type MessageErrorSteps<C> = fn(&BrandedCallContext<'_>, C);
-
-/// Adds the handlers for the port's message and messageerror events, which are given the state.
-fn add_handlers<C: Trace + Copy + 'static>(
+/// Adds the handlers for the port's message and messageerror events.
+fn add_handlers(
     cx: &BrandedCallContext<'_>,
     port: Ref<MessagePort>,
-    state: C,
-    on_message: MessageSteps<C>,
-    on_message_error: MessageErrorSteps<C>,
+    message: impl NativeClosure,
+    error: impl NativeClosure,
 ) {
-    let realm = cx.realm();
-    let on_message = NativeFunction::create(
-        cx.vm(),
-        NativeSteps {
-            captures: (state, realm),
-            steps: on_message,
-        },
-        |vm: &Vm, function: &NativeSteps<(C, Gc<Realm>), MessageSteps<C>>| {
-            let (state, realm) = function.captures;
-            // NB: The port's message event handler is called with a MessageEvent.
-            let data = implementation_of::<MessageEvent>(vm.argument(0).as_object()).data_value();
-            with_call_context(vm, realm, |cx| (function.steps)(cx, state, data));
-            Ok(Value::UNDEFINED)
-        },
-        1,
-        const { &PropertyKey::from_constant_string("") },
-        Some(realm),
-        None,
-        None,
-    );
-    let on_message_error = NativeFunction::create(
-        cx.vm(),
-        NativeSteps {
-            captures: (state, realm),
-            steps: on_message_error,
-        },
-        |vm: &Vm, function: &NativeSteps<(C, Gc<Realm>), MessageErrorSteps<C>>| {
-            let (state, realm) = function.captures;
-            with_call_context(vm, realm, |cx| (function.steps)(cx, state));
-            Ok(Value::UNDEFINED)
-        },
-        1,
-        const { &PropertyKey::from_constant_string("") },
-        Some(realm),
-        None,
-        None,
-    );
+    let name = const { PropertyKey::from_constant_string("") };
+    let on_message = NativeFunction::create_closure(cx.vm(), message, 1, &name, Some(cx.realm()), None);
+    let on_message_error = NativeFunction::create_closure(cx.vm(), error, 1, &name, Some(cx.realm()), None);
     port.event_target()
         .add_event_listener(cx, "message", on_message.as_function_object_gc());
     port.event_target()
@@ -270,58 +230,21 @@ pub(crate) fn set_up_cross_realm_transform_readable(
     let state = ReadableHandlerState { port, controller };
 
     // 3. Add a handler for port’s message event with the following steps:
-    fn on_message(cx: &BrandedCallContext<'_>, state: ReadableHandlerState, data: Value) {
-        let port = state.port;
-        let controller = state.controller;
-
-        // 1. Let data be the data of the message.
-        // 2. Assert: data is an Object.
-        // 3. Let type be ! Get(data, "type").
-        // 4. Let value be ! Get(data, "value").
-        // 5. Assert: type is a String.
-        let (r#type, value) = type_and_value_of_message(cx.vm(), data);
-        let r#type = r#type.to_utf8();
-
-        // 6. If type is "chunk",
-        if r#type == "chunk" {
-            // 1. Perform ! ReadableStreamDefaultControllerEnqueue(controller, value).
-            readable_stream_default_controller_enqueue(cx, controller, value).must();
-        }
-        // 7. Otherwise, if type is "close",
-        else if r#type == "close" {
-            // 1. Perform ! ReadableStreamDefaultControllerClose(controller).
-            readable_stream_default_controller_close(cx, controller);
-
-            // 2. Disentangle port.
-            port.disentangle();
-        }
-        // 8. Otherwise, if type is "error",
-        else if r#type == "error" {
-            // 1. Perform ! ReadableStreamDefaultControllerError(controller, value).
-            readable_stream_default_controller_error(cx, controller, value);
-
-            // 2. Disentangle port.
-            port.disentangle();
-        }
-    }
 
     // 4. Add a handler for port’s messageerror event with the following steps:
-    fn on_message_error(cx: &BrandedCallContext<'_>, state: ReadableHandlerState) {
-        let port = state.port;
 
-        // 1. Let error be a new "DataCloneError" DOMException.
-        let error = data_clone_error(cx);
-
-        // 2. Perform ! CrossRealmTransformSendError(port, error).
-        cross_realm_transform_send_error(cx, port, error);
-
-        // 3. Perform ! ReadableStreamDefaultControllerError(controller, error).
-        readable_stream_default_controller_error(cx, state.controller, error);
-
-        // 4. Disentangle port.
-        port.disentangle();
-    }
-    add_handlers(cx, port, state, on_message, on_message_error);
+    add_handlers(
+        cx,
+        port,
+        ReadablePortMessage {
+            realm: cx.realm(),
+            state,
+        },
+        ReadablePortMessageError {
+            realm: cx.realm(),
+            state,
+        },
+    );
 
     // 5. Enable port’s port message queue.
     MessagePort::enable(port, cx.vm());
@@ -394,28 +317,10 @@ impl CrossRealmWritableState {
         // 2. Return the result of reacting to backpressurePromise with the following fulfillment steps:
         backpressure_promise.upon_fulfillment(
             cx.vm(),
-            (this, reaction_promise, chunk),
-            |cx, (this, reaction_promise, chunk), _| {
-                // 1. Set backpressurePromise to a new promise.
-                this.backpressure_promise
-                    .set(Some(StoredPromise::create(cx.vm(), cx.realm())));
-
-                // 2. Let result be PackAndPostMessageHandlingError(port, "chunk", chunk).
-                let result = pack_and_post_message_handling_error(cx, this.port, "chunk", chunk);
-
-                match result {
-                    // 3. If result is an abrupt completion,
-                    Err(exception) => {
-                        // 1. Disentangle port.
-                        this.port.disentangle();
-
-                        // 2. Return a promise rejected with result.[[Value]].
-                        reaction_promise.reject_with_exception(cx.vm(), exception);
-                    }
-                    // 4. Otherwise, return a promise resolved with undefined.
-                    Ok(()) => reaction_promise.resolve(cx.vm(), world::Value::UNDEFINED),
-                }
-                Ok(world::Value::UNDEFINED)
+            BackpressureSettled {
+                state: this,
+                reaction_promise,
+                chunk,
             },
         );
         reaction_promise
@@ -452,45 +357,21 @@ pub(crate) fn set_up_cross_realm_transform_writable(
     });
 
     // 4. Add a handler for port’s message event with the following steps:
-    fn on_message(cx: &BrandedCallContext<'_>, state: Gc<EmbedderCell<CrossRealmWritableState>>, data: Value) {
-        // 1. Let data be the data of the message.
-        // 2. Assert: data is an Object.
-        // 3. Let type be ! Get(data, "type").
-        // 4. Let value be ! Get(data, "value").
-        // 5. Assert: type is a String.
-        let (r#type, value) = type_and_value_of_message(cx.vm(), data);
-        let r#type = r#type.to_utf8();
-
-        // 6. If type is "pull",
-        if r#type == "pull" {
-            // 1. If backpressurePromise is not undefined,
-            state.resolve_backpressure_promise(cx.vm());
-        }
-        // 7. Otherwise, if type is "error",
-        else if r#type == "error" {
-            // 1. Perform ! WritableStreamDefaultControllerErrorIfNeeded(controller, value).
-            writable_stream_default_controller_error_if_needed(cx, state.controller, value);
-
-            // 2. If backpressurePromise is not undefined,
-            state.resolve_backpressure_promise(cx.vm());
-        }
-    }
 
     // 5. Add a handler for port’s messageerror event with the following steps:
-    fn on_message_error(cx: &BrandedCallContext<'_>, state: Gc<EmbedderCell<CrossRealmWritableState>>) {
-        // 1. Let error be a new "DataCloneError" DOMException.
-        let error = data_clone_error(cx);
 
-        // 2. Perform ! CrossRealmTransformSendError(port, error).
-        cross_realm_transform_send_error(cx, state.port, error);
-
-        // 3. Perform ! WritableStreamDefaultControllerErrorIfNeeded(controller, error).
-        writable_stream_default_controller_error_if_needed(cx, state.controller, error);
-
-        // 4. Disentangle port.
-        state.port.disentangle();
-    }
-    add_handlers(cx, port, state, on_message, on_message_error);
+    add_handlers(
+        cx,
+        port,
+        WritablePortMessage {
+            realm: cx.realm(),
+            state,
+        },
+        WritablePortMessageError {
+            realm: cx.realm(),
+            state,
+        },
+    );
 
     // 6. Enable port’s port message queue.
     MessagePort::enable(port, cx.vm());
@@ -552,4 +433,193 @@ pub(crate) fn deserialize_message_port(
 ) -> Ref<MessagePort> {
     let deserialized = data_holder.read_transferred_value(cx).must();
     implementation_of(deserialized.as_object())
+}
+
+/// Upon fulfillment of backpressurePromise in SetUpCrossRealmTransformWritable, https://streams.spec.whatwg.org/#abstract-opdef-setupcrossrealmtransformwritable
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct BackpressureSettled {
+    state: Gc<EmbedderCell<CrossRealmWritableState>>,
+    reaction_promise: StoredPromise,
+    chunk: Value,
+}
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for BackpressureSettled {
+    fn fulfilled(self, cx: &BrandedCallContext<'p>, _: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        let Self {
+            state: this,
+            reaction_promise,
+            chunk,
+        } = self;
+        // 1. Set backpressurePromise to a new promise.
+        this.backpressure_promise
+            .set(Some(StoredPromise::create(cx.vm(), cx.realm())));
+
+        // 2. Let result be PackAndPostMessageHandlingError(port, "chunk", chunk).
+        let result = pack_and_post_message_handling_error(cx, this.port, "chunk", chunk);
+
+        match result {
+            // 3. If result is an abrupt completion,
+            Err(exception) => {
+                // 1. Disentangle port.
+                this.port.disentangle();
+
+                // 2. Return a promise rejected with result.[[Value]].
+                reaction_promise.reject_with_exception(cx.vm(), exception);
+            }
+            // 4. Otherwise, return a promise resolved with undefined.
+            Ok(()) => reaction_promise.resolve(cx.vm(), world::Value::UNDEFINED),
+        }
+        Ok(world::Value::UNDEFINED)
+    }
+}
+
+/// Handle the port’s message event in SetUpCrossRealmTransformReadable, https://streams.spec.whatwg.org/#abstract-opdef-setupcrossrealmtransformreadable
+#[derive(Trace)]
+pub(crate) struct ReadablePortMessage {
+    realm: Gc<Realm>,
+    state: ReadableHandlerState,
+}
+
+impl NativeClosure for ReadablePortMessage {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        let Self { realm, state } = *self;
+        let data = implementation_of::<MessageEvent>(vm.argument(0).as_object()).data_value();
+        with_call_context(vm, realm, |cx| readable_on_message(cx, state, data));
+        Ok(Value::UNDEFINED)
+    }
+}
+
+fn readable_on_message(cx: &BrandedCallContext<'_>, state: ReadableHandlerState, data: Value) {
+    let port = state.port;
+    let controller = state.controller;
+
+    // 1. Let data be the data of the message.
+    // 2. Assert: data is an Object.
+    // 3. Let type be ! Get(data, "type").
+    // 4. Let value be ! Get(data, "value").
+    // 5. Assert: type is a String.
+    let (r#type, value) = type_and_value_of_message(cx.vm(), data);
+    let r#type = r#type.to_utf8();
+
+    // 6. If type is "chunk",
+    if r#type == "chunk" {
+        // 1. Perform ! ReadableStreamDefaultControllerEnqueue(controller, value).
+        readable_stream_default_controller_enqueue(cx, controller, value).must();
+    }
+    // 7. Otherwise, if type is "close",
+    else if r#type == "close" {
+        // 1. Perform ! ReadableStreamDefaultControllerClose(controller).
+        readable_stream_default_controller_close(cx, controller);
+
+        // 2. Disentangle port.
+        port.disentangle();
+    }
+    // 8. Otherwise, if type is "error",
+    else if r#type == "error" {
+        // 1. Perform ! ReadableStreamDefaultControllerError(controller, value).
+        readable_stream_default_controller_error(cx, controller, value);
+
+        // 2. Disentangle port.
+        port.disentangle();
+    }
+}
+
+/// Handle the port’s messageerror event in SetUpCrossRealmTransformReadable, https://streams.spec.whatwg.org/#abstract-opdef-setupcrossrealmtransformreadable
+#[derive(Trace)]
+pub(crate) struct ReadablePortMessageError {
+    realm: Gc<Realm>,
+    state: ReadableHandlerState,
+}
+
+impl NativeClosure for ReadablePortMessageError {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        let Self { realm, state } = *self;
+        with_call_context(vm, realm, |cx| readable_on_message_error(cx, state));
+        Ok(Value::UNDEFINED)
+    }
+}
+
+fn readable_on_message_error(cx: &BrandedCallContext<'_>, state: ReadableHandlerState) {
+    let port = state.port;
+
+    // 1. Let error be a new "DataCloneError" DOMException.
+    let error = data_clone_error(cx);
+
+    // 2. Perform ! CrossRealmTransformSendError(port, error).
+    cross_realm_transform_send_error(cx, port, error);
+
+    // 3. Perform ! ReadableStreamDefaultControllerError(controller, error).
+    readable_stream_default_controller_error(cx, state.controller, error);
+
+    // 4. Disentangle port.
+    port.disentangle();
+}
+
+/// Handle the port’s message event in SetUpCrossRealmTransformWritable, https://streams.spec.whatwg.org/#abstract-opdef-setupcrossrealmtransformwritable
+#[derive(Trace)]
+pub(crate) struct WritablePortMessage {
+    realm: Gc<Realm>,
+    state: Gc<EmbedderCell<CrossRealmWritableState>>,
+}
+
+impl NativeClosure for WritablePortMessage {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        let Self { realm, state } = *self;
+        let data = implementation_of::<MessageEvent>(vm.argument(0).as_object()).data_value();
+        with_call_context(vm, realm, |cx| writable_on_message(cx, state, data));
+        Ok(Value::UNDEFINED)
+    }
+}
+
+fn writable_on_message(cx: &BrandedCallContext<'_>, state: Gc<EmbedderCell<CrossRealmWritableState>>, data: Value) {
+    // 1. Let data be the data of the message.
+    // 2. Assert: data is an Object.
+    // 3. Let type be ! Get(data, "type").
+    // 4. Let value be ! Get(data, "value").
+    // 5. Assert: type is a String.
+    let (r#type, value) = type_and_value_of_message(cx.vm(), data);
+    let r#type = r#type.to_utf8();
+
+    // 6. If type is "pull",
+    if r#type == "pull" {
+        // 1. If backpressurePromise is not undefined,
+        state.resolve_backpressure_promise(cx.vm());
+    }
+    // 7. Otherwise, if type is "error",
+    else if r#type == "error" {
+        // 1. Perform ! WritableStreamDefaultControllerErrorIfNeeded(controller, value).
+        writable_stream_default_controller_error_if_needed(cx, state.controller, value);
+
+        // 2. If backpressurePromise is not undefined,
+        state.resolve_backpressure_promise(cx.vm());
+    }
+}
+
+/// Handle the port’s messageerror event in SetUpCrossRealmTransformWritable, https://streams.spec.whatwg.org/#abstract-opdef-setupcrossrealmtransformwritable
+#[derive(Trace)]
+pub(crate) struct WritablePortMessageError {
+    realm: Gc<Realm>,
+    state: Gc<EmbedderCell<CrossRealmWritableState>>,
+}
+
+impl NativeClosure for WritablePortMessageError {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        let Self { realm, state } = *self;
+        with_call_context(vm, realm, |cx| writable_on_message_error(cx, state));
+        Ok(Value::UNDEFINED)
+    }
+}
+
+fn writable_on_message_error(cx: &BrandedCallContext<'_>, state: Gc<EmbedderCell<CrossRealmWritableState>>) {
+    // 1. Let error be a new "DataCloneError" DOMException.
+    let error = data_clone_error(cx);
+
+    // 2. Perform ! CrossRealmTransformSendError(port, error).
+    cross_realm_transform_send_error(cx, state.port, error);
+
+    // 3. Perform ! WritableStreamDefaultControllerErrorIfNeeded(controller, error).
+    writable_stream_default_controller_error_if_needed(cx, state.controller, error);
+
+    // 4. Disentangle port.
+    state.port.disentangle();
 }

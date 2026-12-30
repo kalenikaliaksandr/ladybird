@@ -200,6 +200,10 @@ pub(crate) struct OffscreenCanvas {
 }
 
 impl Wrappable for OffscreenCanvas {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.event_target.set_owner(this);
+    }
+
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         Some(self.realm)
     }
@@ -219,7 +223,7 @@ impl OffscreenCanvas {
         width: u64,
         height: u64,
     ) -> Ref<Self> {
-        let object = allocate(vm, |_| Self {
+        allocate(vm, |_| Self {
             event_target: CppEventTarget::new(),
             realm,
             environment_realm,
@@ -229,9 +233,7 @@ impl OffscreenCanvas {
             placeholder_link: Cell::new(None),
             placeholder_commit_is_pending: Cell::new(false),
             detached: Cell::new(false),
-        });
-        object.event_target.set_owner(object);
-        object
+        })
     }
 
     /// https://html.spec.whatwg.org/multipage/canvas.html#dom-offscreencanvas

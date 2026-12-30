@@ -7,7 +7,8 @@
 use core::cell::Cell;
 
 use ak::{Utf16String, Utf16StringUnits};
-use libjs_rust::api::{Gc, NativeFunction, PropertyKey, Realm, Trace, Value, Vm};
+use libjs_rust::api::native_steps::{NativeClosure, PromiseSteps};
+use libjs_rust::api::{Gc, NativeFunction, PropertyKey, Realm, ThrowCompletionOr, Trace, Value, Vm};
 
 use crate::bindings::callback::PromiseCallbackFunction;
 #[cfg(web_idl_bindings)]
@@ -22,7 +23,7 @@ use crate::dom::abort_signal::{AbortAlgorithm, AbortSignal};
 use crate::indexed_db::internal::function::NoCells;
 use crate::web_locks::abstract_operations::{obtain_lock_manager, queue_web_locks_callback_task, queue_web_locks_task};
 use crate::web_locks::agent::{act_on_notices, agent_id, keep_lock, keep_request, next_entry_id, take_request};
-use crate::web_locks::lock::{LOCK_DATA_CLASS, Lock, LockData};
+use crate::web_locks::lock::{LOCK_DATA_CLASS, Lock, LockData, LockDataRef};
 use crate::web_locks::lock_request::{LOCK_REQUEST_CLASS, LockRequest, LockRequestRef};
 use crate::web_locks::lock_table::{self, AgentId, LockManagerKey, RequestOutcome};
 
@@ -287,17 +288,15 @@ impl LockManager {
 
         // 2. If signal is present, then add the algorithm signal to abort the request request with signal to signal.
         if let Some(signal) = &request.signal {
-            let algorithm = NativeFunction::create(
+            let algorithm = NativeFunction::create_closure(
                 vm,
-                (request, *signal),
-                |vm, (request, signal): &(LockRequestRef, Ref<AbortSignal>)| {
-                    LockRequest::signal_to_abort_request(*request, vm, signal);
-                    Ok(Value::UNDEFINED)
+                SignalOfLockRequest {
+                    request,
+                    signal: *signal,
                 },
                 0,
                 const { &PropertyKey::from_constant_string("") },
                 Some(realm),
-                None,
                 None,
             );
             request.abort_algorithm_id.set(AbortSignal::add_abort_algorithm(
@@ -438,12 +437,7 @@ impl LockManager {
             },
         );
 
-        waiting.react(
-            vm,
-            lock,
-            Some(LockData::waiting_promise_settled),
-            Some(LockData::waiting_promise_settled),
-        );
+        waiting.react(vm, WaitingPromiseOfLock { lock });
     }
 
     // https://w3c.github.io/web-locks/#snapshot-the-lock-state
@@ -469,4 +463,35 @@ fn promise_rejected_with_exception<'w>(cx: &BrandedCallContext<'w>, exception: E
     let promise = StoredPromise::create(cx.vm(), cx.realm());
     promise.reject_with_exception(cx.vm(), exception);
     promise.load(cx)
+}
+
+/// When lock’s waiting promise settles, enqueue the steps to release the lock, https://w3c.github.io/web-locks/#concept-lock
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct WaitingPromiseOfLock {
+    lock: LockDataRef,
+}
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for WaitingPromiseOfLock {
+    fn fulfilled(self, cx: &BrandedCallContext<'p>, value: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        LockData::waiting_promise_settled(cx, self.lock, value)
+    }
+
+    fn rejected(self, cx: &BrandedCallContext<'p>, reason: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        self.fulfilled(cx, reason)
+    }
+}
+
+/// Signal to abort the request, https://w3c.github.io/web-locks/#signal-to-abort-the-request
+#[derive(Trace)]
+pub(crate) struct SignalOfLockRequest {
+    request: LockRequestRef,
+    signal: Ref<AbortSignal>,
+}
+
+impl NativeClosure for SignalOfLockRequest {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        let Self { request, signal } = self;
+        LockRequest::signal_to_abort_request(*request, vm, signal);
+        Ok(Value::UNDEFINED)
+    }
 }

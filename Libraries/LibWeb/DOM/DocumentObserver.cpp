@@ -12,15 +12,16 @@ namespace Web::DOM {
 
 GC_DEFINE_ALLOCATOR(DocumentObserver);
 
-DocumentObserver::DocumentObserver(Document& document)
+DocumentObserver::DocumentObserver(Document& document, StringView owner)
     : m_document(document)
+    , m_owner(owner)
 {
     m_document->register_document_observer({}, *this);
 }
 
-GC::Ref<DocumentObserver> DocumentObserver::create(Document& document)
+GC::Ref<DocumentObserver> DocumentObserver::create(Document& document, StringView owner)
 {
-    return GC::Heap::the().allocate<DocumentObserver>(document);
+    return GC::Heap::the().allocate<DocumentObserver>(document, owner);
 }
 
 void DocumentObserver::visit_edges(GC::Cell::Visitor& visitor)

@@ -10,7 +10,7 @@ use libcompositing_rust::css_pixels::{CssPixelPoint, CssPixels};
 use libcompositing_rust::ipc_types::{Compositing_RequestedSmoothScroll, Compositing_SmoothScrollInitiator};
 use libcompositing_rust::scrolling::ScrollAnimationKind;
 use libcompositing_rust::scrolling::smooth_scroll_animation::SmoothScrollAnimation;
-use libjs_rust::api::{Value, Vm};
+use libjs_rust::api::{Trace, Value, Vm};
 use libweb_rust::dom::cssom_view::{ScrollBoxFacts, ScrollLayoutUpdate};
 
 use super::{
@@ -21,7 +21,7 @@ use super::{
 };
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::interface::{with_temporary_execution_context, with_temporary_execution_context_and_callbacks};
-use crate::bindings::promise::wait_for_all;
+use crate::bindings::promise::{WaitForAllCallbacks, wait_for_all};
 use crate::bindings::world::StoredPromise;
 
 /// Whether a programmatic scroll still needs a snap position selected for its destination, or was given a destination
@@ -1083,9 +1083,7 @@ impl NavigableScrolling {
                         layout_viewport_scroll.promise.raw(),
                         visual_viewport_scroll.promise.raw(),
                     ],
-                    scroll_promise,
-                    |vm: &Vm, scroll_promise| scroll_promise.resolve(vm, Value::UNDEFINED),
-                    |vm: &Vm, scroll_promise, _| scroll_promise.resolve(vm, Value::UNDEFINED),
+                    ViewportScrolled { scroll_promise },
                 );
             });
             scroll_promise
@@ -1150,5 +1148,23 @@ impl NavigableScrolling {
             },
         );
         false
+    }
+}
+
+/// When the promise to perform a scroll of the viewport settles, https://drafts.csswg.org/cssom-view/#viewport-perform-a-scroll
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct ViewportScrolled {
+    scroll_promise: StoredPromise,
+}
+
+impl WaitForAllCallbacks for ViewportScrolled {
+    fn success(&self, vm: &Vm) {
+        let Self { scroll_promise } = *self;
+        scroll_promise.resolve(vm, Value::UNDEFINED);
+    }
+
+    fn failure(&self, vm: &Vm, _: Value) {
+        let Self { scroll_promise } = *self;
+        scroll_promise.resolve(vm, Value::UNDEFINED);
     }
 }

@@ -10,6 +10,9 @@
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
+use libjs_rust::api::native_steps::{
+    Kept, Listed, NativeClosure, OnceSteps as OnceAlgorithm, PromiseContext, PromiseSteps,
+};
 use libjs_rust::api::ref_cell_for_trace;
 use std::rc::Rc;
 
@@ -30,7 +33,7 @@ use crate::bindings::interface::{
 use crate::bindings::realm_data::is_of_another_world;
 use crate::bindings::world::{BrandedCallContext, StoredValue, value_for_world_of_realm};
 use crate::bindings::world_boundary::verify_value_is_of_world_of_realm;
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::{CallContext, Exception};
 use crate::html::microtask_queue::queue_a_microtask_to_call;
 
 /// A Promise<T> value, https://webidl.spec.whatwg.org/#idl-promise
@@ -265,9 +268,6 @@ pub(crate) fn reject_promise_with_exception(vm: &Vm, promise: WebIdlPromise, exc
     reject_promise(vm, promise, reason);
 }
 
-/// The steps that a reaction to a promise performs given what the reaction captures and the value or the reason.
-pub(crate) type ReactionSteps<C> = fn(&BrandedCallContext<'_>, C, Value) -> WebIdlResult<Value>;
-
 /// What a native function that runs steps given by a plain function captures: the state that the steps are given, and
 /// the steps, which the native function's behaviour itself cannot capture.
 #[derive(Clone)]
@@ -283,87 +283,75 @@ unsafe impl<C: Trace, S> Trace for NativeSteps<C, S> {
     }
 }
 
-/// Reacts to the promise with the steps, https://webidl.spec.whatwg.org/#dfn-perform-steps-once-promise-is-settled,
-/// which are given the captures.
-pub(crate) fn react_to_promise<C: Trace + Copy + 'static>(
+impl PromiseContext<Value> for BrandedCallContext<'_> {
+    fn rejected_promise(&self, reason: Value) -> Value {
+        Value::from_object(create_rejected_promise(self.vm(), self.realm(), reason).promise())
+    }
+}
+
+/// https://webidl.spec.whatwg.org/#dfn-perform-steps-once-promise-is-settled
+#[derive(Trace)]
+pub(crate) struct PromiseReaction<S: Listed> {
+    realm: Gc<Realm>,
+    steps: S,
+    rejected: bool,
+}
+
+impl<S: Listed> PromiseReaction<S> {
+    pub(super) fn callbacks(&self) -> Option<&dyn libjs_rust::api::native_steps::Kept> {
+        Some(&self.steps)
+    }
+}
+
+impl<S: for<'p> PromiseSteps<BrandedCallContext<'p>, Value, Exception>> NativeClosure for PromiseReaction<S> {
+    fn call(&self, vm: &Vm) -> libjs_rust::api::ThrowCompletionOr<Value> {
+        let cx = CallContext::new(vm, self.realm);
+        let argument = vm.argument(0);
+        cx.with_brand(|cx| {
+            if self.rejected {
+                self.steps.rejected(cx, argument)
+            } else {
+                self.steps.fulfilled(cx, argument)
+            }
+        })
+        .map_err(|exception| cx.with_brand(|cx| exception.throw(cx)))
+    }
+}
+
+/// Reacts to the promise with the steps, https://webidl.spec.whatwg.org/#dfn-perform-steps-once-promise-is-settled
+pub(crate) fn react_to_promise<S: for<'p> PromiseSteps<BrandedCallContext<'p>, Value, Exception>>(
     vm: &Vm,
     promise: WebIdlPromise,
-    captures: C,
-    on_fulfilled: Option<ReactionSteps<C>>,
-    on_rejected: Option<ReactionSteps<C>>,
+    steps: S,
 ) -> WebIdlPromise {
     let realm = promise_realm(promise);
     let name = const { PropertyKey::from_constant_string("") };
 
-    // 1. Let onFulfilledSteps be the following steps given argument V:
-    let on_fulfilled_steps = |vm: &Vm, function: &NativeSteps<(C, Gc<Realm>), Option<ReactionSteps<C>>>| {
-        let (captures, realm) = function.captures;
-        let cx = CallContext::new(vm, realm);
-
-        // 1. Let value be the result of converting V to an IDL value of type T.
-        let value = vm.argument(0);
-
-        // 2. If there is a set of steps to be run if the promise was fulfilled, then let result be the result of
-        //    performing them, given value if T is not undefined. Otherwise, let result be value.
-        let result = match function.steps {
-            Some(steps) => cx
-                .with_brand(|cx| steps(cx, captures, value))
-                .map_err(|exception| cx.with_brand(|cx| exception.throw(cx)))?,
-            None => value,
-        };
-
-        // 3. Return result, converted to an ECMAScript value.
-        Ok(result)
-    };
-
-    // 2. Let onFulfilled be CreateBuiltinFunction(onFulfilledSteps, 1, "", « »):
-    let on_fulfilled_function = NativeFunction::create(
+    // 1-2. Let onFulfilled be CreateBuiltinFunction(onFulfilledSteps, 1, "", « »).
+    let on_fulfilled_function = NativeFunction::create_closure(
         vm,
-        NativeSteps {
-            captures: (captures, realm),
-            steps: on_fulfilled,
+        PromiseReaction {
+            steps,
+            realm,
+            rejected: false,
         },
-        on_fulfilled_steps,
         1,
         &name,
         Some(realm),
-        None,
         None,
     );
 
-    // 3. Let onRejectedSteps be the following steps given argument R:
-    let on_rejected_steps = |vm: &Vm, function: &NativeSteps<(C, Gc<Realm>), Option<ReactionSteps<C>>>| {
-        let (captures, realm) = function.captures;
-        let cx = CallContext::new(vm, realm);
-
-        // 1. Let reason be the result of converting R to an IDL value of type any.
-        let reason = vm.argument(0);
-
-        // 2. If there is a set of steps to be run if the promise was rejected, then let result be the result of
-        //    performing them, given reason. Otherwise, let result be a promise rejected with reason.
-        let result = match function.steps {
-            Some(steps) => cx
-                .with_brand(|cx| steps(cx, captures, reason))
-                .map_err(|exception| cx.with_brand(|cx| exception.throw(cx)))?,
-            None => Value::from_object(create_rejected_promise(vm, realm, reason).promise()),
-        };
-
-        // 3. Return result, converted to an ECMAScript value.
-        Ok(result)
-    };
-
-    // 4. Let onRejected be CreateBuiltinFunction(onRejectedSteps, 1, "", « »):
-    let on_rejected_function = NativeFunction::create(
+    // 3-4. Let onRejected be CreateBuiltinFunction(onRejectedSteps, 1, "", « »).
+    let on_rejected_function = NativeFunction::create_closure(
         vm,
-        NativeSteps {
-            captures: (captures, realm),
-            steps: on_rejected,
+        PromiseReaction {
+            steps,
+            realm,
+            rejected: true,
         },
-        on_rejected_steps,
         1,
         &name,
         Some(realm),
-        None,
         None,
     );
 
@@ -384,16 +372,12 @@ pub(crate) fn react_to_promise<C: Trace + Copy + 'static>(
 }
 
 /// Performs the steps upon rejection of the promise, https://webidl.spec.whatwg.org/#upon-rejection
-pub(crate) fn upon_rejection<C: Trace + Copy + 'static>(
+pub(crate) fn upon_rejection<S: for<'p> PromiseSteps<BrandedCallContext<'p>, Value, Exception>>(
     vm: &Vm,
     promise: WebIdlPromise,
-    captures: C,
-    steps: ReactionSteps<C>,
+    steps: S,
 ) -> WebIdlPromise {
-    // 1. Return the result of reacting to promise:
-    //    - If promise was rejected with reason r, then:
-    //      1. Perform steps with r.
-    react_to_promise(vm, promise, captures, None, Some(steps))
+    react_to_promise(vm, promise, steps)
 }
 
 /// Marks the promise as handled, https://webidl.spec.whatwg.org/#mark-a-promise-as-handled
@@ -459,32 +443,9 @@ unsafe impl Trace for WaitForAllSteps {
     }
 }
 
-trait WaitForAllCallbacks: Trace {
+pub(crate) trait WaitForAllCallbacks: Kept {
     fn success(&self, vm: &Vm);
     fn failure(&self, vm: &Vm, reason: Value);
-}
-
-struct CapturedWaitForAllSteps<C> {
-    captures: C,
-    success: fn(&Vm, C),
-    failure: fn(&Vm, C, Value),
-}
-
-// SAFETY: The steps are plain functions, which hold no cells.
-unsafe impl<C: Trace> Trace for CapturedWaitForAllSteps<C> {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        self.captures.trace(visitor);
-    }
-}
-
-impl<C: Trace + Copy + 'static> WaitForAllCallbacks for CapturedWaitForAllSteps<C> {
-    fn success(&self, vm: &Vm) {
-        (self.success)(vm, self.captures);
-    }
-
-    fn failure(&self, vm: &Vm, reason: Value) {
-        (self.failure)(vm, self.captures, reason);
-    }
 }
 
 /// The state of waiting for all of some promises, https://webidl.spec.whatwg.org/#wait-for-all.
@@ -506,6 +467,13 @@ impl EmbedderValue for WaitForAll {
 }
 
 impl WaitForAll {
+    fn callbacks(&self) -> Option<&dyn Kept> {
+        match &self.steps {
+            WaitForAllSteps::SettlePromise { .. } => None,
+            WaitForAllSteps::Steps(steps) => Some(steps.as_ref()),
+        }
+    }
+
     // 2. Let successSteps be the following steps, given results:
     fn success_steps(&self, vm: &Vm) {
         let (promise, result) = match &self.steps {
@@ -533,22 +501,13 @@ impl WaitForAll {
 
 /// Waits for all of the promises, https://webidl.spec.whatwg.org/#wait-for-all, then performs the success steps, which
 /// ignore the results, or the failure steps given the reason, with the captures.
-pub(crate) fn wait_for_all<C: Trace + Copy + 'static>(
+pub(crate) fn wait_for_all<S: WaitForAllCallbacks + Listed>(
     vm: &Vm,
     realm: Gc<Realm>,
     promises: &[WebIdlPromise],
-    captures: C,
-    success: fn(&Vm, C),
-    failure: fn(&Vm, C, Value),
+    steps: S,
 ) {
-    wait_for_all_with_steps(vm, realm, promises, |_| {
-        let steps: Box<dyn WaitForAllCallbacks> = Box::new(CapturedWaitForAllSteps {
-            captures,
-            success,
-            failure,
-        });
-        WaitForAllSteps::Steps(steps)
-    });
+    wait_for_all_with_steps(vm, realm, promises, |_| WaitForAllSteps::Steps(Box::new(steps)));
 }
 
 // NB: The steps are made in the allocation of the state, which traces them, so that no collection can happen while
@@ -577,25 +536,9 @@ fn wait_for_all_with_steps(
     });
 
     // 3. Let rejectionHandlerSteps be the following steps given arg:
-    let rejection_handler_steps = |vm: &Vm, state: &Gc<EmbedderCell<WaitForAll>>| {
-        // 1. If rejected is true, abort these steps.
-        if state.rejected.get() {
-            return Ok(Value::UNDEFINED);
-        }
-
-        // 2. Set rejected to true.
-        state.rejected.set(true);
-
-        // 3. Perform failureSteps given arg.
-        // NB: A promise waited for can be of another world than the realm, whose script gets the reason as its own
-        //     world sees it.
-        state.failure_steps(vm, value_for_world_of_realm(vm, state.realm, vm.argument(0)));
-        Ok(Value::UNDEFINED)
-    };
-
-    // 4. Let rejectionHandler be CreateBuiltinFunction(rejectionHandlerSteps, 1, "", « »):
+    // 4. Let rejectionHandler be CreateBuiltinFunction(rejectionHandlerSteps, 1, "", « »).
     let rejection_handler =
-        NativeFunction::create(vm, state, rejection_handler_steps, 1, &name, Some(realm), None, None);
+        NativeFunction::create_closure(vm, WaitForAllRejected { state }, 1, &name, Some(realm), None);
 
     // 6. If total is 0, then:
     if total == 0 {
@@ -613,37 +556,13 @@ fn wait_for_all_with_steps(
         let promise_index = u32::try_from(index).expect("a list of promises fits an array");
 
         // 2. Let fulfillmentHandler be the following steps given arg:
-        let fulfillment_handler_steps = |vm: &Vm, captures: &(Gc<EmbedderCell<WaitForAll>>, u32)| {
-            let (state, promise_index) = *captures;
-
-            // 1. Set result[promiseIndex] to arg.
-            // NB: As the reason of failureSteps, the value is as script of the world of the realm sees it.
-            if let WaitForAllSteps::SettlePromise { result, .. } = &state.steps {
-                let value = value_for_world_of_realm(vm, state.realm, vm.argument(0));
-                result
-                    .create_data_property(vm, &PropertyKey::from(promise_index), value, None, None)
-                    .must();
-            }
-
-            // 2. Set fullfilledCount to fullfilledCount + 1.
-            state.fulfilled_count.set(state.fulfilled_count.get() + 1);
-
-            // 3. If fullfilledCount equals total, then perform successSteps given result.
-            if state.fulfilled_count.get() == state.total {
-                state.success_steps(vm);
-            }
-            Ok(Value::UNDEFINED)
-        };
-
-        // 3. Let fulfillmentHandler be CreateBuiltinFunction(fulfillmentHandler, 1, "", « »):
-        let fulfillment_handler = NativeFunction::create(
+        // 3. Let fulfillmentHandler be CreateBuiltinFunction(fulfillmentHandler, 1, "", « »).
+        let fulfillment_handler = NativeFunction::create_closure(
             vm,
-            (state, promise_index),
-            fulfillment_handler_steps,
+            WaitForAllFulfilled { state, promise_index },
             1,
             &name,
             Some(realm),
-            None,
             None,
         );
 
@@ -659,23 +578,99 @@ fn wait_for_all_with_steps(
     }
 }
 
+/// Reject the first time any promise rejects, https://webidl.spec.whatwg.org/#wait-for-all
+#[derive(Trace)]
+pub(crate) struct WaitForAllRejected {
+    state: Gc<EmbedderCell<WaitForAll>>,
+}
+
+impl WaitForAllRejected {
+    pub(super) fn callbacks(&self) -> Option<&dyn Kept> {
+        self.state.callbacks()
+    }
+}
+
+impl NativeClosure for WaitForAllRejected {
+    fn call(&self, vm: &Vm) -> libjs_rust::api::ThrowCompletionOr<Value> {
+        let state = self.state;
+        // 1. If rejected is true, abort these steps.
+        if state.rejected.get() {
+            return Ok(Value::UNDEFINED);
+        }
+
+        // 2. Set rejected to true.
+        state.rejected.set(true);
+
+        // 3. Perform failureSteps given arg.
+        // NB: A promise waited for can be of another world than the realm, whose script gets the reason as its own
+        //     world sees it.
+        state.failure_steps(vm, value_for_world_of_realm(vm, state.realm, vm.argument(0)));
+        Ok(Value::UNDEFINED)
+    }
+}
+
+/// Set result[promiseIndex] and count the fulfillment, https://webidl.spec.whatwg.org/#wait-for-all
+#[derive(Trace)]
+pub(crate) struct WaitForAllFulfilled {
+    state: Gc<EmbedderCell<WaitForAll>>,
+    promise_index: u32,
+}
+
+impl WaitForAllFulfilled {
+    pub(super) fn callbacks(&self) -> Option<&dyn Kept> {
+        self.state.callbacks()
+    }
+}
+
+impl NativeClosure for WaitForAllFulfilled {
+    fn call(&self, vm: &Vm) -> libjs_rust::api::ThrowCompletionOr<Value> {
+        let Self { state, promise_index } = *self;
+        // 1. Set result[promiseIndex] to arg.
+        // NB: As the reason of failureSteps, the value is as script of the world of the realm sees it.
+        if let WaitForAllSteps::SettlePromise { result, .. } = &state.steps {
+            let value = value_for_world_of_realm(vm, state.realm, vm.argument(0));
+            result
+                .create_data_property(vm, &PropertyKey::from(promise_index), value, None, None)
+                .must();
+        }
+
+        // 2. Set fullfilledCount to fullfilledCount + 1.
+        state.fulfilled_count.set(state.fulfilled_count.get() + 1);
+
+        // 3. If fullfilledCount equals total, then perform successSteps given result.
+        if state.fulfilled_count.get() == state.total {
+            state.success_steps(vm);
+        }
+        Ok(Value::UNDEFINED)
+    }
+}
+
 /// Queues a microtask that performs the steps with the captures,
 /// https://html.spec.whatwg.org/multipage/webappapis.html#queue-a-microtask
 pub(crate) fn queue_a_microtask<C: Trace + Copy + 'static>(vm: &Vm, realm: Gc<Realm>, captures: C, steps: fn(&Vm, C)) {
-    let function = NativeFunction::create(
+    let function = NativeFunction::create_closure(
         vm,
-        NativeSteps { captures, steps },
-        |vm: &Vm, function: &NativeSteps<C, fn(&Vm, C)>| {
-            (function.steps)(vm, function.captures);
-            Ok(Value::UNDEFINED)
-        },
+        Microtask { captures, steps },
         0,
         const { &PropertyKey::from_constant_string("") },
         Some(realm),
         None,
-        None,
     );
     queue_a_microtask_to_call(vm, realm, function.upcast::<Object>());
+}
+
+#[derive(Trace)]
+pub(crate) struct Microtask<C: Trace> {
+    captures: C,
+    #[gc(untraced)]
+    steps: fn(&Vm, C),
+}
+
+impl<C: Trace + Copy + 'static> NativeClosure for Microtask<C> {
+    fn call(&self, vm: &Vm) -> libjs_rust::api::ThrowCompletionOr<Value> {
+        (self.steps)(vm, self.captures);
+        Ok(Value::UNDEFINED)
+    }
 }
 
 /// Steps with what they capture, which run once, later, from a task or in parallel. They run as C++ code would, with
@@ -741,17 +736,47 @@ impl EmbedderValue for PendingSteps {
     const CLASS: &'static EmbedderClass<Self> = &PENDING_STEPS_CLASS;
 }
 
-/// Steps and what they capture, which run once, on the stack of whoever runs them, and without an execution context of
-/// their own.
+trait Waiting: Kept {
+    fn run(&self, vm: &Vm);
+}
+
+impl<S: OnceAlgorithm> Waiting for S {
+    fn run(&self, vm: &Vm) {
+        self.clone().run(vm);
+    }
+}
+
+struct WaitingSteps(RefCell<Option<Box<dyn Waiting>>>);
+
+// SAFETY: As for PendingSteps, the cell keeps the captures alive until the call returns.
+unsafe impl Trace for WaitingSteps {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        // SAFETY: Nothing takes the steps while a collection traces them.
+        if let Some(steps) = unsafe { ref_cell_for_trace(&self.0) } {
+            steps.trace(visitor);
+        }
+    }
+}
+
+static WAITING_STEPS_CLASS: EmbedderClass<WaitingSteps> = EmbedderClass::new("WaitingSteps");
+
+impl WaitingSteps {
+    fn allocate(vm: &Vm, steps: impl OnceAlgorithm) -> Gc<EmbedderCell<Self>> {
+        WAITING_STEPS_CLASS.allocate(vm, |_| Self(RefCell::new(Some(Box::new(steps)))))
+    }
+}
+
+impl EmbedderValue for WaitingSteps {
+    const CLASS: &'static EmbedderClass<Self> = &WAITING_STEPS_CLASS;
+}
+
+/// A single invocation shared by the waiter's copies, including those held outside the heap.
 #[derive(Clone, Copy, Trace)]
-pub(crate) struct OnceSteps(Gc<EmbedderCell<PendingSteps>>);
+pub(crate) struct OnceSteps(Gc<EmbedderCell<WaitingSteps>>);
 
 impl OnceSteps {
-    pub(crate) fn new<C: Trace + Clone + 'static>(vm: &Vm, captures: C, steps: fn(&Vm, C)) -> Self {
-        Self(PENDING_STEPS_CLASS.allocate(vm, |_| {
-            let steps: Box<dyn DeferredSteps> = Box::new(CapturedSteps { captures, steps });
-            PendingSteps(RefCell::new(Some(steps)))
-        }))
+    pub(crate) fn new<S: OnceAlgorithm>(vm: &Vm, steps: S) -> Self {
+        Self(WaitingSteps::allocate(vm, steps))
     }
 
     pub(crate) fn rooted(self) -> RootedOnceSteps {
@@ -759,14 +784,43 @@ impl OnceSteps {
     }
 
     pub(crate) fn run(self, vm: &Vm) {
-        // NB: The cell keeps what the steps capture alive while they run, and lets go of it once they have.
-        self.0.0.borrow().as_ref().expect("deferred steps run once").run(vm);
+        self.0.0.borrow().as_ref().expect("waiting steps run once").run(vm);
         self.0.0.take();
     }
 }
 
-/// Steps that something outside of the heap holds, and keeps alive until it runs them.
-pub(crate) struct RootedOnceSteps(CellRoot<EmbedderCell<PendingSteps>>);
+pub(crate) fn timer_steps(vm: &Vm, steps: impl OnceAlgorithm) -> *mut c_void {
+    WaitingSteps::allocate(vm, steps).as_ptr().cast()
+}
+
+pub(crate) unsafe extern "C" fn run_single_shot_timer(cell: *mut c_void) {
+    // SAFETY: The timer passes the WaitingSteps cell it was given and keeps it alive.
+    let (vm, cell) = unsafe {
+        (
+            crate::bindings::cpp_cell::vm_of_cell(cell),
+            Gc::from_non_null(NonNull::new_unchecked(cell.cast())),
+        )
+    };
+    OnceSteps(cell).run(vm);
+}
+
+/// A restartable timer keeps its captures between firings, including when it is stopped.
+pub(crate) unsafe extern "C" fn run_restartable_timer(cell: *mut c_void, _: usize) {
+    // SAFETY: The timer passes the WaitingSteps cell it was given and keeps it alive.
+    let (vm, cell) = unsafe {
+        (
+            crate::bindings::cpp_cell::vm_of_cell(cell),
+            Gc::from_non_null(NonNull::new_unchecked(cell.cast::<EmbedderCell<WaitingSteps>>())),
+        )
+    };
+    cell.0
+        .borrow()
+        .as_ref()
+        .expect("a restartable timer retains its steps")
+        .run(vm);
+}
+
+pub(crate) struct RootedOnceSteps(CellRoot<EmbedderCell<WaitingSteps>>);
 
 impl RootedOnceSteps {
     pub(crate) fn run(self) {
@@ -807,19 +861,32 @@ pub(crate) fn run_on_thread_pool<C: Trace + Clone + 'static, T: Send + 'static>(
         result: result.clone(),
         on_complete,
     };
-    let steps = OnceSteps::new(vm, captures, |vm, steps: ThreadPoolSteps<C, T>| {
-        let result = steps.result.take().expect("the work has a result");
-        (steps.on_complete)(vm, steps.captures, result);
-    })
-    .rooted();
+    // NB: A page whose steps wait for the thread pool is not saved until they ran.
+    let steps = allocate_pending_steps(
+        vm,
+        StepsAreOf::SomethingElse,
+        captures,
+        |vm, steps: ThreadPoolSteps<C, T>| {
+            let result = steps.result.take().expect("the work has a result");
+            (steps.on_complete)(vm, steps.captures, result);
+        },
+    );
+    let steps = CellRoot::new(steps);
     libweb_rust::thread_pool::run_on_thread_pool(work, move |value| {
         result.set(Some(value));
-        steps.run();
+        // SAFETY: The root keeps the cell of the steps alive.
+        unsafe { run_pending_steps(steps.cell().as_ptr().cast()) };
     });
 }
 
 pub(crate) fn pending_steps<C: Trace + Clone + 'static>(vm: &Vm, captures: C, steps: fn(&Vm, C)) -> *mut c_void {
-    OnceSteps::new(vm, captures, steps).0.as_ptr().cast()
+    PENDING_STEPS_CLASS
+        .allocate(vm, |_| {
+            let steps: Box<dyn DeferredSteps> = Box::new(CapturedSteps { captures, steps });
+            PendingSteps(RefCell::new(Some(steps)))
+        })
+        .as_ptr()
+        .cast()
 }
 
 pub(crate) unsafe extern "C" fn run_pending_steps(cell: *mut c_void) {
@@ -830,7 +897,8 @@ pub(crate) unsafe extern "C" fn run_pending_steps(cell: *mut c_void) {
             Gc::from_non_null(NonNull::new_unchecked(cell.cast::<EmbedderCell<PendingSteps>>())),
         )
     };
-    OnceSteps(cell).run(vm);
+    cell.0.borrow().as_ref().expect("deferred steps run once").run(vm);
+    cell.0.take();
 }
 
 /// Defers steps to the event loop without pushing an execution context.

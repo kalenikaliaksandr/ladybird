@@ -9,13 +9,14 @@
 
 use core::cell::Cell;
 
+use libjs_rust::api::native_steps::PromiseSteps;
 use libjs_rust::api::{Gc, Realm, RecordedCell, Throw, Trace, Value, Vm};
 
 use crate::bindings::conversions::FromJs;
 use crate::bindings::interface::{Ref, Wrappable, allocate, implementation_of, wrap};
 use crate::bindings::structured_data::{TransferDataReader, TransferDataWriter, Transferable};
 use crate::bindings::world::with_call_context;
-use crate::bindings::world::{self, BrandedCallContext, StoredPromise, ToWorldValue};
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue, ToWorldValue};
 use crate::bindings::{Exception, MustNotThrow, WebIdlResult};
 use crate::streams::algorithms::{
     AbortAlgorithm, CancelAlgorithm, CloseAlgorithm, FlushAlgorithm, PullAlgorithm, SizeAlgorithm, StartAlgorithm,
@@ -564,25 +565,10 @@ pub(crate) fn transform_stream_default_sink_write_algorithm(
         // 3. Return the result of reacting to backpressureChangePromise with the following fulfillment steps:
         return backpressure_change_promise.upon_fulfillment(
             cx.vm(),
-            (stream, controller, chunk),
-            |cx, (stream, controller, chunk), _| {
-                // 1. Let writable be stream.[[writable]].
-                let writable = stream.writable_stream();
-
-                // 2. Let state be writable.[[state]].
-                let state = writable.state();
-
-                // 3. If state is "erroring", throw writable.[[storedError]].
-                if state == WritableStreamState::Erroring {
-                    return Err(Exception::Thrown(Throw::new(writable.stored_error())));
-                }
-
-                // 4. Assert: state is "writable".
-                assert!(state == WritableStreamState::Writable);
-
-                // 5. Return ! TransformStreamDefaultControllerPerformTransform(controller, chunk).
-                let promise = transform_stream_default_controller_perform_transform(cx, controller, chunk);
-                Ok(promise.to_world_value(cx))
+            BackpressureChangeSettled {
+                stream,
+                controller,
+                chunk: chunk.into(),
             },
         );
     }
@@ -631,48 +617,11 @@ pub(crate) fn transform_stream_default_sink_abort_algorithm(
     // 7. React to cancelPromise:
     cancel_promise.react(
         vm,
-        (readable, controller, reason),
-        // 1. If cancelPromise was fulfilled, then:
-        Some(|cx, (readable, controller, reason), _| {
-            let vm = cx.vm();
-            let finish_promise = controller
-                .finish_promise()
-                .expect("the controller has a finish promise");
-
-            // 1. If readable.[[state]] is "errored", reject controller.[[finishPromise]] with readable.[[storedError]].
-            if readable.state() == ReadableStreamState::Errored {
-                finish_promise.reject(vm, readable.stored_error());
-            }
-            // 2. Otherwise:
-            else {
-                // 1. Perform ! ReadableStreamDefaultControllerError(readable.[[controller]], reason).
-                readable.with_context(vm, |cx| {
-                    readable_stream_default_controller_error(cx, readable_default_controller(readable), reason);
-                });
-
-                // 2. Resolve controller.[[finishPromise]] with undefined.
-                finish_promise.resolve(vm, world::Value::UNDEFINED);
-            }
-
-            Ok(world::Value::UNDEFINED)
-        }),
-        // 2. If cancelPromise was rejected with reason r, then:
-        Some(|cx, (readable, controller, _), reason| {
-            let vm = cx.vm();
-
-            // 1. Perform ! ReadableStreamDefaultControllerError(readable.[[controller]], r).
-            readable.with_context(vm, |cx| {
-                readable_stream_default_controller_error(cx, readable_default_controller(readable), reason.raw());
-            });
-
-            // 2. Reject controller.[[finishPromise]] with r.
-            let finish_promise = controller
-                .finish_promise()
-                .expect("the controller has a finish promise");
-            finish_promise.reject(vm, reason);
-
-            Ok(world::Value::UNDEFINED)
-        }),
+        SinkCancelSettled {
+            readable,
+            controller,
+            reason: reason.into(),
+        },
     );
 
     // 8. Return controller.[[finishPromise]].
@@ -716,51 +665,7 @@ pub(crate) fn transform_stream_default_sink_close_algorithm(
     transform_stream_default_controller_clear_algorithms(controller);
 
     // 7. React to flushPromise:
-    flush_promise.react(
-        vm,
-        (controller, readable),
-        // 1. If flushPromise was fulfilled, then:
-        Some(|cx, (controller, readable), _| {
-            let vm = cx.vm();
-            let finish_promise = controller
-                .finish_promise()
-                .expect("the controller has a finish promise");
-
-            // 1. If readable.[[state]] is "errored", reject controller.[[finishPromise]] with readable.[[storedError]].
-            if readable.state() == ReadableStreamState::Errored {
-                finish_promise.reject(vm, readable.stored_error());
-            }
-            // 2. Otherwise:
-            else {
-                // 1. Perform ! ReadableStreamDefaultControllerClose(readable.[[controller]]).
-                readable.with_context(vm, |cx| {
-                    readable_stream_default_controller_close(cx, readable_default_controller(readable));
-                });
-
-                // 2. Resolve controller.[[finishPromise]] with undefined.
-                finish_promise.resolve(vm, world::Value::UNDEFINED);
-            }
-
-            Ok(world::Value::UNDEFINED)
-        }),
-        // 2. If flushPromise was rejected with reason r, then:
-        Some(|cx, (controller, readable), reason| {
-            let vm = cx.vm();
-
-            // 1. Perform ! ReadableStreamDefaultControllerError(readable.[[controller]], r).
-            readable.with_context(vm, |cx| {
-                readable_stream_default_controller_error(cx, readable_default_controller(readable), reason.raw());
-            });
-
-            // 2. Reject controller.[[finishPromise]] with r.
-            let finish_promise = controller
-                .finish_promise()
-                .expect("the controller has a finish promise");
-            finish_promise.reject(vm, reason);
-
-            Ok(world::Value::UNDEFINED)
-        }),
-    );
+    flush_promise.react(vm, FlushSettled { controller, readable });
 
     // 8. Return controller.[[finishPromise]].
     controller
@@ -808,56 +713,12 @@ pub(crate) fn transform_stream_default_source_cancel_algorithm(
     // 7. React to cancelPromise:
     cancel_promise.react(
         vm,
-        (stream, writable, controller, reason),
-        // 1. If cancelPromise was fulfilled, then:
-        Some(|cx, (stream, writable, controller, reason), _| {
-            let vm = cx.vm();
-            let finish_promise = controller
-                .finish_promise()
-                .expect("the controller has a finish promise");
-
-            // 1. If writable.[[state]] is "errored", reject controller.[[finishPromise]] with writable.[[storedError]].
-            if writable.state() == WritableStreamState::Errored {
-                finish_promise.reject(vm, writable.stored_error());
-            }
-            // 2. Otherwise:
-            else {
-                // 1. Perform ! WritableStreamDefaultControllerErrorIfNeeded(writable.[[controller]], reason).
-                let writable_controller = writable.controller().expect("a writable stream has a controller");
-                writable.with_context(vm, |cx| {
-                    writable_stream_default_controller_error_if_needed(cx, writable_controller, reason);
-                });
-
-                // 2. Perform ! TransformStreamUnblockWrite(stream).
-                transform_stream_unblock_write(cx, stream);
-
-                // 3. Resolve controller.[[finishPromise]] with undefined.
-                finish_promise.resolve(vm, world::Value::UNDEFINED);
-            }
-
-            Ok(world::Value::UNDEFINED)
-        }),
-        // 2. If cancelPromise was rejected with reason r, then:
-        Some(|cx, (stream, writable, controller, _), reason| {
-            let vm = cx.vm();
-
-            // 1. Perform ! WritableStreamDefaultControllerErrorIfNeeded(writable.[[controller]], r).
-            let writable_controller = writable.controller().expect("a writable stream has a controller");
-            writable.with_context(vm, |cx| {
-                writable_stream_default_controller_error_if_needed(cx, writable_controller, reason.raw());
-            });
-
-            // 2. Perform ! TransformStreamUnblockWrite(stream).
-            transform_stream_unblock_write(cx, stream);
-
-            // 3. Reject controller.[[finishPromise]] with r.
-            let finish_promise = controller
-                .finish_promise()
-                .expect("the controller has a finish promise");
-            finish_promise.reject(vm, reason);
-
-            Ok(world::Value::UNDEFINED)
-        }),
+        SourceCancelAlgorithmSettled {
+            stream,
+            writable,
+            controller,
+            reason: reason.into(),
+        },
     );
 
     // 8. Return controller.[[finishPromise]].
@@ -886,4 +747,231 @@ pub(crate) fn transform_stream_default_source_pull_algorithm(
     stream
         .backpressure_change_promise()
         .expect("the stream has a backpressure change promise")
+}
+
+/// When backpressureChangePromise settles in TransformStreamDefaultSinkWriteAlgorithm, https://streams.spec.whatwg.org/#transform-stream-default-sink-write-algorithm
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct BackpressureChangeSettled {
+    stream: Ref<TransformStream>,
+    controller: Ref<TransformStreamDefaultController>,
+    chunk: StoredValue,
+}
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for BackpressureChangeSettled {
+    fn fulfilled(self, cx: &BrandedCallContext<'p>, _: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        let Self {
+            stream,
+            controller,
+            chunk,
+        } = self;
+        // 1. Let writable be stream.[[writable]].
+        let writable = stream.writable_stream();
+
+        // 2. Let state be writable.[[state]].
+        let state = writable.state();
+
+        // 3. If state is "erroring", throw writable.[[storedError]].
+        if state == WritableStreamState::Erroring {
+            return Err(Exception::Thrown(Throw::new(writable.stored_error())));
+        }
+
+        // 4. Assert: state is "writable".
+        assert!(state == WritableStreamState::Writable);
+
+        // 5. Return ! TransformStreamDefaultControllerPerformTransform(controller, chunk).
+        let promise = transform_stream_default_controller_perform_transform(cx, controller, chunk.load(cx).raw());
+        Ok(promise.to_world_value(cx))
+    }
+}
+
+/// When cancelPromise settles in TransformStreamDefaultSinkAbortAlgorithm, https://streams.spec.whatwg.org/#transform-stream-default-sink-abort-algorithm
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct SinkCancelSettled {
+    readable: Ref<ReadableStream>,
+    controller: Ref<TransformStreamDefaultController>,
+    reason: StoredValue,
+}
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for SinkCancelSettled {
+    // 1. If cancelPromise was fulfilled, then:
+    fn fulfilled(self, cx: &BrandedCallContext<'p>, _: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        let Self {
+            readable,
+            controller,
+            reason,
+        } = self;
+        let vm = cx.vm();
+        let finish_promise = controller
+            .finish_promise()
+            .expect("the controller has a finish promise");
+
+        // 1. If readable.[[state]] is "errored", reject controller.[[finishPromise]] with readable.[[storedError]].
+        if readable.state() == ReadableStreamState::Errored {
+            finish_promise.reject(vm, readable.stored_error());
+        }
+        // 2. Otherwise:
+        else {
+            // 1. Perform ! ReadableStreamDefaultControllerError(readable.[[controller]], reason).
+            readable.with_context(vm, |cx| {
+                readable_stream_default_controller_error(
+                    cx,
+                    readable_default_controller(readable),
+                    reason.load(cx).raw(),
+                );
+            });
+
+            // 2. Resolve controller.[[finishPromise]] with undefined.
+            finish_promise.resolve(vm, world::Value::UNDEFINED);
+        }
+
+        Ok(world::Value::UNDEFINED)
+    }
+    // 2. If cancelPromise was rejected with reason r, then:
+    fn rejected(self, cx: &BrandedCallContext<'p>, reason: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        let Self {
+            readable,
+            controller,
+            reason: _,
+        } = self;
+        let vm = cx.vm();
+
+        // 1. Perform ! ReadableStreamDefaultControllerError(readable.[[controller]], r).
+        readable.with_context(vm, |cx| {
+            readable_stream_default_controller_error(cx, readable_default_controller(readable), reason.raw());
+        });
+
+        // 2. Reject controller.[[finishPromise]] with r.
+        let finish_promise = controller
+            .finish_promise()
+            .expect("the controller has a finish promise");
+        finish_promise.reject(vm, reason);
+
+        Ok(world::Value::UNDEFINED)
+    }
+}
+
+/// When flushPromise settles in TransformStreamDefaultSinkCloseAlgorithm, https://streams.spec.whatwg.org/#transform-stream-default-sink-close-algorithm
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct FlushSettled {
+    controller: Ref<TransformStreamDefaultController>,
+    readable: Ref<ReadableStream>,
+}
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for FlushSettled {
+    // 1. If flushPromise was fulfilled, then:
+    fn fulfilled(self, cx: &BrandedCallContext<'p>, _: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        let Self { controller, readable } = self;
+        let vm = cx.vm();
+        let finish_promise = controller
+            .finish_promise()
+            .expect("the controller has a finish promise");
+
+        // 1. If readable.[[state]] is "errored", reject controller.[[finishPromise]] with readable.[[storedError]].
+        if readable.state() == ReadableStreamState::Errored {
+            finish_promise.reject(vm, readable.stored_error());
+        }
+        // 2. Otherwise:
+        else {
+            // 1. Perform ! ReadableStreamDefaultControllerClose(readable.[[controller]]).
+            readable.with_context(vm, |cx| {
+                readable_stream_default_controller_close(cx, readable_default_controller(readable));
+            });
+
+            // 2. Resolve controller.[[finishPromise]] with undefined.
+            finish_promise.resolve(vm, world::Value::UNDEFINED);
+        }
+
+        Ok(world::Value::UNDEFINED)
+    }
+    // 2. If flushPromise was rejected with reason r, then:
+    fn rejected(self, cx: &BrandedCallContext<'p>, reason: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        let Self { controller, readable } = self;
+        let vm = cx.vm();
+
+        // 1. Perform ! ReadableStreamDefaultControllerError(readable.[[controller]], r).
+        readable.with_context(vm, |cx| {
+            readable_stream_default_controller_error(cx, readable_default_controller(readable), reason.raw());
+        });
+
+        // 2. Reject controller.[[finishPromise]] with r.
+        let finish_promise = controller
+            .finish_promise()
+            .expect("the controller has a finish promise");
+        finish_promise.reject(vm, reason);
+
+        Ok(world::Value::UNDEFINED)
+    }
+}
+
+/// When cancelPromise settles in TransformStreamDefaultSourceCancelAlgorithm, https://streams.spec.whatwg.org/#transform-stream-default-source-cancel
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct SourceCancelAlgorithmSettled {
+    stream: Ref<TransformStream>,
+    writable: Ref<WritableStream>,
+    controller: Ref<TransformStreamDefaultController>,
+    reason: StoredValue,
+}
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for SourceCancelAlgorithmSettled {
+    // 1. If cancelPromise was fulfilled, then:
+    fn fulfilled(self, cx: &BrandedCallContext<'p>, _: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        let Self {
+            stream,
+            writable,
+            controller,
+            reason,
+        } = self;
+        let vm = cx.vm();
+        let finish_promise = controller
+            .finish_promise()
+            .expect("the controller has a finish promise");
+
+        // 1. If writable.[[state]] is "errored", reject controller.[[finishPromise]] with writable.[[storedError]].
+        if writable.state() == WritableStreamState::Errored {
+            finish_promise.reject(vm, writable.stored_error());
+        }
+        // 2. Otherwise:
+        else {
+            // 1. Perform ! WritableStreamDefaultControllerErrorIfNeeded(writable.[[controller]], reason).
+            let writable_controller = writable.controller().expect("a writable stream has a controller");
+            writable.with_context(vm, |cx| {
+                writable_stream_default_controller_error_if_needed(cx, writable_controller, reason.load(cx).raw());
+            });
+
+            // 2. Perform ! TransformStreamUnblockWrite(stream).
+            transform_stream_unblock_write(cx, stream);
+
+            // 3. Resolve controller.[[finishPromise]] with undefined.
+            finish_promise.resolve(vm, world::Value::UNDEFINED);
+        }
+
+        Ok(world::Value::UNDEFINED)
+    }
+    // 2. If cancelPromise was rejected with reason r, then:
+    fn rejected(self, cx: &BrandedCallContext<'p>, reason: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        let Self {
+            stream,
+            writable,
+            controller,
+            reason: _,
+        } = self;
+        let vm = cx.vm();
+
+        // 1. Perform ! WritableStreamDefaultControllerErrorIfNeeded(writable.[[controller]], r).
+        let writable_controller = writable.controller().expect("a writable stream has a controller");
+        writable.with_context(vm, |cx| {
+            writable_stream_default_controller_error_if_needed(cx, writable_controller, reason.raw());
+        });
+
+        // 2. Perform ! TransformStreamUnblockWrite(stream).
+        transform_stream_unblock_write(cx, stream);
+
+        // 3. Reject controller.[[finishPromise]] with r.
+        let finish_promise = controller
+            .finish_promise()
+            .expect("the controller has a finish promise");
+        finish_promise.reject(vm, reason);
+
+        Ok(world::Value::UNDEFINED)
+    }
 }

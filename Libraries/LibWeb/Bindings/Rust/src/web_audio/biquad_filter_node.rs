@@ -15,7 +15,7 @@ use libweb_webaudio::rendering::biquad_coefficients::{biquad_frequency_response,
 use libweb_webaudio::rendering::node_message::{NodeMessage, SetBiquadFilterType};
 use libweb_webaudio::rendering::render_nodes::create_biquad_filter_render_node;
 
-use super::audio_node::{AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, inherits_audio_node};
+use super::audio_node::{AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, inherits_audio_node};
 use super::audio_param::{AudioParam, AutomationRate, FixedAutomationRate};
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
 use crate::bindings::WebIdlResult;
@@ -45,7 +45,7 @@ pub(crate) struct BiquadFilterNode {
     gain: Ref<AudioParam>,
 }
 
-inherits_audio_node!(BiquadFilterNode, AudioNode);
+inherits_audio_node!(BiquadFilterNode, AudioNode, frequency, detune, q, gain);
 
 pub(crate) struct BiquadFilterOptions {
     pub parent: AudioNodeOptions,
@@ -108,12 +108,6 @@ impl BiquadFilterNode {
                 FixedAutomationRate::No,
             ),
         });
-        node.node.set_this(AnyAudioNode::BiquadFilterNode(node));
-        node.node.event_target().set_owner(node);
-        node.frequency.set_owner(AnyAudioNode::BiquadFilterNode(node));
-        node.detune.set_owner(AnyAudioNode::BiquadFilterNode(node));
-        node.q.set_owner(AnyAudioNode::BiquadFilterNode(node));
-        node.gain.set_owner(AnyAudioNode::BiquadFilterNode(node));
 
         // Default options for channel count and interpretation
         // https://webaudio.github.io/web-audio-api/#BiquadFilterNode

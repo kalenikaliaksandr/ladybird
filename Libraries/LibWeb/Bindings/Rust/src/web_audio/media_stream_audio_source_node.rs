@@ -9,7 +9,7 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-use libjs_rust::api::{Trace, Utf16View};
+use libjs_rust::api::{Trace, Utf16View, Vm};
 use libweb_webaudio::rendering::audio_frame_ring::AudioFrameRing;
 use libweb_webaudio::rendering::media_stream_source_render_node::create_media_stream_source_render_node;
 
@@ -43,6 +43,11 @@ pub(crate) struct MediaStreamAudioSourceNode {
 inherits!(MediaStreamAudioSourceNode, AudioNode, node);
 
 impl Wrappable for MediaStreamAudioSourceNode {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.node.set_this(AnyAudioNode::MediaStreamAudioSourceNode(this));
+        this.node.event_target().set_owner(this);
+    }
+
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.node.cpp_parent()
     }
@@ -110,8 +115,6 @@ impl MediaStreamAudioSourceNode {
             input_track: libjs_rust::api::GcRefCell::new(None),
             sink: Cell::new(None),
         });
-        node.node.set_this(AnyAudioNode::MediaStreamAudioSourceNode(node));
-        node.node.event_target().set_owner(node);
 
         // https://webaudio.github.io/web-audio-api/#MediaStreamAudioSourceNode
         node.node.initialize_audio_node_options(

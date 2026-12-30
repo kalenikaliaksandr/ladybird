@@ -8,7 +8,7 @@
 use libjs_rust::api::Trace;
 
 use super::audio_context::AudioContext;
-use super::audio_node::{AnyAudioNode, AudioNode, inherits_audio_node};
+use super::audio_node::{AudioNode, inherits_audio_node};
 use super::base_audio_context::AnyBaseAudioContext;
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
@@ -42,8 +42,6 @@ impl MediaElementAudioSourceNode {
             node: AudioNode::new(defer_gc, AnyBaseAudioContext::AudioContext(context), 2),
             media_element,
         });
-        node.node.set_this(AnyAudioNode::MediaElementAudioSourceNode(node));
-        node.node.event_target().set_owner(node);
         Ok(node)
     }
 

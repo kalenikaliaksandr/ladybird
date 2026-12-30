@@ -9,6 +9,7 @@
 use core::cell::Cell;
 
 use ak::Utf16String;
+use libjs_rust::api::native_steps::PromiseSteps;
 use libjs_rust::api::{GcRefCell, MarkedVec, Trace, Vm};
 
 use crate::bindings::interface::{Ref, Wrappable, allocate};
@@ -159,11 +160,20 @@ pub(crate) fn add_lifetime_promise(vm: &Vm, event: Ref<ExtendableEvent>, promise
     event.pending_promises_count.set(event.pending_promises_count.get() + 1);
 
     // 5. Upon fulfillment or rejection of promise, queue a microtask to run these substeps:
-    fn on_settled<'p>(
-        cx: &BrandedCallContext<'p>,
-        event: Ref<ExtendableEvent>,
-        _: world::Value<'p>,
-    ) -> WebIdlResult<world::Value<'p>> {
+
+    promise.react(vm, LifetimePromiseSettled { event });
+    Ok(())
+}
+
+/// When the promise added to the extend lifetime promises settles, https://w3c.github.io/ServiceWorker/#extendableevent-add-lifetime-promise
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct LifetimePromiseSettled {
+    event: Ref<ExtendableEvent>,
+}
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for LifetimePromiseSettled {
+    fn fulfilled(self, cx: &BrandedCallContext<'p>, _: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        let Self { event } = self;
         queue_a_microtask(cx.vm(), cx.realm(), event, |vm, event| {
             // 1. Decrement event's pending promises count by one.
             event.pending_promises_count.set(event.pending_promises_count.get() - 1);
@@ -181,6 +191,8 @@ pub(crate) fn add_lifetime_promise(vm: &Vm, event: Ref<ExtendableEvent>, promise
         });
         Ok(world::Value::UNDEFINED)
     }
-    promise.react(vm, event, Some(on_settled), Some(on_settled));
-    Ok(())
+
+    fn rejected(self, cx: &BrandedCallContext<'p>, reason: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        self.fulfilled(cx, reason)
+    }
 }

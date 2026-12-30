@@ -100,3 +100,58 @@ impl IntersectionObserverEntry {
         Ok(unsafe { CppInterface::from_wrapper(wrap_wrappable(cx, target)) })
     }
 }
+
+/// The callback of the lazy load intersection observer of the document, for C++: a WebIDL::CallbackType of a built-in
+/// function in the realm of the document's relevant settings object, which is its callback context.
+/// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#lazy-load-intersection-observer
+#[unsafe(no_mangle)]
+pub extern "C" fn web_intersection_observer_create_lazy_load_callback(
+    document: &LentCppCell<cpp_class::Document>,
+    settings_object: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
+) -> *mut c_void {
+    let vm = settings_object.vm();
+    let settings_object = CppEnvironmentSettingsObject::from_lent(settings_object);
+    // The callback is these steps, with arguments entries and observer:
+    let function = NativeFunction::create_with_name(
+        vm,
+        settings_object.realm(),
+        &Default::default(),
+        LazyLoadObserver {
+            document: CppCell::from_lent(document),
+        },
+    );
+    create_callback_type(vm, function.upcast(), &settings_object)
+}
+
+/// Run the lazy load resumption steps for intersecting targets, https://html.spec.whatwg.org/multipage/urls-and-fetching.html#lazy-load-intersection-observer
+#[derive(Trace)]
+pub(crate) struct LazyLoadObserver {
+    document: CppCell,
+}
+
+impl NativeClosure for LazyLoadObserver {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        let document = &self.document;
+        let entries = vm.argument(0).as_object();
+        let length = u32::try_from(length_of_array_like(vm, &entries).must()).expect("the entries fit an array");
+
+        // 1. For each entry in entries:
+        for index in 0..length {
+            let entry = entries
+                .get_without_side_effects(vm, &PropertyKey::from(index))
+                .as_object();
+            let entry = implementation_if_wrapper::<IntersectionObserverEntry>(entry)
+                .expect("the callback is invoked with IntersectionObserverEntry objects");
+            // SAFETY: The function keeps the document alive, and the entry keeps its target alive.
+            unsafe {
+                process_lazy_load_intersection_observer_entry(
+                    on_main_thread(vm),
+                    document.non_null().cast().as_ref(),
+                    entry.target.non_null().cast().as_ref(),
+                    entry.is_intersecting,
+                );
+            }
+        }
+        Ok(Value::UNDEFINED)
+    }
+}

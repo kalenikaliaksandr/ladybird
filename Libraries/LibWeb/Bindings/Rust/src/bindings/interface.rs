@@ -62,6 +62,13 @@ use crate::html::{cross_origin, exception_reporting};
 
 /// What an implementation can tell the bindings about its objects.
 pub(crate) trait Wrappable {
+    /// Establish back references and register the new object with its agent.
+    fn created(_this: Ref<Self>, _vm: &Vm)
+    where
+        Self: Trace + Sized,
+    {
+    }
+
     const WRAPPER_HOOKS: Option<&'static JSHostObjectHooks> = None;
     const EXTRA_WRAPPER_FLAGS: u32 = 0;
 
@@ -320,6 +327,7 @@ pub(crate) fn allocate<T: Interface>(vm: &Vm, build: impl FnOnce(&DeferGc<'_>) -
             vm.heap().did_allocate_external_memory(size);
         }
     }
+    T::created(object, vm);
     object
 }
 

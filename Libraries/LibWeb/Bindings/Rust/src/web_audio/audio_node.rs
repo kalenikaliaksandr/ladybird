@@ -122,10 +122,17 @@ impl Wrappable for AudioNode {
 /// Like inherits!, for a kind of AudioNode that keeps its parent in `node` and has nothing to do of its own when it is
 /// finalized.
 macro_rules! inherits_audio_node {
-    ($child:ident, $parent:ident) => {
+    ($child:ident, $parent:ident $(, $parameter:ident)*) => {
         $crate::bindings::interface::inherits!($child, $parent, node);
 
         impl $crate::bindings::interface::Wrappable for $child {
+            fn created(node: $crate::bindings::interface::Ref<Self>, _: &libjs_rust::api::Vm) {
+                let owner = $crate::web_audio::audio_node::AnyAudioNode::$child(node);
+                node.node.set_this(owner);
+                node.node.event_target().set_owner(node);
+                $(node.$parameter.set_owner(owner);)*
+            }
+
             fn cpp_parent(&self) -> Option<core::ptr::NonNull<core::ffi::c_void>> {
                 self.node.cpp_parent()
             }

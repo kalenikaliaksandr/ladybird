@@ -101,6 +101,10 @@ pub(crate) struct IDBDatabase {
 }
 
 impl Wrappable for IDBDatabase {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.event_target.set_owner(this);
+    }
+
     const FINALIZES: bool = true;
 
     fn finalize(object: Ref<Self>) {
@@ -117,7 +121,7 @@ impl Wrappable for IDBDatabase {
 impl IDBDatabase {
     pub(crate) fn create(vm: &Vm, realm: Gc<Realm>, db: DatabaseRef) -> Ref<IDBDatabase> {
         let object_stores = db.object_stores(vm);
-        let connection = allocate(vm, |_| IDBDatabase {
+        allocate(vm, |_| IDBDatabase {
             event_target: CppEventTarget::new(),
             pending_transaction_waits: GcRefCell::new(Vec::new()),
             version: Cell::new(0),
@@ -130,9 +134,7 @@ impl IDBDatabase {
             transactions: GcRefCell::new(Vec::new()),
             remote_client: Cell::new(0),
             remote_id: Cell::new(0),
-        });
-        connection.event_target.set_owner(connection);
-        connection
+        })
     }
 
     pub(crate) fn set_remote(&self, client_id: u64, connection_id: u64) {

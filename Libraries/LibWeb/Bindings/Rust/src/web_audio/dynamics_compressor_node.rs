@@ -8,9 +8,7 @@
 use libjs_rust::api::Trace;
 use libweb_webaudio::rendering::render_nodes::create_passthrough_render_node;
 
-use super::audio_node::{
-    AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, inherits_audio_node,
-};
+use super::audio_node::{AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, inherits_audio_node};
 use super::audio_param::{AudioParam, AutomationRate, FixedAutomationRate};
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
 use crate::bindings::WebIdlResult;
@@ -42,7 +40,15 @@ pub(crate) struct DynamicsCompressorNode {
     reduction: f32, // [[internal reduction]]
 }
 
-inherits_audio_node!(DynamicsCompressorNode, AudioNode);
+inherits_audio_node!(
+    DynamicsCompressorNode,
+    AudioNode,
+    threshold,
+    knee,
+    ratio,
+    attack,
+    release
+);
 
 pub(crate) struct DynamicsCompressorOptions {
     pub parent: AudioNodeOptions,
@@ -123,13 +129,6 @@ impl DynamicsCompressorNode {
             ),
             reduction: 0.,
         });
-        node.node.set_this(AnyAudioNode::DynamicsCompressorNode(node));
-        node.node.event_target().set_owner(node);
-        node.threshold.set_owner(AnyAudioNode::DynamicsCompressorNode(node));
-        node.knee.set_owner(AnyAudioNode::DynamicsCompressorNode(node));
-        node.ratio.set_owner(AnyAudioNode::DynamicsCompressorNode(node));
-        node.attack.set_owner(AnyAudioNode::DynamicsCompressorNode(node));
-        node.release.set_owner(AnyAudioNode::DynamicsCompressorNode(node));
 
         // Default options for channel count and interpretation
         // https://webaudio.github.io/web-audio-api/#DynamicsCompressorNode

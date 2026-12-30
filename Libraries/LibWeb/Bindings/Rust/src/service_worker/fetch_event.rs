@@ -10,6 +10,7 @@ use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 
 use ak::Utf16String;
+use libjs_rust::api::native_steps::PromiseSteps;
 use libjs_rust::api::{CellRoot, EmbedderCell, Gc, GcRefCell, Realm, Trace, Vm};
 
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
@@ -237,77 +238,10 @@ impl FetchEvent {
         // NB: The worker's process reads the response's body in it.
 
         // 9. Upon rejection of r:
-        fn on_rejected<'p>(
-            cx: &BrandedCallContext<'p>,
-            event: Ref<FetchEvent>,
-            _: world::Value<'p>,
-        ) -> WebIdlResult<world::Value<'p>> {
-            // 1. Set event's respond-with error flag.
-            event.respond_with_error_flag.set(true);
-
-            // 2. Unset event's wait to respond flag.
-            event.unset_wait_to_respond_flag(cx.vm());
-            Ok(world::Value::UNDEFINED)
-        }
 
         // 10. Upon fulfillment of r with response:
-        fn on_fulfilled<'p>(
-            cx: &BrandedCallContext<'p>,
-            event: Ref<FetchEvent>,
-            response: world::Value<'p>,
-        ) -> WebIdlResult<world::Value<'p>> {
-            let response = response.raw();
-            // 1. If response is not a Response object, then set the respond-with error flag.
-            // NOTE: If the respond-with error flag is set, a network error is returned to Fetch through Handle Fetch
-            //       algorithm. (See the step 21.1.) Otherwise, the value response is returned to Fetch through Handle
-            //       Fetch algorithm. (See the step 22.1.)
-            let response_object = response
-                .is_object()
-                .then(|| implementation_if_wrapper::<Response>(response.as_object()))
-                .flatten();
-            let Some(response_object) = response_object else {
-                event.respond_with_error_flag.set(true);
-                event.unset_wait_to_respond_flag(cx.vm());
-                return Ok(world::Value::UNDEFINED);
-            };
 
-            // NB: An opaque filtered response has no body, and the body of its internal response is the one to read.
-            let stream = response_object
-                .record()
-                .unsafe_response()
-                .body
-                .as_ref()
-                .map(CppBody::stream);
-
-            // AD-HOC: A response whose body is disturbed or locked gives a network error, matching other engines.
-            if stream.is_some_and(|stream| stream.disturbed() || is_readable_stream_locked(stream)) {
-                event.respond_with_error_flag.set(true);
-            }
-            // 2. Else:
-            //    1. Let bytes be an empty byte sequence.
-            //    [...]
-            //    5. If response's body is non-null, run these substeps:
-            //       1. Let reader be the result of getting a reader from response's body's stream.
-            //       [...]
-            //    6. Set event's potential response to potentialResponse.
-            // NB: The worker's process reads response's body with reader once Handle Fetch returns the response. The
-            //     reader is got here to lock the stream.
-            // AD-HOC: potentialResponse is copied from response then too, and not here. A reaction that runs after this
-            //         one in the same microtask checkpoint can still change the headers that are copied.
-            else {
-                if let Some(stream) = stream {
-                    let reader = ReadableStream::get_a_reader(stream, cx.vm()).must();
-                    *event.potential_response_body_reader.borrow_mut(cx.vm()) = Some(reader);
-                }
-                *event.potential_response.borrow_mut(cx.vm()) = Some(response_object);
-            }
-
-            // 3. Unset event's wait to respond flag.
-            event.unset_wait_to_respond_flag(cx.vm());
-            Ok(world::Value::UNDEFINED)
-        }
-
-        r.react(vm, *this, Some(on_fulfilled), Some(on_rejected));
+        r.react(vm, ResponseSettled { event: *this });
         Ok(())
     }
 
@@ -567,4 +501,75 @@ pub unsafe extern "C" fn web_rust_service_worker_dispatch_fetch_event(
     };
     set_on_pending_events_changed(pending_events_ctx, on_pending_events_changed);
     dispatch_fetch_event(vm, realm, global, request, fields, ctx, on_settled, on_ended).unwrap_or(0)
+}
+
+/// When the promise passed to respondWith() settles, https://w3c.github.io/ServiceWorker/#fetch-event-respondwith
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct ResponseSettled {
+    event: Ref<FetchEvent>,
+}
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for ResponseSettled {
+    fn fulfilled(self, cx: &BrandedCallContext<'p>, response: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        let Self { event } = self;
+        let response = response.raw();
+        // 1. If response is not a Response object, then set the respond-with error flag.
+        // NOTE: If the respond-with error flag is set, a network error is returned to Fetch through Handle Fetch
+        //       algorithm. (See the step 21.1.) Otherwise, the value response is returned to Fetch through Handle
+        //       Fetch algorithm. (See the step 22.1.)
+        let response_object = response
+            .is_object()
+            .then(|| implementation_if_wrapper::<Response>(response.as_object()))
+            .flatten();
+        let Some(response_object) = response_object else {
+            event.respond_with_error_flag.set(true);
+            event.unset_wait_to_respond_flag(cx.vm());
+            return Ok(world::Value::UNDEFINED);
+        };
+
+        // NB: An opaque filtered response has no body, and the body of its internal response is the one to read.
+        let stream = response_object
+            .record()
+            .unsafe_response()
+            .body
+            .as_ref()
+            .map(CppBody::stream);
+
+        // AD-HOC: A response whose body is disturbed or locked gives a network error, matching other engines.
+        if stream.is_some_and(|stream| stream.disturbed() || is_readable_stream_locked(stream)) {
+            event.respond_with_error_flag.set(true);
+        }
+        // 2. Else:
+        //    1. Let bytes be an empty byte sequence.
+        //    [...]
+        //    5. If response's body is non-null, run these substeps:
+        //       1. Let reader be the result of getting a reader from response's body's stream.
+        //       [...]
+        //    6. Set event's potential response to potentialResponse.
+        // NB: The worker's process reads response's body with reader once Handle Fetch returns the response. The
+        //     reader is got here to lock the stream.
+        // AD-HOC: potentialResponse is copied from response then too, and not here. A reaction that runs after this
+        //         one in the same microtask checkpoint can still change the headers that are copied.
+        else {
+            if let Some(stream) = stream {
+                let reader = ReadableStream::get_a_reader(stream, cx.vm()).must();
+                *event.potential_response_body_reader.borrow_mut(cx.vm()) = Some(reader);
+            }
+            *event.potential_response.borrow_mut(cx.vm()) = Some(response_object);
+        }
+
+        // 3. Unset event's wait to respond flag.
+        event.unset_wait_to_respond_flag(cx.vm());
+        Ok(world::Value::UNDEFINED)
+    }
+
+    fn rejected(self, cx: &BrandedCallContext<'p>, _: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        let Self { event } = self;
+        // 1. Set event's respond-with error flag.
+        event.respond_with_error_flag.set(true);
+
+        // 2. Unset event's wait to respond flag.
+        event.unset_wait_to_respond_flag(cx.vm());
+        Ok(world::Value::UNDEFINED)
+    }
 }

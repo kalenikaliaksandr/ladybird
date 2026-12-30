@@ -73,6 +73,11 @@ pub(crate) struct AudioContext {
 inherits!(AudioContext, BaseAudioContext, context);
 
 impl Wrappable for AudioContext {
+    fn created(this: Ref<Self>, vm: &Vm) {
+        this.context.initialize(vm, AnyBaseAudioContext::AudioContext(this));
+        this.context.event_target().set_owner(this);
+    }
+
     const TRACED_ON_OWNER_THREAD_ONLY: bool = true;
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.context.cpp_parent()
@@ -138,10 +143,6 @@ impl AudioContext {
             suspended_by_user: Cell::new(false),
             renderer: RefCell::new(None),
         });
-        context
-            .context
-            .initialize(cx.vm(), AnyBaseAudioContext::AudioContext(context));
-        context.context.event_target().set_owner(context);
         context.context.listener.set(Some(AudioListener::create(
             cx.vm(),
             AnyBaseAudioContext::AudioContext(context),

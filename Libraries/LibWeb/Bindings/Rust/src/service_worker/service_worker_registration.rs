@@ -73,6 +73,11 @@ pub(crate) struct ServiceWorkerRegistration {
 }
 
 impl Wrappable for ServiceWorkerRegistration {
+    fn created(this: Ref<Self>, vm: &Vm) {
+        this.event_target.set_owner(this);
+        REGISTRATION_OBJECTS.with_borrow_mut(|objects| objects.add(vm, this));
+    }
+
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         Some(self.realm)
     }
@@ -344,8 +349,6 @@ pub(crate) fn get_the_service_worker_registration_object(
         active: RecordedCell::new(None),
         navigation_preload: RecordedCell::new(None),
     });
-    registration_object.event_target.set_owner(registration_object);
-    REGISTRATION_OBJECTS.with_borrow_mut(|objects| objects.add(vm, registration_object));
 
     // 6. If registration's installing worker is not null, then set registrationObject's installing attribute to the
     //    result of getting the service worker object that represents registration's installing worker in environment.

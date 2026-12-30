@@ -77,6 +77,17 @@ pub(crate) struct ServiceWorker {
 }
 
 impl Wrappable for ServiceWorker {
+    fn created(this: Ref<Self>, vm: &Vm) {
+        this.event_target.set_owner(this);
+        SERVICE_WORKER_OBJECTS.with_borrow_mut(|objects| objects.add(vm, this));
+
+        // 3. Set objectMap[serviceWorker] to serviceWorkerObj.
+        realm_data(vm, this.realm)
+            .service_worker_objects
+            .borrow_mut(vm)
+            .push(this);
+    }
+
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         Some(self.realm)
     }
@@ -197,11 +208,6 @@ pub(crate) fn get_the_service_worker_object(
         script_url: UsvString::from_utf8(&service_worker.script_url),
         state: Cell::new(service_worker.state),
     });
-    service_worker_object.event_target.set_owner(service_worker_object);
-    SERVICE_WORKER_OBJECTS.with_borrow_mut(|objects| objects.add(vm, service_worker_object));
-
-    // 3. Set objectMap[serviceWorker] to serviceWorkerObj.
-    data.service_worker_objects.borrow_mut(vm).push(service_worker_object);
 
     // 3. Return objectMap[serviceWorker].
     service_worker_object

@@ -14,7 +14,7 @@ use libweb_webaudio::control_message::ControlMessage;
 use libweb_webaudio::rendering::node_message::{NodeMessage, SetOscillatorWaveform};
 use libweb_webaudio::rendering::render_nodes::create_oscillator_render_node;
 
-use super::audio_node::{AnyAudioNode, AudioNodeDefaultOptions, AudioNodeOptions, inherits_audio_node};
+use super::audio_node::{AudioNodeDefaultOptions, AudioNodeOptions, inherits_audio_node};
 use super::audio_param::{AudioParam, AutomationRate, FixedAutomationRate};
 use super::audio_scheduled_source_node::AudioScheduledSourceNode;
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
@@ -43,7 +43,7 @@ pub(crate) struct OscillatorNode {
     periodic_wave: RecordedCell<Option<Ref<PeriodicWave>>>,
 }
 
-inherits_audio_node!(OscillatorNode, AudioScheduledSourceNode);
+inherits_audio_node!(OscillatorNode, AudioScheduledSourceNode, frequency, detune);
 
 pub(crate) struct OscillatorOptions {
     pub parent: AudioNodeOptions,
@@ -97,10 +97,6 @@ impl OscillatorNode {
             ),
             periodic_wave: RecordedCell::new(None),
         });
-        node.node.set_this(AnyAudioNode::OscillatorNode(node));
-        node.node.event_target().set_owner(node);
-        node.frequency.set_owner(AnyAudioNode::OscillatorNode(node));
-        node.detune.set_owner(AnyAudioNode::OscillatorNode(node));
         if options.r#type == OscillatorType::Custom {
             node.set_periodic_wave_value(options.periodic_wave);
         }

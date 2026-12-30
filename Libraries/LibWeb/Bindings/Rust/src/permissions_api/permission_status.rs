@@ -54,6 +54,13 @@ pub(crate) struct PermissionStatus {
 }
 
 impl Wrappable for PermissionStatus {
+    fn created(this: Ref<Self>, vm: &Vm) {
+        this.event_target.set_owner(this);
+        this.event_target.set_event_listener_list_changed_steps::<Self>();
+
+        register_status(vm, this);
+    }
+
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         Some(self.realm)
     }
@@ -99,10 +106,6 @@ impl PermissionStatus {
             state: Cell::new(PermissionState::Prompt),
             query: permission_desc,
         });
-        status.event_target.set_owner(status);
-        status.event_target.set_event_listener_list_changed_steps::<Self>();
-
-        register_status(vm, status);
 
         // 4. Return status.
         status

@@ -47,6 +47,10 @@ pub(crate) struct MediaQueryList {
 }
 
 impl Wrappable for MediaQueryList {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.event_target.set_owner(this);
+    }
+
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         Some(self.realm)
     }
@@ -67,7 +71,6 @@ impl MediaQueryList {
             matches: Cell::new(false),
             has_changed_state: Cell::new(false),
         });
-        object.event_target.set_owner(object);
         object.evaluate(vm);
         add_media_query_list(vm, on_main_thread(vm), object.document.cell(), object);
         object

@@ -12,7 +12,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{RecordedCell, Trace};
+use libjs_rust::api::{RecordedCell, Trace, Vm};
 
 use super::speech_synthesis_voice::SpeechSynthesisVoice;
 use crate::bindings::WebIdlResult;
@@ -34,6 +34,10 @@ pub(crate) struct SpeechSynthesisUtterance {
 }
 
 impl Wrappable for SpeechSynthesisUtterance {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.event_target.set_owner(this);
+    }
+
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
     }
@@ -54,7 +58,6 @@ impl SpeechSynthesisUtterance {
             rate: Cell::new(1.0),
             pitch: Cell::new(1.0),
         });
-        utterance.event_target.set_owner(utterance);
         Ok(utterance)
     }
 

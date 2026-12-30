@@ -30,6 +30,10 @@ pub(crate) struct VisualViewport {
 }
 
 impl Wrappable for VisualViewport {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.event_target.set_owner(this);
+    }
+
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         Some(self.realm)
     }
@@ -52,7 +56,6 @@ impl VisualViewport {
             realm: document.relevant_settings_object().realm(),
             document: document.clone(),
         });
-        object.event_target.set_owner(object);
         // SAFETY: The event target is live, as the object holds it.
         let event_target = unsafe { &*object.event_target.as_ptr().cast::<EventTargetCell>() };
         let cell = NonNull::new(object.as_ptr().cast()).expect("a visual viewport has a cell");

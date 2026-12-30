@@ -215,10 +215,10 @@ pub(crate) fn add_an_event_listener(
         AbortSignal::add_abort_algorithm(
             signal,
             vm,
-            AbortAlgorithm::RemoveEventListener {
+            AbortAlgorithm::RemoveEventListener(crate::dom::abort_signal::RemoveEventListener {
                 event_target: WeakCppEventTarget::new(vm, &event_target),
                 listener: GcWeak::new(vm.heap(), listener),
-            },
+            }),
         );
     }
 

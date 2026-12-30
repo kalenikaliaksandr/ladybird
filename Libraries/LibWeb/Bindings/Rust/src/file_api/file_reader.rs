@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use ak::base64;
 use ak::{Utf16String, Utf16View};
 use encoding_rs::{Encoding, UTF_8};
+use libjs_rust::api::native_steps::PromiseSteps;
 use libjs_rust::api::{
     ArrayBuffer, ArrayBufferShared, EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, Must as _, Object,
     PropertyKey, Realm, RecordedCell, Trace, TypedArrayBase, TypedArrayKind, Value, Visitor, Vm,
@@ -108,6 +109,10 @@ pub(crate) struct FileReader {
 }
 
 impl Wrappable for FileReader {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.event_target.set_owner(this);
+    }
+
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
     }
@@ -237,7 +242,6 @@ impl FileReader {
     // https://w3c.github.io/FileAPI/#filereaderConstrctr
     pub(crate) fn construct(cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<Self>> {
         let reader = allocate(cx.vm(), |_| Self::new(cx.realm()));
-        reader.event_target.set_owner(reader);
         Ok(reader)
     }
 
@@ -375,43 +379,7 @@ impl FileReader {
 
     fn process_next_chunk(vm: &Vm, this: Ref<Self>, state: ReadOperationRef, chunk_promise: StoredPromise) {
         // 1. Wait for chunkPromise to be fulfilled or rejected.
-        chunk_promise.react(
-            vm,
-            (this, state),
-            Some(|cx, (this, state), promise_value| {
-                with_temporary_execution_context_and_callbacks(this.realm, || {
-                    Self::chunk_promise_fulfilled(cx.vm(), this, state, promise_value.raw());
-                });
-                Ok(world::Value::UNDEFINED)
-            }),
-            // 6. Otherwise, if chunkPromise is rejected with an error error, queue a task to run the following steps and abort this algorithm:
-            Some(|cx, (this, state), _| {
-                with_temporary_execution_context_and_callbacks(this.realm, || {
-                    if this.current_read.get() != Some(state) {
-                        return;
-                    }
-
-                    Self::queue_a_task(this, cx.vm(), this, |_, this| {
-                        // 1. Set fr’s state to "done".
-                        this.state.set(State::Done);
-
-                        // FIXME: 2. Set fr’s error to error.
-
-                        // 3. Fire a progress event called error at fr.
-                        this.fire_event("error");
-
-                        // 4. If fr’s state is not "loading", fire a progress event called loadend at fr.
-                        if this.state.get() != State::Loading {
-                            this.fire_event("loadend");
-                        }
-
-                        // NOTE: Event handler for the error event could have started another load, if that happens the
-                        //       loadend event for this load is not fired.
-                    });
-                });
-                Ok(world::Value::UNDEFINED)
-            }),
-        );
+        chunk_promise.react(vm, ChunkPromiseSettled { reader: this, state });
     }
 
     fn chunk_promise_fulfilled(vm: &Vm, this: Ref<Self>, state: ReadOperationRef, promise_value: Value) {
@@ -591,5 +559,50 @@ impl FileReader {
         }
 
         Ok(())
+    }
+}
+
+/// When chunkPromise settles during the read operation, https://w3c.github.io/FileAPI/#readOperation
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct ChunkPromiseSettled {
+    reader: Ref<FileReader>,
+    state: ReadOperationRef,
+}
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for ChunkPromiseSettled {
+    fn fulfilled(self, cx: &BrandedCallContext<'p>, promise_value: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        let Self { reader: this, state } = self;
+        with_temporary_execution_context_and_callbacks(this.realm, || {
+            FileReader::chunk_promise_fulfilled(cx.vm(), this, state, promise_value.raw());
+        });
+        Ok(world::Value::UNDEFINED)
+    }
+    // 6. Otherwise, if chunkPromise is rejected with an error error, queue a task to run the following steps and abort this algorithm:
+    fn rejected(self, cx: &BrandedCallContext<'p>, _: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        let Self { reader: this, state } = self;
+        with_temporary_execution_context_and_callbacks(this.realm, || {
+            if this.current_read.get() != Some(state) {
+                return;
+            }
+
+            FileReader::queue_a_task(this, cx.vm(), this, |_, this| {
+                // 1. Set fr’s state to "done".
+                this.state.set(State::Done);
+
+                // FIXME: 2. Set fr’s error to error.
+
+                // 3. Fire a progress event called error at fr.
+                this.fire_event("error");
+
+                // 4. If fr’s state is not "loading", fire a progress event called loadend at fr.
+                if this.state.get() != State::Loading {
+                    this.fire_event("loadend");
+                }
+
+                // NOTE: Event handler for the error event could have started another load, if that happens the
+                //       loadend event for this load is not fired.
+            });
+        });
+        Ok(world::Value::UNDEFINED)
     }
 }

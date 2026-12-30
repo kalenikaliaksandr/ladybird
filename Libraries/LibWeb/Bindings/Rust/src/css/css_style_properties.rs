@@ -10,6 +10,7 @@ use core::cell::Cell;
 use std::rc::Rc;
 
 use ak::{Utf16FlyString, Utf16String};
+use libjs_rust::api::native_steps::NativeClosure;
 use libjs_rust::api::{
     AccessorPart, Attribute, FunctionObject, Gc, NativeAccessorFunctions, NativeFunction, Object, PropertyAttributes,
     PropertyKey, Realm, ThrowCompletionOr, Trace, Value, Vm,
@@ -81,21 +82,36 @@ fn make_property_function(
     let (getter, setter) = PROPERTY_FUNCTIONS
         .get()
         .expect("the accessors of the CSS properties were defined");
-    let call = |vm: &Vm, accessor: &CSSPropertyAccessor| (accessor.function)(vm, accessor);
     if part == AccessorPart::Getter {
         let capture = CSSPropertyAccessor {
             property_name,
             property: CSSPropertyID(property_id),
             function: getter,
         };
-        NativeFunction::create(vm, capture, call, 0, key, Some(realm), Some("get"), None).upcast()
+        NativeFunction::create_closure(
+            vm,
+            CSSPropertyGetter { accessor: capture },
+            0,
+            key,
+            Some(realm),
+            Some("get"),
+        )
+        .upcast()
     } else {
         let capture = CSSPropertyAccessor {
             property_name,
             property: CSSPropertyID(property_id),
             function: setter,
         };
-        NativeFunction::create(vm, capture, call, 1, key, Some(realm), Some("set"), None).upcast()
+        NativeFunction::create_closure(
+            vm,
+            CSSPropertySetter { accessor: capture },
+            1,
+            key,
+            Some(realm),
+            Some("set"),
+        )
+        .upcast()
     }
 }
 
@@ -293,4 +309,28 @@ pub(crate) fn commit_styles(styles: CommittedStyles) {
         }
         updated
     });
+}
+
+/// Set the value of the CSS property.
+#[derive(Trace)]
+pub(crate) struct CSSPropertySetter {
+    accessor: CSSPropertyAccessor,
+}
+
+impl NativeClosure for CSSPropertySetter {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        (self.accessor.function)(vm, &self.accessor)
+    }
+}
+
+/// Return the value of the CSS property.
+#[derive(Trace)]
+pub(crate) struct CSSPropertyGetter {
+    accessor: CSSPropertyAccessor,
+}
+
+impl NativeClosure for CSSPropertyGetter {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        (self.accessor.function)(vm, &self.accessor)
+    }
 }

@@ -194,6 +194,12 @@ pub(crate) struct FontFace {
 }
 
 impl Wrappable for FontFace {
+    fn created(this: Ref<Self>, vm: &Vm) {
+        this.this.set(Some(this));
+        let weak_font_face = GcWeak::new(vm.heap(), this);
+        FONT_FACES_BY_ID.with_borrow_mut(|font_faces| font_faces.insert(this.id, weak_font_face));
+    }
+
     const TRACED_ON_OWNER_THREAD_ONLY: bool = true;
 }
 
@@ -220,7 +226,7 @@ impl WaitsForFont for Wrapped<FontFace> {
 impl FontFace {
     fn create(vm: &Vm, environment: CppEnvironmentSettingsObject, is_from_injected_style_sheet: bool) -> Ref<Self> {
         let id = FontFaceId::next();
-        let font_face = allocate(vm, |_| Self {
+        allocate(vm, |_| Self {
             this: RecordedCell::new(None),
             environment,
             id,
@@ -241,11 +247,7 @@ impl FontFace {
             is_from_injected_style_sheet,
             css_connection: RecordedCell::new(None),
             containing_sets: GcRefCell::new(Vec::new()),
-        });
-        font_face.this.set(Some(font_face));
-        let weak_font_face = GcWeak::new(vm.heap(), font_face);
-        FONT_FACES_BY_ID.with_borrow_mut(|font_faces| font_faces.insert(id, weak_font_face));
-        font_face
+        })
     }
 
     // https://drafts.csswg.org/css-font-loading/#font-face-css-connection
@@ -537,9 +539,7 @@ impl FontFace {
             return;
         }
         if self.font_download_timer.borrow().is_none() {
-            let timer = CppTimer::create_restartable(self.this(), |vm, font_face| {
-                font_face.update_font_display_period(vm);
-            });
+            let timer = CppTimer::create_restartable(EndFontDisplayPeriod { font_face: self.this() });
             *self.font_download_timer.borrow_mut(vm) = Some(timer);
         }
         if let Some(timer) = self.font_download_timer.borrow().as_ref() {
@@ -1142,5 +1142,18 @@ fn font_display_deadlines(font_display: FontDisplay) -> (i64, Option<i64>) {
         FontDisplay::Swap => (0, None),
         FontDisplay::Fallback => (100, Some(3100)),
         FontDisplay::Optional => (100, Some(100)),
+    }
+}
+
+/// End the current font display period, https://drafts.csswg.org/css-fonts-4/#font-display-desc
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct EndFontDisplayPeriod {
+    font_face: Ref<FontFace>,
+}
+
+impl libjs_rust::api::native_steps::OnceSteps for EndFontDisplayPeriod {
+    fn run(self, vm: &Vm) {
+        let Self { font_face } = self;
+        font_face.update_font_display_period(vm);
     }
 }

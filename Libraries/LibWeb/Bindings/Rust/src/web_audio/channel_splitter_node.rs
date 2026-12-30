@@ -9,8 +9,7 @@ use libjs_rust::api::Trace;
 use libweb_webaudio::rendering::render_nodes::create_channel_splitter_render_node;
 
 use super::audio_node::{
-    AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, ChannelInterpretation,
-    inherits_audio_node,
+    AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, ChannelInterpretation, inherits_audio_node,
 };
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
 use crate::bindings::interface::{Ref, allocate};
@@ -60,8 +59,6 @@ impl ChannelSplitterNode {
             node: AudioNode::new(defer_gc, context, 2),
             number_of_outputs: options.number_of_outputs,
         });
-        node.node.set_this(AnyAudioNode::ChannelSplitterNode(node));
-        node.node.event_target().set_owner(node);
 
         // Default options for channel count and interpretation
         // https://webaudio.github.io/web-audio-api/#ChannelSplitterNode

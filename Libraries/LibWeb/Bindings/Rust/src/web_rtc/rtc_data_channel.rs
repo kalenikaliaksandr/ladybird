@@ -102,6 +102,10 @@ pub(crate) struct RTCDataChannel {
 }
 
 impl Wrappable for RTCDataChannel {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.event_target.set_owner(this);
+    }
+
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         Some(self.realm)
     }
@@ -136,7 +140,7 @@ pub(super) struct RTCDataChannelSlots {
 
 impl RTCDataChannel {
     pub(super) fn create(vm: &Vm, realm: Gc<Realm>, slots: RTCDataChannelSlots) -> Ref<Self> {
-        let channel = allocate(vm, |_| Self {
+        allocate(vm, |_| Self {
             event_target: CppEventTarget::new(),
             realm,
             label: slots.label,
@@ -152,9 +156,7 @@ impl RTCDataChannel {
             is_transferable: Cell::new(true),
             channel_id: slots.channel_id,
             binary_type: Cell::new(BinaryType::Arraybuffer),
-        });
-        channel.event_target.set_owner(channel);
-        channel
+        })
     }
 
     pub(super) fn channel_id(&self) -> u64 {

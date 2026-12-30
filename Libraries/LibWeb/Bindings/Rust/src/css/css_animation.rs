@@ -34,6 +34,10 @@ unsafe impl Trace for CSSAnimation {
 inherits!(CSSAnimation, Animation, animation);
 
 impl Wrappable for CSSAnimation {
+    fn created(this: Ref<Self>, _: &Vm) {
+        crate::animations::animation::AnyAnimation::CSSAnimation(this).event_target_owner();
+    }
+
     const TRACED_ON_OWNER_THREAD_ONLY: bool = true;
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         self.animation.relevant_realm()

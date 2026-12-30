@@ -35,6 +35,10 @@ unsafe impl Trace for CSSTransition {
 inherits!(CSSTransition, Animation, animation);
 
 impl Wrappable for CSSTransition {
+    fn created(this: Ref<Self>, _: &Vm) {
+        crate::animations::animation::AnyAnimation::CSSTransition(this).event_target_owner();
+    }
+
     const TRACED_ON_OWNER_THREAD_ONLY: bool = true;
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         self.animation.relevant_realm()

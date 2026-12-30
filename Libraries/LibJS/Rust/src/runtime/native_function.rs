@@ -33,6 +33,7 @@ use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::{FUNCTION_OBJECT_METHODS, FunctionObject};
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
+use crate::runtime::native_steps::{Kept, NativeClosure};
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ObjectMethods, allocate_object};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
@@ -164,7 +165,7 @@ impl NativeFunction {
     /// A native function with a behaviour that captures state. The behaviour itself must not capture anything: the
     /// state it needs is `captures`, which the function keeps alive.
     #[allow(clippy::too_many_arguments)]
-    pub fn create<C, F>(
+    pub(crate) fn create<C, F>(
         vm: &Vm,
         captures: C,
         behaviour: F,
@@ -202,26 +203,52 @@ impl NativeFunction {
         function.initialize_name_and_length(vm, realm, Value::from_i32(length), name, prefix)
     }
 
-    pub fn create_with_constructor<C: Trace + 'static>(
+    pub fn create_closure<S: NativeClosure>(
+        vm: &Vm,
+        steps: S,
+        length: i32,
+        name: &PropertyKey,
+        realm: Option<Gc<Realm>>,
+        prefix: Option<&str>,
+    ) -> Gc<NativeFunction> {
+        let realm = realm.unwrap_or_else(|| vm.current_realm().expect("there is a current realm"));
+        let function = Self::allocate_closure(vm, realm, steps);
+        function.initialize_name_and_length(vm, realm, Value::from_i32(length), name, prefix)
+    }
+
+    pub fn create_anonymous_closure<S: NativeClosure>(vm: &Vm, steps: S, length: i32) -> Gc<NativeFunction> {
+        Self::create_closure(
+            vm,
+            steps,
+            length,
+            &PropertyKey::from(Utf16FlyString::default()),
+            None,
+            None,
+        )
+    }
+
+    pub fn create_with_constructor<S: NativeClosure>(
         vm: &Vm,
         realm: Gc<Realm>,
-        captures: C,
-        call: fn(&Vm, &C) -> ThrowCompletionOr<Value>,
-        construct: Option<NativeConstructor<C>>,
+        steps: S,
         length: f64,
         name: &PropertyKey,
     ) -> Gc<NativeFunction> {
-        let function = allocate_object(vm, |_| CapturingNativeFunction {
+        let function = Self::allocate_closure(vm, realm, steps);
+        function.initialize_name_and_length(vm, realm, Value::from_f64(length), name, None)
+    }
+
+    fn allocate_closure<S: NativeClosure>(vm: &Vm, realm: Gc<Realm>, steps: S) -> Gc<NativeFunction> {
+        allocate_object(vm, |_| CapturingNativeFunction {
             base: Self::new_with_native_function_shape(CapturingNativeFunction::CLASS, realm, None),
-            native_function: Box::new(ConstructorBehaviour {
-                captures,
-                call,
-                construct,
-            }),
-        });
-        function
-            .base
-            .initialize_name_and_length(vm, realm, Value::from_f64(length), name, None)
+            native_function: Box::new(ClosureBehaviour(steps)),
+        })
+        .upcast()
+    }
+
+    pub fn steps(&self) -> Option<&dyn Kept> {
+        let function = crate::gc::class::downcast_ref::<Object, CapturingNativeFunction>(self)?;
+        function.native_function.steps()
     }
 
     fn initialize_name_and_length(
@@ -247,7 +274,7 @@ impl NativeFunction {
     }
 
     /// CreateBuiltinFunction(behaviour, length, "", « »).
-    pub fn create_anonymous<C, F>(vm: &Vm, captures: C, behaviour: F, length: i32) -> Gc<NativeFunction>
+    pub(crate) fn create_anonymous<C, F>(vm: &Vm, captures: C, behaviour: F, length: i32) -> Gc<NativeFunction>
     where
         C: Trace + 'static,
         F: Fn(&Vm, &C) -> ThrowCompletionOr<Value> + 'static,
@@ -265,29 +292,23 @@ impl NativeFunction {
     }
 
     /// A native function with a behaviour that captures state, and a name only call stacks show.
-    pub fn create_with_name<C, F>(
+    pub fn create_with_name<S: NativeClosure>(
         vm: &Vm,
         realm: Gc<Realm>,
         name: &Utf16FlyString,
-        captures: C,
-        behaviour: F,
-    ) -> Gc<NativeFunction>
-    where
-        C: Trace + 'static,
-        F: Fn(&Vm, &C) -> ThrowCompletionOr<Value> + 'static,
-    {
-        CapturingNativeFunction::create(
-            vm,
-            NativeFunction::new_with_prototype(
+        steps: S,
+    ) -> Gc<NativeFunction> {
+        allocate_object(vm, |_| CapturingNativeFunction {
+            base: Self::new_with_prototype(
                 vm,
                 CapturingNativeFunction::CLASS,
                 realm,
                 realm.function_prototype(),
                 Some(name.clone()),
             ),
-            captures,
-            behaviour,
-        )
+            native_function: Box::new(ClosureBehaviour(steps)),
+        })
+        .upcast()
     }
 
     /// The captures of the object, if it is a native function that create() or create_with_name() made with captures
@@ -533,6 +554,10 @@ pub trait NativeFunctionBehaviour: Trace + 'static {
         unreachable!("this behaviour has no constructor")
     }
 
+    fn steps(&self) -> Option<&dyn Kept> {
+        None
+    }
+
     /// The state the behaviour captures.
     fn captures(&self) -> &dyn core::any::Any;
 }
@@ -565,32 +590,28 @@ where
     }
 }
 
-type NativeConstructor<C> = fn(&Vm, &C, Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>>;
-
 #[derive(Trace)]
-struct ConstructorBehaviour<C: Trace> {
-    captures: C,
-    #[gc(untraced)]
-    call: fn(&Vm, &C) -> ThrowCompletionOr<Value>,
-    #[gc(untraced)]
-    construct: Option<NativeConstructor<C>>,
-}
+struct ClosureBehaviour<S: NativeClosure>(S);
 
-impl<C: Trace + 'static> NativeFunctionBehaviour for ConstructorBehaviour<C> {
+impl<S: NativeClosure> NativeFunctionBehaviour for ClosureBehaviour<S> {
     fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
-        (self.call)(vm, &self.captures)
+        self.0.call(vm)
     }
 
     fn has_constructor(&self) -> bool {
-        self.construct.is_some()
+        self.0.has_constructor()
     }
 
     fn construct(&self, vm: &Vm, new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
-        self.construct.expect("the function is a constructor")(vm, &self.captures, new_target)
+        self.0.construct(vm, new_target)
+    }
+
+    fn steps(&self) -> Option<&dyn Kept> {
+        Some(&self.0)
     }
 
     fn captures(&self) -> &dyn core::any::Any {
-        &self.captures
+        &self.0
     }
 }
 

@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use ak::Utf16String;
 use ak::time::{Duration, MonotonicTime};
-use libjs_rust::api::Trace;
+use libjs_rust::api::{Trace, Vm};
 use libweb_webaudio::rendering::audio_frame_ring::AudioFrameRing;
 use libweb_webaudio::rendering::media_stream_destination_render_node::{
     MediaStreamDestinationClient, MediaStreamDestinationPipe, create_media_stream_destination_render_node,
@@ -45,6 +45,11 @@ pub(crate) struct MediaStreamAudioDestinationNode {
 inherits!(MediaStreamAudioDestinationNode, AudioNode, node);
 
 impl Wrappable for MediaStreamAudioDestinationNode {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.node.set_this(AnyAudioNode::MediaStreamAudioDestinationNode(this));
+        this.node.event_target().set_owner(this);
+    }
+
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.node.cpp_parent()
     }
@@ -156,8 +161,6 @@ impl MediaStreamAudioDestinationNode {
             track,
             pipe: OnceCell::new(),
         });
-        node.node.set_this(AnyAudioNode::MediaStreamAudioDestinationNode(node));
-        node.node.event_target().set_owner(node);
 
         // https://webaudio.github.io/web-audio-api/#MediaStreamAudioDestinationNode
         let default_options = AudioNodeDefaultOptions {

@@ -130,6 +130,10 @@ pub(crate) struct VTTCue {
 inherits!(VTTCue, TextTrackCue, cue);
 
 impl Wrappable for VTTCue {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.cue.event_target().set_owner(this);
+    }
+
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.cue.cpp_parent()
     }
@@ -185,7 +189,6 @@ impl VTTCue {
             // 15. Let cue’s WebVTT cue text alignment be center alignment.
             text_alignment: Cell::new(AlignSetting::Center),
         });
-        cue.cue.event_target().set_owner(cue);
 
         // 16. Return the VTTCue object representing cue.
         Ok(cue)

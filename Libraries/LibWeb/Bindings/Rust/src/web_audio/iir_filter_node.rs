@@ -8,7 +8,7 @@ use libjs_rust::api::TypedArrayBase;
 use libjs_rust::api::{Gc, Trace};
 use libweb_webaudio::rendering::render_nodes::create_iir_filter_render_node;
 
-use super::audio_node::{AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, inherits_audio_node};
+use super::audio_node::{AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, inherits_audio_node};
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
 use crate::bindings::interface::{Ref, allocate};
 use crate::bindings::world::BrandedCallContext;
@@ -97,8 +97,6 @@ impl IIRFilterNode {
             feedforward: normalized_feedforward.clone(),
             feedback: normalized_feedback.clone(),
         });
-        node.node.set_this(AnyAudioNode::IIRFilterNode(node));
-        node.node.event_target().set_owner(node);
 
         // https://webaudio.github.io/web-audio-api/#IIRFilterNode
         // FIXME: Set tail-time to yes

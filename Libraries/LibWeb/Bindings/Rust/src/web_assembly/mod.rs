@@ -33,9 +33,9 @@ pub(crate) mod web_assembly;
 
 mod builtins;
 pub(crate) mod errors;
-mod exported_function;
+pub(crate) mod exported_function;
 mod gc_object;
-mod promise_integration;
+pub(crate) mod promise_integration;
 mod values;
 
 use core::cell::{Cell, OnceCell, RefCell, UnsafeCell};

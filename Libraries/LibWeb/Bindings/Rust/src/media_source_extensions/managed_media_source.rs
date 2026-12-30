@@ -10,7 +10,7 @@
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
-use libjs_rust::api::{Gc, Realm, Trace};
+use libjs_rust::api::{Gc, Realm, Trace, Vm};
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
@@ -25,6 +25,11 @@ pub(crate) struct ManagedMediaSource {
 }
 
 impl Wrappable for ManagedMediaSource {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.media_source.event_target().set_owner(this);
+        this.media_source.set_this(AnyMediaSource::ManagedMediaSource(this));
+    }
+
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         self.media_source.relevant_realm()
     }
@@ -42,10 +47,6 @@ impl ManagedMediaSource {
         let media_source = allocate(cx.vm(), |_| Self {
             media_source: MediaSource::new(cx.vm(), cx.realm()),
         });
-        media_source.media_source.event_target().set_owner(media_source);
-        media_source
-            .media_source
-            .set_this(AnyMediaSource::ManagedMediaSource(media_source));
         Ok(media_source)
     }
 }

@@ -11,9 +11,10 @@ use std::collections::VecDeque;
 
 use core::cell::Cell;
 
+use libjs_rust::api::native_steps::{NativeClosure, PromiseSteps};
 use libjs_rust::api::{
     EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, NativeFunction, PropertyKey, RecordedCell,
-    Trace, Value, Vm,
+    ThrowCompletionOr, Trace, Value, Vm,
 };
 
 use crate::bindings::interface::{Ref, with_temporary_execution_context_and_callbacks};
@@ -21,7 +22,7 @@ use crate::bindings::promise::{
     exception_value, get_promise_for_wait_for_all, is_promise_fulfilled, queue_a_microtask,
 };
 use crate::bindings::world::with_call_context;
-use crate::bindings::world::{self, BrandedCallContext, ReactionSteps, StoredPromise, StoredValue};
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue};
 use crate::bindings::{Exception, MustNotThrow, WebIdlResult};
 use crate::dom::abort_signal::{AbortAlgorithm, AbortSignal};
 use crate::streams::read_request::ReadRequest;
@@ -131,15 +132,7 @@ impl PipeTo {
         }
 
         if let Some(ready_promise) = ready_promise {
-            ready_promise.react(
-                vm,
-                this,
-                Some(|cx, this, _| {
-                    Self::read_chunk(this, cx.vm());
-                    Ok(world::Value::UNDEFINED)
-                }),
-                Some(Self::on_shutdown),
-            );
+            ready_promise.react(vm, WriterReady { pipe: this });
         }
     }
 
@@ -272,17 +265,10 @@ impl PipeTo {
 
                 promise.react(
                     vm,
-                    (this, original_error),
-                    // 5. Upon fulfillment of p, finalize, passing along originalError if it was given.
-                    Some(|cx, (this, original_error), _| {
-                        Self::finish(this, cx.vm(), original_error.map(StoredValue::raw));
-                        Ok(world::Value::UNDEFINED)
-                    }),
-                    // 6. Upon rejection of p with reason newError, finalize with newError.
-                    Some(|cx, (this, _), new_error| {
-                        Self::finish(this, cx.vm(), Some(new_error.raw()));
-                        Ok(world::Value::UNDEFINED)
-                    }),
+                    ShutdownActionSettled {
+                        pipe: this,
+                        original_error,
+                    },
                 );
             }
             ShutdownSteps::WithoutAction { error } => {
@@ -366,11 +352,7 @@ impl PipeTo {
             return;
         };
 
-        let run_complete_steps: ReactionSteps<(PipeToRef, ShutdownSteps)> = |cx, (this, steps), _| {
-            Self::on_pending_writes_complete(this, cx.vm(), steps);
-            Ok(world::Value::UNDEFINED)
-        };
-        last_write_promise.react(vm, (this, steps), Some(run_complete_steps), Some(run_complete_steps));
+        last_write_promise.react(vm, LastWriteSettled { pipe: this, steps });
     }
 
     // https://streams.spec.whatwg.org/#rs-pipeTo-finalize
@@ -571,10 +553,10 @@ pub(crate) fn readable_stream_pipe_to(
     reader.set_pipe_to(Some(this));
 
     if let Some(reader_closed_promise) = reader.generic().closed_promise() {
-        reader_closed_promise.react(vm, this, Some(PipeTo::on_shutdown), Some(PipeTo::on_shutdown));
+        reader_closed_promise.react(vm, SourceClosed { pipe: this });
     }
     if let Some(writer_closed_promise) = writer.closed_promise() {
-        writer_closed_promise.react(vm, this, Some(PipeTo::on_shutdown), Some(PipeTo::on_shutdown));
+        writer_closed_promise.react(vm, DestinationClosed { pipe: this });
     }
 
     // 14. If signal is not undefined,
@@ -588,17 +570,12 @@ pub(crate) fn readable_stream_pipe_to(
         }
 
         // 3. Add abortAlgorithm to signal.
-        let abort_algorithm = NativeFunction::create(
+        let abort_algorithm = NativeFunction::create_closure(
             vm,
-            (this, signal),
-            |vm: &Vm, (this, signal): &(PipeToRef, Ref<AbortSignal>)| {
-                PipeTo::abort_algorithm(*this, vm, signal);
-                Ok(Value::UNDEFINED)
-            },
+            AbortPipe { this, signal },
             0,
             const { &PropertyKey::from_constant_string("") },
             Some(cx.realm()),
-            None,
             None,
         );
         let signal_id = AbortSignal::add_abort_algorithm(signal, vm, AbortAlgorithm::Rust(abort_algorithm))
@@ -615,4 +592,116 @@ pub(crate) fn readable_stream_pipe_to(
 
     // 16. Return promise.
     promise
+}
+
+/// When the writer’s ready promise settles in ReadableStreamPipeTo, https://streams.spec.whatwg.org/#readable-stream-pipe-to
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct WriterReady {
+    pipe: PipeToRef,
+}
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for WriterReady {
+    fn fulfilled(self, cx: &BrandedCallContext<'p>, _: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        let Self { pipe: this } = self;
+        PipeTo::read_chunk(this, cx.vm());
+        Ok(world::Value::UNDEFINED)
+    }
+
+    fn rejected(self, cx: &BrandedCallContext<'p>, reason: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        PipeTo::on_shutdown(cx, self.pipe, reason)
+    }
+}
+
+/// When p settles while shutting down with an action, https://streams.spec.whatwg.org/#rs-pipeTo-shutdown
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct ShutdownActionSettled {
+    pipe: PipeToRef,
+    original_error: Option<StoredValue>,
+}
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for ShutdownActionSettled {
+    // 5. Upon fulfillment of p, finalize, passing along originalError if it was given.
+    fn fulfilled(self, cx: &BrandedCallContext<'p>, _: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        let Self {
+            pipe: this,
+            original_error,
+        } = self;
+        PipeTo::finish(this, cx.vm(), original_error.map(StoredValue::raw));
+        Ok(world::Value::UNDEFINED)
+    }
+    // 6. Upon rejection of p with reason newError, finalize with newError.
+    fn rejected(self, cx: &BrandedCallContext<'p>, new_error: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        let Self {
+            pipe: this,
+            original_error: _,
+        } = self;
+        PipeTo::finish(this, cx.vm(), Some(new_error.raw()));
+        Ok(world::Value::UNDEFINED)
+    }
+}
+
+/// When the last write settles while shutting down, https://streams.spec.whatwg.org/#rs-pipeTo-shutdown
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct LastWriteSettled {
+    pipe: PipeToRef,
+    steps: ShutdownSteps,
+}
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for LastWriteSettled {
+    fn fulfilled(self, cx: &BrandedCallContext<'p>, _: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        let Self { pipe: this, steps } = self;
+        PipeTo::on_pending_writes_complete(this, cx.vm(), steps);
+        Ok(world::Value::UNDEFINED)
+    }
+
+    fn rejected(self, cx: &BrandedCallContext<'p>, reason: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        self.fulfilled(cx, reason)
+    }
+}
+
+/// When the reader’s closed promise settles in ReadableStreamPipeTo, https://streams.spec.whatwg.org/#readable-stream-pipe-to
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct SourceClosed {
+    pipe: PipeToRef,
+}
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for SourceClosed {
+    fn fulfilled(self, cx: &BrandedCallContext<'p>, value: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        PipeTo::on_shutdown(cx, self.pipe, value)
+    }
+
+    fn rejected(self, cx: &BrandedCallContext<'p>, reason: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        self.fulfilled(cx, reason)
+    }
+}
+
+/// When the writer’s closed promise settles in ReadableStreamPipeTo, https://streams.spec.whatwg.org/#readable-stream-pipe-to
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct DestinationClosed {
+    pipe: PipeToRef,
+}
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for DestinationClosed {
+    fn fulfilled(self, cx: &BrandedCallContext<'p>, value: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        PipeTo::on_shutdown(cx, self.pipe, value)
+    }
+
+    fn rejected(self, cx: &BrandedCallContext<'p>, reason: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        self.fulfilled(cx, reason)
+    }
+}
+
+/// Abort both sides of the pipe when the signal aborts, https://streams.spec.whatwg.org/#readable-stream-pipe-to
+#[derive(Trace)]
+pub(crate) struct AbortPipe {
+    this: PipeToRef,
+    signal: Ref<AbortSignal>,
+}
+
+impl NativeClosure for AbortPipe {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        let Self { this, signal } = self;
+        PipeTo::abort_algorithm(*this, vm, signal);
+        Ok(Value::UNDEFINED)
+    }
 }

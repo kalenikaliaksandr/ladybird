@@ -179,14 +179,12 @@ impl GamepadHapticActuator {
             playing_effect_timer: GcRefCell::new(None),
         });
 
-        let follower = window
-            .associated_document()
-            .follow(vm, gamepad_haptic_actuator, |vm, actuator, change| {
-                if change == DocumentStateChange::BecameHidden {
-                    Self::document_became_hidden(actuator, vm);
-                }
-            });
-        let _ = gamepad_haptic_actuator.document_follower.set(follower);
+        let observer = window.associated_document().observe_visibility_state(
+            "GamepadHapticActuator",
+            gamepad_haptic_actuator.as_ptr().cast(),
+            document_visibility_changed,
+        );
+        *gamepad_haptic_actuator.document_became_hidden_observer.borrow_mut(vm) = Some(observer);
 
         gamepad_haptic_actuator
     }
@@ -473,22 +471,10 @@ impl GamepadHapticActuator {
         let timer = CppTimer::create_single_shot(
             vm,
             params.start_delay,
-            (this, r#type, params),
-            |vm, (this, r#type, params)| {
-                let (first_magnitude, second_magnitude) = gamepad_effect_magnitudes(r#type, &params);
-                this.play_gamepad_effect(
-                    r#type,
-                    magnitude_to_u16(first_magnitude),
-                    magnitude_to_u16(second_magnitude),
-                    u32::try_from(params.duration).expect("a valid duration fits in 32 bits"),
-                );
-
-                let timer = CppTimer::create_single_shot(vm, params.duration, (this, r#type), |vm, (this, r#type)| {
-                    // Explicitly stop the rumble before completing, ensuring the stop signal is sent synchronously.
-                    this.play_gamepad_effect(r#type, 0, 0, 0);
-                    Self::effect_completed(this, vm);
-                });
-                *this.playing_effect_timer.borrow_mut(vm) = Some(timer);
+            StartHapticEffect {
+                actuator: this,
+                r#type,
+                params,
             },
         );
         *this.playing_effect_timer.borrow_mut(vm) = Some(timer);
@@ -527,5 +513,49 @@ impl GamepadHapticActuator {
         if let Some(timer) = self.playing_effect_timer.borrow_mut(vm).take() {
             timer.stop();
         }
+    }
+}
+
+/// Issue a haptic effect after its start delay, https://w3c.github.io/gamepad/#dfn-issue-a-haptic-effect
+#[derive(Clone, Trace)]
+pub(crate) struct StartHapticEffect {
+    actuator: Ref<GamepadHapticActuator>,
+    r#type: GamepadHapticEffectType,
+    params: GamepadEffectParameters,
+}
+
+impl libjs_rust::api::native_steps::OnceSteps for StartHapticEffect {
+    fn run(self, vm: &Vm) {
+        let Self {
+            actuator: this,
+            r#type,
+            params,
+        } = self;
+        let (first_magnitude, second_magnitude) = gamepad_effect_magnitudes(r#type, &params);
+        this.play_gamepad_effect(
+            r#type,
+            magnitude_to_u16(first_magnitude),
+            magnitude_to_u16(second_magnitude),
+            u32::try_from(params.duration).expect("a valid duration fits in 32 bits"),
+        );
+
+        let timer = CppTimer::create_single_shot(vm, params.duration, EndHapticEffect { actuator: this, r#type });
+        *this.playing_effect_timer.borrow_mut(vm) = Some(timer);
+    }
+}
+
+/// Complete the haptic effect after its duration, https://w3c.github.io/gamepad/#dfn-issue-a-haptic-effect
+#[derive(Clone, Trace)]
+pub(crate) struct EndHapticEffect {
+    actuator: Ref<GamepadHapticActuator>,
+    r#type: GamepadHapticEffectType,
+}
+
+impl libjs_rust::api::native_steps::OnceSteps for EndHapticEffect {
+    fn run(self, vm: &Vm) {
+        let Self { actuator: this, r#type } = self;
+        // Explicitly stop the rumble before completing, ensuring the stop signal is sent synchronously.
+        this.play_gamepad_effect(r#type, 0, 0, 0);
+        GamepadHapticActuator::effect_completed(this, vm);
     }
 }

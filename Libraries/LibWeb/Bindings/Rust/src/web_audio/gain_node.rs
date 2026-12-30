@@ -10,7 +10,7 @@ use std::sync::Arc;
 use libjs_rust::api::Trace;
 use libweb_webaudio::rendering::render_nodes::create_gain_render_node;
 
-use super::audio_node::{AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, inherits_audio_node};
+use super::audio_node::{AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, inherits_audio_node};
 use super::audio_param::{AudioParam, AutomationRate, FixedAutomationRate};
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
 use crate::bindings::WebIdlResult;
@@ -27,7 +27,7 @@ pub(crate) struct GainNode {
     gain: Ref<AudioParam>,
 }
 
-inherits_audio_node!(GainNode, AudioNode);
+inherits_audio_node!(GainNode, AudioNode, gain);
 
 pub(crate) struct GainOptions {
     pub parent: AudioNodeOptions,
@@ -63,9 +63,6 @@ impl GainNode {
                 FixedAutomationRate::No,
             ),
         });
-        node.node.set_this(AnyAudioNode::GainNode(node));
-        node.node.event_target().set_owner(node);
-        node.gain.set_owner(AnyAudioNode::GainNode(node));
 
         // Default options for channel count and interpretation
         // https://webaudio.github.io/web-audio-api/#GainNode

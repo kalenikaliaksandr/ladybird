@@ -21,7 +21,7 @@ use libweb_webaudio::rendering::audio_frame_ring::AudioFrameRing;
 use libweb_webaudio::rendering::fft::{FFT, FFTDirection};
 
 use super::audio_array::overwrite_float32_array;
-use super::audio_node::{AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, inherits_audio_node};
+use super::audio_node::{AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, inherits_audio_node};
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
 use crate::bindings::interface::{Ref, allocate};
 use crate::bindings::world::BrandedCallContext;
@@ -94,8 +94,6 @@ impl AnalyserNode {
             cached_frequency_data: RefCell::new(Vec::new()),
             frequency_data_cache_time: Cell::new(None),
         });
-        node.node.set_this(AnyAudioNode::AnalyserNode(node));
-        node.node.event_target().set_owner(node);
         node.set_fft_size_without_validation(options.fft_size);
 
         // Default options for channel count and interpretation

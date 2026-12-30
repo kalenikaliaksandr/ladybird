@@ -247,14 +247,13 @@ pub(crate) struct CppWindowOrWorkerGlobalScope(pub(crate) CppEnvironmentSettings
 impl CppWindowOrWorkerGlobalScope {
     // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#run-steps-after-a-timeout
     // NB: Returns the key of the timer, which cancel_timeout_steps() takes.
-    pub(crate) fn run_steps_after_a_timeout<C: Trace + Clone + 'static>(
+    pub(crate) fn run_steps_after_a_timeout(
         &self,
         vm: &Vm,
         milliseconds: u64,
-        captures: C,
-        steps: fn(&Vm, C),
+        steps: impl libjs_rust::api::native_steps::OnceSteps,
     ) -> i32 {
-        let steps = OnceSteps::new(vm, captures, steps);
+        let steps = OnceSteps::new(vm, steps);
         GlobalTimers::run_steps_after_a_timeout(timers_of(vm, self.0.global_object()), vm, milliseconds, steps)
     }
 

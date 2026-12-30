@@ -224,6 +224,10 @@ pub(crate) struct Notification {
 }
 
 impl Wrappable for Notification {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.event_target.set_owner(this);
+    }
+
     const OWNS_EXTERNAL_MEMORY: bool = true;
     const COUNTS_EXTERNAL_MEMORY_WHEN_ALLOCATED: bool = true;
 
@@ -343,7 +347,6 @@ impl Notification {
             icon_fetch: GcRefCell::new(None),
             fetch_timeout: GcRefCell::new(None),
         });
-        this_notification.event_target.set_owner(this_notification);
 
         // 5. Run these steps in parallel:
         // AD-HOC: The steps run from a task on the relevant global instead of in parallel: Showing crosses to the UI
@@ -553,10 +556,8 @@ impl Notification {
         //    be set (if any), as well as the icon resources for the notification's actions (if any).
         // AD-HOC: The wait for the fetch is bounded: An icon that hasn't arrived after a few seconds isn't worth holding
         //         the notification back for, so it then shows without one.
-        let fetch_timeout = CppTimer::create_single_shot(vm, ICON_FETCH_TIMEOUT_MS, this, |vm, this| {
-            this.stop_icon_fetch(vm);
-            Self::display(this, vm);
-        });
+        let fetch_timeout =
+            CppTimer::create_single_shot(vm, ICON_FETCH_TIMEOUT_MS, IconFetchTimeout { notification: this });
         *this.fetch_timeout.borrow_mut(vm) = Some(fetch_timeout);
         Self::run_the_fetch_steps(this, vm);
     }
@@ -1099,5 +1100,19 @@ impl ProcessResponseConsumeBody for IconFetch {
             notification.icon.replace(icon);
             Notification::fetch_steps_done(notification, Vm::of_this_thread());
         });
+    }
+}
+
+/// Stop waiting for the notification icon, https://notifications.spec.whatwg.org/#notification-show-steps
+#[derive(Clone, Trace)]
+pub(crate) struct IconFetchTimeout {
+    notification: Ref<Notification>,
+}
+
+impl libjs_rust::api::native_steps::OnceSteps for IconFetchTimeout {
+    fn run(self, vm: &Vm) {
+        let Self { notification: this } = self;
+        this.stop_icon_fetch(vm);
+        Notification::display(this, vm);
     }
 }

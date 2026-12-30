@@ -16,7 +16,7 @@ use libweb_webaudio::rendering::node_message::{NodeMessage, SetWaveShaperParamet
 use libweb_webaudio::rendering::render_nodes::create_wave_shaper_render_node;
 
 use super::audio_array::{copy_float32_array, float32_array_length, overwrite_float32_array};
-use super::audio_node::{AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, inherits_audio_node};
+use super::audio_node::{AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, inherits_audio_node};
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
 use crate::bindings::interface::{Ref, allocate};
 use crate::bindings::world::BrandedCallContext;
@@ -69,8 +69,6 @@ impl WaveShaperNode {
             curve_set: Cell::new(false),
             oversample: Cell::new(OverSampleType::None),
         });
-        node.node.set_this(AnyAudioNode::WaveShaperNode(node));
-        node.node.event_target().set_owner(node);
 
         // https://webaudio.github.io/web-audio-api/#WaveShaperNode
         // FIXME: Set tail-time to yes when the oversample attribute is "2x" or "4x".

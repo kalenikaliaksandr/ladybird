@@ -1002,9 +1002,7 @@ pub(super) fn page(cx: &BrandedCallContext<'_>) -> PageStateRef {
 fn promise_of_steps<'w>(cx: &BrandedCallContext<'w>, wait: impl FnOnce(OnceSteps)) -> world::Promise<'w> {
     let pending = PendingAnswer::new(cx);
     let promise = pending.promise;
-    wait(OnceSteps::new(cx.vm(), pending, |vm, pending| {
-        pending.resolve(vm, Value::UNDEFINED);
-    }));
+    wait(OnceSteps::new(cx.vm(), TestRequestSettled { pending }));
     promise.load_as_operation_result(cx)
 }
 
@@ -5035,5 +5033,18 @@ impl Internals {
         // SAFETY: The window is live.
         let realm = unsafe { principal_realm_of_window(window(cx)) };
         Ok(stream_of_bytes(cx.vm(), realm, bytes.as_bytes(), pull_size))
+    }
+}
+
+/// Resolve the pending request for Internals.
+#[derive(Clone, Trace)]
+pub(crate) struct TestRequestSettled {
+    pending: PendingAnswer,
+}
+
+impl libjs_rust::api::native_steps::OnceSteps for TestRequestSettled {
+    fn run(self, vm: &Vm) {
+        let Self { pending } = self;
+        pending.resolve(vm, Value::UNDEFINED);
     }
 }

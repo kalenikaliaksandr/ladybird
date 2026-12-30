@@ -10,7 +10,7 @@ use std::sync::Arc;
 use libjs_rust::api::Trace;
 use libweb_webaudio::rendering::render_nodes::create_delay_render_node;
 
-use super::audio_node::{AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, inherits_audio_node};
+use super::audio_node::{AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, inherits_audio_node};
 use super::audio_param::{AudioParam, AutomationRate, FixedAutomationRate};
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
 use crate::bindings::interface::{Ref, allocate};
@@ -27,7 +27,7 @@ pub(crate) struct DelayNode {
     delay_time: Ref<AudioParam>,
 }
 
-inherits_audio_node!(DelayNode, AudioNode);
+inherits_audio_node!(DelayNode, AudioNode, delay_time);
 
 pub(crate) struct DelayOptions {
     pub parent: AudioNodeOptions,
@@ -79,9 +79,6 @@ impl DelayNode {
                 FixedAutomationRate::No,
             ),
         });
-        node.node.set_this(AnyAudioNode::DelayNode(node));
-        node.node.event_target().set_owner(node);
-        node.delay_time.set_owner(AnyAudioNode::DelayNode(node));
 
         // Default options for channel count and interpretation
         // https://webaudio.github.io/web-audio-api/#DelayNode

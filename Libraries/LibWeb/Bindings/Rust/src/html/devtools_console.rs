@@ -12,6 +12,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::{Span, Utf16String, Utf16StringBuilder};
+use libjs_rust::api::native_steps::NativeClosure;
 use libjs_rust::api::{
     Array, ConsoleClient, ConsoleClientMethods, ConsoleLogLevel, ConsolePrinterArguments, ConsoleTrace,
     DEFAULT_ATTRIBUTES, EmbedderCell, EmbedderClass, EmbedderValue, ErrorData, ErrorKind, ErrorType, Gc, MarkedVec,
@@ -643,27 +644,19 @@ fn query_selector_all_function(vm: &Vm, console: &DevToolsConsoleRef) -> ThrowCo
     Ok(Value::from_object(Array::create_from_list(vm, realm, &wrapped_nodes)))
 }
 
-type HelperResult = ThrowCompletionOr<Value>;
-
-fn define_accessor<F>(vm: &Vm, console: DevToolsConsoleRef, name: &str, getter: F)
-where
-    F: Fn(&Vm, &DevToolsConsoleRef) -> HelperResult + 'static,
-{
+fn define_accessor(vm: &Vm, console: DevToolsConsoleRef, name: &str, getter: impl NativeClosure) {
     let realm = console.binding_object.shape().realm();
     let key = PropertyKey::from_utf8(name);
-    let getter = NativeFunction::create(vm, console, getter, 0, &key, Some(realm), Some("get"), None);
+    let getter = NativeFunction::create_closure(vm, getter, 0, &key, Some(realm), Some("get"));
     console
         .binding_object
         .define_direct_accessor(vm, &key, Some(getter.upcast()), None, PropertyAttributes::new(0));
 }
 
-fn define_function<F>(vm: &Vm, console: DevToolsConsoleRef, name: &str, behaviour: F)
-where
-    F: Fn(&Vm, &DevToolsConsoleRef) -> HelperResult + 'static,
-{
+fn define_function(vm: &Vm, console: DevToolsConsoleRef, name: &str, behaviour: impl NativeClosure) {
     let realm = console.binding_object.shape().realm();
     let key = PropertyKey::from_utf8(name);
-    let function = NativeFunction::create(vm, console, behaviour, 2, &key, Some(realm), None, None);
+    let function = NativeFunction::create_closure(vm, behaviour, 2, &key, Some(realm), None);
     console
         .binding_object
         .define_direct_property(vm, &key, Value::from_object(function), DEFAULT_ATTRIBUTES);
@@ -690,10 +683,38 @@ pub extern "C" fn web_html_devtools_console_create(
         logged_objects: LoggedObjects::default(),
     });
 
-    define_accessor(vm, devtools_console, "$0", inspected_node_getter);
-    define_accessor(vm, devtools_console, "$_", most_recent_result_getter);
-    define_function(vm, devtools_console, "$", query_selector_function);
-    define_function(vm, devtools_console, "$$", query_selector_all_function);
+    define_accessor(
+        vm,
+        devtools_console,
+        "$0",
+        InspectedNode {
+            console: devtools_console,
+        },
+    );
+    define_accessor(
+        vm,
+        devtools_console,
+        "$_",
+        MostRecentResult {
+            console: devtools_console,
+        },
+    );
+    define_function(
+        vm,
+        devtools_console,
+        "$",
+        QuerySelector {
+            console: devtools_console,
+        },
+    );
+    define_function(
+        vm,
+        devtools_console,
+        "$$",
+        QuerySelectorAll {
+            console: devtools_console,
+        },
+    );
 
     devtools_console.as_ptr().cast()
 }
@@ -797,4 +818,52 @@ pub unsafe extern "C" fn web_html_devtools_console_object_properties(
 pub unsafe extern "C" fn web_html_devtools_console_forget_logged_objects(console: NonNull<c_void>) {
     // SAFETY: Guaranteed by the caller.
     unsafe { console_from_abi(console) }.logged_objects.clear();
+}
+
+/// DevTools console $0
+#[derive(Trace)]
+pub(crate) struct InspectedNode {
+    console: DevToolsConsoleRef,
+}
+
+impl NativeClosure for InspectedNode {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        inspected_node_getter(vm, &self.console)
+    }
+}
+
+/// DevTools console $_
+#[derive(Trace)]
+pub(crate) struct MostRecentResult {
+    console: DevToolsConsoleRef,
+}
+
+impl NativeClosure for MostRecentResult {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        most_recent_result_getter(vm, &self.console)
+    }
+}
+
+/// DevTools console $
+#[derive(Trace)]
+pub(crate) struct QuerySelector {
+    console: DevToolsConsoleRef,
+}
+
+impl NativeClosure for QuerySelector {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        query_selector_function(vm, &self.console)
+    }
+}
+
+/// DevTools console $$
+#[derive(Trace)]
+pub(crate) struct QuerySelectorAll {
+    console: DevToolsConsoleRef,
+}
+
+impl NativeClosure for QuerySelectorAll {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        query_selector_all_function(vm, &self.console)
+    }
 }

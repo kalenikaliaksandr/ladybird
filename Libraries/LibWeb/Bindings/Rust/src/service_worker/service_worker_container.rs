@@ -116,6 +116,11 @@ pub(crate) struct ServiceWorkerContainer {
 }
 
 impl Wrappable for ServiceWorkerContainer {
+    fn created(this: Ref<Self>, vm: &Vm) {
+        this.event_target.set_owner(this);
+        realm_data(vm, this.realm).service_worker_container.set(Some(this));
+    }
+
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         Some(self.realm)
     }
@@ -299,14 +304,11 @@ impl ServiceWorkerContainer {
         if let Some(container) = data.service_worker_container.get() {
             return container;
         }
-        let container = allocate(vm, |_| Self {
+        allocate(vm, |_| Self {
             event_target: CppEventTarget::new(),
             realm,
             ready_promises: GcRefCell::new(Vec::new()),
-        });
-        container.event_target.set_owner(container);
-        data.service_worker_container.set(Some(container));
-        container
+        })
     }
 
     // https://w3c.github.io/ServiceWorker/#navigator-service-worker-controller

@@ -68,6 +68,11 @@ pub(crate) struct AudioWorkletNode {
 inherits!(AudioWorkletNode, AudioNode, node);
 
 impl Wrappable for AudioWorkletNode {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.node.set_this(AnyAudioNode::AudioWorkletNode(this));
+        this.node.event_target().set_owner(this);
+    }
+
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.node.cpp_parent()
     }
@@ -200,8 +205,6 @@ impl AudioWorkletNode {
             processor: RecordedCell::new(None),
             pipe: RefCell::new(None),
         });
-        node.node.set_this(AnyAudioNode::AudioWorkletNode(node));
-        node.node.event_target().set_owner(node);
         node.node
             .initialize_audio_node_options(cx, &options.parent, &AudioNodeDefaultOptions::default())?;
 

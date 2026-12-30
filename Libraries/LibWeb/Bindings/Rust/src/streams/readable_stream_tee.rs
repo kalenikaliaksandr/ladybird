@@ -10,6 +10,7 @@
 use core::cell::Cell;
 use core::ops::Deref;
 
+use libjs_rust::api::native_steps::PromiseSteps;
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, RecordedCell, Trace, Value, Vm};
 
 use crate::bindings::conversions::{ArrayBufferView, BufferSource, buffer_source_type_of};
@@ -18,7 +19,7 @@ use crate::bindings::promise::{exception_value, queue_a_microtask};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, StoredPromise, StoredValue};
-use crate::bindings::{MustNotThrow, WebIdlResult};
+use crate::bindings::{Exception, MustNotThrow, WebIdlResult};
 use crate::streams::abstract_operations::{clone_as_uint8_array, structured_clone};
 use crate::streams::algorithms::{CancelAlgorithm, PullAlgorithm, StartAlgorithm};
 use crate::streams::read_request::{ReadIntoRequest, ReadRequest};
@@ -347,27 +348,13 @@ impl ByteTeeState {
             .closed_promise()
             .expect("a reader of a stream has a closed promise");
 
-        closed_promise.upon_rejection(cx.vm(), (this, this_reader), |cx, (this, this_reader), reason| {
-            let (controller1, controller2) = this.controllers();
-
-            // 1. If thisReader is not reader, return.
-            if this_reader != this.reader.get() {
-                return Ok(world::Value::UNDEFINED);
-            }
-
-            // 2. Perform ! ReadableByteStreamControllerError(branch1.[[controller]], r).
-            readable_byte_stream_controller_error(cx, controller1, reason.raw());
-
-            // 3. Perform ! ReadableByteStreamControllerError(branch2.[[controller]], r).
-            readable_byte_stream_controller_error(cx, controller2, reason.raw());
-
-            // 4. If canceled1 is false or canceled2 is false, resolve cancelPromise with undefined.
-            if !this.canceled1.get() || !this.canceled2.get() {
-                this.cancel_promise.resolve(cx.vm(), world::Value::UNDEFINED);
-            }
-
-            Ok(world::Value::UNDEFINED)
-        });
+        closed_promise.upon_rejection(
+            cx.vm(),
+            ForwardReaderError {
+                state: this,
+                this_reader,
+            },
+        );
     }
 
     // pullWithDefaultReader
@@ -965,22 +952,7 @@ pub(crate) fn readable_stream_default_tee(
         .generic()
         .closed_promise()
         .expect("a reader of a stream has a closed promise");
-    closed_promise.upon_rejection(vm, state, |cx, state, reason| {
-        let (controller1, controller2) = state.controllers();
-
-        // 1. Perform ! ReadableStreamDefaultControllerError(branch1.[[controller]], r).
-        readable_stream_default_controller_error(cx, controller1, reason.raw());
-
-        // 2. Perform ! ReadableStreamDefaultControllerError(branch2.[[controller]], r).
-        readable_stream_default_controller_error(cx, controller2, reason.raw());
-
-        // 3. If canceled1 is false or canceled2 is false, resolve cancelPromise with undefined.
-        if !state.canceled1.get() || !state.canceled2.get() {
-            state.cancel_promise.resolve(cx.vm(), world::Value::UNDEFINED);
-        }
-
-        Ok(world::Value::UNDEFINED)
-    });
+    closed_promise.upon_rejection(vm, TeeReaderClosed { state });
 
     // 20. Return « branch1, branch2 ».
     Ok((branch1, branch2))
@@ -1068,4 +1040,65 @@ pub(crate) fn readable_byte_stream_tee(
 
     // 25. Return « branch1, branch2 ».
     Ok((branch1, branch2))
+}
+
+/// Forward the rejection of the reader’s closed promise in ReadableByteStreamTee, https://streams.spec.whatwg.org/#abstract-opdef-readablebytestreamtee
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct ForwardReaderError {
+    state: Gc<EmbedderCell<ByteTeeState>>,
+    this_reader: ReadableStreamReader,
+}
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for ForwardReaderError {
+    fn rejected(self, cx: &BrandedCallContext<'p>, reason: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        let Self {
+            state: this,
+            this_reader,
+        } = self;
+        let (controller1, controller2) = this.controllers();
+
+        // 1. If thisReader is not reader, return.
+        if this_reader != this.reader.get() {
+            return Ok(world::Value::UNDEFINED);
+        }
+
+        // 2. Perform ! ReadableByteStreamControllerError(branch1.[[controller]], r).
+        readable_byte_stream_controller_error(cx, controller1, reason.raw());
+
+        // 3. Perform ! ReadableByteStreamControllerError(branch2.[[controller]], r).
+        readable_byte_stream_controller_error(cx, controller2, reason.raw());
+
+        // 4. If canceled1 is false or canceled2 is false, resolve cancelPromise with undefined.
+        if !this.canceled1.get() || !this.canceled2.get() {
+            this.cancel_promise.resolve(cx.vm(), world::Value::UNDEFINED);
+        }
+
+        Ok(world::Value::UNDEFINED)
+    }
+}
+
+/// When the reader’s closed promise rejects in ReadableStreamDefaultTee, https://streams.spec.whatwg.org/#abstract-opdef-readablestreamdefaulttee
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct TeeReaderClosed {
+    state: Gc<EmbedderCell<DefaultTeeState>>,
+}
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for TeeReaderClosed {
+    fn rejected(self, cx: &BrandedCallContext<'p>, reason: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        let Self { state } = self;
+        let (controller1, controller2) = state.controllers();
+
+        // 1. Perform ! ReadableStreamDefaultControllerError(branch1.[[controller]], r).
+        readable_stream_default_controller_error(cx, controller1, reason.raw());
+
+        // 2. Perform ! ReadableStreamDefaultControllerError(branch2.[[controller]], r).
+        readable_stream_default_controller_error(cx, controller2, reason.raw());
+
+        // 3. If canceled1 is false or canceled2 is false, resolve cancelPromise with undefined.
+        if !state.canceled1.get() || !state.canceled2.get() {
+            state.cancel_promise.resolve(cx.vm(), world::Value::UNDEFINED);
+        }
+
+        Ok(world::Value::UNDEFINED)
+    }
 }

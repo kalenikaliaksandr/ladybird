@@ -99,6 +99,10 @@ pub(crate) struct RTCRtpScriptTransformer {
 }
 
 impl Wrappable for RTCRtpScriptTransformer {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.event_target.set_owner(this);
+    }
+
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         Some(self.realm)
     }
@@ -137,7 +141,6 @@ impl RTCRtpScriptTransformer {
             last_received_frame_counter: Cell::new(0),
             last_enqueued_frame_counter: Cell::new(0),
         });
-        transformer.event_target.set_owner(transformer);
 
         // 3. Let writeAlgorithm be an action that runs writeEncodedData with this as
         //    parameter and frame as input, given frame.

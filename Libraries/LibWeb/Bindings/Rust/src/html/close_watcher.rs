@@ -48,6 +48,10 @@ pub(crate) struct CloseWatcher {
 }
 
 impl Wrappable for CloseWatcher {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.event_target.set_owner(this);
+    }
+
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         Some(self.realm)
     }
@@ -100,7 +104,6 @@ impl CloseWatcher {
             window,
             internal_close_watcher: Cell::new(None),
         });
-        this.event_target.set_owner(this);
 
         // 1. If this's relevant global object's associated Document is not fully active, then throw an
         //    "InvalidStateError" DOMException.
@@ -127,7 +130,9 @@ impl CloseWatcher {
             AbortSignal::add_abort_algorithm(
                 signal,
                 vm,
-                AbortAlgorithm::DestroyCloseWatcher(GcWeak::new(vm.heap(), this)),
+                AbortAlgorithm::DestroyCloseWatcher(crate::dom::abort_signal::DestroyCloseWatcher {
+                    close_watcher: GcWeak::new(vm.heap(), this),
+                }),
             );
         }
 

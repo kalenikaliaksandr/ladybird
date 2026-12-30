@@ -11,9 +11,7 @@
 use libjs_rust::api::Trace;
 use libweb_webaudio::rendering::render_nodes::create_destination_render_node;
 
-use super::audio_node::{
-    AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, inherits_audio_node,
-};
+use super::audio_node::{AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, inherits_audio_node};
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
 use crate::bindings::interface::{Ref, allocate};
 use crate::bindings::world::BrandedCallContext;
@@ -57,8 +55,6 @@ impl AudioDestinationNode {
         let node = allocate(cx.vm(), |defer_gc| Self {
             node: AudioNode::new(defer_gc, context, channel_count),
         });
-        node.node.set_this(AnyAudioNode::AudioDestinationNode(node));
-        node.node.event_target().set_owner(node);
 
         // Default options for channel count and interpretation
         // https://webaudio.github.io/web-audio-api/#AudioDestinationNode

@@ -5,13 +5,13 @@
  */
 
 use core::ffi::c_void;
-use core::ptr::NonNull;
 
 use ak::time::Duration;
-use libjs_rust::api::{EmbedderCell, Gc, Trace, Vm};
+use libjs_rust::api::native_steps::OnceSteps as OnceAlgorithm;
+use libjs_rust::api::{Trace, Vm};
 
 use crate::bindings::cpp_cell::CppCell;
-use crate::bindings::promise::{pending_steps, run_pending_steps};
+use crate::bindings::promise::{run_restartable_timer, run_single_shot_timer, timer_steps};
 
 unsafe extern "C" {
     fn web_platform_timer_create_single_shot(
@@ -33,57 +33,34 @@ unsafe extern "C" {
 pub(crate) struct CppTimer(CppCell);
 
 impl CppTimer {
-    pub(crate) fn create_single_shot<C: Trace + Clone + 'static>(
-        vm: &Vm,
-        milliseconds: u64,
-        captures: C,
-        steps: fn(&Vm, C),
-    ) -> Self {
-        let cell = pending_steps(vm, captures, steps);
+    pub(crate) fn create_single_shot(vm: &Vm, milliseconds: u64, steps: impl OnceAlgorithm) -> Self {
+        let cell = timer_steps(vm, steps);
         // SAFETY: The cell is live, and LibWeb returns a live timer.
         Self(unsafe {
             CppCell::from_raw(web_platform_timer_create_single_shot(
                 milliseconds,
                 cell,
-                run_pending_steps,
+                run_single_shot_timer,
             ))
         })
     }
 
-    /// A timer that is not started, and runs the steps with the cell each time it times out once restarted. The timer
-    /// keeps the cell alive.
-    pub(crate) fn create_restartable<T: 'static>(
-        cell: Gc<EmbedderCell<T>>,
-        steps: fn(&Vm, Gc<EmbedderCell<T>>),
-    ) -> Self {
-        Self::create_not_started(cell, steps, false)
+    pub(crate) fn create_restartable(steps: impl OnceAlgorithm) -> Self {
+        Self::create_not_started(steps, false)
     }
 
-    /// A timer that is not started, and runs the steps with the cell each time its interval passes once restarted,
-    /// until it is stopped. The timer keeps the cell alive.
-    pub(crate) fn create_repeating<T: 'static>(cell: Gc<EmbedderCell<T>>, steps: fn(&Vm, Gc<EmbedderCell<T>>)) -> Self {
-        Self::create_not_started(cell, steps, true)
+    pub(crate) fn create_repeating(steps: impl OnceAlgorithm) -> Self {
+        Self::create_not_started(steps, true)
     }
 
-    fn create_not_started<T: 'static>(
-        cell: Gc<EmbedderCell<T>>,
-        steps: fn(&Vm, Gc<EmbedderCell<T>>),
-        repeating: bool,
-    ) -> Self {
-        unsafe extern "C" fn run<T: 'static>(cell: *mut c_void, data: usize) {
-            // SAFETY: The timer passes the cell and the steps it was created with, and keeps the cell alive.
-            unsafe {
-                let steps = core::mem::transmute::<usize, fn(&Vm, Gc<EmbedderCell<T>>)>(data);
-                let cell = Gc::from_non_null(NonNull::new_unchecked(cell.cast::<EmbedderCell<T>>()));
-                steps(crate::bindings::cpp_cell::vm_of_cell(cell.as_ptr().cast()), cell);
-            }
-        }
+    fn create_not_started(steps: impl OnceAlgorithm, repeating: bool) -> Self {
+        let cell = timer_steps(Vm::of_this_thread(), steps);
         // SAFETY: The cell is live, and LibWeb returns a live timer.
         Self(unsafe {
             CppCell::from_raw(web_platform_timer_create_restartable(
-                cell.as_ptr().cast(),
-                run::<T>,
-                steps as usize,
+                cell,
+                run_restartable_timer,
+                0,
                 repeating,
             ))
         })

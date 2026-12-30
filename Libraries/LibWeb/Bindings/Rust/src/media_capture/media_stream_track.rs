@@ -118,6 +118,10 @@ pub(crate) struct MediaStreamTrack {
 }
 
 impl Wrappable for MediaStreamTrack {
+    fn created(this: Ref<Self>, _: &Vm) {
+        AnyMediaStreamTrack::MediaStreamTrack(this).initialize();
+    }
+
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
     }
@@ -134,7 +138,6 @@ impl MediaStreamTrack {
     pub(crate) fn create(vm: &Vm, kind: MediaStreamTrackKind, label: Utf16String, muted: bool) -> Ref<Self> {
         // 1. Let track be a new object of type source's MediaStreamTrack source type.
         let track = allocate(vm, |_| Self::new(kind, label, muted));
-        AnyMediaStreamTrack::MediaStreamTrack(track).initialize();
 
         // FIXME: 2. If mediaDevicesToTieSourceTo is not null, tie track source to MediaDevices with source and mediaDevicesToTieSourceTo.
         // FIXME: 3. Run source's MediaStreamTrack source-specific construction steps with track as parameter.

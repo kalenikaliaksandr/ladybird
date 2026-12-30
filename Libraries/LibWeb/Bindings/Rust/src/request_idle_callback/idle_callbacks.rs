@@ -110,24 +110,9 @@ pub(crate) fn request_idle_callback(
         let timeout_timer_id = global_scope_of(window).run_steps_after_a_timeout(
             vm,
             u64::from(timeout),
-            (window.clone(), handle),
-            |vm, (window, handle)| {
-                // FIXME: 2. Wait until all invocations of this algorithm, whose timeout added to their posted time
-                //           occurred before this one's, have completed.
-                // FIXME: 3. Optionally, wait a further user-agent defined length of time.
-
-                // 4. Queue a task on the queue associated with the idle-task task source, which performs the invoke
-                //    idle callback timeout algorithm, passing handle and window as arguments.
-                // NB: A timed-out idle task has normal scheduling priority so that higher-priority work cannot keep it
-                //     from running indefinitely. Its task source remains the idle-task task source as required by the
-                //     specification.
-                queue_a_global_task(
-                    vm,
-                    window.realm().global_object(),
-                    TaskSource::IdleTask,
-                    (window, handle),
-                    |vm, (window, handle)| invoke_idle_callback_timeout(vm, &window, handle),
-                );
+            IdleCallbackTimeout {
+                window: window.clone(),
+                handle,
             },
         );
         if let Some(idle_callback) = idle_callbacks.idle_request_callbacks.borrow_mut(vm).get_mut(handle) {
@@ -292,4 +277,33 @@ pub extern "C" fn web_html_window_has_idle_callbacks(window: &LentCppCell<cpp_cl
 #[unsafe(no_mangle)]
 pub extern "C" fn web_html_window_start_an_idle_period(window: &LentCppCell<cpp_class::Window>) {
     start_an_idle_period(window.vm(), &CppWindow::from_lent(window));
+}
+
+/// Invoke the idle callback timeout algorithm, https://w3c.github.io/requestidlecallback/#dom-window-requestidlecallback
+#[derive(Clone, Trace)]
+pub(crate) struct IdleCallbackTimeout {
+    window: CppWindow,
+    handle: u32,
+}
+
+impl libjs_rust::api::native_steps::OnceSteps for IdleCallbackTimeout {
+    fn run(self, vm: &Vm) {
+        let Self { window, handle } = self;
+        // FIXME: 2. Wait until all invocations of this algorithm, whose timeout added to their posted time
+        //           occurred before this one's, have completed.
+        // FIXME: 3. Optionally, wait a further user-agent defined length of time.
+
+        // 4. Queue a task on the queue associated with the idle-task task source, which performs the invoke
+        //    idle callback timeout algorithm, passing handle and window as arguments.
+        // NB: A timed-out idle task has normal scheduling priority so that higher-priority work cannot keep it
+        //     from running indefinitely. Its task source remains the idle-task task source as required by the
+        //     specification.
+        queue_a_global_task(
+            vm,
+            window.realm().global_object(),
+            TaskSource::IdleTask,
+            (window, handle),
+            |vm, (window, handle)| invoke_idle_callback_timeout(vm, &window, handle),
+        );
+    }
 }

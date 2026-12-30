@@ -118,6 +118,7 @@ pub mod module_namespace_object;
 pub mod module_request;
 pub mod native_function;
 pub mod native_javascript_backed_function;
+pub mod native_steps;
 pub mod number_constructor;
 pub mod number_object;
 pub mod number_prototype;

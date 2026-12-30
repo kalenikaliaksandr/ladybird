@@ -74,13 +74,23 @@ pub(crate) enum WebGLVersion {
     WebGL2,
 }
 
-pub(crate) trait Version: Sized + 'static {}
+pub(crate) trait Version: Sized + 'static {
+    fn context_ref(context: Ref<RenderingContext<Self>>) -> ContextRef;
+}
 
 pub(crate) struct WebGL1;
 pub(crate) struct WebGL2;
 
-impl Version for WebGL1 {}
-impl Version for WebGL2 {}
+impl Version for WebGL1 {
+    fn context_ref(context: Ref<RenderingContext<Self>>) -> ContextRef {
+        ContextRef::WebGL1(context)
+    }
+}
+impl Version for WebGL2 {
+    fn context_ref(context: Ref<RenderingContext<Self>>) -> ContextRef {
+        ContextRef::WebGL2(context)
+    }
+}
 
 /// The operations that WebGLRenderingContext and WebGL2RenderingContext share are implemented once, for every `V`.
 pub(crate) struct RenderingContext<V: Version> {
@@ -117,6 +127,15 @@ unsafe impl<V: Version> Trace for RenderingContext<V> {
 }
 
 impl<V: Version> Wrappable for RenderingContext<V> {
+    fn created(this: Ref<Self>, vm: &Vm) {
+        let context = V::context_ref(this);
+        context.state().set_context_ref(context);
+        context
+            .state()
+            .count_drawing_buffer(context.state().canvas().bitmap_size());
+        super::context_loss::register_context(vm, context);
+    }
+
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         self.state.canvas().relevant_realm()
     }

@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 
 use core::cell::Cell;
 
+use libjs_rust::api::native_steps::PromiseSteps;
 use libjs_rust::api::{DeferGc, Gc, GcRefCell, MarkedVec, Realm, RecordedCell, Trace, Value, Vm};
 
 use crate::bindings::conversions::FromJs;
@@ -787,27 +788,10 @@ pub(crate) fn writable_stream_finish_erroring(cx: &BrandedCallContext<'_>, strea
 
     promise.react(
         vm,
-        (stream, abort_request.promise),
-        // 13. Upon fulfillment of promise,
-        Some(|cx, (stream, abort_promise), _| {
-            // 1. Resolve abortRequest’s promise with undefined.
-            abort_promise.resolve(cx.vm(), world::Value::UNDEFINED);
-
-            // 2. Perform ! WritableStreamRejectCloseAndClosedPromiseIfNeeded(stream).
-            writable_stream_reject_close_and_closed_promise_if_needed(cx, stream);
-
-            Ok(world::Value::UNDEFINED)
-        }),
-        // 14. Upon rejection of promise with reason reason,
-        Some(|cx, (stream, abort_promise), reason| {
-            // 1. Reject abortRequest’s promise with reason.
-            abort_promise.reject(cx.vm(), reason);
-
-            // 2. Perform ! WritableStreamRejectCloseAndClosedPromiseIfNeeded(stream).
-            writable_stream_reject_close_and_closed_promise_if_needed(cx, stream);
-
-            Ok(world::Value::UNDEFINED)
-        }),
+        AbortRequestSettled {
+            stream,
+            abort_promise: abort_request.promise,
+        },
     );
 }
 
@@ -1083,4 +1067,36 @@ pub(crate) fn writable_stream_update_backpressure(
 
     // 5. Set stream.[[backpressure]] to backpressure.
     stream.backpressure.set(backpressure);
+}
+
+/// When the abort algorithm settles in WritableStreamFinishErroring, https://streams.spec.whatwg.org/#writable-stream-finish-erroring
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct AbortRequestSettled {
+    stream: Ref<WritableStream>,
+    abort_promise: StoredPromise,
+}
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for AbortRequestSettled {
+    // 13. Upon fulfillment of promise,
+    fn fulfilled(self, cx: &BrandedCallContext<'p>, _: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        let Self { stream, abort_promise } = self;
+        // 1. Resolve abortRequest’s promise with undefined.
+        abort_promise.resolve(cx.vm(), world::Value::UNDEFINED);
+
+        // 2. Perform ! WritableStreamRejectCloseAndClosedPromiseIfNeeded(stream).
+        writable_stream_reject_close_and_closed_promise_if_needed(cx, stream);
+
+        Ok(world::Value::UNDEFINED)
+    }
+    // 14. Upon rejection of promise with reason reason,
+    fn rejected(self, cx: &BrandedCallContext<'p>, reason: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        let Self { stream, abort_promise } = self;
+        // 1. Reject abortRequest’s promise with reason.
+        abort_promise.reject(cx.vm(), reason);
+
+        // 2. Perform ! WritableStreamRejectCloseAndClosedPromiseIfNeeded(stream).
+        writable_stream_reject_close_and_closed_promise_if_needed(cx, stream);
+
+        Ok(world::Value::UNDEFINED)
+    }
 }

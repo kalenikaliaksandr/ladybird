@@ -14,7 +14,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, GcRefCell, MarkedVec, Realm, Trace};
+use libjs_rust::api::{Gc, GcRefCell, MarkedVec, Realm, Trace, Vm};
 use liburl_rust::RustUrl;
 
 use crate::bindings::Exception;
@@ -76,6 +76,10 @@ pub(crate) struct Worker {
 }
 
 impl Wrappable for Worker {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.event_target.set_owner(this);
+    }
+
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         Some(self.realm)
     }
@@ -133,7 +137,6 @@ impl Worker {
             outside_port,
             agent: GcRefCell::new(None),
         });
-        worker.event_target.set_owner(worker);
 
         // 6. Set outsidePort's message event target to this.
         outside_port.set_message_event_target(worker.event_target.clone());

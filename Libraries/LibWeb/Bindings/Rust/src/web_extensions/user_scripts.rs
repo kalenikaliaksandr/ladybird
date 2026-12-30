@@ -41,6 +41,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
+use libjs_rust::api::native_steps::NativeClosure;
 use libjs_rust::api::{
     Array, BoundFunction, EcmascriptFunctionObject, ErrorKind, FunctionObject, Gc, MarkedVec, NativeFunction, Object,
     Promise, PropertyDescriptor, PropertyKey, PropertyLookupPhase, ProxyObject, Realm, Throw, ThrowCompletionOr, Trace,
@@ -137,16 +138,8 @@ impl Membrane {
         let realm = self.api_script_realm;
         for &(name, trap) in traps {
             let captures = TrapOfHandles { membrane: self, trap };
-            let function = NativeFunction::create(
-                vm,
-                captures,
-                |vm: &Vm, captures: &TrapOfHandles| (captures.trap)(vm, &captures.membrane),
-                1,
-                &PropertyKey::from_utf8(name),
-                Some(realm),
-                None,
-                None,
-            );
+            let function =
+                NativeFunction::create_closure(vm, captures, 1, &PropertyKey::from_utf8(name), Some(realm), None);
             let function = Value::from_object(function.upcast::<Object>());
             handler
                 .create_data_property(vm, &PropertyKey::from_utf8(name), function, None, None)
@@ -334,18 +327,16 @@ impl Membrane {
 
     /// The function of the user script that stands for a function of the API script.
     fn exported_function(self, vm: &Vm, realm: Gc<Realm>, function: Gc<Object>) -> Gc<Object> {
-        let exported = ExportedFunction {
+        let exported = ExportedUserFunction {
             membrane: self,
             target: function,
         };
-        let stand_in = NativeFunction::create(
+        let stand_in = NativeFunction::create_closure(
             vm,
             exported,
-            call_exported_function,
             0,
             const { &PropertyKey::from_constant_string("") },
             Some(realm),
-            None,
             None,
         )
         .upcast::<Object>();
@@ -364,27 +355,15 @@ impl Membrane {
         let length = target
             .downcast::<EcmascriptFunctionObject>()
             .map_or(0.0, |f| f64::from(f.function_length()));
-        let exported = ExportedFunction { membrane: self, target };
+        let exported = ExportedUserFunction { membrane: self, target };
         let (function, name) = match export_name {
-            Some(name) => (PageFunction::Export(exported), name),
+            Some(name) => (PageFunction::Export(exported, target.has_constructor()), name),
             None => (
-                PageFunction::Clone(exported),
+                PageFunction::Clone(exported, target.has_constructor()),
                 const { &PropertyKey::from_constant_string("") },
             ),
         };
-        let function = NativeFunction::create_with_constructor(
-            vm,
-            page,
-            function,
-            |vm, f| f.invoke(vm, false),
-            if target.has_constructor() {
-                Some(|vm, f, _| f.invoke(vm, true).map(Value::as_object))
-            } else {
-                None
-            },
-            length,
-            name,
-        );
+        let function = NativeFunction::create_with_constructor(vm, page, function, length, name);
         Value::from_object(function.upcast::<Object>())
     }
 
@@ -428,14 +407,12 @@ impl Membrane {
                 .expect("binding %Object% runs no script")
                 .upcast::<Object>()
         } else {
-            NativeFunction::create(
+            NativeFunction::create_closure(
                 vm,
-                self,
-                |_: &Vm, _: &Membrane| Ok(Value::UNDEFINED),
+                FunctionShadow { membrane: self },
                 0,
                 const { &PropertyKey::from_constant_string("") },
                 Some(realm),
-                None,
                 None,
             )
             .upcast::<Object>()
@@ -459,17 +436,12 @@ impl Membrane {
                 rejects,
             };
             // NB: The reaction runs in the realm of the mirror, so that what a conversion throws is of that world.
-            let function = NativeFunction::create(
+            let function = NativeFunction::create_closure(
                 vm,
                 captures,
-                |vm: &Vm, captures: &PromiseMirror| {
-                    settle_mirror(vm, captures);
-                    Ok(Value::UNDEFINED)
-                },
                 1,
                 const { &PropertyKey::from_constant_string("") },
                 Some(self.realm_of(direction)),
-                None,
                 None,
             );
             Value::from_object(function.upcast::<Object>())
@@ -519,28 +491,28 @@ fn is_plain_data(vm: &Vm, object: Gc<Object>) -> ThrowCompletionOr<bool> {
 
 /// A function of the user script that stands for a function of the API script, its target.
 #[derive(Clone, Copy, Trace)]
-struct ExportedFunction {
+pub(crate) struct ExportedUserFunction {
     membrane: Membrane,
     target: Gc<Object>,
 }
 
 #[derive(Trace)]
-enum PageFunction {
-    Export(ExportedFunction),
-    Clone(ExportedFunction),
+pub(crate) enum PageFunction {
+    Export(ExportedUserFunction, #[gc(untraced)] bool),
+    Clone(ExportedUserFunction, #[gc(untraced)] bool),
 }
 
 impl PageFunction {
     fn invoke(&self, vm: &Vm, constructing: bool) -> ThrowCompletionOr<Value> {
         match self {
-            Self::Export(f) => super::page_access::invoke_export(vm, f.membrane, f.target, constructing),
-            Self::Clone(f) => super::page_access::invoke_clone(vm, f.membrane, f.target, constructing),
+            Self::Export(f, _) => super::page_access::invoke_export(vm, f.membrane, f.target, constructing),
+            Self::Clone(f, _) => super::page_access::invoke_clone(vm, f.membrane, f.target, constructing),
         }
     }
 }
 
-fn call_exported_function(vm: &Vm, exported: &ExportedFunction) -> ThrowCompletionOr<Value> {
-    let ExportedFunction { membrane, target } = *exported;
+fn call_exported_function(vm: &Vm, exported: &ExportedUserFunction) -> ThrowCompletionOr<Value> {
+    let ExportedUserFunction { membrane, target } = *exported;
     let this_value = membrane.convert(vm, vm.this_value(), Direction::IntoApiScript)?;
     let arguments = MarkedVec::with_capacity(vm, vm.argument_count());
     for index in 0..vm.argument_count() {
@@ -559,7 +531,7 @@ fn call_exported_function(vm: &Vm, exported: &ExportedFunction) -> ThrowCompleti
 
 /// A reaction to a promise that settles its mirror in the other world.
 #[derive(Clone, Copy, Trace)]
-struct PromiseMirror {
+pub(crate) struct PromiseMirror {
     membrane: Membrane,
     mirror: Gc<Promise>,
     #[gc(untraced)]
@@ -595,7 +567,7 @@ fn settle_mirror(vm: &Vm, captures: &PromiseMirror) {
 /// The shadow target that a trap of the handles is given as its first argument, and the object of the user script that
 /// it stands for.
 /// Throws if the membrane gives a content script access to the page, and its extension was unloaded or reloaded since.
-fn check_membrane_is_live(vm: &Vm, membrane: &Membrane) -> ThrowCompletionOr<()> {
+pub(super) fn check_membrane_is_live(vm: &Vm, membrane: &Membrane) -> ThrowCompletionOr<()> {
     if membrane.page.is_some() {
         super::page_access::check_page_access(vm, membrane.api_script_realm)?;
     }
@@ -951,7 +923,7 @@ fn trap_construct(vm: &Vm, membrane: &Membrane) -> ThrowCompletionOr<Value> {
 type Trap = fn(&Vm, &Membrane) -> ThrowCompletionOr<Value>;
 
 #[derive(Clone, Copy, Trace)]
-struct TrapOfHandles {
+pub(crate) struct TrapOfHandles {
     membrane: Membrane,
     #[gc(untraced)]
     trap: Trap,
@@ -1132,27 +1104,8 @@ fn export(vm: &Vm, membrane: &Membrane) -> ThrowCompletionOr<Value> {
 }
 
 /// A function of the realm of the API script that does the steps for the user script.
-pub(super) fn native_function(
-    vm: &Vm,
-    realm: Gc<Realm>,
-    membrane: Membrane,
-    behaviour: impl Fn(&Vm, &Membrane) -> ThrowCompletionOr<Value> + 'static,
-    name: &str,
-    length: i32,
-) -> Value {
-    let function = NativeFunction::create(
-        vm,
-        membrane,
-        move |vm: &Vm, membrane: &Membrane| {
-            check_membrane_is_live(vm, membrane)?;
-            behaviour(vm, membrane)
-        },
-        length,
-        &PropertyKey::from_utf8(name),
-        Some(realm),
-        None,
-        None,
-    );
+pub(super) fn native_function(vm: &Vm, realm: Gc<Realm>, steps: impl NativeClosure, name: &str, length: i32) -> Value {
+    let function = NativeFunction::create_closure(vm, steps, length, &PropertyKey::from_utf8(name), Some(realm), None);
     Value::from_object(function.upcast::<Object>())
 }
 
@@ -1184,8 +1137,82 @@ pub unsafe extern "C" fn web_extensions_call_handler_before_user_script(
         Value::from_utf16_string(vm, metadata_json),
         Value::NULL,
         Value::from_object(handle),
-        native_function(vm, realm, membrane, define_globals, "defineGlobals", 1),
-        native_function(vm, realm, membrane, export, "export", 1),
+        native_function(vm, realm, DefineGlobalsSteps { membrane }, "defineGlobals", 1),
+        native_function(vm, realm, ExportSteps { membrane }, "export", 1),
     ];
     callback.invoke_and_report(vm, (), &arguments[..]);
+}
+
+impl NativeClosure for PromiseMirror {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        settle_mirror(vm, self);
+        Ok(Value::UNDEFINED)
+    }
+}
+
+/// WebExtensions user script/function shadow.
+#[derive(Trace)]
+pub(crate) struct FunctionShadow {
+    membrane: Membrane,
+}
+
+impl NativeClosure for FunctionShadow {
+    fn call(&self, _: &Vm) -> ThrowCompletionOr<Value> {
+        Ok(Value::UNDEFINED)
+    }
+}
+
+impl NativeClosure for PageFunction {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        self.invoke(vm, false)
+    }
+
+    fn has_constructor(&self) -> bool {
+        let (Self::Export(_, constructible) | Self::Clone(_, constructible)) = self;
+        *constructible
+    }
+
+    fn construct(&self, vm: &Vm, _: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
+        self.invoke(vm, true).map(Value::as_object)
+    }
+}
+
+impl NativeClosure for ExportedUserFunction {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        call_exported_function(vm, self)
+    }
+}
+
+impl NativeClosure for TrapOfHandles {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        (self.trap)(vm, &self.membrane)
+    }
+}
+
+/// WebExtensions export()
+#[derive(Trace)]
+pub(crate) struct ExportSteps {
+    membrane: Membrane,
+}
+
+impl NativeClosure for ExportSteps {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        let m = &self.membrane;
+        check_membrane_is_live(vm, m)?;
+        export(vm, m)
+    }
+}
+
+/// WebExtensions defineGlobals()
+#[derive(Trace)]
+pub(crate) struct DefineGlobalsSteps {
+    membrane: Membrane,
+}
+
+impl NativeClosure for DefineGlobalsSteps {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        let m = &self.membrane;
+        check_membrane_is_live(vm, m)?;
+        define_globals(vm, m)
+    }
 }

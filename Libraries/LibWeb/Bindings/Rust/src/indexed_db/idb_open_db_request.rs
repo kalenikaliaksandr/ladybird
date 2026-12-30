@@ -28,6 +28,10 @@ pub(crate) struct IDBOpenDBRequest {
 inherits!(IDBOpenDBRequest, IDBRequest, request);
 
 impl Wrappable for IDBOpenDBRequest {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.request.event_target().set_owner(this);
+    }
+
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.request.cpp_parent()
     }
@@ -42,10 +46,8 @@ impl Wrappable for IDBOpenDBRequest {
 impl IDBOpenDBRequest {
     // NOTE: The source of an open request is always null.
     pub(crate) fn create(vm: &Vm) -> Ref<IDBOpenDBRequest> {
-        let request = allocate(vm, |_| IDBOpenDBRequest {
+        allocate(vm, |_| IDBOpenDBRequest {
             request: IDBRequest::new(IDBRequestSource::Empty),
-        });
-        request.request.event_target().set_owner(request);
-        request
+        })
     }
 }

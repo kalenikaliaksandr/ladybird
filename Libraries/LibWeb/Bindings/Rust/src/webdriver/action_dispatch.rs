@@ -18,7 +18,7 @@ use libcompositing_rust::css_pixels::{CssPixelPoint, CssPixels, FfiCssPixelPoint
 use libcompositing_rust::scrolling::{
     KeyCode, MouseEventType, ScrollGesturePhase, WheelDeltaPrecision, wheel_tick_120ths_from_pixel_delta,
 };
-use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Trace, Vm};
+use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Trace, Value, Vm};
 use libweb_rust::crypto::crypto::generate_random_uuid;
 use libweb_rust::dom::cssom_view::{
     element_border_offset, element_bounding_client_rect, element_client_rects, navigable_container_of,
@@ -29,7 +29,9 @@ use libweb_rust::paint_timing::viewport_size;
 
 use crate::bindings::dom_node::DomNode;
 use crate::bindings::interface::with_temporary_execution_context_and_callbacks;
-use crate::bindings::promise::{TaskSource, pending_steps, queue_a_task, run_pending_steps, wait_for_all};
+use crate::bindings::promise::{
+    TaskSource, WaitForAllCallbacks, pending_steps, queue_a_task, run_pending_steps, wait_for_all,
+};
 use crate::bindings::world::on_main_thread;
 use crate::dom::document::{CppDocument, document_of};
 use crate::html::navigable::CppBrowsingContext;
@@ -1247,11 +1249,7 @@ fn process_the_next_tick(vm: &Vm, executor: ActionExecutorRef) {
 }
 
 fn end_the_tick_after(vm: &Vm, executor: ActionExecutorRef, milliseconds: u64) {
-    let timer = CppTimer::create_single_shot(vm, milliseconds, executor, |vm, executor| {
-        executor.timer.borrow_mut(vm).take();
-        executor.tick_duration_has_passed.set(true);
-        process_the_next_tick_once_the_tick_is_over(vm, executor);
-    });
+    let timer = CppTimer::create_single_shot(vm, milliseconds, PauseAction { executor });
     executor.timer.replace(Some(timer));
 }
 
@@ -1292,14 +1290,7 @@ fn process_the_next_tick_once_the_tick_is_over(vm: &Vm, executor: ActionExecutor
         if promises.is_empty() {
             return queue_the_next_tick(vm, executor);
         }
-        wait_for_all(
-            vm,
-            realm,
-            &promises.values(),
-            executor,
-            queue_the_next_tick,
-            |vm, executor, _| queue_the_next_tick(vm, executor),
-        );
+        wait_for_all(vm, realm, &promises.values(), TickActionsSettled { executor });
     });
 }
 
@@ -1448,4 +1439,36 @@ fn finish(vm: &Vm, executor: ActionExecutorRef, result: Result<(), WebDriverErro
         Afterwards::ResetInputState => input.reset_the_input_state(),
     }
     executor.completion.complete(vm, executor.page, result);
+}
+
+/// Continue dispatching actions after the pause, https://w3c.github.io/webdriver/#dfn-dispatch-actions-inner
+#[derive(Clone, Trace)]
+pub(crate) struct PauseAction {
+    executor: ActionExecutorRef,
+}
+
+impl libjs_rust::api::native_steps::OnceSteps for PauseAction {
+    fn run(self, vm: &Vm) {
+        let Self { executor } = self;
+        executor.timer.borrow_mut(vm).take();
+        executor.tick_duration_has_passed.set(true);
+        process_the_next_tick_once_the_tick_is_over(vm, executor);
+    }
+}
+
+/// When the promises for the actions of this tick settle, https://w3c.github.io/webdriver/#dfn-dispatch-actions-inner
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct TickActionsSettled {
+    executor: ActionExecutorRef,
+}
+
+impl WaitForAllCallbacks for TickActionsSettled {
+    fn success(&self, vm: &Vm) {
+        queue_the_next_tick(vm, self.executor);
+    }
+
+    fn failure(&self, vm: &Vm, _: Value) {
+        let Self { executor } = *self;
+        queue_the_next_tick(vm, executor);
+    }
 }

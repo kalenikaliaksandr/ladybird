@@ -10,7 +10,7 @@ use std::sync::Arc;
 use libjs_rust::api::Trace;
 use libweb_webaudio::rendering::render_nodes::create_constant_source_render_node;
 
-use super::audio_node::{AnyAudioNode, inherits_audio_node};
+use super::audio_node::inherits_audio_node;
 use super::audio_param::{AudioParam, AutomationRate, FixedAutomationRate};
 use super::audio_scheduled_source_node::AudioScheduledSourceNode;
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
@@ -28,7 +28,7 @@ pub(crate) struct ConstantSourceNode {
     offset: Ref<AudioParam>,
 }
 
-inherits_audio_node!(ConstantSourceNode, AudioScheduledSourceNode);
+inherits_audio_node!(ConstantSourceNode, AudioScheduledSourceNode, offset);
 
 pub(crate) struct ConstantSourceOptions {
     pub offset: f32,
@@ -61,9 +61,6 @@ impl ConstantSourceNode {
                 FixedAutomationRate::No,
             ),
         });
-        node.node.set_this(AnyAudioNode::ConstantSourceNode(node));
-        node.node.event_target().set_owner(node);
-        node.offset.set_owner(AnyAudioNode::ConstantSourceNode(node));
         node.node.queue_render_node_creation(create_constant_source_render_node(
             node.node.node_id(),
             BaseAudioContext::RENDER_QUANTUM_SIZE as usize,

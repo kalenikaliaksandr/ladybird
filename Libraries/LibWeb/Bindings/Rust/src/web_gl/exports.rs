@@ -8,9 +8,7 @@
 
 use libjs_rust::api::Vm;
 
-use super::context_loss::{
-    fire_webgl_context_event, lose_contexts_of_this_thread, register_context, restore_contexts_of_this_thread,
-};
+use super::context_loss::{fire_webgl_context_event, lose_contexts_of_this_thread, restore_contexts_of_this_thread};
 use super::host::{ContextCreation, RemoteContext};
 use super::proxy::recorder::Proxy;
 use super::state::{
@@ -80,9 +78,6 @@ pub(crate) fn create_context(
             RenderingContext::<WebGL2>::new(defer_gc, ContextState::new(defer_gc, parameters))
         })),
     };
-    context.state().set_context_ref(context);
-    context.state().count_drawing_buffer(canvas.bitmap_size());
-    register_context(vm, context);
     Some(context)
 }
 

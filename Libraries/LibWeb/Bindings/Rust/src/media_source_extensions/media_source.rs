@@ -308,6 +308,11 @@ pub(crate) struct MediaSource {
 }
 
 impl Wrappable for MediaSource {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.event_target.set_owner(this);
+        this.set_this(AnyMediaSource::MediaSource(this));
+    }
+
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         Some(self.realm)
     }
@@ -355,8 +360,6 @@ impl MediaSource {
     // https://w3c.github.io/media-source/#dom-mediasource-constructor
     pub(crate) fn construct(cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<Self>> {
         let media_source = allocate(cx.vm(), |_| Self::new(cx.vm(), cx.realm()));
-        media_source.event_target.set_owner(media_source);
-        media_source.set_this(AnyMediaSource::MediaSource(media_source));
         Ok(media_source)
     }
 

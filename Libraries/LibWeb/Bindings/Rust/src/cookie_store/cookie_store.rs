@@ -801,6 +801,10 @@ pub(crate) struct CookieStore {
 }
 
 impl Wrappable for CookieStore {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.event_target.set_owner(this);
+    }
+
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         Some(self.realm)
     }
@@ -812,12 +816,10 @@ impl Wrappable for CookieStore {
 
 impl CookieStore {
     pub(crate) fn create(vm: &Vm, realm: Gc<Realm>) -> Ref<Self> {
-        let cookie_store = allocate(vm, |_| Self {
+        allocate(vm, |_| Self {
             event_target: CppEventTarget::new(),
             realm,
-        });
-        cookie_store.event_target.set_owner(cookie_store);
-        cookie_store
+        })
     }
 
     fn request_cookie_list(

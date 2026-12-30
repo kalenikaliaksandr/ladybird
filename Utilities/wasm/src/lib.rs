@@ -32,9 +32,9 @@ use ak::{GenericLexer, ScopeGuard, Utf16String};
 use libcore_rust::args_parser::{ArgsParser, OptionDescription, PositionalArgument, option, option_with_value};
 use libgc_api::ForeignCellRoot;
 use libjs_rust::api::{
-    BigInt, CellRoot, DEFAULT_ATTRIBUTES, ErrorKind, FunctionObject, Gc, MarkedVec, Must, NativeFunction, Object,
-    PropertyKey, Realm, Script, ThrowCompletionOr, Trace, Utf16View, Value as JsValue, Visitor, Vm, call,
-    system_error_string, utf16_formatted,
+    BigInt, CellRoot, DEFAULT_ATTRIBUTES, ErrorKind, FunctionObject, Gc, MarkedVec, Must, Object, PropertyKey, Realm,
+    Script, ThrowCompletionOr, Trace, Utf16View, Value as JsValue, Visitor, Vm, call, system_error_string,
+    utf16_formatted,
 };
 use libwasm_engine::Module;
 use libwasm_engine::module::{Import, ImportDescription};
@@ -485,8 +485,16 @@ impl HostFunction for JsExport {
         let reentry_this = Object::create(vm, realm, Some(realm.object_prototype()));
         let invoke_key = PropertyKey::from_utf8("invoke");
         let target = ReentryTarget(self.reentry.clone());
-        let invoke = NativeFunction::create(vm, target, reenter, 1, &invoke_key, Some(realm), None, None);
-        reentry_this.define_direct_property(vm, &invoke_key, JsValue::from_object(invoke), DEFAULT_ATTRIBUTES);
+        reentry_this.define_capturing_native_function(
+            vm,
+            realm,
+            &invoke_key,
+            target,
+            reenter,
+            1,
+            DEFAULT_ATTRIBUTES,
+            None,
+        );
 
         let function = JsValue::from_object(self.function);
         let result = match call(vm, function, JsValue::from_object(reentry_this), &js_arguments.values()) {

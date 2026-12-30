@@ -28,6 +28,10 @@ pub(crate) struct SpeechSynthesis {
 }
 
 impl Wrappable for SpeechSynthesis {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.event_target.set_owner(this);
+    }
+
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
     }
@@ -39,15 +43,13 @@ impl Wrappable for SpeechSynthesis {
 )]
 impl SpeechSynthesis {
     pub(crate) fn create(vm: &Vm) -> Ref<Self> {
-        let synthesis = allocate(vm, |_| Self {
+        allocate(vm, |_| Self {
             event_target: CppEventTarget::new(),
             pending: false,
             speaking: false,
             paused: false,
             voices: Vec::new(),
-        });
-        synthesis.event_target.set_owner(synthesis);
-        synthesis
+        })
     }
 
     // https://wicg.github.io/speech-api/#dom-speechsynthesis-pending

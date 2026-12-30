@@ -131,6 +131,7 @@ pub use crate::runtime::module_environment::ModuleEnvironment;
 pub use crate::runtime::module_loading::{ImportedModulePayload, ImportedModuleReferrer};
 pub use crate::runtime::module_request::ModuleRequest;
 pub use crate::runtime::native_function::{DirectGetterFunction, NativeFunction, RawNativeFunction};
+pub use crate::runtime::native_steps;
 pub use crate::runtime::number_object::NumberObject;
 pub use crate::runtime::object::{
     CacheableGetPropertyMetadata, CacheableSetPropertyMetadata, IntegrityLevel, NativeIntrinsicAccessor, Object,

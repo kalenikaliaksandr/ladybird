@@ -6,10 +6,12 @@
 
 //! Execute Script and Execute Async Script of WebDriver, https://w3c.github.io/webdriver/#executing-script
 
+use crate::bindings::{Exception, WebIdlResult};
 use std::rc::Rc;
 
 use ak::{Span, Utf16String};
 use libjs_rust::api::NAMES;
+use libjs_rust::api::native_steps::PromiseSteps;
 use libjs_rust::api::{
     EcmascriptFunctionObject, EmbedderCell, EmbedderClass, EmbedderValue, FunctionKind, Gc, GcRefCell, MarkedVec,
     Realm, Root, ThrowCompletionOr, Trace, Value, Vm, call, compile_dynamic_function,
@@ -176,19 +178,7 @@ fn run_script_in_parallel(vm: &Vm, execution: ScriptExecutionRef) {
 
             // 2. Upon fulfillment of scriptPromise with value v, resolve promise with value v.
             // 3. Upon rejection of scriptPromise with value r, reject promise with value r.
-            react_to_promise(
-                vm,
-                script_promise,
-                execution,
-                Some(|cx, execution, value| {
-                    settle_promise_of_execution(cx, execution, value, false);
-                    Ok(Value::UNDEFINED)
-                }),
-                Some(|cx, execution, reason| {
-                    settle_promise_of_execution(cx, execution, reason, true);
-                    Ok(Value::UNDEFINED)
-                }),
-            );
+            react_to_promise(vm, script_promise, ScriptResultSettled { execution });
             return;
         }
 
@@ -248,19 +238,7 @@ fn run_script_in_parallel(vm: &Vm, execution: ScriptExecutionRef) {
 
         // 10. Upon fulfillment of scriptPromise with value v, resolve promise with value v.
         // 11. Upon rejection of scriptPromise with value r, reject promise with value r.
-        react_to_promise(
-            vm,
-            script_promise,
-            execution,
-            Some(|cx, execution, value| {
-                settle_promise_of_execution(cx, execution, value, false);
-                Ok(Value::UNDEFINED)
-            }),
-            Some(|cx, execution, reason| {
-                settle_promise_of_execution(cx, execution, reason, true);
-                Ok(Value::UNDEFINED)
-            }),
-        );
+        react_to_promise(vm, script_promise, ScriptResultSettled { execution });
     });
 }
 
@@ -326,14 +304,7 @@ pub(super) fn execute_script(
         // 6. If timeout is not null:
         if let Some(timeout) = script.timeout {
             // 1. Start the timer with timer and timeout.
-            let timer = CppTimer::create_single_shot(vm, timeout, execution, |vm, execution| {
-                // 10. If promise is still pending and timer's timeout fired flag is set, return error with error code
-                //     script timeout.
-                if stop_waiting_for_execution(vm, execution) {
-                    let error = WebDriverError::new(ErrorCode::ScriptTimeoutError, "Script timed out");
-                    execution.command.complete(Err(error));
-                }
-            });
+            let timer = CppTimer::create_single_shot(vm, timeout, ScriptTimeout { execution });
             *execution.timer.borrow_mut(vm) = Some(timer);
         }
 
@@ -341,19 +312,7 @@ pub(super) fn execute_script(
         deferred_invoke(vm, execution, run_script_in_parallel);
 
         // 9. Wait until promise is resolved, or timer's timeout fired flag is set, whichever occurs first.
-        react_to_promise(
-            vm,
-            promise,
-            execution,
-            Some(|cx, execution, value| {
-                complete_execution(cx, execution, value, false);
-                Ok(Value::UNDEFINED)
-            }),
-            Some(|cx, execution, reason| {
-                complete_execution(cx, execution, reason, true);
-                Ok(Value::UNDEFINED)
-            }),
-        );
+        react_to_promise(vm, promise, ExecutionSettled { execution });
     });
 }
 
@@ -391,4 +350,62 @@ pub(super) fn extract_the_script_arguments_from_a_request(
 
     // 6. Return success with data script and arguments.
     Ok((utf16_string_of_utf8(Span::new(script)), arguments))
+}
+
+/// When the promise for the script’s result settles, https://w3c.github.io/webdriver/#execute-a-function-body
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct ScriptResultSettled {
+    execution: ScriptExecutionRef,
+}
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, Value, Exception> for ScriptResultSettled {
+    fn fulfilled(self, cx: &BrandedCallContext<'p>, value: Value) -> WebIdlResult<Value> {
+        let Self { execution } = self;
+        settle_promise_of_execution(cx, execution, value, false);
+        Ok(Value::UNDEFINED)
+    }
+
+    fn rejected(self, cx: &BrandedCallContext<'p>, reason: Value) -> WebIdlResult<Value> {
+        let Self { execution } = self;
+        settle_promise_of_execution(cx, execution, reason, true);
+        Ok(Value::UNDEFINED)
+    }
+}
+
+/// Return a script timeout error when the timer fires.
+#[derive(Clone, Trace)]
+pub(crate) struct ScriptTimeout {
+    execution: ScriptExecutionRef,
+}
+
+impl libjs_rust::api::native_steps::OnceSteps for ScriptTimeout {
+    fn run(self, vm: &Vm) {
+        let Self { execution } = self;
+        // 10. If promise is still pending and timer's timeout fired flag is set, return error with error code
+        //     script timeout.
+        if stop_waiting_for_execution(vm, execution) {
+            let error = WebDriverError::new(ErrorCode::ScriptTimeoutError, "Script timed out");
+            execution.command.complete(Err(error));
+        }
+    }
+}
+
+/// When the promise to execute a function body settles, https://w3c.github.io/webdriver/#execute-a-function-body
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct ExecutionSettled {
+    execution: ScriptExecutionRef,
+}
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, Value, Exception> for ExecutionSettled {
+    fn fulfilled(self, cx: &BrandedCallContext<'p>, value: Value) -> WebIdlResult<Value> {
+        let Self { execution } = self;
+        complete_execution(cx, execution, value, false);
+        Ok(Value::UNDEFINED)
+    }
+
+    fn rejected(self, cx: &BrandedCallContext<'p>, reason: Value) -> WebIdlResult<Value> {
+        let Self { execution } = self;
+        complete_execution(cx, execution, reason, true);
+        Ok(Value::UNDEFINED)
+    }
 }

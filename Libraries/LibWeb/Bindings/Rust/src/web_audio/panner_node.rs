@@ -12,9 +12,7 @@ use libweb_webaudio::control_message::ControlMessage;
 use libweb_webaudio::rendering::node_message::{NodeMessage, SetPannerParameters};
 use libweb_webaudio::rendering::render_nodes::create_panner_render_node;
 
-use super::audio_node::{
-    AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, inherits_audio_node,
-};
+use super::audio_node::{AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, inherits_audio_node};
 use super::audio_param::{AudioParam, AutomationRate, FixedAutomationRate};
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
 use crate::bindings::interface::{Ref, allocate};
@@ -74,7 +72,16 @@ pub(crate) struct PannerNode {
     cone_outer_gain: Cell<f64>,
 }
 
-inherits_audio_node!(PannerNode, AudioNode);
+inherits_audio_node!(
+    PannerNode,
+    AudioNode,
+    position_x,
+    position_y,
+    position_z,
+    orientation_x,
+    orientation_y,
+    orientation_z
+);
 
 pub(crate) struct PannerOptions {
     pub parent: AudioNodeOptions,
@@ -190,14 +197,6 @@ impl PannerNode {
             cone_outer_angle: Cell::new(options.cone_outer_angle),
             cone_outer_gain: Cell::new(options.cone_outer_gain),
         });
-        node.node.set_this(AnyAudioNode::PannerNode(node));
-        node.node.event_target().set_owner(node);
-        node.position_x.set_owner(AnyAudioNode::PannerNode(node));
-        node.position_y.set_owner(AnyAudioNode::PannerNode(node));
-        node.position_z.set_owner(AnyAudioNode::PannerNode(node));
-        node.orientation_x.set_owner(AnyAudioNode::PannerNode(node));
-        node.orientation_y.set_owner(AnyAudioNode::PannerNode(node));
-        node.orientation_z.set_owner(AnyAudioNode::PannerNode(node));
 
         // Default options for channel count and interpretation
         // https://webaudio.github.io/web-audio-api/#PannerNode

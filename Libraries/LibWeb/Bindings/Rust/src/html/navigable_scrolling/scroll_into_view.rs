@@ -6,8 +6,10 @@
 
 //! Scrolling a target into view, whose scrolls the cells of the scrolls of navigables perform.
 
+use crate::bindings::{Exception, WebIdlResult};
 use libcompositing_rust::css_pixels::CssPixelPoint;
-use libjs_rust::api::{MarkedVec, Value, Vm};
+use libjs_rust::api::native_steps::PromiseSteps;
+use libjs_rust::api::{MarkedVec, Trace, Value, Vm};
 use libweb_rust::dom::cssom_view::{self, ScrollLayoutUpdate};
 use libweb_rust::html::scroll_into_view::{
     ScrollIntoViewAlignment, ScrollIntoViewMode, ScrollIntoViewSteps, ScrollIntoViewTarget,
@@ -17,9 +19,7 @@ use super::{NodeCell, ScrollBehavior, on_main_thread, scrolling_of_document};
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::interface::{realm_of_node_document, with_temporary_execution_context};
 use crate::bindings::promise::get_promise_for_wait_for_all;
-use crate::bindings::world::{self, StoredPromise};
-use crate::dom::abstract_range::cell_of_range;
-use crate::dom::static_range::StaticRange;
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
 
 struct Steps<'vm> {
     behavior: ScrollBehavior,
@@ -101,10 +101,7 @@ pub(crate) fn scroll_a_target_into_view(
                 promise.realm(),
                 &ancestor_promises.values(),
             ));
-            promise.resolve(
-                vm,
-                all_promises.upon_fulfillment(vm, (), |_, (), _| Ok(world::Value::UNDEFINED)),
-            );
+            promise.resolve(vm, all_promises.upon_fulfillment(vm, TargetScrolled));
         }
     });
 }
@@ -204,4 +201,14 @@ pub extern "C" fn web_dom_scroll_into_view(
         inline,
         ScrollIntoViewMode::Always,
     );
+}
+
+/// When the promises to scroll the target into view have settled, https://drafts.csswg.org/cssom-view-1/#scroll-a-target-into-view
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct TargetScrolled;
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for TargetScrolled {
+    fn fulfilled(self, _: &BrandedCallContext<'p>, _: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        Ok(world::Value::UNDEFINED)
+    }
 }

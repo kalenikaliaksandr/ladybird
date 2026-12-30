@@ -39,6 +39,10 @@ pub(crate) struct MediaStream {
 }
 
 impl Wrappable for MediaStream {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.event_target.set_owner(this);
+    }
+
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
     }
@@ -47,14 +51,12 @@ impl Wrappable for MediaStream {
 impl MediaStream {
     /// A new MediaStream with the ID and no tracks.
     pub(crate) fn create_with_id(vm: &Vm, id: Utf16String) -> Ref<MediaStream> {
-        let stream = allocate(vm, |_| MediaStream {
+        allocate(vm, |_| MediaStream {
             event_target: CppEventTarget::new(),
             id,
             tracks: GcRefCell::new(Vec::new()),
             observers: RefCell::new(Vec::new()),
-        });
-        stream.event_target.set_owner(stream);
-        stream
+        })
     }
 
     /// A new MediaStream with a newly generated ID and no tracks.

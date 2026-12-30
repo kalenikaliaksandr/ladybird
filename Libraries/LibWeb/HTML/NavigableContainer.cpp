@@ -488,4 +488,33 @@ void web_html_invoke_webdriver_bidi_navigable_destroyed(Node* container, HTML::N
         WebDriver::BiDi::navigation_event(*navigable, "browsingContext.contextDestroyed"sv, {}, container->document().url());
 }
 
+void* web_html_embed_or_object_observe_document_activity(Node* element)
+{
+    auto observer = DocumentObserver::create(element->document(), "NavigableContainer"sv);
+    auto steps_for = [&](bool became_active) {
+        return GC::create_function<void()>(GC::Heap::the(), GC::captures(*element, became_active), [](Node& element, auto& became_active) {
+            rust_html_embed_or_object_document_activity_changed(&element, became_active);
+        });
+    };
+    observer->set_document_became_active(steps_for(true));
+    observer->set_document_became_inactive(steps_for(false));
+    return observer.ptr();
+}
+
+void web_html_element_retarget_document_observer(Node* element, void* observer)
+{
+    static_cast<DocumentObserver*>(observer)->retarget_for_adoption(element->document());
+}
+
+void web_html_embed_or_object_natural_size_changed(Node* element)
+{
+    CSS::record_element_replaced_content_input(as<Element>(*element));
+    element->set_needs_layout_update(RustFFI::LayoutUpdateReason::EmbeddedDocumentResized);
+}
+
+bool web_html_can_load_document_with_essence(ReadonlyBytes essence)
+{
+    return can_load_document_with_type(*MimeSniff::MimeType::parse(StringView { essence }));
+}
+
 }

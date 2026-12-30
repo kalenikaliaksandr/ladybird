@@ -33,6 +33,11 @@ pub(crate) struct VideoTrackList {
 }
 
 impl Wrappable for VideoTrackList {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.event_target.set_owner(this);
+        this.this.set(Some(this));
+    }
+
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
     }
@@ -41,15 +46,12 @@ impl Wrappable for VideoTrackList {
 impl VideoTrackList {
     /// A new list, of the media element if any.
     pub(crate) fn create(vm: &Vm, media_element: Option<CppCell>) -> Ref<Self> {
-        let list = allocate(vm, |_| Self {
+        allocate(vm, |_| Self {
             event_target: CppEventTarget::new(),
             this: RecordedCell::new(None),
             video_tracks: GcRefCell::new(Vec::new()),
             media_element,
-        });
-        list.event_target.set_owner(list);
-        list.this.set(Some(list));
-        list
+        })
     }
 
     pub(crate) fn event_target(&self) -> &CppEventTarget {

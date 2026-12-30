@@ -14,6 +14,7 @@ use std::rc::Rc;
 
 use ak::{Utf16FlyString, Utf16String};
 use libjs_rust::api::NAMES;
+use libjs_rust::api::native_steps::NativeClosure;
 use libjs_rust::api::{
     Attribute, DeferGc, ErrorKind, ErrorType, FunctionObject, Gc, MarkedVec, Must, NativeFunction, Object,
     PropertyAttributes, PropertyKey, Realm, Throw, ThrowCompletionOr, Trace, Value, Visitor, Vm, call,
@@ -33,7 +34,7 @@ use crate::web_assembly::values::{
 use crate::web_assembly::{Agent, EntityRef, host_object, set_host_object, throw_of_trap};
 
 /// The internal slots of an Exported Function: its [[FunctionAddress]], and the type of its function.
-struct ExportedFunction {
+pub(crate) struct ExportedFunction {
     function: EntityRef<FunctionInstance>,
     ty: FuncType,
     use_stack_slots: bool,
@@ -105,7 +106,6 @@ pub(crate) fn create_exported_function(vm: &Vm, realm: Gc<Realm>, function: Func
             ty,
             use_stack_slots,
         },
-        |vm: &Vm, function: &ExportedFunction| call_an_exported_function(vm, function),
     );
     let configurable = PropertyAttributes::new(Attribute::CONFIGURABLE);
     object.define_direct_property(vm, &NAMES.length, Value::from_i32(arity), configurable);
@@ -491,4 +491,11 @@ pub(crate) fn allocate_host_function(vm: &Vm, ty: FuncType, steps: impl HostFunc
         let steps: HostCallback = Rc::new(steps);
         Agent::the(vm).store().allocate_host_function(ty, steps)
     })
+}
+
+impl NativeClosure for ExportedFunction {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        let function = self;
+        call_an_exported_function(vm, function)
+    }
 }

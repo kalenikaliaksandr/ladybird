@@ -26,6 +26,10 @@ pub(crate) struct XMLHttpRequestUpload {
 inherits!(XMLHttpRequestUpload, XMLHttpRequestEventTarget, target);
 
 impl Wrappable for XMLHttpRequestUpload {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.event_target().set_owner(this);
+    }
+
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.target.cpp_parent()
     }
@@ -33,11 +37,9 @@ impl Wrappable for XMLHttpRequestUpload {
 
 impl XMLHttpRequestUpload {
     pub(crate) fn create(vm: &Vm) -> Ref<Self> {
-        let upload = allocate(vm, |_| Self {
+        allocate(vm, |_| Self {
             target: XMLHttpRequestEventTarget::new(),
-        });
-        upload.event_target().set_owner(upload);
-        upload
+        })
     }
 
     pub(crate) fn event_target(&self) -> &CppEventTarget {

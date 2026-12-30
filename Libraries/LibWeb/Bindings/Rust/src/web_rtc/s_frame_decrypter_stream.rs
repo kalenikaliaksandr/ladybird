@@ -9,7 +9,7 @@
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
-use libjs_rust::api::Trace;
+use libjs_rust::api::{Trace, Vm};
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::event_target::CppEventTarget;
@@ -25,6 +25,10 @@ pub(crate) struct SFrameDecrypterStream {
 }
 
 impl Wrappable for SFrameDecrypterStream {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.event_target.set_owner(this);
+    }
+
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
     }
@@ -38,7 +42,6 @@ impl SFrameDecrypterStream {
         let object = allocate(cx.vm(), |_| SFrameDecrypterStream {
             event_target: CppEventTarget::new(),
         });
-        object.event_target.set_owner(object);
         Ok(object)
     }
 }

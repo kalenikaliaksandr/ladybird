@@ -7,26 +7,27 @@
 //! HostLoadImportedModule, https://html.spec.whatwg.org/multipage/webappapis.html#hostloadimportedmodule, which the VM
 //! of every agent calls, and fetching the descendants of and linking a module script, which calls it through LibJS.
 
+use crate::bindings::promise::react_to_promise;
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
+use libjs_rust::api::native_steps::PromiseSteps;
 use libjs_rust::api::{
     EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, ForeignCellSlot, Gc, ImportedModulePayload,
     ImportedModuleReferrer, Module, ModuleRequest, Object, OwnedExecutionContext, Realm, RecordedCell, Throw,
     ThrowCompletionOr, Trace, Utf16View, Value, Vm, finish_loading_imported_module, utf16_formatted,
 };
 
-use crate::bindings::WebIdlResult;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::environment_settings_object::{
     CppEnvironmentSettingsObject, current_settings_object, settings_object_of_realm,
 };
 use crate::bindings::global_object::{is_service_worker_global_scope, is_worklet_global_scope};
 use crate::bindings::interface::with_temporary_execution_context;
-use crate::bindings::promise::{ReactionSteps, react_to_promise};
 use crate::bindings::realm_data::wrapper_world_if_set_up;
 use crate::bindings::world::BrandedCallContext;
+use crate::bindings::{Exception, WebIdlResult};
 use crate::fetch::infrastructure::http::requests::Destination;
 use crate::html::environments::{
     clean_up_after_running_a_callback, module_type_allowed, prepare_to_run_a_callback, realm_execution_context,
@@ -589,14 +590,24 @@ pub(crate) fn fetch_the_descendants_of_and_link_a_module_script(
         state,
         on_complete,
     });
-    react_to_promise(
-        vm,
-        loading_promise,
-        load,
-        Some(on_loading_fulfilled as ReactionSteps<_>),
-        Some(on_loading_rejected as ReactionSteps<_>),
-    );
+    react_to_promise(vm, loading_promise, ModuleGraphLoaded { load });
 
     clean_up_after_running_a_callback(vm, &callback_settings);
     vm.pop_execution_context();
+}
+
+/// When loadingPromise settles, link the module script or report the error, https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct ModuleGraphLoaded {
+    load: Gc<EmbedderCell<ModuleScriptGraphLoad>>,
+}
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, Value, Exception> for ModuleGraphLoaded {
+    fn fulfilled(self, cx: &BrandedCallContext<'p>, value: Value) -> WebIdlResult<Value> {
+        on_loading_fulfilled(cx, self.load, value)
+    }
+
+    fn rejected(self, cx: &BrandedCallContext<'p>, reason: Value) -> WebIdlResult<Value> {
+        on_loading_rejected(cx, self.load, reason)
+    }
 }

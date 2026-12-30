@@ -83,6 +83,12 @@ pub(crate) struct BroadcastChannel {
 }
 
 impl Wrappable for BroadcastChannel {
+    fn created(this: Ref<Self>, vm: &Vm) {
+        this.event_target.set_owner(this);
+        this.event_target.set_event_listener_list_changed_steps::<Self>();
+        BROADCAST_CHANNELS.with_borrow_mut(|channels| channels.add(vm, this));
+    }
+
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         Some(self.realm)
     }
@@ -152,9 +158,6 @@ impl BroadcastChannel {
                 realm.global_object(),
             )),
         });
-        channel.event_target.set_owner(channel);
-        channel.event_target.set_event_listener_list_changed_steps::<Self>();
-        BROADCAST_CHANNELS.with_borrow_mut(|channels| channels.add(vm, channel));
         Ok(channel)
     }
 

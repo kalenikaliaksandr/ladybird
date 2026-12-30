@@ -331,7 +331,7 @@ fn create_image_bitmap_steps(
                 let decoded_frame = decode.frame.clone();
                 let token = decode.p.as_ptr().cast();
                 let premultiply_alpha = decode.options.premultiply_alpha != PremultiplyAlpha::None;
-                let steps = OnceSteps::new(vm, decode, decoded_blob).rooted();
+                let steps = OnceSteps::new(vm, BitmapDecoded { decode }).rooted();
                 image_decoder::decode_image(encoded_data, None, None, premultiply_alpha, move |image| {
                     // SAFETY: The steps keep the promise, which is the token, alive.
                     unsafe { web_html_end_image_decode_for_image_bitmap(token) };
@@ -837,4 +837,16 @@ fn crop_to_the_source_rectangle_with_formatting(
 
     // 11. Return output.
     Some(output)
+}
+
+/// When the image data of the blob has been decoded for createImageBitmap().
+#[derive(Clone, Trace)]
+pub(crate) struct BitmapDecoded {
+    decode: BlobDecode,
+}
+
+impl libjs_rust::api::native_steps::OnceSteps for BitmapDecoded {
+    fn run(self, vm: &Vm) {
+        decoded_blob(vm, self.decode);
+    }
 }

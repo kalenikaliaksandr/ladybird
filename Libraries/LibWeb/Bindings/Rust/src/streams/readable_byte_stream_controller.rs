@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 
 use core::cell::Cell;
 
+use libjs_rust::api::native_steps::PromiseSteps;
 use libjs_rust::api::{
     ArrayBuffer, ArrayBufferShared, DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, ErrorType,
     FunctionObject, Gc, GcRefCell, MarkedVec, Must, RecordedCell, Throw, Trace, TypedArrayBase, Value, Vm,
@@ -413,33 +414,7 @@ pub(crate) fn readable_byte_stream_controller_call_pull_if_needed(
         .expect("a controller that should pull has a pull algorithm");
     let pull_promise = controller.stream().with_context(cx.vm(), |cx| pull_algorithm.run(cx));
 
-    pull_promise.react(
-        cx.vm(),
-        controller,
-        // 7. Upon fulfillment of pullPromise,
-        Some(|cx, controller, _| {
-            // 1. Set controller.[[pulling]] to false.
-            controller.pulling.set(false);
-
-            // 2. If controller.[[pullAgain]] is true,
-            if controller.pull_again.get() {
-                // 1. Set controller.[[pullAgain]] to false.
-                controller.pull_again.set(false);
-
-                // 2. Perform ! ReadableByteStreamControllerCallPullIfNeeded(controller).
-                readable_byte_stream_controller_call_pull_if_needed(cx, controller);
-            }
-
-            Ok(world::Value::UNDEFINED)
-        }),
-        // 8. Upon rejection of pullPromise with reason e,
-        Some(|cx, controller, error| {
-            // 1. Perform ! ReadableByteStreamControllerError(controller, e).
-            readable_byte_stream_controller_error(cx, controller, error.raw());
-
-            Ok(world::Value::UNDEFINED)
-        }),
-    );
+    pull_promise.react(cx.vm(), ByteStreamPullSettled { controller });
 }
 
 // https://streams.spec.whatwg.org/#readable-byte-stream-controller-clear-algorithms
@@ -1898,33 +1873,7 @@ pub(crate) fn set_up_readable_byte_stream_controller(
     // 15. Let startPromise be a promise resolved with startResult.
     let start_promise = StoredPromise::create_resolved(cx.vm(), cx.realm(), start_result);
 
-    start_promise.react(
-        cx.vm(),
-        controller,
-        // 16. Upon fulfillment of startPromise,
-        Some(|cx, controller, _| {
-            // 1. Set controller.[[started]] to true.
-            controller.started.set(true);
-
-            // 2. Assert: controller.[[pulling]] is false.
-            assert!(!controller.pulling.get());
-
-            // 3. Assert: controller.[[pullAgain]] is false.
-            assert!(!controller.pull_again.get());
-
-            // 4. Perform ! ReadableByteStreamControllerCallPullIfNeeded(controller).
-            readable_byte_stream_controller_call_pull_if_needed(cx, controller);
-
-            Ok(world::Value::UNDEFINED)
-        }),
-        // 17. Upon rejection of startPromise with reason r,
-        Some(|cx, controller, reason| {
-            // 1. Perform ! ReadableByteStreamControllerError(controller, r).
-            readable_byte_stream_controller_error(cx, controller, reason.raw());
-
-            Ok(world::Value::UNDEFINED)
-        }),
-    );
+    start_promise.react(cx.vm(), ByteStreamStartSettled { controller });
     Ok(())
 }
 
@@ -2003,4 +1952,72 @@ pub(crate) fn set_up_readable_byte_stream_controller_from_underlying_source(
         high_water_mark,
         auto_allocate_chunk_size,
     )
+}
+
+/// When pullPromise settles in ReadableByteStreamControllerCallPullIfNeeded, https://streams.spec.whatwg.org/#readable-byte-stream-controller-call-pull-if-needed
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct ByteStreamPullSettled {
+    controller: Ref<ReadableByteStreamController>,
+}
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for ByteStreamPullSettled {
+    // 7. Upon fulfillment of pullPromise,
+    fn fulfilled(self, cx: &BrandedCallContext<'p>, _: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        let Self { controller } = self;
+        // 1. Set controller.[[pulling]] to false.
+        controller.pulling.set(false);
+
+        // 2. If controller.[[pullAgain]] is true,
+        if controller.pull_again.get() {
+            // 1. Set controller.[[pullAgain]] to false.
+            controller.pull_again.set(false);
+
+            // 2. Perform ! ReadableByteStreamControllerCallPullIfNeeded(controller).
+            readable_byte_stream_controller_call_pull_if_needed(cx, controller);
+        }
+
+        Ok(world::Value::UNDEFINED)
+    }
+    // 8. Upon rejection of pullPromise with reason e,
+    fn rejected(self, cx: &BrandedCallContext<'p>, error: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        let Self { controller } = self;
+        // 1. Perform ! ReadableByteStreamControllerError(controller, e).
+        readable_byte_stream_controller_error(cx, controller, error.raw());
+
+        Ok(world::Value::UNDEFINED)
+    }
+}
+
+/// When startPromise settles in SetUpReadableByteStreamController, https://streams.spec.whatwg.org/#set-up-readable-byte-stream-controller
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct ByteStreamStartSettled {
+    controller: Ref<ReadableByteStreamController>,
+}
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for ByteStreamStartSettled {
+    // 16. Upon fulfillment of startPromise,
+    fn fulfilled(self, cx: &BrandedCallContext<'p>, _: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        let Self { controller } = self;
+        // 1. Set controller.[[started]] to true.
+        controller.started.set(true);
+
+        // 2. Assert: controller.[[pulling]] is false.
+        assert!(!controller.pulling.get());
+
+        // 3. Assert: controller.[[pullAgain]] is false.
+        assert!(!controller.pull_again.get());
+
+        // 4. Perform ! ReadableByteStreamControllerCallPullIfNeeded(controller).
+        readable_byte_stream_controller_call_pull_if_needed(cx, controller);
+
+        Ok(world::Value::UNDEFINED)
+    }
+    // 17. Upon rejection of startPromise with reason r,
+    fn rejected(self, cx: &BrandedCallContext<'p>, reason: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        let Self { controller } = self;
+        // 1. Perform ! ReadableByteStreamControllerError(controller, r).
+        readable_byte_stream_controller_error(cx, controller, reason.raw());
+
+        Ok(world::Value::UNDEFINED)
+    }
 }

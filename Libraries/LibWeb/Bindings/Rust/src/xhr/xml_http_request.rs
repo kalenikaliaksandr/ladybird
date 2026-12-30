@@ -538,6 +538,13 @@ pub(crate) struct XMLHttpRequest {
 inherits!(XMLHttpRequest, XMLHttpRequestEventTarget, target);
 
 impl Wrappable for XMLHttpRequest {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.target.event_target().set_owner(this);
+        this.target
+            .event_target()
+            .set_event_listener_list_changed_steps::<Self>();
+    }
+
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         Some(self.realm)
     }
@@ -664,7 +671,7 @@ impl XMLHttpRequest {
     pub(crate) fn create(vm: &Vm, realm: Gc<Realm>) -> Ref<Self> {
         let upload_object = XMLHttpRequestUpload::create(vm);
         let fetch_controller = CppFetchController::create();
-        let xhr = allocate(vm, |_| Self {
+        allocate(vm, |_| Self {
             target: XMLHttpRequestEventTarget::new(),
             realm,
             upload_object,
@@ -695,12 +702,7 @@ impl XMLHttpRequest {
             fetched_request: Cell::new(core::ptr::null_mut()),
             async_send_start_time: Cell::new(None),
             timeout_timer: GcRefCell::new(None),
-        });
-        xhr.target.event_target().set_owner(xhr);
-        xhr.target
-            .event_target()
-            .set_event_listener_list_changed_steps::<Self>();
-        xhr
+        })
     }
 
     // https://xhr.spec.whatwg.org/#dom-xmlhttprequest
@@ -758,22 +760,9 @@ impl XMLHttpRequest {
         let timer = CppTimer::create_single_shot(
             vm,
             milliseconds,
-            (this, this.fetch_controller()),
-            |vm, (this, fetch_controller)| {
-                if this.async_request.borrow().is_none() || this.fetch_controller() != fetch_controller {
-                    return;
-                }
-
-                this.stop_timeout_timer();
-                let request = this
-                    .async_request
-                    .take()
-                    .expect("the timer runs for an ongoing request");
-                if !request.done() {
-                    this.timed_out.set(true);
-                    fetch_controller.terminate();
-                    this.handle_errors(vm).must();
-                }
+            RequestTimeout {
+                request: this,
+                fetch_controller: this.fetch_controller(),
             },
         );
         this.timeout_timer.replace(Some(timer));
@@ -1684,10 +1673,9 @@ impl XMLHttpRequest {
                 let timer = CppTimer::create_single_shot(
                     vm,
                     u64::from(this.timeout.get()),
-                    (*this, sync_send),
-                    |_, (this, sync_send)| {
-                        sync_send.did_time_out.set(true);
-                        this.stop_timeout_timer();
+                    SyncRequestTimeout {
+                        request: *this,
+                        sync_send,
                     },
                 );
                 this.timeout_timer.replace(Some(timer));
@@ -2304,5 +2292,65 @@ impl XMLHttpRequest {
             .fetched()
             .and_then(|record| record.url().map(|url| url.serialize(ExcludeFragment::Yes).to_owned()));
         Ok(url.map_or_else(|| UsvString::from_ascii(b""), |url| UsvString::from_utf8(&url)))
+    }
+}
+
+/// When the timeout set during the request expires, https://xhr.spec.whatwg.org/#the-timeout-attribute
+#[derive(Clone, Trace)]
+pub(crate) struct RequestTimeout {
+    request: Ref<XMLHttpRequest>,
+    fetch_controller: CppFetchController,
+}
+
+impl libjs_rust::api::native_steps::OnceSteps for RequestTimeout {
+    fn run(self, vm: &Vm) {
+        let Self {
+            request: this,
+            fetch_controller,
+        } = self;
+        if this.async_request.borrow().is_none() || this.fetch_controller() != fetch_controller {
+            return;
+        }
+
+        this.stop_timeout_timer();
+        let request = this
+            .async_request
+            .take()
+            .expect("the timer runs for an ongoing request");
+        if !request.done() {
+            this.timed_out.set(true);
+            fetch_controller.terminate();
+            this.handle_errors(vm).must();
+        }
+    }
+}
+
+impl libjs_rust::api::native_steps::Lose for RequestTimeout {
+    fn lose(&self, losses: &mut dyn libjs_rust::api::native_steps::Losses) {
+        losses.add("xhr/request error steps", &self.request);
+    }
+}
+
+/// When the synchronous request times out, https://xhr.spec.whatwg.org/#dom-xmlhttprequest-send
+#[derive(Clone, Trace)]
+pub(crate) struct SyncRequestTimeout {
+    request: Ref<XMLHttpRequest>,
+    sync_send: SyncSendRef,
+}
+
+impl libjs_rust::api::native_steps::OnceSteps for SyncRequestTimeout {
+    fn run(self, _: &Vm) {
+        let Self {
+            request: this,
+            sync_send,
+        } = self;
+        sync_send.did_time_out.set(true);
+        this.stop_timeout_timer();
+    }
+}
+
+impl libjs_rust::api::native_steps::Lose for SyncRequestTimeout {
+    fn lose(&self, losses: &mut dyn libjs_rust::api::native_steps::Losses) {
+        losses.add("xhr/request error steps", &self.request);
     }
 }

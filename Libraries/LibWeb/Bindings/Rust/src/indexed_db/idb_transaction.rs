@@ -110,6 +110,11 @@ pub(crate) struct IDBTransaction {
 }
 
 impl Wrappable for IDBTransaction {
+    fn created(this: Ref<Self>, vm: &Vm) {
+        this.event_target.set_owner(this);
+        this.connection.add_transaction(vm, this);
+    }
+
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
     }
@@ -149,8 +154,6 @@ impl IDBTransaction {
             remote_client: Cell::new(connection.remote_client()),
             remote_id: Cell::new(0),
         });
-        transaction.event_target.set_owner(transaction);
-        connection.add_transaction(vm, transaction);
 
         if mode != IDBTransactionMode::Versionchange {
             let id = remote::next_id(vm);

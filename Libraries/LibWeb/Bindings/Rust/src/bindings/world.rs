@@ -39,9 +39,9 @@
 use core::marker::PhantomData;
 
 use ak::{Utf16FlyString, Utf16String};
+use libjs_rust::api::native_steps::{Listed, PromiseContext, PromiseSteps};
 use libjs_rust::api::{
-    self as raw, Array, Gc, MarkedVec, PropertyKey, ThrowCompletionOr, Trace, Visitor, Vm,
-    create_iterator_result_object,
+    self as raw, Array, Gc, MarkedVec, PropertyKey, ThrowCompletionOr, Trace, Vm, create_iterator_result_object,
 };
 use libweb_rust::dom::bindings::OnMainThreadByContract;
 use libweb_rust::dom::promise::PromiseRef;
@@ -50,10 +50,11 @@ use crate::bindings::conversions::{ByteString, CppInterface, ToJs, UsvString};
 use crate::bindings::dom_node::{DomNode, wrap_node};
 use crate::bindings::interface::{Interface, Ref, wrap};
 use crate::bindings::promise::{
-    self as raw_promise, WebIdlPromise, create_promise, mark_promise_as_handled, promise_from_abi, promise_object,
-    promise_realm, react_to_promise, reject_promise, reject_promise_with_exception, resolve_promise,
+    WebIdlPromise, create_promise, mark_promise_as_handled, promise_from_abi, promise_object, promise_realm,
+    react_to_promise, reject_promise, reject_promise_with_exception, resolve_promise,
 };
 use crate::bindings::realm_data::is_of_another_world;
+pub(crate) use crate::bindings::world_value::{MirrorFulfilled, MirrorRejected};
 use crate::bindings::world_value::{
     operation_promise_object_for_world_of_call, promise_object_for_world_of_call,
     same_platform_object_in_realm as same_platform_object_in_realm_of, set_value_for_world_of_call,
@@ -441,65 +442,39 @@ impl StoredPromise {
 
     /// Reacts to the promise with the steps, https://webidl.spec.whatwg.org/#dfn-perform-steps-once-promise-is-settled,
     /// which are given the captures and the value or the reason as script of the realm of the promise sees it.
-    pub(crate) fn react<C: Trace + Copy + 'static>(
-        self,
-        vm: &Vm,
-        captures: C,
-        on_fulfilled: Option<ReactionSteps<C>>,
-        on_rejected: Option<ReactionSteps<C>>,
-    ) -> Self {
-        fn upon_fulfillment<C: Copy>(
-            cx: &BrandedCallContext<'_>,
-            reaction: Reaction<C>,
-            value: raw::Value,
-        ) -> WebIdlResult<raw::Value> {
-            let steps = reaction
-                .on_fulfilled
-                .expect("a reaction runs its steps upon fulfillment only if it has them");
-            cx.with_brand(|cx| Ok(steps(cx, reaction.captures, value.to_world_value(cx))?.value))
-        }
-        fn upon_rejection<C: Copy>(
-            cx: &BrandedCallContext<'_>,
-            reaction: Reaction<C>,
-            reason: raw::Value,
-        ) -> WebIdlResult<raw::Value> {
-            let steps = reaction
-                .on_rejected
-                .expect("a reaction runs its steps upon rejection only if it has them");
-            cx.with_brand(|cx| Ok(steps(cx, reaction.captures, reason.to_world_value(cx))?.value))
-        }
-        let reaction = Reaction {
-            captures,
-            on_fulfilled,
-            on_rejected,
-        };
+    pub(crate) fn react<S: WorldPromiseSteps>(self, vm: &Vm, steps: S) -> Self {
         Self(react_to_promise(
             vm,
             self.0,
-            reaction,
-            on_fulfilled.map(|_| upon_fulfillment::<C> as raw_promise::ReactionSteps<Reaction<C>>),
-            on_rejected.map(|_| upon_rejection::<C> as raw_promise::ReactionSteps<Reaction<C>>),
+            WorldReaction {
+                steps,
+                upon: Upon::Settlement,
+            },
         ))
     }
 
-    /// Performs the steps upon fulfillment of the promise, https://webidl.spec.whatwg.org/#upon-fulfillment
-    pub(crate) fn upon_fulfillment<C: Trace + Copy + 'static>(
-        self,
-        vm: &Vm,
-        captures: C,
-        steps: ReactionSteps<C>,
-    ) -> Self {
-        self.react(vm, captures, Some(steps), None)
+    /// https://webidl.spec.whatwg.org/#upon-fulfillment
+    pub(crate) fn upon_fulfillment<S: WorldPromiseSteps>(self, vm: &Vm, steps: S) -> Self {
+        Self(react_to_promise(
+            vm,
+            self.0,
+            WorldReaction {
+                steps,
+                upon: Upon::Fulfillment,
+            },
+        ))
     }
 
-    /// Performs the steps upon rejection of the promise, https://webidl.spec.whatwg.org/#upon-rejection
-    pub(crate) fn upon_rejection<C: Trace + Copy + 'static>(
-        self,
-        vm: &Vm,
-        captures: C,
-        steps: ReactionSteps<C>,
-    ) -> Self {
-        self.react(vm, captures, None, Some(steps))
+    /// https://webidl.spec.whatwg.org/#upon-rejection
+    pub(crate) fn upon_rejection<S: WorldPromiseSteps>(self, vm: &Vm, steps: S) -> Self {
+        Self(react_to_promise(
+            vm,
+            self.0,
+            WorldReaction {
+                steps,
+                upon: Upon::Rejection,
+            },
+        ))
     }
 
     /// The promise as a WebIDL::Promise, for C++ to keep. C++ hands it back as one, which code stores again.
@@ -553,22 +528,54 @@ impl ToJs for StoredPromise {
     }
 }
 
-/// The steps that a reaction to a stored promise performs, given a context of the realm of the promise, what the
-/// reaction captures, and the value or the reason as script of that realm sees it.
-pub(crate) type ReactionSteps<C> = for<'p> fn(&BrandedCallContext<'p>, C, Value<'p>) -> WebIdlResult<Value<'p>>;
-
-/// What the reaction functions of StoredPromise::react() capture.
-#[derive(Clone, Copy)]
-struct Reaction<C> {
-    captures: C,
-    on_fulfilled: Option<ReactionSteps<C>>,
-    on_rejected: Option<ReactionSteps<C>>,
+impl<'p> PromiseContext<Value<'p>> for BrandedCallContext<'p> {
+    fn rejected_promise(&self, reason: Value<'p>) -> Value<'p> {
+        Value::new(raw::Value::from_object(
+            StoredPromise::create_rejected(self.vm(), self.realm(), reason)
+                .raw()
+                .promise(),
+        ))
+    }
 }
 
-// SAFETY: The steps are plain functions, which hold no cells.
-unsafe impl<C: Trace> Trace for Reaction<C> {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        self.captures.trace(visitor);
+pub(crate) trait WorldPromiseSteps: for<'p> PromiseSteps<BrandedCallContext<'p>, Value<'p>, Exception> {}
+
+impl<S: for<'p> PromiseSteps<BrandedCallContext<'p>, Value<'p>, Exception>> WorldPromiseSteps for S {}
+
+#[derive(Clone, Copy)]
+enum Upon {
+    Settlement,
+    Fulfillment,
+    Rejection,
+}
+
+/// Only convert an argument to the promise's world when a handler was supplied for it.
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct WorldReaction<S: Listed> {
+    steps: S,
+    #[gc(untraced)]
+    upon: Upon,
+}
+
+impl<S: Listed> WorldReaction<S> {
+    pub(super) fn callbacks(&self) -> Option<&dyn libjs_rust::api::native_steps::Kept> {
+        Some(&self.steps)
+    }
+}
+
+impl<S: WorldPromiseSteps> PromiseSteps<BrandedCallContext<'_>, raw::Value, Exception> for WorldReaction<S> {
+    fn fulfilled(self, cx: &BrandedCallContext<'_>, value: raw::Value) -> WebIdlResult<raw::Value> {
+        if matches!(self.upon, Upon::Rejection) {
+            return Ok(value);
+        }
+        cx.with_brand(|cx| Ok(self.steps.fulfilled(cx, value.to_world_value(cx))?.value))
+    }
+
+    fn rejected(self, cx: &BrandedCallContext<'_>, reason: raw::Value) -> WebIdlResult<raw::Value> {
+        if matches!(self.upon, Upon::Fulfillment) {
+            return Ok(cx.rejected_promise(reason));
+        }
+        cx.with_brand(|cx| Ok(self.steps.rejected(cx, reason.to_world_value(cx))?.value))
     }
 }
 

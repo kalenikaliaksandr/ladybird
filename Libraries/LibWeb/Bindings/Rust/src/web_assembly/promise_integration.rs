@@ -14,6 +14,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 use std::rc::Rc;
 
+use libjs_rust::api::native_steps::NativeClosure;
 use libjs_rust::api::{
     EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, ErrorType, FunctionObject, Gc, NativeFunction, Object,
     Promise, Throw, ThrowCompletionOr, Trace, Value, Visitor, Vm, promise_resolve,
@@ -35,7 +36,7 @@ use crate::web_assembly::values::results_to_js_value;
 use crate::web_assembly::{Agent, EntityRef, throw_of_trap};
 
 /// What a promising function captures.
-struct PromisingFunction {
+pub(crate) struct PromisingFunction {
     function: EntityRef<FunctionInstance>,
     ty: Rc<FuncType>,
 }
@@ -98,13 +99,12 @@ pub(crate) fn create_promising_function(vm: &Vm, function: FunctionAddress) -> G
     // 3. Let builder be a new AbstractClosure with no parameters that captures wasmFunc and performs run a Promising
     //    function when called.
     // 4. Returns the result of CreateBuiltinFunction(builder,1,"", « »).
-    NativeFunction::create_anonymous(
+    NativeFunction::create_anonymous_closure(
         vm,
         PromisingFunction {
             function: EntityRef(function),
             ty,
         },
-        |vm: &Vm, function: &PromisingFunction| run_a_promising_function(vm, function),
         1,
     )
 }
@@ -324,12 +324,18 @@ impl HostFunction for SuspendingFunctionSteps {
         // 3. Let fulfilledClosure be a new Abstract Closure with parameters (value) that captures asyncContext and
         //    performs the following steps when called:
         // 4. Let onFulfilled be CreateBuiltinFunction(fulfilledClosure, 1, "", « »).
-        let on_fulfilled = NativeFunction::create_anonymous(vm, awaiting.clone(), carry_on_with_fulfillment, 1);
+        let on_fulfilled = NativeFunction::create_anonymous_closure(
+            vm,
+            SuspendedCallFulfilled {
+                awaiting: awaiting.clone(),
+            },
+            1,
+        );
 
         // 5. Let rejectedClosure be a new Abstract Closure with parameters (reason) that captures asyncContext and
         //    performs the following steps when called:
         // 6. Let onRejected be CreateBuiltinFunction(rejectedClosure, 1, "", « »).
-        let on_rejected = NativeFunction::create_anonymous(vm, awaiting, carry_on_with_rejection, 1);
+        let on_rejected = NativeFunction::create_anonymous_closure(vm, SuspendedCallRejected { awaiting }, 1);
 
         // 7. Perform PerformPromiseThen(promise, onFulfilled, onRejected).
         promise.perform_then(
@@ -433,4 +439,35 @@ pub(crate) fn create_a_suspending_function(
         index,
     };
     allocate_host_function(vm, ty, steps)
+}
+
+/// Resume a suspended WebAssembly call with the rejection reason.
+#[derive(Trace)]
+pub(crate) struct SuspendedCallRejected {
+    awaiting: AwaitingCall,
+}
+
+impl NativeClosure for SuspendedCallRejected {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        carry_on_with_rejection(vm, &self.awaiting)
+    }
+}
+
+/// Resume a suspended WebAssembly call with the fulfillment value.
+#[derive(Trace)]
+pub(crate) struct SuspendedCallFulfilled {
+    awaiting: AwaitingCall,
+}
+
+impl NativeClosure for SuspendedCallFulfilled {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        carry_on_with_fulfillment(vm, &self.awaiting)
+    }
+}
+
+impl NativeClosure for PromisingFunction {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        let function = self;
+        run_a_promising_function(vm, function)
+    }
 }

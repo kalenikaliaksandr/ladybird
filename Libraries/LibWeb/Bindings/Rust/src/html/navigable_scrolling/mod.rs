@@ -15,7 +15,7 @@ mod auto_scrolls;
 mod exports;
 pub(crate) mod for_pointers;
 mod gestures;
-mod perform;
+pub(crate) mod perform;
 mod requests;
 pub(crate) mod scroll_into_view;
 mod user_input;
@@ -901,8 +901,7 @@ impl NavigableScrolling {
         self.state.borrow_mut().timer_deadline = Some(at);
         let existing = self.timer.borrow().clone();
         let timer = existing.unwrap_or_else(|| {
-            let created =
-                CppTimer::create_restartable(self.this(), |_, scrolling| scrolling.run_deadlines_that_passed());
+            let created = CppTimer::create_restartable(ScrollDeadline { scrolling: self.this() });
             *self.timer.borrow_mut(self.vm()) = Some(created.clone());
             created
         });
@@ -1159,5 +1158,18 @@ impl NavigableScrolling {
             ScrollTrigger::Programmatic
         };
         self.request_scroll_jump(id, trigger);
+    }
+}
+
+/// End the scroll gesture when its deadline expires, https://drafts.csswg.org/cssom-view-1/#scroll-completed
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct ScrollDeadline {
+    scrolling: ScrollingRef,
+}
+
+impl libjs_rust::api::native_steps::OnceSteps for ScrollDeadline {
+    fn run(self, _: &Vm) {
+        let Self { scrolling } = self;
+        scrolling.run_deadlines_that_passed();
     }
 }

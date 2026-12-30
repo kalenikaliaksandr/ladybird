@@ -6,7 +6,8 @@
 
 //! The remote values and the script evaluation of WebDriver BiDi, https://w3c.github.io/webdriver-bidi/
 
-use crate::bindings::world::on_main_thread;
+use crate::bindings::world::{BrandedCallContext, on_main_thread};
+use crate::bindings::{Exception, WebIdlResult};
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::mem::ManuallyDrop;
@@ -15,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 
 use ak::{Span, Utf16FlyString, Utf16String};
 use libjs_rust::api::NAMES;
+use libjs_rust::api::native_steps::{NativeClosure, PromiseSteps};
 use libjs_rust::api::{
     Array, ArrayBuffer, AsyncGenerator, BigInt, CellRoot, Console, ConsoleClient, ConsoleClientMethods,
     ConsoleLogLevel, ConsolePrinterArguments, Date, EmbedderCell, EmbedderClass, EmbedderValue, ErrorData, ErrorKind,
@@ -1661,19 +1663,7 @@ fn complete_evaluation(
             });
             with_pending_evaluations(|evaluations| evaluations.push(CellRoot::new(state)));
 
-            react_to_promise(
-                vm,
-                promise,
-                id,
-                Some(|cx, id, value| {
-                    complete_pending_evaluation(cx.vm(), id, value, false);
-                    Ok(Value::UNDEFINED)
-                }),
-                Some(|cx, id, reason| {
-                    complete_pending_evaluation(cx.vm(), id, reason, true);
-                    Ok(Value::UNDEFINED)
-                }),
-            );
+            react_to_promise(vm, promise, EvaluationSettled { id });
         });
         return;
     }
@@ -3140,7 +3130,7 @@ fn run_preload_script(
 
 /// The properties of a channel, which its function keeps.
 #[derive(Trace)]
-struct ChannelProperties {
+pub(crate) struct ChannelProperties {
     #[gc(untraced)]
     channel: Vec<u8>,
     #[gc(untraced)]
@@ -3177,66 +3167,16 @@ fn create_a_channel(vm: &Vm, realm: Gc<Realm>, protocol_value: &JsonObject) -> V
 
     // 2. Let steps be the following steps given the argument message:
     // 3. Return CreateBuiltinFunction(steps, 1, "", « », realm).
-    let function = NativeFunction::create(
+    let function = NativeFunction::create_closure(
         vm,
         ChannelProperties {
             channel,
             serialization_options,
             ownership_type,
         },
-        |vm, channel_properties| {
-            let message = Root::new(vm, vm.argument(0));
-
-            // 1. Let current realm be the current Realm Record.
-            // 2. Emit a script message with session, current realm, channel properties and message.
-            // https://w3c.github.io/webdriver-bidi/#emit-a-script-message
-            if !is_active("script.message") {
-                return Ok(Value::UNDEFINED);
-            }
-
-            // 1. Let environment settings be the environment settings object whose realm execution context's Realm
-            //    component is realm.
-            // NB: The current realm is the realm of the channel's function.
-            let environment_settings = current_settings_object(vm);
-
-            // 2. Let related navigables be the result of get related navigables given environment settings.
-            // 3. If event is enabled given session, "script.message" and related navigables:
-            // NB: The browser process emits the event if some subscription enables it.
-            emit_event(&environment_settings, "script.message", || {
-                // 1. If channel properties contains "serializationOptions", let serialization options be the value of
-                //    the serializationOptions field of channel properties. Otherwise let serialization options be a map
-                //    matching the script.SerializationOptions production with the fields set to their default values.
-                // 2. Let if channel properties contains "ownership", let ownership type be channel
-                //    properties["ownership"]. Otherwise let ownership type be "none".
-                // 3. Let data be the result of serialize as a remote value given message, serialization options,
-                //    ownership type, a new map as serialization internal map and realm.
-                let data = Serializer::serialize(
-                    vm,
-                    &environment_settings,
-                    message.value(),
-                    channel_properties.serialization_options,
-                    channel_properties.ownership_type,
-                );
-
-                // 4. Let source be the get the source with realm.
-                let source = get_the_source(&environment_settings);
-
-                // 5. Let params be a map matching the script.MessageParameters production, with the channel field set
-                //    to channel properties["channel"], the data field set to data, and the source field set to source.
-                // 6. Let body be a map matching the script.Message production, with the params field set to params.
-                // 7. Emit an event with session and body.
-                let mut params = JsonObject::default();
-                params.set("channel", Json::String(channel_properties.channel.clone()));
-                params.set("data", data);
-                params.set("source", source);
-                Json::Object(params)
-            });
-            Ok(Value::UNDEFINED)
-        },
         1,
         const { &PropertyKey::from_constant_string("") },
         Some(realm),
-        None,
         None,
     );
     Value::from_object(function)
@@ -4025,4 +3965,77 @@ pub extern "C" fn web_bidi_install_console_steps_client(settings: &LentCppCell<c
     let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
     let console = realm.intrinsics().console_object(vm).console();
     console.set_client(ConsoleClient::create(vm, console, &CONSOLE_STEPS_CLIENT_METHODS));
+}
+
+/// Return the result when the script evaluation promise settles.
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct EvaluationSettled {
+    id: u64,
+}
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, Value, Exception> for EvaluationSettled {
+    fn fulfilled(self, cx: &BrandedCallContext<'p>, value: Value) -> WebIdlResult<Value> {
+        let Self { id } = self;
+        complete_pending_evaluation(cx.vm(), id, value, false);
+        Ok(Value::UNDEFINED)
+    }
+
+    fn rejected(self, cx: &BrandedCallContext<'p>, reason: Value) -> WebIdlResult<Value> {
+        let Self { id } = self;
+        complete_pending_evaluation(cx.vm(), id, reason, true);
+        Ok(Value::UNDEFINED)
+    }
+}
+
+impl NativeClosure for ChannelProperties {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        let channel_properties = self;
+        let message = Root::new(vm, vm.argument(0));
+
+        // 1. Let current realm be the current Realm Record.
+        // 2. Emit a script message with session, current realm, channel properties and message.
+        // https://w3c.github.io/webdriver-bidi/#emit-a-script-message
+        if !is_active("script.message") {
+            return Ok(Value::UNDEFINED);
+        }
+
+        // 1. Let environment settings be the environment settings object whose realm execution context's Realm
+        //    component is realm.
+        // NB: The current realm is the realm of the channel's function.
+        let environment_settings = current_settings_object(vm);
+
+        // 2. Let related navigables be the result of get related navigables given environment settings.
+        // 3. If event is enabled given session, "script.message" and related navigables:
+        // NB: The browser process emits the event if some subscription enables it.
+        emit_event(&environment_settings, "script.message", || {
+            // 1. If channel properties contains "serializationOptions", let serialization options be the value of
+            //    the serializationOptions field of channel properties. Otherwise let serialization options be a map
+            //    matching the script.SerializationOptions production with the fields set to their default values.
+            // 2. Let if channel properties contains "ownership", let ownership type be channel
+            //    properties["ownership"]. Otherwise let ownership type be "none".
+            // 3. Let data be the result of serialize as a remote value given message, serialization options,
+            //    ownership type, a new map as serialization internal map and realm.
+            let data = Serializer::serialize(
+                vm,
+                &environment_settings,
+                message.value(),
+                channel_properties.serialization_options,
+                channel_properties.ownership_type,
+            );
+
+            // 4. Let source be the get the source with realm.
+            let source = get_the_source(&environment_settings);
+
+            // 5. Let params be a map matching the script.MessageParameters production, with the channel field set
+            //    to channel properties["channel"], the data field set to data, and the source field set to source.
+            // 6. Let body be a map matching the script.Message production, with the params field set to params.
+            // 7. Emit an event with session and body.
+            let mut params = JsonObject::default();
+            params.set("channel", Json::String(channel_properties.channel.clone()));
+            params.set("data", data);
+            params.set("source", source);
+            Json::Object(params)
+        });
+        Ok(Value::UNDEFINED)
+    }
 }

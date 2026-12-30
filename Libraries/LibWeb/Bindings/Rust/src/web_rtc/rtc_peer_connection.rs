@@ -19,6 +19,7 @@ use ak::Utf16String;
 use indexmap::IndexMap;
 use libipc_rust::AsyncMessage;
 use libipc_rust::wire::Utf8String;
+use libjs_rust::api::native_steps::PromiseSteps;
 use libjs_rust::api::{
     EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, PropertyKey, Realm, RecordedCell, Trace, Vm,
 };
@@ -46,7 +47,7 @@ use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::promise::{TaskSource, queue_a_task};
 use crate::bindings::world::{BrandedCallContext, Promise, StoredPromise, StoredValue, ToWorldValue, Value};
-use crate::bindings::{Exception, WebIdlResult};
+use crate::bindings::{Exception, WebIdlResult, world};
 use crate::dom::event::{AnyEvent, Event};
 use crate::media_capture::media_stream::MediaStream;
 use crate::media_capture::media_stream_track::{AnyMediaStreamTrack, MediaStreamTrackKind};
@@ -317,6 +318,11 @@ pub(crate) struct RTCPeerConnection {
 }
 
 impl Wrappable for RTCPeerConnection {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.event_target.set_owner(this);
+        agent::register_peer_connection(this.pc_id, this);
+    }
+
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         Some(self.realm)
     }
@@ -425,8 +431,6 @@ impl RTCPeerConnection {
             held_signaling_state: Cell::new(None),
             states_of_unknown_transceivers: RefCell::default(),
         });
-        connection.event_target.set_owner(connection);
-        agent::register_peer_connection(pc_id, connection);
         Ok(connection)
     }
 
@@ -578,12 +582,7 @@ impl RTCPeerConnection {
             operation,
         });
         // NB: The operation runs whether the one before it succeeded or not.
-        let promise = previous_operation.react(
-            vm,
-            chained_operation,
-            Some(Self::perform_a_chained_operation),
-            Some(Self::perform_a_chained_operation),
-        );
+        let promise = previous_operation.react(vm, PreviousOperationSettled { chained_operation });
         this.last_operation.set(Some(promise));
         promise
     }
@@ -739,7 +738,7 @@ impl RTCPeerConnection {
                 connection: *this,
                 r#type,
             };
-            return generated.upon_fulfillment(vm, captures, Self::set_a_generated_local_description);
+            return generated.upon_fulfillment(vm, LocalDescriptionGenerated { description: captures });
         }
         // 4.6. Return the result of setting the local session description indicated by {type, sdp}.
         this.set_a_local_description(vm, r#type, sdp)
@@ -1541,5 +1540,33 @@ fn report_modifications_of_local_description(r#type: RTCSdpType, created: &Utf16
         if lines.len() > MAX_LINES_REPORTED {
             ak::dbgln!("  {sign} ... and {} more", lines.len() - MAX_LINES_REPORTED);
         }
+    }
+}
+
+/// When the previous operation on the operations chain settles, https://w3c.github.io/webrtc-pc/#dfn-chain
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct PreviousOperationSettled {
+    chained_operation: Gc<EmbedderCell<ChainedOperation>>,
+}
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for PreviousOperationSettled {
+    fn fulfilled(self, cx: &BrandedCallContext<'p>, value: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        RTCPeerConnection::perform_a_chained_operation(cx, self.chained_operation, value)
+    }
+
+    fn rejected(self, cx: &BrandedCallContext<'p>, reason: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        self.fulfilled(cx, reason)
+    }
+}
+
+/// When the promise to generate the local description settles, https://w3c.github.io/webrtc-pc/#dom-peerconnection-setlocaldescription
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct LocalDescriptionGenerated {
+    description: GeneratedDescription,
+}
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for LocalDescriptionGenerated {
+    fn fulfilled(self, cx: &BrandedCallContext<'p>, value: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        RTCPeerConnection::set_a_generated_local_description(cx, self.description, value)
     }
 }

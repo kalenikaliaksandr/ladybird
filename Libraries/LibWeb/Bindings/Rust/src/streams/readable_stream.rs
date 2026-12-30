@@ -11,6 +11,7 @@ use core::cell::Cell;
 use core::ffi::c_void;
 
 use libjs_rust::api::NAMES;
+use libjs_rust::api::native_steps::PromiseSteps;
 use libjs_rust::api::{
     Array, Gc, IteratorHint, IteratorRecord, MarkedVec, Object, Realm, RecordedCell, Trace, Value, Vm, call,
     get_iterator, iterator_complete, iterator_next, iterator_value,
@@ -1115,40 +1116,7 @@ pub(crate) fn readable_stream_from_iterable_pull_algorithm(
     let next_promise = StoredPromise::create_resolved(vm, cx.realm(), Value::from_object(next_result));
 
     // 4. Return the result of reacting to nextPromise with the following fulfillment steps, given iterResult:
-    next_promise.upon_fulfillment(vm, stream, |cx, stream, iter_result| {
-        let vm = cx.vm();
-
-        // 1. If iterResult is not an Object, throw a TypeError.
-        if !iter_result.raw().is_object() {
-            return Err(Exception::type_error("iterResult is not an Object"));
-        }
-
-        // 2. Let done be ? IteratorComplete(iterResult).
-        let done = iterator_complete(vm, iter_result.raw().as_object())?;
-
-        let Some(ReadableStreamController::ReadableStreamDefaultController(controller)) = stream.controller() else {
-            panic!("a stream from an iterable has a ReadableStreamDefaultController");
-        };
-
-        // 3. If done is true:
-        if done {
-            // 1. Perform ! ReadableStreamDefaultControllerClose(stream.[[controller]]).
-            stream.with_context(vm, |cx| readable_stream_default_controller_close(cx, controller));
-        }
-        // 4. Otherwise:
-        else {
-            // 1. Let value be ? IteratorValue(iterResult).
-            let value = iterator_value(vm, iter_result.raw().as_object())?;
-
-            // 2. Perform ! ReadableStreamDefaultControllerEnqueue(stream.[[controller]], value).
-            stream
-                .with_context(vm, |cx| {
-                    readable_stream_default_controller_enqueue(cx, controller, value)
-                })
-                .must();
-        }
-        Ok(world::Value::UNDEFINED)
-    })
+    next_promise.upon_fulfillment(vm, IteratorNextSettled { stream })
 }
 
 /// The cancelAlgorithm of ReadableStreamFromIterable, https://streams.spec.whatwg.org/#readable-stream-from-iterable
@@ -1194,15 +1162,7 @@ pub(crate) fn readable_stream_from_iterable_cancel_algorithm(
     let return_promise = StoredPromise::create_resolved(vm, cx.realm(), return_result);
 
     // 8. Return the result of reacting to returnPromise with the following fulfillment steps, given iterResult:
-    return_promise.upon_fulfillment(vm, (), |_, (), iter_result| {
-        // 1. If iterResult is not an Object, throw a TypeError.
-        if !iter_result.raw().is_object() {
-            return Err(Exception::type_error("iterResult is not an Object"));
-        }
-
-        // 2. Return undefined.
-        Ok(world::Value::UNDEFINED)
-    })
+    return_promise.upon_fulfillment(vm, IteratorReturnSettled)
 }
 
 // https://streams.spec.whatwg.org/#readable-stream-add-read-into-request
@@ -1292,7 +1252,7 @@ pub(crate) fn readable_stream_cancel(
     };
 
     // 8. Return the result of reacting to sourceCancelPromise with a fulfillment step that returns undefined.
-    source_cancel_promise.upon_fulfillment(vm, (), |_, (), _| Ok(world::Value::UNDEFINED))
+    source_cancel_promise.upon_fulfillment(vm, SourceCancelSettled)
 }
 
 // https://streams.spec.whatwg.org/#readable-stream-close
@@ -1485,4 +1445,74 @@ pub(crate) fn readable_stream_has_default_reader(stream: Ref<ReadableStream>) ->
 /// The composite reason of the cancel algorithms of a tee, ! CreateArrayFromList(« reason1, reason2 »).
 pub(crate) fn create_array_from_list(cx: &BrandedCallContext<'_>, values: &[Value]) -> Value {
     Value::from_object(Array::create_from(cx.vm(), cx.realm(), values).upcast::<Object>())
+}
+
+/// When nextPromise settles in ReadableStreamFromIterable, https://streams.spec.whatwg.org/#readable-stream-from-iterable
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct IteratorNextSettled {
+    stream: Ref<ReadableStream>,
+}
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for IteratorNextSettled {
+    fn fulfilled(self, cx: &BrandedCallContext<'p>, iter_result: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        let Self { stream } = self;
+        let vm = cx.vm();
+
+        // 1. If iterResult is not an Object, throw a TypeError.
+        if !iter_result.raw().is_object() {
+            return Err(Exception::type_error("iterResult is not an Object"));
+        }
+
+        // 2. Let done be ? IteratorComplete(iterResult).
+        let done = iterator_complete(vm, iter_result.raw().as_object())?;
+
+        let Some(ReadableStreamController::ReadableStreamDefaultController(controller)) = stream.controller() else {
+            panic!("a stream from an iterable has a ReadableStreamDefaultController");
+        };
+
+        // 3. If done is true:
+        if done {
+            // 1. Perform ! ReadableStreamDefaultControllerClose(stream.[[controller]]).
+            stream.with_context(vm, |cx| readable_stream_default_controller_close(cx, controller));
+        }
+        // 4. Otherwise:
+        else {
+            // 1. Let value be ? IteratorValue(iterResult).
+            let value = iterator_value(vm, iter_result.raw().as_object())?;
+
+            // 2. Perform ! ReadableStreamDefaultControllerEnqueue(stream.[[controller]], value).
+            stream
+                .with_context(vm, |cx| {
+                    readable_stream_default_controller_enqueue(cx, controller, value)
+                })
+                .must();
+        }
+        Ok(world::Value::UNDEFINED)
+    }
+}
+
+/// When returnPromise settles in ReadableStreamFromIterable, https://streams.spec.whatwg.org/#readable-stream-from-iterable
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct IteratorReturnSettled;
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for IteratorReturnSettled {
+    fn fulfilled(self, _: &BrandedCallContext<'p>, iter_result: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        // 1. If iterResult is not an Object, throw a TypeError.
+        if !iter_result.raw().is_object() {
+            return Err(Exception::type_error("iterResult is not an Object"));
+        }
+
+        // 2. Return undefined.
+        Ok(world::Value::UNDEFINED)
+    }
+}
+
+/// When sourceCancelPromise settles in ReadableStreamCancel, https://streams.spec.whatwg.org/#readable-stream-cancel
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct SourceCancelSettled;
+
+impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for SourceCancelSettled {
+    fn fulfilled(self, _: &BrandedCallContext<'p>, _: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        Ok(world::Value::UNDEFINED)
+    }
 }

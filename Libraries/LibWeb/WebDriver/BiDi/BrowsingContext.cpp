@@ -292,7 +292,7 @@ void capture_screenshot(HTML::Navigable& navigable, JsonObject const& params, Co
     };
     auto state = adopt_ref(*new State);
     state->on_complete = move(on_complete);
-    state->observer = DOM::DocumentObserver::create(document);
+    state->observer = DOM::DocumentObserver::create(document, "WebDriver BiDi"sv);
     state->observer->set_document_became_inactive(GC::create_function(GC::Heap::the(), GC::captures(state->make_weak_ptr()), [](auto& weak_state) {
         if (weak_state)
             weak_state->fail();

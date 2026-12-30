@@ -93,6 +93,11 @@ pub(crate) struct MessagePort {
 }
 
 impl Wrappable for MessagePort {
+    fn created(this: Ref<Self>, vm: &Vm) {
+        this.event_target.set_owner(this);
+        MESSAGE_PORTS.with_borrow_mut(|message_ports| message_ports.add(vm, this));
+    }
+
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         Some(self.realm)
     }
@@ -161,10 +166,7 @@ impl MessagePort {
     }
 
     pub(crate) fn create(vm: &Vm, realm: Gc<Realm>) -> Ref<Self> {
-        let port = allocate(vm, |defer_gc| Self::new(defer_gc, realm));
-        port.event_target.set_owner(port);
-        MESSAGE_PORTS.with_borrow_mut(|message_ports| message_ports.add(vm, port));
-        port
+        allocate(vm, |defer_gc| Self::new(defer_gc, realm))
     }
 
     pub(crate) fn event_target(&self) -> &CppEventTarget {

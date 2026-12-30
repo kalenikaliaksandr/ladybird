@@ -35,14 +35,11 @@ pub(crate) enum AbortAlgorithm {
     // NB: A signal often outlives what the algorithms below act on, by as much as the page lives. They hold it weakly,
     //     and have nothing to do once it died.
     /// The abort steps that adding an event listener adds.
-    RemoveEventListener {
-        event_target: WeakCppEventTarget,
-        listener: GcWeak<EmbedderCell<DomEventListener>>,
-    },
+    RemoveEventListener(RemoveEventListener),
     /// The abort steps that the constructor of CloseWatcher adds.
-    DestroyCloseWatcher(GcWeak<EmbedderCell<Wrapped<CloseWatcher>>>),
+    DestroyCloseWatcher(DestroyCloseWatcher),
     /// What is left of the abort steps of a fetch() call once its fetch has ended.
-    AbortFetchedBodies(Gc<EmbedderCell<FetchedBodies>>),
+    AbortFetchedBodies(AbortFetchedBodies),
 }
 
 impl AbortAlgorithm {
@@ -54,17 +51,17 @@ impl AbortAlgorithm {
                 assert!(result.is_ok() || vm.interrupt_requested());
             }
             Self::Steps(steps) => steps.run(vm),
-            Self::RemoveEventListener { event_target, listener } => {
+            Self::RemoveEventListener(RemoveEventListener { event_target, listener }) => {
                 if let (Some(event_target), Some(listener)) = (event_target.get(), listener.get()) {
                     remove_an_event_listener_of_aborted_signal(vm, &event_target, listener);
                 }
             }
-            Self::DestroyCloseWatcher(close_watcher) => {
+            Self::DestroyCloseWatcher(DestroyCloseWatcher { close_watcher }) => {
                 if let Some(close_watcher) = close_watcher.get() {
                     close_watcher.destroy_for_aborted_signal(vm);
                 }
             }
-            Self::AbortFetchedBodies(bodies) => bodies.abort(vm, reason),
+            Self::AbortFetchedBodies(AbortFetchedBodies { bodies }) => bodies.abort(vm, reason),
         }
     }
 
@@ -72,11 +69,11 @@ impl AbortAlgorithm {
     fn is_dead(&self) -> bool {
         match self {
             Self::Rust(_) | Self::Steps(_) => false,
-            Self::RemoveEventListener { event_target, listener } => {
+            Self::RemoveEventListener(RemoveEventListener { event_target, listener }) => {
                 event_target.get().is_none() || listener.get().is_none()
             }
-            Self::DestroyCloseWatcher(close_watcher) => close_watcher.get().is_none(),
-            Self::AbortFetchedBodies(bodies) => bodies.are_over(),
+            Self::DestroyCloseWatcher(DestroyCloseWatcher { close_watcher }) => close_watcher.get().is_none(),
+            Self::AbortFetchedBodies(AbortFetchedBodies { bodies }) => bodies.are_over(),
         }
     }
 }
@@ -109,6 +106,10 @@ fn is_due_for_pruning(length: usize, live_after_pruning: usize) -> bool {
 }
 
 impl Wrappable for AbortSignal {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.event_target.set_owner(this);
+    }
+
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
     }
@@ -150,7 +151,7 @@ impl EventListenerListChanged for AbortSignal {
 
 impl AbortSignal {
     pub(crate) fn create(vm: &Vm) -> Ref<Self> {
-        let signal = allocate(vm, |_| Self {
+        allocate(vm, |_| Self {
             event_target: CppEventTarget::new(),
             abort_reason: RecordedCell::new(StoredValue::UNDEFINED),
             abort_algorithms: GcRefCell::default(),
@@ -162,9 +163,7 @@ impl AbortSignal {
             kept_dependent_signals: GcRefCell::default(),
             kept_by_source_signals: Cell::new(false),
             dependent: Cell::new(false),
-        });
-        signal.event_target.set_owner(signal);
-        signal
+        })
     }
 
     pub(crate) fn aborted(&self) -> bool {
@@ -403,19 +402,7 @@ impl AbortSignal {
         // 3. Run steps after a timeout given global, "AbortSignal-timeout", milliseconds, and the following step:
         let global_scope = window_or_worker_global_scope_from_global_object(global)
             .expect("AbortSignal.timeout() is only exposed on a Window or WorkerGlobalScope");
-        global_scope.run_steps_after_a_timeout(cx.vm(), milliseconds, (realm, signal), |vm, (realm, signal)| {
-            // 1. Queue a global task on the timer task source given global to signal abort given signal and a new "TimeoutError" DOMException.
-            queue_a_global_task(
-                vm,
-                realm.global_object(),
-                TaskSource::TimerTask,
-                (realm, signal),
-                |vm, (realm, signal)| {
-                    let reason = exception_value(vm, realm, Exception::dom("TimeoutError", "Signal timed out"));
-                    signal.signal_abort(vm, Some(reason), realm);
-                },
-            );
-        });
+        global_scope.run_steps_after_a_timeout(cx.vm(), milliseconds, TimeoutOfSignal { realm, signal });
 
         // 4. Return signal.
         Ok(signal)
@@ -487,4 +474,47 @@ impl AbortSignal {
         // 5. Return resultSignal.
         result_signal
     }
+}
+
+/// Signal abort with a TimeoutError after the timeout, https://dom.spec.whatwg.org/#dom-abortsignal-timeout
+#[derive(Clone, Trace)]
+pub(crate) struct TimeoutOfSignal {
+    realm: Gc<Realm>,
+    signal: Ref<AbortSignal>,
+}
+
+impl libjs_rust::api::native_steps::OnceSteps for TimeoutOfSignal {
+    fn run(self, vm: &Vm) {
+        let Self { realm, signal } = self;
+        // 1. Queue a global task on the timer task source given global to signal abort given signal and a new "TimeoutError" DOMException.
+        queue_a_global_task(
+            vm,
+            realm.global_object(),
+            TaskSource::TimerTask,
+            (realm, signal),
+            |vm, (realm, signal)| {
+                let reason = exception_value(vm, realm, Exception::dom("TimeoutError", "Signal timed out"));
+                signal.signal_abort(vm, Some(reason), realm);
+            },
+        );
+    }
+}
+
+/// When the signal aborts, remove the event listener, https://dom.spec.whatwg.org/#add-an-event-listener
+#[derive(Clone, Trace)]
+pub(crate) struct RemoveEventListener {
+    pub(crate) event_target: WeakCppEventTarget,
+    pub(crate) listener: GcWeak<EmbedderCell<DomEventListener>>,
+}
+
+/// When the signal aborts, destroy the close watcher, https://html.spec.whatwg.org/multipage/interaction.html#dom-closewatcher
+#[derive(Clone, Trace)]
+pub(crate) struct DestroyCloseWatcher {
+    pub(crate) close_watcher: GcWeak<EmbedderCell<Wrapped<CloseWatcher>>>,
+}
+
+/// When the signal aborts after the response, abort the bodies, https://fetch.spec.whatwg.org/#dom-global-fetch
+#[derive(Clone, Trace)]
+pub(crate) struct AbortFetchedBodies {
+    pub(crate) bodies: Gc<EmbedderCell<FetchedBodies>>,
 }

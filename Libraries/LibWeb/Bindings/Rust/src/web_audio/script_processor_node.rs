@@ -46,6 +46,11 @@ pub(crate) struct ScriptProcessorNode {
 inherits!(ScriptProcessorNode, AudioNode, node);
 
 impl Wrappable for ScriptProcessorNode {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.node.set_this(AnyAudioNode::ScriptProcessorNode(this));
+        this.node.event_target().set_owner(this);
+    }
+
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.node.cpp_parent()
     }
@@ -108,13 +113,6 @@ impl ScriptProcessorNode {
             buffer_size: Cell::new(0),
             pipe: RefCell::new(None),
         });
-        script_processor_node
-            .node
-            .set_this(AnyAudioNode::ScriptProcessorNode(script_processor_node));
-        script_processor_node
-            .node
-            .event_target()
-            .set_owner(script_processor_node);
         script_processor_node.buffer_size.set(buffer_size);
 
         // https://webaudio.github.io/web-audio-api/#dom-audionode-channelcountmode

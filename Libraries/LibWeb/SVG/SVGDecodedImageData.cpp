@@ -183,7 +183,8 @@ static bool start_decoding_svg_image(GC::Ref<Page> host_page, URL::URL const& ur
         dbgln("SVGDecodedImageData: Invalid SVG input (no SVGSVGElement found)");
         return false;
     }
-    auto observer = DOM::DocumentObserver::create(*document);
+    auto promise = SVGImageDecodePromise::construct();
+    auto observer = DOM::DocumentObserver::create(*document, "SVGDecodedImageData"sv);
     // Keep the loading state alive until the document finishes loading its internal resources.
     // NB: The observer's own function cannot keep the observer alive, as what it captures is traced from the observer.
     auto pending_decode = make_ref_counted<PendingDecode>(*observer, move(on_decoded));
@@ -289,6 +290,7 @@ Gfx::DecodedImageFrame* web_svg_image_rasterize(SVGSVGElement& root, Layout::Rus
 void web_svg_image_continue_animations(SVGSVGElement& root);
 void web_svg_image_tear_down(SVGSVGElement& root);
 void web_svg_decode_image(DOM::Document& document, URL::FFI::RustUrl const& raw_url, ReadonlyBytes bytes, void* context, void (*on_decoded)(void*, HTML::DecodedImageData*), void (*destroy_context)(void*));
+HTML::DecodedImageData* web_page_snapshot_make_svg_image(DOM::Document& document, URL::FFI::RustUrl const& raw_url, ReadonlyBytes bytes);
 }
 
 extern "C" {
@@ -300,6 +302,18 @@ void web_svg_decode_image(DOM::Document& document, URL::FFI::RustUrl const& raw_
     decode_svg_image(document.page(), url, bytes, [context = Core::ForeignCallbackContext { context, destroy_context }, on_decoded](auto* image_data) {
         on_decoded(context.context(), image_data);
     });
+}
+
+// The image right away, for a page that showed it before, or null if the file is none. What its document loads itself
+// arrives later.
+HTML::DecodedImageData* web_page_snapshot_make_svg_image(DOM::Document& document, URL::FFI::RustUrl const& raw_url, ReadonlyBytes bytes)
+{
+    URL::URL url;
+    url.set_from_rust(raw_url);
+    auto image = parse_svg_image(document.page(), url, bytes);
+    if (!image.has_value())
+        return nullptr;
+    return create_svg_image_data(image->page_client, image->document, image->root).ptr();
 }
 
 // https://svgwg.org/svg2-draft/coords.html#SizingSVGInCSS

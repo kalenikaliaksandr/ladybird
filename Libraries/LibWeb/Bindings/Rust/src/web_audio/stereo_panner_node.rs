@@ -10,9 +10,7 @@ use std::sync::Arc;
 use libjs_rust::api::Trace;
 use libweb_webaudio::rendering::render_nodes::create_stereo_panner_render_node;
 
-use super::audio_node::{
-    AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, inherits_audio_node,
-};
+use super::audio_node::{AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, inherits_audio_node};
 use super::audio_param::{AudioParam, AutomationRate, FixedAutomationRate};
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
 use crate::bindings::WebIdlResult;
@@ -29,7 +27,7 @@ pub(crate) struct StereoPannerNode {
     pan: Ref<AudioParam>,
 }
 
-inherits_audio_node!(StereoPannerNode, AudioNode);
+inherits_audio_node!(StereoPannerNode, AudioNode, pan);
 
 pub(crate) struct StereoPannerOptions {
     pub parent: AudioNodeOptions,
@@ -65,9 +63,6 @@ impl StereoPannerNode {
                 FixedAutomationRate::No,
             ),
         });
-        node.node.set_this(AnyAudioNode::StereoPannerNode(node));
-        node.node.event_target().set_owner(node);
-        node.pan.set_owner(AnyAudioNode::StereoPannerNode(node));
 
         // Default options for channel count and interpretation
         // https://webaudio.github.io/web-audio-api/#stereopannernode

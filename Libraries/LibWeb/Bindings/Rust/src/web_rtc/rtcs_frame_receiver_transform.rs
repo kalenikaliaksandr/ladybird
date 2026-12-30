@@ -9,7 +9,7 @@
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
-use libjs_rust::api::{Gc, Realm, Trace};
+use libjs_rust::api::{Gc, Realm, Trace, Vm};
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::event_target::CppEventTarget;
@@ -25,6 +25,10 @@ pub(crate) struct RTCSFrameReceiverTransform {
 }
 
 impl Wrappable for RTCSFrameReceiverTransform {
+    fn created(this: Ref<Self>, _: &Vm) {
+        this.event_target.set_owner(this);
+    }
+
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         Some(self.realm)
     }
@@ -42,7 +46,6 @@ impl RTCSFrameReceiverTransform {
             event_target: CppEventTarget::new(),
             realm: cx.realm(),
         });
-        transform.event_target.set_owner(transform);
         Ok(transform)
     }
 }

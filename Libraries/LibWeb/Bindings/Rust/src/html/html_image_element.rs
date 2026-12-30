@@ -320,29 +320,8 @@ fn wait_for_fetch(vm: &Vm, waiter: DecodeWaiter) {
     // AD-HOC: The fetch finishing queues a task to preserve ordering relative to update_the_image_data's step 16,
     //         which is queued the same way. Otherwise decode() can resolve before the current request transitions to
     //         CompletelyAvailable, leaving the image dimensions at zero when callers inspect them.
-    let on_finish = OnceSteps::new(vm, waiter.clone(), |vm, waiter| {
-        let image = waiter.image();
-        let document = node_of(dom_bindings::node_document(on_main_thread(vm), image.cell())).as_ptr();
-        let cell = pending_steps(vm, waiter, |vm, waiter| {
-            let facts = image_decode_facts(on_main_thread(vm), waiter.image().cell());
-            if let Some(error) = waiter.error_once_fetched(&facts) {
-                return waiter.queue_reject_task(vm, error);
-            }
-            if facts.state == IMAGE_REQUEST_STATE_BROKEN {
-                return waiter.queue_reject_task(vm, DecodeError::CurrentRequestBroken);
-            }
-            waiter.settle_once_decoded(vm, &facts);
-        });
-        // SAFETY: The document and the cell are live.
-        unsafe { web_html_image_element_queue_task(document, cell, run_pending_steps) };
-    });
-    let on_fail = OnceSteps::new(vm, waiter, |vm, waiter| {
-        let facts = image_decode_facts(on_main_thread(vm), waiter.image().cell());
-        let error = waiter
-            .error_once_fetched(&facts)
-            .unwrap_or(DecodeError::CurrentRequestBroken);
-        waiter.queue_reject_task(vm, error);
-    });
+    let on_finish = OnceSteps::new(vm, DecodeFetchFinished { waiter: waiter.clone() });
+    let on_fail = OnceSteps::new(vm, DecodeFetchFailed { waiter });
     add_callbacks(
         vm,
         request_from_ref(shared_resource_request),
@@ -404,9 +383,7 @@ impl ImageContinuationCaptures {
 
     /// A cell of steps that continue the algorithm once.
     fn once(self, vm: &Vm) -> OnceSteps {
-        OnceSteps::new(vm, self, |_, captures| {
-            captures.run();
-        })
+        OnceSteps::new(vm, ContinueImageUpdate { captures: self })
     }
 }
 
@@ -610,12 +587,8 @@ fn queue_continuation(img: &NodeCell, continuation: ImageContinuation, state: Im
             let on_finish = captures.at(ImageContinuation::EnvironmentFetchFinished).once(vm);
             let on_fail = OnceSteps::new(
                 vm,
-                captures.at(ImageContinuation::EnvironmentFetchFailedTask),
-                |vm, captures| {
-                    let image = captures.image;
-                    queue_an_element_task(vm, &image, TaskSource::DOMManipulation, captures, |_, captures| {
-                        captures.run();
-                    });
+                EnvironmentFetchFailed {
+                    captures: captures.at(ImageContinuation::EnvironmentFetchFailedTask),
                 },
             );
             let id = add_callbacks(
@@ -720,4 +693,76 @@ pub(crate) fn x(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<i32
 /// https://drafts.csswg.org/cssom-view/#dom-htmlimageelement-y
 pub(crate) fn y(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<i32> {
     long_layout_metric(this, cx, LayoutMetric::HTMLImageElementY)
+}
+
+/// When the image request completes during decode(), https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-decode
+#[derive(Clone, Trace)]
+pub(crate) struct DecodeFetchFinished {
+    waiter: DecodeWaiter,
+}
+
+impl libjs_rust::api::native_steps::OnceSteps for DecodeFetchFinished {
+    fn run(self, vm: &Vm) {
+        let Self { waiter } = self;
+        let image = waiter.image();
+        let document = node_of(dom_bindings::node_document(on_main_thread(vm), image.cell())).as_ptr();
+        let cell = pending_steps(vm, waiter, |vm, waiter| {
+            let facts = image_decode_facts(on_main_thread(vm), waiter.image().cell());
+            if let Some(error) = waiter.error_once_fetched(&facts) {
+                return waiter.queue_reject_task(vm, error);
+            }
+            if facts.state == IMAGE_REQUEST_STATE_BROKEN {
+                return waiter.queue_reject_task(vm, DecodeError::CurrentRequestBroken);
+            }
+            waiter.settle_once_decoded(vm, &facts);
+        });
+        // SAFETY: The document and the cell are live.
+        unsafe { web_html_image_element_queue_task(document, cell, run_pending_steps) };
+    }
+}
+
+/// When the image request fails during decode(), https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-decode
+#[derive(Clone, Trace)]
+pub(crate) struct DecodeFetchFailed {
+    waiter: DecodeWaiter,
+}
+
+impl libjs_rust::api::native_steps::OnceSteps for DecodeFetchFailed {
+    fn run(self, vm: &Vm) {
+        let Self { waiter } = self;
+        let facts = image_decode_facts(on_main_thread(vm), waiter.image().cell());
+        let error = waiter
+            .error_once_fetched(&facts)
+            .unwrap_or(DecodeError::CurrentRequestBroken);
+        waiter.queue_reject_task(vm, error);
+    }
+}
+
+/// Resume the steps to update the image data, https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
+#[derive(Clone, Trace)]
+pub(crate) struct ContinueImageUpdate {
+    captures: ImageContinuationCaptures,
+}
+
+impl libjs_rust::api::native_steps::OnceSteps for ContinueImageUpdate {
+    fn run(self, _: &Vm) {
+        let Self { captures } = self;
+        captures.run();
+    }
+}
+
+/// When the image fetch fails while reacting to changes in the environment, https://html.spec.whatwg.org/multipage/images.html#reacting-to-environment-changes
+#[derive(Clone, Trace)]
+pub(crate) struct EnvironmentFetchFailed {
+    captures: ImageContinuationCaptures,
+}
+
+impl libjs_rust::api::native_steps::OnceSteps for EnvironmentFetchFailed {
+    fn run(self, vm: &Vm) {
+        let Self { captures } = self;
+        let image = captures.image;
+        queue_an_element_task(vm, &image, TaskSource::DOMManipulation, captures, |_, captures| {
+            captures.run();
+        });
+    }
 }
