@@ -1201,7 +1201,8 @@ pub fn shadow_root_of_page(node: NodeRef) -> Option<NodeRef> {
 }
 
 pub fn has_style_attribute_without_effect(cx: impl OnMainThread, element: &NodeCell) -> bool {
-    super::element::has_style_attribute_without_effect(node(cx, element))
+    let (main_thread, node) = main_thread_and_node(cx, element);
+    super::element::has_style_attribute_without_effect(&main_thread, node)
 }
 
 pub fn drop_declarations_of_style_attribute(cx: impl OnMainThread, element: &NodeCell) {

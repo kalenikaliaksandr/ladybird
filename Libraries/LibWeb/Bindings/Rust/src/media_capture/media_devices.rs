@@ -475,14 +475,21 @@ impl CaptureDeviceKind {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Snapshot)]
 struct Device {
+    #[snapshot("kind")]
     kind: MediaDeviceKind,
+    #[snapshot("deviceId without salt")]
     dom_device_id: Utf16String,
+    #[snapshot("label")]
     label: Utf16String,
+    #[snapshot("groupId without salt")]
     group_id: Utf16String,
+    #[snapshot("is the default")]
     is_default: bool,
+    #[snapshot("sample rate")]
     sample_rate_hz: u32,
+    #[snapshot("channel count")]
     channel_count: u32,
 }
 
@@ -1287,6 +1294,12 @@ impl MediaDevices {
         // proceed is true, but for no other MediaDevices object:
 
         if !this.device_enumeration_can_proceed() {
+            return;
+        }
+
+        // NB: A page that was saved with cameras is loaded into a process that has asked for none yet. Their list brings
+        //     us back here.
+        if !web_media_devices_has_camera_list() && this.knows_of_cameras() {
             return;
         }
 
@@ -2796,6 +2809,8 @@ pub(crate) struct SavedMediaDevices {
     fallback_device_id_salt: Option<Utf16String>,
     #[snapshot("[[devicesAccessibleMap]]")]
     devices_accessible_map: Vec<(Utf16String, bool)>,
+    #[snapshot("[[storedDeviceList]]")]
+    stored_device_list: Vec<Device>,
     #[snapshot("[[canExposeCameraInfo]]")]
     can_expose_camera_info: bool,
     #[snapshot("[[canExposeMicrophoneInfo]]")]
@@ -2848,6 +2863,7 @@ impl MediaDevices {
             group_id_salt: Utf16String::from_utf8(&group_id_salt.borrow()),
             fallback_device_id_salt: fallback_device_id_salt.get().map(|salt| Utf16String::from_utf8(salt)),
             devices_accessible_map: accessible,
+            stored_device_list: stored_device_list.borrow().clone(),
             can_expose_camera_info: can_expose_camera_info.get(),
             can_expose_microphone_info: can_expose_microphone_info.get(),
         })
@@ -2865,5 +2881,19 @@ impl MediaDevices {
             .replace(saved.devices_accessible_map.into_iter().collect());
         self.can_expose_camera_info.set(saved.can_expose_camera_info);
         self.can_expose_microphone_info.set(saved.can_expose_microphone_info);
+        self.stored_device_list.replace(saved.stored_device_list);
+    }
+
+    /// The permissions of the page can have changed since it was saved, and nothing but MediaDevices asks for cameras.
+    pub(crate) fn go_on_after_load(this: Ref<Self>, vm: &Vm) {
+        Self::end_tracks_without_permission(this, vm);
+        if this.knows_of_cameras() {
+            web_media_devices_ensure_watching_cameras();
+        }
+    }
+
+    fn knows_of_cameras(&self) -> bool {
+        let devices = self.stored_device_list.borrow();
+        devices.iter().any(|device| device.kind == MediaDeviceKind::Videoinput)
     }
 }

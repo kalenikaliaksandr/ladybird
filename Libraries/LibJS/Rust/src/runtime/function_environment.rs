@@ -72,7 +72,8 @@ pub const FUNCTION_ENVIRONMENT_FUNCTION_OBJECT_OFFSET: usize =
 pub const FUNCTION_ENVIRONMENT_THIS_VALUE_OFFSET: usize = core::mem::offset_of!(FunctionEnvironment, this_value);
 
 fn is_body_of_a_module(function: Gc<FunctionObject>) -> bool {
-    as_ecmascript_function_object(function).is_some_and(|function| function.shared_data().source_code().is_none())
+    // NB: What stands for one after loading is no ECMAScript function, see read_function_state().
+    as_ecmascript_function_object(function).is_none_or(|function| function.shared_data().source_code().is_none())
 }
 
 impl FunctionEnvironment {

@@ -30,6 +30,7 @@ use liburl_rust::RustUrl;
 use liburl_rust::url::ExcludeFragment;
 use libweb_rust::dom::bindings::EventTargetCell;
 use libweb_rust::dom::page_snapshot as dom_snapshot;
+use libweb_rust::html::environments::EnvironmentSettingsObjectAlgorithms;
 
 use super::fields::SavedBytes;
 use super::groups::{GROUPS, object};
@@ -631,6 +632,9 @@ fn write_worker(vm: &Vm, global_scope: WorkerGlobalScopeRef) -> Result<SavedAgen
         )
     };
     let file = with_temporary_execution_context(new_realm, write);
+    let EnvironmentSettingsObjectAlgorithms::Worker(algorithms) = settings_object.core().algorithms() else {
+        unreachable!("the settings object is that of a worker");
+    };
     Ok(SavedAgent {
         url: SavedBytes(global_scope.url().serialize(ExcludeFragment::No).as_bytes().to_vec()),
         status,
@@ -640,7 +644,7 @@ fn write_worker(vm: &Vm, global_scope: WorkerGlobalScopeRef) -> Result<SavedAgen
             .collect(),
         has_own_controller: matches!(global_scope.url().scheme(), "http" | "https")
             && active_service_worker_of(realm).is_some(),
-        time_origin: settings_object.time_origin() - estimated_monotonic_time_of_the_unix_epoch(),
+        time_origin: algorithms.unsafe_worker_creation_time - estimated_monotonic_time_of_the_unix_epoch(),
         file: SavedBytes(
             file.map_err(|refusals| super::list_of(&refusals) + &leftovers::describe_what_holds_the_refused_cells())?,
         ),

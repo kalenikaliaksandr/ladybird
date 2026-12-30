@@ -21,6 +21,7 @@ pub enum Kind {
     Unique,
     Global,
     Private,
+    CachedValue,
 }
 
 #[repr(C)]
@@ -85,6 +86,11 @@ impl Symbol {
         Self::create(vm, None, Kind::Private)
     }
 
+    /// The key of the property that keeps the value of an accessor, see Object::define_direct_cached_accessor().
+    pub(crate) fn create_for_cached_value(vm: &Vm) -> Gc<Symbol> {
+        Self::create(vm, None, Kind::CachedValue)
+    }
+
     pub fn description(&self) -> Option<&Utf16String> {
         self.description.as_ref()
     }
@@ -98,7 +104,7 @@ impl Symbol {
     }
 
     pub fn is_private(&self) -> bool {
-        self.kind == Kind::Private
+        matches!(self.kind, Kind::Private | Kind::CachedValue)
     }
 
     // 20.4.3.3.1 SymbolDescriptiveString ( sym ), https://tc39.es/ecma262/#sec-symboldescriptivestring

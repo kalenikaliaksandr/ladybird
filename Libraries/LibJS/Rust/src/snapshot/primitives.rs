@@ -122,6 +122,9 @@ pub const SYMBOL: Kind = made_whole!(
     |writer, cell| {
         let symbol: Gc<Symbol> = cell.downcast().expect("the kind is that of symbols");
         let intrinsic = intrinsic_symbol_name(writer, symbol);
+        if symbol.kind() == symbol::Kind::CachedValue {
+            writer.refuse("a property that only the engine knows of, outside of the built-in and platform objects");
+        }
         writer.write_head(|writer| {
             if let Some(name) = intrinsic {
                 writer.write_unsigned(0);
@@ -130,7 +133,7 @@ pub const SYMBOL: Kind = made_whole!(
             writer.write_unsigned(match symbol.kind() {
                 symbol::Kind::Global => 1,
                 symbol::Kind::Unique => 2,
-                symbol::Kind::Private => 3,
+                symbol::Kind::Private | symbol::Kind::CachedValue => 3,
             });
             writer.write_boolean(symbol.description().is_some());
             if let Some(description) = symbol.description() {

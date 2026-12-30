@@ -4419,7 +4419,7 @@ impl Object {
         let accessor = property.value.as_accessor();
         accessor.set_cache_on_receiver(cache_on_receiver);
         if cache_on_receiver || accessor.cached_value_key().is_none() {
-            accessor.set_cached_value_key(Some(Symbol::create_private(vm)));
+            accessor.set_cached_value_key(Some(Symbol::create_for_cached_value(vm)));
         }
     }
 

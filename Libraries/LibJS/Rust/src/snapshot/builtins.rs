@@ -44,6 +44,7 @@ use crate::runtime::object::UnmadeProperty;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::regexp_constructor::RegExpConstructor;
 use crate::runtime::regexp_legacy_static_properties::RegExpLegacyStaticProperties;
+use crate::runtime::symbol;
 use crate::runtime::value::same_value;
 
 /// Global properties can be deleted or replaced. The realm still uses its own intrinsics.
@@ -452,9 +453,24 @@ impl<'a> Builtins<'a> {
             return false;
         };
         match page.unmade_property(vm, key, page_property.value) {
-            // NB: Nothing read it, so nothing can have changed it.
-            Some(UnmadeProperty::Native(page)) => {
-                return new.unmade_property(vm, key, new_property.value) == Some(UnmadeProperty::Native(page));
+            // NB: Nothing read it, so nothing can have changed it. complete() reads those of the new realm.
+            Some(UnmadeProperty::Native(record)) => {
+                let new_value = new_property.value;
+                return match new.unmade_property(vm, key, new_value) {
+                    Some(unmade) => unmade == UnmadeProperty::Native(record),
+                    None if new_value.is_accessor() => new_value.as_accessor().native_record() == Some(record),
+                    None => {
+                        let placeholder = page_property.value.as_accessor();
+                        new_value.is_object()
+                            && placeholder.is_function_placeholder()
+                            && has_same_nature(
+                                placeholder
+                                    .make_function_of_placeholder(vm, new.shape().realm())
+                                    .upcast(),
+                                new_value.as_object(),
+                            )
+                    }
+                };
             }
             // NB: Script gets at built-in types without reading the global that has their names: %Array.prototype% through
             //     an array literal, and a match changes %RegExp%. So this makes them, as reading the global would.
@@ -657,11 +673,13 @@ fn name_of_way(root: &str, steps: &[Step]) -> String {
     }
 }
 
-/// The keys of an object's own properties, in the order they were created.
+/// The keys of an object's own properties, in the order they were created, without those that only save the engine a call.
 fn keys_of(_: &DeferGc<'_>, object: Gc<Object>) -> Vec<PropertyKey> {
     let mut keys: Vec<PropertyKey> = object.indexed_indices().into_iter().map(PropertyKey::from).collect();
     object.shape().for_each_property_in_insertion_order(|key, _| {
-        keys.push(key.clone());
+        if !key.is_symbol() || key.as_symbol().kind() != symbol::Kind::CachedValue {
+            keys.push(key.clone());
+        }
         ControlFlow::Continue(())
     });
     keys

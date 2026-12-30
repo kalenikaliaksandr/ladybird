@@ -561,9 +561,13 @@ pub(super) fn check_awaiting_style_attribute(main_thread: &mut MainThread<'_>, e
         && attribute_in_no_namespace(as_element(main_thread, element), ak::fly_string_raw!("style"))
             .map(StringField::to_utf16_string)
             .is_some_and(|value| style_attribute_is_blocked(main_thread, element, BorrowedString::of(&value)));
-    if !is_blocked {
-        return;
+    if is_blocked {
+        drop_inline_style_declarations(element);
     }
+}
+
+fn drop_inline_style_declarations(element: NodeRef) {
+    let core = element.element_core().expect("only an element has a style attribute");
     if core.inline_style().get().is_some() {
         set_inline_style_from_attribute(main_thread, element, None);
         return;
@@ -1191,13 +1195,10 @@ mod tests {
 }
 
 /// Whether the element has a style attribute without declarations, as a policy blocked it or as nothing in it is valid.
-pub(crate) fn has_style_attribute_without_effect(element: NodeRef) -> bool {
-    let core = element.element_core().expect("only an element has a style attribute");
-    let has_attribute = core.attributes().iter().any(|attribute| {
-        let name = attribute.name().parts();
-        name.namespace().is_none() && name.local_name().raw_identity() == ak::fly_string_raw!("style")
-    });
-    has_attribute && !core.has_inline_style()
+pub(crate) fn has_style_attribute_without_effect(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
+    let has_text = attribute_in_no_namespace(as_element(main_thread, element), ak::fly_string_raw!("style"))
+        .is_some_and(|value| !value.to_utf16_string().is_empty());
+    has_text && inline_style_declarations(main_thread, element).is_none_or(|block| block.is_empty())
 }
 
 pub(crate) fn drop_declarations_of_style_attribute(element: NodeRef) {
@@ -1207,7 +1208,6 @@ pub(crate) fn drop_declarations_of_style_attribute(element: NodeRef) {
         false,
     );
     if core.has_inline_style() {
-        // SAFETY: The element is live.
-        unsafe { web_dom_element_set_inline_style_from_attribute(element, 0) };
+        drop_inline_style_declarations(element);
     }
 }

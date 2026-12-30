@@ -35,7 +35,7 @@ use crate::html::text_track::TextTrack;
 use crate::html::text_track_list::{SavedTextTrackList, TextTrackList};
 use crate::html::video_track::VideoTrack;
 use crate::html::video_track_list::VideoTrackList;
-use crate::media_capture::media_devices::SavedMediaDevices;
+use crate::media_capture::media_devices::{MediaDevices, SavedMediaDevices};
 use crate::media_session::media_session::{MediaSession, SavedMediaSession};
 use crate::notifications_api::notification::Notification;
 use crate::pointer_lock;
@@ -115,7 +115,9 @@ pub(super) const GROUP: Group = Group {
             },
             read: |loader, wire| {
                 if let Some(saved) = Option::<SavedMediaDevices>::read(loader, wire)? {
-                    window_of(loader.realm()).media_devices().restore(saved);
+                    let media_devices = window_of(loader.realm()).media_devices();
+                    media_devices.restore(saved);
+                    once_loaded(loader, move |vm, _| MediaDevices::go_on_after_load(media_devices, vm));
                 }
                 Ok(())
             },
